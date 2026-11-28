@@ -174,6 +174,22 @@ fn round9(x: f64) -> f64 {
     (x * 1e9).round() / 1e9
 }
 
+/// Separators that make a token an identifier when they sit inside it.
+const IDENTIFIER_SEPARATORS: [char; 5] = ['-', '_', '.', '/', ':'];
+
+/// Whether a query token looks like an identifier (`quartz-falcon-17`,
+/// `v2`, `src/main.rs`, `ns:key`) rather than a plain word: it contains an
+/// ASCII digit anywhere, or one of `-` `_` `.` `/` `:` at a position other
+/// than its first or last character. Leading or trailing punctuation alone
+/// (`-car`, `car.`) does not count, and non-ASCII digits do not count.
+fn is_identifier_token(token: &str) -> bool {
+    if token.bytes().any(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let chars: Vec<char> = token.chars().collect();
+    chars.len() > 2 && chars[1..chars.len() - 1].iter().any(|c| IDENTIFIER_SEPARATORS.contains(c))
+}
+
 struct Candidate {
     note: Note,
     item: Value,
@@ -239,6 +255,21 @@ pub async fn search(db: &Db, cfg: &Config, org: &str, a: SearchRequest) -> UaRes
         db.read_async(move |c| gather(c, &tokens, &elig, qvec.as_deref(), &model)).await?
     };
 
+    // Lever B: exact/phrase guard for single-token identifier queries.
+    // A one-token query shaped like an identifier (`is_identifier_token`: an
+    // ASCII digit, or an internal `-` `_` `.` `/` `:`) is an exact lookup, not
+    // a paraphrase. When FTS5's phrase (AND) pass matched it, a candidate the
+    // lexical leg rejected is a semantic-only near-miss — the fixture's
+    // `exact-noise` (`quartz-falcon-71` for `quartz-falcon-17`) — and is
+    // dropped so it cannot take a top-5 slot. A plain word (`car`) is not
+    // gated: one note that uses it in passing must not cost the query its
+    // semantic neighbours, so it keeps normal hybrid ranking. When the
+    // lexical leg found nothing, the semantic leg stays the only source of
+    // hits either way, so a single-word paraphrase (`sedan` -> `automobile`)
+    // still works.
+    let exact_guard =
+        tokens.len() == 1 && is_identifier_token(&tokens[0]) && g.lexical.iter().any(|(_, hit)| hit.and_mode);
+
     let lex: HashMap<&str, &LexHit> = g.lexical.iter().map(|(id, h)| (id.as_str(), h)).collect();
     let sem: HashMap<&str, f32> = g.semantic.iter().map(|(id, s)| (id.as_str(), *s)).collect();
     let at = as_of.clone().unwrap_or_else(|| now.clone());
@@ -249,6 +280,9 @@ pub async fn search(db: &Db, cfg: &Config, org: &str, a: SearchRequest) -> UaRes
         let lexical_hit = lex.contains_key(n.id.as_str());
         let semantic_hit = sem.contains_key(n.id.as_str());
         if !lexical_hit && !semantic_hit {
+            continue;
+        }
+        if exact_guard && !lexical_hit {
             continue;
         }
         let fts = lex.get(n.id.as_str());
@@ -338,13 +372,24 @@ pub async fn search(db: &Db, cfg: &Config, org: &str, a: SearchRequest) -> UaRes
         expl["rrf"] = json!((rrf * 1e6).round() / 1e6);
         expl["why"] = json!(rank::why(&parts, c.lexical_hit, c.semantic_hit, &prior_inputs));
     }
+    // Lever A: on an exact RRF tie, prefer the candidate the lexical leg ranked
+    // higher. `exact-title` (`signing key`) ties `exact-key` (lex #1, sem #2)
+    // with `exact-near` (lex #2, sem #1); the title tie-break used to invert
+    // them alphabetically. Lexical rank is the retrieval evidence that the
+    // query's terms actually occur in the note, so it decides the tie before
+    // title or insertion order.
     cands.sort_by(|a, b| {
         let (sa, sb) = (
             a.item["combined_score"].as_f64().unwrap_or(0.0),
             b.item["combined_score"].as_f64().unwrap_or(0.0),
         );
+        let (la, lb) = (
+            lexical_rank.get(a.note.id.as_str()).copied().unwrap_or(usize::MAX),
+            lexical_rank.get(b.note.id.as_str()).copied().unwrap_or(usize::MAX),
+        );
         sb.partial_cmp(&sa)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| la.cmp(&lb))
             .then_with(|| a.note.title.as_deref().unwrap_or("").cmp(b.note.title.as_deref().unwrap_or("")))
             // Insertion order, not the random note id, so a tie (two notes
             // with the same score and title) orders the same on every run.
@@ -391,6 +436,7 @@ pub async fn search(db: &Db, cfg: &Config, org: &str, a: SearchRequest) -> UaRes
         "retrieval": {
             "version": 1,
             "mode": if has_semantic { "hybrid" } else { "lexical_fallback" },
+            "exact_guard": exact_guard,
             "lexical": { "status": "queried", "matched_count": g.lexical.len() },
             "semantic": {
                 "status": if has_semantic { "available" } else { "unavailable" },
@@ -615,4 +661,58 @@ pub async fn get(db: &Db, cfg: &Config, org: &str, a: GetRequest) -> UaResult<Va
     }
     mark_untrusted(&mut res);
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_identifier_token;
+
+    #[test]
+    fn identifier_shape_takes_a_digit_or_an_internal_separator() {
+        for t in [
+            "quartz-falcon-17",
+            "quartz-17",
+            "snake_case",
+            "main.rs",
+            "src/lib",
+            "ns:key",
+            "v2",
+            "17",
+            "2023",
+        ] {
+            assert!(is_identifier_token(t), "{t} is identifier-shaped");
+        }
+    }
+
+    #[test]
+    fn plain_words_are_not_identifiers() {
+        for t in ["car", "quartz", "automobile", "Sedan", "x", ""] {
+            assert!(!is_identifier_token(t), "{t} is a plain word");
+        }
+    }
+
+    #[test]
+    fn leading_or_trailing_separators_do_not_count() {
+        for t in ["-car", "car-", "car.", ".car", "_car_", "/car", "car:", "--", "-", "::"] {
+            assert!(!is_identifier_token(t), "{t} has no internal separator");
+        }
+        // A separator next to the edge is still internal when it is not the edge.
+        assert!(is_identifier_token("a-b"));
+        assert!(is_identifier_token("-a-b-"));
+    }
+
+    #[test]
+    fn unicode_is_counted_by_character_not_byte() {
+        // Plain words outside ASCII stay plain.
+        for t in ["café", "naïve", "über", "日本語", "—car—"] {
+            assert!(!is_identifier_token(t), "{t} is a plain word");
+        }
+        // Non-ASCII digits are not ASCII digits.
+        assert!(!is_identifier_token("٣٤"));
+        assert!(!is_identifier_token("１７"));
+        // An internal separator between multi-byte characters still counts.
+        assert!(is_identifier_token("é-ü"));
+        assert!(is_identifier_token("日本:語"));
+        assert!(is_identifier_token("café2"));
+    }
 }
