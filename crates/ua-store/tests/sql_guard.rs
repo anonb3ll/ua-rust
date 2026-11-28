@@ -16,6 +16,9 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
+
+#[path = "sql_guard/floor.rs"]
+mod floor;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
@@ -208,6 +211,8 @@ const FROZEN_HELPERS: &[(&str, &str, &str)] = &[
 const FROZEN_UA_STORE_PUB_SQL_FNS: &[(&str, &str)] = &[("src/ledger.rs", "query_filtered")];
 
 /// `Procedure {` literals outside `ua-store`, per `(crate, relative_path, count)`.
+/// Pure-SQL procedures belong in `ua-store` (or reuse `ua_store::org::tenant_part`);
+/// domain-checked migrations require an explicit entry here.
 const PROCEDURE_BASELINE: &[(&str, &str, usize)] = &[
     ("ua-tools", "src/families/github/mod.rs", 1),
     ("ua-tools", "src/families/governance/tenant_keys.rs", 1),
@@ -1851,6 +1856,7 @@ fn expr_uses_tainted(expr: &Expr, tainted: &BTreeSet<String>, ret_taint: &LocalR
             // and `min` on a `&str` / `String` return text and stay tainted.
             if (m == "clamp" && mc.args.len() == 2 || m == "min" && mc.args.len() == 1)
                 && mc.args.iter().all(is_numeric_bound)
+                && !type_of(&mc.receiver, ret_taint).is_some_and(|t| is_text_type(&t))
             {
                 return false;
             }
@@ -2933,6 +2939,8 @@ struct CandidateCallable<'a> {
     /// Declared inside an inline `mod` or a fn body rather than at the file's
     /// top level (or in a top-level `impl`).
     nested: bool,
+    /// A default method in a `trait` definition.
+    trait_default: bool,
     consts: Rc<FileConsts>,
 }
 
@@ -2944,6 +2952,9 @@ impl CandidateCallable<'_> {
     /// the file's top level.
     fn summary_key(&self) -> SummaryKey {
         let mut name = match (&self.owner, &self.impl_trait) {
+            // A trait's default method: any impl may override it, so `self.m()`
+            // inside another default must not take this body's summary (F5).
+            (Some(o), _) if self.trait_default => format!("<_ as {o}>::{}", self.name),
             (Some(o), Some(t)) => format!("<{o} as {t}>::{}", self.name),
             (Some(o), None) => format!("{o}::{}", self.name),
             (None, _) => self.name.clone(),
@@ -2968,7 +2979,15 @@ fn mut_params(inputs: &Punctuated<FnArg, Token![,]>) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// `(name, type)` of each typed parameter; a generic type is unknown.
+/// The type `type_of` gives a generic parameter.
+const GENERIC_TYPE: &str = "<generic>";
+
+/// Receiver types `clamp` / `min` never turn into a number.
+fn is_text_type(ty: &str) -> bool {
+    matches!(ty, "str" | "String" | "Cow" | GENERIC_TYPE)
+}
+
+/// `(name, type)` of each typed parameter (`GENERIC_TYPE` for a generic).
 fn param_types(
     inputs: &Punctuated<FnArg, Token![,]>,
     owner: Option<&str>,
@@ -2979,7 +2998,10 @@ fn param_types(
         if let FnArg::Typed(pt) = arg
             && let Pat::Ident(pi) = &*pt.pat
         {
-            let ty = type_name(&pt.ty, owner).filter(|t| !generics.contains(t));
+            // A generic parameter's type is `<generic>`: never a known summary
+            // owner, never numeric, and treated as text by `clamp` / `min`.
+            let ty = type_name(&pt.ty, owner)
+                .map(|t| if generics.contains(&t) { GENERIC_TYPE.to_string() } else { t });
             out.push((pi.ident.to_string(), ty));
         }
     }
@@ -3489,6 +3511,7 @@ impl<'ast> Visit<'ast> for CallableCollector<'ast, '_> {
             mut_params: mut_params(&node.sig.inputs),
             impl_trait: None,
             nested: self.nesting > 0,
+            trait_default: false,
             consts: self.consts.clone(),
         });
         let prev_fn = self.enclosing_fn.replace(name);
@@ -3525,6 +3548,7 @@ impl<'ast> Visit<'ast> for CallableCollector<'ast, '_> {
             mut_params: mut_params(&node.sig.inputs),
             impl_trait: self.impl_trait.clone(),
             nested: self.nesting > 0,
+            trait_default: false,
             consts: self.consts.clone(),
         });
         let prev_fn = self.enclosing_fn.replace(name);
@@ -3564,6 +3588,7 @@ impl<'ast> Visit<'ast> for CallableCollector<'ast, '_> {
                 mut_params: mut_params(&node.sig.inputs),
                 impl_trait: None,
                 nested: self.nesting > 0,
+                trait_default: true,
                 consts: self.consts.clone(),
             });
             let prev_fn = self.enclosing_fn.replace(name);
@@ -3608,6 +3633,7 @@ impl<'ast> Visit<'ast> for CallableCollector<'ast, '_> {
                 mut_params: Vec::new(),
                 impl_trait: None,
                 nested: true,
+                trait_default: false,
                 consts: self.consts.clone(),
             });
         }
@@ -4106,21 +4132,37 @@ impl ParamFieldUsageVisitor<'_> {
 /// layering them on top of an already-computed `base` (e.g. non-private
 /// builders from other modules in the same crate) so each file only analyzes
 /// its own callables once instead of re-analyzing the whole crate per file.
+/// `file_layer`: `callables` are one file's (rather than the crate-wide
+/// pre-pass). In a file layer, a key that a nested fn (in an inline `mod` or a
+/// block) shares with a top-level or crate-wide definition is unknown: a call
+/// resolves to one or the other depending on its scope, so neither summary
+/// may vouch for it (#173 F1).
 fn compute_local_return_taint(
     callables: &[CandidateCallable<'_>],
     base: Option<Rc<LocalReturnTaint>>,
+    file_layer: bool,
 ) -> LocalReturnTaint {
+    let nested_unknown: BTreeSet<SummaryKey> = callables
+        .iter()
+        .filter(|c| file_layer && c.nested && c.kind != HelperKind::Closure && c.kind != HelperKind::Macro)
+        .map(|c| {
+            let (name, has_self, arity) = c.summary_key();
+            (name.trim_end_matches("@nested").to_string(), has_self, arity)
+        })
+        .collect();
     let local_keys: Rc<BTreeSet<SummaryKey>> = Rc::new(
         callables
             .iter()
             .filter(|c| c.kind != HelperKind::Closure && c.kind != HelperKind::Macro)
             .map(|c| c.summary_key())
+            .chain(nested_unknown.iter().cloned())
             .collect(),
     );
     let ret_types: BTreeMap<SummaryKey, String> = callables
         .iter()
         .filter(|c| c.kind != HelperKind::Closure && c.kind != HelperKind::Macro)
         .filter_map(|c| Some((c.summary_key(), c.ret_type.clone()?)))
+        .filter(|(k, _)| !nested_unknown.contains(k))
         .collect();
     let mut summary = LocalReturnTaint::layered(base.clone(), local_keys.clone());
     summary.ret_types = ret_types.clone();
@@ -4244,6 +4286,11 @@ fn compute_local_return_taint(
         }
         for k in non_struct_keys {
             next.structs.remove(&k);
+        }
+        for k in &nested_unknown {
+            next.slots.remove(k);
+            next.structs.remove(k);
+            next.out_flows.remove(k);
         }
         if next == summary {
             break;
@@ -5045,6 +5092,8 @@ struct ScannedFile {
     rel: String,
     dir: PathBuf,
     ast: File,
+    /// Source text, for the old-lexer floor.
+    src: String,
 }
 
 fn rust_files_under(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -5091,7 +5140,7 @@ fn scan_crates_dir(crates_dir: &Path) -> Vec<ScannedFile> {
     // `#[cfg(test)] mod ...;` target and inner `#![cfg(test)]` file/dir.
     let mut excluded_files = BTreeSet::new();
     let mut excluded_dirs = BTreeSet::new();
-    let mut parsed: Vec<(String, String, PathBuf, File)> = Vec::with_capacity(raw_files.len());
+    let mut parsed: Vec<(String, String, PathBuf, File, String)> = Vec::with_capacity(raw_files.len());
     for (krate, rel, path, text) in raw_files {
         let ast = syn::parse_file(&text).unwrap_or_else(|e| panic!("syn failed to parse {krate}/{rel}: {e}"));
         if attrs_have_inner_cfg_test(&ast.attrs) {
@@ -5111,19 +5160,19 @@ fn scan_crates_dir(crates_dir: &Path) -> Vec<ScannedFile> {
             excluded_dirs: &mut excluded_dirs,
         };
         finder.visit_file(&ast);
-        parsed.push((krate, rel, path, ast));
+        parsed.push((krate, rel, path, ast, text));
     }
 
     // Pass 2: drop excluded test files and directories.
     let mut out = Vec::new();
-    for (krate, rel, path, ast) in parsed {
+    for (krate, rel, path, ast, src) in parsed {
         if let Ok(canon) = std::fs::canonicalize(&path)
             && (excluded_files.contains(&canon) || excluded_dirs.iter().any(|d| canon.starts_with(d)))
         {
             continue;
         }
         let dir = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-        out.push(ScannedFile { krate, rel, dir, ast });
+        out.push(ScannedFile { krate, rel, dir, ast, src });
     }
     out
 }
@@ -5138,6 +5187,13 @@ struct ScanReport {
     ua_store_pub_sql_fns: BTreeMap<(String, String), DetectedHelper>,
     procedure_counts: BTreeMap<(String, String), usize>,
     procedure_constructors: Vec<(String, String, String, usize)>,
+    /// Sites the old-lexer floor counts beyond the `syn` scanner on the same
+    /// line (`(crate, relative_path, line, what)`); included in `sites` and
+    /// `sql_counts`, and expected to stay empty.
+    floor_only_sites: Vec<(String, String, usize, String)>,
+    /// Helpers (`crate/path:name`) and `ua-store` public SQL fns (`path:name`)
+    /// only the floor detects; included in `helpers` / `ua_store_pub_sql_fns`.
+    floor_only_helpers: Vec<String>,
 }
 
 /// Every detected helper with its defining `(crate, relative_path, dir)`,
@@ -5188,7 +5244,16 @@ fn helpers_in_scope(
     (in_scope, own)
 }
 
+/// The full scan: the `syn` scanner with the old-lexer floor unioned in.
 fn analyze(files: &[ScannedFile]) -> ScanReport {
+    let mut report = analyze_syn(files);
+    add_floor(&mut report, files);
+    report
+}
+
+/// The `syn` scanner alone (self-tests that pin a `syn` rule more precisely
+/// than the floor can use it).
+fn analyze_syn(files: &[ScannedFile]) -> ScanReport {
     let _macro_cache = MacroCacheGuard::install();
     let mut report = ScanReport::default();
 
@@ -5222,7 +5287,7 @@ fn analyze(files: &[ScannedFile]) -> ScanReport {
     let crate_pub_ret_taint: BTreeMap<String, Rc<LocalReturnTaint>> = crate_pub_callables
         .into_iter()
         .map(|(k, cs)| {
-            let summary = compute_local_return_taint(&cs, None);
+            let summary = compute_local_return_taint(&cs, None, false);
             (k, Rc::new(summary))
         })
         .collect();
@@ -5230,7 +5295,7 @@ fn analyze(files: &[ScannedFile]) -> ScanReport {
     // Step 1: detect direct SQL calls, SQL-taking helpers, procedures, and constructors.
     for (idx, f) in files.iter().enumerate() {
         let base_ret = crate_pub_ret_taint.get(&f.krate).cloned();
-        let ret_taint = compute_local_return_taint(&file_callables[idx], base_ret);
+        let ret_taint = compute_local_return_taint(&file_callables[idx], base_ret, true);
 
         if f.krate == "ua-store" {
             if f.rel != "src/schema.rs" {
@@ -5361,6 +5426,70 @@ fn analyze(files: &[ScannedFile]) -> ScanReport {
     }
 
     report
+}
+
+/// Union the old-lexer floor into `report`: per file and line, count the
+/// larger of the two scanners' site counts (a site both see on a line counts
+/// once), and add every helper only the floor detects.
+fn add_floor(report: &mut ScanReport, files: &[ScannedFile]) {
+    let floor_files: Vec<floor::FloorFile<'_>> = files
+        .iter()
+        .map(|f| floor::FloorFile { krate: &f.krate, rel: &f.rel, dir: &f.dir, src: &f.src })
+        .collect();
+    let old = floor::analyze(&floor_files);
+
+    type LineKey = (String, String, usize);
+    let mut new_per_line: BTreeMap<LineKey, usize> = BTreeMap::new();
+    for (k, r, line, _) in &report.sites {
+        *new_per_line.entry((k.clone(), r.clone(), *line)).or_default() += 1;
+    }
+    let mut old_per_line: BTreeMap<LineKey, Vec<&str>> = BTreeMap::new();
+    for (k, r, line, what) in &old.sites {
+        old_per_line.entry((k.clone(), r.clone(), *line)).or_default().push(what);
+    }
+    for ((k, r, line), whats) in old_per_line {
+        let seen = new_per_line.get(&(k.clone(), r.clone(), line)).copied().unwrap_or(0);
+        for what in whats.iter().skip(seen) {
+            report.floor_only_sites.push((k.clone(), r.clone(), line, format!("floor-only: {what}")));
+        }
+    }
+    for (k, r, line, what) in &report.floor_only_sites {
+        report.sites.push((k.clone(), r.clone(), *line, what.clone()));
+        *report.sql_counts.entry((k.clone(), r.clone())).or_default() += 1;
+    }
+
+    for (key, h) in old.helpers {
+        if !report.helpers.contains_key(&key) {
+            report.floor_only_helpers.push(format!("{}/{}:{}", key.0, key.1, key.2));
+            report.helpers.insert(key, h);
+        }
+    }
+    for (key, h) in old.ua_store_pub_sql_fns {
+        if !report.ua_store_pub_sql_fns.contains_key(&key) {
+            report.floor_only_helpers.push(format!("ua-store/{}:{}", key.0, key.1));
+            report.ua_store_pub_sql_fns.insert(key, h);
+        }
+    }
+}
+
+/// The `syn` scanner must cover the old-lexer floor on its own: every site and
+/// helper the floor finds is also found by the `syn` scanner. A floor-only
+/// entry is a `syn` scanner miss (the union still counts it).
+fn check_floor_coverage(report: &ScanReport) -> Result<(), String> {
+    if report.floor_only_sites.is_empty() && report.floor_only_helpers.is_empty() {
+        return Ok(());
+    }
+    let mut msg = String::from(
+        "The syn scanner misses shapes the old lexer counts (counted anyway through the floor); \
+         fix the syn scanner (see docs/store.md):\n",
+    );
+    for (k, r, line, what) in &report.floor_only_sites {
+        msg.push_str(&format!("  site {k}/{r}:{line} {what}\n"));
+    }
+    for h in &report.floor_only_helpers {
+        msg.push_str(&format!("  helper {h}\n"));
+    }
+    Err(msg)
 }
 
 // ---------------------------------------------------------------------------
@@ -5519,6 +5648,13 @@ fn workspace_report() -> &'static ScanReport {
 }
 
 #[test]
+fn new_scanner_covers_old_lexer_floor() {
+    if let Err(msg) = check_floor_coverage(workspace_report()) {
+        panic!("{msg}");
+    }
+}
+
+#[test]
 fn sql_calls_match_baseline() {
     let report = workspace_report();
     if let Err(msg) = check_counts_baseline("SQL_BASELINE", &report.sql_counts, SQL_BASELINE) {
@@ -5603,6 +5739,14 @@ fn print_generated_baselines() {
 // Self-tests: prove every shape in docs/store.md + #2833 gaps are caught
 // ---------------------------------------------------------------------------
 
+/// The `syn` scanner alone covers everything the old-lexer floor finds in a
+/// self-test tree, so a `syn` rule regression is not masked by the union.
+fn assert_floor_covered(report: &ScanReport) {
+    if let Err(msg) = check_floor_coverage(report) {
+        panic!("{msg}");
+    }
+}
+
 fn write_src(root: &Path, krate: &str, rel: &str, src: &str) {
     let path = root.join(krate).join(rel);
     if let Some(parent) = path.parent() {
@@ -5666,6 +5810,7 @@ fn self_test_direct_sql_forms_and_inferred_closures() {
     );
 
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     // 15 direct calls + `c.prepare("SELECT 10")` = 16 (Statement::execute/query_row not counted).
     assert_eq!(report.sql_counts.get(&("sample-crate".into(), "src/lib.rs".into())), Some(&16));
     assert_eq!(
@@ -5776,6 +5921,7 @@ fn self_test_helper_shapes_and_caller_counting() {
     );
 
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
 
     let helper_names: BTreeSet<&str> = report.helpers.keys().map(|(_, _, n)| n.as_str()).collect();
     assert_eq!(
@@ -5883,6 +6029,7 @@ fn self_test_macro_rules_wrappers_in_and_outside_ua_store() {
     );
 
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(helper_names(&report), BTreeSet::from(["run_sql", "count_tasks"]));
     // Each invocation is one SQL call; the macro bodies themselves count nothing.
     assert_eq!(count_of(&report, "ua-tools", "src/wrap.rs"), Some(3));
@@ -6007,6 +6154,7 @@ fn self_test_any_type_params_and_struct_literal_laundering() {
     );
 
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(
         helper_names(&report),
         BTreeSet::from([
@@ -6076,6 +6224,7 @@ fn self_test_fn_pointer_paths() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     // sites: 2 alias calls + uncalled `Tx::execute_batch` alias + bare `WriteTx::prepare`
     // + parenthesized UFCS call = 5; run_sql body 1; helper alias call + bare reference = 2.
     assert_eq!(count_of(&report, "ua-tools", "src/fnptr.rs"), Some(8));
@@ -6099,6 +6248,7 @@ fn self_test_top_level_lt_in_call_arguments() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(count_of(&report, "ua-tools", "src/lt.rs"), Some(3));
 }
 
@@ -6135,6 +6285,7 @@ fn self_test_inner_cfg_test_attribute() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(count_of(&report, "ua-tools", "src/inner_test_file.rs"), None);
     assert_eq!(count_of(&report, "ua-tools", "src/inner_mod_test.rs"), Some(1));
 }
@@ -6159,6 +6310,7 @@ fn self_test_qualified_self_ufcs() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(count_of(&report, "ua-tools", "src/qself.rs"), Some(4));
 }
 
@@ -6184,6 +6336,7 @@ fn self_test_ufcs_helper_sql_argument() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(helper_names(&report), BTreeSet::from(["run", "run_qself"]));
 }
 
@@ -6232,9 +6385,15 @@ fn self_test_nested_fn_does_not_shadow_imported_helper() {
             }
         "#,
     );
-    let report = analyze(&scan_crates_dir(tmp.path()));
+    let files = scan_crates_dir(tmp.path());
+    let report = analyze_syn(&files);
     assert_eq!(count_of(&report, "ua-tools", "src/caller.rs"), Some(2));
     assert_eq!(count_of(&report, "ua-tools", "src/shadowing.rs"), None, "a file's own top-level fn shadows");
+    // The old-lexer floor counts the shadowed zero-argument calls as helper
+    // calls (a documented over-count); the union keeps them.
+    let union = analyze(&files);
+    assert_eq!(count_of(&union, "ua-tools", "src/caller.rs"), Some(3));
+    assert!(check_floor_coverage(&union).is_err());
 }
 
 /// #173 review B3: a `macro_rules!` that wraps a SQL-taking helper (not a
@@ -6277,6 +6436,7 @@ fn self_test_macro_wrapping_a_helper() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(helper_names(&report), BTreeSet::from(["task_rows", "tr", "tr2"]));
     assert_eq!(count_of(&report, "ua-tools", "src/wrapped.rs"), Some(3));
 }
@@ -6342,6 +6502,7 @@ fn self_test_runtime_handle_exclusion_by_resolved_type() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(
         helper_names(&report),
         BTreeSet::from(["generic_db", "generic_registry", "local_struct", "alias", "returned"])
@@ -6395,6 +6556,7 @@ fn self_test_method_summaries_need_the_receiver_type() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(helper_names(&report), BTreeSet::from(["via_string", "via_clamp", "via_min"]));
     // 5 direct calls plus 2 `via_string` calls.
     assert_eq!(count_of(&report, "ua-tools", "src/as_str.rs"), Some(7));
@@ -6436,6 +6598,7 @@ fn self_test_string_building_forms() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(helper_names(&report), BTreeSet::from(["add_assign", "extend", "insert_str", "out_param"]));
 }
 
@@ -6465,6 +6628,7 @@ fn self_test_inline_struct_literal_arguments() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(helper_names(&report), BTreeSet::from(["by_struct", "into_helper", "into_sql_arg"]));
 }
 
@@ -6493,6 +6657,7 @@ fn self_test_cfg_any_test_is_counted() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(count_of(&report, "ua-tools", "src/cfgs.rs"), Some(2));
 }
 
@@ -6528,6 +6693,7 @@ fn self_test_trait_impl_does_not_shadow_inherent_method() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(helper_names(&report), BTreeSet::from(["via_string", "via_str"]));
 }
 
@@ -6556,6 +6722,11 @@ fn self_test_numeric_consts_resolve_per_file() {
             fn text_min(c: &Connection, q: &str) {
                 let _ = c.execute(q.min(MAX_TITLE), []);
             }
+            // Same on a receiver of unknown type, where only const resolution decides.
+            fn text_min_unknown(c: &Connection, q: &str) {
+                let n = external::parse(q);
+                let _ = c.execute(n.min(MAX_TITLE), []);
+            }
             // Not a helper: an imported numeric const bounds a number.
             fn numeric_min(c: &Connection, limit: Option<i64>) {
                 let n = limit.unwrap_or(1);
@@ -6564,7 +6735,8 @@ fn self_test_numeric_consts_resolve_per_file() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
-    assert_eq!(helper_names(&report), BTreeSet::from(["text_min"]));
+    assert_floor_covered(&report);
+    assert_eq!(helper_names(&report), BTreeSet::from(["text_min", "text_min_unknown"]));
 }
 
 /// #173 round 3 E3: a name rebound by a pattern (`if let`, `match`, `for`,
@@ -6605,6 +6777,7 @@ fn self_test_pattern_bindings_drop_local_types() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(helper_names(&report), BTreeSet::from(["clamp_shadow", "kind_shadow", "kind_shadow_for"]));
 }
 
@@ -6653,6 +6826,7 @@ fn self_test_nested_fn_does_not_shadow_return_summary() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(helper_names(&report), BTreeSet::from(["via_render", "via_render_block"]));
 }
 
@@ -6700,6 +6874,7 @@ fn self_test_mut_out_parameters_unknown_callees_and_aliases() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(
         helper_names(&report),
         BTreeSet::from(["unknown_callee", "forwarded", "alias", "swapped", "cloned_from"])
@@ -6744,6 +6919,7 @@ fn self_test_handle_lookalikes_in_local_modules() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(helper_names(&report), BTreeSet::from(["local_mod", "nested_registry", "real_registry"]));
 }
 
@@ -6774,7 +6950,283 @@ fn self_test_renamed_helper_import() {
         "#,
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(count_of(&report, "ua-tools", "src/renamed.rs"), Some(2));
+}
+
+/// #173 round 4 F1: a call inside a nested scope (block-local fn, inline
+/// `mod`, nested `impl`) never takes the summary of the top-level fn or
+/// method of the same name.
+#[test]
+fn self_test_nested_scope_call_uses_no_outer_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/nested_scope.rs",
+        r#"
+            fn render(_: &str) -> &'static str { "" }
+            fn block_local(c: &Connection, q: &str) {
+                fn render(q: &str) -> String { format!("SELECT * FROM t WHERE {q}") }
+                let _ = c.execute(&render(q), []);
+            }
+            mod inner {
+                fn render(q: &str) -> String { format!("SELECT * FROM t WHERE {q}") }
+                pub(super) fn in_mod(c: &Connection, q: &str) {
+                    let _ = c.execute(&render(q), []);
+                }
+            }
+            struct Foo;
+            impl Foo {
+                fn sql(&self, _: &str) -> &'static str { "" }
+            }
+            mod m {
+                struct Foo;
+                impl Foo {
+                    fn sql(&self, q: &str) -> String { format!("SELECT * FROM t WHERE {q}") }
+                }
+                fn nested_method(c: &Connection, f: Foo, q: &str) {
+                    let _ = c.execute(&f.sql(q), []);
+                }
+            }
+            // Not a helper: the top-level `render` returns a literal.
+            fn top_level(c: &Connection, q: &str) {
+                let _ = q;
+                let _ = c.execute(render("x"), []);
+            }
+        "#,
+    );
+    let report = analyze_syn(&scan_crates_dir(tmp.path()));
+    assert_eq!(helper_names(&report), BTreeSet::from(["block_local", "in_mod", "nested_method"]));
+}
+
+/// #173 round 3 E4, crate layer: a fn nested in another file's inline `mod`
+/// is not the one an import names, so its summary is kept apart from the
+/// top-level fn's (precision; the floor flags the call either way).
+#[test]
+fn self_test_nested_fn_kept_out_of_crate_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/b.rs",
+        r#"
+            pub(crate) fn lit(_: &str) -> &'static str { "" }
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/a.rs",
+        r#"
+            mod m {
+                pub(crate) fn lit(q: &str) -> String { format!("SELECT * FROM t WHERE {q}") }
+            }
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/c.rs",
+        r#"
+            use crate::b::lit;
+            fn uses(c: &Connection, q: &str) {
+                let _ = c.execute(lit(q), []);
+            }
+        "#,
+    );
+    let report = analyze_syn(&scan_crates_dir(tmp.path()));
+    assert!(!helper_names(&report).contains("uses"), "{:?}", helper_names(&report));
+}
+
+/// #173 round 4 F2 (known `syn` scanner limit, covered by the floor): a child
+/// file calling its parent module's private fn takes the summary of an
+/// unrelated crate-visible fn of the same name. The old-lexer floor counts it.
+#[test]
+fn self_test_floor_covers_private_parent_fn() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/a.rs",
+        r#"
+            pub(crate) fn zf_wrap(_: &str) -> &'static str { "" }
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/b/mod.rs",
+        r#"
+            mod child;
+            fn zf_wrap(q: &str) -> String { format!("SELECT * FROM t WHERE {q}") }
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/b/child.rs",
+        r#"
+            use super::zf_wrap;
+            fn evade_f2(c: &Connection, q: &str) {
+                let _ = c.execute(&zf_wrap(q), []);
+            }
+            fn callers(c: &Connection) {
+                evade_f2(c, "1=1");
+                evade_f2(c, "2=2");
+            }
+        "#,
+    );
+    let files = scan_crates_dir(tmp.path());
+    assert!(!helper_names(&analyze_syn(&files)).contains("evade_f2"), "F2 is a known syn scanner limit");
+    let report = analyze(&files);
+    assert!(helper_names(&report).contains("evade_f2"));
+    // 1 direct call plus 2 calls to the floor-only helper.
+    assert_eq!(count_of(&report, "ua-tools", "src/b/child.rs"), Some(3));
+    let err = check_floor_coverage(&report).unwrap_err();
+    assert!(err.contains("helper ua-tools/src/b/child.rs:evade_f2"), "{err}");
+}
+
+/// #173 round 4 F3 and F4: a const through a module named like a primitive,
+/// and a binding inside macro arguments, can no longer clear taint on a text
+/// receiver (`clamp` / `min` on `&str` stay tainted); the floor counts them
+/// as well.
+#[test]
+fn self_test_text_receiver_clamp_min_stay_tainted() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/f3_f4.rs",
+        r#"
+            mod i128 { pub const LIM: &str = "zzzz"; }
+            fn evade_f3(c: &Connection, q: &str) {
+                let _ = c.execute(q.min(i128::LIM), []);
+            }
+            fn evade_f4(c: &Connection, q: &str) {
+                let lo: i64 = 0;
+                let hi: i64 = 9;
+                let _ = (lo, hi);
+                let _v = vec![(|lo: &str, hi: &str| c.execute(q.clamp(lo, hi), []))("", "~")];
+            }
+            fn generic_min<S: Ord + AsRef<str>>(c: &Connection, q: S, lo: S) {
+                let _ = c.execute(q.min(lo).as_ref(), []);
+            }
+        "#,
+    );
+    let files = scan_crates_dir(tmp.path());
+    let expected = BTreeSet::from(["evade_f3", "evade_f4", "generic_min"]);
+    assert_eq!(helper_names(&analyze_syn(&files)), expected);
+    assert_eq!(helper_names(&analyze(&files)), expected);
+}
+
+/// #173 round 4 F5: a trait's default method never vouches for `self.m()`
+/// inside another default, since an impl may override `m`.
+#[test]
+fn self_test_trait_default_does_not_vouch_for_self_call() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/f5.rs",
+        r#"
+            pub trait EvadeStore {
+                fn zf_wrap(&self, _: &str) -> String { String::new() }
+                fn evade_f5(&self, c: &Connection, q: &str) {
+                    let _ = c.execute(&self.zf_wrap(q), []);
+                }
+            }
+            pub struct EvadeS;
+            impl EvadeStore for EvadeS {
+                fn zf_wrap(&self, q: &str) -> String { format!("SELECT * FROM t WHERE {q}") }
+            }
+        "#,
+    );
+    let files = scan_crates_dir(tmp.path());
+    assert!(helper_names(&analyze_syn(&files)).contains("evade_f5"));
+    assert!(helper_names(&analyze(&files)).contains("evade_f5"));
+}
+
+/// #173 round 4 (surviving E3 mutations): a match arm, a closure parameter,
+/// and a destructuring `let` each rebind numeric bounds to text, on a
+/// receiver of unknown type (so only the binding rule keeps the taint).
+#[test]
+fn self_test_rebound_bounds_on_unknown_receiver() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/rebound.rs",
+        r#"
+            fn via_match(c: &Connection, q: &str) {
+                let n = external::parse(q);
+                let lo: i64 = 0;
+                let hi: i64 = 9;
+                let _ = (lo, hi);
+                match ("", "~") {
+                    (lo, hi) => {
+                        let _ = c.execute(n.clamp(lo, hi), []);
+                    }
+                }
+            }
+            fn via_closure(c: &Connection, q: &str) {
+                let n = external::parse(q);
+                let lo: i64 = 0;
+                let _ = lo;
+                let f = |lo| c.execute(n.min(lo), []);
+                let _ = f("");
+            }
+            fn via_destructure(c: &Connection, q: &str) {
+                let n = external::parse(q);
+                let lo: i64 = 0;
+                let hi: i64 = 9;
+                let _ = (lo, hi);
+                let (lo, hi) = ("", "~");
+                let _ = c.execute(n.clamp(lo, hi), []);
+            }
+            fn text_bounds(c: &Connection, q: &str) {
+                let n = external::parse(q);
+                let _ = c.execute(n.clamp("a", "z"), []);
+            }
+            // Not a helper: numeric bounds on the unknown receiver.
+            fn numeric(c: &Connection, q: &str) {
+                let n = external::parse(q);
+                let lo: i64 = 0;
+                let hi: i64 = 9;
+                let _ = c.prepare(&format!("SELECT * FROM t LIMIT {}", n.clamp(lo, hi)));
+            }
+        "#,
+    );
+    let report = analyze_syn(&scan_crates_dir(tmp.path()));
+    // `f` itself is a SQL-taking closure: its parameter reaches the SQL.
+    assert_eq!(
+        helper_names(&report),
+        BTreeSet::from(["via_match", "via_closure", "f", "via_destructure", "text_bounds"])
+    );
+}
+
+/// The floor itself: the union counts what only the old lexer finds (per
+/// line, never twice), adds its helpers, and the coverage check names them.
+#[test]
+fn self_test_floor_union_and_coverage_check() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/both.rs",
+        r#"
+            fn seen_by_both(c: &Connection, q: &str) {
+                let _ = c.prepare(q);
+                let _ = c.prepare("SELECT 1"); let _ = c.prepare("SELECT 2");
+            }
+        "#,
+    );
+    let files = scan_crates_dir(tmp.path());
+    let report = analyze(&files);
+    // Two calls on one line count twice, but no site counts twice.
+    assert_eq!(count_of(&report, "ua-tools", "src/both.rs"), Some(3));
+    assert!(check_floor_coverage(&report).is_ok());
+    assert!(report.floor_only_sites.is_empty() && report.floor_only_helpers.is_empty());
 }
 
 #[test]
@@ -6818,6 +7270,7 @@ fn self_test_procedures_and_local_constructors() {
     );
 
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(report.procedure_counts.get(&("ua-tools".into(), "src/procs.rs".into())), Some(&2));
     assert_eq!(report.procedure_counts.get(&("ua-tools".into(), "src/tenant_only.rs".into())), None);
 
@@ -6887,6 +7340,7 @@ fn self_test_cfg_test_exclusions_inline_out_of_line_and_path() {
     );
 
     let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_floor_covered(&report);
     assert_eq!(report.sql_counts.len(), 1, "only prod.rs should be counted: {:?}", report.sql_counts);
     assert_eq!(report.sql_counts.get(&("sample-crate".into(), "src/prod.rs".into())), Some(&1));
 }

@@ -299,9 +299,24 @@ workspace crate outside `ua-store`.
   generics, and a top-level `<` inside call arguments never confuse the count.
   Macro invocation bodies (`format!`, `vec!`, `json!`, `tokio::select!`, ...)
   are parsed as expressions and scanned too. The workspace is scanned once per
-  test binary and shared by the three workspace checks. A file `syn` cannot
+  test binary and shared by the workspace checks. A file `syn` cannot
   parse fails the test with the file's path (fail closed); fix the file or the
   parse, never skip it.
+- **Floor (old lexer):** the token-lexer scanner the ratchet used before
+  `syn` (`tests/sql_guard/floor.rs`) runs over the same files. Per file and
+  line the guard counts the larger of the two scanners' site counts, so a
+  site both find on a line counts once, and the helper sets are unioned. The
+  `syn` scanner's precision rules (return summaries, receiver types, numeric
+  bounds) can therefore never count less than the old lexer did.
+  `new_scanner_covers_old_lexer_floor` fails when the floor finds a site or
+  helper the `syn` scanner misses, so such a miss is always visible and is
+  fixed in the `syn` scanner. `SQL_GUARD_SITES=1` lists floor-only sites
+  labelled `floor-only:`. The floor differs from the old lexer in three
+  ways: it scans the `syn` scanner's file set, it drops the body of an inline
+  module opening with `#![cfg(test)]`, and it skips `macro_rules!`
+  definitions, whose invocations the `syn` scanner counts instead. One old
+  over-count is kept: a zero-argument call to a block-local `fn` that shadows
+  a helper's name counts as a helper call.
 - **Test exclusion (inline and out-of-line):**
   - Inline `#[cfg(test)]` (and `#[cfg(all(test, ...))]`) items, statements,
     and expressions are skipped. An inner `#![cfg(test)]` excludes its inline
@@ -399,32 +414,53 @@ a genuine non-SQL receiver ever enters the workspace) and enforces three checks:
      parameter reaches which returned value (tuple slot or struct field) or
      `&mut` parameter, and uses that instead of "any tainted argument taints
      the result". The keys are:
-     - `Type::method` for an inherent method (`impl T`), used only when the
-       receiver's type is known: a parameter's declared type, a local's
-       annotated or inferred type, `self`, or a chain of known constructors
-       and methods.
-     - `<T as Trait>::method` for a trait-impl method. No receiver lookup
-       produces this key, so a trait impl never vouches for a method call
-       (an inherent `String::as_str` wins at runtime over `impl Lit for String
-       { fn as_str }`).
-     - The bare name for a free fn or associated fn at the file's top level.
-       A fn the file defines at top level replaces the crate-wide summary of
-       the same name, which is also how the call resolves. A fn nested in an
-       inline `mod` or a block is keyed apart and never shadows it.
-       Top-level free fns of the same name in different modules of one crate
-       share a key; their summaries are merged (a parameter that reaches the
-       result in either counts).
+     - `Type::method` (and `Type::f` for an associated fn) for an inherent
+       `impl T`, where `Type` is the type's last path segment. A method
+       summary is used only when the receiver's type is known: a parameter's
+       declared type, a local's annotated or inferred type, `self`, or a chain
+       of known constructors and methods.
+     - `<T as Trait>::method` for a trait-impl method and `<_ as Trait>::method`
+       for a trait's default method. No receiver lookup produces either key,
+       so neither ever vouches for a method call: an inherent `String::as_str`
+       wins at runtime over `impl Lit for String { fn as_str }`, and an impl
+       may override a default that another default calls as `self.m()`.
+     - The bare name for a free fn. Each file's fns form a layer over the
+       crate-wide pre-pass, and a key the file defines replaces the crate
+       summary. A key that a fn nested in an inline `mod` or a block shares
+       with any other definition (top level or crate-wide) is unknown in that
+       file, since the call resolves by scope.
+     - The crate-wide pre-pass holds only non-private callables; same-named
+       ones in different modules share a key and are merged (a parameter that
+       reaches the result in either counts).
 
      A local's type is unknown (so no summary applies and any tainted input
      taints the result) when it is rebound by a pattern (`if let`,
      `while let`, `let`-`else`, a destructuring `let`, a `match` arm, a `for`
      pattern, a closure parameter) or bound to conflicting types anywhere in
-     the fn. `clamp` and `min` clear taint only with numeric bounds: a
-     literal or cast, a local whose known type is numeric, a numeric
-     primitive's associated const (`i64::MAX`), or a `const`/`static`
-     declared numeric in the file itself or at the module path a `use`
-     names. A name the file declares as non-numeric is never numeric, and a
-     glob import never makes one.
+     the fn; bindings inside macro arguments are not seen. `clamp` and `min`
+     never clear taint on a receiver whose type is known text (`str`,
+     `String`, `Cow`) or generic. On any other receiver they clear it only
+     with numeric bounds: a literal or cast, a local whose known type is
+     numeric, a path whose first segment is spelled like a numeric primitive
+     (`i64::MAX`), or a `const`/`static` whose declared type is spelled like
+     one, in the file itself or at the module path a `use` names. A name the
+     file declares as non-numeric is never numeric, and a glob import never
+     makes one.
+
+     **Known limits of these rules, covered by the floor** (the old lexer
+     counts each, so the union does; each has a self-test):
+     - F2: a private fn of a parent module, called from a child file, is not
+       in the crate-wide pre-pass, so the call can take an unrelated
+       crate-visible fn's summary (and likewise a private type's methods).
+     - F3: primitive names are matched by spelling, so a local
+       `mod i128 { const LIM: &str }` or `type usize = &str` can pass as
+       numeric on a receiver of unknown type.
+     - F4: a binding inside macro arguments (`vec![|lo| ..]`) keeps the outer
+       type on a receiver of unknown type.
+
+     F1 (a nested-scope call taking a top-level summary) and F5 (a trait
+     default vouching for `self.m()`) are fixed as described above; the
+     text-receiver rule closes F3 and F4 for every string-typed receiver.
 
      **`&mut` out-parameters.** A local callee's summary says which
      parameters it writes into which `&mut` parameter; an unknown callee is
@@ -559,6 +595,12 @@ a genuine non-SQL receiver ever enters the workspace) and enforces three checks:
     parameter, a `let r = &mut s` alias, `mem::swap`, and `clone_from`,
   - a local `mod rusqlite` and a nested same-named type not taken for the
     real handles, and a renamed helper import,
+  - a nested-scope call never using an outer fn's or method's summary (F1),
+    a trait default never vouching for `self.m()` (F5), `clamp`/`min` on a
+    text or generic receiver staying tainted (F3, F4), and bounds rebound by
+    a match arm, a closure parameter or a destructuring `let`,
+  - the floor: the union counts an old-lexer-only site and helper once (F2),
+    and the coverage check names them,
   - string building through `+=`, `extend`, `insert_str` and a `&mut`
     out-parameter, and an inline struct literal passed to a helper or into
     a SQL argument,
