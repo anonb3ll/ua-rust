@@ -174,6 +174,22 @@ fn round9(x: f64) -> f64 {
     (x * 1e9).round() / 1e9
 }
 
+/// Separators that make a token an identifier when they sit inside it.
+const IDENTIFIER_SEPARATORS: [char; 5] = ['-', '_', '.', '/', ':'];
+
+/// Whether a query token looks like an identifier (`quartz-falcon-17`,
+/// `v2`, `src/main.rs`, `ns:key`) rather than a plain word: it contains an
+/// ASCII digit anywhere, or one of `-` `_` `.` `/` `:` at a position other
+/// than its first or last character. Leading or trailing punctuation alone
+/// (`-car`, `car.`) does not count, and non-ASCII digits do not count.
+fn is_identifier_token(token: &str) -> bool {
+    if token.bytes().any(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let chars: Vec<char> = token.chars().collect();
+    chars.len() > 2 && chars[1..chars.len() - 1].iter().any(|c| IDENTIFIER_SEPARATORS.contains(c))
+}
+
 struct Candidate {
     note: Note,
     item: Value,
@@ -240,13 +256,19 @@ pub async fn search(db: &Db, cfg: &Config, org: &str, a: SearchRequest) -> UaRes
     };
 
     // Lever B: exact/phrase guard for single-token identifier queries.
-    // A one-token query is an exact lookup, not a paraphrase. When FTS5's
-    // phrase (AND) pass matched, a candidate the lexical leg rejected is a
-    // semantic-only near-miss — the fixture's `exact-noise` (`quartz-falcon-71`
-    // for `quartz-falcon-17`) — and must not take a top-5 slot. When the
+    // A one-token query shaped like an identifier (`is_identifier_token`: an
+    // ASCII digit, or an internal `-` `_` `.` `/` `:`) is an exact lookup, not
+    // a paraphrase. When FTS5's phrase (AND) pass matched it, a candidate the
+    // lexical leg rejected is a semantic-only near-miss — the fixture's
+    // `exact-noise` (`quartz-falcon-71` for `quartz-falcon-17`) — and is
+    // dropped so it cannot take a top-5 slot. A plain word (`car`) is not
+    // gated: one note that uses it in passing must not cost the query its
+    // semantic neighbours, so it keeps normal hybrid ranking. When the
     // lexical leg found nothing, the semantic leg stays the only source of
-    // hits, so a single-word paraphrase (`sedan` -> `automobile`) still works.
-    let exact_guard = tokens.len() == 1 && g.lexical.iter().any(|(_, hit)| hit.and_mode);
+    // hits either way, so a single-word paraphrase (`sedan` -> `automobile`)
+    // still works.
+    let exact_guard =
+        tokens.len() == 1 && is_identifier_token(&tokens[0]) && g.lexical.iter().any(|(_, hit)| hit.and_mode);
 
     let lex: HashMap<&str, &LexHit> = g.lexical.iter().map(|(id, h)| (id.as_str(), h)).collect();
     let sem: HashMap<&str, f32> = g.semantic.iter().map(|(id, s)| (id.as_str(), *s)).collect();
@@ -639,4 +661,58 @@ pub async fn get(db: &Db, cfg: &Config, org: &str, a: GetRequest) -> UaResult<Va
     }
     mark_untrusted(&mut res);
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_identifier_token;
+
+    #[test]
+    fn identifier_shape_takes_a_digit_or_an_internal_separator() {
+        for t in [
+            "quartz-falcon-17",
+            "quartz-17",
+            "snake_case",
+            "main.rs",
+            "src/lib",
+            "ns:key",
+            "v2",
+            "17",
+            "2023",
+        ] {
+            assert!(is_identifier_token(t), "{t} is identifier-shaped");
+        }
+    }
+
+    #[test]
+    fn plain_words_are_not_identifiers() {
+        for t in ["car", "quartz", "automobile", "Sedan", "x", ""] {
+            assert!(!is_identifier_token(t), "{t} is a plain word");
+        }
+    }
+
+    #[test]
+    fn leading_or_trailing_separators_do_not_count() {
+        for t in ["-car", "car-", "car.", ".car", "_car_", "/car", "car:", "--", "-", "::"] {
+            assert!(!is_identifier_token(t), "{t} has no internal separator");
+        }
+        // A separator next to the edge is still internal when it is not the edge.
+        assert!(is_identifier_token("a-b"));
+        assert!(is_identifier_token("-a-b-"));
+    }
+
+    #[test]
+    fn unicode_is_counted_by_character_not_byte() {
+        // Plain words outside ASCII stay plain.
+        for t in ["café", "naïve", "über", "日本語", "—car—"] {
+            assert!(!is_identifier_token(t), "{t} is a plain word");
+        }
+        // Non-ASCII digits are not ASCII digits.
+        assert!(!is_identifier_token("٣٤"));
+        assert!(!is_identifier_token("１７"));
+        // An internal separator between multi-byte characters still counts.
+        assert!(is_identifier_token("é-ü"));
+        assert!(is_identifier_token("日本:語"));
+        assert!(is_identifier_token("café2"));
+    }
 }

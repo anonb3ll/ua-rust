@@ -191,23 +191,23 @@ async fn semantic_ties_break_on_insertion_order() {
     assert_eq!(ids, saved[..50].iter().map(String::as_str).collect::<Vec<_>>());
 }
 
-/// A single-token query that FTS5 matches is an exact lookup: the semantic
+/// An identifier-shaped one-token query (it contains a digit or an internal
+/// `-` `_` `.` `/` `:`) that FTS5 matches is an exact lookup: the semantic
 /// leg may still return a near neighbour, but the exact guard drops it so it
-/// cannot displace the lexical hit. With no lexical match the semantic leg
-/// remains the only source of hits, so a single-word paraphrase still works.
+/// cannot displace the lexical hit.
 #[tokio::test]
-async fn exact_guard_drops_semantic_only_neighbours_for_a_single_token() {
+async fn exact_guard_drops_semantic_only_neighbours_for_an_identifier_token() {
     ua_memory::register_embedder(std::sync::Arc::new(ConstantEmbedder));
     let db = db();
     let mut cfg = cfg();
     cfg.embed_model = "constant-vector-order-test-model".into();
-    let target = put(&db, &cfg, "Quartz handbook", "The quartz key is 17.", None).await;
+    let target = put(&db, &cfg, "Quartz handbook", "The release key is quartz-17.", None).await;
     let _noise = put(&db, &cfg, "Rota handbook", "The rota slot is 71.", None).await;
     let hits = search::search(
         &db,
         &cfg,
         ua_core::DEFAULT_ORG,
-        SearchRequest { query: "quartz".into(), limit: Some(10), ..Default::default() },
+        SearchRequest { query: "quartz-17".into(), limit: Some(10), ..Default::default() },
     )
     .await
     .unwrap();
@@ -216,4 +216,37 @@ async fn exact_guard_drops_semantic_only_neighbours_for_a_single_token() {
     let ids: Vec<&str> =
         hits["results"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
     assert_eq!(ids, vec![target.as_str()], "semantic-only neighbour must be dropped: {hits}");
+}
+
+/// A plain one-word query is not an identifier lookup. One note that uses the
+/// word in passing is a weak FTS5 hit, and it must not cost the query its
+/// semantic-only neighbours: the guard stays off and hybrid ranking keeps them.
+#[tokio::test]
+async fn plain_word_keeps_semantic_only_neighbours_beside_a_weak_lexical_hit() {
+    ua_memory::register_embedder(std::sync::Arc::new(ConstantEmbedder));
+    let db = db();
+    let mut cfg = cfg();
+    cfg.embed_model = "constant-vector-order-test-model".into();
+    let weak = put(&db, &cfg, "Errands", "Parked the car before the meeting.", None).await;
+    let mut neighbours = Vec::new();
+    for i in 0..5 {
+        let text = format!("Automobile maintenance note {i}: rotate the tyres.");
+        neighbours.push(put(&db, &cfg, &format!("Automobile note {i}"), &text, None).await);
+    }
+    let hits = search::search(
+        &db,
+        &cfg,
+        ua_core::DEFAULT_ORG,
+        SearchRequest { query: "car".into(), limit: Some(10), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(hits["retrieval"]["mode"], "hybrid", "{}", hits["retrieval"]);
+    let ids: Vec<&str> =
+        hits["results"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&weak.as_str()), "the lexical hit stays: {hits}");
+    for n in &neighbours {
+        assert!(ids.contains(&n.as_str()), "semantic-only neighbour {n} must be kept: {hits}");
+    }
+    assert_eq!(hits["retrieval"]["exact_guard"], false, "{}", hits["retrieval"]);
 }

@@ -425,12 +425,19 @@ above measures) already carries the comparison baselines.
 
 **Changes.** In `crates/ua-memory/src/search.rs`:
 
-- **B — exact guard.** For a one-token query whose FTS5 phrase match finds the
-  token, candidates the lexical leg did not return are dropped. A single-token
-  query is an exact lookup; a semantic near neighbour that shares the term but
-  not the phrase must not displace the exact note. Queries with no lexical
-  match keep the semantic leg as their only source, so paraphrase recall is
-  unaffected. The retrieval block reports `exact_guard`.
+- **B — exact guard.** The guard fires when all three hold: the query is
+  one whitespace-separated token; that token is identifier-shaped
+  (`is_identifier_token`: it contains an ASCII digit anywhere, or one of
+  `-` `_` `.` `/` `:` at a position other than its first or last character);
+  and FTS5's phrase (AND) pass matched at least one note. When it fires,
+  candidates the lexical leg did not return are dropped. An identifier query
+  is an exact lookup; a semantic near neighbour that shares the term but not
+  the phrase must not displace the exact note. A plain word (`car`, `quartz`,
+  `-car`, `car.`, `café`) never fires the guard and keeps normal hybrid
+  ranking, so one note that uses the word in passing does not cost the query
+  its semantic neighbours. Queries with no lexical match keep the semantic leg
+  as their only source, so paraphrase recall is unaffected. The retrieval
+  block reports `exact_guard`.
 - **A — lexical tie-break.** On an exact fused-score tie, order by lexical leg
   rank before the note title. `exact-title` (`signing key`) had tied
   `exact-key` (lex #1, sem #2) with `exact-near` (lex #2, sem #1) and lost to
@@ -451,14 +458,19 @@ above measures) already carries the comparison baselines.
 | `must_not_share` | — | 0.0000 | 0.0769 (1/13) | **0.0000** | — |
 
 Hybrid now matches lexical on every class and clears the floor in both modes.
-The regression test in `crates/ua-memory/tests/order.rs`
-(`exact_guard_drops_semantic_only_neighbours_for_a_single_token`) pins the
-guard's behaviour without needing the ONNX model, so the embeddings CI job
-covers it.
+Two regression tests in `crates/ua-memory/tests/order.rs` pin the guard's
+behaviour without needing the ONNX model:
+`exact_guard_drops_semantic_only_neighbours_for_an_identifier_token`
+(`quartz-17` drops a semantic-only neighbour) and
+`plain_word_keeps_semantic_only_neighbours_beside_a_weak_lexical_hit` (`car`
+with one passing FTS5 hit keeps five semantic-only neighbours). Unit tests in
+`search.rs` pin `is_identifier_token` on edge punctuation, digit-only tokens
+and non-ASCII input.
 
 **Risk stated.** The guard drops semantic-only candidates only when the query
-is one token and FTS5 found the token. A single-word paraphrase whose token
-does not occur in the target note still falls through to the semantic leg.
+is one identifier-shaped token and FTS5 found it as a phrase. A plain
+single-word query is never gated, whether or not FTS5 finds the word, and a
+query whose token occurs in no note still falls through to the semantic leg.
 
 **LongMemEval-S result** (120-question stratified sample, seed `2145`, hybrid
 chunked, pinned `BAAI/bge-small-en-v1.5`): strict recall@5 `0.9000` (108/120),
