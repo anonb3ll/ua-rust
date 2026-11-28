@@ -283,7 +283,21 @@ CREATE TABLE IF NOT EXISTS message_index (
         EXPORT_SNAPSHOT_PART.into(),
         ua_store::evidence_bundle::EXPORT_SNAPSHOT_GUARDS_PART.into(),
         ua_store::evidence::NO_ROWID_REPLACE_PART.into(),
+        ua_store::evidence_bundle::EXPORT_SNAPSHOT_ROWID_UPDATE_PART.into(),
+        ua_store::evidence::NO_ROWID_UPDATE_PART.into(),
         extra.into(),
+        ua_store::SchemaPart {
+            name: "evidence_bundle_test_tables.v2",
+            sql: "
+CREATE TABLE IF NOT EXISTS agent_sessions (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    agent TEXT NOT NULL DEFAULT 'builder-1',
+    started_at TEXT NOT NULL DEFAULT '2026-11-20T00:00:00Z'
+);
+",
+        }
+        .into(),
     ];
     let db = Db::open(&dir.path().join("hub.db"), &parts).unwrap();
     (dir, db)
@@ -629,13 +643,17 @@ fn regenerate_checked_in_fixtures() {
     bytes[10] ^= 0x01;
     std::fs::write(&ev_path, bytes).unwrap();
 
-    // 4. dropped_event: remove the second event, re-manifest & re-sign so check 5 catches sequence_gap.
+    // 4. dropped_event: remove the third event (a task row, so no evidence
+    // row or policy citation changes), re-manifest & re-sign so check 5
+    // catches sequence_gap. Dropping the config event would refuse earlier,
+    // as evidence_row_mismatch: the rows before it cite no policy.
     let dropped = root.join("dropped_event");
     copy_dir_recursive(&good_hub, &dropped);
     let ev_path = dropped.join("ledger/events.jsonl");
     let mut lines: Vec<String> =
         std::fs::read_to_string(&ev_path).unwrap().lines().map(String::from).collect();
-    lines.remove(1);
+    assert!(lines[2].contains("\"channel\":\"agent.task.created\""));
+    lines.remove(2);
     std::fs::write(&ev_path, format!("{}\n", lines.join("\n"))).unwrap();
     remanifest_and_resign(&dropped, &sk, false);
 
@@ -3212,6 +3230,10 @@ fn evidence_rows_window_and_artifact_bindings_are_checked() {
     let mut arts: Vec<ArtifactIndexEntry> = read_json(&ap);
     let mut fake = arts[0].clone();
     fake.id = "deliverable:999".into();
+    fake.revision_id = 999;
+    // No revised event in the bundle: its policy citation is ordered by
+    // recorded_at, which precedes the fixture's policy commit.
+    fake.policy_revision = None;
     fake.release_status = "unreleased".into();
     fake.approval_id = None;
     arts.push(fake);
@@ -3283,7 +3305,8 @@ fn reexport_is_byte_identical_after_deletes() {
 
 /// Literals that look like channels but are not ledger channels (schema part
 /// names, hostnames, test placeholders).
-const NOT_CHANNELS: &[&str] = &["hub.db", "hub.db.away", "hub.example.com", "agent.x", "agent.y"];
+const NOT_CHANNELS: &[&str] =
+    &["hub.db", "hub.db.away", "hub.example.com", "agent.x", "agent.y", "agent.future.channel"];
 
 fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap().flatten() {
@@ -4034,6 +4057,7 @@ fn verification_is_linear_on_large_unsigned_bundles() {
         artifacts.push(ArtifactIndexEntry {
             id: format!("deliverable:{}", i + 1),
             revision: 1,
+            revision_id: i as i64 + 1,
             sha256: format!("{:064x}", n * 2 + i),
             size: 0,
             media_type: "application/octet-stream".into(),
@@ -4054,9 +4078,9 @@ fn verification_is_linear_on_large_unsigned_bundles() {
     write_events(dir.path(), &events);
     let timeline = ua_store::evidence_bundle::PolicyTimeline::default();
     let mut rows = String::new();
-    for ev in &events {
+    for (pos, ev) in events.iter().enumerate() {
         let p: Value = serde_json::from_str(&ev.payload).unwrap();
-        let row = ua_store::evidence_bundle::derive_evidence_row(ev, &p, &timeline);
+        let row = ua_store::evidence_bundle::derive_evidence_row(pos, ev, &p, &timeline);
         rows.push_str(&String::from_utf8(to_canonical_bytes(&row).unwrap()).unwrap());
         rows.push('\n');
     }
@@ -4201,6 +4225,7 @@ fn default_org_bundles_stub_other_organizations_rows() {
                 "INSERT INTO agent_tokens (id, org_id, agent_label, token_hash) VALUES (900, 'acme', 'acme-bot', 'h900')",
                 [],
             )?;
+            tx.execute("INSERT INTO agent_sessions (id, org_id) VALUES ('s-acme-1', 'acme')", [])?;
             for (ch, payload, by) in [
                 (
                     "agent.deliverable.revised",
@@ -4225,6 +4250,7 @@ fn default_org_bundles_stub_other_organizations_rows() {
                     "acme-builder-7",
                 ),
                 ("hub.session_credential.refused", json!({ "check": "expired" }), "system"),
+                ("agent.session.reaped", json!({ "session_ids": ["s-acme-1"], "count": 1 }), "system"),
             ] {
                 ledger::append(tx, EventInput::new("default", ch, payload).by(by))?;
             }
@@ -4247,14 +4273,41 @@ fn default_org_bundles_stub_other_organizations_rows() {
         "\"org_id\":\"acme\"",
         "acme-corp",
         "misfiled",
+        "s-acme-1",
+        "cp-org-acme-1",
     ] {
         assert!(!text.contains(needle), "default-org bundle carries {needle:?}");
     }
+    // The hub checkpoint's rows are the default organization's.
+    assert!(text.contains("cp-hub-1"), "the hub checkpoint's rows are stubbed");
     let evs = read_events(&def_dir);
-    let cross = evs.iter().filter(|e| e.redacted_class.as_deref() == Some(CLASS_CROSS_ORG_EVENTS)).count();
-    // acme task + deliverable created (fixture), revised, release_authorized,
-    // token.issued, and the ownerless credential refusal.
-    assert!(cross >= 6, "{cross} cross-org stubs");
+    // Exactly these rows are `cross_org_events` stubs (by ulid): acme's task
+    // and deliverable created (fixture), acme's org checkpoint written and
+    // signed, the revised and release rows of acme's deliverable 77, acme's
+    // token 900, the misfiled deliverable row, the ownerless credential
+    // refusal, and acme's session reap.
+    let expected: BTreeMap<String, String> = db
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT ulid, channel FROM event_log WHERE org_id = 'default' AND (\
+                   (channel = 'agent.task.created' AND originator = 'system') \
+                   OR (channel = 'agent.deliverable.created' AND payload LIKE '%\"org_id\":\"acme\"%') \
+                   OR (channel LIKE 'evidence.checkpoint.%' AND payload LIKE '%cp-org-acme-1%') \
+                   OR (channel LIKE 'agent.deliverable.%' AND payload LIKE '%\"deliverable_id\":77%') \
+                   OR (channel = 'agent.token.issued' AND payload LIKE '%900%') \
+                   OR channel IN ('hub.session_credential.refused', 'agent.session.reaped'))",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<Result<BTreeMap<String, String>, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(expected.len(), 10, "{expected:?}");
+    let stubbed: BTreeMap<String, String> = evs
+        .iter()
+        .filter(|e| e.redacted_class.as_deref() == Some(CLASS_CROSS_ORG_EVENTS))
+        .map(|e| (e.ulid.clone(), expected.get(&e.ulid).cloned().unwrap_or_else(|| "unexpected".into())))
+        .collect();
+    assert_eq!(stubbed, expected, "the cross-org stubs are exactly the other organizations' rows");
     let v = verify_bundle_dir(&def_dir, &trust).unwrap();
     assert!(v.ok, "{v:?}");
     let hub_cc = load_verified_hub_cross_check(&hub_dir, &trust).unwrap().unwrap();
@@ -4581,9 +4634,11 @@ fn synthetic_hub_bundle(
     write_events(dir, &events);
     let timeline = ua_store::evidence_bundle::PolicyTimeline::build(&events, &policies);
     let mut rows = String::new();
-    for ev in events.iter().filter(|e| ua_store::evidence_bundle::is_evidence_channel(&e.channel)) {
+    for (pos, ev) in
+        events.iter().enumerate().filter(|(_, e)| ua_store::evidence_bundle::is_evidence_channel(&e.channel))
+    {
         let p: Value = serde_json::from_str(&ev.payload).unwrap();
-        let row = ua_store::evidence_bundle::derive_evidence_row(ev, &p, &timeline);
+        let row = ua_store::evidence_bundle::derive_evidence_row(pos, ev, &p, &timeline);
         rows.push_str(&String::from_utf8(to_canonical_bytes(&row).unwrap()).unwrap());
         rows.push('\n');
     }
@@ -4734,15 +4789,17 @@ fn policy_timeline_lookups_are_logarithmic() {
     assert_eq!(v.reason.as_deref(), Some("unsigned_checkpoint"), "{v:?}");
 }
 
-/// R4-S1 (b): n revised rows sharing one identity and n artifacts with that
-/// sha. Candidates are a set per key, so each artifact is one lookup.
+/// R4-S1 (b): n revised rows sharing one identity (n deliverables with the
+/// same bytes) and n artifacts with that sha. Bindings are keyed by the
+/// revision id, so each artifact is one lookup and each binds its own row.
 #[test]
 fn shared_identity_artifact_bindings_are_constant_time() {
     let n = 12_000usize;
     let identity = "c".repeat(64);
     let mut rows = Vec::new();
-    for _ in 0..n {
-        let p = json!({ "org_id": "default", "deliverable_id": 1, "task_id": 1, "revision_id": 1, "rev_no": 1,
+    for i in 0..n {
+        let id = i as i64 + 1;
+        let p = json!({ "org_id": "default", "deliverable_id": id, "task_id": 1, "revision_id": id, "rev_no": 1,
                         "kind": "file", "identity": identity, "size_bytes": 5 });
         rows.push((
             "agent.deliverable.revised".to_string(),
@@ -4751,11 +4808,12 @@ fn shared_identity_artifact_bindings_are_constant_time() {
         ));
     }
     let artifacts: Vec<ArtifactIndexEntry> = (0..n)
-        .map(|_| ArtifactIndexEntry {
-            id: "deliverable:1".into(),
+        .map(|i| ArtifactIndexEntry {
+            id: format!("deliverable:{}", i + 1),
             revision: 1,
+            revision_id: i as i64 + 1,
             sha256: identity.clone(),
-            size: 0,
+            size: 5,
             media_type: "application/octet-stream".into(),
             task_id: 1,
             run_id: None,
@@ -4770,7 +4828,7 @@ fn shared_identity_artifact_bindings_are_constant_time() {
     synthetic_hub_bundle(dir.path(), chained_events(rows), artifacts, Vec::new());
     let v = verify_within(dir.path(), 45);
     assert_eq!(v.reason.as_deref(), Some("unsigned_checkpoint"), "{v:?}");
-    assert_eq!(v.artifacts.status, ClaimStatus::HubAsserted);
+    assert_eq!(v.artifacts.status, ClaimStatus::Verified, "{v:?}");
 }
 
 /// R4-B1 / R16: a released artifact must cite the receipt bound to the
@@ -4829,4 +4887,711 @@ fn a_release_must_cite_the_approval_that_released_it() {
     edit_receipt(&dir, 11, |r| r.covers = vec![cov]);
     remanifest_and_resign(&dir, &sk, false);
     assert_refused(&verify_bundle_dir(&dir, &trust).unwrap(), "release_not_bound");
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 5 (#2716 S3b+S3c, reviews at e3210c05)
+// ---------------------------------------------------------------------------
+
+/// Append a hashed (`hash_v` 2) default-ledger row at an exact time, for the
+/// one-second ties `ledger::append` cannot pin.
+fn append_at(
+    tx: &mut ua_store::WriteTx<'_>,
+    channel: &str,
+    payload: Value,
+    by: Option<&str>,
+    ts: &str,
+) -> String {
+    let (n, prev): (i64, Option<String>) = tx
+        .query_row(
+            "SELECT COUNT(*), (SELECT entry_hash FROM event_log ORDER BY seq DESC LIMIT 1) FROM event_log",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let ulid = format!("01RFIVE{n:019}");
+    let payload = ua_core::canonical::to_string(&payload);
+    let eh =
+        compute_entry_hash_v2(prev.as_deref(), &ulid, channel, &payload, by, None, None, ts, None, "default");
+    tx.execute(
+        "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash, org_id, hash_v) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'default', 2)",
+        params![ulid, channel, payload, by, ts, prev, eh],
+    )
+    .unwrap();
+    ulid
+}
+
+fn policy_doc(version: i64) -> (String, String) {
+    let doc = json!({ "version": version, "rules": [] });
+    let canon = ua_core::canonical::to_string(&doc);
+    let sha = sha256_hex(canon.as_bytes());
+    (canon, sha)
+}
+
+fn hub_cc_trust(trust: &BundleVerifyTrust, hub_dir: &Path) -> BundleVerifyTrust {
+    let hub_cc = load_verified_hub_cross_check(hub_dir, trust).unwrap().unwrap();
+    let mut cc = trust.clone();
+    cc.hub_cross_check = Some(hub_cc);
+    cc
+}
+
+/// r171k-1: ledger time has one-second resolution. The gated policy commit
+/// (request, approve, consume, then the commit's config event) puts the new
+/// revision in the same second as the approval that authorized it; the
+/// approval was decided under the earlier revision. The policy in force is
+/// ordered by ledger position (`seq` in `hub`, `org_seq` in `org`), never by
+/// time, in the exporter and the verifier.
+#[test]
+fn same_second_policy_commit_is_not_in_force_for_its_own_approval() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let t = "2026-11-20T00:05:00Z";
+    let (d1, s1) = policy_doc(1);
+    let (d2, s2) = policy_doc(2);
+    let payload = ua_core::canonical::to_string(&json!({ "kind": "policy", "revision": 2 }));
+    let digest = sha256_hex(payload.as_bytes());
+    let (hub_cp, def_cp) = db
+        .write(|tx| {
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            for (rev, doc, sha) in [(1, &d1, &s1), (2, &d2, &s2)] {
+                tx.execute(
+                    "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+                     VALUES ('policy', ?1, 'commit', 'operator', ?2, ?3, ?3, ?4)",
+                    params![rev, doc, sha, t],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (1, 'default', 'config_revision_commit', ?1, 'builder-1', 'approved', 'operator', 'ui', ?2, ?2, ?2)",
+                params![payload, t],
+            )?;
+            let config = |rev: i64, sha: &str, aid: Option<i64>| {
+                json!({ "schema": 1, "kind": "policy", "revision": rev, "action": "commit", "actor": "operator",
+                        "document_sha256": sha, "raw_sha256": sha, "approval_id": aid, "diff": "" })
+            };
+            append_at(tx, "agent.config.revision", config(1, &s1, None), Some("operator"), t);
+            append_at(
+                tx,
+                "agent.approval.requested",
+                json!({ "approval_id": 1, "tool": "config_revision_commit", "requested_by": "builder-1",
+                        "payload_sha256": digest }),
+                Some("builder-1"),
+                t,
+            );
+            append_at(
+                tx,
+                "agent.approval.resolved",
+                json!({ "approval_id": 1, "tool": "config_revision_commit", "decision": "approve",
+                        "resolved_by": "operator", "transport": "ui", "payload_sha256": digest,
+                        "expires_at": "2026-11-21T00:05:00Z" }),
+                Some("operator"),
+                t,
+            );
+            append_at(
+                tx,
+                "agent.approval.consumed",
+                json!({ "approval_id": 1, "tool": "config_revision_commit", "payload_sha256": digest }),
+                Some("builder-1"),
+                t,
+            );
+            append_at(tx, "agent.config.revision", config(2, &s2, Some(1)), Some("operator"), t);
+            let def = default_org_checkpoint(tx, &sk, "cp-def-tie")?;
+            let hub = write_hub_cp_at_head(tx, "cp-hub-tie", &sk, FIXTURE_KEY_ID)?;
+            Ok((hub, def))
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    for (name, cp) in [("hub", &hub_cp), ("def", &def_cp)] {
+        let dir = out.path().join(name);
+        export_signed(&db, cp, &dir, &sk);
+        let r: ApprovalReceipt = read_json(&dir.join("approvals/1.json"));
+        assert_eq!(r.policy_revision, Some(1), "{name}: approval 1 was decided under revision 1");
+        assert_eq!(r.policy_digest.as_deref(), Some(s1.as_str()), "{name}");
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        assert!(v.ok, "{name}: {v:?}");
+        // A receipt citing the revision it authorized is refused.
+        edit_receipt(&dir, 1, |r| {
+            r.policy_revision = Some(2);
+            r.policy_digest = Some(s2.clone());
+        });
+        remanifest_and_resign(&dir, &sk, false);
+        assert_refused(&verify_bundle_dir(&dir, &trust).unwrap(), "receipt_policy_mismatch");
+    }
+}
+
+/// Seed a second default-org deliverable whose only revision has the same
+/// bytes as the released deliverable 1 of `seed_release_hub`, and sign a
+/// default-organization and a hub checkpoint after it.
+fn seed_identical_bytes_deliverable(db: &Db, sk: &SigningKey) -> (String, String) {
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+             VALUES (2, 'default', 42, 'file', 'Copy', 'builder-1', '2026-11-20T00:03:00Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+             VALUES (2, 'default', 2, 1, ?1, 'builder-1', '2026-11-20T00:03:00Z')",
+            ["e".repeat(64)],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({ "org_id": "default", "task_id": 42, "deliverable_id": 2, "kind": "file",
+                        "revision_id": 2, "rev_no": 1, "identity": "e".repeat(64) }),
+            )
+            .by("builder-1"),
+        )?;
+                // A third deliverable with different bytes, never released.
+        tx.execute(
+            "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+             VALUES (3, 'default', 42, 'file', 'Other', 'builder-1', '2026-11-20T00:03:00Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+             VALUES (3, 'default', 3, 1, ?1, 'builder-1', '2026-11-20T00:03:00Z')",
+            ["f".repeat(64)],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({ "org_id": "default", "task_id": 42, "deliverable_id": 3, "kind": "file",
+                        "revision_id": 3, "rev_no": 1, "identity": "f".repeat(64) }),
+            )
+            .by("builder-1"),
+        )?;
+        let def = default_org_checkpoint(tx, sk, "cp-def-sha")?;
+        let hub = write_hub_cp_at_head(tx, "cp-hub-sha", sk, FIXTURE_KEY_ID)?;
+        Ok((def, hub))
+    })
+    .unwrap()
+}
+
+/// r171k-2 / r171j-6: two deliverables hold identical bytes and only one is
+/// released. Releases are matched by revision id in both classes: the honest
+/// bundles verify, and a forged second release is refused.
+#[test]
+fn identical_bytes_in_two_deliverables_bind_only_the_released_revision() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    let (def_cp, hub_cp) = seed_identical_bytes_deliverable(&db, &sk);
+    let out = tempdir().unwrap();
+    for (name, cp) in [("def", &def_cp), ("hub", &hub_cp)] {
+        let dir = out.path().join(name);
+        export_signed(&db, cp, &dir, &sk);
+        let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+        let statuses: Vec<(i64, &str)> =
+            arts.iter().map(|a| (a.revision_id, a.release_status.as_str())).collect();
+        assert_eq!(statuses, vec![(1, "released"), (2, "unreleased"), (3, "unreleased")], "{name}");
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        assert!(v.ok, "{name}: honest bundle with identical bytes refused: {v:?}");
+
+        // Forge: release the second deliverable under the first's approval.
+        let forged = out.path().join(format!("{name}-forged"));
+        copy_dir_recursive(&dir, &forged);
+        let ap = forged.join("artifacts/index.json");
+        let mut arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+        let (aid, run, att) = (arts[0].approval_id, arts[0].run_id.clone(), arts[0].attempt);
+        arts[1].release_status = "released".into();
+        arts[1].approval_id = aid;
+        arts[1].run_id = run;
+        arts[1].attempt = att;
+        let cov = ua_store::evidence_bundle::CoveredArtifact {
+            id: arts[1].id.clone(),
+            revision: arts[1].revision,
+            sha256: arts[1].sha256.clone(),
+        };
+        write_json(&ap, &arts);
+        edit_receipt(&forged, aid.unwrap(), |r| r.covers.push(cov));
+        remanifest_and_resign(&forged, &sk, false);
+        let v = verify_bundle_dir(&forged, &trust).unwrap();
+        assert_refused(&v, "release_not_bound");
+
+        // Forge: point the second entry at the released revision.
+        let forged2 = out.path().join(format!("{name}-forged2"));
+        copy_dir_recursive(&dir, &forged2);
+        let ap = forged2.join("artifacts/index.json");
+        let mut arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+        arts[1].revision_id = arts[0].revision_id;
+        write_json(&ap, &arts);
+        remanifest_and_resign(&forged2, &sk, false);
+        assert_refused(&verify_bundle_dir(&forged2, &trust).unwrap(), "broken_artifact_trace");
+
+        // Forge: drop the released entry and let the different-bytes
+        // deliverable claim its revision and release.
+        let forged3 = out.path().join(format!("{name}-forged3"));
+        copy_dir_recursive(&dir, &forged3);
+        let ap = forged3.join("artifacts/index.json");
+        let mut arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+        let released = arts.remove(0);
+        arts[1].revision_id = released.revision_id;
+        arts[1].release_status = "released".into();
+        arts[1].approval_id = released.approval_id;
+        arts[1].run_id = released.run_id.clone();
+        arts[1].attempt = released.attempt;
+        let cov = ua_store::evidence_bundle::CoveredArtifact {
+            id: arts[1].id.clone(),
+            revision: arts[1].revision,
+            sha256: arts[1].sha256.clone(),
+        };
+        write_json(&ap, &arts);
+        edit_receipt(&forged3, released.approval_id.unwrap(), |r| r.covers = vec![cov]);
+        remanifest_and_resign(&forged3, &sk, false);
+        assert_refused(&verify_bundle_dir(&forged3, &trust).unwrap(), "release_not_bound");
+
+        // Forge: a second entry under the released deliverable's id for the
+        // other deliverable's revision (one local id, two hub deliverables).
+        let forged4 = out.path().join(format!("{name}-forged4"));
+        copy_dir_recursive(&dir, &forged4);
+        let ap = forged4.join("artifacts/index.json");
+        let mut arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+        let mut dup = arts[1].clone();
+        dup.id = arts[0].id.clone();
+        dup.revision = 2;
+        arts.remove(1);
+        arts.push(dup);
+        write_json(&ap, &arts);
+        remanifest_and_resign(&forged4, &sk, false);
+        let v = verify_bundle_dir(&forged4, &trust).unwrap();
+        if name == "def" {
+            assert_refused(&v, "broken_artifact_trace");
+        } else {
+            // A hub bundle binds the deliverable id directly: hub-asserted.
+            assert_eq!(v.artifacts.status, ClaimStatus::HubAsserted, "{v:?}");
+        }
+    }
+}
+
+/// r171k-3: an artifact's run and attempt are frozen in the checkpoint's
+/// snapshot. Deleting its task (whose `dispatch_runs` rows cascade away)
+/// leaves the re-export byte-identical and verifiable.
+#[test]
+fn reexport_is_byte_identical_after_task_delete() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let cp = seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    db.write(|tx| snapshot_checkpoint(tx, &cp, "2026-11-25T12:06:00Z")).unwrap();
+    let out = tempdir().unwrap();
+    let r1 = db.read(|c| export_bundle(c, &out.path().join("b1"), &export_opts(&cp))).unwrap();
+    let arts: Vec<ArtifactIndexEntry> = read_json(&out.path().join("b1/artifacts/index.json"));
+    assert_eq!(arts[0].run_id.as_deref(), Some("run-9"));
+    db.write(|tx| {
+        // What `task_delete` does: the task row goes, and its dispatch runs
+        // cascade (`dispatch.v1`, ON DELETE CASCADE).
+        tx.execute("DELETE FROM dispatch_runs WHERE task_id = 42", [])?;
+        tx.execute("DELETE FROM tasks WHERE id = 42", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let dir = out.path().join("b2");
+    let r2 = db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
+    assert_eq!(r1.manifest, r2.manifest, "re-export drifted after a task delete");
+    sign_bundle_offline(&dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+}
+
+/// r171j-1: the CLI's token rows (`ua init`, `ua token issue|revoke`, a
+/// failed init) and a deleted task's completion carry no owner id, but their
+/// labels and originator are the default organization's. A default-org
+/// bundle carries them in clear, and `--hub-bundle` accepts it.
+#[test]
+fn cli_token_rows_and_a_deleted_tasks_completion_are_the_default_orgs_own() {
+    let (sk, _) = signing_key(FIXTURE_KEY_SEED);
+    let trust = fixture_trust();
+    let (_d, db) = open_test_db();
+    populate_sample_db(&db, &sk, FIXTURE_KEY_ID);
+    let mut own = Vec::new();
+    let (def_cp, hub_cp) = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO tasks (id, org_id, title, created_at) VALUES (5, 'default', 'Gone', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            for (ch, payload, by) in [
+                ("agent.token.issued", json!({ "agent": "operator" }), "cli"),
+                ("agent.token.revoked", json!({ "agent": "operator" }), "cli"),
+                (
+                    "agent.token.revoked",
+                    json!({ "agent": "builder-1", "reason": "ua_init_failed", "revoked_at": "2026-11-20T00:00:00Z" }),
+                    "cli",
+                ),
+                ("agent.task.completed", json!({ "task_id": 5 }), "builder-1"),
+            ] {
+                own.push(ledger::append(tx, EventInput::new("default", ch, payload).by(by))?.unwrap().ulid);
+            }
+            tx.execute("DELETE FROM tasks WHERE id = 5", [])?;
+            let def = default_org_checkpoint(tx, &sk, "cp-def-cli")?;
+            let hub = write_hub_cp_at_head(tx, "cp-hub-cli", &sk, FIXTURE_KEY_ID)?;
+            Ok((def, hub))
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let def_dir = out.path().join("def");
+    let hub_dir = out.path().join("hub");
+    export_signed(&db, &def_cp, &def_dir, &sk);
+    export_signed(&db, &hub_cp, &hub_dir, &sk);
+    let evs = read_events(&def_dir);
+    for u in &own {
+        let ev = evs.iter().find(|e| &e.ulid == u).unwrap();
+        assert!(!ev.redacted, "the default organization's own row {u} is stubbed as {:?}", ev.redacted_class);
+    }
+    assert!(verify_bundle_dir(&def_dir, &trust).unwrap().ok);
+    let v = verify_bundle_dir(&def_dir, &hub_cc_trust(&trust, &hub_dir)).unwrap();
+    assert!(v.ok, "honest default-org bundle with CLI rows refused under --hub-bundle: {v:?}");
+}
+
+/// r171j-3 (J05, J16): `--hub-bundle` judges a `cross_org_events` stub by the
+/// exporter's ownership rule. A hidden default-org row that its labels,
+/// originator or the hub bundle's deliverable rows prove the default
+/// organization's is refused; a hidden row whose owner the hub bundle cannot
+/// prove (a `system` session reap) is accepted on the hub's word, and
+/// completeness says so.
+#[test]
+fn hub_bundle_judges_cross_org_stubs_by_the_exporters_ownership_rule() {
+    let (sk, _) = signing_key(FIXTURE_KEY_SEED);
+    let trust = fixture_trust();
+    let (_d, db) = open_test_db();
+    populate_sample_db(&db, &sk, FIXTURE_KEY_ID);
+    let (def_cp, hub_cp, token_ulid, reap_ulid) = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO agent_tokens (id, org_id, agent_label, token_hash) VALUES (501, 'default', 'builder-1', 'h501')",
+                [],
+            )?;
+            tx.execute("INSERT INTO agent_sessions (id, org_id) VALUES ('s-def-1', 'default')", [])?;
+            let token = ledger::append(
+                tx,
+                EventInput::new("default", "agent.token.issued", json!({ "agent": "builder-1", "token_id": 501 }))
+                    .by("system"),
+            )?
+            .unwrap()
+            .ulid;
+            let reap = ledger::append(
+                tx,
+                EventInput::new("default", "agent.session.reaped", json!({ "session_ids": ["s-def-1"], "count": 1 }))
+                    .by("system"),
+            )?
+            .unwrap()
+            .ulid;
+            let def = default_org_checkpoint(tx, &sk, "cp-def-cc")?;
+            let hub = write_hub_cp_at_head(tx, "cp-hub-cc", &sk, FIXTURE_KEY_ID)?;
+            Ok((def, hub, token, reap))
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let def_dir = out.path().join("def");
+    let hub_dir = out.path().join("hub");
+    export_signed(&db, &def_cp, &def_dir, &sk);
+    export_signed(&db, &hub_cp, &hub_dir, &sk);
+    let cc = hub_cc_trust(&trust, &hub_dir);
+    let honest = verify_bundle_dir(&def_dir, &cc).unwrap();
+    assert!(honest.ok, "{honest:?}");
+    let evs = read_events(&def_dir);
+    let released_ulid = evs.iter().find(|e| e.channel == "agent.deliverable.released").unwrap().ulid.clone();
+    let task_ulid = evs
+        .iter()
+        .find(|e| e.channel == "agent.task.created" && e.originator.as_deref() == Some("builder-1"))
+        .unwrap()
+        .ulid
+        .clone();
+    let hide = |name: &str, ulid: &str| {
+        let dir = out.path().join(name);
+        copy_dir_recursive(&def_dir, &dir);
+        let mut evs = read_events(&dir);
+        let ev = evs.iter_mut().find(|e| e.ulid == ulid).unwrap();
+        assert!(!ev.redacted, "{name}: the honest exporter carries the row in clear");
+        make_stub(ev, CLASS_CROSS_ORG_EVENTS);
+        write_events(&dir, &evs);
+        // A stubbed evidence-channel row drops its evidence row too.
+        let rp = dir.join("evidence/rows.jsonl");
+        let kept: String = std::fs::read_to_string(&rp)
+            .unwrap()
+            .lines()
+            .filter(|l| serde_json::from_str::<EvidenceRow>(l).unwrap().id != ulid)
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&rp, kept).unwrap();
+        bump_withheld(&dir, CLASS_CROSS_ORG_EVENTS, 1);
+        remanifest_and_resign(&dir, &sk, false);
+        verify_bundle_dir(&dir, &cc).unwrap()
+    };
+    // A labelled token row written with the neutral originator.
+    assert_refused(&hide("token", &token_ulid), "unjustified_redaction");
+    // A task row by its agent.
+    assert_refused(&hide("task", &task_ulid), "unjustified_redaction");
+    // A default deliverable's release (the hub bundle shows the deliverable's org).
+    assert_refused(&hide("release", &released_ulid), "unjustified_redaction");
+    // A `system` session reap: the hub bundle cannot tell its owner.
+    let v = hide("reap", &reap_ulid);
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.completeness.status, ClaimStatus::HubAsserted, "{v:?}");
+    assert!(v.completeness.basis.contains("cannot attribute"), "{v:?}");
+}
+
+/// r171j-4 (J12): in a default-org `org` bundle from genesis whose policy
+/// config event is a stub (its diff is free text), "no policy in force" is
+/// not proven: a bundle with its policy dropped stays hub-asserted.
+#[test]
+fn org_bundle_no_policy_proof_needs_every_row_in_clear() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let doc = json!({ "version": 1, "rules": [] });
+    let (_, doc_sha) =
+        (ua_core::canonical::to_string(&doc), sha256_hex(ua_core::canonical::to_string(&doc).as_bytes()));
+    db.write(|tx| {
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.config.revision",
+                json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit", "actor": "operator",
+                        "document_sha256": doc_sha, "raw_sha256": doc_sha, "approval_id": null,
+                        "diff": "+ version: 1\n+ rules: []\n" }),
+            )
+            .by("operator"),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    seed_release_hub(&db, &sk, &pk, &ReleaseSeed { config_event: false, ..release_seed(&[], false) });
+    let cp = db.write(|tx| default_org_checkpoint(tx, &sk, "cp-def-nopol")).unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("org");
+    export_signed(&db, &cp, &dir, &sk);
+    let evs = read_events(&dir);
+    assert_eq!(evs[0].redacted_class.as_deref(), Some(CLASS_FREE_TEXT_PAYLOAD), "the config event is a stub");
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    // Tamper: drop the policy and cite none.
+    write_json(&dir.join("policy/revisions.json"), &Vec::<PolicyRevisionRecord>::new());
+    for p in std::fs::read_dir(dir.join("approvals")).unwrap().flatten() {
+        let id: i64 = p.path().file_stem().unwrap().to_str().unwrap().parse().unwrap();
+        edit_receipt(&dir, id, |r| {
+            r.policy_revision = None;
+            r.policy_digest = None;
+        });
+    }
+    rewrite_jsonl::<EvidenceRow>(&dir.join("evidence/rows.jsonl"), |r| r.policy_revision = None);
+    let ap = dir.join("artifacts/index.json");
+    let mut arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+    for a in &mut arts {
+        a.policy_revision = None;
+    }
+    write_json(&ap, &arts);
+    remanifest_and_resign(&dir, &sk, false);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.approvals.status, ClaimStatus::HubAsserted, "{v:?}");
+    assert!(v.separation_of_duties.basis.contains("policy in force not bound"), "{v:?}");
+}
+
+/// J08: an unhashed legacy `agent.deliverable.revised` row never binds an
+/// artifact.
+#[test]
+fn an_unhashed_revised_row_never_binds_an_artifact() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let identity = "d".repeat(64);
+    db.write(|tx| {
+        let payload = json!({ "org_id": "default", "task_id": 42, "deliverable_id": 1, "kind": "file",
+                              "revision_id": 2, "rev_no": 2, "identity": identity });
+        tx.execute(
+            "INSERT INTO event_log (ulid, channel, payload, originator, created_at, org_id, hash_v) \
+             VALUES ('01LEGREV00000000000000001', 'agent.deliverable.revised', ?1, 'builder-1', '2026-10-01T00:00:00Z', 'default', 1)",
+            [ua_core::canonical::to_string(&payload)],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let cp = seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+             VALUES (2, 'default', 1, 2, ?1, 'builder-1', '2026-11-20T00:03:30Z')",
+            [&identity],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("b");
+    export_signed(&db, &cp, &dir, &sk);
+    let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+    assert_eq!(arts.len(), 2, "{arts:?}");
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.unhashed_legacy_prefix.count, 1);
+    assert_eq!(v.artifacts.status, ClaimStatus::HubAsserted, "the legacy row bound an artifact: {v:?}");
+}
+
+/// Nit (r171k-7): `decided_at` is the decision event's time exactly, so an
+/// incremental bundle without the request cannot carry an earlier one.
+#[test]
+fn decided_at_is_the_decision_events_time_exactly() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let (_d, db) = open_test_db();
+    let cp = seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    let (from_seq, from_hash): (i64, String) = db
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT seq, entry_hash FROM event_log WHERE channel = 'agent.approval.requested'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("inc");
+    let mut opts = export_opts(&cp);
+    opts.from_seq = Some(from_seq);
+    db.read(|c| export_bundle(c, &dir, &opts)).unwrap();
+    sign_bundle_offline(&dir, &sk);
+    let mut trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk });
+    trust.pinned_hub = Some(PinnedHubHead { seq: from_seq, hash: from_hash });
+    assert!(verify_bundle_dir(&dir, &trust).unwrap().ok);
+    // The same instant with an RFC 9557 annotation compares equal, so only
+    // the strict RFC 3339 check refuses it (R11).
+    let annotated = dir.parent().unwrap().join("annotated");
+    copy_dir_recursive(&dir, &annotated);
+    edit_receipt(&annotated, 10, |r| r.decided_at = format!("{}[u-ca=iso8601]", r.decided_at));
+    remanifest_and_resign(&annotated, &sk, false);
+    assert_refused(&verify_bundle_dir(&annotated, &trust).unwrap(), "receipt_decided_at_out_of_range");
+    edit_receipt(&dir, 10, |r| r.decided_at = "1999-01-01T00:00:00Z".into());
+    remanifest_and_resign(&dir, &sk, false);
+    assert_refused(&verify_bundle_dir(&dir, &trust).unwrap(), "receipt_decided_at_out_of_range");
+}
+
+/// Nit (r171j-7): a bundle complete from genesis holds every release event,
+/// so a revision with none is `unreleased` and nothing else, even when a live
+/// release row exists (a deny with a staged release).
+#[test]
+fn a_never_released_revision_is_unreleased_in_a_complete_bundle() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let cp = seed_release_hub(&db, &sk, &pk, &release_seed(&[("deny", "operator")], false));
+    let out = tempdir().unwrap();
+    let dir = out.path().join("b");
+    export_signed(&db, &cp, &dir, &sk);
+    let ap = dir.join("artifacts/index.json");
+    let mut arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+    assert_eq!(arts[0].release_status, "unreleased");
+    assert!(verify_bundle_dir(&dir, &trust).unwrap().ok);
+    arts[0].release_status = "release_not_in_bundle".into();
+    write_json(&ap, &arts);
+    remanifest_and_resign(&dir, &sk, false);
+    assert_refused(&verify_bundle_dir(&dir, &trust).unwrap(), "release_status_mismatch");
+}
+
+/// Should-fix (r171j-2 / r171k-5): `UPDATE OR REPLACE ... SET rowid =
+/// <victim>` cannot evict a guarded row, and each new part refuses it on its
+/// own (the bundled SQLite, `recursive_triggers` off).
+#[test]
+fn update_or_replace_of_rowid_cannot_evict_guarded_rows() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let (_d, db) = open_test_db();
+    let (hub_cp, org_cp) = populate_sample_db(&db, &sk, FIXTURE_KEY_ID);
+    db.write(|tx| {
+        snapshot_checkpoint(tx, &hub_cp, "2026-11-25T12:06:00Z")?;
+        snapshot_checkpoint(tx, &org_cp, "2026-11-25T12:06:00Z")?;
+        key_add(tx, "k-next", &pk, "2026-11-25T00:00:00Z", None)?;
+        key_add(tx, "k-other", &pk, "2026-11-25T00:00:00Z", None)?;
+        Ok(())
+    })
+    .unwrap();
+    for sql in [
+        "UPDATE OR REPLACE evidence_checkpoint SET rowid = (SELECT rowid FROM evidence_checkpoint WHERE checkpoint_id = 'cp-hub-1') \
+         WHERE checkpoint_id = 'cp-org-acme-1'",
+        "UPDATE OR REPLACE evidence_key SET rowid = (SELECT rowid FROM evidence_key WHERE key_id = 'k-next') \
+         WHERE key_id = 'k-other'",
+        "UPDATE OR REPLACE evidence_export_snapshot SET rowid = (SELECT rowid FROM evidence_export_snapshot WHERE checkpoint_id = 'cp-hub-1') \
+         WHERE checkpoint_id = 'cp-org-acme-1'",
+    ] {
+        let r = db.write(|tx| Ok(tx.execute(sql, [])?));
+        assert!(r.is_err(), "{sql} must be refused");
+    }
+    let rows: (i64, i64, i64) = db
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT (SELECT COUNT(*) FROM evidence_checkpoint WHERE checkpoint_id IN ('cp-hub-1', 'cp-org-acme-1') AND signature IS NOT NULL), \
+                        (SELECT COUNT(*) FROM evidence_key WHERE key_id IN ('k-next', 'k-other')), \
+                        (SELECT COUNT(*) FROM evidence_export_snapshot)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(rows, (2, 2, 2));
+
+    // Each part alone, on a table with no other guard.
+    for (part, table, cols, values) in [
+        (ua_store::evidence::NO_ROWID_UPDATE_PART, "evidence_checkpoint", "checkpoint_id", "('a'), ('b')"),
+        (ua_store::evidence::NO_ROWID_UPDATE_PART, "evidence_key", "key_id", "('a'), ('b')"),
+        (
+            ua_store::evidence_bundle::EXPORT_SNAPSHOT_ROWID_UPDATE_PART,
+            "evidence_export_snapshot",
+            "checkpoint_id",
+            "('a'), ('b')",
+        ),
+    ] {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        for t in ["evidence_checkpoint", "evidence_key", "evidence_export_snapshot"] {
+            let col = if t == "evidence_key" { "key_id" } else { "checkpoint_id" };
+            c.execute_batch(&format!("CREATE TABLE {t} ({col} TEXT PRIMARY KEY);")).unwrap();
+        }
+        c.execute_batch(part.sql).unwrap();
+        c.execute_batch(&format!("INSERT INTO {table} ({cols}) VALUES {values};")).unwrap();
+        let r = c.execute(
+            &format!(
+                "UPDATE OR REPLACE {table} SET rowid = (SELECT MIN(rowid) FROM {table}) WHERE {cols} = 'b'"
+            ),
+            [],
+        );
+        assert!(r.is_err(), "{} alone must refuse a rowid move on {table}", part.name);
+        let n: i64 = c.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2, "{table}");
+        // A non-rowid update is still the other triggers' business.
+        assert!(c.execute(&format!("UPDATE {table} SET {cols} = 'c' WHERE {cols} = 'b'"), []).is_ok());
+    }
+}
+
+/// A v2 snapshot (before frozen artifact runs and checkpoint owners) is
+/// refused with a clear error, like v1.
+#[test]
+fn a_v2_snapshot_is_refused_clearly() {
+    let (sk, _) = signing_key(FIXTURE_KEY_SEED);
+    let (_d, db) = open_test_db();
+    let (hub_cp, _) = populate_sample_db(&db, &sk, FIXTURE_KEY_ID);
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO evidence_export_snapshot (checkpoint_id, snapshot, created_at) VALUES (?1, ?2, 'x')",
+            params![hub_cp, r#"{"format":"ua.evidence.export_snapshot.v2","cutoff_ts":"x"}"#],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let out = tempdir().unwrap();
+    let err = db.read(|c| export_bundle(c, &out.path().join("b"), &export_opts(&hub_cp))).unwrap_err();
+    assert!(err.to_string().contains("ua.evidence.export_snapshot.v2"), "{err}");
+    assert!(err.to_string().contains("artifact run facts"), "{err}");
 }

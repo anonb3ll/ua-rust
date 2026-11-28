@@ -480,3 +480,158 @@ fn sign_bundle_refuses_a_bundle_the_verifier_refuses() {
     assert_ne!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected_bundle_file"));
 }
+
+fn ok(out: &Output, what: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{what} failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Write a checkpoint on the hub, sign it offline and attach it.
+fn checkpoint_signed(hub: &Path, offline: &Path, key_file: &Path, out: &Path, args: &[&str]) {
+    let mut full = vec!["evidence", "checkpoint"];
+    full.extend_from_slice(args);
+    full.extend_from_slice(&["--out", out.to_str().unwrap()]);
+    ok(&run_ua(hub, &full), "checkpoint");
+    let sig = run_ua(
+        offline,
+        &[
+            "evidence",
+            "sign",
+            "--key-file",
+            key_file.to_str().unwrap(),
+            "--checkpoint-file",
+            out.to_str().unwrap(),
+        ],
+    );
+    ok(&sig, "checkpoint sign");
+    let sig = String::from_utf8_lossy(&sig.stdout).trim().to_string();
+    let id = args[args.iter().position(|a| *a == "--id").unwrap() + 1];
+    ok(&run_ua(hub, &["evidence", "attach", "--checkpoint", id, "--signature", &sig]), "attach");
+}
+
+/// r171j-1 on a real hub: `ua init` and `ua token issue|revoke` write token
+/// rows with no token id, and a task completed then deleted leaves a
+/// completion row whose task is gone. The default-organization bundle carries
+/// them in clear, and `verify --hub-bundle` accepts it.
+#[test]
+fn a_real_init_hub_with_a_deleted_task_verifies_under_hub_bundle() {
+    let hub_home = tempdir().unwrap();
+    let offline_home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let hub = hub_home.path();
+    let offline = offline_home.path();
+    ok(&run_ua(hub, &["init", "--home", hub.to_str().unwrap(), "--agent", "builder-1", "--json"]), "init");
+    ok(&run_ua(hub, &["token", "issue", "builder-2"]), "token issue");
+    ok(&run_ua(hub, &["token", "revoke", "builder-2"]), "token revoke");
+    let add = run_ua(hub, &["call", "task_add", r#"{"title":"short-lived"}"#]);
+    ok(&add, "task_add");
+    let id = json_stdout(&add)["id"].as_i64().unwrap();
+    ok(&run_ua(hub, &["call", "task_update", &format!(r#"{{"id":{id},"status":"done"}}"#)]), "task_update");
+    ok(&run_ua(hub, &["call", "task_delete", &format!(r#"{{"id":{id}}}"#)]), "task_delete");
+
+    let key_file = work.path().join("operator.key");
+    let gen_out = run_ua(offline, &["evidence", "key-generate", "--out", key_file.to_str().unwrap()]);
+    ok(&gen_out, "key-generate");
+    let pub_key = json_stdout(&gen_out)["public_key"].as_str().unwrap().to_string();
+    ok(&run_ua(hub, &["evidence", "key-add", "--key-id", "k-init-1", "--public-key", &pub_key]), "key-add");
+    checkpoint_signed(
+        hub,
+        offline,
+        &key_file,
+        &work.path().join("org-cp.json"),
+        &[
+            "--id",
+            "cp-init-org",
+            "--class",
+            "org",
+            "--org",
+            "default",
+            "--key-id",
+            "k-init-1",
+            "--window-from",
+            "2020-01-01T00:00:00Z",
+            "--window-to",
+            "2099-12-31T23:59:59Z",
+            "--derive",
+        ],
+    );
+    let (seq, hash): (i64, String) = rusqlite::Connection::open(hub.join("ua.db"))
+        .unwrap()
+        .query_row("SELECT seq, entry_hash FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    checkpoint_signed(
+        hub,
+        offline,
+        &key_file,
+        &work.path().join("hub-cp.json"),
+        &[
+            "--id",
+            "cp-init-hub",
+            "--class",
+            "hub",
+            "--key-id",
+            "k-init-1",
+            "--seq",
+            &seq.to_string(),
+            "--hash",
+            &hash,
+        ],
+    );
+    let hub_bundle = work.path().join("bundle-hub");
+    let org_bundle = work.path().join("bundle-org");
+    for (cp, dir) in [("cp-init-hub", &hub_bundle), ("cp-init-org", &org_bundle)] {
+        ok(
+            &run_ua(hub, &["evidence", "export", "--checkpoint", cp, "--out", dir.to_str().unwrap()]),
+            "export",
+        );
+        ok(
+            &run_ua(
+                offline,
+                &[
+                    "evidence",
+                    "sign",
+                    "--key-file",
+                    key_file.to_str().unwrap(),
+                    "--bundle",
+                    dir.to_str().unwrap(),
+                ],
+            ),
+            "bundle sign",
+        );
+    }
+    let events = std::fs::read_to_string(org_bundle.join("ledger/events.jsonl")).unwrap();
+    for ch in ["agent.token.issued", "agent.token.revoked", "agent.task.completed"] {
+        assert!(
+            events.lines().any(|l| l.contains(&format!("\"channel\":\"{ch}\""))),
+            "the default-org bundle stubs the default organization's own {ch} row"
+        );
+    }
+    assert!(
+        !events.contains("cross_org_events"),
+        "a single-organization hub has no cross-org row:\n{events}"
+    );
+    let v = run_ua(
+        offline,
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            org_bundle.to_str().unwrap(),
+            "--anchor-key",
+            &pub_key,
+            "--anchor-key-id",
+            "k-init-1",
+            "--hub-bundle",
+            hub_bundle.to_str().unwrap(),
+        ],
+    );
+    ok(&v, "verify --hub-bundle");
+    assert!(std::fs::read_dir(offline).unwrap().next().is_none(), "offline steps wrote to UA_HOME");
+}

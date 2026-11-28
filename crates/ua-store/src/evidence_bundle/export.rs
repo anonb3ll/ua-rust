@@ -6,7 +6,7 @@
 //! via `ua evidence sign --bundle`).
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -34,8 +34,9 @@ use super::{
     ManifestCounts, PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL,
     RELEASE_NOT_IN_BUNDLE, RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED,
     RELEASE_UNRELEASED, ReceiptActor, ReceiptLedgerRef, ReceiptResolver, ReleaseEvent, ReleaseState,
-    WithheldReport, cmp_ts, config_policy_events, derive_evidence_row, extract_sod_tools_from_doc,
-    is_evidence_channel, labels_equal, normalize_decision, normalize_ts_utc, release_events, release_state,
+    RowOwner, WithheldReport, bundle_complete_from_genesis, cmp_ts, config_policy_events,
+    derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel, labels_equal, normalize_decision,
+    normalize_ts_utc, release_events, release_state, revised_event_positions, row_owner,
 };
 
 /// Options for [`export_bundle`].
@@ -263,6 +264,7 @@ pub fn export_bundle(
         approval_event_refs.insert(
             aid,
             ApprovalEventRef {
+                idx,
                 ledger: ReceiptLedgerRef { seq: ev.seq, org_seq: ev.org_seq, hash: eh.to_string() },
                 payload: history.payloads[&idx].clone(),
                 created_at: ev.created_at.clone(),
@@ -280,6 +282,14 @@ pub fn export_bundle(
     let all_policy_revisions =
         load_policy_revisions_up_to(conn, &ledger_data.cutoff_ts, checkpoint.class, &mut filter)?;
     let timeline = PolicyTimeline::build(&ledger_data.events, &all_policy_revisions);
+    let revised_pos = revised_event_positions(&ledger_data.events);
+    let complete_from_genesis = bundle_complete_from_genesis(
+        checkpoint.class,
+        checkpoint.org_id.as_deref(),
+        &ledger_data.events,
+        checkpoint.global_from_hash.as_deref(),
+        ledger_data.unhashed_legacy_prefix,
+    );
 
     // 3. Collect window-scoped artifacts, approval receipts, and evidence rows.
     let (artifacts, covers_by_raw_approval) = collect_artifacts(
@@ -293,6 +303,8 @@ pub fn export_bundle(
             releases: &releases,
             receipts_for: &approval_event_refs,
             timeline: &timeline,
+            revised_pos: &revised_pos,
+            complete_from_genesis,
             id_mapper: &id_mapper,
             snapshot: &snapshot,
         },
@@ -312,7 +324,7 @@ pub fn export_bundle(
     )?;
     let evidence_rows = collect_evidence_rows(&ledger_data.events, &timeline, &id_mapper, &mut filter)?;
     let config_revs: BTreeSet<i64> =
-        config_policy_events(&ledger_data.events).into_iter().map(|(r, _)| r).collect();
+        config_policy_events(&ledger_data.events).into_iter().map(|(_, r, _)| r).collect();
     // `org` bundles carry the digest of each cited policy revision without its
     // document: policy documents name identities across the hub.
 
@@ -487,6 +499,8 @@ struct CollectedLedger {
 type ApprovalImmutables = (String, String, String, Option<String>, Option<String>);
 
 struct ApprovalEventRef {
+    /// The resolved event's position in the bundle.
+    idx: usize,
     ledger: ReceiptLedgerRef,
     payload: Value,
     /// The resolved event's `created_at` (hash-verified): the decision time.
@@ -504,6 +518,11 @@ struct ArtifactInputs<'a> {
     releases: &'a [ReleaseEvent],
     receipts_for: &'a BTreeMap<i64, ApprovalEventRef>,
     timeline: &'a PolicyTimeline,
+    /// Bundle position of each revision's hash-verified revised event.
+    revised_pos: &'a HashMap<i64, usize>,
+    /// `bundle_complete_from_genesis`: a revision with no release event was
+    /// never released.
+    complete_from_genesis: bool,
     id_mapper: &'a IdMapper<'a>,
     snapshot: &'a ExportSnapshot,
 }
@@ -552,50 +571,6 @@ impl<'a> IdMapper<'a> {
             return Some(raw);
         }
         self.snapshot.deliverable_ordinal(raw)
-    }
-}
-
-/// Whether the default organization owns an allow-listed default-ledger row.
-/// A row names its owner by payload `org_id`; otherwise by its approval,
-/// deliverable, task, token, credential or session ids, matched against the
-/// default organization's ids frozen in the checkpoint's snapshot. Hub-level
-/// configuration (policy revisions, the MCP registry, OAuth, the evidence key
-/// store) belongs to the default organization. Anything else is not provably
-/// the default organization's.
-fn default_org_owns(snap: &ExportSnapshot, channel: &str, payload: &str) -> bool {
-    let Ok(p) = parse_strict_json(payload) else { return false };
-    if let Some(o) = p.get("org_id") {
-        return o.as_str() == Some(DEFAULT_ORG);
-    }
-    let int = |k: &str| p.get(k).and_then(Value::as_i64);
-    let has = |ids: &[i64], v: Option<i64>| v.is_some_and(|x| ids.binary_search(&x).is_ok());
-    let all_text = |table: &str, k: &str| {
-        p.get(k).and_then(Value::as_array).is_some_and(|a| {
-            !a.is_empty()
-                && a.iter().all(|x| {
-                    let id = x.as_str().map(str::to_string).or_else(|| x.as_i64().map(|n| n.to_string()));
-                    id.is_some_and(|id| snap.owns(table, &id))
-                })
-        })
-    };
-    let text = |table: &str, k: &str| {
-        let id = p
-            .get(k)
-            .and_then(|x| x.as_str().map(str::to_string).or_else(|| x.as_i64().map(|n| n.to_string())));
-        id.is_some_and(|id| snap.owns(table, &id))
-    };
-    match channel {
-        c if c.starts_with("agent.approval.") => has(&snap.approval_ids, int("approval_id")),
-        c if c.starts_with("agent.deliverable.") => has(&snap.deliverable_ids, int("deliverable_id")),
-        c if c.starts_with("agent.task.") => has(&snap.task_ids, int("task_id")),
-        "agent.token.issued" => text("agent_tokens", "token_id"),
-        "agent.token.rotated" => text("agent_tokens", "new_token_id"),
-        "agent.token.revoked" => all_text("agent_tokens", "token_ids"),
-        c if c.starts_with("hub.session_credential.") => text("session_credentials", "credential_id"),
-        "agent.session.reaped" => all_text("agent_sessions", "session_ids"),
-        "agent.config.revision" | "agent.mcp_server" => true,
-        c if c.starts_with("evidence.") || c.starts_with("agent.oauth.") => true,
-        _ => false,
     }
 }
 
@@ -847,15 +822,16 @@ fn collect_ledger_events(
                 }
                 // Under ORG-EVENT-DEFAULT, the hub writes most events of every
                 // organization to the default ledger. In a default-organization
-                // bundle, any row the allow-list would export but whose owner is
-                // not the default organization (by payload `org_id`, or by the
-                // frozen snapshot's ids for its approval, deliverable, task,
-                // token, credential or session) is a `cross_org_events` stub. A
-                // row whose owner cannot be determined is stubbed too.
+                // bundle, any row the allow-list would export but that is not
+                // provably the default organization's (`row_owner`: payload
+                // `org_id`, writer-recorded labels and originator, then the
+                // frozen snapshot's ids) is a `cross_org_events` stub.
                 let envelope = [orig.as_deref(), ep.as_deref(), cp.as_deref(), dedupe.as_deref()];
                 let foreign = target_org == DEFAULT_ORG
                     && ledger_row_stub_class(checkpoint.class, &channel, &payload, &envelope).is_none()
-                    && !default_org_owns(snapshot, &channel, &payload);
+                    && parse_strict_json(&payload).map_or(true, |p| {
+                        row_owner(&channel, &p, orig.as_deref(), snapshot) != RowOwner::Default
+                    });
                 let action = if foreign {
                     filter.record_withheld(CLASS_CROSS_ORG_EVENTS, 1);
                     LedgerEgressAction::RedactToHashOnly(CLASS_CROSS_ORG_EVENTS)
@@ -1033,7 +1009,6 @@ struct RawArtifactRevision {
     rev_no: i64,
     identity: String,
     recorded_at: String,
-    row_org: String,
 }
 
 fn collect_artifacts(
@@ -1045,8 +1020,6 @@ fn collect_artifacts(
         return Ok((Vec::new(), BTreeMap::new()));
     }
     let has_files = table_exists(conn, "deliverable_files")?;
-    let has_dispatch_runs = table_exists(conn, "dispatch_runs")?;
-    let has_dispatch_runs_org = has_dispatch_runs && column_exists(conn, "dispatch_runs", "org_id")?;
     // A non-default organization's approval events sit in the default ledger
     // (ORG-EVENT-DEFAULT), so its `org` bundle can never prove a release.
     let org_bundle_without_approvals =
@@ -1054,14 +1027,14 @@ fn collect_artifacts(
 
     let sql = match inp.org_id {
         Some(_) => {
-            "SELECT r.id, d.id, d.task_id, d.kind, r.rev_no, r.identity, r.recorded_at, d.org_id \
+            "SELECT r.id, d.id, d.task_id, d.kind, r.rev_no, r.identity, r.recorded_at \
              FROM deliverable_revisions r \
              JOIN deliverables d ON d.id = r.deliverable_id AND d.org_id = r.org_id \
              WHERE r.org_id = ?1 \
              ORDER BY d.id ASC, r.rev_no ASC"
         }
         None => {
-            "SELECT r.id, d.id, d.task_id, d.kind, r.rev_no, r.identity, r.recorded_at, d.org_id \
+            "SELECT r.id, d.id, d.task_id, d.kind, r.rev_no, r.identity, r.recorded_at \
              FROM deliverable_revisions r \
              JOIN deliverables d ON d.id = r.deliverable_id \
              ORDER BY d.id ASC, r.rev_no ASC"
@@ -1077,7 +1050,6 @@ fn collect_artifacts(
             rev_no: r.get(4)?,
             identity: r.get(5)?,
             recorded_at: r.get(6)?,
-            row_org: r.get(7)?,
         })
     };
     let raw_rows: Vec<RawArtifactRevision> = match inp.org_id {
@@ -1103,7 +1075,6 @@ fn collect_artifacts(
         rev_no,
         identity,
         recorded_at,
-        row_org,
     } in raw_rows
     {
         // Release state from the bundle's own release and approval events.
@@ -1135,40 +1106,10 @@ fn collect_artifacts(
             0
         };
 
-        // Resolve the latest dispatch run for this task created at or before
-        // `recorded_at` (and never after `cutoff_ts` so exports stay deterministic).
-        let (run_id, attempt): (Option<String>, Option<i64>) = if has_dispatch_runs {
-            let runs: Vec<(String, i64, String)> = if has_dispatch_runs_org {
-                let mut rstmt = conn.prepare(
-                    "SELECT run_id, attempt, created_at FROM dispatch_runs \
-                     WHERE task_id = ?1 AND org_id = ?2 ORDER BY attempt DESC, created_at DESC",
-                )?;
-                rstmt
-                    .query_map(rusqlite::params![raw_task_id, row_org], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                    })?
-                    .collect::<Result<_, _>>()?
-            } else {
-                let mut rstmt = conn.prepare(
-                    "SELECT run_id, attempt, created_at FROM dispatch_runs \
-                     WHERE task_id = ?1 ORDER BY attempt DESC, created_at DESC",
-                )?;
-                rstmt
-                    .query_map([raw_task_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<Result<_, _>>()?
-            };
-            let within_cutoff: Vec<_> = runs
-                .into_iter()
-                .filter(|(_, _, ts)| cmp_ts(ts, inp.cutoff_ts) != Ordering::Greater)
-                .collect();
-            within_cutoff
-                .iter()
-                .find(|(_, _, ts)| cmp_ts(ts, &recorded_at) != Ordering::Greater)
-                .or_else(|| within_cutoff.first())
-                .map_or((None, None), |(rid, att, _)| (Some(rid.clone()), Some(*att)))
-        } else {
-            (None, None)
-        };
+        // The dispatch run the artifact cites, frozen at checkpoint time
+        // (`dispatch_runs` rows cascade away with their task).
+        let (run_id, attempt) =
+            inp.snapshot.artifact_run(rev_row_id).map_or((None, None), |f| (f.run_id.clone(), f.attempt));
         // Typed fields only: an identity or run id that is not a safe label is
         // withheld rather than exported.
         if !is_safe_label(&identity) || run_id.as_deref().is_some_and(|r| !is_safe_label(r)) {
@@ -1176,7 +1117,10 @@ fn collect_artifacts(
             continue;
         }
 
-        let policy_revision = inp.timeline.in_force(&recorded_at).map(|(rev, _)| rev);
+        let policy_revision = inp
+            .timeline
+            .in_force_at(inp.revised_pos.get(&rev_row_id).copied(), &recorded_at)
+            .map(|(rev, _)| rev);
         let media_type = if kind == "commit" {
             "application/vnd.ua.git-commit".to_string()
         } else {
@@ -1208,7 +1152,11 @@ fn collect_artifacts(
             _ if mapped_approval_id.is_some() => RELEASE_RELEASED,
             ReleaseState::Revoked => RELEASE_REVOKED,
             ReleaseState::Released(_) | ReleaseState::ApprovalNotInBundle => RELEASE_NOT_IN_BUNDLE,
-            ReleaseState::NoEvent if inp.snapshot.has_live_release(rev_row_id) => {
+            // A bundle complete from genesis holds every release event, so a
+            // revision with none was never released.
+            ReleaseState::NoEvent
+                if !inp.complete_from_genesis && inp.snapshot.has_live_release(rev_row_id) =>
+            {
                 if org_bundle_without_approvals {
                     RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE
                 } else {
@@ -1222,6 +1170,7 @@ fn collect_artifacts(
         let entry = ArtifactIndexEntry {
             id: artifact_id.clone(),
             revision: rev_no,
+            revision_id: rev_row_id,
             sha256: identity.clone(),
             size,
             media_type,
@@ -1280,6 +1229,8 @@ fn collect_approval_receipts(
     let has_org = column_exists(conn, "approvals", "org_id")?;
     let org_col = if has_org { "org_id" } else { "'default'" };
 
+    let policy_by_rev: HashMap<i64, &PolicyRevisionRecord> =
+        policy_revisions.iter().filter(|p| p.kind == "policy").map(|p| (p.revision, p)).collect();
     let mut out = Vec::new();
     for (&raw_aid, ev_ref) in approval_event_refs {
         let ev_payload = &ev_ref.payload;
@@ -1376,8 +1327,8 @@ fn collect_approval_receipts(
         let attempt = if run_id.is_some() { attempt } else { None };
 
         let policy_match = timeline
-            .in_force(&decided_at)
-            .and_then(|(rev, _)| policy_revisions.iter().find(|p| p.kind == "policy" && p.revision == rev));
+            .in_force_at(Some(ev_ref.idx), &ev_ref.created_at)
+            .and_then(|(rev, _)| policy_by_rev.get(&rev).copied());
         let covers = covers_by_raw_approval.get(&raw_aid).cloned().unwrap_or_default();
         let mapped_aid = id_mapper.approval_id(raw_aid).ok_or_else(|| {
             UaError::conflict(format!(
@@ -1427,12 +1378,12 @@ fn collect_evidence_rows(
 ) -> UaResult<Vec<EvidenceRow>> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
-    for ev in events {
+    for (pos, ev) in events.iter().enumerate() {
         if ev.redacted || !is_evidence_channel(&ev.channel) || !seen.insert(ev.ulid.clone()) {
             continue;
         }
         let Ok(parsed) = parse_strict_json(&ev.payload) else { continue };
-        let mut row = derive_evidence_row(ev, &parsed, timeline);
+        let mut row = derive_evidence_row(pos, ev, &parsed, timeline);
         if id_mapper.is_org() {
             // Dense organization-local task ordinal (or none for a task that is
             // not this organization's); the raw hub approval id is dropped.

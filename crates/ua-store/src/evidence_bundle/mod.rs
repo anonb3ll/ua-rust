@@ -24,7 +24,7 @@ pub mod snapshot;
 pub mod verify;
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -48,7 +48,8 @@ pub use export::{
 };
 pub use export_schema::{CHANNEL_RULES, CLASS_FREE_TEXT_PAYLOAD, CLASS_UNLISTED_PAYLOAD, rule_for};
 pub use snapshot::{
-    EXPORT_SNAPSHOT_GUARDS_PART, EXPORT_SNAPSHOT_PART, ExportSnapshot, snapshot_checkpoint, snapshot_load,
+    EXPORT_SNAPSHOT_GUARDS_PART, EXPORT_SNAPSHOT_PART, EXPORT_SNAPSHOT_ROWID_UPDATE_PART, ExportSnapshot,
+    snapshot_checkpoint, snapshot_load,
 };
 pub use verify::{
     BundleVerdict, BundleVerifyTrust, ClaimReport, ClaimStatus, HubCrossCheck, LegacyPrefixReport,
@@ -128,19 +129,28 @@ pub fn is_evidence_channel(channel: &str) -> bool {
         || channel.starts_with("sdk.")
 }
 
-/// The policy revisions a bundle knows, ordered by when each came into force.
+/// The policy revisions a bundle knows, and which one was in force for a
+/// given ledger row.
 ///
 /// A revision whose `agent.config.revision` event is in the bundle in clear
-/// comes into force at that hash-verified event's `created_at` and is
-/// *bound*. A revision listed only in `policy/revisions.json` comes into
-/// force at its listed `created_at` and is the hub's word. The exporter and
-/// the verifier build the same timeline, so the revision a receipt, artifact
-/// or evidence row cites is the verifier's choice, not the exporter's.
+/// is *bound*, and it is ordered by that hash-verified event's position in
+/// the bundle (`seq` for `hub`, `org_seq` for `org`), never by its time:
+/// ledger timestamps have one-second resolution, so a revision committed in
+/// the same second as an approval but after it must not count as in force
+/// for that approval. A revision listed only in `policy/revisions.json` is
+/// the hub's word, ordered by its listed `created_at`. The exporter and the
+/// verifier build the same timeline, so the revision a receipt, artifact or
+/// evidence row cites is the verifier's choice, not the exporter's.
 #[derive(Debug, Clone, Default)]
 pub struct PolicyTimeline {
-    /// `(effective instant in nanoseconds, revision, bound to a ledger
-    /// event)`, sorted. Parsed once, so each lookup is a binary search.
-    entries: Vec<(i128, i64, bool)>,
+    /// `(bundle position, revision, instant in nanoseconds)` of each bound
+    /// revision, sorted by position.
+    bound: Vec<(usize, i64, i128)>,
+    /// `(instant, revision)` of each bound revision, sorted, for a lookup
+    /// that has no ledger position.
+    bound_by_time: Vec<(i128, i64)>,
+    /// `(instant, revision)` of each listed-only revision, sorted.
+    listed: Vec<(i128, i64)>,
 }
 
 /// An RFC 3339 instant as nanoseconds since the epoch, or `None` when `ts` is
@@ -152,40 +162,71 @@ pub fn ts_nanos(ts: &str) -> Option<i128> {
     ua_core::time::parse_ts(ts).map(|t| t.as_nanosecond())
 }
 
+const NANOS_PER_SEC: i128 = 1_000_000_000;
+
 impl PolicyTimeline {
     pub fn build(events: &[BundleLedgerEvent], revisions: &[PolicyRevisionRecord]) -> Self {
-        let mut entries: Vec<(i128, i64, bool)> = Vec::new();
+        let mut t = Self::default();
         let mut bound_revs = BTreeSet::new();
-        for (rev, ts) in config_policy_events(events) {
+        for (pos, rev, ts) in config_policy_events(events) {
             if bound_revs.insert(rev)
                 && let Some(n) = ts_nanos(&ts)
             {
-                entries.push((n, rev, true));
+                t.bound.push((pos, rev, n));
+                t.bound_by_time.push((n, rev));
             }
         }
         for r in revisions.iter().filter(|r| r.kind == "policy") {
             if !bound_revs.contains(&r.revision)
                 && let Some(n) = ts_nanos(&r.created_at)
             {
-                entries.push((n, r.revision, false));
+                t.listed.push((n, r.revision));
             }
         }
-        entries.sort_unstable();
-        Self { entries }
+        t.bound.sort_unstable();
+        t.bound_by_time.sort_unstable();
+        t.listed.sort_unstable();
+        t
     }
 
     /// Whether the timeline holds any revision at all.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.bound.is_empty() && self.listed.is_empty()
     }
 
-    /// The revision in force at `ts` and whether it is bound to a ledger
-    /// event: the latest entry effective at or before `ts` (the highest
-    /// revision on a tie).
-    pub fn in_force(&self, ts: &str) -> Option<(i64, bool)> {
+    /// The revision in force for a row at bundle position `pos` (when the row
+    /// is in the bundle) recorded at `ts`, and whether that citation is bound
+    /// to a ledger event.
+    ///
+    /// - Bound revisions count only when their config event precedes the row
+    ///   in the bundle. A row with no position (an artifact whose revised
+    ///   event is outside the bundle) falls back to time, and a bound
+    ///   revision in the same second is then reported as not bound.
+    /// - Listed-only revisions count when listed at or before `ts`; they are
+    ///   never bound.
+    ///
+    /// Revisions are numbered in commit order, so the higher candidate wins.
+    pub fn in_force_at(&self, pos: Option<usize>, ts: &str) -> Option<(i64, bool)> {
         let at = ts_nanos(ts)?;
-        let idx = self.entries.partition_point(|(n, _, _)| *n <= at);
-        idx.checked_sub(1).map(|i| (self.entries[i].1, self.entries[i].2))
+        let bound = match pos {
+            Some(p) => {
+                let idx = self.bound.partition_point(|(q, _, _)| *q < p);
+                idx.checked_sub(1).map(|i| (self.bound[i].1, true))
+            }
+            None => {
+                let idx = self.bound_by_time.partition_point(|(n, _)| *n <= at);
+                idx.checked_sub(1).map(|i| {
+                    let (n, rev) = self.bound_by_time[i];
+                    (rev, n.div_euclid(NANOS_PER_SEC) != at.div_euclid(NANOS_PER_SEC))
+                })
+            }
+        };
+        let idx = self.listed.partition_point(|(n, _)| *n <= at);
+        let listed = idx.checked_sub(1).map(|i| (self.listed[i].1, false));
+        match (bound, listed) {
+            (Some(b), Some(l)) => Some(if l.0 > b.0 { l } else { b }),
+            (b, l) => b.or(l),
+        }
     }
 }
 
@@ -238,16 +279,230 @@ pub fn is_hash_verified(ev: &BundleLedgerEvent) -> bool {
     !ev.redacted && ev.entry_hash.is_some()
 }
 
-/// `(revision, created_at)` of every unredacted `kind = "policy"`
-/// `agent.config.revision` event in `events`.
-pub fn config_policy_events(events: &[BundleLedgerEvent]) -> Vec<(i64, String)> {
+/// Who owns a default-ledger row, as far as recorded facts prove it
+/// (ORG-EVENT-DEFAULT: the hub writes most organizations' events to the
+/// default organization's ledger).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowOwner {
+    /// Provably the default organization's own row.
+    Default,
+    /// Provably another organization's row.
+    Foreign,
+    /// Neither the row nor the facts prove its owner.
+    Unknown,
+}
+
+/// The entity kinds a row's owner can be looked up by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnedEntity {
+    Approval,
+    Deliverable,
+    Task,
+    Token,
+    Credential,
+    Session,
+    Checkpoint,
+}
+
+/// Ownership facts beyond the row itself. The exporter answers from the
+/// checkpoint's frozen snapshot; the `--hub-bundle` cross-check answers from
+/// the verified hub bundle. Neither reads live tables.
+pub trait OwnerFacts {
+    /// `Some(true)`: the default organization's; `Some(false)`: another
+    /// organization's; `None`: not known.
+    fn entity(&self, kind: OwnedEntity, id: &str) -> Option<bool>;
+}
+
+/// Payload keys that carry a caller label. The hub writes them as `null` for
+/// another organization's row (`ledger_text` / `ledger_label`), so a set
+/// label proves the default organization's own row.
+pub const OWNER_LABEL_KEYS: [&str; 6] =
+    ["agent", "agent_label", "node", "actor", "requested_by", "resolved_by"];
+
+/// Families whose writers record another organization's row with the neutral
+/// originator `system` (or none) and `null` labels (`emit` in the agents,
+/// tasks and node-queue families; `ledger_originator` for approvals).
+pub fn neutral_originator_family(channel: &str) -> bool {
+    channel.starts_with("agent.approval.")
+        || channel.starts_with("agent.task.")
+        || channel.starts_with("agent.token.")
+        || channel.starts_with("agent.session.")
+        || channel.starts_with("hub.session_credential.")
+}
+
+/// Whether [`row_owner`] has a rule for `channel`. Every channel the egress
+/// allow-list exports in clear must (pinned by a test over the rule table);
+/// a row of any other channel is of unknown owner.
+pub fn has_ownership_arm(channel: &str) -> bool {
+    channel == CONFIG_REVISION_CHANNEL
+        || channel == "agent.mcp_server"
+        || channel.starts_with("agent.oauth.")
+        || channel.starts_with("evidence.key.")
+        || channel.starts_with("evidence.checkpoint.")
+        || channel.starts_with("agent.deliverable.")
+        || neutral_originator_family(channel)
+}
+
+fn id_text(v: &Value) -> Option<String> {
+    v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string()))
+}
+
+/// Every id in `ids` resolved: all the default organization's → `Default`;
+/// any another organization's → `Foreign`; otherwise `Unknown`.
+fn owner_of_all(facts: &dyn OwnerFacts, kind: OwnedEntity, ids: Option<&Value>) -> RowOwner {
+    let ids: Vec<Option<String>> = match ids {
+        Some(Value::Array(a)) if !a.is_empty() => a.iter().map(id_text).collect(),
+        Some(v @ (Value::String(_) | Value::Number(_))) => vec![id_text(v)],
+        _ => return RowOwner::Unknown,
+    };
+    let mut all_default = true;
+    for id in ids {
+        match id.and_then(|id| facts.entity(kind, &id)) {
+            Some(false) => return RowOwner::Foreign,
+            Some(true) => {}
+            None => all_default = false,
+        }
+    }
+    if all_default { RowOwner::Default } else { RowOwner::Unknown }
+}
+
+/// The owner of an allow-listed default-ledger row, from the facts the row
+/// records and, failing those, the entity facts. One rule for the exporter
+/// and the `--hub-bundle` cross-check:
+///
+/// 1. A payload `org_id` decides.
+/// 2. Hub-level configuration (policy revisions, the MCP registry, OAuth,
+///    evidence keys) is the default organization's; an evidence checkpoint's
+///    rows are its checkpoint's organization's (a `hub` checkpoint is the
+///    default organization's).
+/// 3. In a family whose writers neutralize other organizations' rows, a
+///    non-`system` originator or a set caller label proves the default
+///    organization's row (the CLI's `ua init` and `ua token` rows, a deleted
+///    task's completion by its agent).
+/// 4. The row's approval, deliverable, task, token, credential or session
+///    ids, looked up in `facts`.
+/// 5. An approval row with no labels and a neutral originator is another
+///    organization's: the hub always labels the default organization's.
+/// 6. Otherwise the owner is unknown.
+pub fn row_owner(
+    channel: &str,
+    payload: &Value,
+    originator: Option<&str>,
+    facts: &dyn OwnerFacts,
+) -> RowOwner {
+    use OwnedEntity as E;
+    if let Some(o) = payload.get("org_id") {
+        return match o.as_str() {
+            Some(o) if o == ua_core::DEFAULT_ORG => RowOwner::Default,
+            Some(_) => RowOwner::Foreign,
+            None => RowOwner::Unknown,
+        };
+    }
+    if channel == CONFIG_REVISION_CHANNEL
+        || channel == "agent.mcp_server"
+        || channel.starts_with("agent.oauth.")
+        || channel.starts_with("evidence.key.")
+    {
+        return RowOwner::Default;
+    }
+    if channel.starts_with("evidence.checkpoint.") {
+        if payload.get("class").and_then(Value::as_str) == Some("hub") {
+            return RowOwner::Default;
+        }
+        return owner_of_all(facts, E::Checkpoint, payload.get("checkpoint_id"));
+    }
+    if !has_ownership_arm(channel) {
+        return RowOwner::Unknown;
+    }
+    if neutral_originator_family(channel) {
+        let labelled_originator = originator.is_some_and(|o| !o.trim().is_empty() && o != "system");
+        let labelled_payload = OWNER_LABEL_KEYS
+            .iter()
+            .any(|k| payload.get(*k).and_then(Value::as_str).is_some_and(|l| !l.trim().is_empty()));
+        if labelled_originator || labelled_payload {
+            return RowOwner::Default;
+        }
+    }
+    let by_id = match channel {
+        c if c.starts_with("agent.approval.") => owner_of_all(facts, E::Approval, payload.get("approval_id")),
+        c if c.starts_with("agent.deliverable.") => {
+            owner_of_all(facts, E::Deliverable, payload.get("deliverable_id"))
+        }
+        c if c.starts_with("agent.task.") => owner_of_all(facts, E::Task, payload.get("task_id")),
+        "agent.token.issued" => owner_of_all(facts, E::Token, payload.get("token_id")),
+        "agent.token.rotated" => owner_of_all(facts, E::Token, payload.get("new_token_id")),
+        "agent.token.revoked" => owner_of_all(facts, E::Token, payload.get("token_ids")),
+        c if c.starts_with("hub.session_credential.") => {
+            owner_of_all(facts, E::Credential, payload.get("credential_id"))
+        }
+        "agent.session.reaped" => owner_of_all(facts, E::Session, payload.get("session_ids")),
+        _ => RowOwner::Unknown,
+    };
+    if by_id == RowOwner::Unknown && channel.starts_with("agent.approval.") {
+        return RowOwner::Foreign;
+    }
+    by_id
+}
+
+/// Whether a bundle holds every row that could bear on its claims since the
+/// ledger began: it starts at genesis (`seq` 1, or `org_seq` 1 after an
+/// `org` window from the genesis hash), carries no unhashed legacy prefix,
+/// and has no stub (a stub's channel is not visible, so it could be a config
+/// or release event). Only then is an absence ("no policy in force", "never
+/// released") the verifier's finding rather than the hub's word. A
+/// non-default organization's `org` bundle never qualifies: its config,
+/// approval and release events sit in the default ledger
+/// (ORG-EVENT-DEFAULT). The exporter and the verifier decide it with this one
+/// function.
+pub fn bundle_complete_from_genesis(
+    class: CheckpointClass,
+    org_id: Option<&str>,
+    events: &[BundleLedgerEvent],
+    global_from_hash: Option<&str>,
+    unhashed_legacy_rows: u64,
+) -> bool {
+    unhashed_legacy_rows == 0
+        && !events.iter().any(|e| e.redacted)
+        && match class {
+            CheckpointClass::Hub => events.first().and_then(|e| e.seq) == Some(1),
+            CheckpointClass::Org => {
+                org_id == Some(ua_core::DEFAULT_ORG)
+                    && global_from_hash.is_some_and(|h| h.eq_ignore_ascii_case(crate::ledger::GENESIS_HASH))
+                    && events.first().and_then(|e| e.org_seq) == Some(1)
+            }
+        }
+}
+
+/// `(bundle position, revision, created_at)` of every hash-verified
+/// `kind = "policy"` `agent.config.revision` event in `events`.
+pub fn config_policy_events(events: &[BundleLedgerEvent]) -> Vec<(usize, i64, String)> {
     let mut out = Vec::new();
-    for ev in events.iter().filter(|e| is_hash_verified(e) && e.channel == CONFIG_REVISION_CHANNEL) {
+    for (pos, ev) in
+        events.iter().enumerate().filter(|(_, e)| is_hash_verified(e) && e.channel == CONFIG_REVISION_CHANNEL)
+    {
         let Ok(p) = parse_strict_json(&ev.payload) else { continue };
         if p.get("kind").and_then(Value::as_str) == Some("policy")
             && let Some(rev) = p.get("revision").and_then(Value::as_i64)
         {
-            out.push((rev, ev.created_at.clone()));
+            out.push((pos, rev, ev.created_at.clone()));
+        }
+    }
+    out
+}
+
+/// Bundle position of the hash-verified `agent.deliverable.revised` event
+/// recording each raw revision id. An artifact's policy citation is ordered
+/// by that event, like every other row's.
+pub fn revised_event_positions(events: &[BundleLedgerEvent]) -> HashMap<i64, usize> {
+    let mut out = HashMap::new();
+    for (pos, ev) in events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| is_hash_verified(e) && e.channel == "agent.deliverable.revised")
+    {
+        let Ok(p) = parse_strict_json(&ev.payload) else { continue };
+        if let Some(rid) = p.get("revision_id").and_then(Value::as_i64) {
+            out.entry(rid).or_insert(pos);
         }
     }
     out
@@ -368,7 +623,12 @@ pub fn release_state(matching: &[&ReleaseEvent], history: &ApprovalHistory) -> R
 /// Derive the evidence row for an unredacted evidence-channel event from its
 /// hash-verified fields. `task_id` and `approval_id` carry the payload's raw
 /// hub ids; an `org` exporter maps them to dense ordinals (or `None`).
-pub fn derive_evidence_row(ev: &BundleLedgerEvent, parsed: &Value, policies: &PolicyTimeline) -> EvidenceRow {
+pub fn derive_evidence_row(
+    pos: usize,
+    ev: &BundleLedgerEvent,
+    parsed: &Value,
+    policies: &PolicyTimeline,
+) -> EvidenceRow {
     let mut labels = vec![ev.channel.clone()];
     if ev.channel.starts_with("sdk.") {
         labels.push("client_asserted".into());
@@ -380,7 +640,7 @@ pub fn derive_evidence_row(ev: &BundleLedgerEvent, parsed: &Value, policies: &Po
         task_id: parsed.get("task_id").and_then(Value::as_i64),
         run_id: parsed.get("run_id").and_then(Value::as_str).map(str::to_string),
         attempt: parsed.get("attempt").and_then(Value::as_i64),
-        policy_revision: policies.in_force(&ev.created_at).map(|(rev, _)| rev),
+        policy_revision: policies.in_force_at(Some(pos), &ev.created_at).map(|(rev, _)| rev),
         approval_id: parsed.get("approval_id").and_then(Value::as_i64),
         labels,
         created_at: normalize_ts_utc(&ev.created_at),
@@ -745,6 +1005,11 @@ pub struct PolicyRevisionRecord {
 pub struct ArtifactIndexEntry {
     pub id: String,
     pub revision: i64,
+    /// The hub's revision row id: the `revision_id` the ledger's
+    /// `agent.deliverable.revised` and release payloads carry (ledger payloads
+    /// keep hub-wide ids in every class). Releases are matched by it, never
+    /// by content, so two deliverables with identical bytes stay apart.
+    pub revision_id: i64,
     pub sha256: String,
     pub size: i64,
     pub media_type: String,

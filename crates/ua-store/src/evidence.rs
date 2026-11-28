@@ -228,6 +228,27 @@ BEGIN SELECT RAISE(ABORT, 'evidence_key rows are immutable'); END;
 ",
 };
 
+/// Rowid guards on UPDATE, added after `evidence_key_store.v4` shipped on this
+/// branch (released parts are immutable). The `*_immutable` update triggers
+/// compare every column but the implicit `rowid`, so `UPDATE OR REPLACE ...
+/// SET rowid = <victim>` passed them and the conflict resolution deleted the
+/// victim without firing a `DELETE` trigger (`recursive_triggers` is off).
+/// A `BEFORE UPDATE` trigger fires before conflict resolution and refuses
+/// any change of `rowid`, whatever `recursive_triggers` is set to.
+pub const NO_ROWID_UPDATE_PART: SchemaPart = SchemaPart {
+    name: "evidence_key_store.v5.no_rowid_update",
+    sql: "
+CREATE TRIGGER IF NOT EXISTS evidence_checkpoint_no_rowid_update
+BEFORE UPDATE ON evidence_checkpoint
+WHEN OLD.rowid IS NOT NEW.rowid
+BEGIN SELECT RAISE(ABORT, 'evidence_checkpoint rows are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS evidence_key_no_rowid_update
+BEFORE UPDATE ON evidence_key
+WHEN OLD.rowid IS NOT NEW.rowid
+BEGIN SELECT RAISE(ABORT, 'evidence_key rows are immutable'); END;
+",
+};
+
 /// The only signing algorithm this build accepts.
 pub const ALGORITHM_ED25519: &str = "ed25519";
 

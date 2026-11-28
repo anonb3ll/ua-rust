@@ -263,6 +263,9 @@ pub fn schema_parts() -> Vec<Part> {
     // the rowid guard on the key store and checkpoint table.
     parts.push(ua_store::evidence_bundle::EXPORT_SNAPSHOT_GUARDS_PART.into());
     parts.push(ua_store::evidence::NO_ROWID_REPLACE_PART.into());
+    // Rowid guards on UPDATE (`UPDATE OR REPLACE ... SET rowid`).
+    parts.push(ua_store::evidence_bundle::EXPORT_SNAPSHOT_ROWID_UPDATE_PART.into());
+    parts.push(ua_store::evidence::NO_ROWID_UPDATE_PART.into());
     parts
 }
 

@@ -467,6 +467,36 @@ mod tests {
     const HUB: CheckpointClass = CheckpointClass::Hub;
     const ORG: CheckpointClass = CheckpointClass::Org;
 
+    /// Facts that call every entity the default organization's.
+    struct AllOwned;
+    impl crate::evidence_bundle::OwnerFacts for AllOwned {
+        fn entity(&self, _: crate::evidence_bundle::OwnedEntity, _: &str) -> Option<bool> {
+            Some(true)
+        }
+    }
+
+    /// S03 pin: every channel the allow-list exports in clear has an
+    /// ownership rule, so a default-organization bundle never exports a row
+    /// on its fallback; a channel with no rule is of unknown owner even with
+    /// a labelled originator and facts that own everything.
+    #[test]
+    fn every_exported_channel_has_an_ownership_rule() {
+        use crate::evidence_bundle::{RowOwner, has_ownership_arm, row_owner};
+        for rule in CHANNEL_RULES {
+            if let Disposition::Export(_) = rule.disposition {
+                assert!(has_ownership_arm(rule.channel), "{} has no ownership rule", rule.channel);
+            }
+        }
+        for ch in ["agent.future.channel", "agent.memory.saved", "sdk.call"] {
+            assert!(!has_ownership_arm(ch), "{ch}");
+            assert_eq!(
+                row_owner(ch, &json!({ "agent": "builder-1", "task_id": 1 }), Some("builder-1"), &AllOwned),
+                RowOwner::Unknown,
+                "{ch}"
+            );
+        }
+    }
+
     #[test]
     fn typed_hub_rows_export_and_everything_else_stubs() {
         assert_eq!(
