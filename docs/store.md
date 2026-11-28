@@ -294,14 +294,57 @@ workspace crate outside `ua-store`.
 
 - **Scope:** walks `crates/*/src/**/*.rs` for every workspace crate **except
   `ua-store`**.
+- **Parser:** every file is parsed with `syn` 2 (a `ua-store`
+  dev-dependency, features `full` and `visit`), so comments, strings,
+  generics, and a top-level `<` inside call arguments never confuse the count.
+  Macro invocation bodies (`format!`, `vec!`, `json!`, `tokio::select!`, ...)
+  are parsed as expressions and scanned too. The workspace is scanned once per
+  test binary and shared by the workspace checks. A file `syn` cannot
+  parse fails the test with the file's path (fail closed); fix the file or the
+  parse, never skip it.
+- **Floor (old lexer, verbatim):** `tests/sql_guard/floor.rs` holds the
+  ratchet scanner as it was at `ed87a81` (lines 200-2017 of that
+  `sql_guard.rs`: tokenizer, `cfg(test)` handling, file walk, direct calls,
+  helper detection and call counting, `ua-store` public SQL fns, `Procedure`
+  literals and constructors) unchanged. `floor_region_is_ed87a81_verbatim`
+  pins that region by SHA-256. An adapter outside the region re-derives each
+  counted site's line from the floor's own tokens, and asserts on every run
+  that its per-file totals equal the verbatim counts. The guard reports the
+  union of both scanners for all three checks:
+  - sites: per file, line and callee, the larger of the two counts (a site
+    both see counts once). The callee is `direct` for a direct SQL call, else
+    the helper's bare name (`.m`, `m!`, `m (fn pointer)` and `t (via a)` count
+    as `m`, `m`, `m` and `t`), so a floor-only site never hides behind a
+    different `syn`-only site on the same line;
+  - helpers, `ua-store` public SQL fns and `Procedure` constructors: union;
+  - `Procedure` literals: per file, the larger count.
+
+  So no check counts less than the old lexer did, and every old-lexer
+  over-count is a real baseline entry. `new_scanner_covers_old_lexer_floor`
+  fails when the floor finds anything the `syn` scanner misses, except in code
+  the `syn` scanner knows is test-only (a file it excludes, or an inline
+  module opening with `#![cfg(test)]`, which the old lexer still counts). So
+  a `syn` miss is always visible and is fixed in the `syn` scanner.
+  `SQL_GUARD_SITES=1` labels floor-only sites `floor-only:` or `floor-only
+  (test-only code):`. Known old-lexer over-counts the union keeps:
+  - SQL in a file-level `#![cfg(test)]` file or a `mod m { #![cfg(test)] .. }`;
+  - a zero-argument call to a block-local `fn` that shadows a helper's name.
+
+  A floor-only entry of that second kind fails the coverage check, even on a
+  line where `syn` counts another site; rename the local fn. Both scanners put
+  a UFCS or `Batch::new` call on its method (or `Batch`) token's line, so a
+  path split across lines counts once. A method call split before its `.`
+  (`c` / `.execute(..)`) also lands on the method's line in both.
 - **Test exclusion (inline and out-of-line):**
-  - Inline `#[cfg(test)]` items are stripped with `without_tests` after masking
-    comments, strings, and character literals (reusing the lexer approach in
-    `crates/ua-core/tests/support/mod.rs`). Files whose entire test body is an
-    inner `#[cfg(test)]` module (such as
+  - Inline `#[cfg(test)]` (and `#[cfg(all(test, ...))]`) items, statements,
+    and expressions are skipped. An inner `#![cfg(test)]` (anywhere among the
+    inner attributes) excludes its inline module, or that file only. A
+    `mod.rs` with it does not exclude its directory, since a `#[path]`
+    attribute elsewhere may still reach files there. Files
+    whose entire test body is an inner `#[cfg(test)]` module (such as
     `crates/ua-tools/src/families/github/org_automation_tests.rs`, declared as
-    plain `mod org_automation_tests;` at `github/mod.rs:45`) are already cleared
-    by `without_tests`.
+    plain `mod org_automation_tests;` at `github/mod.rs:45`) therefore count
+    nothing.
   - Out-of-line test modules declared as `#[cfg(test)] mod <name>;` — including
     `#[cfg(test)] #[path = "..."] mod <name>;` — (for example
     `crates/ua-ingress/src/inbound/tests.rs` from `inbound.rs:469` and
@@ -337,9 +380,16 @@ a genuine non-SQL receiver ever enters the workspace) and enforces three checks:
    shape** — `prepare`, `prepare_cached`, `prepare_with_flags`, `execute`,
    `execute_batch`, `query_row`, `query_row_and_then`, `query_one`, and
    `Batch::new` — in both method-call form (`.execute(...)`) and path-style
-   UFCS form (`Connection::execute(&c, ...)`, `Transaction::execute(...)`),
-   whether passed a literal, `format!`, `let`, `const`, a helper parameter, or
-   `include_str!`.
+   UFCS form (`Connection::execute(&c, ...)`, `Transaction::execute(...)`,
+   and the qualified-self forms `<Connection>::execute(&c, ...)` and
+   `<Connection as Trait>::execute(&c, ...)`), whether passed a literal,
+   `format!`, `let`, `const`, a helper parameter, or `include_str!`. Any `Type::sql_method` path used as a value is a fn
+   pointer to one of these methods and counts too: each call through a local
+   alias (`let f = Connection::execute; f(c, ..)`) counts once, and an
+   uncalled alias or a bare reference (`apply(WriteTx::prepare)`) counts once.
+   A called path whose arity does not match a SQL method
+   (`engine::execute(a, b, c, d)`, prepared `Statement::execute(&mut s, p)`)
+   is not counted.
 2. **No new SQL-taking helpers anywhere in the workspace (defined by
    behaviour), and calls to frozen helpers count as SQL calls.** A wrapper
    function, trait method, or closure that forwards SQL text or SQL fragments
@@ -350,34 +400,172 @@ a genuine non-SQL receiver ever enters the workspace) and enforces three checks:
    therefore defines a SQL-taking helper **by behaviour**:
    - **Behaviour rule:** any function, trait method, or closure outside
      `ua-store` (and any `pub fn` or public trait method inside `ua-store`
-     outside `schema.rs`) whose string-typed parameter reaches the first
-     argument of a counted SQL method — either directly or through a `format!`
-     expression. Representative shapes in today's tree (illustrations only,
-     not a hand-maintained list) include:
+     outside `schema.rs`) whose parameter, of **any type**, reaches the SQL
+     argument of a counted SQL method, or of a local helper's SQL-taking
+     parameter: directly, through `let`/assignment, through string building
+     (`push_str`, `push`, `+=`, `extend`, `insert_str`, `clone_from`,
+     `replace_range`, `write!`, or a `&mut String` that another fn fills, see
+     below), through `format!`, through a field (`q.0` of a newtype, `filter.sql`,
+     `map.source`), or through `impl Display` / generic `T: AsRef<str>`
+     formatting. Struct-literal laundering is followed: `let w = Wrap { sql: q }`
+     taints `w.sql`, and a whole use of `w` (`w.render()`, `format!("{w}")`) is
+     tainted. Two kinds of parameter are not traced because they cannot carry
+     caller-chosen SQL text, and both are matched by **resolved type**, not by
+     name:
+     - the real database and runtime handles: `rusqlite::{Connection,
+       Transaction, Savepoint}`, `ua_store::{Db, WriteTx}`,
+       `ua_tools::{Hub, ToolCtx, Registry}`, and `ua_server::AppState`, when
+       the type is written with such a path, or is imported by a `use` that
+       resolves to one (`crate::`, `self::`, `super::`, and module-relative
+       paths are resolved from the file's module), or appears in the file
+       that defines it;
+     - `bool` and numeric primitives (a clamped `LIMIT {n}`).
+
+     A generic parameter named like a handle (`Db: AsRef<str>`), a same-named
+     local `struct`/`type`, a glob-imported name, and a look-alike from
+     another path are all traced. So is a parameter of every other type, which
+     makes "any type" literal apart from these two exclusions. Local type
+     names are collected file-wide, so a same-named type anywhere in the file
+     (even in a nested `mod`) disables the exclusion for the whole file, as
+     does a path through a local module (`mod rusqlite { .. }`): conservative,
+     an over-count and never a miss.
+
+     **Return summaries.** For each local fn the scanner records which
+     parameter reaches which returned value (tuple slot or struct field) or
+     `&mut` parameter, and uses that instead of "any tainted argument taints
+     the result". The keys are:
+     - `Type::method` (and `Type::f` for an associated fn) for an inherent
+       `impl T`, where `Type` is the type's last path segment. A method
+       summary is used only when the receiver's type is known: a parameter's
+       declared type, a local's annotated or inferred type, `self`, or a chain
+       of known constructors and methods.
+     - `<T as Trait>::method` for a trait-impl method and `<_ as Trait>::method`
+       for a trait's default method. No receiver lookup produces either key,
+       so neither ever vouches for a method call: an inherent `String::as_str`
+       wins at runtime over `impl Lit for String { fn as_str }`, and an impl
+       may override a default that another default calls as `self.m()`.
+     - The bare name for a free fn. Each file's fns form a layer over the
+       crate-wide pre-pass, and a key the file defines replaces the crate
+       summary. A key that a fn nested in an inline `mod` or a block shares
+       with any other definition (top level or crate-wide) is unknown in that
+       file, since the call resolves by scope.
+     - The crate-wide pre-pass holds only non-private callables; same-named
+       ones in different modules share a key and are merged (a parameter that
+       reaches the result in either counts).
+
+     A local's type is unknown (so no summary applies and any tainted input
+     taints the result) when it is rebound by a pattern (`if let`,
+     `while let`, `let`-`else`, a destructuring `let`, a `match` arm, a `for`
+     pattern, a closure parameter) or bound to conflicting types anywhere in
+     the fn; bindings inside macro arguments are not seen. `clamp` and `min`
+     never clear taint on a receiver whose type is known text (`str`,
+     `String`, `Cow`) or generic. On any other receiver they clear it only
+     with numeric bounds: a literal or cast, a local whose known type is
+     numeric, a path whose first segment is spelled like a numeric primitive
+     (`i64::MAX`), or a `const`/`static` whose declared type is spelled like
+     one, in the file itself or at the module path a `use` names. A name the
+     file declares as non-numeric is never numeric, and a glob import never
+     makes one.
+
+     **Known limits of these rules, covered by the floor** (the old lexer
+     counts each, so the union does; each has a self-test):
+     - F2: a private fn of a parent module, called from a child file, is not
+       in the crate-wide pre-pass, so the call can take an unrelated
+       crate-visible fn's summary (and likewise a private type's methods).
+     - F3: primitive names are matched by spelling, so a local
+       `mod i128 { const LIM: &str }` or `type usize = &str` can pass as
+       numeric on a receiver of unknown type.
+     - F4: a binding inside macro arguments (`vec![|lo| ..]`) keeps the outer
+       type on a receiver of unknown type.
+
+     F1 (a nested-scope call taking a top-level summary) and F5 (a trait
+     default vouching for `self.m()`) are fixed as described above; the
+     text-receiver rule closes F3 and F4 for every string-typed receiver.
+
+     **`&mut` out-parameters.** A local callee's summary says which
+     parameters it writes into which `&mut` parameter; an unknown callee is
+     assumed to write any tainted input (including another `&mut` argument,
+     as in `mem::swap`) into every `&mut` argument. A `&mut` parameter passed
+     on by value, and a `let r = &mut s` alias, count as `&mut` arguments.
+     The rule follows data, not control flow. A parameter that only selects
+     between SQL literals, or is only bound as a parameter value, does not
+     make a helper. Struct fields and tuple slots are tracked separately, so
+     `for (col, v) in fields` that puts `col` in the text and binds `v` is a
+     helper for its column slot only. A caller that passes a parameter only as
+     a bound value (`fields.push(("name", v))`) is not one. SQL calls, helper
+     calls, and returns are checked where they occur, so a call inside a
+     `for` loop or an `if let` sees the bindings in scope at that point.
+     Representative shapes in today's tree (illustrations only, not a
+     hand-maintained list) include:
      - direct SQL wrappers (`platform.rs:613` `org_row`,
        `continuity/queue.rs:352` `task_rows`),
      - `stmt` parameters passed into `execute_batch` (`idempotency.rs:132`
        `run`, `skill_registry.rs:321` `step`),
      - `filter`/`table` fragments interpolated into SQL
-       (`dispatch/mod.rs:228` `runs_where`, `export.rs:636` `for_each_row`), and
+       (`dispatch/mod.rs:228` `runs_where`, `export.rs:636` `for_each_row`),
+     - struct parameters whose fields are SQL text or identifiers
+       (`ua-memory` `note.rs` `fetch_many` with `filter.sql`, `ua-import`
+       `copy_table` with `map.source`/`plan.cols`, `dispatch/mod.rs`
+       `transition` with the column names in `edge.sets`), and
      - SQL-taking closures (`agents.rs:918` `count_by`).
+   - **`macro_rules!` wrappers:** any `macro_rules!` whose body makes a
+     counted SQL call (found by parsing each arm with `syn` after substituting
+     its `$metavariables`) is a SQL-taking helper, and every invocation counts
+     once in the invoking file. As in the old lexer, what a macro body
+     contains also counts once at the definition: its SQL calls, its helper
+     calls, and the fns and closures it defines, which are callables like any
+     other (so a macro generating a SQL-taking `fn` makes that fn a helper, or
+     in `ua-store` a public SQL fn whether or not the macro is exported). A
+     crate-local macro is in scope for its whole crate. In `ua-store`, a
+     `#[macro_export]` macro is a public SQL helper (see below) and its
+     invocations anywhere outside `ua-store` count. A macro whose body calls an
+     in-scope SQL-taking helper or helper macro (`task_rows($c, $s, [])`) is
+     promoted to a helper as well, to a fixed point. A macro whose body builds a
+     `Procedure { .. }` literal is a forbidden local constructor (check 3).
    - **Scanner-generated frozen inventory:** step (b)'s scanner **generates**
      the complete inventory of existing SQL-taking helpers outside `ua-store`
      keyed by `(crate, relative_path, name)` and commits it as the frozen
      baseline. Any helper not in that baseline fails the test (and removing a
      helper requires dropping it from the baseline). No public SQL-taking
-     function is allowed in `ua-store` outside `schema.rs`.
+     function, public trait method, or `#[macro_export]` macro is allowed in
+     `ua-store` outside `schema.rs`, with one frozen exception
+     (`FROZEN_UA_STORE_PUB_SQL_FNS`): `ua_store::ledger::query_filtered`, whose
+     `predicate: &'static str` is a code-defined WHERE expression (its one
+     caller outside `ua-store` is `ua-tools` `events.rs`, passing the
+     `VISIBLE_EVENT` constant). Each call to it outside `ua-store` counts as a
+     SQL call, and no second such function may be added.
    - **Caller counting:** every call site to a frozen helper counts as a SQL
      call in its caller's own per-file baseline (for example `merged.rs:185`
      calling `task_rows`, and each `org_row(...)` call in `platform.rs`), so
      adding a caller through an existing wrapper raises that file's count
-     immediately.
+     immediately. A free fn the calling file declares with the same name
+     shadows an imported helper only in the scope that declares it: the
+     file's top level, a block, or an inline `mod` (whose own fns shadow only
+     calls inside it).
+     A renamed import (`use .. task_rows as tr`) counts under its local name.
+   - **Known limits** (neither the old lexer nor this scanner follows them):
+     - Helper detection follows calls to helpers defined in the same file. A
+       function that passes caller text to a helper in another file is not
+       itself flagged as a helper; its call to that helper still counts in
+       its own file.
+     - String building through a closure that captures the buffer
+       (`let mut f = |x| s.push_str(x); f(t)`), or through a user macro whose
+       body mutates an argument (`app!(s, t)` expanding to `s.push_str(t)`).
+     - A `macro_rules!` defined where a helper is not in scope but invoked
+       where it is (macro bodies resolve at the call site); it is promoted
+       only when the helper is visible from the defining file.
+     - `ToolCtx` (and its `caller` identity) is a runtime handle and is not
+       traced, though `caller` fields are caller-supplied identity text.
 3. **Ratcheted `procedure_def` count outside `ua-store`.** Counts every
    `Procedure {` literal outside `ua-store` against a per-file
    allowlist/baseline, and forbids local `Procedure`-returning constructor
    functions (`fn` / `const fn` returning `Procedure`) outside `ua-store` so
    multiple procedures cannot hide behind one local constructor (calls to
-   `ua_store::org::tenant_part(` remain allowed).
+   `ua_store::org::tenant_part(` remain allowed). Literals inside any macro's
+   tokens (`vec![..]`, `thread_local!`, item macros, `macro_rules!` bodies)
+   are counted by the old lexer's token rule, constructors are found in a
+   macro's parsed pieces and in `macro_rules!` arm bodies, and the floor's
+   verbatim counts are unioned in.
 
 ### Granularity and drift rule
 
@@ -405,10 +593,55 @@ a genuine non-SQL receiver ever enters the workspace) and enforces three checks:
     interpolated via `format!`, a SQL-taking closure, a `Connection` trait
     method, and a `pub fn` in `ua-store` — plus counting of calls through a
     frozen helper wrapper,
-  - detection of a new `Procedure {` literal and a local `const fn -> Procedure`
-    constructor outside `ua-store` (while allowing `tenant_part(` calls), and
-  - non-counting of comments, inline `#[cfg(test)]` items, and out-of-line
-    `#[cfg(test)] mod ...;` / `#[cfg(test)] #[path = "..."] mod ...;` files.
+  - detection of a new `Procedure {` literal, a local `const fn -> Procedure`
+    constructor, and a `Procedure`-building `macro_rules!` outside `ua-store`
+    (while allowing `tenant_part(` calls),
+  - non-counting of comments, inline `#[cfg(test)]` items, inner
+    `#![cfg(test)]` files and inline modules, and out-of-line
+    `#[cfg(test)] mod ...;` / `#[cfg(test)] #[path = "..."] mod ...;` files,
+  - `macro_rules!` wrappers inside and outside `ua-store` (every invocation
+    counts, including a fixed-SQL body and callers of a `#[macro_export]`ed
+    `ua-store` macro),
+  - any-type parameters: newtype, `impl Display`, generic, struct field,
+    struct-literal laundering (field and whole use), SQL text in a later
+    tuple slot, and a SQL call inside a loop over a tuple parameter, with
+    bound-only, numeric, and bound-slot callers as controls,
+  - fn pointers to any `Type::sql_method` path (alias, uncalled alias, bare
+    reference) and to a helper, but not a called path with a non-SQL arity,
+  - qualified-self UFCS calls and a UFCS-form helper's SQL argument,
+  - a nested `fn` that shadows an imported helper only in its own scope,
+  - a `macro_rules!` wrapping a helper (and one wrapping that macro),
+  - runtime-handle exclusion by resolved type (generic, local struct, `type`
+    alias, and returned look-alike are traced; real handles are not),
+  - method summaries that need the receiver type (`String::as_str` next to
+    a local `as_str`, or next to `impl Trait for String { fn as_str }`), and
+    `clamp`/`min` on text,
+  - numeric consts resolved per file (a same-named numeric const elsewhere
+    does not count), pattern-rebound locals losing their type, and a nested
+    fn not shadowing an imported fn's return summary,
+  - `&mut` out-parameters through an unknown callee, a forwarded `&mut`
+    parameter, a `let r = &mut s` alias, `mem::swap`, and `clone_from`,
+  - a local `mod rusqlite` and a nested same-named type not taken for the
+    real handles, and a renamed helper import,
+  - a nested-scope call never using an outer fn's or method's summary (F1),
+    a trait default never vouching for `self.m()` (F5), `clamp`/`min` on a
+    text or generic receiver staying tainted (F3, F4), and bounds rebound by
+    a match arm, a closure parameter or a destructuring `let`,
+  - the floor: the union counts an old-lexer-only site and helper once (F2),
+    and the coverage check names them,
+  - string building through `+=`, `extend`, `insert_str` and a `&mut`
+    out-parameter, and an inline struct literal passed to a helper or into
+    a SQL argument,
+  - `cfg(any(test, ..))` and `cfg(not(test))` code counted, and
+  - a top-level `<` inside call arguments.
+
+  Each of these tests fails when its fix is reverted (mutation checked for
+  #2833 and its review).
+- **Reviewing a count.** `cargo test -p ua-store --test sql_guard
+  print_generated_baselines -- --ignored --nocapture` regenerates every
+  baseline, and with `SQL_GUARD_SITES=1` it also lists each counted site as
+  `crate/path:line` with what was counted (direct call, helper call, fn
+  pointer).
 
 ### Relationship to the `rusqlite` authorizer hook (`docs/memory.md`)
 
