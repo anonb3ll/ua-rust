@@ -1370,6 +1370,19 @@ pub fn verify_bundle_dir_with_limits(
     // evidence/rows.jsonl is rebuilt from the unredacted events; any extra,
     // missing or altered row refuses.
     let timeline = PolicyTimeline::build(&events, &policy_revisions);
+    // "No policy was in force" is the verifier's finding only when the bundle
+    // holds every config event that could have been in force: it starts at
+    // genesis and carries no unhashed legacy prefix. Otherwise it is the
+    // hub's word.
+    let policy_absence_provable = verdict.unhashed_legacy_prefix.count == 0
+        && match manifest.class {
+            CheckpointClass::Hub => events.first().and_then(|e| e.seq) == Some(1),
+            CheckpointClass::Org => cp_file
+                .checkpoint
+                .global_from_hash
+                .as_deref()
+                .is_some_and(|h| h.eq_ignore_ascii_case(GENESIS_HASH)),
+        };
     if verify_evidence_rows(&mut verdict, manifest.class, &events, &timeline, &evidence_rows).is_err() {
         return Ok(verdict);
     }
@@ -1408,6 +1421,7 @@ pub fn verify_bundle_dir_with_limits(
         &timeline,
         &artifacts,
         &withheld,
+        policy_absence_provable,
     )
     .is_err()
     {
@@ -1466,6 +1480,19 @@ fn verify_policy_revisions(
 ) -> Result<(), ()> {
     let mut seen: BTreeSet<(&str, i64)> = BTreeSet::new();
     for pol in policy_revisions {
+        if !super::is_strict_rfc3339(&pol.created_at) {
+            verdict.integrity =
+                ClaimReport::new(ClaimStatus::Refused, "policy revision time is not RFC 3339");
+            verdict.set_refuse(
+                "invalid_timestamp",
+                format!(
+                    "policy/revisions.json ({:?}, rev {}) created_at {:?} is not strict RFC 3339",
+                    pol.kind, pol.revision, pol.created_at
+                ),
+                Some(json!({ "kind": pol.kind, "revision": pol.revision })),
+            );
+            return Err(());
+        }
         if !seen.insert((pol.kind.as_str(), pol.revision)) {
             verdict.integrity = ClaimReport::new(
                 ClaimStatus::Refused,
@@ -1881,6 +1908,44 @@ fn verify_hub_chain(
     Ok(())
 }
 
+/// Whether a verified hub bundle's row in clear is another organization's
+/// ORG-EVENT-DEFAULT row, so an org bundle may stub it as `cross_org_events`:
+/// - its payload names another `org_id`;
+/// - an approval row with `null` labels and the neutral originator `system`
+///   (a default-organization approval row with labels set is its own, G09);
+/// - a deliverable row of a deliverable the hub bundle shows as another
+///   organization's;
+/// - a row of a family the hub writes through `ledger_text` with the neutral
+///   originator `system` for other organizations (tokens, tasks, sessions,
+///   session credentials). The originator is the hub's word.
+fn hub_row_is_foreign(
+    hub_row: &BundleLedgerEvent,
+    target_org: &str,
+    foreign_deliverables: &BTreeSet<i64>,
+) -> bool {
+    let Ok(p) = parse_strict_json(&hub_row.payload) else { return false };
+    if let Some(o) = p.get("org_id").and_then(Value::as_str) {
+        return o != target_org;
+    }
+    let system = hub_row.originator.as_deref().is_none_or(|o| o == "system");
+    let ch = hub_row.channel.as_str();
+    if ch.starts_with("agent.approval.") {
+        return system
+            && ["resolved_by", "requested_by"].iter().all(|k| p.get(*k).is_none_or(Value::is_null));
+    }
+    if ch.starts_with("agent.deliverable.") {
+        return p
+            .get("deliverable_id")
+            .and_then(Value::as_i64)
+            .is_some_and(|d| foreign_deliverables.contains(&d));
+    }
+    let emit_family = ch.starts_with("agent.token.")
+        || ch.starts_with("agent.task.")
+        || ch.starts_with("agent.session.")
+        || ch.starts_with("hub.session_credential.");
+    emit_family && system
+}
+
 fn verify_org_chain(
     verdict: &mut BundleVerdict,
     cp_file: &BundleCheckpointFile,
@@ -2203,6 +2268,16 @@ fn verify_org_chain(
         // assertion must hold: only a foreign ORG-EVENT-DEFAULT approval row
         // may be stubbed in a default-organization bundle and in clear in the
         // hub bundle.
+        // Deliverables the verified hub bundle shows belonging to another
+        // organization (payload `org_id` on their created/revised rows).
+        let foreign_deliverables: BTreeSet<i64> = hub_cc
+            .events
+            .iter()
+            .filter(|h| super::is_hash_verified(h) && h.channel.starts_with("agent.deliverable."))
+            .filter_map(|h| parse_strict_json(&h.payload).ok())
+            .filter(|p| p.get("org_id").and_then(Value::as_str).is_some_and(|o| o != target_org))
+            .filter_map(|p| p.get("deliverable_id").and_then(Value::as_i64))
+            .collect();
         let window: HashMap<String, &BundleLedgerEvent> = hub_cc.events[start_idx..end_exclusive]
             .iter()
             .filter_map(|h| h.entry_hash.as_deref().map(|x| (x.to_ascii_lowercase(), h)))
@@ -2215,15 +2290,9 @@ fn verify_org_chain(
             if hub_row.redacted {
                 continue;
             }
-            // Only another organization's ORG-EVENT-DEFAULT approval row may be
-            // a `cross_org_events` stub: the hub writes those with `null`
-            // labels and the neutral originator `system`. The default
-            // organization's own approval rows carry their labels.
-            let foreign_shape = hub_row.channel.starts_with("agent.approval.")
-                && hub_row.originator.as_deref().is_none_or(|o| o == "system")
-                && parse_strict_json(&hub_row.payload).is_ok_and(|p| {
-                    ["resolved_by", "requested_by"].iter().all(|k| p.get(*k).is_none_or(Value::is_null))
-                });
+            // Only another organization's ORG-EVENT-DEFAULT row may be a
+            // `cross_org_events` stub (`hub_row_is_foreign`).
+            let foreign_shape = hub_row_is_foreign(hub_row, target_org, &foreign_deliverables);
             // Any other stub is justified when the org-class egress rules
             // would stub the hub's row too (hub-only text such as a policy
             // diff is in clear only in the operator's hub bundle).
@@ -2307,7 +2376,7 @@ fn policy_ledger_bindings(
     policy_revisions: &[PolicyRevisionRecord],
 ) -> Result<BTreeSet<(String, i64)>, ()> {
     let mut bound = BTreeSet::new();
-    for ev in events.iter().filter(|e| !e.redacted && e.channel == CONFIG_REVISION_CHANNEL) {
+    for ev in events.iter().filter(|e| super::is_hash_verified(e) && e.channel == CONFIG_REVISION_CHANNEL) {
         let Ok(p) = parse_strict_json(&ev.payload) else { continue };
         let (Some(kind), Some(rev), Some(sha)) = (
             p.get("kind").and_then(Value::as_str),
@@ -2316,7 +2385,7 @@ fn policy_ledger_bindings(
         ) else {
             continue;
         };
-        if ua_core::time::parse_ts(&ev.created_at).is_none() {
+        if !super::is_strict_rfc3339(&ev.created_at) {
             verdict.integrity =
                 ClaimReport::new(ClaimStatus::Refused, "config revision event time is not RFC 3339");
             verdict.set_refuse(
@@ -2387,7 +2456,7 @@ fn refuse_receipt(
 }
 
 fn is_rfc3339(ts: &str) -> bool {
-    ua_core::time::parse_ts(ts.trim()).is_some()
+    super::is_strict_rfc3339(ts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2401,6 +2470,7 @@ fn verify_receipts_and_cross_links(
     timeline: &PolicyTimeline,
     artifacts: &[ArtifactIndexEntry],
     withheld: &WithheldReport,
+    policy_absence_provable: bool,
 ) -> Result<(), ()> {
     let history = ApprovalHistory::build(events);
     for (idx, p) in &history.payloads {
@@ -2430,6 +2500,9 @@ fn verify_receipts_and_cross_links(
     let mut matched_raw: BTreeSet<i64> = BTreeSet::new();
     let mut receipt_for_raw: HashMap<i64, &ApprovalReceipt> = HashMap::new();
     let mut resolver_asserted = 0usize;
+    // Receipts whose policy citation the bundle cannot prove: an unbound
+    // revision, or "none in force" outside a bundle that starts at genesis.
+    let mut policy_asserted = 0usize;
 
     // Check 7 & 8b: every receipt must resolve to an event and satisfy all bindings.
     for (&aid, receipt) in receipts {
@@ -2701,6 +2774,13 @@ fn verify_receipts_and_cross_links(
         // The policy in force when the decision was recorded, chosen by the
         // verifier from the hash-verified event time and config events.
         let in_force = timeline.in_force(&ev.created_at);
+        let citation_bound = match in_force {
+            None => policy_absence_provable,
+            Some((rev, bound)) => bound && bound_policies.contains(&("policy".to_string(), rev)),
+        };
+        if !citation_bound {
+            policy_asserted += 1;
+        }
         if receipt.policy_revision != in_force.map(|(rev, _)| rev) {
             return refuse_receipt(
                 verdict,
@@ -2817,8 +2897,10 @@ fn verify_receipts_and_cross_links(
             }
             let ev_time = &events[*idx].created_at;
             let in_force = timeline.in_force(ev_time);
-            let policy_bound = in_force
-                .is_none_or(|(rev, bound)| bound && bound_policies.contains(&("policy".to_string(), rev)));
+            let policy_bound = match in_force {
+                None => policy_absence_provable,
+                Some((rev, bound)) => bound && bound_policies.contains(&("policy".to_string(), rev)),
+            };
             let tool = p.get("tool").and_then(Value::as_str).unwrap_or("");
             if in_force
                 .and_then(|(rev, _)| {
@@ -2868,11 +2950,13 @@ fn verify_receipts_and_cross_links(
             receipts.len(),
             if resolver_asserted == 0 { ", resolver label" } else { "" }
         );
-        if resolver_asserted > 0 {
+        if resolver_asserted > 0 || policy_asserted > 0 {
             ClaimReport::new(
                 ClaimStatus::HubAsserted,
                 format!(
-                    "{base}, and {resolver_asserted} resolver label(s) the ledger does not record (ORG-EVENT-DEFAULT)"
+                    "{base}; also hub-asserted: {resolver_asserted} resolver label(s) the ledger does not record \
+                     (ORG-EVENT-DEFAULT) and {policy_asserted} policy citation(s) the bundle cannot prove (an \
+                     unbound revision, or no revision in force outside a bundle that starts at genesis)"
                 ),
             )
         } else {
@@ -2935,20 +3019,40 @@ fn verify_artifact_traces(
     let history = ApprovalHistory::build(events);
     // Deliverable revisions and releases recorded by hash-verified events,
     // indexed so every lookup is constant time.
-    let mut revised: HashMap<(String, i64), Vec<Value>> = HashMap::new();
-    for ev in events.iter().filter(|e| !e.redacted && e.channel == "agent.deliverable.revised") {
+    // Keyed by (identity, revision, deliverable id in hub bundles); each key
+    // holds the set of (size, task id) the events record, so a lookup is
+    // constant time however many rows share an identity.
+    type RevisedKey = (String, i64, Option<i64>);
+    type SizeTask = (Option<i64>, Option<i64>);
+    let mut revised: HashMap<RevisedKey, std::collections::HashSet<SizeTask>> = HashMap::new();
+    for ev in events.iter().filter(|e| super::is_hash_verified(e) && e.channel == "agent.deliverable.revised")
+    {
         let Ok(p) = parse_strict_json(&ev.payload) else { continue };
         if let (Some(rev), Some(identity)) =
             (p.get("rev_no").and_then(Value::as_i64), p.get("identity").and_then(Value::as_str))
         {
-            revised.entry((identity.to_ascii_lowercase(), rev)).or_default().push(p);
+            let did = if class == CheckpointClass::Hub {
+                p.get("deliverable_id").and_then(Value::as_i64)
+            } else {
+                None
+            };
+            let task =
+                if class == CheckpointClass::Hub { p.get("task_id").and_then(Value::as_i64) } else { None };
+            revised
+                .entry((identity.to_ascii_lowercase(), rev, did))
+                .or_default()
+                .insert((p.get("size_bytes").and_then(Value::as_i64), task));
         }
     }
     let all_releases = release_events(events);
-    let mut releases_by_sha: HashMap<String, Vec<&ReleaseEvent>> = HashMap::new();
+    // Releases keyed by (sha256, deliverable id in hub bundles), with the
+    // derived state memoized per key.
+    let mut releases_by_key: HashMap<(String, Option<i64>), Vec<&ReleaseEvent>> = HashMap::new();
     for e in &all_releases {
-        releases_by_sha.entry(e.sha256.clone()).or_default().push(e);
+        let did = if class == CheckpointClass::Hub { e.deliverable_id } else { None };
+        releases_by_key.entry((e.sha256.clone(), did)).or_default().push(e);
     }
+    let mut state_memo: HashMap<(String, Option<i64>), ReleaseState> = HashMap::new();
     // The raw approval id each receipt binds, through its resolved event.
     let by_hash: HashMap<String, usize> = events
         .iter()
@@ -3018,34 +3122,58 @@ fn verify_artifact_traces(
 
         let numeric_id = art.id.strip_prefix("deliverable:").and_then(|n| n.parse::<i64>().ok());
         let sha = art.sha256.to_ascii_lowercase();
-        let bound = revised.get(&(sha.clone(), art.revision)).is_some_and(|cands| {
-            cands.iter().any(|p| {
-                let size_ok = p.get("size_bytes").and_then(Value::as_i64).is_none_or(|s| s == art.size);
-                let ids_ok = class == CheckpointClass::Org
-                    || (p.get("deliverable_id").and_then(Value::as_i64) == numeric_id
-                        && p.get("task_id").and_then(Value::as_i64) == Some(art.task_id));
-                size_ok && ids_ok
-            })
-        });
+        let did = if class == CheckpointClass::Hub { numeric_id } else { None };
+        let task = if class == CheckpointClass::Hub { Some(art.task_id) } else { None };
+        let bound = revised
+            .get(&(sha.clone(), art.revision, did))
+            .is_some_and(|cands| cands.contains(&(Some(art.size), task)) || cands.contains(&(None, task)));
         if !bound {
             unbound += 1;
         }
 
         // Release state from the hash-verified release and approval events.
-        let matching: Vec<&ReleaseEvent> = releases_by_sha
-            .get(&sha)
-            .map(|v| {
-                v.iter()
-                    .copied()
-                    .filter(|e| {
-                        class == CheckpointClass::Org
-                            || e.deliverable_id.is_none()
-                            || e.deliverable_id == numeric_id
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let state = release_state(&matching, &history);
+        let key = (sha.clone(), did);
+        let state = *state_memo.entry(key.clone()).or_insert_with(|| {
+            let matching: Vec<&ReleaseEvent> = releases_by_key.get(&key).cloned().unwrap_or_default();
+            release_state(&matching, &history)
+        });
+
+        // The reported status must be exactly the one the hash-verified rows
+        // give, in both directions.
+        let expected_ok = match state {
+            // Released under raw approval `raw`: the artifact must say so and
+            // cite the receipt bound to that approval's resolution.
+            ReleaseState::Released(raw) => {
+                art.release_status == RELEASE_RELEASED
+                    && art.approval_id.and_then(|a| receipt_raw.get(&a)) == Some(&raw)
+            }
+            ReleaseState::Revoked => art.release_status == RELEASE_REVOKED,
+            ReleaseState::ApprovalNotInBundle => {
+                art.release_status == RELEASE_NOT_IN_BUNDLE
+                    || (org_without_approvals && art.release_status == RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE)
+            }
+            ReleaseState::NoEvent => matches!(
+                art.release_status.as_str(),
+                RELEASE_UNRELEASED | RELEASE_NOT_IN_BUNDLE | RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE
+            ),
+        };
+        if !expected_ok {
+            let reason = match state {
+                ReleaseState::Released(_) if art.release_status != RELEASE_RELEASED => "release_hidden",
+                _ if art.release_status == RELEASE_RELEASED => "release_not_bound",
+                _ => "release_status_mismatch",
+            };
+            return refuse_trace(
+                verdict,
+                art,
+                reason,
+                "release_status",
+                format!(
+                    "reports {:?}, but the bundle's hash-verified release and approval events give {state:?}",
+                    art.release_status
+                ),
+            );
+        }
 
         match art.release_status.as_str() {
             RELEASE_UNRELEASED
@@ -3069,28 +3197,6 @@ fn verify_artifact_traces(
                         "release_status",
                         "not_provable_in_org_bundle is valid only in a non-default organization's org bundle"
                             .into(),
-                    );
-                }
-                if let ReleaseState::Released(_) = state {
-                    return refuse_trace(
-                        verdict,
-                        art,
-                        "release_hidden",
-                        "release_status",
-                        format!(
-                            "reports {:?}, but the bundle's hash-verified agent.deliverable.released and approval \
-                             events show it released",
-                            art.release_status
-                        ),
-                    );
-                }
-                if art.release_status == RELEASE_REVOKED && state != ReleaseState::Revoked {
-                    return refuse_trace(
-                        verdict,
-                        art,
-                        "broken_artifact_trace",
-                        "release_status",
-                        "release_revoked without a cancelled release or a denied or revoked approval in the bundle".into(),
                     );
                 }
                 continue;
@@ -3147,19 +3253,6 @@ fn verify_artifact_traces(
                 "broken_artifact_trace",
                 "approval_id",
                 format!("approvals/{aid}.json does not cover sha256 {}", art.sha256),
-            );
-        }
-        let release_ok = matches!(state, ReleaseState::Released(raw) if receipt_raw.get(&aid) == Some(&raw));
-        if !release_ok || receipt.decision != "approved" {
-            return refuse_trace(
-                verdict,
-                art,
-                "release_not_bound",
-                "release_status",
-                format!(
-                    "reports released, but the bundle holds no hash-verified agent.deliverable.released event for it \
-                     under approval {aid} whose latest resolution approves it (release state: {state:?})"
-                ),
             );
         }
     }

@@ -105,11 +105,17 @@ use FieldType::{
     Bool, Enum, FreeText, Hex, HubOnlyText, Id, IdArray, Int, IntArray, Label, LabelArray, Timestamp,
 };
 
+/// The revocation reason codes the hub writes on token and OAuth session
+/// revocations (`governance/lifecycle.rs`, `ua-cli/src/ops/init.rs`,
+/// `tokens.rs`): hub-chosen codes, not free text.
+const REVOKE_REASONS: &[&str] =
+    &["agent_retired", "agent_forgotten", "ua_init_failed", "operator_revoke", "refresh_reuse"];
+
 const DELIVERABLE_RELEASE_FIELDS: &[(&str, FieldType)] = &[
     ("task_id", Int),
     ("deliverable_id", Int),
     ("revision_id", Int),
-    ("sha256", Label),
+    ("sha256", Hex),
     ("size_bytes", Int),
     ("approval_id", Int),
     ("approver", Label),
@@ -183,7 +189,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("revision_id", Int),
             ("rev_no", Int),
             ("kind", Label),
-            ("identity", Label),
+            ("identity", Hex),
             ("repo", Label),
             ("size_bytes", Int),
         ],
@@ -193,7 +199,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     export("agent.deliverable.release_cancelled", DELIVERABLE_RELEASE_FIELDS),
     export(
         "agent.deliverable.tampered",
-        &[("task_id", Int), ("deliverable_id", Int), ("revision_id", Int), ("sha256", Label)],
+        &[("task_id", Int), ("deliverable_id", Int), ("revision_id", Int), ("sha256", Hex)],
     ),
     // Agent tokens and OAuth sessions (`ua-tools/src/families/tokens.rs`,
     // `governance/lifecycle.rs`, `ua-server/src/oauth`).
@@ -201,7 +207,12 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     export("agent.token.rotated", &[("agent", Label), ("previous_token_id", Int), ("new_token_id", Int)]),
     export(
         "agent.token.revoked",
-        &[("agent", Label), ("token_ids", IntArray), ("reason", FreeText), ("revoked_at", Timestamp)],
+        &[
+            ("agent", Label),
+            ("token_ids", IntArray),
+            ("reason", Enum(REVOKE_REASONS)),
+            ("revoked_at", Timestamp),
+        ],
     ),
     export(
         "agent.oauth.sessions_revoked",
@@ -209,7 +220,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("identity", Label),
             ("revoked_sessions", Int),
             ("revoked_tokens", Int),
-            ("reason", FreeText),
+            ("reason", Enum(REVOKE_REASONS)),
             ("session_id", Id),
             ("sessions", Int),
         ],
@@ -246,6 +257,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("op", Label),
             ("name", Label),
             ("spec_sha256", Hex),
+            ("review_expires_at", Timestamp),
             ("approval_id", Int),
             ("orphaned_secrets", LabelArray),
         ],
@@ -256,7 +268,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
         &[("task_id", Int), ("title", FreeText), ("priority", Int), ("parent_id", Int)],
     ),
     export("agent.task.completed", &[("task_id", Int)]),
-    export("agent.session.reaped", &[("session_ids", IntArray), ("count", Int)]),
+    export("agent.session.reaped", &[("session_ids", IdArray), ("count", Int)]),
     // Evidence key store and checkpoints (`ua-store/src/evidence.rs`).
     export("evidence.key.added", &[("key_id", Label), ("algorithm", Label)]),
     export("evidence.key.retired", &[("key_id", Label), ("retired_at", Timestamp)]),
@@ -307,6 +319,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     stub_family("agent.vault"),
     stub_family("agent.wake"),
     stub_family("agent.workflow"),
+    stub_family("agent.work_proposal"),
     stub_family("agent.zulip"),
     stub_family("evidence"),
     stub_family("github.credential"),
@@ -387,7 +400,7 @@ pub fn check_field(ty: FieldType, v: &Value, class: CheckpointClass) -> FieldChe
         Hex => ok(v
             .as_str()
             .is_some_and(|s| !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_hexdigit()))),
-        Timestamp => ok(v.as_str().is_some_and(|s| s.len() <= 64 && ua_core::time::parse_ts(s).is_some())),
+        Timestamp => ok(v.as_str().is_some_and(super::is_strict_rfc3339)),
         Label => ok(v.as_str().is_some_and(is_safe_label)),
         IntArray => {
             ok(v.as_array().is_some_and(|a| a.len() <= 4096 && a.iter().all(|x| x.as_i64().is_some())))
@@ -507,5 +520,46 @@ mod tests {
         let rev = json!({"kind":"policy","revision":1,"document_sha256":"ab","diff":"+ rule"});
         assert_eq!(schema_stub_class("agent.config.revision", &rev, HUB), None);
         assert_eq!(schema_stub_class("agent.config.revision", &rev, ORG), Some(CLASS_FREE_TEXT_PAYLOAD));
+    }
+
+    /// r171h nit 5 and the round-4 typing nits: strict RFC 3339 only, hub
+    /// reason codes as enums, digests as hex, MCP review expiry listed.
+    #[test]
+    fn timestamps_are_strict_and_hub_codes_are_typed() {
+        for ts in ["2026-11-20T00:00:00Z", "2026-11-20T00:00:00+00:00", "2026-11-20T00:00:00.123456789Z"] {
+            assert!(super::super::is_strict_rfc3339(ts), "{ts}");
+        }
+        for ts in [
+            "2026-11-20T00:00:00Z[Acme/Merger-Nightingale]",
+            "2026-11-20T00:00:00Z[x]",
+            "2026-11-20T00:00:00Z[u-ca=gregory][x-acme=nightingale]",
+            "2026-11-20T00:00:00+00:00[America/New_York]",
+            "2026-11-20 00:00:00Z",
+            "2026-11-20T00:00:00.1234567890Z",
+            "2026-11-20T00:00:00",
+        ] {
+            assert!(!super::super::is_strict_rfc3339(ts), "{ts}");
+            assert_eq!(
+                schema_stub_class("evidence.key.retired", &json!({"key_id":"k","retired_at":ts}), HUB),
+                Some(CLASS_UNLISTED_PAYLOAD),
+                "{ts}"
+            );
+        }
+        let revoked = json!({"agent":"builder-1","token_ids":[1],"reason":"agent_retired","revoked_at":"2026-11-20T00:00:00+00:00"});
+        assert_eq!(schema_stub_class("agent.token.revoked", &revoked, HUB), None);
+        let other = json!({"agent":"builder-1","token_ids":[1],"reason":"because","revoked_at":"2026-11-20T00:00:00+00:00"});
+        assert_eq!(schema_stub_class("agent.token.revoked", &other, HUB), Some(CLASS_UNLISTED_PAYLOAD));
+        let oauth = json!({"identity":"op","revoked_sessions":1,"revoked_tokens":2,"reason":"agent_retired"});
+        assert_eq!(schema_stub_class("agent.oauth.sessions_revoked", &oauth, HUB), None);
+        let mcp = json!({"op":"registered","name":"srv","spec_sha256":"ab","review_expires_at":"2026-12-20T00:00:00+00:00","approval_id":3});
+        assert_eq!(schema_stub_class("agent.mcp_server", &mcp, HUB), None);
+        let released =
+            json!({"task_id":1,"deliverable_id":1,"revision_id":1,"sha256":"not-hex-AKIA","approval_id":1});
+        assert_eq!(
+            schema_stub_class("agent.deliverable.released", &released, HUB),
+            Some(CLASS_UNLISTED_PAYLOAD)
+        );
+        let reaped = json!({"session_ids":["s-1","s-2"],"count":2});
+        assert_eq!(schema_stub_class("agent.session.reaped", &reaped, HUB), None);
     }
 }

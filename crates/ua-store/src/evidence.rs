@@ -207,6 +207,27 @@ BEGIN SELECT RAISE(ABORT, 'evidence_key rows are immutable'); END;
 ",
 };
 
+/// Closes the `rowid` path that `evidence_key_store.v3.no_replace` leaves
+/// open. Both tables are rowid tables, so an `INSERT OR REPLACE` that names an
+/// existing `rowid` with a new key passes the v3 key check, deletes the old row
+/// by rowid (no `DELETE` trigger fires), and frees its key for a forged
+/// re-insert. These `BEFORE INSERT` triggers refuse an explicit `rowid` that
+/// already exists. Triggers rather than `WITHOUT ROWID`, which would mean
+/// rebuilding both tables.
+pub const NO_ROWID_REPLACE_PART: SchemaPart = SchemaPart {
+    name: "evidence_key_store.v4.no_rowid_replace",
+    sql: "
+CREATE TRIGGER IF NOT EXISTS evidence_checkpoint_no_rowid_replace
+BEFORE INSERT ON evidence_checkpoint
+WHEN EXISTS (SELECT 1 FROM evidence_checkpoint WHERE rowid = NEW.rowid)
+BEGIN SELECT RAISE(ABORT, 'evidence_checkpoint rows are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS evidence_key_no_rowid_replace
+BEFORE INSERT ON evidence_key
+WHEN EXISTS (SELECT 1 FROM evidence_key WHERE rowid = NEW.rowid)
+BEGIN SELECT RAISE(ABORT, 'evidence_key rows are immutable'); END;
+",
+};
+
 /// The only signing algorithm this build accepts.
 pub const ALGORITHM_ED25519: &str = "ed25519";
 

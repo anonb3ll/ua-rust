@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension};
-use serde_json::{Value, json};
+use serde_json::Value;
 use ua_core::{DEFAULT_ORG, UaError, UaResult};
 
 use crate::evidence::{
@@ -18,16 +18,15 @@ use crate::evidence::{
 };
 use crate::ledger::GENESIS_HASH;
 
-use super::canonical::{
-    empty_org_chain_hash, org_chain_fold, sha256_hex, to_canonical_bytes, to_canonical_string,
-};
+use super::canonical::{empty_org_chain_hash, org_chain_fold, sha256_hex, to_canonical_bytes};
 use super::egress::{
     CLASS_CROSS_ORG_EVENTS, CLASS_SCANNER_WITHHELD, EgressFilter, LedgerEgressAction, find_forbidden_in_text,
-    find_forbidden_in_value, parse_strict_json,
+    find_forbidden_in_value, ledger_row_stub_class, parse_strict_json,
 };
 use super::export_schema::is_safe_label;
 use super::snapshot::{
-    ExportSnapshot, column_exists, in_time_window, snapshot_capture, snapshot_load, table_exists,
+    ExportSnapshot, SnapshotApprovalFacts, column_exists, in_time_window, request_digest, snapshot_capture,
+    snapshot_load, table_exists,
 };
 use super::{
     ARTIFACT_CONTENT_HASH_ONLY, ApprovalHistory, ApprovalReceipt, ArtifactIndexEntry, BUNDLE_FORMAT,
@@ -224,13 +223,6 @@ pub fn export_bundle(
 
     // 1. Collect ledger rows covered by the checkpoint. Restricted channels and
     //    cross-org ORG-EVENT-DEFAULT rows in org exports become hash-only stubs.
-    let ledger_data =
-        collect_ledger_events(conn, &checkpoint, opts.from_seq, opts.from_org_seq, &mut filter)?;
-
-    // Withheld table counts and `org` ordinals come from the checkpoint's
-    // frozen export snapshot (captured live when none was stored), so a
-    // re-export after deletes stays byte-identical. Counts are scoped to the
-    // bundle window and, for `org` bundles, to the organization.
     let snapshot = match snapshot_load(conn, &opts.checkpoint_id)? {
         Some(s) if s.is_for(&checkpoint) => s,
         Some(_) => {
@@ -242,6 +234,13 @@ pub fn export_bundle(
         }
         None => snapshot_capture(conn, &checkpoint)?,
     };
+    let ledger_data =
+        collect_ledger_events(conn, &checkpoint, opts.from_seq, opts.from_org_seq, &snapshot, &mut filter)?;
+
+    // Withheld table counts and `org` ordinals come from the checkpoint's
+    // frozen export snapshot (captured live when none was stored), so a
+    // re-export after deletes stays byte-identical. Counts are scoped to the
+    // bundle window and, for `org` bundles, to the organization.
     for (class, n) in snapshot.withheld_in_window(
         ledger_data.start_excl_ts.as_deref(),
         &ledger_data.cutoff_ts,
@@ -556,38 +555,48 @@ impl<'a> IdMapper<'a> {
     }
 }
 
-/// Detect whether an `agent.approval.*` event in the `default` ledger actually
-/// belongs to another organization (written to `default` under
-/// `ORG-EVENT-DEFAULT`).
-fn is_foreign_org_approval_event(
-    conn: &Connection,
-    has_approvals: bool,
-    has_approvals_org: bool,
-    target_org: &str,
-    channel: &str,
-    payload: &str,
-    originator: Option<&str>,
-) -> UaResult<bool> {
-    if !channel.starts_with("agent.approval.") {
-        return Ok(false);
+/// Whether the default organization owns an allow-listed default-ledger row.
+/// A row names its owner by payload `org_id`; otherwise by its approval,
+/// deliverable, task, token, credential or session ids, matched against the
+/// default organization's ids frozen in the checkpoint's snapshot. Hub-level
+/// configuration (policy revisions, the MCP registry, OAuth, the evidence key
+/// store) belongs to the default organization. Anything else is not provably
+/// the default organization's.
+fn default_org_owns(snap: &ExportSnapshot, channel: &str, payload: &str) -> bool {
+    let Ok(p) = parse_strict_json(payload) else { return false };
+    if let Some(o) = p.get("org_id") {
+        return o.as_str() == Some(DEFAULT_ORG);
     }
-    let Ok(parsed) = parse_strict_json(payload) else {
-        return Ok(false);
+    let int = |k: &str| p.get(k).and_then(Value::as_i64);
+    let has = |ids: &[i64], v: Option<i64>| v.is_some_and(|x| ids.binary_search(&x).is_ok());
+    let all_text = |table: &str, k: &str| {
+        p.get(k).and_then(Value::as_array).is_some_and(|a| {
+            !a.is_empty()
+                && a.iter().all(|x| {
+                    let id = x.as_str().map(str::to_string).or_else(|| x.as_i64().map(|n| n.to_string()));
+                    id.is_some_and(|id| snap.owns(table, &id))
+                })
+        })
     };
-    if has_approvals
-        && has_approvals_org
-        && let Some(aid) = parsed.get("approval_id").and_then(Value::as_i64)
-        && let Some(row_org) = conn
-            .query_row("SELECT org_id FROM approvals WHERE id = ?1", [aid], |r| r.get::<_, String>(0))
-            .optional()?
-    {
-        return Ok(row_org != target_org);
+    let text = |table: &str, k: &str| {
+        let id = p
+            .get(k)
+            .and_then(|x| x.as_str().map(str::to_string).or_else(|| x.as_i64().map(|n| n.to_string())));
+        id.is_some_and(|id| snap.owns(table, &id))
+    };
+    match channel {
+        c if c.starts_with("agent.approval.") => has(&snap.approval_ids, int("approval_id")),
+        c if c.starts_with("agent.deliverable.") => has(&snap.deliverable_ids, int("deliverable_id")),
+        c if c.starts_with("agent.task.") => has(&snap.task_ids, int("task_id")),
+        "agent.token.issued" => text("agent_tokens", "token_id"),
+        "agent.token.rotated" => text("agent_tokens", "new_token_id"),
+        "agent.token.revoked" => all_text("agent_tokens", "token_ids"),
+        c if c.starts_with("hub.session_credential.") => text("session_credentials", "credential_id"),
+        "agent.session.reaped" => all_text("agent_sessions", "session_ids"),
+        "agent.config.revision" | "agent.mcp_server" => true,
+        c if c.starts_with("evidence.") || c.starts_with("agent.oauth.") => true,
+        _ => false,
     }
-    // Fallback when approvals row is unavailable: ORG-EVENT-DEFAULT emits
-    // resolved_by: null and originator: "system" for non-default org approvals.
-    Ok(channel == "agent.approval.resolved"
-        && parsed.get("resolved_by").is_some_and(Value::is_null)
-        && originator == Some("system"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -627,6 +636,7 @@ fn collect_ledger_events(
     checkpoint: &Checkpoint,
     from_seq: Option<i64>,
     from_org_seq: Option<i64>,
+    snapshot: &ExportSnapshot,
     filter: &mut EgressFilter,
 ) -> UaResult<CollectedLedger> {
     let has_org: bool = conn
@@ -805,9 +815,6 @@ fn collect_ledger_events(
             }
             let cutoff_ts = head_row_ts.unwrap_or_else(|| window.end.clone());
 
-            let has_approvals = table_exists(conn, "approvals")?;
-            let has_approvals_org = has_approvals && column_exists(conn, "approvals", "org_id")?;
-
             let mut out = Vec::new();
             let mut redacted_events = 0u64;
             let mut redacted_ulids = BTreeSet::new();
@@ -838,41 +845,23 @@ fn collect_ledger_events(
                 {
                     continue;
                 }
-                // Under ORG-EVENT-DEFAULT, other organizations' approval events
-                // sit in the `default` ledger. Redact them to hash-only stubs
-                // so default-org bundles neither leak foreign activity nor fail
-                // receipt cross-links.
-                if is_foreign_org_approval_event(
-                    conn,
-                    has_approvals,
-                    has_approvals_org,
-                    target_org,
-                    &channel,
-                    &payload,
-                    orig.as_deref(),
-                )? {
+                // Under ORG-EVENT-DEFAULT, the hub writes most events of every
+                // organization to the default ledger. In a default-organization
+                // bundle, any row the allow-list would export but whose owner is
+                // not the default organization (by payload `org_id`, or by the
+                // frozen snapshot's ids for its approval, deliverable, task,
+                // token, credential or session) is a `cross_org_events` stub. A
+                // row whose owner cannot be determined is stubbed too.
+                let envelope = [orig.as_deref(), ep.as_deref(), cp.as_deref(), dedupe.as_deref()];
+                let foreign = target_org == DEFAULT_ORG
+                    && ledger_row_stub_class(checkpoint.class, &channel, &payload, &envelope).is_none()
+                    && !default_org_owns(snapshot, &channel, &payload);
+                let action = if foreign {
                     filter.record_withheld(CLASS_CROSS_ORG_EVENTS, 1);
-                    redacted_events += 1;
-                    redacted_ulids.insert(ulid.clone());
-                    out.push(make_redacted_stub(
-                        None,
-                        Some(cumulative_org_seq),
-                        ulid,
-                        ts,
-                        prev,
-                        entry,
-                        org_id,
-                        hash_v,
-                        CLASS_CROSS_ORG_EVENTS,
-                    ));
-                    continue;
-                }
-                let action = filter.inspect_ledger_event(
-                    checkpoint.class,
-                    &channel,
-                    &payload,
-                    &[orig.as_deref(), ep.as_deref(), cp.as_deref(), dedupe.as_deref()],
-                );
+                    LedgerEgressAction::RedactToHashOnly(CLASS_CROSS_ORG_EVENTS)
+                } else {
+                    filter.inspect_ledger_event(checkpoint.class, &channel, &payload, &envelope)
+                };
                 match action {
                     LedgerEgressAction::Allow => {
                         out.push(BundleLedgerEvent {
@@ -1340,7 +1329,8 @@ fn collect_approval_receipts(
             .and_then(|p| p.get("requested_by"))
             .and_then(Value::as_str)
             .map(str::to_string);
-        let raw_req_label = ledger_requester.or(requested_by).unwrap_or_else(|| "unknown".to_string());
+        let raw_req_label =
+            ledger_requester.or(requested_by.clone()).unwrap_or_else(|| "unknown".to_string());
         let ledger_resolver = ev_payload.get("resolved_by").and_then(Value::as_str).map(str::to_string);
         let (req_label, resolver_label, resolver_is_requester) = if redact_for_hub {
             (LABEL_PLACEHOLDER.to_string(), LABEL_PLACEHOLDER.to_string(), snapshot.self_resolved(raw_aid))
@@ -1355,12 +1345,24 @@ fn collect_approval_receipts(
             (req, res, same)
         };
 
-        let request_val = json!({
-            "payload": payload_raw,
-            "requested_by": req_label,
-            "tool": row_tool,
-        });
-        let request_digest = sha256_hex(to_canonical_string(&request_val)?.as_bytes());
+        // `request_digest`, `run_id` and `attempt` come from the checkpoint's
+        // frozen facts: relay strips `approvals.payload` and dispatch links
+        // `approvals.run_id` after the resolution.
+        let facts = match snapshot.approval_facts.get(&raw_aid) {
+            Some(f) => f.clone(),
+            None => SnapshotApprovalFacts {
+                request_digest: request_digest(
+                    class,
+                    &row_org,
+                    &row_tool,
+                    &payload_raw,
+                    requested_by.as_deref(),
+                )?,
+                run_id: run_id.clone(),
+                attempt: None,
+            },
+        };
+        let request_digest = facts.request_digest.clone();
 
         let resolver_transport = ev_payload.get("transport").and_then(Value::as_str).map(str::to_string);
         // The ledger records no resolver kind. The hub admits only a verified
@@ -1369,15 +1371,9 @@ fn collect_approval_receipts(
         // an `agent`.
         let resolver_kind = if decision != "approved" && resolver_is_requester { "agent" } else { "human" };
 
-        let attempt = if let Some(rid) = run_id.as_deref()
-            && table_exists(conn, "dispatch_runs")?
-        {
-            conn.query_row("SELECT attempt FROM dispatch_runs WHERE run_id = ?1", [rid], |r| r.get(0))
-                .optional()?
-        } else {
-            None
-        };
-        let run_id = run_id.filter(|r| is_safe_label(r) && find_forbidden_in_text(r).is_none());
+        let attempt = facts.attempt;
+        let run_id = facts.run_id.filter(|r| is_safe_label(r) && find_forbidden_in_text(r).is_none());
+        let attempt = if run_id.is_some() { attempt } else { None };
 
         let policy_match = timeline
             .in_force(&decided_at)

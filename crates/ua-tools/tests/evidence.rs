@@ -1004,8 +1004,18 @@ mod bundle_corpus {
         // and an MCP revoke needs a registered server: write their exact
         // payload shapes (`node_queue/credentials.rs`, `mcp/mod.rs`) so the
         // bundle carries them (review A-NB1).
+        // The mint writes its `session_credentials` row too; the
+        // default-org bundle proves the credential is that org's from it
+        // (ORG-EVENT-DEFAULT: a row whose owner it cannot prove is stubbed).
         hub.db()
             .write(|tx| {
+                tx.execute(
+                    "INSERT INTO session_credentials (org_id, credential_id, token_sha256, agent_label, node, \
+                     item_id, attempt, tools_json, issued_by, issued_at, idle_expires_at, expires_at) \
+                     VALUES (?1, 'a1b2c3d4e5f60718', ?2, 'builder-1', 'node-1', 'item-1', 1, '[]', \
+                     'operator', '2026-01-01T00:00:00Z', '2026-01-01T00:10:00Z', '2026-01-01T01:00:00Z')",
+                    rusqlite::params![ua_core::DEFAULT_ORG, "0".repeat(64)],
+                )?;
                 for (ch, payload) in [
                     (
                         "hub.session_credential.minted",
@@ -1021,6 +1031,12 @@ mod bundle_corpus {
                     (
                         "hub.session_credential.refused",
                         json!({ "check": "expired", "credential_id": "a1b2c3d4e5f60718" }),
+                    ),
+                    // No `session_credentials` row: another org's credential
+                    // as far as the default-org bundle can prove.
+                    (
+                        "hub.session_credential.refused",
+                        json!({ "check": "expired", "credential_id": "0f0f0f0f0f0f0f0f" }),
                     ),
                     (
                         "agent.mcp_server",
@@ -1145,6 +1161,12 @@ mod bundle_corpus {
                 let in_clear = events.lines().any(|l| l.contains(&format!("\"channel\":\"{ch}\"")));
                 assert!(in_clear, "{name} bundle does not carry {ch} in clear");
             }
+            let unowned = events.contains("0f0f0f0f0f0f0f0f");
+            assert_eq!(
+                unowned,
+                name == "hub",
+                "{name} bundle: an unowned credential row in clear = {unowned}"
+            );
         }
     }
 }

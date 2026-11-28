@@ -259,6 +259,10 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(ua_store::evidence_bundle::EXPORT_SNAPSHOT_PART.into());
     // REPLACE-proof key store and checkpoint table (docs/evidence-export.md, S2).
     parts.push(ua_store::evidence::NO_REPLACE_PART.into());
+    // Insert guards on the snapshot table (key, rowid, checkpoint exists) and
+    // the rowid guard on the key store and checkpoint table.
+    parts.push(ua_store::evidence_bundle::EXPORT_SNAPSHOT_GUARDS_PART.into());
+    parts.push(ua_store::evidence::NO_ROWID_REPLACE_PART.into());
     parts
 }
 

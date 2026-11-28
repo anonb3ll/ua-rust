@@ -52,8 +52,27 @@ CREATE TRIGGER IF NOT EXISTS evidence_export_snapshot_no_update BEFORE UPDATE ON
 BEGIN SELECT RAISE(ABORT, 'evidence export snapshots are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS evidence_export_snapshot_no_delete BEFORE DELETE ON evidence_export_snapshot
 BEGIN SELECT RAISE(ABORT, 'evidence export snapshots are append-only'); END;
+",
+};
+
+/// Insert guards on the snapshot table, added after
+/// `evidence_bundle_snapshot.v1` shipped on this branch (released parts are
+/// immutable). `BEFORE INSERT` triggers fire before SQLite's conflict
+/// resolution, so they refuse:
+/// - an insert whose `checkpoint_id` already exists (`INSERT OR REPLACE` and
+///   `REPLACE` on the primary key);
+/// - an insert whose explicit `rowid` already exists (a `REPLACE` that
+///   conflicts on the implicit rowid would delete the guarded row without
+///   firing a `DELETE` trigger, because `recursive_triggers` is off);
+/// - a snapshot for a checkpoint that does not exist.
+pub const EXPORT_SNAPSHOT_GUARDS_PART: SchemaPart = SchemaPart {
+    name: "evidence_bundle_snapshot.v2.insert_guards",
+    sql: "
 CREATE TRIGGER IF NOT EXISTS evidence_export_snapshot_no_replace BEFORE INSERT ON evidence_export_snapshot
 WHEN EXISTS (SELECT 1 FROM evidence_export_snapshot WHERE checkpoint_id = NEW.checkpoint_id)
+BEGIN SELECT RAISE(ABORT, 'evidence export snapshots are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS evidence_export_snapshot_no_rowid_replace BEFORE INSERT ON evidence_export_snapshot
+WHEN EXISTS (SELECT 1 FROM evidence_export_snapshot WHERE rowid = NEW.rowid)
 BEGIN SELECT RAISE(ABORT, 'evidence export snapshots are append-only'); END;
 CREATE TRIGGER IF NOT EXISTS evidence_export_snapshot_needs_checkpoint BEFORE INSERT ON evidence_export_snapshot
 WHEN NOT EXISTS (SELECT 1 FROM evidence_checkpoint WHERE checkpoint_id = NEW.checkpoint_id)
@@ -62,7 +81,11 @@ BEGIN SELECT RAISE(ABORT, 'an evidence export snapshot needs its checkpoint'); E
 };
 
 /// Snapshot format tag.
-pub const SNAPSHOT_FORMAT: &str = "ua.evidence.export_snapshot.v1";
+pub const SNAPSHOT_FORMAT: &str = "ua.evidence.export_snapshot.v2";
+/// The first snapshot format (no checkpoint binding). Refused at load: it
+/// cannot be bound to its checkpoint, and the append-only table cannot be
+/// re-captured in place.
+pub const SNAPSHOT_FORMAT_V1: &str = "ua.evidence.export_snapshot.v1";
 
 /// One `message_index` row as the snapshot keeps it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +125,24 @@ pub struct ExportSnapshot {
     /// `null` labels for other organizations, so a `hub` bundle's
     /// `resolver_is_requester` for them comes from here (hub-asserted).
     pub self_resolved_approval_ids: Vec<i64>,
+    /// Per approval resolved at or before the cutoff, in scope: the receipt
+    /// fields the hub can rewrite after the resolution (`approvals.payload`
+    /// loses relay text; `approvals.run_id` is linked by dispatch), frozen.
+    pub approval_facts: BTreeMap<i64, SnapshotApprovalFacts>,
+    /// `org` checkpoints: the organization's ids in tables whose ledger
+    /// events carry no `org_id` (`agent_tokens`, `session_credentials`,
+    /// `agent_sessions`), ascending. A default-organization bundle stubs a row
+    /// whose ids are not here as another organization's.
+    pub owned_ids: BTreeMap<String, Vec<String>>,
+}
+
+/// Frozen receipt facts for one approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotApprovalFacts {
+    pub request_digest: String,
+    pub run_id: Option<String>,
+    pub attempt: Option<i64>,
 }
 
 fn ordinal_of(ids: &[i64], raw: i64) -> Option<i64> {
@@ -116,6 +157,11 @@ impl ExportSnapshot {
 
     pub fn has_live_release(&self, revision_id: i64) -> bool {
         self.release_revision_ids.binary_search(&revision_id).is_ok()
+    }
+
+    /// Whether the organization owns `id` in `table` (see `owned_ids`).
+    pub fn owns(&self, table: &str, id: &str) -> bool {
+        self.owned_ids.get(table).is_some_and(|ids| ids.binary_search_by(|x| x.as_str().cmp(id)).is_ok())
     }
 
     pub fn self_resolved(&self, approval_id: i64) -> bool {
@@ -386,6 +432,14 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
         }
         None => (Vec::new(), Vec::new(), Vec::new()),
     };
+    let mut owned_ids = BTreeMap::new();
+    if let Some(o) = org {
+        for (table, col) in
+            [("agent_tokens", "id"), ("session_credentials", "credential_id"), ("agent_sessions", "id")]
+        {
+            owned_ids.insert(table.to_string(), org_text_ids(conn, table, col, o)?);
+        }
+    }
     for stamps in withheld_rows.values_mut() {
         stamps.sort_by(|a, b| cmp_ts(a, b).then(a.cmp(b)));
     }
@@ -397,12 +451,93 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
         message_rows: message_rows(conn, org, &cutoff_ts)?,
         release_revision_ids: live_release_revisions(conn, org)?,
         self_resolved_approval_ids: self_resolved_approvals(conn, org, &cutoff_ts)?,
+        approval_facts: approval_facts(conn, cp.class, org, &cutoff_ts)?,
+        owned_ids,
         cutoff_ts,
         withheld_rows,
         task_ids,
         approval_ids,
         deliverable_ids,
     })
+}
+
+fn org_text_ids(conn: &Connection, table: &str, col: &str, org: &str) -> UaResult<Vec<String>> {
+    if !table_exists(conn, table)?
+        || !column_exists(conn, table, "org_id")?
+        || !column_exists(conn, table, col)?
+    {
+        return Ok(Vec::new());
+    }
+    let mut stmt =
+        conn.prepare(&format!("SELECT CAST(\"{col}\" AS TEXT) FROM \"{table}\" WHERE org_id = ?1"))?;
+    let mut ids: Vec<String> = stmt.query_map([org], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// The receipt's request digest: the request as the requester submitted it,
+/// with another organization's requester label as the placeholder in a `hub`
+/// bundle (the ledger records `null` for it).
+pub(crate) fn request_digest(
+    class: CheckpointClass,
+    row_org: &str,
+    tool: &str,
+    payload: &str,
+    requested_by: Option<&str>,
+) -> UaResult<String> {
+    let label = if class == CheckpointClass::Hub && row_org != DEFAULT_ORG {
+        super::LABEL_PLACEHOLDER.to_string()
+    } else {
+        requested_by.unwrap_or("unknown").to_string()
+    };
+    let v = serde_json::json!({ "payload": payload, "requested_by": label, "tool": tool });
+    Ok(super::canonical::sha256_hex(super::canonical::to_canonical_string(&v)?.as_bytes()))
+}
+
+type ApprovalFactRow = (i64, String, String, String, Option<String>, Option<String>, String);
+
+fn approval_facts(
+    conn: &Connection,
+    class: CheckpointClass,
+    org: Option<&str>,
+    cutoff_ts: &str,
+) -> UaResult<BTreeMap<i64, SnapshotApprovalFacts>> {
+    let mut out = BTreeMap::new();
+    if !table_exists(conn, "approvals")? || !column_exists(conn, "approvals", "resolved_at")? {
+        return Ok(out);
+    }
+    let org_col = if column_exists(conn, "approvals", "org_id")? { "org_id" } else { "'default'" };
+    let run_col = if column_exists(conn, "approvals", "run_id")? { "run_id" } else { "NULL" };
+    let sql = format!(
+        "SELECT id, {org_col}, tool, payload, requested_by, {run_col}, resolved_at FROM approvals \
+         WHERE resolved_at IS NOT NULL"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows: Vec<ApprovalFactRow> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+        .collect::<Result<_, _>>()?;
+    let has_runs = table_exists(conn, "dispatch_runs")?;
+    for (id, row_org, tool, payload, requested_by, run_id, resolved_at) in rows {
+        if org.is_some_and(|o| o != row_org) || cmp_ts(&resolved_at, cutoff_ts) == Ordering::Greater {
+            continue;
+        }
+        let attempt = match (run_id.as_deref(), has_runs) {
+            (Some(rid), true) => conn
+                .query_row("SELECT attempt FROM dispatch_runs WHERE run_id = ?1", [rid], |r| r.get(0))
+                .optional()?,
+            _ => None,
+        };
+        out.insert(
+            id,
+            SnapshotApprovalFacts {
+                request_digest: request_digest(class, &row_org, &tool, &payload, requested_by.as_deref())?,
+                run_id,
+                attempt,
+            },
+        );
+    }
+    Ok(out)
 }
 
 fn live_release_revisions(conn: &Connection, org: Option<&str>) -> UaResult<Vec<i64>> {
@@ -483,6 +618,16 @@ pub fn snapshot_load(conn: &Connection, checkpoint_id: &str) -> UaResult<Option<
         )
         .optional()?;
     let Some(raw) = raw else { return Ok(None) };
+    let format = serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("format").and_then(|f| f.as_str()).map(str::to_string));
+    if format.as_deref() == Some(SNAPSHOT_FORMAT_V1) {
+        return Err(UaError::conflict(format!(
+            "evidence export snapshot {checkpoint_id:?} uses format {SNAPSHOT_FORMAT_V1:?}, which predates the \
+             checkpoint binding and the frozen approval facts; the append-only table cannot re-capture it, so this \
+             checkpoint cannot be exported (write a new checkpoint)"
+        )));
+    }
     let snap: ExportSnapshot = serde_json::from_str(&raw).map_err(|e| {
         UaError::internal(format!("evidence export snapshot {checkpoint_id:?} is unreadable: {e}"))
     })?;

@@ -47,7 +47,9 @@ pub use export::{
     ExportBundleOptions, ExportBundleResult, OrgWindowSummary, compute_org_window_checkpoint, export_bundle,
 };
 pub use export_schema::{CHANNEL_RULES, CLASS_FREE_TEXT_PAYLOAD, CLASS_UNLISTED_PAYLOAD, rule_for};
-pub use snapshot::{EXPORT_SNAPSHOT_PART, ExportSnapshot, snapshot_checkpoint, snapshot_load};
+pub use snapshot::{
+    EXPORT_SNAPSHOT_GUARDS_PART, EXPORT_SNAPSHOT_PART, ExportSnapshot, snapshot_checkpoint, snapshot_load,
+};
 pub use verify::{
     BundleVerdict, BundleVerifyTrust, ClaimReport, ClaimStatus, HubCrossCheck, LegacyPrefixReport,
     MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES, PinnedHubHead, PinnedOrgHead, RedactedEventsReport,
@@ -136,44 +138,111 @@ pub fn is_evidence_channel(channel: &str) -> bool {
 /// or evidence row cites is the verifier's choice, not the exporter's.
 #[derive(Debug, Clone, Default)]
 pub struct PolicyTimeline {
-    /// `(effective timestamp, revision, bound to a ledger event)`.
-    entries: Vec<(String, i64, bool)>,
+    /// `(effective instant in nanoseconds, revision, bound to a ledger
+    /// event)`, sorted. Parsed once, so each lookup is a binary search.
+    entries: Vec<(i128, i64, bool)>,
+}
+
+/// An RFC 3339 instant as nanoseconds since the epoch, or `None` when `ts` is
+/// not strict RFC 3339.
+pub fn ts_nanos(ts: &str) -> Option<i128> {
+    if !is_strict_rfc3339(ts) {
+        return None;
+    }
+    ua_core::time::parse_ts(ts).map(|t| t.as_nanosecond())
 }
 
 impl PolicyTimeline {
     pub fn build(events: &[BundleLedgerEvent], revisions: &[PolicyRevisionRecord]) -> Self {
-        let mut entries: Vec<(String, i64, bool)> = Vec::new();
+        let mut entries: Vec<(i128, i64, bool)> = Vec::new();
         let mut bound_revs = BTreeSet::new();
         for (rev, ts) in config_policy_events(events) {
-            if bound_revs.insert(rev) {
-                entries.push((normalize_ts_utc(&ts), rev, true));
+            if bound_revs.insert(rev)
+                && let Some(n) = ts_nanos(&ts)
+            {
+                entries.push((n, rev, true));
             }
         }
         for r in revisions.iter().filter(|r| r.kind == "policy") {
-            if !bound_revs.contains(&r.revision) {
-                entries.push((normalize_ts_utc(&r.created_at), r.revision, false));
+            if !bound_revs.contains(&r.revision)
+                && let Some(n) = ts_nanos(&r.created_at)
+            {
+                entries.push((n, r.revision, false));
             }
         }
-        entries.sort_by(|a, b| cmp_ts(&a.0, &b.0).then(a.1.cmp(&b.1)));
+        entries.sort_unstable();
         Self { entries }
     }
 
-    /// The revision in force at `ts` and whether it is bound to a ledger
-    /// event: the latest entry effective at or before `ts`.
-    pub fn in_force(&self, ts: &str) -> Option<(i64, bool)> {
-        self.entries
-            .iter()
-            .filter(|(at, _, _)| cmp_ts(at, ts) != Ordering::Greater)
-            .max_by(|a, b| cmp_ts(&a.0, &b.0).then(a.1.cmp(&b.1)))
-            .map(|(_, rev, bound)| (*rev, *bound))
+    /// Whether the timeline holds any revision at all.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
+
+    /// The revision in force at `ts` and whether it is bound to a ledger
+    /// event: the latest entry effective at or before `ts` (the highest
+    /// revision on a tie).
+    pub fn in_force(&self, ts: &str) -> Option<(i64, bool)> {
+        let at = ts_nanos(ts)?;
+        let idx = self.entries.partition_point(|(n, _, _)| *n <= at);
+        idx.checked_sub(1).map(|i| (self.entries[i].1, self.entries[i].2))
+    }
+}
+
+/// Whether `ts` is a strict RFC 3339 timestamp: `YYYY-MM-DDTHH:MM:SS`, an
+/// optional fraction of 1 to 9 digits, then `Z` or `±HH:MM`, and nothing else
+/// (no RFC 9557 `[...]` annotation, no chosen trailing text).
+pub fn is_strict_rfc3339(ts: &str) -> bool {
+    let b = ts.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b.get(r).is_some_and(|s| s.iter().all(u8::is_ascii_digit));
+    if b.len() < 20 || b.len() > 35 {
+        return false;
+    }
+    let head = digits(0..4)
+        && b[4] == b'-'
+        && digits(5..7)
+        && b[7] == b'-'
+        && digits(8..10)
+        && (b[10] == b'T' || b[10] == b't')
+        && digits(11..13)
+        && b[13] == b':'
+        && digits(14..16)
+        && b[16] == b':'
+        && digits(17..19);
+    if !head {
+        return false;
+    }
+    let mut i = 19;
+    if b.get(i) == Some(&b'.') {
+        let start = i + 1;
+        i = start;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start || i - start > 9 {
+            return false;
+        }
+    }
+    let tz_ok = match &b[i..] {
+        [b'Z'] | [b'z'] => true,
+        [b'+' | b'-', h1, h2, b':', m1, m2] => [h1, h2, m1, m2].iter().all(|c| c.is_ascii_digit()),
+        _ => false,
+    };
+    tz_ok && ua_core::time::parse_ts(ts).is_some()
+}
+
+/// Whether a bundle row is hash-verified: in clear and carrying an
+/// `entry_hash`. Only such rows may make a claim `verified`; an unhashed
+/// legacy row or a stub is never evidence.
+pub fn is_hash_verified(ev: &BundleLedgerEvent) -> bool {
+    !ev.redacted && ev.entry_hash.is_some()
 }
 
 /// `(revision, created_at)` of every unredacted `kind = "policy"`
 /// `agent.config.revision` event in `events`.
 pub fn config_policy_events(events: &[BundleLedgerEvent]) -> Vec<(i64, String)> {
     let mut out = Vec::new();
-    for ev in events.iter().filter(|e| !e.redacted && e.channel == CONFIG_REVISION_CHANNEL) {
+    for ev in events.iter().filter(|e| is_hash_verified(e) && e.channel == CONFIG_REVISION_CHANNEL) {
         let Ok(p) = parse_strict_json(&ev.payload) else { continue };
         if p.get("kind").and_then(Value::as_str) == Some("policy")
             && let Some(rev) = p.get("revision").and_then(Value::as_i64)
@@ -200,7 +269,7 @@ impl ApprovalHistory {
     pub fn build(events: &[BundleLedgerEvent]) -> Self {
         let mut h = Self::default();
         for (idx, ev) in events.iter().enumerate() {
-            if ev.redacted || !ev.channel.starts_with("agent.approval.") {
+            if !is_hash_verified(ev) || !ev.channel.starts_with("agent.approval.") {
                 continue;
             }
             let Ok(p) = parse_strict_json(&ev.payload) else { continue };
@@ -244,7 +313,7 @@ pub fn release_events(events: &[BundleLedgerEvent]) -> Vec<ReleaseEvent> {
             "agent.deliverable.release_cancelled" => true,
             _ => continue,
         };
-        if ev.redacted {
+        if !is_hash_verified(ev) {
             continue;
         }
         let Ok(p) = parse_strict_json(&ev.payload) else { continue };

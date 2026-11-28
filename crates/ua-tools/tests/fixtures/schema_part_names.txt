@@ -155,3 +155,5 @@ memory.chunks.v1
 organization.v1.memory_chunks
 evidence_bundle_snapshot.v1
 evidence_key_store.v3.no_replace
+evidence_bundle_snapshot.v2.insert_guards
+evidence_key_store.v4.no_rowid_replace
