@@ -572,7 +572,9 @@ impl<'ast> Visit<'ast> for DirectSqlCollector<'ast> {
             return;
         }
         if let Item::Macro(im) = node {
-            if !im.mac.path.is_ident("macro_rules") {
+            if im.mac.path.is_ident("macro_rules") {
+                visit_macro_rules_arms(&im.mac, self);
+            } else {
                 self.visit_macro_stream(&im.mac);
             }
             return;
@@ -714,6 +716,9 @@ struct MacroParse {
     /// Best-effort decomposition used to visit nested calls (handles
     /// `vec![...]`, `dbg!(...)`, `tokio::select! { ... }`, `json!({ ... })`, etc.).
     pieces: Vec<MacroPiece>,
+    /// For a `macro_rules!` definition: each arm body that parses as a block
+    /// after metavariable substitution.
+    arms: Vec<syn::Block>,
 }
 
 thread_local! {
@@ -766,9 +771,32 @@ fn build_macro_parse(mac: &syn::Macro) -> MacroParse {
             }
         }
     }
+    if last_name == "macro_rules" {
+        let arms = extract_macro_rule_bodies(mac.tokens.clone())
+            .into_iter()
+            .filter_map(|body| syn::parse2::<syn::Block>(quote_braces(substitute_metavars(body))).ok())
+            .collect();
+        return MacroParse { args: None, vec_expr: None, fmt_captures: Vec::new(), pieces: Vec::new(), arms };
+    }
     let mut pieces = Vec::new();
     decompose_macro_tokens(mac.tokens.clone(), &mut pieces);
-    MacroParse { args: parse_comma_exprs(mac.tokens.clone()).ok(), vec_expr, fmt_captures, pieces }
+    MacroParse {
+        args: parse_comma_exprs(mac.tokens.clone()).ok(),
+        vec_expr,
+        fmt_captures,
+        pieces,
+        arms: Vec::new(),
+    }
+}
+
+/// Visit each parsed arm body of a `macro_rules!` definition. Like the old
+/// lexer, the guard counts what a macro body contains once, at the definition
+/// (SQL calls, helper calls, fns it defines), besides every invocation of a
+/// SQL-taking macro.
+fn visit_macro_rules_arms<'ast, V: Visit<'ast>>(mac: &syn::Macro, visitor: &mut V) {
+    for arm in &macro_parse(mac).arms {
+        visitor.visit_block(arm);
+    }
 }
 
 fn decompose_macro_tokens(tokens: TokenStream, out: &mut Vec<MacroPiece>) {
@@ -3644,6 +3672,12 @@ impl<'ast> Visit<'ast> for CallableCollector<'ast, '_> {
         if attrs_have_cfg_test(&node.attrs) {
             return;
         }
+        if node.mac.path.is_ident("macro_rules") {
+            // Fns and closures a macro body defines are callables too (#173 G2).
+            for arm in &macro_parse(&node.mac).arms {
+                self.visit_block(arm);
+            }
+        }
         if node.mac.path.is_ident("macro_rules")
             && let Some(ident) = &node.ident
         {
@@ -4640,6 +4674,7 @@ impl<'ast> Visit<'ast> for HelperCallCounter<'_> {
         }
         if let Item::Macro(im) = node {
             if im.mac.path.is_ident("macro_rules") {
+                visit_macro_rules_arms(&im.mac, self);
                 return;
             }
             if let Some(last) = im.mac.path.segments.last()
@@ -4996,6 +5031,50 @@ fn macro_body_contains_procedure_literal(stream: TokenStream) -> bool {
 struct ProcedureScanner {
     literals: usize,
     constructors: Vec<(String, usize)>,
+    /// Inside a macro's parsed pieces: literals there are already counted from
+    /// the macro's tokens.
+    in_macro: bool,
+}
+
+/// `Procedure { .. }` literals in a macro token stream, by the old lexer's
+/// rule: the ident `Procedure` (possibly path-qualified) followed by a brace
+/// group, unless it is a type position (`-> Procedure {`, `impl Procedure {`,
+/// `struct Procedure {`, `for Procedure {`).
+fn procedure_literals_in_tokens(stream: TokenStream) -> usize {
+    let tts: Vec<TokenTree> = stream.into_iter().collect();
+    let is_punct =
+        |t: Option<&TokenTree>, c: char| matches!(t, Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let is_ident = |t: Option<&TokenTree>, s: &str| matches!(t, Some(TokenTree::Ident(i)) if i == s);
+    let mut n = 0;
+    for (i, tt) in tts.iter().enumerate() {
+        match tt {
+            TokenTree::Ident(id) if id == "Procedure" => {
+                if !matches!(tts.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace) {
+                    continue;
+                }
+                let mut start = i;
+                while start >= 2 && is_punct(tts.get(start - 1), ':') && is_punct(tts.get(start - 2), ':') {
+                    if start >= 3 && matches!(tts.get(start - 3), Some(TokenTree::Ident(_))) {
+                        start -= 3;
+                    } else {
+                        start -= 2;
+                        break;
+                    }
+                }
+                let before = |k: usize| if start >= k { tts.get(start - k) } else { None };
+                let type_header = (is_punct(before(2), '-') && is_punct(before(1), '>'))
+                    || is_ident(before(1), "impl")
+                    || is_ident(before(1), "struct")
+                    || is_ident(before(1), "for");
+                if !type_header {
+                    n += 1;
+                }
+            }
+            TokenTree::Group(g) => n += procedure_literals_in_tokens(g.stream()),
+            _ => {}
+        }
+    }
+    n
 }
 
 impl<'ast> Visit<'ast> for ProcedureScanner {
@@ -5024,7 +5103,7 @@ impl<'ast> Visit<'ast> for ProcedureScanner {
         if attrs_have_cfg_test(&node.attrs) {
             return;
         }
-        if node.path.segments.last().is_some_and(|s| s.ident == "Procedure") {
+        if !self.in_macro && node.path.segments.last().is_some_and(|s| s.ident == "Procedure") {
             self.literals += 1;
         }
         visit::visit_expr_struct(self, node);
@@ -5080,6 +5159,24 @@ impl<'ast> Visit<'ast> for ProcedureScanner {
                 }
             }
         }
+        self.visit_macro(&node.mac);
+    }
+
+    /// Macro tokens (#173 G1): count `Procedure { .. }` literals in them by the
+    /// old lexer's token rule, and find constructor fns in their parsed pieces
+    /// (or, for a `macro_rules!` definition, its parsed arm bodies).
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if self.in_macro {
+            return;
+        }
+        self.literals += procedure_literals_in_tokens(node.tokens.clone());
+        self.in_macro = true;
+        if node.path.is_ident("macro_rules") {
+            visit_macro_rules_arms(node, self);
+        } else {
+            visit_macro_with(node, self);
+        }
+        self.in_macro = false;
     }
 }
 
@@ -5092,8 +5189,29 @@ struct ScannedFile {
     rel: String,
     dir: PathBuf,
     ast: File,
-    /// Source text, for the old-lexer floor.
-    src: String,
+    /// The crates directory the file was found under (the floor rescans it).
+    root: PathBuf,
+    /// Line ranges of inline modules opening with `#![cfg(test)]`, which the
+    /// `syn` scanner skips and the old lexer does not.
+    test_only_lines: Vec<(usize, usize)>,
+}
+
+/// Line ranges of inline modules (at any depth, outside `#[cfg(test)]`)
+/// whose inner attributes include `#![cfg(test)]`.
+fn inline_test_module_lines(file: &File) -> Vec<(usize, usize)> {
+    struct Mods(Vec<(usize, usize)>);
+    impl<'ast> Visit<'ast> for Mods {
+        fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+            if node.content.is_some() && attrs_have_inner_cfg_test(&node.attrs) {
+                self.0.push((node.span().start().line, node.span().end().line));
+                return;
+            }
+            visit::visit_item_mod(self, node);
+        }
+    }
+    let mut mods = Mods(Vec::new());
+    mods.visit_file(file);
+    mods.0
 }
 
 fn rust_files_under(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -5140,16 +5258,14 @@ fn scan_crates_dir(crates_dir: &Path) -> Vec<ScannedFile> {
     // `#[cfg(test)] mod ...;` target and inner `#![cfg(test)]` file/dir.
     let mut excluded_files = BTreeSet::new();
     let mut excluded_dirs = BTreeSet::new();
-    let mut parsed: Vec<(String, String, PathBuf, File, String)> = Vec::with_capacity(raw_files.len());
+    let mut parsed: Vec<(String, String, PathBuf, File)> = Vec::with_capacity(raw_files.len());
     for (krate, rel, path, text) in raw_files {
         let ast = syn::parse_file(&text).unwrap_or_else(|e| panic!("syn failed to parse {krate}/{rel}: {e}"));
+        // A file whose inner attributes include `#![cfg(test)]` is test-only.
+        // Only that file is excluded: for a `mod.rs` its directory may still
+        // hold modules a `#[path]` attribute reaches from elsewhere (#173 G3).
         if attrs_have_inner_cfg_test(&ast.attrs) {
             if let Ok(canon) = std::fs::canonicalize(&path) {
-                if canon.file_name().and_then(|n| n.to_str()) == Some("mod.rs")
-                    && let Some(dir) = canon.parent()
-                {
-                    excluded_dirs.insert(dir.to_path_buf());
-                }
                 excluded_files.insert(canon);
             }
             continue;
@@ -5160,19 +5276,20 @@ fn scan_crates_dir(crates_dir: &Path) -> Vec<ScannedFile> {
             excluded_dirs: &mut excluded_dirs,
         };
         finder.visit_file(&ast);
-        parsed.push((krate, rel, path, ast, text));
+        parsed.push((krate, rel, path, ast));
     }
 
     // Pass 2: drop excluded test files and directories.
     let mut out = Vec::new();
-    for (krate, rel, path, ast, src) in parsed {
+    for (krate, rel, path, ast) in parsed {
         if let Ok(canon) = std::fs::canonicalize(&path)
             && (excluded_files.contains(&canon) || excluded_dirs.iter().any(|d| canon.starts_with(d)))
         {
             continue;
         }
         let dir = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-        out.push(ScannedFile { krate, rel, dir, ast, src });
+        let test_only_lines = inline_test_module_lines(&ast);
+        out.push(ScannedFile { krate, rel, dir, ast, root: crates_dir.to_path_buf(), test_only_lines });
     }
     out
 }
@@ -5191,8 +5308,9 @@ struct ScanReport {
     /// line (`(crate, relative_path, line, what)`); included in `sites` and
     /// `sql_counts`, and expected to stay empty.
     floor_only_sites: Vec<(String, String, usize, String)>,
-    /// Helpers (`crate/path:name`) and `ua-store` public SQL fns (`path:name`)
-    /// only the floor detects; included in `helpers` / `ua_store_pub_sql_fns`.
+    /// Helpers, `ua-store` public SQL fns, and `Procedure` literal counts and
+    /// constructors only the floor detects (outside test-only code); unioned
+    /// into the report.
     floor_only_helpers: Vec<String>,
 }
 
@@ -5327,7 +5445,7 @@ fn analyze_syn(files: &[ScannedFile]) -> ScanReport {
             report.helpers.entry((f.krate.clone(), f.rel.clone(), h.name.clone())).or_insert(h);
         }
 
-        let mut proc_scan = ProcedureScanner { literals: 0, constructors: Vec::new() };
+        let mut proc_scan = ProcedureScanner { literals: 0, constructors: Vec::new(), in_macro: false };
         proc_scan.visit_file(&f.ast);
         if proc_scan.literals > 0 {
             report.procedure_counts.insert((f.krate.clone(), f.rel.clone()), proc_scan.literals);
@@ -5428,15 +5546,29 @@ fn analyze_syn(files: &[ScannedFile]) -> ScanReport {
     report
 }
 
-/// Union the old-lexer floor into `report`: per file and line, count the
-/// larger of the two scanners' site counts (a site both see on a line counts
-/// once), and add every helper only the floor detects.
+/// Union the old-lexer floor into `report`:
+/// - sites: per file and line, the larger of the two scanners' counts (a site
+///   both see on a line counts once);
+/// - helpers, `ua-store` public SQL fns and `Procedure` constructors: union;
+/// - `Procedure` literals: per file, the larger count.
+///
+/// A floor-only entry in code the `syn` scanner knows is test-only (a file it
+/// excludes, or an inline module opening with `#![cfg(test)]`) is an old-lexer
+/// over-count: counted, labelled, and exempt from `check_floor_coverage`.
 fn add_floor(report: &mut ScanReport, files: &[ScannedFile]) {
-    let floor_files: Vec<floor::FloorFile<'_>> = files
-        .iter()
-        .map(|f| floor::FloorFile { krate: &f.krate, rel: &f.rel, dir: &f.dir, src: &f.src })
-        .collect();
-    let old = floor::analyze(&floor_files);
+    let Some(root) = files.first().map(|f| f.root.clone()) else { return };
+    let old = floor::run(&root);
+    let syn_files: BTreeSet<(String, String)> =
+        files.iter().map(|f| (f.krate.clone(), f.rel.clone())).collect();
+    let test_only_lines: BTreeMap<(String, String), &[(usize, usize)]> =
+        files.iter().map(|f| ((f.krate.clone(), f.rel.clone()), f.test_only_lines.as_slice())).collect();
+    let test_only = |k: &str, r: &str, line: Option<usize>| {
+        let key = (k.to_string(), r.to_string());
+        !syn_files.contains(&key)
+            || line.is_some_and(|l| {
+                test_only_lines.get(&key).is_some_and(|ranges| ranges.iter().any(|&(a, b)| a <= l && l <= b))
+            })
+    };
 
     type LineKey = (String, String, usize);
     let mut new_per_line: BTreeMap<LineKey, usize> = BTreeMap::new();
@@ -5447,27 +5579,56 @@ fn add_floor(report: &mut ScanReport, files: &[ScannedFile]) {
     for (k, r, line, what) in &old.sites {
         old_per_line.entry((k.clone(), r.clone(), *line)).or_default().push(what);
     }
+    let mut added = Vec::new();
     for ((k, r, line), whats) in old_per_line {
         let seen = new_per_line.get(&(k.clone(), r.clone(), line)).copied().unwrap_or(0);
         for what in whats.iter().skip(seen) {
-            report.floor_only_sites.push((k.clone(), r.clone(), line, format!("floor-only: {what}")));
+            if test_only(&k, &r, Some(line)) {
+                added.push((k.clone(), r.clone(), line, format!("floor-only (test-only code): {what}")));
+            } else {
+                report.floor_only_sites.push((k.clone(), r.clone(), line, format!("floor-only: {what}")));
+                added.push((k.clone(), r.clone(), line, format!("floor-only: {what}")));
+            }
         }
     }
-    for (k, r, line, what) in &report.floor_only_sites {
-        report.sites.push((k.clone(), r.clone(), *line, what.clone()));
+    for (k, r, line, what) in added {
         *report.sql_counts.entry((k.clone(), r.clone())).or_default() += 1;
+        report.sites.push((k, r, line, what));
     }
 
     for (key, h) in old.helpers {
         if !report.helpers.contains_key(&key) {
-            report.floor_only_helpers.push(format!("{}/{}:{}", key.0, key.1, key.2));
+            if !test_only(&key.0, &key.1, Some(h.line)) {
+                report.floor_only_helpers.push(format!("helper {}/{}:{}", key.0, key.1, key.2));
+            }
             report.helpers.insert(key, h);
         }
     }
     for (key, h) in old.ua_store_pub_sql_fns {
         if !report.ua_store_pub_sql_fns.contains_key(&key) {
-            report.floor_only_helpers.push(format!("ua-store/{}:{}", key.0, key.1));
+            if !test_only("ua-store", &key.0, Some(h.line)) {
+                report.floor_only_helpers.push(format!("ua-store public SQL fn {}:{}", key.0, key.1));
+            }
             report.ua_store_pub_sql_fns.insert(key, h);
+        }
+    }
+    for (key, n) in old.procedure_counts {
+        let have = report.procedure_counts.get(&key).copied().unwrap_or(0);
+        if n > have {
+            if !test_only(&key.0, &key.1, None) {
+                report
+                    .floor_only_helpers
+                    .push(format!("Procedure literals {}/{}: {n} (syn {have})", key.0, key.1));
+            }
+            report.procedure_counts.insert(key, n);
+        }
+    }
+    for (k, r, name, line) in old.procedure_constructors {
+        if !report.procedure_constructors.iter().any(|(k2, r2, n2, _)| *k2 == k && *r2 == r && *n2 == name) {
+            if !test_only(&k, &r, Some(line)) {
+                report.floor_only_helpers.push(format!("Procedure constructor {k}/{r}:{name}"));
+            }
+            report.procedure_constructors.push((k, r, name, line));
         }
     }
 }
@@ -5487,7 +5648,7 @@ fn check_floor_coverage(report: &ScanReport) -> Result<(), String> {
         msg.push_str(&format!("  site {k}/{r}:{line} {what}\n"));
     }
     for h in &report.floor_only_helpers {
-        msg.push_str(&format!("  helper {h}\n"));
+        msg.push_str(&format!("  {h}\n"));
     }
     Err(msg)
 }
@@ -5645,6 +5806,17 @@ fn check_procedure_constructors(actual: &[(String, String, String, usize)]) -> R
 fn workspace_report() -> &'static ScanReport {
     static REPORT: OnceLock<ScanReport> = OnceLock::new();
     REPORT.get_or_init(|| analyze(&scan_workspace()))
+}
+
+/// The floor is the `ed87a81` scanner verbatim: its region in
+/// `sql_guard/floor.rs` hashes to the region of the `ed87a81` file.
+#[test]
+fn floor_region_is_ed87a81_verbatim() {
+    assert_eq!(
+        floor::verbatim_region_sha256(),
+        floor::ED87A81_REGION_SHA256,
+        "tests/sql_guard/floor.rs must hold `git show ed87a81:crates/ua-store/tests/sql_guard.rs | sed -n 200,2017p` unchanged"
+    );
 }
 
 #[test]
@@ -6031,8 +6203,9 @@ fn self_test_macro_rules_wrappers_in_and_outside_ua_store() {
     let report = analyze(&scan_crates_dir(tmp.path()));
     assert_floor_covered(&report);
     assert_eq!(helper_names(&report), BTreeSet::from(["run_sql", "count_tasks"]));
-    // Each invocation is one SQL call; the macro bodies themselves count nothing.
-    assert_eq!(count_of(&report, "ua-tools", "src/wrap.rs"), Some(3));
+    // Each invocation is one SQL call, and (as the old lexer did) each SQL call
+    // in a macro body counts once at the definition: 3 invocations + 2 bodies.
+    assert_eq!(count_of(&report, "ua-tools", "src/wrap.rs"), Some(5));
     assert_eq!(count_of(&report, "ua-tools", "src/other.rs"), Some(2));
     assert_eq!(
         count_of(&report, "ua-cli", "src/main.rs"),
@@ -6284,10 +6457,17 @@ fn self_test_inner_cfg_test_attribute() {
             }
         "#,
     );
-    let report = analyze(&scan_crates_dir(tmp.path()));
+    let files = scan_crates_dir(tmp.path());
+    let syn_only = analyze_syn(&files);
+    assert_eq!(count_of(&syn_only, "ua-tools", "src/inner_test_file.rs"), None);
+    assert_eq!(count_of(&syn_only, "ua-tools", "src/inner_mod_test.rs"), Some(1));
+    // The old lexer ignores inner attributes, so the union keeps its count of
+    // that test-only code: an over-count, labelled and exempt from coverage.
+    let report = analyze(&files);
     assert_floor_covered(&report);
-    assert_eq!(count_of(&report, "ua-tools", "src/inner_test_file.rs"), None);
-    assert_eq!(count_of(&report, "ua-tools", "src/inner_mod_test.rs"), Some(1));
+    assert_eq!(count_of(&report, "ua-tools", "src/inner_test_file.rs"), Some(1));
+    assert_eq!(count_of(&report, "ua-tools", "src/inner_mod_test.rs"), Some(2));
+    assert_eq!(report.sites.iter().filter(|s| s.3.starts_with("floor-only (test-only code)")).count(), 2);
 }
 
 /// #173 review B1: qualified-self UFCS calls and fn pointers count like plain
@@ -6438,7 +6618,8 @@ fn self_test_macro_wrapping_a_helper() {
     let report = analyze(&scan_crates_dir(tmp.path()));
     assert_floor_covered(&report);
     assert_eq!(helper_names(&report), BTreeSet::from(["task_rows", "tr", "tr2"]));
-    assert_eq!(count_of(&report, "ua-tools", "src/wrapped.rs"), Some(3));
+    // 3 invocations + the helper call in `tr`'s body + the `tr!` call in `tr2`'s body.
+    assert_eq!(count_of(&report, "ua-tools", "src/wrapped.rs"), Some(5));
 }
 
 /// #173 review B4: only the real runtime handles are exempt. A generic named
@@ -7112,10 +7293,22 @@ fn self_test_text_receiver_clamp_min_stay_tainted() {
             fn generic_min<S: Ord + AsRef<str>>(c: &Connection, q: S, lo: S) {
                 let _ = c.execute(q.min(lo).as_ref(), []);
             }
+            // `i128::LIM` passes as numeric by spelling (F3), so only the
+            // text-receiver rule keeps these tainted.
+            fn string_min(c: &Connection, q: String) {
+                let _ = c.execute(&q.min(i128::LIM), []);
+            }
+            fn cow_min(c: &Connection, q: Cow<'_, str>) {
+                let _ = c.execute(&q.min(i128::LIM), []);
+            }
+            fn generic_lim<S: Ord + AsRef<str>>(c: &Connection, q: S) {
+                let _ = c.execute(q.min(i128::LIM).as_ref(), []);
+            }
         "#,
     );
     let files = scan_crates_dir(tmp.path());
-    let expected = BTreeSet::from(["evade_f3", "evade_f4", "generic_min"]);
+    let expected =
+        BTreeSet::from(["evade_f3", "evade_f4", "generic_min", "string_min", "cow_min", "generic_lim"]);
     assert_eq!(helper_names(&analyze_syn(&files)), expected);
     assert_eq!(helper_names(&analyze(&files)), expected);
 }
@@ -7229,6 +7422,191 @@ fn self_test_floor_union_and_coverage_check() {
     assert!(report.floor_only_sites.is_empty() && report.floor_only_helpers.is_empty());
 }
 
+/// #173 round 5 G1: a `Procedure` literal or constructor inside a macro
+/// invocation (`vec![..]`, `thread_local!`, an item macro) is counted.
+#[test]
+fn self_test_procedures_inside_macro_invocations() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/evade_proc.rs",
+        r#"
+            pub fn evade_procedures() -> usize {
+                let v = vec![Procedure { name: "evade.v1", version: 1, standalone: false, run: run, args: &[] }];
+                v.len()
+            }
+            thread_local! {
+                static P: Procedure = Procedure { name: "evade.v2", version: 1, standalone: false, run: run, args: &[] };
+            }
+            items! {
+                pub fn mk() -> Procedure {
+                    Procedure { name: "evade.v3", version: 1, standalone: false, run: run, args: &[] }
+                }
+            }
+        "#,
+    );
+    let files = scan_crates_dir(tmp.path());
+    for report in [analyze_syn(&files), analyze(&files)] {
+        assert_eq!(report.procedure_counts.get(&("ua-tools".into(), "src/evade_proc.rs".into())), Some(&3));
+        let ctors: Vec<&str> = report.procedure_constructors.iter().map(|(_, _, n, _)| n.as_str()).collect();
+        assert_eq!(ctors, vec!["mk"]);
+    }
+}
+
+/// #173 round 5 G2: a fn that a `macro_rules!` body defines is a callable: a
+/// `ua-store` macro generating a SQL-taking `pub fn` (even unexported) makes
+/// that fn a public SQL helper, and a `ua-tools` one makes it a helper whose
+/// every call counts.
+#[test]
+fn self_test_macro_defined_fns_are_callables() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-store",
+        "src/evade_gen.rs",
+        r#"
+            macro_rules! gen_raw {
+                () => {
+                    pub fn evade_raw(c: &Connection, q: &str) -> rusqlite::Result<usize> {
+                        c.execute(q, [])
+                    }
+                };
+            }
+            gen_raw!();
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/gen_callers.rs",
+        r#"
+            macro_rules! gen_runner {
+                () => {
+                    fn run_q(c: &Connection, q: &str) -> usize {
+                        c.execute(q, []).unwrap()
+                    }
+                };
+            }
+            gen_runner!();
+            fn callers(c: &Connection) {
+                let _ = ua_store::evade_gen::evade_raw(c, "DELETE FROM a");
+                let _ = ua_store::evade_gen::evade_raw(c, "DELETE FROM b");
+                run_q(c, "DELETE FROM c");
+                run_q(c, "DELETE FROM d");
+                run_q(c, "DELETE FROM e");
+            }
+        "#,
+    );
+    let files = scan_crates_dir(tmp.path());
+    let syn_only = analyze_syn(&files);
+    let store_pubs: BTreeSet<(&str, &str)> =
+        syn_only.ua_store_pub_sql_fns.keys().map(|(r, n)| (r.as_str(), n.as_str())).collect();
+    assert_eq!(store_pubs, BTreeSet::from([("src/evade_gen.rs", "evade_raw")]));
+    assert_eq!(helper_names(&syn_only), BTreeSet::from(["gen_runner", "run_q"]));
+    let report = analyze(&files);
+    assert_floor_covered(&report);
+    // The body's SQL call, the `gen_runner!()` invocation, 2 `evade_raw` and 3 `run_q` calls.
+    assert_eq!(count_of(&report, "ua-tools", "src/gen_callers.rs"), Some(7));
+}
+
+/// #173 round 5 G3: an orphan `mod.rs` whose only content is `#![cfg(test)]`
+/// excludes only itself, not modules a `#[path]` attribute reaches in its
+/// directory.
+#[test]
+fn self_test_inner_cfg_test_mod_rs_keeps_its_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(tmp.path(), "ua-tools", "src/zz/mod.rs", "#![cfg(test)]\n");
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/lib.rs",
+        r#"
+            #[path = "zz/evil.rs"]
+            pub mod evade_path;
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/zz/evil.rs",
+        r#"
+            pub fn evade_path(c: &Connection, q: &str) {
+                let _ = c.execute(q, []);
+            }
+            fn callers(c: &Connection) {
+                evade_path(c, "DELETE FROM a");
+                evade_path(c, "DELETE FROM b");
+            }
+        "#,
+    );
+    let files = scan_crates_dir(tmp.path());
+    let syn_only = analyze_syn(&files);
+    assert_eq!(count_of(&syn_only, "ua-tools", "src/zz/evil.rs"), Some(3));
+    assert!(helper_names(&syn_only).contains("evade_path"));
+    assert_floor_covered(&analyze(&files));
+}
+
+/// #173 round 5: the floor's verdicts on code the `syn` scanner treats as
+/// test-only (a file-level `#![cfg(test)]` file) are still unioned in:
+/// procedure literals and constructors, and `ua-store` public SQL fns that
+/// only the old lexer sees (the F2 shape in `ua-store`).
+#[test]
+fn self_test_floor_unions_procedures_and_store_fns() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/test_only.rs",
+        r#"
+            #![cfg(test)]
+            const P: Procedure = Procedure { name: "t.v1", version: 1, standalone: false, run: run, args: &[] };
+            fn mk() -> Procedure {
+                P
+            }
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-store",
+        "src/a.rs",
+        r#"
+            pub(crate) fn zf_wrap(_: &str) -> &'static str { "" }
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-store",
+        "src/b/mod.rs",
+        r#"
+            mod child;
+            fn zf_wrap(q: &str) -> String { format!("SELECT * FROM t WHERE {q}") }
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-store",
+        "src/b/child.rs",
+        r#"
+            use super::zf_wrap;
+            pub fn evade_store(c: &Connection, q: &str) {
+                let _ = c.execute(&zf_wrap(q), []);
+            }
+        "#,
+    );
+    let files = scan_crates_dir(tmp.path());
+    let syn_only = analyze_syn(&files);
+    assert_eq!(syn_only.procedure_counts.get(&("ua-tools".into(), "src/test_only.rs".into())), None);
+    assert!(syn_only.ua_store_pub_sql_fns.is_empty(), "F2 is a known syn limit in ua-store too");
+    let report = analyze(&files);
+    assert_eq!(report.procedure_counts.get(&("ua-tools".into(), "src/test_only.rs".into())), Some(&1));
+    assert!(report.procedure_constructors.iter().any(|(_, r, n, _)| r == "src/test_only.rs" && n == "mk"));
+    assert!(report.ua_store_pub_sql_fns.contains_key(&("src/b/child.rs".into(), "evade_store".into())));
+    let err = check_floor_coverage(&report).unwrap_err();
+    assert!(err.contains("ua-store public SQL fn src/b/child.rs:evade_store"), "{err}");
+    assert!(!err.contains("test_only.rs"), "test-only code is exempt: {err}");
+}
+
 #[test]
 fn self_test_procedures_and_local_constructors() {
     let tmp = tempfile::tempdir().unwrap();
@@ -7271,7 +7649,8 @@ fn self_test_procedures_and_local_constructors() {
 
     let report = analyze(&scan_crates_dir(tmp.path()));
     assert_floor_covered(&report);
-    assert_eq!(report.procedure_counts.get(&("ua-tools".into(), "src/procs.rs".into())), Some(&2));
+    // `P`, `local_ctor`'s literal, and the literal inside `make_proc!`'s body.
+    assert_eq!(report.procedure_counts.get(&("ua-tools".into(), "src/procs.rs".into())), Some(&3));
     assert_eq!(report.procedure_counts.get(&("ua-tools".into(), "src/tenant_only.rs".into())), None);
 
     let ctor_names: Vec<&str> = report.procedure_constructors.iter().map(|(_, _, n, _)| n.as_str()).collect();

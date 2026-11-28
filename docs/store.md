@@ -302,25 +302,39 @@ workspace crate outside `ua-store`.
   test binary and shared by the workspace checks. A file `syn` cannot
   parse fails the test with the file's path (fail closed); fix the file or the
   parse, never skip it.
-- **Floor (old lexer):** the token-lexer scanner the ratchet used before
-  `syn` (`tests/sql_guard/floor.rs`) runs over the same files. Per file and
-  line the guard counts the larger of the two scanners' site counts, so a
-  site both find on a line counts once, and the helper sets are unioned. The
-  `syn` scanner's precision rules (return summaries, receiver types, numeric
-  bounds) can therefore never count less than the old lexer did.
-  `new_scanner_covers_old_lexer_floor` fails when the floor finds a site or
-  helper the `syn` scanner misses, so such a miss is always visible and is
-  fixed in the `syn` scanner. `SQL_GUARD_SITES=1` lists floor-only sites
-  labelled `floor-only:`. The floor differs from the old lexer in three
-  ways: it scans the `syn` scanner's file set, it drops the body of an inline
-  module opening with `#![cfg(test)]`, and it skips `macro_rules!`
-  definitions, whose invocations the `syn` scanner counts instead. One old
-  over-count is kept: a zero-argument call to a block-local `fn` that shadows
-  a helper's name counts as a helper call.
+- **Floor (old lexer, verbatim):** `tests/sql_guard/floor.rs` holds the
+  ratchet scanner as it was at `ed87a81` (lines 200-2017 of that
+  `sql_guard.rs`: tokenizer, `cfg(test)` handling, file walk, direct calls,
+  helper detection and call counting, `ua-store` public SQL fns, `Procedure`
+  literals and constructors) unchanged. `floor_region_is_ed87a81_verbatim`
+  pins that region by SHA-256. An adapter outside the region re-derives each
+  counted site's line from the floor's own tokens, and asserts on every run
+  that its per-file totals equal the verbatim counts. The guard reports the
+  union of both scanners for all three checks:
+  - sites: per file and line, the larger of the two counts (a site both see
+    on a line counts once);
+  - helpers, `ua-store` public SQL fns and `Procedure` constructors: union;
+  - `Procedure` literals: per file, the larger count.
+
+  So no check counts less than the old lexer did, and every old-lexer
+  over-count is a real baseline entry. `new_scanner_covers_old_lexer_floor`
+  fails when the floor finds anything the `syn` scanner misses, except in code
+  the `syn` scanner knows is test-only (a file it excludes, or an inline
+  module opening with `#![cfg(test)]`, which the old lexer still counts). So
+  a `syn` miss is always visible and is fixed in the `syn` scanner.
+  `SQL_GUARD_SITES=1` labels floor-only sites `floor-only:` or `floor-only
+  (test-only code):`. Known old-lexer over-counts the union keeps:
+  - SQL in a file-level `#![cfg(test)]` file or a `mod m { #![cfg(test)] .. }`;
+  - a zero-argument call to a block-local `fn` that shadows a helper's name.
+
+  A floor-only entry of that second kind fails the coverage check; rename the
+  local fn.
 - **Test exclusion (inline and out-of-line):**
   - Inline `#[cfg(test)]` (and `#[cfg(all(test, ...))]`) items, statements,
-    and expressions are skipped. An inner `#![cfg(test)]` excludes its inline
-    module, or the whole file when it is the file's first attribute. Files
+    and expressions are skipped. An inner `#![cfg(test)]` (anywhere among the
+    inner attributes) excludes its inline module, or that file only. A
+    `mod.rs` with it does not exclude its directory, since a `#[path]`
+    attribute elsewhere may still reach files there. Files
     whose entire test body is an inner `#[cfg(test)]` module (such as
     `crates/ua-tools/src/families/github/org_automation_tests.rs`, declared as
     plain `mod org_automation_tests;` at `github/mod.rs:45`) therefore count
@@ -490,8 +504,12 @@ a genuine non-SQL receiver ever enters the workspace) and enforces three checks:
      - SQL-taking closures (`agents.rs:918` `count_by`).
    - **`macro_rules!` wrappers:** any `macro_rules!` whose body makes a
      counted SQL call (found by parsing each arm with `syn` after substituting
-     its `$metavariables`) is a SQL-taking helper. The definition counts
-     nothing, and every invocation counts once in the invoking file. A
+     its `$metavariables`) is a SQL-taking helper, and every invocation counts
+     once in the invoking file. As in the old lexer, what a macro body
+     contains also counts once at the definition: its SQL calls, its helper
+     calls, and the fns and closures it defines, which are callables like any
+     other (so a macro generating a SQL-taking `fn` makes that fn a helper, or
+     in `ua-store` a public SQL fn whether or not the macro is exported). A
      crate-local macro is in scope for its whole crate. In `ua-store`, a
      `#[macro_export]` macro is a public SQL helper (see below) and its
      invocations anywhere outside `ua-store` count. A macro whose body calls an
@@ -537,7 +555,11 @@ a genuine non-SQL receiver ever enters the workspace) and enforces three checks:
    allowlist/baseline, and forbids local `Procedure`-returning constructor
    functions (`fn` / `const fn` returning `Procedure`) outside `ua-store` so
    multiple procedures cannot hide behind one local constructor (calls to
-   `ua_store::org::tenant_part(` remain allowed).
+   `ua_store::org::tenant_part(` remain allowed). Literals inside any macro's
+   tokens (`vec![..]`, `thread_local!`, item macros, `macro_rules!` bodies)
+   are counted by the old lexer's token rule, constructors are found in a
+   macro's parsed pieces and in `macro_rules!` arm bodies, and the floor's
+   verbatim counts are unioned in.
 
 ### Granularity and drift rule
 

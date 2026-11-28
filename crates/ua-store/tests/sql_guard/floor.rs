@@ -1,32 +1,27 @@
-//! The pre-`syn` lexer scanner, kept as a floor under the `syn` scanner.
+//! The old-lexer floor under the `syn` scanner: the ratchet's scanner as it
+//! was at `ed87a81` (`crates/ua-store/tests/sql_guard.rs`), copied verbatim
+//! between the `BEGIN`/`END` markers below. `floor_region_is_ed87a81_verbatim`
+//! pins that region by SHA-256, so the floor cannot drift from the old rules.
 //!
-//! `sql_guard.rs` counts, per file and line, the larger of this scanner's and
-//! the `syn` scanner's sites, and reports the union of both helper sets, so a
-//! shape the old lexer caught can never stop being counted because a `syn`
-//! precision rule (a return summary, a type or a numeric bound) wrongly
-//! cleared it. `new_scanner_covers_old_lexer_floor` asserts that the `syn`
-//! scanner alone already covers this floor, so a floor-only site is always
-//! a `syn` scanner miss to fix.
+//! `sql_guard.rs` counts, per file and line, the larger of the two scanners'
+//! site counts and unions their helpers, `ua-store` public SQL fns and
+//! procedure results. `new_scanner_covers_old_lexer_floor` asserts the `syn`
+//! scanner alone covers the floor (outside code the `syn` scanner knows is
+//! test-only), so a floor-only entry is always a `syn` scanner miss.
 //!
-//! This is the lexer from before the `syn` rewrite, with three deliberate
-//! changes:
-//! - it scans the file set the `syn` scanner keeps (out-of-line and inner
-//!   `#![cfg(test)]` test files are already gone), and also drops the body of
-//!   an inline module that opens with `#![cfg(test)]`;
-//! - it skips `macro_rules!` definitions, because the `syn` scanner counts
-//!   every invocation of a SQL-taking macro instead;
-//! - it reports each site's line, and takes the `syn` scanner's helper types.
-//!
-//! Known over-count kept from the old lexer: a zero-argument call to a
-//! block-local `fn` that shadows a helper's name counts as a helper call.
+//! Outside the region there is only the adapter (`run`): the verbatim scanner
+//! reports per-file counts, so the adapter re-derives each counted site's line
+//! from the same tokens, and asserts on every run that its per-file totals
+//! equal the verbatim ones.
+
+#![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use super::{DetectedHelper, HelperKind, HelperVis};
-
+// ==== BEGIN ed87a81 crates/ua-store/tests/sql_guard.rs lines 200-2017 (verbatim) ====
 // ---------------------------------------------------------------------------
-// Tokenizer and token tree
+// Rust tokenizer & token tree
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -494,25 +489,81 @@ fn skip_item(tokens: &[Token], mut i: usize) -> usize {
     i
 }
 
-/// Remove from `tokens`, recursively: every `#[cfg(test)]`-annotated item,
-/// the body of every `{ .. }` group that opens with an inner `#![cfg(test)]`,
-/// and every `macro_rules!` definition (the main scanner counts each
-/// invocation of a SQL-taking macro instead of its body).
+/// Discover out-of-line `#[cfg(test)] mod <name>;` (and `#[path = "..."]`)
+/// targets declared anywhere in `tokens`.
+fn find_cfg_test_mod_files(
+    tokens: &[Token],
+    file_path: &Path,
+    out: &mut BTreeSet<PathBuf>,
+    out_dirs: &mut BTreeSet<PathBuf>,
+) {
+    let parent_dir = file_path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = file_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let is_mod_root = matches!(stem, "lib" | "main" | "mod");
+
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].is_punct('#') && matches!(tokens.get(i + 1), Some(Token::Group(Delim::Bracket, _, _))) {
+            let (after_attrs, has_cfg_test, path_override) = parse_outer_attrs(tokens, i);
+            if has_cfg_test {
+                // Skip optional visibility (`pub`, `pub(...)`) and `unsafe`.
+                let mut j = after_attrs;
+                if tokens.get(j).is_some_and(|t| t.is_ident("pub")) {
+                    j += 1;
+                    if matches!(tokens.get(j), Some(Token::Group(Delim::Paren, _, _))) {
+                        j += 1;
+                    }
+                }
+                if tokens.get(j).is_some_and(|t| t.is_ident("unsafe")) {
+                    j += 1;
+                }
+                if tokens.get(j).is_some_and(|t| t.is_ident("mod"))
+                    && let Some(Token::Ident(mod_name, _)) = tokens.get(j + 1)
+                    && tokens.get(j + 2).is_some_and(|t| t.is_punct(';'))
+                {
+                    let mut candidates = Vec::new();
+                    if let Some(rel) = path_override {
+                        candidates.push(parent_dir.join(&rel));
+                        if !is_mod_root {
+                            candidates.push(parent_dir.join(stem).join(&rel));
+                        }
+                    } else if is_mod_root {
+                        candidates.push(parent_dir.join(format!("{mod_name}.rs")));
+                        candidates.push(parent_dir.join(mod_name).join("mod.rs"));
+                    } else {
+                        candidates.push(parent_dir.join(stem).join(format!("{mod_name}.rs")));
+                        candidates.push(parent_dir.join(stem).join(mod_name).join("mod.rs"));
+                        candidates.push(parent_dir.join(format!("{mod_name}.rs")));
+                    }
+                    for cand in candidates {
+                        if let Ok(canon) = std::fs::canonicalize(&cand) {
+                            if canon.file_name().and_then(|n| n.to_str()) == Some("mod.rs")
+                                && let Some(dir) = canon.parent()
+                            {
+                                out_dirs.insert(dir.to_path_buf());
+                            }
+                            out.insert(canon);
+                        }
+                    }
+                }
+                i = skip_item(tokens, after_attrs);
+                continue;
+            }
+            i = after_attrs;
+            continue;
+        }
+        if let Token::Group(_, inner, _) = &tokens[i] {
+            find_cfg_test_mod_files(inner, file_path, out, out_dirs);
+        }
+        i += 1;
+    }
+}
+
+/// Remove every `#[cfg(test)]`-annotated item from `tokens`, recursively.
 fn strip_cfg_test(tokens: &[Token]) -> Vec<Token> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while i < tokens.len() {
-        if tokens[i].is_ident("macro_rules")
-            && tokens.get(i + 1).is_some_and(|t| t.is_punct('!'))
-            && matches!(tokens.get(i + 2), Some(Token::Ident(_, _)))
-            && let Some(Token::Group(_, _, _)) = tokens.get(i + 3)
-        {
-            i += 4;
-            if tokens.get(i).is_some_and(|t| t.is_punct(';')) {
-                i += 1;
-            }
-            continue;
-        }
         if tokens[i].is_punct('#') && matches!(tokens.get(i + 1), Some(Token::Group(Delim::Bracket, _, _))) {
             let (after_attrs, has_cfg_test, _) = parse_outer_attrs(tokens, i);
             if has_cfg_test {
@@ -527,23 +578,12 @@ fn strip_cfg_test(tokens: &[Token]) -> Vec<Token> {
             continue;
         }
         match &tokens[i] {
-            Token::Group(Delim::Brace, inner, l) if opens_with_inner_cfg_test(inner) => {
-                out.push(Token::Group(Delim::Brace, Vec::new(), *l));
-            }
             Token::Group(d, inner, l) => out.push(Token::Group(*d, strip_cfg_test(inner), *l)),
             other => out.push(other.clone()),
         }
         i += 1;
     }
     out
-}
-
-/// Does a `{ .. }` body start with `#![cfg(test)]`?
-fn opens_with_inner_cfg_test(inner: &[Token]) -> bool {
-    inner.len() >= 3
-        && inner[0].is_punct('#')
-        && inner[1].is_punct('!')
-        && matches!(&inner[2], Token::Group(Delim::Bracket, attr, _) if attr_is_cfg_test(attr))
 }
 
 // ---------------------------------------------------------------------------
@@ -639,7 +679,6 @@ fn skip_generics(tokens: &[Token], i: usize) -> usize {
 #[derive(Debug, Clone)]
 struct SqlCall<'a> {
     sql_arg: &'a [Token],
-    line: usize,
 }
 
 /// Collect every direct SQL call in `tokens` (recursively).
@@ -655,7 +694,7 @@ fn collect_direct_sql_calls<'a>(tokens: &'a [Token], out: &mut Vec<SqlCall<'a>>)
             if let Some(Token::Group(Delim::Paren, args, _)) = tokens.get(after_tf) {
                 let parts = split_call_args(args);
                 if parts.len() == expected {
-                    out.push(SqlCall { sql_arg: parts[0], line: tokens[i + 1].line() });
+                    out.push(SqlCall { sql_arg: parts[0] });
                 }
                 collect_direct_sql_calls(args, out);
                 i = after_tf + 1;
@@ -674,7 +713,7 @@ fn collect_direct_sql_calls<'a>(tokens: &'a [Token], out: &mut Vec<SqlCall<'a>>)
             if let Some(Token::Group(Delim::Paren, args, _)) = tokens.get(after_tf) {
                 let parts = split_call_args(args);
                 if parts.len() == expected + 1 {
-                    out.push(SqlCall { sql_arg: parts[1], line: tokens[i + 2].line() });
+                    out.push(SqlCall { sql_arg: parts[1] });
                 }
                 collect_direct_sql_calls(args, out);
                 i = after_tf + 1;
@@ -693,7 +732,7 @@ fn collect_direct_sql_calls<'a>(tokens: &'a [Token], out: &mut Vec<SqlCall<'a>>)
             if let Some(Token::Group(Delim::Paren, args, _)) = tokens.get(after_tf) {
                 let parts = split_call_args(args);
                 if parts.len() == 2 {
-                    out.push(SqlCall { sql_arg: parts[1], line: tokens[i].line() });
+                    out.push(SqlCall { sql_arg: parts[1] });
                 }
                 collect_direct_sql_calls(args, out);
                 i = after_tf + 1;
@@ -711,6 +750,31 @@ fn collect_direct_sql_calls<'a>(tokens: &'a [Token], out: &mut Vec<SqlCall<'a>>)
 // ---------------------------------------------------------------------------
 // Behaviour-based SQL-taking helper detection (fns, methods, closures)
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HelperVis {
+    Private,
+    PubSuper,
+    PubCrate,
+    Pub,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HelperKind {
+    Fn,
+    Method,
+    Closure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DetectedHelper {
+    name: String,
+    vis: HelperVis,
+    kind: HelperKind,
+    is_pub: bool,
+    line: usize,
+    sql_param_indices: Vec<usize>,
+}
 
 /// Extract `{ident}` / `{ident:...}` capture names from a Rust format string literal.
 fn format_captures(fmt: &str) -> Vec<String> {
@@ -1090,8 +1154,6 @@ fn calls_local_helper_with_tainted(
                     HelperKind::Method => None,
                     HelperKind::Fn | HelperKind::Closure if !is_dot => Some(0usize),
                     HelperKind::Fn | HelperKind::Closure => None,
-                    // The floor never detects macro helpers.
-                    HelperKind::Macro => None,
                 };
                 if let Some(shift) = shift {
                     for &idx in sql_indices {
@@ -1347,8 +1409,8 @@ fn detect_sql_helpers(tokens: &[Token]) -> Vec<DetectedHelper> {
 // Counting calls to frozen SQL-taking helpers
 // ---------------------------------------------------------------------------
 
-/// Line of every call to `helper_name` (of `kind`) in `tokens`.
-fn helper_call_lines(tokens: &[Token], helper_name: &str, kind: HelperKind, out: &mut Vec<usize>) {
+fn count_helper_calls_in_tokens(tokens: &[Token], helper_name: &str, kind: HelperKind) -> usize {
+    let mut count = 0usize;
     for (i, t) in tokens.iter().enumerate() {
         if let Token::Ident(id, _) = t
             && id == helper_name
@@ -1364,15 +1426,593 @@ fn helper_call_lines(tokens: &[Token], helper_name: &str, kind: HelperKind, out:
                     HelperKind::Method => {
                         let is_path = i >= 2 && tokens[i - 1].is_punct(':') && tokens[i - 2].is_punct(':');
                         if is_dot || is_path {
-                            out.push(t.line());
+                            count += 1;
                         }
                     }
                     HelperKind::Fn | HelperKind::Closure => {
                         if !is_dot {
-                            out.push(t.line());
+                            count += 1;
                         }
                     }
-                    HelperKind::Macro => {}
+                }
+            }
+        }
+        if let Token::Group(_, inner, _) = t {
+            count += count_helper_calls_in_tokens(inner, helper_name, kind);
+        }
+    }
+    count
+}
+
+// ---------------------------------------------------------------------------
+// Procedure definitions & forbidden local Procedure constructors
+// ---------------------------------------------------------------------------
+
+fn count_procedure_literals(tokens: &[Token]) -> usize {
+    let mut n = 0;
+    for i in 0..tokens.len() {
+        if tokens[i].is_ident("Procedure")
+            && matches!(tokens.get(i + 1), Some(Token::Group(Delim::Brace, _, _)))
+        {
+            // Skip `-> [path::]Procedure { body }`, `impl [Trait for] Procedure {`, `struct Procedure {`.
+            let mut start = i;
+            while start >= 2 && tokens[start - 1].is_punct(':') && tokens[start - 2].is_punct(':') {
+                if start >= 3 && matches!(tokens[start - 3], Token::Ident(_, _)) {
+                    start -= 3;
+                } else {
+                    start -= 2;
+                    break;
+                }
+            }
+            let is_type_header =
+                (start >= 2 && tokens[start - 2].is_punct('-') && tokens[start - 1].is_punct('>'))
+                    || (start >= 1
+                        && (tokens[start - 1].is_ident("impl")
+                            || tokens[start - 1].is_ident("struct")
+                            || tokens[start - 1].is_ident("for")));
+            if !is_type_header {
+                n += 1;
+            }
+        }
+        if let Token::Group(_, inner, _) = &tokens[i] {
+            n += count_procedure_literals(inner);
+        }
+    }
+    n
+}
+
+fn tokens_mention_type(tokens: &[Token], name: &str) -> bool {
+    tokens.iter().any(|t| match t {
+        Token::Ident(id, _) => id == name,
+        Token::Group(_, inner, _) => tokens_mention_type(inner, name),
+        _ => false,
+    })
+}
+
+fn find_procedure_constructors(tokens: &[Token], out: &mut Vec<(String, usize)>) {
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].is_ident("fn")
+            && let Some(Token::Ident(name, line)) = tokens.get(i + 1)
+        {
+            let after_gen = skip_generics(tokens, i + 2);
+            if matches!(tokens.get(after_gen), Some(Token::Group(Delim::Paren, _, _))) {
+                let mut j = after_gen + 1;
+                if tokens.get(j).is_some_and(|t| t.is_punct('-'))
+                    && tokens.get(j + 1).is_some_and(|t| t.is_punct('>'))
+                {
+                    let ret_start = j + 2;
+                    j = ret_start;
+                    while j < tokens.len()
+                        && !matches!(tokens[j], Token::Group(Delim::Brace, _, _))
+                        && !tokens[j].is_ident("where")
+                        && !tokens[j].is_punct(';')
+                    {
+                        j += 1;
+                    }
+                    let ret_slice = &tokens[ret_start..j];
+                    if tokens_mention_type(ret_slice, "Procedure") {
+                        out.push((name.clone(), *line));
+                    }
+                }
+            }
+        }
+        if let Token::Group(_, inner, _) = &tokens[i] {
+            find_procedure_constructors(inner, out);
+        }
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workspace scanner
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+struct ScannedFile {
+    krate: String,
+    rel: String,
+    dir: PathBuf,
+    tokens: Vec<Token>,
+}
+
+fn rust_files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            rust_files_under(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+fn scan_workspace() -> Vec<ScannedFile> {
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    scan_crates_dir(crates_dir)
+}
+
+fn scan_crates_dir(crates_dir: &Path) -> Vec<ScannedFile> {
+    let mut raw_files: Vec<(String, String, PathBuf, String)> = Vec::new();
+    let mut crate_dirs: Vec<PathBuf> = std::fs::read_dir(crates_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("src").is_dir())
+        .collect();
+    crate_dirs.sort();
+
+    for cdir in crate_dirs {
+        let krate = cdir.file_name().unwrap().to_string_lossy().into_owned();
+        let src_dir = cdir.join("src");
+        let mut files = Vec::new();
+        rust_files_under(&src_dir, &mut files);
+        files.sort();
+        for f in files {
+            let rel = f.strip_prefix(&cdir).unwrap().to_string_lossy().replace('\\', "/");
+            let text = std::fs::read_to_string(&f).unwrap();
+            raw_files.push((krate.clone(), rel, f, text));
+        }
+    }
+
+    // Pass 1: discover every out-of-line `#[cfg(test)] mod ...;` file/dir.
+    let mut excluded_files = BTreeSet::new();
+    let mut excluded_dirs = BTreeSet::new();
+    let mut parsed: Vec<(String, String, PathBuf, Vec<Token>)> = Vec::with_capacity(raw_files.len());
+    for (krate, rel, path, text) in raw_files {
+        let toks = tokenize(&text);
+        find_cfg_test_mod_files(&toks, &path, &mut excluded_files, &mut excluded_dirs);
+        parsed.push((krate, rel, path, toks));
+    }
+
+    // Pass 2: drop excluded test files and strip inline `#[cfg(test)]` items.
+    let mut out = Vec::new();
+    for (krate, rel, path, toks) in parsed {
+        if let Ok(canon) = std::fs::canonicalize(&path)
+            && (excluded_files.contains(&canon) || excluded_dirs.iter().any(|d| canon.starts_with(d)))
+        {
+            continue;
+        }
+        let dir = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
+        out.push(ScannedFile { krate, rel, dir, tokens: strip_cfg_test(&toks) });
+    }
+    out
+}
+
+#[derive(Debug, Default)]
+struct ScanReport {
+    sql_counts: BTreeMap<(String, String), usize>,
+    helpers: BTreeMap<(String, String, String), DetectedHelper>,
+    ua_store_pub_sql_fns: BTreeMap<(String, String), DetectedHelper>,
+    procedure_counts: BTreeMap<(String, String), usize>,
+    procedure_constructors: Vec<(String, String, String, usize)>,
+}
+
+fn analyze(files: &[ScannedFile]) -> ScanReport {
+    let mut report = ScanReport::default();
+
+    // Step 1: detect direct SQL calls, SQL-taking helpers, procedures, and constructors.
+    for f in files {
+        if f.krate == "ua-store" {
+            if f.rel != "src/schema.rs" {
+                for h in detect_sql_helpers(&f.tokens) {
+                    if h.is_pub {
+                        report.ua_store_pub_sql_fns.entry((f.rel.clone(), h.name.clone())).or_insert(h);
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut direct = Vec::new();
+        collect_direct_sql_calls(&f.tokens, &mut direct);
+        if !direct.is_empty() {
+            *report.sql_counts.entry((f.krate.clone(), f.rel.clone())).or_default() += direct.len();
+        }
+
+        for h in detect_sql_helpers(&f.tokens) {
+            report.helpers.entry((f.krate.clone(), f.rel.clone(), h.name.clone())).or_insert(h);
+        }
+
+        let procs = count_procedure_literals(&f.tokens);
+        if procs > 0 {
+            report.procedure_counts.insert((f.krate.clone(), f.rel.clone()), procs);
+        }
+
+        let mut ctors = Vec::new();
+        find_procedure_constructors(&f.tokens, &mut ctors);
+        for (name, line) in ctors {
+            report.procedure_constructors.push((f.krate.clone(), f.rel.clone(), name, line));
+        }
+    }
+
+    // Step 2: count calls to every detected helper in its visibility scope
+    // (including any frozen public SQL-taking helper exported by `ua-store`).
+    let mut helper_defs: Vec<(String, String, PathBuf, DetectedHelper)> = report
+        .helpers
+        .iter()
+        .map(|((krate, rel, _), h)| {
+            let dir = files
+                .iter()
+                .find(|f| &f.krate == krate && &f.rel == rel)
+                .map(|f| f.dir.clone())
+                .unwrap_or_default();
+            (krate.clone(), rel.clone(), dir, h.clone())
+        })
+        .collect();
+    for ((rel, _), h) in &report.ua_store_pub_sql_fns {
+        helper_defs.push(("ua-store".to_string(), rel.clone(), PathBuf::new(), h.clone()));
+    }
+
+    for f in files {
+        if f.krate == "ua-store" {
+            continue;
+        }
+        let mut in_scope_helpers: BTreeSet<(String, HelperKind)> = BTreeSet::new();
+        for (h_crate, h_rel, h_dir, h) in &helper_defs {
+            let in_scope = match h.vis {
+                HelperVis::Private => &f.krate == h_crate && &f.rel == h_rel,
+                HelperVis::PubSuper => &f.krate == h_crate && &f.dir == h_dir,
+                HelperVis::PubCrate => &f.krate == h_crate,
+                HelperVis::Pub => true,
+            };
+            if in_scope {
+                in_scope_helpers.insert((h.name.clone(), h.kind));
+            }
+        }
+        let mut extra = 0usize;
+        for (name, kind) in &in_scope_helpers {
+            extra += count_helper_calls_in_tokens(&f.tokens, name, *kind);
+        }
+        if extra > 0 {
+            *report.sql_counts.entry((f.krate.clone(), f.rel.clone())).or_default() += extra;
+        }
+    }
+
+    report
+}
+
+// ---------------------------------------------------------------------------
+// Two-way drift checking
+// ---------------------------------------------------------------------------
+
+fn check_counts_baseline(
+    baseline_name: &str,
+    actual: &BTreeMap<(String, String), usize>,
+    baseline: &[(&str, &str, usize)],
+) -> Result<(), String> {
+    let mut expected: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut dupes = Vec::new();
+    for &(k, r, n) in baseline {
+        if expected.insert((k.to_string(), r.to_string()), n).is_some() {
+            dupes.push(format!("  {k}/{r}"));
+        }
+    }
+    if !dupes.is_empty() {
+        return Err(format!("duplicate entries in {baseline_name}:\n{}", dupes.join("\n")));
+    }
+
+    let mut all_keys: BTreeSet<(String, String)> = BTreeSet::new();
+    all_keys.extend(actual.keys().cloned());
+    all_keys.extend(expected.keys().cloned());
+
+    let mut above = Vec::new();
+    let mut below = Vec::new();
+    for key in all_keys {
+        let got = actual.get(&key).copied().unwrap_or(0);
+        let want = expected.get(&key).copied().unwrap_or(0);
+        if got > want {
+            above.push(format!("  {}/{}: got {got}, baseline {want} (+{})", key.0, key.1, got - want));
+        } else if got < want {
+            below.push(format!("  {}/{}: got {got}, baseline {want} (-{})", key.0, key.1, want - got));
+        }
+    }
+
+    if above.is_empty() && below.is_empty() {
+        return Ok(());
+    }
+
+    let mut msg = format!("{baseline_name} drift detected (see docs/store.md):\n");
+    if !above.is_empty() {
+        msg.push_str(
+            "\nAbove baseline — route new queries through ua-store repositories instead of raising the baseline:\n",
+        );
+        msg.push_str(&above.join("\n"));
+        msg.push('\n');
+    }
+    if !below.is_empty() {
+        msg.push_str(
+            "\nBelow baseline — lower the entry in crates/ua-store/tests/sql_guard.rs in the same PR (remove it if 0):\n",
+        );
+        msg.push_str(&below.join("\n"));
+        msg.push('\n');
+    }
+    Err(msg)
+}
+
+fn check_frozen_helpers(
+    actual: &BTreeMap<(String, String, String), DetectedHelper>,
+    baseline: &[(&str, &str, &str)],
+) -> Result<(), String> {
+    let expected: BTreeSet<(String, String, String)> =
+        baseline.iter().map(|&(k, r, n)| (k.to_string(), r.to_string(), n.to_string())).collect();
+    let got: BTreeSet<(String, String, String)> = actual.keys().cloned().collect();
+
+    let added: Vec<String> = got
+        .difference(&expected)
+        .map(|k| {
+            let line = actual.get(k).map(|h| h.line).unwrap_or(0);
+            format!("  {}/{}:{} (L{line})", k.0, k.1, k.2)
+        })
+        .collect();
+    let removed: Vec<String> =
+        expected.difference(&got).map(|k| format!("  {}/{}:{}", k.0, k.1, k.2)).collect();
+
+    if added.is_empty() && removed.is_empty() {
+        return Ok(());
+    }
+
+    let mut msg = String::from("FROZEN_HELPERS drift detected (see docs/store.md):\n");
+    if !added.is_empty() {
+        msg.push_str("\nNew SQL-taking helper(s) forbidden outside ua-store:\n");
+        msg.push_str(&added.join("\n"));
+        msg.push('\n');
+    }
+    if !removed.is_empty() {
+        msg.push_str(
+            "\nRemoved SQL-taking helper(s) — delete these entries from FROZEN_HELPERS in the same PR:\n",
+        );
+        msg.push_str(&removed.join("\n"));
+        msg.push('\n');
+    }
+    Err(msg)
+}
+
+fn check_ua_store_pub_sql_fns(
+    actual: &BTreeMap<(String, String), DetectedHelper>,
+    baseline: &[(&str, &str)],
+) -> Result<(), String> {
+    let expected: BTreeSet<(String, String)> =
+        baseline.iter().map(|&(r, n)| (r.to_string(), n.to_string())).collect();
+    let got: BTreeSet<(String, String)> = actual.keys().cloned().collect();
+
+    let added: Vec<String> = got
+        .difference(&expected)
+        .map(|k| {
+            let line = actual.get(k).map(|h| h.line).unwrap_or(0);
+            format!("  ua-store/{}:{} (L{line})", k.0, k.1)
+        })
+        .collect();
+    let removed: Vec<String> =
+        expected.difference(&got).map(|k| format!("  ua-store/{}:{}", k.0, k.1)).collect();
+
+    if added.is_empty() && removed.is_empty() {
+        return Ok(());
+    }
+
+    let mut msg = String::from("FROZEN_UA_STORE_PUB_SQL_FNS drift detected (see docs/store.md):\n");
+    if !added.is_empty() {
+        msg.push_str("\nPublic SQL-taking function(s) forbidden in ua-store outside schema.rs:\n");
+        msg.push_str(&added.join("\n"));
+        msg.push('\n');
+    }
+    if !removed.is_empty() {
+        msg.push_str(
+            "\nRemoved frozen ua-store SQL fn(s) — delete from FROZEN_UA_STORE_PUB_SQL_FNS in the same PR:\n",
+        );
+        msg.push_str(&removed.join("\n"));
+        msg.push('\n');
+    }
+    Err(msg)
+}
+
+fn check_procedure_constructors(actual: &[(String, String, String, usize)]) -> Result<(), String> {
+    if actual.is_empty() {
+        return Ok(());
+    }
+    let lines: Vec<String> =
+        actual.iter().map(|(k, r, name, line)| format!("  {k}/{r}:{line} fn {name} -> Procedure")).collect();
+    Err(format!(
+        "Local Procedure-returning constructor functions are forbidden outside ua-store (reuse ua_store::org::tenant_part or move to ua-store):\n{}",
+        lines.join("\n")
+    ))
+}
+// ==== END ed87a81 crates/ua-store/tests/sql_guard.rs lines 200-2017 (verbatim) ====
+
+// ---------------------------------------------------------------------------
+// Adapter
+// ---------------------------------------------------------------------------
+
+/// The floor's results for one crates directory, in the `syn` scanner's types.
+pub(super) struct FloorRun {
+    /// `(crate, relative_path, line, what)` for every counted site; per file
+    /// these total exactly the verbatim `sql_counts`.
+    pub sites: Vec<(String, String, usize, String)>,
+    pub helpers: BTreeMap<(String, String, String), super::DetectedHelper>,
+    pub ua_store_pub_sql_fns: BTreeMap<(String, String), super::DetectedHelper>,
+    pub procedure_counts: BTreeMap<(String, String), usize>,
+    pub procedure_constructors: Vec<(String, String, String, usize)>,
+    /// `(crate, relative_path)` of every file the floor scanned.
+    pub files: BTreeSet<(String, String)>,
+}
+
+fn convert(h: DetectedHelper) -> super::DetectedHelper {
+    super::DetectedHelper {
+        name: h.name,
+        vis: match h.vis {
+            HelperVis::Private => super::HelperVis::Private,
+            HelperVis::PubSuper => super::HelperVis::PubSuper,
+            HelperVis::PubCrate => super::HelperVis::PubCrate,
+            HelperVis::Pub => super::HelperVis::Pub,
+        },
+        kind: match h.kind {
+            HelperKind::Fn => super::HelperKind::Fn,
+            HelperKind::Method => super::HelperKind::Method,
+            HelperKind::Closure => super::HelperKind::Closure,
+        },
+        is_pub: h.is_pub,
+        line: h.line,
+        sql_param_indices: h.sql_param_indices,
+    }
+}
+
+/// Run the verbatim scanner over `crates_dir` and attribute its sites to lines.
+pub(super) fn run(crates_dir: &Path) -> FloorRun {
+    let files = scan_crates_dir(crates_dir);
+    let report = analyze(&files);
+    let sites = site_lines(&files, &report);
+    let mut per_file: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (k, r, _, _) in &sites {
+        *per_file.entry((k.clone(), r.clone())).or_default() += 1;
+    }
+    assert_eq!(per_file, report.sql_counts, "floor line adapter drifted from the verbatim ed87a81 counts");
+    FloorRun {
+        sites,
+        helpers: report.helpers.into_iter().map(|(k, h)| (k, convert(h))).collect(),
+        ua_store_pub_sql_fns: report.ua_store_pub_sql_fns.into_iter().map(|(k, h)| (k, convert(h))).collect(),
+        procedure_counts: report.procedure_counts,
+        procedure_constructors: report.procedure_constructors,
+        files: files.iter().map(|f| (f.krate.clone(), f.rel.clone())).collect(),
+    }
+}
+
+/// The line of every site the verbatim `analyze` counts: its direct SQL calls
+/// (`collect_direct_sql_calls`) and its calls to in-scope helpers
+/// (`count_helper_calls_in_tokens`), walked the same way.
+fn site_lines(files: &[ScannedFile], report: &ScanReport) -> Vec<(String, String, usize, String)> {
+    let mut helper_defs: Vec<(&str, &str, &Path, &DetectedHelper)> = Vec::new();
+    for ((krate, rel, _), h) in &report.helpers {
+        let dir = files.iter().find(|f| &f.krate == krate && &f.rel == rel).map(|f| f.dir.as_path());
+        helper_defs.push((krate, rel, dir.unwrap_or_else(|| Path::new("")), h));
+    }
+    for ((rel, _), h) in &report.ua_store_pub_sql_fns {
+        helper_defs.push(("ua-store", rel, Path::new(""), h));
+    }
+    let mut out = Vec::new();
+    for f in files.iter().filter(|f| f.krate != "ua-store") {
+        let mut lines = Vec::new();
+        direct_sql_lines(&f.tokens, &mut lines);
+        for line in lines {
+            out.push((f.krate.clone(), f.rel.clone(), line, "direct".to_string()));
+        }
+        let mut in_scope: BTreeSet<(String, HelperKind)> = BTreeSet::new();
+        for &(h_crate, h_rel, h_dir, h) in &helper_defs {
+            let visible = match h.vis {
+                HelperVis::Private => f.krate == h_crate && f.rel == h_rel,
+                HelperVis::PubSuper => f.krate == h_crate && f.dir == h_dir,
+                HelperVis::PubCrate => f.krate == h_crate,
+                HelperVis::Pub => true,
+            };
+            if visible {
+                in_scope.insert((h.name.clone(), h.kind));
+            }
+        }
+        for (name, kind) in &in_scope {
+            let mut lines = Vec::new();
+            helper_call_lines(&f.tokens, name, *kind, &mut lines);
+            for line in lines {
+                out.push((f.krate.clone(), f.rel.clone(), line, format!("helper {name}")));
+            }
+        }
+    }
+    out
+}
+
+/// `collect_direct_sql_calls`, recording the method (or `Batch`) token's line.
+fn direct_sql_lines(tokens: &[Token], out: &mut Vec<usize>) {
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].is_punct('.')
+            && let Some(Token::Ident(m, _)) = tokens.get(i + 1)
+            && let Some(expected) = expected_sql_method_args(m.as_str())
+        {
+            let after_tf = skip_turbofish(tokens, i + 2);
+            if let Some(Token::Group(Delim::Paren, args, _)) = tokens.get(after_tf) {
+                if split_call_args(args).len() == expected {
+                    out.push(tokens[i + 1].line());
+                }
+                direct_sql_lines(args, out);
+                i = after_tf + 1;
+                continue;
+            }
+        }
+        if tokens[i].is_punct(':')
+            && tokens.get(i + 1).is_some_and(|t| t.is_punct(':'))
+            && let Some(Token::Ident(m, _)) = tokens.get(i + 2)
+            && let Some(expected) = expected_sql_method_args(m.as_str())
+        {
+            let after_tf = skip_turbofish(tokens, i + 3);
+            if let Some(Token::Group(Delim::Paren, args, _)) = tokens.get(after_tf) {
+                if split_call_args(args).len() == expected + 1 {
+                    out.push(tokens[i + 2].line());
+                }
+                direct_sql_lines(args, out);
+                i = after_tf + 1;
+                continue;
+            }
+        }
+        if tokens[i].is_ident("Batch")
+            && tokens.get(i + 1).is_some_and(|t| t.is_punct(':'))
+            && tokens.get(i + 2).is_some_and(|t| t.is_punct(':'))
+            && let Some(Token::Ident(m, _)) = tokens.get(i + 3)
+            && m == "new"
+        {
+            let after_tf = skip_turbofish(tokens, i + 4);
+            if let Some(Token::Group(Delim::Paren, args, _)) = tokens.get(after_tf) {
+                if split_call_args(args).len() == 2 {
+                    out.push(tokens[i].line());
+                }
+                direct_sql_lines(args, out);
+                i = after_tf + 1;
+                continue;
+            }
+        }
+        if let Token::Group(_, inner, _) = &tokens[i] {
+            direct_sql_lines(inner, out);
+        }
+        i += 1;
+    }
+}
+
+/// `count_helper_calls_in_tokens`, recording each counted call's line.
+fn helper_call_lines(tokens: &[Token], helper_name: &str, kind: HelperKind, out: &mut Vec<usize>) {
+    for (i, t) in tokens.iter().enumerate() {
+        if let Token::Ident(id, _) = t
+            && id == helper_name
+            && !(i > 0 && tokens[i - 1].is_ident("fn"))
+        {
+            let after_tf = skip_turbofish(tokens, i + 1);
+            if matches!(tokens.get(after_tf), Some(Token::Group(Delim::Paren, _, _))) {
+                let is_dot = i > 0 && tokens[i - 1].is_punct('.');
+                let counted = match kind {
+                    HelperKind::Method => {
+                        is_dot || (i >= 2 && tokens[i - 1].is_punct(':') && tokens[i - 2].is_punct(':'))
+                    }
+                    HelperKind::Fn | HelperKind::Closure => !is_dot,
+                };
+                if counted {
+                    out.push(t.line());
                 }
             }
         }
@@ -1382,92 +2022,18 @@ fn helper_call_lines(tokens: &[Token], helper_name: &str, kind: HelperKind, out:
     }
 }
 
-// ---------------------------------------------------------------------------
-// Floor scan
-// ---------------------------------------------------------------------------
-
-/// One source file, as the `syn` scanner kept it.
-pub(super) struct FloorFile<'a> {
-    pub krate: &'a str,
-    pub rel: &'a str,
-    pub dir: &'a Path,
-    pub src: &'a str,
+/// SHA-256 of the verbatim region of this file (between the markers, both
+/// marker lines excluded), for `floor_region_is_ed87a81_verbatim`.
+pub(super) fn verbatim_region_sha256() -> String {
+    use sha2::{Digest, Sha256};
+    let src = include_str!("floor.rs");
+    let begin = src.find("// ==== BEGIN ed87a81").expect("begin marker");
+    let start = begin + src[begin..].find('\n').expect("begin line end") + 1;
+    let end = src.find("// ==== END ed87a81").expect("end marker");
+    let digest = Sha256::digest(&src.as_bytes()[start..end]);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The floor scanner's sites and helpers.
-#[derive(Default)]
-pub(super) struct FloorReport {
-    /// `(crate, relative_path, line, what)` for every counted site.
-    pub sites: Vec<(String, String, usize, String)>,
-    /// SQL-taking helpers outside `ua-store`, keyed `(crate, relative_path, name)`.
-    pub helpers: BTreeMap<(String, String, String), DetectedHelper>,
-    /// Public SQL-taking fns in `ua-store` outside `schema.rs`.
-    pub ua_store_pub_sql_fns: BTreeMap<(String, String), DetectedHelper>,
-}
-
-/// Run the old lexer scanner over `files`.
-pub(super) fn analyze(files: &[FloorFile<'_>]) -> FloorReport {
-    let mut report = FloorReport::default();
-    let tokens: Vec<Vec<Token>> = files.iter().map(|f| strip_cfg_test(&tokenize(f.src))).collect();
-
-    for (f, toks) in files.iter().zip(&tokens) {
-        if f.krate == "ua-store" {
-            if f.rel != "src/schema.rs" {
-                for h in detect_sql_helpers(toks) {
-                    if h.is_pub {
-                        report.ua_store_pub_sql_fns.entry((f.rel.to_string(), h.name.clone())).or_insert(h);
-                    }
-                }
-            }
-            continue;
-        }
-        let mut direct = Vec::new();
-        collect_direct_sql_calls(toks, &mut direct);
-        for call in &direct {
-            report.sites.push((f.krate.to_string(), f.rel.to_string(), call.line, "direct".to_string()));
-        }
-        for h in detect_sql_helpers(toks) {
-            report.helpers.entry((f.krate.to_string(), f.rel.to_string(), h.name.clone())).or_insert(h);
-        }
-    }
-
-    // Count calls to every helper in its visibility scope (including any public
-    // SQL-taking helper exported by `ua-store`).
-    let mut defs: Vec<(&str, &str, &Path, &DetectedHelper)> = Vec::new();
-    for ((krate, rel, _), h) in &report.helpers {
-        if let Some(f) = files.iter().find(|f| f.krate == krate && f.rel == rel) {
-            defs.push((f.krate, f.rel, f.dir, h));
-        }
-    }
-    let no_dir = Path::new("");
-    for ((rel, _), h) in &report.ua_store_pub_sql_fns {
-        defs.push(("ua-store", rel.as_str(), no_dir, h));
-    }
-    let mut helper_sites = Vec::new();
-    for (f, toks) in files.iter().zip(&tokens) {
-        if f.krate == "ua-store" {
-            continue;
-        }
-        let mut in_scope: BTreeSet<(&str, HelperKind)> = BTreeSet::new();
-        for &(h_crate, h_rel, h_dir, h) in &defs {
-            let visible = match h.vis {
-                HelperVis::Private => f.krate == h_crate && f.rel == h_rel,
-                HelperVis::PubSuper => f.krate == h_crate && f.dir == h_dir,
-                HelperVis::PubCrate => f.krate == h_crate,
-                HelperVis::Pub => true,
-            };
-            if visible {
-                in_scope.insert((h.name.as_str(), h.kind));
-            }
-        }
-        for (name, kind) in in_scope {
-            let mut lines = Vec::new();
-            helper_call_lines(toks, name, kind, &mut lines);
-            for line in lines {
-                helper_sites.push((f.krate.to_string(), f.rel.to_string(), line, format!("helper {name}")));
-            }
-        }
-    }
-    report.sites.extend(helper_sites);
-    report
-}
+/// SHA-256 of `git show ed87a81:crates/ua-store/tests/sql_guard.rs | sed -n 200,2017p`.
+pub(super) const ED87A81_REGION_SHA256: &str =
+    "bd702b6453bc28cd4e309cb0341d9ca82e4d1532aec93b5e7091228b483c9367";
