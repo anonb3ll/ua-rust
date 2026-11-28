@@ -347,8 +347,8 @@ a genuine non-SQL receiver ever enters the workspace) and enforces three checks:
    `Batch::new` — in both method-call form (`.execute(...)`) and path-style
    UFCS form (`Connection::execute(&c, ...)`, `Transaction::execute(...)`,
    and the qualified-self forms `<Connection>::execute(&c, ...)` and
-   `<Connection as Trait>::execute(&c, ...)`), whether passed a literal, `format!`, `let`, `const`, a helper parameter, or
-   `include_str!`. Any `Type::sql_method` path used as a value is a fn
+   `<Connection as Trait>::execute(&c, ...)`), whether passed a literal,
+   `format!`, `let`, `const`, a helper parameter, or `include_str!`. Any `Type::sql_method` path used as a value is a fn
    pointer to one of these methods and counts too: each call through a local
    alias (`let f = Connection::execute; f(c, ..)`) counts once, and an
    uncalled alias or a bare reference (`apply(WriteTx::prepare)`) counts once.
@@ -368,8 +368,9 @@ a genuine non-SQL receiver ever enters the workspace) and enforces three checks:
      outside `schema.rs`) whose parameter, of **any type**, reaches the SQL
      argument of a counted SQL method, or of a local helper's SQL-taking
      parameter: directly, through `let`/assignment, through string building
-     (`push_str`, `push`, `+=`, `extend`, `insert_str`, `write!`, or a
-     `&mut String` out-parameter another fn fills), through `format!`, through a field (`q.0` of a newtype, `filter.sql`,
+     (`push_str`, `push`, `+=`, `extend`, `insert_str`, `clone_from`,
+     `replace_range`, `write!`, or a `&mut String` that another fn fills, see
+     below), through `format!`, through a field (`q.0` of a newtype, `filter.sql`,
      `map.source`), or through `impl Display` / generic `T: AsRef<str>`
      formatting. Struct-literal laundering is followed: `let w = Wrap { sql: q }`
      taints `w.sql`, and a whole use of `w` (`w.render()`, `format!("{w}")`) is
@@ -388,15 +389,48 @@ a genuine non-SQL receiver ever enters the workspace) and enforces three checks:
      A generic parameter named like a handle (`Db: AsRef<str>`), a same-named
      local `struct`/`type`, a glob-imported name, and a look-alike from
      another path are all traced. So is a parameter of every other type, which
-     makes "any type" literal apart from these two exclusions. Return
-     summaries of local fns (which parameter reaches which returned value or
-     `&mut` parameter) are keyed by `Type::method` for methods, and are used
-     only when the receiver's type is known: a parameter's declared type, a
-     local's annotated or inferred type, `self`, or a chain of known
-     constructors and methods. A file-local `fn as_str(&self) -> &'static
-     str` therefore never makes `String::as_str` look clean. `clamp` and `min`
-     clear taint only with numeric bounds (literals, numeric `const`s, or
-     numeric locals).
+     makes "any type" literal apart from these two exclusions. Local type
+     names are collected file-wide, so a same-named type anywhere in the file
+     (even in a nested `mod`) disables the exclusion for the whole file, as
+     does a path through a local module (`mod rusqlite { .. }`): conservative,
+     an over-count and never a miss.
+
+     **Return summaries.** For each local fn the scanner records which
+     parameter reaches which returned value (tuple slot or struct field) or
+     `&mut` parameter, and uses that instead of "any tainted argument taints
+     the result". The keys are:
+     - `Type::method` for an inherent method (`impl T`), used only when the
+       receiver's type is known: a parameter's declared type, a local's
+       annotated or inferred type, `self`, or a chain of known constructors
+       and methods.
+     - `<T as Trait>::method` for a trait-impl method. No receiver lookup
+       produces this key, so a trait impl never vouches for a method call
+       (an inherent `String::as_str` wins at runtime over `impl Lit for String
+       { fn as_str }`).
+     - The bare name for a free fn or associated fn at the file's top level.
+       A fn the file defines at top level replaces the crate-wide summary of
+       the same name, which is also how the call resolves. A fn nested in an
+       inline `mod` or a block is keyed apart and never shadows it.
+       Top-level free fns of the same name in different modules of one crate
+       share a key; their summaries are merged (a parameter that reaches the
+       result in either counts).
+
+     A local's type is unknown (so no summary applies and any tainted input
+     taints the result) when it is rebound by a pattern (`if let`,
+     `while let`, `let`-`else`, a destructuring `let`, a `match` arm, a `for`
+     pattern, a closure parameter) or bound to conflicting types anywhere in
+     the fn. `clamp` and `min` clear taint only with numeric bounds: a
+     literal or cast, a local whose known type is numeric, a numeric
+     primitive's associated const (`i64::MAX`), or a `const`/`static`
+     declared numeric in the file itself or at the module path a `use`
+     names. A name the file declares as non-numeric is never numeric, and a
+     glob import never makes one.
+
+     **`&mut` out-parameters.** A local callee's summary says which
+     parameters it writes into which `&mut` parameter; an unknown callee is
+     assumed to write any tainted input (including another `&mut` argument,
+     as in `mem::swap`) into every `&mut` argument. A `&mut` parameter passed
+     on by value, and a `let r = &mut s` alias, count as `&mut` arguments.
      The rule follows data, not control flow. A parameter that only selects
      between SQL literals, or is only bound as a parameter value, does not
      make a helper. Struct fields and tuple slots are tracked separately, so
@@ -448,10 +482,20 @@ a genuine non-SQL receiver ever enters the workspace) and enforces three checks:
      shadows an imported helper only in the scope that declares it: the
      file's top level, a block, or an inline `mod` (whose own fns shadow only
      calls inside it).
-   - **Known limit:** helper detection follows calls to helpers defined in
-     the same file. A function that passes caller text to a helper in another
-     file is not itself flagged as a helper; its call to that helper still
-     counts in its own file.
+     A renamed import (`use .. task_rows as tr`) counts under its local name.
+   - **Known limits** (neither the old lexer nor this scanner follows them):
+     - Helper detection follows calls to helpers defined in the same file. A
+       function that passes caller text to a helper in another file is not
+       itself flagged as a helper; its call to that helper still counts in
+       its own file.
+     - String building through a closure that captures the buffer
+       (`let mut f = |x| s.push_str(x); f(t)`), or through a user macro whose
+       body mutates an argument (`app!(s, t)` expanding to `s.push_str(t)`).
+     - A `macro_rules!` defined where a helper is not in scope but invoked
+       where it is (macro bodies resolve at the call site); it is promoted
+       only when the helper is visible from the defining file.
+     - `ToolCtx` (and its `caller` identity) is a runtime handle and is not
+       traced, though `caller` fields are caller-supplied identity text.
 3. **Ratcheted `procedure_def` count outside `ua-store`.** Counts every
    `Procedure {` literal outside `ua-store` against a per-file
    allowlist/baseline, and forbids local `Procedure`-returning constructor
@@ -506,7 +550,15 @@ a genuine non-SQL receiver ever enters the workspace) and enforces three checks:
   - runtime-handle exclusion by resolved type (generic, local struct, `type`
     alias, and returned look-alike are traced; real handles are not),
   - method summaries that need the receiver type (`String::as_str` next to
-    a local `as_str`), and `clamp`/`min` on text,
+    a local `as_str`, or next to `impl Trait for String { fn as_str }`), and
+    `clamp`/`min` on text,
+  - numeric consts resolved per file (a same-named numeric const elsewhere
+    does not count), pattern-rebound locals losing their type, and a nested
+    fn not shadowing an imported fn's return summary,
+  - `&mut` out-parameters through an unknown callee, a forwarded `&mut`
+    parameter, a `let r = &mut s` alias, `mem::swap`, and `clone_from`,
+  - a local `mod rusqlite` and a nested same-named type not taken for the
+    real handles, and a renamed helper import,
   - string building through `+=`, `extend`, `insert_str` and a `&mut`
     out-parameter, and an inline struct literal passed to a helper or into
     a SQL argument,

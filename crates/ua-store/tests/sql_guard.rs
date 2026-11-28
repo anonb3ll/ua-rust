@@ -1099,13 +1099,42 @@ struct StructReturnSummary {
 type SummaryKey = (String, bool, usize);
 
 /// What the callable being analyzed knows about types: its `impl` owner (for
-/// `self` / `Self`), its locals' types where declared or inferable, and the
-/// crate's numeric `const` names (for `clamp` / `min` bounds).
+/// `self` / `Self`), its locals' types where declared or inferable (any
+/// pattern binding makes a name's type unknown), and its file's `const`
+/// resolution (for `clamp` / `min` bounds).
 #[derive(Default)]
 struct CallCtx {
     owner: Option<String>,
     vars: BTreeMap<String, Option<String>>,
-    numeric_consts: Rc<BTreeSet<String>>,
+    consts: Option<Rc<FileConsts>>,
+    /// Parameters of type `&mut T`: passing one on by value is a `&mut` argument.
+    mut_refs: BTreeSet<String>,
+}
+
+/// Which `const` / `static` names are numeric, resolved for one file: its own
+/// declarations, its `use` imports (through `consts_global`), and qualified
+/// paths. A name the file declares as non-numeric is never numeric.
+struct FileConsts {
+    /// Single-segment name -> numeric, for names declared in or imported into the file.
+    single: BTreeMap<String, bool>,
+    types: Rc<FileTypes>,
+    /// Absolute path of every module-level `const` / `static` in the crates -> numeric.
+    global: Rc<BTreeMap<Vec<String>, bool>>,
+}
+
+impl FileConsts {
+    fn is_numeric_path(&self, path: &syn::Path) -> bool {
+        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        match segs.as_slice() {
+            [] => false,
+            [one] => self.single.get(one).copied().unwrap_or(false),
+            [first, ..] if SCALAR_TYPES.contains(&first.as_str()) => true,
+            _ => {
+                let candidates = self.types.resolve(&segs);
+                !candidates.is_empty() && candidates.iter().all(|abs| self.global.get(abs) == Some(&true))
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -1116,16 +1145,13 @@ thread_local! {
 struct CallCtxGuard;
 
 impl CallCtxGuard {
-    fn install(
-        c: &CandidateCallable<'_>,
-        numeric_consts: &Rc<BTreeSet<String>>,
-        rt: &LocalReturnTaint,
-    ) -> Self {
+    fn install(c: &CandidateCallable<'_>, rt: &LocalReturnTaint) -> Self {
         CALL_CTX.with(|cx| {
             *cx.borrow_mut() = CallCtx {
                 owner: c.owner.clone(),
                 vars: BTreeMap::new(),
-                numeric_consts: numeric_consts.clone(),
+                consts: Some(c.consts.clone()),
+                mut_refs: c.mut_params.iter().map(|(_, n)| n.clone()).collect(),
             }
         });
         let mut vars: BTreeMap<String, Option<String>> = BTreeMap::new();
@@ -1149,13 +1175,51 @@ impl CallCtxGuard {
             vars: &'v mut BTreeMap<String, Option<String>>,
             rt: &'r LocalReturnTaint,
         }
+        impl Locals<'_, '_> {
+            /// Every name a pattern binds gets an unknown type (`if let Some(k)`,
+            /// `for k in ..`, a match arm, a closure parameter, destructuring):
+            /// a shadowed name never keeps its outer type.
+            fn bind_unknown(&mut self, pat: &Pat) {
+                let mut names = Vec::new();
+                collect_pat_idents(pat, &mut names);
+                for n in names {
+                    self.vars.insert(n, None);
+                }
+                let snapshot = self.vars.clone();
+                CALL_CTX.with(|cx| cx.borrow_mut().vars = snapshot);
+            }
+        }
         impl<'ast> Visit<'ast> for Locals<'_, '_> {
+            fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
+                visit::visit_expr_let(self, node);
+                self.bind_unknown(&node.pat);
+            }
+            fn visit_arm(&mut self, node: &'ast syn::Arm) {
+                self.bind_unknown(&node.pat);
+                visit::visit_arm(self, node);
+            }
+            fn visit_expr_for_loop(&mut self, node: &'ast ExprForLoop) {
+                self.bind_unknown(&node.pat);
+                visit::visit_expr_for_loop(self, node);
+            }
+            fn visit_expr_closure(&mut self, node: &'ast ExprClosure) {
+                for input in &node.inputs {
+                    self.bind_unknown(input);
+                }
+                visit::visit_expr_closure(self, node);
+            }
             fn visit_local(&mut self, node: &'ast Local) {
                 visit::visit_local(self, node);
                 let (pat, declared) = match &node.pat {
                     Pat::Type(pt) => (&*pt.pat, type_name(&pt.ty, None)),
                     other => (other, None),
                 };
+                if !matches!(pat, Pat::Ident(pi) if pi.subpat.is_none())
+                    || node.init.as_ref().is_some_and(|i| i.diverge.is_some())
+                {
+                    self.bind_unknown(pat);
+                    return;
+                }
                 if let Pat::Ident(pi) = pat {
                     let ty = declared.or_else(|| node.init.as_ref().and_then(|i| type_of(&i.expr, self.rt)));
                     let name = pi.ident.to_string();
@@ -1743,19 +1807,15 @@ fn is_numeric_bound(expr: &Expr) -> bool {
         Expr::Cast(c) => {
             matches!(&*c.ty, Type::Path(tp) if tp.path.get_ident().is_some_and(|i| SCALAR_TYPES.contains(&i.to_string().as_str())))
         }
-        Expr::Path(ep) => ep.path.segments.last().is_some_and(|s| {
-            let id = s.ident.to_string();
-            CALL_CTX.with(|cx| {
-                let cx = cx.borrow();
-                cx.numeric_consts.contains(&id)
-                    || (ep.path.segments.len() == 1
-                        && cx
-                            .vars
-                            .get(&id)
-                            .cloned()
-                            .flatten()
-                            .is_some_and(|t| SCALAR_TYPES.contains(&t.as_str())))
-            })
+        Expr::Path(ep) if ep.qself.is_none() => CALL_CTX.with(|cx| {
+            let cx = cx.borrow();
+            // A local or parameter of that name shadows any const.
+            if let Some(id) = ep.path.get_ident()
+                && let Some(ty) = cx.vars.get(&id.to_string())
+            {
+                return ty.as_deref().is_some_and(|t| SCALAR_TYPES.contains(&t));
+            }
+            cx.consts.as_ref().is_some_and(|k| k.is_numeric_path(&ep.path))
         }),
         _ => false,
     }
@@ -2135,11 +2195,20 @@ struct FlowProbe<'h> {
     hit: bool,
     /// Taint live at each `return <expr>`, keyed by the returned expression.
     returns: HashMap<usize, BTreeSet<String>>,
+    /// `let r = &mut s;`: `(r, s)`. Taint written through `r` reaches `s`.
+    mut_aliases: Vec<(String, String)>,
 }
 
 impl<'h> FlowProbe<'h> {
     fn new(sql_args: &'h HashSet<usize>, helpers: &'h KnownHelpers) -> Self {
-        Self { sql_args, helpers, aliases: BTreeMap::new(), hit: false, returns: HashMap::new() }
+        Self {
+            sql_args,
+            helpers,
+            aliases: BTreeMap::new(),
+            hit: false,
+            returns: HashMap::new(),
+            mut_aliases: Vec::new(),
+        }
     }
 }
 
@@ -2179,10 +2248,21 @@ impl TaintPropagator<'_, '_> {
     /// tainted input that is not itself a `&mut` argument taints every `&mut`
     /// argument.
     fn taint_mut_out_args(&mut self, key: Option<SummaryKey>, receiver: Option<&Expr>, args: &[&Expr]) {
-        let mut_place = |a: &Expr| match unwrap_parens(a) {
-            Expr::Reference(r) if r.mutability.is_some() => place_key_of_expr(&r.expr),
-            _ => None,
-        };
+        // A `&mut place` argument, or a name that already is a `&mut` (a `&mut`
+        // parameter passed on, or a `let r = &mut s` alias).
+        let mut_aliases: BTreeSet<String> = self
+            .probe
+            .as_ref()
+            .map(|p| p.mut_aliases.iter().map(|(r, _)| r.clone()).collect())
+            .unwrap_or_default();
+        let mut_place =
+            |a: &Expr| match unwrap_parens(a) {
+                Expr::Reference(r) if r.mutability.is_some() => place_key_of_expr(&r.expr),
+                Expr::Path(ep) => ep.path.get_ident().map(|i| i.to_string()).filter(|n| {
+                    mut_aliases.contains(n) || CALL_CTX.with(|cx| cx.borrow().mut_refs.contains(n))
+                }),
+                _ => None,
+            };
         // Summary index space: the receiver is 0 for a method.
         let shift = usize::from(receiver.is_some());
         let arg_tainted = |i: usize, me: &Self| -> bool {
@@ -2203,15 +2283,25 @@ impl TaintPropagator<'_, '_> {
             }
             return;
         }
+        // Unknown callee: any tainted input, `&mut` ones included
+        // (`mem::swap(&mut s, &mut tainted)`), may land in every `&mut` argument.
         let input_tainted = receiver.is_some_and(|r| expr_uses_tainted(r, self.tainted, self.ret_taint))
-            || args
-                .iter()
-                .any(|a| mut_place(a).is_none() && expr_uses_tainted(a, self.tainted, self.ret_taint));
+            || args.iter().any(|a| expr_uses_tainted(a, self.tainted, self.ret_taint));
         if input_tainted {
             for a in args {
                 if let Some(place) = mut_place(a) {
                     self.tainted.insert(place);
                 }
+            }
+        }
+    }
+
+    /// Push taint written through a `&mut` alias back to the aliased place.
+    fn apply_mut_aliases(&mut self) {
+        let Some(p) = self.probe.as_ref() else { return };
+        for (r, target) in &p.mut_aliases {
+            if place_tainted(self.tainted, r) {
+                self.tainted.insert(target.clone());
             }
         }
     }
@@ -2282,6 +2372,14 @@ impl<'ast> Visit<'ast> for TaintPropagator<'_, '_> {
         }
         if let Some(p) = self.probe.as_mut() {
             record_helper_alias(node, p.helpers, &mut p.aliases);
+            if let Pat::Ident(pi) = &node.pat
+                && let Some(init) = &node.init
+                && let Expr::Reference(r) = unwrap_parens(&init.expr)
+                && r.mutability.is_some()
+                && let Some(target) = place_key_of_expr(&r.expr)
+            {
+                p.mut_aliases.push((pi.ident.to_string(), target));
+            }
         }
         if let Some(init) = &node.init {
             let unwrapped_init = unwrap_try_and_parens(&init.expr);
@@ -2425,7 +2523,17 @@ impl<'ast> Visit<'ast> for TaintPropagator<'_, '_> {
             }
         } else if matches!(
             m.as_str(),
-            "extend" | "extend_from_slice" | "insert" | "insert_str" | "append" | "write_str" | "write_fmt"
+            "extend"
+                | "extend_from_slice"
+                | "insert"
+                | "insert_str"
+                | "append"
+                | "write_str"
+                | "write_fmt"
+                | "clone_from"
+                | "replace_range"
+                | "push_front"
+                | "push_back"
         ) && node.args.iter().any(|a| expr_uses_tainted(a, self.tainted, self.ret_taint))
             && let Some(place) = place_key_of_expr(&node.receiver)
         {
@@ -2820,14 +2928,29 @@ struct CandidateCallable<'a> {
     param_types: Vec<(String, Option<String>)>,
     /// `(explicit argument position, name)` of each `&mut` parameter.
     mut_params: Vec<(usize, String)>,
+    /// Trait of the enclosing `impl Trait for T`.
+    impl_trait: Option<String>,
+    /// Declared inside an inline `mod` or a fn body rather than at the file's
+    /// top level (or in a top-level `impl`).
+    nested: bool,
+    consts: Rc<FileConsts>,
 }
 
 impl CandidateCallable<'_> {
+    /// A trait-impl method is keyed `<T as Trait>::m`, which no receiver
+    /// lookup produces: an inherent `T::m` (such as `String::as_str`) wins at
+    /// runtime, so a trait impl must never vouch for it. A nested fn is keyed
+    /// apart (`name@nested`) so it never shadows a same-named fn's summary at
+    /// the file's top level.
     fn summary_key(&self) -> SummaryKey {
-        let name = match &self.owner {
-            Some(o) => format!("{o}::{}", self.name),
-            None => self.name.clone(),
+        let mut name = match (&self.owner, &self.impl_trait) {
+            (Some(o), Some(t)) => format!("<{o} as {t}>::{}", self.name),
+            (Some(o), None) => format!("{o}::{}", self.name),
+            (None, _) => self.name.clone(),
         };
+        if self.nested {
+            name.push_str("@nested");
+        }
         (name, self.kind == HelperKind::Method, self.explicit_arity)
     }
 }
@@ -2901,8 +3024,12 @@ struct FileTypes {
     uses: BTreeMap<String, Vec<Vec<String>>>,
     /// `struct`/`enum`/`union`/`type`/`trait` names defined anywhere in the file.
     local_types: BTreeSet<String>,
-    /// `const` names declared with a scalar type.
-    numeric_consts: BTreeSet<String>,
+    /// `const` / `static` names declared anywhere in the file -> declared with
+    /// a scalar type (a name declared both ways is not numeric).
+    consts: BTreeMap<String, bool>,
+    /// Modules declared in the file (`mod x;` or inline): a path through one
+    /// (`rusqlite::Connection` beside `mod rusqlite { .. }`) is local.
+    local_mods: BTreeSet<String>,
 }
 
 impl FileTypes {
@@ -2910,7 +3037,8 @@ impl FileTypes {
         struct Collect {
             uses: BTreeMap<String, Vec<Vec<String>>>,
             local_types: BTreeSet<String>,
-            numeric_consts: BTreeSet<String>,
+            consts: BTreeMap<String, bool>,
+            local_mods: BTreeSet<String>,
         }
         fn use_tree(tree: &syn::UseTree, prefix: &[String], out: &mut BTreeMap<String, Vec<Vec<String>>>) {
             let with = |id: &proc_macro2::Ident| {
@@ -2957,17 +3085,28 @@ impl FileTypes {
                 if let Item::Use(u) = node {
                     use_tree(&u.tree, &[], &mut self.uses);
                 }
-                if let Item::Const(c) = node
-                    && let Type::Path(tp) = &*c.ty
-                    && tp.path.get_ident().is_some_and(|i| SCALAR_TYPES.contains(&i.to_string().as_str()))
-                {
-                    self.numeric_consts.insert(c.ident.to_string());
+                let decl = match node {
+                    Item::Const(c) => Some((&c.ident, &*c.ty)),
+                    Item::Static(st) => Some((&st.ident, &*st.ty)),
+                    _ => None,
+                };
+                if let Some((ident, ty)) = decl {
+                    let numeric = is_scalar_type(ty);
+                    let entry = self.consts.entry(ident.to_string()).or_insert(numeric);
+                    *entry &= numeric;
+                }
+                if let Item::Mod(m) = node {
+                    self.local_mods.insert(m.ident.to_string());
                 }
                 visit::visit_item(self, node);
             }
         }
-        let mut c =
-            Collect { uses: BTreeMap::new(), local_types: BTreeSet::new(), numeric_consts: BTreeSet::new() };
+        let mut c = Collect {
+            uses: BTreeMap::new(),
+            local_types: BTreeSet::new(),
+            consts: BTreeMap::new(),
+            local_mods: BTreeSet::new(),
+        };
         c.visit_file(file);
         let stem = rel.trim_start_matches("src/").trim_end_matches(".rs");
         let mut module: Vec<String> = stem.split('/').map(str::to_string).collect();
@@ -2981,7 +3120,8 @@ impl FileTypes {
             module,
             uses: c.uses,
             local_types: c.local_types,
-            numeric_consts: c.numeric_consts,
+            consts: c.consts,
+            local_mods: c.local_mods,
         }
     }
 
@@ -3036,6 +3176,10 @@ impl FileTypes {
         let Some(&(_, krate, module, home)) = RUNTIME_HANDLES.iter().find(|h| h.0 == name) else {
             return false;
         };
+        // `rusqlite::Connection` beside a local `mod rusqlite { .. }` is the local one.
+        if segs.len() > 1 && self.local_mods.contains(&segs[0]) {
+            return false;
+        }
         if segs.len() == 1 {
             if generics.contains(name) {
                 return false;
@@ -3127,6 +3271,61 @@ fn type_name_of_return(ret: &ReturnType, owner: Option<&str>) -> Option<String> 
     }
 }
 
+/// `bool` or a numeric primitive, written as a bare name.
+fn is_scalar_type(ty: &Type) -> bool {
+    matches!(ty, Type::Path(tp) if tp.qself.is_none() && tp.path.get_ident().is_some_and(|i| SCALAR_TYPES.contains(&i.to_string().as_str())))
+}
+
+/// Absolute path of every `const` / `static` declared at module level in
+/// `file` (its top level and inline modules) -> declared with a scalar type.
+fn module_consts(types: &FileTypes, file: &File, out: &mut BTreeMap<Vec<String>, bool>) {
+    fn walk(items: &[Item], prefix: &[String], out: &mut BTreeMap<Vec<String>, bool>) {
+        for item in items.iter().filter(|i| !item_has_cfg_test(i)) {
+            let decl = match item {
+                Item::Const(c) => Some((&c.ident, &*c.ty)),
+                Item::Static(st) => Some((&st.ident, &*st.ty)),
+                _ => None,
+            };
+            if let Some((ident, ty)) = decl {
+                let mut path = prefix.to_vec();
+                path.push(ident.to_string());
+                let numeric = is_scalar_type(ty);
+                *out.entry(path).or_insert(numeric) &= numeric;
+            }
+            if let Item::Mod(m) = item
+                && let Some((_, inner)) = &m.content
+            {
+                let mut p = prefix.to_vec();
+                p.push(m.ident.to_string());
+                walk(inner, &p, out);
+            }
+        }
+    }
+    let prefix: Vec<String> =
+        std::iter::once(types.krate_ident.clone()).chain(types.module.iter().cloned()).collect();
+    walk(&file.items, &prefix, out);
+}
+
+impl FileConsts {
+    fn new(types: Rc<FileTypes>, global: Rc<BTreeMap<Vec<String>, bool>>) -> Self {
+        let mut single = types.consts.clone();
+        for (name, paths) in &types.uses {
+            if single.contains_key(name) {
+                continue;
+            }
+            let found: Vec<bool> = paths
+                .iter()
+                .flat_map(|p| types.resolve(p))
+                .filter_map(|abs| global.get(&abs).copied())
+                .collect();
+            if !found.is_empty() {
+                single.insert(name.clone(), found.iter().all(|n| *n));
+            }
+        }
+        Self { single, types, global }
+    }
+}
+
 /// Type parameter names declared by `generics`.
 fn generic_names(generics: &syn::Generics) -> BTreeSet<String> {
     generics.type_params().map(|tp| tp.ident.to_string()).collect()
@@ -3181,10 +3380,15 @@ struct CallableCollector<'ast, 't> {
     outer_generics: Vec<BTreeSet<String>>,
     /// Self type of the enclosing `impl` (or the enclosing trait's name).
     owner: Option<String>,
+    /// Trait of the enclosing `impl Trait for T`.
+    impl_trait: Option<String>,
+    /// Inline `mod`s and fn bodies around the current item.
+    nesting: usize,
+    consts: Rc<FileConsts>,
 }
 
 impl<'ast, 't> CallableCollector<'ast, 't> {
-    fn new(types: &'t FileTypes) -> Self {
+    fn new(types: &'t FileTypes, consts: Rc<FileConsts>) -> Self {
         Self {
             callables: Vec::new(),
             macros: Vec::new(),
@@ -3193,6 +3397,9 @@ impl<'ast, 't> CallableCollector<'ast, 't> {
             types,
             outer_generics: Vec::new(),
             owner: None,
+            impl_trait: None,
+            nesting: 0,
+            consts,
         }
     }
 
@@ -3215,6 +3422,15 @@ impl<'ast> Visit<'ast> for CallableCollector<'ast, '_> {
         visit::visit_item(self, node);
     }
 
+    fn visit_item_mod(&mut self, node: &'ast ItemMod) {
+        if attrs_have_cfg_test(&node.attrs) {
+            return;
+        }
+        self.nesting += 1;
+        visit::visit_item_mod(self, node);
+        self.nesting -= 1;
+    }
+
     fn visit_item_trait(&mut self, node: &'ast ItemTrait) {
         if attrs_have_cfg_test(&node.attrs) {
             return;
@@ -3223,7 +3439,9 @@ impl<'ast> Visit<'ast> for CallableCollector<'ast, '_> {
         self.in_pub_trait_impl = matches!(node.vis, Visibility::Public(_));
         self.outer_generics.push(generic_names(&node.generics));
         let prev_owner = self.owner.replace(node.ident.to_string());
+        let prev_trait_name = self.impl_trait.take();
         visit::visit_item_trait(self, node);
+        self.impl_trait = prev_trait_name;
         self.owner = prev_owner;
         self.outer_generics.pop();
         self.in_pub_trait_impl = prev;
@@ -3237,7 +3455,11 @@ impl<'ast> Visit<'ast> for CallableCollector<'ast, '_> {
         self.in_pub_trait_impl = node.trait_.is_some();
         self.outer_generics.push(generic_names(&node.generics));
         let prev_owner = std::mem::replace(&mut self.owner, type_name(&node.self_ty, None));
+        let trait_name =
+            node.trait_.as_ref().and_then(|(_, p, _)| p.segments.last()).map(|s| s.ident.to_string());
+        let prev_trait_name = std::mem::replace(&mut self.impl_trait, trait_name);
         visit::visit_item_impl(self, node);
+        self.impl_trait = prev_trait_name;
         self.owner = prev_owner;
         self.outer_generics.pop();
         self.in_pub_trait_impl = prev;
@@ -3265,11 +3487,16 @@ impl<'ast> Visit<'ast> for CallableCollector<'ast, '_> {
             ret_type: type_name_of_return(&node.sig.output, None),
             param_types: param_types(&node.sig.inputs, None, &generics),
             mut_params: mut_params(&node.sig.inputs),
+            impl_trait: None,
+            nested: self.nesting > 0,
+            consts: self.consts.clone(),
         });
         let prev_fn = self.enclosing_fn.replace(name);
         let prev_trait = self.in_pub_trait_impl;
         self.in_pub_trait_impl = false;
+        self.nesting += 1;
         visit::visit_block(self, &node.block);
+        self.nesting -= 1;
         self.enclosing_fn = prev_fn;
         self.in_pub_trait_impl = prev_trait;
     }
@@ -3296,11 +3523,16 @@ impl<'ast> Visit<'ast> for CallableCollector<'ast, '_> {
             ret_type: type_name_of_return(&node.sig.output, self.owner.as_deref()),
             param_types: param_types(&node.sig.inputs, self.owner.as_deref(), &generics),
             mut_params: mut_params(&node.sig.inputs),
+            impl_trait: self.impl_trait.clone(),
+            nested: self.nesting > 0,
+            consts: self.consts.clone(),
         });
         let prev_fn = self.enclosing_fn.replace(name);
         let prev_trait = self.in_pub_trait_impl;
         self.in_pub_trait_impl = false;
+        self.nesting += 1;
         visit::visit_block(self, &node.block);
+        self.nesting -= 1;
         self.enclosing_fn = prev_fn;
         self.in_pub_trait_impl = prev_trait;
     }
@@ -3330,11 +3562,16 @@ impl<'ast> Visit<'ast> for CallableCollector<'ast, '_> {
                 ret_type: type_name_of_return(&node.sig.output, self.owner.as_deref()),
                 param_types: param_types(&node.sig.inputs, self.owner.as_deref(), &generics),
                 mut_params: mut_params(&node.sig.inputs),
+                impl_trait: None,
+                nested: self.nesting > 0,
+                consts: self.consts.clone(),
             });
             let prev_fn = self.enclosing_fn.replace(name);
             let prev_trait = self.in_pub_trait_impl;
             self.in_pub_trait_impl = false;
+            self.nesting += 1;
             visit::visit_block(self, body);
+            self.nesting -= 1;
             self.enclosing_fn = prev_fn;
             self.in_pub_trait_impl = prev_trait;
         }
@@ -3369,6 +3606,9 @@ impl<'ast> Visit<'ast> for CallableCollector<'ast, '_> {
                 ret_type: None,
                 param_types: Vec::new(),
                 mut_params: Vec::new(),
+                impl_trait: None,
+                nested: true,
+                consts: self.consts.clone(),
             });
         }
         visit::visit_local(self, node);
@@ -3869,7 +4109,6 @@ impl ParamFieldUsageVisitor<'_> {
 fn compute_local_return_taint(
     callables: &[CandidateCallable<'_>],
     base: Option<Rc<LocalReturnTaint>>,
-    numeric_consts: &Rc<BTreeSet<String>>,
 ) -> LocalReturnTaint {
     let local_keys: Rc<BTreeSet<SummaryKey>> = Rc::new(
         callables
@@ -3896,7 +4135,7 @@ fn compute_local_return_taint(
             }
             let has_self = c.kind == HelperKind::Method;
             let key = c.summary_key();
-            let _ctx = CallCtxGuard::install(c, numeric_consts, &summary);
+            let _ctx = CallCtxGuard::install(c, &summary);
             let slot_entry = next.slots.entry(key.clone()).or_default();
             let out_entry = next.out_flows.entry(key.clone()).or_default();
             if !c.ret_carrier {
@@ -3937,6 +4176,7 @@ fn compute_local_return_taint(
                         CallableBody::Block(b) => prop.visit_block(b),
                         CallableBody::Expr(e) => prop.visit_expr(e),
                     }
+                    prop.apply_mut_aliases();
                     probe = prop.probe.take();
                     if tainted.len() == before {
                         break;
@@ -4037,6 +4277,7 @@ fn seed_flows_to_sql(
             CallableBody::Block(b) => prop.visit_block(b),
             CallableBody::Expr(e) => prop.visit_expr(e),
         }
+        prop.apply_mut_aliases();
         probe = prop.probe.take();
         if probe.as_ref().is_some_and(|p| p.hit) {
             return true;
@@ -4156,9 +4397,9 @@ fn detect_sql_helpers(
     file: &File,
     types: &FileTypes,
     ret_taint: &LocalReturnTaint,
-    numeric_consts: &Rc<BTreeSet<String>>,
+    consts: &Rc<FileConsts>,
 ) -> Vec<DetectedHelper> {
-    let mut collector = CallableCollector::new(types);
+    let mut collector = CallableCollector::new(types, consts.clone());
     collector.visit_file(file);
 
     let mut known = KnownHelpers::new();
@@ -4216,7 +4457,7 @@ fn detect_sql_helpers(
             if !relevant {
                 continue;
             }
-            let _ctx = CallCtxGuard::install(c, numeric_consts, ret_taint);
+            let _ctx = CallCtxGuard::install(c, ret_taint);
             let mut sql_flows: BTreeMap<usize, ParamSqlFlow> = BTreeMap::new();
             for (p_idx, p_name) in &c.params {
                 if let Some(flow) = param_sql_flow(&c.body, sql_args, p_name, &known, ret_taint) {
@@ -4955,11 +5196,20 @@ fn analyze(files: &[ScannedFile]) -> ScanReport {
     // (e.g. `pub(crate) fn filter` in `note.rs` called from `search.rs`) share
     // per-field / per-tuple return taint without private helpers in unrelated
     // modules colliding on common names like `set` or `sql`.
-    let file_types: Vec<FileTypes> = files.iter().map(|f| FileTypes::new(&f.krate, &f.rel, &f.ast)).collect();
+    let file_types: Vec<Rc<FileTypes>> =
+        files.iter().map(|f| Rc::new(FileTypes::new(&f.krate, &f.rel, &f.ast))).collect();
+    let mut global_consts = BTreeMap::new();
+    for (f, t) in files.iter().zip(&file_types) {
+        module_consts(t, &f.ast, &mut global_consts);
+    }
+    let global_consts = Rc::new(global_consts);
+    let file_consts: Vec<Rc<FileConsts>> =
+        file_types.iter().map(|t| Rc::new(FileConsts::new(t.clone(), global_consts.clone()))).collect();
     let mut crate_pub_callables: BTreeMap<String, Vec<CandidateCallable<'_>>> = BTreeMap::new();
     let mut file_callables: Vec<Vec<CandidateCallable<'_>>> = Vec::with_capacity(files.len());
     for f in files {
-        let mut col = CallableCollector::new(&file_types[file_callables.len()]);
+        let i = file_callables.len();
+        let mut col = CallableCollector::new(&file_types[i], file_consts[i].clone());
         col.visit_file(&f.ast);
         for c in &col.callables {
             if c.vis != HelperVis::Private {
@@ -4969,16 +5219,10 @@ fn analyze(files: &[ScannedFile]) -> ScanReport {
         file_callables.push(col.callables);
     }
 
-    let mut crate_numeric: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (f, t) in files.iter().zip(&file_types) {
-        crate_numeric.entry(f.krate.clone()).or_default().extend(t.numeric_consts.iter().cloned());
-    }
-    let crate_numeric: BTreeMap<String, Rc<BTreeSet<String>>> =
-        crate_numeric.into_iter().map(|(k, v)| (k, Rc::new(v))).collect();
     let crate_pub_ret_taint: BTreeMap<String, Rc<LocalReturnTaint>> = crate_pub_callables
         .into_iter()
         .map(|(k, cs)| {
-            let summary = compute_local_return_taint(&cs, None, &crate_numeric[&k]);
+            let summary = compute_local_return_taint(&cs, None);
             (k, Rc::new(summary))
         })
         .collect();
@@ -4986,12 +5230,11 @@ fn analyze(files: &[ScannedFile]) -> ScanReport {
     // Step 1: detect direct SQL calls, SQL-taking helpers, procedures, and constructors.
     for (idx, f) in files.iter().enumerate() {
         let base_ret = crate_pub_ret_taint.get(&f.krate).cloned();
-        let numeric = &crate_numeric[&f.krate];
-        let ret_taint = compute_local_return_taint(&file_callables[idx], base_ret, numeric);
+        let ret_taint = compute_local_return_taint(&file_callables[idx], base_ret);
 
         if f.krate == "ua-store" {
             if f.rel != "src/schema.rs" {
-                for h in detect_sql_helpers(&f.ast, &file_types[idx], &ret_taint, numeric) {
+                for h in detect_sql_helpers(&f.ast, &file_types[idx], &ret_taint, &file_consts[idx]) {
                     if h.is_pub {
                         report.ua_store_pub_sql_fns.entry((f.rel.clone(), h.name.clone())).or_insert(h);
                     }
@@ -5015,7 +5258,7 @@ fn analyze(files: &[ScannedFile]) -> ScanReport {
             *report.sql_counts.entry((f.krate.clone(), f.rel.clone())).or_default() += direct_count;
         }
 
-        for h in detect_sql_helpers(&f.ast, &file_types[idx], &ret_taint, numeric) {
+        for h in detect_sql_helpers(&f.ast, &file_types[idx], &ret_taint, &file_consts[idx]) {
             report.helpers.entry((f.krate.clone(), f.rel.clone(), h.name.clone())).or_insert(h);
         }
 
@@ -5087,11 +5330,19 @@ fn analyze(files: &[ScannedFile]) -> ScanReport {
     // Step 2: count calls (including fn-pointer refs and macro invocations) to
     // every detected helper in its visibility scope.
     let helper_defs = all_helper_defs(&report, files);
-    for f in files {
+    for (f, types) in files.iter().zip(&file_types) {
         if f.krate == "ua-store" {
             continue;
         }
-        let (in_scope_helpers, own_file_helpers) = helpers_in_scope(f, &helper_defs);
+        let (mut in_scope_helpers, own_file_helpers) = helpers_in_scope(f, &helper_defs);
+        // `use super::queue::task_rows as tr;`: calls to `tr` are calls to `task_rows`.
+        for (local, paths) in &types.uses {
+            for target in paths.iter().filter_map(|p| p.last()).filter(|t| *t != local) {
+                if let Some(kinds) = in_scope_helpers.get(target).cloned() {
+                    in_scope_helpers.entry(local.clone()).or_default().extend(kinds);
+                }
+            }
+        }
         if !in_scope_helpers.is_empty() {
             // A free `fn` the file declares that is not itself a SQL helper
             // (`cycles.rs` `fn transition`) shadows an imported helper of the
@@ -6243,6 +6494,287 @@ fn self_test_cfg_any_test_is_counted() {
     );
     let report = analyze(&scan_crates_dir(tmp.path()));
     assert_eq!(count_of(&report, "ua-tools", "src/cfgs.rs"), Some(2));
+}
+
+/// #173 round 3 E1: a trait impl whose method name collides with an inherent
+/// method (`impl Lit for String { fn as_str }`) never vouches for the
+/// inherent one, which is what runs.
+#[test]
+fn self_test_trait_impl_does_not_shadow_inherent_method() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/trait_collision.rs",
+        r#"
+            trait Lit {
+                fn as_str(&self) -> &'static str;
+                fn trim(&self) -> &'static str;
+            }
+            impl Lit for String {
+                fn as_str(&self) -> &'static str { "" }
+                fn trim(&self) -> &'static str { "" }
+            }
+            impl Lit for str {
+                fn as_str(&self) -> &'static str { "" }
+                fn trim(&self) -> &'static str { "" }
+            }
+            fn via_string(c: &Connection, q: String) {
+                let _ = c.execute(q.as_str(), []);
+            }
+            fn via_str(c: &Connection, q: &str) {
+                let _ = c.execute(q.trim(), []);
+            }
+        "#,
+    );
+    let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_eq!(helper_names(&report), BTreeSet::from(["via_string", "via_str"]));
+}
+
+/// #173 round 3 E2: a `const` is numeric only by its own declaration in
+/// scope (the file's, or the one a `use` names), never because a same-named
+/// numeric const exists elsewhere in the crate.
+#[test]
+fn self_test_numeric_consts_resolve_per_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/limits.rs",
+        r#"
+            pub const MAX_TITLE: usize = 10;
+            pub const MAX_ROWS: i64 = 500;
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/text_bound.rs",
+        r#"
+            use crate::limits::MAX_ROWS;
+            const MAX_TITLE: &str = "zzzz";
+            fn text_min(c: &Connection, q: &str) {
+                let _ = c.execute(q.min(MAX_TITLE), []);
+            }
+            // Not a helper: an imported numeric const bounds a number.
+            fn numeric_min(c: &Connection, limit: Option<i64>) {
+                let n = limit.unwrap_or(1);
+                let _ = c.prepare(&format!("SELECT * FROM t LIMIT {}", n.min(MAX_ROWS)));
+            }
+        "#,
+    );
+    let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_eq!(helper_names(&report), BTreeSet::from(["text_min"]));
+}
+
+/// #173 round 3 E3: a name rebound by a pattern (`if let`, `match`, `for`,
+/// a closure parameter) loses its outer type, so a numeric local shadowed by
+/// text, or a `Kind` shadowed by a `String`, is not trusted.
+#[test]
+fn self_test_pattern_bindings_drop_local_types() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/shadowed.rs",
+        r#"
+            enum Kind { A }
+            impl Kind {
+                fn as_str(&self) -> &'static str { "a" }
+            }
+            fn clamp_shadow(c: &Connection, q: &str) {
+                let lo: i64 = 0;
+                let hi: i64 = 9;
+                let _ = (lo, hi);
+                if let Some((lo, hi)) = Some(("", "~")) {
+                    let _ = c.execute(q.clamp(lo, hi), []);
+                }
+            }
+            fn kind_shadow(c: &Connection, k: Kind, q: Option<String>) {
+                let _ = k;
+                if let Some(k) = q {
+                    let _ = c.execute(k.as_str(), []);
+                }
+            }
+            fn kind_shadow_for(c: &Connection, k: Kind, qs: Vec<String>) {
+                let _ = k;
+                for k in qs {
+                    let _ = c.execute(k.as_str(), []);
+                }
+            }
+        "#,
+    );
+    let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_eq!(helper_names(&report), BTreeSet::from(["clamp_shadow", "kind_shadow", "kind_shadow_for"]));
+}
+
+/// #173 round 3 E4: a nested fn (in an inline `mod` or a block) never hides
+/// the return summary of the imported top-level fn of the same name.
+#[test]
+fn self_test_nested_fn_does_not_shadow_return_summary() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/render.rs",
+        r#"
+            pub(crate) fn render(q: &str) -> String {
+                format!("SELECT * FROM t WHERE {q}")
+            }
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/uses_render.rs",
+        r#"
+            use crate::render::render;
+            fn via_render(c: &Connection, q: &str) {
+                let _ = c.execute(&render(q), []);
+            }
+            mod inner {
+                fn render(_: &str) -> &'static str { "" }
+            }
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/uses_render_block.rs",
+        r#"
+            use crate::render::render;
+            fn via_render_block(c: &Connection, q: &str) {
+                let _ = c.execute(&render(q), []);
+            }
+            fn unrelated() {
+                fn render(_: &str) -> &'static str { "" }
+                let _ = render("x");
+            }
+        "#,
+    );
+    let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_eq!(helper_names(&report), BTreeSet::from(["via_render", "via_render_block"]));
+}
+
+/// #173 round 3: `&mut` out-parameters beyond a local callee's summary: an
+/// unknown callee, a `&mut` parameter passed on, a `let r = &mut s` alias,
+/// `mem::swap`, and `clone_from`.
+#[test]
+fn self_test_mut_out_parameters_unknown_callees_and_aliases() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/out_params.rs",
+        r#"
+            fn outer(s: &mut String, t: &str) {
+                external::fill(s, t);
+            }
+            fn unknown_callee(c: &Connection, t: &str) {
+                let mut s = String::new();
+                external::fill(&mut s, t);
+                let _ = c.prepare(&s);
+            }
+            fn forwarded(c: &Connection, t: &str) {
+                let mut s = String::new();
+                outer(&mut s, t);
+                let _ = c.prepare(&s);
+            }
+            fn alias(c: &Connection, t: &str) {
+                let mut s = String::new();
+                let r = &mut s;
+                r.push_str(t);
+                let _ = c.prepare(&s);
+            }
+            fn swapped(c: &Connection, t: &str) {
+                let mut s = String::new();
+                let mut u = t.to_string();
+                std::mem::swap(&mut s, &mut u);
+                let _ = c.prepare(&s);
+            }
+            fn cloned_from(c: &Connection, t: &str) {
+                let mut s = String::new();
+                s.clone_from(&t.to_string());
+                let _ = c.prepare(&s);
+            }
+        "#,
+    );
+    let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_eq!(
+        helper_names(&report),
+        BTreeSet::from(["unknown_callee", "forwarded", "alias", "swapped", "cloned_from"])
+    );
+}
+
+/// #173 round 3: a local module named like a handle crate, and a nested local
+/// type named like an imported handle, are not the real handles.
+#[test]
+fn self_test_handle_lookalikes_in_local_modules() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/local_mod.rs",
+        r#"
+            mod rusqlite {
+                pub type Connection = String;
+            }
+            fn local_mod(c: &Conn, q: rusqlite::Connection) {
+                let _ = c.execute(&q, []);
+            }
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/nested_type.rs",
+        r#"
+            use crate::registry::Registry;
+            mod m {
+                pub struct Registry { pub sql: String }
+                fn nested_registry(c: &Conn, r: &Registry) {
+                    let _ = c.execute(&r.sql, []);
+                }
+            }
+            // Local type names are collected file-wide, so the real handle in
+            // the same file is traced too (conservative: an over-count, never a miss).
+            fn real_registry(c: &Conn, r: &Registry) {
+                let _ = c.prepare(&format!("SELECT {}", r.name()));
+            }
+        "#,
+    );
+    let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_eq!(helper_names(&report), BTreeSet::from(["local_mod", "nested_registry", "real_registry"]));
+}
+
+/// #173 round 3 (B2): a renamed import of a helper still counts.
+#[test]
+fn self_test_renamed_helper_import() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/rows.rs",
+        r#"
+            pub(crate) fn task_rows(c: &Connection, sql: &str) {
+                let _ = c.prepare(sql);
+            }
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/renamed.rs",
+        r#"
+            use crate::rows::task_rows as tr;
+            fn callers(c: &Connection) {
+                tr(c, "SELECT 1");
+                tr(c, "SELECT 2");
+            }
+        "#,
+    );
+    let report = analyze(&scan_crates_dir(tmp.path()));
+    assert_eq!(count_of(&report, "ua-tools", "src/renamed.rs"), Some(2));
 }
 
 #[test]
