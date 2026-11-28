@@ -311,8 +311,11 @@ workspace crate outside `ua-store`.
   counted site's line from the floor's own tokens, and asserts on every run
   that its per-file totals equal the verbatim counts. The guard reports the
   union of both scanners for all three checks:
-  - sites: per file and line, the larger of the two counts (a site both see
-    on a line counts once);
+  - sites: per file, line and callee, the larger of the two counts (a site
+    both see counts once). The callee is `direct` for a direct SQL call, else
+    the helper's bare name (`.m`, `m!`, `m (fn pointer)` and `t (via a)` count
+    as `m`, `m`, `m` and `t`), so a floor-only site never hides behind a
+    different `syn`-only site on the same line;
   - helpers, `ua-store` public SQL fns and `Procedure` constructors: union;
   - `Procedure` literals: per file, the larger count.
 
@@ -327,8 +330,11 @@ workspace crate outside `ua-store`.
   - SQL in a file-level `#![cfg(test)]` file or a `mod m { #![cfg(test)] .. }`;
   - a zero-argument call to a block-local `fn` that shadows a helper's name.
 
-  A floor-only entry of that second kind fails the coverage check; rename the
-  local fn.
+  A floor-only entry of that second kind fails the coverage check, even on a
+  line where `syn` counts another site; rename the local fn. Both scanners put
+  a UFCS or `Batch::new` call on its method (or `Batch`) token's line, so a
+  path split across lines counts once. A method call split before its `.`
+  (`c` / `.execute(..)`) also lands on the method's line in both.
 - **Test exclusion (inline and out-of-line):**
   - Inline `#[cfg(test)]` (and `#[cfg(all(test, ...))]`) items, statements,
     and expressions are skipped. An inner `#![cfg(test)]` (anywhere among the

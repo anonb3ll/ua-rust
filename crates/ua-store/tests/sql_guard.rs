@@ -405,6 +405,20 @@ fn ufcs_sql_signature(ep: &ExprPath) -> Option<(usize, usize)> {
     expected_sql_method_args(&last).map(|expected| (expected + 1, 1))
 }
 
+/// The line a UFCS SQL call counts on: the method segment's (or `Batch`'s, for
+/// `Batch::new`), the token the old lexer records, so a path split across
+/// lines lands on the same line in both scanners.
+fn ufcs_site_line(ep: &ExprPath) -> usize {
+    let segs: Vec<_> = ep.path.segments.iter().collect();
+    match segs.as_slice() {
+        [.., batch, new] if ep.qself.is_none() && batch.ident == "Batch" && new.ident == "new" => {
+            batch.ident.span().start().line
+        }
+        [.., last] => last.ident.span().start().line,
+        [] => ep.span().start().line,
+    }
+}
+
 fn unwrap_parens(mut expr: &Expr) -> &Expr {
     loop {
         match expr {
@@ -659,7 +673,7 @@ impl<'ast> Visit<'ast> for DirectSqlCollector<'ast> {
         if let Expr::Path(ep) = inner_func {
             if let Some((expected_arity, sql_idx)) = ufcs_sql_signature(ep) {
                 if node.args.len() == expected_arity {
-                    self.sites.push(DirectSqlSite::Call(&node.args[sql_idx], ep.span().start().line));
+                    self.sites.push(DirectSqlSite::Call(&node.args[sql_idx], ufcs_site_line(ep)));
                     handled_func = true;
                 }
             } else if ep.qself.is_none() && ep.path.segments.len() == 1 {
@@ -5547,8 +5561,8 @@ fn analyze_syn(files: &[ScannedFile]) -> ScanReport {
 }
 
 /// Union the old-lexer floor into `report`:
-/// - sites: per file and line, the larger of the two scanners' counts (a site
-///   both see on a line counts once);
+/// - sites: per file, line and callee (`site_callee`), the larger of the two
+///   scanners' counts (a site both see counts once);
 /// - helpers, `ua-store` public SQL fns and `Procedure` constructors: union;
 /// - `Procedure` literals: per file, the larger count.
 ///
@@ -5570,18 +5584,20 @@ fn add_floor(report: &mut ScanReport, files: &[ScannedFile]) {
             })
     };
 
-    type LineKey = (String, String, usize);
-    let mut new_per_line: BTreeMap<LineKey, usize> = BTreeMap::new();
-    for (k, r, line, _) in &report.sites {
-        *new_per_line.entry((k.clone(), r.clone(), *line)).or_default() += 1;
+    // Matched per line *and callee*: a floor-only site never hides behind a
+    // different `syn`-only site on the same line.
+    type SiteKey = (String, String, usize, String);
+    let mut new_per_site: BTreeMap<SiteKey, usize> = BTreeMap::new();
+    for (k, r, line, what) in &report.sites {
+        *new_per_site.entry((k.clone(), r.clone(), *line, site_callee(what))).or_default() += 1;
     }
-    let mut old_per_line: BTreeMap<LineKey, Vec<&str>> = BTreeMap::new();
+    let mut old_per_site: BTreeMap<SiteKey, Vec<&str>> = BTreeMap::new();
     for (k, r, line, what) in &old.sites {
-        old_per_line.entry((k.clone(), r.clone(), *line)).or_default().push(what);
+        old_per_site.entry((k.clone(), r.clone(), *line, site_callee(what))).or_default().push(what);
     }
     let mut added = Vec::new();
-    for ((k, r, line), whats) in old_per_line {
-        let seen = new_per_line.get(&(k.clone(), r.clone(), line)).copied().unwrap_or(0);
+    for ((k, r, line, callee), whats) in old_per_site {
+        let seen = new_per_site.get(&(k.clone(), r.clone(), line, callee)).copied().unwrap_or(0);
         for what in whats.iter().skip(seen) {
             if test_only(&k, &r, Some(line)) {
                 added.push((k.clone(), r.clone(), line, format!("floor-only (test-only code): {what}")));
@@ -5631,6 +5647,18 @@ fn add_floor(report: &mut ScanReport, files: &[ScannedFile]) {
             report.procedure_constructors.push((k, r, name, line));
         }
     }
+}
+
+/// The callee a site label names, in one form for both scanners: `direct` for
+/// any direct SQL call, else the helper's bare name (the `syn` scanner's
+/// `helper .m`, `helper m!`, `helper m (fn pointer)` and `helper t (via a)`
+/// become `m`, `m`, `m` and `t`; the floor labels `direct` and `helper m`).
+fn site_callee(what: &str) -> String {
+    let Some(name) = what.strip_prefix("helper ") else {
+        return if what.starts_with("direct") { "direct".to_string() } else { what.to_string() };
+    };
+    let name = name.split(" (").next().unwrap_or(name);
+    name.trim_start_matches('.').trim_end_matches('!').to_string()
 }
 
 /// The `syn` scanner must cover the old-lexer floor on its own: every site and
@@ -7420,6 +7448,98 @@ fn self_test_floor_union_and_coverage_check() {
     assert_eq!(count_of(&report, "ua-tools", "src/both.rs"), Some(3));
     assert!(check_floor_coverage(&report).is_ok());
     assert!(report.floor_only_sites.is_empty() && report.floor_only_helpers.is_empty());
+}
+
+/// #173 round 6 H1: the union and the coverage check match sites per line
+/// and callee, so a floor-only site on a line where `syn` counts a different
+/// site is still counted and named. Here `tr(..)` is a renamed helper import
+/// only `syn` resolves, and `query_filtered()` is a block-local fn shadowing a
+/// `ua-store` public SQL fn, which only the old lexer counts.
+#[test]
+fn self_test_floor_only_site_on_a_syn_only_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-store",
+        "src/lib.rs",
+        r#"
+            pub fn query_filtered(c: &Connection, sql: &str) {
+                let _ = c.prepare(sql);
+            }
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/rows.rs",
+        r#"
+            pub(crate) fn task_rows(c: &Connection, sql: &str) {
+                let _ = c.prepare(sql);
+            }
+        "#,
+    );
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/h1.rs",
+        r#"
+            use crate::rows::task_rows as tr;
+            fn shared_line(c: &Connection) {
+                fn query_filtered() -> &'static str { "SELECT 1" }
+                tr(c, query_filtered());
+            }
+        "#,
+    );
+    let files = scan_crates_dir(tmp.path());
+    let syn_only = analyze_syn(&files);
+    let line = syn_only.sites.iter().find(|s| s.1 == "src/h1.rs").map(|s| s.2).unwrap();
+    assert_eq!(count_of(&syn_only, "ua-tools", "src/h1.rs"), Some(1));
+    let report = analyze(&files);
+    // The `tr` call (syn) and the `query_filtered` call (floor) both count.
+    assert_eq!(count_of(&report, "ua-tools", "src/h1.rs"), Some(2));
+    assert_eq!(
+        report.floor_only_sites,
+        vec![(
+            "ua-tools".to_string(),
+            "src/h1.rs".to_string(),
+            line,
+            "floor-only: helper query_filtered".to_string()
+        )]
+    );
+    let err = check_floor_coverage(&report).unwrap_err();
+    assert!(
+        err.contains(&format!("site ua-tools/src/h1.rs:{line} floor-only: helper query_filtered")),
+        "{err}"
+    );
+}
+
+/// #173 round 6 nit: a UFCS or `Batch::new` path split across lines lands on
+/// the same line in both scanners (the method or `Batch` token's), so it
+/// counts once and is no floor-only site.
+#[test]
+fn self_test_split_ufcs_paths_count_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    write_src(
+        tmp.path(),
+        "ua-tools",
+        "src/split.rs",
+        r#"
+            fn split(c: &Connection, q: &str) {
+                let _ = rusqlite::Connection::
+                    execute(c, q, []);
+                let _ = rusqlite::
+                    Batch::new(c, q);
+                let _ = rusqlite::Batch::
+                    new(c, q);
+                let _ = c
+                    .execute(q, []);
+            }
+        "#,
+    );
+    let files = scan_crates_dir(tmp.path());
+    let report = analyze(&files);
+    assert_eq!(count_of(&report, "ua-tools", "src/split.rs"), Some(4));
+    assert!(check_floor_coverage(&report).is_ok(), "{:?}", check_floor_coverage(&report));
 }
 
 /// #173 round 5 G1: a `Procedure` literal or constructor inside a macro
