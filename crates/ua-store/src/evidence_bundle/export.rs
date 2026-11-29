@@ -307,7 +307,7 @@ pub fn export_bundle(
             org_id: checkpoint.org_id.as_deref(),
             window_seqs: ledger_data.window_seqs,
             positions: &positions,
-            events: &ledger_data.events,
+            policy_revisions: &all_policy_revisions,
             history: &history,
             releases: &releases,
             receipts_for: &approval_event_refs,
@@ -530,7 +530,7 @@ struct ArtifactInputs<'a> {
     /// inclusive head).
     window_seqs: (i64, i64),
     positions: &'a LedgerPositions,
-    events: &'a [BundleLedgerEvent],
+    policy_revisions: &'a [PolicyRevisionRecord],
     history: &'a ApprovalHistory,
     releases: &'a [ReleaseEvent],
     receipts_for: &'a BTreeMap<i64, ApprovalEventRef>,
@@ -935,8 +935,9 @@ fn collect_ledger_events(
 struct LedgerPositions {
     /// `(kind, revision)` -> `(seq, ulid)` of its first config event.
     config: HashMap<(String, i64), (i64, String)>,
-    /// Revision id -> `seq` of its first `agent.deliverable.revised` event.
-    revised: HashMap<i64, i64>,
+    /// Revision id -> `(seq, created_at)` of its first
+    /// `agent.deliverable.revised` event.
+    revised: HashMap<i64, (i64, String)>,
     /// Revision id -> `seq`s of its release and release-cancelled events.
     releases: HashMap<i64, Vec<i64>>,
 }
@@ -944,15 +945,21 @@ struct LedgerPositions {
 fn ledger_positions(conn: &Connection) -> UaResult<LedgerPositions> {
     let mut out = LedgerPositions::default();
     let mut stmt = conn.prepare(
-        "SELECT seq, ulid, channel, payload FROM event_log WHERE channel IN \
+        "SELECT seq, ulid, channel, payload, created_at FROM event_log WHERE channel IN \
          ('agent.config.revision', 'agent.deliverable.revised', 'agent.deliverable.released', \
           'agent.deliverable.release_cancelled') ORDER BY seq ASC",
     )?;
     let rows = stmt.query_map([], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
     })?;
     for row in rows {
-        let (seq, ulid, channel, payload) = row?;
+        let (seq, ulid, channel, payload, created_at) = row?;
         let Ok(p) = parse_strict_json(&payload) else { continue };
         match channel.as_str() {
             "agent.config.revision" => {
@@ -964,7 +971,7 @@ fn ledger_positions(conn: &Connection) -> UaResult<LedgerPositions> {
             }
             "agent.deliverable.revised" => {
                 if let Some(rid) = p.get("revision_id").and_then(Value::as_i64) {
-                    out.revised.entry(rid).or_insert(seq);
+                    out.revised.entry(rid).or_insert((seq, created_at));
                 }
             }
             _ => {
@@ -1088,6 +1095,26 @@ fn load_policy_revisions_up_to(
     Ok(out)
 }
 
+/// The policy revision in force at ledger position `seq`: the highest
+/// revision whose config event precedes it (a legacy revision with no config
+/// event counts by its `created_at`, at or before `ts`).
+fn policy_before_seq(
+    policies: &[PolicyRevisionRecord],
+    positions: &LedgerPositions,
+    seq: i64,
+    ts: &str,
+) -> Option<i64> {
+    policies
+        .iter()
+        .filter(|p| p.kind == "policy")
+        .filter(|p| match positions.config.get(&(p.kind.clone(), p.revision)) {
+            Some((s, _)) => *s < seq,
+            None => cmp_ts(&p.created_at, ts) != Ordering::Greater,
+        })
+        .map(|p| p.revision)
+        .max()
+}
+
 /// A non-default organization's bundle carries none of the default ledger's
 /// deliverable rows, so a hub-wide revision row id would only reveal the
 /// hub's volume. It carries the revision's 1-based ordinal among that
@@ -1198,14 +1225,16 @@ fn collect_artifacts(
         // of every re-export.
         let (start, head) = inp.window_seqs;
         let in_window = |seq: &i64| *seq > start && *seq <= head;
-        let in_win = inp.positions.revised.get(&rev_row_id).is_some_and(in_window)
+        let revised_at = inp.positions.revised.get(&rev_row_id);
+        let in_win = revised_at.is_some_and(|(seq, _)| in_window(seq))
             || inp.positions.releases.get(&rev_row_id).is_some_and(|v| v.iter().any(in_window));
         if !in_win {
             continue;
         }
-        // The revised event in the bundle is the revision's time of record.
-        let recorded_at = match inp.revised_pos.get(&rev_row_id) {
-            Some(&i) => inp.events[i].created_at.clone(),
+        // The revised event is the revision's time of record, wherever it
+        // sits, so consecutive bundles report the same time.
+        let recorded_at = match revised_at {
+            Some((_, ts)) => ts.clone(),
             None => recorded_at,
         };
 
@@ -1238,10 +1267,17 @@ fn collect_artifacts(
             other => (other, attempt),
         };
 
-        let policy_revision = inp
-            .timeline
-            .in_force_at(inp.revised_pos.get(&rev_row_id).copied(), &recorded_at)
-            .map(|(rev, _)| rev);
+        // Ordered by the revised event's position: in the bundle when it is
+        // there, otherwise in the whole ledger (the exporter knows every
+        // config event's position; the verifier then sees only a one-second
+        // time and accepts a revision tied in that second).
+        let policy_revision = match (inp.revised_pos.get(&rev_row_id), revised_at) {
+            (Some(&i), _) => inp.timeline.in_force_at(Some(i), &recorded_at).map(|(rev, _)| rev),
+            (None, Some((seq, _))) => {
+                policy_before_seq(inp.policy_revisions, inp.positions, *seq, &recorded_at)
+            }
+            (None, None) => inp.timeline.in_force_at(None, &recorded_at).map(|(rev, _)| rev),
+        };
         let media_type = if kind == "commit" {
             "application/vnd.ua.git-commit".to_string()
         } else {

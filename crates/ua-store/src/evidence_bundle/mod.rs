@@ -208,6 +208,30 @@ impl PolicyTimeline {
         t
     }
 
+    /// The bundle position of a bound revision's config event.
+    pub fn bound_position(&self, rev: i64) -> Option<usize> {
+        self.bound.iter().find(|(_, r, _)| *r == rev).map(|(p, _, _)| *p)
+    }
+
+    /// The revisions a row with no ledger position, recorded at `ts`, may
+    /// cite on the hub's word: the one in force at the end of the previous
+    /// second, and every revision recorded in `ts`'s own second (time has
+    /// one-second resolution, so their order against the row is not visible
+    /// here; the exporter breaks the tie by ledger position).
+    pub fn same_second_candidates(&self, ts: &str) -> Vec<Option<i64>> {
+        let Some(at) = ts_nanos(ts) else { return Vec::new() };
+        let sec = at.div_euclid(NANOS_PER_SEC) * NANOS_PER_SEC;
+        let before =
+            |list: &[(i128, i64)]| list.partition_point(|(n, _)| *n < sec).checked_sub(1).map(|i| list[i].1);
+        let mut out = vec![before(&self.bound_by_time).max(before(&self.listed_by_time))];
+        for list in [&self.bound_by_time, &self.listed_by_time] {
+            out.extend(
+                list.iter().filter(|(n, _)| *n >= sec && *n < sec + NANOS_PER_SEC).map(|(_, r)| Some(*r)),
+            );
+        }
+        out
+    }
+
     /// Whether the timeline holds any revision at all.
     pub fn is_empty(&self) -> bool {
         self.bound.is_empty() && self.listed_by_time.is_empty()

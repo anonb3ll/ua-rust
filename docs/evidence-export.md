@@ -434,7 +434,10 @@ Binding rules the verifier enforces:
   example one whose diff is free text). A non-default organization's `org`
   bundle never qualifies: its config events sit in the default ledger.
   Otherwise the policy citation, and separation of duties with it, is
-  hub-asserted. Every timestamp the verifier compares must be strict
+  hub-asserted. By the same rule a bound citation counts as proven only when
+  no stub lies between its revision's config event and the row: the stub
+  could be a later commit (for example one whose diff the scanner withheld),
+  so a receipt that skips it is hub-asserted. Every timestamp the verifier compares must be strict
   RFC 3339 (`YYYY-MM-DDTHH:MM:SS`, an optional fraction of up to nine digits,
   `Z` or `±HH:MM`, nothing after it).
 - Only hash-verified rows (in clear and carrying an `entry_hash`) feed the
@@ -513,7 +516,10 @@ unsupported version). A refusal is never downgraded to a warning.
    not cancelled and that release's approval's latest resolution approves it.
    The reported `release_status` must be exactly the state those rows give, in
    both directions: released → `released` (with the full trace artifact →
-   task → run/attempt → policy revision → approval → `receipt.covers`);
+   task → run/attempt when the task was dispatched → policy revision →
+   approval → `receipt.covers`; a release needs a claim and a review, not a
+   dispatch run, so a run link is optional, and when present `run_id` pairs
+   with a positive `attempt`);
    cancelled, or approval denied or revoked → `release_revoked`; a release
    whose approval resolution is not in the bundle → `release_not_in_bundle`
    (or `not_provable_in_org_bundle` in a non-default organization's `org`
@@ -522,7 +528,9 @@ unsupported version). A refusal is never downgraded to a warning.
    `release_not_in_bundle` (a live release the snapshot recorded) or
    `not_provable_in_org_bundle`. Releases and revised events are matched to
    an artifact by its `revision_id` (the hub's revision row id, which the
-   ledger payloads carry in every class), never by content, so two
+   ledger payloads carry, in every bundle that carries deliverable rows; a
+   non-default organization's bundle carries ordinals instead, see below),
+   never by content, so two
    deliverables with identical bytes stay apart; each release event must name
    the artifact's sha256 (and, in a `hub` bundle, its deliverable), a
    `revision_id` may appear in one entry only, and in an `org` bundle one
@@ -531,11 +539,16 @@ unsupported version). A refusal is never downgraded to a warning.
    `release_not_bound`, and any other disagreement is
    `release_status_mismatch`. Only `released` carries an approval id. Every
    artifact's `policy_revision` must be the revision in force for its revised
-   event (or at `recorded_at` when that event is outside the bundle), or
-   absent when none was. The artifact's `run_id` and `attempt` are frozen in
+   event, or absent when none was. When that event is outside the bundle the
+   exporter still orders it by its ledger position (it knows every config
+   event's); the verifier sees only `recorded_at`, a one-second time, and
+   accepts the revision in force before that second or any revision recorded
+   in it, as hub-asserted (the entry is unbound). The artifact's `run_id` and `attempt` are frozen in
    the checkpoint's snapshot (`dispatch_runs` rows cascade away with their
-   task). An artifact's `recorded_at` is its revised event's time when the
-   bundle holds that event (`broken_artifact_trace` otherwise). The exporter
+   task). An artifact's `recorded_at` is its revised event's time, wherever
+   that event sits, so consecutive bundles report the same time; the verifier
+   requires it when the bundle holds the event (`broken_artifact_trace`
+   otherwise). The exporter
    includes a revision when its revised event or one of its release events
    sits in the bundle's window (a release made by an approval resolved in the
    window is one of them), by ledger `seq`, never by timestamps (a revision recorded after the head in the
@@ -557,7 +570,11 @@ unsupported version). A refusal is never downgraded to a warning.
    same bundle. The
    `artifacts` claim is `verified` when every entry is bound to a hash-verified
    `agent.deliverable.revised` event (revision, sha256, size, and in `hub`
-   bundles the deliverable and task ids) and `hub-asserted` otherwise.
+   bundles the deliverable and task ids) and `hub-asserted` otherwise. In a
+   non-default organization's `org` bundle it is `unverified`, "not covered":
+   that organization's deliverable rows sit in the default ledger, so the
+   bundle cannot show which artifacts exist, and an empty index is never
+   read as "no artifact".
    `evidence/rows.jsonl` is rebuilt from the evidence-channel events in clear
    (`evidence.*`, `agent.approval.*`, `agent.deliverable.*`); an extra, missing
    or altered row refuses (`evidence_row_mismatch`). In an `org` bundle a row's

@@ -6004,3 +6004,499 @@ fn a_cancel_in_a_later_window_keeps_its_artifact() {
     let v = verify_bundle_dir(&dir, &trust).unwrap();
     assert!(v.ok, "{v:?}");
 }
+
+// ---------------------------------------------------------------------------
+// Fix round 7 (#2716 S3b+S3c, adversarial review at 89052a5): its probes,
+// tightened so each fails before its fix
+// ---------------------------------------------------------------------------
+
+fn adv7_append_org(
+    tx: &mut ua_store::WriteTx<'_>,
+    org: &str,
+    channel: &str,
+    payload: Value,
+    by: Option<&str>,
+    ts: &str,
+) -> String {
+    let (n, prev): (i64, Option<String>) = tx
+        .query_row(
+            "SELECT COUNT(*), (SELECT entry_hash FROM event_log ORDER BY seq DESC LIMIT 1) FROM event_log",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let ulid = format!("01ADVSV{n:019}");
+    let payload = ua_core::canonical::to_string(&payload);
+    let eh = compute_entry_hash_v2(prev.as_deref(), &ulid, channel, &payload, by, None, None, ts, None, org);
+    tx.execute(
+        "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash, org_id, hash_v) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2)",
+        params![ulid, channel, payload, by, ts, prev, eh, org],
+    )
+    .unwrap();
+    ulid
+}
+
+fn adv7_report(tag: &str, v: &ua_store::evidence_bundle::BundleVerdict) {
+    eprintln!(
+        "{tag}: exit={} reason={:?} approvals={:?} sod={:?} artifacts={:?} ({}) detail={:?}",
+        v.exit_code,
+        v.reason,
+        v.approvals.status,
+        v.separation_of_duties.status,
+        v.artifacts.status,
+        v.artifacts.basis,
+        v.detail
+    );
+}
+
+/// ADV7-1: in a `hub` bundle, a policy revision whose config event is a stub
+/// (here the backstop withholds a diff that carries a webhook URL) is only
+/// positioned by the listing's word. A key holder drops it from
+/// policy/revisions.json and points the receipt back at the earlier, bound
+/// revision: the receipt is then `verified`, although the stub that sits
+/// between that revision and the decision could be (and is) a later commit.
+#[test]
+fn adv7_1_stubbed_later_policy_revision_can_be_hidden_behind_a_bound_one() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let (t0, t1, t2) = ("2026-11-20T00:04:00Z", "2026-11-20T00:05:00Z", "2026-11-20T00:06:00Z");
+    let (d1, s1) = policy_doc(1);
+    let (d2, s2) = policy_doc(2);
+    let payload = ua_core::canonical::to_string(&json!({ "x": 1 }));
+    let digest = sha256_hex(payload.as_bytes());
+    let cp = db
+        .write(|tx| {
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            for (rev, doc, sha, ts) in [(1, &d1, &s1, t0), (2, &d2, &s2, t1)] {
+                tx.execute(
+                    "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+                     VALUES ('policy', ?1, 'commit', 'operator', ?2, ?3, ?3, ?4)",
+                    params![rev, doc, sha, ts],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (1, 'default', 'some_tool', ?1, 'builder-1', 'approved', 'operator', 'ui', ?2, ?2, ?2)",
+                params![payload, t2],
+            )?;
+            append_at(
+                tx,
+                "agent.config.revision",
+                json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit", "actor": "operator",
+                        "document_sha256": s1, "raw_sha256": s1, "approval_id": null, "diff": "" }),
+                Some("operator"),
+                t0,
+            );
+            append_at(
+                tx,
+                "agent.config.revision",
+                json!({ "schema": 1, "kind": "policy", "revision": 2, "action": "commit", "actor": "operator",
+                        "document_sha256": s2, "raw_sha256": s2, "approval_id": null,
+                        "diff": "+notify = \"https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX\"\n" }),
+                Some("operator"),
+                t1,
+            );
+            append_at(
+                tx,
+                "agent.approval.requested",
+                json!({ "approval_id": 1, "tool": "some_tool", "requested_by": "builder-1", "payload_sha256": digest }),
+                Some("builder-1"),
+                t2,
+            );
+            append_at(
+                tx,
+                "agent.approval.resolved",
+                json!({ "approval_id": 1, "tool": "some_tool", "decision": "approve", "resolved_by": "operator",
+                        "transport": "ui", "payload_sha256": digest, "expires_at": "2026-11-21T00:05:00Z" }),
+                Some("operator"),
+                t2,
+            );
+            write_hub_cp_at_head(tx, "cp-adv7-1", &sk, FIXTURE_KEY_ID)
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    export_signed(&db, &cp, &dir, &sk);
+    let stubs: Vec<_> =
+        read_events(&dir).iter().filter(|e| e.redacted).map(|e| e.redacted_class.clone()).collect();
+    let r: ApprovalReceipt = read_json(&dir.join("approvals/1.json"));
+    let v0 = verify_bundle_dir(&dir, &trust).unwrap();
+    eprintln!("ADV7-1 honest: stubs={stubs:?} receipt policy_revision={:?}", r.policy_revision);
+    adv7_report("ADV7-1 honest", &v0);
+    assert_eq!(r.policy_revision, Some(2), "honest exporter cites the stubbed, positioned revision 2");
+
+    // Forge: hide revision 2 and cite the bound revision 1.
+    let pp = dir.join("policy/revisions.json");
+    let mut pol: Vec<PolicyRevisionRecord> = read_json(&pp);
+    pol.retain(|p| p.revision != 2);
+    write_json(&pp, &pol);
+    edit_receipt(&dir, 1, |r| {
+        r.policy_revision = Some(1);
+        r.policy_digest = Some(s1.clone());
+    });
+    if dir.join("evidence/rows.jsonl").exists() {
+        rewrite_jsonl::<EvidenceRow>(&dir.join("evidence/rows.jsonl"), |e| {
+            if e.policy_revision == Some(2) {
+                e.policy_revision = Some(1);
+            }
+        });
+    }
+    remanifest_and_resign(&dir, &sk, false);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    adv7_report("ADV7-1 forged", &v);
+    eprintln!("ADV7-1 forged approvals basis: {}", v.approvals.basis);
+    eprintln!("ADV7-1 honest approvals basis: {}", v0.approvals.basis);
+    assert!(
+        !(v.exit_code == 0 && v.approvals.status == ClaimStatus::Verified),
+        "ADV7-1: a receipt citing a superseded revision verified as bound"
+    );
+    // The stub between revision 1's config event and the decision keeps the
+    // citation hub-asserted, whatever the coarse `partial` says.
+    assert!(
+        v.approvals.basis.contains("policy citation(s) the bundle cannot prove"),
+        "ADV7-1: the forged receipt's citation reads as bound: {}",
+        v.approvals.basis
+    );
+    assert!(
+        v.separation_of_duties.basis.contains("policy in force not bound"),
+        "ADV7-1: SoD reads the citation as bound: {}",
+        v.separation_of_duties.basis
+    );
+}
+
+/// ADV7-2: a released artifact of a task that was never dispatched (the
+/// release flow needs a claim and a review, not a dispatch run) has no
+/// run_id. The honest export of that hub is refused.
+#[test]
+fn adv7_2_released_artifact_without_a_dispatch_run_is_refused() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let cp = seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    // The state of a hub where task 42 was claimed and worked by a session,
+    // never dispatched: no dispatch_runs row and no approval run link. No
+    // export snapshot exists yet, so this is the checkpoint-time state.
+    db.write(|tx| {
+        tx.execute("DELETE FROM dispatch_runs", [])?;
+        tx.execute("UPDATE approvals SET run_id = NULL WHERE id = 10", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    export_signed(&db, &cp, &dir, &sk);
+    let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+    eprintln!(
+        "ADV7-2: artifacts={:?}",
+        arts.iter().map(|a| (a.revision_id, a.release_status.clone(), a.run_id.clone())).collect::<Vec<_>>()
+    );
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    adv7_report("ADV7-2 honest", &v);
+    assert!(v.ok, "ADV7-2: the honest bundle of a never-dispatched release is refused: {v:?}");
+    assert_eq!(arts[0].release_status, "released");
+    assert_eq!(arts[0].run_id, None);
+    assert!(v.artifacts.basis.contains("carry no run link"), "{}", v.artifacts.basis);
+    // The pairing still holds: a run id without an attempt is refused.
+    let ap = dir.join("artifacts/index.json");
+    let mut forged: Vec<ArtifactIndexEntry> = read_json(&ap);
+    forged[0].run_id = Some("run-1".into());
+    write_json(&ap, &forged);
+    remanifest_and_resign(&dir, &sk, false);
+    assert_refused(&verify_bundle_dir(&dir, &trust).unwrap(), "broken_artifact_trace");
+}
+
+/// ADV7-3: a non-default organization's evidence row cites a policy revision
+/// committed after it in the same second (the round-5 blocker shape, left for
+/// non-default orgs: listed revisions carry no event_ulid there, so the
+/// exporter orders them by one-second time even though it knows positions).
+#[test]
+fn adv7_3_non_default_org_row_cites_a_later_same_second_revision() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let (t0, t) = ("2026-11-20T00:04:00Z", "2026-11-20T00:05:00Z");
+    let (d1, s1) = policy_doc(1);
+    let (d2, s2) = policy_doc(2);
+    let cp = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute(
+                "INSERT INTO tasks (id, org_id, title, created_at) VALUES (5, 'acme', 't', ?1)",
+                [t0],
+            )?;
+            for (rev, doc, sha, ts) in [(1, &d1, &s1, t0), (2, &d2, &s2, t)] {
+                tx.execute(
+                    "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+                     VALUES ('policy', ?1, 'commit', 'operator', ?2, ?3, ?3, ?4)",
+                    params![rev, doc, sha, ts],
+                )?;
+            }
+            let config = |rev: i64, sha: &str| {
+                json!({ "schema": 1, "kind": "policy", "revision": rev, "action": "commit", "actor": "operator",
+                        "document_sha256": sha, "raw_sha256": sha, "approval_id": null,
+                        "diff": format!("-version = {}\n+version = {rev}\n", rev - 1) })
+            };
+            adv7_append_org(tx, "default", "agent.config.revision", config(1, &s1), Some("operator"), t0);
+            tx.execute(
+                "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+                 VALUES (4, 'acme', 5, 'file', 'd', 'acme-bot', ?1)",
+                [t0],
+            )?;
+            tx.execute(
+                "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+                 VALUES (4, 'acme', 4, 1, ?1, 'acme-bot', ?2)",
+                params!["a".repeat(64), t],
+            )?;
+            // acme's revision (its revised event in the default ledger), then,
+            // later in the ledger but in the same second, policy revision 2.
+            adv7_append_org(
+                tx,
+                "default",
+                "agent.deliverable.revised",
+                json!({ "org_id": "acme", "deliverable_id": 4, "task_id": 5, "revision_id": 4, "rev_no": 1,
+                        "kind": "file", "identity": "a".repeat(64) }),
+                Some("acme-bot"),
+                t,
+            );
+            adv7_append_org(tx, "default", "agent.config.revision", config(2, &s2), Some("operator"), t);
+            adv7_append_org(tx, "acme", "agent.task.completed", json!({ "task_id": 5 }), Some("acme-bot"), "2026-11-20T00:06:00Z");
+            let sum = compute_org_window_checkpoint(tx, "acme", "2026-11-01T00:00:00Z", "2099-12-31T23:59:59Z", None)?;
+            let cp = Checkpoint {
+                checkpoint_id: "cp-acme-adv7-3".into(),
+                class: CheckpointClass::Org,
+                org_id: Some("acme".into()),
+                seq: None,
+                hash: None,
+                window: Some(sum.window),
+                global_from_hash: Some(sum.global_from_hash),
+                global_head_hash: Some(sum.global_head_hash),
+                org_row_count: Some(sum.org_row_count),
+                org_chain_hash: Some(sum.org_chain_hash),
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+            let d = checkpoint_write(tx, &cp, "2026-11-25T12:00:00Z")?;
+            checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest(&sk, &d))?;
+            Ok(cp.checkpoint_id)
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("acme");
+    export_signed(&db, &cp, &dir, &sk);
+    let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    eprintln!(
+        "ADV7-3: artifact citations = {:?}",
+        arts.iter().map(|a| a.policy_revision).collect::<Vec<_>>()
+    );
+    adv7_report("ADV7-3", &v);
+    assert_eq!(
+        arts[0].policy_revision,
+        Some(1),
+        "ADV7-3: acme's revision was recorded under policy revision 1"
+    );
+    assert!(v.ok, "{v:?}");
+}
+
+/// ADV7-4: a non-default organization's bundle never carries the deliverable
+/// rows (ORG-EVENT-DEFAULT), so completeness cannot be checked there. A key
+/// holder empties its index and the artifacts claim reads "not applicable:
+/// no artifact in this bundle", unlike the approvals claim, which says such
+/// a bundle does not cover approvals.
+#[test]
+fn adv7_4_non_default_org_index_can_be_emptied_to_not_applicable() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let cp = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute("INSERT INTO tasks (id, org_id, title, created_at) VALUES (9, 'acme', 't', '2026-11-20T00:02:00Z')", [])?;
+            tx.execute(
+                "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+                 VALUES (4, 'acme', 9, 'file', 'd', 'acme-bot', '2026-11-20T00:03:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+                 VALUES (4, 'acme', 4, 1, ?1, 'acme-bot', '2026-11-20T00:03:00Z')",
+                ["a".repeat(64)],
+            )?;
+            // As the hub writes it: in the default ledger.
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.deliverable.revised",
+                    json!({ "org_id": "acme", "deliverable_id": 4, "task_id": 9, "revision_id": 4, "rev_no": 1,
+                            "kind": "file", "identity": "a".repeat(64) }),
+                )
+                .by("acme-bot"),
+            )?;
+            ledger::append(tx, EventInput::new("acme", "agent.task.completed", json!({ "task_id": 9 })))?;
+            let sum = compute_org_window_checkpoint(tx, "acme", "2026-11-01T00:00:00Z", "2099-12-31T23:59:59Z", None)?;
+            let cp = Checkpoint {
+                checkpoint_id: "cp-acme-adv7-4".into(),
+                class: CheckpointClass::Org,
+                org_id: Some("acme".into()),
+                seq: None,
+                hash: None,
+                window: Some(sum.window),
+                global_from_hash: Some(sum.global_from_hash),
+                global_head_hash: Some(sum.global_head_hash),
+                org_row_count: Some(sum.org_row_count),
+                org_chain_hash: Some(sum.org_chain_hash),
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+            let d = checkpoint_write(tx, &cp, "2026-11-25T12:00:00Z")?;
+            checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest(&sk, &d))?;
+            Ok(cp.checkpoint_id)
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("acme");
+    export_signed(&db, &cp, &dir, &sk);
+    let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+    let v0 = verify_bundle_dir(&dir, &trust).unwrap();
+    eprintln!("ADV7-4 honest entries={}", arts.len());
+    adv7_report("ADV7-4 honest", &v0);
+    assert!(v0.ok, "{v0:?}");
+    assert_eq!(v0.artifacts.status, ClaimStatus::Unverified, "{v0:?}");
+    write_json(&dir.join("artifacts/index.json"), &Vec::<ArtifactIndexEntry>::new());
+    remanifest_and_resign(&dir, &sk, false);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    adv7_report("ADV7-4 emptied", &v);
+    assert_ne!(
+        v.artifacts.status,
+        ClaimStatus::NotApplicable,
+        "ADV7-4: an org bundle that cannot see deliverable rows reports 'no artifact' after its index was emptied"
+    );
+    assert_eq!(v.artifacts.status, ClaimStatus::Unverified);
+    assert!(v.artifacts.basis.starts_with("not covered"), "{}", v.artifacts.basis);
+}
+
+/// Lead (b): `evidence_rows_window_and_artifact_bindings_are_checked` now
+/// clones arts[0]'s citation for its fake entry. Check the no-position
+/// citation path still refuses a wrong citation (recorded_at moved before
+/// the policy commit, citation kept).
+#[test]
+fn adv7_5_unpositioned_artifact_citation_is_still_checked() {
+    let trust = fixture_trust();
+    let (sk, _) = signing_key(FIXTURE_KEY_SEED);
+    let tmp = good_copy("good_hub");
+    let ap = tmp.path().join("artifacts/index.json");
+    let mut arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+    let pol: Vec<PolicyRevisionRecord> = read_json(&tmp.path().join("policy/revisions.json"));
+    eprintln!(
+        "ADV7-5: arts[0] recorded_at={} policy={:?}; policy created_at={:?}",
+        arts[0].recorded_at,
+        arts[0].policy_revision,
+        pol.iter().map(|p| (p.revision, p.created_at.clone())).collect::<Vec<_>>()
+    );
+    let mut fake = arts[0].clone();
+    fake.id = "deliverable:999".into();
+    fake.revision_id = 999;
+    fake.release_status = "unreleased".into();
+    fake.approval_id = None;
+    fake.recorded_at = "2001-01-01T00:00:00Z".into();
+    arts.push(fake);
+    write_json(&ap, &arts);
+    remanifest_and_resign(tmp.path(), &sk, false);
+    let v = verify_bundle_dir(tmp.path(), &trust).unwrap();
+    adv7_report("ADV7-5", &v);
+    assert_ne!(v.exit_code, 0, "a fake entry citing a policy not yet in force verified");
+}
+
+/// ADV7-6: the approval resolves in one hub window and the release event
+/// lands in the next. Both consecutive bundles must export and verify, with
+/// the artifact in each.
+#[test]
+fn adv7_6_release_event_in_the_window_after_its_approval() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let (_d, db) = open_test_db();
+    let cp2 = seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    let (res_seq, res_hash): (i64, String) = db
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT seq, entry_hash FROM event_log WHERE channel = 'agent.approval.resolved' ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    let cp1 = db
+        .write(|tx| {
+            let cp = Checkpoint {
+                checkpoint_id: "cp-adv7-6-a".into(),
+                class: CheckpointClass::Hub,
+                org_id: None,
+                seq: Some(res_seq),
+                hash: Some(res_hash.clone()),
+                window: None,
+                global_from_hash: None,
+                global_head_hash: None,
+                org_row_count: None,
+                org_chain_hash: None,
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:05:00Z".into(),
+            };
+            let d = checkpoint_write(tx, &cp, "2026-11-25T12:05:00Z")?;
+            checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest(&sk, &d))?;
+            Ok(cp.checkpoint_id)
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let a = out.path().join("a");
+    export_signed(&db, &cp1, &a, &sk);
+    let b = out.path().join("b");
+    let mut opts = export_opts(&cp2);
+    opts.from_seq = Some(res_seq);
+    db.read(|c| export_bundle(c, &b, &opts)).unwrap();
+    sign_bundle_offline(&b, &sk);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let mut trust_b = trust.clone();
+    trust_b.pinned_hub = Some(PinnedHubHead { seq: res_seq, hash: res_hash });
+    let recorded: Vec<String> = [&a, &b]
+        .iter()
+        .map(|d| read_json::<Vec<ArtifactIndexEntry>>(&d.join("artifacts/index.json"))[0].recorded_at.clone())
+        .collect();
+    assert_eq!(
+        recorded[0], recorded[1],
+        "ADV7-6: consecutive bundles disagree on the revision's recorded_at"
+    );
+    for (name, dir, t) in [("a", &a, &trust), ("b", &b, &trust_b)] {
+        let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+        let v = verify_bundle_dir(dir, t).unwrap();
+        eprintln!(
+            "ADV7-6 {name}: arts={:?}",
+            arts.iter()
+                .map(|x| (
+                    x.revision_id,
+                    x.release_status.clone(),
+                    x.approval_id,
+                    x.recorded_at.clone(),
+                    x.policy_revision
+                ))
+                .collect::<Vec<_>>()
+        );
+        adv7_report(&format!("ADV7-6 {name}"), &v);
+        assert!(v.ok, "ADV7-6 {name}");
+        assert_eq!(arts.len(), 1, "ADV7-6 {name}");
+    }
+}

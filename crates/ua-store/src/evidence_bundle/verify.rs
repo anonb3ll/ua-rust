@@ -2517,6 +2517,18 @@ fn verify_receipts_and_cross_links(
         latest.iter().filter_map(|(aid, idx)| events[*idx].org_seq.map(|os| (os, (*aid, *idx)))).collect();
 
     let bound_policies = policy_ledger_bindings(verdict, events, policy_revisions)?;
+    // Stubs before each bundle position. A bound citation is proven only when
+    // no stub lies between its config event and the row: a stub's channel is
+    // not visible, so it could be a later commit (the rule
+    // `policy_absence_provable` applies to "none in force").
+    let mut stubs_before = Vec::with_capacity(events.len() + 1);
+    stubs_before.push(0usize);
+    for e in events {
+        stubs_before.push(stubs_before.last().copied().unwrap_or(0) + usize::from(e.redacted));
+    }
+    let unbroken = |rev: i64, row: usize| {
+        timeline.bound_position(rev).is_some_and(|q| q < row && stubs_before[row] == stubs_before[q + 1])
+    };
     let policy_by_rev: HashMap<i64, &PolicyRevisionRecord> =
         policy_revisions.iter().filter(|p| p.kind == "policy").map(|p| (p.revision, p)).collect();
     let artifact_index: HashMap<(&str, i64), &ArtifactIndexEntry> =
@@ -2795,7 +2807,9 @@ fn verify_receipts_and_cross_links(
         let in_force = timeline.in_force_at(Some(ev_idx), &ev.created_at);
         let citation_bound = match in_force {
             None => policy_absence_provable,
-            Some((rev, bound)) => bound && bound_policies.contains(&("policy".to_string(), rev)),
+            Some((rev, bound)) => {
+                bound && bound_policies.contains(&("policy".to_string(), rev)) && unbroken(rev, ev_idx)
+            }
         };
         if !citation_bound {
             policy_asserted += 1;
@@ -2917,7 +2931,9 @@ fn verify_receipts_and_cross_links(
             let in_force = timeline.in_force_at(Some(*idx), ev_time);
             let policy_bound = match in_force {
                 None => policy_absence_provable,
-                Some((rev, bound)) => bound && bound_policies.contains(&("policy".to_string(), rev)),
+                Some((rev, bound)) => {
+                    bound && bound_policies.contains(&("policy".to_string(), rev)) && unbroken(rev, *idx)
+                }
             };
             let tool = p.get("tool").and_then(Value::as_str).unwrap_or("");
             if in_force
@@ -3098,6 +3114,7 @@ fn verify_artifact_traces(
         .collect();
 
     let mut unbound = 0usize;
+    let mut released_without_run = 0usize;
     let org_without_approvals =
         class == CheckpointClass::Org && bundle_org_id.is_some_and(|o| o != DEFAULT_ORG);
 
@@ -3129,10 +3146,15 @@ fn verify_artifact_traces(
                 format!("revision_id {} appears in more than one artifact entry", art.revision_id),
             );
         }
-        let in_force = timeline
-            .in_force_at(revised_pos.get(&art.revision_id).copied(), &art.recorded_at)
-            .map(|(rev, _)| rev);
-        if art.policy_revision != in_force {
+        let pos = revised_pos.get(&art.revision_id).copied();
+        let in_force = timeline.in_force_at(pos, &art.recorded_at).map(|(rev, _)| rev);
+        // With no revised event in the bundle the citation is ordered by a
+        // one-second time; a revision tied in that second is accepted (the
+        // entry is unbound, so hub-asserted): the exporter broke the tie by
+        // the ledger positions it knows.
+        let tied =
+            pos.is_none() && timeline.same_second_candidates(&art.recorded_at).contains(&art.policy_revision);
+        if art.policy_revision != in_force && !tied {
             return refuse_trace(
                 verdict,
                 art,
@@ -3303,14 +3325,11 @@ fn verify_artifact_traces(
         // Released artifacts must carry the complete trace:
         // artifact -> task -> run/attempt -> policy revision -> approval -> receipt.covers,
         // and a hash-verified release under an approval that still approves it.
+        // The run link is optional: a release needs a claim and a review,
+        // not a dispatch run, so a task worked in a session has none. When
+        // present it pairs run_id with a positive attempt (checked above).
         if !has_run {
-            return refuse_trace(
-                verdict,
-                art,
-                "broken_artifact_trace",
-                "run_id",
-                "released artifact is missing run_id trace link".into(),
-            );
+            released_without_run += 1;
         }
         let Some(aid) = art.approval_id else {
             return refuse_trace(
@@ -3399,7 +3418,28 @@ fn verify_artifact_traces(
         return Err(());
     }
 
-    verdict.artifacts = if artifacts.is_empty() {
+    let no_run_note = if released_without_run > 0 {
+        format!(
+            "; {released_without_run} released artifact(s) carry no run link (their task was not dispatched)"
+        )
+    } else {
+        String::new()
+    };
+    verdict.artifacts = if org_without_approvals {
+        // A non-default organization's deliverable rows sit in the default
+        // ledger (ORG-EVENT-DEFAULT): this bundle cannot show which artifacts
+        // exist, so the index can be neither checked for completeness nor
+        // read as "no artifact".
+        ClaimReport::new(
+            ClaimStatus::Unverified,
+            format!(
+                "not covered: this organization's deliverable rows sit in the default ledger, so the index's \
+                 {} entr{} cannot be checked for completeness",
+                artifacts.len(),
+                if artifacts.len() == 1 { "y" } else { "ies" }
+            ),
+        )
+    } else if artifacts.is_empty() {
         ClaimReport::new(ClaimStatus::NotApplicable, "no artifact in this bundle")
     } else if unbound == 0 {
         ClaimReport::new(
@@ -3409,7 +3449,7 @@ fn verify_artifact_traces(
                  size{}) and release state bound to agent.deliverable.released and approval events",
                 artifacts.len(),
                 if class == CheckpointClass::Hub { ", deliverable and task ids" } else { "" }
-            ),
+            ) + &no_run_note,
         )
     } else {
         ClaimReport::new(
@@ -3418,7 +3458,7 @@ fn verify_artifact_traces(
                 "{unbound} of {} artifact revision(s) are not bound to an agent.deliverable.revised event in this \
                  bundle (revision, sha256, size, ids); their index entries are hub-asserted",
                 artifacts.len()
-            ),
+            ) + &no_run_note,
         )
     };
     Ok(())
