@@ -5090,16 +5090,17 @@ fn seed_identical_bytes_deliverable(db: &Db, sk: &SigningKey) -> (String, String
              VALUES (3, 'default', 3, 1, ?1, 'builder-1', '2026-11-20T00:03:00Z')",
             ["f".repeat(64)],
         )?;
-        ledger::append(
+        // Pinned to a second of its own: revision 1's revised event is
+        // stamped `now()`, so the two never share a second (the forged
+        // entries below must not depend on a clock race).
+        append_at(
             tx,
-            EventInput::new(
-                "default",
-                "agent.deliverable.revised",
-                json!({ "org_id": "default", "task_id": 42, "deliverable_id": 3, "kind": "file",
-                        "revision_id": 3, "rev_no": 1, "identity": "f".repeat(64) }),
-            )
-            .by("builder-1"),
-        )?;
+            "agent.deliverable.revised",
+            json!({ "org_id": "default", "task_id": 42, "deliverable_id": 3, "kind": "file",
+                    "revision_id": 3, "rev_no": 1, "identity": "f".repeat(64) }),
+            Some("builder-1"),
+            "2026-11-20T00:03:07Z",
+        );
         let def = default_org_checkpoint(tx, sk, "cp-def-sha")?;
         let hub = write_hub_cp_at_head(tx, "cp-hub-sha", sk, FIXTURE_KEY_ID)?;
         Ok((def, hub))
@@ -5168,6 +5169,9 @@ fn identical_bytes_in_two_deliverables_bind_only_the_released_revision() {
         let mut arts: Vec<ArtifactIndexEntry> = read_json(&ap);
         let released = arts.remove(0);
         arts[1].revision_id = released.revision_id;
+        // The claimed revision's time of record goes with it, or the forgery
+        // is refused earlier, on `recorded_at`.
+        arts[1].recorded_at = released.recorded_at.clone();
         arts[1].release_status = "released".into();
         arts[1].approval_id = released.approval_id;
         arts[1].run_id = released.run_id.clone();
@@ -6821,5 +6825,50 @@ fn a_window_with_only_an_authorize_or_tamper_row_keeps_its_artifact() {
         write_json(&dir.join("artifacts/index.json"), &Vec::<ArtifactIndexEntry>::new());
         remanifest_and_resign(&dir, &sk, false);
         assert_refused(&verify_bundle_dir(&dir, &trust).unwrap(), "artifact_index_incomplete");
+    }
+}
+
+/// An honest export whose revised event and revision row fall in different
+/// seconds (two `now()` calls on the hub can straddle a second): the entry
+/// carries the event's time and verifies, in both classes.
+#[test]
+fn an_honest_export_across_a_second_boundary_uses_the_revised_events_time() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    let (def_cp, hub_cp) = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+                 VALUES (5, 'default', 42, 'file', 'Late', 'builder-1', '2026-11-20T00:09:59Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+                 VALUES (5, 'default', 5, 1, ?1, 'builder-1', '2026-11-20T00:09:59Z')",
+                ["c".repeat(64)],
+            )?;
+            append_at(
+                tx,
+                "agent.deliverable.revised",
+                json!({ "org_id": "default", "task_id": 42, "deliverable_id": 5, "kind": "file",
+                        "revision_id": 5, "rev_no": 1, "identity": "c".repeat(64) }),
+                Some("builder-1"),
+                "2026-11-20T00:10:00Z",
+            );
+            Ok((default_org_checkpoint(tx, &sk, "cp-def-sec")?, write_hub_cp_at_head(tx, "cp-hub-sec", &sk, FIXTURE_KEY_ID)?))
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    for (name, cp) in [("def", &def_cp), ("hub", &hub_cp)] {
+        let dir = out.path().join(name);
+        export_signed(&db, cp, &dir, &sk);
+        let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+        let late = arts.iter().find(|a| a.revision_id == 5).expect("the late revision is exported");
+        assert_eq!(late.recorded_at, "2026-11-20T00:10:00Z", "{name}: the entry carries the row's time");
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        assert!(v.ok, "{name}: an honest export across a second boundary is refused: {v:?}");
     }
 }
