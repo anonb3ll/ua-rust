@@ -803,3 +803,22 @@ async fn message_list_filters_by_client_message_id_within_the_reader_rule() {
         assert_eq!(v["total"], 0, "{id}: {v}");
     }
 }
+
+/// A send that names no recipient (no `to_agent`, no `to_session`, no
+/// `reply_to` to answer) is refused by the agent-label lookup rule with
+/// "to_agent is required", reason code `invalid_label`, and writes nothing.
+#[tokio::test]
+async fn a_send_with_no_recipient_is_refused_as_to_agent_required() {
+    let (hub, reg) = (hub(), builtin_registry());
+    let a = agent("builder-1");
+    let before = events(&hub, "");
+    for args in [
+        json!({ "act": "inform", "body": "hello" }),
+        json!({ "act": "inform", "body": "hello", "to_agent": "  " }),
+    ] {
+        let e = reg.call(&hub, &a, "message_send", args.clone()).await.unwrap_err();
+        assert_eq!((e.code(), e.reason_code()), ("invalid_argument", Some("invalid_label")), "{args}: {e:?}");
+        assert!(e.to_string().contains("to_agent is required ("), "{args}: {e}");
+    }
+    assert_eq!(events(&hub, ""), before, "nothing recorded");
+}

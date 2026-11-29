@@ -774,3 +774,46 @@ async fn the_doctor_reports_zulip() {
     assert_eq!(row(&partial)["status"], "MISCONFIGURED");
     assert!(server.hits().is_empty());
 }
+
+/// Gate 1, slice I1: `agent_label` names the agent a call acts as, an
+/// existing one, so it takes the lookup rule (`ua_core::names::legacy_name_ok`)
+/// instead of Zulip's own (1-200 characters without control characters). A
+/// verified caller's own label comes from its credential and is taken as
+/// stored, whatever its shape, so no verified agent loses Zulip.
+#[tokio::test]
+async fn the_acting_label_takes_the_lookup_rule_and_a_verified_callers_own_label_is_kept() {
+    let server = spawn_server().await;
+    let env = configured(&server.base, Some("off"));
+    let fetch = |who: Caller, label: &str| {
+        let args = json!({"agent_label": label, "channel": "ops"});
+        let (hub, reg) = (&env.hub, &env.reg);
+        async move { reg.call(hub, &who, "zulip_fetch_messages", args).await }
+    };
+    // A stored label of neither shape. Only a managed token could carry one
+    // (token issue used to take any non-empty text), so store both rows.
+    const ODD: &str = "speaker one";
+    env.hub
+        .db()
+        .write(|tx| {
+            tx.execute_batch(&format!(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) VALUES ('default', '{ODD}', 'odd-hash', 't0');
+                 INSERT INTO agents (org_id, label, created_at, updated_at) VALUES ('default', '{ODD}', 't0', 't0');"
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+    // The verified caller holding it, acting as itself: kept.
+    let own = caller(ODD, ActorKind::Agent, Profile::Coordinator);
+    let got = fetch(own, ODD).await.unwrap();
+    assert_eq!(got["received"], true, "{got}");
+    // An in-process caller acting as the same stored name: refused
+    // `invalid_label`, where Zulip's old rule took it.
+    let local = || caller("local-cli", ActorKind::System, Profile::Coordinator);
+    let e = fetch(local(), ODD).await.unwrap_err();
+    assert_eq!((e.code(), e.reason_code()), ("invalid_argument", Some("invalid_label")), "{e:?}");
+    // A stored legacy label resolves.
+    fetch(local(), "speaker.v1").await.unwrap();
+    // A verified caller naming another label is still refused as before.
+    let e = fetch(agent(), "speaker.v1").await.unwrap_err();
+    assert_eq!(reason(&e), "identity_mismatch", "{e:?}");
+}
