@@ -524,7 +524,14 @@ unsupported version). A refusal is never downgraded to a warning.
    event (or at `recorded_at` when that event is outside the bundle), or
    absent when none was. The artifact's `run_id` and `attempt` are frozen in
    the checkpoint's snapshot (`dispatch_runs` rows cascade away with their
-   task). The
+   task). The index must also be **complete**, not merely self-consistent:
+   every hash-verified `agent.deliverable.released` / `.release_cancelled` row
+   in the bundle's scope whose `revision_id` has no `artifacts/index.json`
+   entry refuses with `artifact_index_incomplete`. Without that check a key
+   holder could empty the index, shorten a receipt's `covers` and re-sign, and
+   the bundle would verify at exit 0 as `not-applicable` ("no artifact in this
+   bundle") while the ledger rows naming the deliverable sat in clear in the
+   same bundle. The
    `artifacts` claim is `verified` when every entry is bound to a hash-verified
    `agent.deliverable.revised` event (revision, sha256, size, and in `hub`
    bundles the deliverable and task ids) and `hub-asserted` otherwise.

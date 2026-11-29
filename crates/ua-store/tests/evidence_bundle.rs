@@ -5595,3 +5595,24 @@ fn a_v2_snapshot_is_refused_clearly() {
     assert!(err.to_string().contains("ua.evidence.export_snapshot.v2"), "{err}");
     assert!(err.to_string().contains("artifact run facts"), "{err}");
 }
+
+// ---- round-6 probe (from the 2026-11-28T22:50Z review), kept as a regression ----
+
+#[test]
+fn adv3_released_artifact_can_be_dropped_from_the_index() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let cp = seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    export_signed(&db, &cp, &dir, &sk);
+    assert!(verify_bundle_dir(&dir, &trust).unwrap().ok);
+    write_json(&dir.join("artifacts/index.json"), &Vec::<ArtifactIndexEntry>::new());
+    edit_receipt(&dir, 10, |r| r.covers.clear());
+    remanifest_and_resign(&dir, &sk, false);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert_ne!(v.exit_code, 0, "ADV3: a bundle that dropped its released artifact verified");
+    assert_eq!(v.reason.as_deref(), Some("artifact_index_incomplete"), "{v:?}");
+}

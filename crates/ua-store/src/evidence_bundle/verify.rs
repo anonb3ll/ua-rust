@@ -3325,6 +3325,59 @@ fn verify_artifact_traces(
         }
     }
 
+    // ADV-3 (round 6): the index must be COMPLETE with respect to the
+    // hash-verified deliverable rows in this bundle's scope, not merely
+    // self-consistent. Otherwise a key holder empties artifacts/index.json,
+    // shortens a receipt's `covers`, re-signs, and still gets an exit-0
+    // "no artifact in this bundle" verdict while the ledger rows that name
+    // the deliverable sit in clear in the same bundle. A revised row and a
+    // release row must each land on an index entry. Scope is the bundle's
+    // own organization: a default-org bundle carries other organizations'
+    // rows as cross-org stubs, and a hub bundle carries every organization's.
+    let in_scope = |ev: &super::BundleLedgerEvent| match class {
+        CheckpointClass::Hub => true,
+        CheckpointClass::Org => bundle_org_id.is_some_and(|o| o == ev.org_id),
+    };
+    let mut required: Vec<i64> = Vec::new();
+    for ev in events.iter() {
+        if !super::is_hash_verified(ev) || !in_scope(ev) {
+            continue;
+        }
+        if !matches!(
+            ev.channel.as_str(),
+            "agent.deliverable.released" | "agent.deliverable.release_cancelled"
+        ) {
+            continue;
+        }
+        if let Ok(p) = parse_strict_json(&ev.payload)
+            && let Some(rid) = p.get("revision_id").and_then(Value::as_i64)
+        {
+            required.push(rid);
+        }
+    }
+    required.sort_unstable();
+    required.dedup();
+    let dropped: Vec<i64> = required.into_iter().filter(|rid| !seen_revisions.contains(rid)).collect();
+    if !dropped.is_empty() {
+        verdict.artifacts = ClaimReport::new(
+            ClaimStatus::Refused,
+            format!(
+                "artifacts/index.json is incomplete: {} revision id(s) named by hash-verified \
+                 deliverable rows in this bundle have no index entry",
+                dropped.len()
+            ),
+        );
+        verdict.set_refuse(
+            "artifact_index_incomplete",
+            format!(
+                "artifacts/index.json has no entry for revision_id(s) {dropped:?}, which \
+                 hash-verified agent.deliverable.revised / released rows in this bundle name"
+            ),
+            Some(json!({ "file": "artifacts/index.json" })),
+        );
+        return Err(());
+    }
+
     verdict.artifacts = if artifacts.is_empty() {
         ClaimReport::new(ClaimStatus::NotApplicable, "no artifact in this bundle")
     } else if unbound == 0 {
