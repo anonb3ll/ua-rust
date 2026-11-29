@@ -325,6 +325,8 @@ struct Cursor {
     held: VecDeque<StreamItem>,
     /// Re-checks run so far.
     rechecks: u64,
+    /// Visibility reads of live rows run so far.
+    visibility_reads: u64,
     /// Every seq at or below this was delivered or predates the stream.
     floor: i64,
     seen: BTreeSet<i64>,
@@ -362,6 +364,7 @@ impl Cursor {
             recheck_due: None,
             held: VecDeque::new(),
             rechecks: 0,
+            visibility_reads: 0,
             floor: start,
             seen: BTreeSet::new(),
             max_seen: start,
@@ -489,10 +492,11 @@ impl Cursor {
         }
     }
 
-    async fn can_see(&self, event: &Event) -> UaResult<bool> {
+    async fn can_see(&mut self, event: &Event) -> UaResult<bool> {
         if !EventReader::needs_visibility_check(event) {
             return Ok(true);
         }
+        self.visibility_reads += 1;
         let (reader, seq) = (self.reader.clone(), event.seq);
         self.state.hub.db().read_async(move |c| reader.includes(c, seq)).await
     }
@@ -541,6 +545,17 @@ impl Cursor {
                         if AUTH_CHANNELS.contains(&ev.channel.as_str()) {
                             self.schedule_recheck();
                         }
+                        // A restricted row outside the scope is never
+                        // emitted, so it is not read for visibility: it is
+                        // handled as a row the caller cannot see (no gap
+                        // close, no cursor move), which is what a failed
+                        // check would do. A pending gap then ends at the
+                        // next row the stream can send, which still covers
+                        // every scoped seq it skipped.
+                        let in_scope = self.scope.matches(&ev);
+                        if !in_scope && EventReader::needs_visibility_check(&ev) {
+                            continue;
+                        }
                         match self.can_see(&ev).await {
                             Ok(true) => {}
                             Ok(false) => continue,
@@ -551,7 +566,7 @@ impl Cursor {
                             }
                         }
                         self.close_gap(ev.seq);
-                        if self.accept(ev.seq) && self.scope.matches(&ev) {
+                        if self.accept(ev.seq) && in_scope {
                             self.emit(StreamItem::Event(Box::new(ev)));
                         }
                     }
@@ -690,7 +705,12 @@ mod tests {
     }
 
     /// Drain items until one is the event `last`, or fail after a while.
-    async fn drain_until(mut c: Cursor, last: i64) -> Vec<StreamItem> {
+    async fn drain_until(c: Cursor, last: i64) -> Vec<StreamItem> {
+        drain_with(c, last).await.0
+    }
+
+    /// [`drain_until`], handing the cursor back.
+    async fn drain_with(mut c: Cursor, last: i64) -> (Vec<StreamItem>, Cursor) {
         let mut out = Vec::new();
         loop {
             let step = tokio::time::timeout(Duration::from_secs(5), c.next()).await;
@@ -699,9 +719,19 @@ mod tests {
             out.push(item);
             c = next;
             if done {
-                return out;
+                return (out, c);
             }
         }
+    }
+
+    /// A live stream of `prefix` rows for `caller`, opened at seq `start`.
+    fn scoped(state: &AppState, prefix: &str, auth: StreamAuth, caller: &Caller, start: i64) -> Cursor {
+        let scope = EventScope { channels: None, channel_prefix: Some(prefix.into()) };
+        Cursor::new(state.clone(), scope, auth, false, state.hub.db().subscribe(), start, caller)
+    }
+
+    fn seqs(items: &[StreamItem]) -> Vec<i64> {
+        items.iter().filter_map(|i| if let StreamItem::Event(e) = i { Some(e.seq) } else { None }).collect()
     }
 
     /// Every scoped seq up to `last` is delivered once or inside a gap.
@@ -1014,5 +1044,127 @@ mod tests {
         let items = drain_until(c, live).await;
         assert!(items.iter().all(|i| matches!(i, StreamItem::Event(_))), "{items:?}");
         assert_covered(&items, &scoped);
+    }
+
+    // --- restricted rows outside a stream's scope -------------------------------
+
+    /// Two disjoint streams under mailbox traffic: the task stream reads no
+    /// row for visibility, the mailbox stream reads each of its own rows.
+    #[tokio::test]
+    async fn a_stream_reads_visibility_only_for_rows_it_can_emit() {
+        let state = state();
+        let caller = Caller::local("local", Transport::Http);
+        let tasks = scoped(&state, "agent.task.", local_auth(), &caller, 0);
+        let mail = scoped(&state, "agent.message.", local_auth(), &caller, 0);
+        let (mut task_rows, mut mail_rows) = (Vec::new(), Vec::new());
+        for i in 0..40 {
+            mail_rows.push(append(&state, "agent.message.sent"));
+            if i % 8 == 0 {
+                task_rows.push(append(&state, "agent.task.updated"));
+            }
+        }
+        let (items, tasks) = drain_with(tasks, *task_rows.last().unwrap()).await;
+        assert_eq!(seqs(&items), task_rows);
+        assert_eq!(tasks.visibility_reads, 0, "no read for a mailbox row the task stream never sends");
+        let (items, mail) = drain_with(mail, *mail_rows.last().unwrap()).await;
+        assert_eq!(seqs(&items), mail_rows);
+        assert_eq!(mail.visibility_reads, mail_rows.len() as u64);
+    }
+
+    /// Revocation control: an auth event outside the scope still re-checks
+    /// the caller, and the in-scope row behind it is never sent.
+    #[tokio::test]
+    async fn an_out_of_scope_auth_event_still_revokes_a_filtered_stream() {
+        let state = state();
+        let auth = StreamAuth {
+            credential: Credential::Bearer(SecretString::from("not-a-known-token".to_string())),
+            ..local_auth()
+        };
+        let caller = Caller::local("local", Transport::Http);
+        let c = scoped(&state, "agent.task.", auth, &caller, 0);
+        append(&state, "agent.message.sent");
+        append(&state, "agent.token.revoked");
+        append(&state, "agent.task.updated");
+        let (item, c) = tokio::time::timeout(Duration::from_secs(5), c.next())
+            .await
+            .expect("stream stalled")
+            .expect("stream ended without a notice");
+        assert!(matches!(item, StreamItem::Revoked { reason: "credential_invalid" }), "{item:?}");
+        assert_eq!(c.visibility_reads, 0);
+        let after = tokio::time::timeout(Duration::from_secs(5), c.next()).await.expect("stream stalled");
+        assert!(after.is_none(), "items after the revocation");
+    }
+
+    /// Visibility control: an in-scope restricted row is still checked, and
+    /// a viewer who may not see it does not get it.
+    #[tokio::test]
+    async fn an_in_scope_restricted_row_is_still_checked_and_hidden() {
+        let state = state();
+        let viewer = Caller {
+            label: "builder-1".into(),
+            kind: ActorKind::Agent,
+            profile: ua_core::Profile::Developer,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Http,
+            org_id: ua_core::DEFAULT_ORG.into(),
+        };
+        let c = scoped(&state, "agent.", local_auth(), &viewer, 0);
+        append(&state, "agent.message.sent");
+        let task = append(&state, "agent.task.updated");
+        let (items, c) = drain_with(c, task).await;
+        assert_eq!(seqs(&items), vec![task], "another party's message is not sent");
+        assert_eq!(c.visibility_reads, 1);
+    }
+
+    /// Lag control: a filtered stream that lags under mailbox traffic
+    /// backfills its own rows, and reads none of the mailbox rows still
+    /// buffered for visibility.
+    #[tokio::test]
+    async fn a_lagging_filtered_stream_backfills_without_visibility_reads() {
+        let state = state();
+        let caller = Caller::local("local", Transport::Http);
+        let mut c = scoped(&state, "agent.task.", local_auth(), &caller, 0);
+        c.page = 10;
+        let mut task_rows = Vec::new();
+        for i in 0..1200 {
+            append(&state, "agent.message.sent");
+            if i % 60 == 0 {
+                task_rows.push(append(&state, "agent.task.updated"));
+            }
+        }
+        let live = append(&state, "agent.task.updated");
+        task_rows.push(live);
+        let (items, c) = drain_with(c, live).await;
+        assert!(items.iter().all(|i| matches!(i, StreamItem::Event(_))), "{items:?}");
+        assert_covered(&items, &task_rows);
+        assert_eq!(seqs(&items), task_rows);
+        assert_eq!(c.visibility_reads, 0);
+    }
+
+    /// Gap control: a restricted row outside the scope does not end a
+    /// pending gap; the next row the stream sends does, and the gap still
+    /// covers every scoped seq the capped backfill left out.
+    #[tokio::test]
+    async fn a_pending_gap_ends_at_the_next_row_the_stream_sends() {
+        let state = state();
+        let mut scoped_rows = Vec::new();
+        for _ in 0..40 {
+            scoped_rows.push(append(&state, "test.keep"));
+        }
+        let mut c = cursor(&state, 0);
+        c.backfill(0).await;
+        assert_eq!(c.pending_gap, Some((scoped_rows[29], "backfill_limit")));
+        append(&state, "agent.message.sent");
+        let live = append(&state, "test.keep");
+        scoped_rows.push(live);
+        let (items, c) = drain_with(c, live).await;
+        assert_covered(&items, &scoped_rows);
+        let gap = items.iter().find_map(|i| match i {
+            StreamItem::Gap { after_seq, until_seq, .. } => Some((*after_seq, *until_seq)),
+            _ => None,
+        });
+        assert_eq!(gap, Some((scoped_rows[29], Some(live))));
+        assert_eq!(c.visibility_reads, 0);
     }
 }
