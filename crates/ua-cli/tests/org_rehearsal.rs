@@ -96,12 +96,14 @@ fn reference<'a>(report: &'a Value, table: &str, column: &str) -> &'a Value {
 }
 
 /// Reference columns with a non-zero count in `field`, as `table.column`.
+/// `field` may be a path such as `no_membership_yet/person_identity`.
 fn flagged(report: &Value, field: &str) -> Vec<String> {
+    let pointer = format!("/{field}/count");
     let mut out: Vec<String> = report["references"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|r| r[field]["count"] != 0)
+        .filter(|r| r.pointer(&pointer).is_some_and(|c| *c != 0))
         .map(|r| format!("{}.{}", r["table"].as_str().unwrap(), r["column"].as_str().unwrap()))
         .collect();
     out.sort();
@@ -163,7 +165,10 @@ fn preflight_counts_the_legacy_fixture_without_names() {
         assert_eq!(reference(&report, t, c)["dangling"]["count"], 1, "{t}.{c}");
     }
     let humans = ["login_links.label", "passkeys.label", "ui_sessions.label", "webauthn_states.label"];
-    assert_eq!(flagged(&report, "no_membership_yet"), humans);
+    assert_eq!(flagged(&report, "no_membership_yet/person_identity"), humans);
+    assert!(flagged(&report, "no_membership_yet/operator_seat").is_empty());
+    // Per class, never one summed number.
+    assert!(reference(&report, "ui_sessions", "label")["no_membership_yet"].get("count").is_none());
     assert_eq!(report["forget_reuse"]["count"], 1);
     for r in report["references"].as_array().unwrap() {
         assert!(r["rows"].as_u64().unwrap() >= 1, "the fixture fills every reference: {r:#}");
@@ -182,7 +187,9 @@ fn preflight_counts_the_legacy_fixture_without_names() {
         fx::REUSED,
         HUMAN,
     ] {
-        assert!(!text.contains(name), "{name} leaked into the counts-only report");
+        // As a JSON string value: a field name such as `operator_seat` is not
+        // a leak of the label `operator`.
+        assert!(!text.contains(&format!("\"{name}\"")), "{name} leaked into the counts-only report");
     }
     assert!(!text.contains("ghost-1") && !text.contains("\"names\""), "{text}");
 
@@ -190,16 +197,52 @@ fn preflight_counts_the_legacy_fixture_without_names() {
     let named = preflight(&home, &home, true);
     let groups = resource(&named, "agent")["case_collisions"]["names"].to_string();
     assert!(groups.contains(fx::AGENT_A) && groups.contains(fx::AGENT_B), "{groups}");
-    assert!(named["forget_reuse"]["names"].to_string().contains(fx::REUSED));
+    let reuse = named["forget_reuse"]["names"].to_string();
+    // Each candidate names its ledger forget event.
+    assert!(reuse.contains(fx::REUSED) && reuse.contains("forget event "), "{reuse}");
     assert!(
-        reference(&named, "ui_sessions", "label")["no_membership_yet"]["names"].to_string().contains(HUMAN)
+        reference(&named, "ui_sessions", "label")["no_membership_yet"]["person_identity"]["names"]
+            .to_string()
+            .contains(HUMAN)
     );
 
     // Without the human configured, the same rows are dangling.
     std::fs::write(home.join("config.toml"), "").unwrap();
     let unconfigured = preflight(&home, &home, false);
-    assert!(flagged(&unconfigured, "no_membership_yet").is_empty());
+    assert!(flagged(&unconfigured, "no_membership_yet/person_identity").is_empty());
     assert_eq!(flagged(&unconfigured, "dangling").len(), dangling.len() + humans.len());
+}
+
+#[test]
+fn a_lifecycle_operator_that_is_not_a_person_is_dangling() {
+    let root = tempfile::tempdir().unwrap();
+    let home = legacy_home(root.path());
+    // A lifecycle operator that is not a human identity, named by an approval
+    // and by a second one that the org registry grants a role.
+    std::fs::write(
+        home.join("config.toml"),
+        format!("human_identities = [\"{HUMAN}\"]\nlifecycle_operators = [\"{HUMAN}\", \"lifecycle-1\", \"seated-1\"]\n"),
+    )
+    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(home.join("ua.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO approvals (tool, requested_by, created_at, updated_at)
+                 VALUES ('fs_write', 'lifecycle-1', 't', 't'), ('fs_write', 'seated-1', 't', 't');
+             INSERT INTO org_role_grants (org_id, label, role, added_by, added_at)
+                 VALUES ('default', 'seated-1', 'member', 'operator', 't');",
+        )
+        .unwrap();
+    }
+    let named = preflight(&home, &home, true);
+    let approvals = reference(&named, "approvals", "requested_by");
+    assert_eq!(approvals["dangling"]["names"], serde_json::json!(["lifecycle-1"]), "{approvals:#}");
+    assert_eq!(approvals["no_membership_yet"]["operator_seat"]["names"], serde_json::json!(["seated-1"]));
+    assert_eq!(approvals["no_membership_yet"]["person_identity"]["count"], 0);
+    // A human label stays a person.
+    let ui = reference(&named, "ui_sessions", "label");
+    assert_eq!(ui["no_membership_yet"]["person_identity"]["names"], serde_json::json!([HUMAN]), "{ui:#}");
+    assert_eq!(ui["dangling"]["count"], 0);
 }
 
 #[test]
@@ -404,9 +447,25 @@ fn assert_opener_refuses(args: &[&str]) {
     assert_eq!(digests(rdir), before, "ua {args:?} wrote to the rehearsal copy");
 }
 
+/// With the `mcp-server` feature, `ua mcp` refuses the copy at its hub open.
+#[cfg(feature = "mcp-server")]
 #[test]
 fn mcp_refuses_a_rehearsal_store() {
     assert_opener_refuses(&["mcp", "--label", fx::AGENT]);
+}
+
+/// Without it, `ua mcp` refuses before it opens anything, with the copy
+/// unchanged.
+#[cfg(not(feature = "mcp-server"))]
+#[test]
+fn mcp_refuses_a_rehearsal_store() {
+    let (_, rdir) = shared_copy();
+    let before = digests(rdir);
+    let out = run(ua(rdir).args(["mcp", "--label", fx::AGENT]));
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("built without the mcp-server feature"), "{err}");
+    assert_eq!(digests(rdir), before, "ua mcp wrote to the rehearsal copy");
 }
 
 #[test]

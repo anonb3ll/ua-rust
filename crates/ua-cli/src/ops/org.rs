@@ -89,13 +89,17 @@ fn db_file(p: &Path) -> PathBuf {
 pub fn run(args: OrgArgs, explicit_config: Option<&Path>) -> anyhow::Result<ExitCode> {
     match args.cmd {
         OrgCmd::IdentityPreflight { db, names } => {
-            // The configured authority labels (people and lifecycle
-            // operators), through ua_org::authz: a reference to one that
-            // names no agent is a person without a membership yet (#2791),
-            // not a dangling reference.
+            // The configured labels, through ua_org::authz. A reference that
+            // names no agent is forgiven as a person without a membership yet
+            // (#2791) only when it is a configured person, or a configured
+            // authority label the org registry grants a role; anything else
+            // is dangling.
             let cfg = crate::load_config(explicit_config)?;
-            let people = ua_tools::configured_authority_labels(&cfg);
-            let report = identity::identity_preflight_at(&db_file(&db), &people, names)?;
+            let labels = identity::ConfiguredLabels {
+                people: ua_tools::configured_person_labels(&cfg),
+                authority: ua_tools::configured_authority_labels(&cfg),
+            };
+            let report = identity::identity_preflight_at(&db_file(&db), &labels, names)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(ExitCode::SUCCESS)
         }

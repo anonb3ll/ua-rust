@@ -311,16 +311,40 @@ pub struct ReferenceFindings {
     pub resource: &'static str,
     /// Rows holding a name (not `NULL`, empty or `system`).
     pub rows: u64,
-    /// Configured authority labels (the people and lifecycle operators the
-    /// configuration names) that name no agent: they
-    /// resolve once people have memberships (`#2791`). May remain at I4.
-    pub no_membership_yet: Finding,
+    /// References that name no agent but resolve to a person, so they
+    /// resolve once people have memberships (`#2791`), counted per branch
+    /// that forgave them. May remain at I4.
+    pub no_membership_yet: NoMembershipYet,
     /// Names that match no principal of their organization, even ignoring
-    /// letter case, and are no configured human. Blocks.
+    /// letter case, and resolve to no person. Blocks.
     pub dangling: Finding,
     /// Names that match two or more principal rows ignoring letter case (a
     /// reference into a case collision). Blocks.
     pub ambiguous: Finding,
+}
+
+/// The two ways a reference with no agent row resolves to a person, counted
+/// apart (never summed), so an auditor sees why each label was forgiven.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct NoMembershipYet {
+    /// A configured human identity (`ua_org::authz::person_labels`).
+    pub person_identity: Finding,
+    /// A configured authority label that is not a human identity (a
+    /// lifecycle operator) and that the org registry grants a role
+    /// (`org_role_grants`) in the reference's organization: the membership
+    /// that grant materialises is the person it names.
+    pub operator_seat: Finding,
+}
+
+/// The configured labels the preflight classifies with, read through
+/// `ua_org::authz` by the caller.
+#[derive(Debug, Clone, Default)]
+pub struct ConfiguredLabels {
+    /// The configured people (human identities).
+    pub people: Vec<String>,
+    /// Every configured authority label: the people and the lifecycle
+    /// operators.
+    pub authority: Vec<String>,
 }
 
 /// The identity-migration readiness of one store. Read-only.
@@ -369,16 +393,20 @@ fn org_of(v: Value) -> Option<String> {
     }
 }
 
-/// Run the preflight on `conn`. `humans` are the configured authority labels
-/// (people and lifecycle operators, from `ua_org::authz`), matched exactly
-/// as the hub matches them. With
+/// Run the preflight on `conn`. `labels` are the configured people and
+/// authority labels (from `ua_org::authz`), matched exactly as the hub matches
+/// them. A reference that names no agent is `no_membership_yet` only when it
+/// resolves to a person: a configured person (`person_identity`), or a
+/// configured authority label the org registry grants a role in that
+/// organization (`operator_seat`). Every other one is `dangling`. With
 /// `with_names`, every finding lists the names it counts; without it the
 /// report carries counts only.
 pub fn identity_preflight(
     conn: &Connection,
-    humans: &[String],
+    labels: &ConfiguredLabels,
     with_names: bool,
 ) -> anyhow::Result<IdentityPreflight> {
+    let role_grants = role_grants(conn)?;
     let mut absent_tables = Vec::new();
     let mut absent_columns = Vec::new();
     let mut resources = Vec::new();
@@ -473,7 +501,7 @@ pub fn identity_preflight(
             column: r.column,
             resource: r.resource,
             rows: 0,
-            no_membership_yet: Finding::default(),
+            no_membership_yet: NoMembershipYet::default(),
             dangling: Finding::default(),
             ambiguous: Finding::default(),
         };
@@ -496,15 +524,19 @@ pub fn identity_preflight(
             }
             findings.rows += n;
             let folded = name.to_ascii_lowercase();
-            let matches = match org_of(row_org) {
-                Some(o) => index.get(&(o, folded)).map_or(0, Vec::len),
+            let row_org = org_of(row_org);
+            let matches = match &row_org {
+                Some(o) => index.get(&(o.clone(), folded.clone())).map_or(0, Vec::len),
                 None => wide.get(&folded).copied().unwrap_or(0),
             };
             let shown = with_names.then(|| name.clone());
+            let person = r.resource != "node" && labels.people.contains(&name);
+            let seat = r.resource != "node"
+                && labels.authority.contains(&name)
+                && role_grants.iter().any(|(o, l)| *l == folded && row_org.as_ref().is_none_or(|ro| ro == o));
             match matches {
-                0 if r.resource != "node" && humans.contains(&name) => {
-                    findings.no_membership_yet.add(n, shown)
-                }
+                0 if person => findings.no_membership_yet.person_identity.add(n, shown),
+                0 if seat => findings.no_membership_yet.operator_seat.add(n, shown),
                 0 => findings.dangling.add(n, shown),
                 1 => {}
                 _ => findings.ambiguous.add(n, shown),
@@ -519,6 +551,23 @@ pub fn identity_preflight(
     Ok(IdentityPreflight { ready, resources, references, forget_reuse, absent_tables, absent_columns })
 }
 
+/// `(org_id, lowercased label)` of every org-registry role grant; none when
+/// the registry is not in this store.
+fn role_grants(conn: &Connection) -> anyhow::Result<BTreeSet<(String, String)>> {
+    let mut out = BTreeSet::new();
+    if !table_exists(conn, "org_role_grants")? {
+        return Ok(out);
+    }
+    let mut stmt = conn.prepare("SELECT org_id, label FROM org_role_grants")?;
+    for row in stmt.query_map([], |r| Ok((r.get::<_, Value>(0)?, r.get::<_, Value>(1)?)))? {
+        let (org, label) = row?;
+        if let (Some(org), Ok(label)) = (org_of(org), name_of(label)) {
+            out.insert((org, label.to_ascii_lowercase()));
+        }
+    }
+    Ok(out)
+}
+
 /// Agent labels that a `lifecycle.forgotten` event names and that an
 /// `agents` row created after that event holds again (ignoring case).
 fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<Finding> {
@@ -527,18 +576,22 @@ fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<Finding> 
         return Ok(out);
     }
     let mut stmt = conn.prepare(
-        "SELECT json_extract(payload, '$.agent'), created_at FROM event_log \
+        "SELECT json_extract(payload, '$.agent'), created_at, ulid FROM event_log \
          WHERE channel = 'agent.lifecycle' AND json_extract(payload, '$.kind') = 'lifecycle.forgotten'",
     )?;
-    let mut forgotten: BTreeMap<String, String> = BTreeMap::new();
-    for row in stmt.query_map([], |r| Ok((r.get::<_, Value>(0)?, r.get::<_, Value>(1)?)))? {
-        let (agent, at) = row?;
+    // Per lowercased label, the earliest forget: its time and its event id.
+    // Every candidate is found through a ledger forget event, so each one
+    // names it (with `--names`); none rests on a guessed start.
+    let mut forgotten: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for row in
+        stmt.query_map([], |r| Ok((r.get::<_, Value>(0)?, r.get::<_, Value>(1)?, r.get::<_, Value>(2)?)))?
+    {
+        let (agent, at, ulid) = row?;
         // A value that is not text names no label (and no time).
-        if let (Ok(agent), Ok(at)) = (name_of(agent), name_of(at)) {
-            // The earliest forget is enough: any later registration reuses it.
-            let e = forgotten.entry(agent.to_ascii_lowercase()).or_insert_with(|| at.clone());
-            if at < *e {
-                *e = at;
+        if let (Ok(agent), Ok(at), Ok(ulid)) = (name_of(agent), name_of(at), name_of(ulid)) {
+            let e = forgotten.entry(agent.to_ascii_lowercase()).or_insert_with(|| (at.clone(), ulid.clone()));
+            if at < e.0 {
+                *e = (at, ulid);
             }
         }
     }
@@ -551,8 +604,10 @@ fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<Finding> 
         let (Ok(label), Ok(created)) = (name_of(label), name_of(created)) else {
             continue;
         };
-        if forgotten.get(&label.to_ascii_lowercase()).is_some_and(|at| created > *at) {
-            out.add(1, with_names.then_some(label));
+        if let Some((at, ulid)) = forgotten.get(&label.to_ascii_lowercase())
+            && created > *at
+        {
+            out.add(1, with_names.then(|| format!("{label} (forget event {ulid})")));
         }
     }
     Ok(out)
@@ -562,14 +617,14 @@ fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<Finding> 
 /// connection (`SQLITE_OPEN_READ_ONLY` and `PRAGMA query_only`).
 pub fn identity_preflight_at(
     path: &Path,
-    humans: &[String],
+    labels: &ConfiguredLabels,
     with_names: bool,
 ) -> anyhow::Result<IdentityPreflight> {
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
         bail!("database {} does not exist or is not a regular file", path.display());
     }
     let conn = open_read_only(path)?;
-    identity_preflight(&conn, humans, with_names)
+    identity_preflight(&conn, labels, with_names)
 }
 
 // --- census ------------------------------------------------------------------
@@ -657,21 +712,57 @@ mod tests {
                                       ('BUILDER-1', 'default'), ('builder-1', 'other'), ('system', 'default');",
         )
         .unwrap();
-        let r = identity_preflight(&conn, &["operator".to_string()], false).unwrap();
+        let labels = ConfiguredLabels {
+            people: vec!["operator".to_string()],
+            authority: vec!["operator".to_string()],
+        };
+        let r = identity_preflight(&conn, &labels, false).unwrap();
         let agents = &r.resources[0];
         assert_eq!(agents.rows, 4);
         assert_eq!(agents.nonconforming.count, 2);
         assert_eq!((agents.case_collisions.count, agents.case_collisions.rows), (1, 2));
         let t = r.references.iter().find(|f| f.table == "tasks" && f.column == "claimed_by").unwrap();
         assert_eq!(t.rows, 5);
-        assert_eq!(t.no_membership_yet.count, 1);
+        assert_eq!(t.no_membership_yet.person_identity.count, 1);
+        assert_eq!(t.no_membership_yet.operator_seat.count, 0);
         // `ghost-1`, the blob, and `builder-1` in an organization with no such agent.
         assert_eq!(t.dangling.count, 3);
         assert_eq!(t.ambiguous.count, 1);
         assert!(!r.ready);
-        let named = identity_preflight(&conn, &["operator".to_string()], true).unwrap();
+        let named = identity_preflight(&conn, &labels, true).unwrap();
         let names = serde_json::to_string(&named).unwrap();
         assert!(names.contains("<blob of 2 bytes>") && !names.contains("00ff"), "{names}");
+    }
+
+    #[test]
+    fn only_a_person_is_forgiven_and_the_branch_is_recorded() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (label PRIMARY KEY, org_id TEXT NOT NULL, created_at TEXT);
+             CREATE TABLE org_role_grants (org_id TEXT NOT NULL, label TEXT NOT NULL COLLATE NOCASE, role TEXT);
+             CREATE TABLE approvals (requested_by, org_id TEXT NOT NULL);
+             INSERT INTO org_role_grants VALUES ('default', 'seated-op', 'member'), ('other', 'elsewhere-op', 'member');
+             INSERT INTO approvals VALUES ('operator', 'default'), ('lifecycle-op', 'default'),
+                                          ('seated-op', 'default'), ('elsewhere-op', 'default'),
+                                          ('stranger', 'default');",
+        )
+        .unwrap();
+        let labels = ConfiguredLabels {
+            people: vec!["operator".to_string()],
+            authority: ["operator", "lifecycle-op", "seated-op", "elsewhere-op"].map(String::from).to_vec(),
+        };
+        let r = identity_preflight(&conn, &labels, true).unwrap();
+        let a = r.references.iter().find(|f| f.table == "approvals" && f.column == "requested_by").unwrap();
+        // A configured human identity: forgiven as a person.
+        assert_eq!(a.no_membership_yet.person_identity.names, ["operator"]);
+        // A lifecycle operator the registry grants a role here: forgiven as a seat.
+        assert_eq!(a.no_membership_yet.operator_seat.names, ["seated-op"]);
+        // A lifecycle operator with no role grant (or one only in another
+        // organization), and an unconfigured label: dangling.
+        let mut dangling = a.dangling.names.clone();
+        dangling.sort();
+        assert_eq!(dangling, ["elsewhere-op", "lifecycle-op", "stranger"]);
+        assert!(!r.ready);
     }
 
     #[test]

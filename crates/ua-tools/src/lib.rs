@@ -277,6 +277,13 @@ pub fn configured_authority_labels(cfg: &ua_core::Config) -> Vec<String> {
     ua_org::authz::authority_labels(cfg).map(str::to_string).collect()
 }
 
+/// The labels the configuration names as people (`ua_org::authz::person_labels`):
+/// a subset of [`configured_authority_labels`] without the lifecycle operators
+/// that are not people. For the same hub-host operations.
+pub fn configured_person_labels(cfg: &ua_core::Config) -> Vec<String> {
+    ua_org::authz::person_labels(cfg).map(str::to_string).collect()
+}
+
 /// Every part name this build knows: [`schema_parts`] and
 /// [`optional_schema_parts`]. A database that records any other part was
 /// written by a newer build, and opening it for serving or writing is refused

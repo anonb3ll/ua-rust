@@ -496,17 +496,28 @@ reports:
 |---|---|
 | `resources[].case_collisions` | `agents.label` or `nodes.node` values that differ only in letter case within one organization: groups, and the rows in them. The org-local unique index refuses each group. |
 | `resources[].nonconforming` | Agent labels outside `[A-Za-z][A-Za-z0-9_-]{0,63}`, node names outside `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`, and stored values that are not text. |
-| `references[].no_membership_yet` | References naming a configured authority label (a person or lifecycle operator) and no agent. They resolve once people have memberships (`#2791`). |
-| `references[].dangling` | References that match no agent or node of their organization, even ignoring case, and are no configured authority label. |
+| `references[].no_membership_yet.person_identity` | References naming a configured human identity and no agent. They resolve once people have memberships (`#2791`). |
+| `references[].no_membership_yet.operator_seat` | References naming a configured authority label that is not a human identity (a lifecycle operator) and no agent, where the org registry grants that label a role in the reference's organization. |
+| `references[].dangling` | References that match no agent or node of their organization, even ignoring case, and resolve to no person. A configured lifecycle operator that is not a person and holds no role grant is dangling. |
 | `references[].ambiguous` | References that match two or more case variants. |
 | `forget_reuse` | Agent labels forgotten in the ledger and registered again later. |
 | `ready` | `true` when there are no collisions, non-conforming names, `dangling` or `ambiguous` references. |
 
-**Proceed or stop at I4.** `no_membership_yet` may remain, and so may
-`forget_reuse` (I6's backfill records those labels with an unknown start). A collision, a non-conforming
-name, a `dangling` reference or an `ambiguous` reference stops the run. Fix it
-on the source store, then restart from step 1. Nothing is repaired
-automatically.
+**Proceed or stop at I4.** A collision, a non-conforming name, a `dangling`
+reference or an `ambiguous` reference stops the run. Fix it on the source
+store, then restart from step 1. Nothing is repaired automatically.
+`no_membership_yet` and `forget_reuse` may remain, under the design's
+conditions (`docs/identity-migration.md`, I3):
+
+- each class keeps its own counter (`person_identity`, `operator_seat`,
+  `forget_reuse`), never one summed number;
+- a `forget_reuse` row carries `invalid_from = null` with an explicit
+  `unknown` marker, never a fabricated start;
+- a `forget_reuse` row names its ledger forget event, or it counts as
+  `dangling`; with `--names` each one shows its event;
+- `no_membership_yet` reaches 0 once I5 and I7 land.
+
+I4 adds the per-class `blocking` / `allowed_remaining` report shape.
 
 Without `--names` the report holds counts only, so it can go into evidence.
 With `--names` it lists the values behind each count, for the terminal only.
