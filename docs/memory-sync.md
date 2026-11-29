@@ -1,13 +1,15 @@
 # Cross-node memory sync
 
-Status: **design, no code.** This is the review gate for memory sync. Code
-waits for two independent design reviews and for its dependencies: scoped
-recall ([memory.md](memory.md) §3, `memory.scope.v1`) and the organization
-keys ([organization.md](organization.md)). It builds on
+Status: **design, no code, revision 2.** This is the review gate for memory
+sync. Revision 2 answers the first independent design review (see
+[Review response](#review-response-round-1)). Code waits for two independent
+reviews of this revision and for its dependencies: scoped recall
+([memory.md](memory.md) §3, `memory.scope.v1`) and the organization keys
+([organization.md](organization.md)). It builds on
 [memory.md](memory.md) and does not change it. Where this design needs
-something from the memory domain (a projection, a `forget`, a workbench
-entry), it says so, and that piece lands as its own slice with the memory
-lane's review.
+something from the memory domain (a transaction-aware write path, an export
+contract, `memory_forget`, a workbench entry), it says so, and that piece
+lands as its own slice with the memory lane's review.
 
 **Assumption: a stable node id.** Node identity is being designed separately
 (the identity migration, organization.md §2 and §9). This document assumes
@@ -26,40 +28,49 @@ visibility boundary.
 Three rules from the charter hold throughout:
 
 1. **A node never receives a note it could not read through the hub.** The
-   hub decides what is shipped, at every pull, using the same scoped filter
-   that serves `memory_get`. A node never supplies a filter that widens.
+   hub decides what is sent, immediately before every response, from current
+   authority. A node never supplies a filter that widens, and nothing the hub
+   sends depends on data the node cannot see.
 2. **No new transport.** Sync uses the node device plane that already exists:
-   the node agent's credential, outbound calls only, the registration's
-   feature negotiation and the heartbeat.
+   outbound calls only, under the node agent's credential plus a per-replica
+   device credential issued over the same plane, with the registration's
+   feature negotiation.
 3. **Reviewed before code.** Two independent reviewers read this document
    before the first code slice opens.
 
-What already exists and is reused:
+What already exists, and what it is used for here:
 
-| Piece | Where | Used for |
-|---|---|---|
-| Note revision (`sha256:` over every edited field) | `ua-memory/src/note.rs::Note::revision` | the compare-and-set base of a pushed edit |
-| `expected_revision` compare-and-set, clobber guard, idempotency keys | `ua-memory/src/save.rs` | every pushed write goes through it |
-| Soft delete as a tagged tombstone, restore | `ua-memory/src/lifecycle.rs` | a deleted note leaves a replica; a restored one returns |
-| Supersession (`superseded_by`) and its scope rule | `memory.md` §3 | the conflict record |
-| Shared eligibility filter and its scope argument | `note.rs::Filter`, `memory.md` §3 | the pull fence |
-| Node registration, heartbeat, ownership gate, `hub_features` | `families/nodes.rs`, `node_queue::owned_node` | the transport and the revocation gate |
-| Durable claim operations (`node_claim_ops`) | `node_queue/claim.rs` | the pattern for idempotent push operations |
-| AES-256-GCM through RustCrypto | `docs/stack.md`, managed secrets | key wrapping on the node |
+| Piece | Where | Used for | Gap this design closes |
+|---|---|---|---|
+| Note revision, `sha256:` over every edited field | `ua-memory/src/note.rs` (`Note::revision`) | nothing sent to a node: it hashes raw links, so it would reveal hidden changes | replaced on the sync path by the view revision (D3) |
+| `memory_get` output | `ua-memory/src/search.rs` (`compose`) | the reference the export is normalized against in tests | it carries counters, linked titles and the raw revision, so it is not the export (D3) |
+| `expected_revision` compare-and-set, clobber guard, idempotency | `ua-memory/src/save.rs` | the rules a pushed save must meet | save opens its own write transaction; delete and restore have no compare-and-set (D7) |
+| Soft delete as a tombstone; restore | `ua-memory/src/lifecycle.rs` | a deleted note leaves a replica | restore clears one pointer and retires nothing (D4) |
+| Supersession and its scope rule | `memory.md` §3 | the conflict record | a target with a successor is refused, naming it (D4, D7) |
+| Scoped eligibility filter | `note.rs::Filter`, `memory.md` §3 | the fence | none |
+| Governed call path | `ua-tools/src/registry.rs` (`Registry::call`, private `admit`) | admission of every pushed operation | admission is private and not reusable inside another transaction (D7) |
+| Node registration, heartbeat, ownership gate | `families/nodes.rs`, `node_queue::owned_node`, `governance::claim_block` | transport and part of the revocation gate | an agent token does not identify a device (D8) |
+| Durable claim operations | `node_queue/claim.rs` (`node_claim_ops`) | the idempotency pattern for pushed operations | none |
+| Backup restore | `ua-cli/src/ops/backup.rs` | the restore fence hooks in here | `--revoke-sessions` leaves agent tokens intact (D9) |
+| AES-256-GCM through RustCrypto | `docs/stack.md`, managed secrets | key wrapping on the node | none |
+
+There is no Rust node client today (`ua-cli` has no node mode). The node half
+of this design needs one, and the slice plan adds it.
 
 ## Topology
 
 ```
                          home hub (one per organization)
-              +---------------------------------------------------+
-              |  memory (authoritative)   memory_sync_feed (seq)   |
-              |  memory_sync_replicas     memory_sync_shipped      |
-              |  memory_sync_ops          scoped Filter (§3)       |
-              +-------^-------------------^-------------------^---+
-                      |  pull / push      |  pull / push      |
-                      |  (node agent      |  (node agent      |
-                      |   credential)     |   credential)     |
-              +-------+------+    +-------+------+    +-------+------+
+              +-----------------------------------------------------+
+              |  memory (authoritative)      memory_sync_feed       |
+              |  memory_sync_replicas        memory_sync_pages      |
+              |  memory_sync_exposure        memory_sync_ops        |
+              |  scoped Filter (§3)          restore fence          |
+              +-------^-------------------^---------------------^---+
+                      | pull / ack / push  |                     |
+                      | agent token +      |                     |
+                      | replica credential |                     |
+              +-------+------+    +-------+------+    +---------+----+
               | laptop node  |    | cloud node   |    | second hub   |
               | replica R1   |    | replica R2   |    | replicas R3, |
               | (one agent)  |    | (one agent)  |    | R4 (one per  |
@@ -69,796 +80,1019 @@ What already exists and is reused:
 
 Every organization has exactly one **home hub**: the hub whose database
 holds that organization's `memory` rows. Every other participant holds a
-**replica**: a local, encrypted, read-mostly copy of what one principal may
-read, plus an outbox of writes that principal made locally. Replicas talk only
-to the home hub, never to each other. A second hub that hosts agents of an
-organization homed elsewhere is, for that organization, a node: it registers
-as one and holds one replica per principal it hosts.
+**replica**: a local, encrypted copy of what one principal may read, plus an
+outbox of writes that principal made locally. Replicas talk only to the home
+hub, never to each other. A second hub that hosts agents of an organization
+homed elsewhere is, for that organization, a node: it registers as one and
+holds one replica per principal it hosts.
 
 ## Decisions
 
 Each decision names the alternative it rejects and why.
 
-### D1. The unit of sync is the note revision, not an operation log
+### D1. The unit of sync is the note's exported view, not an operation log
 
-**Pull ships state.** The hub keeps an ordered change feed per organization
-(`memory_sync_feed`, below). A row records only *that* a note changed, never
-*how*. A pull reads the feed since the replica's cursor, keeps the newest
-entry per note, and ships each changed note as one snapshot: its current
-**projection** for the replica's principal (D5). Three edits made between two
-pulls arrive as one revision.
+**State down.** The hub keeps an ordered change feed per organization. A feed
+row records only *that* a note changed, never *how*. A pull ships each changed
+note once, as its current **export** for the replica's principal (D3). Three
+edits made between two pulls arrive as one revision.
 
-**Push ships intent.** A write made on a node is queued as an operation that
-carries the arguments the agent gave `memory_save` (or `memory_delete`,
-`memory_restore`, `memory_feedback`) plus the revision it was based on. The
-hub applies it by calling the same code path the tool uses, as the node's
-principal, so every check the hub makes online (ownership, the clobber guard,
-privileged fields, scope rules, idempotency) runs unchanged. The node never
-ships a finished row for the hub to store.
+**Intent up.** A write made on a node is queued as an operation carrying the
+arguments the agent gave the tool (`memory_save`, `memory_delete`,
+`memory_restore`, `memory_feedback`) and the view revision it was based on.
+The hub admits it exactly as it would admit that tool call (D7) and runs it
+through the memory domain's own write path. The node never ships a finished
+row for the hub to store.
 
-So the protocol is asymmetric: state down, intent up. History
-(`memory_versions`) is not replicated. A replica holds current projections
-only, and `memory_get` with versions is answered by the hub when online.
+History (`memory_versions`) is not replicated. A replica holds current
+exports only, and the replica schema has no version capture (D11).
 
-**Rejected: replicating an operation log both ways.** An op log would make
-every replica re-validate every operation in the same order as the hub, so
-any check that depends on hub state (team membership, a verified human, an
-organization setting) would have to be replicated too, and a replica that
-gets it wrong admits a write the hub would refuse. It would also ship
-intermediate states: a note narrowed from `org` to `private` would still
-reach every replica as the `org` operation that preceded the narrowing, and a
-purge (D6) would have to rewrite a log that replicas already hold.
+**Rejected: an operation log both ways.** Every replica would have to
+re-validate every operation against hub state it does not hold (memberships,
+verified humans, settings), and intermediate states would reach replicas even
+after a narrowing made them unreadable.
 
-**Rejected: a CRDT over note fields.** Notes are prose. A field-level merge
-of two concurrent edits to `content` produces text neither author wrote, and
-does so silently. The charter asks for the opposite: a visible record (D3).
+**Rejected: a CRDT over note fields.** Notes are prose; a field merge of two
+concurrent edits to `content` produces text neither author wrote, silently.
 
-**Rejected: replicating `memory_versions`.** Fifty versions per note
-multiply what a stolen device exposes, and the consolidation purge
-(`memory.md` §4) deletes versions on the hub, which a replica would then have
-to mirror exactly. Versions stay on the hub.
+**Rejected: replicating `memory_versions`.** It multiplies what a stolen
+device exposes, and the hub purges versions (consolidation invalidation,
+forget) in ways every replica would have to mirror exactly.
 
 ### D2. A note's identity is the hub-minted id inside its organization
 
 The canonical identity of a note anywhere is `(home hub, org_id, note_id)`,
-where `note_id` is the id the home hub minted (today 12 hex characters,
-checked unique in `save.rs::new_note_id`). A replica stores notes under that
-key and never invents a canonical id.
+where `note_id` is minted by the home hub (`save.rs::new_note_id`). A replica
+never invents a canonical id.
 
-A note created on an offline node gets a **provisional id** `local:<uuidv7>`,
-minted by the node, valid only inside that replica. The operation that creates
-it carries `(replica_id, op_id)`. When the hub applies the operation, it
-mints the real id and records the binding in `memory_sync_ops`. A retried
-operation returns the same id. The node then rewrites every local reference
-to the provisional id (`memory:local:…` evidence refs, `supersedes`,
-`contradicts` in later queued operations) to the real one. An operation that
-names a provisional id the hub has not bound yet is refused
-`unresolved_ref`; operations go in order (D4), so that happens only after a
-lost answer, and a retry resolves it.
+A note created on an offline node gets a **provisional id** `local:<uuidv7>`
+valid only inside that replica. The create operation carries it. The hub
+mints the real id and records the binding in the same transaction as the
+note and the operation receipt (D7). Later operations in the outbox that
+name the provisional id are resolved against that committed binding.
 
-The home hub's identity is `meta.hub_id`, a UUIDv7 minted once when the
-store is created and never changed (see Open questions, 6). A replica is
-bound to one `hub_id` and refuses a hub that answers with another.
+A forgotten id stays spent: `new_note_id` also refuses an id present in
+`memory_sync_forgotten` (D10), so a forgotten id never names a new note.
+
+The home hub's identity is `meta.hub_id` (Open questions, 6). A replica is
+bound to one hub id and refuses a hub that answers with another.
 
 **Rejected: node-minted canonical ids.** `memory.id` is unique across the
-whole hub, not per organization. If a node chose ids, an id that collides
-with another organization's note would be refused, which tells the node that
-the id exists somewhere: an existence oracle across the boundary
-(organization.md §7, "Foreign and absent are indistinguishable"). A node could
-also choose ids deliberately. Minting stays on the hub.
+whole hub, so a node-chosen id that collides with another organization's note
+would be refused, telling the node that the id exists: an existence oracle
+across the boundary (organization.md §7). A node could also choose ids on
+purpose.
 
-**Rejected: content-addressed ids.** Every edit would change a note's
-identity, so supersession, evidence refs and links would break on each edit.
+**Rejected: content-addressed ids.** Every edit would change identity and
+break supersession, evidence refs and links.
 
-### D3. A conflicting edit becomes a supersession record, never a silent overwrite
+### D3. One export contract, both directions, with a scoped edit token
 
-Every pushed edit carries `base_revision`, the revision the node last saw.
-The hub applies it as an ordinary update with `expected_revision =
-base_revision`.
+The **export** of note `n` for principal `p` is a fixed list of fields,
+defined once in `ua-memory` (`export::view(n, p)`), used by the pull, by the
+push's compare-and-set and by the acceptance tests. It is not `memory_get`'s
+output: that output carries access and recall counters, the titles of linked
+notes and the raw revision (`search.rs::compose`), each of which can change
+when only hidden data changes.
 
-- **The base is current.** The edit applies. This is the common case.
-- **The base is stale** (someone changed the note since the node last pulled).
-  The hub does not overwrite and does not refuse silently. It saves the
-  pushed content as a **new note** in the same scope (same `visibility`,
-  `team_id` and owner rule as the target, so the supersession scope rule of
-  `memory.md` §3 holds) that **supersedes** the current head, tagged
-  `sync:conflict`, with an evidence ref naming the target and the stale
-  base (`memory:<id>@<revision>`). The previous head stays readable through
-  the supersession chain and `include_superseded`. Both versions survive, the
-  chain records which arrived later, and the pair is listed in the
-  contradiction workbench (`memory.md` §4) as a `sync_conflict` for a person
-  or the owner to resolve: keep the new note, or restore the old one
-  (`memory_restore` un-supersedes it).
-- **The pusher may not supersede the target** (not its owner, a session
-  grant, or the clobber guard would refuse an overwrite online). The edit is
-  refused with the same error the tool gives online, and the node moves the
-  operation to its local failed list for the agent to see. Nothing is lost on
-  the node either: the pending text stays in the outbox until the agent
-  discards it.
+| Group | Fields | Rule |
+|---|---|---|
+| Identity and scope | `id`, `org_id`, `visibility`, `team_id`, `owner_type`, `owner`, `owner_verified` | as stored |
+| Content | `title`, `content`, `tags`, `epistemic`, `valid_from`, `valid_to`, `expires_at`, `salience`, `confidence` | as stored |
+| Authorship and time | `author`, `updated_by`, `created_at`, `updated_at` | as stored |
+| Links | `superseded_by`, `supersedes`, `contradicts`, `memory:` refs in `evidence` | only ids of notes `p` can see; a hidden id is removed (a hidden `superseded_by` becomes `null`) |
+| Other evidence refs | `task:`, `run:`, `session:` and other kinds | kept only where `p` could read the named object through the hub, else removed |
+| Graph edges | `memory_links` rows `extends`, `derives`, accepted and proposed `contradicts` | only edges whose two endpoints and asserting note `p` can see, as `{dst, rel, asserted_by, proposed}` |
+| Ranking inputs | `feedback_helpful`, `feedback_not_helpful`, `feedback_stale`, `feedback_wrong`, `upvoted_count` | as stored; refreshed under D6's counter rule |
+| Derived | `human_confirmed` (boolean), `summary_sources` (visible source ids, in source order) | computed from scoped rows; never feedback events or their actors |
+| Excluded | `access_count`, `recalled_count`, `last_accessed`, `last_recalled_at`, linked notes' titles, `confidence_posterior`, versions, `Note::revision`, `source_host` | never sent |
 
-Appends (`memory_save` with `append = true`) commute, so they apply against
-the current head without a base check, in hub arrival order. Deletes and
-restores need a current base; a stale one is refused `sync_conflict`, because
-deleting a note someone changed after you read it is not what the deleter
-decided.
+`view_revision(n, p)` is `sha256:` over the canonical JSON of the export. It
+is the only revision a node ever sees, and it is the **edit token** a push
+names as its base.
+
+**Hidden-only changes.** A change that is invisible to `p` (a hidden note
+superseding or contradicting `n`, a hidden evidence ref, a change in a hidden
+link's target) leaves `view_revision(n, p)` unchanged, so it causes no pull
+entry and does not stale a base. An edit from `p` is applied against `n`'s
+current stored state: fields the operation sets are replaced; fields `p`
+cannot see (hidden links and refs) are preserved exactly as stored; for list
+fields (`contradicts`, `evidence`) the operation's list replaces only the
+visible part, and the hidden part is kept.
+
+**Rejected: shipping `memory_get` output with link fields redacted.** The
+raw revision and the linked titles still change with hidden data, which is
+the side channel scoped recall rules out (`memory.md` §1, isolation is a
+differential test).
+
+### D4. A conflicting edit becomes a supersession record, resolved against the visible head
+
+A pushed edit names `base` (a view revision of its target, or `{op:
+<op_id>}`, the committed result of an earlier operation of the same replica).
+
+1. **Find the head.** From the target, follow `superseded_by` while the
+   successor is visible to the pusher. The last note reached is the
+   **visible head** `h`. A hidden successor ends the walk (to the pusher the
+   note is current, `memory.md` §3).
+2. **Base is current** (`target = h` and `view_revision(h) = base`): apply the
+   edit to `h` (D3's field rules).
+3. **Base is stale**, or the target is no longer the head: create a
+   **conflict note** `c` in one transaction:
+   - fields: start from `h`'s current stored content fields, overlay the
+     fields the operation set; scope fields are always `h`'s (so the
+     supersession scope rule of `memory.md` §3 holds);
+   - `tags` gain `sync:conflict`; `evidence` gains `memory:<target>` and
+     `memory:<h>`, and the receipt records the stale base;
+   - if `h` has no stored successor, `c` supersedes `h`; if `h` has a hidden
+     stored successor, `c` does not supersede (one pointer per note) and
+     instead records a proposed `contradicts` toward `h`;
+   - a `sync_conflict` workbench entry for `(h, c)`.
+4. **Authority.** The pusher needs the authority it needs online: superseding
+   another owner's note is refused as online (`not_owner`). The refusal never
+   names a successor the pusher cannot see; it says `not_current` without an
+   id. (The online tool's own message at `save.rs`, which names the
+   successor, is fixed for scoped recall in the memory lane; the sync path
+   never uses it.)
+
+Three edits from one base therefore produce the chain `t ← c1 ← c2`, each
+listed for review, nothing lost; the same holds when both edits come from one
+principal on two nodes.
+
+**Resolution is atomic.** `memory_conflict_resolve` with `keep: <id>` (a new
+choice for `sync_conflict` entries, in the workbench slice) runs in one
+transaction against the current visible chain: the kept note's
+`superseded_by` is cleared; every other note of that conflict chain gets
+`superseded_by = <kept>`; the workbench entry closes. `memory_restore` alone
+does not resolve a conflict: it clears one pointer and leaves the replacement
+current too.
+
+**Appends.** An append that changes only `content` (appended text) commutes
+and applies to the visible head without a base check, in hub arrival order.
+An append that also sets any other field takes a base like any edit.
+**Deletes, restores and feedback** take a base; a stale one is refused
+`sync_conflict`.
 
 **Rejected: last writer wins by timestamp.** It loses one edit silently, and
-it trusts node clocks (D4).
+it trusts node clocks.
 
-**Rejected: three-way text merge.** See D1: merged prose is text nobody
-wrote.
+**Rejected: three-way text merge.** Merged prose is text nobody wrote.
 
-**Rejected: keeping both versions current, unlinked.** Default search would
-return two near-identical notes with nothing saying which is newer or that
-they disagree.
+**Rejected: both versions current, unlinked.** Default search would return
+two near-identical notes with nothing saying which is newer.
 
-### D4. The home hub's commit order is the only order
+### D5. The home hub's commit order is the only order; operations are contiguous
 
-- **Feed order.** `memory_sync_feed.seq` is an `INTEGER PRIMARY KEY
-  AUTOINCREMENT` assigned inside the write transaction that changes the note.
-  Pulls are ordered by `seq`. No other clock orders anything.
+- **Feed order.** `memory_sync_feed.seq` is assigned inside the write
+  transaction that changes the note. It orders the hub's work and never leaves
+  the hub (D6).
 - **Timestamps come from the hub.** `created_at` and `updated_at` of a pushed
-  write are stamped from `Config.clock` inside the hub's write transaction,
-  as every write is today. The node's own time travels as `client_at`, stored
-  in the operation row for diagnosis only. It never orders, never decides a
-  conflict and never sets a validity column.
-- **One node's operations apply in its order.** Each operation carries a
-  per-replica `op_seq`, strictly increasing. The hub applies a batch in
-  `op_seq` order and stops at the first operation that fails for a reason a
-  retry could fix (`unresolved_ref`, a transient error), returning the
-  outcomes so far. A permanent refusal is recorded as that operation's
-  outcome and the batch continues, so one bad write does not block the
-  outbox forever.
-- **The replica's clock is the hub's.** Eligibility on a replica (expiry,
-  `as_of` defaults) is evaluated at `replica_now = hub_as_of_last_pull +
-  monotonic time elapsed since that pull`, where `hub_as_of_last_pull` is the
-  hub time stamped on the last successful pull. A node whose wall clock is
-  wrong, or is set back, therefore neither resurrects an expired note nor
-  hides a live one.
+  write are stamped from `Config.clock` inside the hub's transaction. The
+  node's time travels as `client_at`, kept in the receipt for diagnosis only.
+- **Each replica's operations are contiguous.** An operation carries
+  `op_seq`. The hub keeps `next_op_seq` per device and principal and applies
+  only `op_seq = next_op_seq`; it advances by one in the same transaction as
+  the operation (D7). A lower `op_seq` is a replay (stored receipt, or
+  `op_replayed`); a higher one is refused `op_gap` and nothing applies. The
+  hub never sorts a batch, so a later batch cannot skip a missing
+  predecessor.
+- **A permanent refusal is an outcome.** It is recorded as that operation's
+  receipt and the sequence advances, so one refused write does not block the
+  outbox. A retryable failure (approval pending, rate limit, `not_current`
+  being resolved) does not advance; the batch stops there.
+- **The replica's clock.** Local eligibility (expiry, default `as_of`) uses
+  `replica_now = max(hub_as_of_last_pull + boottime_elapsed, high_water)`,
+  where `boottime_elapsed` is measured with a clock that keeps counting
+  through suspend (`CLOCK_BOOTTIME` on Linux, `mach_continuous_time` on
+  macOS), and `high_water` is the largest `replica_now` the node has
+  persisted. After a reboot the elapsed baseline is gone: the replica uses
+  `max(wall clock, high_water)`, sets `clock_unverified`, and D12's
+  fail-closed rules apply until the next successful pull. A wall clock set
+  back therefore never resurrects an expired note.
 
-**Rejected: hybrid logical clocks or version vectors.** They order events
-across several writers that each accept writes. In this topology only the
-home hub accepts writes, so a single sequence is enough, and every extra
-clock is another field a node could lie in.
+**Rejected: hybrid logical clocks or version vectors.** Only the home hub
+accepts writes; a single sequence is enough, and every extra clock is a field
+a node could lie in.
 
-### D5. What a replica may hold is computed by the hub on every pull
+### D6. Delivery is tracked per page; the fence is applied before every response
 
-A replica belongs to exactly one **principal**: the agent whose credential
-registered the node, identified by its immutable `agent_id`. Its ceiling is
-what that principal could read through the hub at the moment of the pull:
+**Server-side positions.** A replica never sees a feed sequence, a
+fingerprint or an epoch. The hub keeps them in `memory_sync_replicas` and
+`memory_sync_pages`. The node holds only opaque, replica-bound tokens.
 
-1. **Tool authority.** The principal's profile and the policy file would
-   allow it `memory_get` and `memory_search` (`Registry::call` decides; the
-   pull asks the same gate with a dry check). If not, the pull ships nothing
-   and every shipped note is revoked.
-2. **Organization.** The principal's `org_id`, from its credential. There is
-   no organization argument anywhere in the protocol. A suspended
-   organization ships nothing (organization.md §4).
-3. **Scope.** The `Filter` scope `(org_id, principal_type = agent, principal,
-   team_ids)` of `memory.md` §3, evaluated by `MemoryRepo` exactly as for
-   `memory_list`. `private` notes of other owners, other teams' `team` notes
-   and other organizations' notes are never candidates.
-4. **Projection.** Each shipped note is the principal's **view** of it, the
-   same object `memory_get` would return to that principal: link fields
-   (`superseded_by`, `contradicts`, `memory:` evidence refs) that name a note
-   the principal cannot see are removed (`memory.md` §3, "Supersession never
-   crosses scope"), and access, recall and feedback counters are left out.
-   The projection also carries the derived values a local reader needs and
-   could not compute from visible notes alone: `human_confirmed` (a boolean,
-   never the feedback events or their actors) and `summary_sources` (the
-   visible source ids of a consolidation summary). Its hash is the
-   `view_revision`.
+**Pages.** A pull answers with at most one new page. A page has a random
+128-bit `page_id`, is recorded in `memory_sync_pages` with the replica, the
+authority epoch it was built under and its entries `(note_id, kind,
+view_revision)`, and is `issued`, `acked` or `invalidated`.
 
-The hub records what it shipped in `memory_sync_shipped (replica_id,
-note_id, view_revision)`. A pull then sends:
+**Exposure.** `memory_sync_exposure (replica_id, note_id)` is every note the
+hub has ever *issued* to the replica, in any page, that has not since been
+withdrawn by an *acked* remove or forget. It is written in the transaction
+that issues the page, before the response leaves. Exposure is "may hold",
+and it is never pruned while the replica exists.
 
-- an **upsert** for every feed entry since the cursor whose note is visible
-  and whose `view_revision` differs from the shipped one;
-- a **remove** for every feed entry whose note is shipped but no longer
-  visible (narrowed, deleted, owner changed, superseded into a hidden note's
-  scope, expired);
-- after any **authority change** since the last pull, a full comparison of
-  the shipped set with the visible set, sending removes and upserts for the
-  difference.
+**Building a page.** Immediately before each response (including after a
+long-poll wait), inside one read of current state, the hub:
 
-An authority change is anything that can change the visible set or a
-projection without a feed entry for the note itself: a team membership, an
-organization membership or role, the organization's status, the principal's
-lifecycle, a policy file reload, or a scope change of **any** note (which can
-change other notes' projections through their links). Each of these bumps
-`memory_sync_authz.epoch` for the organization in the same transaction (a
-trigger on the authority tables, or one call in the write path for the policy
-reload). A pull whose replica saw an older epoch does the full comparison.
-Scope changes are rare, so the full comparison is rare; its cost is a scan of
-the principal's visible ids.
+1. revalidates the caller (D8) and the restore fence (D9);
+2. if the authority epoch changed since the replica's last acked page,
+   marks every `issued` page of the replica `invalidated` and any staged
+   snapshot generation void (D8);
+3. computes entries from current authority only:
+   - an **upsert** for each visible note whose export differs from what the
+     last acked page recorded for it (or that no acked page holds);
+   - a **remove** for each note in exposure that is no longer visible or no
+     longer eligible (deleted, expired, outside the replica's tiers);
+   - a **forget** for each note in exposure that is in
+     `memory_sync_forgotten` (D10);
+4. if there are entries, records and returns the page; if there are none,
+   returns an empty answer whose shape and fields do not depend on hidden
+   data (`{entries: [], more: false, as_of}`).
 
-**Session grants never own a replica.** A replica is bound only to the node
-agent's own credential. A task-bound session credential on that node reads
-through the hub when online. When the node serves a session offline from the
-replica (D9), it applies the session-grant narrowing of `memory.md` §3
-locally (only notes with that task's `task:` evidence ref). This exposes
-nothing new: the node already holds the agent's token, which reads the whole
-replica.
+**A retry is rebuilt, never replayed.** A pull that repeats an unacknowledged
+`page_id` gets that page again only if its replica, epoch and every entry
+still hold under current authority. Otherwise the page is invalidated and a
+new one is built. So a team removal or a tier downgrade between two attempts
+never resends text the replica may no longer read.
 
-**The replica narrows, never widens.** A replica may ask for less (Open
-questions, 7) but there is no request field that adds a note, an
-organization, a team or a tier.
+**Acknowledgement.** `ack {page_id}` (also accepted inside the next pull) is
+accepted only for an `issued`, non-invalidated page of the same replica, and
+only for the oldest such page. On acceptance the hub records the page's
+upserts as the replica's acked state and drops its removes and forgets from
+exposure. A lost ack is harmless: the page stays `issued`, its notes stay in
+exposure, and the next pull either re-delivers it or, if it was invalidated,
+recomputes removals against exposure, which still contains every note the
+lost page carried. An ack for an invalidated page is refused
+`page_invalidated`; the node keeps its local state and pulls again, and the
+next page, built under current authority against exposure, removes anything
+the replica may no longer hold.
 
-**Rejected: the node filters a broader feed.** Then the broader feed is on
-the node, and rule 1 is broken by construction.
+**Authority changes.** The epoch for an organization is bumped in the same
+transaction as anything that can change a visible set or an export without a
+feed row for the note itself: a team membership, an organization membership
+or role, the organization's status, the principal's lifecycle, a policy file
+reload, the organization's `memory_replicas` setting, and a change to any
+note's scope or links (which can change other notes' exports). The epoch is
+per organization, so a hidden note's scope change also bumps it; the cost is
+a full comparison, whose result for a principal who cannot see that note is
+empty, and an empty result is indistinguishable from no change.
 
-**Rejected: a per-replica materialized view maintained by triggers.**
-Membership and policy changes do not touch memory rows, so triggers on
-`memory` cannot keep it correct; the epoch plus a full comparison can.
+**Expiry has no feed row.** A note's `expires_at` passes without a write. The
+page builder also selects exposure notes with `expires_at` in `(last acked
+page's as_of, now]` and removes them.
 
-### D6. Deletes leave a replica; `forget` purges everywhere it reached
+**Counter refresh.** A change only to the ranking-input counters writes a
+feed row, but the page builder ships counter-only differences for a note at
+most once per `memory_sync_counter_refresh_s` (default 3600) per replica.
 
-Two different things, kept apart:
+**No change signal outside the page.** The heartbeat carries no memory hint.
+A node long-polls `memory_sync_pull` (up to 30 seconds). The wait ends early
+only when the page that would be built is non-empty; a hidden-only change
+wakes the builder internally, finds nothing, and keeps waiting until the same
+deadline, so neither the response nor its timing changes.
 
-- **Soft delete** (`memory_delete`, today's tombstone with `DELETED_TAG`).
-  On the hub the row stays and `memory_restore` can undo it. A deleted note
-  is no longer eligible for default reads, so the pull sends a **remove** and
-  the replica deletes its row. The replica never holds tombstone text. A
-  restore makes the note eligible again and the next pull ships it.
-- **Forget** (erasure). A new hub operation, `memory_forget`, for the note's
-  owner or a human `org_admin` who can see the note, always behind a
-  one-time human approval. In one transaction it replaces title, content and
-  tags with nothing, deletes every stored version, vector and chunk, retires
-  the note's links and entities, records an id-only row in
-  `memory_sync_forgotten (org_id, note_id, forgotten_at)`, and appends a
-  `forget` feed entry. The ledger event carries ids only.
+**Rejected: shipped set updated on issue.** A lost page would then be
+recorded as held and never resent.
 
-  The pull sends a **forget** for that note to every replica whose shipped
-  set held it, and only to those: a replica that never received the note
-  never learns its id. A replica applies a forget by deleting the row, its
-  FTS entries, its vectors and its outbox operations that name it, with
-  `PRAGMA secure_delete = ON` and a WAL checkpoint (`TRUNCATE`), so freed
-  pages are overwritten. A pending operation on the node that names a
-  forgotten id gets the same `not_found` as a missing note and is dropped.
+**Rejected: shipped set updated only on ack, with removals computed from it.**
+A page applied by the node whose ack was lost would leave notes the hub never
+asks the node to remove. Exposure closes that gap.
 
-  Forget rows are kept for at least the feed retention window (D7), so a
-  replica that was offline for any period it can still resume from learns of
-  the forget; a replica offline for longer does a full resync, which drops
-  every note not in the visible set.
+**Rejected: a global cursor with a fingerprint.** The global sequence advances
+with other principals' and other organizations' writes, and the fingerprint
+names a note id and a time, so the cursor itself would leak activity.
 
-**What forget cannot promise.** It withdraws a note from the hub and from
-every replica that syncs again. A node that never syncs again keeps what it
-already held until it is wiped. Revocation (D7) and encryption at rest (D8)
-bound that exposure; they do not erase a disk the hub cannot reach. The
-`memory_forget` result says so.
+### D7. Pushed writes run through governed admission, in one transaction with their receipt
 
-`memory_forget` is a memory-domain tool. This document defines what sync
-needs from it; the tool itself lands as its own slice with the memory lane's
-review (Open questions, 4).
+**Admission.** Each operation is admitted as a call of its own tool name
+(`memory_save`, `memory_delete`, `memory_restore`, `memory_feedback`) by
+`Registry::admit_for_sync`, a new public entry point that runs the same
+checks `Registry::call` runs through its private `admit`: profile, grant,
+policy file, approval gate and rate reservation, with the pusher's caller.
+An operation that needs an approval returns `approval_required` with the
+approval id and does not advance the sequence; the retry after approval
+passes. Each admitted operation is recorded in `tool_calls` under its tool
+name with `via = memory_sync_push`. There is no direct domain call that
+skips this.
 
-**Rejected: shipping soft-delete tombstones to replicas.** The tombstone
-quotes the old title and content (`note::tombstone_block`), so shipping it
-would keep deleted text on every device.
+**Order of checks per operation**, so no answer depends on hidden data:
 
-**Rejected: sending forget ids to every replica.** It would reveal, to
-replicas that could never see the note, that a note with that id existed.
+1. device and principal (D8) and the restore fence (D9);
+2. `op_seq` against `next_op_seq` (D5);
+3. a stored receipt for `(device, principal, op_id)`: it is replayed only if
+   the payload hash matches (else `op_id_reused`, revealing nothing), and
+   replayed through the current scope: ids and revisions in it the pusher
+   can no longer see are removed;
+4. admission (above);
+5. every referenced id (target, `supersedes`, `contradicts`, `memory:` refs)
+   resolved under the current scope; an invisible or forgotten id is the same
+   `not_found` as a missing one;
+6. the write.
 
-### D7. Transfer is resumable over the node agent's credential, on the device plane
+**One transaction.** The memory lane adds a transaction-aware write path,
+`ua_memory::tx::{save_in, delete_in, restore_in, feedback_in}`, each taking a
+caller-supplied write transaction. Delete, restore and feedback gain a
+compare-and-set on the view revision. The sync push opens one write
+transaction per operation and commits together: the mutation, the feed row,
+the receipt (with the payload hash and the outcome), the provisional-id
+binding, the dependent-base resolution (`{op: <op_id>}` becomes that receipt's
+committed view revision) and `next_op_seq + 1`. A crash before commit leaves
+nothing; a crash after commit leaves the receipt, so the retry replays it.
+Embedding vectors are not computed inside this transaction; the maintenance
+backfill embeds pushed notes (`memory.md` §2).
 
-Four device-plane tools, registered like `node_claim` and reached only
-through `Registry::call`, each with an HTTP route under `/api/node/`:
+**Receipts are keyed by device and principal**, `(org_id, node_id, agent_id,
+op_id)`, not by replica, so they survive a replica being re-opened after a
+restore (D9).
+
+**Rejected: calling the tool through `Registry::call` per operation.** Each
+call opens its own transaction, so the receipt and the sequence advance could
+not commit with the mutation.
+
+**Rejected: a dry verdict before a direct domain call.** Approval and rate
+reservation are separate from a verdict, so the write would run without them.
+
+### D8. Transport: the device plane, a replica credential, resumable pages
+
+Five device-plane tools, registered like `node_claim` and reached only through
+`Registry::call`, each with a route under `/api/node/memory/`:
 
 | Tool (route) | What |
 |---|---|
-| `memory_sync_open` (`POST /api/node/memory/open`) | Enable or resume a replica for `(node_id, agent_id)`. The first enable parks a one-time human approval bound to the node id, the principal and the tiers the organization allows (D10). Returns `replica_id`, `hub_id`, `feed_id` and the current `cursor`. |
-| `memory_sync_pull` (`POST /api/node/memory/pull`) | `{replica_id, cursor, page_token?, wait_s?}`. Long-polls up to 30 seconds, like `node_claim`. Returns one page: upserts, removes and forgets in `seq` order, the next cursor, the hub time (`as_of`), the principal context the local filter needs (`team_ids`), and `more: bool`. |
-| `memory_sync_ack` (`POST /api/node/memory/ack`) | `{replica_id, cursor}`. The node has committed every page up to the cursor. The hub advances `memory_sync_replicas.acked_cursor` and may prune its shipped-set bookkeeping behind it. |
-| `memory_sync_push` (`POST /api/node/memory/push`) | `{replica_id, ops: [{op_id, op_seq, kind, base_revision?, args, client_at}]}`. Applies operations in order (D4) and returns one outcome per operation: the note id, the new revision, `conflict` with the supersession record (D3), or the refusal. |
+| `memory_sync_open` (`open`) | Enable a replica for `(node_id, agent_id)`. The first call parks a one-time human approval bound to the node id, the principal and the tiers the organization allows (D13). The approved retry returns `replica_id`, the **replica credential** (once), and `recovery_generation`. |
+| `memory_sync_pull` (`pull`) | `{ack?, page_id?, snapshot?, wait_s?}`. One page under D6, or the next snapshot page. Returns `page_id`, entries, `more`, `as_of` and the principal context (D12). |
+| `memory_sync_ack` (`ack`) | `{page_id}`, under D6. |
+| `memory_sync_push` (`push`) | `{recovery_generation, ops: [{op_id, op_seq, kind, base, args, client_at}]}`, under D5 and D7. `mode: reconcile` asks for stored outcomes of `op_id`s without applying anything. |
+| `memory_sync_status` (`status`) | Authenticated by the replica credential alone. Returns only `{state: active | revoked | fenced}` for that replica. |
 
-**The cursor.** A cursor is `{feed_id, seq, fingerprint}`: the feed's id,
-the last `seq` the replica committed, and that feed row's `(note_id, at)`.
-The hub checks all three:
+**The replica credential.** `uar_` plus 32 random bytes, returned once and
+stored as a SHA-256 hash, bound to `(org_id, replica_id, node_id, agent_id)`.
+Every call except `status` needs both the agent's token and the replica
+credential. The node keeps the credential in its keystore beside the wrapped
+data key (D11). The agent token says who; the replica credential says which
+device holds the replica. A revoked replica keeps its hash row with state
+`revoked`, so `status` can tell a holder that it is revoked.
 
-- another `feed_id`, or a fingerprint that does not match the row at `seq`
-  (the hub was restored from a backup, or its database was replaced): the
-  pull answers `resync_required` and the node starts a full resync;
-- a `seq` below the oldest retained feed row: `cursor_expired`, then a full
-  resync;
-- a `seq` above the newest feed row: `resync_required` (the hub rolled back).
+**Revalidation.** The full check runs inside the transaction (or the read)
+that serves each call, after any long-poll wait and again inside every push
+write: the node row exists with that `node_id`, is not retired and is owned by
+`agent_id`; `governance::claim_block` passes for the agent; the token is valid;
+the replica is active and its credential matches; the organization is active.
+Any failure refuses the call and records the replica `revoked` with the
+reason, except a token failure caught by the HTTP adapter before the handler
+runs.
 
-**Pages.** A page holds at most 200 notes and 256 KiB of projected text.
-The page boundary is a pure function of the cursor and the feed, so a pull
-repeated with the same cursor and page token returns the same page. A node
-that lost an answer asks again with the same cursor; applying a page twice
-changes nothing, because every entry is an idempotent upsert, remove or
-forget keyed by note id and `view_revision`.
+**Locking on the node.** Any `401` or `403` from a sync route locks the
+replica at once: no local reads, no new local writes. The node then calls
+`status` with the replica credential:
 
-**Full resync.** A snapshot taken at feed position `S`: the hub walks the
-visible set in `memory.seq` order with a keyset `page_token`, so it is
-resumable across disconnects, then continues incrementally from `S`. The
-replica writes a snapshot into a fresh generation and swaps it in only when
-the snapshot completes, so a half-finished resync never serves reads.
-Pending outbox operations survive a resync and are pushed afterwards, still
-subject to D3.
+- `revoked`: destroy the replica (D11);
+- `active` (the agent token is the problem) or `fenced`: stay locked; retry
+  with backoff; unlock only after a successful authenticated pull;
+- no answer: stay locked; the unlock lease (D11) bounds how long the files
+  remain.
 
-**Push idempotency.** `memory_sync_ops (org_id, replica_id, op_id)` stores
-each operation's outcome. A retried `op_id` returns the stored outcome
-without applying it again. `memory_sync_replicas.op_floor` is the highest
-`op_seq` the hub has acknowledged for that replica. Outcome rows below the
-floor may be pruned after the retention window, and an operation at or below
-the floor whose outcome row is gone is refused `op_replayed`, never applied
-twice.
+Revocation causes: retiring, forgetting or reassigning the node, retiring or
+forgetting the agent, revoking its token, removing its membership, suspending
+the organization, narrowing the organization setting to `off`, an operator's
+`coordination_manage memory_replica_revoke`, and a restore (D9). A revoked
+replica never resumes; a later enable is a new replica behind a new approval.
 
-**The change signal.** A node's heartbeat already reaches the hub every 30
-seconds. When a replica's principal has feed entries or an epoch change past
-its acked cursor, the heartbeat answer carries `memory_changes: true`, and
-the node pulls. A node with sync enabled pulls at least once per
-`memory_sync_interval_s` (default 60) even without the hint. That interval is
-"one sync interval" in the acceptance below.
+**Pages and sizes.** A page holds at most 200 entries and 256 KiB of export
+text. A note larger than a page is sent **framed**: its export in parts
+`{note_id, view_revision, part, of}` over consecutive pages, staged and
+applied only when every part of that view revision has arrived; a page
+invalidated mid-note discards the staged parts. Exports over
+`memory_sync_max_note_bytes` (default 8 MiB) are sent as a stub (`id`,
+scope, `title`, `too_large: true`); the full text is read online.
 
-**Revocation.** Every sync call passes the ownership gate every claim,
-heartbeat and receipt passes today (`owned_node`): the node is registered,
-not retired, owned by the calling agent; the agent is not paused, retired or
-terminated; its token is valid; its organization is active. A failure
-refuses the call and marks the replica `revoked` with the reason. The answer
-`replica_revoked` tells a cooperating node to destroy its replica (D8).
-Retiring, forgetting or reassigning the node, retiring or forgetting the
-agent, revoking its token, removing its organization membership, suspending
-the organization, or an operator's `coordination_manage
-memory_replica_revoke` each revoke. A revoked replica never resumes: a later
-enable is a new replica with a new id and a new approval.
+**Snapshots.** A full resync builds a new local generation:
 
-**Feature negotiation.** The hub advertises `memory_sync_v1` in
-`hub_features`; the node advertises it in `node_features`. Neither side
-syncs without both.
+1. the hub records the feed position `w0` at snapshot start and a
+   `snapshot_id` bound to the replica and the current epoch;
+2. it walks the visible set in `memory.seq` order with a keyset token, as
+   ordinary pages marked with the snapshot id (each issue adds to exposure);
+3. at the end of the walk it records `w1`, and catches up the feed from `w0`
+   to `w1`, so every change during the walk is re-exported;
+4. the generation becomes live on the node only when catch-up reaches `w1`;
+   its state then equals the hub's at `w1`.
 
-**Retention.** Feed rows, forget rows and pruned operation outcomes are kept
-for `memory_sync_retention_days` (default 30). That is also how long a node
-may stay offline and still resume incrementally.
+An authority change voids the snapshot id; the node discards the staged
+generation (deleting its file and key) and starts again. A snapshot whose
+size would pass `memory_sync_max_replica_bytes` (default 512 MiB) fails as a
+whole with `replica_too_large`; the old generation, if any, and the outbox
+are kept.
 
-**Rejected: a separate sync protocol** (a WebSocket channel, gRPC, a gossip
-mesh). Each needs its own authentication, its own revocation and usually an
-inbound port on someone. The device plane already has all three properties
-the sync needs: outbound-only, one credential, one ownership gate.
+**Retention.** Feed rows are kept for `memory_sync_retention_days` (default
+30). A replica whose last acked page is older needs a snapshot. Exposure,
+forget rows and receipt high-water marks are kept for the replica's lifetime
+(forget rows forever, D10).
 
-**Rejected: carrying pages as node queue items.** A queue item is a unit of
-work that needs a human approval to queue, runs a backend and ends in a
-receipt. A memory page is none of these; forcing it through `node_dispatch`
-would mean an approval per page or an exemption in the queue's approval
-rule. The sync reuses the queue's channel and its idempotency pattern
-(`claim_op`), not its item table.
+**Feature negotiation.** `memory_sync_v1` in `hub_features` and
+`node_features`; neither side syncs without both.
 
-**Rejected: database-level replication** (for example Litestream, which the
-operations doc already mentions for backups). It copies the whole database,
-every organization included, with no fence.
+**Rejected: a separate sync protocol** (WebSocket, gRPC, gossip). Each needs
+its own authentication and revocation, and usually an inbound port.
 
-### D8. A replica is encrypted at rest and owned by one OS user
+**Rejected: pages as node queue items.** An item needs a human approval to
+queue and ends in a receipt; a memory page is not work.
 
-- **One file per replica:** `<ua home>/replicas/<replica_id>.db`, mode
-  `0600`, in a directory mode `0700`. A replica is never `ATTACH`ed to a
-  hub's own database, so a second hub's own organizations and its own
-  `MemoryRepo` never see it.
-- **Whole-file encryption.** The replica database, its WAL and its FTS index
-  are encrypted as a whole with a SQLCipher-compatible page cipher
-  (AES-256), built behind a `replica-encryption` cargo feature that node
-  builds enable. There is no plaintext mode: without the feature, or without
-  a key, the node refuses to enable sync, and `system_doctor` reports the
-  memory sync row `DEGRADED` with the reason.
-- **Keys.** Each replica has its own random 256-bit data key. The data key is
-  stored only wrapped (AES-256-GCM, associated data `hub_id, org_id,
-  agent_id, replica_id`) by a key-encryption key held in the operating
-  system's keystore (the platform keychain or secret service). Where no
-  keystore exists, a key file in `<ua home>/keys/` with mode `0600` is
-  accepted, and `system_doctor` reports it `DEGRADED`. The key is never
-  derived from the agent token, so rotating the token does not lose the
-  replica and stealing it does not unlock the file.
-- **Unlock lease.** The node records the hub time of the last successful
-  pull. After `memory_sync_unlock_lease_days` (default 30) without one, the
-  node refuses to open the replica until it syncs again. This is enforced by
-  the node software, not by cryptography: someone holding both the disk and
-  the keystore can bypass it. It stops a revoked or abandoned node from
-  serving stale memory forever; it is not erasure.
-- **Destroy.** On `replica_revoked`, on disabling sync, or on node forget,
-  the node deletes the wrapped key first, then the file. Deleting the key
-  makes any copy of the file (a backup, an undeleted block) unreadable.
+**Rejected: database replication** (for example Litestream). It copies every
+organization with no fence.
 
-**Rejected: encrypting fields and keeping a plaintext index.** FTS5 needs
-plaintext terms, and the index is most of what a stolen file would reveal.
+**Rejected: the agent token alone.** It identifies the agent, not the device:
+`owned_node` checks that a *named* node belongs to the agent, so any holder of
+the token could present any of that agent's node names.
 
-**Rejected: relying on full-disk encryption alone.** Cloud VMs and shared
-build machines often run unlocked and multi-user; a replica of private notes
-needs a key of its own.
+### D9. A restore fences sync until authority and erasure are reapplied
 
-**Rejected: deriving the key from the agent token.** Token theft would
-become data theft, and token rotation would lose the replica.
+A restored database can bring back active replicas, valid credentials, wider
+scope, forgotten text and older receipt floors. `ua restore --revoke-sessions`
+does not revoke agent tokens (`backup.rs`). So:
 
-### D9. The vault and `context_pack` consume synced memory through the same code
+- **Recovery generation.** `meta.recovery_generation` starts at 1. The hub
+  also writes `(recovery_generation, feed high-water seq)` to a small file
+  outside the database, `<ua home>/sync-generation`, after each commit batch.
+- **Detecting a restore.** `ua restore` increments the generation and sets
+  `meta.sync_fenced = 1`. On start, `ua serve` also sets the fence if the
+  database's generation or feed high-water is behind the file's (a raw copy
+  over the live database).
+- **While fenced**, every sync call except `status` answers `sync_fenced`;
+  `status` answers `fenced`.
+- **Unfencing** is `ua memory sync reconcile` on the hub host, which in one
+  transaction:
+  1. revokes every replica and every replica credential (reason `restore`),
+     so nothing restored can sync without a new approval;
+  2. reapplies the **erasure journal** (D10): every forget recorded after the
+     backup is applied again, and its id marked spent;
+  3. clears the fence and records a ledger event with counts only.
+- **Pushes bind to the generation.** A push names `recovery_generation`; a
+  mismatch is `sync_fenced`. A node with operations sent but unanswered marks
+  them `uncertain`; after re-opening it first calls `push` with `mode:
+  reconcile`. Receipts are keyed by device and principal (D7), so a push
+  committed before the backup is found and not applied twice; one committed
+  after the backup is absent and is applied once.
+
+Authority rolled back by the restore itself (a membership or token the
+restore brought back) is the restore's concern for the whole hub, not sync's;
+sync only guarantees that nothing reaches a device again without a fresh
+approval under the post-restore state and that forgotten text stays gone.
+
+**Rejected: rotating a feed id only.** It repairs the pull position and
+nothing else: restored replicas, credentials and forgotten text would all be
+live again.
+
+### D10. Deletes leave a replica; `forget` is terminal everywhere
+
+- **Soft delete** (`memory_delete`). The hub keeps the tombstone; the note is
+  no longer eligible, so pages remove it from exposure holders. The replica
+  never holds tombstone text, which quotes the old title and content
+  (`note::tombstone_block`). A restore makes it eligible again.
+- **Forget** (`memory_forget`, a memory-domain tool, Open questions 4). For
+  the note's owner or a human `org_admin` who can see it, always behind a
+  one-time human approval. In one transaction it:
+  1. writes `memory_sync_forgotten (org_id, note_id, forgotten_at)`;
+  2. deletes the `memory` row, so `ON DELETE CASCADE` removes versions,
+     vectors, chunks, entities and links, the FTS delete trigger removes the
+     index entry, and the consolidation invalidation trigger purges any
+     summary built from it (`memory.md` §4);
+  3. deletes any version rows the capture trigger wrote earlier in the same
+     transaction, so no clearing write leaves history behind;
+  4. appends the id to the **erasure journal**, an append-only file outside
+     the database (`<ua home>/erasure.journal`, ids only, fsynced before
+     commit returns), which D9 replays after a restore;
+  5. writes an id-only ledger event.
+- **Terminal on every path.** Every id resolution in the memory domain
+  (save targets and links, get, restore, feedback, idempotency replay,
+  `new_note_id`) treats a forgotten id as `not_found`. Forget rows are never
+  pruned.
+- **Reaching every copy.** Pages send a forget to every replica whose
+  exposure holds the id, and only to those (D6); exposure is not pruned, so a
+  forget after an ack and after feed pruning still reaches it. A push that
+  references a forgotten id gets `not_found` with `purge: [<id>]`, telling
+  the node to remove it from its outbox and replica, so outbox copies are
+  reconciled even when the replica never held the note.
+- **On the replica.** Applying a forget deletes the row, its FTS entry, its
+  vectors, its framed parts and staged generation copies, and outbox
+  operations that name it; then runs FTS5 `optimize` (merging away deleted
+  segment data), `PRAGMA secure_delete = ON` writes, and a WAL checkpoint
+  with `TRUNCATE`. A staged generation that may hold it is discarded.
+
+**What forget cannot promise.** It withdraws the note from the hub and from
+every replica that syncs again. A node that never syncs again keeps what it
+held until it is wiped; revocation and the unlock lease (D11) bound that. The
+hash-chained ledger keeps the `title` and `tags` that `agent.memory.saved`
+recorded for an `org` note before the forget (`save.rs`); forget cannot
+rewrite a chained ledger. The `memory_forget` result states both limits.
+
+**Rejected: shipping soft-delete tombstones.** They quote the deleted text.
+
+**Rejected: sending forget ids to every replica.** It would reveal that a note
+with that id existed to replicas that could never see it.
+
+### D11. A replica is encrypted at rest and owned by one OS user
+
+- **Files.** One database per replica generation,
+  `<ua home>/replicas/<replica_id>/<generation>.db`, mode `0600`, directories
+  `0700`. A replica is never `ATTACH`ed to a hub's own database, so a second
+  hub's own organizations and `MemoryRepo` never reach it.
+- **Replica schema.** The memory schema parts **without** version capture: the
+  `memory` table, FTS and its triggers, the vector and chunk tables and the
+  link and entity tables, plus replica metadata and the outbox. No
+  `memory_versions` table exists on a replica.
+- **Encryption.** Whole-file encryption (database, WAL and FTS) with SQLCipher
+  and a per-generation random 256-bit key. There is no plaintext mode: with no
+  key or no encryption support, the node refuses to enable sync and
+  `system_doctor` reports `DEGRADED`.
+- **Keys.** Each data key is stored only wrapped (AES-256-GCM, associated data
+  `hub_id, org_id, agent_id, replica_id, generation`) by a key-encryption key
+  in the operating system's keystore, created **non-synchronizable** so it is
+  not copied to other devices or a cloud keychain. Where no keystore exists, a
+  key file under `<ua home>/keys/` (mode `0600`) is accepted with
+  `system_doctor` `DEGRADED`. Key files and replica files are excluded from
+  `ua backup`. The key is never derived from the agent token.
+- **Unlock lease.** After `memory_sync_unlock_lease_days` (default 30) without
+  a successful pull, measured on D5's replica clock, the node refuses to open
+  the replica. This is software-enforced: someone holding both the disk and
+  the keystore can bypass it. It is not erasure.
+- **Destroy.** On `revoked`, on disabling sync, on node forget, and on every
+  discarded generation: delete the wrapped key first, then the file. Without
+  the key, any copy of the file is unreadable.
+
+**Rejected: field encryption with a plaintext index.** FTS5 needs plaintext
+terms, and the index is most of what a stolen file reveals.
+
+**Rejected: full-disk encryption alone.** Cloud VMs and shared build machines
+often run unlocked and multi-user.
+
+**Rejected: a key derived from the agent token.** Token theft would become data
+theft, and rotation would lose the replica.
+
+### D12. The vault and `context_pack` consume synced memory through the same code
 
 **On the hub nothing changes.** A pushed write is an ordinary hub note once
-applied. `context_pack`, the graph leg, consolidation and the vault see it
-like any other.
+applied.
 
-**`context_pack` on a node.** The replica schema is the memory schema
-(`ua-memory`'s own parts), so the node runs the same `Filter`, ranker,
-graph leg (its link and entity rows are rebuilt locally by the same mirror
-triggers from the shipped columns) and pack builder, scoped to the replica's
-principal with the `team_ids` the last pull supplied. For the same hub state
-and `as_of`, the pack built on a replica equals the pack the hub builds for
-that principal (acceptance 13), with two additions:
+**Principal context.** Each pull carries the context local filters need,
+computed by the hub under current authority: `team_ids` of the principal, the
+agent ids that hold seats in those teams (`team_agents`), the principal's
+profile name, and for each item currently claimed by this node with a task,
+that task's owning team (`task_teams`). It is part of the page and is
+replaced, not merged, on each ack.
 
-- `replica_as_of`: the hub time of the last pull;
-- `stale: true` when that is older than `memory_sync_stale_after_s` (default
-  300), so an agent can tell an offline pack from a current one.
+**`context_pack` on a node.** The replica runs the same `Filter`, ranker,
+graph leg (over the shipped graph edges, D3) and pack builder, scoped to the
+replica's principal and context. Parity with the hub holds **for equivalent
+inputs**: the hub pack for the same principal, computed with the replica's
+tier restriction (D13), the same vector identity (or lexical-only on both
+sides when the node has none), the same counter snapshot and the same `as_of`.
+The pack adds `replica_as_of` and `stale: true` when the last pull is older
+than `memory_sync_stale_after_s` (default 300).
 
-The injection rule of `memory.md` §6 is evaluated from shipped columns:
-`owner_type`, `owner_verified` and `human_confirmed`. Notes still pending in
-the outbox are included only for their own writer and are marked `pending:
-true`. A pack read on a replica, like on the hub, counts no recall.
+**Fail closed on injection.** Hook-delivered text (`memory.md` §6) is limited
+to notes owned by a verified human or by an agent seated in the caller's team.
+On a replica that second class needs `team_agents` and, for a task, its
+`task_teams` entry. When either is missing, the pack is `stale`, or the clock
+is `clock_unverified` (D5), the replica injects only verified-human-owned
+notes, and lists the rest by id and title as escaped text.
 
-**Local search** on a replica uses the same ranker. Its lexical statistics
-are computed over the replica's contents, which are exactly the principal's
-visible set, so they equal the scoped statistics the hub computes for that
-principal (`memory.md` §3). Access and recall counters from local reads stay
-local and are not pushed (Open questions, 8).
+**Session credentials offline.** A node serving an ACP session from the
+replica applies `memory.md` §3's session-grant narrowing locally (notes with
+that task's `task:` evidence ref, no overwrite or supersede), the
+`acp-session` profile's tool list compiled into the binary, and ends the
+session's local reads at the earliest of the credential's `expires_at` (known
+from the mint), the item's receipt or cancel on the node, and replica lock.
+Revocation of a session credential while the node is offline is not visible
+until it reconnects; the credential's own expiry bounds it.
 
-**Vectors.** A replica embeds locally when its node has the hub's vector
-identity (`memory.md` §2), else it is lexical-only offline. Shipping the
-hub's vectors is an open question (5).
+**Counters.** Access and recall counts from local reads stay local and are not
+pushed (Open questions, 8).
+
+**Vectors.** Not shipped in v1 (Open questions, 5). A replica embeds locally
+when its node has the hub's vector identity; otherwise it is lexical-only.
 
 **The vault.** The vault is hub-scoped and reached only in `'default'`
-(`memory.md` §3, `memory_promote` and `export_memory`). Synced notes reach
-the vault only through the hub, by the same tools and rules. A node never
-writes replica notes into a local vault or any other plaintext file: that
-would be a copy outside the encrypted replica that no forget can reach.
-`[[wikilinks]]` inside a note stay text on a replica; the vault graph they
-point to is resolved by the hub when online. Notes the hub creates from vault
-ingest are ordinary notes and sync like any other. Syncing the vault's files
-themselves is a separate design, not this one.
+(`memory.md` §3). Synced notes reach it only through the hub, by the same
+tools and rules. A node never writes replica notes into a local vault or any
+other plaintext file. `[[wikilinks]]` stay text on a replica.
 
 **Rejected: a separate offline ranker or pack builder.** Two implementations
-drift, and the isolation and determinism tests of `memory.md` would have to
-be written twice.
+drift, and every isolation test would be written twice.
 
-### D10. Sync is off until an organization owner turns it on
+### D13. Sync is off until an organization owner turns it on
 
-Copying notes off the hub machine is a change of risk an organization
-decides, like a remote embedder (`memory.md` §2):
-
-- organization setting `memory_replicas`: `off` (the column default, and the
-  value for every organization including `'default'` at migration), `org`
-  (only `org`-visible notes leave the hub) or `all` (also `team` and the
-  principal's own `private` notes); changed only through
-  `org_settings_update` by an `org_owner`, ledgered;
-- the hub setting `memory_sync_enabled` (default `false`);
-- per replica, a one-time human approval at `memory_sync_open`, bound to the
-  node id, the principal and the setting's value when approved. Narrowing
-  the setting later shrinks every replica on its next pull (an authority
-  change, D5); widening it needs a new approval per replica.
+- organization setting `memory_replicas`: `off` (column default, and the
+  value for every organization including `'default'` at migration), `org`, or
+  `all` (also `team` and the principal's own `private` notes); changed only
+  through `org_settings_update` by an `org_owner`, ledgered, an authority
+  change (D6);
+- hub setting `memory_sync_enabled` (default `false`);
+- a one-time human approval per replica at `memory_sync_open`, bound to the
+  node id, the principal and the tier value when approved. Narrowing the
+  setting shrinks every replica on its next page; widening needs a new
+  approval per replica; `off` revokes.
 
 ## Data flow
 
 ```
  NODE (replica R, principal P)                     HOME HUB (org O)
- --------------------------------                  --------------------------------------
- agent calls memory_save locally
-   -> outbox op {op_id, op_seq,
-      kind, base_revision, args}
-   -> pending row in R (P only)
-                                  push ----------> memory_sync_push (node agent token)
-                                                     ownership gate (owned_node, lifecycle,
-                                                       token, org active) --fail--> replica_revoked
-                                                     for each op in op_seq order:
-                                                       stored outcome? -> return it
-                                                       op_seq <= floor, no row? -> op_replayed
-                                                       memory_save path as P
-                                                         base current -> update
-                                                         base stale   -> new note supersedes
-                                                                         head, sync:conflict
-                                                       record outcome, bind local: id
-                                                     same tx: memory row -> feed row (seq)
-                                  <---------- outcomes (ids, revisions, conflicts)
- rewrite local: ids, drop pending,
- keep failed ops for the agent
+ ----------------------------------                --------------------------------------
+ agent saves locally
+   -> outbox op {op_id, op_seq, base,
+      args}; pending row (P only)
+ push ------------------------------------------> memory_sync_push
+                                                    device + principal + fence check
+                                                    per op, one write tx:
+                                                      op_seq == next? (else gap / replay)
+                                                      stored receipt? -> replay via scope
+                                                      admit_for_sync(tool, args)
+                                                      resolve refs in scope (forgotten
+                                                        -> not_found + purge)
+                                                      visible head h, base current?
+                                                        yes -> write h
+                                                        no  -> conflict note c
+                                                      receipt + binding + feed row
+                                                        + next_op_seq + 1, commit
+                                  <-------------- outcomes
+ bind local: ids, drop pending,
+ keep refusals for the agent
 
- heartbeat ------------------------------------->  memory_changes: true?
-                                  <-------------
- pull {cursor, page_token} ---------------------> memory_sync_pull
-                                                     ownership gate
-                                                     cursor check (feed_id, seq,
-                                                       fingerprint) --bad--> resync_required
-                                                     epoch changed? -> full compare
-                                                     feed since cursor, newest per note
-                                                     scoped Filter(O, agent P, team_ids)
-                                                     project for P -> view_revision
-                                                     diff vs memory_sync_shipped
-                                  <---------- page {upserts, removes, forgets,
-                                                    next cursor, as_of, team_ids}
+ pull {ack?} (long-poll) -----------------------> memory_sync_pull
+                                                    [wait until page non-empty or deadline]
+                                                    revalidate device, principal, fence
+                                                    epoch changed? invalidate issued
+                                                      pages, void snapshot
+                                                    build page from current authority:
+                                                      upserts (export differs from acked)
+                                                      removes (exposure, not visible /
+                                                        expired / outside tiers)
+                                                      forgets (exposure, forgotten)
+                                                    record page + exposure, then answer
+                                  <-------------- {page_id, entries, more, as_of,
+                                                   principal context}
  one local tx: apply page,
- advance cursor, secure-delete
- removed and forgotten rows
- ack {cursor} ----------------------------------> memory_sync_ack
-
- local reads (memory_search, memory_get,
- context_pack) over R with the same
- ua-memory code, scoped to P,
- now = as_of + monotonic elapsed
+ secure-delete removed/forgotten
+ ack {page_id} ---------------------------------> accept only oldest issued page of R
+                                                  -> acked state; drop withdrawn from
+                                                     exposure
+ auth failure -> lock; status (replica cred) ---> {active | revoked | fenced}
 ```
 
-## Schema (hub side)
+## Schema
 
-One schema part, `memory.sync.v1`, owned by this design. It adds tables and
-triggers; it adds no column to `memory`. Every table is a tenant table with
+### Hub parts
+
+Split by what each part depends on. Every table is a tenant table with
 `org_id NOT NULL` and the generated organization triggers of the
-organization doc.
+organization doc; every replica-scoped table also gets a **parent fence**: a
+trigger refusing a row whose `org_id` differs from its replica's.
+
+**`memory.sync.v1`** (after `organization.v1` on `memory`):
 
 ```sql
 CREATE TABLE IF NOT EXISTS memory_sync_feed (
     seq     INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id  TEXT NOT NULL,
     note_id TEXT NOT NULL,
-    kind    TEXT NOT NULL CHECK (kind IN ('change','forget')),
+    kind    TEXT NOT NULL CHECK (kind IN ('change','counters','forget')),
     at      TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS memory_sync_feed_org ON memory_sync_feed (org_id, seq);
-
--- every write path, including the consolidation purge trigger, is caught
-CREATE TRIGGER IF NOT EXISTS memory_sync_feed_insert AFTER INSERT ON memory
-BEGIN INSERT INTO memory_sync_feed (org_id, note_id, kind, at)
-      VALUES (NEW.org_id, NEW.id, 'change', NEW.updated_at); END;
-CREATE TRIGGER IF NOT EXISTS memory_sync_feed_update AFTER UPDATE ON memory
-WHEN OLD.title IS NOT NEW.title OR OLD.content IS NOT NEW.content
-  OR OLD.tags IS NOT NEW.tags OR OLD.superseded_by IS NOT NEW.superseded_by
-  OR OLD.expires_at IS NOT NEW.expires_at OR OLD.valid_from IS NOT NEW.valid_from
-  OR OLD.valid_to IS NOT NEW.valid_to OR OLD.salience IS NOT NEW.salience
-  OR OLD.confidence IS NOT NEW.confidence OR OLD.evidence IS NOT NEW.evidence
-  OR OLD.contradicts IS NOT NEW.contradicts OR OLD.epistemic IS NOT NEW.epistemic
-  -- plus the scope columns of memory.scope.v1: visibility, team_id,
-  -- owner_type, owner, owner_verified
-BEGIN INSERT INTO memory_sync_feed (org_id, note_id, kind, at)
-      VALUES (NEW.org_id, NEW.id, 'change', NEW.updated_at); END;
-CREATE TRIGGER IF NOT EXISTS memory_sync_feed_delete AFTER DELETE ON memory
-BEGIN INSERT INTO memory_sync_feed (org_id, note_id, kind, at)
-      VALUES (OLD.org_id, OLD.id, 'change',
-              strftime('%Y-%m-%dT%H:%M:%S+00:00','now')); END;
-
 CREATE TABLE IF NOT EXISTS memory_sync_authz (
     org_id TEXT PRIMARY KEY,
     epoch  INTEGER NOT NULL DEFAULT 0
 );
-
-CREATE TABLE IF NOT EXISTS memory_sync_replicas (
-    replica_id    TEXT PRIMARY KEY,          -- hub-minted UUIDv7
-    org_id        TEXT NOT NULL,
-    node_id       TEXT NOT NULL,             -- the stable node id (assumed)
-    agent_id      TEXT NOT NULL,             -- the principal
-    status        TEXT NOT NULL CHECK (status IN ('active','revoked')),
-    tiers         TEXT NOT NULL CHECK (tiers IN ('org','all')),
-    approval_id   TEXT NOT NULL,
-    acked_seq     INTEGER NOT NULL DEFAULT 0,
-    acked_epoch   INTEGER NOT NULL DEFAULT 0,
-    op_floor      INTEGER NOT NULL DEFAULT 0,
-    last_pull_at  TEXT,
-    revoked_at    TEXT,
-    revoked_reason TEXT,
-    created_at    TEXT NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS memory_sync_replicas_live
-    ON memory_sync_replicas (org_id, node_id, agent_id) WHERE status = 'active';
-
-CREATE TABLE IF NOT EXISTS memory_sync_shipped (
-    org_id        TEXT NOT NULL,
-    replica_id    TEXT NOT NULL REFERENCES memory_sync_replicas(replica_id),
-    note_id       TEXT NOT NULL,
-    view_revision TEXT NOT NULL,
-    PRIMARY KEY (replica_id, note_id)
-);
-
-CREATE TABLE IF NOT EXISTS memory_sync_ops (
-    org_id       TEXT NOT NULL,
-    replica_id   TEXT NOT NULL REFERENCES memory_sync_replicas(replica_id),
-    op_id        TEXT NOT NULL,
-    op_seq       INTEGER NOT NULL,
-    kind         TEXT NOT NULL,
-    local_id     TEXT,                       -- 'local:<uuidv7>' for a create
-    note_id      TEXT,                       -- the hub id it bound or touched
-    outcome_json TEXT NOT NULL,
-    client_at    TEXT,                       -- diagnosis only
-    applied_at   TEXT NOT NULL,
-    PRIMARY KEY (replica_id, op_id),
-    UNIQUE (replica_id, op_seq)
-);
-
 CREATE TABLE IF NOT EXISTS memory_sync_forgotten (
     org_id       TEXT NOT NULL,
     note_id      TEXT NOT NULL,
     forgotten_at TEXT NOT NULL,
     PRIMARY KEY (org_id, note_id)
 );
+-- feed triggers on memory for the columns that exist in memory.v1 and
+-- organization.v1: AFTER INSERT; AFTER UPDATE when any exported content,
+-- link or validity column changes ('change') or only a ranking counter
+-- changes ('counters'); AFTER DELETE. Counter-only writes of access and
+-- recall counts produce no row.
 ```
 
-Notes on the schema:
+`meta.hub_id`, `meta.recovery_generation` and `meta.sync_fenced` are written
+by the same part.
 
-- The feed records that a note changed, never its content, so pruning it
-  loses nothing a resync cannot rebuild.
-- The update trigger lists the projected columns only, so a counter-only
-  write (access, recall, feedback counts) produces no feed row and no pull
-  traffic. `human_confirmed` changes come from `memory_feedback_events`
-  inserts, which add one feed row for their note through a trigger on that
-  table (`memory.md` §6).
-- The delete trigger reads SQLite's wall clock because `OLD` has no later
-  timestamp; `at` is a fingerprint and an age for retention, never an order.
-- The authority-table triggers that bump `memory_sync_authz.epoch` (on
-  `team_members`, `org_memberships`, `orgs.status`, the agent lifecycle
-  table and any write of a memory scope column) land with the tables they
-  watch; where a table does not exist yet, that trigger is part of the slice
-  that makes sync reachable for it (slice S9).
+**`memory.sync.scope.v1`** (after `memory.scope.v1`): adds the scope columns
+(`visibility`, `team_id`, `owner_type`, `owner`, `owner_verified`) to the feed
+update trigger, and bumps `memory_sync_authz.epoch` on any change to a scope
+or link column.
+
+**`memory.sync.links.v1`** (after `memory.links.v1`): feed rows and epoch
+bumps on `memory_links` changes (the exported graph edges).
+
+**`memory.sync.feedback.v1`** (after `memory.episodes.v1`, which creates
+`memory_feedback_events`): a feed row for the note on each insert, for
+`human_confirmed`.
+
+**`memory.sync.authz.v1`** (after `organization.v3` and the lifecycle
+tables): epoch bumps on `team_members`, `org_memberships`, `orgs.status`,
+`orgs.memory_replicas` and agent lifecycle rows; the policy reload bumps it in
+code.
+
+**`memory.sync.replicas.v1`** (after the stable node id):
+
+```sql
+CREATE TABLE IF NOT EXISTS memory_sync_replicas (
+    replica_id       TEXT PRIMARY KEY,          -- hub-minted UUIDv7
+    org_id           TEXT NOT NULL,
+    node_id          TEXT NOT NULL,
+    agent_id         TEXT NOT NULL,
+    status           TEXT NOT NULL CHECK (status IN ('active','revoked')),
+    tiers            TEXT NOT NULL CHECK (tiers IN ('org','all')),
+    credential_sha   TEXT NOT NULL,
+    approval_id      TEXT NOT NULL,
+    feed_pos         INTEGER NOT NULL DEFAULT 0,  -- never sent
+    acked_epoch      INTEGER NOT NULL DEFAULT 0,  -- never sent
+    snapshot_id      TEXT,
+    last_ack_at      TEXT,
+    revoked_at       TEXT,
+    revoked_reason   TEXT,
+    created_at       TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS memory_sync_replicas_live
+    ON memory_sync_replicas (org_id, node_id, agent_id) WHERE status = 'active';
+CREATE TABLE IF NOT EXISTS memory_sync_pages (
+    org_id      TEXT NOT NULL,
+    replica_id  TEXT NOT NULL REFERENCES memory_sync_replicas(replica_id),
+    page_id     TEXT NOT NULL,
+    epoch       INTEGER NOT NULL,
+    snapshot_id TEXT,
+    entries     TEXT NOT NULL,                    -- [(note_id, kind, view_revision)]
+    status      TEXT NOT NULL CHECK (status IN ('issued','acked','invalidated')),
+    issued_at   TEXT NOT NULL,
+    PRIMARY KEY (replica_id, page_id)
+);
+CREATE TABLE IF NOT EXISTS memory_sync_acked (
+    org_id        TEXT NOT NULL,
+    replica_id    TEXT NOT NULL REFERENCES memory_sync_replicas(replica_id),
+    note_id       TEXT NOT NULL,
+    view_revision TEXT NOT NULL,
+    PRIMARY KEY (replica_id, note_id)
+);
+CREATE TABLE IF NOT EXISTS memory_sync_exposure (
+    org_id     TEXT NOT NULL,
+    replica_id TEXT NOT NULL REFERENCES memory_sync_replicas(replica_id),
+    note_id    TEXT NOT NULL,
+    PRIMARY KEY (replica_id, note_id)
+);
+CREATE TABLE IF NOT EXISTS memory_sync_ops (
+    org_id       TEXT NOT NULL,
+    node_id      TEXT NOT NULL,
+    agent_id     TEXT NOT NULL,
+    op_id        TEXT NOT NULL,
+    op_seq       INTEGER NOT NULL,
+    payload_sha  TEXT NOT NULL,
+    local_id     TEXT,                            -- 'local:<uuidv7>' for a create
+    note_id      TEXT,
+    outcome_json TEXT NOT NULL,
+    client_at    TEXT,                            -- diagnosis only
+    applied_at   TEXT NOT NULL,
+    PRIMARY KEY (org_id, node_id, agent_id, op_id),
+    UNIQUE (org_id, node_id, agent_id, op_seq)
+);
+CREATE TABLE IF NOT EXISTS memory_sync_op_seq (
+    org_id      TEXT NOT NULL,
+    node_id     TEXT NOT NULL,
+    agent_id    TEXT NOT NULL,
+    next_op_seq INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (org_id, node_id, agent_id)
+);
+```
+
+Receipt rows below `next_op_seq` may be pruned after the retention window;
+`next_op_seq` itself is never lowered, so a pruned operation's replay is
+`op_replayed`, never applied.
+
+### Replica (node)
+
+The replica schema of D11, plus `replica_meta` (hub id, replica id,
+generation, `recovery_generation`, last acked page, `as_of`, `high_water`,
+principal context) and `outbox (op_seq, op_id, kind, base, args, state
+CHECK (state IN ('pending','sent','uncertain','refused')), outcome)`.
 
 ## Threat cases
 
 | # | Threat | Defence | Acceptance |
 |---|---|---|---|
-| T1 | **A revoked node keeps asking.** A retired or forgotten node, a retired agent, a revoked token, a removed membership, a suspended organization. | Every sync call passes `owned_node` and the lifecycle and organization checks before reading anything; the replica is marked `revoked` and the answer tells a cooperating node to destroy it. A revoked replica id never works again. What the node already held is bounded by the unlock lease and destroyed by a cooperating node (D8). | 5, 6 |
-| T2 | **A node of organization A asks for B's data.** By sending B's note ids in a push, a cursor or `replica_id` taken from B, or a guessed id. | No request carries an organization; the principal's organization comes from the credential (organization.md §1). A `replica_id` that is not the caller's own is `not_found`; a note id outside the caller's visible set, in any organization, is the same `not_found` as a missing id; cursors are checked against the caller's own replica row, never looked up by value. Canonical ids are hub-minted, so a node cannot probe by choosing ids (D2). | 9 |
-| T3 | **Replay of old revisions.** A node, or someone who captured its traffic, re-sends old push operations, an old page is re-delivered to a node, or a hub is restored from an old backup. | Pushed operations are idempotent by `op_id`, and below the floor without a stored outcome they are refused `op_replayed` (D7). An edit whose base is old becomes a conflict record, never an overwrite (D3), and the pusher needs the same authority it needs online. A node ignores a page whose cursor is not ahead of its own and whose `feed_id` differs. A restored hub changes `feed_id` (`ua restore` rotates it) or fails the cursor fingerprint, which forces a full resync, so the replica converges on the restored state instead of mixing two histories. | 3, 4, 11 |
-| T4 | **Clock skew.** A node clock hours ahead or behind, or set back. | No node clock orders anything or sets a stored timestamp (D4). `client_at` is diagnosis only. Replica eligibility uses hub time plus monotonic elapsed time, so a rolled-back wall clock does not resurrect expired notes. The heartbeat's existing skew rule (`NODE_CLOCK_SKEW_S`) still governs liveness. | 12 |
-| T5 | **A note leaks through a link.** A visible note's `superseded_by`, `contradicts` or evidence ref names a hidden note. | The projection removes links to notes the principal cannot see, and a scope change of any note is an authority change, so affected projections are re-shipped (D5). | 8 |
-| T6 | **A side channel through sync metadata.** Counts, page sizes, forget ids or `view_revision`s that depend on hidden notes. | Pages are built from the visible set only; page boundaries depend only on visible entries; forgets go only to replicas that held the note (D6); `view_revision` is a hash of the projection, which contains nothing hidden. The differential isolation test of `memory.md` §1 gains a sync leg (A8). | 8 |
-| T7 | **A stolen device.** | Whole-file encryption with a keystore-held key, mode `0600`, no plaintext copies anywhere else on the node (D8, D9). | 13 |
-| T8 | **A second hub reads a replica as its own data.** | A replica is a separate file opened only by the replica runner for its principal; it is never attached to the hub's database or reached by the hub's `MemoryRepo` (D8). | 10 |
-| T9 | **A forgotten note comes back.** A pending offline edit to it, or an offline node that never saw the forget. | A pending operation naming a forgotten id is `not_found` and dropped (D6). A node offline past retention must resync, which drops it. A new note with the same text written later is a new write by an authorized agent, not a resurrection; the forget result says so. | 7 |
-| T10 | **Write amplification or denial of service.** A node pulling in a tight loop or pushing huge batches. | Pulls long-poll (at most two open per node, like wake polls), pages are capped, pushes are capped at 64 operations and 256 KiB per call with the same per-field limits as `memory_save`, and a replica's size is capped (`memory_sync_max_replica_bytes`, default 512 MiB; over it, `replica_too_large` and a `system_doctor` row). | 14 |
+| T1 | **A revoked node keeps asking**, including with a copied agent token. | Replica credential plus agent token on every call; full revalidation inside each serving transaction, after long polls and inside every push write; replica revoked on any failure; `status` tells a holder it is revoked; lock on any auth failure (D8). | 5, 6 |
+| T2 | **A node of organization A asks for B's data**, by ids, a replica id or a token taken from B. | No request carries an organization; replica credential and token must both bind to the same replica; ids resolve only under the caller's scope with one `not_found` (D7, D8). | 9 |
+| T3 | **Replay of old revisions or old operations.** | Contiguous `op_seq`, receipts bound to the payload hash, `op_replayed` below the floor (D5, D7); bases are view revisions checked against the visible head (D4); pages are rebuilt, not replayed (D6). | 3, 4 |
+| T4 | **Retry after an authority change.** A team removal or tier downgrade between a page and its retry. | Epoch change invalidates issued pages; every response is built under current authority; removals come from exposure (D6). | 16 |
+| T5 | **Clock skew, suspend and reboot.** | No node clock orders or stamps; replica clock from hub time plus a suspend-aware elapsed clock, with a persisted high-water mark; `clock_unverified` after reboot fails injection closed (D5, D12). | 12 |
+| T6 | **Hidden activity through sync metadata**: cursors, fingerprints, page shape, long-poll timing, revisions. | Positions and epochs stay on the hub; opaque page ids; export and view revision exclude hidden data; empty answers are identical; long polls end early only for a non-empty page (D3, D6). | 8, 17 |
+| T7 | **A note leaks through a link or an error.** | Export removes hidden link ids; refusals never name hidden notes (`not_current` without an id); receipts are replayed through current scope (D3, D4, D7). | 8 |
+| T8 | **Sync bypasses tool policy.** | `admit_for_sync` runs profile, policy, approval and rate checks per operation, recorded as the tool (D7). | 18 |
+| T9 | **A backup restore rolls back revocations, forgets or floors.** | Recovery generation and fence; reconcile revokes every replica and replays the erasure journal; receipts keyed by device and principal; uncertain operations reconciled (D9). | 11 |
+| T10 | **A forgotten note survives or comes back.** | Terminal ids on every path; hard delete plus version scrub; exposure-based delivery after ack pruning; `purge` on push for outbox copies; erasure journal across restores; replica purge across FTS segments, WAL, staged generations and outbox (D10). | 7 |
+| T11 | **A stolen device.** | Encrypted generations, non-synchronizable keystore keys, no plaintext copies, files excluded from backup (D11). | 13 |
+| T12 | **A second hub reads a replica as its own data.** | Separate files, never attached (D11). | 10 |
+| T13 | **Load abuse.** | At most two open long polls per node; page, framing and push caps; replica size cap; per-operation rate reservation (D7, D8). | 14 |
 
 ## Acceptance
 
-The test harness runs **two hubs and one node in one process**:
+The harness runs **two hubs and one node in one process**:
 
 - **Hub H1** is the home of organizations A and B.
-- **Hub H2** is a second hub. It hosts agent `cloud-1` of A and agent
-  `cloud-2` of B, so it holds two replicas of H1 data, one per principal, and
-  it has an organization of its own whose memory must never mix with them.
+- **Hub H2** hosts agent `cloud-1` of A and agent `cloud-2` of B (one replica
+  each) and has an organization of its own.
 - **Node N** runs agent `laptop-1` of A with one replica.
 
-Each participant has its own temporary home and its own injected clock. They
-talk through the real HTTP routes (`axum` router called in process) behind a
-fault layer that can drop a request, drop an answer after the hub committed,
-delay, duplicate or reorder calls, and partition any participant. A fault
-schedule is seeded, so every failure reproduces.
+Each participant has its own temporary home and injected clocks (wall and
+elapsed). They talk through the real HTTP routes (the `axum` router called in
+process) behind a seeded fault layer that can drop a request, drop an answer
+after commit, delay, duplicate, reorder and partition.
 
-1. **Propagation.** A note saved on N while N is offline appears on H1 when N
-   reconnects and on H2's `cloud-1` replica within one sync interval after
-   that; `cloud-2` never receives it.
-2. **Conflict.** N and `cloud-1` both edit one note from the same base while
-   partitioned from H1. After both reconnect, one edit is the note's current
-   head and the other is a `sync:conflict` note in a supersession chain with
-   it; both texts are readable; the pair is listed for review; nothing is
-   lost; every replica converges on the same chain.
-3. **Lost answers.** A push whose answer is dropped after commit, retried
-   with the same `op_id`, creates one note; a pull whose answer is dropped,
-   repeated with the same cursor, returns the same page; applying a page
-   twice leaves the replica unchanged.
-4. **Replay.** An old push operation re-sent returns its stored outcome; one
-   at or below the floor whose outcome was pruned is refused `op_replayed`;
-   an old page re-delivered to N is ignored.
-5. **Revocation.** After N is retired, the next pull and push are refused,
-   the replica is marked revoked and N destroys it; the same for retiring the
-   agent, revoking its token, removing its membership and suspending A. A
-   revoked replica id never works again, and re-enabling creates a new
-   replica behind a new approval. Done when the revoked node stops receiving
-   within one sync interval.
-6. **Unlock lease.** A node that has not pulled for longer than the lease
-   refuses to open its replica until it syncs.
-7. **Delete and forget.** A soft-deleted note leaves every replica within one
-   interval and returns on restore; the replica holds no tombstone text. A
-   forgotten note leaves every replica that held it, its text is not found
-   in the replica file or WAL after the checkpoint (scanned with the key, page
-   by page), a replica that never held it receives no forget, a pending
-   offline edit to it is dropped as `not_found`, and a node offline across the
-   forget learns it on reconnect.
-8. **Scope.** Narrowing an `org` note to another owner's `private` removes it
-   from N within one interval; widening ships it; removing `laptop-1` from a
-   team removes that team's notes; a note superseded by a note N cannot see
-   is shipped with `superseded_by` empty. **Differential:** after quiescence,
-   each replica's notes are exactly the ids `memory_list` returns to its
-   principal on H1, and each projection equals `memory_get`'s output for that
-   principal byte for byte; inserting hidden notes (B's, another owner's
-   `private`, another team's `team`, notes sharing a visible note's terms)
-   changes no page, no cursor, no `view_revision` and no count a replica
-   receives.
-9. **Cross organization.** `cloud-2` (B) never receives an A note; a push
-   from N naming a B note id gets the same `not_found` as a missing id; a
-   `replica_id` or cursor of A presented with B's credential is `not_found`.
-10. **Second hub isolation.** H2's own memory search and `context_pack`
-    return none of the replica notes it hosts, and its replicas contain none
-    of H2's own notes.
-11. **Hub restore.** H1 restored from an older backup answers
-    `resync_required`; N and H2 converge on the restored state; their pending
-    operations are pushed again and conflict-checked.
-12. **Clock skew.** With N's clock two days ahead and then two days behind,
-    stored timestamps, order and conflict outcomes are unchanged; an expired
-    note stays expired on N after its wall clock is set back.
-13. **Encryption and packs.** No title or content of a test note appears in
-    the replica file or WAL bytes; a wrong key fails to open; with no key
-    the node refuses to enable sync and `system_doctor` reports `DEGRADED`.
-    `context_pack` on N equals the pack H1 builds for `laptop-1` for the same
-    state and `as_of`, apart from `replica_as_of` and `stale`; a session
-    credential's offline read on N sees only its task's notes.
-14. **Limits and long offline.** A pull loop is held to its long-poll budget;
-    an oversized push is refused before anything applies; a replica past its
-    size cap gets `replica_too_large`; a node offline beyond retention gets
-    `cursor_expired`, resyncs from a resumable snapshot (interrupted twice
-    mid-snapshot), never serves a half-written snapshot, and then pushes its
-    outbox.
-15. **Convergence property.** For random interleavings of writes on all three
-    participants, partitions and the faults above (a property test with a
-    recorded seed), once every participant has synced with no faults, every
-    replica equals H1's projection for its principal and no write is lost
-    without a conflict record or an explicit refusal.
+1. **Propagation.** A note saved on N offline reaches H1 on reconnect and
+   `cloud-1`'s replica within one sync interval (`memory_sync_interval_s`,
+   default 60, the node's pull period); `cloud-2` never receives it.
+2. **Conflict, three edits.** N, `cloud-1` and N again (two outbox
+   operations) edit one note from the same base while partitioned. After
+   reconnect: one edit is applied, the others form the chain `t ← c1 ← c2`,
+   all texts readable, each listed for review; the same with one principal on
+   two nodes; with a hidden successor on the target, the conflict note records
+   a proposed contradiction and names no hidden id; `keep` resolves the chain
+   atomically and leaves exactly one current note.
+3. **Lost answers.** A push whose answer is dropped after commit, retried,
+   creates one note; a lost pull answer is re-delivered or rebuilt; applying a
+   page twice changes nothing; a lost ack leaves every carried note in
+   exposure.
+4. **Replay.** A stored operation replays its receipt; the same `op_id` with
+   another payload is `op_id_reused`; an operation below the floor after
+   receipt pruning is `op_replayed`; an `op_seq` gap applies nothing; an ack
+   for another replica's page, an invalidated page or not the oldest issued
+   page is refused.
+5. **Revocation.** Each cause in D8 stops the next call; N locks on the first
+   `401`/`403`, learns `revoked` from `status`, and destroys its files and
+   keys; a revoked replica id never works again. Done when a revoked node
+   stops receiving within one sync interval.
+6. **Lock and lease.** With the agent token revoked at the adapter, N locks,
+   `status` says `active`, N stays locked and serves nothing; with no hub
+   reachable for longer than the lease, N refuses to open.
+7. **Delete and forget.** A soft-deleted note leaves every replica and returns
+   on restore, with no tombstone text on any replica. A forget: reaches every
+   replica in exposure, including one whose ack and feed rows were pruned;
+   reaches none outside exposure; leaves no text in the replica file, WAL, FTS
+   segments, staged generation or outbox (scanned page by page with the key);
+   leaves no hub version rows; makes every path answer `not_found`; a pending
+   edit naming it gets `purge`; an id never names a new note.
+8. **Scope and hidden-only invisibility.** Narrowing, widening, a team removal
+   and a hidden successor behave as in D6 and D3. **Differential:** after
+   quiescence each replica holds exactly the ids `memory_list` returns its
+   principal, and each export equals the normalized `memory_get` output
+   (counters, linked titles, posterior and raw revision removed, hidden links
+   removed). Inserting, editing, superseding, contradicting, linking and
+   forgetting hidden notes (B's, another owner's `private`, another team's
+   `team`, notes sharing terms and entities) changes no page, entry, page
+   count, view revision, empty-answer byte and no long-poll return time
+   bucket that any replica observes.
+9. **Cross organization.** `cloud-2` never receives an A note; a B id in a push
+   from N is `not_found`, identical to a missing id; A's replica id or
+   credential with B's token is refused without revealing the replica.
+10. **Second hub isolation.** H2's own search and packs return none of the
+    replica notes, and its replicas contain none of H2's own notes.
+11. **Restore.** H1 restored from a backup taken (a) before a replica
+    revocation, (b) before a forget, (c) before a committed push whose reply
+    was lost, and (d) after that push: H1 starts fenced; every sync call is
+    `sync_fenced`; reconcile revokes every replica and re-forgets the note;
+    re-opened replicas resync; the forgotten text appears nowhere; the
+    uncertain push is applied exactly once in (c) and found as already applied
+    in (d); a raw database copy without `ua restore` is fenced too.
+12. **Clock.** N two days ahead and behind changes no stored timestamp, order
+    or conflict outcome; a suspend counts toward expiry and the lease; after a
+    simulated reboot with the wall clock set back, an expired note stays
+    expired and injection is fail-closed until a pull.
+13. **Encryption and packs.** No title or content appears in replica bytes; a
+    wrong key fails to open; no key refuses enablement with `DEGRADED`; the
+    keystore entry is non-synchronizable; `ua backup` contains no replica or
+    key file. `context_pack` on N equals H1's pack for `laptop-1` under
+    equivalent inputs (D12); with `team_agents` missing or `stale`, injection
+    falls back to verified-human-owned notes; an offline session read sees only
+    its task's notes and stops at the credential's expiry.
+14. **Limits, framing and snapshots.** A pull loop is held to its long-poll
+    budget; an oversized push is refused before anything applies; a 1 MiB note
+    arrives framed and is applied only when complete; a 9 MiB note arrives as a
+    stub; a snapshot interrupted twice, and one voided by an authority change,
+    never serves a partial generation; a snapshot over the size cap fails as a
+    whole and keeps the old generation and the outbox; writes during a snapshot
+    are present after catch-up.
+15. **Convergence.** For random interleavings of writes on all three
+    participants, partitions, authority changes and the faults above (a
+    property test with a recorded seed), after a fault-free quiescent sync
+    every replica equals H1's export for its principal, and every write is
+    applied, recorded as a conflict, or refused with a recorded outcome.
+16. **Retry after authority change.** A page carrying a `team` note is issued,
+    its answer dropped; `laptop-1` is removed from the team; the retry carries
+    no text of that note and a remove for it; the same for a tier downgrade
+    from `all` to `org` and for a snapshot page.
+17. **Long-poll and empty answers.** With only hidden changes occurring, a
+    pull waits to its deadline and returns the same bytes as with no change.
+18. **Admission.** With the policy file denying `memory_save` to `laptop-1`, a
+    pushed save is refused like the tool; with `memory_save` in
+    `approval_tools`, it returns `approval_required` and applies only after
+    approval; a rate-limited push stops the batch without advancing the
+    sequence; every applied operation has a `tool_calls` row under its tool.
 
 ## Slice plan
 
-Each slice is one PR. Code starts only after this document's two reviews.
+Each slice is one PR. Code starts only after this revision's two reviews.
 
 | Slice | What | Depends on |
 |---|---|---|
 | S0 | This document, two independent reviews | none |
-| S1 | `memory.sync.v1` feed table and triggers, `meta.hub_id`, `feed_id` (rotated by `ua restore`), feed retention in the maintenance pass. No tool. | organization keys on `memory` (`org_id`) |
-| S2 | The principal **projection** in `MemoryRepo` (`project_for`, `view_revision`), with a test that it equals `memory_get`'s output for the same principal on every corpus note | scoped recall, `memory.scope.v1` |
-| S3 | Replica registry (`memory_sync_replicas`), `memory_sync_open` with its approval, the organization setting `memory_replicas`, `memory_sync_enabled`, ledger events, revocation hooks on every path of T1, `coordination_manage memory_replica_revoke` | S1, the stable node id |
-| S4 | `memory_sync_pull` and `memory_sync_ack`: cursor checks, pages, shipped set, authority epoch and its triggers on the tables that exist, full resync snapshot | S1, S2, S3 |
-| S5 | `memory_sync_push`: operation idempotency and floor, provisional id binding, compare-and-set through the `memory_save` path, the D3 conflict record | S2, S3 |
-| S6 | The replica store on the node: encrypted file (`replica-encryption` feature), key wrapping and keystore, unlock lease, destroy, the memory schema parts plus replica metadata, replica clock | none on the hub; built in parallel with S4 and S5 |
-| S7 | The node sync loop: heartbeat hint, pull, apply, ack, outbox push, failed-operation list, resync swap, revoke handling; `ua node memory status` | S4, S5, S6 |
-| S8 | `memory_forget` on the hub, the forget feed entries, replica purge with secure delete | S1 and the memory lane's review; replica half after S7 |
-| S9 | Local read surface on the node: `memory_search`, `memory_get`, `memory_list` and `context_pack` over the replica, staleness markers, session-grant narrowing | S7, `context_pack` (`memory.md` §6) |
-| S10 | `sync_conflict` entries in the contradiction workbench | S5, the workbench (`memory.md` §4) |
-| S11 | The two-hubs-one-node harness with the fault layer. Its skeleton lands with S4; each later slice adds its acceptance cases; the full matrix and the convergence property land last | grows with S4-S10 |
+| S1 | `memory.sync.v1`: feed (memory.v1 and `org_id` columns only), `memory_sync_authz`, `memory_sync_forgotten`, `meta.hub_id`, retention. No tool. | `organization.v1` on `memory` |
+| S2 | Restore fence: `meta.recovery_generation`, `meta.sync_fenced`, the out-of-database generation file, `ua restore` integration, `ua serve` detection, `ua memory sync reconcile` (revocation half; erasure half lands in S9) | S1 |
+| S3 | Memory lane: transaction-aware write path (`ua_memory::tx`), compare-and-set for delete, restore and feedback, scoped refusals that name no hidden note | scoped recall (`memory.scope.v1`) |
+| S4 | Memory lane: the export contract (`export::view`, `view_revision`) and its normalized differential test against `memory_get` | `memory.scope.v1`; graph edges after `memory.links.v1` |
+| S5 | `memory.sync.scope.v1`, `memory.sync.links.v1`, `memory.sync.feedback.v1`, `memory.sync.authz.v1`: every epoch and feed trigger | S1, and each part after its watched tables (`memory.scope.v1`, `memory.links.v1`, `memory.episodes.v1`, `organization.v3`, lifecycle) |
+| S6 | `memory.sync.replicas.v1`, `memory_sync_open` with approval and replica credential, `memory_sync_status`, the organization setting and hub setting, revocation hooks for every cause in D8, `coordination_manage memory_replica_revoke`, parent fences | S1, S2, the stable node id |
+| S7 | `memory_sync_pull` and `memory_sync_ack`: pages, exposure, acked state, invalidation, expiry removal, counter refresh, framing, snapshots with catch-up, long-poll rule | S4, **all of** S5, S6 |
+| S8 | `Registry::admit_for_sync` and `memory_sync_push`: contiguous sequence, receipts by device and principal, payload binding, dependent bases, D4 conflict notes, reconcile mode | S3, S4, S6 |
+| S9 | `memory_forget` (memory lane): hard delete, version scrub, terminal ids on every path, erasure journal, reconcile's erasure half, `purge` on push | S1, S2, S3 |
+| S10 | Rust node mode skeleton in `ua-cli`: registration, heartbeat, keystore access, feature negotiation (no memory) | the stable node id |
+| S11 | Replica store: SQLCipher generations, key wrapping, non-synchronizable keystore entries, unlock lease, destroy, replica schema without version capture, replica clock; a workspace test that the SQLite feature selection does not change the hub's own database format | S10 |
+| S12 | Node sync loop: outbox entry points (the node-local `memory_save` and friends write the outbox), pull, apply, ack, push, reconcile, lock and status handling, forget purge, generation swap | S7, S8, S9, S11 |
+| S13 | Node-local reads: `memory_search`, `memory_get`, `memory_list`, `context_pack` over the replica with principal context, fail-closed injection, offline session narrowing | S12, `context_pack` (`memory.md` §6) |
+| S14 | Workbench: `sync_conflict` entries and the atomic `keep` resolution | S8, the workbench (`memory.md` §4) |
+| S15 | The two-hubs-one-node harness and fault layer: skeleton with S7, cases added by each later slice, full matrix and convergence property last | grows with S7-S14 |
 
-S1 and S6 can start as soon as their own dependencies land; everything that
-ships notes off the hub (S4, S7) stays behind `memory_sync_enabled = false`
-and the organization setting until S3's revocation hooks are in.
+Nothing that sends notes off the hub (S7, S12) is reachable before S6's
+revocation hooks and S2's fence are in, and it stays behind
+`memory_sync_enabled = false` and `memory_replicas = off`.
 
 ## Open questions
 
 Each has a recommended answer; the reviewers confirm or change it.
 
-1. **Which tiers may leave the hub by default?** Recommended: `off` for every
-   organization, including `'default'`, with `org` and `all` as explicit
-   owner choices (D10). Copying private notes onto laptops is the larger risk
-   and should never be the result of an upgrade.
-2. **A second hub hosting many principals: one replica each, or one shared?**
-   Recommended: one per principal. A shared replica would hold the union of
-   several principals' views and rely on the second hub to separate them,
-   which moves the fence off the home hub. The cost is duplicated
-   `org`-visible notes, acceptable at this scale; deduplicating storage
-   below the replica boundary can come later without changing the protocol.
-3. **Which node clients get replicas?** Recommended: only the Rust `ua`
-   binary in node mode in this design. A node client without
-   `memory_sync_v1` in `node_features` keeps working online and gets no
-   replica.
-4. **Where does `memory_forget` live?** Recommended: in the memory family,
-   specified by D6, landing as slice S8 with the memory lane's review, since
-   it is a memory-domain write that applies with or without sync.
-5. **Ship the hub's vectors?** Recommended: yes, opt-in, when the node
-   advertises the same vector identity; the node checks each vector's
-   `content_sha` against the shipped text and treats a mismatch as missing.
-   Vectors carry the same visibility as the text they came from, so they add
-   no new exposure; they save the node a model and its download.
-6. **Hub identity.** Recommended: `meta.hub_id`, a UUIDv7 minted at store
-   creation, never rewritten, carried through `ua backup` and `ua restore`,
-   while `feed_id` rotates on restore. If the identity design (the stable
-   node id work) introduces a hub id, use that one instead.
-7. **May a replica narrow what it holds** (tags, recency), for small devices?
-   Recommended: not in the first version. Ship the full visible set under the
-   size cap; add narrowing later as a request field that can only remove
-   candidates, with the statistics caveat that local ranking then differs
-   from the hub's.
-8. **Offline access and recall counters.** Recommended: not synced in the
-   first version. They are not part of the revision, they would add a write
-   per read, and `recall_maintenance`'s "never recalled" signal tolerates the
-   gap. Revisit if the maintenance pass shows offline-heavy agents being
-   mis-pruned.
-9. **Automatic supersession on conflict, or both current until reviewed?**
-   Recommended: automatic supersession in arrival order plus a workbench
-   entry (D3). It gives the charter's supersession record, keeps default
-   search to one current note, and the review can flip it with one restore.
-10. **Encryption library.** Recommended: rusqlite's bundled SQLCipher build
-    with vendored crypto behind the `replica-encryption` feature, with the
-    binary-size budget measured before it is set, as for the embeddings
-    feature (`memory.md` §2). If the build cost on some targets is too high,
-    the alternative is a SQLite build with a multiple-ciphers extension; the
-    file format choice is then recorded in this document.
+1. **Default tiers.** `off` for every organization, including `'default'`.
+2. **A second hub with many principals.** One replica per principal; a shared
+   replica would move the fence off the home hub.
+3. **Node clients.** Only the Rust `ua` binary in node mode (S10). Its
+   prerequisites are that mode, SQLCipher with per-generation keys, the
+   workspace feature test of S11, and destruction that covers keys (keystore
+   entries non-synchronizable, key files excluded from backups). A node
+   without `memory_sync_v1` keeps working online.
+4. **`memory_forget`** lives in the memory family (S9) with the memory lane's
+   review.
+5. **Vectors are not shipped in v1.** Revisit with measurements of offline
+   recall on lexical-only replicas.
+6. **Hub identity.** `meta.hub_id`, minted once, carried through backup and
+   restore; restores are told apart by `recovery_generation` and the fence
+   (D9). If the identity work introduces a hub id, use it.
+7. **Replica narrowing** (tags, recency) is not in v1; an over-cap snapshot
+   fails as a whole and keeps the outbox.
+8. **Offline access and recall counters stay local in v1.** The maintenance
+   pass does not tolerate the gap: `memory_prune_candidates` selects
+   `stale_unrecalled` notes on `recalled_count == 0` (`maintenance.rs`), so a
+   note recalled only offline can be proposed for pruning. The proposal is
+   report-only and deletes nothing, so the harm is a wrong candidate, not lost
+   data; a later slice may push recall counts as a bounded, debounced
+   operation if this shows up in practice.
+9. **Automatic supersession on conflict**, with D4's head rule, atomic `keep`
+   resolution and the base check on metadata-changing appends.
+10. **Encryption library.** rusqlite's bundled SQLCipher with vendored crypto.
+    Cargo unifies features across the workspace, so enabling it for the node
+    changes the SQLite library of every binary that links `ua-store`; S11's
+    test proves a keyless SQLCipher build reads and writes the hub's plain
+    database unchanged, and the binary-size budget is measured before it is
+    set. If that fails, the alternative is a separate node binary.
+
+## Review response (round 1)
+
+The first independent review (at `baca7c3e`) returned NOT READY with nine
+blockers and three should-fix items. Every cited code fact was checked at
+that head; the line numbers are off by a few lines in two places
+(`save.rs` supersede refusal, `lifecycle.rs` restore) but the behaviour is as
+described.
+
+| Finding | Where it changed |
+|---|---|
+| B1 authorization between page attempts | D6 (pages, exposure, ack rules, invalidation, rebuild on retry), D8 (snapshot voiding); acceptance 3, 4, 16; T4 |
+| B2 cursors and heartbeat leak | D6 (server-side positions, opaque page ids, no heartbeat hint, long-poll rule, identical empty answers); acceptance 8, 17; T6 |
+| B3 projection vs compare-and-set | D3 (export contract, view revision as the edit token, hidden-only change rules); acceptance 8 compares normalized exports |
+| B4 admission | D7 (`admit_for_sync`, order of checks, scoped receipt replay), D4 (refusal without hidden ids); acceptance 18; T7, T8 |
+| B5 device identity | D8 (replica credential, revalidation points, lock and `status`); acceptance 5, 6; T1 |
+| B6 shared transaction | D7 (`ua_memory::tx`, one transaction per operation, payload binding, dependent bases), D5 (contiguous sequence, no sorting) |
+| B7 conflict chain | D4 (visible head, conflict note fields, hidden successor, atomic `keep`, append base check); acceptance 2 |
+| B8 restore | D9 (generation, fence, reconcile, erasure journal, receipts by device); acceptance 11; T9 |
+| B9 forget | D10 (hard delete, version scrub, terminal ids, exposure delivery, push `purge`, replica purge); D11 (no version capture on replicas); acceptance 7; T10 |
+| Snapshots, expiry, oversized notes, lease | D8 (snapshot watermarks, framing, stubs), D6 (expiry removal, linked-export invalidation through the epoch), D5 (suspend-aware clock); acceptance 12, 14 |
+| `context_pack` parity | D12 (principal context, parity for equivalent inputs, fail-closed injection, offline session rules), D3 (ranking inputs and graph edges exported); acceptance 13 |
+| Schema dependencies | Schema (parts split by dependency, parent fences), Slice plan (re-split; S2 restore fence and S9 forget reconciliation added; S10 Rust node mode; S12 outbox entry points) |
+| Q5 | Deferred in v1 |
+| Q8 | The tolerance claim is removed and the prune-candidate effect stated |
+| Q3, Q10 | Prerequisites added, including the workspace feature-unification test |
+
+**One partial disagreement: the lease after a reboot.** The review asks for
+online validation after a reboot. Requiring it for every read would break the
+charter's "survives offline periods" for any laptop restarted while offline.
+This revision keeps explicit reads available after a reboot, with the clock
+clamped to the persisted high-water mark so it cannot move backwards, and
+requires online validation only for automatic injection (D5, D12). The lease
+still counts across the reboot, so an abandoned device stops serving at the
+same deadline. If the reviewers prefer the stricter rule, it is one
+configuration flag (`memory_sync_reboot_requires_pull`, default `false`).
