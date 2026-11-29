@@ -6907,7 +6907,10 @@ fn an_honest_export_across_a_second_boundary_uses_the_revised_events_time() {
         export_signed(&db, cp, &dir, &sk);
         let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
         let late = arts.iter().find(|a| a.revision_id == 5).expect("the late revision is exported");
-        assert_eq!(late.recorded_at, "2026-11-20T00:10:00Z", "{name}: the entry carries the row's time");
+        assert_eq!(
+            late.recorded_at, "2026-11-20T00:10:00Z",
+            "{name}: the entry does not carry its revised event's time"
+        );
         let v = verify_bundle_dir(&dir, &trust).unwrap();
         assert!(v.ok, "{name}: an honest export across a second boundary is refused: {v:?}");
     }
@@ -7414,5 +7417,65 @@ fn r9_5_default_org_bundle_unlists_a_pre_hash_policy_and_verifies() {
         v.separation_of_duties.basis.contains("policy in force not bound"),
         "{}",
         v.separation_of_duties.basis
+    );
+}
+
+/// N-1 (fix-verification at 9fc4b00): an artifact citing no policy is proven
+/// only in a bundle complete from genesis. A hub whose ledger starts with an
+/// unhashed legacy row, holding one revised artifact and no policy: the
+/// artifacts claim is hub-asserted, never verified.
+#[test]
+fn an_artifact_citing_no_policy_is_hub_asserted_after_a_legacy_prefix() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let sha = "c".repeat(64);
+    let cp = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO event_log (ulid, channel, payload, originator, created_at, org_id, hash_v) \
+                 VALUES ('01LEGN1000000000000000001', 'agent.task.created', '{\"task_id\":1}', 'operator', \
+                 '2026-10-01T00:00:00Z', 'default', 1)",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute("INSERT INTO tasks (id, org_id, title, created_at) VALUES (7, 'default', 't', '2026-11-20T00:02:00Z')", [])?;
+            tx.execute(
+                "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+                 VALUES (3, 'default', 7, 'file', 'd', 'builder-1', '2026-11-20T00:03:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+                 VALUES (3, 'default', 3, 1, ?1, 'builder-1', '2026-11-20T00:03:00Z')",
+                [&sha],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.deliverable.revised",
+                    json!({ "org_id": "default", "task_id": 7, "deliverable_id": 3, "kind": "file",
+                            "revision_id": 3, "rev_no": 1, "identity": sha }),
+                )
+                .by("builder-1"),
+            )?;
+            write_hub_cp_at_head(tx, "cp-n1", &sk, FIXTURE_KEY_ID)
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    export_signed(&db, &cp, &dir, &sk);
+    let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+    assert_eq!(arts.iter().map(|a| a.policy_revision).collect::<Vec<_>>(), vec![None]);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.unhashed_legacy_prefix.count, 1);
+    assert_eq!(v.artifacts.status, ClaimStatus::HubAsserted, "{v:?}");
+    assert!(
+        v.artifacts.basis.contains("policy citation(s) the bundle cannot prove"),
+        "{}",
+        v.artifacts.basis
     );
 }

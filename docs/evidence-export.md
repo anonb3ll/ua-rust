@@ -584,7 +584,20 @@ unsupported version). A refusal is never downgraded to a warning.
    same bundle. The
    `artifacts` claim is `verified` when every entry is bound to a hash-verified
    `agent.deliverable.revised` event (revision, sha256, size, and in `hub`
-   bundles the deliverable and task ids) and `hub-asserted` otherwise. In a
+   bundles the deliverable and task ids) and `hub-asserted` otherwise. It is
+   also `hub-asserted`, with the count in its basis, when a released entry
+   carries no run link (a dispatch run is not visible in the bundle), or when
+   an artifact's policy citation cannot be proven: a citation is proven only
+   when its revision is bound to a config event in the bundle with no stub
+   between that event and the artifact's revised event, and "no policy" only
+   in a `hub` bundle complete from genesis. A released entry with no run link
+   is refused when its receipt names a run (defence in depth; on real data a
+   release receipt names none). An authorize or tamper row names its
+   revision's sha256: an entry with other bytes for that `revision_id` is
+   refused (`release_not_bound`). A `hub` bundle complete from genesis that
+   lists a policy revision with no config event is refused
+   (`policy_revision_unbound`); `org` bundles never apply this rule, since
+   they cannot see an unhashed legacy prefix. In a
    non-default organization's `org` bundle it is `unverified`, "not covered":
    that organization's deliverable rows sit in the default ledger, so the
    bundle cannot show which artifacts exist, and an empty index is never
