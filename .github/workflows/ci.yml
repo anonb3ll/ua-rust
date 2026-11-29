@@ -59,6 +59,17 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy -p ua-memory -p ua-tools -p ua-cli --all-targets --features embeddings -- -D warnings
+      # #2836: the recorded fixture floor is a lexical-build number, so a
+      # hybrid path can sit under it unnoticed. Fetch the pinned model (its
+      # per-file SHA-256 is verified) and run the floor with the embedder on.
+      # The model is ~130 MB, so cache it; a poisoned cache fails the fetch's
+      # own verification rather than the floor.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ua-rust/models
+          key: ua-embed-models-${{ runner.os }}-${{ hashFiles('crates/ua-memory/src/models.rs') }}
+      - run: cargo run -p ua-cli --features embeddings -- memory models fetch --model BAAI/bge-small-en-v1.5
+      - run: cargo test -p ua-memory --features embeddings --test bench fixture_floor_holds_with_the_embedder_on -- --nocapture
       - run: cargo test -p ua-memory --features embeddings
       - run: cargo test -p ua-tools --features embeddings --test memory --test memory_chunks --test memory_embedder --test memory_embedder_no_proxy --test observability
       - run: cargo build -p ua-cli --release --features embeddings

@@ -23,6 +23,43 @@ async fn fixture_bench_is_deterministic_and_meets_its_floor() {
     assert_eq!(a["floor"]["ok"], serde_json::json!(true), "{a}");
 }
 
+/// #2836: the recorded floor is measured on the default build, which has no
+/// embedder, so a hybrid retrieval path that sits under it stays green. This
+/// leg runs the same fixture with the embedder on and refuses to pass unless
+/// retrieval really was hybrid: a run that fell back to lexical is a failure
+/// here, never a satisfied floor. It reads the model `ua memory models fetch`
+/// put in the hub home and never downloads anything itself.
+#[cfg(feature = "embeddings")]
+#[tokio::test]
+async fn fixture_floor_holds_with_the_embedder_on() {
+    let home = std::env::var_os("UA_HOME").map(std::path::PathBuf::from).unwrap_or_else(|| {
+        std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into())).join(".ua-rust")
+    });
+    let mut opts = Options::fixture();
+    opts.embed = Some(EmbedOptions {
+        home,
+        model: ua_memory::models::BGE_SMALL_EN_V15.canonical_id.into(),
+        no_chunks: false,
+    });
+    let report = ua_memory::bench::run(opts).await.expect("hybrid fixture bench");
+    assert_eq!(report["build"]["embeddings"], serde_json::json!(true), "{report}");
+    assert_eq!(
+        report["retrieval"]["mode"],
+        serde_json::json!("hybrid"),
+        "the hybrid floor must not pass on the lexical fallback: {report}"
+    );
+    assert_eq!(report["floor"]["ok"], serde_json::json!(true), "{report}");
+    // The two numbers that moved when the exact-term guard was dropped: the
+    // exact-term class read 0.0 instead of 1.0, and unrelated notes started
+    // sharing a top-5 with the query's own (#2835).
+    let exact = report["classes"]
+        .as_array()
+        .and_then(|classes| classes.iter().find(|c| c["class"] == serde_json::json!("exact-term")))
+        .expect("exact-term class in the fixture report");
+    assert_eq!(exact["recall_at_5"], serde_json::json!(1.0), "{report}");
+    assert_eq!(report["must_not_share"].as_f64(), Some(0.0), "{report}");
+}
+
 #[tokio::test]
 async fn longmemeval_absent_file_names_the_pin_and_the_command() {
     let err = ua_memory::bench::run(Options {
