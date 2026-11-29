@@ -229,8 +229,35 @@ fn the_rehearsal_copy_is_marked_private_revoked_and_its_source_is_not() {
     assert_eq!(report["database"], canonical.display().to_string());
     assert!(Path::new(report["home"].as_str().unwrap()).is_absolute());
     // Sessions and OAuth grants are revoked; agent tokens are called live.
-    for table in ["ui_sessions", "login_links", "oauth_grants", "oauth_tokens", "session_credentials"] {
+    let revoked = [
+        "ui_sessions",
+        "login_links",
+        "oauth_grants",
+        "oauth_tokens",
+        "oauth_codes",
+        "oauth_requests",
+        "session_credentials",
+    ];
+    for table in revoked {
         assert_eq!(report["revoked_sessions"][table], 1, "{table}: {report:#}");
+    }
+    // And in the copy itself: no live row is left in any of them.
+    {
+        let conn = rusqlite::Connection::open_with_flags(
+            rdir.join("ua.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let live = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(live("SELECT COUNT(*) FROM ui_sessions WHERE revoked_at IS NULL"), 0);
+        assert_eq!(live("SELECT COUNT(*) FROM login_links WHERE used_at IS NULL"), 0);
+        assert_eq!(live("SELECT COUNT(*) FROM oauth_grants WHERE revoked_at IS NULL"), 0);
+        assert_eq!(live("SELECT COUNT(*) FROM oauth_tokens WHERE status != 'revoked'"), 0);
+        assert_eq!(live("SELECT COUNT(*) FROM oauth_codes WHERE used_at IS NULL"), 0);
+        assert_eq!(live("SELECT COUNT(*) FROM oauth_requests"), 0);
+        assert_eq!(live("SELECT COUNT(*) FROM session_credentials WHERE revoked_at IS NULL"), 0);
+        // Agent tokens are kept, and the report calls them live.
+        assert_eq!(live("SELECT COUNT(*) FROM agent_tokens WHERE status = 'active'"), 1);
     }
     assert!(report["warning"].as_str().unwrap().contains("LIVE"), "{report:#}");
     assert!(warning.contains("LIVE"), "{warning}");
@@ -420,6 +447,13 @@ fn import_refuses_a_rehearsal_store() {
 }
 
 #[test]
+fn init_without_an_agent_refuses_a_rehearsal_store() {
+    let (_, rdir) = shared_copy();
+    assert_opener_refuses(&["init", "--home", rdir.to_str().unwrap(), "--no-fetch-model"]);
+    assert!(!rdir.join("config.toml").exists(), "init wrote a config into the rehearsal home");
+}
+
+#[test]
 fn init_with_an_agent_refuses_a_rehearsal_store() {
     let (_, rdir) = shared_copy();
     assert_opener_refuses(&[
@@ -465,6 +499,17 @@ fn doctor_reports_the_marker_and_restore_warns_about_a_rehearsal_backup() {
     // A backup of the serving store does not.
     let out = run(ua(&fresh).args(["restore", "--dry-run", "--from"]).arg(root.path().join("hub.backup.db")));
     assert!(!stderr(&out).contains("rehearsal copy"), "{}", stderr(&out));
+
+    // An unreadable marker warns too (fail closed).
+    let odd = root.path().join("odd-marker.backup.db");
+    std::fs::copy(root.path().join("hub.backup.db"), &odd).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&odd).unwrap();
+        conn.execute("INSERT INTO ledger_meta (key, value) VALUES ('rehearsal', 'yes')", []).unwrap();
+    }
+    let out = run(ua(&fresh).args(["restore", "--dry-run", "--from"]).arg(&odd));
+    let err = stderr(&out);
+    assert!(err.contains("could not read this backup's rehearsal marker"), "{err}");
 }
 
 #[test]
@@ -472,8 +517,15 @@ fn rehearsal_check_refuses_an_unmarked_store_and_passes_on_the_copy() {
     let root = tempfile::tempdir().unwrap();
     let home = legacy_home(root.path());
     let before = digests(&home);
+    let elsewhere = root.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
     for extra in [&[][..], &["--fence-only"][..]] {
+        // The configured hub database is refused outright.
         let out = run(ua(&home).args(["org", "rehearsal-check", "--db"]).arg(&home).args(extra));
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("configured hub database"), "{}", stderr(&out));
+        // Any other unmarked store is refused for its missing marker.
+        let out = run(ua(&elsewhere).args(["org", "rehearsal-check", "--db"]).arg(&home).args(extra));
         assert!(!out.status.success());
         assert!(stderr(&out).contains("no rehearsal marker"), "{}", stderr(&out));
     }
@@ -481,7 +533,7 @@ fn rehearsal_check_refuses_an_unmarked_store_and_passes_on_the_copy() {
 
     let rdir = root.path().join("rehearsal");
     ok_json(rehearsal(&home, root.path(), &rdir));
-    let report = ok_json(run(ua(&rdir).args(["org", "rehearsal-check", "--db"]).arg(&rdir)));
+    let report = ok_json(run(ua(&home).args(["org", "rehearsal-check", "--db"]).arg(&rdir)));
     assert_eq!(report["pass"], true, "{report:#}");
     // The one bypass records that it opened a marked store.
     assert_eq!(report["opened_marked_store"], true, "{report:#}");
@@ -496,7 +548,7 @@ fn rehearsal_check_refuses_an_unmarked_store_and_passes_on_the_copy() {
     // --fence-only with this build: the fence accepts the copy, so the
     // step-5 check (which needs a refusal) fails, and nothing is written.
     let before = digests(&rdir);
-    let out = run(ua(&rdir).args(["org", "rehearsal-check", "--fence-only", "--db"]).arg(&rdir));
+    let out = run(ua(&home).args(["org", "rehearsal-check", "--fence-only", "--db"]).arg(&rdir));
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let fence: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(fence["fence"]["refuses"], false);
@@ -527,7 +579,7 @@ fn the_fence_check_reports_an_unknown_part_that_the_marker_would_mask() {
         stderr(&out)
     );
     // ...so the step-5 check reports the fence itself, from a non-serve open.
-    let report = ok_json(run(ua(&rdir).args(["org", "rehearsal-check", "--fence-only", "--db"]).arg(&rdir)));
+    let report = ok_json(run(ua(&home).args(["org", "rehearsal-check", "--fence-only", "--db"]).arg(&rdir)));
     assert_eq!(report["pass"], true, "{report:#}");
     assert_eq!(report["fence"]["unknown_parts"], serde_json::json!(["future.v9"]));
 }

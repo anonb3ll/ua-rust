@@ -423,9 +423,9 @@ code; `rehearsal-check` applies schema parts):
   (no principal) and `ambiguous` (several case variants). Also pre-migration
   forget-and-reuse candidates (a `forgotten` lifecycle event followed by a
   later row under the same label). Prints counts only; `--names` adds the
-  names, for the terminal only. **Budget at I4:** `no_membership_yet` may
-  remain; a collision, a non-conforming name, a `dangling` or an `ambiguous`
-  reference stops the run.
+  names, for the terminal only. **Budget at I4:** `no_membership_yet` and
+  `forget_reuse` may remain; a collision, a non-conforming name, a `dangling`
+  or an `ambiguous` reference stops the run.
 - `ua org rehearsal-create --from <backup> --to <dir>`: restores a backup
   into a fresh private home with sessions and OAuth grants revoked and sets
   the marker (`ledger_meta` key `rehearsal = 1`, open question 13); refuses
@@ -711,8 +711,10 @@ same answer as a missing session.
    makes the copy unservable; the command refuses a served target.
 3. **Preflight.** `ua org identity-preflight --db <dir>`. A collision, a
    non-conforming name, or a `dangling` or `ambiguous` reference is resolved by
-   the operator on the source store and the run restarts at step 1; only
-   `no_membership_yet` may remain. Nothing is auto-repaired.
+   the operator on the source store and the run restarts at step 1. Only
+   `no_membership_yet` references and `forget_reuse` candidates (which I6's
+   backfill records with an unknown start) may remain. Nothing is
+   auto-repaired.
 4. **Migrate.** The candidate build at head `H` runs
    `ua org rehearsal-check --db <dir>`, which applies the pending parts and
    asserts: every principal has an id; an id column is `NULL` only where
@@ -735,7 +737,21 @@ same answer as a missing session.
 7. **Matrix.** `rehearsal-check --matrix` adds organization B (permitted only
    on a marked store) and runs, through `Registry::call`, every §10 row built
    at `H`, on top of the populated data. A row not built at `H` is reported
-   `not-built`, never `pass`.
+   `not-built`, never `pass`. It is the second use of the one audited bypass of
+   the marker refusal, so the slice that builds it is reviewed against these
+   bounds:
+   - it runs with a configuration that carries no environment secrets: no
+     `UA_MANAGED_SECRET_KEY`, and no provider, Zulip or GitHub credentials
+     (§10 rows 6 and 16 reach the secret and webhook paths);
+   - outbound network is denied;
+   - the calls are a fixed list defined in code, never calls the operator
+     supplies;
+   - it never mints an agent token or a login link.
+
+   The hub it calls through comes from a named, audited constructor added
+   with it. `Hub::new(cfg, db)` is public and does not check the marker, so
+   `Hub::new(cfg, open_db(..))` would bypass the refusal silently; the matrix
+   must not be built that way.
 8. **Evidence.** A counts-only report (no names, labels, paths or row
    contents) naming `H`, `B0`, every part's name and checksum, durations,
    counts and each check's result, attached to the hub card as evidence, so

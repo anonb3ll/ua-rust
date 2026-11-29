@@ -306,6 +306,8 @@ fn fill(conn: &Connection, built: &mut Built) -> anyhow::Result<()> {
     )?;
     put("oauth_grants", &[("family_id", t("fam-1")), ("subject", t(AGENT)), ("approved_by", t("operator"))])?;
     put("oauth_codes", &[("code_hash", t("code-1")), ("family_id", t("fam-1")), ("subject", t(AGENT))])?;
+    // A pending authorization request (no label; the copy deletes it).
+    put("oauth_requests", &[("id_hash", t("req-1")), ("params", t("{}"))])?;
     put(
         "oauth_tokens",
         &[

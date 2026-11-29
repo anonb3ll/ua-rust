@@ -101,8 +101,18 @@ pub fn run(args: OrgArgs, explicit_config: Option<&Path>) -> anyhow::Result<Exit
             rehearsal_create(&cfg, &expand_tilde(&from), &expand_tilde(&to), expected_sha256)?;
             Ok(ExitCode::SUCCESS)
         }
-        OrgCmd::RehearsalCheck { db, fence_only: false } => rehearsal_check(&db_file(&db)),
-        OrgCmd::RehearsalCheck { db, fence_only: true } => fence_check(&db_file(&db)),
+        OrgCmd::RehearsalCheck { db, fence_only } => {
+            let db = db_file(&db);
+            let cfg = crate::load_config(explicit_config)?;
+            if canonical_db_path(&db)? == canonical_db_path(&cfg.db_path())? {
+                bail!(
+                    "rehearsal-check refuses {}: it is the configured hub database. It runs only on a copy made \
+                     by `ua org rehearsal-create`",
+                    db.display()
+                );
+            }
+            if fence_only { fence_check(&db) } else { rehearsal_check(&db) }
+        }
     }
 }
 

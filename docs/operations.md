@@ -414,9 +414,15 @@ command.
 **The copy is a backup, not a sandbox.** Give it the same handling and lifetime
 as a backup. **Its agent tokens work against the real hub**: a token read from
 the copy authenticates against the serving hub. **Destroy the copy after the
-rehearsal** (`rm -r` the rehearsal home). Its sessions, login links, OAuth
-grants and node session credentials are revoked when it is made; agent tokens
-are not, so that the rehearsal sees the store as it is.
+rehearsal** (`rm -r` the rehearsal home). Its UI sessions, login links, OAuth
+grants, tokens, codes and requests, and node session credentials are revoked
+when it is made. Kept as they are, so the rehearsal sees the store as it is:
+
+- agent tokens (live against the real hub);
+- `ui_keys`, which can decrypt a captured real-hub cookie but cannot forge a
+  session, since session ids are stored hashed;
+- `passkeys` (public keys) and `webauthn_states` (they expire);
+- sealed `managed_secrets`.
 
 ```sh
 # 1. Freeze: a verified backup of the serving store (safe while serving).
@@ -448,7 +454,8 @@ store, read-only and before it applies any schema part:
 - `ua serve`, even with `--allow-newer-schema`;
 - `ua mcp`, `ua call` and `ua tools`;
 - `ua token issue` and `ua token revoke`, and `ua login-link`;
-- `ua init --agent`, `ua evidence` and `ua import python-hub`.
+- `ua init` (with or without `--agent`), `ua evidence` and
+  `ua import python-hub`.
 
 Only these read a marked store:
 
@@ -495,7 +502,7 @@ reports:
 | `ready` | `true` when there are no collisions, non-conforming names, `dangling` or `ambiguous` references. |
 
 **Proceed or stop at I4.** `no_membership_yet` may remain, and so may
-`forget_reuse` (reported for a later slice). A collision, a non-conforming
+`forget_reuse` (I6's backfill records those labels with an unknown start). A collision, a non-conforming
 name, a `dangling` reference or an `ambiguous` reference stops the run. Fix it
 on the source store, then restart from step 1. Nothing is repaired
 automatically.
@@ -504,7 +511,9 @@ Without `--names` the report holds counts only, so it can go into evidence.
 With `--names` it lists the values behind each count, for the terminal only.
 
 **`rehearsal-check`** refuses a store without the marker, because it migrates
-the store it checks. It holds the copy's lock exclusively, applies this build's
+the store it checks, and refuses the configured hub database outright. Run
+it, like every `ua org` command, with the hub's own configuration (`UA_HOME`
+or `--config` of the serving hub), never with `UA_HOME` pointed at the copy. It holds the copy's lock exclusively, applies this build's
 pending schema parts, then checks that:
 
 - per-table row counts are unchanged (schema bookkeeping and the ledger
