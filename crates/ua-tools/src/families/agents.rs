@@ -31,6 +31,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use ua_core::names::{self, NameKind};
 use ua_core::time::{format_ts, parse_ts};
 use ua_core::{ActorKind, Caller, UaError, UaResult};
 use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
@@ -299,7 +300,9 @@ pub(crate) fn foreign_label(c: &Connection, reserved: &Reserved, org: &str, labe
 }
 
 /// Refuse `label` when another organization's agent holds it, or when it is
-/// a configuration-reserved label and `org` is not the default organization.
+/// a configuration-reserved label and `org` is not the default organization,
+/// or when it is held nowhere yet and so would be a new name outside the §3
+/// charset ([`new_label`]).
 /// While the policy file cannot be read ([`Reserved::policy_unreadable`]),
 /// the reserved set may be missing labels, so outside the default
 /// organization a label `org` does not already hold is refused
@@ -311,7 +314,8 @@ pub(crate) fn require_label_free(
     org: &str,
     label: &str,
 ) -> UaResult<()> {
-    if foreign_label(c, reserved, org, label)? {
+    let held = label_org(c, reserved, label)?;
+    if held.as_deref().is_some_and(|o| o != org) {
         return Err(label_taken(label));
     }
     if reserved.policy_unreadable()
@@ -326,6 +330,31 @@ pub(crate) fn require_label_free(
                  is fixed. Nothing was changed"
             ),
         ));
+    }
+    if held.is_none() {
+        new_label(label)?;
+    }
+    Ok(())
+}
+
+/// Refuse `label` as a **new** agent label unless it meets the §3 charset
+/// (`invalid_label`, `ua_core::names::clean_name`). Only a label held
+/// nowhere is new: a label an agent row, a lifecycle row or an active
+/// managed token holds in any organization, or that hub configuration
+/// names, is stored already and keeps its shape (`docs/identity-migration.md`,
+/// open question 1). Every path that creates an agent label reaches this
+/// through [`require_label_free`] or [`require_new_label_clean`]; the
+/// refusal is the same on each.
+fn new_label(label: &str) -> UaResult<()> {
+    names::clean_name(NameKind::Agent, "label", label).map(drop)
+}
+
+/// [`new_label`]'s check for a writer that does not call
+/// [`require_label_free`] (the hub host's `ua` token issue, a lifecycle row
+/// for a label that never registered).
+pub fn require_new_label_clean(c: &Connection, reserved: &Reserved, label: &str) -> UaResult<()> {
+    if label_org(c, reserved, label)?.is_none() {
+        new_label(label)?;
     }
     Ok(())
 }
@@ -367,7 +396,6 @@ pub const STATUS_THRESHOLDS: (i64, i64, i64) = (120, 900, 86_400);
 const OPEN_STATUSES: [&str; 3] = ["starting", "running", "waiting"];
 const SESSION_STATUSES: [&str; 6] = ["starting", "running", "waiting", "completed", "failed", "abandoned"];
 const PEER_SESSION_CAP: usize = 10;
-const MAX_LABEL_LEN: usize = 128;
 
 const LIFECYCLE_KINDS: [&str; 8] = [
     "session_start",
@@ -432,22 +460,6 @@ pub(crate) fn verified(caller: &Caller) -> Option<&str> {
 /// Trimmed, non-empty text, else `None`.
 pub(crate) fn clean(value: Option<&str>) -> Option<String> {
     value.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
-}
-
-/// A well-formed agent label: 1-128 letters, digits, `_`, `-`, `.`, `:` or `@`.
-pub(crate) fn validate_label(label: Option<&str>, field: &str) -> UaResult<String> {
-    let name = label.map(str::trim).unwrap_or("");
-    if name.is_empty() {
-        return Err(UaError::invalid(format!("{field} is required")));
-    }
-    let ok = name.len() <= MAX_LABEL_LEN
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '@'));
-    if !ok {
-        return Err(UaError::invalid(format!(
-            "{field} {name:?} is not a valid agent label (1-{MAX_LABEL_LEN} letters, digits, '_', '-', '.', ':' or '@')"
-        )));
-    }
-    Ok(name.to_string())
 }
 
 /// Unix seconds now.
@@ -1068,7 +1080,9 @@ pub struct LifecycleArgs {
 fn acting_label(caller: &Caller, named: Option<&str>, field: &str) -> UaResult<String> {
     match verified(caller) {
         Some(label) => Ok(label.to_string()),
-        None => validate_label(Some(clean(named).as_deref().unwrap_or(&caller.label)), field),
+        None => {
+            names::legacy_name_ok(NameKind::Agent, field, clean(named).as_deref().unwrap_or(&caller.label))
+        }
     }
 }
 

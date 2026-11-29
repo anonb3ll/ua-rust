@@ -1594,3 +1594,128 @@ fn every_insert_into_the_agent_tables_names_its_organization() {
     }
     assert!(seen >= 10, "found only {seen} inserts");
 }
+
+// --- names (gate 1, slice I1) ---------------------------------------------------------------------
+
+/// Labels stored before gate 1 under the old, wider agent-label shape (`.`,
+/// `:`, `@`, a leading digit, up to 128 characters), as SQL is the only way
+/// to make one now. They are not §3 names and still resolve
+/// (`docs/identity-migration.md`, open question 1).
+const LEGACY_LABELS: [&str; 3] = ["agent.v1", "1builder", "builder@host:7"];
+
+fn refusal(r: Result<Value, UaError>) -> String {
+    match r {
+        Err(e) => format!("{} {:?} {e}", e.code(), e.reason_code()),
+        Ok(v) => panic!("accepted: {v}"),
+    }
+}
+
+#[tokio::test]
+async fn a_new_label_outside_the_charset_is_refused_the_same_way_on_every_creation_path() {
+    let h = H::new();
+    let before = h.snapshot();
+    for new in ["agent.v2", "2builder", "builder@host", &"a".repeat(65)] {
+        let local = Caller { kind: ActorKind::System, ..agent("local-cli", DEFAULT_ORG) };
+        let paths = [
+            (agent(new, DEFAULT_ORG), "agent_heartbeat", json!({})),
+            (local.clone(), "agent_heartbeat", json!({ "agent": new })),
+            (agent(new, DEFAULT_ORG), "session_start", json!({ "kind": "interactive" })),
+            (local, "session_start", json!({ "kind": "interactive", "agent": new })),
+            (agent(new, DEFAULT_ORG), "profile_activate", json!({ "profile": "research" })),
+            (agent(new, DEFAULT_ORG), "node_register", json!({ "node": "node-new", "facts": facts(A_ROOT) })),
+            (operator(), "agent_token_issue", json!({ "agent_label": new, "value": "v".repeat(40) })),
+            (
+                operator(),
+                "coordination_manage",
+                json!({ "action": "agent_pause", "params": { "agent": new, "reason": "hold" } }),
+            ),
+        ];
+        let mut answers = Vec::new();
+        for (who, tool, args) in paths {
+            let got = refusal(h.call(&who, tool, args.clone()).await);
+            assert!(got.starts_with("invalid_argument Some(\"invalid_label\")"), "{tool}({args}): {got}");
+            answers.push((tool, args, got));
+        }
+        let first = answers[0].2.clone();
+        for (tool, args, got) in &answers {
+            assert_eq!(got, &first, "{tool}({args}): one refusal on every creation path");
+        }
+    }
+    assert_eq!(h.snapshot(), before, "nothing written");
+    // In another organization the refusal is the same.
+    let e = refusal(h.call(&agent("agent.v2", ORG_B), "agent_heartbeat", json!({})).await);
+    assert!(e.contains("invalid_label") && !e.contains(ORG_B), "{e}");
+}
+
+#[tokio::test]
+async fn a_legacy_label_stored_before_gate_1_still_resolves() {
+    let h = H::new();
+    let lead = agent(A_LEAD, DEFAULT_ORG);
+    h.ok(&lead, "agent_heartbeat", json!({})).await;
+    for legacy in LEGACY_LABELS {
+        h.sql(&format!(
+            "INSERT INTO agents (org_id, label, created_at, updated_at) VALUES ('default', '{legacy}', 't0', 't0');"
+        ))
+        .unwrap();
+        let me = agent(legacy, DEFAULT_ORG);
+        h.ok(&me, "agent_heartbeat", json!({})).await;
+        h.session(&me, json!({ "kind": "interactive" })).await;
+        h.ok(&me, "profile_activate", json!({ "profile": "research" })).await;
+        h.ok(
+            &operator(),
+            "agent_token_issue",
+            json!({ "agent_label": legacy, "value": format!("{legacy}-v").repeat(8) }),
+        )
+        .await;
+        let state = h.manage(&operator(), "agent_state", json!({ "agent": legacy })).await.unwrap();
+        assert_eq!(state["agent"], legacy, "{state}");
+        h.ok(&lead, "message_send", json!({ "act": "inform", "to_agent": legacy, "body": "hello" })).await;
+        h.ok(&lead, "delegate", json!({ "to_agent": legacy, "task_spec": SPEC })).await;
+        h.manage(&operator(), "agent_pause", json!({ "agent": legacy, "reason": "hold" })).await.unwrap();
+        assert_eq!(h.count(&format!("SELECT COUNT(*) FROM agents WHERE label = '{legacy}'")), 1);
+    }
+    // A label a token holds (issued before its agent connected) is stored
+    // too: its first heartbeat registers it under the stored shape.
+    h.sql("INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) VALUES ('default', 'tok.agent', 'tok-hash', 't0');")
+        .unwrap();
+    h.ok(&agent("tok.agent", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+    // A label held only by a revoked token is free, so registering it again
+    // is a new name; a token past its `expires_at` but still `active` still
+    // holds its label (docs/organization.md §3).
+    h.sql(
+        "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, status) \
+             VALUES ('default', 'gone.agent', 'gone-hash', 't0', 'revoked');
+         INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, expires_at) \
+             VALUES ('default', 'stale.agent', 'stale-hash', 't0', '2000-01-01T00:00:00Z');",
+    )
+    .unwrap();
+    let e = refusal(h.call(&agent("gone.agent", DEFAULT_ORG), "agent_heartbeat", json!({})).await);
+    assert!(e.contains("invalid_label"), "{e}");
+    h.ok(&agent("stale.agent", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+    // A label hub configuration names is stored hub configuration, not a new name.
+    let h = H::with(|cfg, _| {
+        cfg.agent_scopes.insert("deploy.bot".into(), "prod".into());
+    });
+    h.ok(&agent("deploy.bot", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+}
+
+#[tokio::test]
+async fn names_keep_their_letter_case_and_resolve_without_regard_to_it() {
+    let h = H::new();
+    // A new name in mixed case is a §3 name and is stored as written.
+    h.ok(&agent("Kite-Agent", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+    assert_eq!(h.text("SELECT label FROM agents WHERE label = 'kite-agent' COLLATE NOCASE"), "Kite-Agent");
+    // A legacy label resolves in any letter case, and a case variant of it
+    // is the stored name, not a new one: the namespace is case-insensitive.
+    h.sql("INSERT INTO agents (org_id, label, created_at, updated_at) VALUES ('default', 'agent.v1', 't0', 't0');")
+        .unwrap();
+    let state = h.manage(&operator(), "agent_state", json!({ "agent": "AGENT.V1" })).await.unwrap();
+    assert_eq!(state["state"], "active", "{state}");
+    h.ok(&operator(), "agent_token_issue", json!({ "agent_label": "Agent.V1", "value": "w".repeat(40) }))
+        .await;
+    // Non-ASCII is refused, never folded, even where the old rule was wider.
+    for bad in ["bücher", "\u{0430}gent"] {
+        let e = refusal(h.call(&agent(bad, DEFAULT_ORG), "agent_heartbeat", json!({})).await);
+        assert!(e.contains("invalid_label"), "{bad}: {e}");
+    }
+}
