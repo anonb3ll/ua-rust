@@ -1,10 +1,11 @@
-//! Operational CLI commands: `ua init`, `ua doctor`, `ua backup`, and `ua restore`.
+//! Operational CLI commands: `ua init`, `ua doctor`, `ua backup`, `ua restore` and `ua org`.
 
 pub mod backup;
 pub mod doctor;
 pub mod evidence;
 pub mod init;
 pub mod memory_models;
+pub mod org;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};

@@ -203,7 +203,12 @@ impl Hub {
 
     /// [`Hub::open`], opening a database written by a newer build anyway when
     /// `allow_newer` (recovery only; logged). The migration guard still runs.
+    /// An identity-migration rehearsal copy is always refused, before any part
+    /// is applied: no hub command runs on one (`docs/identity-migration.md`,
+    /// slice I3). `ua org rehearsal-check` migrates a copy through [`open_db`]
+    /// directly, the one audited bypass.
     pub fn open_with(cfg: Config, allow_newer: bool) -> anyhow::Result<Self> {
+        ua_store::identity::refuse_opening_rehearsal(&cfg.db_path())?;
         let db = open_db(&cfg.db_path(), &crate::schema_parts(), allow_newer, None)?;
         Ok(Self::new(cfg, db))
     }
@@ -213,12 +218,17 @@ impl Hub {
     /// this database, taken before the open, and is the only way to migrate
     /// without the migration guard's probe (which would see that same lock).
     /// A lock held for another database is no proof; the guard then runs as
-    /// in [`Hub::open`]. A database written by a newer build is always refused.
+    /// in [`Hub::open`]. A database written by a newer build is always refused,
+    /// and so is an identity-migration rehearsal copy.
     ///
     /// Only this open checks the GitHub webhook secrets for sharing
     /// ([`Hub::shared_webhook_routes`]), and retries a failed check in the
     /// background (from a Tokio runtime) until one succeeds.
     pub fn open_serving(cfg: Config, serving: &ua_store::ServeLock) -> anyhow::Result<Self> {
+        // An identity-migration rehearsal copy is never served
+        // (`docs/identity-migration.md`, section 5). Checked read-only, before
+        // any part is applied.
+        ua_store::identity::refuse_serving_rehearsal(&cfg.db_path())?;
         let db = open_db(&cfg.db_path(), &crate::schema_parts(), false, Some(serving))?;
         Ok(Self::new(cfg, db).serving())
     }

@@ -5,7 +5,7 @@ running `ua` in production. All deployment files under `deploy/` are
 ready-to-adapt templates using placeholder paths and identities.
 
 Run every hub administrative command (`ua init`, `ua doctor`, `ua backup`,
-`ua restore`, `ua serve`, `ua evidence`) **as the dedicated hub OS user**
+`ua restore`, `ua serve`, `ua evidence`, `ua org`) **as the dedicated hub OS user**
 (never directly as root via bare `sudo`, which creates root-owned files in
 `$UA_HOME`). Commands check that the effective UID matches the owner of
 `$UA_HOME`.
@@ -402,3 +402,145 @@ Templates are provided in `deploy/`:
 As documented in [SECURITY.md](../SECURITY.md), always run coding agents under
 a different OS account than `ua serve`. Any process running as the hub's OS
 user can read and modify `ua.db`, `config.toml`, and token files directly.
+
+## 7. Identity-migration rehearsal (`ua org`)
+
+The identity migration (`docs/identity-migration.md`, gate 4) is rehearsed on
+a copy of the serving store before any schema slice lands. Three hub-host
+commands support it. They open database files directly and run no tool code;
+`rehearsal-check` applies schema parts, through the same open as every
+command.
+
+**The copy is a backup, not a sandbox.** Give it the same handling and lifetime
+as a backup. **Its agent tokens work against the real hub**: a token read from
+the copy authenticates against the serving hub. **Destroy the copy after the
+rehearsal** (`rm -r` the rehearsal home). Its UI sessions, login links, OAuth
+grants, tokens, codes and requests, and node session credentials are revoked
+when it is made. Kept as they are, so the rehearsal sees the store as it is:
+
+- agent tokens (live against the real hub);
+- `ui_keys`, which can decrypt a captured real-hub cookie but cannot forge a
+  session, since session ids are stored hashed;
+- `passkeys` (public keys) and `webauthn_states` (they expire);
+- sealed `managed_secrets`.
+
+```sh
+# 1. Freeze: a verified backup of the serving store (safe while serving).
+ua backup --to ~/backups/pre-identity.db --manifest
+
+# 2. Copy: restore that backup into a fresh rehearsal home and mark it.
+ua org rehearsal-create --from ~/backups/pre-identity.db --to ~/rehearsal \
+  --expected-sha256 <sha256 from the manifest>
+
+# 3. Preflight: what the migration would refuse or could not resolve.
+ua org identity-preflight --db ~/rehearsal            # counts only
+ua org identity-preflight --db ~/rehearsal --names    # terminal only
+
+# 4. Migrate the copy with the candidate build and check it.
+ua org rehearsal-check --db ~/rehearsal
+
+# 5. With the old build: its fence must refuse the migrated copy.
+ua org rehearsal-check --db ~/rehearsal --fence-only
+
+# After the rehearsal.
+rm -r ~/rehearsal
+```
+
+**The rehearsal marker.** `rehearsal-create` sets the `ledger_meta` key
+`rehearsal` inside the copy's database file, so a file copy or a backup of it
+carries the marker too. Every command that opens the hub refuses a marked
+store, read-only and before it applies any schema part:
+
+- `ua serve`, even with `--allow-newer-schema`;
+- `ua mcp`, `ua call` and `ua tools`;
+- `ua token issue` and `ua token revoke`, and `ua login-link`;
+- `ua init` (with or without `--agent`), `ua evidence` and
+  `ua import python-hub`.
+
+Only these read a marked store:
+
+- `ua org identity-preflight` (read-only);
+- `ua org rehearsal-check` (it migrates the copy, under an exclusive lock: the
+  only bypass, and its report says so with `opened_marked_store: true`);
+- `ua doctor` (read-only; its `rehearsal_marker` check warns);
+- `ua backup`.
+
+`ua restore` of a backup taken from a copy warns that the restored database
+will be refused. No command clears the marker. To serve real data, restore a
+backup of the serving store.
+
+**`rehearsal-create`** restores the backup through the same verified path as
+`ua restore` (integrity, schema, ledger chain and, with `--expected-sha256`,
+the digest), with `--revoke-sessions` behaviour. It stages the copy as
+`.rehearsal-staging.db`, marks it, then installs it as `<dir>/ua.db` (`0600`)
+with a hard link that never replaces an existing file. An unmarked copy never
+sits where a hub would look. It refuses:
+
+- the configured hub home or database;
+- a database a running `ua serve` holds;
+- a home that already has a `ua.db`, checked again under the lock;
+- an existing directory that others can read or enter (run `chmod 700` on it).
+
+A new directory is created `0700`. The report names the copy by its canonical
+absolute path and lists the rows revoked per table.
+
+**`identity-preflight`** is read-only (`SQLITE_OPEN_READ_ONLY` and
+`PRAGMA query_only`). The database file keeps its digest. Beside a WAL
+database, SQLite may create an empty `-wal` file and a `-shm` index. It runs on
+the copy or on the serving store. It reads the configured authority labels
+(`human_identities` and `lifecycle_operators`, through `ua_org::authz`) from
+the configuration (`--config`, `UA_CONFIG` or `$UA_HOME/config.toml`), and
+reports:
+
+| Field | Meaning |
+|---|---|
+| `resources[].case_collisions` | `agents.label` or `nodes.node` values that differ only in letter case within one organization: groups, and the rows in them. The org-local unique index refuses each group. |
+| `resources[].nonconforming` | Agent labels outside `[A-Za-z][A-Za-z0-9_-]{0,63}`, node names outside `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`, and stored values that are not text. |
+| `references[].no_membership_yet.person_identity` | References naming a configured human identity and no agent. They resolve once people have memberships (`#2791`). |
+| `references[].no_membership_yet.operator_seat` | References naming a configured authority label that is not a human identity (a lifecycle operator) and no agent, where the org registry grants that label a role in the reference's organization. |
+| `references[].dangling` | References that match no agent or node of their organization, even ignoring case, and resolve to no person. A configured lifecycle operator that is not a person and holds no role grant is dangling. |
+| `references[].ambiguous` | References that match two or more case variants. |
+| `forget_reuse` | Agent labels forgotten in the ledger and registered again later. |
+| `ready` | `true` when there are no collisions, non-conforming names, `dangling` or `ambiguous` references. |
+
+**Proceed or stop at I4.** A collision, a non-conforming name, a `dangling`
+reference or an `ambiguous` reference stops the run. Fix it on the source
+store, then restart from step 1. Nothing is repaired automatically.
+`no_membership_yet` and `forget_reuse` may remain, under the design's
+conditions (`docs/identity-migration.md`, I3):
+
+- each class keeps its own counter (`person_identity`, `operator_seat`,
+  `forget_reuse`), never one summed number;
+- a `forget_reuse` row carries `invalid_from = null` with an explicit
+  `unknown` marker, never a fabricated start;
+- a `forget_reuse` row names its ledger forget event, or it counts as
+  `dangling`; with `--names` each one shows its event;
+- `no_membership_yet` reaches 0 once I5 and I7 land.
+
+I4 adds the per-class `blocking` / `allowed_remaining` report shape.
+
+Without `--names` the report holds counts only, so it can go into evidence.
+With `--names` it lists the values behind each count, for the terminal only.
+
+**`rehearsal-check`** refuses a store without the marker, because it migrates
+the store it checks, and refuses the configured hub database outright. Run
+it, like every `ua org` command, with the hub's own configuration (`UA_HOME`
+or `--config` of the serving hub), never with `UA_HOME` pointed at the copy. It holds the copy's lock exclusively, applies this build's
+pending schema parts, then checks that:
+
+- per-table row counts are unchanged (schema bookkeeping and the ledger
+  excepted);
+- per-table `org_id` distributions are unchanged (compared as digests);
+- no table was dropped;
+- `quick_check` and `foreign_key_check` pass;
+- the ledger verifies;
+- the marker is still set;
+- this build's unknown-part fence accepts the migrated store.
+
+`--fence-only` migrates nothing. It reports, from a non-serve open, whether
+this build's fence refuses the store, and passes only when it does. Run it with
+the old build for gate-4 step 5: `ua serve` refuses a copy on its marker before
+the fence is reached, so a serve refusal proves nothing about the fence.
+
+Both modes print counts only (part names aside) and exit 1 if a check fails.
+Later identity slices add their own assertions.
