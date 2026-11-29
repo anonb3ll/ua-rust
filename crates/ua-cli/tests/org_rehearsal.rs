@@ -662,19 +662,24 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
         report["applied_parts"],
         serde_json::json!([
             ua_store::principals::STORE_PART_NAME,
-            ua_store::principals::PRINCIPALS_PART_NAME
+            ua_store::principals::PRINCIPALS_PART_NAME,
+            ua_store::principal_refs::CREDENTIALS_PART_NAME
         ]),
         "{report:#}"
     );
-    // Gate 4 step 5, for B0 = a build without the I4 parts: its fence
-    // refuses the migrated copy, naming exactly the I4 parts.
+    // Gate 4 step 5, for B0 = a build without the identity parts: its
+    // fence refuses the migrated copy, naming exactly the I4 and I5a parts.
     let b0: Vec<&str> =
         ua_tools::known_schema_part_names().into_iter().filter(|n| !n.starts_with("identity.v1.")).collect();
     let fence = ua_store::identity::fence_at(&rdir2.join("ua.db"), &b0).unwrap();
     assert!(fence.refuses);
     assert_eq!(
         fence.unknown_parts,
-        [ua_store::principals::PRINCIPALS_PART_NAME, ua_store::principals::STORE_PART_NAME]
+        [
+            ua_store::principals::PRINCIPALS_PART_NAME,
+            ua_store::principals::STORE_PART_NAME,
+            ua_store::principal_refs::CREDENTIALS_PART_NAME
+        ]
     );
 
     // --fence-only with this build: the fence accepts the copy, so the

@@ -155,3 +155,4 @@ memory.chunks.v1
 organization.v1.memory_chunks
 identity.v1.store
 identity.v1.principals
+identity.v1.tools.credentials

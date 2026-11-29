@@ -12,6 +12,21 @@ from its commit history.
 
 ### Added
 
+- Reference ids for the credentials and sessions family (slice I5a of
+  `docs/identity-migration.md`). The schema part
+  `identity.v1.tools.credentials` adds nullable `agent_tokens.agent_id`,
+  `agent_sessions.agent_id`, `session_credentials.agent_id` and `.node_id`,
+  `session_handoff_notes.agent_id`, `session_wake.node_id`,
+  `session_wake_offers.node_id`, `agent_lifecycle.agent_id`,
+  `session_profiles.principal_kind` and `.principal_id`, and `subject_id` on
+  `oauth_grants`, `oauth_codes` and `oauth_tokens`, each with an index led by
+  the organization. Triggers fill each id from its label in the row's own
+  organization as the row is written (`NULL` where the principal has no id
+  yet) and refuse an id that names no principal of that organization, in
+  the same words whether another organization holds it or nothing does.
+  `oauth_grants` gains `org_id` and its organization triggers. Existing rows
+  keep `NULL` ids until the backfill (I6); reads are unchanged.
+
 - Stable agent and node ids, a name timeline and org-local case-insensitive
   name keys (slice I4 of `docs/identity-migration.md`, the expand step of
   `#2790`). Two schema parts: `identity.v1.store` adds `principal_names`, an

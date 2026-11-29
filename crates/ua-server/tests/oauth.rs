@@ -265,6 +265,82 @@ async fn full_authorization_code_flow() {
     assert_eq!(mcp_initialize_status(&hub, access).await, StatusCode::UNAUTHORIZED);
 }
 
+/// `(org_id, subject_id)` of every grant, and the `subject_id` of every code
+/// and token of each, in creation order (slice I5a).
+#[allow(clippy::type_complexity)]
+fn subject_ids(hub: &TestHub) -> Vec<(String, Option<String>, Vec<Option<String>>, Vec<Option<String>>)> {
+    hub.state
+        .hub
+        .db()
+        .read(|c| {
+            let mut grants =
+                c.prepare("SELECT family_id, org_id, subject_id FROM oauth_grants ORDER BY rowid")?;
+            let grants = grants
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<(String, String, Option<String>)>, _>>()?;
+            let mut out = Vec::new();
+            for (family, org, subject_id) in grants {
+                let ids = |table: &str| -> rusqlite::Result<Vec<Option<String>>> {
+                    c.prepare(&format!("SELECT subject_id FROM {table} WHERE family_id = ?1 ORDER BY rowid"))?
+                        .query_map([&family], |r| r.get(0))?
+                        .collect()
+                };
+                out.push((org, subject_id, ids("oauth_codes")?, ids("oauth_tokens")?));
+            }
+            Ok(out)
+        })
+        .unwrap()
+}
+
+/// Slice I5a of `docs/identity-migration.md`: a grant carries its
+/// organization, and the grant, its code and its tokens name the subject
+/// agent's id once the agent has one. Before that they carry `NULL`, and a
+/// later id is never written back into them (the backfill is I6).
+#[tokio::test]
+async fn oauth_rows_carry_the_subjects_agent_id_and_the_grant_its_organization() {
+    let hub = TestHub::new(config());
+    let client_id = public_client(&hub).await;
+    let cookie = hub.sign_in("operator").await;
+    let code = authorize(&hub, &cookie, &client_id, VERIFIER, None).await;
+    let (status, t) = exchange(&hub, &client_id, &code, VERIFIER).await;
+    assert_eq!(status, 200, "{t}");
+    let before = subject_ids(&hub);
+    assert_eq!(before, [("default".to_string(), None, vec![None], vec![None, None])], "no agent row yet");
+
+    // The subject agent now exists with an id.
+    const ID: &str = "0190a5b2-0000-7000-8000-00000000a5a5";
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES ('default', 'remote-agent', 't0', 't0', ?1)",
+                [ID],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let code = authorize(&hub, &cookie, &client_id, VERIFIER, None).await;
+    let (status, t) = exchange(&hub, &client_id, &code, VERIFIER).await;
+    assert_eq!(status, 200, "{t}");
+    let (status, r) = refresh(&hub, &client_id, t["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(status, 200, "{r}");
+    let id = Some(ID.to_string());
+    let after = subject_ids(&hub);
+    assert_eq!(after[0], before[0], "the earlier sign-in is not backfilled");
+    assert_eq!(
+        after[1],
+        (
+            "default".to_string(),
+            id.clone(),
+            vec![id.clone()],
+            vec![id.clone(), id.clone(), id.clone(), id.clone()]
+        ),
+        "the grant, its code and every token, the refreshed pair included"
+    );
+}
+
 #[tokio::test]
 async fn hub_wide_resource_reaches_the_api_with_the_oauth_profile() {
     let hub = TestHub::new(config());

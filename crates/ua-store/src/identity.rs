@@ -802,6 +802,32 @@ pub struct TableCensus {
     pub org_distribution: Option<String>,
 }
 
+impl TableCensus {
+    /// The distribution this table's rows have, read as the organization
+    /// parts read them: a table without `org_id` holds every row in
+    /// `'default'`, which is where a part that adds the column puts them
+    /// (`tenant_part`, and `oauth_grants.org_id` in slice I5a). So gaining
+    /// the column with every row in `'default'` is no change.
+    pub fn implied_distribution(&self) -> String {
+        match &self.org_distribution {
+            Some(d) => d.clone(),
+            None if self.rows == 0 => distribution_digest(&[]),
+            None => distribution_digest(&[(Some(ua_core::DEFAULT_ORG.to_string()), self.rows as i64)]),
+        }
+    }
+}
+
+fn distribution_digest(pairs: &[(Option<String>, i64)]) -> String {
+    let mut h = Sha256::new();
+    for (org, n) in pairs {
+        h.update(org.as_deref().unwrap_or("\u{0}NULL").as_bytes());
+        h.update(b"\t");
+        h.update(n.to_string().as_bytes());
+        h.update(b"\n");
+    }
+    hex::encode(h.finalize())
+}
+
 /// Every ordinary table's [`TableCensus`], by table name. Virtual tables are
 /// skipped (their module may not be loaded); their shadow tables are counted.
 pub fn census(conn: &Connection) -> anyhow::Result<BTreeMap<String, TableCensus>> {
@@ -823,14 +849,7 @@ pub fn census(conn: &Connection) -> anyhow::Result<BTreeMap<String, TableCensus>
             let pairs = s
                 .query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut h = Sha256::new();
-            for (org, n) in &pairs {
-                h.update(org.as_deref().unwrap_or("\u{0}NULL").as_bytes());
-                h.update(b"\t");
-                h.update(n.to_string().as_bytes());
-                h.update(b"\n");
-            }
-            (Some(pairs.len() as u64), Some(hex::encode(h.finalize())))
+            (Some(pairs.len() as u64), Some(distribution_digest(&pairs)))
         } else {
             (None, None)
         };
@@ -848,6 +867,30 @@ pub fn census_at(path: &Path) -> anyhow::Result<BTreeMap<String, TableCensus>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_table_gaining_org_id_in_default_keeps_its_implied_distribution() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE g (k TEXT); CREATE TABLE e (k TEXT); INSERT INTO g VALUES ('a'), ('b');",
+        )
+        .unwrap();
+        let before = census(&conn).unwrap();
+        assert_eq!(before["g"].org_distribution, None);
+        conn.execute_batch(
+            "ALTER TABLE g ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default';
+             ALTER TABLE e ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default';",
+        )
+        .unwrap();
+        let after = census(&conn).unwrap();
+        for t in ["g", "e"] {
+            assert_eq!(before[t].implied_distribution(), after[t].implied_distribution(), "{t}");
+            assert_eq!(after[t].org_distribution.as_deref(), Some(before[t].implied_distribution().as_str()));
+        }
+        // Rows that land in another organization are a change.
+        conn.execute_batch("UPDATE g SET org_id = 'org-b' WHERE k = 'b';").unwrap();
+        assert_ne!(census(&conn).unwrap()["g"].implied_distribution(), before["g"].implied_distribution());
+    }
 
     #[test]
     fn a_stored_name_conforms_only_as_stored() {

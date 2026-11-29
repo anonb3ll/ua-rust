@@ -618,8 +618,10 @@ token issuance off until these proofs pass.
   `agent_tokens`, `agent_lifecycle`, `session_profiles`,
   `session_credentials`, `session_handoff_notes`, `session_wake` and
   `session_wake_offers` having left it;
-  a new table cannot join it), and the grant tables
-  `oauth_grants` and `ui_sessions`, which must carry `org_id` and do not yet.
+  a new table cannot join it), and the grant table `ui_sessions`, which
+  must carry `org_id` and does not yet (`oauth_grants` gained its `org_id`
+  and both generated triggers with `identity.v1.tools.credentials`, slice
+  I5a of `docs/identity-migration.md`).
 - The procedure checksum covers the part's name, `version` and arguments,
   so a table added to a released tenant part is refused, not skipped.
 - A rollback fence: opening the store, and every append, refuses a ledger
@@ -1815,8 +1817,9 @@ token issuance off until these proofs pass.
     for a reserved label is reachable too) is retired (doing claims
     still refuse it; its managed tokens and session credentials, in its
     organization, are revoked, and so are its OAuth sign-ins when it is
-    the default organization's: `oauth_grants` carries no organization
-    yet, so every grant is the default's, and recovering another
+    the default organization's: every grant is the default's (its
+    `org_id`, slice I5a, is always `'default'` while OAuth identities are
+    hub configuration), and recovering another
     organization's row never revokes the default grant for the same label
     text), then forgotten (its agent row, lifecycle row and profile
     bindings deleted, so the label is free; its sessions, notes and revoked

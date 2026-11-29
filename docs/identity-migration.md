@@ -529,7 +529,8 @@ refusing the migrated copy); `ua-store` unit tests (pointable and dangling
 previous build.
 
 **I5. [schema] Reference ids**, one part per family (`Parts per table
-family`), one PR each, serialized: I5a `identity.v1.tools.credentials`
+family`), one PR each, serialized: I5a `identity.v1.tools.credentials` (built
+in the I5a PR, below)
 (`agent_tokens.agent_id`, `agent_sessions.agent_id`,
 `session_credentials.agent_id`/`node_id`, `session_handoff_notes.agent_id`,
 `session_wake.node_id`, `session_wake_offers.node_id`,
@@ -558,6 +559,66 @@ crate's part, in the same PR (`memory.author_id` in `ua-memory`,
 `deliverable_releases` in `ua-deliverables`, `orgs` in `ua-store`). Tests: one
 upgrade-and-dual-write test per family in its existing `*_tenant.rs`.
 Rollback: restore + previous build.
+
+*As built for I5a.* One procedure, `ua_store::principal_refs::ref_part(name,
+refs)`, builds every I5 part; I5b–I5d reuse it with their own reference
+lists. It lives in `ua-store` beside I4's parts for the same reason (the
+raw-SQL ratchet keeps a pure-SQL procedure there), and `ua-tools` registers
+`identity.v1.tools.credentials` right after `identity.v1.principals`. A
+reference is one argument, `<table>.<label>><id>@<resolver>`, so the part's
+checksum covers its reference list and a released part never takes another
+column. For each reference it adds the nullable id column, an index led by
+`org_id`, and four triggers:
+
+- `<table>_<id>_fill` (`AFTER INSERT`) and `<table>_<id>_follow`
+  (`AFTER UPDATE OF <label>`, only when the writer left the id alone) are the
+  dual-write: the id is resolved from the label in the writing statement, as
+  I4's timeline triggers write `principal_names`. Resolution is §2's: exact
+  and case-insensitive on I4's org-local name index, in **the row's own
+  organization**, which every writer already sets from the caller's verified
+  organization (the insert guard holds every tenant `INSERT` to naming it).
+  OAuth codes and tokens carry no organization and resolve in their grant's.
+  A label with no principal there, or whose principal has no id yet, writes
+  `NULL`. Writers are unchanged, so every insert path (the tools, the CLI's
+  `ua token`, the OAuth server, the importer) dual-writes without a new label
+  predicate of its own; the label-key ratchet does not count a trigger's
+  column-to-column comparison, and none of its counts rises.
+- `<table>_<id>_org_parent` and `<table>_<id>_org_parent_update`: an id
+  must name a live agent or node of the row's organization (for codes and
+  tokens, of the grant's). Another organization's id and an id nothing holds
+  get the same refusal, which names neither.
+
+`session_profiles` takes the pair `principal_kind` (`CHECK` `agent`, `node`,
+`user`) and `principal_id`: a binding of an agent names `('agent', id)`; a
+person's binding stays `(NULL, NULL)` until M1, which replaces the parent
+trigger so a `user` id can name a membership. `oauth_grants` gets `org_id
+NOT NULL DEFAULT 'default'` and the generated `oauth_grants_org_exists` /
+`_org_immutable` triggers from the `tenant_part` code path, and leaves
+`GRANT_MISSING_ORG_ID`; the classification test now also requires a
+converted grant table's two triggers. The OAuth server names the
+organization on insert (`'default'`: OAuth identities are hub configuration
+and a subject held elsewhere is refused on use). Reads, including the grant
+reads, are unchanged until I7a. Existing rows keep `NULL` ids (I6).
+
+`ua org rehearsal-check` reads a table without `org_id` as holding every
+row in `'default'` (`TableCensus::implied_distribution`), so `oauth_grants`
+gaining the column with every grant in `'default'` passes
+`org_distribution_unchanged`, and a row landing anywhere else still fails it.
+
+The id indexes come with the columns because Phase C adds no schema: I7a
+and I7b look tokens, credentials, grants and lifecycle rows up and revoke
+them by id.
+
+Tests: `agents_tenant.rs` (the legacy fixture through I4 and then I5a: the
+columns, indexes and triggers exist, every legacy row stays `NULL` although
+its principal now has an id, and a row written afterwards resolves; a
+token, session, profile binding, handoff note, lifecycle row, session
+credential, wake row and offer written through the tools carry their
+agent's and node's ids, in both organizations; the two-organization
+negatives; the grant's organization triggers), `ua-server/tests/oauth.rs`
+(the grant, code and every token of a sign-in, refreshes included, carry
+the subject's id once it has one, and an earlier sign-in is not
+backfilled), and `ua-store` unit tests of the procedure.
 
 **I6. [schema] Backfill.** Standalone procedure `identity.v1.backfill`: mints
 an id for every principal row without one; opens a `principal_names` interval
