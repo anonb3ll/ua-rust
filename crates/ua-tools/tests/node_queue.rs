@@ -1090,3 +1090,109 @@ async fn command_adoption_is_for_a_verified_human_only() {
     }
     h.manage(&human(), "node_command_adopt", json!({ "item_id": id })).await.unwrap();
 }
+
+// --- held work does not starve the queue ----------------------------------------
+
+/// Hold `root`'s subtree as the requesting agent.
+async fn hold(h: &H, root: i64) {
+    let held =
+        h.manage(&lead(), "task_hold", json!({ "root_task_id": root, "reason": "re-plan" })).await.unwrap();
+    assert_eq!(held["changed"], true);
+}
+
+async fn release(h: &H, root: i64) {
+    let out =
+        h.manage(&lead(), "task_hold", json!({ "root_task_id": root, "mode": "resume" })).await.unwrap();
+    assert_eq!(out["released"], true);
+}
+
+/// A claim looks past a full page of held items: fifty items of a held
+/// subtree queued ahead of one free item do not hide it, and once the hold
+/// is released the oldest held item is next, in queue order.
+#[tokio::test]
+async fn a_claim_reaches_runnable_work_queued_behind_fifty_held_items() {
+    let h = H::new();
+    h.register_default().await;
+    let root = h.ok(&lead(), "task_add", json!({ "title": "Epic" })).await["id"].as_i64().unwrap();
+    let child = h.ok(&lead(), "task_add", json!({ "title": "Child", "parent_id": root })).await["id"]
+        .as_i64()
+        .unwrap();
+    let mut held = Vec::new();
+    for i in 0..50 {
+        let task = if i % 2 == 0 { root } else { child };
+        held.push(h.queue(json!({ "task_id": task })).await);
+    }
+    let free = h.queue(json!({})).await;
+    hold(&h, root).await;
+
+    let got = h.claim().await;
+    assert_eq!(got["item"]["item_id"], free, "the free item behind fifty held ones is claimed");
+    assert_eq!(h.claim().await["item"], Value::Null, "nothing else is runnable while the hold stands");
+    for id in &held {
+        assert_eq!(h.scalar(&format!("SELECT status FROM node_dispatch WHERE id = '{id}'")), "queued");
+    }
+
+    // Release control: the held items come back in queue order.
+    release(&h, root).await;
+    assert_eq!(h.claim().await["item"]["item_id"], held[0]);
+    assert_eq!(h.claim().await["item"]["item_id"], held[1]);
+}
+
+/// A parked task's items are skipped in the same way.
+#[tokio::test]
+async fn a_claim_reaches_runnable_work_queued_behind_a_parked_task() {
+    let h = H::new();
+    h.register_default().await;
+    let task = h.ok(&lead(), "task_add", json!({ "title": "Later" })).await["id"].as_i64().unwrap();
+    for _ in 0..51 {
+        h.queue(json!({ "task_id": task })).await;
+    }
+    let free = h.queue(json!({})).await;
+    h.sql(&format!("UPDATE tasks SET parked_at = '{}' WHERE id = {task}", ua_core::time::now()));
+    assert_eq!(h.claim().await["item"]["item_id"], free);
+}
+
+/// A waiting claim does not take the writer once a poll for work that is
+/// only held: the lapsed lease below is swept only by a claim attempt, so it
+/// stays unswept until the wait's last attempt. A release during the wait is
+/// still picked up before the deadline.
+#[tokio::test]
+async fn a_waiting_claim_does_not_poll_the_writer_for_held_work() {
+    let h = std::sync::Arc::new(H::new());
+    h.register_default().await;
+    let root = h.ok(&lead(), "task_add", json!({ "title": "Epic" })).await["id"].as_i64().unwrap();
+    let probe = h.queue(json!({})).await;
+    let held = h.queue(json!({ "task_id": root })).await;
+    assert_eq!(h.claim().await["item"]["item_id"], probe);
+    hold(&h, root).await;
+
+    let h2 = h.clone();
+    let waiter =
+        tokio::spawn(
+            async move { h2.ok(&device(), "node_claim", json!({ "node": NODE, "wait_s": 4 })).await },
+        );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    h.sql(&format!(
+        "UPDATE node_dispatch SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = '{probe}'"
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(2700)).await;
+    let status = |id: &str| h.scalar(&format!("SELECT status FROM node_dispatch WHERE id = '{id}'"));
+    assert_eq!(status(&probe), "claimed", "no claim attempt ran during the wait");
+    let got = waiter.await.unwrap();
+    assert_eq!(got["item"], Value::Null);
+    assert_eq!(status(&probe), "failed", "the last attempt ran and swept the lapsed lease");
+    assert_eq!(status(&held), "queued");
+
+    // Release control: a release during a wait is claimed before its deadline.
+    let h2 = h.clone();
+    let started = std::time::Instant::now();
+    let waiter =
+        tokio::spawn(
+            async move { h2.ok(&device(), "node_claim", json!({ "node": NODE, "wait_s": 10 })).await },
+        );
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    release(&h, root).await;
+    let got = waiter.await.unwrap();
+    assert_eq!(got["item"]["item_id"], held);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+}
