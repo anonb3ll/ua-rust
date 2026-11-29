@@ -13,20 +13,42 @@
 //! file it counts three categories:
 //!
 //! - `label_predicate`: a predicate on a column of [`LABEL_COLUMNS`] (the
-//!   label-shaped columns of the design's inventory, §1.4) compared with a
-//!   bound value: `col = ?`, `col == ?1`, `col IS :name`, `col = {fmt}`,
-//!   `col = lower(..)`, `col [NOT] IN (..)`, the reversed `? = col`, and the
-//!   same with a qualified (`t.col`), quoted (`"col"`), case-folded
-//!   (`lower(col)`) or `COLLATE`d column;
-//! - `attribution_predicate`: the same shapes on a column of
+//!   label-shaped columns of the design's inventory, §1.4);
+//! - `attribution_predicate`: a predicate on a column of
 //!   [`ATTRIBUTION_COLUMNS`] (§1.3), which records who did something and
 //!   must never become a lookup key;
 //! - `caller_label_bind`: `caller.label` passed straight into a
 //!   `params!` / `named_params!` bind list.
 //!
-//! An assignment in an `UPDATE .. SET` list (`SET resolved_by = ?5`) writes a
-//! label but does not key on one and is not counted; the same shape in a
-//! subquery inside the `SET` list, or after its `WHERE`, is.
+//! # The counting rule
+//!
+//! SQL text is tokenized first (case-insensitive; `'..'` strings and `--` /
+//! `/* */` comments dropped; `"col"` and `` `col` `` are identifiers), so the
+//! pattern below is over tokens, not characters. In regex form, with `COL`
+//! one name from the column set and `BOUND` a bound value:
+//!
+//! ```text
+//! REF   = ( ident "." )* COL                       -- t.col, "col"
+//!       | ( lower | upper ) "(" ( ident "." )* COL ")"
+//! BOUND = "?" digits? | ":" ident | "@" ident | "$" ident
+//!       | "{" ... "}"          -- format arg, after = / == only; never {..:?}
+//!       | ( lower | upper ) "("
+//! PRED  = REF ( COLLATE ident )? ( "=" | "==" | IS ) BOUND   -- IS NOT excluded
+//!       | REF ( COLLATE ident )? NOT? IN "("
+//!       | BOUND ( "=" | "==" | IS ) REF                       -- reversed
+//! ```
+//!
+//! Each `PRED` match counts once. Not counted:
+//!
+//! - **`SET` assignments.** From a `SET` keyword to the `WHERE`, `FROM`,
+//!   `RETURNING` or `;` at the same paren depth (or the `)` that closes it),
+//!   `COL = ?` is an assignment (`UPDATE t SET resolved_by = ?5`,
+//!   `DO UPDATE SET agent = ?1`): it writes a label and keys on nothing. A
+//!   predicate inside a parenthesised subquery in the `SET` list, or after
+//!   the `WHERE`, is counted.
+//! - a column compared with another column (`ON n.agent = a.label`, a
+//!   trigger's `label = NEW.agent`), and `!=`, `<>`, `IS NOT`, `LIKE`;
+//! - `{:?}` / `{x:?}` (Debug output) and `is {}` (prose in a message).
 //!
 //! Each count is compared with [`BASELINE_FILE`]. A file above its baseline,
 //! or a file missing from it with a nonzero count, fails: resolve the
@@ -34,11 +56,19 @@
 //! passes and prints a notice: lower the baseline in the same change. The
 //! baseline is only ever lowered by hand, never regenerated upward.
 //!
+//! Before comparing, a vacuity check ([`vacuity`]) fails the test when the
+//! scan saw no files, missed one of [`HOT_FILES`], or measured 0 for a
+//! baseline entry, so a workspace-root bug that scans nothing cannot pass by
+//! reading every count as "fell to 0". A file whose last predicate is really
+//! removed therefore needs its baseline line deleted in the same change.
+//!
 //! Known limits (the raw-SQL ratchet bounds where new SQL may appear at all):
 //! a column name supplied by a `format!` argument rather than written in the
-//! literal (`format!("{col} = ?")`), SQL split across `concat!` pieces
-//! between the column and its operator, and `caller.label` reaching a bind
-//! list through a `let` are not seen.
+//! literal (`format!("{col} = ?")`), and SQL split across `concat!` pieces
+//! between the column and its operator, are not seen. `caller_label_bind` is
+//! a speed bump, not a guarantee: `let me = &caller.label; params![me]` binds
+//! the same label and is not counted. The predicate counts are the
+//! load-bearing ones.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -114,6 +144,15 @@ const ATTRIBUTION_COLUMNS: &[&str] = &[
 
 /// The checked-in baseline, relative to this crate's manifest directory.
 const BASELINE_FILE: &str = "tests/label_key_guard/baseline.txt";
+
+/// Files the scan must find, each with label predicates today: the three
+/// hottest files of the design's §1.4 list. If one moves or is split, point
+/// this at its new path in the same change.
+const HOT_FILES: &[&str] = &[
+    "ua-tools/src/families/harness_config/mod.rs",
+    "ua-tools/src/families/nodes.rs",
+    "ua-tools/src/families/governance/lifecycle.rs",
+];
 
 const CATEGORIES: &[&str] = &["label_predicate", "attribution_predicate", "caller_label_bind"];
 
@@ -905,6 +944,36 @@ fn compare(baseline: &Counts, measured: &Counts) -> Verdict {
     v
 }
 
+/// Fails a scan that cannot be the real workspace: no files, a missing
+/// [`HOT_FILES`] entry, or a baseline entry measured at 0.
+fn vacuity(files: &[(String, Vec<Site>)], baseline: &Counts, measured: &Counts) -> Result<(), String> {
+    let mut problems = Vec::new();
+    if files.is_empty() {
+        problems.push("the scan found no source files".to_string());
+    }
+    let scanned: BTreeSet<&str> = files.iter().map(|(k, _)| k.as_str()).collect();
+    for hot in HOT_FILES {
+        if !scanned.contains(hot) {
+            problems.push(format!("the scan did not find {hot}"));
+        }
+    }
+    for (key @ (category, path), n) in baseline {
+        if *n >= 1 && measured.get(key).copied().unwrap_or(0) == 0 {
+            problems.push(format!("{category} {path}: baseline {n}, measured 0"));
+        }
+    }
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "label-key ratchet: the scan looks vacuous, so it proves nothing.\n  {}\n\nCheck the workspace \
+         root the guard scans ({}). If a file's last predicate was really removed, delete its line \
+         from {BASELINE_FILE}; if a hot file moved, update HOT_FILES.",
+        problems.join("\n  "),
+        crates_dir().display(),
+    ))
+}
+
 fn baseline_path() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(BASELINE_FILE)
 }
@@ -932,6 +1001,9 @@ fn label_keyed_sql_only_goes_down() {
     let text = std::fs::read_to_string(baseline_path())
         .unwrap_or_else(|e| panic!("cannot read {BASELINE_FILE}: {e}"));
     let baseline = parse_baseline(&text).unwrap_or_else(|e| panic!("{e}"));
+    if let Err(e) = vacuity(&files, &baseline, &measured) {
+        panic!("{e}");
+    }
     let verdict = compare(&baseline, &measured);
 
     if !verdict.stale.is_empty() {
@@ -1181,6 +1253,44 @@ fn ratchet_fails_on_a_rise_or_a_new_file_and_passes_on_a_fall() {
     let v = compare(&base, &fallen);
     assert!(v.failures.is_empty());
     assert_eq!(v.stale, ["label_predicate a/src/x.rs 3 -> 1", "label_predicate a/src/y.rs 2 -> 0"]);
+}
+
+#[test]
+fn vacuity_fails_an_empty_or_wrong_root_scan() {
+    let base = counts(&[("label_predicate", "ua-tools/src/families/nodes.rs", 2)]);
+    let hot_files = |extra: &[&str]| -> Vec<(String, Vec<Site>)> {
+        HOT_FILES.iter().chain(extra).map(|k| (k.to_string(), Vec::new())).collect()
+    };
+
+    // Nothing scanned (a root one level off): fails, naming every gap.
+    let e = vacuity(&[], &base, &Counts::new()).unwrap_err();
+    assert!(e.contains("found no source files"), "{e}");
+    for hot in HOT_FILES {
+        assert!(e.contains(&format!("did not find {hot}")), "{e}");
+    }
+    assert!(e.contains("label_predicate ua-tools/src/families/nodes.rs: baseline 2, measured 0"), "{e}");
+
+    // A hot file missing from an otherwise plausible scan fails.
+    let mut files = hot_files(&[]);
+    files.retain(|(k, _)| k != HOT_FILES[0]);
+    let measured = counts(&[("label_predicate", "ua-tools/src/families/nodes.rs", 2)]);
+    assert!(vacuity(&files, &base, &measured).unwrap_err().contains(HOT_FILES[0]));
+
+    // A baseline entry measured at 0 fails; above 0 (even below baseline) passes.
+    assert!(vacuity(&hot_files(&[]), &base, &Counts::new()).is_err());
+    let fallen = counts(&[("label_predicate", "ua-tools/src/families/nodes.rs", 1)]);
+    assert_eq!(vacuity(&hot_files(&[]), &base, &fallen), Ok(()));
+}
+
+#[test]
+fn the_real_scan_is_not_vacuous() {
+    let files = scan_crates_dir(&crates_dir());
+    assert!(files.len() > 100, "scanned only {} files", files.len());
+    let measured = counts_of(&files);
+    for hot in HOT_FILES {
+        let n = measured.get(&("label_predicate".to_string(), hot.to_string())).copied().unwrap_or(0);
+        assert!(n >= 1, "{hot}: {n} label predicates");
+    }
 }
 
 #[test]

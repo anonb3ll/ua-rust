@@ -718,19 +718,30 @@ also leaves out the tree's one `IN (..)` predicate,
   predicate: resolve the principal once and key by its id. Never raise the
   baseline or add a line to it.
 - **Fall:** a count below the baseline passes and prints a notice (visible
-  with `--nocapture`). Lower the count in `baseline.txt` in the same change,
-  and delete a line that reaches 0. The Phase C slices of the identity
-  migration lower it subsystem by subsystem.
+  with `--nocapture`). Lower the count in `baseline.txt` in the same change.
+  The Phase C slices of the identity migration lower it subsystem by
+  subsystem.
+- **Vacuity:** before comparing, the guard fails when the scan found no
+  files, missed one of `HOT_FILES` (`harness_config/mod.rs`, `nodes.rs`,
+  `governance/lifecycle.rs` under `ua-tools/src/families/`), or measured 0
+  for a baseline entry. A wrong workspace root therefore fails instead of
+  reading every count as "fell to 0". When a file's last predicate is really
+  removed, delete its line in the same change. When a hot file moves, update
+  `HOT_FILES`.
 - **Reviewing:** `cargo test -p ua-store --test label_key_guard print_measured
   -- --ignored --nocapture` prints the measured counts in the baseline format.
   With `LABEL_KEY_GUARD_SITES=1` it also prints every site as
   `crate/path:line`. Copy only the lines that went down.
 
+The guard's doc comment holds the counting rule in full: the token pattern
+for a predicate and the explicit exclusion of `SET` assignments. Change the
+rule and that comment together.
+
 Known limits: the ratchet does not see a column name supplied by a `format!`
-argument (`format!("{col} = ?")`), SQL split between the column and its
-operator across `concat!` pieces, or `caller.label` that reaches a bind list
-through a `let`. `caller_label_bind` is therefore a weak count. The predicate
-counts are the load-bearing ones.
+argument (`format!("{col} = ?")`), or SQL split between the column and its
+operator across `concat!` pieces. `caller_label_bind` is a speed bump, not a
+guarantee: `let me = &caller.label; params![me]` binds the same label and is
+not counted. The predicate counts are the load-bearing ones.
 
 ## Pilot aggregate: `task_comments`
 
