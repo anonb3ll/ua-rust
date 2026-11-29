@@ -368,3 +368,83 @@ async fn a_same_organization_case_variant_is_refused() {
         .unwrap();
     assert_eq!(n, 1, "nothing was written");
 }
+
+/// Replacing a principal row is not a supported write: `REPLACE` deletes the
+/// old row without its delete trigger, so its interval would stay open with
+/// no row. Refused with or without an id on the new row (ruling d2).
+#[tokio::test]
+async fn replacing_a_principal_row_is_refused() {
+    let h = H::new();
+    let a = agent("held-1", DEFAULT_ORG);
+    h.ok(&a, "agent_heartbeat", json!({})).await;
+    h.ok(&a, "node_register", json!({ "node": "held-node", "facts": facts() })).await;
+    let id = h.principal("agent", "held-1").unwrap().0.unwrap();
+    let fresh = ua_store::principals::mint_agent_id();
+    for sql in [
+        "INSERT OR REPLACE INTO agents (org_id, label, created_at, updated_at) \
+         VALUES ('default', 'held-1', '2026-01-01T00:00:00+00:00', 't')"
+            .to_string(),
+        format!(
+            "REPLACE INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES ('default', 'held-1', '2026-01-01T00:00:00+00:00', 't', '{}')",
+            fresh.as_str()
+        ),
+        "REPLACE INTO nodes (org_id, node, agent, registered_at, updated_at) \
+         VALUES ('default', 'held-node', 'held-1', '2026-01-01T00:00:00+00:00', 't')"
+            .to_string(),
+    ] {
+        let e = h.sql(&sql).unwrap_err();
+        assert!(e.contains("not supported") || e.contains("never rewritten"), "{sql}: {e}");
+    }
+    assert_eq!(h.principal("agent", "held-1").unwrap().0.as_deref(), Some(id.as_str()), "untouched");
+    assert!(h.intervals("agent", &id)[0].3.is_none(), "still open, still its row's");
+}
+
+/// Interval stamps come from two clocks (ruling d2): `from_at` is the
+/// writer's `created_at`, a close is SQLite's `now`. A close stamped before
+/// its start is refused, so the delete that would make it fails.
+#[tokio::test]
+async fn a_close_stamped_before_its_start_is_refused() {
+    let h = H::new();
+    let id = ua_store::principals::mint_agent_id();
+    h.sql(&format!(
+        "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+         VALUES ('default', 'future-1', '2100-01-01T00:00:00+00:00', 't', '{}')",
+        id.as_str()
+    ))
+    .unwrap();
+    let e = h.sql("DELETE FROM agents WHERE label = 'future-1'").unwrap_err();
+    assert!(e.contains("never rewritten"), "{e}");
+    assert!(h.intervals("agent", id.as_str())[0].3.is_none());
+}
+
+/// The generic agent read names its columns (ruling d9): the payload is the
+/// pre-I4 shape, and a later column (`agent_id`) never widens it.
+#[tokio::test]
+async fn the_generic_agent_read_does_not_widen() {
+    let h = H::new();
+    let a = agent("shape-1", DEFAULT_ORG);
+    h.ok(&a, "agent_heartbeat", json!({})).await;
+    let got = h.ok(&a, "platform_object_get", json!({ "kind": "agent", "id": "shape-1" })).await;
+    let object = &got["agent"];
+    let mut keys: Vec<&str> = object.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "created_at",
+            "first_seen",
+            "host",
+            "kind",
+            "known",
+            "label",
+            "last_seen",
+            "last_seen_via",
+            "meta",
+            "pid",
+            "updated_at",
+            "version"
+        ],
+        "{got}"
+    );
+}

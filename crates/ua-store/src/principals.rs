@@ -84,6 +84,7 @@ CREATE TRIGGER principal_names_append_only BEFORE UPDATE ON principal_names
 WHEN NEW.seq IS NOT OLD.seq OR NEW.org_id IS NOT OLD.org_id OR NEW.kind IS NOT OLD.kind
   OR NEW.id IS NOT OLD.id OR NEW.label IS NOT OLD.label COLLATE BINARY
   OR NEW.from_at IS NOT OLD.from_at OR OLD.to_at IS NOT NULL OR NEW.to_at IS NULL
+  OR (OLD.from_at IS NOT NULL AND NEW.to_at < OLD.from_at)
 BEGIN SELECT RAISE(ABORT, 'principal_names is appended and closed, never rewritten'); END;
 CREATE TRIGGER principal_names_no_delete BEFORE DELETE ON principal_names
 BEGIN SELECT RAISE(ABORT, 'principal_names is appended and closed, never rewritten'); END;
@@ -117,6 +118,18 @@ macro_rules! sql_now {
 ///   the writing statement. An insert carrying an id opens an interval from
 ///   the row's own creation time; a rename closes it and opens the new name;
 ///   a delete (forget) closes it. A row without an id writes nothing.
+/// - `<table>_replace_refused` / `<table>_rename_replace_refused`: replacing a
+///   principal row is not a supported write. `REPLACE` (or `INSERT OR
+///   REPLACE`, `UPDATE OR REPLACE`) deletes the conflicting row without firing
+///   its delete trigger, because `recursive_triggers` is off, which would
+///   leave its interval open with no row. These refuse the write when, after
+///   it, an open interval under the written name belongs to no row, whether
+///   the new row carries an id or not.
+///
+/// Interval stamps do not come from `Config.clock`: `from_at` is the writer's
+/// `created_at` / `registered_at`; a close or rename stamps SQLite's `now`.
+/// No reader may assume `to_at >= from_at`; `principal_names_append_only`
+/// refuses a close stamped before its interval's start.
 const PRINCIPALS_DDL: &str = concat!(
     "
 CREATE UNIQUE INDEX agents_agent_id ON agents (agent_id);
@@ -137,6 +150,26 @@ CREATE TRIGGER nodes_node_id_spent BEFORE INSERT ON nodes
 WHEN NEW.node_id IS NOT NULL
   AND EXISTS (SELECT 1 FROM principal_names WHERE kind = 'node' AND id = NEW.node_id)
 BEGIN SELECT RAISE(ABORT, 'node_id was issued before; ids are never reused'); END;
+CREATE TRIGGER agents_replace_refused AFTER INSERT ON agents
+WHEN EXISTS (SELECT 1 FROM principal_names p
+             WHERE p.kind = 'agent' AND p.to_at IS NULL AND p.label = NEW.label
+               AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = p.id))
+BEGIN SELECT RAISE(ABORT, 'replacing an agent row is not supported; forget it first'); END;
+CREATE TRIGGER agents_rename_replace_refused AFTER UPDATE OF label ON agents
+WHEN EXISTS (SELECT 1 FROM principal_names p
+             WHERE p.kind = 'agent' AND p.to_at IS NULL AND p.label = NEW.label
+               AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = p.id))
+BEGIN SELECT RAISE(ABORT, 'replacing an agent row is not supported; forget it first'); END;
+CREATE TRIGGER nodes_replace_refused AFTER INSERT ON nodes
+WHEN EXISTS (SELECT 1 FROM principal_names p
+             WHERE p.kind = 'node' AND p.to_at IS NULL AND p.label = NEW.node
+               AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.node_id = p.id))
+BEGIN SELECT RAISE(ABORT, 'replacing a node row is not supported; forget it first'); END;
+CREATE TRIGGER nodes_rename_replace_refused AFTER UPDATE OF node ON nodes
+WHEN EXISTS (SELECT 1 FROM principal_names p
+             WHERE p.kind = 'node' AND p.to_at IS NULL AND p.label = NEW.node
+               AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.node_id = p.id))
+BEGIN SELECT RAISE(ABORT, 'replacing a node row is not supported; forget it first'); END;
 CREATE TRIGGER agents_name_open AFTER INSERT ON agents
 WHEN NEW.agent_id IS NOT NULL
 BEGIN
@@ -391,12 +424,16 @@ mod tests {
         crate::schema::apply(&mut conn, &[PRINCIPALS_PART]).unwrap();
         let id = mint_agent_id();
         conn.execute(
-            "INSERT INTO agents (label, created_at, agent_id) VALUES ('alpha-1', 't1', ?1)",
+            "INSERT INTO agents (label, created_at, agent_id) VALUES ('alpha-1', '2026-01-01T00:00:00+00:00', ?1)",
             [id.as_str()],
         )
         .unwrap();
         // A legacy-shaped row (no id) writes no interval.
-        conn.execute("INSERT INTO agents (label, created_at) VALUES ('beta-1', 't1')", []).unwrap();
+        conn.execute(
+            "INSERT INTO agents (label, created_at) VALUES ('beta-1', '2026-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
         let open = |c: &Connection| -> Vec<(String, Option<String>)> {
             c.prepare("SELECT label, from_at FROM principal_names WHERE to_at IS NULL ORDER BY seq")
                 .unwrap()
@@ -405,7 +442,7 @@ mod tests {
                 .collect::<Result<_, _>>()
                 .unwrap()
         };
-        assert_eq!(open(&conn), [("alpha-1".to_string(), Some("t1".to_string()))]);
+        assert_eq!(open(&conn), [("alpha-1".to_string(), Some("2026-01-01T00:00:00+00:00".to_string()))]);
         let e = conn.execute("UPDATE agents SET agent_id = ?1 WHERE rowid = 1", [mint_agent_id().as_str()]);
         assert!(e.unwrap_err().to_string().contains("agent_id cannot change"));
         // A NULL id is filled once (the backfill's path).
@@ -418,7 +455,7 @@ mod tests {
         conn.execute("DELETE FROM agents WHERE rowid = 1", []).unwrap();
         assert!(open(&conn).is_empty());
         let e = conn.execute(
-            "INSERT INTO agents (label, created_at, agent_id) VALUES ('alpha-1', 't2', ?1)",
+            "INSERT INTO agents (label, created_at, agent_id) VALUES ('alpha-1', '2026-01-02T00:00:00+00:00', ?1)",
             [id.as_str()],
         );
         assert!(e.unwrap_err().to_string().contains("never reused"));
@@ -427,7 +464,73 @@ mod tests {
             .unwrap();
         assert_eq!(closed, 2);
         // A same-organization case variant is refused by the org-local key.
-        conn.execute("INSERT INTO agents (label, created_at) VALUES ('BETA-1', 't3')", []).unwrap_err();
+        conn.execute(
+            "INSERT INTO agents (label, created_at) VALUES ('BETA-1', '2026-01-03T00:00:00+00:00')",
+            [],
+        )
+        .unwrap_err();
+    }
+
+    /// `REPLACE` deletes the conflicting row without its delete trigger
+    /// (`recursive_triggers` is off): refused, with or without an id on the
+    /// new row, and through `UPDATE OR REPLACE` too.
+    #[test]
+    fn replacing_a_principal_row_is_refused() {
+        let mut conn = db();
+        crate::schema::apply(&mut conn, &[PRINCIPALS_PART]).unwrap();
+        let id = mint_agent_id();
+        conn.execute("INSERT INTO agents (label, created_at, agent_id) VALUES ('alpha-1', '2026-01-01T00:00:00+00:00', ?1)", [id.as_str()])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO agents (label, created_at) VALUES ('beta-1', '2026-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+        for (sql, new_id) in [
+            (
+                "INSERT OR REPLACE INTO agents (label, created_at, agent_id) VALUES ('alpha-1', '2026-01-02T00:00:00+00:00', ?1)",
+                true,
+            ),
+            (
+                "REPLACE INTO agents (label, created_at) VALUES ('alpha-1', '2026-01-02T00:00:00+00:00')",
+                false,
+            ),
+            (
+                "INSERT OR REPLACE INTO agents (label, created_at) VALUES ('ALPHA-1', '2026-01-02T00:00:00+00:00')",
+                false,
+            ),
+            ("UPDATE OR REPLACE agents SET label = 'alpha-1' WHERE label = 'beta-1'", false),
+        ] {
+            let r =
+                if new_id { conn.execute(sql, [mint_agent_id().as_str()]) } else { conn.execute(sql, []) };
+            assert!(r.is_err(), "{sql}");
+        }
+        let held: String =
+            conn.query_row("SELECT agent_id FROM agents WHERE label = 'alpha-1'", [], |r| r.get(0)).unwrap();
+        assert_eq!(held, id.as_str(), "the row and its id are untouched");
+        let open: i64 = conn
+            .query_row("SELECT COUNT(*) FROM principal_names WHERE to_at IS NULL", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(open, 1);
+        // A replace of a legacy row (no id, no interval) strands nothing.
+        conn.execute(
+            "REPLACE INTO agents (label, created_at) VALUES ('beta-1', '2026-01-03T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+        // Nodes: the same refusal.
+        conn.execute(
+            "INSERT INTO nodes (node, registered_at, node_id) VALUES ('node-1', '2026-01-01T00:00:00+00:00', ?1)",
+            [mint_node_id().as_str()],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "REPLACE INTO nodes (node, registered_at) VALUES ('node-1', '2026-01-02T00:00:00+00:00')",
+                []
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -449,6 +552,8 @@ mod tests {
         ] {
             assert!(conn.execute(sql, []).is_err(), "{sql}");
         }
+        // A close stamped before the interval's start (two clocks) is refused.
+        assert!(conn.execute("UPDATE principal_names SET to_at = 's'", []).is_err(), "to_at < from_at");
         conn.execute("UPDATE principal_names SET to_at = 't2'", []).unwrap();
         assert!(conn.execute("UPDATE principal_names SET to_at = 't3'", []).is_err(), "closed once");
     }

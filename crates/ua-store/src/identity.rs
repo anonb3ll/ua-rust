@@ -399,7 +399,15 @@ pub struct ClassReport {
 /// id that carries no name). A candidate whose latest earlier event is
 /// another registration (`agent.agent.registered`) had a previous holder
 /// that nothing forgot, so no event explains the reuse: it is counted in
-/// `dangling`, which blocks.
+/// `dangling`, which blocks. "Latest" is in ledger order (`event_log.seq`),
+/// not timestamp order.
+///
+/// The events carry a label and no organization: the hub writes them to the
+/// default organization, and outside it writes no label at all. So a
+/// label-only event explains only a **default-organization** row. A row of
+/// any other organization that such an event would explain is `dangling`:
+/// the event may be another principal's, and a false "pointable" would let
+/// I6 stamp an unknown start on a principal that was never a reuse.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 pub struct ForgetReuse {
     /// Pointable candidates (rows).
@@ -708,9 +716,11 @@ fn role_grants(conn: &Connection) -> anyhow::Result<BTreeSet<(String, String)>> 
 /// candidate when the ledger has, for its label (ignoring case), a
 /// `lifecycle.forgotten` event at or before the row's `created_at`, or an
 /// `agent.agent.registered` event more than [`OWN_REGISTRATION_SLACK_S`]
-/// before it (an earlier holder). The latest such event in ledger order decides:
-/// a forget makes the candidate pointable and is named; a registration
-/// leaves it unexplained (`dangling`).
+/// before it (an earlier holder). The latest such event in ledger order
+/// (`seq`, not timestamp) decides: a forget makes a default-organization
+/// candidate pointable and is named; a registration leaves it unexplained
+/// (`dangling`). A candidate in another organization is always `dangling`:
+/// the events are label-only (see [`ForgetReuse`]).
 fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<ForgetReuse> {
     let mut out = ForgetReuse::default();
     if !table_exists(conn, "event_log")? || !table_exists(conn, "agents")? {
@@ -741,9 +751,13 @@ fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<ForgetReu
     if events.is_empty() {
         return Ok(out);
     }
-    let mut stmt = conn.prepare("SELECT label, created_at FROM agents ORDER BY rowid")?;
-    for row in stmt.query_map([], |r| Ok((r.get::<_, Value>(0)?, r.get::<_, Value>(1)?)))? {
-        let (label, created) = row?;
+    let org = if columns(conn, "agents")?.contains("org_id") { "org_id" } else { "'default'" };
+    let mut stmt = conn.prepare(&format!("SELECT label, created_at, {org} FROM agents ORDER BY rowid"))?;
+    for row in
+        stmt.query_map([], |r| Ok((r.get::<_, Value>(0)?, r.get::<_, Value>(1)?, r.get::<_, Value>(2)?)))?
+    {
+        let (label, created, row_org) = row?;
+        let default_org = org_of(row_org).as_deref() == Some(ua_core::DEFAULT_ORG);
         let (Ok(label), Ok(created)) = (name_of(label), name_of(created)) else {
             continue;
         };
@@ -762,7 +776,7 @@ fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<ForgetReu
         let Some((ulid, _, is_forget)) = history.iter().rev().find(|(_, at, f)| earlier(at, *f)) else {
             continue;
         };
-        if *is_forget {
+        if *is_forget && default_org {
             out.count += 1;
             out.rows += 1;
             out.forget_events.push(ulid.clone());
@@ -980,6 +994,30 @@ mod tests {
         let text = serde_json::to_string(&report).unwrap();
         assert!(!text.contains("orphan") && !text.contains("eused"), "counts only: {text}");
         assert!(text.contains(&format!("\"forget_events\":[\"{forget}\",\"{imported}\"]")), "{text}");
+    }
+
+    /// A label-only forget event explains only a default-organization row:
+    /// the same spelling registered later in another organization is
+    /// `dangling`, never pointable.
+    #[test]
+    fn a_label_only_event_explains_only_a_default_organization_row() {
+        let conn = ledgered();
+        const T1: &str = "2026-01-02T00:00:00+00:00";
+        const T2: &str = "2026-01-03T00:00:00+00:00";
+        let forget = forgotten(&conn, T1, "shared-1");
+        forgotten(&conn, T1, "elsewhere-1");
+        conn.execute_batch(&format!(
+            "INSERT INTO agents (label, org_id, created_at) VALUES ('shared-1', 'default', '{T2}'),
+                                                                  ('elsewhere-1', 'org-b', '{T2}');"
+        ))
+        .unwrap();
+        let r = forget_reuse(&conn, true).unwrap();
+        assert_eq!((r.count, r.forget_events.clone()), (1, vec![forget.clone()]), "{r:?}");
+        assert_eq!(r.names, [format!("shared-1 (forget event {forget})")]);
+        assert_eq!((r.dangling.count, r.dangling.names.clone()), (1, vec!["elsewhere-1".to_string()]));
+        let report = identity_preflight(&conn, &ConfiguredLabels::default(), false).unwrap();
+        assert_eq!(report.blocking, ["dangling"]);
+        assert_eq!(report.allowed_remaining["forget_reuse"], 1);
     }
 
     #[test]
