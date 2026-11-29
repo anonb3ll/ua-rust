@@ -664,6 +664,85 @@ The two controls operate at different layers and complement each other:
   execution time which tables a prepared statement may touch even if a dynamic
   query or missed call site exists.
 
+## Label-key ratchet
+
+Slice I2 of the identity migration ([identity-migration.md](identity-migration.md),
+§3): SQL that keys on a principal's label may only go away, because gate 1
+moves every such key to an immutable id. The raw-SQL ratchet above bounds where
+SQL may appear; this one bounds what it keys on. It adds no schema.
+
+`crates/ua-store/tests/label_key_guard.rs` reuses the raw-SQL ratchet's
+scanning approach: every `crates/*/src/**/*.rs` file, `ua-store` included, is
+parsed with `syn` (a parse failure fails the test), `#[cfg(test)]` code and
+test-only files are skipped by the same rules, and attributes and comments
+(so doc comments) are never read. Every string literal is read, including
+literals inside macro invocations, and the SQL in it is tokenized. Per file it
+counts three categories:
+
+| Category | Counts |
+|---|---|
+| `label_predicate` | a predicate on a column of `LABEL_COLUMNS` |
+| `attribution_predicate` | the same on a column of `ATTRIBUTION_COLUMNS` |
+| `caller_label_bind` | `caller.label` written straight into a `params!` or `named_params!` list |
+
+`LABEL_COLUMNS` holds the design's §1.4 column set: `label`, `agent`,
+`agent_label`, `node`, `from_agent`, `to_agent`, `requested_by`,
+`resolved_by`, `claimed_by`, `owner`, `recipient`, `sender`, `identity`,
+`subject` and `target`. `ATTRIBUTION_COLUMNS` holds the names of the §1.3
+attribution columns that are not in that set (`actor`, `author`, `caller`,
+`originator`, `created_by` and the other `_by` columns). The design keeps
+those columns as recorded names, so none may become a lookup key.
+
+A predicate is the column, optionally qualified (`t.col`), quoted (`"col"`),
+case-folded (`lower(col)`) or `COLLATE`d, compared with a bound value:
+`= ?`, `== ?1`, `IS :name`, `= {fmt}`, `= lower(..)`. A predicate is also
+`[NOT] IN (..)`, or the reversed form `? = col`. An assignment in an
+`UPDATE .. SET` list (`SET resolved_by = ?5`) writes a label but does not key
+on one, so it is not counted. A column compared with another column
+(`ON n.agent = a.label`, a trigger's `label = NEW.agent`) is not counted
+either. `{:?}` and `is {}` in a message are prose, not SQL.
+
+The counts are checked in at `crates/ua-store/tests/label_key_guard/baseline.txt`
+(`category crate/path count`; a missing line is 0). At `347f8e0` they are 183
+label predicates in 40 files, 19 attribution predicates in 15 files, and 18
+`caller.label` binds in 9 files. The design's §1.4 grep reports 194 label
+predicates. That grep counts 12 `SET` assignments as predicates (5 in
+`harness_config/mod.rs`, 2 in `plans.rs`, and 1 each in `approvals.rs`,
+`dispatch/tools.rs`, `nodes.rs`, `relay/mod.rs` and `tasks/write.rs`). It
+also leaves out the tree's one `IN (..)` predicate,
+`node IN (SELECT ..)` at `harness_config/mod.rs:1350`. That gives
+194 - 12 + 1 = 183.
+
+- **Rise:** a file above its baseline, or a file missing from it with a
+  nonzero count, fails. The failure lists the file's sites. Remove the new
+  predicate: resolve the principal once and key by its id. Never raise the
+  baseline or add a line to it.
+- **Fall:** a count below the baseline passes and prints a notice (visible
+  with `--nocapture`). Lower the count in `baseline.txt` in the same change.
+  The Phase C slices of the identity migration lower it subsystem by
+  subsystem.
+- **Vacuity:** before comparing, the guard fails when the scan found no
+  files, missed one of `HOT_FILES` (`harness_config/mod.rs`, `nodes.rs`,
+  `governance/lifecycle.rs` under `ua-tools/src/families/`), or measured 0
+  for a baseline entry. A wrong workspace root therefore fails instead of
+  reading every count as "fell to 0". When a file's last predicate is really
+  removed, delete its line in the same change. When a hot file moves, update
+  `HOT_FILES`.
+- **Reviewing:** `cargo test -p ua-store --test label_key_guard print_measured
+  -- --ignored --nocapture` prints the measured counts in the baseline format.
+  With `LABEL_KEY_GUARD_SITES=1` it also prints every site as
+  `crate/path:line`. Copy only the lines that went down.
+
+The guard's doc comment holds the counting rule in full: the token pattern
+for a predicate and the explicit exclusion of `SET` assignments. Change the
+rule and that comment together.
+
+Known limits: the ratchet does not see a column name supplied by a `format!`
+argument (`format!("{col} = ?")`), or SQL split between the column and its
+operator across `concat!` pieces. `caller_label_bind` is a speed bump, not a
+guarantee: `let me = &caller.label; params![me]` binds the same label and is
+not counted. The predicate counts are the load-bearing ones.
+
 ## Pilot aggregate: `task_comments`
 
 The first aggregate migrated behind a `ua-store` trait pair (step (c)) is
