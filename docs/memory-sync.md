@@ -167,7 +167,7 @@ output.
 | Content | `title`, `content`, `tags`, `epistemic`, `valid_from`, `expires_at`, `salience`, `confidence` | as stored |
 | Validity end | `valid_to` | as stored, except a `valid_to` that a supersede wrote (`valid_to_source = 'supersede'`, added by the memory lane in S3) is exported only when that successor is visible to `p`; otherwise `null` |
 | Authorship | `author`, `created_at` | as stored |
-| View time | `view_updated_at` | the hub time at which `view_revision(n, p)` last changed for this replica; never the raw `updated_at` |
+| View time | `view_updated_at` | see the derivation rule below; never derived from the raw `updated_at` |
 | Links | `superseded_by`, `supersedes`, `contradicts`, `memory:` refs in `evidence` | only ids of notes `p` can see; a hidden id is removed (a hidden `superseded_by` becomes `null`) |
 | Other evidence refs | `task:`, `run:`, `session:` and other kinds | kept only where `p` could read the named object through the hub |
 | Graph edges | `memory_links` rows `extends`, `derives`, accepted and proposed `contradicts` | only edges whose two endpoints and asserting note `p` can see, as `{dst, rel, asserted_by, proposed}` |
@@ -183,6 +183,24 @@ a save that changes only hidden links moves the raw `updated_at` and
 hidden note writes the target's raw `valid_to`, but neither changes the
 view revision. It is the only revision a node ever sees and the **edit token**
 a push names as its base.
+
+**`view_updated_at` derivation.** `view_updated_at` is set to the hub's clock
+at the moment a page carrying a **changed** `view_revision` is built, and is
+carried forward unchanged on a counter-only refresh (D6), on a re-send after
+re-grant (acceptance 19), and in a snapshot page whose entry already matches
+the replica's acked revision. It is never derived from `updated_at`. It is
+stored per replica and note in `memory_sync_acked.view_updated_at` once the page
+is acked, and in the page row's entries until then. S4's tests assert all four
+cases.
+
+**`valid_to_source` backfill.** S3 adds `valid_to_source` with the values
+`supersede`, `resolution` and `explicit`, and backfills existing rows in the
+same migration: a pre-migration row with a non-null `valid_to` **and** a
+non-null `superseded_by` becomes `supersede`; every other row becomes
+`explicit`. From then on the write path sets it: the supersede path writes
+`supersede`, the `keep` resolution writes `resolution` (D4), and the workbench's
+"both valid" choice and any other explicit write of `valid_to` write
+`explicit`.
 
 **Hidden-only changes.** A change invisible to `p` leaves `view_revision(n, p)`
 unchanged, so it causes no pull entry and does not stale a base. An edit from
@@ -605,9 +623,24 @@ the node already discarded (backup before acked op 10, op 11 unanswered). So:
   conflict notes (D4), never overwrites; a replayed operation that names a
   forgotten id gets `not_found` with `purge` (D7), so a forget reapplied by
   reconcile is not undone;
-- operations older than the log's retention are reported by `ua node memory
-  status` as `lost_in_restore`, with their provisional or hub ids
-  (Known limitations, L5).
+- **the loss report is produced at reconcile time**, not on request.
+  `ua memory sync reconcile` prints and ledgers (ids and counts only) the
+  restore's cut point: the ledger head and the operation floors per device and
+  principal that the restored database holds. Each node, on its first contact
+  after the fence lifts, compares its applied-operation log with that floor
+  and records the result in its post-restore status, shown by `ua node memory
+  status` and in its next heartbeat's facts: operations it replays, and
+  operations it can no longer replay because they aged out of the log, as
+  `lost_in_restore` with their provisional or hub ids (Known limitations,
+  L5).
+- **Retention against backups.** A write is recoverable after a restore only
+  if the node still logs it, that is, if it is younger than
+  `memory_sync_retention_days`. An operator who keeps backups older than that
+  can restore to a point before writes the nodes no longer log: those writes
+  are reported as `lost_in_restore` by id, but their content is gone. So
+  `memory_sync_retention_days` should be at least the age of the oldest backup
+  the operator keeps; `system_doctor` reports `DEGRADED` when the oldest
+  backup in the backup directory is older than the retention.
 
 **Rejected: rotating a feed id only.** It repairs the pull position and
 nothing else.
@@ -642,9 +675,18 @@ in one transaction:
 3. the `memory` row is deleted: `ON DELETE CASCADE` removes versions,
    vectors, chunks, entities, links and feedback events, and the FTS delete
    trigger removes the index entry;
-4. any version rows the capture trigger wrote earlier in the same transaction
-   are deleted;
-5. an id-only ledger event is appended.
+4. an id-only ledger event is appended.
+
+No version-scrub step is needed, and there is none. The only trigger on
+`memory` that fires on `DELETE` is `memory_fts_ad` (`schema.rs:61`), which
+writes the FTS delete and no version. Version capture,
+`memory_versions_capture` (`schema.rs:90`, re-created by `memory.v2.org_scope`
+at `schema.rs:160`), fires only `BEFORE UPDATE OF content, tags`, and the forget
+transaction issues no update of the forgotten note's content or tags. (Step 2
+can make the consolidation invalidation trigger purge a *summary* note in
+place; that writes a version of the summary, which the same trigger body
+deletes, `memory.md` §4.) S5 asserts that after a forget no `memory_versions`
+row names the id, so a later trigger that does write on delete fails the test.
 
 After commit the journal gets `done`. If the process dies between `intent` and
 commit, start-up finds `intent` without `done`, fences sync, and reconcile
@@ -672,8 +714,13 @@ discarded.
 **What forget cannot promise.** It withdraws the note from the hub and from
 every replica that syncs again. A node that never syncs again keeps what it
 held until it is wiped (L3). The hash-chained ledger keeps the `title` and
-`tags` that `agent.memory.saved` recorded for an `org` note before the forget
-(`save.rs`). The `memory_forget` result states both.
+`tags` of a **`'default'`-organization** note only: `save.rs` routes the
+`title`, `tags` and `revision` of `agent.memory.saved` through
+`note::ledger_text` (`note.rs:639`), which returns the value for the default
+organization and `null` for every other one. For a `'default'` note the
+`memory_forget` result lists the ids of the ledger events that still carry its
+title or tags; for any other organization's note it states that none do. The
+ledger's content does not change in v1 (L6).
 
 **Rejected: shipping soft-delete tombstones.** They quote the deleted text.
 
@@ -729,7 +776,13 @@ graph leg (over the exported edges) and pack builder. Parity with the hub
 holds **for equivalent inputs**: the same principal, tiers, vector identity
 (or lexical-only on both), counter snapshot and `as_of`. The pack adds
 `replica_as_of` and `stale: true` when the last pull is older than
-`memory_sync_stale_after_s` (default 300).
+`memory_sync_stale_after_s` (default 300). Because vectors are not shipped in
+v1 (Open questions, 5), a replica without the hub's vector identity is
+lexical-only, which is a difference in retrieval quality that "parity for
+equivalent inputs" does not cover. So every node `context_pack` and
+`memory_search` result carries `retrieval: "lexical_only"` (or `"hybrid"` when
+the node embeds locally with the hub's identity), stated in the output the same
+way `stale` is.
 
 **Injection fails closed.** Hook-delivered text (`memory.md` §6) is limited to
 notes owned by a verified human, or owned by an agent seated **in the specific
@@ -974,7 +1027,7 @@ outcome)` and `applied_ops (op_id, original_payload, outcome, applied_at)`.
 | T7 | **A note leaks through a link, an error or a revision.** | Export removes hidden ids and hidden-successor `valid_to`; refusals name no hidden note; receipts replayed through scope (D3, D4, D7). | 8 |
 | T8 | **Sync bypasses tool policy or an approval binds the wrong write.** | Effective write planned first, then admitted and approval-bound as that write (D4, D7). | 18 |
 | T9 | **A restore or raw copy rolls back revocations, forgets, memberships, tokens or floors.** | Ledger-head marker, journal/database agreement check, fence, reconcile reapplying the security journal, operation recovery per generation (D9). | 11, 20 |
-| T10 | **A forgotten note survives or returns.** | One durable decision; hard delete with consolidation references cleared and version scrub; terminal ids; exposure never pruned; `purge` identical for absent ids; replica purge (D10). | 7, 21, 22 |
+| T10 | **A forgotten note survives or returns.** | One durable decision; hard delete with consolidation references cleared (no version row survives, asserted in S5); terminal ids; exposure never pruned; `purge` identical for absent ids; replica purge (D10). | 7, 21, 22 |
 | T11 | **A copied approval redeemed elsewhere.** | Approval bound to the device key; fresh device proof to redeem (D8). | 23 |
 | T12 | **A stolen device.** | Encrypted generations, non-synchronizable keystore keys, no plaintext copies, excluded from backup (D11). | 13 |
 | T13 | **A second hub reads a replica as its own data.** | Separate files, never attached (D11). | 10 |
@@ -1110,9 +1163,9 @@ Code starts only after the second review.
 | S0 | This document, two independent reviews | none |
 | S1 | `memory.sync.v1`: feed (memory.v1 and `org_id` columns), `memory_sync_authz`, `memory_sync_forgotten`, `meta.hub_id`, feed retention. No tool. | `organization.v1` on `memory` |
 | S2 | Restore fence and security journal: `memory.sync.fence.v1`, the marker file with the ledger head, the journal format (`intent`/`done`, ids only), start-up detection of rollback and of journal/database disagreement, `ua restore` integration. Writers for each decision kind hook in later slices. | S1 |
-| S3 | Memory lane: transaction-aware write path (`ua_memory::tx`), compare-and-set for delete, restore and feedback, scoped refusals naming no hidden note, `valid_to_source` | `memory.scope.v1` |
-| S4 | Memory lane: export contract (`export::view`, `view_revision` over projected fields) and its normalized differential test against `memory_get` | S3, `memory.links.v1` |
-| S5 | Memory lane: `memory_forget` (journal decision, consolidation references, hard delete, version scrub, terminal ids, start-up completion) | S1, S2, S3, `memory.consolidation.v1` |
+| S3 | Memory lane: transaction-aware write path (`ua_memory::tx`), compare-and-set for delete, restore and feedback, scoped refusals naming no hidden note, `valid_to_source` with its backfill (D3) | `memory.scope.v1` |
+| S4 | Memory lane: export contract (`export::view`, `view_revision` over projected fields), the `view_updated_at` derivation with tests for all four cases (D3), and its normalized differential test against `memory_get` | S3, `memory.links.v1` |
+| S5 | Memory lane: `memory_forget` (journal decision, consolidation references, hard delete, terminal ids, start-up completion, ledger event ids in the result); asserts no version row survives and no non-default title or tag is in the ledger | S1, S2, S3, `memory.consolidation.v1` |
 | S6 | Memory lane: workbench `sync_conflict` entries and atomic `keep` with validity repair | S3, the workbench (`memory.md` §4) |
 | S7 | Feed and epoch parts: `memory.sync.scope.v1`, `.links.v1`, `.feedback.v1`, `.authz.v1` | S1 and each part's watched tables |
 | S8 | Rust node mode in `ua-cli`: registration with a device key (public key on the node row), heartbeat, keystore access, feature negotiation; the security-journal writers for node and agent retirement and token revocation | the stable node id, S2 |
@@ -1141,8 +1194,8 @@ it.
 | L2 | **The lease can outlive authority.** A revocation made while a node is offline takes effect on that node only at its next contact or at lease expiry, and a session credential's own revocation is invisible offline. | Lease 30 days, configurable down to 1; offline session reads end at the credential's `expires_at` (at most the item's lease) and at reboot; the organization can set `memory_replicas = org` to keep `team` and `private` notes off devices. | S13, S15; acceptance 5, 6, 13 |
 | L3 | **A device that never reconnects keeps what it held.** Forget and revocation reach a node only when it calls. | Encryption at rest, keystore-held keys, the lease, and cooperative destroy on `revoked`; the `memory_forget` result says so. | S13, S14; acceptance 6, 7 |
 | L4 | **A restore onto a host without the marker file** cannot compare ledger heads. | If the marker is missing and the database holds any replica row, `ua serve` starts fenced; reconcile then revokes every replica and reapplies the journal if present. | S2, S10; acceptance 11 |
-| L5 | **Writes older than the applied-operation log are lost in a restore** that predates them. | Log retention equals `memory_sync_retention_days`; such writes are reported as `lost_in_restore` with their ids; nothing is silently dropped. | S14; acceptance 20 |
-| L6 | **Ledger text survives forget.** `agent.memory.saved` keeps the title and tags of an `org` note. | The `memory_forget` result says so; changing what the ledger records for `org` notes is a memory-lane decision outside this design. | S5 |
+| L5 | **Writes older than the applied-operation log are lost in a restore** that predates them. | Log retention equals `memory_sync_retention_days`; the loss is reported at reconcile time (reconcile output with the cut point, and each node's post-restore status) as `lost_in_restore` with ids. Content of such writes is unrecoverable; keep `memory_sync_retention_days` at least the age of the oldest backup kept, and `system_doctor` reports `DEGRADED` when it is not (D9). | S10, S14; acceptance 20 |
+| L6 | **Ledger text survives forget, for `'default'` only.** `agent.memory.saved` keeps the title and tags of a `'default'`-organization note; `note::ledger_text` (`note.rs:639`) writes `null` for every other organization. | The ledger's content does not change in v1; the `memory_forget` result lists the ids of the ledger events that still carry the title or tags. | S5 asserts that forgetting a non-default organization's note leaves no title or tag anywhere in the ledger |
 | L7 | **A snapshot is not a point-in-time copy** (entries are as new as their page). | A generation goes live only after catch-up to `w1`, and incremental pulls converge; links to notes not yet present stay unresolved locally until they arrive. | S11, S14; acceptance 14, 15 |
 
 ## Open questions
@@ -1157,8 +1210,9 @@ Each has a recommended answer; the reviewers confirm or change it.
    online.
 4. **`memory_forget`** lives in the memory family (S5) with the memory lane's
    review.
-5. **Vectors are not shipped in v1.** Revisit with measurements of offline
-   recall on lexical-only replicas.
+5. **Vectors are not shipped in v1** (confirmed by the memory lane). Node
+   pack and search output says `retrieval: "lexical_only"` (D12). Revisit
+   only with measurements of offline recall on lexical-only replicas.
 6. **Hub identity.** `meta.hub_id`, minted once; restores are told apart by
    `recovery_generation`, the marker and the fence (D9). If the identity work
    introduces a hub id, use it.
@@ -1224,6 +1278,17 @@ predicates are as the re-check says.
 | SF2: flat seat list; injection while unverified | Closed: `team_seats` per team and `task_teams`; nothing injected while `clock_unverified` | D12; acceptance 12, 13 |
 | SF3: slice order | Closed: re-ordered so every prerequisite comes first; the `memory_replicas` trigger moves to the part that adds the column; reconcile after replicas; workbench before push | Slice plan, Schema |
 | Q8 code facts | Closed: both predicates named | Open questions 8 |
+
+### Round 3 (memory lane review, at `a073bb1d`, READY)
+
+| Item | Change |
+|---|---|
+| L5 conditions | Loss report produced at reconcile time, in reconcile output and node post-restore status; retention against backup age stated, with a doctor check (D9, L5) |
+| L6 correction | Scoped to `'default'` with the `ledger_text` rule; forget result lists event ids; S5 assertion for non-default organizations (D10, L6, S5) |
+| Amendment 1 | `view_updated_at` derivation pinned (D3, S4) |
+| Amendment 2 | `valid_to_source` backfill stated (D3, S3) |
+| Amendment 3 | Version-scrub step dropped: only `memory_fts_ad` fires on delete; S5 asserts no version row survives (D10) |
+| Q5 | `retrieval: "lexical_only"` in node output (D12, Open questions 5) |
 
 The round-1 partial disagreement (reads after a reboot) is now L1: explicit
 agent reads stay available offline after a reboot within the lease, nothing is
