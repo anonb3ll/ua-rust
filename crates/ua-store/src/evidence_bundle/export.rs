@@ -293,9 +293,7 @@ pub fn export_bundle(
     let revised_pos = revised_event_positions(&ledger_data.events);
     let complete_from_genesis = bundle_complete_from_genesis(
         checkpoint.class,
-        checkpoint.org_id.as_deref(),
         &ledger_data.events,
-        checkpoint.global_from_hash.as_deref(),
         ledger_data.unhashed_legacy_prefix,
     );
 

@@ -2668,6 +2668,9 @@ fn seed_release_hub(db: &Db, sk: &SigningKey, pk: &str, seed: &ReleaseSeed) -> S
              VALUES (1, 'default', 1, 1, ?1, 'builder-1', '2026-11-20T00:03:00Z')",
             [&artifact_sha],
         )?;
+        // `run_id` on a release approval matches no hub writer (the hub links
+        // `approvals.run_id` only for a consumed dispatch approval); it is
+        // here to exercise the receipt-run cross-check, a defence in depth.
         tx.execute(
             "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, resolved_transport, created_at, updated_at, resolved_at, run_id) \
              VALUES (10, 'default', 'deliverable_release', ?1, ?2, 'approved', ?3, 'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z', 'run-9')",
@@ -7132,4 +7135,284 @@ fn the_forged3_shape_is_refused_at_the_release_check_across_a_second_boundary() 
     edit_receipt(&dir, released.approval_id.unwrap(), |r| r.covers = vec![cov]);
     remanifest_and_resign(&dir, &sk, false);
     assert_refused(&verify_bundle_dir(&dir, &trust).unwrap(), "release_not_bound");
+}
+
+// ---------------------------------------------------------------------------
+// Round 9, adversarial review at 9fc4b00: its probes as tests (R9-1, R9-1b
+// and R9-5 failed before the fix; R9-2, R9-3 and R9-4 are kept as
+// regressions)
+// ---------------------------------------------------------------------------
+
+fn r9_trust(pk: &str) -> BundleVerifyTrust {
+    BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.to_string() })
+}
+
+/// R9-1: a migrated hub (an unhashed legacy prefix, and a policy revision
+/// committed before the config ledger channel, so it has no config event).
+/// The hub bundle is not complete from genesis (legacy prefix), but a
+/// default-organization `org` bundle skips unhashed rows and so IS. The new
+/// `policy_revision_unbound` rule then refuses the honest default-org bundle.
+#[test]
+fn r9_1_default_org_bundle_of_a_migrated_hub_is_refused() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust = r9_trust(&pk);
+    let (_d, db) = open_test_db();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO event_log (ulid, channel, payload, originator, created_at, org_id, hash_v) \
+             VALUES ('01LEGR9000000000000000001', 'agent.task.created', '{\"task_id\":1}', 'operator', \
+             '2026-10-01T00:00:00Z', 'default', 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let mut seed = release_seed(&[], false);
+    seed.config_event = false; // pre-ledger policy revision
+    let hub_cp = seed_release_hub(&db, &sk, &pk, &seed);
+    let org_cp = db.write(|tx| default_org_checkpoint(tx, &sk, "cp-r9-1-default")).unwrap();
+    let out = tempdir().unwrap();
+    let hub = out.path().join("hub");
+    export_signed(&db, &hub_cp, &hub, &sk);
+    let vh = verify_bundle_dir(&hub, &trust).unwrap();
+    adv7_report("R9-1 hub (honest)", &vh);
+    let def = out.path().join("default");
+    export_signed(&db, &org_cp, &def, &sk);
+    let stubs = read_events(&def).iter().filter(|e| e.redacted).count();
+    let pol: Vec<PolicyRevisionRecord> = read_json(&def.join("policy/revisions.json"));
+    eprintln!(
+        "R9-1 default bundle: events={} stubs={stubs} listed={:?}",
+        read_events(&def).len(),
+        pol.iter().map(|p| (p.revision, p.event_ulid.clone())).collect::<Vec<_>>()
+    );
+    let v = verify_bundle_dir(&def, &trust).unwrap();
+    adv7_report("R9-1 default-org (honest)", &v);
+    assert!(vh.ok, "hub bundle of the same hub verifies");
+    assert!(v.ok, "R9-1: the honest default-org bundle of a migrated hub is refused: {:?}", v.reason);
+}
+
+/// R9-2: strip the run link from BOTH the released artifact and its receipt,
+/// so the new cross-check has nothing to compare. Must not read verified.
+#[test]
+fn r9_2_stripping_both_run_links() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust = r9_trust(&pk);
+    let (_d, db) = open_test_db();
+    let cp = seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    export_signed(&db, &cp, &dir, &sk);
+    let v0 = verify_bundle_dir(&dir, &trust).unwrap();
+    adv7_report("R9-2 honest", &v0);
+    let ap = dir.join("artifacts/index.json");
+    let mut arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+    arts[0].run_id = None;
+    arts[0].attempt = None;
+    write_json(&ap, &arts);
+    // Artifact only first: refused by the new rule.
+    remanifest_and_resign(&dir, &sk, false);
+    let v1 = verify_bundle_dir(&dir, &trust).unwrap();
+    adv7_report("R9-2 artifact only", &v1);
+    edit_receipt(&dir, 10, |r| {
+        r.run_id = None;
+        r.attempt = None;
+    });
+    remanifest_and_resign(&dir, &sk, false);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    adv7_report("R9-2 both stripped", &v);
+    eprintln!("R9-2 approvals basis: {}", v.approvals.basis);
+    assert!(!(v.ok && v.artifacts.status == ClaimStatus::Verified));
+}
+
+/// R9-3: honest authorize and tamper rows, written exactly as
+/// `ua-deliverables` `release_event` / `record_tamper` write them (sha256 =
+/// the revision's identity), must not trip the new content check.
+#[test]
+fn r9_3_honest_authorize_and_tamper_rows_verify() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust = r9_trust(&pk);
+    let (_d, db) = open_test_db();
+    seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    let sha = "e".repeat(64);
+    let cp = db
+        .write(|tx| {
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.deliverable.release_authorized",
+                    json!({ "task_id": 42, "deliverable_id": 1, "revision_id": 1, "sha256": sha, "size_bytes": 0,
+                            "approval_id": 10, "approver": "operator", "destination": "release/report.md",
+                            "root_identity": "root" }),
+                )
+                .by("builder-1"),
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.deliverable.tampered",
+                    json!({ "task_id": 42, "deliverable_id": 1, "revision_id": 1, "sha256": sha }),
+                )
+                .by("builder-1"),
+            )?;
+            write_hub_cp_at_head(tx, "cp-r9-3", &sk, FIXTURE_KEY_ID)
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    export_signed(&db, &cp, &dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    adv7_report("R9-3 honest tamper+authorize", &v);
+    assert!(v.ok, "{:?} {:?}", v.reason, v.detail);
+    // Forged: a tamper row naming other bytes is a hashed event; a key holder
+    // cannot change it, only drop the entry (refused as incomplete).
+}
+
+/// R9-4: the round-8 genesis rule, hub class: a genesis-complete hub bundle
+/// whose (honest) policy revision was recorded through the real writer
+/// verifies; and dropping the listed revision while its config event is in
+/// clear is refused (policy_revision_missing), so the forger cannot unlist a
+/// revision to make an artifact's "no policy" citation verified.
+#[test]
+fn r9_4_genesis_hub_unlisting_a_bound_revision_is_refused() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust = r9_trust(&pk);
+    let (_d, db) = open_test_db();
+    let cp = seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    export_signed(&db, &cp, &dir, &sk);
+    let v0 = verify_bundle_dir(&dir, &trust).unwrap();
+    adv7_report("R9-4 honest", &v0);
+    let pp = dir.join("policy/revisions.json");
+    write_json(&pp, &Vec::<PolicyRevisionRecord>::new());
+    let ap = dir.join("artifacts/index.json");
+    let mut arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+    arts[0].policy_revision = None;
+    write_json(&ap, &arts);
+    edit_receipt(&dir, 10, |r| {
+        r.policy_revision = None;
+        r.policy_digest = None;
+    });
+    if dir.join("evidence/rows.jsonl").exists() {
+        rewrite_jsonl::<EvidenceRow>(&dir.join("evidence/rows.jsonl"), |e| e.policy_revision = None);
+    }
+    remanifest_and_resign(&dir, &sk, false);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    adv7_report("R9-4 unlisted", &v);
+    assert!(!v.ok);
+}
+
+/// Shared R9 fixture: a migrated hub. Its ledger starts with unhashed legacy
+/// rows; policy revision 1 predates hashing. `legacy_config_event`: its
+/// agent.config.revision event is one of the unhashed rows (the channel
+/// predates the hash chain); otherwise it has no event at all.
+fn r9_migrated_hub(legacy_config_event: bool) -> (tempfile::TempDir, Db, SigningKey, String, String, String) {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let (d, db) = open_test_db();
+    let seed = ReleaseSeed { config_event: false, ..release_seed(&[], false) };
+    let doc = seed.policy.clone().unwrap();
+    let doc_sha = sha256_hex(ua_core::canonical::to_string(&doc).as_bytes());
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO event_log (ulid, channel, payload, originator, created_at, org_id, hash_v) \
+             VALUES ('01LEGR9000000000000000001', 'agent.task.created', '{\"task_id\":1}', 'operator', \
+             '2026-10-01T00:00:00Z', 'default', 1)",
+            [],
+        )?;
+        if legacy_config_event {
+            let p = ua_core::canonical::to_string(&json!({ "schema": 1, "kind": "policy", "revision": 1,
+                "action": "commit", "actor": "operator", "document_sha256": doc_sha, "raw_sha256": doc_sha,
+                "approval_id": null, "diff": "" }));
+            tx.execute(
+                "INSERT INTO event_log (ulid, channel, payload, originator, created_at, org_id, hash_v) \
+                 VALUES ('01LEGR9000000000000000002', 'agent.config.revision', ?1, 'operator', \
+                 '2026-10-01T00:00:01Z', 'default', 1)",
+                [&p],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let hub_cp = seed_release_hub(&db, &sk, &pk, &seed);
+    let org_cp = db.write(|tx| default_org_checkpoint(tx, &sk, "cp-r9-default")).unwrap();
+    (d, db, sk, pk, hub_cp, org_cp)
+}
+
+/// R9-1b: as R9-1, but revision 1's config event exists, as an unhashed
+/// legacy row. Same refusal: the default-org bundle drops unhashed rows.
+#[test]
+fn r9_1b_default_org_bundle_with_legacy_config_event_is_refused() {
+    let (_d, db, sk, pk, hub_cp, org_cp) = r9_migrated_hub(true);
+    let trust = r9_trust(&pk);
+    let out = tempdir().unwrap();
+    let hub = out.path().join("hub");
+    export_signed(&db, &hub_cp, &hub, &sk);
+    let vh = verify_bundle_dir(&hub, &trust).unwrap();
+    adv7_report("R9-1b hub (honest)", &vh);
+    eprintln!("R9-1b hub unhashed_legacy_prefix={}", vh.unhashed_legacy_prefix.count);
+    let def = out.path().join("default");
+    export_signed(&db, &org_cp, &def, &sk);
+    let v = verify_bundle_dir(&def, &trust).unwrap();
+    adv7_report("R9-1b default-org (honest)", &v);
+    eprintln!("R9-1b default unhashed_legacy_prefix={}", v.unhashed_legacy_prefix.count);
+    assert!(v.ok, "R9-1b: honest default-org bundle refused: {:?}", v.reason);
+}
+
+/// R9-5: the same root cause, as a false accept. In the default-org bundle of
+/// a migrated hub, a key holder unlists the pre-hash policy revision and
+/// strips every citation of it. The bundle reads as complete from genesis, so
+/// "no policy was in force" is the verifier's own finding: approvals and
+/// artifacts read `verified` (the honest bundle reads approvals/SoD
+/// hub-asserted). The hub bundle of the same hub shows its legacy prefix.
+#[test]
+fn r9_5_default_org_bundle_unlists_a_pre_hash_policy_and_verifies() {
+    let (_d, db, sk, pk, _hub_cp, org_cp) = r9_migrated_hub(false);
+    let trust = r9_trust(&pk);
+    let out = tempdir().unwrap();
+    let def = out.path().join("default");
+    export_signed(&db, &org_cp, &def, &sk);
+    let pp = def.join("policy/revisions.json");
+    let pol: Vec<PolicyRevisionRecord> = read_json(&pp);
+    let rid = std::fs::read_dir(def.join("approvals")).unwrap().next().unwrap().unwrap().path();
+    let r: ApprovalReceipt = read_json(&rid);
+    let aid = r.approval_id;
+    eprintln!(
+        "R9-5 honest: listed={:?} receipt cites {:?}",
+        pol.iter().map(|p| p.revision).collect::<Vec<_>>(),
+        r.policy_revision
+    );
+    write_json(&pp, &Vec::<PolicyRevisionRecord>::new());
+    let ap = def.join("artifacts/index.json");
+    let mut arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+    for a in &mut arts {
+        a.policy_revision = None;
+    }
+    write_json(&ap, &arts);
+    edit_receipt(&def, aid, |r| {
+        r.policy_revision = None;
+        r.policy_digest = None;
+    });
+    if def.join("evidence/rows.jsonl").exists() {
+        rewrite_jsonl::<EvidenceRow>(&def.join("evidence/rows.jsonl"), |e| e.policy_revision = None);
+    }
+    remanifest_and_resign(&def, &sk, false);
+    let v = verify_bundle_dir(&def, &trust).unwrap();
+    adv7_report("R9-5 forged default-org", &v);
+    eprintln!("R9-5 forged approvals basis: {}", v.approvals.basis);
+    eprintln!("R9-5 forged sod basis: {}", v.separation_of_duties.basis);
+    assert!(
+        !(v.ok
+            && (v.approvals.status == ClaimStatus::Verified || v.artifacts.status == ClaimStatus::Verified)),
+        "R9-5: policy revision 1 was in force, yet 'none in force' verifies"
+    );
+    // An org bundle cannot prove "none in force": the citation is the hub's
+    // word, whatever the listing says.
+    assert_eq!(v.approvals.status, ClaimStatus::HubAsserted, "{v:?}");
+    assert!(
+        v.separation_of_duties.basis.contains("policy in force not bound"),
+        "{}",
+        v.separation_of_duties.basis
+    );
 }

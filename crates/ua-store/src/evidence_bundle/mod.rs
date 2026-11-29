@@ -505,32 +505,29 @@ pub fn row_owner(
 }
 
 /// Whether a bundle holds every row that could bear on its claims since the
-/// ledger began: it starts at genesis (`seq` 1, or `org_seq` 1 after an
-/// `org` window from the genesis hash), carries no unhashed legacy prefix,
-/// and has no stub (a stub's channel is not visible, so it could be a config
-/// or release event). Only then is an absence ("no policy in force", "never
-/// released") the verifier's finding rather than the hub's word. A
-/// non-default organization's `org` bundle never qualifies: its config,
-/// approval and release events sit in the default ledger
-/// (ORG-EVENT-DEFAULT). The exporter and the verifier decide it with this one
-/// function.
+/// ledger began: a `hub` bundle that starts at `seq` 1, carries no unhashed
+/// legacy prefix, and has no stub (a stub's channel is not visible, so it
+/// could be a config or release event). Only then is an absence ("no policy
+/// in force", "never released", "no listed revision without a config event")
+/// the verifier's finding rather than the hub's word.
+///
+/// An `org` bundle never qualifies. Its window is folded over hashed rows
+/// only: unhashed legacy rows before the first hashed row (a ledger that
+/// began before hashing) are invisible to it, and its signed checkpoint does
+/// not commit to their count, so starting at the genesis hash does not prove
+/// the bundle starts at the ledger's beginning. A non-default organization's
+/// config, approval and release events sit in the default ledger
+/// (ORG-EVENT-DEFAULT) in any case. The exporter and the verifier decide it
+/// with this one function.
 pub fn bundle_complete_from_genesis(
     class: CheckpointClass,
-    org_id: Option<&str>,
     events: &[BundleLedgerEvent],
-    global_from_hash: Option<&str>,
     unhashed_legacy_rows: u64,
 ) -> bool {
-    unhashed_legacy_rows == 0
+    class == CheckpointClass::Hub
+        && unhashed_legacy_rows == 0
         && !events.iter().any(|e| e.redacted)
-        && match class {
-            CheckpointClass::Hub => events.first().and_then(|e| e.seq) == Some(1),
-            CheckpointClass::Org => {
-                org_id == Some(ua_core::DEFAULT_ORG)
-                    && global_from_hash.is_some_and(|h| h.eq_ignore_ascii_case(crate::ledger::GENESIS_HASH))
-                    && events.first().and_then(|e| e.org_seq) == Some(1)
-            }
-        }
+        && events.first().and_then(|e| e.seq) == Some(1)
 }
 
 /// `(bundle position, revision, created_at)` of every hash-verified

@@ -428,12 +428,16 @@ Binding rules the verifier enforces:
   (`policy_revision_missing`, `policy_ledger_mismatch`), so the list cannot be
   shortened or its dates edited to move the choice. "No revision was in
   force" counts as proven only when the bundle is complete from genesis: a
-  `hub` bundle from `seq` 1, or the default organization's `org` bundle from
-  the genesis hash and `org_seq` 1, with no unhashed legacy prefix and no
-  stub (a stub's channel is not visible, so it could be a config event, for
-  example one whose diff is free text). A non-default organization's `org`
-  bundle never qualifies: its config events sit in the default ledger.
-  Otherwise the policy citation, and separation of duties with it, is
+  `hub` bundle from `seq` 1, with no unhashed legacy prefix and no stub (a
+  stub's channel is not visible, so it could be a config event, for example
+  one whose diff is free text). In such a bundle a listed policy revision
+  with no config event is refused (`policy_revision_unbound`): only a
+  revision committed before the ledger existed has none, and such a ledger
+  starts with an unhashed legacy prefix. An `org` bundle never qualifies: its
+  window folds hashed rows only, so a ledger that began before hashing shows
+  it no legacy prefix, and its signed checkpoint does not commit to one (a
+  non-default organization's config events sit in the default ledger in any
+  case). Otherwise the policy citation, and separation of duties with it, is
   hub-asserted. By the same rule a bound citation counts as proven only when
   no stub lies between its revision's config event and the row: the stub
   could be a later commit (for example one whose diff the scanner withheld),
@@ -519,7 +523,10 @@ unsupported version). A refusal is never downgraded to a warning.
    task → run/attempt when the task was dispatched → policy revision →
    approval → `receipt.covers`; a release needs a claim and a review, not a
    dispatch run, so a run link is optional, and when present `run_id` pairs
-   with a positive `attempt`);
+   with a positive `attempt`; a missing link is hub-asserted, and a released
+   entry with none is refused when its receipt names a run, a defence in
+   depth only, since the hub links `approvals.run_id` only for dispatch
+   approvals, never for a release);
    cancelled, or approval denied or revoked → `release_revoked`; a release
    whose approval resolution is not in the bundle → `release_not_in_bundle`
    (or `not_provable_in_org_bundle` in a non-default organization's `org`

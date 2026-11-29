@@ -1377,13 +1377,8 @@ pub fn verify_bundle_dir_with_limits(
     // could bear on it: it starts at genesis, carries no unhashed legacy
     // prefix and no stub (a stub could be a config event). Otherwise it is
     // the hub's word.
-    let policy_absence_provable = super::bundle_complete_from_genesis(
-        manifest.class,
-        cp_file.checkpoint.org_id.as_deref(),
-        &events,
-        cp_file.checkpoint.global_from_hash.as_deref(),
-        verdict.unhashed_legacy_prefix.count,
-    );
+    let policy_absence_provable =
+        super::bundle_complete_from_genesis(manifest.class, &events, verdict.unhashed_legacy_prefix.count);
     // A bundle complete from genesis carries every config event in clear, so
     // a listed policy revision with none is not the hub's record.
     if policy_absence_provable {
@@ -3426,6 +3421,10 @@ fn verify_artifact_traces(
                 format!("cites approval {aid}, absent from approvals/"),
             );
         };
+        // Defence in depth: the hub links `approvals.run_id` only for a
+        // consumed dispatch approval (`link_approval_id`), never for a
+        // release, so on real data a release receipt names no run and this
+        // never fires. The missing link is closed by the hub-asserted note.
         if !has_run && receipt.run_id.is_some() {
             return refuse_trace(
                 verdict,
