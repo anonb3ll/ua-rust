@@ -326,22 +326,72 @@ pub struct ReferenceFindings {
 /// The identity-migration readiness of one store. Read-only.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct IdentityPreflight {
-    /// No case collision, no non-conforming name and no `dangling` or
-    /// `ambiguous` reference: the budget for slice I4. `no_membership_yet`
-    /// and forget-and-reuse candidates are reported but do not block.
+    /// `blocking` is empty: no case collision, no non-conforming name, no
+    /// `dangling` or `ambiguous` reference and no unpointable
+    /// forget-and-reuse candidate (the budget for slice I4).
     pub ready: bool,
+    /// The classes that stop the run, by name (keys of `classes`), in a
+    /// fixed order. Empty exactly when `ready`.
+    pub blocking: Vec<&'static str>,
+    /// The classes the budget allows to remain, each with its count (always
+    /// both keys): `no_membership_yet` (must reach 0 once I5 and I7 land)
+    /// and `forget_reuse` (only as listed, pointable exceptions).
+    pub allowed_remaining: BTreeMap<&'static str, u64>,
+    /// Every class with its own counters and the reason it blocks or is
+    /// allowed. Counts are never summed across classes.
+    pub classes: BTreeMap<&'static str, ClassReport>,
     pub resources: Vec<ResourceFindings>,
     pub references: Vec<ReferenceFindings>,
     /// Agent labels forgotten (`lifecycle.forgotten` in the ledger) and later
     /// registered again: under a label key the new agent inherits whatever
-    /// still names the old one.
-    pub forget_reuse: Finding,
+    /// still names the old one. Each candidate names its forget event; one
+    /// that cannot is in `forget_reuse.dangling` and blocks.
+    pub forget_reuse: ForgetReuse,
     /// Tables the preflight knows that this store does not have.
     pub absent_tables: Vec<&'static str>,
     /// `table.column` pairs the preflight knows whose table exists but whose
     /// column does not.
     pub absent_columns: Vec<String>,
 }
+
+/// One budget class of the preflight: its own counters (`count` names or
+/// groups, `rows` rows), whether it stops the run, and why.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ClassReport {
+    pub count: u64,
+    pub rows: u64,
+    pub blocks: bool,
+    pub reason: &'static str,
+}
+
+/// Forget-and-reuse candidates (`docs/identity-migration.md`, the I4
+/// budget): an `agents` row whose label an earlier holder had.
+///
+/// A candidate is legitimate only when it is **pointable**: the latest
+/// earlier ledger event for its label is a `lifecycle.forgotten` event, and
+/// the candidate names it (`forget_events`, the event's `seq`, a hub-minted
+/// number that carries no name). A candidate whose latest earlier event is
+/// another registration (`agent.agent.registered`) had a previous holder
+/// that nothing forgot, so no event explains the reuse: it is counted in
+/// `dangling`, which blocks.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct ForgetReuse {
+    /// Pointable candidates (rows).
+    pub count: u64,
+    pub rows: u64,
+    /// One ledger `seq` per pointable candidate: the forget event it names.
+    pub forget_events: Vec<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+    /// Candidates no forget event explains. Counted as `dangling`; blocks.
+    pub dangling: Finding,
+}
+
+/// A registration event this close before an agent row's `created_at` is
+/// read as that row's own registration, not an earlier holder's: the hub
+/// stamps the row before it appends the event, and an imported hub may have
+/// done it the other way round within a second.
+const OWN_REGISTRATION_SLACK_S: i64 = 60;
 
 /// One resource's principals: by `(organization, lowercased name)`, each
 /// spelling with its row count.
@@ -514,45 +564,151 @@ pub fn identity_preflight(
     }
 
     let forget_reuse = forget_reuse(conn, with_names)?;
-    let ready = resources.iter().all(|r| r.case_collisions.count == 0 && r.nonconforming.count == 0)
-        && references.iter().all(|r| r.dangling.count == 0 && r.ambiguous.count == 0);
-    Ok(IdentityPreflight { ready, resources, references, forget_reuse, absent_tables, absent_columns })
+    let (classes, blocking, allowed_remaining) = budget(&resources, &references, &forget_reuse);
+    Ok(IdentityPreflight {
+        ready: blocking.is_empty(),
+        blocking,
+        allowed_remaining,
+        classes,
+        resources,
+        references,
+        forget_reuse,
+        absent_tables,
+        absent_columns,
+    })
 }
 
-/// Agent labels that a `lifecycle.forgotten` event names and that an
-/// `agents` row created after that event holds again (ignoring case).
-fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<Finding> {
-    let mut out = Finding::default();
+/// The budget classes, in report order: name, whether it blocks, why.
+const CLASSES: &[(&str, bool, &str)] = &[
+    (
+        "case_collisions",
+        true,
+        "blocks: two rows of one organization spell one name in two letter cases; identity.v1.principals \
+         refuses to add the org-local name key while one exists",
+    ),
+    (
+        "nonconforming",
+        true,
+        "blocks: a stored name outside the charset (section 3 for agents, the node rule for nodes); resolve it \
+         on the source store",
+    ),
+    (
+        "dangling",
+        true,
+        "blocks: a reference that resolves to no principal of its organization, or a forget-and-reuse \
+         candidate that names no ledger forget event",
+    ),
+    ("ambiguous", true, "blocks: a reference that matches two or more case variants of one name"),
+    (
+        "no_membership_yet",
+        false,
+        "allowed for now: a configured authority label with no membership yet (#2791); must reach 0 once I5 \
+         and I7 land",
+    ),
+    (
+        "forget_reuse",
+        false,
+        "allowed only as a listed, pointable exception: each candidate names the ledger forget event that \
+         freed its label (forget_reuse.forget_events); I6 records its interval with an unknown start",
+    ),
+];
+
+type Budget = (BTreeMap<&'static str, ClassReport>, Vec<&'static str>, BTreeMap<&'static str, u64>);
+
+/// Per-class counters, the blocking classes and the allowed remainder.
+fn budget(resources: &[ResourceFindings], references: &[ReferenceFindings], reuse: &ForgetReuse) -> Budget {
+    let sum =
+        |fs: Vec<&Finding>| -> (u64, u64) { fs.iter().fold((0, 0), |(c, r), f| (c + f.count, r + f.rows)) };
+    let mut classes = BTreeMap::new();
+    let mut blocking = Vec::new();
+    let mut allowed = BTreeMap::new();
+    for (name, blocks, reason) in CLASSES {
+        let (count, rows) = match *name {
+            "case_collisions" => sum(resources.iter().map(|r| &r.case_collisions).collect()),
+            "nonconforming" => sum(resources.iter().map(|r| &r.nonconforming).collect()),
+            "dangling" => sum(references.iter().map(|r| &r.dangling).chain([&reuse.dangling]).collect()),
+            "ambiguous" => sum(references.iter().map(|r| &r.ambiguous).collect()),
+            "no_membership_yet" => sum(references.iter().map(|r| &r.no_membership_yet).collect()),
+            "forget_reuse" => (reuse.count, reuse.rows),
+            _ => unreachable!("every class is counted"),
+        };
+        if *blocks && count > 0 {
+            blocking.push(*name);
+        }
+        if !*blocks {
+            allowed.insert(*name, count);
+        }
+        classes.insert(*name, ClassReport { count, rows, blocks: *blocks, reason });
+    }
+    (classes, blocking, allowed)
+}
+
+/// The forget-and-reuse candidates ([`ForgetReuse`]). An `agents` row is a
+/// candidate when the ledger has, for its label (ignoring case), a
+/// `lifecycle.forgotten` event at or before the row's `created_at`, or an
+/// `agent.agent.registered` event more than [`OWN_REGISTRATION_SLACK_S`]
+/// before it (an earlier holder). The latest such event, by `seq`, decides:
+/// a forget makes the candidate pointable and is named; a registration
+/// leaves it unexplained (`dangling`).
+fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<ForgetReuse> {
+    let mut out = ForgetReuse::default();
     if !table_exists(conn, "event_log")? || !table_exists(conn, "agents")? {
         return Ok(out);
     }
     let mut stmt = conn.prepare(
-        "SELECT json_extract(payload, '$.agent'), created_at FROM event_log \
-         WHERE channel = 'agent.lifecycle' AND json_extract(payload, '$.kind') = 'lifecycle.forgotten'",
+        "SELECT seq, created_at, channel = 'agent.lifecycle', \
+                CASE WHEN channel = 'agent.lifecycle' THEN json_extract(payload, '$.agent') \
+                     ELSE json_extract(payload, '$.label') END \
+         FROM event_log \
+         WHERE (channel = 'agent.lifecycle' AND json_extract(payload, '$.kind') = 'lifecycle.forgotten') \
+            OR channel = 'agent.agent.registered' \
+         ORDER BY seq",
     )?;
-    let mut forgotten: BTreeMap<String, String> = BTreeMap::new();
-    for row in stmt.query_map([], |r| Ok((r.get::<_, Value>(0)?, r.get::<_, Value>(1)?)))? {
-        let (agent, at) = row?;
-        // A value that is not text names no label (and no time).
-        if let (Ok(agent), Ok(at)) = (name_of(agent), name_of(at)) {
-            // The earliest forget is enough: any later registration reuses it.
-            let e = forgotten.entry(agent.to_ascii_lowercase()).or_insert_with(|| at.clone());
-            if at < *e {
-                *e = at;
-            }
+    // By folded label: (seq, at, is_forget), in ledger order.
+    let mut events: BTreeMap<String, Vec<(i64, String, bool)>> = BTreeMap::new();
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Value>(1)?, r.get::<_, bool>(2)?, r.get::<_, Value>(3)?))
+    })?;
+    for row in rows {
+        let (seq, at, is_forget, label) = row?;
+        // A value that is not text names no label (and no time). Outside
+        // the default organization the hub writes no label into the event.
+        if let (Ok(label), Ok(at)) = (name_of(label), name_of(at)) {
+            events.entry(label.to_ascii_lowercase()).or_default().push((seq, at, is_forget));
         }
     }
-    if forgotten.is_empty() {
+    if events.is_empty() {
         return Ok(out);
     }
-    let mut stmt = conn.prepare("SELECT label, created_at FROM agents")?;
+    let mut stmt = conn.prepare("SELECT label, created_at FROM agents ORDER BY rowid")?;
     for row in stmt.query_map([], |r| Ok((r.get::<_, Value>(0)?, r.get::<_, Value>(1)?)))? {
         let (label, created) = row?;
         let (Ok(label), Ok(created)) = (name_of(label), name_of(created)) else {
             continue;
         };
-        if forgotten.get(&label.to_ascii_lowercase()).is_some_and(|at| created > *at) {
-            out.add(1, with_names.then_some(label));
+        let Some(history) = events.get(&label.to_ascii_lowercase()) else {
+            continue;
+        };
+        let earlier = |at: &str, is_forget: bool| -> bool {
+            if is_forget {
+                return at <= created.as_str();
+            }
+            match (ua_core::time::parse_ts(at), ua_core::time::parse_ts(&created)) {
+                (Some(at), Some(c)) => c.as_second() - at.as_second() > OWN_REGISTRATION_SLACK_S,
+                _ => at < created.as_str(),
+            }
+        };
+        let Some((seq, _, is_forget)) = history.iter().rev().find(|(_, at, f)| earlier(at, *f)) else {
+            continue;
+        };
+        let shown = with_names.then(|| label.clone());
+        if *is_forget {
+            out.count += 1;
+            out.rows += 1;
+            out.forget_events.push(*seq);
+            out.names.extend(shown);
+        } else {
+            out.dangling.add(1, shown);
         }
     }
     Ok(out)
@@ -672,6 +828,120 @@ mod tests {
         let named = identity_preflight(&conn, &["operator".to_string()], true).unwrap();
         let names = serde_json::to_string(&named).unwrap();
         assert!(names.contains("<blob of 2 bytes>") && !names.contains("00ff"), "{names}");
+    }
+
+    /// A store with `agents` and the ledger, for the forget-and-reuse and
+    /// budget checks.
+    fn ledgered() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::apply(&mut conn, &[crate::ledger::SCHEMA, crate::ledger::META_SCHEMA]).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (label PRIMARY KEY, org_id TEXT NOT NULL DEFAULT 'default', created_at TEXT);",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn event(conn: &Connection, at: &str, channel: &str, payload: serde_json::Value) -> i64 {
+        conn.execute(
+            "INSERT INTO event_log (ulid, channel, payload, created_at) \
+             VALUES ('u' || (SELECT COUNT(*) FROM event_log), ?1, ?2, ?3)",
+            rusqlite::params![channel, payload.to_string(), at],
+        )
+        .unwrap();
+        conn.last_insert_rowid()
+    }
+
+    fn registered(conn: &Connection, at: &str, label: &str) -> i64 {
+        event(conn, at, "agent.agent.registered", serde_json::json!({ "label": label, "via": "test" }))
+    }
+
+    fn forgotten(conn: &Connection, at: &str, label: &str) -> i64 {
+        event(
+            conn,
+            at,
+            "agent.lifecycle",
+            serde_json::json!({ "kind": "lifecycle.forgotten", "agent": label }),
+        )
+    }
+
+    #[test]
+    fn a_forget_and_reuse_candidate_is_pointable_or_dangling() {
+        let conn = ledgered();
+        const T0: &str = "2026-01-01T00:00:00+00:00";
+        const T1: &str = "2026-01-02T00:00:00+00:00";
+        const T2: &str = "2026-01-03T00:00:00+00:00";
+        // Registered, forgotten, registered again: points at the forget.
+        registered(&conn, T0, "reused-1");
+        let forget = forgotten(&conn, T1, "reused-1");
+        // A forget with no ledgered first registration (an imported hub).
+        let imported = forgotten(&conn, T1, "imported-1");
+        // Registered, then the row is gone without a forget, then registered
+        // again: nothing explains the reuse.
+        registered(&conn, T0, "orphan-1");
+        // An agent whose only event is its own registration, stamped just
+        // after its row: not a candidate.
+        registered(&conn, T2, "plain-1");
+        conn.execute_batch(&format!(
+            "INSERT INTO agents (label, created_at) VALUES ('Reused-1', '{T2}'), ('imported-1', '{T2}'),
+                                                           ('orphan-1', '{T2}'), ('plain-1', '{T2}');"
+        ))
+        .unwrap();
+        registered(&conn, T2, "reused-1");
+        registered(&conn, T2, "orphan-1");
+
+        let r = forget_reuse(&conn, true).unwrap();
+        assert_eq!((r.count, r.rows), (2, 2), "{r:?}");
+        assert_eq!(r.forget_events, [forget, imported]);
+        assert_eq!(r.names, ["Reused-1", "imported-1"]);
+        assert_eq!((r.dangling.count, r.dangling.names.clone()), (1, vec!["orphan-1".to_string()]));
+
+        // The budget: an unpointable candidate is dangling and blocks; the
+        // pointable ones are allowed, listed and counted on their own.
+        let report = identity_preflight(&conn, &[], false).unwrap();
+        assert!(!report.ready);
+        assert_eq!(report.blocking, ["dangling"]);
+        assert_eq!(report.classes["dangling"].count, 1);
+        assert_eq!(report.classes["forget_reuse"].count, 2);
+        assert!(!report.classes["forget_reuse"].blocks && report.classes["dangling"].blocks);
+        assert_eq!(report.allowed_remaining, BTreeMap::from([("forget_reuse", 2), ("no_membership_yet", 0)]));
+        let text = serde_json::to_string(&report).unwrap();
+        assert!(!text.contains("orphan") && !text.contains("eused"), "counts only: {text}");
+        assert!(text.contains(&format!("\"forget_events\":[{forget},{imported}]")), "{text}");
+    }
+
+    #[test]
+    fn the_budget_lists_each_blocking_class_and_never_sums_them() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (label PRIMARY KEY, org_id TEXT NOT NULL, created_at TEXT);
+             CREATE TABLE tasks (claimed_by, org_id TEXT NOT NULL);
+             INSERT INTO agents VALUES ('builder-1', 'default', 't'), ('Builder-1', 'default', 't'),
+                                       ('odd.one', 'default', 't');
+             INSERT INTO tasks VALUES ('operator', 'default'), ('BUILDER-1', 'default');",
+        )
+        .unwrap();
+        let r = identity_preflight(&conn, &["operator".to_string()], false).unwrap();
+        assert_eq!(r.blocking, ["case_collisions", "nonconforming", "ambiguous"]);
+        assert_eq!(r.allowed_remaining, BTreeMap::from([("forget_reuse", 0), ("no_membership_yet", 1)]));
+        for (class, count) in
+            [("case_collisions", 1), ("nonconforming", 1), ("ambiguous", 1), ("dangling", 0)]
+        {
+            assert_eq!(r.classes[class].count, count, "{class}");
+        }
+        // Only no_membership_yet left: ready, with the remainder reported.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (label PRIMARY KEY, org_id TEXT NOT NULL, created_at TEXT);
+             CREATE TABLE tasks (claimed_by, org_id TEXT NOT NULL);
+             INSERT INTO agents VALUES ('builder-1', 'default', 't');
+             INSERT INTO tasks VALUES ('operator', 'default'), ('builder-1', 'default');",
+        )
+        .unwrap();
+        let r = identity_preflight(&conn, &["operator".to_string()], false).unwrap();
+        assert!(r.ready && r.blocking.is_empty(), "{r:?}");
+        assert_eq!(r.allowed_remaining["no_membership_yet"], 1);
+        assert!(r.classes.values().all(|c| !c.reason.is_empty()));
     }
 
     #[test]

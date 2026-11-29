@@ -525,6 +525,27 @@ pub(crate) enum Touched {
     Blocked,
 }
 
+/// The refusal for an insert the org-local name key (`agents_org_label_nocase`
+/// / `nodes_org_node_nocase`, slice I4) refuses: the caller's own
+/// organization already holds the name in another letter case. Any other
+/// error passes through unchanged.
+pub(crate) fn case_variant(e: rusqlite::Error, what: &str, name: &str) -> UaError {
+    let hit = matches!(&e, rusqlite::Error::SqliteFailure(f, Some(msg))
+        if f.code == rusqlite::ErrorCode::ConstraintViolation
+            && (msg.contains("agents.org_id, agents.label") || msg.contains("nodes.org_id, nodes.node")));
+    if hit {
+        UaError::conflict_code(
+            "name_taken",
+            format!(
+                "{what} {name:?} differs only in letter case from one this organization already holds; names \
+                 compare case-insensitively. Nothing was changed"
+            ),
+        )
+    } else {
+        e.into()
+    }
+}
+
 /// Record that `label`, an agent of organization `org`, was alive just now.
 /// The first sighting is written to the ledger, later heartbeats are not
 /// (they only move `last_seen`). A label another organization holds is
@@ -551,10 +572,16 @@ pub(crate) fn touch_agent(
         .optional()?
         .is_some();
     let ts = ua_core::time::now();
-    let n = tx.execute(
-        "INSERT INTO agents (org_id, label, kind, host, known, first_seen, last_seen, last_seen_via, version, \
-         created_at, updated_at, meta) \
-         VALUES (?8, ?1, COALESCE(?2, 'unknown'), ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?5, '{}') \
+    // A new row carries a fresh id, and the `agents_name_open` trigger opens
+    // its name interval in this statement (slice I4). The conflict branch
+    // never touches `agent_id`: an existing row keeps its id, or its `NULL`
+    // until the backfill (slice I6).
+    let agent_id = ua_store::principals::mint_agent_id();
+    let n = tx
+        .execute(
+            "INSERT INTO agents (org_id, label, kind, host, known, first_seen, last_seen, last_seen_via, version, \
+         created_at, updated_at, meta, agent_id) \
+         VALUES (?8, ?1, COALESCE(?2, 'unknown'), ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?5, '{}', ?9) \
          ON CONFLICT(label) DO UPDATE SET \
            last_seen = excluded.last_seen, \
            last_seen_via = excluded.last_seen_via, \
@@ -565,8 +592,9 @@ pub(crate) fn touch_agent(
            version = COALESCE(excluded.version, agents.version), \
            updated_at = excluded.updated_at \
          WHERE agents.org_id = excluded.org_id",
-        params![label, kind, host, i64::from(verified_self), ts, via, version, org],
-    )?;
+            params![label, kind, host, i64::from(verified_self), ts, via, version, org, agent_id.as_str()],
+        )
+        .map_err(|e| case_variant(e, "agent label", label))?;
     if n == 0 {
         return Ok(Touched::Blocked);
     }

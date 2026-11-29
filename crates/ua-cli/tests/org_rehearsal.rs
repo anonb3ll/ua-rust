@@ -54,12 +54,13 @@ fn stderr(out: &Output) -> String {
 }
 
 /// A hub home holding the populated legacy store, built with every part
-/// this build registers, and a config naming [`HUMAN`] a human identity.
+/// this build registers before slice I4 (the store I4 upgrades), and a
+/// config naming [`HUMAN`] a human identity.
 fn legacy_home(root: &Path) -> PathBuf {
     let home = root.join("hub");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(home.join("config.toml"), format!("human_identities = [\"{HUMAN}\"]\n")).unwrap();
-    let built = fx::build(&home.join("ua.db"), &ua_tools::schema_parts()).unwrap();
+    let built = fx::build(&home.join("ua.db"), &fx::parts_before_i4(ua_tools::schema_parts())).unwrap();
     assert!(built.skipped.is_empty(), "fixture tables missing from the schema: {:?}", built.skipped);
     home
 }
@@ -165,6 +166,18 @@ fn preflight_counts_the_legacy_fixture_without_names() {
     let humans = ["login_links.label", "passkeys.label", "ui_sessions.label", "webauthn_states.label"];
     assert_eq!(flagged(&report, "no_membership_yet"), humans);
     assert_eq!(report["forget_reuse"]["count"], 1);
+    // The I4 budget: each blocking class by name, the allowed remainder per
+    // class, and the one reuse candidate pointing at its forget event.
+    assert_eq!(
+        report["blocking"],
+        serde_json::json!(["case_collisions", "nonconforming", "dangling", "ambiguous"]),
+        "{report:#}"
+    );
+    assert_eq!(report["allowed_remaining"]["forget_reuse"], 1, "{report:#}");
+    assert_eq!(report["allowed_remaining"]["no_membership_yet"], humans.len(), "{report:#}");
+    assert_eq!(report["forget_reuse"]["forget_events"].as_array().unwrap().len(), 1, "{report:#}");
+    assert_eq!(report["forget_reuse"]["dangling"]["count"], 0, "{report:#}");
+    assert_eq!(report["classes"]["dangling"]["count"], 2, "{report:#}");
     for r in report["references"].as_array().unwrap() {
         assert!(r["rows"].as_u64().unwrap() >= 1, "the fixture fills every reference: {r:#}");
     }
@@ -512,8 +525,13 @@ fn doctor_reports_the_marker_and_restore_warns_about_a_rehearsal_backup() {
     assert!(err.contains("could not read this backup's rehearsal marker"), "{err}");
 }
 
+/// The I4 rehearsal on the legacy fixture (architecture read, condition 1):
+/// the copy's case-variant pairs make the org-local name keys refuse, on
+/// that data, and nothing is applied. Once the operator resolves the pairs
+/// on the source store, a fresh copy migrates and passes, and a build that
+/// predates I4 would refuse the migrated copy at its fence.
 #[test]
-fn rehearsal_check_refuses_an_unmarked_store_and_passes_on_the_copy() {
+fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_copy() {
     let root = tempfile::tempdir().unwrap();
     let home = legacy_home(root.path());
     let before = digests(&home);
@@ -531,29 +549,83 @@ fn rehearsal_check_refuses_an_unmarked_store_and_passes_on_the_copy() {
     }
     assert_eq!(digests(&home), before);
 
+    // The legacy copy: the I4 procedure refuses its case collisions.
     let rdir = root.path().join("rehearsal");
     ok_json(rehearsal(&home, root.path(), &rdir));
-    let report = ok_json(run(ua(&home).args(["org", "rehearsal-check", "--db"]).arg(&rdir)));
-    assert_eq!(report["pass"], true, "{report:#}");
-    // The one bypass records that it opened a marked store.
+    let out = run(ua(&home).args(["org", "rehearsal-check", "--db"]).arg(&rdir));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["pass"], false, "{report:#}");
     assert_eq!(report["opened_marked_store"], true, "{report:#}");
-    assert_eq!(report["fence"]["refuses"], false, "{report:#}");
-    // This build registers every part the copy records: nothing is pending.
+    let migrate = report["checks"].as_array().unwrap().iter().find(|c| c["name"] == "migrate").unwrap();
+    assert_eq!(migrate["pass"], false, "{report:#}");
+    assert_eq!(migrate["detail"]["case_collisions"], serde_json::json!({ "agents": 1, "nodes": 1 }));
     assert!(report["applied_parts"].as_array().unwrap().is_empty(), "{report:#}");
+    let err = stderr(&out);
+    assert!(
+        err.contains(ua_store::principals::PRINCIPALS_PART_NAME)
+            && err.contains("differ only in letter case")
+            && err.contains("agents rowid")
+            && err.contains("nodes rowid"),
+        "{err}"
+    );
+    assert!(
+        !err.contains(fx::AGENT_A) && !err.contains(fx::NODE_A),
+        "the refusal names rows, not names: {err}"
+    );
+    let conn = rusqlite::Connection::open(rdir.join("ua.db")).unwrap();
+    let recorded: i64 = conn
+        .query_row("SELECT COUNT(*) FROM schema_parts WHERE name LIKE 'identity.%'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(recorded, 0, "a refused migration records no identity part");
+    drop(conn);
     let text = report.to_string();
     for name in [fx::AGENT, fx::AGENT_A, fx::NODE_A, "default"] {
         assert!(!text.contains(name), "{name} leaked into the counts-only check report");
     }
 
+    // The operator resolves each pair on the source store (here: removes
+    // the variant row), takes a fresh backup and restarts from step 1.
+    {
+        let conn = rusqlite::Connection::open(home.join("ua.db")).unwrap();
+        conn.execute("DELETE FROM agents WHERE label = ?1", [fx::AGENT_B]).unwrap();
+        conn.execute("DELETE FROM nodes WHERE node = ?1", [fx::NODE_B]).unwrap();
+    }
+    let root2 = root.path().join("second");
+    std::fs::create_dir(&root2).unwrap();
+    let rdir2 = root2.join("rehearsal");
+    ok_json(rehearsal(&home, &root2, &rdir2));
+    let report = ok_json(run(ua(&home).args(["org", "rehearsal-check", "--db"]).arg(&rdir2)));
+    assert_eq!(report["pass"], true, "{report:#}");
+    assert_eq!(report["fence"]["refuses"], false, "{report:#}");
+    assert_eq!(
+        report["applied_parts"],
+        serde_json::json!([
+            ua_store::principals::STORE_PART_NAME,
+            ua_store::principals::PRINCIPALS_PART_NAME
+        ]),
+        "{report:#}"
+    );
+    // Gate 4 step 5, for B0 = a build without the I4 parts: its fence
+    // refuses the migrated copy, naming exactly the I4 parts.
+    let b0: Vec<&str> =
+        ua_tools::known_schema_part_names().into_iter().filter(|n| !n.starts_with("identity.v1.")).collect();
+    let fence = ua_store::identity::fence_at(&rdir2.join("ua.db"), &b0).unwrap();
+    assert!(fence.refuses);
+    assert_eq!(
+        fence.unknown_parts,
+        [ua_store::principals::PRINCIPALS_PART_NAME, ua_store::principals::STORE_PART_NAME]
+    );
+
     // --fence-only with this build: the fence accepts the copy, so the
     // step-5 check (which needs a refusal) fails, and nothing is written.
-    let before = digests(&rdir);
-    let out = run(ua(&home).args(["org", "rehearsal-check", "--fence-only", "--db"]).arg(&rdir));
+    let before = digests(&rdir2);
+    let out = run(ua(&home).args(["org", "rehearsal-check", "--fence-only", "--db"]).arg(&rdir2));
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     let fence: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(fence["fence"]["refuses"], false);
     assert_eq!(fence["opened_marked_store"], true);
-    assert_eq!(digests(&rdir), before);
+    assert_eq!(digests(&rdir2), before);
 }
 
 #[test]

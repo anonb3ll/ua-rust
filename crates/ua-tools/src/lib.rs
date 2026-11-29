@@ -253,6 +253,15 @@ pub fn schema_parts() -> Vec<Part> {
     // tenant-scoped) plus parent-org fences and generated org triggers.
     parts.push(families::memory::CHUNKS_SCHEMA.into());
     parts.push(families::memory::CHUNKS_TENANT_PART.into());
+    // Principal ids and the name timeline (`docs/identity-migration.md`,
+    // slice I4): `principal_names`, then `agents.agent_id`, `nodes.node_id`,
+    // their immutability and timeline triggers and the org-local
+    // case-insensitive name keys. After the agent and node organization
+    // parts; the procedure refuses while a same-organization case collision
+    // exists. Keep these after every part registered before them on main
+    // (a schema slice is rehearsed on top of the one before it).
+    parts.push(ua_store::principals::STORE_PART.into());
+    parts.push(ua_store::principals::PRINCIPALS_PART.into());
     parts
 }
 

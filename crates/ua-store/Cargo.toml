@@ -22,6 +22,7 @@ ed25519-dalek.workspace = true
 ulid.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 proc-macro2 = { version = "1", features = ["span-locations"] }

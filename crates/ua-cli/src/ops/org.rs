@@ -342,13 +342,26 @@ fn rehearsal_check(db: &Path) -> anyhow::Result<ExitCode> {
         ua_store::schema::unrecorded_parts(&conn, &names)?
     };
     let before = identity::census_at(db)?;
+    // What the identity parts will refuse (slice I4), read before migrating:
+    // counts only here; the refusal itself, which names rows by
+    // organization and rowid, goes to stderr.
+    let collisions = ua_store::principals::case_collisions_at(db)?;
     let started = std::time::Instant::now();
-    drop(ua_tools::hub::open_db(db, &ua_tools::schema_parts(), false, None)?);
+    let migrated = ua_tools::hub::open_db(db, &ua_tools::schema_parts(), false, None).map(drop);
     let migrate_ms = started.elapsed().as_millis();
     let after = identity::census_at(db)?;
     let health = check_database(db)?;
 
     let mut checks = Vec::new();
+    let count = |table: &str| collisions.iter().filter(|c| c.table == table).count();
+    let refused = migrated.as_ref().err().map(|e| {
+        eprintln!("rehearsal-check: the migration was refused: {e:#}");
+        serde_json::json!({
+            "refused": true,
+            "case_collisions": { "agents": count("agents"), "nodes": count("nodes") },
+        })
+    });
+    checks.push(Check { name: "migrate", pass: migrated.is_ok(), detail: refused });
     let changed = |f: fn(&TableCensus) -> Option<String>| -> BTreeMap<&str, serde_json::Value> {
         before
             .iter()
@@ -405,7 +418,8 @@ fn rehearsal_check(db: &Path) -> anyhow::Result<ExitCode> {
     let report = CheckReport {
         pass: checks.iter().all(|c| c.pass),
         opened_marked_store: true,
-        applied_parts: pending,
+        // A refused migration applies nothing: its parts share one transaction.
+        applied_parts: if migrated.is_ok() { pending } else { Vec::new() },
         migrate_ms,
         tables: after.len(),
         checks,

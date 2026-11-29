@@ -499,8 +499,11 @@ reports:
 | `references[].no_membership_yet` | References naming a configured authority label (a person or lifecycle operator) and no agent. They resolve once people have memberships (`#2791`). |
 | `references[].dangling` | References that match no agent or node of their organization, even ignoring case, and are no configured authority label. |
 | `references[].ambiguous` | References that match two or more case variants. |
-| `forget_reuse` | Agent labels forgotten in the ledger and registered again later. |
-| `ready` | `true` when there are no collisions, non-conforming names, `dangling` or `ambiguous` references. |
+| `forget_reuse` | Agent labels forgotten in the ledger and registered again later. Each candidate names its forget event by ledger `seq` (`forget_events`). A candidate whose earlier holder was never forgotten (an earlier registration, no forget) is in `forget_reuse.dangling` and counts as `dangling`. |
+| `classes` | Each class (`case_collisions`, `nonconforming`, `dangling`, `ambiguous`, `no_membership_yet`, `forget_reuse`) with its own `count` and `rows`, whether it `blocks`, and the `reason`. Counts are never summed across classes. |
+| `blocking` | The classes with a non-zero count that stop the run. |
+| `allowed_remaining` | The count of each class allowed to remain: `no_membership_yet` and `forget_reuse`. |
+| `ready` | `true` when `blocking` is empty. |
 
 **Proceed or stop at I4.** `no_membership_yet` may remain, and so may
 `forget_reuse` (I6's backfill records those labels with an unknown start). A collision, a non-conforming
@@ -532,4 +535,8 @@ the old build for gate-4 step 5: `ua serve` refuses a copy on its marker before
 the fence is reached, so a serve refusal proves nothing about the fence.
 
 Both modes print counts only (part names aside) and exit 1 if a check fails.
-Later identity slices add their own assertions.
+Later identity slices add their own assertions. A migration the build refuses
+is a failed `migrate` check. For the identity parts (I4), the report gives the
+number of same-organization case-variant pairs in agents and nodes, and stderr
+carries the refusal itself, which names each pair by `org_id` and rowid. A
+refused migration applies nothing.

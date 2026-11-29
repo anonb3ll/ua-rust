@@ -904,6 +904,12 @@ async fn a_delegation_to_another_organization_s_agent_fails_closed() {
 #[tokio::test]
 async fn a_case_variant_delegation_target_is_exact_or_ambiguous() {
     let h = H::new();
+    // A pre-I4 shape: since slice I4 the org-local key
+    // `agents_org_label_nocase` refuses a second spelling in one
+    // organization, and I4's procedure refuses to upgrade a store that holds
+    // one. The guard below still exists for such a store, so the test drops
+    // the key to build it.
+    h.sql("DROP INDEX agents_org_label_nocase;").unwrap();
     let lead = agent_named("lead-1", DEFAULT_ORG);
     h.sql(
         "INSERT INTO agents (org_id, label, created_at, updated_at) VALUES
@@ -972,6 +978,12 @@ async fn a_retry_spelling_the_target_in_other_letter_cases_replays() {
 #[tokio::test]
 async fn a_retry_whose_target_became_ambiguous_replays_or_says_so() {
     let h = H::new();
+    // A pre-I4 shape: since slice I4 the org-local key
+    // `agents_org_label_nocase` refuses a second spelling in one
+    // organization, and I4's procedure refuses to upgrade a store that holds
+    // one. The guard below still exists for such a store, so the test drops
+    // the key to build it.
+    h.sql("DROP INDEX agents_org_label_nocase;").unwrap();
     let lead = agent_named("lead-1", DEFAULT_ORG);
     h.sql("INSERT INTO agents (org_id, label, created_at, updated_at) VALUES ('default', 'builder-amb', 't0', 't0');")
         .unwrap();

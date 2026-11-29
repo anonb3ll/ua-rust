@@ -18,6 +18,7 @@ pub mod identity;
 pub mod ledger;
 pub mod lock;
 pub mod org;
+pub mod principals;
 pub mod schema;
 pub mod task_comments;
 

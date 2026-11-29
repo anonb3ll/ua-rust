@@ -10,7 +10,8 @@
 //!
 //! - a case-variant agent collision, [`AGENT_A`] and [`AGENT_B`] (two
 //!   `agents` rows whose labels differ only in letter case), which I4's
-//!   collision refusal must fire on;
+//!   collision refusal fires on (build the fixture with
+//!   [`parts_before_i4`]);
 //! - a case-variant node collision, [`NODE_A`] and [`NODE_B`];
 //! - an agent label and a node name outside the charset ([`ODD_AGENT`],
 //!   [`ODD_NODE`]);
@@ -154,7 +155,18 @@ fn row(conn: &Connection, seq: &mut u64, table: &str, cols: Cols<'_>) -> anyhow:
     Ok(true)
 }
 
-/// Build the populated legacy store at `path` with `parts`.
+/// The parts registered before slice I4 (`identity.v1.store` and every part
+/// after it left out): the schema of a hub from before the identity parts,
+/// which is the store I4 upgrades. `all` is normally
+/// `ua_tools::schema_parts()`.
+pub fn parts_before_i4(all: Vec<Part>) -> Vec<Part> {
+    let end = all.iter().position(|p| p.name == ua_store::principals::STORE_PART_NAME).unwrap_or(all.len());
+    all.into_iter().take(end).collect()
+}
+
+/// Build the populated legacy store at `path` with `parts`. With the I4
+/// parts among them the build fails: the fixture's case-variant pairs are
+/// exactly what the org-local name keys refuse.
 pub fn build(path: &Path, parts: &[Part]) -> anyhow::Result<Built> {
     let db = Db::open(path, parts)?;
     let mut built = Built::default();

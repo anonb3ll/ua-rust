@@ -5171,6 +5171,7 @@ dependencies = [
  "tracing",
  "ua-core",
  "ulid",
+ "uuid",
 ]
 
 [[package]]

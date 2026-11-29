@@ -163,6 +163,9 @@ const TENANT: &[&str] = &[
     "graph_nodes",
     "graph_edges",
     "graph_org_counts",
+    // the principal name timeline (`identity.v1.store`): org_id and both
+    // triggers from birth
+    "principal_names",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.

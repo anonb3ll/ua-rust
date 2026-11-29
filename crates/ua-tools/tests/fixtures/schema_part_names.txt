@@ -153,3 +153,5 @@ tasks.v3.depends_on_graph
 goals.v3.serves_goal_graph
 memory.chunks.v1
 organization.v1.memory_chunks
+identity.v1.store
+identity.v1.principals
