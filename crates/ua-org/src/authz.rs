@@ -104,6 +104,15 @@ pub fn authority_labels(cfg: &Config) -> impl Iterator<Item = &str> {
     cfg.human_identities.iter().chain(cfg.lifecycle_operators()).map(String::as_str)
 }
 
+/// The labels the configuration names as **people**: the human identities
+/// only, never a lifecycle operator that is not one. The identity-migration
+/// preflight forgives a reference to one of these as a person without a
+/// membership yet (`docs/identity-migration.md`, slice I3); a configured label
+/// that is not a person gets no such allowance.
+pub fn person_labels(cfg: &Config) -> impl Iterator<Item = &str> {
+    cfg.human_identities.iter().map(String::as_str)
+}
+
 /// The caller's verified label: an authenticated agent or human. Anonymous,
 /// system and internal callers have none.
 pub fn verified_label(caller: &Caller) -> Option<&str> {
