@@ -1,0 +1,568 @@
+//! Identity-migration groundwork (`docs/identity-migration.md`, slice I3):
+//! the rehearsal marker, the read-only identity preflight and the census
+//! `ua org rehearsal-check` compares across a migration.
+//!
+//! Nothing here adds a schema part. The marker is the `ledger_meta` key
+//! [`REHEARSAL_KEY`] (open question 13 of the design: there is no `meta`
+//! table). Every query reads whole columns and does the matching in Rust, so
+//! no label-keyed predicate is added (the label-key ratchet,
+//! `docs/identity-migration.md` slice I2).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use anyhow::{Context, bail};
+use rusqlite::{Connection, OptionalExtension};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::backup::open_read_only;
+
+/// The `ledger_meta` key that marks a store as an identity-migration
+/// rehearsal copy. `ua serve` refuses a store where it is set to a non-zero
+/// value ([`refuse_serving_rehearsal`]).
+pub const REHEARSAL_KEY: &str = "rehearsal";
+
+fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |_| Ok(true))
+        .optional()
+        .map(|o| o.unwrap_or(false))
+}
+
+fn columns(conn: &Connection, table: &str) -> rusqlite::Result<BTreeSet<String>> {
+    let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
+    let names = stmt.query_map([table], |r| r.get::<_, String>(0))?.collect::<Result<BTreeSet<_>, _>>()?;
+    Ok(names)
+}
+
+/// Whether the store carries the rehearsal marker. A store without
+/// `ledger_meta` carries none.
+pub fn is_rehearsal(conn: &Connection) -> anyhow::Result<bool> {
+    if !table_exists(conn, "ledger_meta")? {
+        return Ok(false);
+    }
+    let v: Option<i64> = conn
+        .query_row("SELECT value FROM ledger_meta WHERE key = ?1", [REHEARSAL_KEY], |r| r.get(0))
+        .optional()?;
+    Ok(v.is_some_and(|v| v != 0))
+}
+
+/// Set the rehearsal marker. Refuses a store without `ledger_meta` (not a hub
+/// store). The copy is never served afterwards, so the marker is never
+/// cleared by any command: to serve real data, restore the original backup.
+pub fn mark_rehearsal(conn: &Connection) -> anyhow::Result<()> {
+    if !table_exists(conn, "ledger_meta")? {
+        bail!("the database has no ledger_meta table, so it is not a hub store; refusing to mark it");
+    }
+    conn.execute(
+        "INSERT INTO ledger_meta (key, value) VALUES (?1, 1) ON CONFLICT(key) DO UPDATE SET value = 1",
+        [REHEARSAL_KEY],
+    )?;
+    Ok(())
+}
+
+/// Whether the database file at `path` carries the rehearsal marker, read
+/// through a read-only connection. A missing file carries none.
+pub fn rehearsal_marker_at(path: &Path) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", path.display())),
+        Ok(_) => {}
+    }
+    let conn = open_read_only(path)?;
+    is_rehearsal(&conn)
+}
+
+/// Refuse to serve a rehearsal copy. Called before the serving open applies
+/// any schema part, so a refused serve has written nothing.
+pub fn refuse_serving_rehearsal(path: &Path) -> anyhow::Result<()> {
+    if rehearsal_marker_at(path)? {
+        bail!(
+            "ua serve refuses the database {}: it is an identity-migration rehearsal copy (ledger_meta key \
+             `{REHEARSAL_KEY}` is set by `ua org rehearsal-create`). A rehearsal copy is never served. Point \
+             UA_HOME (or db_path) at the hub's own home, or restore a backup of the serving store with \
+             `ua restore`; never a backup taken from a rehearsal copy",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+// --- preflight ---------------------------------------------------------------
+
+/// A principal table keyed by a name.
+struct Principal {
+    resource: &'static str,
+    table: &'static str,
+    column: &'static str,
+    conforms: fn(&str) -> bool,
+}
+
+const PRINCIPALS: &[Principal] = &[
+    Principal { resource: "agent", table: "agents", column: "label", conforms: agent_label_conforms },
+    Principal { resource: "node", table: "nodes", column: "node", conforms: node_name_conforms },
+];
+
+/// A column that refers to a principal by name and carries a credential,
+/// ownership, work or authority (`docs/identity-migration.md` §1.2).
+struct Reference {
+    table: &'static str,
+    column: &'static str,
+    resource: &'static str,
+    /// The column holding the row's organization; `None` when the table has
+    /// none, in which case the reference is matched hub-wide.
+    org: Option<&'static str>,
+    /// A code-defined restriction on which rows refer to this resource.
+    only: Option<&'static str>,
+}
+
+const fn agent_ref(table: &'static str, column: &'static str) -> Reference {
+    Reference { table, column, resource: "agent", org: Some("org_id"), only: None }
+}
+
+const fn node_ref(table: &'static str, column: &'static str) -> Reference {
+    Reference { table, column, resource: "node", org: Some("org_id"), only: None }
+}
+
+/// The §1.2 references, plus the §1.1 tables whose key leads with a principal
+/// name but that are not the principal table itself.
+const REFERENCES: &[Reference] = &[
+    // §1.1 keys led by a name.
+    agent_ref("agent_lifecycle", "agent"),
+    agent_ref("session_profiles", "identity"),
+    node_ref("node_claim_ops", "node"),
+    node_ref("node_acceptance", "node"),
+    node_ref("harness_config_report_window", "node"),
+    agent_ref("org_role_grants", "label"),
+    agent_ref("org_seats", "label"),
+    agent_ref("org_service_identities", "label"),
+    agent_ref("zulip_fetch_cursors", "agent_label"),
+    // Credentials and sessions.
+    agent_ref("agent_tokens", "agent_label"),
+    agent_ref("agent_sessions", "agent"),
+    agent_ref("session_credentials", "agent_label"),
+    node_ref("session_credentials", "node"),
+    agent_ref("session_handoff_notes", "agent"),
+    node_ref("session_wake", "node"),
+    node_ref("session_wake_offers", "node"),
+    agent_ref("oauth_codes", "subject"),
+    agent_ref("oauth_grants", "subject"),
+    agent_ref("oauth_tokens", "subject"),
+    // Nodes, leases and queues.
+    agent_ref("nodes", "agent"),
+    node_ref("node_dispatch", "node"),
+    agent_ref("node_dispatch", "agent"),
+    agent_ref("node_claim_ops", "identity"),
+    agent_ref("node_acceptance", "agent"),
+    agent_ref("node_command", "owner_agent"),
+    agent_ref("node_command_notice", "owner_agent"),
+    agent_ref("dispatch_runs", "agent_label"),
+    agent_ref("dispatch_receipts", "agent_label"),
+    agent_ref("tasks", "claimed_by"),
+    agent_ref("tasks", "current_run_agent"),
+    agent_ref("task_hold_members", "cancelled_run_agent"),
+    // Delegation and approvals.
+    agent_ref("delegations", "from_agent"),
+    agent_ref("delegations", "to_agent"),
+    agent_ref("approvals", "requested_by"),
+    agent_ref("approvals", "resolved_by"),
+    agent_ref("deliverable_releases", "requester"),
+    agent_ref("deliverable_releases", "approver"),
+    // Messaging and ingress.
+    agent_ref("message_index", "recipient"),
+    agent_ref("message_index", "sender"),
+    agent_ref("relay_messages", "target"),
+    agent_ref("relay_messages", "requested_by"),
+    agent_ref("notify_outbox", "agent"),
+    agent_ref("pending_notifications", "agent"),
+    agent_ref("zulip_sends", "agent_label"),
+    agent_ref("vault_ingest_ledger", "agent"),
+    // Ownership.
+    agent_ref("routines", "owner"),
+    agent_ref("workflow_runs", "owner"),
+    agent_ref("plan_steps", "owner"),
+    agent_ref("memory", "author"),
+    Reference {
+        table: "skill_assignments",
+        column: "target",
+        resource: "agent",
+        org: Some("org_id"),
+        only: Some("target_type = 'agent'"),
+    },
+    Reference {
+        table: "orgs",
+        column: "memory_consolidator_label",
+        resource: "agent",
+        org: Some("id"),
+        only: None,
+    },
+    // Harness config.
+    node_ref("harness_config_proposals", "node"),
+    agent_ref("harness_config_proposals", "agent"),
+    node_ref("harness_config_drift", "node"),
+];
+
+/// Values that name no principal by design and are never counted as a
+/// reference.
+const NOT_A_PRINCIPAL: &[&str] = &["", "system"];
+
+/// The §3 agent-label charset, `[A-Za-z][A-Za-z0-9_-]{0,63}`.
+///
+/// TODO(I1): replace with `ua_core::names::clean_name` once slice I1 lands;
+/// this local copy exists only so the preflight can count non-conforming
+/// legacy labels before then.
+fn agent_label_conforms(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && b[0].is_ascii_alphabetic()
+        && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
+
+/// The node-name rule (`nodes.rs`), `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`.
+///
+/// TODO(I1): replace with the shared node-name validator once slice I1 lands.
+fn node_name_conforms(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 128
+        && b[0].is_ascii_alphanumeric()
+        && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+/// One finding: how many distinct names (or name groups) and how many rows.
+/// `names` is filled only when the caller asked for names, and is never
+/// serialized when empty.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+pub struct Finding {
+    pub count: u64,
+    pub rows: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<String>,
+}
+
+impl Finding {
+    fn add(&mut self, rows: u64, name: Option<String>) {
+        self.count += 1;
+        self.rows += rows;
+        if let Some(n) = name {
+            self.names.push(n);
+        }
+    }
+}
+
+/// The findings for one principal table.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ResourceFindings {
+    pub resource: &'static str,
+    pub table: &'static str,
+    pub column: &'static str,
+    pub rows: u64,
+    /// Names spelled two or more ways that differ only in letter case, in one
+    /// organization: `count` is the number of such groups, `rows` the rows in
+    /// them. The future unique index `(org_id, name COLLATE NOCASE)` refuses
+    /// every one.
+    pub case_collisions: Finding,
+    /// Names outside the charset (§3 for agents, the node rule for nodes).
+    pub nonconforming: Finding,
+}
+
+/// The findings for one referring column.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ReferenceFindings {
+    pub table: &'static str,
+    pub column: &'static str,
+    pub resource: &'static str,
+    /// Rows holding a name (not `NULL`, empty or `system`).
+    pub rows: u64,
+    /// Names that match no principal row of their organization, even ignoring
+    /// letter case.
+    pub unresolved: Finding,
+    /// Names that match two or more principal rows ignoring letter case (a
+    /// reference into a case collision).
+    pub ambiguous: Finding,
+}
+
+/// The identity-migration readiness of one store. Read-only.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct IdentityPreflight {
+    /// No case collision, no non-conforming name and no ambiguous reference.
+    /// Unresolved references and forget-and-reuse candidates are reported but
+    /// do not block: the backfill counts the first, a later slice handles the
+    /// second.
+    pub ready: bool,
+    pub resources: Vec<ResourceFindings>,
+    pub references: Vec<ReferenceFindings>,
+    /// Agent labels forgotten (`lifecycle.forgotten` in the ledger) and later
+    /// registered again: under a label key the new agent inherits whatever
+    /// still names the old one.
+    pub forget_reuse: Finding,
+    /// Tables the preflight knows that this store does not have.
+    pub absent_tables: Vec<&'static str>,
+    /// `table.column` pairs the preflight knows whose table exists but whose
+    /// column does not.
+    pub absent_columns: Vec<String>,
+}
+
+/// One organization's principals of one resource, by lowercased name:
+/// each spelling and its row count.
+type Index = BTreeMap<(String, String), Vec<String>>;
+
+/// Run the preflight on `conn`. With `with_names`, every finding lists the
+/// names it counts; without it the report carries counts only.
+pub fn identity_preflight(conn: &Connection, with_names: bool) -> anyhow::Result<IdentityPreflight> {
+    let mut absent_tables = Vec::new();
+    let mut absent_columns = Vec::new();
+    let mut resources = Vec::new();
+    let mut by_org: BTreeMap<&'static str, Index> = BTreeMap::new();
+    let mut hub_wide: BTreeMap<&'static str, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+
+    for p in PRINCIPALS {
+        if !table_exists(conn, p.table)? {
+            absent_tables.push(p.table);
+            continue;
+        }
+        let cols = columns(conn, p.table)?;
+        let org = if cols.contains("org_id") { "org_id" } else { "'default'" };
+        let sql = format!(
+            "SELECT {org}, {col}, COUNT(*) FROM {table} WHERE {col} IS NOT NULL GROUP BY 1, 2",
+            col = p.column,
+            table = p.table
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut findings = ResourceFindings {
+            resource: p.resource,
+            table: p.table,
+            column: p.column,
+            rows: 0,
+            case_collisions: Finding::default(),
+            nonconforming: Finding::default(),
+        };
+        let index = by_org.entry(p.resource).or_default();
+        let wide = hub_wide.entry(p.resource).or_default();
+        for (org, name, n) in rows {
+            let n = u64::try_from(n).unwrap_or(0);
+            findings.rows += n;
+            if !(p.conforms)(&name) {
+                findings.nonconforming.add(n, with_names.then(|| name.clone()));
+            }
+            index.entry((org, name.to_ascii_lowercase())).or_default().push(name.clone());
+            wide.entry(name.to_ascii_lowercase()).or_default().push(name);
+        }
+        for ((_, folded), spellings) in index.iter() {
+            if spellings.len() > 1 {
+                let names = with_names.then(|| format!("{folded}: {}", spellings.join(", ")));
+                findings.case_collisions.add(spellings.len() as u64, names);
+            }
+        }
+        resources.push(findings);
+    }
+
+    let mut references = Vec::new();
+    for r in REFERENCES {
+        if !table_exists(conn, r.table)? {
+            if !absent_tables.contains(&r.table) {
+                absent_tables.push(r.table);
+            }
+            continue;
+        }
+        let cols = columns(conn, r.table)?;
+        if !cols.contains(r.column) {
+            absent_columns.push(format!("{}.{}", r.table, r.column));
+            continue;
+        }
+        let org = r.org.filter(|c| cols.contains(*c));
+        let org_expr = org.unwrap_or("NULL");
+        let only = r.only.map(|w| format!(" AND {w}")).unwrap_or_default();
+        let sql = format!(
+            "SELECT {org_expr}, {col}, COUNT(*) FROM {table} WHERE {col} IS NOT NULL{only} GROUP BY 1, 2",
+            col = r.column,
+            table = r.table
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut findings = ReferenceFindings {
+            table: r.table,
+            column: r.column,
+            resource: r.resource,
+            rows: 0,
+            unresolved: Finding::default(),
+            ambiguous: Finding::default(),
+        };
+        let empty_index = Index::new();
+        let empty_wide = BTreeMap::new();
+        let index = by_org.get(r.resource).unwrap_or(&empty_index);
+        let wide = hub_wide.get(r.resource).unwrap_or(&empty_wide);
+        for (row_org, name, n) in rows {
+            if NOT_A_PRINCIPAL.contains(&name.as_str()) {
+                continue;
+            }
+            let n = u64::try_from(n).unwrap_or(0);
+            findings.rows += n;
+            let folded = name.to_ascii_lowercase();
+            let matches = match &row_org {
+                Some(o) => index.get(&(o.clone(), folded)).map_or(0, Vec::len),
+                None => wide.get(&folded).map_or(0, Vec::len),
+            };
+            match matches {
+                0 => findings.unresolved.add(n, with_names.then(|| name.clone())),
+                1 => {}
+                _ => findings.ambiguous.add(n, with_names.then(|| name.clone())),
+            }
+        }
+        references.push(findings);
+    }
+
+    let forget_reuse = forget_reuse(conn, with_names)?;
+    let ready = resources.iter().all(|r| r.case_collisions.count == 0 && r.nonconforming.count == 0)
+        && references.iter().all(|r| r.ambiguous.count == 0);
+    Ok(IdentityPreflight { ready, resources, references, forget_reuse, absent_tables, absent_columns })
+}
+
+/// Agent labels that a `lifecycle.forgotten` event names and that an
+/// `agents` row created after that event holds again (ignoring case).
+fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<Finding> {
+    let mut out = Finding::default();
+    if !table_exists(conn, "event_log")? || !table_exists(conn, "agents")? {
+        return Ok(out);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT json_extract(payload, '$.agent'), created_at FROM event_log \
+         WHERE channel = 'agent.lifecycle' AND json_extract(payload, '$.kind') = 'lifecycle.forgotten'",
+    )?;
+    let mut forgotten: BTreeMap<String, String> = BTreeMap::new();
+    for row in stmt.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))? {
+        let (agent, at) = row?;
+        if let Some(agent) = agent {
+            // The earliest forget is enough: any later registration reuses it.
+            let e = forgotten.entry(agent.to_ascii_lowercase()).or_insert_with(|| at.clone());
+            if at < *e {
+                *e = at;
+            }
+        }
+    }
+    if forgotten.is_empty() {
+        return Ok(out);
+    }
+    let mut stmt = conn.prepare("SELECT label, created_at FROM agents")?;
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (label, created) = row?;
+        if forgotten.get(&label.to_ascii_lowercase()).is_some_and(|at| created > *at) {
+            out.add(1, with_names.then_some(label));
+        }
+    }
+    Ok(out)
+}
+
+/// [`identity_preflight`] on the database file at `path`, through a read-only
+/// connection (`SQLITE_OPEN_READ_ONLY` and `PRAGMA query_only`).
+pub fn identity_preflight_at(path: &Path, with_names: bool) -> anyhow::Result<IdentityPreflight> {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        bail!("database {} does not exist or is not a regular file", path.display());
+    }
+    let conn = open_read_only(path)?;
+    identity_preflight(&conn, with_names)
+}
+
+// --- census ------------------------------------------------------------------
+
+/// Row count and organization distribution of one table. The distribution is
+/// a SHA-256 over the sorted `org_id`/count pairs, so a report carries no
+/// organization id.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TableCensus {
+    pub rows: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub orgs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_distribution: Option<String>,
+}
+
+/// Every ordinary table's [`TableCensus`], by table name. Virtual tables are
+/// skipped (their module may not be loaded); their shadow tables are counted.
+pub fn census(conn: &Connection) -> anyhow::Result<BTreeMap<String, TableCensus>> {
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+         AND sql NOT LIKE 'CREATE VIRTUAL TABLE%' ORDER BY name",
+    )?;
+    let tables = stmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+    let mut out = BTreeMap::new();
+    for t in tables {
+        let quoted = t.replace('"', "\"\"");
+        let rows: i64 = conn
+            .query_row(&format!("SELECT COUNT(*) FROM \"{quoted}\""), [], |r| r.get(0))
+            .with_context(|| format!("counting rows in {t}"))?;
+        let (orgs, org_distribution) = if columns(conn, &t)?.contains("org_id") {
+            let mut s = conn.prepare(&format!(
+                "SELECT CAST(org_id AS TEXT), COUNT(*) FROM \"{quoted}\" GROUP BY 1 ORDER BY 1"
+            ))?;
+            let pairs = s
+                .query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut h = Sha256::new();
+            for (org, n) in &pairs {
+                h.update(org.as_deref().unwrap_or("\u{0}NULL").as_bytes());
+                h.update(b"\t");
+                h.update(n.to_string().as_bytes());
+                h.update(b"\n");
+            }
+            (Some(pairs.len() as u64), Some(hex::encode(h.finalize())))
+        } else {
+            (None, None)
+        };
+        out.insert(t, TableCensus { rows: u64::try_from(rows).unwrap_or(0), orgs, org_distribution });
+    }
+    Ok(out)
+}
+
+/// [`census`] on the database file at `path`, read-only.
+pub fn census_at(path: &Path) -> anyhow::Result<BTreeMap<String, TableCensus>> {
+    let conn = open_read_only(path)?;
+    census(&conn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_charset_matches_section_3() {
+        assert!(agent_label_conforms("builder-1"));
+        assert!(agent_label_conforms("B"));
+        assert!(agent_label_conforms(&format!("a{}", "b".repeat(63))));
+        assert!(!agent_label_conforms(&format!("a{}", "b".repeat(64))));
+        for bad in ["", "1builder", "-x", "agent.v2", "a:b", "a@b", "a b", "ä"] {
+            assert!(!agent_label_conforms(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn node_charset_matches_the_node_rule() {
+        assert!(node_name_conforms("node-1"));
+        assert!(node_name_conforms("1node.local_x"));
+        assert!(node_name_conforms(&"n".repeat(128)));
+        assert!(!node_name_conforms(&"n".repeat(129)));
+        for bad in ["", "-node", ".node", "node one", "node:1", "nöde"] {
+            assert!(!node_name_conforms(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn the_marker_round_trips_and_needs_ledger_meta() {
+        let conn = Connection::open_in_memory().unwrap();
+        assert!(!is_rehearsal(&conn).unwrap());
+        assert!(mark_rehearsal(&conn).is_err());
+        conn.execute_batch(crate::ledger::META_SCHEMA.sql).unwrap();
+        assert!(!is_rehearsal(&conn).unwrap());
+        mark_rehearsal(&conn).unwrap();
+        mark_rehearsal(&conn).unwrap();
+        assert!(is_rehearsal(&conn).unwrap());
+    }
+}

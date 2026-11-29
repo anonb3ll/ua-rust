@@ -5,7 +5,7 @@ running `ua` in production. All deployment files under `deploy/` are
 ready-to-adapt templates using placeholder paths and identities.
 
 Run every hub administrative command (`ua init`, `ua doctor`, `ua backup`,
-`ua restore`, `ua serve`, `ua evidence`) **as the dedicated hub OS user**
+`ua restore`, `ua serve`, `ua evidence`, `ua org`) **as the dedicated hub OS user**
 (never directly as root via bare `sudo`, which creates root-owned files in
 `$UA_HOME`). Commands check that the effective UID matches the owner of
 `$UA_HOME`.
@@ -402,3 +402,82 @@ Templates are provided in `deploy/`:
 As documented in [SECURITY.md](../SECURITY.md), always run coding agents under
 a different OS account than `ua serve`. Any process running as the hub's OS
 user can read and modify `ua.db`, `config.toml`, and token files directly.
+
+## 7. Identity-migration rehearsal (`ua org`)
+
+The identity migration (`docs/identity-migration.md`, gate 4) is rehearsed on
+a copy of the serving store before any schema slice lands. Three hub-host
+commands support it. They open database files directly and run no tool code.
+
+```sh
+# 1. Freeze: a verified backup of the serving store (safe while serving).
+ua backup --to ~/backups/pre-identity.db --manifest
+
+# 2. Copy: restore that backup into a fresh rehearsal home and mark it.
+ua org rehearsal-create --from ~/backups/pre-identity.db --to ~/rehearsal \
+  --expected-sha256 <sha256 from the manifest>
+
+# 3. Preflight: what the migration would refuse or could not resolve.
+ua org identity-preflight --db ~/rehearsal            # counts only
+ua org identity-preflight --db ~/rehearsal --names    # terminal only
+
+# 4. Migrate the copy with the candidate build and check it.
+ua org rehearsal-check --db ~/rehearsal
+```
+
+**The rehearsal marker.** `rehearsal-create` sets the `ledger_meta` key
+`rehearsal` on the copy. `ua serve` refuses a store that carries it, before it
+applies any schema part, and `--allow-newer-schema` does not lift that
+refusal. Other commands (`ua call`, `ua tools`, `ua doctor`, `ua backup`)
+still open the copy. No command clears the marker. To serve real data,
+restore a backup of the serving store, never a backup taken from a rehearsal
+copy (it carries the marker too).
+
+**`rehearsal-create`** restores the backup through the same verified path as
+`ua restore` (integrity, schema, ledger chain and, with `--expected-sha256`,
+the digest). It stages the copy as `.rehearsal-staging.db`, marks it, then
+installs it as `<dir>/ua.db`, so an unmarked copy never sits where a hub would
+look. It refuses:
+
+- the configured hub home or database;
+- a database a running `ua serve` holds;
+- a home that already has a `ua.db`.
+
+It does not revoke the copy's sessions or tokens: the copy is never served,
+and revoking them would make it differ from the source. The copy holds the
+same credential hashes and sealed secrets as the serving store, so keep it as
+private as a backup (`0700` directory, `0600` file).
+
+**`identity-preflight`** is read-only (`SQLITE_OPEN_READ_ONLY` and
+`PRAGMA query_only`). The database file keeps its digest. Beside a WAL
+database, SQLite may create an empty `-wal` file and a `-shm` index. It runs on
+the copy or on the serving store and reports:
+
+| Field | Meaning |
+|---|---|
+| `resources[].case_collisions` | `agents.label` or `nodes.node` values that differ only in letter case within one organization. The org-local unique index refuses each group. |
+| `resources[].nonconforming` | Agent labels outside `[A-Za-z][A-Za-z0-9_-]{0,63}`, and node names outside `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`. |
+| `references[].unresolved` | Label references (credentials, ownership, work, authority) that match no agent or node of their organization, even ignoring case. A configured human label in an approval, release or memory column counts here until people get memberships. |
+| `references[].ambiguous` | References that match two or more case variants. |
+| `forget_reuse` | Agent labels forgotten in the ledger and registered again later. |
+| `ready` | `true` when there are no collisions, non-conforming names or ambiguous references. Unresolved references and reuse are reported, not blocking. |
+
+A blocking finding stops the run. Fix it on the source store, then restart from step
+1. Nothing is repaired automatically. Without `--names` the report holds
+counts only, so it can go into evidence. With `--names` it lists the values
+behind each count, for the terminal only.
+
+**`rehearsal-check`** refuses a store without the marker, because it migrates
+the store it checks. It applies this build's pending schema parts, then checks
+that:
+
+- per-table row counts are unchanged (schema bookkeeping and the ledger
+  excepted);
+- per-table `org_id` distributions are unchanged (compared as digests);
+- no table was dropped;
+- `quick_check` and `foreign_key_check` pass;
+- the ledger verifies;
+- the marker is still set.
+
+It prints counts only and exits 1 if any check fails. Later identity slices
+add their own assertions to it.

@@ -282,6 +282,22 @@ impl ServeLock {
 /// it may run. Not the serving process itself: `flock` locks belong to the
 /// open file, so a process probing a lock it holds would see itself.
 pub fn refuse_if_served(db_path: &Path, pending: &[String]) -> anyhow::Result<()> {
+    if !is_served(db_path)? {
+        return Ok(());
+    }
+    let db = canonical_db_path(db_path)?;
+    bail!(
+        "a running `ua serve` holds the database {}: this command would migrate it (apply the schema parts [{}]) \
+         underneath that serve, which may be from a build that does not know them. Stop the running `ua serve`, \
+         or upgrade it to this build, first; then retry",
+        db.display(),
+        pending.join(", ")
+    )
+}
+
+/// Whether another process holds the serve lock of `db_path`, that is, a
+/// `ua serve` is running on it. The probe of [`refuse_if_served`].
+pub fn is_served(db_path: &Path) -> anyhow::Result<bool> {
     let db = canonical_db_path(db_path)?;
     let path = serve_lock_path(&db)?;
     let mut opts = OpenOptions::new();
@@ -293,21 +309,12 @@ pub fn refuse_if_served(db_path: &Path, pending: &[String]) -> anyhow::Result<()
     }
     let file = match opts.open(&path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e).with_context(|| format!("opening lock file {}", path.display())),
     };
     let unsupported = "a running `ua serve` cannot be detected before a migration on this platform";
-    if try_lock(&file, false, &path, unsupported)? {
-        // Released when `file` drops, here.
-        return Ok(());
-    }
-    bail!(
-        "a running `ua serve` holds the database {}: this command would migrate it (apply the schema parts [{}]) \
-         underneath that serve, which may be from a build that does not know them. Stop the running `ua serve`, \
-         or upgrade it to this build, first; then retry",
-        db.display(),
-        pending.join(", ")
-    )
+    // Released when `file` drops, here.
+    Ok(!try_lock(&file, false, &path, unsupported)?)
 }
 
 #[cfg(unix)]

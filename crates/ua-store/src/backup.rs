@@ -289,7 +289,7 @@ pub fn check_dir_owner(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn open_read_only(path: &Path) -> anyhow::Result<Connection> {
+pub(crate) fn open_read_only(path: &Path) -> anyhow::Result<Connection> {
     let abs = absolutize(path)?;
     let conn =
         Connection::open_with_flags(&abs, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
