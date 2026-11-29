@@ -36,6 +36,38 @@ const OP_TOMBSTONE_S: i64 = 3600;
 const OP_BOUND_S: i64 = 86_400;
 const OP_MAX_PER_NODE: i64 = 5000;
 const OP_CLEANUP_LIMIT: i64 = 50;
+/// Candidates read per page while a claim looks for its runnable item.
+const CLAIM_PAGE: usize = 50;
+
+/// Which active holds [`not_held_sql`] filters out.
+#[derive(Clone, Copy)]
+enum HoldScope {
+    /// Manual holds only: an `after_active_runs_finish` hold may release
+    /// itself when the claim gate meets it, so its items reach the gate.
+    Manual,
+    /// Every active hold: a read-only pre-check, which cannot release one.
+    Any,
+}
+
+/// A `node_dispatch` predicate: the item has no task, or its task is neither
+/// parked nor a member of an active hold of `scope`. It mirrors
+/// `governance::claim_block`'s task half (the authoritative gate, which
+/// still runs on each candidate), so it only ever drops items that gate
+/// would skip.
+fn not_held_sql(scope: HoldScope) -> String {
+    let policy = match scope {
+        HoldScope::Manual => " AND h.release_policy = 'manual'",
+        HoldScope::Any => "",
+    };
+    format!(
+        "(node_dispatch.task_id IS NULL OR (\
+         NOT EXISTS (SELECT 1 FROM tasks t WHERE t.org_id = node_dispatch.org_id \
+         AND t.id = node_dispatch.task_id AND t.parked_at IS NOT NULL) \
+         AND NOT EXISTS (SELECT 1 FROM task_hold_members m JOIN task_holds h ON h.id = m.hold_id \
+         WHERE m.org_id = node_dispatch.org_id AND m.task_id = node_dispatch.task_id \
+         AND h.org_id = node_dispatch.org_id AND h.status = 'active'{policy})))"
+    )
+}
 
 fn unix_now() -> i64 {
     jiff::Timestamp::now().as_second()
@@ -349,32 +381,56 @@ fn claim_once(
         }
     }
 
-    // The oldest runnable item.
-    let candidates = items_where(
-        tx,
-        "org_id = ?1 AND node = ?2 AND status = 'queued' AND cancel_requested = 0 \
-         ORDER BY created_at, rowid LIMIT 50",
-        params![org, node],
-    )?;
+    // The oldest runnable item. The page query drops items on a parked task
+    // or under an active manual hold in SQL, so a long run of held items
+    // cannot fill the page; the gates below still run on every candidate,
+    // and the scan continues past a page whose items they all skip.
     // Acceptance items run only for the node's live acceptance run; real
     // work waits while acceptance is required and not yet passed.
     let gate = acceptance::claim_gate(tx, hub.cfg(), &row)?;
+    let first_page = format!(
+        "org_id = ?1 AND node = ?2 AND status = 'queued' AND cancel_requested = 0 AND {} \
+         ORDER BY created_at, rowid LIMIT {CLAIM_PAGE}",
+        not_held_sql(HoldScope::Manual)
+    );
+    let next_page = format!(
+        "org_id = ?1 AND node = ?2 AND status = 'queued' AND cancel_requested = 0 AND {} \
+         AND (created_at, rowid) > (?3, (SELECT rowid FROM node_dispatch WHERE id = ?4)) \
+         ORDER BY created_at, rowid LIMIT {CLAIM_PAGE}",
+        not_held_sql(HoldScope::Manual)
+    );
+    let mut blocked_tasks = std::collections::HashSet::new();
+    let mut cursor: Option<(String, String)> = None;
     let mut chosen = None;
-    for item in candidates {
-        if !gate.admits(&item) || run_gate(tx, &item)?.is_some() {
-            continue;
+    'pages: loop {
+        let candidates = match &cursor {
+            None => items_where(tx, &first_page, params![org, node])?,
+            Some((created, id)) => items_where(tx, &next_page, params![org, node, created, id])?,
+        };
+        let full = candidates.len() >= CLAIM_PAGE;
+        for item in candidates {
+            cursor = Some((item.created_at.clone(), item.id.clone()));
+            if !gate.admits(&item) || run_gate(tx, &item)?.is_some() {
+                continue;
+            }
+            // A held task keeps its item queued: skipped now, claimable once
+            // the hold is released. One check per task per claim: every item
+            // of a held task is skipped alike.
+            // The item's task is the item's organization's (the
+            // `node_dispatch_org_parent` trigger).
+            if let Some(task_id) = item.task_id
+                && (blocked_tasks.contains(&task_id)
+                    || governance::claim_block(tx, org, None, Some(task_id), false)?.is_some())
+            {
+                blocked_tasks.insert(task_id);
+                continue;
+            }
+            chosen = Some(item);
+            break 'pages;
         }
-        // A held task keeps its item queued: skipped now, claimable once the
-        // hold is released.
-        // The item's task is the item's organization's (the
-        // `node_dispatch_org_parent` trigger).
-        if let Some(task_id) = item.task_id
-            && governance::claim_block(tx, org, None, Some(task_id), false)?.is_some()
-        {
-            continue;
+        if !full {
+            break;
         }
-        chosen = Some(item);
-        break;
     }
     let Some(item) = chosen else {
         let mut disposition = None;
@@ -542,7 +598,9 @@ async fn node_claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
     loop {
         let last = op.as_ref().is_some_and(|o| o.reconcile) || Instant::now() >= deadline;
         // Between the first and last attempt, take the write lock only when
-        // there is something queued for this node.
+        // something queued for this node is not held: work that is only held
+        // waits for the last attempt (or a release) instead of taking the
+        // writer once a poll.
         if !first && !last {
             let (node, org) = (a.node.trim().to_string(), ctx.caller.org_id.clone());
             let queued: bool = ctx
@@ -550,8 +608,11 @@ async fn node_claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
                 .db()
                 .read_async(move |c| {
                     Ok(c.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM node_dispatch WHERE org_id = ?1 AND node = ?2 \
-                         AND status = 'queued')",
+                        &format!(
+                            "SELECT EXISTS(SELECT 1 FROM node_dispatch WHERE org_id = ?1 AND node = ?2 \
+                             AND status = 'queued' AND {})",
+                            not_held_sql(HoldScope::Any)
+                        ),
                         params![org, node],
                         |r| r.get(0),
                     )?)
