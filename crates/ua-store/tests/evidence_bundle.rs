@@ -2782,26 +2782,47 @@ fn self_approval_is_refused_whatever_the_policy_says() {
     assert_eq!(v.separation_of_duties.status, ClaimStatus::Verified, "{v:?}");
 
     // Honest approval, policy not bound to an agent.config.revision event ->
-    // SoD hub-asserted, never verified.
-    let (_d, db) = open_test_db();
-    let cp = seed_release_hub(
-        &db,
-        &sk,
-        &pk,
-        &ReleaseSeed {
-            policy: Some(real_policy),
-            config_event: false,
-            requester: "builder-1",
-            resolver: "operator",
-            second_policy: false,
-            resolutions: &[],
-        },
-    );
+    // SoD hub-asserted, never verified. Only a pre-ledger revision has no
+    // config event, so the ledger starts with an unhashed legacy prefix; a
+    // bundle complete from genesis listing such a revision is refused (R8-2).
+    let unbound_policy_hub = |legacy: bool| {
+        let (d, db) = open_test_db();
+        if legacy {
+            db.write(|tx| {
+                tx.execute(
+                    "INSERT INTO event_log (ulid, channel, payload, originator, created_at, org_id, hash_v) \
+                     VALUES ('01LEGPOL00000000000000001', 'agent.task.created', '{\"task_id\":1}', 'operator', \
+                     '2026-10-01T00:00:00Z', 'default', 1)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let cp = seed_release_hub(
+            &db,
+            &sk,
+            &pk,
+            &ReleaseSeed {
+                policy: Some(real_policy.clone()),
+                config_event: false,
+                requester: "builder-1",
+                resolver: "operator",
+                second_policy: false,
+                resolutions: &[],
+            },
+        );
+        (d, db, cp)
+    };
+    let (_d, db, cp) = unbound_policy_hub(true);
     export_signed(&db, &cp, &out.path().join("d"), &sk);
     let v = verify_bundle_dir(&out.path().join("d"), &trust).unwrap();
     assert!(v.ok, "{v:?}");
     assert_eq!(v.separation_of_duties.status, ClaimStatus::HubAsserted, "{v:?}");
     assert!(v.separation_of_duties.basis.contains("agent.config.revision"));
+    let (_d, db, cp) = unbound_policy_hub(false);
+    export_signed(&db, &cp, &out.path().join("d2"), &sk);
+    assert_refused(&verify_bundle_dir(&out.path().join("d2"), &trust).unwrap(), "policy_revision_unbound");
 
     // B-S8: no policy revision at all -> exports and verifies; the receipt and
     // artifact carry no policy link, which the verifier accepts because none
@@ -5172,6 +5193,7 @@ fn identical_bytes_in_two_deliverables_bind_only_the_released_revision() {
         // The claimed revision's time of record goes with it, or the forgery
         // is refused earlier, on `recorded_at`.
         arts[1].recorded_at = released.recorded_at.clone();
+        arts[1].policy_revision = released.policy_revision;
         arts[1].release_status = "released".into();
         arts[1].approval_id = released.approval_id;
         arts[1].run_id = released.run_id.clone();
@@ -6822,6 +6844,16 @@ fn a_window_with_only_an_authorize_or_tamper_row_keeps_its_artifact() {
         assert_eq!(arts.iter().map(|a| a.revision_id).collect::<Vec<_>>(), vec![1], "{channel}");
         let v = verify_bundle_dir(&dir, &trust).unwrap();
         assert!(v.ok, "{channel}: {v:?}");
+        // The row names the artifact's content: an entry with other bytes is
+        // refused, not merely unbound.
+        let shifted = out.path().join("shifted");
+        copy_dir_recursive(&dir, &shifted);
+        let sp = shifted.join("artifacts/index.json");
+        let mut forged: Vec<ArtifactIndexEntry> = read_json(&sp);
+        forged[0].sha256 = "d".repeat(64);
+        write_json(&sp, &forged);
+        remanifest_and_resign(&shifted, &sk, false);
+        assert_refused(&verify_bundle_dir(&shifted, &trust).unwrap(), "release_not_bound");
         write_json(&dir.join("artifacts/index.json"), &Vec::<ArtifactIndexEntry>::new());
         remanifest_and_resign(&dir, &sk, false);
         assert_refused(&verify_bundle_dir(&dir, &trust).unwrap(), "artifact_index_incomplete");
@@ -6871,4 +6903,228 @@ fn an_honest_export_across_a_second_boundary_uses_the_revised_events_time() {
         let v = verify_bundle_dir(&dir, &trust).unwrap();
         assert!(v.ok, "{name}: an honest export across a second boundary is refused: {v:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// Round 7, adversarial review at dc4719c: its probes as tests
+// ---------------------------------------------------------------------------
+
+/// R8-1: a missing run link is the hub's word, never "not dispatched"; a
+/// released entry stripped of its run while its receipt names one is
+/// refused.
+#[test]
+fn stripping_a_dispatched_artifacts_run_link_is_refused() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let cp = seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    export_signed(&db, &cp, &dir, &sk);
+    let ap = dir.join("artifacts/index.json");
+    let mut arts: Vec<ArtifactIndexEntry> = read_json(&ap);
+    let r: ApprovalReceipt = read_json(&dir.join("approvals/10.json"));
+    assert_eq!((arts[0].run_id.as_deref(), r.run_id.as_deref()), (Some("run-9"), Some("run-9")));
+    assert_eq!(verify_bundle_dir(&dir, &trust).unwrap().artifacts.status, ClaimStatus::Verified);
+    arts[0].run_id = None;
+    arts[0].attempt = None;
+    write_json(&ap, &arts);
+    remanifest_and_resign(&dir, &sk, false);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert_refused(&v, "broken_artifact_trace");
+    assert!(!v.artifacts.basis.contains("not dispatched"), "{}", v.artifacts.basis);
+}
+
+/// R8-1, the honest side: a release whose task was never dispatched verifies,
+/// and the missing run link is reported as the hub's word.
+#[test]
+fn an_undispatched_release_reports_its_missing_run_as_hub_asserted() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let cp = seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    db.write(|tx| {
+        tx.execute("DELETE FROM dispatch_runs", [])?;
+        tx.execute("UPDATE approvals SET run_id = NULL WHERE id = 10", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    export_signed(&db, &cp, &dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.artifacts.status, ClaimStatus::HubAsserted, "{v:?}");
+    assert!(
+        v.artifacts.basis.contains("hub-asserted: 1 released artifact(s) carry no run link"),
+        "{}",
+        v.artifacts.basis
+    );
+}
+
+/// A hub with one policy revision and one unreleased artifact revision; with
+/// `stub_between`, a stub-family row sits between the config event and the
+/// revised event.
+fn seed_policy_and_artifact(db: &Db, sk: &SigningKey, pk: &str, stub_between: bool) -> String {
+    let (d1, s1) = policy_doc(1);
+    let sha = "c".repeat(64);
+    db.write(|tx| {
+        key_add(tx, FIXTURE_KEY_ID, pk, "2026-11-20T00:00:00Z", None)?;
+        tx.execute(
+            "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+             VALUES ('policy', 1, 'commit', 'operator', ?1, ?2, ?2, '2026-11-20T00:01:00Z')",
+            params![d1, s1],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.config.revision",
+                json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit", "actor": "operator",
+                        "document_sha256": s1, "raw_sha256": s1, "approval_id": null, "diff": "" }),
+            )
+            .by("operator"),
+        )?;
+        if stub_between {
+            ledger::append(
+                tx,
+                EventInput::new("default", "agent.memory.saved", json!({ "id": 1, "title": "note" })).by("builder-1"),
+            )?;
+        }
+        tx.execute("INSERT INTO tasks (id, org_id, title, created_at) VALUES (7, 'default', 't', '2026-11-20T00:02:00Z')", [])?;
+        tx.execute(
+            "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+             VALUES (3, 'default', 7, 'file', 'd', 'builder-1', '2026-11-20T00:03:00Z')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+             VALUES (3, 'default', 3, 1, ?1, 'builder-1', '2026-11-20T00:03:00Z')",
+            [&sha],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({ "org_id": "default", "task_id": 7, "deliverable_id": 3, "kind": "file",
+                        "revision_id": 3, "rev_no": 1, "identity": sha }),
+            )
+            .by("builder-1"),
+        )?;
+        write_hub_cp_at_head(tx, "cp-pol-art", sk, FIXTURE_KEY_ID)
+    })
+    .unwrap()
+}
+
+/// R8-2: an artifact's citation is proven only when bound to its config
+/// event with no stub in between; in a bundle complete from genesis a listed
+/// revision with no config event is refused.
+#[test]
+fn artifact_policy_citations_are_bound_like_receipts() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let out = tempdir().unwrap();
+
+    // Bound and unbroken: verified.
+    let (_d, db) = open_test_db();
+    let cp = seed_policy_and_artifact(&db, &sk, &pk, false);
+    let dir = out.path().join("plain");
+    export_signed(&db, &cp, &dir, &sk);
+    let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+    assert_eq!(arts[0].policy_revision, Some(1));
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok && v.artifacts.status == ClaimStatus::Verified, "{v:?}");
+
+    // The probe: a listed revision 2 with no config event, cited on the
+    // artifact, in a bundle complete from genesis.
+    let pp = dir.join("policy/revisions.json");
+    let mut pol: Vec<PolicyRevisionRecord> = read_json(&pp);
+    let (d2, s2) = policy_doc(2);
+    let mut fake = pol[0].clone();
+    fake.id = Some(999);
+    fake.revision = 2;
+    fake.document = Some(d2);
+    fake.document_sha256 = s2.clone();
+    fake.raw_sha256 = s2;
+    fake.event_ulid = None;
+    fake.created_at = arts[0].recorded_at.clone();
+    let fake_ts = fake.created_at.clone();
+    pol.push(fake);
+    write_json(&pp, &pol);
+    let ap = dir.join("artifacts/index.json");
+    let mut forged = arts.clone();
+    forged[0].policy_revision = Some(2);
+    write_json(&ap, &forged);
+    rewrite_jsonl::<EvidenceRow>(&dir.join("evidence/rows.jsonl"), |e| {
+        if e.created_at >= fake_ts {
+            e.policy_revision = Some(2);
+        }
+    });
+    remanifest_and_resign(&dir, &sk, false);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(!(v.ok && v.artifacts.status == ClaimStatus::Verified), "{v:?}");
+    assert_refused(&v, "policy_revision_unbound");
+
+    // A stub between the config event and the revised event: the citation
+    // is the hub's word.
+    let (_d, db) = open_test_db();
+    let cp = seed_policy_and_artifact(&db, &sk, &pk, true);
+    let dir = out.path().join("stub");
+    export_signed(&db, &cp, &dir, &sk);
+    assert!(read_events(&dir).iter().any(|e| e.redacted), "the memory row is a stub");
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.artifacts.status, ClaimStatus::HubAsserted, "{v:?}");
+    assert!(
+        v.artifacts.basis.contains("policy citation(s) the bundle cannot prove"),
+        "{}",
+        v.artifacts.basis
+    );
+}
+
+/// S-a (the dc4719c CI flake): the forged3 step of
+/// `identical_bytes_in_two_deliverables_bind_only_the_released_revision`,
+/// with revision 3's revised event always in another second than revision
+/// 1's. The honest bundles verify with each entry at its own event's time;
+/// the forgery carries the claimed revision's time and citation and is
+/// refused at the release check, every run.
+#[test]
+fn the_forged3_shape_is_refused_at_the_release_check_across_a_second_boundary() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    let (_def_cp, hub_cp) = seed_identical_bytes_deliverable(&db, &sk);
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    export_signed(&db, &hub_cp, &dir, &sk);
+    let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+    let t = |rid: i64| arts.iter().find(|a| a.revision_id == rid).unwrap().recorded_at.clone();
+    assert_eq!(t(3), "2026-11-20T00:03:07Z");
+    assert_ne!(t(1)[..19], t(3)[..19], "the two revised events are in different seconds");
+    assert!(verify_bundle_dir(&dir, &trust).unwrap().ok);
+    let ap = dir.join("artifacts/index.json");
+    let mut forged = arts.clone();
+    let released = forged.remove(0);
+    forged[1].revision_id = released.revision_id;
+    forged[1].recorded_at = released.recorded_at.clone();
+    forged[1].policy_revision = released.policy_revision;
+    forged[1].release_status = "released".into();
+    forged[1].approval_id = released.approval_id;
+    forged[1].run_id = released.run_id.clone();
+    forged[1].attempt = released.attempt;
+    let cov = ua_store::evidence_bundle::CoveredArtifact {
+        id: forged[1].id.clone(),
+        revision: forged[1].revision,
+        sha256: forged[1].sha256.clone(),
+    };
+    write_json(&ap, &forged);
+    edit_receipt(&dir, released.approval_id.unwrap(), |r| r.covers = vec![cov]);
+    remanifest_and_resign(&dir, &sk, false);
+    assert_refused(&verify_bundle_dir(&dir, &trust).unwrap(), "release_not_bound");
 }

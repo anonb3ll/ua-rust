@@ -1384,6 +1384,25 @@ pub fn verify_bundle_dir_with_limits(
         cp_file.checkpoint.global_from_hash.as_deref(),
         verdict.unhashed_legacy_prefix.count,
     );
+    // A bundle complete from genesis carries every config event in clear, so
+    // a listed policy revision with none is not the hub's record.
+    if policy_absence_provable {
+        let with_event: BTreeSet<i64> =
+            super::config_policy_events(&events).into_iter().map(|(_, r, _)| r).collect();
+        if let Some(p) =
+            policy_revisions.iter().find(|p| p.kind == "policy" && !with_event.contains(&p.revision))
+        {
+            return Ok(verdict.refuse(
+                "policy_revision_unbound",
+                format!(
+                    "policy/revisions.json lists policy revision {} with no agent.config.revision event, in a bundle \
+                     that holds every event since genesis",
+                    p.revision
+                ),
+                Some(json!({ "kind": "policy", "revision": p.revision })),
+            ));
+        }
+    }
     if verify_evidence_rows(&mut verdict, manifest.class, &events, &timeline, &evidence_rows).is_err() {
         return Ok(verdict);
     }
@@ -1438,6 +1457,7 @@ pub fn verify_bundle_dir_with_limits(
         &artifacts,
         &timeline,
         &receipts,
+        &policy_revisions,
         policy_absence_provable,
     )
     .is_err()
@@ -2521,14 +2541,8 @@ fn verify_receipts_and_cross_links(
     // no stub lies between its config event and the row: a stub's channel is
     // not visible, so it could be a later commit (the rule
     // `policy_absence_provable` applies to "none in force").
-    let mut stubs_before = Vec::with_capacity(events.len() + 1);
-    stubs_before.push(0usize);
-    for e in events {
-        stubs_before.push(stubs_before.last().copied().unwrap_or(0) + usize::from(e.redacted));
-    }
-    let unbroken = |rev: i64, row: usize| {
-        timeline.bound_position(rev).is_some_and(|q| q < row && stubs_before[row] == stubs_before[q + 1])
-    };
+    let stubs_before = stub_prefix(events);
+    let unbroken = |rev: i64, row: usize| unbroken_citation(timeline, &stubs_before, rev, row);
     let policy_by_rev: HashMap<i64, &PolicyRevisionRecord> =
         policy_revisions.iter().filter(|p| p.kind == "policy").map(|p| (p.revision, p)).collect();
     let artifact_index: HashMap<(&str, i64), &ArtifactIndexEntry> =
@@ -3038,6 +3052,22 @@ fn refuse_trace(
     Err(())
 }
 
+/// Stubs before each bundle position (`[i]` counts `events[..i]`).
+fn stub_prefix(events: &[BundleLedgerEvent]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(events.len() + 1);
+    out.push(0usize);
+    for e in events {
+        out.push(out.last().copied().unwrap_or(0) + usize::from(e.redacted));
+    }
+    out
+}
+
+/// Whether bound revision `rev`'s config event precedes `row` with no stub in
+/// between: a stub's channel is not visible, so it could be a later commit.
+fn unbroken_citation(timeline: &PolicyTimeline, stubs_before: &[usize], rev: i64, row: usize) -> bool {
+    timeline.bound_position(rev).is_some_and(|q| q < row && stubs_before[row] == stubs_before[q + 1])
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_artifact_traces(
     verdict: &mut BundleVerdict,
@@ -3047,12 +3077,35 @@ fn verify_artifact_traces(
     artifacts: &[ArtifactIndexEntry],
     timeline: &PolicyTimeline,
     receipts: &BTreeMap<i64, ApprovalReceipt>,
+    policy_revisions: &[PolicyRevisionRecord],
     complete_from_genesis: bool,
 ) -> Result<(), ()> {
     let history = ApprovalHistory::build(events);
+    // An artifact's policy citation is proven by the same rule as a
+    // receipt's: bound to its config event, with no stub in between.
+    let bound_policies = policy_ledger_bindings(verdict, events, policy_revisions)?;
+    let stubs_before = stub_prefix(events);
+    let mut policy_unbound = 0usize;
+    // Authorize and tamper rows name a revision and its content.
+    let mut content_rows: HashMap<i64, Vec<String>> = HashMap::new();
+    for ev in events.iter().filter(|e| {
+        super::is_hash_verified(e)
+            && matches!(
+                e.channel.as_str(),
+                "agent.deliverable.release_authorized" | "agent.deliverable.tampered"
+            )
+    }) {
+        let Ok(p) = parse_strict_json(&ev.payload) else { continue };
+        if let (Some(rid), Some(sha)) =
+            (p.get("revision_id").and_then(Value::as_i64), p.get("sha256").and_then(Value::as_str))
+        {
+            content_rows.entry(rid).or_default().push(sha.to_ascii_lowercase());
+        }
+    }
     // Deliverable revisions and releases recorded by hash-verified events,
-    // keyed by the hub's revision row id (ledger payloads keep hub-wide ids in
-    // every class), so two deliverables with identical bytes never share a
+    // keyed by the hub's revision row id (the id the ledger payloads carry, in
+    // every bundle that carries deliverable rows), so two deliverables with
+    // identical bytes never share a
     // release and every lookup is constant time.
     struct Revised {
         identity: String,
@@ -3154,6 +3207,18 @@ fn verify_artifact_traces(
         // the ledger positions it knows.
         let tied =
             pos.is_none() && timeline.same_second_candidates(&art.recorded_at).contains(&art.policy_revision);
+        let citation_bound = match (art.policy_revision, pos) {
+            (None, _) => complete_from_genesis,
+            (Some(rev), Some(p)) => {
+                timeline.in_force_at(Some(p), &art.recorded_at) == Some((rev, true))
+                    && bound_policies.contains(&("policy".to_string(), rev))
+                    && unbroken_citation(timeline, &stubs_before, rev, p)
+            }
+            (Some(_), None) => false,
+        };
+        if !citation_bound {
+            policy_unbound += 1;
+        }
         if art.policy_revision != in_force && !tied {
             return refuse_trace(
                 verdict,
@@ -3239,6 +3304,18 @@ fn verify_artifact_traces(
                 format!(
                     "the release event for revision_id {} names sha256 {} / deliverable {:?}, not this artifact",
                     art.revision_id, bad.sha256, bad.deliverable_id
+                ),
+            );
+        }
+        if let Some(bad) = content_rows.get(&art.revision_id).and_then(|v| v.iter().find(|s| **s != sha)) {
+            return refuse_trace(
+                verdict,
+                art,
+                "release_not_bound",
+                "revision_id",
+                format!(
+                    "an authorize or tamper row for revision_id {} names sha256 {bad}, not this artifact",
+                    art.revision_id
                 ),
             );
         }
@@ -3349,6 +3426,15 @@ fn verify_artifact_traces(
                 format!("cites approval {aid}, absent from approvals/"),
             );
         };
+        if !has_run && receipt.run_id.is_some() {
+            return refuse_trace(
+                verdict,
+                art,
+                "broken_artifact_trace",
+                "run_id",
+                format!("carries no run link, but approvals/{aid}.json names run {:?}", receipt.run_id),
+            );
+        }
         let covered = receipt.covers.iter().any(|c| {
             c.id == art.id && c.revision == art.revision && c.sha256.eq_ignore_ascii_case(&art.sha256)
         });
@@ -3413,20 +3499,26 @@ fn verify_artifact_traces(
             "artifact_index_incomplete",
             format!(
                 "artifacts/index.json has no entry for revision_id(s) {dropped:?}, which \
-                 hash-verified agent.deliverable.revised / released rows in this bundle name"
+                 hash-verified agent.deliverable.revised, .release_authorized, .released, \
+                 .release_cancelled or .tampered rows in this bundle name"
             ),
             Some(json!({ "file": "artifacts/index.json" })),
         );
         return Err(());
     }
 
-    let no_run_note = if released_without_run > 0 {
-        format!(
-            "; {released_without_run} released artifact(s) carry no run link (their task was not dispatched)"
-        )
-    } else {
-        String::new()
-    };
+    // A missing run link is the hub's word: the bundle cannot tell a task
+    // that was never dispatched from a link that was removed.
+    let mut notes = String::new();
+    if released_without_run > 0 {
+        notes += &format!(
+            "; hub-asserted: {released_without_run} released artifact(s) carry no run link (a dispatch run is not \
+             visible in the bundle)"
+        );
+    }
+    if policy_unbound > 0 {
+        notes += &format!("; hub-asserted: {policy_unbound} policy citation(s) the bundle cannot prove");
+    }
     verdict.artifacts = if org_without_approvals {
         // A non-default organization's deliverable rows sit in the default
         // ledger (ORG-EVENT-DEFAULT): this bundle cannot show which artifacts
@@ -3445,13 +3537,13 @@ fn verify_artifact_traces(
         ClaimReport::new(ClaimStatus::NotApplicable, "no artifact in this bundle")
     } else if unbound == 0 {
         ClaimReport::new(
-            ClaimStatus::Verified,
+            if notes.is_empty() { ClaimStatus::Verified } else { ClaimStatus::HubAsserted },
             format!(
                 "{} artifact revision(s) bound to hash-verified agent.deliverable.revised events (revision, sha256, \
                  size{}) and release state bound to agent.deliverable.released and approval events",
                 artifacts.len(),
                 if class == CheckpointClass::Hub { ", deliverable and task ids" } else { "" }
-            ) + &no_run_note,
+            ) + &notes,
         )
     } else {
         ClaimReport::new(
@@ -3460,7 +3552,7 @@ fn verify_artifact_traces(
                 "{unbound} of {} artifact revision(s) are not bound to an agent.deliverable.revised event in this \
                  bundle (revision, sha256, size, ids); their index entries are hub-asserted",
                 artifacts.len()
-            ) + &no_run_note,
+            ) + &notes,
         )
     };
     Ok(())

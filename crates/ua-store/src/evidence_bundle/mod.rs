@@ -1066,9 +1066,11 @@ pub struct ArtifactIndexEntry {
     pub id: String,
     pub revision: i64,
     /// The hub's revision row id: the `revision_id` the ledger's
-    /// `agent.deliverable.revised` and release payloads carry (ledger payloads
-    /// keep hub-wide ids in every class). Releases are matched by it, never
-    /// by content, so two deliverables with identical bytes stay apart.
+    /// `agent.deliverable.revised` and release payloads carry, in every bundle
+    /// that carries deliverable rows. A non-default organization's bundle
+    /// carries none, so its entries carry the revision's ordinal among that
+    /// organization's revisions instead. Releases are matched by it, never by
+    /// content, so two deliverables with identical bytes stay apart.
     pub revision_id: i64,
     pub sha256: String,
     pub size: i64,
