@@ -433,8 +433,8 @@ code; `rehearsal-check` applies schema parts):
   `no_membership_yet` and `forget_reuse` may remain, under these conditions:
   - each class keeps its own counter (`person_identity`, `operator_seat`,
     `forget_reuse`), never one summed number;
-  - a `forget_reuse` row carries `invalid_from = null` with an explicit
-    `unknown` marker, never a fabricated start;
+  - a `forget_reuse` row carries `from_at = NULL` (the `principal_names`
+    column) with an explicit `unknown` marker, never a fabricated start;
   - a `forget_reuse` row names its ledger forget event, or it counts as
     `dangling`;
   - `no_membership_yet` reaches 0 once I5 and I7 land.
@@ -505,12 +505,13 @@ id until I6.
 
 Preflight at I4: separate counters per class (`classes`, each with its
 `reason`), `blocking` (the blocking classes by name) and `allowed_remaining`
-(`no_membership_yet`, `forget_reuse`), never one summed number. A
+(`person_identity` and `operator_seat`, the two `no_membership_yet`
+branches, and `forget_reuse`), never one summed number. A
 `forget_reuse` candidate is an `agents` row whose label an earlier holder had:
 a `lifecycle.forgotten` event at or before its `created_at`, or an
 `agent.agent.registered` event more than 60 s before it. It is **pointable**
-when the latest of those events is a forget, which the report names by ledger
-`seq` (`forget_reuse.forget_events`). Otherwise an earlier holder was never
+when the latest of those events is a forget, which the report names by its
+ledger id (`event_log.ulid`, in `forget_reuse.forget_events`). Otherwise an earlier holder was never
 forgotten, and the candidate counts as `dangling` (`forget_reuse.dangling`),
 which blocks. `rehearsal-check` reports a refused migration as a failed
 `migrate` check, with collision counts in the report and the refusal itself on
@@ -561,9 +562,9 @@ Rollback: restore + previous build.
 **I6. [schema] Backfill.** Standalone procedure `identity.v1.backfill`: mints
 an id for every principal row without one; opens a `principal_names` interval
 per principal (`from_at` = `agents.created_at` / `nodes.registered_at`, else
-the migration instant; `NULL` where preflight found a forget-and-reuse, i.e.
-`invalid_from = null` plus an explicit unknown-start marker, and only for the
-listed, pointable candidates of I4's preflight);
+the migration instant; `from_at = NULL` plus an explicit unknown-start marker
+where preflight found a forget-and-reuse, and only for the listed, pointable
+candidates of I4's preflight);
 fills every I5 column whose id is `NULL` by resolving its label in **the row's
 own organization**; counts what it cannot resolve in
 `identity_backfill_unresolved (table_name, column_name, count)`, which
@@ -776,8 +777,9 @@ same answer as a missing session.
    `person_identity` and `operator_seat`) and `forget_reuse` candidates may
    remain, and only under the I3 budget's conditions:
    - separate counters per class, never one summed number;
-   - a `forget_reuse` row carries `invalid_from = null` with an explicit
-     `unknown` marker (I6's backfill), never a fabricated start;
+   - a `forget_reuse` row carries `from_at = NULL` (the `principal_names`
+     column) with an explicit `unknown` marker (I6's backfill), never a
+     fabricated start;
    - a `forget_reuse` row names its ledger forget event, or it counts as
      `dangling`;
    - `no_membership_yet` reaches 0 once I5 and I7 land.
