@@ -10,7 +10,8 @@ here for memory columns, owners and defaults.
 This section is the normative summary. Everything after it records the design,
 the schema and what is in the tree; where the two disagree, this section wins
 and the design is the defect. `#2790` (identity) and `#2791` (membership)
-implement it. `#2773`/`#129` are compatibility only.
+implement it, as designed in [identity-migration.md](identity-migration.md).
+`#2773`/`#129` are compatibility only.
 
 ### 1. The organization is the security boundary
 
