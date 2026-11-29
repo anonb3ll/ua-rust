@@ -487,16 +487,17 @@ absolute path and lists the rows revoked per table.
 **`identity-preflight`** is read-only (`SQLITE_OPEN_READ_ONLY` and
 `PRAGMA query_only`). The database file keeps its digest. Beside a WAL
 database, SQLite may create an empty `-wal` file and a `-shm` index. It runs on
-the copy or on the serving store. It reads `human_identities` from the
-configuration (`--config`, `UA_CONFIG` or `$UA_HOME/config.toml`), and
+the copy or on the serving store. It reads the configured authority labels
+(`human_identities` and `lifecycle_operators`, through `ua_org::authz`) from
+the configuration (`--config`, `UA_CONFIG` or `$UA_HOME/config.toml`), and
 reports:
 
 | Field | Meaning |
 |---|---|
 | `resources[].case_collisions` | `agents.label` or `nodes.node` values that differ only in letter case within one organization: groups, and the rows in them. The org-local unique index refuses each group. |
 | `resources[].nonconforming` | Agent labels outside `[A-Za-z][A-Za-z0-9_-]{0,63}`, node names outside `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`, and stored values that are not text. |
-| `references[].no_membership_yet` | References naming a configured human label and no agent. They resolve once people have memberships (`#2791`). |
-| `references[].dangling` | References that match no agent or node of their organization, even ignoring case, and are no configured human. |
+| `references[].no_membership_yet` | References naming a configured authority label (a person or lifecycle operator) and no agent. They resolve once people have memberships (`#2791`). |
+| `references[].dangling` | References that match no agent or node of their organization, even ignoring case, and are no configured authority label. |
 | `references[].ambiguous` | References that match two or more case variants. |
 | `forget_reuse` | Agent labels forgotten in the ledger and registered again later. |
 | `ready` | `true` when there are no collisions, non-conforming names, `dangling` or `ambiguous` references. |

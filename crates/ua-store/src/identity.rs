@@ -311,7 +311,8 @@ pub struct ReferenceFindings {
     pub resource: &'static str,
     /// Rows holding a name (not `NULL`, empty or `system`).
     pub rows: u64,
-    /// Configured human labels (`human_identities`) that name no agent: they
+    /// Configured authority labels (the people and lifecycle operators the
+    /// configuration names) that name no agent: they
     /// resolve once people have memberships (`#2791`). May remain at I4.
     pub no_membership_yet: Finding,
     /// Names that match no principal of their organization, even ignoring
@@ -368,8 +369,9 @@ fn org_of(v: Value) -> Option<String> {
     }
 }
 
-/// Run the preflight on `conn`. `humans` are the configured human labels
-/// (`human_identities`), matched exactly as the hub matches them. With
+/// Run the preflight on `conn`. `humans` are the configured authority labels
+/// (people and lifecycle operators, from `ua_org::authz`), matched exactly
+/// as the hub matches them. With
 /// `with_names`, every finding lists the names it counts; without it the
 /// report carries counts only.
 pub fn identity_preflight(

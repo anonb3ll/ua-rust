@@ -419,8 +419,9 @@ code; `rehearsal-check` applies schema parts):
 - `ua org identity-preflight --db <path> [--names]`: read-only. Reports
   case-collision groups in `agents.label` and `nodes.node`, non-conforming
   names, and, per table and column of §1.2, references split three ways:
-  `no_membership_yet` (a configured human label, before #2791), `dangling`
-  (no principal) and `ambiguous` (several case variants). Also pre-migration
+  `no_membership_yet` (a configured person or lifecycle-operator label,
+  before #2791), `dangling` (no principal) and `ambiguous` (several case
+  variants). Also pre-migration
   forget-and-reuse candidates (a `forgotten` lifecycle event followed by a
   later row under the same label). Prints counts only; `--names` adds the
   names, for the terminal only. **Budget at I4:** `no_membership_yet` and

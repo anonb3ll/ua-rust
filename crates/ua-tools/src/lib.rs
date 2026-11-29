@@ -268,6 +268,15 @@ pub fn optional_schema_parts() -> Vec<Part> {
     vec![ua_store::schema::IMPORT_SCHEMA.into()]
 }
 
+/// The labels the configuration grants an authority to (the human
+/// identities and the lifecycle operators), read through `ua_org::authz`,
+/// the one path to identity configuration (`crates/ua-core/tests/authz_guard.rs`).
+/// For hub-host operations that report on a store without opening a hub
+/// (`ua org identity-preflight`), which ua-cli cannot reach `ua_org` for.
+pub fn configured_authority_labels(cfg: &ua_core::Config) -> Vec<String> {
+    ua_org::authz::authority_labels(cfg).map(str::to_string).collect()
+}
+
 /// Every part name this build knows: [`schema_parts`] and
 /// [`optional_schema_parts`]. A database that records any other part was
 /// written by a newer build, and opening it for serving or writing is refused
