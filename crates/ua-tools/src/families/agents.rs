@@ -533,17 +533,19 @@ pub(crate) fn case_variant(e: rusqlite::Error, what: &str, name: &str) -> UaErro
     let hit = matches!(&e, rusqlite::Error::SqliteFailure(f, Some(msg))
         if f.code == rusqlite::ErrorCode::ConstraintViolation
             && (msg.contains("agents.org_id, agents.label") || msg.contains("nodes.org_id, nodes.node")));
-    if hit {
-        UaError::conflict_code(
-            "name_taken",
-            format!(
-                "{what} {name:?} differs only in letter case from one this organization already holds; names \
-                 compare case-insensitively. Nothing was changed"
-            ),
-        )
-    } else {
-        e.into()
-    }
+    if hit { name_taken(what, name) } else { e.into() }
+}
+
+/// `name_taken`: the caller's own organization holds `name` in another
+/// letter case.
+pub(crate) fn name_taken(what: &str, name: &str) -> UaError {
+    UaError::conflict_code(
+        "name_taken",
+        format!(
+            "{what} {name:?} differs only in letter case from one this organization already holds; names \
+             compare case-insensitively. Nothing was changed"
+        ),
+    )
 }
 
 /// Record that `label`, an agent of organization `org`, was alive just now.
@@ -567,10 +569,19 @@ pub(crate) fn touch_agent(
 ) -> UaResult<Touched> {
     require_org(tx, org)?;
     require_label_free(tx, reserved, org, label)?;
-    let existed: bool = tx
-        .query_row("SELECT 1 FROM agents WHERE org_id = ?1 AND label = ?2", params![org, label], |_| Ok(()))
-        .optional()?
-        .is_some();
+    // The row this organization holds under `label`, compared without regard
+    // to case (the org-local key, slice I4): the same spelling is this agent;
+    // another spelling is a different name this organization already holds,
+    // refused `name_taken` here, before the insert, so the refusal does not
+    // rest on SQLite's constraint text ([`case_variant`] stays the backstop).
+    let spellings: Vec<String> = tx
+        .prepare("SELECT label FROM agents WHERE org_id = ?1 AND label = ?2 COLLATE NOCASE")?
+        .query_map(params![org, label], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let existed = spellings.iter().any(|h| h == label);
+    if !existed && !spellings.is_empty() {
+        return Err(name_taken("agent label", label));
+    }
     let ts = ua_core::time::now();
     // A new row carries a fresh id, and the `agents_name_open` trigger opens
     // its name interval in this statement (slice I4). The conflict branch

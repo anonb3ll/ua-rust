@@ -1,0 +1,820 @@
+//! Checkpoint-time export snapshot (`docs/evidence-export.md`, Determinism).
+//!
+//! A bundle's `withheld.json` counts and an `org` bundle's dense ordinals come
+//! from live tables that later deletes change (an expired-session purge, a
+//! deleted task). So the exporter reads them from a snapshot frozen once per
+//! checkpoint: re-exporting a checkpoint after deletes stays byte-identical.
+//!
+//! The snapshot records, for rows at or before the checkpoint's cutoff:
+//! - the timestamps of rows in each withheld table (scoped to the
+//!   organization for an `org` checkpoint), so any export window can be
+//!   counted from it;
+//! - the `message_index` rows (ulid, seq, timestamp);
+//! - for an `org` checkpoint, the organization's task, approval and
+//!   deliverable ids in ascending order, whose positions are the ordinals.
+//!
+//! `snapshot_checkpoint` writes it (append-only); `export_bundle` uses it when
+//! present and otherwise captures the same data live.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use ua_core::{DEFAULT_ORG, UaError, UaResult};
+
+use crate::SchemaPart;
+use crate::evidence::{Checkpoint, CheckpointClass, checkpoint_get};
+use crate::ledger::GENESIS_HASH;
+
+use super::canonical::to_canonical_bytes;
+use super::egress::{
+    CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_AUTH_TOKENS, CLASS_MANAGED_SECRETS, CLASS_PASSKEYS,
+    CLASS_PRIVATE_MESSAGES, CLASS_PROVIDER_CREDENTIALS, CLASS_SESSION_CREDENTIALS,
+};
+use super::{cmp_ts, normalize_ts_utc};
+
+/// The snapshot table. Append-only: one row per checkpoint, never updated,
+/// deleted or replaced (`INSERT OR REPLACE` and `REPLACE` are refused by the
+/// `BEFORE INSERT` trigger, which fires before SQLite's conflict resolution),
+/// and never written for a checkpoint that does not exist. The snapshot also
+/// records its checkpoint's class, organization and digest, and the exporter
+/// refuses a snapshot that does not match the checkpoint it exports.
+pub const EXPORT_SNAPSHOT_PART: SchemaPart = SchemaPart {
+    name: "evidence_bundle_snapshot.v1",
+    sql: "
+CREATE TABLE IF NOT EXISTS evidence_export_snapshot (
+    checkpoint_id TEXT PRIMARY KEY,
+    snapshot TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS evidence_export_snapshot_no_update BEFORE UPDATE ON evidence_export_snapshot
+BEGIN SELECT RAISE(ABORT, 'evidence export snapshots are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS evidence_export_snapshot_no_delete BEFORE DELETE ON evidence_export_snapshot
+BEGIN SELECT RAISE(ABORT, 'evidence export snapshots are append-only'); END;
+",
+};
+
+/// Insert guards on the snapshot table, added after
+/// `evidence_bundle_snapshot.v1` shipped on this branch (released parts are
+/// immutable). `BEFORE INSERT` triggers fire before SQLite's conflict
+/// resolution, so they refuse:
+/// - an insert whose `checkpoint_id` already exists (`INSERT OR REPLACE` and
+///   `REPLACE` on the primary key);
+/// - an insert whose explicit `rowid` already exists (a `REPLACE` that
+///   conflicts on the implicit rowid would delete the guarded row without
+///   firing a `DELETE` trigger, because `recursive_triggers` is off);
+/// - a snapshot for a checkpoint that does not exist.
+pub const EXPORT_SNAPSHOT_GUARDS_PART: SchemaPart = SchemaPart {
+    name: "evidence_bundle_snapshot.v2.insert_guards",
+    sql: "
+CREATE TRIGGER IF NOT EXISTS evidence_export_snapshot_no_replace BEFORE INSERT ON evidence_export_snapshot
+WHEN EXISTS (SELECT 1 FROM evidence_export_snapshot WHERE checkpoint_id = NEW.checkpoint_id)
+BEGIN SELECT RAISE(ABORT, 'evidence export snapshots are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS evidence_export_snapshot_no_rowid_replace BEFORE INSERT ON evidence_export_snapshot
+WHEN EXISTS (SELECT 1 FROM evidence_export_snapshot WHERE rowid = NEW.rowid)
+BEGIN SELECT RAISE(ABORT, 'evidence export snapshots are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS evidence_export_snapshot_needs_checkpoint BEFORE INSERT ON evidence_export_snapshot
+WHEN NOT EXISTS (SELECT 1 FROM evidence_checkpoint WHERE checkpoint_id = NEW.checkpoint_id)
+BEGIN SELECT RAISE(ABORT, 'an evidence export snapshot needs its checkpoint'); END;
+",
+};
+
+/// A rowid guard on UPDATE for the snapshot table, alongside
+/// `evidence_key_store.v5.no_rowid_update` for the checkpoint and key tables.
+/// The v1 `no_update` trigger already refuses every UPDATE; this one names the
+/// `UPDATE OR REPLACE ... SET rowid` eviction explicitly, so the guard holds
+/// on its own.
+pub const EXPORT_SNAPSHOT_ROWID_UPDATE_PART: SchemaPart = SchemaPart {
+    name: "evidence_bundle_snapshot.v3.no_rowid_update",
+    sql: "
+CREATE TRIGGER IF NOT EXISTS evidence_export_snapshot_no_rowid_update BEFORE UPDATE ON evidence_export_snapshot
+WHEN OLD.rowid IS NOT NEW.rowid
+BEGIN SELECT RAISE(ABORT, 'evidence export snapshots are append-only'); END;
+",
+};
+
+/// Snapshot format tag.
+pub const SNAPSHOT_FORMAT: &str = "ua.evidence.export_snapshot.v3";
+/// The first snapshot format (no checkpoint binding). Refused at load: it
+/// cannot be bound to its checkpoint, and the append-only table cannot be
+/// re-captured in place.
+pub const SNAPSHOT_FORMAT_V1: &str = "ua.evidence.export_snapshot.v1";
+/// The second snapshot format (no frozen artifact run facts or checkpoint
+/// owners). Refused at load for the same reason as v1.
+pub const SNAPSHOT_FORMAT_V2: &str = "ua.evidence.export_snapshot.v2";
+
+/// One `message_index` row as the snapshot keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotMessageRow {
+    pub ulid: Option<String>,
+    pub seq: Option<i64>,
+    pub created_at: Option<String>,
+}
+
+/// The frozen export inputs for one checkpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportSnapshot {
+    pub format: String,
+    /// The checkpoint this snapshot belongs to: its class, organization and
+    /// digest. A snapshot whose binding disagrees is never used.
+    pub class: String,
+    pub org_id: Option<String>,
+    pub checkpoint_digest: String,
+    pub cutoff_ts: String,
+    /// Withheld class -> normalized timestamps of its rows at or before
+    /// `cutoff_ts`, ascending.
+    pub withheld_rows: BTreeMap<String, Vec<String>>,
+    pub message_rows: Vec<SnapshotMessageRow>,
+    /// `org` checkpoints: the organization's ids, ascending. An id's ordinal
+    /// is its 1-based position.
+    pub task_ids: Vec<i64>,
+    pub approval_ids: Vec<i64>,
+    pub deliverable_ids: Vec<i64>,
+    /// Deliverable revision ids with a live (not cancelled) release at
+    /// capture, in scope; ascending. Tells "unreleased" from "a release this
+    /// bundle cannot show" without reading live tables at export.
+    pub release_revision_ids: Vec<i64>,
+    /// Approval ids, in scope and resolved at or before the cutoff, whose
+    /// resolver was their requester at capture; ascending. The ledger records
+    /// `null` labels for other organizations, so a `hub` bundle's
+    /// `resolver_is_requester` for them comes from here (hub-asserted).
+    pub self_resolved_approval_ids: Vec<i64>,
+    /// Per approval resolved at or before the cutoff, in scope: the receipt
+    /// fields the hub can rewrite after the resolution (`approvals.payload`
+    /// loses relay text; `approvals.run_id` is linked by dispatch), frozen.
+    pub approval_facts: BTreeMap<i64, SnapshotApprovalFacts>,
+    /// `org` checkpoints: the organization's ids in tables whose ledger
+    /// events carry no `org_id` (`agent_tokens`, `session_credentials`,
+    /// `agent_sessions`, and `evidence_checkpoint`, where a `hub` checkpoint
+    /// counts as the default organization's), ascending. A
+    /// default-organization bundle stubs a row whose owner is not proven
+    /// (`row_owner`).
+    pub owned_ids: BTreeMap<String, Vec<String>>,
+    /// Per deliverable revision recorded at or before the cutoff, in scope:
+    /// the dispatch run its artifact entry cites. `dispatch_runs` rows
+    /// cascade away when their task is deleted, so they are frozen here.
+    pub artifact_runs: BTreeMap<i64, SnapshotRunFacts>,
+}
+
+/// Frozen run facts for one deliverable revision.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRunFacts {
+    pub run_id: Option<String>,
+    pub attempt: Option<i64>,
+}
+
+/// Frozen receipt facts for one approval.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotApprovalFacts {
+    pub request_digest: String,
+    pub run_id: Option<String>,
+    pub attempt: Option<i64>,
+}
+
+fn ordinal_of(ids: &[i64], raw: i64) -> Option<i64> {
+    ids.binary_search(&raw).ok().map(|i| i as i64 + 1)
+}
+
+impl ExportSnapshot {
+    /// Whether this snapshot was captured for `cp`.
+    pub fn is_for(&self, cp: &Checkpoint) -> bool {
+        self.class == cp.class.as_str() && self.org_id == cp.org_id && self.checkpoint_digest == cp.digest()
+    }
+
+    pub fn has_live_release(&self, revision_id: i64) -> bool {
+        self.release_revision_ids.binary_search(&revision_id).is_ok()
+    }
+
+    /// Whether the organization owns `id` in `table` (see `owned_ids`).
+    pub fn owns(&self, table: &str, id: &str) -> bool {
+        self.owned_ids.get(table).is_some_and(|ids| ids.binary_search_by(|x| x.as_str().cmp(id)).is_ok())
+    }
+
+    pub fn self_resolved(&self, approval_id: i64) -> bool {
+        self.self_resolved_approval_ids.binary_search(&approval_id).is_ok()
+    }
+
+    pub fn task_ordinal(&self, raw: i64) -> Option<i64> {
+        ordinal_of(&self.task_ids, raw)
+    }
+    pub fn approval_ordinal(&self, raw: i64) -> Option<i64> {
+        ordinal_of(&self.approval_ids, raw)
+    }
+    pub fn deliverable_ordinal(&self, raw: i64) -> Option<i64> {
+        ordinal_of(&self.deliverable_ids, raw)
+    }
+
+    /// The frozen run facts of revision `revision_id`, if captured.
+    pub fn artifact_run(&self, revision_id: i64) -> Option<&SnapshotRunFacts> {
+        self.artifact_runs.get(&revision_id)
+    }
+
+    /// Withheld counts strictly inside `(start_excl_ts, cutoff_ts]` (and
+    /// `(start_seq_excl, end_seq]` for `message_index` rows that carry a seq),
+    /// skipping message rows whose ledger events this bundle already counts
+    /// as redacted stubs.
+    pub fn withheld_in_window(
+        &self,
+        start_excl_ts: Option<&str>,
+        cutoff_ts: &str,
+        seq_bounds: Option<(i64, i64)>,
+        already_redacted_ulids: &BTreeSet<String>,
+    ) -> Vec<(String, u64)> {
+        let mut out = Vec::new();
+        for (class, stamps) in &self.withheld_rows {
+            let n = stamps.iter().filter(|ts| in_time_window(ts, start_excl_ts, cutoff_ts)).count() as u64;
+            out.push((class.clone(), n));
+        }
+        let mut msgs = 0u64;
+        for row in &self.message_rows {
+            if row.ulid.as_deref().is_some_and(|u| already_redacted_ulids.contains(u)) {
+                continue;
+            }
+            let in_window = if let (Some((min_excl, max_incl)), Some(s)) = (seq_bounds, row.seq) {
+                s > min_excl && s <= max_incl
+            } else if let Some(ts) = row.created_at.as_deref() {
+                in_time_window(ts, start_excl_ts, cutoff_ts)
+            } else {
+                false
+            };
+            if in_window {
+                msgs += 1;
+            }
+        }
+        out.push((CLASS_PRIVATE_MESSAGES.to_string(), msgs));
+        out
+    }
+}
+
+pub(crate) fn in_time_window(ts: &str, start_excl_ts: Option<&str>, cutoff_ts: &str) -> bool {
+    if cmp_ts(ts, cutoff_ts) == Ordering::Greater {
+        return false;
+    }
+    if let Some(start) = start_excl_ts
+        && cmp_ts(ts, start) != Ordering::Greater
+    {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn table_exists(conn: &Connection, table: &str) -> UaResult<bool> {
+    Ok(conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |_| Ok(true))
+        .optional()?
+        .unwrap_or(false))
+}
+
+pub(crate) fn column_exists(conn: &Connection, table: &str, col: &str) -> UaResult<bool> {
+    Ok(conn
+        .query_row(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"), [col], |_| {
+            Ok(true)
+        })
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// The cutoff timestamp a checkpoint's export window closes at: the
+/// timestamp of the hub checkpoint's row, or of an `org` checkpoint's
+/// `global_head_hash` row (its window end when the head is genesis).
+pub fn checkpoint_cutoff_ts(conn: &Connection, cp: &Checkpoint) -> UaResult<String> {
+    match cp.class {
+        CheckpointClass::Hub => {
+            let seq = cp.seq.ok_or_else(|| UaError::invalid("hub checkpoint has no seq"))?;
+            let ts: Option<String> = conn
+                .query_row("SELECT created_at FROM event_log WHERE seq = ?1", [seq], |r| r.get(0))
+                .optional()?;
+            Ok(normalize_ts_utc(&ts.unwrap_or_else(|| cp.signed_at.clone())))
+        }
+        CheckpointClass::Org => {
+            let head = cp
+                .global_head_hash
+                .as_deref()
+                .ok_or_else(|| UaError::invalid("org checkpoint has no head"))?;
+            let window_end =
+                cp.window.as_ref().map(|w| normalize_ts_utc(&w.end)).unwrap_or_else(|| cp.signed_at.clone());
+            if head == GENESIS_HASH {
+                return Ok(window_end);
+            }
+            let ts: Option<String> = conn
+                .query_row(
+                    "SELECT created_at FROM event_log WHERE entry_hash = ?1 COLLATE NOCASE",
+                    [head],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(ts.map(|t| normalize_ts_utc(&t)).unwrap_or(window_end))
+        }
+    }
+}
+
+/// Withheld tables: `(table, class, timestamp columns in preference order)`.
+const WITHHELD_TABLES: &[(&str, &str, &[&str])] = &[
+    ("managed_secrets", CLASS_MANAGED_SECRETS, &["created_at"]),
+    ("provider_accounts", CLASS_PROVIDER_CREDENTIALS, &["created_at"]),
+    ("agent_tokens", CLASS_AUTH_TOKENS, &["issued_at", "created_at"]),
+    ("oauth_tokens", CLASS_AUTH_TOKENS, &["issued_at", "created_at"]),
+    ("oauth_codes", CLASS_AUTH_TOKENS, &["created_at"]),
+    ("oauth_grants", CLASS_AUTH_TOKENS, &["created_at"]),
+    ("ui_sessions", CLASS_AUTH_TOKENS, &["created_at"]),
+    ("passkeys", CLASS_PASSKEYS, &["created_at"]),
+    ("session_credentials", CLASS_SESSION_CREDENTIALS, &["issued_at", "created_at"]),
+    ("session_handoff_notes", CLASS_PRIVATE_MESSAGES, &["created_at"]),
+];
+
+fn table_timestamps(
+    conn: &Connection,
+    table: &str,
+    org_id: Option<&str>,
+    ts_cols: &[&str],
+    cutoff_ts: &str,
+) -> UaResult<Vec<String>> {
+    if !table_exists(conn, table)? {
+        return Ok(Vec::new());
+    }
+    let has_org = column_exists(conn, table, "org_id")?;
+    if org_id.is_some() && !has_org {
+        // A hub-global table is never counted in an `org` bundle: its counts
+        // would reveal hub-wide volume.
+        return Ok(Vec::new());
+    }
+    let mut ts_col = None;
+    for &c in ts_cols {
+        if column_exists(conn, table, c)? {
+            ts_col = Some(c);
+            break;
+        }
+    }
+    let Some(ts_col) = ts_col else { return Ok(Vec::new()) };
+    let stamps: Vec<Option<String>> = match org_id {
+        Some(org) => {
+            let mut stmt =
+                conn.prepare(&format!("SELECT \"{ts_col}\" FROM \"{table}\" WHERE org_id = ?1"))?;
+            stmt.query_map([org], |r| r.get(0))?.collect::<Result<_, _>>()?
+        }
+        None => {
+            let mut stmt = conn.prepare(&format!("SELECT \"{ts_col}\" FROM \"{table}\""))?;
+            stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        }
+    };
+    Ok(stamps
+        .into_iter()
+        .flatten()
+        .filter(|ts| cmp_ts(ts, cutoff_ts) != Ordering::Greater)
+        .map(|ts| normalize_ts_utc(&ts))
+        .collect())
+}
+
+fn message_rows(
+    conn: &Connection,
+    org_id: Option<&str>,
+    cutoff_ts: &str,
+) -> UaResult<Vec<SnapshotMessageRow>> {
+    if !table_exists(conn, "message_index")? {
+        return Ok(Vec::new());
+    }
+    let has_org = column_exists(conn, "message_index", "org_id")?;
+    if org_id.is_some() && !has_org {
+        return Ok(Vec::new());
+    }
+    let has_ulid = column_exists(conn, "message_index", "event_ulid")?;
+    let has_seq = column_exists(conn, "message_index", "event_seq")?;
+    let has_created = column_exists(conn, "message_index", "created_at")?;
+    if !has_seq && !has_created {
+        return Ok(Vec::new());
+    }
+    let ulid_expr = if has_ulid { "event_ulid" } else { "NULL" };
+    let seq_expr = if has_seq { "event_seq" } else { "NULL" };
+    let ts_expr = if has_created { "created_at" } else { "NULL" };
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SnapshotMessageRow> {
+        Ok(SnapshotMessageRow { ulid: r.get(0)?, seq: r.get(1)?, created_at: r.get(2)? })
+    };
+    let rows: Vec<SnapshotMessageRow> = match org_id {
+        Some(org) => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {ulid_expr}, {seq_expr}, {ts_expr} FROM message_index WHERE org_id = ?1"
+            ))?;
+            stmt.query_map([org], map)?.collect::<Result<_, _>>()?
+        }
+        None => {
+            let mut stmt =
+                conn.prepare(&format!("SELECT {ulid_expr}, {seq_expr}, {ts_expr} FROM message_index"))?;
+            stmt.query_map([], map)?.collect::<Result<_, _>>()?
+        }
+    };
+    let mut out: Vec<SnapshotMessageRow> = rows
+        .into_iter()
+        .filter(|r| r.created_at.as_deref().is_none_or(|ts| cmp_ts(ts, cutoff_ts) != Ordering::Greater))
+        .map(|r| SnapshotMessageRow { created_at: r.created_at.as_deref().map(normalize_ts_utc), ..r })
+        .collect();
+    out.sort_by(|a, b| a.seq.cmp(&b.seq).then(a.ulid.cmp(&b.ulid)));
+    Ok(out)
+}
+
+fn org_ids(conn: &Connection, table: &str, org: &str) -> UaResult<Vec<i64>> {
+    if !table_exists(conn, table)? || !column_exists(conn, table, "org_id")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(&format!("SELECT id FROM \"{table}\" WHERE org_id = ?1 ORDER BY id ASC"))?;
+    let ids: Vec<i64> = stmt.query_map([org], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(ids)
+}
+
+fn resolved_approval_stamps(conn: &Connection, org: &str, cutoff_ts: &str) -> UaResult<Vec<String>> {
+    if !table_exists(conn, "approvals")?
+        || !column_exists(conn, "approvals", "org_id")?
+        || !column_exists(conn, "approvals", "resolved_at")?
+    {
+        return Ok(Vec::new());
+    }
+    let mut stmt =
+        conn.prepare("SELECT resolved_at FROM approvals WHERE org_id = ?1 AND resolved_at IS NOT NULL")?;
+    let stamps: Vec<String> = stmt.query_map([org], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(stamps
+        .into_iter()
+        .filter(|ts| cmp_ts(ts, cutoff_ts) != Ordering::Greater)
+        .map(|ts| normalize_ts_utc(&ts))
+        .collect())
+}
+
+/// Capture a checkpoint's export inputs from the live tables.
+pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSnapshot> {
+    let cutoff_ts = checkpoint_cutoff_ts(conn, cp)?;
+    let org = match cp.class {
+        CheckpointClass::Org => cp.org_id.as_deref(),
+        CheckpointClass::Hub => None,
+    };
+    let mut withheld_rows: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for &(table, class, ts_cols) in WITHHELD_TABLES {
+        let stamps = table_timestamps(conn, table, org, ts_cols, &cutoff_ts)?;
+        if !stamps.is_empty() {
+            withheld_rows.entry(class.to_string()).or_default().extend(stamps);
+        }
+    }
+    let (task_ids, approval_ids, deliverable_ids) = match org {
+        Some(o) => {
+            if o != DEFAULT_ORG {
+                let stamps = resolved_approval_stamps(conn, o, &cutoff_ts)?;
+                if !stamps.is_empty() {
+                    withheld_rows.insert(CLASS_APPROVALS_IN_DEFAULT_LEDGER.to_string(), stamps);
+                }
+            }
+            (org_ids(conn, "tasks", o)?, org_ids(conn, "approvals", o)?, org_ids(conn, "deliverables", o)?)
+        }
+        None => (Vec::new(), Vec::new(), Vec::new()),
+    };
+    let mut owned_ids = BTreeMap::new();
+    if let Some(o) = org {
+        for (table, col) in
+            [("agent_tokens", "id"), ("session_credentials", "credential_id"), ("agent_sessions", "id")]
+        {
+            owned_ids.insert(table.to_string(), org_text_ids(conn, table, col, o)?);
+        }
+        owned_ids.insert("evidence_checkpoint".to_string(), owned_checkpoints(conn, o)?);
+    }
+    for stamps in withheld_rows.values_mut() {
+        stamps.sort_by(|a, b| cmp_ts(a, b).then(a.cmp(b)));
+    }
+    Ok(ExportSnapshot {
+        format: SNAPSHOT_FORMAT.to_string(),
+        class: cp.class.as_str().to_string(),
+        org_id: cp.org_id.clone(),
+        checkpoint_digest: cp.digest(),
+        message_rows: message_rows(conn, org, &cutoff_ts)?,
+        release_revision_ids: live_release_revisions(conn, org)?,
+        self_resolved_approval_ids: self_resolved_approvals(conn, org, &cutoff_ts)?,
+        approval_facts: approval_facts(conn, cp.class, org, &cutoff_ts)?,
+        artifact_runs: artifact_runs(conn, org, &cutoff_ts)?,
+        owned_ids,
+        cutoff_ts,
+        withheld_rows,
+        task_ids,
+        approval_ids,
+        deliverable_ids,
+    })
+}
+
+/// Checkpoint ids of `org`'s `org` checkpoints, plus every `hub` checkpoint
+/// for the default organization. Checkpoint rows are never deleted, so an id
+/// missing here is another organization's.
+fn owned_checkpoints(conn: &Connection, org: &str) -> UaResult<Vec<String>> {
+    if !table_exists(conn, "evidence_checkpoint")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT checkpoint_id FROM evidence_checkpoint WHERE org_id = ?1 OR (class = 'hub' AND ?1 = ?2)",
+    )?;
+    let mut ids: Vec<String> =
+        stmt.query_map(rusqlite::params![org, DEFAULT_ORG], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// The dispatch run each in-scope revision's artifact cites: the latest run
+/// of its task created at or before the revision's `recorded_at` (else the
+/// latest), never after the cutoff.
+fn artifact_runs(
+    conn: &Connection,
+    org: Option<&str>,
+    cutoff_ts: &str,
+) -> UaResult<BTreeMap<i64, SnapshotRunFacts>> {
+    let mut out = BTreeMap::new();
+    if !table_exists(conn, "deliverables")? || !table_exists(conn, "deliverable_revisions")? {
+        return Ok(out);
+    }
+    let sql = match org {
+        Some(_) => {
+            "SELECT r.id, d.task_id, r.recorded_at, d.org_id FROM deliverable_revisions r \
+             JOIN deliverables d ON d.id = r.deliverable_id AND d.org_id = r.org_id WHERE r.org_id = ?1"
+        }
+        None => {
+            "SELECT r.id, d.task_id, r.recorded_at, d.org_id FROM deliverable_revisions r \
+             JOIN deliverables d ON d.id = r.deliverable_id"
+        }
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, i64, String, String)> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    };
+    let revs: Vec<(i64, i64, String, String)> = match org {
+        Some(o) => stmt.query_map([o], map)?.collect::<Result<_, _>>()?,
+        None => stmt.query_map([], map)?.collect::<Result<_, _>>()?,
+    };
+    let has_runs = table_exists(conn, "dispatch_runs")?;
+    let runs_org = has_runs && column_exists(conn, "dispatch_runs", "org_id")?;
+    for (rev_id, task_id, recorded_at, row_org) in revs {
+        if cmp_ts(&recorded_at, cutoff_ts) == Ordering::Greater {
+            continue;
+        }
+        let runs: Vec<(String, i64, String)> = if !has_runs {
+            Vec::new()
+        } else if runs_org {
+            let mut rstmt = conn.prepare(
+                "SELECT run_id, attempt, created_at FROM dispatch_runs \
+                 WHERE task_id = ?1 AND org_id = ?2 ORDER BY attempt DESC, created_at DESC",
+            )?;
+            rstmt
+                .query_map(rusqlite::params![task_id, row_org], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?
+        } else {
+            let mut rstmt = conn.prepare(
+                "SELECT run_id, attempt, created_at FROM dispatch_runs \
+                 WHERE task_id = ?1 ORDER BY attempt DESC, created_at DESC",
+            )?;
+            rstmt
+                .query_map([task_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let within: Vec<_> =
+            runs.into_iter().filter(|(_, _, ts)| cmp_ts(ts, cutoff_ts) != Ordering::Greater).collect();
+        let pick = within
+            .iter()
+            .find(|(_, _, ts)| cmp_ts(ts, &recorded_at) != Ordering::Greater)
+            .or_else(|| within.first());
+        out.insert(
+            rev_id,
+            SnapshotRunFacts {
+                run_id: pick.map(|(rid, _, _)| rid.clone()),
+                attempt: pick.map(|(_, att, _)| *att),
+            },
+        );
+    }
+    Ok(out)
+}
+
+impl super::OwnerFacts for ExportSnapshot {
+    fn entity(&self, kind: super::OwnedEntity, id: &str) -> Option<bool> {
+        use super::OwnedEntity as E;
+        let int = || id.parse::<i64>().ok();
+        let has = |ids: &[i64]| int().is_some_and(|x| ids.binary_search(&x).is_ok());
+        let owned = match kind {
+            E::Approval => has(&self.approval_ids),
+            E::Deliverable => has(&self.deliverable_ids),
+            E::Task => has(&self.task_ids),
+            E::Token => self.owns("agent_tokens", id),
+            E::Credential => self.owns("session_credentials", id),
+            E::Session => self.owns("agent_sessions", id),
+            // Checkpoint rows are never deleted: one missing from the frozen
+            // set is another organization's.
+            E::Checkpoint => return Some(self.owns("evidence_checkpoint", id)),
+        };
+        // A deletable entity missing from the frozen set may be another
+        // organization's or one deleted before the checkpoint.
+        owned.then_some(true)
+    }
+}
+
+fn org_text_ids(conn: &Connection, table: &str, col: &str, org: &str) -> UaResult<Vec<String>> {
+    if !table_exists(conn, table)?
+        || !column_exists(conn, table, "org_id")?
+        || !column_exists(conn, table, col)?
+    {
+        return Ok(Vec::new());
+    }
+    let mut stmt =
+        conn.prepare(&format!("SELECT CAST(\"{col}\" AS TEXT) FROM \"{table}\" WHERE org_id = ?1"))?;
+    let mut ids: Vec<String> = stmt.query_map([org], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    ids.sort();
+    ids.dedup();
+    Ok(ids)
+}
+
+/// The receipt's request digest: the request as the requester submitted it,
+/// with another organization's requester label as the placeholder in a `hub`
+/// bundle (the ledger records `null` for it).
+pub(crate) fn request_digest(
+    class: CheckpointClass,
+    row_org: &str,
+    tool: &str,
+    payload: &str,
+    requested_by: Option<&str>,
+) -> UaResult<String> {
+    let label = if class == CheckpointClass::Hub && row_org != DEFAULT_ORG {
+        super::LABEL_PLACEHOLDER.to_string()
+    } else {
+        requested_by.unwrap_or("unknown").to_string()
+    };
+    let v = serde_json::json!({ "payload": payload, "requested_by": label, "tool": tool });
+    Ok(super::canonical::sha256_hex(super::canonical::to_canonical_string(&v)?.as_bytes()))
+}
+
+type ApprovalFactRow = (i64, String, String, String, Option<String>, Option<String>, String);
+
+fn approval_facts(
+    conn: &Connection,
+    class: CheckpointClass,
+    org: Option<&str>,
+    cutoff_ts: &str,
+) -> UaResult<BTreeMap<i64, SnapshotApprovalFacts>> {
+    let mut out = BTreeMap::new();
+    if !table_exists(conn, "approvals")? || !column_exists(conn, "approvals", "resolved_at")? {
+        return Ok(out);
+    }
+    let org_col = if column_exists(conn, "approvals", "org_id")? { "org_id" } else { "'default'" };
+    let run_col = if column_exists(conn, "approvals", "run_id")? { "run_id" } else { "NULL" };
+    let sql = format!(
+        "SELECT id, {org_col}, tool, payload, requested_by, {run_col}, resolved_at FROM approvals \
+         WHERE resolved_at IS NOT NULL"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows: Vec<ApprovalFactRow> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
+        .collect::<Result<_, _>>()?;
+    let has_runs = table_exists(conn, "dispatch_runs")?;
+    for (id, row_org, tool, payload, requested_by, run_id, resolved_at) in rows {
+        if org.is_some_and(|o| o != row_org) || cmp_ts(&resolved_at, cutoff_ts) == Ordering::Greater {
+            continue;
+        }
+        let attempt = match (run_id.as_deref(), has_runs) {
+            (Some(rid), true) => conn
+                .query_row("SELECT attempt FROM dispatch_runs WHERE run_id = ?1", [rid], |r| r.get(0))
+                .optional()?,
+            _ => None,
+        };
+        out.insert(
+            id,
+            SnapshotApprovalFacts {
+                request_digest: request_digest(class, &row_org, &tool, &payload, requested_by.as_deref())?,
+                run_id,
+                attempt,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn live_release_revisions(conn: &Connection, org: Option<&str>) -> UaResult<Vec<i64>> {
+    if !table_exists(conn, "deliverable_releases")? {
+        return Ok(Vec::new());
+    }
+    let cancelled = if column_exists(conn, "deliverable_releases", "cancelled_at")? {
+        "cancelled_at IS NULL"
+    } else {
+        "1 = 1"
+    };
+    let has_org = column_exists(conn, "deliverable_releases", "org_id")?;
+    let mut ids: Vec<i64> = match org {
+        Some(o) if has_org => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT revision_id FROM deliverable_releases WHERE {cancelled} AND org_id = ?1"
+            ))?;
+            stmt.query_map([o], |r| r.get(0))?.collect::<Result<_, _>>()?
+        }
+        Some(_) => Vec::new(),
+        None => {
+            let mut stmt =
+                conn.prepare(&format!("SELECT revision_id FROM deliverable_releases WHERE {cancelled}"))?;
+            stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        }
+    };
+    ids.sort_unstable();
+    ids.dedup();
+    Ok(ids)
+}
+
+fn self_resolved_approvals(conn: &Connection, org: Option<&str>, cutoff_ts: &str) -> UaResult<Vec<i64>> {
+    if !table_exists(conn, "approvals")?
+        || !column_exists(conn, "approvals", "resolved_by")?
+        || !column_exists(conn, "approvals", "resolved_at")?
+    {
+        return Ok(Vec::new());
+    }
+    let has_org = column_exists(conn, "approvals", "org_id")?;
+    let base =
+        "SELECT id, requested_by, resolved_by, resolved_at FROM approvals WHERE resolved_at IS NOT NULL";
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, Option<String>, Option<String>, String)> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    };
+    let rows: Vec<(i64, Option<String>, Option<String>, String)> = match org {
+        Some(o) if has_org => {
+            let mut stmt = conn.prepare(&format!("{base} AND org_id = ?1"))?;
+            stmt.query_map([o], map)?.collect::<Result<_, _>>()?
+        }
+        Some(_) => Vec::new(),
+        None => {
+            let mut stmt = conn.prepare(base)?;
+            stmt.query_map([], map)?.collect::<Result<_, _>>()?
+        }
+    };
+    let mut ids: Vec<i64> = rows
+        .into_iter()
+        .filter(|(_, req, res, at)| {
+            cmp_ts(at, cutoff_ts) != Ordering::Greater
+                && matches!((req, res), (Some(a), Some(b)) if a.trim().eq_ignore_ascii_case(b.trim()))
+        })
+        .map(|(id, ..)| id)
+        .collect();
+    ids.sort_unstable();
+    Ok(ids)
+}
+
+/// The stored snapshot for `checkpoint_id`, if the table and row exist.
+pub fn snapshot_load(conn: &Connection, checkpoint_id: &str) -> UaResult<Option<ExportSnapshot>> {
+    if !table_exists(conn, "evidence_export_snapshot")? {
+        return Ok(None);
+    }
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT snapshot FROM evidence_export_snapshot WHERE checkpoint_id = ?1",
+            [checkpoint_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else { return Ok(None) };
+    let format = serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("format").and_then(|f| f.as_str()).map(str::to_string));
+    if let Some(old @ (SNAPSHOT_FORMAT_V1 | SNAPSHOT_FORMAT_V2)) = format.as_deref() {
+        let missing = if old == SNAPSHOT_FORMAT_V1 {
+            "the checkpoint binding, the frozen approval facts and the frozen artifact run facts"
+        } else {
+            "the frozen artifact run facts and checkpoint owners"
+        };
+        return Err(UaError::conflict(format!(
+            "evidence export snapshot {checkpoint_id:?} uses format {old:?}, which predates {missing}; the \
+             append-only table cannot re-capture it, so this checkpoint cannot be exported (write a new checkpoint)"
+        )));
+    }
+    let snap: ExportSnapshot = serde_json::from_str(&raw).map_err(|e| {
+        UaError::internal(format!("evidence export snapshot {checkpoint_id:?} is unreadable: {e}"))
+    })?;
+    if snap.format != SNAPSHOT_FORMAT {
+        return Err(UaError::internal(format!(
+            "evidence export snapshot {checkpoint_id:?} has unknown format {:?}",
+            snap.format
+        )));
+    }
+    Ok(Some(snap))
+}
+
+/// Freeze the export snapshot for `checkpoint_id` if none exists yet.
+/// Returns `true` when this call wrote it. Called when the checkpoint is
+/// written (`ua evidence checkpoint`) and, for a checkpoint written before
+/// snapshots existed, on its first export.
+pub fn snapshot_checkpoint(conn: &Connection, checkpoint_id: &str, now: &str) -> UaResult<bool> {
+    if !table_exists(conn, "evidence_export_snapshot")? {
+        return Err(UaError::internal("evidence_export_snapshot table is missing from this database"));
+    }
+    if snapshot_load(conn, checkpoint_id)?.is_some() {
+        return Ok(false);
+    }
+    let cp = checkpoint_get(conn, checkpoint_id)?
+        .ok_or_else(|| UaError::not_found(format!("no checkpoint {checkpoint_id:?}")))?;
+    let snap = snapshot_capture(conn, &cp)?;
+    conn.execute(
+        "INSERT INTO evidence_export_snapshot (checkpoint_id, snapshot, created_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            checkpoint_id,
+            String::from_utf8(to_canonical_bytes(&snap)?)
+                .map_err(|e| UaError::internal(format!("encoding snapshot: {e}")))?,
+            now
+        ],
+    )?;
+    Ok(true)
+}

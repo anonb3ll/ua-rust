@@ -709,7 +709,16 @@ fn read(hub: &Hub, caller: &Caller, c: &Connection, kind: &str, id: &str) -> UaR
         "delegation" => org_row(c, "SELECT * FROM delegations WHERE id = ?1 AND org_id = ?2", id, &caller.org_id)?
             .map(Value::Object),
         // An agent or session of the reader's organization, without `org_id`.
-        "agent" => org_row(c, "SELECT * FROM agents WHERE label = ?1 AND org_id = ?2", id, &caller.org_id)?.map(
+        // The columns are named, so a column a later part adds (`agent_id`,
+        // slice I4) never widens this payload silently.
+        "agent" => org_row(
+            c,
+            "SELECT label, kind, host, known, first_seen, last_seen, last_seen_via, pid, version, created_at, \
+             updated_at, meta, org_id FROM agents WHERE label = ?1 AND org_id = ?2",
+            id,
+            &caller.org_id,
+        )?
+        .map(
             |mut a| {
                 decode(&mut a, &["meta"]);
                 Value::Object(a)

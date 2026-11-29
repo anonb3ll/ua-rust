@@ -496,12 +496,35 @@ principal without its interval, and the writers add no SQL:
   hub recovery);
 - `*_name_rename` closes the old name and opens the new one when the name
   column changes (a rename by SQL today, `I10` later);
-- `*_<col>_spent` refuses a new row whose id the timeline already holds.
+- `*_<col>_spent` refuses a new row whose id the timeline already holds;
+- `*_replace_refused` and `*_rename_replace_refused` refuse a write that
+  leaves an open interval under the written name with no row.
+
+**Two clocks (architecture ruling d2a).** Interval stamps do not come from
+`Config.clock`. `from_at` is the writer's `created_at` or `registered_at`; a
+close or a rename stamps SQLite's `now`, in the same storage form. So **no
+reader may assume `to_at >= from_at`**. `principal_names_append_only` refuses
+a close stamped before its interval's start, so such a forget fails instead of
+writing an inverted interval.
+
+**Replacing a principal row is not a supported write (ruling d2b).** `REPLACE`,
+`INSERT OR REPLACE` and `UPDATE OR REPLACE` on `agents` or `nodes` delete the
+conflicting row without firing its delete trigger (`recursive_triggers` is
+off), which would leave its interval open with no row. The
+`*_replace_refused` triggers refuse that write, whether or not the new row
+carries an id. No writer in the tree replaces a principal row; forget, then
+create.
 
 A row inserted without an id (a legacy writer, the importer, a test) writes no
-interval; I6 gives it one. A same-organization case variant is now refused
-`name_taken` instead of becoming a second row. Existing rows keep a `NULL`
-id until I6.
+interval; I6 gives it one. A same-organization case variant is refused
+`name_taken` instead of becoming a second row. For agents, `touch_agent`'s
+own lookup of the row (now case-insensitive, still one query) decides it
+before the insert (ruling d4). The mapping of the org-local key's constraint
+error stays as the backstop, and is the only check for node names. Existing
+rows keep a `NULL` id until I6. Nothing keys on `agent_id` or `node_id` before
+I7: no lookup by id, and no id in a URL or a log field. The generic agent read
+(`platform_object_get`) names its columns, so its payload does not widen
+(ruling d9).
 
 Preflight at I4: separate counters per class (`classes`, each with its
 `reason`), `blocking` (the blocking classes by name) and `allowed_remaining`
@@ -509,11 +532,18 @@ Preflight at I4: separate counters per class (`classes`, each with its
 branches, and `forget_reuse`), never one summed number. A
 `forget_reuse` candidate is an `agents` row whose label an earlier holder had:
 a `lifecycle.forgotten` event at or before its `created_at`, or an
-`agent.agent.registered` event more than 60 s before it. It is **pointable**
-when the latest of those events is a forget, which the report names by its
-ledger id (`event_log.ulid`, in `forget_reuse.forget_events`). Otherwise an earlier holder was never
+`agent.agent.registered` event more than 60 s before it. "Latest" is in
+**ledger order** (`event_log.seq`), not timestamp order (ruling d5i). The
+candidate is **pointable** when the latest of those events is a forget, which
+the report names by its ledger id (`event_log.ulid`, in
+`forget_reuse.forget_events`). Otherwise an earlier holder was never
 forgotten, and the candidate counts as `dangling` (`forget_reuse.dangling`),
-which blocks. `rehearsal-check` reports a refused migration as a failed
+which blocks. The events carry a folded label and no organization: the hub
+writes them to the default organization, and outside it writes no label. So a
+label-only event explains only a **default-organization** row. A candidate in
+any other organization that such an event would explain counts as `dangling`
+(ruling d5ii). Otherwise I6 would stamp an unknown start on a principal that
+was never a reuse. `rehearsal-check` reports a refused migration as a failed
 `migrate` check, with collision counts in the report and the refusal itself on
 stderr.
 
@@ -521,11 +551,13 @@ Tests: `crates/ua-tools/tests/identity_principals.rs` (a fresh store and
 idempotent re-open, the refusal on the legacy fixture's pairs, the resolved
 fixture upgrading without backfill, new rows carrying ids with their creation
 recorded, forget closing the interval, triggers refusing id updates and timeline
-rewrites, the case-variant refusal); `crates/ua-cli/tests/org_rehearsal.rs`
+rewrites, the case-variant refusal, a replace refused with and without an id, a
+close stamped before its start refused, the agent read's pinned payload); `crates/ua-cli/tests/org_rehearsal.rs`
 (the budget fields on the fixture; `rehearsal-create` then `rehearsal-check`
 showing the refusal, then passing once the pairs are resolved; a pre-I4 fence
 refusing the migrated copy); `ua-store` unit tests (pointable and dangling
-`forget_reuse`, the budget, the timeline triggers). Rollback: restore +
+`forget_reuse`, a label-only event explaining only a default-organization
+row, the budget, the timeline and replace triggers). Rollback: restore +
 previous build.
 
 **I5. [schema] Reference ids**, one part per family (`Parts per table
