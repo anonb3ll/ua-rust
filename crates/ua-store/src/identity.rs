@@ -17,6 +17,8 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use ua_core::names::{self, NameKind};
+
 use crate::backup::open_read_only;
 
 /// The `ledger_meta` key that marks a store as an identity-migration
@@ -131,12 +133,12 @@ struct Principal {
     resource: &'static str,
     table: &'static str,
     column: &'static str,
-    conforms: fn(&str) -> bool,
+    kind: NameKind,
 }
 
 const PRINCIPALS: &[Principal] = &[
-    Principal { resource: "agent", table: "agents", column: "label", conforms: agent_label_conforms },
-    Principal { resource: "node", table: "nodes", column: "node", conforms: node_name_conforms },
+    Principal { resource: "agent", table: "agents", column: "label", kind: NameKind::Agent },
+    Principal { resource: "node", table: "nodes", column: "node", kind: NameKind::Node },
 ];
 
 /// A column that refers to a principal by name and carries a credential,
@@ -254,28 +256,13 @@ const REFERENCES: &[Reference] = &[
 /// reference.
 const NOT_A_PRINCIPAL: &[&str] = &["", "system"];
 
-/// The §3 agent-label charset, `[A-Za-z][A-Za-z0-9_-]{0,63}`.
-///
-/// TODO(I1): replace with `ua_core::names::clean_name` once slice I1 lands;
-/// this local copy exists only so the preflight can count non-conforming
-/// legacy labels before then.
-fn agent_label_conforms(s: &str) -> bool {
-    let b = s.as_bytes();
-    !b.is_empty()
-        && b.len() <= 64
-        && b[0].is_ascii_alphabetic()
-        && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-}
-
-/// The node-name rule (`nodes.rs`), `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`.
-///
-/// TODO(I1): replace with the shared node-name validator once slice I1 lands.
-fn node_name_conforms(s: &str) -> bool {
-    let b = s.as_bytes();
-    !b.is_empty()
-        && b.len() <= 128
-        && b[0].is_ascii_alphanumeric()
-        && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+/// Whether a stored name passes the rule for a new name of `kind`
+/// ([`ua_core::names::clean_name`]: §3 for agents, the node rule for nodes)
+/// exactly as stored. `clean_name` trims surrounding whitespace, so a stored
+/// name that only passes once trimmed does not conform: the unique index and
+/// every lookup see the stored bytes.
+fn conforms(kind: NameKind, stored: &str) -> bool {
+    names::clean_name(kind, "name", stored).is_ok_and(|clean| clean == stored)
 }
 
 /// One finding: how many distinct names (or name groups) and how many rows.
@@ -432,7 +419,7 @@ pub fn identity_preflight(
                     continue;
                 }
             };
-            if !(p.conforms)(&name) {
+            if !conforms(p.kind, &name) {
                 findings.nonconforming.add(n, with_names.then(|| name.clone()));
             }
             let org = org_of(org).unwrap_or_default();
@@ -645,24 +632,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agent_charset_matches_section_3() {
-        assert!(agent_label_conforms("builder-1"));
-        assert!(agent_label_conforms("B"));
-        assert!(agent_label_conforms(&format!("a{}", "b".repeat(63))));
-        assert!(!agent_label_conforms(&format!("a{}", "b".repeat(64))));
-        for bad in ["", "1builder", "-x", "agent.v2", "a:b", "a@b", "a b", "ä"] {
-            assert!(!agent_label_conforms(bad), "{bad:?}");
+    fn a_stored_name_conforms_only_as_stored() {
+        assert!(conforms(NameKind::Agent, "builder-1"));
+        assert!(conforms(NameKind::Node, "1node.local_x"));
+        for bad in ["agent.v2", "1builder", " builder-1", "builder-1 ", ""] {
+            assert!(!conforms(NameKind::Agent, bad), "{bad:?}");
         }
-    }
-
-    #[test]
-    fn node_charset_matches_the_node_rule() {
-        assert!(node_name_conforms("node-1"));
-        assert!(node_name_conforms("1node.local_x"));
-        assert!(node_name_conforms(&"n".repeat(128)));
-        assert!(!node_name_conforms(&"n".repeat(129)));
-        for bad in ["", "-node", ".node", "node one", "node:1", "nöde"] {
-            assert!(!node_name_conforms(bad), "{bad:?}");
+        for bad in ["node one", "-node", " node-1"] {
+            assert!(!conforms(NameKind::Node, bad), "{bad:?}");
         }
     }
 
