@@ -407,7 +407,16 @@ user can read and modify `ua.db`, `config.toml`, and token files directly.
 
 The identity migration (`docs/identity-migration.md`, gate 4) is rehearsed on
 a copy of the serving store before any schema slice lands. Three hub-host
-commands support it. They open database files directly and run no tool code.
+commands support it. They open database files directly and run no tool code;
+`rehearsal-check` applies schema parts, through the same open as every
+command.
+
+**The copy is a backup, not a sandbox.** Give it the same handling and lifetime
+as a backup. **Its agent tokens work against the real hub**: a token read from
+the copy authenticates against the serving hub. **Destroy the copy after the
+rehearsal** (`rm -r` the rehearsal home). Its sessions, login links, OAuth
+grants and node session credentials are revoked when it is made; agent tokens
+are not, so that the rehearsal sees the store as it is.
 
 ```sh
 # 1. Freeze: a verified backup of the serving store (safe while serving).
@@ -423,53 +432,80 @@ ua org identity-preflight --db ~/rehearsal --names    # terminal only
 
 # 4. Migrate the copy with the candidate build and check it.
 ua org rehearsal-check --db ~/rehearsal
+
+# 5. With the old build: its fence must refuse the migrated copy.
+ua org rehearsal-check --db ~/rehearsal --fence-only
+
+# After the rehearsal.
+rm -r ~/rehearsal
 ```
 
 **The rehearsal marker.** `rehearsal-create` sets the `ledger_meta` key
-`rehearsal` on the copy. `ua serve` refuses a store that carries it, before it
-applies any schema part, and `--allow-newer-schema` does not lift that
-refusal. Other commands (`ua call`, `ua tools`, `ua doctor`, `ua backup`)
-still open the copy. No command clears the marker. To serve real data,
-restore a backup of the serving store, never a backup taken from a rehearsal
-copy (it carries the marker too).
+`rehearsal` inside the copy's database file, so a file copy or a backup of it
+carries the marker too. Every command that opens the hub refuses a marked
+store, read-only and before it applies any schema part:
+
+- `ua serve`, even with `--allow-newer-schema`;
+- `ua mcp`, `ua call` and `ua tools`;
+- `ua token issue` and `ua token revoke`, and `ua login-link`;
+- `ua init --agent`, `ua evidence` and `ua import python-hub`.
+
+Only these read a marked store:
+
+- `ua org identity-preflight` (read-only);
+- `ua org rehearsal-check` (it migrates the copy, under an exclusive lock: the
+  only bypass, and its report says so with `opened_marked_store: true`);
+- `ua doctor` (read-only; its `rehearsal_marker` check warns);
+- `ua backup`.
+
+`ua restore` of a backup taken from a copy warns that the restored database
+will be refused. No command clears the marker. To serve real data, restore a
+backup of the serving store.
 
 **`rehearsal-create`** restores the backup through the same verified path as
 `ua restore` (integrity, schema, ledger chain and, with `--expected-sha256`,
-the digest). It stages the copy as `.rehearsal-staging.db`, marks it, then
-installs it as `<dir>/ua.db`, so an unmarked copy never sits where a hub would
-look. It refuses:
+the digest), with `--revoke-sessions` behaviour. It stages the copy as
+`.rehearsal-staging.db`, marks it, then installs it as `<dir>/ua.db` (`0600`)
+with a hard link that never replaces an existing file. An unmarked copy never
+sits where a hub would look. It refuses:
 
 - the configured hub home or database;
 - a database a running `ua serve` holds;
-- a home that already has a `ua.db`.
+- a home that already has a `ua.db`, checked again under the lock;
+- an existing directory that others can read or enter (run `chmod 700` on it).
 
-It does not revoke the copy's sessions or tokens: the copy is never served,
-and revoking them would make it differ from the source. The copy holds the
-same credential hashes and sealed secrets as the serving store, so keep it as
-private as a backup (`0700` directory, `0600` file).
+A new directory is created `0700`. The report names the copy by its canonical
+absolute path and lists the rows revoked per table.
 
 **`identity-preflight`** is read-only (`SQLITE_OPEN_READ_ONLY` and
 `PRAGMA query_only`). The database file keeps its digest. Beside a WAL
 database, SQLite may create an empty `-wal` file and a `-shm` index. It runs on
-the copy or on the serving store and reports:
+the copy or on the serving store. It reads `human_identities` from the
+configuration (`--config`, `UA_CONFIG` or `$UA_HOME/config.toml`), and
+reports:
 
 | Field | Meaning |
 |---|---|
-| `resources[].case_collisions` | `agents.label` or `nodes.node` values that differ only in letter case within one organization. The org-local unique index refuses each group. |
-| `resources[].nonconforming` | Agent labels outside `[A-Za-z][A-Za-z0-9_-]{0,63}`, and node names outside `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`. |
-| `references[].unresolved` | Label references (credentials, ownership, work, authority) that match no agent or node of their organization, even ignoring case. A configured human label in an approval, release or memory column counts here until people get memberships. |
+| `resources[].case_collisions` | `agents.label` or `nodes.node` values that differ only in letter case within one organization: groups, and the rows in them. The org-local unique index refuses each group. |
+| `resources[].nonconforming` | Agent labels outside `[A-Za-z][A-Za-z0-9_-]{0,63}`, node names outside `[A-Za-z0-9][A-Za-z0-9._-]{0,127}`, and stored values that are not text. |
+| `references[].no_membership_yet` | References naming a configured human label and no agent. They resolve once people have memberships (`#2791`). |
+| `references[].dangling` | References that match no agent or node of their organization, even ignoring case, and are no configured human. |
 | `references[].ambiguous` | References that match two or more case variants. |
 | `forget_reuse` | Agent labels forgotten in the ledger and registered again later. |
-| `ready` | `true` when there are no collisions, non-conforming names or ambiguous references. Unresolved references and reuse are reported, not blocking. |
+| `ready` | `true` when there are no collisions, non-conforming names, `dangling` or `ambiguous` references. |
 
-A blocking finding stops the run. Fix it on the source store, then restart from step
-1. Nothing is repaired automatically. Without `--names` the report holds
-counts only, so it can go into evidence. With `--names` it lists the values
-behind each count, for the terminal only.
+**Proceed or stop at I4.** `no_membership_yet` may remain, and so may
+`forget_reuse` (reported for a later slice). A collision, a non-conforming
+name, a `dangling` reference or an `ambiguous` reference stops the run. Fix it
+on the source store, then restart from step 1. Nothing is repaired
+automatically.
+
+Without `--names` the report holds counts only, so it can go into evidence.
+With `--names` it lists the values behind each count, for the terminal only.
 
 **`rehearsal-check`** refuses a store without the marker, because it migrates
-the store it checks. It applies this build's pending schema parts, then checks
-that:
+the store it checks. It holds the copy's lock exclusively, applies this build's
+pending schema parts, then checks that:
 
 - per-table row counts are unchanged (schema bookkeeping and the ledger
   excepted);
@@ -477,7 +513,13 @@ that:
 - no table was dropped;
 - `quick_check` and `foreign_key_check` pass;
 - the ledger verifies;
-- the marker is still set.
+- the marker is still set;
+- this build's unknown-part fence accepts the migrated store.
 
-It prints counts only and exits 1 if any check fails. Later identity slices
-add their own assertions to it.
+`--fence-only` migrates nothing. It reports, from a non-serve open, whether
+this build's fence refuses the store, and passes only when it does. Run it with
+the old build for gate-4 step 5: `ua serve` refuses a copy on its marker before
+the fence is reached, so a serve refusal proves nothing about the fence.
+
+Both modes print counts only (part names aside) and exit 1 if a check fails.
+Later identity slices add their own assertions.

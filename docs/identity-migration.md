@@ -412,22 +412,36 @@ vacuity check (non-empty file list, the known-hot files found, each with a
 count of at least 1 where the baseline says so), and the `let` limit kept
 documented. Tests: the guard itself. Rollback: revert.
 
-**I3. Preflight and rehearsal tooling.** Hub-host commands in
-`ua-cli/src/ops/org.rs` (operations, like `ua backup`; they run no tool code):
+**I3. Preflight and rehearsal tooling** (built in #181). Hub-host commands
+in `ua-cli/src/ops/org.rs` (operations, like `ua backup`: they run no tool
+code; `rehearsal-check` applies schema parts):
 
-- `ua org identity-preflight --db <path>`: read-only; reports case-collision
-  row pairs in `agents.label` and `nodes.node`, non-conforming names, dangling
-  references per table and column of §1.2, and pre-migration forget-and-reuse
-  candidates (a `forgotten` lifecycle event followed by a later row under the
-  same label). Prints names to the terminal only; `--counts` prints counts
-  only.
+- `ua org identity-preflight --db <path> [--names]`: read-only. Reports
+  case-collision groups in `agents.label` and `nodes.node`, non-conforming
+  names, and, per table and column of §1.2, references split three ways:
+  `no_membership_yet` (a configured human label, before #2791), `dangling`
+  (no principal) and `ambiguous` (several case variants). Also pre-migration
+  forget-and-reuse candidates (a `forgotten` lifecycle event followed by a
+  later row under the same label). Prints counts only; `--names` adds the
+  names, for the terminal only. **Budget at I4:** `no_membership_yet` may
+  remain; a collision, a non-conforming name, a `dangling` or an `ambiguous`
+  reference stops the run.
 - `ua org rehearsal-create --from <backup> --to <dir>`: restores a backup
-  into a fresh home and sets the marker (`ledger_meta` key `rehearsal = 1`,
-  open question 13); refuses when the target is a store `ua serve` would serve
-  (serve lock, `ua-store/src/lock.rs`, and the configured database path).
-- `ua serve` refuses a store carrying the marker.
-- `ua org rehearsal-check --db <dir> [--matrix]`: the gate-4 assertions of
-  section 5, extended by each later slice.
+  into a fresh private home with sessions and OAuth grants revoked and sets
+  the marker (`ledger_meta` key `rehearsal = 1`, open question 13); refuses
+  when the target is a store `ua serve` would serve (serve lock,
+  `ua-store/src/lock.rs`, and the configured database path).
+- `ua serve`, and every other command that opens the hub (`Hub::open_with`:
+  `ua mcp`, `ua call`, `ua tools`, `ua token`, `ua login-link`, `ua init`,
+  `ua evidence`, `ua import`), refuses a store carrying the marker. Only the
+  `ua org` commands, `ua doctor` (which reports the marker) and `ua backup`
+  read it. The copy is a backup, not a sandbox: same handling and lifetime,
+  deleted after the rehearsal.
+- `ua org rehearsal-check --db <dir> [--fence-only] [--matrix]`: the gate-4
+  assertions of section 5, extended by each later slice. It reports the
+  unknown-part fence from a non-serve open, so step 5 does not rest on the
+  marker; `--fence-only` runs only that, for `B0`. `--matrix` arrives with
+  the first slice that builds a §10 row.
 
 Plus `crates/ua-tools/tests/common/legacy_identity.rs`, a populated legacy
 store builder (every §1.1/§1.2 table, case variants, a dangling reference, a
@@ -695,9 +709,10 @@ same answer as a missing session.
    head. This backup is the pre-phase backup for the deploy.
 2. **Copy.** `ua org rehearsal-create --from <backup> --to <dir>`. The marker
    makes the copy unservable; the command refuses a served target.
-3. **Preflight.** `ua org identity-preflight --db <dir>`. A collision,
-   non-conforming name or ambiguity is resolved by the operator on the source
-   store and the run restarts at step 1. Nothing is auto-repaired.
+3. **Preflight.** `ua org identity-preflight --db <dir>`. A collision, a
+   non-conforming name, or a `dangling` or `ambiguous` reference is resolved by
+   the operator on the source store and the run restarts at step 1; only
+   `no_membership_yet` may remain. Nothing is auto-repaired.
 4. **Migrate.** The candidate build at head `H` runs
    `ua org rehearsal-check --db <dir>`, which applies the pending parts and
    asserts: every principal has an id; an id column is `NULL` only where
@@ -706,10 +721,13 @@ same answer as a missing session.
    distributions are unchanged; rebuilt tables keep their rowids and their
    trigger and view sets, and pass `PRAGMA foreign_key_check`; `quick_check`
    passes; the ledger verifies end to end. It records each part's duration.
-5. **Fence.** `B0` is started against the migrated copy and must refuse it:
+5. **Fence.** `B0` runs `ua org rehearsal-check --fence-only` against the
+   migrated copy and must report the fence refusing it (a non-serve open, so
+   the rehearsal marker cannot be the reason):
    the unknown-part fence (`ua-store/src/schema.rs:208`) refuses a database
-   recording parts `B0` does not know, and `ua serve` refuses it even with
-   `--allow-newer-schema`. If a slice changes the ledger hash form, the
+   recording parts `B0` does not know. (`ua serve` refuses the copy on its
+   marker first, so a serve refusal proves nothing about the fence.) If a
+   slice changes the ledger hash form, the
    `hash_v` fence (`ua-store/src/ledger.rs:43`–`:101`) must also refuse `B0`'s
    appends.
 6. **Restore drill.** The step-1 backup is restored into a fresh home and `B0`

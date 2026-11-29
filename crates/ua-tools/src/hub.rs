@@ -203,7 +203,12 @@ impl Hub {
 
     /// [`Hub::open`], opening a database written by a newer build anyway when
     /// `allow_newer` (recovery only; logged). The migration guard still runs.
+    /// An identity-migration rehearsal copy is always refused, before any part
+    /// is applied: no hub command runs on one (`docs/identity-migration.md`,
+    /// slice I3). `ua org rehearsal-check` migrates a copy through [`open_db`]
+    /// directly, the one audited bypass.
     pub fn open_with(cfg: Config, allow_newer: bool) -> anyhow::Result<Self> {
+        ua_store::identity::refuse_opening_rehearsal(&cfg.db_path())?;
         let db = open_db(&cfg.db_path(), &crate::schema_parts(), allow_newer, None)?;
         Ok(Self::new(cfg, db))
     }

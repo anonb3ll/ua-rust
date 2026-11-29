@@ -15,12 +15,15 @@ from its commit history.
 - Identity-migration rehearsal tooling (slice I3 of
   `docs/identity-migration.md`). `ua org identity-preflight` reports, read-only
   and as counts unless `--names` is given: case-variant agent and node name
-  collisions, names outside the charset, label references that resolve to no
-  principal or to several, and forgotten labels registered again.
-  `ua org rehearsal-create` restores a backup into a fresh home and sets the
-  `ledger_meta` key `rehearsal`. `ua serve` refuses a store that carries it.
-  `ua org rehearsal-check` migrates a marked copy and checks row counts,
-  organization distributions, integrity and the ledger. No schema part is
+  collisions, names outside the charset, and label references split into
+  `no_membership_yet`, `dangling` and `ambiguous`, plus forgotten labels
+  registered again. `ua org rehearsal-create` restores a backup into a fresh
+  private home, revokes its sessions and OAuth grants, and sets the
+  `ledger_meta` key `rehearsal`. `ua serve` and every other hub command refuse
+  a store that carries it. `ua doctor` reports it, and `ua restore` warns about
+  a backup taken from one. `ua org rehearsal-check` migrates a marked copy and
+  checks row counts, organization distributions, integrity, the ledger and the
+  unknown-part fence; `--fence-only` reports the fence alone. No schema part is
   added.
 
 - File deliverables can be submitted from a task worktree, verified by SHA-256

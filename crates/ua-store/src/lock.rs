@@ -312,7 +312,7 @@ pub fn is_served(db_path: &Path) -> anyhow::Result<bool> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e).with_context(|| format!("opening lock file {}", path.display())),
     };
-    let unsupported = "a running `ua serve` cannot be detected before a migration on this platform";
+    let unsupported = "a running `ua serve` cannot be detected on this platform";
     // Released when `file` drops, here.
     Ok(!try_lock(&file, false, &path, unsupported)?)
 }

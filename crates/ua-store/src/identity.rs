@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context, bail};
+use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -88,6 +89,41 @@ pub fn refuse_serving_rehearsal(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Refuse to open a rehearsal copy as a hub (`Hub::open_with`: `ua mcp`,
+/// `ua call`, `ua tools`, `ua token`, `ua login-link`, `ua init`,
+/// `ua evidence`, `ua import`). Checked read-only, before any part is
+/// applied. Only the `ua org` commands, `ua doctor` and `ua backup` read a
+/// rehearsal copy; none of them goes through a hub open.
+pub fn refuse_opening_rehearsal(path: &Path) -> anyhow::Result<()> {
+    if rehearsal_marker_at(path)? {
+        bail!(
+            "refusing to open the database {} as a hub: it is an identity-migration rehearsal copy (ledger_meta \
+             key `{REHEARSAL_KEY}` is set by `ua org rehearsal-create`). No hub command runs on a rehearsal \
+             copy; only `ua org identity-preflight`, `ua org rehearsal-check`, `ua doctor` and `ua backup` read \
+             it. Point UA_HOME (or db_path) at the hub's own home",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// What the unknown-part fence decides for this store, read without opening
+/// it as a hub: the parts it records that `known` does not name. A non-empty
+/// list means every hub open of this build refuses the store
+/// (`docs/identity-migration.md`, section 5 step 5).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct FenceReport {
+    pub refuses: bool,
+    pub unknown_parts: Vec<String>,
+}
+
+/// [`FenceReport`] for the database file at `path`, read-only.
+pub fn fence_at(path: &Path, known: &[&str]) -> anyhow::Result<FenceReport> {
+    let conn = open_read_only(path)?;
+    let unknown_parts = crate::schema::unknown_parts(&conn, known)?;
+    Ok(FenceReport { refuses: !unknown_parts.is_empty(), unknown_parts })
+}
+
 // --- preflight ---------------------------------------------------------------
 
 /// A principal table keyed by a name.
@@ -122,6 +158,13 @@ const fn agent_ref(table: &'static str, column: &'static str) -> Reference {
 
 const fn node_ref(table: &'static str, column: &'static str) -> Reference {
     Reference { table, column, resource: "node", org: Some("org_id"), only: None }
+}
+
+/// A human's credential, keyed by a label and no organization. No principal
+/// table holds people until `#2791`, so such a reference resolves only as
+/// `no_membership_yet` (a configured human label) or is `dangling`.
+const fn person_ref(table: &'static str, column: &'static str) -> Reference {
+    Reference { table, column, resource: "person", org: None, only: None }
 }
 
 /// The §1.2 references, plus the §1.1 tables whose key leads with a principal
@@ -200,6 +243,11 @@ const REFERENCES: &[Reference] = &[
     node_ref("harness_config_proposals", "node"),
     agent_ref("harness_config_proposals", "agent"),
     node_ref("harness_config_drift", "node"),
+    // §1.1 human credentials.
+    person_ref("ui_sessions", "label"),
+    person_ref("passkeys", "label"),
+    person_ref("webauthn_states", "label"),
+    person_ref("login_links", "label"),
 ];
 
 /// Values that name no principal by design and are never counted as a
@@ -263,7 +311,8 @@ pub struct ResourceFindings {
     /// them. The future unique index `(org_id, name COLLATE NOCASE)` refuses
     /// every one.
     pub case_collisions: Finding,
-    /// Names outside the charset (§3 for agents, the node rule for nodes).
+    /// Names outside the charset (§3 for agents, the node rule for nodes),
+    /// including a stored value that is not text.
     pub nonconforming: Finding,
 }
 
@@ -275,21 +324,23 @@ pub struct ReferenceFindings {
     pub resource: &'static str,
     /// Rows holding a name (not `NULL`, empty or `system`).
     pub rows: u64,
-    /// Names that match no principal row of their organization, even ignoring
-    /// letter case.
-    pub unresolved: Finding,
+    /// Configured human labels (`human_identities`) that name no agent: they
+    /// resolve once people have memberships (`#2791`). May remain at I4.
+    pub no_membership_yet: Finding,
+    /// Names that match no principal of their organization, even ignoring
+    /// letter case, and are no configured human. Blocks.
+    pub dangling: Finding,
     /// Names that match two or more principal rows ignoring letter case (a
-    /// reference into a case collision).
+    /// reference into a case collision). Blocks.
     pub ambiguous: Finding,
 }
 
 /// The identity-migration readiness of one store. Read-only.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct IdentityPreflight {
-    /// No case collision, no non-conforming name and no ambiguous reference.
-    /// Unresolved references and forget-and-reuse candidates are reported but
-    /// do not block: the backfill counts the first, a later slice handles the
-    /// second.
+    /// No case collision, no non-conforming name and no `dangling` or
+    /// `ambiguous` reference: the budget for slice I4. `no_membership_yet`
+    /// and forget-and-reuse candidates are reported but do not block.
     pub ready: bool,
     pub resources: Vec<ResourceFindings>,
     pub references: Vec<ReferenceFindings>,
@@ -304,18 +355,46 @@ pub struct IdentityPreflight {
     pub absent_columns: Vec<String>,
 }
 
-/// One organization's principals of one resource, by lowercased name:
-/// each spelling and its row count.
-type Index = BTreeMap<(String, String), Vec<String>>;
+/// One resource's principals: by `(organization, lowercased name)`, each
+/// spelling with its row count.
+type Index = BTreeMap<(String, String), Vec<(String, u64)>>;
 
-/// Run the preflight on `conn`. With `with_names`, every finding lists the
-/// names it counts; without it the report carries counts only.
-pub fn identity_preflight(conn: &Connection, with_names: bool) -> anyhow::Result<IdentityPreflight> {
+/// A stored name: its text, or, for a value of another type (which no
+/// validator accepts), a printable stand-in that never shows its content.
+fn name_of(v: Value) -> Result<String, String> {
+    match v {
+        Value::Text(s) => Ok(s),
+        Value::Integer(_) => Err("<integer>".to_string()),
+        Value::Real(_) => Err("<real>".to_string()),
+        Value::Blob(b) => Err(format!("<blob of {} bytes>", b.len())),
+        Value::Null => Err("<null>".to_string()),
+    }
+}
+
+fn org_of(v: Value) -> Option<String> {
+    match v {
+        Value::Null => None,
+        Value::Text(s) => Some(s),
+        Value::Integer(n) => Some(n.to_string()),
+        Value::Real(f) => Some(f.to_string()),
+        Value::Blob(b) => Some(hex::encode(b)),
+    }
+}
+
+/// Run the preflight on `conn`. `humans` are the configured human labels
+/// (`human_identities`), matched exactly as the hub matches them. With
+/// `with_names`, every finding lists the names it counts; without it the
+/// report carries counts only.
+pub fn identity_preflight(
+    conn: &Connection,
+    humans: &[String],
+    with_names: bool,
+) -> anyhow::Result<IdentityPreflight> {
     let mut absent_tables = Vec::new();
     let mut absent_columns = Vec::new();
     let mut resources = Vec::new();
     let mut by_org: BTreeMap<&'static str, Index> = BTreeMap::new();
-    let mut hub_wide: BTreeMap<&'static str, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    let mut hub_wide: BTreeMap<&'static str, BTreeMap<String, usize>> = BTreeMap::new();
 
     for p in PRINCIPALS {
         if !table_exists(conn, p.table)? {
@@ -331,7 +410,7 @@ pub fn identity_preflight(conn: &Connection, with_names: bool) -> anyhow::Result
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?
+            .query_map([], |r| Ok((r.get::<_, Value>(0)?, r.get::<_, Value>(1)?, r.get::<_, i64>(2)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         let mut findings = ResourceFindings {
             resource: p.resource,
@@ -346,16 +425,28 @@ pub fn identity_preflight(conn: &Connection, with_names: bool) -> anyhow::Result
         for (org, name, n) in rows {
             let n = u64::try_from(n).unwrap_or(0);
             findings.rows += n;
+            let name = match name_of(name) {
+                Ok(name) => name,
+                Err(shown) => {
+                    findings.nonconforming.add(n, with_names.then_some(shown));
+                    continue;
+                }
+            };
             if !(p.conforms)(&name) {
                 findings.nonconforming.add(n, with_names.then(|| name.clone()));
             }
-            index.entry((org, name.to_ascii_lowercase())).or_default().push(name.clone());
-            wide.entry(name.to_ascii_lowercase()).or_default().push(name);
+            let org = org_of(org).unwrap_or_default();
+            index.entry((org, name.to_ascii_lowercase())).or_default().push((name.clone(), n));
+            *wide.entry(name.to_ascii_lowercase()).or_default() += 1;
         }
         for ((_, folded), spellings) in index.iter() {
             if spellings.len() > 1 {
-                let names = with_names.then(|| format!("{folded}: {}", spellings.join(", ")));
-                findings.case_collisions.add(spellings.len() as u64, names);
+                let rows = spellings.iter().map(|(_, n)| n).sum();
+                let names = with_names.then(|| {
+                    let list: Vec<&str> = spellings.iter().map(|(s, _)| s.as_str()).collect();
+                    format!("{folded}: {}", list.join(", "))
+                });
+                findings.case_collisions.add(rows, names);
             }
         }
         resources.push(findings);
@@ -385,7 +476,7 @@ pub fn identity_preflight(conn: &Connection, with_names: bool) -> anyhow::Result
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt
             .query_map([], |row| {
-                Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
+                Ok((row.get::<_, Value>(0)?, row.get::<_, Value>(1)?, row.get::<_, i64>(2)?))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         let mut findings = ReferenceFindings {
@@ -393,7 +484,8 @@ pub fn identity_preflight(conn: &Connection, with_names: bool) -> anyhow::Result
             column: r.column,
             resource: r.resource,
             rows: 0,
-            unresolved: Finding::default(),
+            no_membership_yet: Finding::default(),
+            dangling: Finding::default(),
             ambiguous: Finding::default(),
         };
         let empty_index = Index::new();
@@ -401,20 +493,32 @@ pub fn identity_preflight(conn: &Connection, with_names: bool) -> anyhow::Result
         let index = by_org.get(r.resource).unwrap_or(&empty_index);
         let wide = hub_wide.get(r.resource).unwrap_or(&empty_wide);
         for (row_org, name, n) in rows {
+            let n = u64::try_from(n).unwrap_or(0);
+            let name = match name_of(name) {
+                Ok(name) => name,
+                Err(shown) => {
+                    findings.rows += n;
+                    findings.dangling.add(n, with_names.then_some(shown));
+                    continue;
+                }
+            };
             if NOT_A_PRINCIPAL.contains(&name.as_str()) {
                 continue;
             }
-            let n = u64::try_from(n).unwrap_or(0);
             findings.rows += n;
             let folded = name.to_ascii_lowercase();
-            let matches = match &row_org {
-                Some(o) => index.get(&(o.clone(), folded)).map_or(0, Vec::len),
-                None => wide.get(&folded).map_or(0, Vec::len),
+            let matches = match org_of(row_org) {
+                Some(o) => index.get(&(o, folded)).map_or(0, Vec::len),
+                None => wide.get(&folded).copied().unwrap_or(0),
             };
+            let shown = with_names.then(|| name.clone());
             match matches {
-                0 => findings.unresolved.add(n, with_names.then(|| name.clone())),
+                0 if r.resource != "node" && humans.contains(&name) => {
+                    findings.no_membership_yet.add(n, shown)
+                }
+                0 => findings.dangling.add(n, shown),
                 1 => {}
-                _ => findings.ambiguous.add(n, with_names.then(|| name.clone())),
+                _ => findings.ambiguous.add(n, shown),
             }
         }
         references.push(findings);
@@ -422,7 +526,7 @@ pub fn identity_preflight(conn: &Connection, with_names: bool) -> anyhow::Result
 
     let forget_reuse = forget_reuse(conn, with_names)?;
     let ready = resources.iter().all(|r| r.case_collisions.count == 0 && r.nonconforming.count == 0)
-        && references.iter().all(|r| r.ambiguous.count == 0);
+        && references.iter().all(|r| r.dangling.count == 0 && r.ambiguous.count == 0);
     Ok(IdentityPreflight { ready, resources, references, forget_reuse, absent_tables, absent_columns })
 }
 
@@ -438,9 +542,10 @@ fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<Finding> 
          WHERE channel = 'agent.lifecycle' AND json_extract(payload, '$.kind') = 'lifecycle.forgotten'",
     )?;
     let mut forgotten: BTreeMap<String, String> = BTreeMap::new();
-    for row in stmt.query_map([], |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)))? {
+    for row in stmt.query_map([], |r| Ok((r.get::<_, Value>(0)?, r.get::<_, Value>(1)?)))? {
         let (agent, at) = row?;
-        if let Some(agent) = agent {
+        // A value that is not text names no label (and no time).
+        if let (Ok(agent), Ok(at)) = (name_of(agent), name_of(at)) {
             // The earliest forget is enough: any later registration reuses it.
             let e = forgotten.entry(agent.to_ascii_lowercase()).or_insert_with(|| at.clone());
             if at < *e {
@@ -452,8 +557,11 @@ fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<Finding> 
         return Ok(out);
     }
     let mut stmt = conn.prepare("SELECT label, created_at FROM agents")?;
-    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+    for row in stmt.query_map([], |r| Ok((r.get::<_, Value>(0)?, r.get::<_, Value>(1)?)))? {
         let (label, created) = row?;
+        let (Ok(label), Ok(created)) = (name_of(label), name_of(created)) else {
+            continue;
+        };
         if forgotten.get(&label.to_ascii_lowercase()).is_some_and(|at| created > *at) {
             out.add(1, with_names.then_some(label));
         }
@@ -463,12 +571,16 @@ fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<Finding> 
 
 /// [`identity_preflight`] on the database file at `path`, through a read-only
 /// connection (`SQLITE_OPEN_READ_ONLY` and `PRAGMA query_only`).
-pub fn identity_preflight_at(path: &Path, with_names: bool) -> anyhow::Result<IdentityPreflight> {
+pub fn identity_preflight_at(
+    path: &Path,
+    humans: &[String],
+    with_names: bool,
+) -> anyhow::Result<IdentityPreflight> {
     if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
         bail!("database {} does not exist or is not a regular file", path.display());
     }
     let conn = open_read_only(path)?;
-    identity_preflight(&conn, with_names)
+    identity_preflight(&conn, humans, with_names)
 }
 
 // --- census ------------------------------------------------------------------
@@ -552,6 +664,35 @@ mod tests {
         for bad in ["", "-node", ".node", "node one", "node:1", "nöde"] {
             assert!(!node_name_conforms(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_non_text_name_is_counted_not_fatal_and_references_split_three_ways() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agents (label PRIMARY KEY, org_id TEXT NOT NULL, created_at TEXT);
+             CREATE TABLE tasks (claimed_by, org_id TEXT NOT NULL);
+             INSERT INTO agents VALUES ('builder-1', 'default', 't'), (x'00ff', 'default', 't'),
+                                       (7, 'default', 't'), ('Builder-1', 'default', 't');
+             INSERT INTO tasks VALUES ('operator', 'default'), ('ghost-1', 'default'), (x'01', 'default'),
+                                      ('BUILDER-1', 'default'), ('builder-1', 'other'), ('system', 'default');",
+        )
+        .unwrap();
+        let r = identity_preflight(&conn, &["operator".to_string()], false).unwrap();
+        let agents = &r.resources[0];
+        assert_eq!(agents.rows, 4);
+        assert_eq!(agents.nonconforming.count, 2);
+        assert_eq!((agents.case_collisions.count, agents.case_collisions.rows), (1, 2));
+        let t = r.references.iter().find(|f| f.table == "tasks" && f.column == "claimed_by").unwrap();
+        assert_eq!(t.rows, 5);
+        assert_eq!(t.no_membership_yet.count, 1);
+        // `ghost-1`, the blob, and `builder-1` in an organization with no such agent.
+        assert_eq!(t.dangling.count, 3);
+        assert_eq!(t.ambiguous.count, 1);
+        assert!(!r.ready);
+        let named = identity_preflight(&conn, &["operator".to_string()], true).unwrap();
+        let names = serde_json::to_string(&named).unwrap();
+        assert!(names.contains("<blob of 2 bytes>") && !names.contains("00ff"), "{names}");
     }
 
     #[test]

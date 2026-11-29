@@ -1,19 +1,26 @@
 //! `ua org identity-preflight`, `ua org rehearsal-create`, `ua org
-//! rehearsal-check` and `ua serve`'s refusal of a rehearsal store
-//! (`docs/identity-migration.md`, slice I3), on the populated legacy fixture.
+//! rehearsal-check`, and the refusal of a rehearsal store by `ua serve` and
+//! every other hub opener (`docs/identity-migration.md`, slice I3), on the
+//! populated legacy fixture.
 
 #![cfg(unix)]
 
 #[path = "../../ua-tools/tests/common/legacy_identity.rs"]
 mod legacy_identity;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use legacy_identity as fx;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+/// The human label the fixture's human credentials carry, configured as a
+/// human identity in the fixture home.
+const HUMAN: &str = "operator";
 
 fn ua(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ua"));
@@ -47,10 +54,11 @@ fn stderr(out: &Output) -> String {
 }
 
 /// A hub home holding the populated legacy store, built with every part
-/// this build registers.
+/// this build registers, and a config naming [`HUMAN`] a human identity.
 fn legacy_home(root: &Path) -> PathBuf {
     let home = root.join("hub");
     std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), format!("human_identities = [\"{HUMAN}\"]\n")).unwrap();
     let built = fx::build(&home.join("ua.db"), &ua_tools::schema_parts()).unwrap();
     assert!(built.skipped.is_empty(), "fixture tables missing from the schema: {:?}", built.skipped);
     home
@@ -70,6 +78,10 @@ fn marker(db: &Path) -> bool {
     ua_store::identity::rehearsal_marker_at(db).unwrap()
 }
 
+fn mode(p: &Path) -> u32 {
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
 fn resource<'a>(report: &'a Value, name: &str) -> &'a Value {
     report["resources"].as_array().unwrap().iter().find(|r| r["resource"] == name).unwrap()
 }
@@ -83,16 +95,32 @@ fn reference<'a>(report: &'a Value, table: &str, column: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no reference {table}.{column} in the report"))
 }
 
-fn preflight(home: &Path, names: bool) -> Value {
-    let mut cmd = ua(home);
-    cmd.args(["org", "identity-preflight", "--db"]).arg(home);
+/// Reference columns with a non-zero count in `field`, as `table.column`.
+fn flagged(report: &Value, field: &str) -> Vec<String> {
+    let mut out: Vec<String> = report["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r[field]["count"] != 0)
+        .map(|r| format!("{}.{}", r["table"].as_str().unwrap(), r["column"].as_str().unwrap()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// The preflight of the store in `db`, with the fixture home's config.
+fn preflight(db: &Path, config_home: &Path, names: bool) -> Value {
+    let mut cmd = ua(db);
+    cmd.arg("--config").arg(config_home.join("config.toml"));
+    cmd.args(["org", "identity-preflight", "--db"]).arg(db);
     if names {
         cmd.arg("--names");
     }
     ok_json(run(&mut cmd))
 }
 
-/// Back up `home` and turn the backup into a rehearsal home at `to`.
+/// Back up `home` (once per `root`) and turn the backup into a rehearsal home
+/// at `to`.
 fn rehearsal(home: &Path, root: &Path, to: &Path) -> Output {
     let backup = root.join("hub.backup.db");
     if !backup.exists() {
@@ -105,7 +133,7 @@ fn rehearsal(home: &Path, root: &Path, to: &Path) -> Output {
 fn preflight_counts_the_legacy_fixture_without_names() {
     let root = tempfile::tempdir().unwrap();
     let home = legacy_home(root.path());
-    let report = preflight(&home, false);
+    let report = preflight(&home, &home, false);
 
     assert_eq!(report["ready"], false, "{report:#}");
     assert!(report["absent_tables"].as_array().unwrap().is_empty(), "{report:#}");
@@ -123,47 +151,55 @@ fn preflight_counts_the_legacy_fixture_without_names() {
     assert_eq!(nodes["case_collisions"]["rows"], 2, "{nodes:#}");
     assert_eq!(nodes["nonconforming"]["count"], 1, "{nodes:#}");
 
+    // The three-way split: ambiguous and dangling are exactly what the
+    // fixture plants; no_membership_yet is the human credentials.
     let (t, c, _) = fx::AMBIGUOUS_REF;
-    assert_eq!(reference(&report, t, c)["ambiguous"]["count"], 1);
-    assert_eq!(reference(&report, t, c)["unresolved"]["count"], 0);
+    assert_eq!(flagged(&report, "ambiguous"), [format!("{t}.{c}")]);
+    let mut dangling: Vec<String> =
+        [fx::DANGLING_AGENT_REF, fx::DANGLING_NODE_REF].iter().map(|(t, c, _)| format!("{t}.{c}")).collect();
+    dangling.sort();
+    assert_eq!(flagged(&report, "dangling"), dangling);
     for (t, c, _) in [fx::DANGLING_AGENT_REF, fx::DANGLING_NODE_REF] {
-        assert_eq!(reference(&report, t, c)["unresolved"]["count"], 1, "{t}.{c}");
-        assert_eq!(reference(&report, t, c)["ambiguous"]["count"], 0, "{t}.{c}");
+        assert_eq!(reference(&report, t, c)["dangling"]["count"], 1, "{t}.{c}");
     }
+    let humans = ["login_links.label", "passkeys.label", "ui_sessions.label", "webauthn_states.label"];
+    assert_eq!(flagged(&report, "no_membership_yet"), humans);
     assert_eq!(report["forget_reuse"]["count"], 1);
-
-    // Every other reference resolves: the fixture names the clean principals.
-    let mut flagged: Vec<String> = Vec::new();
     for r in report["references"].as_array().unwrap() {
-        assert!(r["rows"].as_u64().unwrap() >= 1, "{r:#}");
-        if r["unresolved"]["count"] != 0 || r["ambiguous"]["count"] != 0 {
-            flagged.push(format!("{}.{}", r["table"].as_str().unwrap(), r["column"].as_str().unwrap()));
-        }
+        assert!(r["rows"].as_u64().unwrap() >= 1, "the fixture fills every reference: {r:#}");
     }
-    flagged.sort();
-    let mut expected: Vec<String> = [fx::AMBIGUOUS_REF, fx::DANGLING_AGENT_REF, fx::DANGLING_NODE_REF]
-        .iter()
-        .map(|(t, c, _)| format!("{t}.{c}"))
-        .collect();
-    // Grants, seats and service identities here name the clean agent; the
-    // human-keyed tables are not principal references and are not reported.
-    expected.sort();
-    assert_eq!(flagged, expected);
 
     // Counts only: no name the fixture holds appears in the report.
     let text = report.to_string();
-    for name in
-        [fx::AGENT, fx::AGENT_A, fx::AGENT_B, fx::NODE_A, fx::ODD_AGENT, fx::ODD_NODE, fx::REUSED, "ghost-1"]
-    {
+    for name in [
+        fx::AGENT,
+        fx::LEAD,
+        fx::AGENT_A,
+        fx::AGENT_B,
+        fx::NODE_A,
+        fx::ODD_AGENT,
+        fx::ODD_NODE,
+        fx::REUSED,
+        HUMAN,
+    ] {
         assert!(!text.contains(name), "{name} leaked into the counts-only report");
     }
-    assert!(!text.contains("\"names\""), "{text}");
+    assert!(!text.contains("ghost-1") && !text.contains("\"names\""), "{text}");
 
     // With --names the same counts list who they are.
-    let named = preflight(&home, true);
+    let named = preflight(&home, &home, true);
     let groups = resource(&named, "agent")["case_collisions"]["names"].to_string();
     assert!(groups.contains(fx::AGENT_A) && groups.contains(fx::AGENT_B), "{groups}");
     assert!(named["forget_reuse"]["names"].to_string().contains(fx::REUSED));
+    assert!(
+        reference(&named, "ui_sessions", "label")["no_membership_yet"]["names"].to_string().contains(HUMAN)
+    );
+
+    // Without the human configured, the same rows are dangling.
+    std::fs::write(home.join("config.toml"), "").unwrap();
+    let unconfigured = preflight(&home, &home, false);
+    assert!(flagged(&unconfigured, "no_membership_yet").is_empty());
+    assert_eq!(flagged(&unconfigured, "dangling").len(), dangling.len() + humans.len());
 }
 
 #[test]
@@ -171,36 +207,65 @@ fn preflight_never_mutates_the_store() {
     let root = tempfile::tempdir().unwrap();
     let home = legacy_home(root.path());
     let before = digests(&home);
-    preflight(&home, false);
-    preflight(&home, true);
+    preflight(&home, &home, false);
+    preflight(&home, &home, true);
     ok_json(run(ua(&home).args(["org", "identity-preflight", "--db"]).arg(home.join("ua.db"))));
     assert_eq!(before.1, 0, "the fixture leaves no write-ahead log");
     assert_eq!(digests(&home), before, "identity-preflight changed the store");
 }
 
 #[test]
-fn the_rehearsal_copy_is_marked_and_its_source_is_not() {
+fn the_rehearsal_copy_is_marked_private_revoked_and_its_source_is_not() {
     let root = tempfile::tempdir().unwrap();
     let home = legacy_home(root.path());
     let rdir = root.path().join("rehearsal");
-    let report = ok_json(rehearsal(&home, root.path(), &rdir));
+    let out = rehearsal(&home, root.path(), &rdir);
+    let warning = stderr(&out);
+    let report = ok_json(out);
     assert_eq!(report["rehearsal_marker"], true);
     assert_eq!(report["ledger"]["ok"], true);
+    // The report names the copy by its canonical absolute path.
+    let canonical = ua_store::lock::canonical_db_path(&rdir.join("ua.db")).unwrap();
+    assert_eq!(report["database"], canonical.display().to_string());
+    assert!(Path::new(report["home"].as_str().unwrap()).is_absolute());
+    // Sessions and OAuth grants are revoked; agent tokens are called live.
+    for table in ["ui_sessions", "login_links", "oauth_grants", "oauth_tokens", "session_credentials"] {
+        assert_eq!(report["revoked_sessions"][table], 1, "{table}: {report:#}");
+    }
+    assert!(report["warning"].as_str().unwrap().contains("LIVE"), "{report:#}");
+    assert!(warning.contains("LIVE"), "{warning}");
 
     assert!(marker(&rdir.join("ua.db")));
     assert!(!marker(&home.join("ua.db")), "the source must not carry the marker");
     assert!(!marker(&root.path().join("hub.backup.db")), "the backup must not carry the marker");
     assert!(!rdir.join(".rehearsal-staging.db").exists());
+    assert_eq!(mode(&rdir), 0o700);
+    assert_eq!(mode(&rdir.join("ua.db")), 0o600);
 
     // The copy keeps the legacy data: the preflight reads the same counts.
-    let source = preflight(&home, false);
-    let copy = preflight(&rdir, false);
+    let source = preflight(&home, &home, false);
+    let copy = preflight(&rdir, &home, false);
     assert_eq!(source["resources"], copy["resources"]);
     assert_eq!(source["references"], copy["references"]);
 }
 
 #[test]
-fn rehearsal_create_refuses_the_served_store_and_an_existing_target() {
+fn a_file_copy_of_the_rehearsal_store_keeps_the_marker() {
+    let root = tempfile::tempdir().unwrap();
+    let home = legacy_home(root.path());
+    let rdir = root.path().join("rehearsal");
+    ok_json(rehearsal(&home, root.path(), &rdir));
+    let copied = root.path().join("copied");
+    std::fs::create_dir(&copied).unwrap();
+    std::fs::copy(rdir.join("ua.db"), copied.join("ua.db")).unwrap();
+    assert!(marker(&copied.join("ua.db")));
+    let out = serve_to_exit(&copied);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("rehearsal copy"), "{}", stderr(&out));
+}
+
+#[test]
+fn rehearsal_create_refuses_the_served_store_an_existing_target_and_an_open_directory() {
     let root = tempfile::tempdir().unwrap();
     let home = legacy_home(root.path());
     let before = digests(&home);
@@ -218,6 +283,26 @@ fn rehearsal_create_refuses_the_served_store_and_an_existing_target() {
     let out = rehearsal(&home, root.path(), &rdir);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("already exists"), "{}", stderr(&out));
+
+    // An existing directory others can read.
+    let open = root.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = rehearsal(&home, root.path(), &open);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("chmod 700"), "{}", stderr(&out));
+    assert!(!open.join("ua.db").exists());
+    assert_eq!(mode(&open), 0o755, "the directory's mode is not changed behind the operator's back");
+
+    // A relative --to is reported as an absolute path.
+    let backup = root.path().join("hub.backup.db");
+    let report = ok_json(run(ua(&home)
+        .current_dir(root.path())
+        .args(["org", "rehearsal-create", "--from"])
+        .arg(&backup)
+        .args(["--to", "relative"])));
+    let db = report["database"].as_str().unwrap();
+    assert!(Path::new(db).is_absolute() && db.ends_with("relative/ua.db"), "{db}");
 }
 
 /// Run `ua serve` and wait for it to exit by itself.
@@ -265,24 +350,184 @@ fn serve_refuses_a_rehearsal_store_and_writes_nothing() {
     assert!(stderr(&out).contains("rehearsal copy"), "{}", stderr(&out));
 }
 
+// --- every other hub opener refuses a marked copy -------------------------
+
+/// One shared rehearsal copy for the opener tests (none of them may write
+/// to it; each checks that it did not).
+fn shared_copy() -> &'static (tempfile::TempDir, PathBuf) {
+    static COPY: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    COPY.get_or_init(|| {
+        let root = tempfile::tempdir().unwrap();
+        let home = legacy_home(root.path());
+        let rdir = root.path().join("rehearsal");
+        ok_json(rehearsal(&home, root.path(), &rdir));
+        (root, rdir)
+    })
+}
+
+/// Run `ua <args>` against the shared copy and assert the hub-open refusal,
+/// with the store unchanged.
+fn assert_opener_refuses(args: &[&str]) {
+    let (_, rdir) = shared_copy();
+    let before = digests(rdir);
+    let out = run(ua(rdir).args(args));
+    let err = stderr(&out);
+    assert!(!out.status.success(), "ua {args:?} ran on a rehearsal copy:\n{err}");
+    assert!(err.contains("rehearsal copy") && err.contains("as a hub"), "ua {args:?}: {err}");
+    assert_eq!(digests(rdir), before, "ua {args:?} wrote to the rehearsal copy");
+}
+
+#[test]
+fn mcp_refuses_a_rehearsal_store() {
+    assert_opener_refuses(&["mcp", "--label", fx::AGENT]);
+}
+
+#[test]
+fn call_refuses_a_rehearsal_store() {
+    assert_opener_refuses(&["call", "system_doctor", "{}", "--label", fx::AGENT]);
+}
+
+#[test]
+fn tools_refuses_a_rehearsal_store() {
+    assert_opener_refuses(&["tools", "--names"]);
+}
+
+#[test]
+fn token_issue_refuses_a_rehearsal_store() {
+    assert_opener_refuses(&["token", "issue", "probe-1"]);
+}
+
+#[test]
+fn token_revoke_refuses_a_rehearsal_store() {
+    assert_opener_refuses(&["token", "revoke", fx::AGENT]);
+}
+
+#[test]
+fn login_link_refuses_a_rehearsal_store() {
+    assert_opener_refuses(&["login-link", HUMAN]);
+}
+
+#[test]
+fn evidence_refuses_a_rehearsal_store() {
+    assert_opener_refuses(&["evidence", "key-list"]);
+}
+
+#[test]
+fn import_refuses_a_rehearsal_store() {
+    let (root, _) = shared_copy();
+    let source = root.path().join("hub.backup.db");
+    assert_opener_refuses(&["import", "python-hub", "--from", source.to_str().unwrap()]);
+}
+
+#[test]
+fn init_with_an_agent_refuses_a_rehearsal_store() {
+    let (_, rdir) = shared_copy();
+    assert_opener_refuses(&[
+        "init",
+        "--home",
+        rdir.to_str().unwrap(),
+        "--agent",
+        "probe-2",
+        "--no-fetch-model",
+    ]);
+}
+
+// --- doctor, restore and rehearsal-check -----------------------------------
+
+#[test]
+fn doctor_reports_the_marker_and_restore_warns_about_a_rehearsal_backup() {
+    let root = tempfile::tempdir().unwrap();
+    let home = legacy_home(root.path());
+    let rdir = root.path().join("rehearsal");
+    ok_json(rehearsal(&home, root.path(), &rdir));
+
+    let check = |home: &Path| -> Value {
+        let out = run(ua(home).args(["doctor", "--json"]));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["checks"].as_array().unwrap().iter().find(|c| c["name"] == "rehearsal_marker").unwrap().clone()
+    };
+    let marked = check(&rdir);
+    assert_eq!(marked["status"], "warn", "{marked:#}");
+    assert!(marked["detail"].as_str().unwrap().contains("rehearsal copy"), "{marked:#}");
+    assert_eq!(check(&home)["status"], "pass");
+
+    // A backup of the copy, restored (dry run) into a fresh home, warns.
+    let copy_backup = root.path().join("rehearsal.backup.db");
+    ok_json(run(ua(&rdir).args(["backup", "--to"]).arg(&copy_backup)));
+    let fresh = root.path().join("fresh");
+    std::fs::create_dir(&fresh).unwrap();
+    std::fs::set_permissions(&fresh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = run(ua(&fresh).args(["restore", "--dry-run", "--from"]).arg(&copy_backup));
+    let err = stderr(&out);
+    let report = ok_json(out);
+    assert!(err.contains("rehearsal copy"), "{err}");
+    assert!(report["warnings"].to_string().contains("rehearsal"), "{report:#}");
+    // A backup of the serving store does not.
+    let out = run(ua(&fresh).args(["restore", "--dry-run", "--from"]).arg(root.path().join("hub.backup.db")));
+    assert!(!stderr(&out).contains("rehearsal copy"), "{}", stderr(&out));
+}
+
 #[test]
 fn rehearsal_check_refuses_an_unmarked_store_and_passes_on_the_copy() {
     let root = tempfile::tempdir().unwrap();
     let home = legacy_home(root.path());
     let before = digests(&home);
-    let out = run(ua(&home).args(["org", "rehearsal-check", "--db"]).arg(&home));
-    assert!(!out.status.success());
-    assert!(stderr(&out).contains("no rehearsal marker"), "{}", stderr(&out));
+    for extra in [&[][..], &["--fence-only"][..]] {
+        let out = run(ua(&home).args(["org", "rehearsal-check", "--db"]).arg(&home).args(extra));
+        assert!(!out.status.success());
+        assert!(stderr(&out).contains("no rehearsal marker"), "{}", stderr(&out));
+    }
     assert_eq!(digests(&home), before);
 
     let rdir = root.path().join("rehearsal");
     ok_json(rehearsal(&home, root.path(), &rdir));
     let report = ok_json(run(ua(&rdir).args(["org", "rehearsal-check", "--db"]).arg(&rdir)));
     assert_eq!(report["pass"], true, "{report:#}");
+    // The one bypass records that it opened a marked store.
+    assert_eq!(report["opened_marked_store"], true, "{report:#}");
+    assert_eq!(report["fence"]["refuses"], false, "{report:#}");
     // This build registers every part the copy records: nothing is pending.
     assert!(report["applied_parts"].as_array().unwrap().is_empty(), "{report:#}");
     let text = report.to_string();
     for name in [fx::AGENT, fx::AGENT_A, fx::NODE_A, "default"] {
         assert!(!text.contains(name), "{name} leaked into the counts-only check report");
     }
+
+    // --fence-only with this build: the fence accepts the copy, so the
+    // step-5 check (which needs a refusal) fails, and nothing is written.
+    let before = digests(&rdir);
+    let out = run(ua(&rdir).args(["org", "rehearsal-check", "--fence-only", "--db"]).arg(&rdir));
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let fence: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(fence["fence"]["refuses"], false);
+    assert_eq!(fence["opened_marked_store"], true);
+    assert_eq!(digests(&rdir), before);
+}
+
+#[test]
+fn the_fence_check_reports_an_unknown_part_that_the_marker_would_mask() {
+    let root = tempfile::tempdir().unwrap();
+    let home = legacy_home(root.path());
+    let rdir = root.path().join("rehearsal");
+    ok_json(rehearsal(&home, root.path(), &rdir));
+    // A copy migrated by a newer build: it records a part this build lacks.
+    {
+        let conn = rusqlite::Connection::open(rdir.join("ua.db")).unwrap();
+        conn.execute(
+            "INSERT INTO schema_parts (name, checksum, applied_at) VALUES ('future.v9', 'x', '2100-01-01')",
+            [],
+        )
+        .unwrap();
+    }
+    // `ua serve` refuses on the marker, saying nothing about the fence...
+    let out = serve_to_exit(&rdir);
+    assert!(
+        stderr(&out).contains("rehearsal copy") && !stderr(&out).contains("future.v9"),
+        "{}",
+        stderr(&out)
+    );
+    // ...so the step-5 check reports the fence itself, from a non-serve open.
+    let report = ok_json(run(ua(&rdir).args(["org", "rehearsal-check", "--fence-only", "--db"]).arg(&rdir)));
+    assert_eq!(report["pass"], true, "{report:#}");
+    assert_eq!(report["fence"]["unknown_parts"], serde_json::json!(["future.v9"]));
 }

@@ -512,6 +512,9 @@ async fn run_cmd(cli: Cli, held: &mut Held) -> anyhow::Result<ExitCode> {
                         ua_import::dry_run(&from)?
                     } else {
                         // Held until the import ends: no hub may run on this database.
+                        // As every hub open: never into a rehearsal copy (checked
+                        // read-only, before the exclusive lock).
+                        ua_store::identity::refuse_opening_rehearsal(&cfg.db_path())?;
                         let _lock = ua_import::HubLock::acquire(&cfg.db_path(), "import")?;
                         let db = ua_tools::hub::open_db(
                             &cfg.db_path(),

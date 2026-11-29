@@ -120,7 +120,14 @@ pub fn run_restore(cfg: &Config, args: RestoreArgs) -> anyhow::Result<()> {
         Some(ua_import::HubLock::acquire(&db_path, "restore")?)
     };
 
-    let report = restore_database(
+    // A backup of a rehearsal copy carries its marker: restored as the hub,
+    // `ua serve` and every hub command would refuse it.
+    let rehearsal = ua_store::identity::rehearsal_marker_at(&args.from).unwrap_or(false);
+    if rehearsal {
+        eprintln!("warning: {REHEARSAL_BACKUP}");
+    }
+
+    let mut report = restore_database(
         &args.from,
         &db_path,
         RestoreOptions {
@@ -134,7 +141,15 @@ pub fn run_restore(cfg: &Config, args: RestoreArgs) -> anyhow::Result<()> {
             expected_schema: Some((ua_tools::schema_parts(), ua_tools::optional_schema_parts())),
         },
     )?;
+    if rehearsal {
+        report.warnings.push(REHEARSAL_BACKUP.to_string());
+    }
 
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
+
+/// The warning for restoring a backup taken from a rehearsal copy.
+const REHEARSAL_BACKUP: &str = "this backup is of an identity-migration rehearsal copy (it carries the \
+    `rehearsal` marker): `ua serve` and every hub command refuse the restored database. Restore a backup of the \
+    serving store instead";

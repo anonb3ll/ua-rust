@@ -1,13 +1,15 @@
 //! `ua org`: hub-host identity-migration commands (`docs/identity-migration.md`,
 //! slice I3 and section 5). They are operations, like `ua backup`: they open
-//! database files directly and run no tool code.
+//! database files directly and run no tool code (`rehearsal-check` applies
+//! schema parts, through the same open as every command).
 //!
 //! - `identity-preflight` reads a store (read-only) and reports what the
 //!   identity migration would refuse or could not resolve.
 //! - `rehearsal-create` restores a backup into a fresh home and marks the copy
 //!   with the rehearsal marker, which `ua serve` refuses.
 //! - `rehearsal-check` applies this build's pending schema parts to a marked
-//!   copy and checks what must not change.
+//!   copy and checks what must not change. It is the one audited bypass of the
+//!   marker refusal in `Hub::open_with`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,9 +34,10 @@ pub struct OrgArgs {
 #[derive(Debug, Clone, Subcommand)]
 pub enum OrgCmd {
     /// Report identity-migration readiness of a store, read-only: case-variant
-    /// name collisions, names outside the charset, references that resolve to
-    /// no principal or to several, and forgotten labels registered again.
-    /// Prints counts only unless `--names` is given.
+    /// name collisions, names outside the charset, references that are a
+    /// configured human without a membership yet, that resolve to no
+    /// principal, or that resolve to several, and forgotten labels registered
+    /// again. Prints counts only unless `--names` is given.
     IdentityPreflight {
         /// The database file, or a home directory holding `ua.db`.
         #[arg(long)]
@@ -44,9 +47,11 @@ pub enum OrgCmd {
         #[arg(long)]
         names: bool,
     },
-    /// Restore a backup into a fresh home and mark the copy as a rehearsal
-    /// store, which `ua serve` refuses. Refuses the configured hub database and
-    /// any database a running `ua serve` holds.
+    /// Restore a backup into a fresh, private home, revoke its sessions and
+    /// OAuth grants, and mark the copy as a rehearsal store, which `ua serve`
+    /// and every hub command refuse. Refuses the configured hub database, any
+    /// database a running `ua serve` holds, and an existing directory that is
+    /// not private (mode 0700).
     RehearsalCreate {
         /// A backup taken with `ua backup`.
         #[arg(long = "from")]
@@ -60,12 +65,18 @@ pub enum OrgCmd {
     },
     /// Apply this build's pending schema parts to a rehearsal store and check
     /// that row counts and organization distributions are unchanged, SQLite
-    /// integrity and foreign keys hold, and the ledger verifies. Refuses a
-    /// store without the rehearsal marker. Prints counts only.
+    /// integrity and foreign keys hold, the ledger verifies, and the
+    /// unknown-part fence accepts the result. Refuses a store without the
+    /// rehearsal marker. Prints counts only.
     RehearsalCheck {
         /// The rehearsal database file, or its home directory.
         #[arg(long)]
         db: PathBuf,
+        /// Migrate nothing: report only whether this build's unknown-part
+        /// fence refuses the store (gate 4 step 5, run with the old build).
+        /// Passes when the fence refuses.
+        #[arg(long)]
+        fence_only: bool,
     },
 }
 
@@ -78,7 +89,10 @@ fn db_file(p: &Path) -> PathBuf {
 pub fn run(args: OrgArgs, explicit_config: Option<&Path>) -> anyhow::Result<ExitCode> {
     match args.cmd {
         OrgCmd::IdentityPreflight { db, names } => {
-            let report = identity::identity_preflight_at(&db_file(&db), names)?;
+            // The configured human labels: a reference to one is a person
+            // without a membership yet (#2791), not a dangling reference.
+            let cfg = crate::load_config(explicit_config)?;
+            let report = identity::identity_preflight_at(&db_file(&db), &cfg.human_identities, names)?;
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(ExitCode::SUCCESS)
         }
@@ -87,12 +101,14 @@ pub fn run(args: OrgArgs, explicit_config: Option<&Path>) -> anyhow::Result<Exit
             rehearsal_create(&cfg, &expand_tilde(&from), &expand_tilde(&to), expected_sha256)?;
             Ok(ExitCode::SUCCESS)
         }
-        OrgCmd::RehearsalCheck { db } => rehearsal_check(&db_file(&db)),
+        OrgCmd::RehearsalCheck { db, fence_only: false } => rehearsal_check(&db_file(&db)),
+        OrgCmd::RehearsalCheck { db, fence_only: true } => fence_check(&db_file(&db)),
     }
 }
 
 #[derive(Debug, Serialize)]
 struct CreateReport {
+    /// The canonical absolute path of the rehearsal home and its database.
     home: String,
     database: String,
     rehearsal_marker: bool,
@@ -100,6 +116,39 @@ struct CreateReport {
     bytes: u64,
     quick_check: String,
     ledger: ua_store::ledger::VerifyReport,
+    /// Rows revoked per table (UI sessions, login links, OAuth, node session
+    /// credentials).
+    revoked_sessions: BTreeMap<String, u64>,
+    warning: &'static str,
+}
+
+/// Said with every copy: agent tokens are not revoked.
+const LIVE_TOKENS: &str = "agent tokens in this copy are LIVE against the serving hub: treat the copy as a \
+    backup (same handling and lifetime) and delete it after the rehearsal";
+
+/// Refuse an existing rehearsal home that others can read or enter.
+fn require_private_dir(dir: &Path) -> anyhow::Result<()> {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", dir.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        bail!("{} exists and is not a directory", dir.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            bail!(
+                "refusing to create a rehearsal store in {}: the directory is mode {mode:o}, readable by others. \
+                 The copy holds live credentials; run `chmod 700` on it, or pass a new directory",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The name of the staged copy inside the rehearsal home. It becomes `ua.db`
@@ -130,13 +179,20 @@ fn rehearsal_create(
             canon_target.display()
         );
     }
-    if std::fs::symlink_metadata(&target).is_ok() {
-        bail!("{} already exists; a rehearsal store is created only in a fresh home", target.display());
-    }
+    let fresh = |target: &Path| -> anyhow::Result<()> {
+        if std::fs::symlink_metadata(target).is_ok() {
+            bail!("{} already exists; a rehearsal store is created only in a fresh home", target.display());
+        }
+        Ok(())
+    };
+    fresh(&target)?;
+    require_private_dir(to)?;
     ensure_dir_private(to)?;
     check_dir_owner(to)?;
     // Held while the copy is staged and installed: no hub can open the target.
     let _lock = ua_import::HubLock::acquire(&target, "rehearsal-create")?;
+    // Again under the lock: a file created since the first check is refused.
+    fresh(&target)?;
     let staging = to.join(STAGING_NAME);
     if std::fs::symlink_metadata(&staging).is_ok() {
         bail!(
@@ -154,9 +210,12 @@ fn rehearsal_create(
             expected_sha256,
             allow_newer: false,
             keep_safety_backup: false,
-            // The copy is never served, so its credentials cannot be used
-            // against it; keeping them keeps it a faithful copy.
-            revoke_sessions: false,
+            // The marker is honoured only by builds that know it, so a copy
+            // carries no usable UI session, login link, OAuth grant or node
+            // session credential. Revocation changes status columns only, so
+            // the rehearsal's row counts are unaffected. Agent tokens stay
+            // (see LIVE_TOKENS).
+            revoke_sessions: true,
             expected_schema: Some((ua_tools::schema_parts(), ua_tools::optional_schema_parts())),
         },
     )?;
@@ -177,9 +236,11 @@ fn rehearsal_create(
             }
             let _ = std::fs::remove_file(PathBuf::from(side));
         }
-        std::fs::rename(&staging, &target)
+        set_owner_only_file(&staging)?;
+        // A hard link never replaces an existing file, unlike a rename.
+        std::fs::hard_link(&staging, &target)
             .with_context(|| format!("installing {} as {}", staging.display(), target.display()))?;
-        set_owner_only_file(&target)?;
+        std::fs::remove_file(&staging).with_context(|| format!("removing {}", staging.display()))?;
         Ok(())
     })();
     if let Err(e) = installed {
@@ -187,14 +248,17 @@ fn rehearsal_create(
         return Err(e);
     }
     let report = CreateReport {
-        home: to.display().to_string(),
-        database: target.display().to_string(),
+        home: canonical_db_path(to)?.display().to_string(),
+        database: canonical_db_path(&target)?.display().to_string(),
         rehearsal_marker: identity::rehearsal_marker_at(&target)?,
         backup_sha256: restored.sha256,
         bytes: restored.bytes,
         quick_check: restored.quick_check,
         ledger: restored.ledger,
+        revoked_sessions: restored.revoked_sessions,
+        warning: LIVE_TOKENS,
     };
+    eprintln!("warning: {LIVE_TOKENS}");
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
@@ -210,10 +274,44 @@ struct Check {
 #[derive(Debug, Serialize)]
 struct CheckReport {
     pass: bool,
+    /// Always `true`: this command is the one audited bypass of the marker
+    /// refusal, and its report says it opened (and migrated) a marked store.
+    opened_marked_store: bool,
     applied_parts: Vec<String>,
     migrate_ms: u128,
     tables: usize,
     checks: Vec<Check>,
+    /// This build's unknown-part fence on the migrated store, from a
+    /// non-serve open (the marker plays no part in it).
+    fence: identity::FenceReport,
+}
+
+fn require_marker(db: &Path, what: &str) -> anyhow::Result<()> {
+    if !identity::rehearsal_marker_at(db)? {
+        bail!(
+            "{what} refuses {}: it carries no rehearsal marker. It runs only on a copy made by \
+             `ua org rehearsal-create`",
+            db.display()
+        );
+    }
+    Ok(())
+}
+
+/// `rehearsal-check --fence-only`: whether this build's fence refuses the
+/// store, read-only. Gate 4 step 5 runs it with the old build `B0` on the
+/// migrated copy and needs a refusal, so the step never rests on the marker
+/// (which makes `ua serve` refuse first).
+fn fence_check(db: &Path) -> anyhow::Result<ExitCode> {
+    require_marker(db, "rehearsal-check --fence-only")?;
+    let fence = identity::fence_at(db, &ua_tools::known_schema_part_names())?;
+    let pass = fence.refuses;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(
+            &serde_json::json!({ "pass": pass, "opened_marked_store": true, "fence": fence })
+        )?
+    );
+    Ok(if pass { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
 /// Tables a migration is expected to grow: the schema bookkeeping and the
@@ -221,13 +319,9 @@ struct CheckReport {
 const MIGRATION_BOOKKEEPING: &[&str] = &["schema_parts", "schema_procedures", "event_log"];
 
 fn rehearsal_check(db: &Path) -> anyhow::Result<ExitCode> {
-    if !identity::rehearsal_marker_at(db)? {
-        bail!(
-            "rehearsal-check refuses {}: it carries no rehearsal marker. It migrates the store it checks, so it \
-             runs only on a copy made by `ua org rehearsal-create`",
-            db.display()
-        );
-    }
+    require_marker(db, "rehearsal-check (it migrates the store it checks)")?;
+    // Exclusive for the whole check: nothing else opens the copy meanwhile.
+    let _lock = ua_import::HubLock::acquire(db, "rehearsal-check")?;
     let names: Vec<&str> = ua_tools::schema_parts().iter().map(|p| p.name).collect();
     let pending = {
         let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
@@ -292,13 +386,17 @@ fn rehearsal_check(db: &Path) -> anyhow::Result<ExitCode> {
         pass: identity::rehearsal_marker_at(db)?,
         detail: None,
     });
+    let fence = identity::fence_at(db, &ua_tools::known_schema_part_names())?;
+    checks.push(Check { name: "fence_accepts_migrated_store", pass: !fence.refuses, detail: None });
 
     let report = CheckReport {
         pass: checks.iter().all(|c| c.pass),
+        opened_marked_store: true,
         applied_parts: pending,
         migrate_ms,
         tables: after.len(),
         checks,
+        fence,
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(if report.pass { ExitCode::SUCCESS } else { ExitCode::from(1) })
