@@ -1,0 +1,799 @@
+# Identity and membership migration
+
+Status: **design, nothing in this document is built yet.** This is the
+implementation design for activation gate 1 of the organization standard:
+`#2790` (immutable agent and node ids, org-local names) and `#2791` (people,
+memberships, sessions bound to one organization). It implements the
+[Contract](organization.md#contract) in `docs/organization.md` and does not
+re-argue it; where this document and the contract disagree, the contract wins
+and this document is the defect. Section numbers such as §2 refer to that
+contract.
+
+Measured against `origin/main` at `347f8e0`. Line numbers are that commit's.
+
+## 1. What keys on a label today
+
+"Keys on a label" means a name is used as a primary or unique key, as a lookup
+key, or as a reference that carries a credential, ownership, work or authority.
+Pure attribution (who wrote a row) is listed separately, because the design
+treats it differently (§2 below, *Attribution*).
+
+### 1.1 Keys
+
+Fourteen tables use a name as their key or as their lookup index. None of them
+is keyed by an immutable id.
+
+| Table | Key | Where | Note |
+|---|---|---|---|
+| `agents` | `label` PK, case-sensitive | `ua-tools/src/families/core_schema.rs:57` | The `agents_label_nocase` index `organization.md` lists under `organization.v1` is not in the tree: two rows may spell one label in different letter cases (`agent_label_ambiguous`, `governance/lifecycle.rs:980`, `delegation.rs:548`). |
+| `agent_lifecycle` | `agent` PK `NOCASE` | `governance/mod.rs:65` | Follows the label; outlives `agents` rows only until `agent_forget`. |
+| `session_profiles` | `(identity, session_key)` | `ua-tools/src/sessions.rs:21` | A label, not an id. |
+| `nodes` | `node` PK, case-sensitive | `families/nodes.rs:76` | One hub namespace: another organization's name is refused `node_owned_elsewhere` (`nodes.rs:991`, `dispatch/tools.rs:581`), which reveals that it exists. |
+| `node_claim_ops` | `(node, op_id)` | `node_queue/mod.rs:115` | Led by a node name. |
+| `node_acceptance` | `node` PK | `node_queue/acceptance.rs:59` | |
+| `harness_config_report_window` | `node` PK | `harness_config/mod.rs:139` | `organization.md` plans `(org_id, node)`; still a name. |
+| `org_role_grants` | `(org_id, label)` `NOCASE` | `ua-org/src/schema.rs:56` | A re-created label inherits the grant (`#2794`). |
+| `org_seats` | `(org_id, label)` `NOCASE` | `ua-org/src/schema.rs:66` | Same. |
+| `org_service_identities` | `(org_id, label)` `NOCASE` | `ua-org/src/schema.rs:77` | Same. |
+| `zulip_fetch_cursors` | `(agent_label, channel, topic)`, **no `org_id`** | `families/zulip.rs:59` | Two organizations would share one cursor. |
+| `ui_sessions` | indexed by `label` | `families/tokens.rs:106`, `:117` | A human's session is a label; no `org_id`, no `user_id`. |
+| `passkeys`, `webauthn_states`, `login_links` | `label` | `families/tokens.rs:118`, `:126`, `:135` | A human's credentials are keyed by label. |
+
+There is no `users`, `org_memberships` or `org_bootstrap` table, and no tool
+creates an organization or changes `orgs.status`: no Rust source outside tests
+writes either. Humans exist only as `human_identities` in configuration.
+
+### 1.2 References that carry a credential, ownership, work or authority
+
+Forty-five columns in thirty-six tables hold a label where the contract
+requires an id.
+
+| Subsystem | Columns | Where |
+|---|---|---|
+| Credentials and sessions | `agent_tokens.agent_label`; `agent_sessions.agent`; `session_credentials.agent_label`, `.node`; `session_handoff_notes.agent`; `session_wake.node`; `session_wake_offers.node`; `oauth_codes.subject`, `oauth_grants.subject`, `oauth_tokens.subject` | `sessions.rs:32`, `core_schema.rs:73`, `node_queue/credentials.rs:66`, `continuity/mod.rs:87`, `wake.rs:133`, `wake.rs:110`, `tokens.rs:59`, `:72`, `:86` |
+| Nodes, leases and queues | `nodes.agent` (owner); `node_dispatch.node`, `.agent`; `node_claim_ops.identity`; `node_acceptance.agent`; `node_command.owner_agent`; `node_command_notice.owner_agent`; `dispatch_runs.agent_label`; `dispatch_receipts.agent_label`; `tasks.claimed_by`, `.current_run_agent`; `task_hold_members.cancelled_run_agent` | `nodes.rs:77`, `node_queue/mod.rs:77`, `:115`, `:140`, `:155`, `acceptance.rs:59`, `dispatch/mod.rs:46`, `:91`, `core_schema.rs:9`, `:34`, `governance/mod.rs:98` |
+| Delegation and approvals | `delegations.from_agent`, `.to_agent`; `approvals.requested_by`, `.resolved_by`; `deliverable_releases.requester`, `.approver` | `delegation.rs:34`, `approvals.rs:29`, `ua-deliverables/src/schema.rs:122` |
+| Messaging and ingress | `message_index.recipient`, `.sender`; `relay_messages.target`, `.requested_by`; `notify_outbox.agent`; `pending_notifications.agent`; `zulip_sends.agent_label`; `vault_ingest_ledger.agent` | `messaging.rs:45`, `relay/mod.rs:62`, `notify.rs:65`, `:82`, `zulip.rs:67`, `vault/mod.rs:53` |
+| Ownership | `routines.owner`; `workflow_runs.owner`; `plan_steps.owner`; `memory.author` (decides private-note visibility); `skill_assignments.target` (when `target_type` is an agent); `orgs.memory_consolidator_label` | `routines.rs:48`, `workflows/mod.rs:59`, `plans.rs:62`, `ua-memory/src/schema.rs:18`, `skill_registry.rs:105`, `ua-store/src/org.rs:52` |
+| Harness config | `harness_config_proposals.node`, `.agent`; `harness_config_drift.node` | `harness_config/mod.rs:106`, `:127` |
+
+### 1.3 Attribution
+
+Sixty-six columns record who did something, by label, and carry no authority:
+`agent_lifecycle.actor`, `.imposed_by`, `.owner`; `agent_tokens.issued_by`;
+`autonomous_cycles.created_by`; `autonomous_cycle_transitions.actor`;
+`autonomous_cycle_usage.actor`; `config_revisions.actor`;
+`deliverables.created_by`; `deliverable_releases.cancelled_by`;
+`dispatch_runs.actor`, `.cancelled_by`; `dispatch_receipts.reported_by`;
+`event_log.originator` (`ua-store/src/ledger.rs:116`); `goals.created_by`;
+`graph_canvas_scenes.created_by`, `.updated_by`;
+`graph_canvas_revisions.updated_by`, `.replaced_by`; `graph_nodes.asserted_by`;
+`graph_edges.asserted_by`; `harness_config_bundles.published_by`;
+`harness_config_proposals.resolved_by`; `login_links.created_by`;
+`managed_secrets.created_by`, `.updated_by`; `mcp_servers.registered_by`,
+`.reviewed_by`, `.revoked_by`; `memory.updated_by`; `memory_versions.actor`;
+`node_acceptance.started_by`, `.attested_by`; `node_dispatch.created_by`;
+`node_followups.created_by`; `nodes.retired_by`; `oauth_grants.approved_by`;
+`org_role_grants.added_by`; `plans.author`;
+`policy_authorizations.authorized_by`, `.consumed_by`, `.revoked_by`;
+`project_repo_bindings.bound_by`; `provider_accounts.created_by`,
+`.updated_by`; `session_credentials.issued_by`; `session_wake.granted_by`,
+`.declined_by`; `skill_assignments.assigned_by`;
+`skill_publish_staging.requested_by`; `skill_sources.added_by`, `.revoked_by`;
+`skill_versions.published_by`; `skill_version_yanks.yanked_by`;
+`task_checks.recorded_by`; `task_comments.author`;
+`task_dependencies.created_by`; `task_goal_links.linked_by`;
+`task_holds.created_by`, `.released_by`; `task_workflow.updated_by`;
+`tasks.parked_by`; `tool_calls.caller`; `work_proposals.proposer`;
+`work_proposal_items.decided_by`, `.approving_by`. The graph store already fences these for
+non-default organizations: a non-`system` `asserted_by` there is refused
+`principal_id_required` until `#2790` supplies ids (`ua-store/src/graph.rs:17`,
+`ua-graph/src/write.rs:244`).
+
+The inventory is reproducible: every `CREATE TABLE` in non-test source, every
+`TEXT` column named `label`, `agent`, `node`, `owner`, `author`, `actor`,
+`identity`, `subject`, `target`, `recipient`, `sender`, `requester`,
+`approver`, `claimed_by`, `from_agent`, `to_agent`, or ending in `_by`,
+`_agent`, `_label` or `_user`, then classified by hand. Hub tables
+(`provider_accounts.label`, `mcp_servers.name`, `dispatch_meta.key`) are
+hub-scoped by declaration (§3) and excluded.
+
+### 1.4 Query and code sites
+
+| Measure | Count | How |
+|---|---|---|
+| SQL predicates on a label-shaped column (`label`, `agent`, `agent_label`, `node`, `from_agent`, `to_agent`, `requested_by`, `resolved_by`, `claimed_by`, `owner`, `recipient`, `sender`, `identity`, `subject`, `target` compared with a bound value: `= ?`, `[NOT] IN (..)`, `= lower(..)`; an `UPDATE … SET` assignment is not a predicate) | **183** in 40 files | the label-key ratchet's `syn` scan of non-test `crates/*/src/**/*.rs` (slice I2, #180) |
+| `caller.label` uses | **204** in 58 files (`ua-tools` 182, `ua-memory` 11, `ua-server` 6, `ua-org` 5) | same |
+| `is_human(` calls | **45** | same; the authority guard (`ua-core/tests/authz_guard.rs`) already ratchets them |
+| `claimed_by` mentions | **103** | same |
+| Label-keyed configuration | **10**: `agent_tokens`, `human_identities`, `lifecycle_operators`, `revoked_agents`, `agent_scopes`, `profiles`, `agent_workspaces`, `oauth_identities`, `oauth_client_credentials`, `slack_identities` | `ua-core/src/config.rs:74`–`:320` |
+
+The predicate count per file, highest first: `harness_config/mod.rs` 17,
+`governance/lifecycle.rs` 15, `nodes.rs` 14, `agents.rs` 13, `wake.rs` 12,
+`delegation.rs` 12, `messaging.rs` 11, `node_queue/claim.rs` 9,
+`sessions_lifecycle.rs` 7, `provider_accounts.rs` 7 (hub table),
+`approvals.rs` 7, `skill_registry.rs` 5, `node_queue/mod.rs` 5,
+`node_queue/acceptance.rs` 5, `events.rs` 5, `capability.rs` 4, then 24 files
+with 1–3 each.
+
+**Correction (architecture read of this PR).** The first version of this
+section reported 194 predicates from a `grep -E`. That grep counted 12
+`UPDATE … SET <column> = ?` assignments, which write a label but filter on
+none (5 in `harness_config/mod.rs`, 2 in `plans.rs`, 1 each in
+`approvals.rs`, `dispatch/tools.rs`, `nodes.rs`, `relay/mod.rs` and
+`tasks/write.rs`), and missed the tree's one `IN (..)` filter,
+`node IN (SELECT …)` at `harness_config/mod.rs:1350`: 194 − 12 + 1 = 183. The
+counting rule is the one in `crates/ua-store/tests/label_key_guard.rs` and
+`docs/store.md` ("Label-key ratchet").
+
+### 1.5 The callers, by subsystem
+
+- **Auth, configuration, MCP, HTTP, CLI.** `Caller` carries `label` and
+  `org_id` and nothing else that identifies a principal
+  (`ua-core/src/identity.rs:44`, `:58`); `org_id` deserializes with
+  `#[serde(default = "default_org")]` (`:57`). The HTTP resolver turns a static
+  token, a managed token (`agent_tokens.agent_label`), a node session
+  credential, an OAuth grant (`subject`) and a UI session (`ui_sessions.label`)
+  into `AuthIdentity { label, org_id }` (`ua-server/src/auth.rs:46`, `:73`,
+  `:134`, `:193`, `:418`) and refuses a label another organization holds
+  (`held_outside_default`, `auth.rs:113`, `families/tokens.rs:204`). Humans are
+  `Config::is_human(label)` (`config.rs:1256`) at `login.rs:223`, `:327`,
+  `compat_api.rs:123`, `oauth/authorize.rs:195`, `:330`, `oauth/token.rs:186`,
+  and the CLI (`ua-cli/src/main.rs:159`, `:209`). MCP stdio builds
+  `Caller::local(label, Transport::Stdio)` (`ua-server/src/mcp.rs:41`) with no
+  second-organization check. Slack maps a workspace user to a label
+  (`config.rs:543`, `slack_api.rs:287`).
+- **The label namespace.** `label_org` (`agents.rs:258`), `require_label_free`
+  (`:308`), `touch_agent`'s auto-create (`:524`), the four label validators
+  (`agents.rs:438`, `delegation.rs:108`, `ua-org/src/registry.rs:561`,
+  `zulip.rs:241`), which disagree with each other and with §3 (below), and
+  the `agent_label_taken` refusals (`agents.rs:287`, `ua-cli/src/main.rs:173`,
+  `ua-server/src/slack_api.rs:287`).
+- **Messaging.** Recipient and sender lookups by label
+  (`messaging.rs:1103`, `:1264`), relay targets, notify outbox rows, Zulip
+  sends and the org-less Zulip cursor.
+- **Delegation.** The target is resolved by label, case-insensitively, inside
+  the delegator's organization (`delegation.rs:559`); the run fence matches
+  `tasks.claimed_by` by label (`delegation.rs:886`).
+- **Leases and queues.** Task claims (`tasks.claimed_by`, `policy.rs:747`,
+  `governance/claim_release.rs:155`), node claims (`node_queue/claim.rs`, 9
+  predicates), claim operations led by a node name, dispatch runs and
+  receipts by `agent_label`, the node owner check (`nodes.rs:198`), the
+  per-agent node cap (`nodes.rs:997`).
+- **Lifecycle.** Retire, unretire, forget and hub recovery act on a label
+  (`governance/lifecycle.rs:910`, `:1053`; `nodes.rs:1505`). `agent_forget`
+  deletes `agents`, `agent_lifecycle` and `session_profiles` and leaves grants,
+  seats, service identities, tokens, delegations, approvals and cursors keyed
+  by the freed label (§2, "Today"). There is no rename.
+- **Import and backup.** `ua-import` copies `agents`, `agent_tokens`,
+  `delegations`, `approvals` and `nodes` by label (`ua-import/src/map.rs:165`,
+  `:167`, `:205`, `:237`, `:238`; the node special case at `lib.rs:1198`).
+  `ua backup` and restore copy the file and carry no label logic
+  (`ua-store/src/backup.rs:1007`, `:1437`).
+- **Evidence.** Evidence queries match `tasks.claimed_by` by label
+  (`families/evidence.rs:382`); the ledger's `originator` is a label; the
+  evidence bundle in flight (#171) exports ledger rows with it.
+
+### 1.6 Suspension today
+
+`org_suspended` / `OrgSuspended` appears nowhere in Rust source. Suspension is
+**partly built under another name**: `orgs.status` has
+`CHECK (status IN ('active','suspended'))`, and a suspended organization's
+caller is refused `organization_suspended` at the registry entry
+(`require_caller_org`, `ua-tools/src/registry.rs:772`) and again at each tenant
+family's write gate (`agents.rs:164`, `node_queue/mod.rs:392`,
+`messaging.rs:175`, `relay/mod.rs:203`, `ua-memory/src/note.rs:603`). **Not
+built:** any tool or command that suspends or reactivates (only tests write
+`orgs.status`), the owner and auditor read-only exception (§4: today a
+suspended organization refuses everything), a ledger event for a suspension,
+and any effect on `'default'` (the registry check skips it,
+`registry.rs:773`).
+
+## 2. Target model
+
+### Ids
+
+| Kind | Column | Minted |
+|---|---|---|
+| Agent | `agents.agent_id` | by the hub, in the inserting transaction |
+| Node | `nodes.node_id` | same |
+| Person | `users.id` | same; global across organizations |
+
+All three are lowercase hyphenated UUIDv7 text (36 characters), from the
+workspace's `uuid` dependency (`Cargo.toml:34`, `v7` feature already on).
+`ua-core` gains opaque newtypes `AgentId`, `NodeId`, `UserId` and an enum
+`PrincipalKind { Agent, Node, User, System }`. A newtype validates only the
+shape; nothing parses an id for an organization, a type or a time (§8). An id
+column is `NOT NULL` once its family is contracted, unique hub-wide, and
+guarded by an immutability trigger (`<table>_<col>_immutable`, the
+`org_immutable` pattern). A deleted row's id is never reissued: UUIDv7 does not
+repeat, and `principal_names` keeps it.
+
+`Caller` gains `principal_id: Option<String>` (the agent's or node's id) and,
+with `#2791`, `user_id: Option<String>`. The adapter sets both from the
+verified credential, like `org_id`; a tool never reads either from arguments.
+
+### Uniqueness
+
+Every tenant-scoped name is unique on `(org_id, resource_type, lower(name))`.
+SQLite has no cross-table key, so each resource type is its own table and its
+own index:
+
+| Resource | Unique index after contract |
+|---|---|
+| Agent | `agents (org_id, label COLLATE NOCASE)` |
+| Node | `nodes (org_id, node COLLATE NOCASE)` |
+| Person | `org_memberships (org_id, name COLLATE NOCASE)` |
+| Team | `teams (org_id, slug)` |
+
+`users` carries no name at all (open question 3). An agent label and a person
+name never collide, because they are different resource types in different
+tables (§3, §10 row 13).
+
+**Charset.** A new agent label or person name is `[A-Za-z][A-Za-z0-9_-]{0,63}`
+(§3), checked by one function, `ua_core::names::clean_name`, replacing the four
+validators of §1.5. Today `agents.rs:438` and `delegation.rs:108` also accept
+`.`, `:` and `@`, a leading digit and up to 128 characters, so legacy rows may
+not conform (open question 1). Node names keep their own ASCII rule
+(`nodes.rs:157`, `[A-Za-z0-9._-]{1,128}` starting alphanumeric), compared
+case-insensitively (open question 2).
+
+### The name timeline
+
+```sql
+CREATE TABLE principal_names (
+    seq      INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id   TEXT NOT NULL,
+    kind     TEXT NOT NULL CHECK (kind IN ('agent','node','user')),
+    id       TEXT NOT NULL,
+    label    TEXT NOT NULL COLLATE NOCASE,
+    from_at  TEXT,            -- NULL: held before the migration, start unknown
+    to_at    TEXT             -- NULL: still held
+);
+CREATE INDEX principal_names_by_id    ON principal_names (org_id, kind, id);
+CREATE INDEX principal_names_by_label ON principal_names (org_id, kind, label, from_at);
+-- at most one open interval per name and per principal
+CREATE UNIQUE INDEX principal_names_open_label
+    ON principal_names (org_id, kind, label) WHERE to_at IS NULL;
+CREATE UNIQUE INDEX principal_names_open_id
+    ON principal_names (org_id, kind, id) WHERE to_at IS NULL;
+```
+
+Rows are appended and closed, never rewritten (an update trigger refuses any
+change but setting `to_at` once; a delete trigger refuses deletes). A create
+opens an interval, a rename closes one and opens another, a forget closes one,
+a retirement changes nothing (§2, §9). This is the projection §9 names; it is
+how a pre-migration label in the ledger or in an attribution column resolves
+to the principal that held it at that row's time, or to `unknown`.
+
+### Resolution
+
+One function, `ua_tools::identity::resolve(conn, org_id, kind, name)`, returns
+`Option<Id>`: exact case-insensitive match on the org-local index, inside the
+caller's verified organization only. There is no hub-wide lookup. Every tool
+that takes a principal by name resolves it once, at the start, and from then
+on works by id. A tool that already takes a name keeps taking it (§9 step 3,
+"keep the name as an accepted lookup key"); a principal-targeting tool also
+accepts `agent_id` or `node_id`, and its answer carries the id beside the
+name.
+
+### Bindings
+
+| Thing | Binds to |
+|---|---|
+| Managed agent token | `agent_tokens.agent_id` |
+| Node session credential | `session_credentials.agent_id`, `.node_id` |
+| OAuth grant | `oauth_grants.subject_id` (an agent; OAuth never acts as a human) |
+| UI session, login link, passkey | `user_id` + `org_id` (`#2791`) |
+| Static configuration token | the `'default'` agent row its label names (hub configuration, §6) |
+| Work (claims, node items, runs, delegations) | the claimant's or target's id |
+| Ownership (nodes, routines, workflows, plan steps, private memory) | the owner's id |
+| Approvals | `requested_by_kind` + `_id`, `resolved_by_kind` + `_id` |
+| Grants, seats, service identities | `(org_id, principal_kind, principal_id)` |
+| Ledger events | `actor: {org_id, kind, id}` in the payload (open question 5) |
+
+**Attribution.** The sixty-six attribution columns of §1.3 are not given id
+columns in gate 1. They stay the name recorded at the time, never a lookup
+key, and resolve through `principal_names` at the row's own timestamp. A source
+ratchet (slice I2) keeps any of them from becoming a key (open question 4).
+
+### Refusals
+
+| Situation | Answer |
+|---|---|
+| A name or id in another organization, or nowhere | `not_found`, same text, same fields (§7) |
+| A create whose name the caller's own organization holds | `name_taken` (reveals only the caller's own organization) |
+| A create whose name another organization holds | succeeds: there is no such state under org-local names (§3) |
+| A configuration-reserved label in a non-default organization | `label_reserved` (reveals hub configuration, never another organization's rows) |
+| A name outside the charset | `invalid_label` |
+| Hub recovery naming a label instead of `(org_id, id)` | `ambiguous_target` (§10 row 17) |
+| A caller with no organization | `caller_without_org` (§7) |
+| An unknown or suspended organization | `unknown_organization`, `organization_suspended` (open question 6) |
+| A credential whose organization disagrees with its subject's | refused as unauthenticated, as today (`auth.rs`) |
+
+No refusal carries another organization's id, name, slug, count or status.
+
+### People and sessions (`#2791`)
+
+- `users (id, display_name, status, bootstrap, created_at)`: global, no name.
+- `org_memberships (org_id, user_id, name, role, profile, added_by, added_at)`,
+  `PRIMARY KEY (org_id, user_id)`, `UNIQUE (org_id, name COLLATE NOCASE)`, the
+  `role` `CHECK` holding the contract's five values (open question 7).
+- `org_bootstrap (label, user_id, synced_at)`: the once-only tombstone.
+- `ui_sessions`, `login_links`, `passkeys` gain `user_id`, and the session
+  rows `org_id`. A login chooses one membership; every request re-validates
+  that membership; switching organization issues a new session id and CSRF
+  token; a removed membership's sessions stop resolving on the next request.
+- A hub owner is a `users.id` with `bootstrap = 1` that configuration names; a
+  legacy label in `human_identities` resolves to its bootstrap row once.
+- `Config::is_human` is replaced by `ua-org::authz` reading memberships (*Who
+  is a human*); authority never comes from a profile, a label or a request
+  body.
+
+**Enrolment stays closed.** No slice here opens `#2800`. `org_create` (when it
+lands in M3) refuses `enrollment_closed` on any store without the rehearsal
+marker; agent-token issue, node registration and connector enrolment for a
+non-default organization refuse the same way. Every two-organization proof
+runs on a test home or a rehearsal store (§5).
+
+### Credential lifetimes
+
+| Credential | Today | Gate 1 |
+|---|---|---|
+| Managed agent token | no expiry unless the issuer sets one (`sessions.rs:37`) | new tokens default to 90 days, at most 365; existing tokens untouched and counted by `system_doctor` (open question 8) |
+| Static configuration token | no expiry; hub configuration | unchanged; `'default'` only |
+| Node session credential | idle and absolute expiry (`credentials.rs:78`) | unchanged; bound to the item's organization and the node and agent ids |
+| OAuth access / refresh | 3600 s / 30 days (`config.rs:817`) | unchanged; the grant carries `org_id` and `subject_id`, checked on every use |
+| UI session | 12 h, clamped 1 h–30 days (`config.rs:821`, `login.rs:276`) | unchanged length; bound to `(user_id, org_id)`, re-validated each request |
+| Login link / passkey ceremony | 600 s / 300 s (`config.rs:822`, `login.rs:56`) | unchanged; a link names `(user_id, org_id)` |
+
+**Revocation.** Removing a membership revokes that organization's UI sessions
+and login links for the user. Suspending a user (hub owner only) revokes all of
+the user's sessions. Suspending an organization deletes nothing: its
+credentials are refused on use, except owner and auditor reads (§4). Forgetting
+an agent revokes its tokens, OAuth sign-ins and session credentials by id
+(today's code does it by label). Each revocation is a ledger event naming ids.
+
+### Platform recovery
+
+The two hub-owner writes of §6 only: retire-and-forget by `(org_id, id)` with
+`any_org`, and the owner grant to an existing membership by `(org_id,
+user_id)`, with the cooling-off proposal or `ua org recover-owner` on the hub
+host when the hub has a sole owner (§5). `ua org adopt-owner` resolves a
+bootstrap conflict. Each records actor id, target id, safeguard, delay and
+reason. None takes a label.
+
+## 3. Slices
+
+`I` slices implement `#2790`, `M` slices `#2791`. **[schema]** marks a slice
+that adds a schema part or a standalone procedure.
+
+**Serialization.** Two schema-adding branches are never open at once: each
+appends to `crates/ua-tools/tests/fixtures/schema_part_names.txt`, and each
+must be rehearsed on top of the one before it. **#171 is in flight and adds
+six schema parts** (`evidence_bundle_snapshot.v1`, `.v2.insert_guards`,
+`.v3.no_rowid_update`; `evidence_key_store.v3.no_replace`,
+`.v4.no_rowid_replace`, `.v5.no_rowid_update`), so no **[schema]** slice opens
+before #171 merges or closes. The other open PRs (#175, #66) add none. The
+non-schema slices I1–I3 may open now.
+
+Every **[schema]** slice: is rehearsed on a populated legacy copy before it
+lands (section 5); takes a pre-phase backup at deploy; has no down-migration
+(rollback is a restore of that backup and the previous build, which the
+unknown-part fence forces); and lands its writers' dual-write in the same PR as
+its columns, so no build ever knows a part without writing it.
+
+### Phase A: groundwork (no schema)
+
+**I1. Names and ids.** `ua-core/src/names.rs`: `clean_name` (§3 charset),
+`legacy_name_ok` (accepts a stored legacy label for lookup only), the id
+newtypes and `PrincipalKind`. Replaces the validators at `agents.rs:438`,
+`delegation.rs:108`, `ua-org/src/registry.rs:561`, `zulip.rs:241`. New names
+outside the charset are refused `invalid_label`; stored ones still resolve.
+Tests: `ua-core` unit tests (charset, case, non-ASCII refusal, 64-byte bound);
+`agents_tenant.rs` and `delegation_tenant.rs` gain one refusal case each.
+Rollback: revert.
+
+**I2. Label-key ratchet** (built in #180). `crates/ua-store/tests/label_key_guard.rs`,
+in `ua-store` and counted **per file**, a finer ratchet than per crate: three
+categories, each of which may only go down, checked against
+`label_key_guard/baseline.txt`. At `347f8e0` they are 183 label predicates in
+40 files (§1.4), 19 attribution-column predicates in 15 files (§1.3: those
+columns must never become lookup keys), and 18 `caller.label` values written
+straight into a `params!` / `named_params!` list in 9 files. The counting rule,
+with its predicate shapes and the exclusion of `SET` assignments, lives in the
+guard's doc comment. Its known limits are stated there: a `caller.label`
+hoisted through a `let` before the bind list, a column name supplied by a
+`format!` argument, and SQL split across `concat!` pieces are not seen, so
+the `let` dodge is a speed bump, not a guarantee; the raw-SQL ratchet bounds
+where new SQL may appear at all. The architecture read sets three conditions
+on the guard, reviewed on #180: the counting rule in the doc comment, a
+vacuity check (non-empty file list, the known-hot files found, each with a
+count of at least 1 where the baseline says so), and the `let` limit kept
+documented. Tests: the guard itself. Rollback: revert.
+
+**I3. Preflight and rehearsal tooling.** Hub-host commands in
+`ua-cli/src/ops/org.rs` (operations, like `ua backup`; they run no tool code):
+
+- `ua org identity-preflight --db <path>`: read-only; reports case-collision
+  row pairs in `agents.label` and `nodes.node`, non-conforming names, dangling
+  references per table and column of §1.2, and pre-migration forget-and-reuse
+  candidates (a `forgotten` lifecycle event followed by a later row under the
+  same label). Prints names to the terminal only; `--counts` prints counts
+  only.
+- `ua org rehearsal-create --from <backup> --to <dir>`: restores a backup
+  into a fresh home and sets the marker (`ledger_meta` key `rehearsal = 1`,
+  open question 13); refuses when the target is a store `ua serve` would serve
+  (serve lock, `ua-store/src/lock.rs`, and the configured database path).
+- `ua serve` refuses a store carrying the marker.
+- `ua org rehearsal-check --db <dir> [--matrix]`: the gate-4 assertions of
+  section 5, extended by each later slice.
+
+Plus `crates/ua-tools/tests/common/legacy_identity.rs`, a populated legacy
+store builder (every §1.1/§1.2 table, case variants, a dangling reference, a
+pre-migration forget-and-reuse, a non-conforming label), built by applying the
+parts registered before the slice under test, as `code_tenant.rs:159` does.
+Tests: `crates/ua-cli/tests/org_rehearsal.rs` (marker refusals both ways,
+preflight counts on the fixture). Rollback: revert.
+
+### Phase B: expand and backfill
+
+**I4. [schema] Principal ids.** *Condition (architecture read):* before I4
+opens, it is rehearsed against I3's legacy fixture, whose case-variant pair
+must make the collision refusal fire on that data, not only on a hand-built
+row. Static part `identity.v1.store` (`ua-store`:
+`principal_names` and its append-only triggers, since the ledger readers there
+resolve through it) and procedure part `identity.v1.principals` (`ua-tools`):
+`agents.agent_id`, `nodes.node_id` (nullable), unique indexes on each, the
+immutability triggers, and the org-local indexes `agents (org_id, label COLLATE NOCASE)` and
+`nodes (org_id, node COLLATE NOCASE)` beside the existing hub-wide keys. The
+procedure refuses, naming the row pair (`org_id` and rowid), while a case
+collision exists. Dual-write: `touch_agent` (`agents.rs:524`), node
+registration (`nodes.rs:960`–`1000`) and every other insert mint the id and
+open an interval; agent and node forget close it. Tests:
+`crates/ua-tools/tests/identity_principals.rs` (upgrade from the legacy
+fixture, idempotent re-open, new rows carry ids, collision refusal, triggers
+refuse id updates and timeline rewrites). Rollback: restore + previous build.
+
+**I5. [schema] Reference ids**, one part per family (`Parts per table
+family`), one PR each, serialized: I5a `identity.v1.tools.credentials`
+(`agent_tokens.agent_id`, `agent_sessions.agent_id`,
+`session_credentials.agent_id`/`node_id`, `session_handoff_notes.agent_id`,
+`session_wake.node_id`, `session_wake_offers.node_id`,
+`agent_lifecycle.agent_id`, `session_profiles.principal_kind`/`principal_id`,
+`oauth_*.subject_id`, and `oauth_grants.org_id` with its tenant triggers,
+since `oauth_grants` is on `GRANT_MISSING_ORG_ID` today,
+`org_classification.rs:336`); I5b `identity.v1.tools.work` (`nodes.agent_id`,
+`node_dispatch.node_id`/`agent_id`, `node_claim_ops.node_id`,
+`node_acceptance.node_id`, `node_command` and `node_command_notice`
+`owner_agent_id`, `dispatch_runs.agent_id`, `dispatch_receipts.agent_id`,
+`tasks.claimed_by_id` and `.current_run_agent_id`,
+`task_hold_members.cancelled_run_agent_id`,
+`delegations.from_agent_id`/`to_agent_id`, approvals' kind and id pairs,
+`harness_config_*` ids, the three owner columns, `memory.author_id`,
+`skill_assignments.target_id`, `deliverable_releases` requester and approver
+ids, `orgs.memory_consolidator_id`); I5c `identity.v1.tools.messaging`
+(`message_index`, `relay_messages`,
+`notify_outbox`, `pending_notifications`, `zulip_sends`,
+`vault_ingest_ledger`, and `zulip_fetch_cursors.org_id` with its tenant
+triggers); I5d `identity.v1.org.registry` (`org_role_grants`, `org_seats`,
+`org_service_identities`: `principal_kind`, `principal_id`; shared with
+`#2794`, open question 11). Each adds nullable columns, same-organization
+`*_id_org_parent` triggers against the principal tables, and dual-write in
+every writer of its family. A column on a table another crate owns is that
+crate's part, in the same PR (`memory.author_id` in `ua-memory`,
+`deliverable_releases` in `ua-deliverables`, `orgs` in `ua-store`). Tests: one
+upgrade-and-dual-write test per family in its existing `*_tenant.rs`.
+Rollback: restore + previous build.
+
+**I6. [schema] Backfill.** Standalone procedure `identity.v1.backfill`: mints
+an id for every principal row without one; opens a `principal_names` interval
+per principal (`from_at` = `agents.created_at` / `nodes.registered_at`, else
+the migration instant; `NULL` where preflight found a forget-and-reuse);
+fills every I5 column whose id is `NULL` by resolving its label in **the row's
+own organization**; counts what it cannot resolve in
+`identity_backfill_unresolved (table_name, column_name, count)`, which
+`system_doctor` reports (a schema part cannot append to the ledger,
+*Converting a table family* rule 11). No row's `org_id` changes. Only `NULL`
+ids are written, so it is crash-safe and re-runnable. Tests:
+`identity_principals.rs` (backfill of the legacy fixture: every principal has
+an id, dangling references counted, the forget-and-reuse label reads
+`unknown`, org columns unchanged per table). Rollback: restore + previous
+build.
+
+### Phase C: switch reads (no schema)
+
+Each slice moves one subsystem's reads from label to id, keeps the name as a
+lookup key, lowers the I2 ratchet and adds a **rename-by-SQL** test: rename the
+principal's label directly in the database and prove the binding still holds.
+(Same-label-in-two-organizations tests cannot exist yet, because `agents.label`
+and `nodes.node` are still hub-wide primary keys.) Rollback for each: revert;
+the schema is unchanged and dual-write continues.
+
+- **I7a. Credentials and sessions.** The resolver sets `Caller.principal_id`
+  from `agent_tokens.agent_id`, `session_credentials`, `oauth_grants.subject_id`
+  and, for a static token, the `'default'` row (`auth.rs:73`–`:190`, `:418`;
+  `tokens.rs:204`, `:439`, `:486`; `sessions.rs:74`, `:147`). Tests:
+  `org_tokens.rs`, `agents_tenant.rs`, `node_session.rs`.
+- **I7b. Lifecycle.** Retire, unretire and forget act on the id
+  (`governance/lifecycle.rs`, `nodes.rs:1505`); forget closes the interval and
+  revokes by id. Tests: `agents_tenant.rs`, `nodes_tenant.rs`; §10 row 8 in
+  `identity_two_org.rs`.
+- **I7c. Work.** Claims, node queue and dispatch, delegation targets
+  (`delegation.rs:559`), approvals (requester never approves, by id).
+  Tests: `tasks_tenant.rs`, `nodes_tenant.rs`, `delegation_tenant.rs`,
+  `approvals_tenant.rs`.
+- **I7d. Messaging, Zulip, registry.** Tests: `messaging_tenant.rs`,
+  `notify_tenant.rs`, `ua-org` registry tests.
+- **I7e. Attribution and the ledger.** New events carry `actor: {org_id,
+  kind, id}`; readers resolve legacy labels through `principal_names` at the
+  event's `at`; the graph's `principal_id_required` fence takes ids. Tests:
+  `crates/ua-store/tests/principal_names.rs`, `graph_tenant.rs`.
+
+### Phase D: contract and the namespace switch
+
+**I8. [schema] Key rebuilds**, standalone procedures on the harness-config
+rebuild contract (row count, rowids, `foreign_key_check` per table, trigger and
+view sets), one family per PR, serialized: I8a `identity.v2.agents.rebuild`
+(`agents` keyed by `agent_id` with `UNIQUE (org_id, label COLLATE NOCASE)`;
+`agent_lifecycle` by `(org_id, agent_id)`; `session_profiles` by `(org_id,
+principal_id, session_key)`), I8b `identity.v2.nodes.rebuild` (`nodes` by `node_id` with
+`UNIQUE (org_id, node COLLATE NOCASE)`; `node_claim_ops`, `node_acceptance`,
+`harness_config_report_window` by `node_id`), I8c
+`identity.v2.zulip.rebuild` (`zulip_fetch_cursors (org_id, agent_id, channel,
+topic)`), I8d `identity.v2.org.registry.rebuild` (`(org_id, principal_kind,
+principal_id)`). After a rebuild, a `BEFORE INSERT` trigger requires the id
+on new rows of the family; a legacy row the backfill could not resolve keeps
+`NULL`, is revoked if it is a credential, and stays counted. The label columns
+stay as the recorded name. Tests: upgrade,
+interrupted-rebuild and parity tests in each family's `*_tenant.rs`. Rollback:
+restore + previous build; this phase is irreversible otherwise.
+
+**I9. Org-local names.** Remove the hub-wide refusals (`label_org` and
+`require_label_free`'s cross-organization branch, `agents.rs:258`–`:330`;
+`node_owned_elsewhere` across organizations, `nodes.rs:991`,
+`dispatch/tools.rs:581`; `ua-cli/src/main.rs:173`; `slack_api.rs:287`).
+Configuration-reserved labels stay `'default'`'s (`label_reserved`). Hub
+recovery takes `(org_id, id)` and refuses a label (`ambiguous_target`). Invert
+the compatibility tests `agents_tenant.rs:598` and `nodes_tenant.rs:1017`.
+Tests: `crates/ua-tools/tests/identity_two_org.rs` (section 4).
+Rollback: revert (the keys already permit both behaviours).
+
+**I10. Rename.** `coordination_manage` actions `agent_rename` and
+`node_rename` (open question 10): update one name column, close and open
+`principal_names` intervals in the same transaction, ledger event with ids.
+`org_admin` of the row's organization (transitional `Operator` until M2).
+Tests: `identity_two_org.rs` rows 11 and 18. Rollback: revert.
+
+**I11. No organization-free caller.** Remove the serde default
+(`identity.rs:57`), refuse `caller_without_org`, refuse MCP stdio and local
+`ua` tool calls while a non-default organization is active unless they
+authenticate (§7, §10 row 19). Hub-host recovery commands stay exempt. Tests:
+`ua-core` unit tests, `crates/ua-server/tests/auth_multi_org.rs`. Rollback:
+revert.
+
+**I12. Gate 4.** The full rehearsal of section 5 on a populated copy of the
+real store at the exact head, and the completion evidence. No code beyond
+`rehearsal-check`. **Run by the architecture owner, not by this lane**, as is
+gate 3 (`#2792`, whose acceptance holds the `factory_scenario`
+parameterization); this lane delivers the tooling (I3) and the slices it
+checks.
+
+### Membership (`#2791`)
+
+**M1. [schema] People.** `organization.v2.people` (`ua-org`): `users`,
+`org_memberships`, `org_bootstrap`; `organization.v1.tools.ui_sessions` giving
+`ui_sessions` its `org_id` (on `GRANT_MISSING_ORG_ID` today); `user_id` on `ui_sessions`, `login_links`,
+`passkeys`, `webauthn_states`. After I6. Tests:
+`crates/ua-org/tests/people.rs` (upgrade, keys, two names in two
+organizations for one user). Rollback: restore + previous build.
+
+**M2. Bootstrap and verified humans** (no schema). The once-only bootstrap
+with tombstone; hub owner by id; `authz` reads memberships instead of
+`Config::is_human` (the 45 sites, ratcheted to zero outside `ua-org`); login
+chooses a membership, every request re-validates it, switching rotates the
+session id and CSRF token. Tests: `login.rs`, `ui.rs`,
+`crates/ua-org/tests/humans.rs` (same-label negatives: a person `builder-1` in B never authenticates as A's
+agent or person `builder-1`). Rollback: revert.
+
+**M3. Membership administration** (no schema). Add, remove, rename and
+role-set a membership; two-person rules (*Credentials for people*); the last
+owner; user suspension by a hub owner; removal revokes. `org_create` exists
+and refuses `enrollment_closed` outside a rehearsal store. Tests:
+`crates/ua-org/tests/memberships.rs` (switching, removal mid-session, last
+owner, enrolment closed). Rollback: revert.
+
+**M4. [schema] Flat teams.** `organization.v3.teams`: `teams` and
+`team_members (org_id, team_id, principal_kind, principal_id, role IN
+('lead','member'))`; no reporting lines, no specs. Tests:
+`crates/ua-org/tests/teams.rs`. Rollback: restore + previous build.
+
+**M5. [schema] Approval grants.** `organization.v4.approvals`:
+`required_authority`, `team_id`, `two_person` recorded at creation and never
+lowered; eligibility computed by `authz`; a human holding memberships in A and
+B cannot satisfy A's approval from B. Tests: `approvals_tenant.rs`, §10 row 7.
+Rollback: restore + previous build.
+
+**M6. [schema] Connector enrolment.** `org_connectors (org_id, kind,
+external_id, enrolled_by, enrolled_at, revoked_at)`, unique on `(kind,
+external_id)` because one Slack workspace, Zulip realm or GitHub installation
+maps to one organization. Enrolment is hub-owner only while `#2800` is closed;
+an unmapped workspace is refused (§7). Tests: `slack.rs`,
+`github_webhook.rs`. Rollback: restore + previous build.
+
+**M7. Suspension** (no schema). `org_suspend` and `org_reactivate`, hub
+scope, hub owner; `'default'` cannot be suspended (open question 12); the
+owner and auditor read-only exception in `require_caller_org`; scheduled jobs
+skip a suspended organization; ledger events with ids. Tests:
+`crates/ua-tools/tests/org_suspension.rs`, §10 row 10. Rollback: revert.
+
+**M8. [schema] Platform recovery.** `org_recovery_proposals` for the
+cooling-off grant; `ua org recover-owner` and `ua org adopt-owner` on the hub
+host. Tests: `crates/ua-org/tests/recovery.rs` (sole owner cool-off and
+cancel, host confirmation, no grant to a non-member, label refused). Rollback:
+restore + previous build.
+
+### Order
+
+```
+I1 ─ I2 ─ I3                         (now; no schema)
+        └─ I4 ─ I5a ─ I5b ─ I5c ─ I5d ─ I6 ─ M1      (schema, serialized, after #171)
+                                         └─ I7a…I7e, M2, M3   (no schema)
+                                               └─ I8a ─ I8b ─ I8c ─ I8d   (schema)
+                                                     └─ I9 ─ I10 ─ I11
+           M4 ─ M5 ─ M6 ─ M8 (schema, serialized, after I8d)   M7 (any time after M2)
+                                                     └─ I12 (gate 4)
+```
+
+## 4. Two-organization negative matrix
+
+A and B are organizations on a test home or a rehearsal store; never a serving
+store. "Built" means a test in the tree asserts it today; "partial" names what
+is missing; **not-built** rows do not pass and are not claimed to. The gate
+test file is `crates/ua-tools/tests/identity_two_org.rs` unless named.
+
+| §10 | Check | Today | Delivered by |
+|---|---|---|---|
+| 1 | `agent-1` in A, then in B | **not-built**: refused `agent_label_taken` (asserted as compatibility, `agents_tenant.rs:598`) | I8a, I9 |
+| 2 | `node-1` in A, then in B | **not-built**: refused `node_owned_elsewhere` (`nodes.rs:991`) | I8b, I9 |
+| 3 | Heartbeat / `session_start` as `agent-1` from B | partial: isolation built for distinct labels (`agents_tenant.rs`); same label impossible | I9 |
+| 4 | List agents, nodes, tasks, memory as A | partial: built for distinct labels (`agents_tenant`, `nodes_tenant`, `tasks_tenant`, `memory_tenant`); a default-organization hub reader still sees `other_org_*` counts (`nodes.rs:815`), which §4 allows only at hub-owner scope. **Stays `partial` until I9 and M2 land** and the test that closes this leak exists (architecture read) | I9, M2 |
+| 5 | Read B's id as A | partial: `not_found` parity built for hub ids (`same_as_missing` in `agents_tenant.rs:165`, `nodes_tenant.rs:141`, `delegation_tenant.rs:238`); no `agent_id` / `node_id` exists | I4, I7a |
+| 6 | Secret, skill, project, team, office with B's name in A | partial: secret, skill and project built (`managed_secrets_tenant`, `skill_tenant`, `project_bindings_tenant`); **team not-built**; **office not-built** (the registry admits only `'default'`) | M4, M3 |
+| 7 | Approve A's request from B as one human with both memberships | **not-built**: no memberships | M5 |
+| 8 | Forget `agent-1` in A, re-register | **not-built**: grants, seats, tokens, delegations and approvals keyed by the label carry over (`lifecycle.rs:1053`) | I7b–I7d |
+| 9 | `enforce_auth` off while B active | built (`auth_multi_org.rs:99`, `:271`) | — |
+| 10 | Suspend B, act as B and A | partial: refusal built as `organization_suspended` (`agents_tenant.rs:930`, `nodes_tenant.rs:772`); **owner/auditor reads and the suspend action not-built** | M7 |
+| 11 | Rename `agent-1` in A | **not-built**: no rename | I10 |
+| 12 | Restore the pre-migration backup | partial: backup and restore exist (`backup.rs:1007`, `:1437`); the drill is **not-built** | I3, I12 |
+| 13 | Person `builder-1` in B; agent and person `builder-1` in A | **not-built**: no `users` | M1, M2 |
+| 14 | Delegate to `agent-1` registered only in B | built for distinct labels (`delegation_tenant.rs`, owner decision (c)); same-label case after I9 | I9 (re-run) |
+| 15 | A's agent token acting as `agent-1` in B | partial: a token whose organization is not its agent's is refused (`org_tokens.rs:110`); same label impossible | I7a, I9 |
+| 16 | GitHub webhook to B's path with A's secret | built (`github_webhook.rs:107`, `github/org_automation_tests.rs:1055`) | — |
+| 17 | Hub recovery by label, then by id | **not-built**: recovery takes a label (`agents_tenant.rs:598`, `nodes_tenant.rs:1017`) | I9 |
+| 18 | Rename then reuse; ledger attribution | **not-built** | I7e, I10 |
+| 19 | MCP stdio / local `ua` tool call while B active | **not-built**: `Caller::local` has no second-organization check (`mcp.rs:41`) | I11 |
+| 20 | Unreadable policy, call in B and `'default'` | partial: `policy_unavailable` built and tested for `'default'` (`policy.rs` tests); no two-organization test | I11 (test only) |
+| 21 | Missing policy file, call in B and `'default'` | **not-built**: no organization-aware missing-file refusal in the registry gate | I11 |
+| 22 | Rename person `builder-1`, reuse the name | **not-built** | M3, I7e |
+| 23 | Update `org_id` in SQL | built for `org_id` (`*_org_immutable` triggers; `code_tenant.rs`, `agents_tenant.rs`); id columns' triggers come with I4 and I5 | I4, I5 |
+
+Beyond §10, each slice adds the same-label negatives its card names: a node
+refusal never states that the name exists elsewhere (§10 rows 2 and 5 with the
+same name in both organizations); a person name in B never resolves for A's
+agent; a removed membership's session is refused on its next request with the
+same answer as a missing session.
+
+## 5. Gate 4: migration rehearsal and rollback fence
+
+`#2790` is complete only when this has passed at the exact head that lands
+(§9, "Rehearsal is the gate"). A lighter run (steps 2–6) precedes every
+**[schema]** slice; the full run (all steps) is I12.
+
+1. **Freeze.** On the hub host, `ua backup <path>` of the serving store. Record
+   the build `B0` it runs, the migration-manifest fingerprint and the ledger
+   head. This backup is the pre-phase backup for the deploy.
+2. **Copy.** `ua org rehearsal-create --from <backup> --to <dir>`. The marker
+   makes the copy unservable; the command refuses a served target.
+3. **Preflight.** `ua org identity-preflight --db <dir>`. A collision,
+   non-conforming name or ambiguity is resolved by the operator on the source
+   store and the run restarts at step 1. Nothing is auto-repaired.
+4. **Migrate.** The candidate build at head `H` runs
+   `ua org rehearsal-check --db <dir>`, which applies the pending parts and
+   asserts: every principal has an id; an id column is `NULL` only where
+   `identity_backfill_unresolved` counts it; every principal has one open
+   `principal_names` interval; per-table row counts and per-table `org_id`
+   distributions are unchanged; rebuilt tables keep their rowids and their
+   trigger and view sets, and pass `PRAGMA foreign_key_check`; `quick_check`
+   passes; the ledger verifies end to end. It records each part's duration.
+5. **Fence.** `B0` is started against the migrated copy and must refuse it:
+   the unknown-part fence (`ua-store/src/schema.rs:208`) refuses a database
+   recording parts `B0` does not know, and `ua serve` refuses it even with
+   `--allow-newer-schema`. If a slice changes the ledger hash form, the
+   `hash_v` fence (`ua-store/src/ledger.rs:43`–`:101`) must also refuse `B0`'s
+   appends.
+6. **Restore drill.** The step-1 backup is restored into a fresh home and `B0`
+   starts on it: `ua doctor` passes and the ledger verifies (§10 row 12).
+7. **Matrix.** `rehearsal-check --matrix` adds organization B (permitted only
+   on a marked store) and runs, through `Registry::call`, every §10 row built
+   at `H`, on top of the populated data. A row not built at `H` is reported
+   `not-built`, never `pass`.
+8. **Evidence.** A counts-only report (no names, labels, paths or row
+   contents) naming `H`, `B0`, every part's name and checksum, durations,
+   counts and each check's result, attached to the hub card as evidence, so
+   it can be read after the fact rather than only in a terminal transcript
+   (architecture read, condition 2). It is not committed: it is derived from
+   a real store. CI green on `H` plus a
+   report naming `H` is the exact-head evidence; a new commit voids both.
+9. **Deploy and rollback.** The deploy takes a fresh pre-phase backup. If the
+   upgraded hub misbehaves: stop it, restore that backup, run `B0`, and
+   forward-fix. There is no down-migration.
+
+## 6. Open questions for the architecture owner
+
+The architecture read of this PR (verdict: ready to build) ruled on questions
+5, 6, 8 and 11; the rulings are recorded under each. The others stand as
+recommended until ruled on. The read authorizes no schema slice: the
+serialization rule behind #171 stands.
+
+1. **Legacy labels outside §3.** `agents.rs:438` and `delegation.rs:108`
+   accept `.`, `:`, `@`, a leading digit and 128 characters. *Recommended:*
+   keep existing rows (they resolve and can be renamed), refuse new ones
+   everywhere, report the count in preflight and `system_doctor`; never
+   rewrite a stored label.
+2. **Node-name charset.** §3 states the label charset; nodes use
+   `[A-Za-z0-9._-]{1,128}` (`nodes.rs:157`). *Recommended:* keep the node rule
+   (ASCII, so `NOCASE` is sound) and state it in §3.
+3. **`users.label`.** *People* still shows a hub-wide `users.label` as
+   compatibility, but no `users` table exists yet. *Recommended:* build
+   `users` without a name, so the compatibility key is never created and never
+   needs removing; acceptance 17's cross-type refusal is then never built.
+4. **Attribution columns.** *Recommended:* no id columns in gate 1 for the 66
+   columns of §1.3; they are the recorded name, resolved by time through
+   `principal_names`, and the I2 ratchet forbids using them as keys. The
+   alternative, an `_id` twin for each, roughly doubles slice I5.
+5. **Ledger actor.** *Recommended:* `actor: {org_id, kind, id}` in the event
+   payload, which `entry_hash` already covers, with no new `hash_v`. New
+   columns and `hash_v = 3` would add a second fence, but change the hash form
+   #171's verifier reads.
+   **Ruling: agreed**, with two conditions. The reader fails closed on an
+   unknown `kind`: it resolves to `unknown` and never falls back to a label.
+   I7e resolves a legacy label through `principal_names` at the event's own
+   `at`, so a rename after the event never changes who the event is
+   attributed to, and `crates/ua-store/tests/principal_names.rs` tests exactly
+   that.
+6. **Reason code.** The code says `organization_suspended`, beside
+   `unknown_organization`; the contract says `org_suspended`. *Recommended:*
+   amend the contract text to `organization_suspended`, a documentation fix,
+   rather than change a shipped, client-visible code.
+   **Ruling: agreed.** `organization.md` §4, §7 and §10 row 10 are amended in
+   the same PR as M7's code, and the matrix (section 4) uses the one spelling
+   `organization_suspended`, so row 10 does not read as unbuilt once M7
+   lands.
+7. **Initial roles.** `#2791` names owner, admin, member and auditor; §5 also
+   has `team_lead`. *Recommended:* the `role` `CHECK` holds all five (no
+   rebuild later); `team_lead` is refused until M4's flat teams exist, and
+   then means a `team_members` lead row.
+8. **Managed-token lifetime.** None today. *Recommended:* 90 days by default,
+   365 at most, for newly issued tokens; existing tokens untouched and counted.
+   **Ruling: agreed, for newly issued tokens only.** Existing tokens are
+   untouched; `system_doctor`'s count of non-expiring tokens is visible
+   **before** the default flips; there is no bulk expiry (expiring the fleet's
+   tokens is a separate card and decision). Static configuration tokens, OAuth
+   and UI sessions stay as tabulated in section 2.
+9. **CLI `--org`.** *Resolution* offers `--org <slug>` for local callers; §7
+   says a local caller never names another organization. *Recommended:* §7
+   holds; remove `--org` from the *Resolution* table.
+10. **Rename surface.** *Recommended:* `coordination_manage` actions
+    `agent_rename` and `node_rename`, not new top-level tools, keeping the
+    tool surface the Python hub defines.
+11. **Registry keying (`#2794`).** I5d and I8d are the schema half of
+    `#2794`. *Recommended:* one PR serves both cards; whichever claim is
+    active implements it, and the other card references it.
+    **Ruling: agreed.**
+12. **Suspending `'default'`.** `require_caller_org` skips `'default'`
+    (`registry.rs:773`). *Recommended:* `'default'` cannot be suspended
+    (`org_suspend` refuses it); recovery of the hub itself is a restore.
+13. **Rehearsal marker.** §5 names `meta.rehearsal`; there is no `meta` table.
+    *Recommended:* the `ledger_meta` key `rehearsal` (`ua-store/src/ledger.rs:142`),
+    which needs no schema part.

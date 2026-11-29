@@ -38,6 +38,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use ua_core::names::{self, NameKind};
 use ua_core::{ActorKind, Caller, Config, UaError, UaResult};
 use ua_ingress::{Outbound, OutboundError, Request, Response, policy};
 use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
@@ -238,12 +239,16 @@ fn channel(cfg: &Config, raw: &str) -> UaResult<(String, String)> {
     }
 }
 
-fn clean_label(raw: &str) -> UaResult<String> {
-    let label = raw.trim();
-    if label.is_empty() || label.chars().count() > 200 || label.chars().any(char::is_control) {
-        return Err(UaError::invalid("agent_label must be 1-200 characters without control characters"));
-    }
-    Ok(label.to_string())
+/// The agent a Zulip send or fetch acts as. A verified caller's own label
+/// comes from its credential and is taken as it is stored; any other names
+/// an existing agent, so it takes the lookup rule (a stored legacy label
+/// still resolves; `ua_core::names::legacy_name_ok`).
+fn acting_agent(caller: &Caller, raw: &str) -> UaResult<String> {
+    let named = raw.trim();
+    let own = !named.is_empty() && super::agents::verified(caller) == Some(named);
+    let label =
+        if own { named.to_string() } else { names::legacy_name_ok(NameKind::Agent, "agent_label", named)? };
+    write_identity(caller, Some(&label))
 }
 
 /// Non-blank and at most `max` characters. The text is kept as written:
@@ -740,7 +745,7 @@ async fn zulip_send_message(ctx: ToolCtx, a: SendArgs) -> UaResult<Value> {
     ctx.hub.db().read_async(move |c| require_org(c, &org)).await?;
     require_destination(&ctx.caller.org_id)?;
     let cfg = ctx.hub.cfg();
-    let agent = write_identity(&ctx.caller, Some(&clean_label(&a.agent_label)?))?;
+    let agent = acting_agent(&ctx.caller, &a.agent_label)?;
     let (logical, stream) = channel(cfg, &a.channel)?;
     bound_text(&a.topic, "topic", MAX_TOPIC_CHARS)?;
     bound_text(&a.content, "content", MAX_CONTENT_CHARS)?;
@@ -1003,7 +1008,7 @@ async fn zulip_fetch_messages(ctx: ToolCtx, a: FetchArgs) -> UaResult<Value> {
     ctx.hub.db().read_async(move |c| require_org(c, &org)).await?;
     require_destination(&ctx.caller.org_id)?;
     let cfg = ctx.hub.cfg();
-    let agent = write_identity(&ctx.caller, Some(&clean_label(&a.agent_label)?))?;
+    let agent = acting_agent(&ctx.caller, &a.agent_label)?;
     let (logical, stream) = channel(cfg, &a.channel)?;
     if let Some(t) = a.topic.as_deref() {
         bound_text(t, "topic", MAX_TOPIC_CHARS)?;

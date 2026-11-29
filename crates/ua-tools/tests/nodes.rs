@@ -277,7 +277,7 @@ async fn oversized_and_unknown_facts_are_bounded() {
         fail(&reg, &hub, &me, "node_register", json!({ "node": "node-a", "version": "v".repeat(65) })).await;
     assert!(matches!(e, UaError::InvalidArgument(_)), "{e:?}");
     let e = fail(&reg, &hub, &me, "node_register", json!({ "node": "../etc" })).await;
-    assert!(matches!(e, UaError::InvalidArgument(_)), "{e:?}");
+    assert_eq!((e.code(), e.reason_code()), ("invalid_argument", Some("invalid_label")), "{e:?}");
 
     let sessions: Vec<Value> = (0..120)
         .map(|i| {
@@ -523,7 +523,7 @@ async fn operators_reassign_and_forget_node_names() {
     assert_eq!(reason_code(&e), "not_lifecycle_operator");
     let bad = json!({ "node": "node-a", "to_agent": "not a label", "reason": "x" });
     let e = manage(&reg, &hub, &operator(), "node_reassign", bad).await.unwrap_err();
-    assert!(matches!(e, UaError::InvalidArgument(_)), "{e:?}");
+    assert_eq!((e.code(), e.reason_code()), ("invalid_argument", Some("invalid_label")), "{e:?}");
 
     let out = manage(&reg, &hub, &operator(), "node_reassign", params.clone()).await.unwrap();
     assert_eq!((out["changed"].clone(), out["previous_agent"].clone()), (json!(true), json!("builder-1")));
