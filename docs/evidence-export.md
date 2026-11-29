@@ -1,14 +1,17 @@
 # Evidence export and the independent verifier
 
-Status: design, not implemented. Scope: track G2 (#2716). The export replaces
-the `501` answers at `/api/evidence/*` and ships with a verifier so the format
-is testable by someone who does not trust the hub.
+Status: S2 (checkpoint signing and key store), S3 (`ua evidence export`,
+`hash_v = 2`, and offline `sign --bundle`), and S4 (standalone offline
+`ua evidence verify --bundle` and checked-in fixtures) are implemented. S5
+(persisted receipts at decision time), S6 (git anchor), and the
+`/api/evidence/*` HTTP endpoint remain later slices (HTTP routes still return
+`501`). Scope: track G2 (#2716).
 
 ## What this decides
 
 An organization must be able to hand an outside party a file that proves:
 
-1. **Who approved what** — a named, verified human approved this exact action,
+1. **Who approved what** — a named human approved this exact action,
    under this policy revision, at this point in the ledger.
 2. **What an agent did** — the run, the attempt, the tool calls and the artifact
    revisions it produced or read.
@@ -106,7 +109,78 @@ a row omitted mid-window yields a bundle that is internally consistent.
 Detecting that omission needs the global chain — a `hub` bundle, or a verifier
 that can resolve the signed hashes against a later hub checkpoint.
 The verdict prints the class and this limitation, so a reader cannot mistake
-the narrower claim for the wider one.
+the narrower claim for the wider one. In particular, an unpinned `org` bundle
+starting at genesis (`global_from_hash = 0000…0000`) proves integrity and
+authorship and refolds `org_chain_hash` against the signed checkpoint, so it
+exits `0` with `completeness: "unverified"` until a `--hub-bundle` cross-check
+or `--prev-checkpoint` is supplied; an incremental `org` bundle starting after
+genesis without `--prev-checkpoint` cannot refold `org_chain_hash` at all and
+exits `2` (`missing_pinned_checkpoint`).
+
+`org`-class bundles map the entity ids the exporter writes in `approvals/`,
+`artifacts/index.json` and `evidence/rows.jsonl` to dense per-organization
+ordinals (`1, 2, …`, the id's position among the organization's rows in the
+checkpoint's export snapshot, see Determinism), omit hub-global
+`config_revisions.id`/`approval_id` from `policy/revisions.json` (and
+`event_ulid`, except in a default-organization bundle, where it names the
+bundle's own config row so a stubbed commit keeps its position),
+and include only the policy revisions the bundle cites, with each revision's
+digest but without its document (policy documents name identities across the
+hub).
+
+What an `org` bundle still exposes, because the ledger rows must hash:
+
+- **Hub-wide ids in ledger payloads.** Each unredacted row in
+  `ledger/events.jsonl` keeps the payload text recorded at write time, so its
+  `task_id`, `approval_id`, `deliverable_id` and similar fields are the
+  hub-wide autoincrement ids. The dense ordinals cover only the files the
+  exporter writes; they do not hide hub-wide volume from a reader of the
+  ledger rows.
+- **Foreign row hashes and adjacency.** Every row's `prev_hash` is the
+  `entry_hash` of the previous *global* row, which is often another
+  organization's. A reader learns those foreign hashes and whether any foreign
+  rows sit between two consecutive rows of this organization.
+- **Other organizations' ORG-EVENT-DEFAULT rows (default organization only).**
+  Until `org_guard` admits another organization's ledger, the hub writes most
+  events of every organization (tasks, memory, graph, tokens, deliverables,
+  approvals) to the default organization's ledger. Most families strip labels
+  and free text for other organizations at write time; deliverable events do
+  not. A default-organization `org` bundle therefore stubs, as
+  `cross_org_events`, every row the allow-list would export that is not
+  provably the default organization's. One ownership rule decides, from
+  recorded facts only and never from live tables:
+  1. a payload `org_id` decides;
+  2. hub-level configuration (policy revisions, the MCP registry, OAuth,
+     evidence keys) is the default organization's, and an evidence
+     checkpoint's rows are its checkpoint's organization's (a `hub` checkpoint
+     is the default organization's; checkpoint owners are frozen in the
+     snapshot), so another organization's checkpoint ids and timing never
+     appear in clear;
+  3. in the families whose writers neutralize another organization's row
+     (approvals, tasks, tokens, sessions, session credentials), a
+     non-`system` originator or a set caller label (`agent`, `agent_label`,
+     `node`, `actor`, `requested_by`, `resolved_by`) proves the default
+     organization's own row: the CLI's `ua init` and `ua token issue|revoke`
+     rows, or a deleted task's completion by its agent;
+  4. otherwise the row's approval, deliverable, task, token, session-credential
+     or session ids, matched against the default organization's ids frozen in
+     the checkpoint's snapshot;
+  5. an approval row with no labels and a neutral originator is another
+     organization's (the hub always labels the default organization's).
+
+  A row none of these attributes (a `system` row about an entity deleted
+  before the checkpoint) is stubbed too, so `cross_org_events` means "another
+  organization's row, or one whose owner the recorded facts cannot prove".
+  Rows of other families are already stubbed by the allow-list. What remains
+  visible is each stub's position, time and hash, so other organizations'
+  activity volume and timing still show.
+- **No approvals for a non-default organization.** The same rule puts every
+  non-default organization's approval events in the default ledger, so its
+  `org` bundle carries none of its own approvals. A released artifact reports
+  `release_status: "not_provable_in_org_bundle"` (never "unreleased"), the
+  approvals resolved in the window are counted in `withheld.json` as
+  `approvals_in_default_ledger`, and the verdict's `approvals` claim says
+  approvals are not covered. The hub bundle carries those receipts.
 
 ## Bundle layout
 
@@ -120,7 +194,7 @@ bundle/
   approvals/<id>.json      # one receipt per approval in range
   evidence/rows.jsonl      # evidence records and their labels
   policy/revisions.json    # the policy revisions the receipts cite
-  artifacts/index.json     # artifact id, revision, sha256, size, media type
+  artifacts/index.json     # artifact id, revision, revision_id, sha256, size, media type, release_status
   withheld.json            # classes deliberately left out, with counts
 ```
 
@@ -140,6 +214,121 @@ Rules that make the bundle verifiable:
   never treats it as evidence.
 - **No content by default.** Artifacts are referenced by hash and size.
   Including bytes is opt-in per export and changes the bundle class.
+
+### What an auditor can read: the egress allow-list
+
+Decided with the owner in review round 3: egress is an **allow-list**, not a
+deny-list. A deny-list over keys and text that clients choose cannot promise
+"never carries secrets", and it also refused real hubs' own rows forever (a
+task titled "Rotate Bearer tokens", a session credential's public id). So a
+ledger row leaves the hub **in clear** only when all of these hold:
+
+1. Its channel has an export rule in the checked-in table
+   `crates/ua-store/src/evidence_bundle/export_schema.rs` (`CHANNEL_RULES`).
+2. Every payload key is listed in that rule, and every value has the rule's
+   type: integer, boolean, enum, ULID, id (`[A-Za-z0-9._:-]`, ≤ 128), hex
+   digest, RFC 3339 timestamp, known-safe label (`[A-Za-z0-9._:@/+-]`, ≤ 200, no
+   whitespace), or arrays of these. `null` is accepted for every type.
+3. No free-text field holds text. Free-text fields (titles, notes, reasons)
+   export only as `null` or `""`, which is what the hub writes for another
+   organization's rows (`ledger_text`). A policy diff is hub-only text: in clear
+   in an operator-only `hub` bundle, free text in an `org` bundle.
+4. The row's envelope (originator, episode, causal parent, dedupe key) is a
+   safe label or absent.
+5. The backstop pattern scanner finds nothing in any string the row would
+   carry (session credentials, PEM keys, `Bearer`/`Basic` credentials, URL
+   userinfo, provider and platform token prefixes, AWS keys, JWTs).
+
+The rules export the hub-authored rows an audit needs: approval requested,
+resolved and consumed events; policy, profile and approval-rule revisions;
+deliverable created, revised, release-authorized, released, release-cancelled
+and tampered events; agent token issue, rotate and revoke; OAuth session
+revocation and reuse detection; node session credential mint, revoke and
+refusal; MCP server registry changes (secret names, never values); task
+creation and completion ids; session reaping; the evidence key store and
+checkpoint events. Every other hub family is classified as a stub family, and
+client payloads (`sdk.*`, `agent.log`) and unknown channels are never exported
+in clear. `tests/evidence_bundle.rs`
+(`every_hub_channel_is_classified_for_egress`) fails when the code emits a hub
+channel literal the table does not classify.
+
+**Free text is stubbed with its whole row, not digested field by field.**
+`hash_v` 1 and 2 commit to the payload as one string. Replacing a title with
+its digest would change those bytes, and the verifier could no longer recompute
+the row's `entry_hash`, so the row would prove nothing. A row with free text
+is therefore a hash-only stub. (A later hash form that commits to each
+field's digest would allow field-level export.)
+
+**Row contents never block an export.** Every row the rules do not export is
+stubbed and counted; the scanner only ever stubs. The exporter still refuses
+for its own reasons (a non-empty output directory, a checkpoint that does not
+match the ledger, a snapshot bound to another checkpoint), never because of
+what a row says. Exporter-built records follow the same rule: a receipt label
+or policy actor that is not a safe label becomes `[redacted-label]`; a policy
+document the scanner flags is dropped (its digest stays); an artifact entry
+that is not typed is withheld and counted.
+
+### Hash-only stubs
+
+A stub keeps the chain-linking fields (`seq` or `org_seq`, `ulid`,
+`created_at`, `prev_hash`, `entry_hash`, `org_id`, `hash_v`), sets
+`redacted: true`, `redacted_class`, `channel: "[redacted]"` and `payload: ""`,
+drops the envelope, and is counted in `withheld.json` and
+`manifest.counts.redacted_events`. The classes:
+
+| Class | Rows |
+| --- | --- |
+| `private_message_bodies` | `agent.message.*`, `agent.mailbox.*` |
+| `private_records` | handoff channels, `private.*`, `*.private.*` |
+| `unlisted_payload` | client payloads (`sdk.*`, `agent.log`), unknown channels, and listed rows with an unlisted key or a mistyped value |
+| `free_text_payload` | listed rows that carry free text, and hub families stubbed whole |
+| `scanner_withheld` | rows the backstop scanner flagged |
+| `unparseable_payload` | payloads that are not strict JSON (`NaN`/`Infinity`, trailing text, duplicate keys, nesting past 128 levels, a string past 1 MiB) |
+| `cross_org_events` | another organization's ORG-EVENT-DEFAULT rows (or rows whose owner cannot be told), in a default-organization `org` bundle only |
+
+The verifier checks each stub's stripped fields, `hash_v` rules and chain
+linkage, and never claims a stub was payload-hash-verified:
+`verdict.redacted_events` lists them and `integrity.basis` reports per-row
+coverage. It refuses any row in clear that the allow-list would have stubbed
+(`unlisted_payload_in_clear`, or `forbidden_private_content` for restricted
+channels and scanner hits).
+
+**A stub is the exporter's assertion.** The hash form commits to the payload
+and the channel together, so a stub cannot show which channel it hid. The
+verifier bounds what a stub may claim and says what it cannot check:
+
+- every stub must be counted in `withheld.json` under its class;
+- `cross_org_events` appears only in a default-organization `org` bundle;
+- with `--hub-bundle`, a stub whose row the verified hub bundle carries in
+  clear is refused (`unjustified_redaction`) unless the org-class rules stub
+  that row too (hub-only text), or it is a `cross_org_events` stub that the
+  exporter's own ownership rule, applied to the hub row, does not prove the
+  default organization's. The cross-check's facts are the hub row itself and
+  what the hub bundle proves about entities that are never deleted
+  (deliverables by their `org_id` rows, `hub` checkpoints); it infers nothing
+  about tasks, tokens, credentials or sessions across rows, because the
+  exporter could not know one deleted before the checkpoint. A stub the rule
+  proves the default organization's (a labelled token row, a task row by its
+  agent, a default deliverable's release) refuses. A stub whose owner the hub
+  bundle cannot prove (a `system` session reap, an unlabelled credential
+  refusal) is accepted on the hub's word, and `completeness` is then
+  `hub-asserted`, with the count in its basis;
+- whenever `redacted_events > 0`, the `completeness`, `approvals`,
+  `separation_of_duties` and `artifacts` statuses drop from `verified` or
+  `not-applicable` to `partial`, and their bases and the warnings say that
+  receipts, releases, cross-links and separation of duties cover rows in clear
+  only. A stubbed approval with its receipt dropped is not detectable from the
+  bundle alone.
+
+`partial` stays coarse for now: nearly every real bundle carries some
+free-text stub (task titles, memory notes), so `partial` appears whether a
+stub hides an approval or a task title. Narrowing it to the stubs that could
+be a claim's own row is tracked in #174.
+
+Operator-only `hub` bundles carry the full policy documents and their diffs,
+which can name other organizations' identities; receipts in a hub bundle use
+`[redacted-label]` for those organizations' labels, but policy text is
+exported as written.
 
 ## What is hashed, and under which version
 
@@ -172,20 +361,29 @@ On top of that:
 One receipt per approval. The receipt is what makes an approval auditable
 without replaying the whole hub.
 
-| Field | Meaning |
-| --- | --- |
-| `receipt_id` | Deterministic: hash of the fields below |
-| `approval_id`, `org_id` | The row this receipt is about |
-| `tool`, `action_digest` | The governed action and the hash of its canonical payload |
-| `request_digest` | Hash of the request as the requester submitted it |
-| `policy_revision`, `policy_digest` | The policy in force when it was decided |
-| `requester` | Identity label, kind (`human`/`agent`/`service`) |
-| `resolver` | Identity label, kind, and transport (`ui`, `http`, `mcp`, `cli`, `slack`) |
-| `decision`, `reason` | `approved` or `denied`, with the recorded reason |
-| `decided_at`, `expires_at` | Decision time and any one-time window |
-| `ledger` | `{seq, hash}` (class `hub`) or `{org_seq, hash}` (class `org`) of the event that recorded the decision |
-| `run_id`, `attempt` | The execution the approval authorizes, if any |
-| `covers` | Artifact revisions (`id`, `sha256`) the approval is bound to |
+| Field | Meaning | Bound to |
+| --- | --- | --- |
+| `receipt_id` | Deterministic: hash of the fields below | recomputed |
+| `approval_id`, `org_id` | The row this receipt is about | the resolved event (by `ledger`) |
+| `tool`, `action_digest` | The governed action and the hash of its canonical payload | the resolved event |
+| `request_digest` | Hash of the request as the requester submitted it | hub-asserted |
+| `policy_revision`, `policy_digest` | The policy in force when the decision was recorded | the verifier's policy timeline |
+| `requester` | Identity label and kind | label: `agent.approval.requested` when in the bundle; kind hub-asserted |
+| `resolver` | Identity label, kind, and transport (`ui`, `http`, `mcp`, `cli`, `slack`) | label and transport: the resolved event; kind hub-asserted |
+| `resolver_is_requester` | Whether the resolver is the requester | recomputed from clear labels; hub-asserted for placeholder labels |
+| `decision` | `approved`, `denied` or `revoked` | the resolved event |
+| `decided_at`, `expires_at` | Decision time and any one-time window | `decided_at` is exactly the resolved event's time; `expires_at` the event's |
+| `ledger` | `{seq, hash}` (class `hub`) or `{org_seq, hash}` (class `org`) of the event that recorded the decision | the event |
+| `run_id`, `attempt` | The execution the approval authorizes, if any | hub-asserted |
+| `covers` | Artifact revisions (`id`, `sha256`) released under the approval | `agent.deliverable.released` events |
+
+A receipt carries no free-text reason: reasons are not in the ledger and change
+with a later resolution. Every receipt field comes from hash-verified ledger
+rows or from the approval's immutable columns (tool, payload, requester, run),
+never from columns a later resolution rewrites, so a revoke after the
+checkpoint never changes a re-export. The resolver kind is not recorded in the
+ledger: an approval's resolver is reported as `human` because the hub admits
+only a verified human to approve, and that is the hub's word.
 
 A receipt carries no signature of its own. Its digest is listed in the manifest,
 which the operator's checkpoint signature covers, so a receipt's authorship is
@@ -193,13 +391,74 @@ the signer's attestation of the bundle, not a separate per-receipt key.
 
 Binding rules the verifier enforces:
 
-- The `action_digest` must match the payload in the event. A changed payload
-  needs a new approval; a receipt for a different payload is a refusal, not a
-  warning.
+- The receipt is bound to the hash-verified `agent.approval.resolved` event it
+  points at (the latest resolution of its approval in the bundle; a second
+  receipt for the same event refuses). `action_digest`, `tool`, the normalized
+  `decision`, `resolver.transport` and `expires_at` must equal the event's;
+  `resolver.label` must equal the event's `resolved_by`. `decided_at` must be
+  RFC 3339 and equal the event's `created_at` (an incremental bundle may not
+  hold the request, so no looser bound would be provable). Where the
+  bundle holds the requested event, `requester.label` must equal its
+  `requested_by`. A changed payload needs a new approval; a receipt for a
+  different payload is a refusal, not a warning.
+- The verifier picks the policy revision in force itself, from a timeline. A
+  revision whose `agent.config.revision` event the bundle carries in clear is
+  ordered by that hash-verified event's position in the bundle (`seq` in a
+  `hub` bundle, `org_seq` in an `org` bundle), never by its time: ledger
+  timestamps have one-second resolution, and the gated policy commit
+  (request, approve, consume, then the commit's config event) puts the new
+  revision in the same second as the approval that authorized it. A row
+  cites the latest bound revision whose config event precedes it in the
+  bundle. A revision listed in `policy/revisions.json` whose config event the
+  bundle carries only as a stub (a default-organization `org` bundle stubs
+  every real commit, whose text `diff` is hub-only) is ordered by that stub's
+  position, which its listed `event_ulid` names (a stub keeps its ULID), and
+  is hub-asserted. A revision the bundle carries no event for counts from its
+  listed `created_at` (at or before the row's time) and is hub-asserted;
+  revisions are numbered in commit order, so the higher candidate wins. The
+  exporter lists only revisions whose config event sits at or before the
+  checkpoint's head (`seq`), never one committed after it in the head's
+  second, so a fixed checkpoint's re-export never changes (a revision with no
+  config event at all, a legacy row, counts by its `created_at`). An
+  artifact whose `agent.deliverable.revised` event is outside the bundle is
+  ordered by `recorded_at`, and a bound revision in the same second is then
+  reported as not bound. The revision in force for the resolved event is the
+  one the receipt must cite (or none, when none was). Every `kind = "policy"` config
+  event in the bundle must have its revision listed with the same digest
+  (`policy_revision_missing`, `policy_ledger_mismatch`), so the list cannot be
+  shortened or its dates edited to move the choice. "No revision was in
+  force" counts as proven only when the bundle is complete from genesis: a
+  `hub` bundle from `seq` 1, with no unhashed legacy prefix and no stub (a
+  stub's channel is not visible, so it could be a config event, for example
+  one whose diff is free text). In such a bundle a listed policy revision
+  with no config event is refused (`policy_revision_unbound`): only a
+  revision committed before the ledger existed has none, and such a ledger
+  starts with an unhashed legacy prefix. An `org` bundle never qualifies: its
+  window folds hashed rows only, so a ledger that began before hashing shows
+  it no legacy prefix, and its signed checkpoint does not commit to one (a
+  non-default organization's config events sit in the default ledger in any
+  case). Otherwise the policy citation, and separation of duties with it, is
+  hub-asserted. By the same rule a bound citation counts as proven only when
+  no stub lies between its revision's config event and the row: the stub
+  could be a later commit (for example one whose diff the scanner withheld),
+  so a receipt that skips it is hub-asserted. Every timestamp the verifier compares must be strict
+  RFC 3339 (`YYYY-MM-DDTHH:MM:SS`, an optional fraction of up to nine digits,
+  `Z` or `±HH:MM`, nothing after it).
+- Only hash-verified rows (in clear and carrying an `entry_hash`) feed the
+  policy timeline, the approval history, release state and artifact bindings.
+  An unhashed legacy row is reported in `unhashed_legacy_prefix` and can only
+  leave a claim hub-asserted, never verified.
 - A one-time approval names the revisions it covers. A release at a different
   revision is refused even if the approval is still live.
-- `resolver` must be a verified human and must differ from `requester` where
-  separation of duties applies. A receipt that cannot show this fails.
+- `resolver` must be a human (the hub's word: the ledger records no kind), and an approved receipt whose resolver
+  is its requester is refused whatever the policy says: that is the hub's own
+  invariant (`approval_resolve` refuses self-approval). A policy rule that
+  names the tool is reported as an extra, never required.
+- In a `hub` bundle another organization's requester and resolver labels are
+  the fixed placeholder `[redacted-label]` (the ledger records `null` for
+  them) with `resolver_is_requester` carrying the separation-of-duties fact,
+  and that organization's free-text `reason` is omitted. Those resolvers are
+  reported as hub-asserted.
 
 ## What `ua evidence verify` checks
 
@@ -207,47 +466,241 @@ Exit codes: `0` verified, `1` refused (with a machine-readable reason and the
 offending sequence or field), `2` cannot verify (missing input, unknown key,
 unsupported version). A refusal is never downgraded to a warning.
 
-1. **Format.** Version known; every file in the manifest present; no extra files
-   counted as evidence.
+1. **Format and filesystem safety.** Version known; `manifest.files` lists
+   exactly the required files plus `approvals/<id>.json` with a positive
+   canonical decimal id (`approvals/010.json`, `approvals/+10.json` and any
+   other path refuse, `unexpected_bundle_file`); every listed file is present
+   and parses strictly to its schema; unlisted files on disk are reported and
+   never counted as evidence; symlinks anywhere in the bundle directory and
+   non-regular files are refused (`exit 1`); per-file and total read sizes are
+   capped before loading into memory. `manifest.window` must equal the first
+   and last event times (`hub`) or the checkpoint's window (`org`).
 2. **Manifest digest and per-file digests.**
 3. **Checkpoint signature** against the pinned anchor. An unknown key id is `2`,
    never a pass; a key read from the same database is reported as
    `valid_in_store_only` and is not authorship.
-4. **Row hashes and chain continuity.** Every row's `entry_hash` is recomputed
-   under its `hash_v`. For class `hub`, continuity is checked from the
-   checkpoint back to the pinned point or genesis. For class `org`, continuity
-   is the signed running hash (check 5).
+4. **Row hashes and chain continuity.** Every unredacted row's `entry_hash` is
+   recomputed under its `hash_v`; redacted hash-only stubs are checked for
+   stripped fields, `hash_v` rules, and chain linkage, with per-row coverage
+   reported in `integrity` and `redacted_events`. For class `hub`, continuity is
+   checked from the checkpoint back to the pinned point or genesis. For class
+   `org`, continuity is the signed running hash (check 5).
 5. **Sequence basis.** Class `hub`: every global `seq` in the window appears
    once, in order, with no gap or duplicate. Class `org`: `org_seq` runs from
    `pinned_count + 1` to `pinned_count + N` with no gap or duplicate, the
    refolded `org_chain_hash` and the cumulative `org_row_count` equal the signed
    values, and — when a later hub checkpoint is available — the signed
    `global_from_hash` and `global_head_hash` resolve in the global chain with
-   the bundle's rows between them. A mismatch is a refusal; an `org` bundle
-   with no pinned checkpoint or hub cross-check reports completeness as
-   `unverified`, never as a pass.
+   the bundle's rows between them. A mismatch is a refusal; an `org` bundle from
+   genesis with no pinned checkpoint or hub cross-check exits `0` while
+   reporting completeness as `unverified`, never as a pass; an incremental `org`
+   bundle without a pinned checkpoint exits `2`.
 6. **Downgrade refusal** — a `hash_v = 1` row after the first `hash_v = 2` row.
-7. **Receipts** — digest matches the manifest, `action_digest` matches the event
-   payload, resolver is a verified human, separation of duties holds, `covers`
-   matches the artifact index. Separation of duties is taken from the action's
-   approval rule as captured in `policy/revisions.json` (today that is
-   `config_revision_manage`'s "a human other than the requester",
-   `docs/policy.md` → Config revisions). Where the rule has no such clause the
-   claim is reported as `not-applicable`, never as a pass.
-8. **Cross-links** — every approval event has a receipt and every receipt has an
-   event; `ledger.seq`/`ledger.org_seq` and `ledger.hash` in the receipt resolve.
-9. **Trace** — for each artifact: artifact → task → run/attempt → policy
-   revision → approval. A missing link is a refusal, not a blank field.
-10. **Private content** — a bundle containing a record marked private, a secret
-    value, or a message body marked private is refused.
+7. **Receipts** — digest matches the manifest, every field the resolved event
+   records matches it (The approval receipt), resolver is a human (by the
+   hub's word), the policy cited is the one in force, `covers` matches the
+   artifact index. Separation of duties runs over **every** approve in the
+   bundle's approval history, not only the latest resolution: a self-approval
+   later revoked is still refused. Policy revisions are matched on
+   `(kind, revision)` (`kind = "policy"`); in `hub` bundles each revision's
+   `document` is re-hashed against `document_sha256` and its `sod_tools` derived
+   from it, and a `sod_tools` list without its document is refused. The
+   `separation_of_duties` claim is `verified` only when every approve's
+   resolver and requester labels and the policy in force are bound to
+   hash-verified events in the bundle; otherwise it is `hub-asserted`, with the
+   basis naming what is not bound. The `approvals` claim reports the receipts
+   bound to their events, `hub-asserted` resolvers, or, for a non-default
+   organization's `org` bundle, that approvals are not covered.
+8. **Cross-links** — every unredacted approval event has a receipt and every
+   receipt has an event; `ledger.seq`/`ledger.org_seq` and `ledger.hash` in the
+   receipt resolve.
+9. **Trace** — release state comes from the bundle's hash-verified
+   `agent.deliverable.released` / `.release_cancelled` events and the full
+   approval history: a revision is released when its latest release event is
+   not cancelled and that release's approval's latest resolution approves it.
+   The reported `release_status` must be exactly the state those rows give, in
+   both directions: released → `released` (with the full trace artifact →
+   task → run/attempt when the task was dispatched → policy revision →
+   approval → `receipt.covers`; a release needs a claim and a review, not a
+   dispatch run, so a run link is optional, and when present `run_id` pairs
+   with a positive `attempt`; a missing link is hub-asserted, and a released
+   entry with none is refused when its receipt names a run, a defence in
+   depth only, since the hub links `approvals.run_id` only for dispatch
+   approvals, never for a release);
+   cancelled, or approval denied or revoked → `release_revoked`; a release
+   whose approval resolution is not in the bundle → `release_not_in_bundle`
+   (or `not_provable_in_org_bundle` in a non-default organization's `org`
+   bundle); no release event → `unreleased` in a bundle complete from genesis
+   (it holds every release event), otherwise `unreleased`,
+   `release_not_in_bundle` (a live release the snapshot recorded) or
+   `not_provable_in_org_bundle`. Releases and revised events are matched to
+   an artifact by its `revision_id` (the hub's revision row id, which the
+   ledger payloads carry, in every bundle that carries deliverable rows; a
+   non-default organization's bundle carries ordinals instead, see below),
+   never by content, so two
+   deliverables with identical bytes stay apart; each release event must name
+   the artifact's sha256 (and, in a `hub` bundle, its deliverable), a
+   `revision_id` may appear in one entry only, and in an `org` bundle one
+   organization-local deliverable id maps to one hub deliverable. A hidden
+   release is `release_hidden`, a `released` claim the rows do not give is
+   `release_not_bound`, and any other disagreement is
+   `release_status_mismatch`. Only `released` carries an approval id. Every
+   artifact's `policy_revision` must be the revision in force for its revised
+   event, or absent when none was. When that event is outside the bundle the
+   exporter still orders it by its ledger position (it knows every config
+   event's); the verifier sees only `recorded_at`, a one-second time, and
+   accepts the revision in force before that second or any revision recorded
+   in it, as hub-asserted (the entry is unbound). Receipts and evidence rows
+   are ordered by positions inside the bundle; a non-default organization's
+   bundle carries no config rows (they sit in the default ledger) and lists
+   no `event_ulid`, so its rows' citations are ordered by one-second time and
+   are always hub-asserted: a same-second commit can be cited there. The
+   position ordering is exact for `hub` and default-organization bundles. The artifact's `run_id` and `attempt` are frozen in
+   the checkpoint's snapshot (`dispatch_runs` rows cascade away with their
+   task). An artifact's `recorded_at` is its revised event's time, wherever
+   that event sits, so consecutive bundles report the same time; the verifier
+   requires it when the bundle holds the event (`broken_artifact_trace`
+   otherwise). The exporter
+   includes a revision when its revised event or another deliverable row
+   naming it (release authorized, released, cancelled, tampered) sits in the
+   bundle's window (a release made by an approval resolved in the
+   window is one of them), by ledger `seq`, never by timestamps (a revision recorded after the head in the
+   head's second stays out of every re-export; a revision row with no revised
+   event, which no hub path writes, is never exported). A non-default
+   organization's bundle carries none of the default ledger's deliverable
+   rows, so its entries carry an organization-local `revision_id` (the
+   revision's ordinal among that organization's revisions) instead of the
+   hub-wide row id. The index must also be **complete**, not merely
+   self-consistent: every hash-verified `agent.deliverable.revised`,
+   `.release_authorized`, `.released`, `.release_cancelled` or `.tampered`
+   row in the bundle's scope (each names a `revision_id`) whose
+   `revision_id` has no `artifacts/index.json` entry refuses with
+   `artifact_index_incomplete`, released or not, whatever `covers` says.
+   Another organization's rows in a default-organization bundle are stubs,
+   so they never demand an entry. Without that check a key
+   holder could empty the index, shorten a receipt's `covers` and re-sign, and
+   the bundle would verify at exit 0 as `not-applicable` ("no artifact in this
+   bundle") while the ledger rows naming the deliverable sat in clear in the
+   same bundle. The
+   `artifacts` claim is `verified` when every entry is bound to a hash-verified
+   `agent.deliverable.revised` event (revision, sha256, size, and in `hub`
+   bundles the deliverable and task ids) and `hub-asserted` otherwise. It is
+   also `hub-asserted`, with the count in its basis, when a released entry
+   carries no run link (a dispatch run is not visible in the bundle), or when
+   an artifact's policy citation cannot be proven: a citation is proven only
+   when its revision is bound to a config event in the bundle with no stub
+   between that event and the artifact's revised event, and "no policy" only
+   in a `hub` bundle complete from genesis. A released entry with no run link
+   is refused when its receipt names a run (defence in depth; on real data a
+   release receipt names none). An authorize or tamper row names its
+   revision's sha256: an entry with other bytes for that `revision_id` is
+   refused (`release_not_bound`). A `hub` bundle complete from genesis that
+   lists a policy revision with no config event is refused
+   (`policy_revision_unbound`); `org` bundles never apply this rule, since
+   they cannot see an unhashed legacy prefix. In a
+   non-default organization's `org` bundle it is `unverified`, "not covered":
+   that organization's deliverable rows sit in the default ledger, so the
+   bundle cannot show which artifacts exist, and an empty index is never
+   read as "no artifact".
+   `evidence/rows.jsonl` is rebuilt from the evidence-channel events in clear
+   (`evidence.*`, `agent.approval.*`, `agent.deliverable.*`); an extra, missing
+   or altered row refuses (`evidence_row_mismatch`). In an `org` bundle a row's
+   task ordinal is checked only for presence. Every lookup (policy
+   revisions by `(kind, revision)`, the timeline, revised and release events
+   by revision id) is indexed, so verification is linear in the bundle's
+   size.
+10. **Egress in clear** — a row in clear that the allow-list would stub is
+    refused (`unlisted_payload_in_clear`; `forbidden_private_content` for a
+    restricted channel or a scanner hit), and every other bundle file is
+    scanned with the backstop (key and value patterns, nested JSON) and
+    refused on a hit.
 11. **Unhashed or legacy rows** — reported explicitly with their count and
     sequence range; never silently accepted as verified.
-12. **Withheld classes** — `withheld.json` is reported as part of the verdict, so
-    a reader knows what the bundle deliberately does not contain.
+12. **Withheld classes** — `withheld.json` is scoped strictly to the
+    checkpoint's window and organization class, read from the checkpoint's
+    export snapshot (Determinism), must count every stub under its class, and
+    is reported as part of the verdict, so a reader knows what the bundle
+    deliberately does not contain. The table counts themselves are the hub's
+    word.
 
-The verifier also prints the three claims separately (`integrity`, `authorship`,
-`completeness`) with the basis for each, so a reader cannot mistake "hashes
-match" for "the hub is honest".
+The verdict reports `integrity`, `authorship`, `completeness`,
+`separation_of_duties`, `approvals` and `artifacts`, each with a status
+(`verified`, `refused`, `unverified`, `not-applicable`, `hub-asserted` for a
+claim the bundle carries only on the exporting hub's word, or `partial` when
+redacted stubs could hide what the claim is about) and its basis, so a
+reader cannot mistake "hashes match" for "the hub is honest".
+
+`ua evidence sign --bundle` runs every one of these checks except authorship
+before it signs, and refuses to sign a bundle the verifier would refuse.
+
+## Determinism
+
+Re-exporting a checkpoint gives the same bytes. The ledger rows are immutable,
+but `withheld.json` counts and `org` ordinals come from tables that later
+deletes change (an expired-session purge, a deleted task). So the hub freezes
+an export snapshot when it writes the checkpoint (`ua evidence checkpoint`), in
+the append-only `evidence_export_snapshot` table: the timestamps of the
+withheld tables' rows at or before the checkpoint's cutoff, the
+`message_index` rows, and for an `org` checkpoint the organization's task,
+approval and deliverable ids, which revisions had a live release, and which
+resolved approvals were resolved by their requester (the ledger records `null`
+labels for other organizations). Every export of that checkpoint counts and
+maps from the snapshot; receipts and release state come from immutable ledger
+rows, so a revoke or cancel after the checkpoint changes nothing. A checkpoint
+written before snapshots existed freezes its snapshot on its first export.
+Ordinals are stable per checkpoint; two checkpoints taken around a delete can
+give one task different ordinals.
+
+The snapshot table is append-only against every write path: `BEFORE UPDATE`
+and `BEFORE DELETE` triggers, and a `BEFORE INSERT` trigger that refuses an
+existing key (SQLite runs no `DELETE` trigger for `INSERT OR REPLACE` /
+`REPLACE`, so without it a replace would swap the row) or a checkpoint that
+does not exist. Each snapshot records its checkpoint's class, organization and
+digest, and the exporter refuses a snapshot that does not match.
+`evidence_key_store.v3.no_replace` adds the same `BEFORE INSERT` guard to
+`evidence_checkpoint` and `evidence_key`, so a replace can no longer clear a
+signed checkpoint's signature or swap a public key. All three tables are rowid
+tables, so a `REPLACE` that names an existing `rowid` with a new key would also
+evict the guarded row; `evidence_bundle_snapshot.v2.insert_guards` and
+`evidence_key_store.v4.no_rowid_replace` refuse an insert whose `rowid`
+already exists. The `*_immutable` update triggers compare every column but the
+implicit `rowid`, so `UPDATE OR REPLACE ... SET rowid = <victim>` could move one
+row onto another's rowid and the conflict resolution would delete the victim;
+`evidence_bundle_snapshot.v3.no_rowid_update` and
+`evidence_key_store.v5.no_rowid_update` add `BEFORE UPDATE` triggers that
+refuse any change of `rowid` on all three tables, whatever
+`recursive_triggers` is set to.
+
+The schema parts, in order: `evidence_bundle_snapshot.v1` (the table and its
+update and delete triggers, unchanged since it was first applied),
+`evidence_key_store.v3.no_replace`, `evidence_bundle_snapshot.v2.insert_guards`
+(key, rowid and checkpoint-exists guards),
+`evidence_key_store.v4.no_rowid_replace`,
+`evidence_bundle_snapshot.v3.no_rowid_update` and
+`evidence_key_store.v5.no_rowid_update`. Snapshots are written in format
+`ua.evidence.export_snapshot.v3`, which holds the checkpoint binding, the live
+release revisions, the self-resolution facts, the frozen approval facts
+(`request_digest`, `run_id`, `attempt`), the frozen artifact run facts
+(`run_id`, `attempt` per revision), and the organization's owned ids
+(including its checkpoints). A `v1` or `v2` snapshot is refused with a clear
+error naming what it lacks: the append-only table cannot re-capture it, so its
+checkpoint needs a new checkpoint. A development database created by this
+branch at 3afef4dc must be recreated, because the v1 part's text was edited
+there and is now restored (the hub refuses to open it, with that message). A
+database from d2d6763b or e3210c05 opens; only its older-format snapshots are
+unexportable.
+
+A planted row with `rowid = -1` in any of the three tables makes every later
+normal insert match the rowid guard (a `BEFORE INSERT` trigger sees
+`NEW.rowid = -1` before the row is assigned one), so key rotation,
+checkpointing and snapshot capture are refused with an "immutable" message
+until the row is removed. That is raw-SQL operator access, the same capability
+as dropping a trigger; no hub path writes an explicit rowid.
+
+A database writer with raw SQL can still insert a snapshot for a checkpoint
+that has none yet, copying its binding. That is an operator capability like
+dropping a trigger, not a path the hub offers: `ua evidence checkpoint`
+freezes the snapshot in the checkpoint's own transaction.
 
 ## Keys
 
@@ -284,8 +737,9 @@ match" for "the hub is honest".
 ## What must never be in a bundle
 
 Managed secret values, provider credentials, tokens, passkeys, session
-credentials, and message bodies marked private. Export refuses to write them;
-the verifier refuses to accept a bundle that contains a record marked private.
+credentials, message bodies, and any free text or client payload. The
+allow-list exports only typed hub rows; everything else leaves as a hash-only
+stub, and the verifier refuses a bundle that carries such a row in clear.
 `withheld.json` names the classes and counts, so absence is visible rather than
 silent.
 

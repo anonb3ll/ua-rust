@@ -184,6 +184,71 @@ END;
 ",
 };
 
+/// Closes the `REPLACE` path on the key store and checkpoint table.
+///
+/// `INSERT OR REPLACE` / `REPLACE` resolve a primary-key conflict by deleting
+/// the old row, and SQLite fires no `DELETE` trigger for that unless
+/// `recursive_triggers` is on. So the `no_delete` and `immutable` triggers of
+/// `evidence_key_store.v1` alone let a raw-SQL writer swap a signed
+/// checkpoint (clearing its signature) or a public key. A `BEFORE INSERT`
+/// trigger fires before conflict resolution and refuses any insert whose key
+/// already exists.
+pub const NO_REPLACE_PART: SchemaPart = SchemaPart {
+    name: "evidence_key_store.v3.no_replace",
+    sql: "
+CREATE TRIGGER IF NOT EXISTS evidence_checkpoint_no_replace
+BEFORE INSERT ON evidence_checkpoint
+WHEN EXISTS (SELECT 1 FROM evidence_checkpoint WHERE checkpoint_id = NEW.checkpoint_id)
+BEGIN SELECT RAISE(ABORT, 'evidence_checkpoint rows are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS evidence_key_no_replace
+BEFORE INSERT ON evidence_key
+WHEN EXISTS (SELECT 1 FROM evidence_key WHERE key_id = NEW.key_id)
+BEGIN SELECT RAISE(ABORT, 'evidence_key rows are immutable'); END;
+",
+};
+
+/// Closes the `rowid` path that `evidence_key_store.v3.no_replace` leaves
+/// open. Both tables are rowid tables, so an `INSERT OR REPLACE` that names an
+/// existing `rowid` with a new key passes the v3 key check, deletes the old row
+/// by rowid (no `DELETE` trigger fires), and frees its key for a forged
+/// re-insert. These `BEFORE INSERT` triggers refuse an explicit `rowid` that
+/// already exists. Triggers rather than `WITHOUT ROWID`, which would mean
+/// rebuilding both tables.
+pub const NO_ROWID_REPLACE_PART: SchemaPart = SchemaPart {
+    name: "evidence_key_store.v4.no_rowid_replace",
+    sql: "
+CREATE TRIGGER IF NOT EXISTS evidence_checkpoint_no_rowid_replace
+BEFORE INSERT ON evidence_checkpoint
+WHEN EXISTS (SELECT 1 FROM evidence_checkpoint WHERE rowid = NEW.rowid)
+BEGIN SELECT RAISE(ABORT, 'evidence_checkpoint rows are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS evidence_key_no_rowid_replace
+BEFORE INSERT ON evidence_key
+WHEN EXISTS (SELECT 1 FROM evidence_key WHERE rowid = NEW.rowid)
+BEGIN SELECT RAISE(ABORT, 'evidence_key rows are immutable'); END;
+",
+};
+
+/// Rowid guards on UPDATE, added after `evidence_key_store.v4` shipped on this
+/// branch (released parts are immutable). The `*_immutable` update triggers
+/// compare every column but the implicit `rowid`, so `UPDATE OR REPLACE ...
+/// SET rowid = <victim>` passed them and the conflict resolution deleted the
+/// victim without firing a `DELETE` trigger (`recursive_triggers` is off).
+/// A `BEFORE UPDATE` trigger fires before conflict resolution and refuses
+/// any change of `rowid`, whatever `recursive_triggers` is set to.
+pub const NO_ROWID_UPDATE_PART: SchemaPart = SchemaPart {
+    name: "evidence_key_store.v5.no_rowid_update",
+    sql: "
+CREATE TRIGGER IF NOT EXISTS evidence_checkpoint_no_rowid_update
+BEFORE UPDATE ON evidence_checkpoint
+WHEN OLD.rowid IS NOT NEW.rowid
+BEGIN SELECT RAISE(ABORT, 'evidence_checkpoint rows are immutable'); END;
+CREATE TRIGGER IF NOT EXISTS evidence_key_no_rowid_update
+BEFORE UPDATE ON evidence_key
+WHEN OLD.rowid IS NOT NEW.rowid
+BEGIN SELECT RAISE(ABORT, 'evidence_key rows are immutable'); END;
+",
+};
+
 /// The only signing algorithm this build accepts.
 pub const ALGORITHM_ED25519: &str = "ed25519";
 
