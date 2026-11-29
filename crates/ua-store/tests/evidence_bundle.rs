@@ -6161,6 +6161,9 @@ fn adv7_1_stubbed_later_policy_revision_can_be_hidden_behind_a_bound_one() {
     eprintln!("ADV7-1 honest: stubs={stubs:?} receipt policy_revision={:?}", r.policy_revision);
     adv7_report("ADV7-1 honest", &v0);
     assert_eq!(r.policy_revision, Some(2), "honest exporter cites the stubbed, positioned revision 2");
+    // The stub keeps the bundle from counting as complete from genesis, so
+    // listing revision 2 with only a stubbed config event is not refused.
+    assert!(v0.ok, "the honest bundle with a stubbed policy commit is refused: {v0:?}");
 
     // Forge: hide revision 2 and cite the bound revision 1.
     let pp = dir.join("policy/revisions.json");
