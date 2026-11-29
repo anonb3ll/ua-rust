@@ -21,6 +21,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use ua_core::names::{self, NameKind};
 use ua_core::{UaError, UaResult};
 use ua_store::{Procedure, SchemaPart, WriteTx};
 
@@ -96,32 +97,23 @@ BEGIN SELECT RAISE(ABORT, 'task belongs to another organization'); END;
 ",
 };
 
+/// The longest agent label a delegation names: the bound of the task lane
+/// it creates (`tasks.lane`, a `CHECK` of 1-64), kept from before gate 1 so a
+/// longer stored legacy label is refused up front, not by the constraint.
+const DELEGATION_LABEL_MAX: usize = 64;
+
 pub const CALLBACKS: [&str; 3] = ["notify", "memory", "none"];
 pub const DELEGATION_STATUSES: [&str; 5] = ["pending", "in_flight", "completed", "cancelled", "failed"];
 const PRIORITIES: [&str; 3] = ["high", "med", "low"];
-const LABEL_MAX: usize = 64;
 const REASON_MAX: usize = 500;
 
 // ---------------------------------------------------------------------------
 // Validation helpers.
 
-fn validate_label(label: &str, field: &str) -> UaResult<String> {
-    let l = label.trim();
-    let ok = !l.is_empty()
-        && l.len() <= LABEL_MAX
-        && l.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':' | '@'));
-    if !ok {
-        return Err(UaError::invalid(format!(
-            "{field} must be an agent label of 1-{LABEL_MAX} letters, digits or _-.:@, got {label:?}"
-        )));
-    }
-    Ok(l.to_string())
-}
-
 /// `agent`, refused unless it is the verified caller.
 fn caller_label(ctx: &ToolCtx, agent: Option<&str>) -> UaResult<String> {
     let actor = write_identity(&ctx.caller, agent)?;
-    validate_label(&actor, "agent")
+    names::legacy_name_ok(NameKind::Agent, "agent", &actor)
 }
 
 fn validate_generation(g: Option<i64>) -> UaResult<Option<i64>> {
@@ -570,8 +562,25 @@ fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
     if task_spec.is_empty() {
         return Err(UaError::invalid("task_spec must not be empty"));
     }
-    let from_agent = validate_label(&write_identity(&ctx.caller, a.from_agent.as_deref())?, "from_agent")?;
-    let to_agent = validate_label(&a.to_agent, "to_agent")?;
+    // Both name existing agents: the delegator acts as itself and the target
+    // must be registered (`registered_target`), so a stored legacy label is
+    // accepted here and a new name is never created.
+    let from_agent = names::legacy_name_ok(
+        NameKind::Agent,
+        "from_agent",
+        &write_identity(&ctx.caller, a.from_agent.as_deref())?,
+    )?;
+    let to_agent = names::legacy_name_ok(NameKind::Agent, "to_agent", &a.to_agent)?;
+    for (field, label) in [("from_agent", &from_agent), ("to_agent", &to_agent)] {
+        if label.len() > DELEGATION_LABEL_MAX {
+            return Err(UaError::invalid_code(
+                names::INVALID_LABEL,
+                format!(
+                    "{field} {label:?} is longer than the {DELEGATION_LABEL_MAX} characters a delegation's task lane holds"
+                ),
+            ));
+        }
+    }
     if from_agent == to_agent {
         return Err(UaError::invalid("from_agent and to_agent must differ: you cannot delegate to yourself"));
     }
@@ -767,7 +776,11 @@ fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
 }
 
 fn lookup(ctx: &ToolCtx, a: LookupArgs) -> UaResult<Value> {
-    let actor = validate_label(&write_identity(&ctx.caller, a.from_agent.as_deref())?, "from_agent")?;
+    let actor = names::legacy_name_ok(
+        NameKind::Agent,
+        "from_agent",
+        &write_identity(&ctx.caller, a.from_agent.as_deref())?,
+    )?;
     let key = validate_idempotency_key(&a.idempotency_key)?;
     let org = ctx.caller.org_id.clone();
     let rkey = receipt_key(&org, &actor, &key);
