@@ -5498,6 +5498,11 @@ fn an_unhashed_revised_row_never_binds_an_artifact() {
     assert!(v.ok, "{v:?}");
     assert_eq!(v.unhashed_legacy_prefix.count, 1);
     assert_eq!(v.artifacts.status, ClaimStatus::HubAsserted, "the legacy row bound an artifact: {v:?}");
+    assert!(
+        v.artifacts.basis.starts_with("1 of 2 artifact revision(s) are not bound"),
+        "the legacy row bound an artifact: {}",
+        v.artifacts.basis
+    );
 }
 
 /// Nit (r171k-7): `decided_at` is the decision event's time exactly, so an
