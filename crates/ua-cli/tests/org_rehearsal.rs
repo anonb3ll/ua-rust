@@ -715,3 +715,16 @@ fn the_fence_check_reports_an_unknown_part_that_the_marker_would_mask() {
     assert_eq!(report["pass"], true, "{report:#}");
     assert_eq!(report["fence"]["unknown_parts"], serde_json::json!(["future.v9"]));
 }
+
+/// Writes the populated legacy fixture home (built on the pre-I4 parts, with
+/// a config naming the fixture's human) under `$UA_LEGACY_FIXTURE_OUT/hub`,
+/// for a rehearsal run by hand with the `ua org` commands
+/// (`docs/identity-migration.md`, I4). Ignored; run it with `--ignored`.
+#[test]
+#[ignore = "writes a fixture home for a rehearsal run by hand"]
+fn write_the_legacy_fixture_home() {
+    let Some(out) = std::env::var_os("UA_LEGACY_FIXTURE_OUT") else {
+        return;
+    };
+    legacy_home(Path::new(&out));
+}
