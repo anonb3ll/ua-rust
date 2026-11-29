@@ -202,8 +202,10 @@ pub struct BundleVerdict {
     /// Approval receipts: bound to hash-verified ledger events, or not covered.
     #[serde(default = "ClaimReport::unchecked")]
     pub approvals: ClaimReport,
-    /// `artifacts/index.json`: bound to hash-verified `agent.deliverable.*`
-    /// events, or hub-asserted.
+    /// `artifacts/index.json`: every entry is bound to a hash-verified
+    /// `agent.deliverable.*` event (else hub-asserted), and every release row
+    /// in the bundle's scope has an entry (`artifact_index_incomplete`
+    /// otherwise).
     #[serde(default = "ClaimReport::unchecked")]
     pub artifacts: ClaimReport,
     pub unhashed_legacy_prefix: LegacyPrefixReport,
