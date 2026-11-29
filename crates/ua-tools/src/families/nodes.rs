@@ -66,8 +66,9 @@ use ua_core::{ActorKind, Caller, UaError, UaResult};
 use ua_org::authz::{Authority, Authz};
 use ua_store::{SchemaPart, WriteTx};
 
-use super::agents::{STATUS_THRESHOLDS, validate_label, verified};
+use super::agents::{STATUS_THRESHOLDS, verified};
 use crate::registry::{Registry, ToolCtx, tool};
+use ua_core::names::{self, NameKind};
 
 pub const SCHEMA: SchemaPart = SchemaPart {
     name: "nodes.v1",
@@ -100,7 +101,6 @@ pub const MAX_FACTS_BYTES: usize = 64_000;
 /// `code` of the refusal a retired node's registration or heartbeat gets.
 pub const RETIRED_CODE: &str = "node_retired";
 
-const MAX_NODE_NAME: usize = 128;
 const MAX_VERSION: usize = 64;
 const MAX_RETIRE_REASON: usize = 500;
 const MAX_PATH: usize = 4096;
@@ -153,18 +153,11 @@ pub(crate) const RETIRE_BLOCKERS: &[OpenWork] = &[super::node_queue::open_work];
 
 // --- names and identity ---------------------------------------------------------
 
-/// 1-128 of `A-Z a-z 0-9 . _ -`, starting with a letter or digit.
+/// A node name, for a registration and a lookup alike: one rule,
+/// `ua_core::names::clean_name` for [`NameKind::Node`] (1-128 of
+/// `A-Z a-z 0-9 . _ -`, starting with a letter or digit; §3).
 pub(crate) fn validate_node_name(raw: &str) -> UaResult<String> {
-    let name = raw.trim();
-    let mut chars = name.chars();
-    let ok = name.len() <= MAX_NODE_NAME
-        && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if ok {
-        Ok(name.to_string())
-    } else {
-        Err(UaError::invalid("node must be 1-128 chars of [A-Za-z0-9._-], starting alphanumeric"))
-    }
+    names::clean_name(NameKind::Node, "node", raw)
 }
 
 /// The agent label a node call acts for: the verified agent itself. A human
@@ -1545,7 +1538,7 @@ fn forget(tx: &mut WriteTx<'_>, org: &str, name: &str, who: &str, reason: &str) 
 pub(crate) async fn node_reassign(ctx: ToolCtx, a: ReassignArgs) -> UaResult<Value> {
     let who = lifecycle_operator(&ctx, "reassign")?;
     let name = validate_node_name(&a.node)?;
-    let to = validate_label(Some(&a.to_agent), "to_agent")?;
+    let to = names::legacy_name_ok(NameKind::Agent, "to_agent", &a.to_agent)?;
     let reason = retire_reason(a.reason.as_deref())?;
     let org = ctx.caller.org_id.clone();
     let reserved = super::agents::Reserved::of(ctx.hub.cfg());

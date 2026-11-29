@@ -174,6 +174,8 @@ pub(crate) fn issue_agent_token(
                 format!("agent label {label:?} is taken; agent labels are one hub-wide namespace"),
             ));
         }
+        // A label held nowhere yet is a new name: the §3 charset applies.
+        ua_tools::families::agents::require_new_label_clean(tx, &reserved, label)?;
         tx.execute(
             "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, issued_by, note) \
              VALUES (?6, ?1, ?2, ?3, ?4, ?5)",

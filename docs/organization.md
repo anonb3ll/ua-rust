@@ -116,14 +116,25 @@ opaque outside it.
 - A name resolves only inside the caller's verified organization. There is no
   hub-wide lookup, and no "did someone else take it" answer.
 
-**Charset and comparison.** A label is ASCII: `[A-Za-z]` followed by up to 63
-of `[A-Za-z0-9_-]`, compared case-insensitively and stored `COLLATE NOCASE`,
-which is the rule `clean_label` already enforces (`ua-org/src/registry.rs:521`,
-`LABEL_MAX = 64`). A slug is up to 64 characters of lowercase `[a-z0-9]` groups
-joined by single `-`. Non-ASCII input is refused `invalid_label` rather than
-folded: SQLite's `NOCASE` folds ASCII only, so accepting Unicode would create two
-names that compare equal in one code path and unequal in another. No Unicode
-normalization is part of the contract because no non-ASCII name is accepted.
+**Charset and comparison.** A label (an agent label or a person name) is
+ASCII: `[A-Za-z]` followed by up to 63 of `[A-Za-z0-9_-]`, compared
+case-insensitively and stored `COLLATE NOCASE`, and kept in the letter case it
+was written in. A node name keeps its own ASCII rule: 1 to 128 of
+`[A-Za-z0-9._-]`, starting with a letter or a digit, compared the same way;
+being ASCII, it is sound under `NOCASE`. One function per resource type checks
+these, `ua_core::names::clean_name`, on every path that creates a name. A slug
+is up to 64 characters of lowercase `[a-z0-9]` groups joined by single `-`.
+Non-ASCII input is refused `invalid_label` rather than folded: SQLite's `NOCASE`
+folds ASCII only, so accepting Unicode would create two names that compare equal
+in one code path and unequal in another. No Unicode normalization is part of the
+contract because no non-ASCII name is accepted.
+
+**Labels stored before this rule.** Before `#2790`, agent labels were also
+accepted with `.`, `:` or `@`, a leading digit and up to 128 characters. A label
+already stored in that shape is never rewritten: it keeps resolving wherever a
+name looks up an existing principal (`ua_core::names::legacy_name_ok`), and it
+can be renamed once renames exist. A new label in that shape is refused
+`invalid_label` on every creation path.
 
 **What is org-local.** Every tenant-scoped name is unique within
 `(org_id, resource type)`. That covers an agent label, a node name, a workspace

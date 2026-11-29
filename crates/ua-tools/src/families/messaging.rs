@@ -34,9 +34,10 @@ use serde_json::{Map, Value, json};
 use ua_core::{UaError, UaResult};
 use ua_store::{EventInput, SchemaPart, WriteTx, ledger};
 
-use super::agents::{self, clean, validate_label};
+use super::agents::{self, clean};
 use super::{continuity, governance, node_queue, nodes, wake};
 use crate::registry::{Registry, ToolCtx, tool};
+use ua_core::names::{self, NameKind};
 use ua_org::authz::{Authority, Authz};
 
 pub const SCHEMA: SchemaPart = SchemaPart {
@@ -981,9 +982,10 @@ fn send(tx: &mut WriteTx<'_>, v: &Viewer, a: SendArgs, crew: Option<&str>) -> Ua
     }
     let sender = match &v.identity {
         Some(id) => id.clone(),
-        None => unreserved(validate_label(
-            Some(clean(a.from_agent.as_deref()).as_deref().unwrap_or(&v.local_label)),
+        None => unreserved(names::legacy_name_ok(
+            NameKind::Agent,
             "from_agent",
+            clean(a.from_agent.as_deref()).as_deref().unwrap_or(&v.local_label),
         )?)?,
     };
     let sender_session = clean(a.from_session.as_deref());
@@ -1068,7 +1070,7 @@ fn send(tx: &mut WriteTx<'_>, v: &Viewer, a: SendArgs, crew: Option<&str>) -> Ua
         // A reply with no address answers the other party of its parent.
         to_agent = Some(if p.sender == sender { p.recipient } else { p.sender });
     }
-    let recipient = validate_label(to_agent.as_deref(), "to_agent")?;
+    let recipient = names::legacy_name_ok(NameKind::Agent, "to_agent", to_agent.as_deref().unwrap_or(""))?;
     if sender == recipient {
         return Err(UaError::invalid("from_agent and to_agent must differ"));
     }
@@ -1672,7 +1674,7 @@ fn ack(tx: &mut WriteTx<'_>, v: &Viewer, a: AckArgs) -> UaResult<Value> {
                     "you can ack only your own mailbox ({own:?}); another label's mailbox is read-only for you"
                 )));
             }
-            validate_label(Some(named.as_deref().unwrap_or(&v.local_label)), "to_agent")?
+            names::legacy_name_ok(NameKind::Agent, "to_agent", named.as_deref().unwrap_or(&v.local_label))?
         }
     };
     let sid = clean(a.session_id.as_deref());

@@ -8,6 +8,7 @@
 
 use serde::Serialize;
 use serde_json::{Value, json};
+use ua_core::names::{self, NameKind};
 use ua_core::{Profile, UaError, UaResult};
 use ua_store::org::{NewSeat, OfficeRow, OrgRead, OrgWrite, RoleRow};
 
@@ -29,7 +30,6 @@ pub const ISSUE_SERVICE_NOT_IN_ROSTER: &str = "service_identity_not_in_agent_lab
 pub const ISSUE_SERVICE_IN_OFFICE: &str = "service_identity_in_office";
 
 const ROLES: [&str; 5] = ["org_owner", "org_admin", "team_lead", "member", "auditor"];
-const LABEL_MAX: usize = 64;
 const SLUG_MAX: usize = 64;
 const NAME_MAX: usize = 200;
 
@@ -558,15 +558,10 @@ fn fold(label: &str) -> String {
     label.to_ascii_lowercase()
 }
 
+/// A role, seat or service identity label. Registering one creates a grant
+/// for it, so it takes the rule for a new name (§3), as before gate 1.
 fn clean_label(raw: &str) -> UaResult<String> {
-    let label = raw.trim();
-    let ok = (1..=LABEL_MAX).contains(&label.len())
-        && label.starts_with(|c: char| c.is_ascii_alphabetic())
-        && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if !ok {
-        return Err(UaError::invalid(format!("invalid identity label {raw:?}")));
-    }
-    Ok(label.to_string())
+    names::clean_name(NameKind::Agent, "label", raw)
 }
 
 fn clean_slug(raw: &str) -> UaResult<String> {
@@ -727,9 +722,11 @@ mod tests {
 
     #[test]
     fn labels_and_slugs_reject_the_malformed_shapes() {
-        for label in ["bad label", "bad:label", "bad.label", "9lead", &"a".repeat(65)] {
-            assert!(clean_label(label).is_err(), "{label}");
+        for label in ["bad label", "bad:label", "bad.label", "9lead", &"a".repeat(65), "bücher"] {
+            let e = clean_label(label).unwrap_err();
+            assert_eq!(e.reason_code(), Some(ua_core::names::INVALID_LABEL), "{label}");
         }
+        assert!(clean_label(&"a".repeat(64)).is_ok());
         assert_eq!(clean_label("  builder-1 ").unwrap(), "builder-1");
         assert!(clean_slug("invalid/office").is_err());
         assert!(clean_slug("Platform").is_err());

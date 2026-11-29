@@ -86,12 +86,13 @@ use ua_core::{UaError, UaResult};
 use ua_store::WriteTx;
 
 use super::{clean_reason, now, verified_actor};
-use crate::families::agents::{self, validate_label};
+use crate::families::agents;
 use crate::families::dispatch;
 use crate::families::plans::{ledger_label, ledger_text};
 use crate::families::{node_queue, tokens};
 use crate::hub::Hub;
 use crate::registry::ToolCtx;
+use ua_core::names::{self, NameKind};
 use ua_org::authz::{Authority, Authz};
 
 pub const CHANNEL: &str = "agent.lifecycle";
@@ -311,7 +312,7 @@ pub struct ForgetArgs {
 /// `coordination_manage(action="agent_state")`. Another organization's
 /// agent reads as one with no lifecycle record, exactly as an unknown label.
 pub(crate) async fn agent_state(ctx: ToolCtx, a: StateArgs) -> UaResult<Value> {
-    let label = validate_label(Some(&a.agent), "agent")?;
+    let label = names::legacy_name_ok(NameKind::Agent, "agent", &a.agent)?;
     let org = ctx.caller.org_id.clone();
     ctx.hub.db().read_async(move |c| Ok(state_json(&label, load_in(c, &org, &label)?.as_ref()))).await
 }
@@ -697,7 +698,7 @@ async fn change(
     owner: Option<&str>,
     any_org: Option<bool>,
 ) -> UaResult<Value> {
-    let label = validate_label(Some(agent), "agent")?;
+    let label = names::legacy_name_ok(NameKind::Agent, "agent", agent)?;
     let reason = clean_reason(
         reason,
         verb.reason_required().then_some(match verb {
@@ -713,7 +714,7 @@ async fn change(
         Some(o) if o.chars().count() > MAX_OWNER => {
             return Err(UaError::invalid(format!("owner must be at most {MAX_OWNER} characters")));
         }
-        Some(o) => Some(validate_label(Some(o), "owner")?),
+        Some(o) => Some(names::legacy_name_ok(NameKind::Agent, "owner", o)?),
     };
     let who = verified_actor(&ctx.caller, "changing an agent's lifecycle")?;
     let hub = hub_recovery(&ctx, any_org, verb)?;
@@ -738,6 +739,9 @@ async fn change(
             if verb == Verb::Forget {
                 return forget(tx, &reserved, &org, &label, &who, &reason, current.as_ref());
             }
+            // A lifecycle row for a label held nowhere (a pause or retire
+            // before it ever registered) holds a new name.
+            agents::require_new_label_clean(tx, &reserved, &label)?;
             check_transition(&label, verb, &state)?;
             let target = verb.target();
             if state == target {

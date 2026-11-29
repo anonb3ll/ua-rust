@@ -774,3 +774,32 @@ async fn the_doctor_reports_zulip() {
     assert_eq!(row(&partial)["status"], "MISCONFIGURED");
     assert!(server.hits().is_empty());
 }
+
+/// Gate 1, slice I1: `agent_label` names the agent a call acts as, an
+/// existing one, so it takes the lookup rule (`ua_core::names::legacy_name_ok`)
+/// instead of Zulip's own (1-200 characters without control characters). A
+/// verified caller's own label comes from its credential and is taken as
+/// stored, whatever its shape, so no verified agent loses Zulip.
+#[tokio::test]
+async fn the_acting_label_takes_the_lookup_rule_and_a_verified_callers_own_label_is_kept() {
+    let server = spawn_server().await;
+    let env = configured(&server.base, Some("off"));
+    let fetch = |who: Caller, label: &str| {
+        let args = json!({"agent_label": label, "channel": "ops"});
+        let (hub, reg) = (&env.hub, &env.reg);
+        async move { reg.call(hub, &who, "zulip_fetch_messages", args).await }
+    };
+    // A label of neither shape, held by a verified caller (only a managed
+    // token could carry one): kept.
+    let own = caller("speaker one", ActorKind::Agent, Profile::Coordinator);
+    fetch(own, "speaker one").await.unwrap();
+    // An in-process caller acting as it: refused, where Zulip's old rule took it.
+    let local = || caller("local-cli", ActorKind::System, Profile::Coordinator);
+    let e = fetch(local(), "speaker one").await.unwrap_err();
+    assert_eq!((e.code(), reason(&e).as_str()), ("invalid_argument", "invalid_label"), "{e:?}");
+    // A stored legacy label resolves.
+    fetch(local(), "speaker.v1").await.unwrap();
+    // A verified caller naming another label is still refused as before.
+    let e = fetch(agent(), "speaker.v1").await.unwrap_err();
+    assert_eq!(reason(&e), "identity_mismatch", "{e:?}");
+}
