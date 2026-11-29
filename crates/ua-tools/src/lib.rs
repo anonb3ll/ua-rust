@@ -253,6 +253,19 @@ pub fn schema_parts() -> Vec<Part> {
     // tenant-scoped) plus parent-org fences and generated org triggers.
     parts.push(families::memory::CHUNKS_SCHEMA.into());
     parts.push(families::memory::CHUNKS_TENANT_PART.into());
+    // The append-only export snapshot frozen per checkpoint (withheld counts
+    // and org ordinals), so a re-export after deletes stays byte-identical
+    // (docs/evidence-export.md, Determinism). After the checkpoint parts.
+    parts.push(ua_store::evidence_bundle::EXPORT_SNAPSHOT_PART.into());
+    // REPLACE-proof key store and checkpoint table (docs/evidence-export.md, S2).
+    parts.push(ua_store::evidence::NO_REPLACE_PART.into());
+    // Insert guards on the snapshot table (key, rowid, checkpoint exists) and
+    // the rowid guard on the key store and checkpoint table.
+    parts.push(ua_store::evidence_bundle::EXPORT_SNAPSHOT_GUARDS_PART.into());
+    parts.push(ua_store::evidence::NO_ROWID_REPLACE_PART.into());
+    // Rowid guards on UPDATE (`UPDATE OR REPLACE ... SET rowid`).
+    parts.push(ua_store::evidence_bundle::EXPORT_SNAPSHOT_ROWID_UPDATE_PART.into());
+    parts.push(ua_store::evidence::NO_ROWID_UPDATE_PART.into());
     // Principal ids and the name timeline (`docs/identity-migration.md`,
     // slice I4): `principal_names`, then `agents.agent_id`, `nodes.node_id`,
     // their immutability and timeline triggers and the org-local
