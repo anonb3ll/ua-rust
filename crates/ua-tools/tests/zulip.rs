@@ -789,14 +789,28 @@ async fn the_acting_label_takes_the_lookup_rule_and_a_verified_callers_own_label
         let (hub, reg) = (&env.hub, &env.reg);
         async move { reg.call(hub, &who, "zulip_fetch_messages", args).await }
     };
-    // A label of neither shape, held by a verified caller (only a managed
-    // token could carry one): kept.
-    let own = caller("speaker one", ActorKind::Agent, Profile::Coordinator);
-    fetch(own, "speaker one").await.unwrap();
-    // An in-process caller acting as it: refused, where Zulip's old rule took it.
+    // A stored label of neither shape. Only a managed token could carry one
+    // (token issue used to take any non-empty text), so store both rows.
+    const ODD: &str = "speaker one";
+    env.hub
+        .db()
+        .write(|tx| {
+            tx.execute_batch(&format!(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) VALUES ('default', '{ODD}', 'odd-hash', 't0');
+                 INSERT INTO agents (org_id, label, created_at, updated_at) VALUES ('default', '{ODD}', 't0', 't0');"
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+    // The verified caller holding it, acting as itself: kept.
+    let own = caller(ODD, ActorKind::Agent, Profile::Coordinator);
+    let got = fetch(own, ODD).await.unwrap();
+    assert_eq!(got["received"], true, "{got}");
+    // An in-process caller acting as the same stored name: refused
+    // `invalid_label`, where Zulip's old rule took it.
     let local = || caller("local-cli", ActorKind::System, Profile::Coordinator);
-    let e = fetch(local(), "speaker one").await.unwrap_err();
-    assert_eq!((e.code(), reason(&e).as_str()), ("invalid_argument", "invalid_label"), "{e:?}");
+    let e = fetch(local(), ODD).await.unwrap_err();
+    assert_eq!((e.code(), e.reason_code()), ("invalid_argument", Some("invalid_label")), "{e:?}");
     // A stored legacy label resolves.
     fetch(local(), "speaker.v1").await.unwrap();
     // A verified caller naming another label is still refused as before.

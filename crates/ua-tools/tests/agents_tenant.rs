@@ -1679,6 +1679,19 @@ async fn a_legacy_label_stored_before_gate_1_still_resolves() {
     h.sql("INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) VALUES ('default', 'tok.agent', 'tok-hash', 't0');")
         .unwrap();
     h.ok(&agent("tok.agent", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+    // A label held only by a revoked token is free, so registering it again
+    // is a new name; a token past its `expires_at` but still `active` still
+    // holds its label (docs/organization.md §3).
+    h.sql(
+        "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, status) \
+             VALUES ('default', 'gone.agent', 'gone-hash', 't0', 'revoked');
+         INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, expires_at) \
+             VALUES ('default', 'stale.agent', 'stale-hash', 't0', '2000-01-01T00:00:00Z');",
+    )
+    .unwrap();
+    let e = refusal(h.call(&agent("gone.agent", DEFAULT_ORG), "agent_heartbeat", json!({})).await);
+    assert!(e.contains("invalid_label"), "{e}");
+    h.ok(&agent("stale.agent", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
     // A label hub configuration names is stored hub configuration, not a new name.
     let h = H::with(|cfg, _| {
         cfg.agent_scopes.insert("deploy.bot".into(), "prod".into());

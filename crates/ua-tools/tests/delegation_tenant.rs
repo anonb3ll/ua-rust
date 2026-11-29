@@ -1046,3 +1046,31 @@ async fn a_legacy_target_resolves_and_a_name_of_no_shape_is_refused_as_invalid_l
     }
     assert_eq!((h.snapshot(), h.events()), before, "nothing created");
 }
+
+/// Gate 1, slice I1: a delegation call that only acts as the caller (a
+/// receipt lookup, a claim) checks the acting label with
+/// `ua_core::names::legacy_name_ok`, whose bound is
+/// `ua_core::names::LEGACY_NAME_MAX` (128). A legal label of that length
+/// that matches nothing answers as a miss (`not_found`), not as an invalid
+/// argument; one character more is refused `invalid_label`.
+#[tokio::test]
+async fn a_legal_128_character_acting_label_that_matches_nothing_is_a_miss() {
+    use ua_core::names::LEGACY_NAME_MAX;
+    let h = H::new();
+    let at = format!("agent.{}", "x".repeat(LEGACY_NAME_MAX - 6));
+    assert_eq!(at.len(), LEGACY_NAME_MAX);
+    let me = agent_named(&at, DEFAULT_ORG);
+    let receipt = h.manage(&me, "lookup", json!({ "idempotency_key": "never-used-1" })).await.unwrap();
+    assert_eq!(receipt["state"], "not_found", "{receipt}");
+    let e = h.call(&me, "delegate_claim", json!({ "id": ABSENT })).await.unwrap_err();
+    assert_eq!(e.code(), "not_found", "{e:?}");
+
+    let over = agent_named(&format!("{at}x"), DEFAULT_ORG);
+    for r in [
+        h.manage(&over, "lookup", json!({ "idempotency_key": "never-used-1" })).await,
+        h.call(&over, "delegate_claim", json!({ "id": ABSENT })).await,
+    ] {
+        let e = r.unwrap_err();
+        assert_eq!((e.code(), reason(&e).as_str()), ("invalid_argument", "invalid_label"), "{e:?}");
+    }
+}

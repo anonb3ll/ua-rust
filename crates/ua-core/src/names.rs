@@ -63,9 +63,19 @@ impl NameKind {
     }
 }
 
-const NEW_RULE: &str = "a letter, then up to 63 letters, digits, '_' or '-'";
-const LEGACY_RULE: &str = "1-128 letters, digits, '_', '-', '.', ':' or '@'";
-const NODE_RULE: &str = "1-128 of [A-Za-z0-9._-], starting with a letter or digit";
+// The rule each refusal states, built from the bounds the checks use, so the
+// text and the check cannot drift apart.
+fn new_rule() -> String {
+    format!("a letter, then up to {} letters, digits, '_' or '-'", NAME_MAX - 1)
+}
+
+fn legacy_rule() -> String {
+    format!("1-{LEGACY_NAME_MAX} letters, digits, '_', '-', '.', ':' or '@'")
+}
+
+fn node_rule() -> String {
+    format!("1-{NODE_NAME_MAX} of [A-Za-z0-9._-], starting with a letter or digit")
+}
 
 fn refuse(kind: NameKind, field: &str, raw: &str, rule: &str) -> UaError {
     let name = raw.trim();
@@ -99,11 +109,11 @@ fn node_ok(name: &str) -> bool {
 /// calls this.
 pub fn clean_name(kind: NameKind, field: &str, raw: &str) -> UaResult<String> {
     let name = raw.trim();
-    let (ok, rule) = match kind {
-        NameKind::Agent | NameKind::Person => (new_label_ok(name), NEW_RULE),
-        NameKind::Node => (node_ok(name), NODE_RULE),
+    let (ok, rule): (bool, fn() -> String) = match kind {
+        NameKind::Agent | NameKind::Person => (new_label_ok(name), new_rule),
+        NameKind::Node => (node_ok(name), node_rule),
     };
-    if ok { Ok(name.to_string()) } else { Err(refuse(kind, field, raw, rule)) }
+    if ok { Ok(name.to_string()) } else { Err(refuse(kind, field, raw, &rule())) }
 }
 
 /// `raw`, trimmed, when it may name an **existing** principal of `kind`:
@@ -113,12 +123,12 @@ pub fn clean_name(kind: NameKind, field: &str, raw: &str) -> UaResult<String> {
 /// [`clean_name`]. A node name has one rule, so it is [`clean_name`]'s.
 pub fn legacy_name_ok(kind: NameKind, field: &str, raw: &str) -> UaResult<String> {
     let name = raw.trim();
-    let (ok, rule) = match kind {
-        NameKind::Agent => (legacy_label_ok(name), LEGACY_RULE),
-        NameKind::Person => (new_label_ok(name), NEW_RULE),
-        NameKind::Node => (node_ok(name), NODE_RULE),
+    let (ok, rule): (bool, fn() -> String) = match kind {
+        NameKind::Agent => (legacy_label_ok(name), legacy_rule),
+        NameKind::Person => (new_label_ok(name), new_rule),
+        NameKind::Node => (node_ok(name), node_rule),
     };
-    if ok { Ok(name.to_string()) } else { Err(refuse(kind, field, raw, rule)) }
+    if ok { Ok(name.to_string()) } else { Err(refuse(kind, field, raw, &rule())) }
 }
 
 // --- ids -------------------------------------------------------------------------------------
@@ -361,6 +371,8 @@ mod tests {
         assert!(e.to_string().contains("to_agent \"a.b\" is not a valid agent label"), "{e}");
         let e = clean_name(NameKind::Agent, "agent", " ").unwrap_err();
         assert!(e.to_string().contains("agent is required"), "{e}");
+        let e = legacy_name_ok(NameKind::Agent, "agent", "a b").unwrap_err();
+        assert!(e.to_string().contains(&format!("1-{LEGACY_NAME_MAX} letters")), "{e}");
         let e = clean_name(NameKind::Node, "node", "-x").unwrap_err();
         assert_eq!(e.reason_code(), Some(INVALID_LABEL));
         assert!(e.to_string().contains("not a valid node name"), "{e}");
