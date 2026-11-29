@@ -3384,8 +3384,10 @@ fn verify_artifact_traces(
         if !matches!(
             ev.channel.as_str(),
             "agent.deliverable.revised"
+                | "agent.deliverable.release_authorized"
                 | "agent.deliverable.released"
                 | "agent.deliverable.release_cancelled"
+                | "agent.deliverable.tampered"
         ) {
             continue;
         }

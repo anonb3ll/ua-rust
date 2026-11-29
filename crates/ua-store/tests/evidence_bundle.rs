@@ -6269,6 +6269,16 @@ fn adv7_3_non_default_org_row_cites_a_later_same_second_revision() {
             );
             adv7_append_org(tx, "default", "agent.config.revision", config(2, &s2), Some("operator"), t);
             adv7_append_org(tx, "acme", "agent.task.completed", json!({ "task_id": 5 }), Some("acme-bot"), "2026-11-20T00:06:00Z");
+            // A later acme row cites revision 2, so the bundle lists it and the
+            // verifier sees revision 2 tied with the artifact's second.
+            adv7_append_org(
+                tx,
+                "acme",
+                "agent.deliverable.created",
+                json!({ "org_id": "acme", "deliverable_id": 4, "task_id": 5, "kind": "file" }),
+                Some("acme-bot"),
+                "2026-11-20T00:07:00Z",
+            );
             let sum = compute_org_window_checkpoint(tx, "acme", "2026-11-01T00:00:00Z", "2099-12-31T23:59:59Z", None)?;
             let cp = Checkpoint {
                 checkpoint_id: "cp-acme-adv7-3".into(),
@@ -6304,6 +6314,13 @@ fn adv7_3_non_default_org_row_cites_a_later_same_second_revision() {
         Some(1),
         "ADV7-3: acme's revision was recorded under policy revision 1"
     );
+    let listed: Vec<PolicyRevisionRecord> = read_json(&dir.join("policy/revisions.json"));
+    assert_eq!(
+        listed.iter().map(|p| p.revision).collect::<Vec<_>>(),
+        vec![1, 2],
+        "both revisions are listed"
+    );
+    assert_eq!(v.artifacts.status, ClaimStatus::Unverified);
     assert!(v.ok, "{v:?}");
 }
 
@@ -6498,5 +6515,311 @@ fn adv7_6_release_event_in_the_window_after_its_approval() {
         adv7_report(&format!("ADV7-6 {name}"), &v);
         assert!(v.ok, "ADV7-6 {name}");
         assert_eq!(arts.len(), 1, "ADV7-6 {name}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 7, fix-verification review at 89052a5: its probes as tests
+// ---------------------------------------------------------------------------
+
+fn r7_org_cp(
+    tx: &mut ua_store::WriteTx<'_>,
+    sk: &SigningKey,
+    org: &str,
+    id: &str,
+    prev: Option<&str>,
+) -> ua_core::UaResult<(String, ua_store::evidence_bundle::OrgWindowSummary)> {
+    let s = compute_org_window_checkpoint(tx, org, "2026-11-01T00:00:00Z", "2099-12-31T23:59:59Z", prev)?;
+    let cp = Checkpoint {
+        checkpoint_id: id.into(),
+        class: CheckpointClass::Org,
+        org_id: Some(org.into()),
+        seq: None,
+        hash: None,
+        window: Some(s.window.clone()),
+        global_from_hash: Some(s.global_from_hash.clone()),
+        global_head_hash: Some(s.global_head_hash.clone()),
+        org_row_count: Some(s.org_row_count),
+        org_chain_hash: Some(s.org_chain_hash.clone()),
+        key_id: FIXTURE_KEY_ID.into(),
+        signed_at: "2026-11-25T12:00:00Z".into(),
+    };
+    let d = checkpoint_write(tx, &cp, "2026-11-25T12:00:00Z")?;
+    checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest(sk, &d))?;
+    Ok((cp.checkpoint_id, s))
+}
+
+/// Trap (a): a non-default org's artifacts survive an honest single bundle
+/// AND consecutive incremental bundles, with ordinals that agree.
+#[test]
+fn r7_acme_incremental_bundles_keep_their_artifacts() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_dir, db) = open_test_db();
+    let acme_rev = |tx: &mut ua_store::WriteTx<'_>, id: i64, ident: String| -> ua_core::UaResult<()> {
+        tx.execute(
+            "INSERT INTO tasks (id, org_id, title, created_at) VALUES (?1, 'acme', 'a', '2026-11-20T00:02:00Z')",
+            [id],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+             VALUES (?1, 'acme', ?1, 'commit', 'd', 'acme-bot', '2026-11-20T00:02:00Z')",
+            [id],
+        )?;
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+             VALUES (?1, 'acme', ?1, 1, ?2, 'acme-bot', '2026-11-20T00:02:00Z')",
+            params![id, ident],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.deliverable.revised",
+                json!({ "org_id": "acme", "deliverable_id": id, "task_id": id, "revision_id": id,
+                        "rev_no": 1, "kind": "commit", "identity": ident }),
+            )
+            .by("system"),
+        )?;
+        ledger::append(tx, EventInput::new("acme", "evidence.attestation", json!({ "task_id": id })))?;
+        Ok(())
+    };
+    let gap = |tx: &mut ua_store::WriteTx<'_>, from: i64, to: i64| -> ua_core::UaResult<()> {
+        for i in from..=to {
+            tx.execute(
+                "INSERT INTO tasks (id, org_id, title, created_at) VALUES (?1, 'default', 'def', '2026-11-20T00:01:00Z')",
+                [i],
+            )?;
+            tx.execute(
+                "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+                 VALUES (?1, 'default', ?1, 'commit', 'd', 'builder-1', '2026-11-20T00:01:00Z')",
+                [i],
+            )?;
+            tx.execute(
+                "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+                 VALUES (?1, 'default', ?1, 1, ?2, 'builder-1', '2026-11-20T00:01:00Z')",
+                params![i, format!("{:040x}", i)],
+            )?;
+        }
+        Ok(())
+    };
+    let (c1, s1) = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            gap(tx, 1, 10)?;
+            acme_rev(tx, 51, "a".repeat(40))?;
+            r7_org_cp(tx, &sk, "acme", "cp-acme-w1", None)
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let w1 = out.path().join("w1");
+    let r1 = db.read(|c| export_bundle(c, &w1, &export_opts(&c1))).unwrap();
+    sign_bundle_offline(&w1, &sk);
+    let (c2, _s2, c_all) = db
+        .write(|tx| {
+            gap(tx, 52, 70)?;
+            acme_rev(tx, 80, "b".repeat(40))?;
+            let (c2, s2) = r7_org_cp(tx, &sk, "acme", "cp-acme-w2", Some(&s1.global_head_hash))?;
+            let (c_all, _) = r7_org_cp(tx, &sk, "acme", "cp-acme-all", None)?;
+            Ok((c2, s2, c_all))
+        })
+        .unwrap();
+    let w2 = out.path().join("w2");
+    let mut o2 = export_opts(&c2);
+    o2.from_org_seq = Some(s1.org_row_count);
+    db.read(|c| export_bundle(c, &w2, &o2)).unwrap();
+    sign_bundle_offline(&w2, &sk);
+    let all = out.path().join("all");
+    export_signed(&db, &c_all, &all, &sk);
+    let w1b = out.path().join("w1b");
+    let r1b = db.read(|c| export_bundle(c, &w1b, &export_opts(&c1))).unwrap();
+
+    let v1 = verify_bundle_dir(&w1, &trust).unwrap();
+    let mut t2 = trust.clone();
+    t2.pinned_org = Some(PinnedOrgHead {
+        org_id: "acme".into(),
+        global_head_hash: s1.global_head_hash.clone(),
+        org_row_count: s1.org_row_count,
+        org_chain_hash: s1.org_chain_hash.clone(),
+    });
+    let v2 = verify_bundle_dir(&w2, &t2).unwrap();
+    let va = verify_bundle_dir(&all, &trust).unwrap();
+    let ids = |d: &Path| {
+        read_json::<Vec<ArtifactIndexEntry>>(&d.join("artifacts/index.json"))
+            .iter()
+            .map(|a| (a.id.clone(), a.revision_id, a.task_id))
+            .collect::<Vec<_>>()
+    };
+    eprintln!(
+        "R7-TRAPA: w1={:?} ok={} | w2={:?} ok={} | all={:?} ok={} | w1 reexport identical={}",
+        ids(&w1),
+        v1.ok,
+        ids(&w2),
+        v2.ok,
+        ids(&all),
+        va.ok,
+        r1.manifest == r1b.manifest
+    );
+    assert!(v1.ok && v2.ok && va.ok, "{v1:?}\n{v2:?}\n{va:?}");
+    assert_eq!(ids(&w1), vec![("deliverable:1".to_string(), 1, 1)]);
+    assert_eq!(ids(&w2), vec![("deliverable:2".to_string(), 2, 2)]);
+    assert_eq!(ids(&all), vec![("deliverable:1".to_string(), 1, 1), ("deliverable:2".to_string(), 2, 2)]);
+    assert_eq!(r1.manifest, r1b.manifest);
+}
+
+/// ADV-6 variant: the post-head revision comes WITH its revised event in the
+/// head's second (the real hub shape), and a re-export must not change.
+#[test]
+fn r7_adv6_with_revised_event_after_head() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let (_d, db) = open_test_db();
+    let cp = seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    db.write(|tx| snapshot_checkpoint(tx, &cp, "2026-11-25T12:06:00Z")).unwrap();
+    let out = tempdir().unwrap();
+    let a = out.path().join("a");
+    let ra = db.read(|c| export_bundle(c, &a, &export_opts(&cp))).unwrap();
+    let head_ts: String = db
+        .read(|c| {
+            Ok(c.query_row("SELECT created_at FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+             VALUES (2, 'default', 1, 2, ?1, 'builder-1', ?2)",
+            params!["f".repeat(64), head_ts],
+        )?;
+        append_at(
+            tx,
+            "agent.deliverable.revised",
+            json!({ "org_id": "default", "task_id": 42, "deliverable_id": 1, "kind": "file", "revision_id": 2,
+                    "rev_no": 2, "identity": "f".repeat(64) }),
+            Some("builder-1"),
+            &head_ts,
+        );
+        Ok(())
+    })
+    .unwrap();
+    let b = out.path().join("b");
+    let rb = db.read(|c| export_bundle(c, &b, &export_opts(&cp))).unwrap();
+    let ib: Vec<ArtifactIndexEntry> = read_json(&b.join("artifacts/index.json"));
+    eprintln!(
+        "R7-ADV6B: head_ts={head_ts} after entries={} identical={}",
+        ib.len(),
+        ra.manifest == rb.manifest
+    );
+    assert_eq!(ra.manifest, rb.manifest);
+}
+
+/// ADV-3 release half: an incremental bundle whose only row for revision 1 is
+/// a hash-verified release_cancelled (its revised row sits in the earlier
+/// window). Dropping the entry and re-signing must refuse.
+#[test]
+fn r7_dropping_a_later_window_cancel_entry_is_refused() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let (_d, db) = open_test_db();
+    seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+    let (from_seq, from_hash): (i64, String) = db
+        .read(|c| {
+            Ok(c.query_row("SELECT seq, entry_hash FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?)
+        })
+        .unwrap();
+    let cp = db
+        .write(|tx| {
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.deliverable.release_cancelled",
+                    json!({ "task_id": 42, "deliverable_id": 1, "revision_id": 1, "sha256": "e".repeat(64),
+                            "approval_id": 10 }),
+                )
+                .by("operator"),
+            )?;
+            write_hub_cp_at_head(tx, "cp-later", &sk, FIXTURE_KEY_ID)
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("inc");
+    let mut opts = export_opts(&cp);
+    opts.from_seq = Some(from_seq);
+    db.read(|c| export_bundle(c, &dir, &opts)).unwrap();
+    sign_bundle_offline(&dir, &sk);
+    let mut trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk });
+    trust.pinned_hub = Some(PinnedHubHead { seq: from_seq, hash: from_hash });
+    assert!(verify_bundle_dir(&dir, &trust).unwrap().ok);
+    let revised_in_bundle = read_events(&dir).iter().any(|e| e.channel == "agent.deliverable.revised");
+    write_json(&dir.join("artifacts/index.json"), &Vec::<ArtifactIndexEntry>::new());
+    remanifest_and_resign(&dir, &sk, false);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    eprintln!(
+        "R7-CANCELDROP: revised row in bundle={revised_in_bundle} exit={} reason={:?} artifacts={:?}",
+        v.exit_code, v.reason, v.artifacts.status
+    );
+    assert_refused(&v, "artifact_index_incomplete");
+}
+
+/// S-2: a window whose only row naming a revision is a hash-verified
+/// `release_authorized` (a checkpoint between `files::authorize` and
+/// `files::complete`, two transactions) or `tampered` row: the exporter
+/// includes the artifact, and dropping it is refused.
+#[test]
+fn a_window_with_only_an_authorize_or_tamper_row_keeps_its_artifact() {
+    for (channel, payload) in [
+        (
+            "agent.deliverable.release_authorized",
+            json!({ "task_id": 42, "deliverable_id": 1, "revision_id": 1, "sha256": "e".repeat(64),
+                    "size_bytes": 10, "approval_id": 10, "approver": "operator",
+                    "destination": "report2", "root_identity": "root" }),
+        ),
+        (
+            "agent.deliverable.tampered",
+            json!({ "task_id": 42, "deliverable_id": 1, "revision_id": 1, "sha256": "e".repeat(64) }),
+        ),
+    ] {
+        let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+        let (_d, db) = open_test_db();
+        seed_release_hub(&db, &sk, &pk, &release_seed(&[], false));
+        let (from_seq, from_hash): (i64, String) = db
+            .read(|c| {
+                Ok(c.query_row("SELECT seq, entry_hash FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?)
+            })
+            .unwrap();
+        let cp = db
+            .write(|tx| {
+                ledger::append(tx, EventInput::new("default", channel, payload.clone()).by("builder-1"))?;
+                write_hub_cp_at_head(tx, "cp-auth", &sk, FIXTURE_KEY_ID)
+            })
+            .unwrap();
+        let out = tempdir().unwrap();
+        let dir = out.path().join("inc");
+        let mut opts = export_opts(&cp);
+        opts.from_seq = Some(from_seq);
+        db.read(|c| export_bundle(c, &dir, &opts)).unwrap();
+        sign_bundle_offline(&dir, &sk);
+        let mut trust =
+            BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk });
+        trust.pinned_hub = Some(PinnedHubHead { seq: from_seq, hash: from_hash });
+        assert!(
+            read_events(&dir).iter().any(|e| !e.redacted && e.channel == channel),
+            "{channel}: the row is in clear"
+        );
+        let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+        assert_eq!(arts.iter().map(|a| a.revision_id).collect::<Vec<_>>(), vec![1], "{channel}");
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        assert!(v.ok, "{channel}: {v:?}");
+        write_json(&dir.join("artifacts/index.json"), &Vec::<ArtifactIndexEntry>::new());
+        remanifest_and_resign(&dir, &sk, false);
+        assert_refused(&verify_bundle_dir(&dir, &trust).unwrap(), "artifact_index_incomplete");
     }
 }

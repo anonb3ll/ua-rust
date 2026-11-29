@@ -543,14 +543,20 @@ unsupported version). A refusal is never downgraded to a warning.
    exporter still orders it by its ledger position (it knows every config
    event's); the verifier sees only `recorded_at`, a one-second time, and
    accepts the revision in force before that second or any revision recorded
-   in it, as hub-asserted (the entry is unbound). The artifact's `run_id` and `attempt` are frozen in
+   in it, as hub-asserted (the entry is unbound). Receipts and evidence rows
+   are ordered by positions inside the bundle; a non-default organization's
+   bundle carries no config rows (they sit in the default ledger) and lists
+   no `event_ulid`, so its rows' citations are ordered by one-second time and
+   are always hub-asserted: a same-second commit can be cited there. The
+   position ordering is exact for `hub` and default-organization bundles. The artifact's `run_id` and `attempt` are frozen in
    the checkpoint's snapshot (`dispatch_runs` rows cascade away with their
    task). An artifact's `recorded_at` is its revised event's time, wherever
    that event sits, so consecutive bundles report the same time; the verifier
    requires it when the bundle holds the event (`broken_artifact_trace`
    otherwise). The exporter
-   includes a revision when its revised event or one of its release events
-   sits in the bundle's window (a release made by an approval resolved in the
+   includes a revision when its revised event or another deliverable row
+   naming it (release authorized, released, cancelled, tampered) sits in the
+   bundle's window (a release made by an approval resolved in the
    window is one of them), by ledger `seq`, never by timestamps (a revision recorded after the head in the
    head's second stays out of every re-export; a revision row with no revised
    event, which no hub path writes, is never exported). A non-default
@@ -559,7 +565,8 @@ unsupported version). A refusal is never downgraded to a warning.
    revision's ordinal among that organization's revisions) instead of the
    hub-wide row id. The index must also be **complete**, not merely
    self-consistent: every hash-verified `agent.deliverable.revised`,
-   `.released` or `.release_cancelled` row in the bundle's scope whose
+   `.release_authorized`, `.released`, `.release_cancelled` or `.tampered`
+   row in the bundle's scope (each names a `revision_id`) whose
    `revision_id` has no `artifacts/index.json` entry refuses with
    `artifact_index_incomplete`, released or not, whatever `covers` says.
    Another organization's rows in a default-organization bundle are stubs,

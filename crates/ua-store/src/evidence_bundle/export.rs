@@ -938,7 +938,8 @@ struct LedgerPositions {
     /// Revision id -> `(seq, created_at)` of its first
     /// `agent.deliverable.revised` event.
     revised: HashMap<i64, (i64, String)>,
-    /// Revision id -> `seq`s of its release and release-cancelled events.
+    /// Revision id -> `seq`s of its other deliverable rows that name it:
+    /// release authorized, released, release cancelled, tampered.
     releases: HashMap<i64, Vec<i64>>,
 }
 
@@ -946,8 +947,9 @@ fn ledger_positions(conn: &Connection) -> UaResult<LedgerPositions> {
     let mut out = LedgerPositions::default();
     let mut stmt = conn.prepare(
         "SELECT seq, ulid, channel, payload, created_at FROM event_log WHERE channel IN \
-         ('agent.config.revision', 'agent.deliverable.revised', 'agent.deliverable.released', \
-          'agent.deliverable.release_cancelled') ORDER BY seq ASC",
+         ('agent.config.revision', 'agent.deliverable.revised', 'agent.deliverable.release_authorized', \
+          'agent.deliverable.released', 'agent.deliverable.release_cancelled', 'agent.deliverable.tampered') \
+         ORDER BY seq ASC",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -1218,8 +1220,9 @@ fn collect_artifacts(
             _ => None,
         };
 
-        // A revision is in the bundle when its revised event, or one of its
-        // release events, sits in the window (a release this bundle's
+        // A revision is in the bundle when its revised event, or another
+        // deliverable row naming it (release authorized, released, cancelled,
+        // tampered), sits in the window (a release this bundle's
         // approval made is one of them). Positions, never timestamps: a
         // revision recorded after the head, in the head's second, stays out
         // of every re-export.
