@@ -102,18 +102,29 @@ hub-scoped by declaration (§3) and excluded.
 
 | Measure | Count | How |
 |---|---|---|
-| SQL predicates on a label-shaped column (`label`, `agent`, `agent_label`, `node`, `from_agent`, `to_agent`, `requested_by`, `resolved_by`, `claimed_by`, `owner`, `recipient`, `sender`, `identity`, `subject`, `target` compared `= ?`, `IN`, `= lower(…)`) | **194** in 40 files | `grep -E` over non-test `crates/**/*.rs` |
+| SQL predicates on a label-shaped column (`label`, `agent`, `agent_label`, `node`, `from_agent`, `to_agent`, `requested_by`, `resolved_by`, `claimed_by`, `owner`, `recipient`, `sender`, `identity`, `subject`, `target` compared with a bound value: `= ?`, `[NOT] IN (..)`, `= lower(..)`; an `UPDATE … SET` assignment is not a predicate) | **183** in 40 files | the label-key ratchet's `syn` scan of non-test `crates/*/src/**/*.rs` (slice I2, #180) |
 | `caller.label` uses | **204** in 58 files (`ua-tools` 182, `ua-memory` 11, `ua-server` 6, `ua-org` 5) | same |
 | `is_human(` calls | **45** | same; the authority guard (`ua-core/tests/authz_guard.rs`) already ratchets them |
 | `claimed_by` mentions | **103** | same |
 | Label-keyed configuration | **10**: `agent_tokens`, `human_identities`, `lifecycle_operators`, `revoked_agents`, `agent_scopes`, `profiles`, `agent_workspaces`, `oauth_identities`, `oauth_client_credentials`, `slack_identities` | `ua-core/src/config.rs:74`–`:320` |
 
-The predicate count per file, highest first: `harness_config/mod.rs` 21,
-`nodes.rs` 15, `governance/lifecycle.rs` 15, `agents.rs` 13, `wake.rs` 12,
-`delegation.rs` 12, `messaging.rs` 11, `node_queue/claim.rs` 9, `approvals.rs`
-8, `sessions_lifecycle.rs` 7, `provider_accounts.rs` 7 (hub table),
-`skill_registry.rs` 5, `node_queue/mod.rs` 5, `node_queue/acceptance.rs` 5,
-`events.rs` 5, `capability.rs` 4, then 24 files with 1–3 each.
+The predicate count per file, highest first: `harness_config/mod.rs` 17,
+`governance/lifecycle.rs` 15, `nodes.rs` 14, `agents.rs` 13, `wake.rs` 12,
+`delegation.rs` 12, `messaging.rs` 11, `node_queue/claim.rs` 9,
+`sessions_lifecycle.rs` 7, `provider_accounts.rs` 7 (hub table),
+`approvals.rs` 7, `skill_registry.rs` 5, `node_queue/mod.rs` 5,
+`node_queue/acceptance.rs` 5, `events.rs` 5, `capability.rs` 4, then 24 files
+with 1–3 each.
+
+**Correction (architecture read of this PR).** The first version of this
+section reported 194 predicates from a `grep -E`. That grep counted 12
+`UPDATE … SET <column> = ?` assignments, which write a label but filter on
+none (5 in `harness_config/mod.rs`, 2 in `plans.rs`, 1 each in
+`approvals.rs`, `dispatch/tools.rs`, `nodes.rs`, `relay/mod.rs` and
+`tasks/write.rs`), and missed the tree's one `IN (..)` filter,
+`node IN (SELECT …)` at `harness_config/mod.rs:1350`: 194 − 12 + 1 = 183. The
+counting rule is the one in `crates/ua-store/tests/label_key_guard.rs` and
+`docs/store.md` ("Label-key ratchet").
 
 ### 1.5 The callers, by subsystem
 
@@ -383,11 +394,23 @@ Tests: `ua-core` unit tests (charset, case, non-ASCII refusal, 64-byte bound);
 `agents_tenant.rs` and `delegation_tenant.rs` gain one refusal case each.
 Rollback: revert.
 
-**I2. Label-key ratchet.** `crates/ua-core/tests/label_key_guard.rs`: per-crate
-counts of the §1.4 SQL predicates, of `caller.label` in a bind position, and of
-attribution columns used in a `WHERE`, which may only go down (the
-`authz_guard.rs` pattern). Baseline 194 predicates. Tests: the guard itself.
-Rollback: revert.
+**I2. Label-key ratchet** (built in #180). `crates/ua-store/tests/label_key_guard.rs`,
+in `ua-store` and counted **per file**, a finer ratchet than per crate: three
+categories, each of which may only go down, checked against
+`label_key_guard/baseline.txt`. At `347f8e0` they are 183 label predicates in
+40 files (§1.4), 19 attribution-column predicates in 15 files (§1.3: those
+columns must never become lookup keys), and 18 `caller.label` values written
+straight into a `params!` / `named_params!` list in 9 files. The counting rule,
+with its predicate shapes and the exclusion of `SET` assignments, lives in the
+guard's doc comment. Its known limits are stated there: a `caller.label`
+hoisted through a `let` before the bind list, a column name supplied by a
+`format!` argument, and SQL split across `concat!` pieces are not seen, so
+the `let` dodge is a speed bump, not a guarantee; the raw-SQL ratchet bounds
+where new SQL may appear at all. The architecture read sets three conditions
+on the guard, reviewed on #180: the counting rule in the doc comment, a
+vacuity check (non-empty file list, the known-hot files found, each with a
+count of at least 1 where the baseline says so), and the `let` limit kept
+documented. Tests: the guard itself. Rollback: revert.
 
 **I3. Preflight and rehearsal tooling.** Hub-host commands in
 `ua-cli/src/ops/org.rs` (operations, like `ua backup`; they run no tool code):
@@ -415,7 +438,10 @@ preflight counts on the fixture). Rollback: revert.
 
 ### Phase B: expand and backfill
 
-**I4. [schema] Principal ids.** Static part `identity.v1.store` (`ua-store`:
+**I4. [schema] Principal ids.** *Condition (architecture read):* before I4
+opens, it is rehearsed against I3's legacy fixture, whose case-variant pair
+must make the collision refusal fire on that data, not only on a hand-built
+row. Static part `identity.v1.store` (`ua-store`:
 `principal_names` and its append-only triggers, since the ledger readers there
 resolve through it) and procedure part `identity.v1.principals` (`ua-tools`):
 `agents.agent_id`, `nodes.node_id` (nullable), unique indexes on each, the
@@ -548,7 +574,10 @@ revert.
 
 **I12. Gate 4.** The full rehearsal of section 5 on a populated copy of the
 real store at the exact head, and the completion evidence. No code beyond
-`rehearsal-check`.
+`rehearsal-check`. **Run by the architecture owner, not by this lane**, as is
+gate 3 (`#2792`, whose acceptance holds the `factory_scenario`
+parameterization); this lane delivers the tooling (I3) and the slices it
+checks.
 
 ### Membership (`#2791`)
 
@@ -628,7 +657,7 @@ test file is `crates/ua-tools/tests/identity_two_org.rs` unless named.
 | 1 | `agent-1` in A, then in B | **not-built**: refused `agent_label_taken` (asserted as compatibility, `agents_tenant.rs:598`) | I8a, I9 |
 | 2 | `node-1` in A, then in B | **not-built**: refused `node_owned_elsewhere` (`nodes.rs:991`) | I8b, I9 |
 | 3 | Heartbeat / `session_start` as `agent-1` from B | partial: isolation built for distinct labels (`agents_tenant.rs`); same label impossible | I9 |
-| 4 | List agents, nodes, tasks, memory as A | partial: built for distinct labels (`agents_tenant`, `nodes_tenant`, `tasks_tenant`, `memory_tenant`); a default-organization hub reader still sees `other_org_*` counts (`nodes.rs:815`), which §4 allows only at hub-owner scope | I9, M2 |
+| 4 | List agents, nodes, tasks, memory as A | partial: built for distinct labels (`agents_tenant`, `nodes_tenant`, `tasks_tenant`, `memory_tenant`); a default-organization hub reader still sees `other_org_*` counts (`nodes.rs:815`), which §4 allows only at hub-owner scope. **Stays `partial` until I9 and M2 land** and the test that closes this leak exists (architecture read) | I9, M2 |
 | 5 | Read B's id as A | partial: `not_found` parity built for hub ids (`same_as_missing` in `agents_tenant.rs:165`, `nodes_tenant.rs:141`, `delegation_tenant.rs:238`); no `agent_id` / `node_id` exists | I4, I7a |
 | 6 | Secret, skill, project, team, office with B's name in A | partial: secret, skill and project built (`managed_secrets_tenant`, `skill_tenant`, `project_bindings_tenant`); **team not-built**; **office not-built** (the registry admits only `'default'`) | M4, M3 |
 | 7 | Approve A's request from B as one human with both memberships | **not-built**: no memberships | M5 |
@@ -691,14 +720,21 @@ same answer as a missing session.
    `not-built`, never `pass`.
 8. **Evidence.** A counts-only report (no names, labels, paths or row
    contents) naming `H`, `B0`, every part's name and checksum, durations,
-   counts and each check's result, attached to the hub task as evidence. It
-   is not committed: it is derived from a real store. CI green on `H` plus a
+   counts and each check's result, attached to the hub card as evidence, so
+   it can be read after the fact rather than only in a terminal transcript
+   (architecture read, condition 2). It is not committed: it is derived from
+   a real store. CI green on `H` plus a
    report naming `H` is the exact-head evidence; a new commit voids both.
 9. **Deploy and rollback.** The deploy takes a fresh pre-phase backup. If the
    upgraded hub misbehaves: stop it, restore that backup, run `B0`, and
    forward-fix. There is no down-migration.
 
 ## 6. Open questions for the architecture owner
+
+The architecture read of this PR (verdict: ready to build) ruled on questions
+5, 6, 8 and 11; the rulings are recorded under each. The others stand as
+recommended until ruled on. The read authorizes no schema slice: the
+serialization rule behind #171 stands.
 
 1. **Legacy labels outside §3.** `agents.rs:438` and `delegation.rs:108`
    accept `.`, `:`, `@`, a leading digit and 128 characters. *Recommended:*
@@ -720,16 +756,31 @@ same answer as a missing session.
    payload, which `entry_hash` already covers, with no new `hash_v`. New
    columns and `hash_v = 3` would add a second fence, but change the hash form
    #171's verifier reads.
+   **Ruling: agreed**, with two conditions. The reader fails closed on an
+   unknown `kind`: it resolves to `unknown` and never falls back to a label.
+   I7e resolves a legacy label through `principal_names` at the event's own
+   `at`, so a rename after the event never changes who the event is
+   attributed to, and `crates/ua-store/tests/principal_names.rs` tests exactly
+   that.
 6. **Reason code.** The code says `organization_suspended`, beside
    `unknown_organization`; the contract says `org_suspended`. *Recommended:*
    amend the contract text to `organization_suspended`, a documentation fix,
    rather than change a shipped, client-visible code.
+   **Ruling: agreed.** `organization.md` §4, §7 and §10 row 10 are amended in
+   the same PR as M7's code, and the matrix (section 4) uses the one spelling
+   `organization_suspended`, so row 10 does not read as unbuilt once M7
+   lands.
 7. **Initial roles.** `#2791` names owner, admin, member and auditor; §5 also
    has `team_lead`. *Recommended:* the `role` `CHECK` holds all five (no
    rebuild later); `team_lead` is refused until M4's flat teams exist, and
    then means a `team_members` lead row.
 8. **Managed-token lifetime.** None today. *Recommended:* 90 days by default,
    365 at most, for newly issued tokens; existing tokens untouched and counted.
+   **Ruling: agreed, for newly issued tokens only.** Existing tokens are
+   untouched; `system_doctor`'s count of non-expiring tokens is visible
+   **before** the default flips; there is no bulk expiry (expiring the fleet's
+   tokens is a separate card and decision). Static configuration tokens, OAuth
+   and UI sessions stay as tabulated in section 2.
 9. **CLI `--org`.** *Resolution* offers `--org <slug>` for local callers; §7
    says a local caller never names another organization. *Recommended:* §7
    holds; remove `--org` from the *Resolution* table.
@@ -739,6 +790,7 @@ same answer as a missing session.
 11. **Registry keying (`#2794`).** I5d and I8d are the schema half of
     `#2794`. *Recommended:* one PR serves both cards; whichever claim is
     active implements it, and the other card references it.
+    **Ruling: agreed.**
 12. **Suspending `'default'`.** `require_caller_org` skips `'default'`
     (`registry.rs:773`). *Recommended:* `'default'` cannot be suspended
     (`org_suspend` refuses it); recovery of the hub itself is a restore.
