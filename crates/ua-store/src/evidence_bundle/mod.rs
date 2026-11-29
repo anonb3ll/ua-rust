@@ -137,10 +137,14 @@ pub fn is_evidence_channel(channel: &str) -> bool {
 /// the bundle (`seq` for `hub`, `org_seq` for `org`), never by its time:
 /// ledger timestamps have one-second resolution, so a revision committed in
 /// the same second as an approval but after it must not count as in force
-/// for that approval. A revision listed only in `policy/revisions.json` is
-/// the hub's word, ordered by its listed `created_at`. The exporter and the
-/// verifier build the same timeline, so the revision a receipt, artifact or
-/// evidence row cites is the verifier's choice, not the exporter's.
+/// for that approval. A revision listed in `policy/revisions.json` whose
+/// config event the bundle carries only as a stub (an `org` bundle stubs
+/// every real commit `diff`) is ordered by that stub's position, named by the
+/// listed `event_ulid` (a stub keeps its ULID), and stays the hub's word (not
+/// bound). A revision the bundle carries no event for is the hub's word,
+/// ordered by its listed `created_at`. The exporter and the verifier build
+/// the same timeline, so the revision a receipt, artifact or evidence row
+/// cites is the verifier's choice, not the exporter's.
 #[derive(Debug, Clone, Default)]
 pub struct PolicyTimeline {
     /// `(bundle position, revision, instant in nanoseconds)` of each bound
@@ -149,8 +153,15 @@ pub struct PolicyTimeline {
     /// `(instant, revision)` of each bound revision, sorted, for a lookup
     /// that has no ledger position.
     bound_by_time: Vec<(i128, i64)>,
-    /// `(instant, revision)` of each listed-only revision, sorted.
+    /// `(bundle position, revision)` of each listed revision whose config
+    /// event the bundle carries as a stub, sorted by position.
+    positioned: Vec<(usize, i64)>,
+    /// `(instant, revision)` of each listed revision the bundle carries no
+    /// event for, sorted.
     listed: Vec<(i128, i64)>,
+    /// `(instant, revision)` of every listed revision (positioned or not),
+    /// sorted, for a lookup that has no ledger position.
+    listed_by_time: Vec<(i128, i64)>,
 }
 
 /// An RFC 3339 instant as nanoseconds since the epoch, or `None` when `ts` is
@@ -176,22 +187,30 @@ impl PolicyTimeline {
                 t.bound_by_time.push((n, rev));
             }
         }
+        let ulid_pos: HashMap<&str, usize> =
+            events.iter().enumerate().map(|(i, e)| (e.ulid.as_str(), i)).collect();
         for r in revisions.iter().filter(|r| r.kind == "policy") {
-            if !bound_revs.contains(&r.revision)
-                && let Some(n) = ts_nanos(&r.created_at)
-            {
-                t.listed.push((n, r.revision));
+            if bound_revs.contains(&r.revision) {
+                continue;
+            }
+            let Some(n) = ts_nanos(&r.created_at) else { continue };
+            t.listed_by_time.push((n, r.revision));
+            match r.event_ulid.as_deref().and_then(|u| ulid_pos.get(u)) {
+                Some(&pos) => t.positioned.push((pos, r.revision)),
+                None => t.listed.push((n, r.revision)),
             }
         }
         t.bound.sort_unstable();
         t.bound_by_time.sort_unstable();
+        t.positioned.sort_unstable();
         t.listed.sort_unstable();
+        t.listed_by_time.sort_unstable();
         t
     }
 
     /// Whether the timeline holds any revision at all.
     pub fn is_empty(&self) -> bool {
-        self.bound.is_empty() && self.listed.is_empty()
+        self.bound.is_empty() && self.listed_by_time.is_empty()
     }
 
     /// The revision in force for a row at bundle position `pos` (when the row
@@ -202,8 +221,10 @@ impl PolicyTimeline {
     ///   in the bundle. A row with no position (an artifact whose revised
     ///   event is outside the bundle) falls back to time, and a bound
     ///   revision in the same second is then reported as not bound.
-    /// - Listed-only revisions count when listed at or before `ts`; they are
-    ///   never bound.
+    /// - Listed revisions whose config event the bundle carries as a stub
+    ///   count only when that stub precedes the row; other listed revisions
+    ///   count when listed at or before `ts`. Listed revisions are never
+    ///   bound.
     ///
     /// Revisions are numbered in commit order, so the higher candidate wins.
     pub fn in_force_at(&self, pos: Option<usize>, ts: &str) -> Option<(i64, bool)> {
@@ -221,8 +242,23 @@ impl PolicyTimeline {
                 })
             }
         };
-        let idx = self.listed.partition_point(|(n, _)| *n <= at);
-        let listed = idx.checked_sub(1).map(|i| (self.listed[i].1, false));
+        let listed = match pos {
+            Some(p) => {
+                let by_pos = self
+                    .positioned
+                    .partition_point(|(q, _)| *q < p)
+                    .checked_sub(1)
+                    .map(|i| self.positioned[i].1);
+                let idx = self.listed.partition_point(|(n, _)| *n <= at);
+                let by_time = idx.checked_sub(1).map(|i| self.listed[i].1);
+                by_pos.max(by_time)
+            }
+            None => {
+                let idx = self.listed_by_time.partition_point(|(n, _)| *n <= at);
+                idx.checked_sub(1).map(|i| self.listed_by_time[i].1)
+            }
+        }
+        .map(|rev| (rev, false));
         match (bound, listed) {
             (Some(b), Some(l)) => Some(if l.0 > b.0 { l } else { b }),
             (b, l) => b.or(l),

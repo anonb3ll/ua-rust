@@ -3044,6 +3044,7 @@ fn verify_artifact_traces(
         deliverable_id: Option<i64>,
         task_id: Option<i64>,
         size: Option<i64>,
+        created_at: String,
     }
     let mut revised: HashMap<i64, Revised> = HashMap::new();
     for ev in events.iter().filter(|e| super::is_hash_verified(e) && e.channel == "agent.deliverable.revised")
@@ -3060,6 +3061,7 @@ fn verify_artifact_traces(
                 deliverable_id: p.get("deliverable_id").and_then(Value::as_i64),
                 task_id: p.get("task_id").and_then(Value::as_i64),
                 size: p.get("size_bytes").and_then(Value::as_i64),
+                created_at: ev.created_at.clone(),
             });
         }
     }
@@ -3157,6 +3159,21 @@ fn verify_artifact_traces(
         let numeric_id = art.id.strip_prefix("deliverable:").and_then(|n| n.parse::<i64>().ok());
         let sha = art.sha256.to_ascii_lowercase();
         let rev_ev = revised.get(&art.revision_id);
+        // The revised event in the bundle is the revision's time of record.
+        if let Some(r) = rev_ev
+            && cmp_ts(&art.recorded_at, &r.created_at) != std::cmp::Ordering::Equal
+        {
+            return refuse_trace(
+                verdict,
+                art,
+                "broken_artifact_trace",
+                "recorded_at",
+                format!(
+                    "recorded_at {:?} is not its revised event's time {:?}",
+                    art.recorded_at, r.created_at
+                ),
+            );
+        }
         if class == CheckpointClass::Org
             && let (Some(local), Some(hub)) = (numeric_id, rev_ev.and_then(|r| r.deliverable_id))
             && (*local_to_hub.entry(local).or_insert(hub) != hub
@@ -3347,7 +3364,9 @@ fn verify_artifact_traces(
         }
         if !matches!(
             ev.channel.as_str(),
-            "agent.deliverable.released" | "agent.deliverable.release_cancelled"
+            "agent.deliverable.revised"
+                | "agent.deliverable.released"
+                | "agent.deliverable.release_cancelled"
         ) {
             continue;
         }

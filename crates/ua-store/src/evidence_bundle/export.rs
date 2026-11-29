@@ -279,8 +279,16 @@ pub fn export_bundle(
     //    policy `document` and deriving `sod_tools` from it — never hard-coded).
     //    The revision in force at any instant comes from the policy timeline:
     //    hash-verified `agent.config.revision` events first.
-    let all_policy_revisions =
-        load_policy_revisions_up_to(conn, &ledger_data.cutoff_ts, checkpoint.class, &mut filter)?;
+    let positions = ledger_positions(conn)?;
+    let all_policy_revisions = load_policy_revisions_up_to(
+        conn,
+        &ledger_data.cutoff_ts,
+        ledger_data.window_seqs.1,
+        &positions,
+        checkpoint.class,
+        checkpoint.org_id.as_deref(),
+        &mut filter,
+    )?;
     let timeline = PolicyTimeline::build(&ledger_data.events, &all_policy_revisions);
     let revised_pos = revised_event_positions(&ledger_data.events);
     let complete_from_genesis = bundle_complete_from_genesis(
@@ -297,8 +305,9 @@ pub fn export_bundle(
         &ArtifactInputs {
             class: checkpoint.class,
             org_id: checkpoint.org_id.as_deref(),
-            start_excl_ts: ledger_data.start_excl_ts.as_deref(),
-            cutoff_ts: &ledger_data.cutoff_ts,
+            window_seqs: ledger_data.window_seqs,
+            positions: &positions,
+            events: &ledger_data.events,
             history: &history,
             releases: &releases,
             receipts_for: &approval_event_refs,
@@ -492,6 +501,11 @@ struct CollectedLedger {
     start_excl_ts: Option<String>,
     cutoff_ts: String,
     seq_bounds: Option<(i64, i64)>,
+    /// The bundle's window in global ledger positions: `(exclusive start,
+    /// inclusive head)`. Policy revisions and artifact revisions are scoped
+    /// by where their ledger events sit, never by timestamps (one-second
+    /// resolution: a write after the head can share the head's second).
+    window_seqs: (i64, i64),
     redacted_ulids: BTreeSet<String>,
 }
 
@@ -512,8 +526,11 @@ struct ApprovalEventRef {
 struct ArtifactInputs<'a> {
     class: CheckpointClass,
     org_id: Option<&'a str>,
-    start_excl_ts: Option<&'a str>,
-    cutoff_ts: &'a str,
+    /// The bundle's window in global ledger positions (exclusive start,
+    /// inclusive head).
+    window_seqs: (i64, i64),
+    positions: &'a LedgerPositions,
+    events: &'a [BundleLedgerEvent],
     history: &'a ApprovalHistory,
     releases: &'a [ReleaseEvent],
     receipts_for: &'a BTreeMap<i64, ApprovalEventRef>,
@@ -736,6 +753,7 @@ fn collect_ledger_events(
                 start_excl_ts,
                 cutoff_ts,
                 seq_bounds: Some((min_excl, max_seq)),
+                window_seqs: (min_excl, max_seq),
                 redacted_ulids,
             })
         }
@@ -904,16 +922,73 @@ fn collect_ledger_events(
                 start_excl_ts,
                 cutoff_ts,
                 seq_bounds: Some((start_seq_excl, end_seq)),
+                window_seqs: (start_seq_excl, end_seq),
                 redacted_ulids,
             })
         }
     }
 }
 
+/// Where the ledger records each policy revision and deliverable revision, by
+/// global `seq` (the whole ledger, so an event after the head is known too).
+#[derive(Default)]
+struct LedgerPositions {
+    /// `(kind, revision)` -> `(seq, ulid)` of its first config event.
+    config: HashMap<(String, i64), (i64, String)>,
+    /// Revision id -> `seq` of its first `agent.deliverable.revised` event.
+    revised: HashMap<i64, i64>,
+    /// Revision id -> `seq`s of its release and release-cancelled events.
+    releases: HashMap<i64, Vec<i64>>,
+}
+
+fn ledger_positions(conn: &Connection) -> UaResult<LedgerPositions> {
+    let mut out = LedgerPositions::default();
+    let mut stmt = conn.prepare(
+        "SELECT seq, ulid, channel, payload FROM event_log WHERE channel IN \
+         ('agent.config.revision', 'agent.deliverable.revised', 'agent.deliverable.released', \
+          'agent.deliverable.release_cancelled') ORDER BY seq ASC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+    })?;
+    for row in rows {
+        let (seq, ulid, channel, payload) = row?;
+        let Ok(p) = parse_strict_json(&payload) else { continue };
+        match channel.as_str() {
+            "agent.config.revision" => {
+                if let (Some(kind), Some(rev)) =
+                    (p.get("kind").and_then(Value::as_str), p.get("revision").and_then(Value::as_i64))
+                {
+                    out.config.entry((kind.to_string(), rev)).or_insert((seq, ulid));
+                }
+            }
+            "agent.deliverable.revised" => {
+                if let Some(rid) = p.get("revision_id").and_then(Value::as_i64) {
+                    out.revised.entry(rid).or_insert(seq);
+                }
+            }
+            _ => {
+                if let Some(rid) = p.get("revision_id").and_then(Value::as_i64) {
+                    out.releases.entry(rid).or_default().push(seq);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The policy revisions a bundle may know: those whose config event sits at
+/// or before the checkpoint's head (`head_seq`), never one committed after
+/// it, even in the head's second. A revision with no config event at all (a
+/// legacy row) counts by its `created_at` (the hub's word).
+#[allow(clippy::too_many_arguments)]
 fn load_policy_revisions_up_to(
     conn: &Connection,
     cutoff_ts: &str,
+    head_seq: i64,
+    positions: &LedgerPositions,
     class: CheckpointClass,
+    org_id: Option<&str>,
     filter: &mut EgressFilter,
 ) -> UaResult<Vec<PolicyRevisionRecord>> {
     if !table_exists(conn, "config_revisions")? {
@@ -956,9 +1031,21 @@ fn load_policy_revisions_up_to(
             event_ulid,
             created_at,
         ) = row?;
-        if cmp_ts(&created_at, cutoff_ts) == Ordering::Greater {
-            continue;
+        let ledger_event = positions.config.get(&(kind.clone(), revision));
+        match ledger_event {
+            Some((seq, _)) if *seq > head_seq => continue,
+            None if cmp_ts(&created_at, cutoff_ts) == Ordering::Greater => continue,
+            _ => {}
         }
+        // The config event a listed revision was recorded by, so the
+        // verifier orders it by that row's position even when the row is a
+        // stub (an `org` bundle stubs every real diff). A non-default
+        // organization's bundle does not carry the default ledger's rows.
+        let event_ulid = match class {
+            CheckpointClass::Hub => event_ulid.or_else(|| ledger_event.map(|(_, u)| u.clone())),
+            CheckpointClass::Org if org_id == Some(DEFAULT_ORG) => ledger_event.map(|(_, u)| u.clone()),
+            CheckpointClass::Org => None,
+        };
         let (document, sod_tools) = match doc_raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => {
                 let parsed: Value = serde_json::from_str(raw).map_err(|e| {
@@ -981,7 +1068,7 @@ fn load_policy_revisions_up_to(
             raw_sha256,
             sod_tools,
             approval_id: if is_hub { approval_id } else { None },
-            event_ulid: if is_hub { event_ulid } else { None },
+            event_ulid,
             created_at: normalize_ts_utc(&created_at),
         };
         // The backstop never blocks an export: a document it flags is dropped
@@ -999,6 +1086,19 @@ fn load_policy_revisions_up_to(
         out.push(rec);
     }
     Ok(out)
+}
+
+/// A non-default organization's bundle carries none of the default ledger's
+/// deliverable rows, so a hub-wide revision row id would only reveal the
+/// hub's volume. It carries the revision's 1-based ordinal among that
+/// organization's revisions instead. Revision rows are never deleted and ids
+/// only grow, so the ordinal of an existing revision never changes.
+fn local_revision_id(conn: &Connection, org: &str, rev_row_id: i64) -> UaResult<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM deliverable_revisions WHERE org_id = ?1 AND id <= ?2",
+        rusqlite::params![org, rev_row_id],
+        |r| r.get(0),
+    )?)
 }
 
 struct RawArtifactRevision {
@@ -1024,6 +1124,12 @@ fn collect_artifacts(
     // (ORG-EVENT-DEFAULT), so its `org` bundle can never prove a release.
     let org_bundle_without_approvals =
         inp.class == CheckpointClass::Org && inp.org_id.is_some_and(|o| o != DEFAULT_ORG);
+    // Such a bundle carries no deliverable row naming a hub revision id, so
+    // its entries carry organization-local ordinals (`local_revision_id`).
+    // Once it does carry them (its own ledger), the raw ids are already in
+    // its payloads and the verifier needs them to match each row.
+    let ordinal_revision_ids =
+        org_bundle_without_approvals && inp.revised_pos.is_empty() && inp.releases.is_empty();
 
     let sql = match inp.org_id {
         Some(_) => {
@@ -1085,14 +1191,23 @@ fn collect_artifacts(
             _ => None,
         };
 
-        // Include revisions recorded inside the bundle window, plus any earlier
-        // revision (<= cutoff) released by an approval resolved in this window.
-        let in_win = in_time_window(&recorded_at, inp.start_excl_ts, inp.cutoff_ts);
-        let covered_in_window =
-            raw_approval_id.is_some() && cmp_ts(&recorded_at, inp.cutoff_ts) != Ordering::Greater;
-        if !in_win && !covered_in_window {
+        // A revision is in the bundle when its revised event, or one of its
+        // release events, sits in the window (a release this bundle's
+        // approval made is one of them). Positions, never timestamps: a
+        // revision recorded after the head, in the head's second, stays out
+        // of every re-export.
+        let (start, head) = inp.window_seqs;
+        let in_window = |seq: &i64| *seq > start && *seq <= head;
+        let in_win = inp.positions.revised.get(&rev_row_id).is_some_and(in_window)
+            || inp.positions.releases.get(&rev_row_id).is_some_and(|v| v.iter().any(in_window));
+        if !in_win {
             continue;
         }
+        // The revised event in the bundle is the revision's time of record.
+        let recorded_at = match inp.revised_pos.get(&rev_row_id) {
+            Some(&i) => inp.events[i].created_at.clone(),
+            None => recorded_at,
+        };
 
         let size: i64 = if has_files {
             conn.query_row(
@@ -1110,12 +1225,18 @@ fn collect_artifacts(
         // (`dispatch_runs` rows cascade away with their task).
         let (run_id, attempt) =
             inp.snapshot.artifact_run(rev_row_id).map_or((None, None), |f| (f.run_id.clone(), f.attempt));
-        // Typed fields only: an identity or run id that is not a safe label is
-        // withheld rather than exported.
-        if !is_safe_label(&identity) || run_id.as_deref().is_some_and(|r| !is_safe_label(r)) {
+        // Typed fields only: an identity that is not a safe label is withheld
+        // (its revised and release rows fail the allow-list too, so the
+        // verifier does not require the entry); a run id that is not one is
+        // dropped from the entry.
+        if !is_safe_label(&identity) {
             filter.record_withheld(super::export_schema::CLASS_UNLISTED_PAYLOAD, 1);
             continue;
         }
+        let (run_id, attempt) = match run_id {
+            Some(r) if !is_safe_label(&r) => (None, None),
+            other => (other, attempt),
+        };
 
         let policy_revision = inp
             .timeline
@@ -1170,7 +1291,11 @@ fn collect_artifacts(
         let entry = ArtifactIndexEntry {
             id: artifact_id.clone(),
             revision: rev_no,
-            revision_id: rev_row_id,
+            revision_id: if ordinal_revision_ids {
+                local_revision_id(conn, inp.org_id.unwrap_or_default(), rev_row_id)?
+            } else {
+                rev_row_id
+            },
             sha256: identity.clone(),
             size,
             media_type,

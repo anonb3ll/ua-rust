@@ -121,7 +121,9 @@ exits `2` (`missing_pinned_checkpoint`).
 `artifacts/index.json` and `evidence/rows.jsonl` to dense per-organization
 ordinals (`1, 2, …`, the id's position among the organization's rows in the
 checkpoint's export snapshot, see Determinism), omit hub-global
-`config_revisions.id`/`approval_id`/`event_ulid` from `policy/revisions.json`,
+`config_revisions.id`/`approval_id` from `policy/revisions.json` (and
+`event_ulid`, except in a default-organization bundle, where it names the
+bundle's own config row so a stubbed commit keeps its position),
 and include only the policy revisions the bundle cites, with each revision's
 digest but without its document (policy documents name identities across the
 hub).
@@ -407,9 +409,17 @@ Binding rules the verifier enforces:
   (request, approve, consume, then the commit's config event) puts the new
   revision in the same second as the approval that authorized it. A row
   cites the latest bound revision whose config event precedes it in the
-  bundle. A revision listed only in `policy/revisions.json` counts from its
+  bundle. A revision listed in `policy/revisions.json` whose config event the
+  bundle carries only as a stub (a default-organization `org` bundle stubs
+  every real commit, whose text `diff` is hub-only) is ordered by that stub's
+  position, which its listed `event_ulid` names (a stub keeps its ULID), and
+  is hub-asserted. A revision the bundle carries no event for counts from its
   listed `created_at` (at or before the row's time) and is hub-asserted;
-  revisions are numbered in commit order, so the higher candidate wins. An
+  revisions are numbered in commit order, so the higher candidate wins. The
+  exporter lists only revisions whose config event sits at or before the
+  checkpoint's head (`seq`), never one committed after it in the head's
+  second, so a fixed checkpoint's re-export never changes (a revision with no
+  config event at all, a legacy row, counts by its `created_at`). An
   artifact whose `agent.deliverable.revised` event is outside the bundle is
   ordered by `recorded_at`, and a bound revision in the same second is then
   reported as not bound. The revision in force for the resolved event is the
@@ -524,10 +534,23 @@ unsupported version). A refusal is never downgraded to a warning.
    event (or at `recorded_at` when that event is outside the bundle), or
    absent when none was. The artifact's `run_id` and `attempt` are frozen in
    the checkpoint's snapshot (`dispatch_runs` rows cascade away with their
-   task). The index must also be **complete**, not merely self-consistent:
-   every hash-verified `agent.deliverable.released` / `.release_cancelled` row
-   in the bundle's scope whose `revision_id` has no `artifacts/index.json`
-   entry refuses with `artifact_index_incomplete`. Without that check a key
+   task). An artifact's `recorded_at` is its revised event's time when the
+   bundle holds that event (`broken_artifact_trace` otherwise). The exporter
+   includes a revision when its revised event or one of its release events
+   sits in the bundle's window (a release made by an approval resolved in the
+   window is one of them), by ledger `seq`, never by timestamps (a revision recorded after the head in the
+   head's second stays out of every re-export; a revision row with no revised
+   event, which no hub path writes, is never exported). A non-default
+   organization's bundle carries none of the default ledger's deliverable
+   rows, so its entries carry an organization-local `revision_id` (the
+   revision's ordinal among that organization's revisions) instead of the
+   hub-wide row id. The index must also be **complete**, not merely
+   self-consistent: every hash-verified `agent.deliverable.revised`,
+   `.released` or `.release_cancelled` row in the bundle's scope whose
+   `revision_id` has no `artifacts/index.json` entry refuses with
+   `artifact_index_incomplete`, released or not, whatever `covers` says.
+   Another organization's rows in a default-organization bundle are stubs,
+   so they never demand an entry. Without that check a key
    holder could empty the index, shorten a receipt's `covers` and re-sign, and
    the bundle would verify at exit 0 as `not-applicable` ("no artifact in this
    bundle") while the ledger rows naming the deliverable sat in clear in the
