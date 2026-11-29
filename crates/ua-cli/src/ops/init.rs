@@ -303,6 +303,8 @@ fn run_inner(
         .unwrap_or_else(default_home);
     let home = expand_tilde(&raw_home);
     ua_store::backup::check_dir_owner(&home)?;
+    // A rehearsal home is never initialized, with or without `--agent`.
+    ua_store::identity::refuse_opening_rehearsal(&Config::for_home(&home).db_path())?;
 
     let config_path = match explicit_config {
         Some(p) if args.home.is_none() => expand_tilde(p),

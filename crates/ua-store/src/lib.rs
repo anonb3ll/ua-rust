@@ -15,6 +15,7 @@ pub mod db;
 pub mod evidence;
 pub mod evidence_bundle;
 pub mod graph;
+pub mod identity;
 pub mod ledger;
 pub mod lock;
 pub mod org;

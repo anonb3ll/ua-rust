@@ -103,6 +103,9 @@ enum Cmd {
     Backup(ops::backup::BackupArgs),
     /// Verify and atomically restore a hub database snapshot (requires hub to be stopped).
     Restore(ops::backup::RestoreArgs),
+    /// Identity-migration operations on the hub host: preflight, rehearsal
+    /// copy and rehearsal check (docs/identity-migration.md).
+    Org(ops::org::OrgArgs),
 }
 
 #[derive(Subcommand)]
@@ -469,6 +472,10 @@ async fn run_cmd(cli: Cli, held: &mut Held) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Doctor(args) => ops::doctor::run(args, explicit_config.as_deref()),
+        // Operations on database files named on the command line: no hub lock
+        // on the configured database, no hub open. rehearsal-create reads the
+        // configuration itself, to refuse the configured database.
+        Cmd::Org(args) => ops::org::run(args, explicit_config.as_deref()),
         // Offline evidence commands never touch the hub database: no lock, no
         // open, no migration. A signing key must not require a hub to exist.
         Cmd::Evidence(ops::evidence::EvidenceArgs {
@@ -534,6 +541,9 @@ async fn run_cmd(cli: Cli, held: &mut Held) -> anyhow::Result<ExitCode> {
                         ua_import::dry_run(&from)?
                     } else {
                         // Held until the import ends: no hub may run on this database.
+                        // As every hub open: never into a rehearsal copy (checked
+                        // read-only, before the exclusive lock).
+                        ua_store::identity::refuse_opening_rehearsal(&cfg.db_path())?;
                         let _lock = ua_import::HubLock::acquire(&cfg.db_path(), "import")?;
                         let db = ua_tools::hub::open_db(
                             &cfg.db_path(),
@@ -755,6 +765,7 @@ async fn run_cmd(cli: Cli, held: &mut Held) -> anyhow::Result<ExitCode> {
                         }
                         Cmd::Init(_)
                         | Cmd::Doctor(_)
+                        | Cmd::Org(_)
                         | Cmd::Config
                         | Cmd::Memory(_)
                         | Cmd::Import { .. }

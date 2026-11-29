@@ -412,22 +412,51 @@ vacuity check (non-empty file list, the known-hot files found, each with a
 count of at least 1 where the baseline says so), and the `let` limit kept
 documented. Tests: the guard itself. Rollback: revert.
 
-**I3. Preflight and rehearsal tooling.** Hub-host commands in
-`ua-cli/src/ops/org.rs` (operations, like `ua backup`; they run no tool code):
+**I3. Preflight and rehearsal tooling** (built in #181). Hub-host commands
+in `ua-cli/src/ops/org.rs` (operations, like `ua backup`: they run no tool
+code; `rehearsal-check` applies schema parts):
 
-- `ua org identity-preflight --db <path>`: read-only; reports case-collision
-  row pairs in `agents.label` and `nodes.node`, non-conforming names, dangling
-  references per table and column of §1.2, and pre-migration forget-and-reuse
-  candidates (a `forgotten` lifecycle event followed by a later row under the
-  same label). Prints names to the terminal only; `--counts` prints counts
-  only.
+- `ua org identity-preflight --db <path> [--names]`: read-only. Reports
+  case-collision groups in `agents.label` and `nodes.node`, non-conforming
+  names, and, per table and column of §1.2, references split three ways:
+  `no_membership_yet`, `dangling` (no principal) and `ambiguous` (several case
+  variants). A reference with no agent row is `no_membership_yet` only when it
+  resolves to a person, and the report records which branch forgave it:
+  `person_identity` (a configured human identity) or `operator_seat` (a
+  configured authority label the org registry grants a role in that
+  organization). Every other configured label with no agent row, such as a
+  lifecycle operator that is not a person, is `dangling`. Also pre-migration
+  forget-and-reuse candidates (a `forgotten` lifecycle event followed by a
+  later row under the same label). Prints counts only; `--names` adds the
+  names, for the terminal only. **Budget at I4:** a collision, a
+  non-conforming name, a `dangling` or an `ambiguous` reference stops the run.
+  `no_membership_yet` and `forget_reuse` may remain, under these conditions:
+  - each class keeps its own counter (`person_identity`, `operator_seat`,
+    `forget_reuse`), never one summed number;
+  - a `forget_reuse` row carries `invalid_from = null` with an explicit
+    `unknown` marker, never a fabricated start;
+  - a `forget_reuse` row names its ledger forget event, or it counts as
+    `dangling`;
+  - `no_membership_yet` reaches 0 once I5 and I7 land.
+
+  I4 adds the per-class report shape (`blocking` and `allowed_remaining`) and
+  a check a reviewer can point at.
 - `ua org rehearsal-create --from <backup> --to <dir>`: restores a backup
-  into a fresh home and sets the marker (`ledger_meta` key `rehearsal = 1`,
-  open question 13); refuses when the target is a store `ua serve` would serve
-  (serve lock, `ua-store/src/lock.rs`, and the configured database path).
-- `ua serve` refuses a store carrying the marker.
-- `ua org rehearsal-check --db <dir> [--matrix]`: the gate-4 assertions of
-  section 5, extended by each later slice.
+  into a fresh private home with sessions and OAuth grants revoked and sets
+  the marker (`ledger_meta` key `rehearsal = 1`, open question 13); refuses
+  when the target is a store `ua serve` would serve (serve lock,
+  `ua-store/src/lock.rs`, and the configured database path).
+- `ua serve`, and every other command that opens the hub (`Hub::open_with`:
+  `ua mcp`, `ua call`, `ua tools`, `ua token`, `ua login-link`, `ua init`,
+  `ua evidence`, `ua import`), refuses a store carrying the marker. Only the
+  `ua org` commands, `ua doctor` (which reports the marker) and `ua backup`
+  read it. The copy is a backup, not a sandbox: same handling and lifetime,
+  deleted after the rehearsal.
+- `ua org rehearsal-check --db <dir> [--fence-only] [--matrix]`: the gate-4
+  assertions of section 5, extended by each later slice. It reports the
+  unknown-part fence from a non-serve open, so step 5 does not rest on the
+  marker; `--fence-only` runs only that, for `B0`. `--matrix` arrives with
+  the first slice that builds a §10 row.
 
 Plus `crates/ua-tools/tests/common/legacy_identity.rs`, a populated legacy
 store builder (every §1.1/§1.2 table, case variants, a dangling reference, a
@@ -695,9 +724,21 @@ same answer as a missing session.
    head. This backup is the pre-phase backup for the deploy.
 2. **Copy.** `ua org rehearsal-create --from <backup> --to <dir>`. The marker
    makes the copy unservable; the command refuses a served target.
-3. **Preflight.** `ua org identity-preflight --db <dir>`. A collision,
-   non-conforming name or ambiguity is resolved by the operator on the source
-   store and the run restarts at step 1. Nothing is auto-repaired.
+3. **Preflight.** `ua org identity-preflight --db <dir>`. A collision, a
+   non-conforming name, or a `dangling` or `ambiguous` reference is resolved by
+   the operator on the source store and the run restarts at step 1. Nothing is
+   auto-repaired. Only `no_membership_yet` references (counted apart as
+   `person_identity` and `operator_seat`) and `forget_reuse` candidates may
+   remain, and only under the I3 budget's conditions:
+   - separate counters per class, never one summed number;
+   - a `forget_reuse` row carries `invalid_from = null` with an explicit
+     `unknown` marker (I6's backfill), never a fabricated start;
+   - a `forget_reuse` row names its ledger forget event, or it counts as
+     `dangling`;
+   - `no_membership_yet` reaches 0 once I5 and I7 land.
+
+   I4 reports each class as `blocking` or `allowed_remaining`, as a check a
+   reviewer can point at.
 4. **Migrate.** The candidate build at head `H` runs
    `ua org rehearsal-check --db <dir>`, which applies the pending parts and
    asserts: every principal has an id; an id column is `NULL` only where
@@ -706,10 +747,13 @@ same answer as a missing session.
    distributions are unchanged; rebuilt tables keep their rowids and their
    trigger and view sets, and pass `PRAGMA foreign_key_check`; `quick_check`
    passes; the ledger verifies end to end. It records each part's duration.
-5. **Fence.** `B0` is started against the migrated copy and must refuse it:
+5. **Fence.** `B0` runs `ua org rehearsal-check --fence-only` against the
+   migrated copy and must report the fence refusing it (a non-serve open, so
+   the rehearsal marker cannot be the reason):
    the unknown-part fence (`ua-store/src/schema.rs:208`) refuses a database
-   recording parts `B0` does not know, and `ua serve` refuses it even with
-   `--allow-newer-schema`. If a slice changes the ledger hash form, the
+   recording parts `B0` does not know. (`ua serve` refuses the copy on its
+   marker first, so a serve refusal proves nothing about the fence.) If a
+   slice changes the ledger hash form, the
    `hash_v` fence (`ua-store/src/ledger.rs:43`–`:101`) must also refuse `B0`'s
    appends.
 6. **Restore drill.** The step-1 backup is restored into a fresh home and `B0`
@@ -717,7 +761,21 @@ same answer as a missing session.
 7. **Matrix.** `rehearsal-check --matrix` adds organization B (permitted only
    on a marked store) and runs, through `Registry::call`, every §10 row built
    at `H`, on top of the populated data. A row not built at `H` is reported
-   `not-built`, never `pass`.
+   `not-built`, never `pass`. It is the second use of the one audited bypass of
+   the marker refusal, so the slice that builds it is reviewed against these
+   bounds:
+   - it runs with a configuration that carries no environment secrets: no
+     `UA_MANAGED_SECRET_KEY`, and no provider, Zulip or GitHub credentials
+     (§10 rows 6 and 16 reach the secret and webhook paths);
+   - outbound network is denied;
+   - the calls are a fixed list defined in code, never calls the operator
+     supplies;
+   - it never mints an agent token or a login link.
+
+   The hub it calls through comes from a named, audited constructor added
+   with it. `Hub::new(cfg, db)` is public and does not check the marker, so
+   `Hub::new(cfg, open_db(..))` would bypass the refusal silently; the matrix
+   must not be built that way.
 8. **Evidence.** A counts-only report (no names, labels, paths or row
    contents) naming `H`, `B0`, every part's name and checksum, durations,
    counts and each check's result, attached to the hub card as evidence, so

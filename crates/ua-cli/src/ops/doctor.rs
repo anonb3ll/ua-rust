@@ -304,6 +304,23 @@ fn check_policy(cfg: &Config) -> CheckResult {
     }
 }
 
+/// Whether the database is an identity-migration rehearsal copy
+/// (`ua org rehearsal-create`), which `ua serve` and every hub command refuse.
+fn check_rehearsal(db_path: &Path) -> CheckResult {
+    match ua_store::identity::rehearsal_marker_at(db_path) {
+        Ok(false) => check("rehearsal_marker", Status::Pass, "not a rehearsal copy"),
+        Ok(true) => check(
+            "rehearsal_marker",
+            Status::Warn,
+            "this database is an identity-migration rehearsal copy: ua serve and every hub command refuse it, \
+             and its agent tokens are live against the serving hub. Delete it after the rehearsal",
+        ),
+        Err(e) => {
+            check("rehearsal_marker", Status::Fail, format!("could not read the rehearsal marker: {e}"))
+        }
+    }
+}
+
 fn check_schema(db_path: &Path) -> CheckResult {
     if !db_path.is_file() {
         return check("schema", Status::Warn, "database does not exist yet");
@@ -512,6 +529,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
                         ),
                     ));
                     checks.push(check_schema(&db_path));
+                    checks.push(check_rehearsal(&db_path));
                     checks.push(match h.ledger {
                         None => check("ledger", Status::Fail, "database is missing the event_log table"),
                         Some(l) if l.ok => check(
