@@ -388,28 +388,22 @@ fn claim_once(
     // Acceptance items run only for the node's live acceptance run; real
     // work waits while acceptance is required and not yet passed.
     let gate = acceptance::claim_gate(tx, hub.cfg(), &row)?;
-    let first_page = format!(
+    // One page query for every page: with no cursor (?3 and ?4 NULL) it
+    // reads the first page, with one it continues after the last item read.
+    let page = format!(
         "org_id = ?1 AND node = ?2 AND status = 'queued' AND cancel_requested = 0 AND {} \
-         ORDER BY created_at, rowid LIMIT {CLAIM_PAGE}",
-        not_held_sql(HoldScope::Manual)
-    );
-    let next_page = format!(
-        "org_id = ?1 AND node = ?2 AND status = 'queued' AND cancel_requested = 0 AND {} \
-         AND (created_at, rowid) > (?3, (SELECT rowid FROM node_dispatch WHERE id = ?4)) \
+         AND (?3 IS NULL OR (created_at, rowid) > (?3, (SELECT rowid FROM node_dispatch WHERE id = ?4))) \
          ORDER BY created_at, rowid LIMIT {CLAIM_PAGE}",
         not_held_sql(HoldScope::Manual)
     );
     let mut blocked_tasks = std::collections::HashSet::new();
-    let mut cursor: Option<(String, String)> = None;
+    let mut cursor: (Option<String>, Option<String>) = (None, None);
     let mut chosen = None;
     'pages: loop {
-        let candidates = match &cursor {
-            None => items_where(tx, &first_page, params![org, node])?,
-            Some((created, id)) => items_where(tx, &next_page, params![org, node, created, id])?,
-        };
+        let candidates = items_where(tx, &page, params![org, node, cursor.0, cursor.1])?;
         let full = candidates.len() >= CLAIM_PAGE;
         for item in candidates {
-            cursor = Some((item.created_at.clone(), item.id.clone()));
+            cursor = (Some(item.created_at.clone()), Some(item.id.clone()));
             if !gate.admits(&item) || run_gate(tx, &item)?.is_some() {
                 continue;
             }
