@@ -63,6 +63,18 @@ vocab)
     fi
     ;;
 check)
+    # Documentation-only head, as classified by scripts/cloud-ci.sh (every
+    # changed path under docs/ or ending in .md) and carried in _DOCS_ONLY.
+    # No cargo test reads docs/, the vocab step still scans those files with
+    # the private denylist, so the suite cannot fail on such a change. The head
+    # is still verified: a wrong checkout must not report success.
+    if [ "${UA_CI_DOCS_ONLY:-0}" = "1" ]; then
+        export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/workspace/repo
+        cd /workspace/repo
+        verify_head
+        echo "check: skipped, documentation-only head; the workspace suite is not run"
+        exit 0
+    fi
     if [ "$(id -u)" = "0" ]; then
         # Root only adds the toolchain components and a private copy of the
         # checkout. The checks run as an unprivileged user (uid 1000), as on a
@@ -104,6 +116,12 @@ check)
     ;;
 sdk)
     # Runs in the Node image. A commit without the SDK passes trivially.
+    # A documentation-only head cannot change the SDK either; running npm ci
+    # and the protocol tests for a README edit is the cost this skip removes.
+    if [ "${UA_CI_DOCS_ONLY:-0}" = "1" ]; then
+        echo "sdk: documentation-only head; the SDK check is not run"
+        exit 0
+    fi
     if [ ! -d /workspace/repo/sdk/typescript ]; then
         echo "sdk: no sdk/typescript in this commit; nothing to check"
         exit 0
