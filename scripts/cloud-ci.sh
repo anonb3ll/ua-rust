@@ -149,6 +149,55 @@ finalized=0
 errored=0
 build_url() { url="https://console.cloud.google.com/cloud-build/builds;region=$region/$build_id?project=$project"; }
 
+# Whether the head under test changes only documentation.
+#
+# True only when EVERY changed path is under docs/ or ends in .md, and only
+# when the changed-file list could actually be read. An empty list, a failed
+# gh or git call, or a single path outside those two shapes is a code head and
+# gets the full build. The classification never runs on a guess: a head is
+# downgraded only on positive evidence that no compiled file changed.
+#
+# The consequence of a wrong "docs-only" is real - the workspace suite would
+# not run - so the failure mode is deliberately "run everything".
+docs_only_head() { # sha -> 0 only when every changed path is documentation
+    local sha="$1" list base
+    list=""
+    if [[ "${ref:-}" =~ ^[0-9]+$ ]]; then
+        list="$(bounded gh pr view "$ref" -R "$repo" --json files -q '.files[].path' 2>/dev/null)" || return 1
+    else
+        base="$(git -C "$root" merge-base origin/main "$sha" 2>/dev/null)" || return 1
+        [ -n "$base" ] || return 1
+        list="$(git -C "$root" diff --name-only "$base" "$sha" 2>/dev/null)" || return 1
+    fi
+    [ -n "$list" ] || return 1
+    if printf '%s\n' "$list" | grep -qvE '^(docs/|.*\.md$)'; then
+        return 1
+    fi
+    return 0
+}
+
+# The docs-only config is a transform, not a second file to drift: exactly one
+# line may differ (the machine type) and the substitution list gains
+# _DOCS_ONLY=1. Any other difference refuses rather than submitting a config
+# nobody reviewed.
+docs_config() { # src dest
+    local src="$1" dest="$2" changed
+    if ! sed 's/^  machineType: E2_HIGHCPU_8$/  machineType: E2_STANDARD_2/' "$src" >"$dest"; then
+        echo "Could not write the docs-only config." >&2
+        return 1
+    fi
+    changed="$(diff -u "$src" "$dest" | grep -cE '^[+-][^+-]' || true)"
+    if [ "$changed" != "2" ]; then
+        echo "Refusing: the docs-only transform changed $changed lines of $config, not 2." >&2
+        return 1
+    fi
+    if ! grep -qx '  machineType: E2_STANDARD_2' "$dest"; then
+        echo "Refusing: the docs-only config has no E2_STANDARD_2 machine type." >&2
+        return 1
+    fi
+    return 0
+}
+
 post() { # context state description
     if [ "$dry_run" = "1" ]; then
         echo "  [dry-run] $1: $2"
@@ -403,9 +452,27 @@ else
     # operator runs, never to the head's own scripts.
     cp -- "$root/deploy/cloudbuild/ci-step.sh" "$src/ci-step.sh"
     cp -- "$root/scripts/vocab-check.sh" "$src/vocab-check.sh"
+    # A head that changes only documentation cannot fail the workspace suite,
+    # and the vocab step still scans those files with the private denylist. Such
+    # a head is submitted on the free-tier machine with the suite skipped;
+    # everything else takes the reviewed config unchanged.
+    docs_only=0
+    if docs_only_head "$sha"; then
+        docs_only=1
+    fi
+    cfg="$config"
+    if [ "$docs_only" = "1" ]; then
+        cfg="$src/docs-only.yaml"
+        docs_config "$config" "$cfg" || exit 1
+        echo "documentation-only head: E2_STANDARD_2, workspace suite skipped"
+    fi
     echo "cloud CI for $short in $project ($region) as ${sa:-the default build account}"
-    build_id="$(gcloud builds submit "$src" --project="$project" --region="$region" \
-        --config="$config" --substitutions="_SOURCE_SHA=$sha,_CI_SA=$sa" --async --format='value(id)')"
+    if ! build_id="$(gcloud builds submit "$src" --project="$project" --region="$region" \
+        --config="$cfg" --substitutions="_SOURCE_SHA=$sha,_CI_SA=$sa,_DOCS_ONLY=$docs_only" \
+        --async --format='value(id)')"; then
+        echo "gcloud builds submit failed; nothing was submitted." >&2
+        exit 1
+    fi
     if ! [[ "$build_id" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]; then
         echo "gcloud returned no usable build id ('$build_id')." >&2
         build_id=""
