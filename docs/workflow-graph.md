@@ -112,7 +112,22 @@ Outcome handling extends the current single loop rather than replacing it:
 | Step done | continue | continue; dependents become ready |
 | Approval pending / denied | stop the run | unchanged, per step |
 | Failure | stop the run | stop by default; `on_failure: continue` lets independent branches finish, and the run still ends `failed` |
-| Need failed or skipped | cannot happen | dependent is **skipped**, recorded, not run |
+| Need failed or skipped | cannot happen | dependent is **skipped**, recorded, not run — unless the dependent's `when` names that outcome (§5), which is the one override |
+
+`on_failure` sits on the **failing step**. It says whether the run stops at
+that step's failure (`stop`, the default) or lets independent branches finish
+(`continue`). It is never declared on a dependent: a dependent's behaviour is
+governed by `needs` propagation and by its own `when`, never by the failed
+step's setting.
+
+**One rule between §4 and §5.** Need-failure propagation is the default and
+`when` is its only override. A dependent with no `when` and a failed or
+skipped need is skipped (`reason = 'need_failed'` or `'need_skipped'`) and
+never runs. A dependent whose `when` names that need's outcome is decided by
+its `when`: `is: failed` runs it — the compensating step — and `is: done`
+skips it with `reason = 'condition'`. There is no third case, so §5's
+`rollback` example is reachable by construction instead of being dead text
+under propagation.
 
 `on_failure` is a one-word opt-in on a step, not a retry policy. Retries keep
 today's rule: read-only tools only, ≤3, never on a refusal or an approval
@@ -136,9 +151,30 @@ CREATE TABLE workflow_node_skips (
 );
 ```
 
-plus the same-organization trigger that `workflow_checkpoints_same_org`
-uses. Additive, no rebuild, no down-migration. **This part needs the single
+plus the full tenant set, not only the same-organization reference check:
+`workflow_node_skips_org_exists` and `workflow_node_skips_org_immutable` from
+the `tenant_part` code path, and `workflow_node_skips_same_org` enforcing that
+`org_id` equals the run's organization — the shape `workflow_checkpoints_same_org`
+already uses. `org_id` is the run's organization, never the caller's.
+Additive, no rebuild, no down-migration. **This part needs the single
 schema slot**; §8 sequences it so C3 is not blocked behind the identity chain.
+
+**What the table records that checkpoints cannot.** A checkpoint exists only
+for a step that ran, and `workflow_runs` stores the definition's *digest*, not
+the definition. From checkpoints alone, a reader cannot tell "not reached"
+from "skipped" without the caller supplying the exact definition that matches
+the digest — and a run report, a doctor read or an audit should not have to.
+The skip row is the durable record that the decision was made, with its reason
+and the time it was made. The derivation from `(definition, checkpoints)` is a
+consistency check on those rows, not a replacement for them: C3c keeps the
+table, and its test asserts the derivation agrees with the stored rows instead
+of asserting the rows are unnecessary.
+
+**`next_step` is derived, not stored.** In the report it is the lowest
+definition index among steps that are ready — every need `done`, no
+checkpoint, no skip. When the ready set is empty and every step carries a
+checkpoint or a skip, the run is terminal. It is computed from the same three
+inputs the scheduler uses, so a stored copy could only drift from them.
 
 ## 5. Conditions (the part that can wait)
 
@@ -156,6 +192,12 @@ No comparisons, no arithmetic, no templated values in `when`. A step whose
 ships only with §4's skip table, i.e. in C3c — a workflow that branches on
 failure is useful, but not useful enough to justify inventing an evaluator on
 the first pass.
+
+The rule that makes `rollback` reachable is §4's: a `when` that names a failed
+need is the one override of failed-need propagation. Without it this section
+would describe a step that propagation skips before its condition is ever
+read, which is why the two sections now state one rule rather than two.
+
 
 ## 6. What C3 deliberately does not do
 
@@ -187,14 +229,19 @@ to `StepDef` changes every digest, so **every in-flight run would fail to
 resume after the upgrade** — exactly when an operator is most likely to need
 resume.
 
-Mitigation, required in C3a:
+Mitigation, required in C3a. The rule is general: **every field this amendment
+adds is omitted from the canonical form at its default**, so a definition
+written before the change serialises identically after it.
 
-- `needs` is excluded from the canonical form when it is empty, i.e. when it is
-  the implicit linear default. A definition written before this change
-  serialises identically after it.
+- `needs` — omitted when empty, i.e. the implicit linear default.
+- `on_failure` — omitted when absent or `stop`, its default.
+- `when` — omitted when absent.
+
 - A regression test pins a recorded digest for a representative linear fixture
   captured **before** the change, so any future field addition has to argue its
-  way past that test.
+  way past that test. A second test round-trips a definition that sets each new
+  field to a non-default value and asserts the digest *does* change, so the
+  omission cannot silently swallow a real difference.
 
 If a future change genuinely must alter the digest, the honest move is a
 definition-version field and a resume-time refusal with a clear message, not a
@@ -235,9 +282,11 @@ are ordered together, not side by side.
    of variable width) is not in this amendment; it needs its own answer about
    bounded N and about checkpoint shape. Worth asking before C3c is written,
    because a repeat construct changes the checkpoint key.
-2. **Whether `when` is needed at all.** If `on_failure: continue` plus skip
-   propagation covers the factory's real cases, `when` can be dropped from C3c
-   and the slice becomes smaller.
+2. ~~Whether `when` is needed at all~~ — **settled: yes, in C3c.** §4 makes
+   `when` the only override of failed-need propagation, so without it a
+   compensating step cannot be expressed at all: `on_failure: continue` lets an
+   *independent* branch finish, but it can never run a step that depends on the
+   failure. C3c keeps both the skip table and `when`.
 3. **Who consumes fan-out first.** If the factory scorecard (`#2792`) needs a
    two-branch check before C3b lands, that ordering changes which slice is
    urgent — currently C3b is the one with product value.
