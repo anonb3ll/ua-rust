@@ -1,8 +1,9 @@
 # Graph store
 
-Status: **design, not implemented** (C1 gate: independent review + benchmark
-floor + CI/Cloud Build green). Scope: track C, slice C0 (#2717). This
-document is the review gate for the shared graph store before any code lands.
+Status: **C0 (this document) and C1 (the store, its governed tools and the
+benchmark harness) are implemented on `main`**; C2 is landing one consumer per
+PR. Scope: track C, slice C0 (#2717). This document is the review gate for the
+shared graph store before any code lands.
 Its companions are [organization.md](organization.md), [memory.md](memory.md),
 [deliverables.md](deliverables.md), and [evidence-export.md](evidence-export.md).
 
@@ -1023,14 +1024,58 @@ session profile:
 `memory_links` / `memory_entities` tables, no `graph_node_upsert` public tool,
 and no label-based identity in a non-default organization.
 
+## Ruling — `memory_note` visibility is read from `memory` (2026-11-30)
+
+Appended by the CTO, owner of this lane, to close open question 1. It decides
+the read path only: no schema part changes here, and nothing in C1 is
+retrofitted.
+
+**Decision: join `memory` at read time. Do not mirror visibility into
+`graph_nodes` with a trigger.**
+
+1. **The failure mode is a disclosure.** A note narrows from `org` to
+   `private`. If the graph copy is stale, traversal keeps returning it to
+   callers who may no longer read it. A join has no window in which that can
+   happen, because the predicate is evaluated against the row that decides it.
+2. **`memory.md` §5 already requires this shape.** Eligibility runs inside the
+   innermost query, *before* document frequency, the >25 hub cutoff and the
+   scan budget. A mirror makes those filters read a second copy of a column
+   whose authority is `memory`, so "before the cap" would mean "before the cap,
+   on a copy that may lag".
+3. **The join is bounded.** One primary-key join per candidate, and candidates
+   are already bounded by the scan budget and the fanout caps. The mirror saves
+   that join; the cost of drift is a leaked note.
+4. **A trigger cannot see every writer.** `memory` is written by the memory
+   family, by restore, and by any part that runs SQL in its own path. No
+   `graph_nodes` trigger observes an `UPDATE` that never happened, and the
+   append-only graph shape makes re-synchronisation a write rather than a
+   correction.
+
+**Mechanically:**
+
+- `graph_nodes.visibility` / `team_id` / `owner_type` / `owner_id` stay
+  authoritative for every non-`memory_note` kind. For `memory_note` they are a
+  **pre-filter only**: a narrowing that must never be able to *widen* what
+  `memory` allows.
+- Every read that can return a `memory_note` joins `memory` on
+  `(org_id, id)` and applies §5's eligibility list there, inside the innermost
+  query, before caps.
+- One test pins the behaviours: narrowing a note in `memory` alone (no
+  `graph_nodes` write) removes it from `neighbors`, `k_hop` and `seed_expand`
+  in the same transaction, and widening it in `graph_nodes` does not make a
+  private note visible.
+- One guard test pins the shape: no query returns `memory_note` rows without
+  that join, so a later "optimisation" that trusts the mirror fails CI rather
+  than review.
+
+**Not decided here:** whether `graph_nodes` keeps the four visibility columns
+for `memory_note` once the Memory §4/§5 storage amendment lands (gated with
+`#2799`). Until then they are a pre-filter and are documented as one.
+
 ## Remaining open questions (C2 / CI details)
 
-1. **Authoritative visibility for `memory_note` nodes in C2.** `graph_nodes`
-   carries `visibility`, `team_id`, `owner_type`, and `owner_id` so graph
-   queries work uniformly in C1. In C2, should `memory_note` visibility be read
-   by joining `memory` directly in SQL (zero drift risk when a note narrows from
-   `org` to `private`, at one PK join per candidate) or kept synchronized via an
-   `AFTER UPDATE` trigger on `memory` in the same write transaction?
+1. ~~Authoritative visibility for `memory_note` nodes in C2~~ — **resolved
+   2026-11-30** by the ruling above.
 2. **CI benchmark enforcement.** Shared CI runners have variable CPU timing.
    Confirm whether CI should run a smaller deterministic smoke fixture (for
    example 10k edges + super-hub DoS + B4 cycle-check bound) while the full
