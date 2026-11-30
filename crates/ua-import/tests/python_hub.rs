@@ -856,7 +856,8 @@ fn a_catch_up_after_the_target_wrote_its_own_events_is_refused_up_front() {
 
 /// Slice I4: agent labels and node names are case-insensitive within an
 /// organization, so a source that spells one name two ways cannot be
-/// imported. The refusal says why.
+/// imported. The refusal says why, names both source rows, and comes before
+/// any write (#2848).
 #[test]
 fn a_source_case_variant_is_refused_with_its_cause() {
     for (table, sql) in [
@@ -878,10 +879,16 @@ fn a_source_case_variant_is_refused_with_its_cause() {
         let f = fixture();
         Connection::open(&f.path).unwrap().execute(&sql, []).unwrap();
         let db = target();
+        let before = counts(&db);
         let err = ua_import::import(&db, &f.path, &opts()).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("differs from it only in letter case") && msg.contains(table), "{table}: {msg}");
         assert!(msg.contains("ua org identity-preflight") && msg.contains("not the cause"), "{table}: {msg}");
+        // Both rows are named, and the refusal comes before any write (#2848).
+        assert!(msg.contains("source rowid 3") && msg.contains("holds source rowid 1 ("), "{table}: {msg}");
+        assert_eq!(err.downcast_ref::<ua_core::UaError>().and_then(|e| e.reason_code()), Some("name_taken"));
+        assert!(msg.contains("nothing was written"), "{table}: {msg}");
+        assert_eq!(counts(&db), before, "{table}: nothing was written");
         // The command it points to lists the pair on the Python source.
         let report = ua_store::identity::identity_preflight_at(
             &f.path,
@@ -892,6 +899,85 @@ fn a_source_case_variant_is_refused_with_its_cause() {
         let resource = report.resources.iter().find(|r| r.table == table).unwrap();
         assert_eq!(resource.case_collisions.count, 1, "{table}: {resource:?}");
     }
+}
+
+/// #2848 F1: when a non-fresh target already holds a case variant of a source
+/// name, the refusal comes before any write, blames the target (not the
+/// source), and names the target row and the source row.
+#[test]
+fn a_target_case_variant_is_refused_before_any_write_and_blames_the_target() {
+    for (table, sql, source_name) in [
+        (
+            "agents",
+            format!("INSERT INTO agents (label, created_at, updated_at) VALUES ('AGENT-1', '{T0}', '{T0}')"),
+            "agent-1",
+        ),
+        (
+            "nodes",
+            format!(
+                "INSERT INTO nodes (node, agent, registered_at, updated_at) VALUES ('MAC-1', 'ops-1', '{T0}', '{T0}')"
+            ),
+            "mac-1",
+        ),
+    ] {
+        let f = fixture();
+        let db = target();
+        db.write(|tx| Ok(tx.execute(&sql, [])?)).unwrap();
+        let target_rowid = n(&db, &format!("SELECT rowid FROM {table}"));
+        let source_rowid: i64 = Connection::open(&f.path)
+            .unwrap()
+            .query_row(
+                &format!(
+                    "SELECT rowid FROM {table} WHERE {} = ?1",
+                    if table == "agents" { "label" } else { "node" }
+                ),
+                [source_name],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let before = counts(&db);
+        let err = ua_import::import(&db, &f.path, &opts()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("the target holds the clash, not the source"), "{table}: {msg}");
+        assert!(!msg.contains("the target is not the cause"), "{table}: {msg}");
+        assert!(msg.contains("differs from it only in letter case"), "{table}: {msg}");
+        assert!(msg.contains(&format!("source rowid {source_rowid} (\"{source_name}\")")), "{table}: {msg}");
+        assert!(msg.contains(&format!("{table} rowid {target_rowid} named")), "{table}: {msg}");
+        assert!(msg.contains("nothing was written"), "{table}: {msg}");
+        assert_eq!(
+            err.downcast_ref::<ua_core::UaError>().and_then(|e| e.reason_code()),
+            Some("name_taken"),
+            "{table}: {msg}"
+        );
+        assert_eq!(counts(&db), before, "{table}: nothing was written");
+    }
+}
+
+/// #2848 F1: on a catch-up, a new source row whose name is a case variant of
+/// one this importer already copied is the source's clash: the refusal names
+/// both source rows and the target copy, and nothing is written.
+#[test]
+fn a_catch_up_case_variant_of_an_imported_name_blames_the_source() {
+    let f = fixture();
+    let db = target();
+    ua_import::import(&db, &f.path, &opts()).unwrap();
+    let c = Connection::open(&f.path).unwrap();
+    c.execute(
+        "INSERT INTO agents (label, kind, known, created_at, updated_at) VALUES ('AGENT-1', 'claude', 1, ?1, ?1)",
+        [T0],
+    )
+    .unwrap();
+    let new_rowid = c.last_insert_rowid();
+    drop(c);
+    let target_rowid = n(&db, "SELECT rowid FROM agents WHERE label = 'agent-1'");
+    let before = counts(&db);
+    let err = ua_import::import(&db, &f.path, &opts()).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains(&format!("source rowid {new_rowid} (\"AGENT-1\")")), "{msg}");
+    assert!(msg.contains(&format!("target rowid {target_rowid} holds \"agent-1\"")), "{msg}");
+    assert!(msg.contains("copied from source rowid 1,"), "{msg}");
+    assert!(msg.contains("the target is not the cause") && msg.contains("nothing was written"), "{msg}");
+    assert_eq!(counts(&db), before);
 }
 
 #[test]
