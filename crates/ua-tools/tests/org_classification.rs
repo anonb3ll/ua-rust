@@ -947,21 +947,40 @@ fn the_insert_guard_catches_a_missing_org_id_and_accepts_a_named_one() {
     assert_eq!(insert_findings("trigger t", body, &keyed).0.len(), 1);
 }
 
-/// Every I5 reference argument: the credentials family (I5a), the work
-/// family and the parts of the crates owning `memory`,
-/// `deliverable_releases` and `orgs` (I5b), the messaging family (I5c) and
-/// the organization registry (I5d).
+/// Every I5 reference argument, derived from the registered parts: the
+/// credentials family (I5a), the work family and the parts of the crates
+/// owning `memory`, `deliverable_releases` and `orgs` (I5b), the messaging
+/// family (I5c), the organization registry (I5d), and any reference part
+/// registered after them.
 fn reference_args() -> Vec<&'static str> {
-    ua_store::principal_refs::CREDENTIALS_REFS
-        .iter()
-        .chain(ua_store::principal_refs::WORK_REFS)
-        .chain(ua_memory::IDENTITY_REFS)
-        .chain(ua_deliverables::IDENTITY_REFS)
-        .chain(ua_store::principal_refs::ORGS_REFS)
-        .chain(ua_store::principal_refs::MESSAGING_REFS)
-        .chain(ua_store::principal_refs::REGISTRY_REFS)
-        .copied()
+    ua_store::principal_refs::reference_parts(&ua_tools::schema_parts())
+        .into_iter()
+        .flat_map(|p| p.args.iter().copied())
         .collect()
+}
+
+/// The derivation finds every identity reference part: each registered
+/// `identity.v1.*` part after I4's own two is one, and its arguments are in
+/// [`reference_args`].
+#[test]
+fn every_registered_identity_reference_part_is_derived() {
+    let found: Vec<&str> =
+        ua_store::principal_refs::reference_parts(&ua_tools::schema_parts()).iter().map(|p| p.name).collect();
+    let identity: Vec<&str> = ua_tools::schema_parts()
+        .iter()
+        .map(|p| p.name)
+        .filter(|n| n.starts_with("identity.v1."))
+        .filter(|n| {
+            ![ua_store::principals::STORE_PART_NAME, ua_store::principals::PRINCIPALS_PART_NAME].contains(n)
+        })
+        .collect();
+    assert_eq!(found, identity);
+    let args = reference_args();
+    for arg in
+        ua_store::principal_refs::REGISTRY_REFS.iter().chain(ua_store::principal_refs::CREDENTIALS_REFS)
+    {
+        assert!(args.contains(arg), "{arg}");
+    }
 }
 
 /// What is wrong with the reference ids on this schema; empty when each

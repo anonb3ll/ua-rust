@@ -17,8 +17,12 @@
 //!   move by `UPDATE`, `UPDATE OR REPLACE` and `INSERT OR REPLACE`, a REPLACE
 //!   into another organization that keeps the id, a rowid change, a relabel
 //!   with the id set, a half-set pair, another organization's id and an id
-//!   nobody holds. After each, the invariant query (every set pair agrees
-//!   with its label in its row's organization) returns nothing.
+//!   nobody holds. After each, the invariant query (every set pair names the
+//!   agent its label names in its row's organization) returns nothing.
+//! - Until M1 every pair names an agent only (`principal_agent`): a node pair
+//!   on a label an agent and a node share, and a `user` pair, are refused on
+//!   all three tables and on `added_by`, by `UPDATE` and by `INSERT OR
+//!   REPLACE`, and the agent's own pair is accepted.
 //!
 //! Every value here is fake.
 
@@ -67,8 +71,9 @@ fn pairs() -> Vec<(&'static str, &'static str, &'static str, &'static str)> {
     ]
 }
 
-/// The invariant: every row whose pair is set (or half set) agrees with its
-/// label in its own organization. Returns the offending rows.
+/// The invariant: every row whose pair is set (or half set) names the agent
+/// its label names in its own organization (no node, no user, until M1).
+/// Returns the offending rows.
 fn invariant(conn: &Connection) -> Vec<String> {
     let mut out = Vec::new();
     for (table, label, kind, id) in pairs() {
@@ -76,10 +81,8 @@ fn invariant(conn: &Connection) -> Vec<String> {
             "SELECT org_id || ':' || {label} FROM {table} t
              WHERE (t.{kind} IS NULL) IS NOT (t.{id} IS NULL)
                 OR (t.{id} IS NOT NULL AND NOT (
-                    (t.{kind} = 'agent' AND t.{id} IS (SELECT p.agent_id FROM agents p
-                        WHERE p.org_id = t.org_id AND p.label = t.{label} COLLATE NOCASE))
-                 OR (t.{kind} = 'node' AND t.{id} IS (SELECT p.node_id FROM nodes p
-                        WHERE p.org_id = t.org_id AND p.node = t.{label} COLLATE NOCASE))))"
+                    t.{kind} = 'agent' AND t.{id} IS (SELECT p.agent_id FROM agents p
+                        WHERE p.org_id = t.org_id AND p.label = t.{label} COLLATE NOCASE)))"
         );
         let rows: Vec<String> = conn
             .prepare(&sql)
@@ -390,6 +393,116 @@ fn the_invariant_query_sees_a_disagreeing_pair_once_its_check_is_gone() {
     );
     insert(&conn, "INSERT OR REPLACE", "org_seats", &cols).unwrap();
     assert_eq!(invariant(&conn), [format!("org_seats.principal_id {}:{}", ORG_B.id, ORG_B.agent)]);
+}
+
+/// The node the default organization's agent shares its label with.
+const TWIN_NODE_ID: &str = "0190a5b2-0000-7000-8000-00000000c1af";
+
+/// Give `ORG_A.agent`'s label to a node of the same organization as well
+/// (`principal_names` is unique per kind, so both hold it).
+fn add_twin_node(conn: &Connection) {
+    legacy_identity::insert(
+        conn,
+        "nodes",
+        &[
+            ("node", rusqlite::types::Value::Text(ORG_A.agent.into())),
+            ("agent", rusqlite::types::Value::Text(ORG_A.agent.into())),
+            ("registered_at", rusqlite::types::Value::Text("2026-01-01T00:00:00+00:00".into())),
+            ("updated_at", rusqlite::types::Value::Text("2026-01-01T00:00:00+00:00".into())),
+            ("org_id", rusqlite::types::Value::Text(ORG_A.id.into())),
+            ("node_id", rusqlite::types::Value::Text(TWIN_NODE_ID.into())),
+        ],
+    )
+    .unwrap();
+}
+
+/// S1 of the I5d review: on a label that names an agent and a node of the
+/// same organization, a node pair is refused on every registry pair (an
+/// `org_admin` grant, a seat, a service identity and who added a grant), by
+/// `UPDATE` and by `INSERT OR REPLACE` onto the row's own key, and so is a
+/// `user` pair. The agent's own pair is accepted, and nothing changes.
+#[test]
+fn a_node_or_user_pair_is_refused_on_every_registry_pair() {
+    let (_dir, conn) = bound_store();
+    add_twin_node(&conn);
+    let a = ORG_A.id;
+    conn.execute(&format!("UPDATE org_role_grants SET role = 'org_admin' WHERE org_id = '{a}'"), []).unwrap();
+    let bad = [("'node'", format!("'{TWIN_NODE_ID}'")), ("'user'", "'u-1'".to_string())];
+    let agent = ("'agent'", format!("'{}'", ORG_A.agent_id));
+    // One whole row of `table` on the default agent's own key, its principal
+    // pair and (for a grant) its added_by pair as given.
+    let row = |table: &str, principal: (&str, &str), by: (&str, &str)| {
+        let mut cols = format!(
+            "org_id = '{a}', label = '{}', principal_kind = {}, principal_id = {}",
+            ORG_A.agent, principal.0, principal.1
+        );
+        match table {
+            "org_role_grants" => cols.push_str(&format!(
+                ", role = 'org_admin', added_by = '{}', added_at = 'now', added_by_kind = {}, added_by_id = {}",
+                ORG_A.agent, by.0, by.1
+            )),
+            "org_seats" => cols.push_str(&format!(", {}", extra(table, a))),
+            _ => {}
+        }
+        cols
+    };
+    for (table, _label, kind, id) in pairs() {
+        let before = rows(&conn, table);
+        let why = disagrees(table, id);
+        for (k, v) in &bad {
+            refused(
+                &conn,
+                &format!("UPDATE {table} SET {kind} = {k}, {id} = {v} WHERE org_id = '{a}'"),
+                &why,
+            );
+            let cols = if id == "added_by_id" {
+                row(table, (agent.0, &agent.1), (k, v))
+            } else {
+                row(table, (k, v), (agent.0, &agent.1))
+            };
+            for verb in ["INSERT OR REPLACE", "REPLACE"] {
+                let e = insert(&conn, verb, table, &cols).unwrap_err().to_string();
+                assert!(e.contains(&why), "{table}.{id} {verb} {k}: {e}");
+            }
+        }
+        assert_eq!(rows(&conn, table), before, "{table}");
+        // The control: the agent's own pair, re-written, is accepted.
+        conn.execute(
+            &format!("UPDATE {table} SET {kind} = 'agent', {id} = '{}' WHERE org_id = '{a}'", ORG_A.agent_id),
+            [],
+        )
+        .unwrap();
+        insert(&conn, "INSERT OR REPLACE", table, &row(table, (agent.0, &agent.1), (agent.0, &agent.1)))
+            .unwrap();
+        let pair: String = conn
+            .query_row(&format!("SELECT {kind} || ':' || {id} FROM {table} WHERE org_id = '{a}'"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(pair, format!("agent:{}", ORG_A.agent_id), "{table}.{id}");
+    }
+    assert_eq!(invariant(&conn), Vec::<String>::new());
+}
+
+/// The invariant query itself names a node pair: with one check dropped, the
+/// node pair on the shared label goes through and is reported.
+#[test]
+fn the_invariant_query_sees_a_node_pair_once_its_check_is_gone() {
+    let (_dir, conn) = bound_store();
+    add_twin_node(&conn);
+    conn.execute_batch("DROP TRIGGER org_service_identities_principal_id_org_parent_update;").unwrap();
+    conn.execute(
+        &format!(
+            "UPDATE org_service_identities SET principal_kind = 'node', principal_id = '{TWIN_NODE_ID}' WHERE org_id = '{}'",
+            ORG_A.id
+        ),
+        [],
+    )
+    .unwrap();
+    assert_eq!(
+        invariant(&conn),
+        [format!("org_service_identities.principal_id {}:{}", ORG_A.id, ORG_A.agent)]
+    );
 }
 
 // --- through the tools ---------------------------------------------------------------------------

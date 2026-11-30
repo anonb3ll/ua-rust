@@ -37,19 +37,23 @@ pub struct Ref {
     pub guard: Option<(String, String)>,
 }
 
-/// Every I5b reference: the work family, then the parts of the crates that
-/// own `memory`, `deliverable_releases` and `orgs`.
+/// Every reference registered from I5b on, derived from the registered
+/// parts: the work family, the parts of the crates that own `memory`,
+/// `deliverable_releases` and `orgs`, the messaging family (I5c), the
+/// organization registry (I5d), and any reference part registered after them.
+/// I5a's credentials family comes before [`upgrade`]'s starting store.
 pub fn all() -> Vec<Ref> {
-    ua_store::principal_refs::WORK_REFS
+    let parts = ua_tools::schema_parts();
+    let from = parts
         .iter()
-        .chain(ua_memory::IDENTITY_REFS)
-        .chain(ua_deliverables::IDENTITY_REFS)
-        .chain(ua_store::principal_refs::ORGS_REFS)
-        .chain(ua_store::principal_refs::MESSAGING_REFS)
-        .chain(ua_store::principal_refs::REGISTRY_REFS)
+        .position(|p| p.name == ua_store::principal_refs::WORK_PART_NAME)
+        .expect("the I5b work part is registered");
+    ua_store::principal_refs::reference_parts(&parts[from..])
+        .into_iter()
+        .flat_map(|p| p.args.iter().copied())
         // An `org:` argument gives a table its `org_id`; it names no id.
         .filter(|a| !a.starts_with("org:"))
-        .map(|a| parse(a))
+        .map(parse)
         .collect()
 }
 
@@ -68,7 +72,9 @@ fn parse(arg: &str) -> Ref {
         Some((r, _)) => (r, true),
         None => (resolver, false),
     };
-    let kind = (resolver == "principal").then(|| format!("{}_kind", id.strip_suffix("_id").unwrap()));
+    // `principal_agent` is the same pair, checked for an agent only.
+    let kind = matches!(resolver, "principal" | "principal_agent")
+        .then(|| format!("{}_kind", id.strip_suffix("_id").unwrap()));
     Ref {
         table: table.into(),
         label: label.into(),

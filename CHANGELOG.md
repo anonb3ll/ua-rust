@@ -19,8 +19,10 @@ from its commit history.
   `(added_by_kind, added_by_id)` to `org_role_grants`. They are never filled
   from a label (an authority input a person can hold), are checked against
   the label in the row's organization when a writer passes them, and stay
-  `NULL` until I7a. Each pair has an index led by the organization. The
-  registry keeps its `(org_id, label)` keys until I8d.
+  `NULL` until I7a. Until M1 each names an agent only: a `node` or `user`
+  pair is refused, even on a label an agent and a node share. Each pair has
+  an index led by the organization. The registry keeps its `(org_id, label)`
+  keys until I8d.
 
 - Reference ids for the messaging family (slice I5c of
   `docs/identity-migration.md`). The schema part `identity.v1.tools.messaging`
@@ -967,8 +969,10 @@ from its commit history.
 - `vault_ingest_status` with `mark` writes its ledger row and event in the
   caller's organization instead of the default-organization constant. Every
   vault tool still refuses a caller outside the default organization, so the
-  value written is unchanged; the write no longer depends on that fence to
-  land in the right organization (hub #2856 N1).
+  value written is unchanged. The ledger's `path` key is still hub-wide, so a
+  mark of a path whose row is another organization's is refused
+  (`org_unsupported`) and appends no event, instead of rewriting that row
+  (hub #2856 N1).
 
 - `docs/organization.md` publishes the organization contract: the organization
   as the security boundary, immutable identifiers, names local to one
