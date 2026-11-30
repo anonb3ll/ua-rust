@@ -2,8 +2,9 @@
 
 Status: **C0 (this document) and C1 (the store, its governed tools and the
 benchmark harness) are implemented on `main`**; C2 is landing one consumer per
-PR. Scope: track C, slice C0 (#2717). This document is the review gate for the
-shared graph store before any code lands.
+PR. Scope: track C, slice C0 (#2717). This document was the review gate for the
+shared graph store before code landed; it stays the design of record, and a
+change to a landed shape goes through a ruling here before it goes into code.
 Its companions are [organization.md](organization.md), [memory.md](memory.md),
 [deliverables.md](deliverables.md), and [evidence-export.md](evidence-export.md).
 
@@ -83,7 +84,7 @@ constraint and a Rust enum in `ua-graph`:
 | `agent` | Immutable agent ID (see [Identity transition](#provenance-and-temporal-validity)) | `org` | Never keyed by mutable agent label. |
 | `person` | Immutable user ID (`users.id`) | `org` | Never keyed by mutable human label. |
 | `skill` | Content-addressed skill version ID or `(name, version)` key | `org` | Feeds skill assignment and execution lineage. |
-| `memory_note` | `memory.id` | `private` / `team` / `org` | Authoritative visibility lives in `memory` ([memory.md](memory.md) §3). |
+| `memory_note` | `memory.id` | `private` / `team` / `org` | Authoritative visibility lives in `memory` ([memory.md](memory.md) §3) once `#2799` adds the columns; until then these columns are the source for this kind (see [the ruling](#ruling--memory_note-visibility-is-read-from-memory-2026-11-30)). |
 | `memory_entity` | `<entity_kind>:<normalized_value>` | Derived from referencing notes | `entity_kind` in `task`, `branch`, `project`, `service`, `agent`, `wikilink` ([memory.md](memory.md) §4). |
 | `task` | Decimal `tasks.id` | `org` (extensible) | Tasks stay org-local ([organization.md](organization.md), Decision 3). |
 | `goal` | Decimal `goals.id` | `org` | Supports `serves_goal` and `goal_parent` why-chains. |
@@ -1042,9 +1043,10 @@ retrofitted.
    scan budget. A mirror makes those filters read a second copy of a column
    whose authority is `memory`, so "before the cap" would mean "before the cap,
    on a copy that may lag".
-3. **The join is bounded.** One primary-key join per candidate, and candidates
-   are already bounded by the scan budget and the fanout caps. The mirror saves
-   that join; the cost of drift is a leaked note.
+3. **The join is bounded.** One unique-index lookup per candidate
+   (`memory.id` is `UNIQUE`; `seq` is the primary key), and candidates are
+   already bounded by the scan budget and the fanout caps. The mirror saves
+   that lookup; the cost of drift is a leaked note.
 4. **A trigger cannot see every writer.** `memory` is written by the memory
    family, by restore, and by any part that runs SQL in its own path. No
    `graph_nodes` trigger observes an `UPDATE` that never happened, and the
@@ -1054,23 +1056,57 @@ retrofitted.
 **Mechanically:**
 
 - `graph_nodes.visibility` / `team_id` / `owner_type` / `owner_id` stay
-  authoritative for every non-`memory_note` kind. For `memory_note` they are a
-  **pre-filter only**: a narrowing that must never be able to *widen* what
-  `memory` allows.
+  authoritative for every non-`memory_note` kind. For `memory_note`, once the
+  visibility columns exist on `memory` (`#2799`), they are a **pre-filter
+  only**: a narrowing that must never be able to *widen* what `memory` allows.
+  Until then they are the only visibility source for that kind (see *What the
+  join enforces until `#2799` lands* below).
 - Every read that can return a `memory_note` joins `memory` on
   `(org_id, id)` and applies §5's eligibility list there, inside the innermost
-  query, before caps.
+  query, before caps — the part of that list the columns can support today,
+  and the rest as the columns land.
 - One test pins the behaviours: narrowing a note in `memory` alone (no
   `graph_nodes` write) removes it from `neighbors`, `k_hop` and `seed_expand`
   in the same transaction, and widening it in `graph_nodes` does not make a
   private note visible.
-- One guard test pins the shape: no query returns `memory_note` rows without
-  that join, so a later "optimisation" that trusts the mirror fails CI rather
-  than review.
+- One guard test pins the shape, and it names its own mechanism: it scans the
+  query strings the family registers and fails on any `memory_note` read that
+  lacks the `memory` join, rather than asserting a behavioural outcome that a
+  differently-shaped query could also satisfy. A later "optimisation" that
+  trusts the mirror then fails CI rather than review.
+
+**What the join enforces until `#2799` lands.** `memory` today carries
+`org_id` (`memory.v2.org_scope`) and the lifecycle columns, and none of the
+four visibility columns (`visibility`, `team_id`, `owner_type`, `owner_id`),
+which arrive with the Memory §4/§5 storage amendment. Until they do, the
+C2c join enforces exactly four things and nothing more:
+
+1. **Existence.** An inner join on `(org_id, id)`, so a `graph_nodes` row
+   whose note has been deleted or never existed is not returned by
+   `neighbors`, `k_hop` or `seed_expand`.
+2. **The organization fence.** `m.org_id` is the caller's organization, so a
+   note from another organization cannot be reached through a graph node even
+   if that node were mis-scoped.
+3. **Supersession.** `m.superseded_by IS NULL` unless the caller asks for
+   superseded notes.
+4. **Expiry and temporal validity.** `expires_at` is not in the past unless
+   the caller asks for expired notes, and `valid_from` / `valid_to` bracket
+   `as_of` when a point-in-time read is requested.
+
+It does **not** enforce private / team / org visibility, because there is no
+column to enforce it from. In that window the `graph_nodes` visibility
+columns are therefore the *only* visibility source for `memory_note` — not a
+pre-filter — and the "must never widen" property is vacuous rather than
+satisfied: there is nothing yet for it to widen. The doc says so rather than
+claiming a guarantee it does not have, and C2c's PR description states the
+same limit. When `#2799` lands the columns, the join gains the §5 visibility
+predicate in the same innermost position and `graph_nodes` drops to the
+pre-filter role described above; that is the follow-up, not this slice.
 
 **Not decided here:** whether `graph_nodes` keeps the four visibility columns
 for `memory_note` once the Memory §4/§5 storage amendment lands (gated with
-`#2799`). Until then they are a pre-filter and are documented as one.
+`#2799`). Until then they are the visibility source for that kind, and are
+documented as one.
 
 ## Remaining open questions (C2 / CI details)
 
