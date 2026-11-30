@@ -266,6 +266,15 @@ pub fn schema_parts() -> Vec<Part> {
     // Rowid guards on UPDATE (`UPDATE OR REPLACE ... SET rowid`).
     parts.push(ua_store::evidence_bundle::EXPORT_SNAPSHOT_ROWID_UPDATE_PART.into());
     parts.push(ua_store::evidence::NO_ROWID_UPDATE_PART.into());
+    // Principal ids and the name timeline (`docs/identity-migration.md`,
+    // slice I4): `principal_names`, then `agents.agent_id`, `nodes.node_id`,
+    // their immutability and timeline triggers and the org-local
+    // case-insensitive name keys. After the agent and node organization
+    // parts; the procedure refuses while a same-organization case collision
+    // exists. Keep these after every part registered before them on main
+    // (a schema slice is rehearsed on top of the one before it).
+    parts.push(ua_store::principals::STORE_PART.into());
+    parts.push(ua_store::principals::PRINCIPALS_PART.into());
     parts
 }
 

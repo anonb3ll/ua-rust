@@ -5172,6 +5172,7 @@ dependencies = [
  "ua-core",
  "ulid",
  "unicode-normalization",
+ "uuid",
 ]
 
 [[package]]

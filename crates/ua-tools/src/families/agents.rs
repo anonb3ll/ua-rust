@@ -525,6 +525,71 @@ pub(crate) enum Touched {
     Blocked,
 }
 
+/// The typed refusal for a principal write that a slice I4 key or trigger
+/// refused (`docs/identity-migration.md`, I4); any other error passes
+/// through unchanged. Used on every agent and node insert, rename and forget.
+///
+/// - `name_taken`: the org-local name key (`agents_org_label_nocase` /
+///   `nodes_org_node_nocase`): the caller's own organization already holds
+///   the name in another letter case.
+/// - `clock_skew`: closing the name's interval would stamp it before it
+///   opened (`principal_names_close_before_start`): the hub clock is behind
+///   the row's creation time.
+/// - `name_stranded`: the name has an open interval whose row is gone (a
+///   `REPLACE` in SQL removed it), so no principal can take it until that
+///   interval is closed.
+pub(crate) fn case_variant(e: rusqlite::Error, what: &str, name: &str) -> UaError {
+    let msg = match &e {
+        rusqlite::Error::SqliteFailure(f, Some(msg))
+            if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            msg.clone()
+        }
+        _ => return e.into(),
+    };
+    if msg.contains("agents.org_id, agents.label") || msg.contains("nodes.org_id, nodes.node") {
+        name_taken(what, name, None)
+    } else if msg.starts_with("clock skew") {
+        UaError::conflict_code(
+            "clock_skew",
+            format!(
+                "{what} {name:?} cannot be forgotten or renamed now: its name interval opened at its creation \
+                 time, which is later than the hub clock (the clock was stepped back, or the row was imported \
+                 with a future time). Correct the hub clock, or wait until it passes that time, and retry. \
+                 Nothing was changed"
+            ),
+        )
+    } else if msg.starts_with("stranded") {
+        UaError::conflict_code(
+            "name_stranded",
+            format!(
+                "{what} {name:?} cannot be registered: its name has an open interval in principal_names whose \
+                 row is gone (a REPLACE in SQL removed it). On the hub host, close that interval (set its \
+                 `to_at` to the current time; principal_names allows exactly that change) and retry. Nothing \
+                 was changed"
+            ),
+        )
+    } else {
+        e.into()
+    }
+}
+
+/// `name_taken`: the caller's own organization holds `name` in another
+/// letter case. `held` is that spelling when the caller knows it (it is the
+/// caller's own organization's, so naming it reveals nothing beyond it).
+pub(crate) fn name_taken(what: &str, name: &str, held: Option<&str>) -> UaError {
+    let held = held.map(|h| format!(" as {h:?}")).unwrap_or_default();
+    UaError::conflict_code(
+        "name_taken",
+        format!(
+            "{what} {name:?} differs only in letter case from one this organization already holds{held}; names \
+             compare case-insensitively (docs/identity-migration.md, I4). Use the stored spelling (fix the \
+             configured label, token or node name that sends this one), or retire and forget the existing one \
+             first. Nothing was changed"
+        ),
+    )
+}
+
 /// Record that `label`, an agent of organization `org`, was alive just now.
 /// The first sighting is written to the ledger, later heartbeats are not
 /// (they only move `last_seen`). A label another organization holds is
@@ -546,15 +611,30 @@ pub(crate) fn touch_agent(
 ) -> UaResult<Touched> {
     require_org(tx, org)?;
     require_label_free(tx, reserved, org, label)?;
-    let existed: bool = tx
-        .query_row("SELECT 1 FROM agents WHERE org_id = ?1 AND label = ?2", params![org, label], |_| Ok(()))
-        .optional()?
-        .is_some();
+    // The row this organization holds under `label`, compared without regard
+    // to case (the org-local key, slice I4): the same spelling is this agent;
+    // another spelling is a different name this organization already holds,
+    // refused `name_taken` here, before the insert, so the refusal does not
+    // rest on SQLite's constraint text ([`case_variant`] stays the backstop).
+    let spellings: Vec<String> = tx
+        .prepare("SELECT label FROM agents WHERE org_id = ?1 AND label = ?2 COLLATE NOCASE")?
+        .query_map(params![org, label], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let existed = spellings.iter().any(|h| h == label);
+    if !existed && let Some(held) = spellings.first() {
+        return Err(name_taken("agent label", label, Some(held)));
+    }
     let ts = ua_core::time::now();
-    let n = tx.execute(
-        "INSERT INTO agents (org_id, label, kind, host, known, first_seen, last_seen, last_seen_via, version, \
-         created_at, updated_at, meta) \
-         VALUES (?8, ?1, COALESCE(?2, 'unknown'), ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?5, '{}') \
+    // A new row carries a fresh id, and the `agents_name_open` trigger opens
+    // its name interval in this statement (slice I4). The conflict branch
+    // never touches `agent_id`: an existing row keeps its id, or its `NULL`
+    // until the backfill (slice I6).
+    let agent_id = ua_store::principals::mint_agent_id();
+    let n = tx
+        .execute(
+            "INSERT INTO agents (org_id, label, kind, host, known, first_seen, last_seen, last_seen_via, version, \
+         created_at, updated_at, meta, agent_id) \
+         VALUES (?8, ?1, COALESCE(?2, 'unknown'), ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?5, '{}', ?9) \
          ON CONFLICT(label) DO UPDATE SET \
            last_seen = excluded.last_seen, \
            last_seen_via = excluded.last_seen_via, \
@@ -565,8 +645,9 @@ pub(crate) fn touch_agent(
            version = COALESCE(excluded.version, agents.version), \
            updated_at = excluded.updated_at \
          WHERE agents.org_id = excluded.org_id",
-        params![label, kind, host, i64::from(verified_self), ts, via, version, org],
-    )?;
+            params![label, kind, host, i64::from(verified_self), ts, via, version, org, agent_id.as_str()],
+        )
+        .map_err(|e| case_variant(e, "agent label", label))?;
     if n == 0 {
         return Ok(Touched::Blocked);
     }

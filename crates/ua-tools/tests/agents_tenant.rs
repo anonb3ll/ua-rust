@@ -1493,6 +1493,12 @@ async fn lifecycle_stops_and_the_retire_refusal_stay_in_the_agents_organization(
 #[tokio::test]
 async fn forget_never_deletes_a_second_spelling_of_the_label() {
     let h = H::new();
+    // A pre-I4 shape: since slice I4 the org-local key
+    // `agents_org_label_nocase` refuses a second spelling in one
+    // organization, and I4's procedure refuses to upgrade a store that holds
+    // one. The guard below still exists for such a store, so the test drops
+    // the key to build it.
+    h.sql("DROP INDEX agents_org_label_nocase;").unwrap();
     h.sql(
         "INSERT INTO agents (org_id, label, created_at, updated_at) VALUES
              ('default', 'Twin-bot', 't0', 't0'), ('default', 'twin-bot', 't0', 't0');",

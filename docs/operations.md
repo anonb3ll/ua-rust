@@ -500,8 +500,11 @@ reports:
 | `references[].no_membership_yet.operator_seat` | References naming a configured authority label that is not a human identity (a lifecycle operator) and no agent, where the org registry grants that label a role in the reference's organization. |
 | `references[].dangling` | References that match no agent or node of their organization, even ignoring case, and resolve to no person. A configured lifecycle operator that is not a person and holds no role grant is dangling. |
 | `references[].ambiguous` | References that match two or more case variants. |
-| `forget_reuse` | Agent labels forgotten in the ledger and registered again later. |
-| `ready` | `true` when there are no collisions, non-conforming names, `dangling` or `ambiguous` references. |
+| `forget_reuse` | Agent labels forgotten in the ledger and registered again later. Each candidate names its forget event by ledger id (`event_log.ulid`, in `forget_events`). A candidate whose earlier holder was never forgotten (an earlier registration, no forget) is in `forget_reuse.dangling` and counts as `dangling`. "Earlier" is in ledger order. The events carry no organization, so only a default-organization row can be pointable; another organization's candidate is `dangling`. |
+| `classes` | Each class (`case_collisions`, `nonconforming`, `dangling`, `ambiguous`, `person_identity`, `operator_seat`, `forget_reuse`) with its own `count` and `rows`, whether it `blocks`, and the `reason`. Counts are never summed across classes. |
+| `blocking` | The classes with a non-zero count that stop the run. |
+| `allowed_remaining` | The count of each class allowed to remain: `person_identity` and `operator_seat` (the two `no_membership_yet` branches) and `forget_reuse`. |
+| `ready` | `true` when `blocking` is empty. |
 
 **Proceed or stop at I4.** A collision, a non-conforming name, a `dangling`
 reference or an `ambiguous` reference stops the run. Fix it on the source
@@ -511,10 +514,11 @@ conditions (`docs/identity-migration.md`, I3):
 
 - each class keeps its own counter (`person_identity`, `operator_seat`,
   `forget_reuse`), never one summed number;
-- a `forget_reuse` row carries `invalid_from = null` with an explicit
-  `unknown` marker, never a fabricated start;
+- a `forget_reuse` row carries `from_at = NULL` (the `principal_names`
+  column) with an explicit `unknown` marker, never a fabricated start;
 - a `forget_reuse` row names its ledger forget event, or it counts as
-  `dangling`; with `--names` each one shows its event;
+  `dangling`; `forget_reuse.forget_events` lists each event id, and with
+  `--names` each name shows its event;
 - `no_membership_yet` reaches 0 once I5 and I7 land.
 
 I4 adds the per-class `blocking` / `allowed_remaining` report shape.
@@ -543,4 +547,8 @@ the old build for gate-4 step 5: `ua serve` refuses a copy on its marker before
 the fence is reached, so a serve refusal proves nothing about the fence.
 
 Both modes print counts only (part names aside) and exit 1 if a check fails.
-Later identity slices add their own assertions.
+Later identity slices add their own assertions. A migration the build refuses
+is a failed `migrate` check. For the identity parts (I4), the report gives the
+number of same-organization case-variant pairs in agents and nodes, and stderr
+carries the refusal itself, which names each pair by `org_id` and rowid. A
+refused migration applies nothing.

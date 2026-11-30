@@ -370,12 +370,13 @@ that adds a schema part or a standalone procedure.
 
 **Serialization.** Two schema-adding branches are never open at once: each
 appends to `crates/ua-tools/tests/fixtures/schema_part_names.txt`, and each
-must be rehearsed on top of the one before it. **#171 is in flight and adds
-six schema parts** (`evidence_bundle_snapshot.v1`, `.v2.insert_guards`,
-`.v3.no_rowid_update`; `evidence_key_store.v3.no_replace`,
-`.v4.no_rowid_replace`, `.v5.no_rowid_update`), so no **[schema]** slice opens
-before #171 merges or closes. The other open PRs (#175, #66) add none. The
-non-schema slices I1–I3 may open now.
+must be rehearsed on top of the one before it. #171's six schema parts
+(`evidence_bundle_snapshot.v1`, `.v2.insert_guards`, `.v3.no_rowid_update`;
+`evidence_key_store.v3.no_replace`, `.v4.no_rowid_replace`,
+`.v5.no_rowid_update`) landed as #186 at `27bbd4cc`, and the non-schema
+slices I1–I3 have landed. The rule now binds the identity chain
+I4 → I5a → I5b → I5c → I5d → I6, each rehearsed on top of the one before it.
+#187 (I4) is the open **[schema]** slice; #175 adds no part.
 
 Every **[schema]** slice: is rehearsed on a populated legacy copy before it
 lands (section 5); takes a pre-phase backup at deploy; has no down-migration
@@ -433,8 +434,8 @@ code; `rehearsal-check` applies schema parts):
   `no_membership_yet` and `forget_reuse` may remain, under these conditions:
   - each class keeps its own counter (`person_identity`, `operator_seat`,
     `forget_reuse`), never one summed number;
-  - a `forget_reuse` row carries `invalid_from = null` with an explicit
-    `unknown` marker, never a fabricated start;
+  - a `forget_reuse` row carries `from_at = NULL` (the `principal_names`
+    column) with an explicit `unknown` marker, never a fabricated start;
   - a `forget_reuse` row names its ledger forget event, or it counts as
     `dangling`;
   - `no_membership_yet` reaches 0 once I5 and I7 land.
@@ -467,22 +468,120 @@ preflight counts on the fixture). Rollback: revert.
 
 ### Phase B: expand and backfill
 
-**I4. [schema] Principal ids.** *Condition (architecture read):* before I4
-opens, it is rehearsed against I3's legacy fixture, whose case-variant pair
-must make the collision refusal fire on that data, not only on a hand-built
-row. Static part `identity.v1.store` (`ua-store`:
-`principal_names` and its append-only triggers, since the ledger readers there
-resolve through it) and procedure part `identity.v1.principals` (`ua-tools`):
+**I4. [schema] Principal ids** (built in the I4 PR). *Condition
+(architecture read):* before I4 opens, it is rehearsed against I3's legacy
+fixture, whose case-variant pair must make the collision refusal fire on that
+data, not only on a hand-built row. Static part `identity.v1.store`:
+`principal_names` and its append-only triggers, since the ledger readers in
+`ua-store` resolve through it. Procedure part `identity.v1.principals`:
 `agents.agent_id`, `nodes.node_id` (nullable), unique indexes on each, the
-immutability triggers, and the org-local indexes `agents (org_id, label COLLATE NOCASE)` and
-`nodes (org_id, node COLLATE NOCASE)` beside the existing hub-wide keys. The
-procedure refuses, naming the row pair (`org_id` and rowid), while a case
-collision exists. Dual-write: `touch_agent` (`agents.rs:524`), node
-registration (`nodes.rs:960`–`1000`) and every other insert mint the id and
-open an interval; agent and node forget close it. Tests:
-`crates/ua-tools/tests/identity_principals.rs` (upgrade from the legacy
-fixture, idempotent re-open, new rows carry ids, collision refusal, triggers
-refuse id updates and timeline rewrites). Rollback: restore + previous build.
+immutability triggers, and the org-local indexes
+`agents (org_id, label COLLATE NOCASE)` and
+`nodes (org_id, node COLLATE NOCASE)` beside the existing hub-wide keys. Both
+parts live in `ua-store` (`crates/ua-store/src/principals.rs`), because the
+raw-SQL ratchet keeps a pure-SQL procedure there (`docs/store.md`, "What stays
+raw"), as `ua_store::org::tenant_part` does. `ua-tools` registers them last,
+after the agent and node organization parts. The procedure refuses while a case
+collision exists, naming each row pair by `org_id` and rowid (never by name),
+and changes nothing: its parts share one transaction.
+
+Dual-write: `touch_agent` (`agents.rs`) and node registration (`nodes.rs`) mint
+the id (`ua_store::principals::mint_agent_id` / `mint_node_id`, UUIDv7) and
+name it in their `INSERT`. The upsert's conflict branch never touches the id.
+Triggers write the timeline in the same statement, so no writer can create a
+principal without its interval, and the writers add no SQL:
+
+- `*_name_open` opens an interval from the row's own `created_at` or
+  `registered_at`;
+- `*_name_close` closes it when the row is deleted (agent and node forget,
+  hub recovery);
+- `*_name_rename` closes the old name and opens the new one when the name
+  column changes (a rename by SQL today, `I10` later);
+- `*_<col>_spent` refuses a new row whose id the timeline already holds;
+- `*_replace_refused` and `*_rename_replace_refused` refuse a write that
+  leaves an open interval under the written name with no row (same
+  organization, or the exact spelling in any organization, since the
+  hub-wide primary key can collide across organizations);
+- `*_no_rowid_update` refuses any change of a principal row's rowid, so
+  `UPDATE OR REPLACE … SET rowid` cannot delete the row it collides with;
+- `*_<col>_immutable` also refuses filling a `NULL` id with an id the
+  timeline has spent or another row holds (schema review B1), so neither a
+  backfill nor an `UPDATE OR REPLACE` can reissue or move an id.
+
+`principal_names` also refuses an interval appended already closed, and a
+`from_at` or `to_at` that is not a storage-form timestamp (`from_at` may be
+`NULL`: held before the migration, I6). It has `(kind, id)` and
+`(kind, label)` indexes for the per-insert checks above.
+
+**Two clocks (architecture ruling d2a).** Interval stamps do not come from
+`Config.clock`. `from_at` is the writer's `created_at` or `registered_at`; a
+close or a rename stamps SQLite's `now`, in the same storage form. So **no
+reader may assume `to_at >= from_at`**. `principal_names_close_before_start`
+refuses a close stamped before its interval's start, so such a forget fails,
+typed `clock_skew` and saying to correct the clock, instead of writing an
+inverted interval.
+
+**Replacing a principal row is not a supported write (ruling d2b).** `REPLACE`,
+`INSERT OR REPLACE` and `UPDATE OR REPLACE` on `agents` or `nodes` delete the
+conflicting row without firing its delete trigger (`recursive_triggers` is
+off), which would leave its interval open with no row. The
+`*_replace_refused` triggers refuse that write, whether or not the new row
+carries an id. No writer in the tree replaces a principal row; forget, then
+create. A registration over a name whose open interval has lost its row
+(possible only through raw SQL) is refused `name_stranded`, saying to close
+that interval.
+
+A row inserted without an id (a legacy writer, the importer, a test) writes no
+interval; I6 gives it one. A same-organization case variant is refused
+`name_taken` instead of becoming a second row. For agents, `touch_agent`'s
+own lookup of the row (now case-insensitive, still one query) decides it
+before the insert (ruling d4), and the refusal names the stored spelling and
+says to fix the configured label or token that sends the other one.
+`ua import python-hub` refuses a source that spells one agent label or node
+name two ways, also `name_taken`, naming the table and source rowid and
+pointing at `ua org identity-preflight --db <source> --names`. So an agent
+heartbeat or session start, or a node daemon that registers under a name cased
+differently from the stored one (a hostname, for example), now gets
+`name_taken` where before it silently got a second row. That is intended. The mapping of the org-local key's constraint
+error stays as the backstop, and is the only check for node names. Existing
+rows keep a `NULL` id until I6. Nothing keys on `agent_id` or `node_id` before
+I7: no lookup by id, and no id in a URL or a log field. The generic agent read
+(`platform_object_get`) names its columns, so its payload does not widen
+(ruling d9).
+
+Preflight at I4: separate counters per class (`classes`, each with its
+`reason`), `blocking` (the blocking classes by name) and `allowed_remaining`
+(`person_identity` and `operator_seat`, the two `no_membership_yet`
+branches, and `forget_reuse`), never one summed number. A
+`forget_reuse` candidate is an `agents` row whose label an earlier holder had:
+a `lifecycle.forgotten` event at or before its `created_at`, or an
+`agent.agent.registered` event more than 60 s before it. "Latest" is in
+**ledger order** (`event_log.seq`), not timestamp order (ruling d5i). The
+candidate is **pointable** when the latest of those events is a forget, which
+the report names by its ledger id (`event_log.ulid`, in
+`forget_reuse.forget_events`). Otherwise an earlier holder was never
+forgotten, and the candidate counts as `dangling` (`forget_reuse.dangling`),
+which blocks. The events carry a folded label and no organization: the hub
+writes them to the default organization, and outside it writes no label. So a
+label-only event explains only a **default-organization** row. A candidate in
+any other organization that such an event would explain counts as `dangling`
+(ruling d5ii). Otherwise I6 would stamp an unknown start on a principal that
+was never a reuse. `rehearsal-check` reports a refused migration as a failed
+`migrate` check, with collision counts in the report and the refusal itself on
+stderr.
+
+Tests: `crates/ua-tools/tests/identity_principals.rs` (a fresh store and
+idempotent re-open, the refusal on the legacy fixture's pairs, the resolved
+fixture upgrading without backfill, new rows carrying ids with their creation
+recorded, forget closing the interval, triggers refusing id updates and timeline
+rewrites, the case-variant refusal, a replace refused with and without an id, a
+close stamped before its start refused, the agent read's pinned payload); `crates/ua-cli/tests/org_rehearsal.rs`
+(the budget fields on the fixture; `rehearsal-create` then `rehearsal-check`
+showing the refusal, then passing once the pairs are resolved; a pre-I4 fence
+refusing the migrated copy); `ua-store` unit tests (pointable and dangling
+`forget_reuse`, a label-only event explaining only a default-organization
+row, the budget, the timeline and replace triggers). Rollback: restore +
+previous build.
 
 **I5. [schema] Reference ids**, one part per family (`Parts per table
 family`), one PR each, serialized: I5a `identity.v1.tools.credentials`
@@ -518,9 +617,13 @@ Rollback: restore + previous build.
 **I6. [schema] Backfill.** Standalone procedure `identity.v1.backfill`: mints
 an id for every principal row without one; opens a `principal_names` interval
 per principal (`from_at` = `agents.created_at` / `nodes.registered_at`, else
-the migration instant; `NULL` where preflight found a forget-and-reuse);
+the migration instant; `from_at = NULL` plus an explicit unknown-start marker
+where preflight found a forget-and-reuse, and only for the listed, pointable
+candidates of I4's preflight);
 fills every I5 column whose id is `NULL` by resolving its label in **the row's
-own organization**; counts what it cannot resolve in
+own organization**; opens each interval itself, because filling a `NULL` id
+by `UPDATE` opens none (`*_name_open` fires on insert only), and mints only
+fresh ids (I4's `*_<col>_immutable` refuses a spent or held one); counts what it cannot resolve in
 `identity_backfill_unresolved (table_name, column_name, count)`, which
 `system_doctor` reports (a schema part cannot append to the ledger,
 *Converting a table family* rule 11). No row's `org_id` changes. Only `NULL`
@@ -587,6 +690,15 @@ recovery takes `(org_id, id)` and refuses a label (`ambiguous_target`). Invert
 the compatibility tests `agents_tenant.rs:598` and `nodes_tenant.rs:1017`.
 Tests: `crates/ua-tools/tests/identity_two_org.rs` (section 4).
 Rollback: revert (the keys already permit both behaviours).
+
+*Until I9 lands,* the node lookup in registration stays the hub-wide exact one
+that `node_owned_elsewhere` depends on. A same-organization node case variant
+is therefore refused only by the org-local key `nodes_org_node_nocase` (I4).
+That raw-constraint error is mapped to `name_taken` by its SQLite message text
+(`agents::case_variant`), and would surface as the raw UNIQUE error if that
+text changed. This is expected and not a defect: I9 replaces the lookup with
+the org-local, case-insensitive one, as I4 already does for agent labels in
+`touch_agent`.
 
 **I10. Rename.** `coordination_manage` actions `agent_rename` and
 `node_rename` (open question 10): update one name column, close and open
@@ -666,7 +778,7 @@ restore + previous build.
 
 ```
 I1 ─ I2 ─ I3                         (now; no schema)
-        └─ I4 ─ I5a ─ I5b ─ I5c ─ I5d ─ I6 ─ M1      (schema, serialized, after #171)
+        └─ I4 ─ I5a ─ I5b ─ I5c ─ I5d ─ I6 ─ M1      (schema, serialized; #171 landed as #186)
                                          └─ I7a…I7e, M2, M3   (no schema)
                                                └─ I8a ─ I8b ─ I8c ─ I8d   (schema)
                                                      └─ I9 ─ I10 ─ I11
@@ -731,8 +843,9 @@ same answer as a missing session.
    `person_identity` and `operator_seat`) and `forget_reuse` candidates may
    remain, and only under the I3 budget's conditions:
    - separate counters per class, never one summed number;
-   - a `forget_reuse` row carries `invalid_from = null` with an explicit
-     `unknown` marker (I6's backfill), never a fabricated start;
+   - a `forget_reuse` row carries `from_at = NULL` (the `principal_names`
+     column) with an explicit `unknown` marker (I6's backfill), never a
+     fabricated start;
    - a `forget_reuse` row names its ledger forget event, or it counts as
      `dangling`;
    - `no_membership_yet` reaches 0 once I5 and I7 land.

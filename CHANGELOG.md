@@ -12,6 +12,30 @@ from its commit history.
 
 ### Added
 
+- Stable agent and node ids, a name timeline and org-local case-insensitive
+  name keys (slice I4 of `docs/identity-migration.md`, the expand step of
+  `#2790`). Two schema parts: `identity.v1.store` adds `principal_names`, an
+  append-and-close-only record of which name each principal held when;
+  `identity.v1.principals` adds nullable `agents.agent_id` and
+  `nodes.node_id` (UUIDv7, unique, immutable once set), the unique indexes
+  `agents (org_id, label COLLATE NOCASE)` and `nodes (org_id, node COLLATE
+  NOCASE)` beside the hub-wide keys, and triggers that open, rename and close a
+  name interval with each insert, rename and delete. The procedure refuses
+  while two rows of one organization spell one name in two letter cases,
+  naming each pair by organization and rowid. A new agent or node gets its id
+  at creation; existing rows keep `NULL` until the backfill (I6). Reads are
+  unchanged. A same-organization case variant is refused `name_taken`, so an
+  agent heartbeat or session start, or a node daemon registering under a name
+  cased differently from the stored one, now gets `name_taken` instead of a
+  silent second row; `ua import python-hub` refuses such a source the same way.
+  Raw-SQL rowid replaces, id moves and id reissues are refused, and the
+  timeline guards answer `clock_skew` and `name_stranded`.
+  `ua org identity-preflight` now reports `classes` (separate counters and a
+  reason per class), `blocking` and `allowed_remaining`, and a
+  forget-and-reuse candidate must name its ledger forget event or it counts
+  as `dangling`. `ua org rehearsal-check` reports a refused migration as a
+  failed `migrate` check.
+
 - Identity-migration rehearsal tooling (slice I3 of
   `docs/identity-migration.md`). `ua org identity-preflight` reports, read-only
   and as counts unless `--names` is given: case-variant agent and node name

@@ -992,9 +992,9 @@ fn forget(
     let at = now();
     let revoked = revoke_credentials(tx, org, &stored, who, &at, "agent_forgotten")?;
     let agents_deleted = match spellings.first() {
-        Some(exact) => {
-            tx.execute("DELETE FROM agents WHERE org_id = ?1 AND label = ?2", params![org, exact])?
-        }
+        Some(exact) => tx
+            .execute("DELETE FROM agents WHERE org_id = ?1 AND label = ?2", params![org, exact])
+            .map_err(|e| agents::case_variant(e, "agent label", exact))?,
         None => 0,
     };
     tx.execute("DELETE FROM agent_lifecycle WHERE org_id = ?1 AND agent = ?2", params![org, stored])?;

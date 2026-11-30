@@ -1027,14 +1027,20 @@ async fn node_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
             // un-retire is no longer needed.
             // The conflict branch is reached only for the caller's own
             // organization's row (checked above); it never changes `org_id`.
+            // A first registration carries a fresh id, and the
+            // `nodes_name_open` trigger opens its name interval in this
+            // statement (slice I4); the conflict branch never touches
+            // `node_id`.
+            let node_id = ua_store::principals::mint_node_id();
             tx.execute(
                 "INSERT INTO nodes (node, agent, facts_json, version, registered_at, last_heartbeat, updated_at, \
-                 org_id) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6) \
+                 org_id, node_id) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?5, ?6, ?7) \
                  ON CONFLICT(node) DO UPDATE SET facts_json = excluded.facts_json, version = excluded.version, \
                  last_heartbeat = excluded.last_heartbeat, heartbeat_floor = NULL, updated_at = excluded.updated_at \
                  WHERE nodes.org_id = excluded.org_id",
-                params![name, agent, facts_json, version, now, org],
-            )?;
+                params![name, agent, facts_json, version, now, org, node_id.as_str()],
+            )
+            .map_err(|e| super::agents::case_variant(e, "node name", &name))?;
             let first = existing.is_none();
             // An identical re-registration (a node restarting) is not news.
             let ledgered = !changed.is_empty();
@@ -1509,7 +1515,8 @@ fn forget(tx: &mut WriteTx<'_>, org: &str, name: &str, who: &str, reason: &str) 
     refuse_open_work(tx, org, name, "forgetting")?;
     super::node_queue::acceptance::void_tx(tx, org, name, "node_forgotten", true)?;
     super::harness_config::close_for_node(tx, org, name, "node_forgotten", who)?;
-    tx.execute("DELETE FROM nodes WHERE node = ?1 AND org_id = ?2", [name, org])?;
+    tx.execute("DELETE FROM nodes WHERE node = ?1 AND org_id = ?2", [name, org])
+        .map_err(|e| super::agents::case_variant(e, "node name", name))?;
     let now = ua_core::time::now();
     let event = super::node_queue::emit(
         tx,
