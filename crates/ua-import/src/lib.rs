@@ -1336,6 +1336,27 @@ fn copy_table(
                         continue;
                     }
                     tx.execute(&insert, params_from_iter(vals.iter())).map_err(|e| {
+                        // The org-local, case-insensitive name keys (slice I4
+                        // of docs/identity-migration.md): the source spells
+                        // one agent label or node name two ways. Say so; the
+                        // generic cause below would blame the target.
+                        let text = e.to_string();
+                        if text.contains("agents.org_id, agents.label")
+                            || text.contains("nodes.org_id, nodes.node")
+                        {
+                            return UaError::conflict_code(
+                                "name_taken",
+                                format!(
+                                    "{} row with source rowid {rowid} could not be stored: the source holds \
+                                     an earlier row whose name differs from it only in letter case, and \
+                                     names are case-insensitive within an organization (the target is not \
+                                     the cause). Run `ua org identity-preflight --db <source> --names` to \
+                                     list the case-variant pairs, rename or remove one row of each pair in \
+                                     the source hub, then import into a fresh database",
+                                    map.target
+                                ),
+                            );
+                        }
                         UaError::conflict(format!(
                             "{} row with source rowid {rowid} could not be stored: {e}; \
                              the target must not already hold rows with imported keys",

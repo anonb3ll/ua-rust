@@ -67,6 +67,8 @@ CREATE INDEX principal_names_by_id ON principal_names (org_id, kind, id);
 CREATE INDEX principal_names_by_label ON principal_names (org_id, kind, label, from_at);
 CREATE UNIQUE INDEX principal_names_open_label ON principal_names (org_id, kind, label) WHERE to_at IS NULL;
 CREATE UNIQUE INDEX principal_names_open_id ON principal_names (org_id, kind, id) WHERE to_at IS NULL;
+CREATE INDEX principal_names_by_kind_id ON principal_names (kind, id);
+CREATE INDEX principal_names_by_kind_label ON principal_names (kind, label);
 CREATE TRIGGER principal_names_org_exists BEFORE INSERT ON principal_names
 WHEN NOT EXISTS (SELECT 1 FROM orgs WHERE id = NEW.org_id)
 BEGIN SELECT RAISE(ABORT, 'unknown organization'); END;
@@ -79,12 +81,21 @@ WHEN EXISTS (SELECT 1 FROM principal_names WHERE seq = NEW.seq)
         SELECT 1 FROM principal_names p
         WHERE p.org_id = NEW.org_id AND p.kind = NEW.kind AND p.to_at IS NULL
           AND (p.id = NEW.id OR p.label = NEW.label)))
-BEGIN SELECT RAISE(ABORT, 'principal_names is appended and closed, never rewritten'); END;
+BEGIN SELECT RAISE(ABORT, 'stranded: an open principal_names interval already holds this name or id; intervals are appended and closed, never replaced'); END;
+CREATE TRIGGER principal_names_append_open BEFORE INSERT ON principal_names
+WHEN NEW.to_at IS NOT NULL OR (NEW.from_at IS NOT NULL AND typeof(NEW.from_at) IS NOT 'text')
+BEGIN SELECT RAISE(ABORT, 'principal_names intervals are appended open (to_at NULL), with a text or NULL from_at'); END;
+CREATE TRIGGER principal_names_to_at_shape BEFORE UPDATE OF to_at ON principal_names
+WHEN typeof(NEW.to_at) IS NOT 'text'
+  OR NEW.to_at NOT GLOB '[0-9][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-6][0-9]+00:00'
+BEGIN SELECT RAISE(ABORT, 'principal_names to_at must be a timestamp in the storage form YYYY-MM-DDTHH:MM:SS+00:00'); END;
+CREATE TRIGGER principal_names_close_before_start BEFORE UPDATE OF to_at ON principal_names
+WHEN OLD.from_at IS NOT NULL AND NEW.to_at < OLD.from_at
+BEGIN SELECT RAISE(ABORT, 'clock skew: a principal_names interval cannot close before it opened (to_at < from_at); the hub clock is behind the row''s creation time'); END;
 CREATE TRIGGER principal_names_append_only BEFORE UPDATE ON principal_names
 WHEN NEW.seq IS NOT OLD.seq OR NEW.org_id IS NOT OLD.org_id OR NEW.kind IS NOT OLD.kind
   OR NEW.id IS NOT OLD.id OR NEW.label IS NOT OLD.label COLLATE BINARY
   OR NEW.from_at IS NOT OLD.from_at OR OLD.to_at IS NOT NULL OR NEW.to_at IS NULL
-  OR (OLD.from_at IS NOT NULL AND NEW.to_at < OLD.from_at)
 BEGIN SELECT RAISE(ABORT, 'principal_names is appended and closed, never rewritten'); END;
 CREATE TRIGGER principal_names_no_delete BEFORE DELETE ON principal_names
 BEGIN SELECT RAISE(ABORT, 'principal_names is appended and closed, never rewritten'); END;
@@ -128,8 +139,15 @@ macro_rules! sql_now {
 ///
 /// Interval stamps do not come from `Config.clock`: `from_at` is the writer's
 /// `created_at` / `registered_at`; a close or rename stamps SQLite's `now`.
-/// No reader may assume `to_at >= from_at`; `principal_names_append_only`
-/// refuses a close stamped before its interval's start.
+/// No reader may assume `to_at >= from_at`; `principal_names_close_before_start`
+/// refuses a close stamped before its interval's start (`clock skew`).
+///
+/// - `<table>_no_rowid_update`: a principal row's rowid never changes. An
+///   `UPDATE OR REPLACE … SET rowid` would otherwise delete the row it
+///   collides with without its delete trigger, stranding that interval.
+/// - `<table>_<col>_immutable` also refuses filling a `NULL` id with an id the
+///   timeline has spent or another row holds, so neither a backfill nor an
+///   `UPDATE OR REPLACE` can reissue or move an id.
 const PRINCIPALS_DDL: &str = concat!(
     "
 CREATE UNIQUE INDEX agents_agent_id ON agents (agent_id);
@@ -137,11 +155,23 @@ CREATE UNIQUE INDEX nodes_node_id ON nodes (node_id);
 CREATE UNIQUE INDEX agents_org_label_nocase ON agents (org_id, label COLLATE NOCASE);
 CREATE UNIQUE INDEX nodes_org_node_nocase ON nodes (org_id, node COLLATE NOCASE);
 CREATE TRIGGER agents_agent_id_immutable BEFORE UPDATE OF agent_id ON agents
-WHEN OLD.agent_id IS NOT NULL AND NEW.agent_id IS NOT OLD.agent_id
-BEGIN SELECT RAISE(ABORT, 'agent_id cannot change'); END;
+WHEN NEW.agent_id IS NOT OLD.agent_id
+  AND (OLD.agent_id IS NOT NULL
+       OR EXISTS (SELECT 1 FROM principal_names WHERE kind = 'agent' AND id = NEW.agent_id)
+       OR EXISTS (SELECT 1 FROM agents WHERE agent_id = NEW.agent_id))
+BEGIN SELECT RAISE(ABORT, 'agent_id cannot change, and an issued id is never given to another row'); END;
+CREATE TRIGGER agents_no_rowid_update BEFORE UPDATE ON agents
+WHEN OLD.rowid IS NOT NEW.rowid
+BEGIN SELECT RAISE(ABORT, 'an agent row''s rowid cannot change'); END;
 CREATE TRIGGER nodes_node_id_immutable BEFORE UPDATE OF node_id ON nodes
-WHEN OLD.node_id IS NOT NULL AND NEW.node_id IS NOT OLD.node_id
-BEGIN SELECT RAISE(ABORT, 'node_id cannot change'); END;
+WHEN NEW.node_id IS NOT OLD.node_id
+  AND (OLD.node_id IS NOT NULL
+       OR EXISTS (SELECT 1 FROM principal_names WHERE kind = 'node' AND id = NEW.node_id)
+       OR EXISTS (SELECT 1 FROM nodes WHERE node_id = NEW.node_id))
+BEGIN SELECT RAISE(ABORT, 'node_id cannot change, and an issued id is never given to another row'); END;
+CREATE TRIGGER nodes_no_rowid_update BEFORE UPDATE ON nodes
+WHEN OLD.rowid IS NOT NEW.rowid
+BEGIN SELECT RAISE(ABORT, 'a node row''s rowid cannot change'); END;
 CREATE TRIGGER agents_agent_id_spent BEFORE INSERT ON agents
 WHEN NEW.agent_id IS NOT NULL
   AND EXISTS (SELECT 1 FROM principal_names WHERE kind = 'agent' AND id = NEW.agent_id)
@@ -153,23 +183,27 @@ BEGIN SELECT RAISE(ABORT, 'node_id was issued before; ids are never reused'); EN
 CREATE TRIGGER agents_replace_refused AFTER INSERT ON agents
 WHEN EXISTS (SELECT 1 FROM principal_names p
              WHERE p.kind = 'agent' AND p.to_at IS NULL AND p.label = NEW.label
+               AND (p.org_id = NEW.org_id OR p.label = NEW.label COLLATE BINARY)
                AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = p.id))
-BEGIN SELECT RAISE(ABORT, 'replacing an agent row is not supported; forget it first'); END;
+BEGIN SELECT RAISE(ABORT, 'stranded: the name has an open principal_names interval whose row is gone (a REPLACE in SQL removed it); replacing an agent row is not supported'); END;
 CREATE TRIGGER agents_rename_replace_refused AFTER UPDATE OF label ON agents
 WHEN EXISTS (SELECT 1 FROM principal_names p
              WHERE p.kind = 'agent' AND p.to_at IS NULL AND p.label = NEW.label
+               AND (p.org_id = NEW.org_id OR p.label = NEW.label COLLATE BINARY)
                AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = p.id))
-BEGIN SELECT RAISE(ABORT, 'replacing an agent row is not supported; forget it first'); END;
+BEGIN SELECT RAISE(ABORT, 'stranded: the name has an open principal_names interval whose row is gone (a REPLACE in SQL removed it); replacing an agent row is not supported'); END;
 CREATE TRIGGER nodes_replace_refused AFTER INSERT ON nodes
 WHEN EXISTS (SELECT 1 FROM principal_names p
              WHERE p.kind = 'node' AND p.to_at IS NULL AND p.label = NEW.node
+               AND (p.org_id = NEW.org_id OR p.label = NEW.node COLLATE BINARY)
                AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.node_id = p.id))
-BEGIN SELECT RAISE(ABORT, 'replacing a node row is not supported; forget it first'); END;
+BEGIN SELECT RAISE(ABORT, 'stranded: the name has an open principal_names interval whose row is gone (a REPLACE in SQL removed it); replacing a node row is not supported'); END;
 CREATE TRIGGER nodes_rename_replace_refused AFTER UPDATE OF node ON nodes
 WHEN EXISTS (SELECT 1 FROM principal_names p
              WHERE p.kind = 'node' AND p.to_at IS NULL AND p.label = NEW.node
+               AND (p.org_id = NEW.org_id OR p.label = NEW.node COLLATE BINARY)
                AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.node_id = p.id))
-BEGIN SELECT RAISE(ABORT, 'replacing a node row is not supported; forget it first'); END;
+BEGIN SELECT RAISE(ABORT, 'stranded: the name has an open principal_names interval whose row is gone (a REPLACE in SQL removed it); replacing a node row is not supported'); END;
 CREATE TRIGGER agents_name_open AFTER INSERT ON agents
 WHEN NEW.agent_id IS NOT NULL
 BEGIN
@@ -535,10 +569,11 @@ mod tests {
 
     #[test]
     fn the_timeline_refuses_rewrites_deletes_and_replacements() {
+        const T1: &str = "2026-01-01T00:00:00+00:00";
         let conn = db();
         conn.execute(
-            "INSERT INTO principal_names (org_id, kind, id, label, from_at) VALUES ('default', 'agent', 'x', 'a', 't')",
-            [],
+            "INSERT INTO principal_names (org_id, kind, id, label, from_at) VALUES ('default', 'agent', 'x', 'a', ?1)",
+            [T1],
         )
         .unwrap();
         for sql in [
@@ -549,12 +584,92 @@ mod tests {
             "INSERT OR REPLACE INTO principal_names (seq, org_id, kind, id, label) VALUES (1, 'default', 'agent', 'z', 'z')",
             "INSERT OR REPLACE INTO principal_names (org_id, kind, id, label) VALUES ('default', 'agent', 'w', 'A')",
             "INSERT INTO principal_names (org_id, kind, id, label) VALUES ('nowhere', 'agent', 'v', 'v')",
+            // Appended closed, or with a non-text start (N1).
+            "INSERT INTO principal_names (org_id, kind, id, label, to_at) VALUES ('default', 'agent', 'u', 'u', '2026-01-02T00:00:00+00:00')",
+            "INSERT INTO principal_names (org_id, kind, id, label, from_at) VALUES ('default', 'agent', 't', 't', x'00')",
+            // A close that is not a storage-form timestamp (N1).
+            "UPDATE principal_names SET to_at = 0",
+            "UPDATE principal_names SET to_at = 'zzz'",
         ] {
             assert!(conn.execute(sql, []).is_err(), "{sql}");
         }
-        // A close stamped before the interval's start (two clocks) is refused.
-        assert!(conn.execute("UPDATE principal_names SET to_at = 's'", []).is_err(), "to_at < from_at");
-        conn.execute("UPDATE principal_names SET to_at = 't2'", []).unwrap();
-        assert!(conn.execute("UPDATE principal_names SET to_at = 't3'", []).is_err(), "closed once");
+        // A close stamped before the interval's start (two clocks) is refused
+        // with its own message (S2).
+        let e =
+            conn.execute("UPDATE principal_names SET to_at = '2025-12-31T00:00:00+00:00'", []).unwrap_err();
+        assert!(e.to_string().contains("clock skew"), "{e}");
+        conn.execute("UPDATE principal_names SET to_at = '2026-01-02T00:00:00+00:00'", []).unwrap();
+        assert!(
+            conn.execute("UPDATE principal_names SET to_at = '2026-01-03T00:00:00+00:00'", []).is_err(),
+            "closed once"
+        );
+    }
+
+    /// The three raw-SQL shapes of the schema review (B1), on agents and on
+    /// nodes: a rowid replace, a REPLACE that moves an id onto a legacy row,
+    /// and filling a NULL id with a spent id.
+    #[test]
+    fn rowid_replaces_id_moves_and_reissues_are_refused_on_both_tables() {
+        const T1: &str = "2026-01-01T00:00:00+00:00";
+        for (table, name, col, at, kind) in [
+            ("agents", "label", "agent_id", "created_at", "agent"),
+            ("nodes", "node", "node_id", "registered_at", "node"),
+        ] {
+            let mut conn = db();
+            crate::schema::apply(&mut conn, &[PRINCIPALS_PART]).unwrap();
+            let (a, b) = (mint_agent_id().to_string(), mint_agent_id().to_string());
+            let insert = |n: &str, id: Option<&str>| {
+                conn.execute(
+                    &format!("INSERT INTO {table} ({name}, {at}, {col}) VALUES (?1, ?2, ?3)"),
+                    (n, T1, id),
+                )
+            };
+            insert("ra-1", Some(&a)).unwrap();
+            insert("rb-1", Some(&b)).unwrap();
+            insert("legacy-1", None).unwrap();
+            let open = |c: &Connection| -> i64 {
+                c.query_row(
+                    "SELECT COUNT(*) FROM principal_names WHERE kind = ?1 AND to_at IS NULL",
+                    [kind],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            // 1. A rowid replace.
+            let e = conn
+                .execute(
+                    &format!(
+                        "UPDATE OR REPLACE {table} SET rowid = (SELECT rowid FROM {table} WHERE {name} = 'ra-1') \
+                         WHERE {name} = 'rb-1'"
+                    ),
+                    [],
+                )
+                .unwrap_err();
+            assert!(e.to_string().contains("rowid cannot change"), "{table}: {e}");
+            // 2. A REPLACE that moves id `a` onto the legacy row.
+            let e = conn
+                .execute(&format!("UPDATE OR REPLACE {table} SET {col} = ?1 WHERE {name} = 'legacy-1'"), [&a])
+                .unwrap_err();
+            assert!(e.to_string().contains("never given to another row"), "{table}: {e}");
+            // 3. A spent id reissued by filling a NULL (the backfill's shape).
+            conn.execute(&format!("DELETE FROM {table} WHERE {name} = 'ra-1'"), []).unwrap();
+            let e = conn
+                .execute(&format!("UPDATE {table} SET {col} = ?1 WHERE {name} = 'legacy-1'"), [&a])
+                .unwrap_err();
+            assert!(e.to_string().contains("never given to another row"), "{table}: {e}");
+            // Nothing moved: `rb-1` keeps its id and interval, `legacy-1` has
+            // none, and `ra-1`'s interval was closed by its delete.
+            let held: Option<String> = conn
+                .query_row(&format!("SELECT {col} FROM {table} WHERE {name} = 'legacy-1'"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(held, None, "{table}");
+            assert_eq!(open(&conn), 1, "{table}");
+            // A fresh id still fills a NULL (the backfill's legitimate write).
+            conn.execute(
+                &format!("UPDATE {table} SET {col} = ?1 WHERE {name} = 'legacy-1'"),
+                [mint_agent_id().as_str()],
+            )
+            .unwrap();
+        }
     }
 }

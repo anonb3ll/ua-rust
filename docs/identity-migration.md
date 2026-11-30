@@ -370,12 +370,13 @@ that adds a schema part or a standalone procedure.
 
 **Serialization.** Two schema-adding branches are never open at once: each
 appends to `crates/ua-tools/tests/fixtures/schema_part_names.txt`, and each
-must be rehearsed on top of the one before it. **#171 is in flight and adds
-six schema parts** (`evidence_bundle_snapshot.v1`, `.v2.insert_guards`,
-`.v3.no_rowid_update`; `evidence_key_store.v3.no_replace`,
-`.v4.no_rowid_replace`, `.v5.no_rowid_update`), so no **[schema]** slice opens
-before #171 merges or closes. The other open PRs (#175, #66) add none. The
-non-schema slices I1–I3 may open now.
+must be rehearsed on top of the one before it. #171's six schema parts
+(`evidence_bundle_snapshot.v1`, `.v2.insert_guards`, `.v3.no_rowid_update`;
+`evidence_key_store.v3.no_replace`, `.v4.no_rowid_replace`,
+`.v5.no_rowid_update`) landed as #186 at `27bbd4cc`, and the non-schema
+slices I1–I3 have landed. The rule now binds the identity chain
+I4 → I5a → I5b → I5c → I5d → I6, each rehearsed on top of the one before it.
+#187 (I4) is the open **[schema]** slice; #175 adds no part.
 
 Every **[schema]** slice: is rehearsed on a populated legacy copy before it
 lands (section 5); takes a pre-phase backup at deploy; has no down-migration
@@ -498,14 +499,26 @@ principal without its interval, and the writers add no SQL:
   column changes (a rename by SQL today, `I10` later);
 - `*_<col>_spent` refuses a new row whose id the timeline already holds;
 - `*_replace_refused` and `*_rename_replace_refused` refuse a write that
-  leaves an open interval under the written name with no row.
+  leaves an open interval under the written name with no row (same
+  organization, or the exact spelling in any organization, since the
+  hub-wide primary key can collide across organizations);
+- `*_no_rowid_update` refuses any change of a principal row's rowid, so
+  `UPDATE OR REPLACE … SET rowid` cannot delete the row it collides with;
+- `*_<col>_immutable` also refuses filling a `NULL` id with an id the
+  timeline has spent or another row holds (schema review B1), so neither a
+  backfill nor an `UPDATE OR REPLACE` can reissue or move an id.
+
+`principal_names` also refuses an interval appended already closed, a
+non-text `from_at`, and a `to_at` that is not a storage-form timestamp, and it
+has `(kind, id)` and `(kind, label)` indexes for the per-insert checks above.
 
 **Two clocks (architecture ruling d2a).** Interval stamps do not come from
 `Config.clock`. `from_at` is the writer's `created_at` or `registered_at`; a
 close or a rename stamps SQLite's `now`, in the same storage form. So **no
-reader may assume `to_at >= from_at`**. `principal_names_append_only` refuses
-a close stamped before its interval's start, so such a forget fails instead of
-writing an inverted interval.
+reader may assume `to_at >= from_at`**. `principal_names_close_before_start`
+refuses a close stamped before its interval's start, so such a forget fails,
+typed `clock_skew` and saying to correct the clock, instead of writing an
+inverted interval.
 
 **Replacing a principal row is not a supported write (ruling d2b).** `REPLACE`,
 `INSERT OR REPLACE` and `UPDATE OR REPLACE` on `agents` or `nodes` delete the
@@ -513,13 +526,22 @@ conflicting row without firing its delete trigger (`recursive_triggers` is
 off), which would leave its interval open with no row. The
 `*_replace_refused` triggers refuse that write, whether or not the new row
 carries an id. No writer in the tree replaces a principal row; forget, then
-create.
+create. A registration over a name whose open interval has lost its row
+(possible only through raw SQL) is refused `name_stranded`, saying to close
+that interval.
 
 A row inserted without an id (a legacy writer, the importer, a test) writes no
 interval; I6 gives it one. A same-organization case variant is refused
 `name_taken` instead of becoming a second row. For agents, `touch_agent`'s
 own lookup of the row (now case-insensitive, still one query) decides it
-before the insert (ruling d4). The mapping of the org-local key's constraint
+before the insert (ruling d4), and the refusal names the stored spelling and
+says to fix the configured label or token that sends the other one.
+`ua import python-hub` refuses a source that spells one agent label or node
+name two ways, also `name_taken`, naming the table and source rowid and
+pointing at `ua org identity-preflight --db <source> --names`. So an agent
+heartbeat or session start, or a node daemon that registers under a name cased
+differently from the stored one (a hostname, for example), now gets
+`name_taken` where before it silently got a second row. That is intended. The mapping of the org-local key's constraint
 error stays as the backstop, and is the only check for node names. Existing
 rows keep a `NULL` id until I6. Nothing keys on `agent_id` or `node_id` before
 I7: no lookup by id, and no id in a URL or a log field. The generic agent read
@@ -598,7 +620,9 @@ the migration instant; `from_at = NULL` plus an explicit unknown-start marker
 where preflight found a forget-and-reuse, and only for the listed, pointable
 candidates of I4's preflight);
 fills every I5 column whose id is `NULL` by resolving its label in **the row's
-own organization**; counts what it cannot resolve in
+own organization**; opens each interval itself, because filling a `NULL` id
+by `UPDATE` opens none (`*_name_open` fires on insert only), and mints only
+fresh ids (I4's `*_<col>_immutable` refuses a spent or held one); counts what it cannot resolve in
 `identity_backfill_unresolved (table_name, column_name, count)`, which
 `system_doctor` reports (a schema part cannot append to the ledger,
 *Converting a table family* rule 11). No row's `org_id` changes. Only `NULL`
@@ -665,6 +689,15 @@ recovery takes `(org_id, id)` and refuses a label (`ambiguous_target`). Invert
 the compatibility tests `agents_tenant.rs:598` and `nodes_tenant.rs:1017`.
 Tests: `crates/ua-tools/tests/identity_two_org.rs` (section 4).
 Rollback: revert (the keys already permit both behaviours).
+
+*Until I9 lands,* the node lookup in registration stays the hub-wide exact one
+that `node_owned_elsewhere` depends on. A same-organization node case variant
+is therefore refused only by the org-local key `nodes_org_node_nocase` (I4).
+That raw-constraint error is mapped to `name_taken` by its SQLite message text
+(`agents::case_variant`), and would surface as the raw UNIQUE error if that
+text changed. This is expected and not a defect: I9 replaces the lookup with
+the org-local, case-insensitive one, as I4 already does for agent labels in
+`touch_agent`.
 
 **I10. Rename.** `coordination_manage` actions `agent_rename` and
 `node_rename` (open question 10): update one name column, close and open
@@ -744,7 +777,7 @@ restore + previous build.
 
 ```
 I1 ─ I2 ─ I3                         (now; no schema)
-        └─ I4 ─ I5a ─ I5b ─ I5c ─ I5d ─ I6 ─ M1      (schema, serialized, after #171)
+        └─ I4 ─ I5a ─ I5b ─ I5c ─ I5d ─ I6 ─ M1      (schema, serialized; #171 landed as #186)
                                          └─ I7a…I7e, M2, M3   (no schema)
                                                └─ I8a ─ I8b ─ I8c ─ I8d   (schema)
                                                      └─ I9 ─ I10 ─ I11

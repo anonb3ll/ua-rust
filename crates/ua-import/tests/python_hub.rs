@@ -854,6 +854,46 @@ fn a_catch_up_after_the_target_wrote_its_own_events_is_refused_up_front() {
     assert_eq!(counts(&db), before);
 }
 
+/// Slice I4: agent labels and node names are case-insensitive within an
+/// organization, so a source that spells one name two ways cannot be
+/// imported. The refusal says why.
+#[test]
+fn a_source_case_variant_is_refused_with_its_cause() {
+    for (table, sql) in [
+        (
+            "agents",
+            format!(
+                "INSERT INTO agents (label, kind, known, created_at, updated_at) \
+                 VALUES ('AGENT-1', 'claude', 1, '{T0}', '{T0}')"
+            ),
+        ),
+        (
+            "nodes",
+            format!(
+                "INSERT INTO nodes (node, agent, registered_at, updated_at) \
+                 VALUES ('MAC-1', 'agent-1', '{T0}', '{T0}')"
+            ),
+        ),
+    ] {
+        let f = fixture();
+        Connection::open(&f.path).unwrap().execute(&sql, []).unwrap();
+        let db = target();
+        let err = ua_import::import(&db, &f.path, &opts()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("differs from it only in letter case") && msg.contains(table), "{table}: {msg}");
+        assert!(msg.contains("ua org identity-preflight") && msg.contains("not the cause"), "{table}: {msg}");
+        // The command it points to lists the pair on the Python source.
+        let report = ua_store::identity::identity_preflight_at(
+            &f.path,
+            &ua_store::identity::ConfiguredLabels::default(),
+            true,
+        )
+        .unwrap();
+        let resource = report.resources.iter().find(|r| r.table == table).unwrap();
+        assert_eq!(resource.case_collisions.count, 1, "{table}: {resource:?}");
+    }
+}
+
 #[test]
 fn an_id_collision_refuses_before_any_write() {
     let f = fixture();

@@ -426,28 +426,49 @@ async fn live_sessions_keep_an_idle_granted_session_open() {
 
 /// Review finding: wakes were routed by short host name alone, so another
 /// agent's node named like the host (`box.evil`, `BOX`) received the offers,
-/// could report on them and could revive reaped sessions.
+/// could report on them and could revive reaped sessions. (`BOX` is now
+/// refused at registration, slice I4; acting through that name stays
+/// refused.)
 #[tokio::test]
 async fn another_agents_node_never_sees_checks_reports_or_revives_a_session() {
     let w = W::new();
     let sid = w.setup("box", "box.local").await;
-    for n in ["box.evil", "BOX"] {
-        w.ok(&agent("intruder"), "node_register", json!({ "node": n, "facts": { "backends": ["codex"] } }))
-            .await;
-    }
+    w.ok(
+        &agent("intruder"),
+        "node_register",
+        json!({ "node": "box.evil", "facts": { "backends": ["codex"] } }),
+    )
+    .await;
+    // A case variant of the session's node can no longer be registered at
+    // all: node names are org-local and case-insensitive (slice I4 of
+    // `docs/identity-migration.md`).
+    let e = w
+        .call(
+            &agent("intruder"),
+            "node_register",
+            json!({ "node": "BOX", "facts": { "backends": ["codex"] } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.reason_code(), Some("name_taken"), "{e:?}");
     w.arm(&sid).await;
     w.send("request", false).await;
     w.age_mail();
 
     for n in ["box.evil", "BOX"] {
-        let v = w
-            .ok(
+        // The variant names the real node, which the intruder does not own:
+        // refused, or nothing; never the session's offer.
+        match w
+            .call(
                 &agent("intruder"),
                 "node_wake",
                 json!({ "node": n, "offer_version": 3, "live_sessions": [EXT] }),
             )
-            .await;
-        assert_eq!(v["wakes"], json!([]), "{n} must see nothing: {v}");
+            .await
+        {
+            Ok(v) => assert_eq!(v["wakes"], json!([]), "{n} must see nothing: {v}"),
+            Err(e) => assert_eq!(n, "BOX", "{n}: {e:?}"),
+        }
     }
     let offer = w.poll("box").await.remove(0);
     assert_eq!(offer["session_id"], sid);
@@ -476,9 +497,18 @@ async fn another_agents_node_never_sees_checks_reports_or_revives_a_session() {
     w.ok(
         &agent("intruder"),
         "node_wake",
-        json!({ "node": "BOX", "offer_version": 3, "live_sessions": [EXT] }),
+        json!({ "node": "box.evil", "offer_version": 3, "live_sessions": [EXT] }),
     )
     .await;
+    let e = w
+        .call(
+            &agent("intruder"),
+            "node_wake",
+            json!({ "node": "BOX", "offer_version": 3, "live_sessions": [EXT] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&e), "not_found", "{e:?}");
     assert_eq!(w.status(&sid).await["session_status"], "abandoned");
     w.ok(
         &agent(NODE_AGENT),
