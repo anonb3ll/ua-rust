@@ -12,6 +12,7 @@ mod legacy_identity;
 /// `ua-deliverables`); `schema_part_names.rs` pins the names.
 const MEMORY_IDS: &str = "identity.v1.memory";
 const DELIVERABLE_IDS: &str = "identity.v1.deliverables";
+const I6: &str = ua_store::principal_backfill::BACKFILL_PART_NAME;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -674,12 +675,19 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
             DELIVERABLE_IDS,
             ua_store::principal_refs::ORGS_PART_NAME,
             ua_store::principal_refs::MESSAGING_PART_NAME,
-            ua_store::principal_refs::REGISTRY_PART_NAME
+            ua_store::principal_refs::REGISTRY_PART_NAME,
+            I6
         ]),
         "{report:#}"
     );
+    // Gate 4 step 4 for I6: the backfill check ran and passed (every
+    // principal has an id and one open interval; every NULL reference id is
+    // counted; the forget-and-reuse interval names its forget event).
+    let backfill = report["checks"].as_array().unwrap().iter().find(|c| c["name"] == "identity_backfill");
+    assert_eq!(backfill.map(|c| c["pass"].clone()), Some(Value::Bool(true)), "{report:#}");
     // Gate 4 step 5, for B0 = a build without the identity parts: its
-    // fence refuses the migrated copy, naming exactly the I4 and I5 parts.
+    // fence refuses the migrated copy, naming exactly the I4, I5 and I6
+    // parts.
     let b0: Vec<&str> =
         ua_tools::known_schema_part_names().into_iter().filter(|n| !n.starts_with("identity.v1.")).collect();
     let fence = ua_store::identity::fence_at(&rdir2.join("ua.db"), &b0).unwrap();
@@ -687,6 +695,7 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
     assert_eq!(
         fence.unknown_parts,
         [
+            I6,
             DELIVERABLE_IDS,
             MEMORY_IDS,
             ua_store::principal_refs::REGISTRY_PART_NAME,
@@ -700,9 +709,10 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
     );
 
     // An I4-only build (I4's parts, no I5 part) also refuses it, naming
-    // only the I5 parts; an I5a build, only I5b's, I5c's and I5d's; an I5b
-    // build, only I5c's and I5d's; an I5c build, only I5d's. (The fence lists
-    // unknown parts by name.)
+    // only the I5 and I6 parts; an I5a build, only I5b's, I5c's, I5d's and
+    // I6's; an I5b build, only I5c's, I5d's and I6's; an I5c build, only
+    // I5d's and I6's; an I5d build, only I6's. (The fence lists unknown parts
+    // by name.)
     let i5c = ua_store::principal_refs::MESSAGING_PART_NAME;
     let i5d = ua_store::principal_refs::REGISTRY_PART_NAME;
     let i5b = [
@@ -711,7 +721,7 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
         ua_store::principal_refs::ORGS_PART_NAME,
         ua_store::principal_refs::WORK_PART_NAME,
     ];
-    let later = |n: &&str| i5b.contains(n) || *n == i5c || *n == i5d;
+    let later = |n: &&str| i5b.contains(n) || *n == i5c || *n == i5d || *n == I6;
     let i4_only: Vec<&str> = ua_tools::known_schema_part_names()
         .into_iter()
         .filter(|n| *n != ua_store::principal_refs::CREDENTIALS_PART_NAME && !later(n))
@@ -720,21 +730,28 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
     assert!(fence.refuses);
     assert_eq!(
         fence.unknown_parts,
-        [i5b[0], i5b[1], i5d, i5b[2], ua_store::principal_refs::CREDENTIALS_PART_NAME, i5c, i5b[3]]
+        [I6, i5b[0], i5b[1], i5d, i5b[2], ua_store::principal_refs::CREDENTIALS_PART_NAME, i5c, i5b[3]]
     );
     let i5a_only: Vec<&str> = ua_tools::known_schema_part_names().into_iter().filter(|n| !later(n)).collect();
     let fence = ua_store::identity::fence_at(&rdir2.join("ua.db"), &i5a_only).unwrap();
     assert!(fence.refuses);
-    assert_eq!(fence.unknown_parts, [i5b[0], i5b[1], i5d, i5b[2], i5c, i5b[3]]);
-    let i5b_only: Vec<&str> =
-        ua_tools::known_schema_part_names().into_iter().filter(|n| *n != i5c && *n != i5d).collect();
+    assert_eq!(fence.unknown_parts, [I6, i5b[0], i5b[1], i5d, i5b[2], i5c, i5b[3]]);
+    let i5b_only: Vec<&str> = ua_tools::known_schema_part_names()
+        .into_iter()
+        .filter(|n| *n != i5c && *n != i5d && *n != I6)
+        .collect();
     let fence = ua_store::identity::fence_at(&rdir2.join("ua.db"), &i5b_only).unwrap();
     assert!(fence.refuses);
-    assert_eq!(fence.unknown_parts, [i5d, i5c]);
-    let i5c_only: Vec<&str> = ua_tools::known_schema_part_names().into_iter().filter(|n| *n != i5d).collect();
+    assert_eq!(fence.unknown_parts, [I6, i5d, i5c]);
+    let i5c_only: Vec<&str> =
+        ua_tools::known_schema_part_names().into_iter().filter(|n| *n != i5d && *n != I6).collect();
     let fence = ua_store::identity::fence_at(&rdir2.join("ua.db"), &i5c_only).unwrap();
     assert!(fence.refuses);
-    assert_eq!(fence.unknown_parts, [i5d]);
+    assert_eq!(fence.unknown_parts, [I6, i5d]);
+    let i5d_only: Vec<&str> = ua_tools::known_schema_part_names().into_iter().filter(|n| *n != I6).collect();
+    let fence = ua_store::identity::fence_at(&rdir2.join("ua.db"), &i5d_only).unwrap();
+    assert!(fence.refuses);
+    assert_eq!(fence.unknown_parts, [I6]);
 
     // --fence-only with this build: the fence accepts the copy, so the
     // step-5 check (which needs a refusal) fails, and nothing is written.

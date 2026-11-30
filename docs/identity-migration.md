@@ -701,8 +701,8 @@ provisioning order is to issue a token (or approve a grant) first and have
 the agent connect later, and `agent_token_issue` needs no agent row. So those
 rows stay `NULL` after the agent's row and id appear, and I6 runs once.
 I7a cannot rely on `agent_tokens.agent_id` and I8's `NOT NULL` cannot hold
-until this is closed. It is an owner decision recorded before I6 (open
-question 15). The options:
+until this is closed. It was an owner decision recorded before I6 (open
+question 15, ruled: option (a), built in I6). The options were:
 - a propagation trigger on principal-id birth, scoped so that legacy `NULL`
   rows of a forgotten-and-reused label never bind to the new holder;
 - a re-runnable backfill;
@@ -1046,7 +1046,8 @@ family, `oauth.v2.codes_family_index` beside `oauth.v1`
 (`families/tokens.rs`), and takes the next schema slot after I5d or rides
 with I6.
 
-**I6. [schema] Backfill.** Standalone procedure `identity.v1.backfill`: mints
+**I6. [schema] Backfill** (built in the I6 PR, *As built for I6* below).
+Standalone procedure `identity.v1.backfill`: mints
 an id for every principal row without one; opens a `principal_names` interval
 per principal (`from_at` = `agents.created_at` / `nodes.registered_at`, else
 the migration instant; `from_at = NULL` plus an explicit unknown-start marker
@@ -1064,6 +1065,151 @@ ids are written, so it is crash-safe and re-runnable. Tests:
 an id, dangling references counted, the forget-and-reuse label reads
 `unknown`, org columns unchanged per table). Rollback: restore + previous
 build.
+
+*As built for I6.* One standalone procedure part, `identity.v1.backfill`
+(`ua_store::principal_backfill::BACKFILL_PART`), registered after
+`identity.v1.org.registry`, the last reference part. It lives in `ua-store`
+beside I4's and I5's parts, for the same reason (the raw-SQL ratchet keeps a
+pure-SQL procedure there), and generates its SQL through `ref_part`'s own
+pieces: the argument parser, and the resolver, whose trigger text (on the
+`NEW` row) is unchanged and is re-targeted at the table's own row for the
+backfill's statements (`principal_refs::on_row`), so the backfill resolves
+exactly as the dual-write does. The comparisons stay written as
+column-to-column (`NEW.<column>`), which the label-key ratchet does not
+count, and no count rises. It runs in one `BEGIN IMMEDIATE` transaction
+of its own; a re-run after that commit (a crash before the part is recorded)
+finds its tables and changes nothing.
+
+- **Ids.** Every `agents` and `nodes` row without an id gets a fresh UUIDv7.
+  I4's `*_<col>_immutable` accepts only a fresh id into a `NULL`.
+- **Intervals.** Every principal without an open interval gets one, opened
+  by the procedure itself, since a fill by `UPDATE` opens none. `from_at` is
+  `created_at` / `registered_at` in the storage form, else the migration
+  instant. A pointable forget-and-reuse candidate of I4's preflight (one
+  list, `ua_store::identity::forget_reuse_candidates`, which the preflight's
+  budget also reads) gets `from_at = NULL` and a row in
+  `principal_names_start_unknown (seq, org_id, forget_event, recorded_at)`
+  that names the ledger forget event (`event_log.ulid`) and when the
+  backfill saw the label held. That table is tenant-scoped through
+  `tenant_sql` and fixed once written. After the backfill,
+  `principal_names_start_known` refuses any interval appended without a
+  start, so every unknown start on a migrated store has its marker.
+  `ua_store::principal_backfill::label_at` reads such a label as `unknown`
+  for any time before `recorded_at`, never as the current holder. An
+  unpointable candidate keeps its real start and counts as dangling.
+- **Fill.** Every label-resolved reference of I5a-I5c whose id is `NULL`
+  (37 columns, `BACKFILL_REFS`) is resolved by label in the row's own
+  organization (a code's or token's grant's; `orgs`' own `id`), exactly as
+  its dual-write does, so I5's agreement check accepts every write. A row is
+  left `NULL` when its label's holder is a forget-and-reuse candidate and
+  the row may predate it (written before the holder's `created_at`, or at an
+  unknown time), or when the label has a closed interval that began at or
+  before the row's write time. No `org_id` changes.
+- **Counters.** `identity_backfill_unresolved (table_name, column_name,
+  class, count)`, one row per class, never summed: `no_principal` (nothing
+  in the row's organization holds the label: a dangling reference, or a
+  person with no `agents` row, which SQL cannot tell apart; the preflight's
+  `person_identity` and `operator_seat` split those), `forget_reuse` (left
+  unbound as above), and `forget_reuse_dangling` on `agents.label` (reuses no
+  forget event explains). It is a snapshot taken by the part; rows written
+  later are not added. `system_doctor` reports each counter in its
+  `database` check and in `database.identity_backfill_unresolved`, to the
+  default organization's reader only. `ua org rehearsal-check` asserts gate
+  4 step 4 (`identity_backfill`): every principal has an id and one open
+  interval, each reference's `NULL` ids equal its counters, and every
+  unknown start names a forget event.
+- **Writer-passed pairs are never filled** (open question 14). The I5d
+  registry pairs, approvals' and releases' pairs, the I5c actors,
+  `memory.author_id` and `delegations.from_agent_id` are not in
+  `BACKFILL_REFS`, and the builder refuses an argument marked `:passed`, so
+  neither the backfill nor a propagation trigger can write one. Tests pin
+  both.
+- **Propagation (open question 15, as ruled).** The procedure records
+  `identity_backfill_watermarks (table_name, max_rowid)`, the largest rowid
+  of each referencing table at the backfill, fixed once written. It then
+  adds one trigger per reference, `<table>_<id>_propagate`, `AFTER INSERT ON
+  principal_names`, when the interval is a principal's first (an `agents` or
+  `nodes` row inserted with its id; a rename opens a later interval and
+  propagates nothing) and has a known start. The trigger fills rows of that
+  table whose id is `NULL`, whose rowid is above the watermark, and whose
+  label names that principal (through the open interval just written, and
+  the principal row holding it) in the same organization. It skips any row
+  whose label has a closed interval in that organization that began at or
+  before the row's write time, or whose start or write time is unknown.
+  Both scopes of the ruling hold: the watermark keeps every pre-backfill
+  row the backfill's (resolved, counted or listed), and the interval scope
+  keeps a forget-and-reuse after I6 from handing an old row to the new
+  holder. A principal born with an id fires it, so a token issued before its
+  agent connects binds at the first heartbeat (I7a can rely on
+  `agent_tokens.agent_id` for rows written after I6). A row inserted later
+  without an id (a legacy writer, an id filled by `UPDATE`) opens no
+  interval and propagates nothing, as before.
+
+Per-table write time. A table records a write time for the scope only where
+the label is written on insert alone and the column is stamped then, so it
+is an upper bound on the label's write time. Elsewhere the label can be
+rewritten later (an upsert, a claim), and the time is unknown: any closed
+interval of the label skips the row, which never binds more than the ruling
+allows. For those tables, and for node names before I4 (whose reuse no
+ledger event records), **the watermark is the whole guard for pre-I6 rows,
+and I4's preflight listing (`forget_reuse`, which blocks when dangling) is
+what makes it safe.**
+
+| Table | References | Write time |
+|---|---|---|
+| `agent_tokens` | `agent_id` | `issued_at` |
+| `session_credentials` | `agent_id`, `node_id` | `issued_at` |
+| `oauth_grants`, `oauth_codes` | `subject_id` | `created_at` |
+| `oauth_tokens` | `subject_id` | `issued_at` |
+| `node_claim_ops` | `node_id`, `agent_id` | `created_at` |
+| `node_command`, `node_command_notice` | `owner_agent_id` | `created_at` |
+| `dispatch_runs`, `dispatch_receipts` | `agent_id` | `created_at` |
+| `delegations` | `to_agent_id` | `created_at` |
+| `routines`, `workflow_runs` | `owner_id` | `created_at` |
+| `message_index` | `recipient_id` | `created_at` |
+| `agent_sessions`, `session_handoff_notes`, `agent_lifecycle` | `agent_id` | none: the label is upserted |
+| `session_wake`, `session_wake_offers` | `node_id` | none: no text write time for the label |
+| `session_profiles` | `(principal_kind, principal_id)` | none (`updated_at` is not proven to move with the label); filled as `('agent', id)`, like its dual-write, until M1 |
+| `nodes` | `agent_id` (owner) | none: the owner is updated |
+| `node_dispatch`, `node_acceptance` | `node_id`, `agent_id` | none: the agent is updated or upserted |
+| `tasks` | `claimed_by_id`, `current_run_agent_id` | none: claims update the label |
+| `task_hold_members` | `cancelled_run_agent_id` | none: updated |
+| `harness_config_proposals`, `harness_config_drift`, `harness_config_report_window` | `node_id`, `agent_id` | none |
+| `plan_steps` | `owner_id` | none: updated |
+| `skill_assignments` | `target_id` (only where `target_type = 'agent'`) | none |
+| `orgs` | `memory_consolidator_id` | none: updated |
+
+Tests: `crates/ua-tools/tests/identity_principals.rs` (the legacy fixture
+backfilled: every principal has an id and one open interval, the clean
+references resolve, the once-ambiguous claim resolves to the surviving row,
+dangling references and a token predating the reuse are counted in separate
+classes, the forget-and-reuse label reads `unknown` and names its forget
+event, every writer-passed pair stays `NULL`, every table's rows and
+`org_id` distribution are unchanged, a re-open changes nothing, and a
+pre-watermark `NULL` row never binds; `system_doctor` reporting the
+counters; a token issued before its agent binds at its first heartbeat,
+while the same label's token in another organization does not; a row of a
+forgotten holder's era does not bind to the next holder);
+`crates/ua-store/src/principal_backfill.rs` unit tests (the production
+arguments cover every label-resolved I5 reference and no writer-passed one;
+mint, open, fill and count with a second organization; the unknown start and
+its marker; birth propagation in both organizations, for agent, node and
+pair references; the watermark; a forget and reuse after the backfill; a
+rename that propagates nothing; the re-run; the part refusing a store
+without the I5 columns); `org_classification.rs` (the marker table as
+tenant, the counters and watermarks as hub); `org_rehearsal.rs` (the
+`identity_backfill` check, and the fence of each earlier build naming I6);
+`ua-server/tests/oauth.rs` (an earlier sign-in binds when its subject is
+born). The I5 upgrade tests now stop before I6 (`parts_before_i6`).
+
+Mutation check (each scope broken in turn, then restored byte for byte):
+dropping the watermark condition from the propagation trigger fails
+`a_pre_watermark_null_row_never_binds` in the unit tests and
+`the_backfill_resolves_the_legacy_fixture_and_counts_what_it_cannot`;
+dropping the closed-interval condition fails both forget-and-reuse tests;
+dropping the organization condition fails the two-organization assertions
+of `a_token_issued_before_its_agent_binds_when_the_agent_is_born` (unit and
+tool tests).
 
 ### Phase C: switch reads (no schema)
 
@@ -1440,3 +1586,15 @@ serialization rule behind #171 stands.
     of a forgotten-and-reused label binds to the new holder. The
     alternatives are a re-runnable backfill or a label fallback in I7a.
     Decide before I6.
+    **Ruled (option (a)), built in I6:** a propagation trigger, not a
+    re-runnable backfill as the only mechanism, and no label fallback in
+    I7a. It fires when an `agents` or `nodes` row is given its id, and fills
+    only referencing rows whose id is `NULL` and whose label resolves to that
+    principal in the same organization. Both scopes are required: the
+    per-table rowid watermark I6 records (only rows written after it
+    propagate), and resolution through the open `principal_names` interval
+    only, skipping a label whose history holds a closed interval at or
+    before the row's own write time. Where a table records no write time,
+    the watermark is the whole guard for earlier rows and I4's preflight
+    listing makes it safe (*As built for I6*, per table). Writer-passed
+    pairs are never filled by propagation or backfill.

@@ -712,17 +712,34 @@ fn role_grants(conn: &Connection) -> anyhow::Result<BTreeSet<(String, String)>> 
     Ok(out)
 }
 
-/// The forget-and-reuse candidates ([`ForgetReuse`]). An `agents` row is a
-/// candidate when the ledger has, for its label (ignoring case), a
-/// `lifecycle.forgotten` event at or before the row's `created_at`, or an
-/// `agent.agent.registered` event more than [`OWN_REGISTRATION_SLACK_S`]
-/// before it (an earlier holder). The latest such event in ledger order
-/// (`seq`, not timestamp) decides: a forget makes a default-organization
-/// candidate pointable and is named; a registration leaves it unexplained
-/// (`dangling`). A candidate in another organization is always `dangling`:
-/// the events are label-only (see [`ForgetReuse`]).
-fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<ForgetReuse> {
-    let mut out = ForgetReuse::default();
+/// One forget-and-reuse candidate ([`ForgetReuse`]): an `agents` row whose
+/// label an earlier holder had, named by its rowid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReuseCandidate {
+    /// The candidate's `agents` rowid.
+    pub rowid: i64,
+    /// Its label, as stored.
+    pub label: String,
+    /// The ledger forget event (`event_log.ulid`) that explains the reuse:
+    /// `Some` only for a **pointable** candidate. `None` means no forget
+    /// event explains it (an earlier holder that nothing forgot, or a row
+    /// outside the default organization), which counts as `dangling`.
+    pub forget_event: Option<String>,
+}
+
+/// The forget-and-reuse candidates ([`ForgetReuse`]), in `agents` rowid
+/// order. An `agents` row is a candidate when the ledger has, for its label
+/// (ignoring case), a `lifecycle.forgotten` event at or before the row's
+/// `created_at`, or an `agent.agent.registered` event more than
+/// [`OWN_REGISTRATION_SLACK_S`] before it (an earlier holder). The latest
+/// such event in ledger order (`seq`, not timestamp) decides: a forget makes
+/// a default-organization candidate pointable and is named; a registration
+/// leaves it unexplained (`dangling`). A candidate in another organization is
+/// always `dangling`: the events are label-only (see [`ForgetReuse`]). The
+/// preflight's budget (slice I4) and the backfill (slice I6,
+/// `crate::principal_backfill`) both read this one list.
+pub fn forget_reuse_candidates(conn: &Connection) -> anyhow::Result<Vec<ReuseCandidate>> {
+    let mut out = Vec::new();
     if !table_exists(conn, "event_log")? || !table_exists(conn, "agents")? {
         return Ok(out);
     }
@@ -758,11 +775,12 @@ fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<ForgetReu
         return Ok(out);
     }
     let org = if columns(conn, "agents")?.contains("org_id") { "org_id" } else { "'default'" };
-    let mut stmt = conn.prepare(&format!("SELECT label, created_at, {org} FROM agents ORDER BY rowid"))?;
-    for row in
-        stmt.query_map([], |r| Ok((r.get::<_, Value>(0)?, r.get::<_, Value>(1)?, r.get::<_, Value>(2)?)))?
-    {
-        let (label, created, row_org) = row?;
+    let mut stmt =
+        conn.prepare(&format!("SELECT rowid, label, created_at, {org} FROM agents ORDER BY rowid"))?;
+    for row in stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, Value>(1)?, r.get::<_, Value>(2)?, r.get::<_, Value>(3)?))
+    })? {
+        let (rowid, label, created, row_org) = row?;
         let default_org = org_of(row_org).as_deref() == Some(ua_core::DEFAULT_ORG);
         let (Ok(label), Ok(created)) = (name_of(label), name_of(created)) else {
             continue;
@@ -782,13 +800,24 @@ fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<ForgetReu
         let Some((ulid, _, is_forget)) = history.iter().rev().find(|(_, at, f)| earlier(at, *f)) else {
             continue;
         };
-        if *is_forget && default_org {
-            out.count += 1;
-            out.rows += 1;
-            out.forget_events.push(ulid.clone());
-            out.names.extend(with_names.then(|| format!("{label} (forget event {ulid})")));
-        } else {
-            out.dangling.add(1, with_names.then(|| label.clone()));
+        let forget_event = (*is_forget && default_org).then(|| ulid.clone());
+        out.push(ReuseCandidate { rowid, label, forget_event });
+    }
+    Ok(out)
+}
+
+/// The preflight's [`ForgetReuse`] report over [`forget_reuse_candidates`].
+fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<ForgetReuse> {
+    let mut out = ForgetReuse::default();
+    for c in forget_reuse_candidates(conn)? {
+        match c.forget_event {
+            Some(ulid) => {
+                out.count += 1;
+                out.rows += 1;
+                out.names.extend(with_names.then(|| format!("{} (forget event {ulid})", c.label)));
+                out.forget_events.push(ulid);
+            }
+            None => out.dangling.add(1, with_names.then(|| c.label.clone())),
         }
     }
     Ok(out)

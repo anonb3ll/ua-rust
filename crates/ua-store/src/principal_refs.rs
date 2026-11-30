@@ -246,7 +246,7 @@ pub const fn ref_part(name: &'static str, refs: &'static [&'static str]) -> Proc
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Resolver {
+pub(crate) enum Resolver {
     Agent,
     Node,
     GrantAgent,
@@ -255,21 +255,21 @@ enum Resolver {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Ref {
-    table: String,
-    label: String,
-    id: String,
-    resolver: Resolver,
+pub(crate) struct Ref {
+    pub(crate) table: String,
+    pub(crate) label: String,
+    pub(crate) id: String,
+    pub(crate) resolver: Resolver,
     /// `(column, value)`: the label names a principal only on rows whose
     /// `column` holds `value`.
-    guard: Option<(String, String)>,
+    pub(crate) guard: Option<(String, String)>,
     /// Writer-passed: checked, never filled or followed.
-    passed: bool,
+    pub(crate) passed: bool,
 }
 
 impl Ref {
     /// The kind column of a `principal` pair: `<x>_kind` beside `<x>_id`.
-    fn kind(&self) -> String {
+    pub(crate) fn kind(&self) -> String {
         format!("{}_kind", self.id.strip_suffix("_id").unwrap_or(&self.id))
     }
 
@@ -278,22 +278,43 @@ impl Ref {
     fn org(&self) -> &'static str {
         if self.resolver == Resolver::OrgAgent { "NEW.id" } else { "NEW.org_id" }
     }
+
+    /// The organization the label resolves in, for the row `row` (`NEW` in a
+    /// trigger on the table, or the table's own name in a statement over it):
+    /// its `org_id`; for `orgs`, its own `id`; for a code or token, its
+    /// grant's `org_id`.
+    pub(crate) fn org_of(&self, row: &str) -> String {
+        match self.resolver {
+            Resolver::OrgAgent => format!("{row}.id"),
+            Resolver::GrantAgent => {
+                format!("(SELECT g.org_id FROM oauth_grants g WHERE g.family_id = {row}.family_id)")
+            }
+            _ => format!("{row}.org_id"),
+        }
+    }
+
+    /// The principal kind the label names in `principal_names`: `node` for a
+    /// node reference, `agent` for every other (a label-resolved `principal`
+    /// pair names an agent until people exist, M1).
+    pub(crate) fn principal_kind(&self) -> &'static str {
+        if self.resolver == Resolver::Node { "node" } else { "agent" }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Spec {
+pub(crate) enum Spec {
     Org(String),
     Ref(Ref),
 }
 
-fn is_identifier(s: &str) -> bool {
+pub(crate) fn is_identifier(s: &str) -> bool {
     !s.is_empty()
         && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
         && !s.as_bytes()[0].is_ascii_digit()
         && !s.starts_with("sqlite_")
 }
 
-fn parse(arg: &str) -> anyhow::Result<Spec> {
+pub(crate) fn parse(arg: &str) -> anyhow::Result<Spec> {
     if let Some(table) = arg.strip_prefix("org:") {
         if !is_identifier(table) {
             bail!("{arg:?}: {table:?} is not a plain table name");
@@ -367,13 +388,13 @@ pub fn reference_columns(refs: &[&str]) -> Vec<(String, String)> {
     out
 }
 
-fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+pub(crate) fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |_| Ok(true))
         .optional()
         .map(|o| o.unwrap_or(false))
 }
 
-fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+pub(crate) fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
     conn.query_row("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2", [table, column], |_| Ok(true))
         .optional()
         .map(|o| o.unwrap_or(false))
@@ -405,6 +426,22 @@ fn resolve(r: &Ref) -> String {
         Some((column, v)) => format!("CASE WHEN NEW.{column} = '{v}' THEN {value} END"),
         None => value,
     }
+}
+
+/// SQL written for a trigger's `NEW` row, re-targeted at the row `row` of a
+/// statement over the table (`UPDATE <table> ... WHERE`): every `NEW.`
+/// qualifier becomes `<row>.`. The text keeps naming `NEW.<column>` so it
+/// reads, and is counted by the label-key ratchet, as the column-to-column
+/// comparison it is.
+pub(crate) fn on_row(sql: &str, row: &str) -> String {
+    sql.replace("NEW.", &format!("{row}."))
+}
+
+/// [`resolve`] for the row `row` of a statement over the reference's table
+/// (the backfill, slice I6), so the backfill resolves exactly as the
+/// dual-write does.
+pub(crate) fn resolve_on(r: &Ref, row: &str) -> String {
+    on_row(&resolve(r), row)
 }
 
 /// The condition under which a row's id is refused: set, and not the id its

@@ -536,3 +536,325 @@ async fn an_interval_start_must_be_a_storage_form_timestamp() {
     let iv = h.intervals("agent", &id.unwrap());
     assert_eq!(iv[0].2.as_deref(), Some("2026-01-01T00:00:00+00:00"));
 }
+
+// --- slice I6: the backfill and principal-birth propagation -----------------
+
+use ua_store::principal_backfill::{
+    BACKFILL_PART_NAME, CLASS_FORGET_REUSE, CLASS_NO_PRINCIPAL, IntervalStart, LabelAt, check_backfill,
+    interval_start, label_at,
+};
+
+/// A token row the fixture does not write: one for the forget-and-reuse
+/// label, issued long before the reuse, which must not bind to the new
+/// holder.
+const REUSE_TOKEN_HASH: &str = "fixture-reuse-token-hash";
+/// A token for a label nothing holds, written before the backfill: below the
+/// watermark, so a later principal of that name never takes it.
+const EARLY_GHOST: &str = "early-ghost-1";
+
+/// The I3 legacy fixture with its case-variant pairs resolved, upgraded
+/// through I5d (no backfill yet), plus two pre-backfill tokens.
+fn legacy_through_i5(path: &std::path::Path) {
+    fx::build(path, &fx::parts_before_i4(ua_tools::schema_parts())).unwrap();
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute("DELETE FROM agents WHERE label = ?1", [fx::AGENT_B]).unwrap();
+    conn.execute("DELETE FROM nodes WHERE node = ?1", [fx::NODE_B]).unwrap();
+    for (label, hash) in [(fx::REUSED, REUSE_TOKEN_HASH), (EARLY_GHOST, "fixture-early-ghost-hash")] {
+        fx::insert(
+            &conn,
+            "agent_tokens",
+            &[
+                ("agent_label", rusqlite::types::Value::Text(label.into())),
+                ("token_hash", rusqlite::types::Value::Text(hash.into())),
+                ("issued_by", rusqlite::types::Value::Text("operator".into())),
+                ("issued_at", rusqlite::types::Value::Text("2025-01-01T00:00:00+00:00".into())),
+            ],
+        )
+        .unwrap();
+    }
+    drop(conn);
+    drop(ua_store::Db::open(path, &fx::parts_before_i6(ua_tools::schema_parts())).unwrap());
+}
+
+fn count(conn: &rusqlite::Connection, sql: &str) -> i64 {
+    conn.query_row(sql, [], |r| r.get(0)).unwrap()
+}
+
+/// The architecture card for I6: the legacy fixture's every principal gets
+/// an id and one open interval, every label-resolved reference that can be
+/// resolved is, dangling references are counted per class, the
+/// forget-and-reuse label reads `unknown`, writer-passed pairs stay `NULL`,
+/// and no table's rows or organizations change.
+#[test]
+fn the_backfill_resolves_the_legacy_fixture_and_counts_what_it_cannot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ua.db");
+    legacy_through_i5(&path);
+    let before = ua_store::identity::census_at(&path).unwrap();
+    let applied = {
+        let mut conn = rusqlite::Connection::open(&path).unwrap();
+        ua_store::schema::apply(&mut conn, &ua_tools::schema_parts()).unwrap()
+    };
+    assert_eq!(applied, [BACKFILL_PART_NAME], "only I6 was pending");
+    let after = ua_store::identity::census_at(&path).unwrap();
+    for (table, census) in &before {
+        if !["schema_parts", "schema_procedures", "event_log", "principal_names"].contains(&table.as_str()) {
+            assert_eq!(after.get(table), Some(census), "{table}: rows and org_id distribution unchanged");
+        }
+    }
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM agents"), fx::AGENT_ROWS as i64 - 1);
+    assert_eq!(
+        count(&conn, "SELECT COUNT(*) FROM agents WHERE agent_id IS NULL"),
+        0,
+        "every agent has an id"
+    );
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM nodes WHERE node_id IS NULL"), 0, "every node has an id");
+    for id in ["agent_id", "node_id"] {
+        let n = count(
+            &conn,
+            &format!(
+                "SELECT COUNT(DISTINCT {id}) FROM {}",
+                if id == "agent_id" { "agents" } else { "nodes" }
+            ),
+        );
+        assert!(n > 1, "{id}: distinct minted ids");
+    }
+    let check = check_backfill(&conn).unwrap();
+    assert!(check.pass(), "gate 4 step 4: {check:?}");
+
+    // Clean references resolve in the row's organization.
+    let agent: String =
+        conn.query_row("SELECT agent_id FROM agents WHERE label = ?1", [fx::AGENT], |r| r.get(0)).unwrap();
+    let node: String =
+        conn.query_row("SELECT node_id FROM nodes WHERE node = ?1", [fx::NODE], |r| r.get(0)).unwrap();
+    for (sql, want) in [
+        ("SELECT agent_id FROM agent_tokens WHERE token_hash = 'fixture-token-hash'", &agent),
+        ("SELECT agent_id FROM agent_sessions", &agent),
+        ("SELECT node_id FROM session_wake", &node),
+        ("SELECT subject_id FROM oauth_tokens", &agent),
+        ("SELECT memory_consolidator_id FROM orgs WHERE id = 'default'", &agent),
+        ("SELECT recipient_id FROM message_index", &agent),
+        ("SELECT target_id FROM skill_assignments", &agent),
+    ] {
+        let got: Option<String> = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+        assert_eq!(got.as_deref(), Some(want.as_str()), "{sql}");
+    }
+    let builder: String =
+        conn.query_row("SELECT agent_id FROM agents WHERE label = ?1", [fx::AGENT_A], |r| r.get(0)).unwrap();
+    assert_eq!(
+        conn.query_row::<Option<String>, _, _>(
+            "SELECT claimed_by_id FROM tasks WHERE claimed_by = ?1",
+            [fx::AMBIGUOUS_REF.2],
+            |r| r.get(0)
+        )
+        .unwrap()
+        .as_deref(),
+        Some(builder.as_str()),
+        "the once-ambiguous reference resolves to the surviving row, case-insensitively"
+    );
+
+    // Dangling references, counted per table, column and class.
+    let counters: Vec<(String, String, String, i64)> = conn
+        .prepare(
+            "SELECT table_name, column_name, class, count FROM identity_backfill_unresolved ORDER BY 1, 2, 3",
+        )
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let has =
+        |t: &str, c: &str, class: &str, n: i64| counters.contains(&(t.into(), c.into(), class.into(), n));
+    assert!(has(fx::DANGLING_AGENT_REF.0, "to_agent_id", CLASS_NO_PRINCIPAL, 1), "{counters:?}");
+    assert!(has(fx::DANGLING_NODE_REF.0, "node_id", CLASS_NO_PRINCIPAL, 1), "{counters:?}");
+    // The early ghost token (no principal) and the reuse token (may predate
+    // the reuse) are counted apart, never summed.
+    assert!(has("agent_tokens", "agent_id", CLASS_NO_PRINCIPAL, 1), "{counters:?}");
+    assert!(has("agent_tokens", "agent_id", CLASS_FORGET_REUSE, 1), "{counters:?}");
+    let reuse_token: Option<String> = conn
+        .query_row("SELECT agent_id FROM agent_tokens WHERE token_hash = ?1", [REUSE_TOKEN_HASH], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(reuse_token, None, "issued before the reuse: never bound to the new holder");
+
+    // The forget-and-reuse label: no start, a marker naming the fixture's
+    // forget event, and `unknown` for any time before the backfill saw it.
+    let (seq, forget): (i64, String) = conn
+        .query_row(
+            "SELECT p.seq, (SELECT ulid FROM event_log WHERE channel = 'agent.lifecycle' \
+                            AND json_extract(payload, '$.agent') = ?1) \
+             FROM principal_names p WHERE p.label = ?1",
+            [fx::REUSED],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    match interval_start(&conn, seq).unwrap() {
+        Some(IntervalStart::Unknown { forget_event, .. }) => assert_eq!(forget_event, forget),
+        other => panic!("an unknown start with its forget event, got {other:?}"),
+    }
+    assert_eq!(
+        label_at(&conn, DEFAULT_ORG, "agent", fx::REUSED, "2025-01-01T00:00:00+00:00").unwrap(),
+        LabelAt::Unknown
+    );
+    // Every other principal starts at its own creation time.
+    assert_eq!(count(&conn, "SELECT COUNT(*) FROM principal_names WHERE from_at IS NULL"), 1);
+    let start: Option<String> = conn
+        .query_row("SELECT from_at FROM principal_names WHERE label = ?1", [fx::AGENT], |r| r.get(0))
+        .unwrap();
+    assert_eq!(start.as_deref(), Some("2025-01-01T00:00:00+00:00"));
+
+    // Writer-passed pairs (open question 14) are never filled, although
+    // their labels resolve.
+    for (table, column) in [
+        ("approvals", "requested_by_id"),
+        ("approvals", "resolved_by_id"),
+        ("delegations", "from_agent_id"),
+        ("memory", "author_id"),
+        ("deliverable_releases", "requester_id"),
+        ("deliverable_releases", "approver_id"),
+        ("message_index", "sender_id"),
+        ("relay_messages", "requested_by_id"),
+        ("notify_outbox", "agent_id"),
+        ("pending_notifications", "agent_id"),
+        ("zulip_sends", "agent_id"),
+        ("zulip_fetch_cursors", "agent_id"),
+        ("vault_ingest_ledger", "agent_id"),
+        ("org_role_grants", "principal_id"),
+        ("org_role_grants", "added_by_id"),
+        ("org_seats", "principal_id"),
+        ("org_service_identities", "principal_id"),
+    ] {
+        assert!(count(&conn, &format!("SELECT COUNT(*) FROM {table}")) > 0, "{table} has rows");
+        assert_eq!(
+            count(&conn, &format!("SELECT COUNT(*) FROM {table} WHERE {column} IS NOT NULL")),
+            0,
+            "{table}.{column}"
+        );
+    }
+    drop(conn);
+    // Re-open: nothing pending, nothing changes.
+    let again = ua_store::identity::census_at(&path).unwrap();
+    drop(ua_store::Db::open(&path, &ua_tools::schema_parts()).unwrap());
+    assert_eq!(ua_store::identity::census_at(&path).unwrap(), again);
+
+    // Scope 1: the early ghost token is below the watermark, so a principal
+    // born with that name later never takes it.
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "INSERT INTO agents (org_id, label, kind, known, created_at, updated_at, agent_id) \
+         VALUES ('default', ?1, 'claude', 1, '2100-01-02T00:00:00+00:00', 't', ?2)",
+        [EARLY_GHOST, ua_store::principals::mint_agent_id().as_str()],
+    )
+    .unwrap();
+    assert_eq!(
+        count(
+            &conn,
+            &format!(
+                "SELECT COUNT(*) FROM agent_tokens WHERE agent_label = '{EARLY_GHOST}' AND agent_id IS NULL"
+            )
+        ),
+        1,
+        "a pre-watermark NULL row never binds"
+    );
+}
+
+/// `system_doctor` reports the backfill's counters to the hub reader, each
+/// on its own.
+#[tokio::test]
+async fn system_doctor_reports_what_the_backfill_left_unresolved() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let cfg = Config::for_home(home.clone());
+    legacy_through_i5(&cfg.db_path());
+    let hub = Hub::open(cfg).unwrap();
+    let reg = builtin_registry();
+    let out = reg.call(&hub, &agent(FLEET, DEFAULT_ORG), "system_doctor", json!({})).await.unwrap();
+    let counters = &out["database"]["identity_backfill_unresolved"];
+    let rows = counters.as_array().unwrap_or_else(|| panic!("{out:#}"));
+    assert!(
+        rows.iter().any(|r| r["table"] == fx::DANGLING_AGENT_REF.0
+            && r["class"] == CLASS_NO_PRINCIPAL
+            && r["count"] == 1),
+        "{counters:#}"
+    );
+    let database = out["checks"].as_array().unwrap().iter().find(|c| c["capability"] == "database").unwrap();
+    let detail = database["detail"].as_str().unwrap();
+    assert!(detail.contains("agent_tokens.agent_id forget_reuse=1"), "{detail}");
+    assert!(detail.contains("agent_tokens.agent_id no_principal=1"), "{detail}");
+}
+
+/// Open question 15, option (a), through the tools: a token issued before
+/// its agent row exists binds when the agent is born; the same label's token
+/// in another organization never binds to it (two-organization negative).
+#[tokio::test]
+async fn a_token_issued_before_its_agent_binds_when_the_agent_is_born() {
+    let h = H::new();
+    let operator = Caller {
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        ..agent("operator", DEFAULT_ORG)
+    };
+    h.ok(&operator, "agent_token_issue", json!({ "agent_label": "late-1", "value": "l".repeat(40) })).await;
+    h.sql(
+        "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) \
+         VALUES ('org-b', 'late-1', 'org-b-late-hash', '2026-01-01T00:00:00+00:00')",
+    )
+    .unwrap();
+    let ids = |h: &H| -> Vec<(String, Option<String>)> {
+        h.hub
+            .db()
+            .read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT org_id, agent_id FROM agent_tokens WHERE agent_label = 'late-1' ORDER BY org_id",
+                )?;
+                Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap()
+    };
+    assert_eq!(ids(&h), [(DEFAULT_ORG.into(), None), (ORG_B.into(), None)], "no agent row yet");
+    h.ok(&agent("late-1", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+    let id = h.principal("agent", "late-1").unwrap().0.unwrap();
+    assert_eq!(
+        ids(&h),
+        [(DEFAULT_ORG.into(), Some(id)), (ORG_B.into(), None)],
+        "bound at birth in its own organization; the other organization's row never"
+    );
+}
+
+/// A forget and a reuse after the backfill: a row written after the old
+/// holder's name was first held, and left `NULL`, does not bind to the new
+/// holder.
+#[tokio::test]
+async fn a_forget_and_reuse_after_the_backfill_does_not_bind_the_old_row() {
+    let h = H::new();
+    let a = agent("reuse-me", DEFAULT_ORG);
+    h.ok(&a, "agent_heartbeat", json!({})).await;
+    let old = h.principal("agent", "reuse-me").unwrap().0.unwrap();
+    // A row of the old holder's era its writer left without an id.
+    h.sql(
+        "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) \
+         VALUES ('default', 'reuse-me', 'era-hash', strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now'))",
+    )
+    .unwrap();
+    h.sql("UPDATE agent_tokens SET agent_id = NULL WHERE token_hash = 'era-hash'").unwrap();
+    h.manage("agent_retire", json!({ "agent": "reuse-me", "reason": "test" })).await;
+    h.manage("agent_forget", json!({ "agent": "reuse-me", "reason": "test" })).await;
+    h.ok(&a, "agent_heartbeat", json!({})).await;
+    let new = h.principal("agent", "reuse-me").unwrap().0.unwrap();
+    assert_ne!(old, new);
+    let era: Option<String> = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT agent_id FROM agent_tokens WHERE token_hash = 'era-hash'", [], |r| {
+                r.get(0)
+            })?)
+        })
+        .unwrap();
+    assert_eq!(era, None, "the label's closed interval began before the row: never bound to the new holder");
+}

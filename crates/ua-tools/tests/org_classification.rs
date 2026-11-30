@@ -175,6 +175,10 @@ const TENANT: &[&str] = &[
     // the principal name timeline (`identity.v1.store`): org_id and both
     // triggers from birth
     "principal_names",
+    // the unknown-start marker of a forget-and-reuse interval
+    // (`identity.v1.backfill`): org_id and both triggers from birth, through
+    // `tenant_sql`
+    "principal_names_start_unknown",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -261,6 +265,14 @@ const HUB: &[&str] = &[
     // frozen withheld counts and org ordinals. Hub-scoped bookkeeping like the
     // checkpoint row it belongs to.
     "evidence_export_snapshot",
+    // The identity backfill's bookkeeping (`identity.v1.backfill`,
+    // `docs/identity-migration.md` slice I6): hub-wide counters of the
+    // references it could not resolve, per table, column and class (counts
+    // only, reported by `system_doctor` to the hub reader), and the per-table
+    // rowid watermark that scopes principal-birth propagation. Neither holds
+    // a label, a name or an organization's row.
+    "identity_backfill_unresolved",
+    "identity_backfill_watermarks",
 ];
 
 /// The frozen baseline the missing list started from when the classification

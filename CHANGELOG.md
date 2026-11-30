@@ -12,6 +12,24 @@ from its commit history.
 
 ### Added
 
+- The identity backfill and principal-birth propagation (slice I6 of
+  `docs/identity-migration.md`). The standalone schema part
+  `identity.v1.backfill` mints an id for every `agents` and `nodes` row
+  without one, opens each principal's `principal_names` interval (from its
+  own creation time; with no start and a marker naming the ledger forget
+  event for a pointable forget-and-reuse candidate), and fills every
+  label-resolved reference id that is `NULL` by resolving its label in the
+  row's own organization. What it cannot resolve is counted per table,
+  column and class in `identity_backfill_unresolved` (`no_principal`,
+  `forget_reuse`, and `forget_reuse_dangling` for reuses no forget event
+  explains), which `system_doctor` reports. It records a rowid watermark per
+  referencing table and adds a propagation trigger per reference (open
+  question 15, option (a)): when an agent or node is born, rows written
+  after the watermark whose label names it in the same organization take
+  its id, unless the label has a closed interval that began at or before
+  the row's write time. Writer-passed pairs are never filled. `ua org
+  rehearsal-check` asserts the backfill (`identity_backfill`).
+
 - Reference ids for the organization registry (slice I5d of
   `docs/identity-migration.md`). The schema part `identity.v1.org.registry`
   adds writer-passed `(principal_kind, principal_id)` pairs to

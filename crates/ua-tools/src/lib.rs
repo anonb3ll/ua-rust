@@ -305,6 +305,14 @@ pub fn schema_parts() -> Vec<Part> {
     // a role grant, each a writer-passed `(kind, id)` pair (an authority
     // input a person can hold). After the messaging part.
     parts.push(ua_store::principal_refs::REGISTRY_PART.into());
+    // The identity backfill and principal-birth propagation (slice I6):
+    // mints every missing principal id, opens each principal's name
+    // interval, fills every label-resolved reference id in the row's own
+    // organization (writer-passed pairs never), counts what it cannot
+    // resolve, and adds the propagation triggers scoped by the per-table
+    // watermark it records. Standalone (it commits its own transaction),
+    // after every reference part.
+    parts.push(ua_store::principal_backfill::BACKFILL_PART.into());
     parts
 }
 

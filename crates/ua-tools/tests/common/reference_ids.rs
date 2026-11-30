@@ -103,7 +103,9 @@ pub fn upgrade(tables: &[&str]) {
     let refs = of(tables);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ua.db");
-    let all = ua_tools::schema_parts();
+    // Through I5d: the reference parts' upgrade, before the backfill (I6),
+    // which `identity_principals.rs` checks.
+    let all = fx::parts_before_i6(ua_tools::schema_parts());
     let built = fx::build(&path, &fx::parts_before_i4(all.clone())).unwrap();
     for r in refs.iter().filter(|r| r.table != "orgs") {
         // `orgs` is not inserted: the fixture names the default
@@ -736,6 +738,9 @@ fn consolidator(conn: &Connection, r: &Ref) {
 pub fn release_fixed_unchanged() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ua.db");
+    // Every part, the backfill (I6) included: it never touches a
+    // writer-passed pair, so the trigger and the pending release stay as
+    // they are.
     let all = ua_tools::schema_parts();
     let sql = |path: &std::path::Path| -> String {
         Connection::open(path)
