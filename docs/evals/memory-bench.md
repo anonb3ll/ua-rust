@@ -346,9 +346,9 @@ Provenance: `ua-rust 737b3384`, `--features embeddings`, session granularity,
 | single-session-user | 64 | 1.0000 (64) | 1.0000 (64) | +0.0000 | 0.9216 |
 | single-session-assistant | 56 | 1.0000 (56) | 1.0000 (56) | +0.0000 | 0.9643 |
 | single-session-preference | 30 | 0.9000 (27) | 0.9000 (27) | +0.0000 | 0.7800 |
-| **multi-session** | 121 | 0.7025 (85) | **0.7600 (92)** | **+0.0575 (+7)** | 0.9310 |
+| **multi-session** | 121 | 0.7025 (85) | **0.7603 (92)** | **+0.0579 (+7)** | 0.9310 |
 | knowledge-update | 72 | 0.9722 (70) | 0.9861 (71) | +0.0139 (+1) | 0.9792 |
-| temporal-reasoning | 127 | 0.7717 (98) | 0.7950 (101) | +0.0233 (+3) | 0.9110 |
+| temporal-reasoning | 127 | 0.7717 (98) | 0.7953 (101) | +0.0236 (+3) | 0.9110 |
 
 `as_of` accuracy: `0.5039` (`n=127`, from `0.4803`).
 `older_non_evidence_share`: `0.3917` (`141/360`, from `0.3861`).
@@ -358,7 +358,7 @@ to every other row here is strict `recall@5`.
 
 How to read it. The gain is real and it is mostly ranking, not coverage: MRR
 moves `+0.0801` while strict recall moves `+0.0234` (11 questions). The class
-the lexical leg was worst at, multi-session, improves most (`+0.0575`), and
+the lexical leg was worst at, multi-session, improves most (`+0.0579`), and
 temporal reasoning moves with it; the three single-session classes are
 unchanged, which is what a semantic leg should do where FTS5 already found the
 answer. Nothing here reaches the `0.955` leading standalone figure, and
