@@ -7956,6 +7956,7 @@ fn an_anchor_signed_by_the_checkpoint_key_says_it_adds_nothing_beyond_authorship
     assert_eq!(v.anchor.status, ClaimStatus::Verified);
     assert_eq!(v.anchor_detail.as_ref().unwrap().same_key_as_checkpoint, Some(true));
     assert!(v.anchor.basis.contains("adds nothing beyond authorship"), "{}", v.anchor.basis);
+    assert!(v.warnings.iter().any(|w| w.contains("use a distinct anchor key")), "{:?}", v.warnings);
 }
 
 /// `export_bundle_anchored` writes the anchor only after it passes every
@@ -8014,4 +8015,57 @@ fn an_anchored_export_records_the_commit_and_its_ref_and_verifies() {
     let mut anchored_files = result.manifest.files.clone();
     assert!(anchored_files.remove("anchor/commit").is_some());
     assert_eq!(anchored_files, r.manifest.files);
+}
+
+/// S2 (review of #203): an unknown anchor class or format injected into a
+/// tampered bundle stays a refusal (exit 1). "Cannot verify" (exit 2) is
+/// given only for a manifest whose digest holds and, with the checkpoint key
+/// pinned, whose manifest.sig verifies.
+#[test]
+fn an_injected_unknown_field_does_not_turn_a_tamper_into_cannot_verify() {
+    let tmp = tempdir().unwrap();
+    let tampered = |name: &str, field: &str, value: Value, recompute: bool| -> PathBuf {
+        let dir = tmp.path().join(name);
+        copy_dir_recursive(&fixtures_root().join("good_hub"), &dir);
+        let ev = dir.join("ledger/events.jsonl");
+        let mut bytes = std::fs::read(&ev).unwrap();
+        bytes[10] ^= 0x01;
+        std::fs::write(&ev, bytes).unwrap();
+        let mp = dir.join("manifest.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&mp).unwrap()).unwrap();
+        m[field] = value;
+        if recompute {
+            // The attacker recomputes the digest but cannot re-sign.
+            let parsed: BundleManifest = serde_json::from_value(m.clone()).unwrap();
+            m["digest"] = json!(parsed.recompute_digest().unwrap());
+        }
+        std::fs::write(&mp, to_canonical_bytes(&m).unwrap()).unwrap();
+        dir
+    };
+    let trust = anchor_trust();
+    for (field, value) in [
+        ("anchor", json!({ "class": "zzz" })),
+        ("format", json!("ua.evidence.bundle.v9")),
+        ("artifact_content", json!("with_bytes")),
+    ] {
+        let dir = tampered(&format!("{field}-stale"), field, value.clone(), false);
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        assert_eq!(v.exit_code, 1, "{field}: {v:?}");
+        assert_eq!(v.reason.as_deref(), Some("manifest_digest_mismatch"), "{field}");
+
+        let dir = tampered(&format!("{field}-recomputed"), field, value, true);
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        assert_eq!(v.exit_code, 1, "{field}: {v:?}");
+        assert_eq!(v.reason.as_deref(), Some("invalid_manifest_signature"), "{field}");
+    }
+
+    // The signed unknown-class fixture is still "cannot verify".
+    let v = verify_bundle_dir(&fixtures_root().join("anchor_unknown_class"), &trust).unwrap();
+    assert_eq!((v.exit_code, v.reason.as_deref()), (2, Some("unknown_anchor_class")));
+
+    // Without the checkpoint key pinned there is no signature to check: the
+    // digest still has to hold, and an unsigned bundle is exit 2 regardless.
+    let dir = tampered("anchor-unpinned", "anchor", json!({ "class": "zzz" }), true);
+    let v = verify_bundle_dir(&dir, &BundleVerifyTrust::default()).unwrap();
+    assert_eq!((v.exit_code, v.reason.as_deref()), (2, Some("unknown_anchor_class")));
 }

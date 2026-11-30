@@ -291,6 +291,75 @@ impl BundleVerdict {
 const NO_ANCHOR_BASIS: &str = "no external anchor: the bundle proves integrity and authorship as its class allows, \
      not that it existed before any time";
 
+/// The authenticity a manifest must show before a field this verifier does
+/// not know is honoured as "cannot verify" (exit 2): its digest recomputes,
+/// and, when the verifier pinned the key the checkpoint names (and has not
+/// revoked it), `manifest.sig` verifies under that key. Otherwise a tampered
+/// bundle with an injected unknown `format`, `artifact_content` or anchor
+/// class would read as "upgrade your verifier" instead of "tampered".
+/// Returns the refusal, or `None` to go on to "cannot verify". A bundle with
+/// no `manifest.sig`, or one naming a key that is not pinned, goes on: such a
+/// bundle is exit 2 whatever its fields say.
+fn unknown_field_gate(
+    bundle_dir: &Path,
+    manifest: &BundleManifest,
+    trust: &BundleVerifyTrust,
+    max_file_bytes: u64,
+    total_read: &mut u64,
+    max_total_bytes: u64,
+) -> DeferredCannotVerify {
+    let digest = match manifest.recompute_digest() {
+        Ok(d) => d,
+        Err(e) => {
+            return Some((
+                "manifest_canonical_error",
+                format!("failed to recompute manifest digest: {e}"),
+                Some(json!({ "file": "manifest.json" })),
+            ));
+        }
+    };
+    if !manifest.digest.trim().eq_ignore_ascii_case(&digest) {
+        return Some((
+            "manifest_digest_mismatch",
+            format!(
+                "manifest.json claims digest {} but recomputed digest is {digest}",
+                manifest.digest.trim()
+            ),
+            Some(json!({ "file": "manifest.json", "field": "digest" })),
+        ));
+    }
+    let cp = read_bundle_file_checked(
+        bundle_dir,
+        "ledger/checkpoint.json",
+        max_file_bytes,
+        total_read,
+        max_total_bytes,
+    )
+    .ok()
+    .and_then(|b| parse_strict_json_bytes(&b).ok())?;
+    let key_id = cp.get("checkpoint")?.get("key_id")?.as_str()?.trim().to_string();
+    if trust.is_revoked(&key_id) {
+        return None;
+    }
+    let pk = checkpoint_pinned_key(trust, &key_id)?;
+    let sig_raw =
+        read_bundle_file_checked(bundle_dir, "manifest.sig", 4096, total_read, max_total_bytes).ok()?;
+    let refusal = || {
+        Some((
+            "invalid_manifest_signature",
+            format!("manifest.sig does not verify against pinned key {key_id:?}"),
+            Some(json!({ "file": "manifest.sig", "key_id": key_id })),
+        ))
+    };
+    let Some(sig) = String::from_utf8(sig_raw).ok().and_then(|s| normalize_signature_hex(&s).ok()) else {
+        return refusal();
+    };
+    if verify_ed25519(&hex::encode(pk), &digest, &sig).is_err() {
+        return refusal();
+    }
+    None
+}
+
 /// The checkpoint public key the verifier pinned for `key_id`, if any.
 fn checkpoint_pinned_key(trust: &BundleVerifyTrust, key_id: &str) -> Option<[u8; 32]> {
     let hex_key = match &trust.anchor {
@@ -551,7 +620,17 @@ pub fn verify_bundle_dir_with_limits(
     };
     verdict = BundleVerdict { class: Some(manifest.class), org_id: manifest.org_id.clone(), ..verdict };
 
+    // A field this verifier does not know (format, artifact_content, anchor
+    // class) is "cannot verify" only for a manifest whose digest holds and,
+    // when the checkpoint key is pinned, whose manifest.sig verifies: an
+    // unknown field injected into a tampered bundle stays a refusal.
     if manifest.format != BUNDLE_FORMAT {
+        if let Some((reason, detail, offending)) =
+            unknown_field_gate(bundle_dir, &manifest, trust, max_file_bytes, &mut total_read, max_total_bytes)
+        {
+            verdict.integrity = ClaimReport::new(ClaimStatus::Refused, detail.clone());
+            return Ok(verdict.refuse(reason, detail, offending));
+        }
         return Ok(verdict.cannot_verify(
             "unsupported_format",
             format!("unsupported bundle format {:?} (expected {:?})", manifest.format, BUNDLE_FORMAT),
@@ -559,6 +638,12 @@ pub fn verify_bundle_dir_with_limits(
         ));
     }
     if manifest.artifact_content != ARTIFACT_CONTENT_HASH_ONLY {
+        if let Some((reason, detail, offending)) =
+            unknown_field_gate(bundle_dir, &manifest, trust, max_file_bytes, &mut total_read, max_total_bytes)
+        {
+            verdict.integrity = ClaimReport::new(ClaimStatus::Refused, detail.clone());
+            return Ok(verdict.refuse(reason, detail, offending));
+        }
         return Ok(verdict.cannot_verify(
             "unsupported_artifact_content",
             format!(
@@ -580,6 +665,17 @@ pub fn verify_bundle_dir_with_limits(
         Some(v) => match parse_manifest_anchor(v) {
             Ok(a) => Some(a),
             Err(AnchorFailure::CannotVerify(reason, detail)) => {
+                if let Some((reason, detail, offending)) = unknown_field_gate(
+                    bundle_dir,
+                    &manifest,
+                    trust,
+                    max_file_bytes,
+                    &mut total_read,
+                    max_total_bytes,
+                ) {
+                    verdict.integrity = ClaimReport::new(ClaimStatus::Refused, detail.clone());
+                    return Ok(verdict.refuse(reason, detail, offending));
+                }
                 verdict.anchor = ClaimReport::new(ClaimStatus::Unverified, detail.clone());
                 return Ok(verdict.cannot_verify(reason, detail, Some(json!({ "field": "anchor" }))));
             }
@@ -1022,6 +1118,11 @@ pub fn verify_bundle_dir_with_limits(
                 basis.push_str(
                     "; the git anchor key is the checkpoint signing key, so the anchor adds nothing beyond \
                      authorship",
+                );
+                verdict.warnings.push(
+                    "the git anchor key is the checkpoint signing key: one key compromise forges both the \
+                     checkpoint and its anchor; use a distinct anchor key"
+                        .into(),
                 );
             }
             verdict.anchor = ClaimReport::new(ClaimStatus::Verified, basis);

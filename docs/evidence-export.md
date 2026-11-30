@@ -481,8 +481,12 @@ unsupported version). A refusal is never downgraded to a warning.
    never a pass; a key read from the same database is reported as
    `valid_in_store_only` and is not authorship. Then the **external anchor**
    (S6), when the manifest carries one: its class is read before any file
-   rule (an unknown class is `2`), and the signed commit is checked as S6
-   describes.
+   rule, and the signed commit is checked as S6 describes. A field this
+   verifier does not know (`format`, `artifact_content`, the anchor class) is
+   `2` only for a manifest whose digest recomputes and, when the checkpoint
+   key is pinned, whose `manifest.sig` verifies; otherwise the bundle is
+   refused (`1`), so an injected unknown field cannot turn a tamper into
+   "cannot verify".
 4. **Row hashes and chain continuity.** Every unredacted row's `entry_hash` is
    recomputed under its `hash_v`; redacted hash-only stubs are checked for
    stripped fields, `hash_v` rules, and chain linkage, with per-row coverage
@@ -947,11 +951,24 @@ a message trailer, on a line of its own:
 UA-Evidence-Checkpoint: <64-hex checkpoint digest>
 ```
 
-It binds the checkpoint, not the manifest: `manifest.json` records the anchor,
-so a commit naming the manifest digest would be circular. The checkpoint
-signature covers the ledger head, and `manifest.sig` covers the manifest,
-which carries the anchor; together they tie the anchor to the whole bundle.
-Exactly one trailer line is accepted. The order of work is: `ua evidence
+**The trailer binds the checkpoint digest and nothing else: not the manifest,
+not the manifest body with the anchor field left out, not any other bundle
+file.** That is not circular because the checkpoint digest is fixed when the
+checkpoint is written, before any export, and does not depend on the manifest,
+which records the anchor and is written afterwards. So what the anchor dates
+is the checkpoint: the ledger head a `hub` checkpoint signs, or the window,
+running hash and count an `org` checkpoint signs. The other bundle files
+(receipts, the artifact index, `withheld.json`) are tied to that checkpoint by
+the manifest and `manifest.sig`, under the **checkpoint** key, not by the
+anchor. The anchor adds no time claim about them beyond what their binding to
+the checkpoint already gives.
+
+The line counts only in the commit message's **trailer block**, its final
+paragraph, where `git interpret-trailers` reads trailers. It must appear
+there exactly once, with a 64-character lowercase hex digest, and nowhere
+else in the message: a quoted or pasted line in the body (a squash-merge body,
+a revert) never binds a checkpoint, and its presence anywhere else refuses
+the anchor. The order of work is: `ua evidence
 checkpoint`, offline `sign --checkpoint-file`, `attach`, then the operator makes
 the signed anchor commit in the organization's repository and pushes it, then
 `ua evidence export`, then offline `sign --bundle`.
@@ -962,8 +979,22 @@ keys. The verifier checks the SSHSIG itself (namespace `git`, hash `sha512` or
 `sha256`) over the commit object without its `gpgsig` header, which is what git
 signs; it needs neither git nor `ssh-keygen`. A PGP or X.509 signature, another
 key type, or another SSHSIG version is `2` (`unsupported_anchor_signature`),
-never a pass. Only SHA-1 repositories are supported: a SHA-256 object format,
+never a pass. Verification is strict (`verify_strict`): a small-order key or
+a non-canonical `S` is refused. The SSHSIG `reserved` field must be empty, as
+OpenSSH requires, and the armor must be the canonical wrapping `ssh-keygen`
+writes (base64 at 70 columns, no trailing whitespace), so neither the
+verifier's answer nor the commit id can be varied without the key. The commit
+must carry exactly one `gpgsig` header; any other `gpgsig*` header but
+`gpgsig-sha256` is refused, and the committer time must be unsigned digits, as
+git writes it. Only SHA-1 repositories are supported: a SHA-256 object format,
 or a `gpgsig-sha256` header, is `2` (`unsupported_anchor_object_format`).
+The exporter **refuses** a SHA-256 repository rather than recording its
+anchor, because this verifier re-derives the commit id from `anchor/commit`
+with SHA-1. A recorded SHA-256 anchor could not be checked by any current
+verifier, and would sit in the bundle looking like evidence. The commit id
+only locates the commit in the repository. The signature covers the commit
+bytes themselves, so a SHA-1 id collision does not let anyone substitute a
+differently signed commit.
 
 **What the bundle carries.** `anchor/commit` holds the raw commit object
 (`git cat-file commit <id>`), listed and hashed in the manifest like any other
@@ -985,10 +1016,16 @@ identity for anchor commits.
 
 **Export.** `ua evidence export --git-anchor-repo <dir> --git-anchor-ref <ref>`
 resolves the ref read-only (`git rev-parse`, `git cat-file`) and refuses a
-SHA-256 repository. Before writing anything, it runs every anchor check that
+SHA-256 repository. It runs git with `GIT_DIR`, `GIT_WORK_TREE`,
+`GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_INDEX_FILE`
+and `GIT_NAMESPACE` removed from its environment, so a hook or wrapper cannot
+point it at another repository. Before writing the bundle, it runs every
+anchor check that
 needs no pinned key, and refuses a commit that fails any of them. Those checks
 are the object format, the commit id, a strict parse, the backstop, a signature
 that verifies under the key it embeds, and the trailer naming this checkpoint.
+(The checkpoint's export snapshot is frozen first, as for any export, so a
+refused anchor still leaves the snapshot; no bundle file is written.)
 `sign --bundle` accepts an anchored bundle whose git key is not yet pinned
 (`anchor_key_not_pinned` is an authorship-only stop, like `unanchored`), and
 shows the anchor before signing.
@@ -1000,26 +1037,32 @@ which pins the **checkpoint** signing key (the older name). The checks:
 
 | Condition | Result |
 | --- | --- |
-| no `manifest.anchor` | `anchor: not-applicable` ("no external anchor": integrity and authorship as the class allows, not existence before any time); exit unchanged |
-| `anchor.class` not `git_commit_ssh` | `2`, `unknown_anchor_class` (checked before any file rule) |
+| no `manifest.anchor` | `anchor: not-applicable` ("no external anchor"): never a pass of the anchor claim; the exit code is whatever the other checks give |
+| `anchor.class` not `git_commit_ssh` | `2`, `unknown_anchor_class` (checked before any file rule, after the manifest digest and, with the checkpoint key pinned, `manifest.sig`; a failure there is `1`) |
 | object format not `sha1`; PGP/X.509 signature; non-Ed25519 key | `2`, `unsupported_anchor_object_format` / `unsupported_anchor_signature` |
 | `anchor/commit` does not hash to `anchor.commit` | `1`, `anchor_commit_mismatch` |
-| malformed commit | `1`, `invalid_anchor_commit` |
+| malformed commit (including two `gpgsig` headers, an unknown `gpgsig*` header, a signed or negative committer time) | `1`, `invalid_anchor_commit` |
 | no signature | `1`, `anchor_unsigned` |
-| signature does not verify, or another namespace | `1`, `anchor_signature_invalid` |
-| no trailer, two trailers, or another checkpoint's digest | `1`, `anchor_not_bound` |
-| no git anchor key pinned | `2`, `anchor_key_not_pinned`; `anchor: unverified` |
+| signature does not verify (including a small-order key or a non-canonical `S`), or another namespace | `1`, `anchor_signature_invalid` |
+| non-empty SSHSIG `reserved`, or non-canonical armor | `1`, `invalid_anchor_signature` |
+| no trailer, two trailers, a trailer line outside the final paragraph, a digest that is not 64 lowercase hex, or another checkpoint's digest | `1`, `anchor_not_bound` |
+| anchored, but no git anchor key pinned | `2`, `anchor_key_not_pinned`; `anchor: unverified` (the signature verifies under the key it embeds, which proves nothing about who signed) |
 | signer is not a pinned key | `1`, `anchor_key_mismatch` |
-| all of the above hold | `anchor: verified`, with `anchor_detail` |
+| all of the above hold | `anchor: verified`, with `anchor_detail`. This is the only case that is `verified` |
 
 `anchor_detail` reports the class, commit, ref, `anchored_at` (the committer
 time, RFC 3339 UTC) and the committer's time zone. It also reports the signer's
 `SHA256:` fingerprint (as `ssh-keygen -l` prints it), whether the signer was
 pinned, and `same_key_as_checkpoint`.
 
+The `--hub-bundle` cross-check for an `org` bundle verifies the hub bundle
+with the same trust, git anchor pins included. An anchored hub bundle with no
+`--git-anchor-key` therefore stops at `anchor_key_not_pinned`, and the `org`
+verify cannot use it. That is fail-closed; pin the git anchor key to use it.
+
 **What a verified anchor proves, and what it does not.** It proves that the
-holder of the pinned git key signed a commit naming this checkpoint, and that
-the bundle's bytes are the ones that commit binds. `anchored_at` is **the time
+holder of the pinned git key signed a commit naming this checkpoint's digest,
+and that the checkpoint in this bundle is the one that commit names. `anchored_at` is **the time
 the anchor signer asserted**: the key holder writes the committer line, so it is
 not independent evidence that the bundle existed before that time. Such
 evidence comes only from the commit having been published where third parties
@@ -1027,8 +1070,17 @@ observed it, such as a pushed organization repository whose history others
 hold. That is outside an offline verifier's reach, as is where the recorded
 `ref` points: the ref is reported on the exporter's word. When the pinned git
 key is the checkpoint signing key, the anchor adds nothing beyond authorship.
-The verdict then reports `same_key_as_checkpoint: true` and says so in the
-claim's basis. It is not refused.
+
+**`same_key_as_checkpoint`.** The anchor key is expected to be **a different
+key from the checkpoint signing key**, held separately. With one key, a single
+compromise forges both the checkpoint and its anchor: the attacker signs a
+rewritten checkpoint, then a commit dating it. Reuse is therefore a finding
+for the operator to fix, not a convenience. The verdict reports
+`same_key_as_checkpoint: true`, says in the anchor claim's basis that the
+anchor adds nothing beyond authorship, and adds a `warnings` entry. It does
+not refuse, so a later change can make reuse a refusal without breaking the
+bundles that exist. The field is absent when the verifier pinned no checkpoint
+key to compare with.
 
 **Older verifiers.** `BundleManifest` is `deny_unknown_fields`, so a verifier
 built before S6 refuses an anchored bundle on parse (`invalid_manifest`, exit

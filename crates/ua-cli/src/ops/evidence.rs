@@ -1084,7 +1084,15 @@ fn read_git_anchor(repo: &Path, rev: &str) -> anyhow::Result<ExportAnchor> {
         anyhow::bail!("--git-anchor-ref must be a ref or commit, not {rev:?}");
     }
     let git = |args: &[&str]| -> anyhow::Result<Vec<u8>> {
+        // `-C <repo>` alone does not win over these: a hook or wrapper that
+        // set them would point git at another repository or object store.
         let out = std::process::Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_NAMESPACE")
             .arg("-C")
             .arg(repo)
             .args(args)

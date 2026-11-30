@@ -51,6 +51,8 @@ const SSHSIG_MAGIC: &[u8] = b"SSHSIG";
 const SSH_ED25519: &str = "ssh-ed25519";
 const SSH_SIG_BEGIN: &str = "-----BEGIN SSH SIGNATURE-----";
 const SSH_SIG_END: &str = "-----END SSH SIGNATURE-----";
+/// ssh-keygen wraps SSHSIG armor at 70 columns.
+const SSHSIG_LINE_LEN: usize = 70;
 
 /// `manifest.anchor` for class [`ANCHOR_CLASS_GIT_COMMIT_SSH`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +231,11 @@ pub fn parse_commit(bytes: &[u8]) -> Result<ParsedCommit, AnchorFailure> {
                     "anchor commit carries a gpgsig-sha256 header (a SHA-256 object-format signature)",
                 ));
             }
+            // git drops every gpgsig* header from the signed payload; one this
+            // verifier does not know is refused rather than signed over.
+            other if other.starts_with("gpgsig") => {
+                return Err(bad("anchor commit carries an unknown gpgsig* header"));
+            }
             _ => {}
         }
     }
@@ -236,10 +243,12 @@ pub fn parse_commit(bytes: &[u8]) -> Result<ParsedCommit, AnchorFailure> {
     // `Name <email> <epoch> <+hhmm>`: the time follows the last `>`.
     let after = committer.rsplit_once('>').map(|(_, t)| t.trim()).unwrap_or("");
     let mut parts = after.split(' ');
+    // Unsigned ASCII digits, as git writes them: no `+`, no negative time.
     let epoch = parts
         .next()
+        .filter(|e| !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|e| e.parse::<i64>().ok())
-        .ok_or_else(|| bad("anchor commit committer line has no Unix time"))?;
+        .ok_or_else(|| bad("anchor commit committer line has no unsigned Unix time"))?;
     let tz = parts.next().unwrap_or("");
     let tz_ok = tz.len() == 5
         && (tz.starts_with('+') || tz.starts_with('-'))
@@ -267,21 +276,54 @@ pub fn parse_commit(bytes: &[u8]) -> Result<ParsedCommit, AnchorFailure> {
 }
 
 /// The checkpoint digest named by the message's `UA-Evidence-Checkpoint`
-/// trailer. Exactly one such line is accepted.
+/// trailer. The line counts only in the trailer block (the message's final
+/// paragraph), so a quoted or pasted line in the body never binds a
+/// checkpoint; it must appear there exactly once, nowhere else, with a
+/// 64-character lowercase hex digest.
 pub fn trailer_digest(message: &str) -> Result<String, AnchorFailure> {
     let prefix = format!("{ANCHOR_TRAILER}:");
-    let found: Vec<&str> = message.lines().filter_map(|l| l.strip_prefix(prefix.as_str())).collect();
-    match found.as_slice() {
-        [one] => Ok(one.trim().to_ascii_lowercase()),
-        [] => Err(refuse(
-            "anchor_not_bound",
-            format!("anchor commit message has no {ANCHOR_TRAILER}: trailer naming a checkpoint digest"),
-        )),
-        _ => Err(refuse(
-            "anchor_not_bound",
-            format!("anchor commit message has more than one {ANCHOR_TRAILER}: line"),
-        )),
+    let lines: Vec<&str> = message.split('\n').collect();
+    let mut end = lines.len();
+    while end > 0 && lines[end - 1].trim().is_empty() {
+        end -= 1;
     }
+    let mut start = end;
+    while start > 0 && !lines[start - 1].trim().is_empty() {
+        start -= 1;
+    }
+    let is_trailer = |l: &str| l.starts_with(prefix.as_str());
+    let in_block: Vec<&str> = lines[start..end].iter().copied().filter(|l| is_trailer(l)).collect();
+    if lines.iter().filter(|l| is_trailer(l)).count() != in_block.len() {
+        return Err(refuse(
+            "anchor_not_bound",
+            format!(
+                "anchor commit message has a {ANCHOR_TRAILER}: line outside its trailer block (the final \
+                 paragraph)"
+            ),
+        ));
+    }
+    let value = match in_block.as_slice() {
+        [one] => one[prefix.len()..].trim_matches(' '),
+        [] => {
+            return Err(refuse(
+                "anchor_not_bound",
+                format!("anchor commit message has no {ANCHOR_TRAILER}: trailer naming a checkpoint digest"),
+            ));
+        }
+        _ => {
+            return Err(refuse(
+                "anchor_not_bound",
+                format!("anchor commit message has more than one {ANCHOR_TRAILER}: line"),
+            ));
+        }
+    };
+    if !is_hex_id(value, 64) {
+        return Err(refuse(
+            "anchor_not_bound",
+            format!("{ANCHOR_TRAILER}: is not a 64-character lowercase hex digest"),
+        ));
+    }
+    Ok(value.to_string())
 }
 
 /// An SSHSIG signature (`ssh-keygen -Y sign`, PROTOCOL.sshsig).
@@ -367,7 +409,10 @@ pub fn parse_ssh_ed25519_public_key(line: &str) -> Result<[u8; 32], String> {
 /// Parse the armored `gpgsig` value. A PGP or X.509 signature is
 /// `unsupported_anchor_signature` (exit 2): this verifier checks SSH only.
 pub fn parse_sshsig_armor(armor: &str) -> Result<SshSig, AnchorFailure> {
-    let lines: Vec<&str> = armor.lines().map(str::trim_end).collect();
+    // Exact lines: no trimming, so the armor (and with it the commit id)
+    // cannot be varied without the key (checked against the canonical
+    // wrapping below).
+    let lines: Vec<&str> = armor.split('\n').collect();
     let first = lines.first().copied().unwrap_or("");
     if first != SSH_SIG_BEGIN {
         if first.starts_with("-----BEGIN PGP SIGNATURE") || first.starts_with("-----BEGIN SIGNED MESSAGE") {
@@ -390,6 +435,16 @@ pub fn parse_sshsig_armor(armor: &str) -> Result<SshSig, AnchorFailure> {
     let blob = STANDARD.decode(body.as_bytes()).map_err(|e| {
         refuse("invalid_anchor_signature", format!("anchor SSH signature is not base64: {e}"))
     })?;
+    let reencoded = STANDARD.encode(&blob);
+    let canonical: Vec<&str> =
+        reencoded.as_bytes().chunks(SSHSIG_LINE_LEN).map(|c| std::str::from_utf8(c).unwrap_or("")).collect();
+    if canonical != lines[1..lines.len() - 1] {
+        return Err(refuse(
+            "invalid_anchor_signature",
+            "anchor SSH signature armor is not in canonical form (base64 wrapped at 70 columns, as ssh-keygen \
+             writes it)",
+        ));
+    }
 
     let trunc = || refuse("invalid_anchor_signature", "truncated SSHSIG blob");
     let mut r = Reader { buf: &blob };
@@ -404,6 +459,11 @@ pub fn parse_sshsig_armor(armor: &str) -> Result<SshSig, AnchorFailure> {
     let namespace = String::from_utf8(r.string().ok_or_else(trunc)?.to_vec())
         .map_err(|_| refuse("invalid_anchor_signature", "SSHSIG namespace is not UTF-8"))?;
     let reserved = r.string().ok_or_else(trunc)?.to_vec();
+    // OpenSSH verifies over an empty reserved field whatever the blob holds;
+    // a non-empty one would make this verifier disagree with ssh-keygen.
+    if !reserved.is_empty() {
+        return Err(refuse("invalid_anchor_signature", "SSHSIG reserved field is not empty"));
+    }
     let hash_alg = String::from_utf8(r.string().ok_or_else(trunc)?.to_vec())
         .map_err(|_| refuse("invalid_anchor_signature", "SSHSIG hash algorithm is not UTF-8"))?;
     let sig_blob = r.string().ok_or_else(trunc)?;
@@ -595,20 +655,40 @@ mod tests {
         out
     }
 
-    fn sshsig(sk: &SigningKey, namespace: &str, msg: &[u8]) -> String {
-        let data = sshsig_signed_data(namespace, b"", "sha512", msg).unwrap();
-        let sig = sk.sign(&data).to_bytes();
+    /// An armored SSHSIG from raw parts, so tests can build signatures no
+    /// honest signer makes.
+    fn sshsig_raw(public_key: &[u8; 32], sig: &[u8; 64], namespace: &str, reserved: &[u8]) -> String {
         let mut sig_blob = Vec::new();
         ssh_string(&mut sig_blob, SSH_ED25519.as_bytes());
-        ssh_string(&mut sig_blob, &sig);
+        ssh_string(&mut sig_blob, sig);
         let mut blob = SSHSIG_MAGIC.to_vec();
         blob.extend_from_slice(&1u32.to_be_bytes());
-        ssh_string(&mut blob, &ssh_ed25519_public_blob(&sk.verifying_key().to_bytes()));
+        ssh_string(&mut blob, &ssh_ed25519_public_blob(public_key));
         ssh_string(&mut blob, namespace.as_bytes());
-        ssh_string(&mut blob, b"");
+        ssh_string(&mut blob, reserved);
         ssh_string(&mut blob, b"sha512");
         ssh_string(&mut blob, &sig_blob);
         armor(&blob)
+    }
+
+    fn sshsig(sk: &SigningKey, namespace: &str, msg: &[u8]) -> String {
+        let data = sshsig_signed_data(namespace, b"", "sha512", msg).unwrap();
+        let sig = sk.sign(&data).to_bytes();
+        sshsig_raw(&sk.verifying_key().to_bytes(), &sig, namespace, b"")
+    }
+
+    /// `head` + a gpgsig header holding `armor` + the message, as git lays it out.
+    fn with_gpgsig(payload: &str, armor: &str) -> Vec<u8> {
+        let (head, msg) = payload.split_once("\n\n").unwrap();
+        format!("{head}\ngpgsig {}\n\n{msg}", armor.replace('\n', "\n ")).into_bytes()
+    }
+
+    fn anchor_payload(digest: &str) -> String {
+        format!(
+            "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor Evidence <evidence@example.invalid> \
+             1764504000 +0000\ncommitter Evidence <evidence@example.invalid> 1764504000 +0000\n\nAnchor\n\n\
+             {ANCHOR_TRAILER}: {digest}\n"
+        )
     }
 
     fn signed_commit(sk: &SigningKey, digest: &str) -> Vec<u8> {
@@ -725,5 +805,138 @@ mod tests {
         assert_eq!(parse_ssh_ed25519_public_key(&line).unwrap(), pk);
         assert!(parse_ssh_ed25519_public_key("ssh-rsa AAAA").is_err());
         assert!(ssh_fingerprint(&pk).starts_with("SHA256:"));
+    }
+
+    /// S1(a): the identity key with R = identity and S = 0 satisfies the
+    /// non-strict Ed25519 equation for every message. `verify_strict`
+    /// refuses it; a "simplification" to `verify` would accept a forgery
+    /// for any commit before the pinned-key comparison.
+    #[test]
+    fn an_identity_key_signature_is_refused_for_any_commit() {
+        let mut identity = [0u8; 32];
+        identity[0] = 1;
+        let mut sig = [0u8; 64];
+        sig[0] = 1; // R = identity, S = 0
+        let armor = sshsig_raw(&identity, &sig, "git", b"");
+        let parsed = parse_sshsig_armor(&armor).unwrap();
+        for msg in [&b"any commit"[..], b"another commit"] {
+            let err = verify_sshsig(&parsed, msg).unwrap_err();
+            assert_eq!(err.reason(), "anchor_signature_invalid", "{err:?}");
+        }
+        let digest = "a".repeat(64);
+        let commit = with_gpgsig(&anchor_payload(&digest), &armor);
+        let err = check_git_anchor(&anchor_for(&commit), &commit, &digest).unwrap_err();
+        assert_eq!(err.reason(), "anchor_signature_invalid", "{err:?}");
+    }
+
+    /// S1(a): a non-canonical S (S + l) of an honest signature is refused.
+    #[test]
+    fn a_non_canonical_s_is_refused() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let msg = b"tree x\n";
+        let data = sshsig_signed_data("git", b"", "sha512", msg).unwrap();
+        let mut sig = sk.sign(&data).to_bytes();
+        // l = 2^252 + 27742317777372353535851937790883648493, little-endian.
+        const L: [u8; 32] = [
+            0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10,
+        ];
+        let mut carry = 0u16;
+        for i in 0..32 {
+            let v = sig[32 + i] as u16 + L[i] as u16 + carry;
+            sig[32 + i] = v as u8;
+            carry = v >> 8;
+        }
+        assert_eq!(carry, 0);
+        let honest = parse_sshsig_armor(&sshsig(&sk, "git", msg)).unwrap();
+        assert!(verify_sshsig(&honest, msg).is_ok());
+        let parsed =
+            parse_sshsig_armor(&sshsig_raw(&sk.verifying_key().to_bytes(), &sig, "git", b"")).unwrap();
+        assert_eq!(verify_sshsig(&parsed, msg).unwrap_err().reason(), "anchor_signature_invalid");
+    }
+
+    /// S1(b): two gpgsig headers are refused, never one picked.
+    #[test]
+    fn two_gpgsig_headers_are_refused() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let payload = anchor_payload(&"a".repeat(64));
+        let armor = sshsig(&sk, "git", payload.as_bytes());
+        let once = String::from_utf8(with_gpgsig(&payload, &armor)).unwrap();
+        let (head, msg) = once.split_once("\n\n").unwrap();
+        let twice = format!("{head}\ngpgsig {}\n\n{msg}", armor.replace('\n', "\n "));
+        let err = parse_commit(twice.as_bytes()).unwrap_err();
+        assert_eq!(err, refuse("invalid_anchor_commit", "anchor commit carries more than one gpgsig header"));
+    }
+
+    /// S1(c) and N4: gpgsig-sha256 cannot be verified (exit 2); any other
+    /// gpgsig* header is refused.
+    #[test]
+    fn other_signature_headers_cannot_verify_or_are_refused() {
+        let payload = anchor_payload(&"a".repeat(64));
+        let (head, msg) = payload.split_once("\n\n").unwrap();
+        let sha256 = format!("{head}\ngpgsig-sha256 x\n\n{msg}");
+        let err = parse_commit(sha256.as_bytes()).unwrap_err();
+        assert!(matches!(err, AnchorFailure::CannotVerify("unsupported_anchor_object_format", _)), "{err:?}");
+        let other = format!("{head}\ngpgsig-v2 x\n\n{msg}");
+        assert_eq!(parse_commit(other.as_bytes()).unwrap_err().reason(), "invalid_anchor_commit");
+    }
+
+    /// S3: the trailer counts only in the final paragraph, once, as 64
+    /// lowercase hex.
+    #[test]
+    fn the_trailer_counts_only_in_the_trailer_block() {
+        let d = "a".repeat(64);
+        assert_eq!(trailer_digest(&format!("Subject\n\n{ANCHOR_TRAILER}: {d}\n")).unwrap(), d);
+        assert_eq!(
+            trailer_digest(&format!("Subject\n\nBody\n\nOther: x\n{ANCHOR_TRAILER}: {d}\n\n")).unwrap(),
+            d
+        );
+        for bad in [
+            format!("Subject\n\n{ANCHOR_TRAILER}: {d}\n\nlater paragraph\n"),
+            format!("Subject\n\nquoted {ANCHOR_TRAILER}: {d}\n"),
+            format!("Subject\n\n{ANCHOR_TRAILER}: {d}\n\n{ANCHOR_TRAILER}: {d}\n"),
+            format!("Subject\n\n{ANCHOR_TRAILER}: {}\n", d.to_ascii_uppercase()),
+            format!("Subject\n\n{ANCHOR_TRAILER}: {d}\r\n"),
+        ] {
+            assert_eq!(trailer_digest(&bad).unwrap_err().reason(), "anchor_not_bound", "{bad:?}");
+        }
+    }
+
+    /// N1: a non-empty SSHSIG reserved field is refused, as ssh-keygen would.
+    #[test]
+    fn a_non_empty_reserved_field_is_refused() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let msg = b"tree x\n";
+        let data = sshsig_signed_data("git", b"junk", "sha512", msg).unwrap();
+        let sig = sk.sign(&data).to_bytes();
+        let err = parse_sshsig_armor(&sshsig_raw(&sk.verifying_key().to_bytes(), &sig, "git", b"junk"))
+            .unwrap_err();
+        assert_eq!(err, refuse("invalid_anchor_signature", "SSHSIG reserved field is not empty"));
+    }
+
+    /// N2: armor that is not ssh-keygen's canonical wrapping is refused, so
+    /// the commit id cannot be varied without the key.
+    #[test]
+    fn non_canonical_armor_is_refused() {
+        let sk = SigningKey::from_bytes(&[7; 32]);
+        let armor = sshsig(&sk, "git", b"tree x\n");
+        assert!(parse_sshsig_armor(&armor).is_ok());
+        let mut lines: Vec<String> = armor.split('\n').map(String::from).collect();
+        lines[1].push(' ');
+        assert_eq!(parse_sshsig_armor(&lines.join("\n")).unwrap_err().reason(), "invalid_anchor_signature");
+        let rewrapped = armor.replacen('\n', "", 2).replacen(SSH_SIG_BEGIN, &format!("{SSH_SIG_BEGIN}\n"), 1);
+        assert_eq!(parse_sshsig_armor(&rewrapped).unwrap_err().reason(), "invalid_anchor_signature");
+    }
+
+    /// N3: the committer time is unsigned ASCII digits.
+    #[test]
+    fn a_signed_or_negative_committer_time_is_refused() {
+        for t in ["+1764504000", "-1", ""] {
+            let c = format!(
+                "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A <a@example.invalid> 1 +0000\n\
+                 committer A <a@example.invalid> {t} +0000\n\nm\n"
+            );
+            assert_eq!(parse_commit(c.as_bytes()).unwrap_err().reason(), "invalid_anchor_commit", "{t:?}");
+        }
     }
 }
