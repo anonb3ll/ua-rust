@@ -795,6 +795,10 @@ fn check_target(src: &Connection, db: &Db, report: &Report, opts: &Options) -> a
             }
             Kind::TaskDependencies => check_task_dependencies_overlap(src, db, map, rep.last_key)?,
             Kind::GoalLinks => check_goal_links_overlap(src, db, map, rep.last_key)?,
+            Kind::Agents | Kind::Nodes => {
+                check_key_overlap(src, db, map, rep.last_key)?;
+                check_name_case_overlap(src, db, map, rep.last_key)?;
+            }
             _ => check_key_overlap(src, db, map, rep.last_key)?,
         }
     }
@@ -980,6 +984,112 @@ fn check_goal_links_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64
         );
     }
     Ok(())
+}
+
+/// The org-local name column of a principal table (slice I4): agent labels
+/// and node names are unique within an organization ignoring letter case.
+fn principal_name_col(kind: Kind) -> Option<&'static str> {
+    match kind {
+        Kind::Agents => Some("label"),
+        Kind::Nodes => Some("node"),
+        _ => None,
+    }
+}
+
+/// Refuse, before anything is written, when a source agent or node still to
+/// be copied has a name the target already holds in the default organization,
+/// in any letter case (slice I4). The message names the side that holds the
+/// clash: the target, or the source when the target's row is this importer's
+/// own copy of an earlier source row.
+fn check_name_case_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> anyhow::Result<()> {
+    let Some(name_col) = principal_name_col(map.kind) else {
+        return Ok(());
+    };
+    let plan = plan_table(src, db, map)?;
+    let sel = format!(
+        "SELECT rowid, {} FROM {} WHERE rowid > ?1 ORDER BY rowid",
+        select_list(&plan.cols),
+        q(map.source)
+    );
+    let probe_sql = format!(
+        "SELECT rowid, {n} FROM {t} WHERE org_id = ?1 AND {n} = ?2 COLLATE NOCASE ORDER BY rowid LIMIT 1",
+        n = q(name_col),
+        t = q(map.target)
+    );
+    let mut stmt = src.prepare(&sel)?;
+    let mut rows = stmt.query([last])?;
+    // (source rowid, source name, target rowid, target name)
+    let mut clash: Option<(i64, String, i64, SqlValue)> = None;
+    db.read(|c| {
+        let mut probe = c.prepare(&probe_sql)?;
+        while let Some(r) = rows.next()? {
+            let rowid: i64 = r.get(0)?;
+            let vals = row_values(r, 1, plan.cols.len())?;
+            if filter(map.kind, &plan.cols, &vals).is_some() {
+                continue;
+            }
+            // A name that is not text cannot be compared here; the
+            // unique index still refuses it at insert.
+            let Some(name) = as_text(col_value(&plan.cols, &vals, name_col)) else {
+                continue;
+            };
+            if let Some((t_rowid, t_name)) = probe
+                .query_row((ua_core::DEFAULT_ORG, name), |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, SqlValue>(1)?))
+                })
+                .optional()?
+            {
+                clash = Some((rowid, name.to_string(), t_rowid, t_name));
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    let Some((s_rowid, s_name, t_rowid, t_name)) = clash else {
+        return Ok(());
+    };
+    let t_text = as_text(Some(&t_name)).map(str::to_string);
+    let shown = t_text.as_deref().map_or_else(|| format!("{t_name:?}"), |t| format!("{t:?}"));
+    let how = if t_text.as_deref() == Some(s_name.as_str()) {
+        "the same name".to_string()
+    } else {
+        "a name that differs from it only in letter case".to_string()
+    };
+    // Rows at or below the resume key are this importer's own: when the
+    // source copied the target's spelling earlier, the source holds both.
+    let own: Option<i64> = match t_text.as_deref() {
+        Some(t) => src
+            .query_row(
+                &format!(
+                    "SELECT rowid FROM {} WHERE rowid <= ?1 AND {} = ?2 ORDER BY rowid LIMIT 1",
+                    q(map.source),
+                    q(name_col)
+                ),
+                (last, t),
+                |r| r.get(0),
+            )
+            .optional()?,
+        None => None,
+    };
+    let msg = match own {
+        Some(earlier) => format!(
+            "{table} row with source rowid {s_rowid} ({s_name:?}) cannot be imported: target rowid {t_rowid} \
+             holds {shown}, which this importer copied from source rowid {earlier}, so the source holds both \
+             spellings and names are case-insensitive within an organization (the target is not the cause). \
+             Run `ua org identity-preflight --db <source> --names` to list the case-variant pairs, rename or \
+             remove one row of each pair in the source hub, then import into a fresh database (nothing was written)",
+            table = map.target
+        ),
+        None => format!(
+            "{table} row with source rowid {s_rowid} ({s_name:?}) cannot be imported: the target already holds \
+             {table} rowid {t_rowid} named {shown}, {how}, in the default organization, and names are \
+             case-insensitive within an organization (the target holds the clash, not the source). Import into \
+             a fresh database, or rename or remove target rowid {t_rowid} first (nothing was written)",
+            table = map.target
+        ),
+    };
+    // The same code as the copy's own refusal of an org-local name clash.
+    Err(UaError::conflict_code("name_taken", msg).into())
 }
 
 /// Refuse when a source row still to be copied has the key of a row already in
@@ -1344,11 +1454,29 @@ fn copy_table(
                         if text.contains("agents.org_id, agents.label")
                             || text.contains("nodes.org_id, nodes.node")
                         {
+                            // The target was checked before the copy, so the
+                            // other row is an earlier source row: name it.
+                            let earlier = principal_name_col(map.kind)
+                                .and_then(|n| Some((n, as_text(col_value(&plan.cols, &vals, n))?)))
+                                .and_then(|(n, name)| {
+                                    src.query_row(
+                                        &format!(
+                                            "SELECT rowid FROM {} WHERE rowid < ?1 AND {} = ?2 COLLATE NOCASE \
+                                             ORDER BY rowid LIMIT 1",
+                                            q(map.source),
+                                            q(n)
+                                        ),
+                                        (rowid, name),
+                                        |r| r.get::<_, i64>(0),
+                                    )
+                                    .ok()
+                                })
+                                .map_or_else(|| "an earlier row".to_string(), |r| format!("source rowid {r}"));
                             return UaError::conflict_code(
                                 "name_taken",
                                 format!(
                                     "{} row with source rowid {rowid} could not be stored: the source holds \
-                                     an earlier row whose name differs from it only in letter case, and \
+                                     {earlier}, whose name differs from it only in letter case, and \
                                      names are case-insensitive within an organization (the target is not \
                                      the cause). Run `ua org identity-preflight --db <source> --names` to \
                                      list the case-variant pairs, rename or remove one row of each pair in \
