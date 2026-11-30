@@ -12,13 +12,26 @@
 //!   statement. This is the dual-write: every insert path (every tool, the
 //!   CLI, the server, the importer) writes the id without a new label lookup
 //!   of its own, as I4's timeline triggers do for `principal_names`.
-//! - `<table>_<id>_follow` (`AFTER UPDATE OF <label>`): when a writer changes
-//!   the label (a wake row moving to another node) and leaves the id alone,
-//!   the id follows the new label.
+//! - `<table>_<id>_follow` (`AFTER UPDATE OF <label>`, and of `family_id`
+//!   for a code or token): when a writer changes the label (a wake row
+//!   moving to another node) or moves a code or token to another grant, and
+//!   leaves the id alone, the id follows.
 //! - `<table>_<id>_org_parent` and `<table>_<id>_org_parent_update`
-//!   (`BEFORE INSERT` / `BEFORE UPDATE OF <id>`): an id must name a live
-//!   principal of the row's own organization. The refusal reads the same
-//!   for another organization's principal and for none at all.
+//!   (`BEFORE INSERT` / `BEFORE UPDATE OF` the id and of whatever names the
+//!   row's organization: `org_id`, or `family_id` for a code or token): a
+//!   set id must be the one its label resolves to in the row's organization.
+//!   That refuses another organization's id, an id nothing holds and a
+//!   same-organization id that disagrees with the label, with one message
+//!   that names none of them.
+//! - For a code or token, `oauth_grants_<table>_<id>_rehome` and
+//!   `_rehome_update` on the grant: a grant written over an existing one
+//!   (`INSERT OR REPLACE`, or a delete and a new insert) or re-keyed must not
+//!   leave its bound rows naming an agent outside its organization.
+//!
+//! The builder refuses a table whose `org_id` is not immutable (no
+//! `<table>_org_immutable`) and a `WITHOUT ROWID` table: the check trusts
+//! the column that carries the organization, and the triggers address their
+//! row by rowid.
 //!
 //! Resolution is the design's (§2, *Resolution*): an exact case-insensitive
 //! match on I4's org-local name index, inside one organization only, never
@@ -176,34 +189,44 @@ fn resolve(r: &Ref) -> String {
     }
 }
 
-/// The condition under which a row's id is refused: set, and naming no live
-/// principal of the row's organization.
-fn orphan(r: &Ref) -> String {
-    let id = &r.id;
+/// The condition under which a row's id is refused: set, and not the id its
+/// label resolves to in the row's organization (for codes and tokens, the
+/// grant's). Agreement with the label is stricter than "some principal of
+/// this organization": it refuses another organization's id, an id nothing
+/// holds, and a same-organization id that disagrees with the label (once I7a
+/// binds by id, such a row would act as one principal while every label read
+/// says another). Every legitimate id writer agrees by construction: the
+/// fill and follow triggers, and I6, which resolves by label.
+fn mismatch(r: &Ref) -> String {
+    let (id, label) = (&r.id, &r.label);
     match r.resolver {
-        Resolver::Agent => format!(
-            "NEW.{id} IS NOT NULL AND NOT EXISTS \
-             (SELECT 1 FROM agents p WHERE p.agent_id = NEW.{id} AND p.org_id = NEW.org_id)"
-        ),
-        Resolver::Node => format!(
-            "NEW.{id} IS NOT NULL AND NOT EXISTS \
-             (SELECT 1 FROM nodes p WHERE p.node_id = NEW.{id} AND p.org_id = NEW.org_id)"
-        ),
-        Resolver::GrantAgent => format!(
-            "NEW.{id} IS NOT NULL AND NOT EXISTS (SELECT 1 FROM oauth_grants g JOIN agents p \
-             ON p.org_id = g.org_id AND p.agent_id = NEW.{id} WHERE g.family_id = NEW.family_id)"
-        ),
+        Resolver::Agent | Resolver::Node | Resolver::GrantAgent => {
+            format!("NEW.{id} IS NOT NULL AND NEW.{id} IS NOT {}", resolve(r))
+        }
         // A kind without an id, or an id without a kind, is refused too. A
         // `user` id names nothing until people exist (M1 replaces this
         // trigger with one that reads `org_memberships`).
-        Resolver::Principal => "(NEW.principal_kind IS NULL) IS NOT (NEW.principal_id IS NULL) \
+        Resolver::Principal => format!(
+            "(NEW.principal_kind IS NULL) IS NOT (NEW.principal_id IS NULL) \
              OR (NEW.principal_id IS NOT NULL AND NOT ( \
-                 (NEW.principal_kind = 'agent' AND EXISTS \
-                     (SELECT 1 FROM agents p WHERE p.agent_id = NEW.principal_id AND p.org_id = NEW.org_id)) \
-              OR (NEW.principal_kind = 'node' AND EXISTS \
-                     (SELECT 1 FROM nodes p WHERE p.node_id = NEW.principal_id AND p.org_id = NEW.org_id))))"
-            .to_string(),
+                 (NEW.principal_kind = 'agent' AND NEW.principal_id IS (SELECT p.agent_id FROM agents p \
+                     WHERE p.org_id = NEW.org_id AND p.label = NEW.{label} COLLATE NOCASE)) \
+              OR (NEW.principal_kind = 'node' AND NEW.principal_id IS (SELECT p.node_id FROM nodes p \
+                     WHERE p.org_id = NEW.org_id AND p.node = NEW.{label} COLLATE NOCASE))))"
+        ),
     }
+}
+
+fn without_rowid(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT wr FROM pragma_table_list WHERE name = ?1", [table], |r| r.get::<_, i64>(0))
+        .optional()
+        .map(|o| o == Some(1))
+}
+
+fn trigger_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1", [name], |_| Ok(true))
+        .optional()
+        .map(|o| o.unwrap_or(false))
 }
 
 /// The DDL for one reference on this database.
@@ -215,6 +238,10 @@ fn ref_sql(conn: &Connection, r: &Ref) -> anyhow::Result<Vec<String>> {
     if !has_column(conn, table, label)? {
         bail!("{table} has no column {label}");
     }
+    // The fill and follow triggers address their row by rowid.
+    if without_rowid(conn, table)? {
+        bail!("{table} is a WITHOUT ROWID table; a reference id needs a rowid");
+    }
     let by_grant = *resolver == Resolver::GrantAgent;
     if by_grant {
         if !has_column(conn, table, "family_id")? {
@@ -225,6 +252,10 @@ fn ref_sql(conn: &Connection, r: &Ref) -> anyhow::Result<Vec<String>> {
         }
     } else if !has_column(conn, table, "org_id")? {
         bail!("{table} has no org_id; apply its organization part first");
+    } else if !trigger_exists(conn, &format!("{table}_org_immutable"))? {
+        // The id is checked against the row's organization, so that column
+        // must not move under it (it is also watched below).
+        bail!("{table}.org_id is not immutable; apply its organization part first");
     }
 
     let mut out = Vec::new();
@@ -260,9 +291,19 @@ fn ref_sql(conn: &Connection, r: &Ref) -> anyhow::Result<Vec<String>> {
          WHEN {unset} AND NEW.{label} IS NOT NULL \
          BEGIN UPDATE {table} SET {set} WHERE rowid = NEW.rowid; END;"
     ));
+    // A code or token also follows its grant: moving it to another grant
+    // resolves its subject again there.
+    let (follows, moved) = if by_grant {
+        (
+            format!("{label}, family_id"),
+            format!("(NEW.{label} IS NOT OLD.{label} OR NEW.family_id IS NOT OLD.family_id)"),
+        )
+    } else {
+        (label.clone(), format!("NEW.{label} IS NOT OLD.{label}"))
+    };
     out.push(format!(
-        "CREATE TRIGGER {table}_{id}_follow AFTER UPDATE OF {label} ON {table} \
-         WHEN NEW.{label} IS NOT OLD.{label} AND {same} \
+        "CREATE TRIGGER {table}_{id}_follow AFTER UPDATE OF {follows} ON {table} \
+         WHEN {moved} AND {same} \
          BEGIN UPDATE {table} SET {set} WHERE rowid = NEW.rowid; END;"
     ));
 
@@ -271,16 +312,48 @@ fn ref_sql(conn: &Connection, r: &Ref) -> anyhow::Result<Vec<String>> {
         Resolver::Principal => "principal",
         _ => "agent",
     };
-    let refused = orphan(r);
-    let watched = if principal { "principal_kind, principal_id".to_string() } else { id.clone() };
+    let refused = mismatch(r);
+    // Every column the check reads from the row: the id, and whatever names
+    // its organization (the row's `org_id`, or a code's or token's grant).
+    let watched = match resolver {
+        Resolver::Principal => "principal_kind, principal_id, org_id".to_string(),
+        Resolver::GrantAgent => format!("{id}, family_id"),
+        _ => format!("{id}, org_id"),
+    };
+    let message = format!("{table}.{id} is not the {what} its {label} names in this organization");
     out.push(format!(
         "CREATE TRIGGER {table}_{id}_org_parent BEFORE INSERT ON {table} WHEN {refused} \
-         BEGIN SELECT RAISE(ABORT, '{table}.{id} names no {what} of this organization'); END;"
+         BEGIN SELECT RAISE(ABORT, '{message}'); END;"
     ));
     out.push(format!(
         "CREATE TRIGGER {table}_{id}_org_parent_update BEFORE UPDATE OF {watched} ON {table} WHEN {refused} \
-         BEGIN SELECT RAISE(ABORT, '{table}.{id} names no {what} of this organization'); END;"
+         BEGIN SELECT RAISE(ABORT, '{message}'); END;"
     ));
+    if by_grant {
+        // The grant side of the same rule. A grant written over an existing
+        // one (`INSERT OR REPLACE`, or a delete and a new insert of its
+        // `family_id`) must not put its bound codes or tokens in an
+        // organization whose agent their id is not, and a grant's
+        // `family_id` does not change under bound rows. A BEFORE trigger
+        // fires before conflict resolution, so this also refuses REPLACE.
+        let stray = format!(
+            "SELECT 1 FROM {table} t WHERE t.family_id = NEW.family_id AND t.{id} IS NOT NULL \
+             AND t.{id} IS NOT (SELECT p.agent_id FROM agents p WHERE p.org_id = NEW.org_id \
+             AND p.label = t.{label} COLLATE NOCASE)"
+        );
+        let grant_message =
+            format!("oauth_grants: {table} rows of this grant name an agent outside its organization");
+        out.push(format!(
+            "CREATE TRIGGER oauth_grants_{table}_{id}_rehome BEFORE INSERT ON oauth_grants \
+             WHEN EXISTS ({stray}) BEGIN SELECT RAISE(ABORT, '{grant_message}'); END;"
+        ));
+        out.push(format!(
+            "CREATE TRIGGER oauth_grants_{table}_{id}_rehome_update BEFORE UPDATE OF family_id, org_id ON oauth_grants \
+             WHEN (NEW.family_id IS NOT OLD.family_id AND EXISTS \
+                 (SELECT 1 FROM {table} t WHERE t.family_id = OLD.family_id AND t.{id} IS NOT NULL)) \
+             OR EXISTS ({stray}) BEGIN SELECT RAISE(ABORT, '{grant_message}'); END;"
+        ));
+    }
     Ok(out)
 }
 
@@ -336,7 +409,13 @@ mod tests {
              CREATE TABLE wakes (session_id TEXT PRIMARY KEY, org_id TEXT NOT NULL DEFAULT 'default', node TEXT);
              CREATE TABLE profiles (org_id TEXT NOT NULL DEFAULT 'default', identity TEXT NOT NULL,
                                     session_key TEXT NOT NULL, PRIMARY KEY (identity, session_key));
-             CREATE TABLE grants (family_id TEXT PRIMARY KEY, subject TEXT NOT NULL);",
+             CREATE TABLE grants (family_id TEXT PRIMARY KEY, subject TEXT NOT NULL);
+             CREATE TRIGGER tokens_org_immutable BEFORE UPDATE OF org_id ON tokens
+                 BEGIN SELECT RAISE(ABORT, 'immutable'); END;
+             CREATE TRIGGER wakes_org_immutable BEFORE UPDATE OF org_id ON wakes
+                 BEGIN SELECT RAISE(ABORT, 'immutable'); END;
+             CREATE TRIGGER profiles_org_immutable BEFORE UPDATE OF org_id ON profiles
+                 BEGIN SELECT RAISE(ABORT, 'immutable'); END;",
         )
         .unwrap();
         crate::schema::apply(
@@ -417,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn an_id_follows_its_label_and_must_name_this_organizations_principal() {
+    fn an_id_follows_its_label_and_another_organizations_or_no_ones_id_reads_the_same() {
         let mut conn = db();
         crate::schema::apply(&mut conn, &[PART]).unwrap();
         conn.execute("INSERT INTO wakes (session_id, node) VALUES ('s1', NULL)", []).unwrap();
@@ -436,7 +515,7 @@ mod tests {
         );
         let (foreign, nothing) = (foreign.unwrap_err().to_string(), nothing.unwrap_err().to_string());
         assert_eq!(foreign, nothing);
-        assert!(foreign.contains("names no agent of this organization"), "{foreign}");
+        assert!(foreign.contains("is not the agent its agent_label names in this organization"), "{foreign}");
         conn.execute("INSERT INTO tokens (agent_label) VALUES ('alpha-1')", []).unwrap();
         let e = conn.execute(&format!("UPDATE tokens SET agent_id = '{B}'"), []).unwrap_err().to_string();
         assert_eq!(e, foreign);
@@ -472,7 +551,7 @@ mod tests {
         }
         conn.execute(
             &format!(
-                "INSERT INTO profiles (identity, session_key, principal_kind, principal_id) VALUES ('y', 'k', 'node', '{N}')"
+                "INSERT INTO profiles (identity, session_key, principal_kind, principal_id) VALUES ('node-1', 'k', 'node', '{N}')"
             ),
             [],
         )
@@ -498,6 +577,79 @@ mod tests {
         assert!(conn.execute("UPDATE grants SET org_id = 'org-b'", []).is_err());
         conn.execute("INSERT INTO grants (family_id, subject) VALUES ('f3', 'alpha-1')", []).unwrap();
         assert_eq!(one(&conn, "SELECT subject_id FROM grants WHERE family_id = 'f3'").as_deref(), Some(A));
+    }
+
+    #[test]
+    fn a_set_id_must_agree_with_its_label_in_its_organization() {
+        let mut conn = db();
+        conn.execute(
+            "INSERT INTO agents (label, created_at, agent_id) \
+             VALUES ('lead-1', '2026-01-01T00:00:00+00:00', 'eeeeeeee-0000-7000-8000-000000000005')",
+            [],
+        )
+        .unwrap();
+        crate::schema::apply(&mut conn, &[PART]).unwrap();
+        let lead = "eeeeeeee-0000-7000-8000-000000000005";
+        // Another agent of the same organization, written beside alpha-1's label.
+        let e = conn
+            .execute(&format!("INSERT INTO tokens (agent_label, agent_id) VALUES ('alpha-1', '{lead}')"), [])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("is not the agent its agent_label names in this organization"), "{e}");
+        conn.execute(&format!("INSERT INTO tokens (agent_label, agent_id) VALUES ('alpha-1', '{A}')"), [])
+            .unwrap();
+        assert!(conn.execute(&format!("UPDATE tokens SET agent_id = '{lead}'"), []).is_err());
+        // Changing the label and keeping the old id is refused; changing the label alone follows.
+        assert!(
+            conn.execute(&format!("UPDATE tokens SET agent_label = 'lead-1', agent_id = '{A}'"), []).is_err()
+        );
+        conn.execute("UPDATE tokens SET agent_label = 'lead-1'", []).unwrap();
+        assert_eq!(one(&conn, "SELECT agent_id FROM tokens").as_deref(), Some(lead));
+        // A profile binding of a node agrees with the node its identity names.
+        assert!(
+            conn.execute(
+                &format!(
+                    "INSERT INTO profiles (identity, session_key, principal_kind, principal_id) \
+                     VALUES ('alpha-1', 'k', 'node', '{N}')"
+                ),
+                [],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_row_with_an_id_cannot_move_to_another_organization() {
+        let mut conn = db();
+        conn.execute_batch("DROP TRIGGER tokens_org_immutable;").unwrap();
+        // Without the organization's immutability the part is refused outright.
+        let e = crate::schema::apply(&mut conn, &[PART]).unwrap_err().to_string();
+        assert!(e.contains("tokens.org_id is not immutable"), "{e}");
+
+        // With it, the id check also watches org_id: dropping the tenant
+        // trigger afterwards still leaves a bound row unable to move.
+        let mut conn = db();
+        crate::schema::apply(&mut conn, &[PART]).unwrap();
+        conn.execute("INSERT INTO tokens (agent_label) VALUES ('alpha-1')", []).unwrap();
+        conn.execute_batch("DROP TRIGGER tokens_org_immutable;").unwrap();
+        let e = conn.execute("UPDATE tokens SET org_id = 'org-b'", []).unwrap_err().to_string();
+        assert!(e.contains("is not the agent its agent_label names"), "{e}");
+    }
+
+    #[test]
+    fn a_without_rowid_table_is_refused() {
+        const NARROW: Procedure = ref_part("test.narrow", &["narrow.agent_label>agent_id@agent"]);
+        let mut conn = db();
+        conn.execute_batch(
+            "CREATE TABLE narrow (k TEXT PRIMARY KEY, org_id TEXT NOT NULL DEFAULT 'default',
+                                  agent_label TEXT) WITHOUT ROWID;
+             CREATE TRIGGER narrow_org_immutable BEFORE UPDATE OF org_id ON narrow
+                 BEGIN SELECT RAISE(ABORT, 'immutable'); END;",
+        )
+        .unwrap();
+        let e = crate::schema::apply(&mut conn, &[NARROW]).unwrap_err().to_string();
+        assert!(e.contains("WITHOUT ROWID"), "{e}");
+        assert!(!has_column(&conn, "narrow", "agent_id").unwrap(), "nothing is left behind");
     }
 
     #[test]

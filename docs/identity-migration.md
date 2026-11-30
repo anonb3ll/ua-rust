@@ -638,15 +638,45 @@ column. For each reference it adds the nullable id column, an index led by
   `ua token`, the OAuth server, the importer) dual-writes without a new label
   predicate of its own; the label-key ratchet does not count a trigger's
   column-to-column comparison, and none of its counts rises.
-- `<table>_<id>_org_parent` and `<table>_<id>_org_parent_update`: an id
-  must name a live agent or node of the row's organization (for codes and
-  tokens, of the grant's). Another organization's id and an id nothing holds
-  get the same refusal, which names neither.
+- `<table>_<id>_org_parent` and `<table>_<id>_org_parent_update`
+  (`BEFORE INSERT`, and `BEFORE UPDATE OF` the id and of the column that
+  names the row's organization: `org_id`, or `family_id` for codes and
+  tokens): a set id must be **the id its label resolves to** in the row's
+  organization (for codes and tokens, the grant's). That refuses another
+  organization's id, an id nothing holds, and a same-organization id that
+  disagrees with the label (once I7a binds tokens by id, such a row would act
+  as one agent while every label read names another). All three get one
+  refusal, which names none of them. Every legitimate id writer agrees by
+  construction: fill, follow, and I6 resolving by label. The follow trigger
+  of a code or token also fires on `family_id`, so moving one to another
+  grant resolves it there, and a move whose id would disagree is refused.
+- On `oauth_grants`, `oauth_grants_<table>_<id>_rehome` (`BEFORE INSERT`)
+  and `_rehome_update` (`BEFORE UPDATE OF family_id, org_id`) for each code
+  and token reference. A grant written over an existing one (`INSERT OR
+  REPLACE`, whose `BEFORE` trigger fires before conflict resolution, or a
+  delete and a new insert of the same `family_id`; `oauth_codes` has no
+  foreign key to cascade) must not leave its bound rows naming an agent
+  outside its organization, and a grant's `family_id` does not change under
+  bound rows.
+
+`ref_part` trusts the column that carries the organization, so it checks it:
+it refuses a table whose `org_id` has no `<table>_org_immutable` trigger (and
+watches `org_id` in the id check as well), and a `WITHOUT ROWID` table, since
+the fill and follow triggers address their row by rowid. I5b–I5d inherit
+both refusals.
 
 `session_profiles` takes the pair `principal_kind` (`CHECK` `agent`, `node`,
-`user`) and `principal_id`: a binding of an agent names `('agent', id)`; a
-person's binding stays `(NULL, NULL)` until M1, which replaces the parent
-trigger so a `user` id can name a membership. `oauth_grants` gets `org_id
+`user`) and `principal_id`: a binding whose identity has an `agents` row
+names `('agent', id)`, and one whose identity has none stays `(NULL, NULL)`
+until M1, which replaces the parent trigger so a `user` id can name a
+membership. The resolver goes by label alone: a verified person who
+heartbeats gets an `agents` row, so that person's binding also records
+`('agent', id)`. That is harmless for profile bindings (nothing reads the
+pair before I7a), but it means **I5d must not reuse the `principal`
+resolver for authority tables** (`org_role_grants`, `org_seats`,
+`org_service_identities`) until a person-held label is told apart from an
+agent's. SQL cannot see `human_identities`, so that needs a marker column on
+`agents` or the writer passing the kind (open question 14). `oauth_grants` gets `org_id
 NOT NULL DEFAULT 'default'` and the generated `oauth_grants_org_exists` /
 `_org_immutable` triggers from the `tenant_part` code path, and leaves
 `GRANT_MISSING_ORG_ID`; the classification test now also requires a
@@ -664,6 +694,37 @@ The id indexes come with the columns because Phase C adds no schema: I7a
 and I7b look tokens, credentials, grants and lifecycle rows up and revoke
 them by id.
 
+**A row written before its principal exists keeps a `NULL` id.** The
+dual-write fires when the *referencing* row is written. The normal
+provisioning order is to issue a token (or approve a grant) first and have
+the agent connect later, and `agent_token_issue` needs no agent row. So those
+rows stay `NULL` after the agent's row and id appear, and I6 runs once.
+I7a cannot rely on `agent_tokens.agent_id` and I8's `NOT NULL` cannot hold
+until this is closed. It is an owner decision recorded before I6 (open
+question 15). The options:
+- a propagation trigger on principal-id birth, scoped so that legacy `NULL`
+  rows of a forgotten-and-reused label never bind to the new holder;
+- a re-runnable backfill;
+- a label fallback in I7a.
+
+The recommendation is the first, scoped by a per-table rowid watermark that
+I6 records: only rows written after I6 propagate, and every earlier row was
+resolved, counted dangling or listed as a forget-and-reuse by I6 itself.
+
+The evidence bundle's `auth_tokens` class now half-counts the OAuth family:
+with `org_id` on `oauth_grants`, an organization checkpoint counts its grants
+under `auth_tokens` in `withheld`, while `oauth_codes` and `oauth_tokens`,
+which have no `org_id`, are still skipped. Only the counts change, and
+exports still verify. I7a, which scopes the OAuth reads, also counts codes
+and tokens through their grant.
+
+A pre-existing gap, not I5a's: `tenant_part`'s `_org_immutable` is `BEFORE
+UPDATE OF org_id`, so an `INSERT OR REPLACE` that rewrites a tenant row with
+another `org_id` is not refused on any tenant table. For rows with a set
+reference id, I5a's insert check refuses it (the id disagrees in the new
+organization). The general case belongs to the organization work (hub task
+#2849).
+
 Tests: `agents_tenant.rs` (the legacy fixture through I4 and then I5a: the
 columns, indexes and triggers exist, every legacy row stays `NULL` although
 its principal now has an id, and a row written afterwards resolves; a
@@ -673,7 +734,12 @@ agent's and node's ids, in both organizations; the two-organization
 negatives; the grant's organization triggers), `ua-server/tests/oauth.rs`
 (the grant, code and every token of a sign-in, refreshes included, carry
 the subject's id once it has one, and an earlier sign-in is not
-backfilled), and `ua-store` unit tests of the procedure.
+backfilled; moving a code or token to another organization's grant,
+replacing or deleting and re-inserting its grant in another organization,
+and re-keying its grant are all refused), `ua-cli/tests/org_rehearsal.rs`
+(an I4-only build refuses the migrated store and names the unknown part),
+and `ua-store` unit tests of the procedure (label agreement, the follow and
+org moves, and the refusal of a table with a mutable `org_id` or no rowid).
 
 **I6. [schema] Backfill.** Standalone procedure `identity.v1.backfill`: mints
 an id for every principal row without one; opens a `principal_names` interval
@@ -1029,3 +1095,16 @@ serialization rule behind #171 stands.
 13. **Rehearsal marker.** §5 names `meta.rehearsal`; there is no `meta` table.
     *Recommended:* the `ledger_meta` key `rehearsal` (`ua-store/src/ledger.rs:142`),
     which needs no schema part.
+14. **A person-held label in an authority table (I5d).** The `principal`
+    resolver binds by label, and a verified person who heartbeats has an
+    `agents` row, so a person's authority would be recorded against an agent
+    principal. *Recommended:* the writer passes the kind (the caller's kind is
+    already verified), and the trigger only checks that the pair agrees. A
+    marker column on `agents` is the alternative. Decide before I5d.
+15. **References written before their principal (I6, I7a, I8).** A token or
+    grant issued before its agent's row exists keeps a `NULL` id (I5a, *As
+    built*). *Recommended:* I6 adds a propagation trigger on principal-id
+    birth, scoped by a per-table rowid watermark I6 records, so no legacy row
+    of a forgotten-and-reused label binds to the new holder. The
+    alternatives are a re-runnable backfill or a label fallback in I7a.
+    Decide before I6.
