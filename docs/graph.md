@@ -1076,7 +1076,8 @@ retrofitted.
   trusts the mirror then fails CI rather than review.
 
 **What the join enforces until `#2799` lands.** `memory` today carries
-`org_id` (`memory.v2.org_scope`) and the lifecycle columns, and none of the
+`org_id` (`organization.v1.memory`; `memory.v2.org_scope` only recreates the
+version-capture trigger) and the lifecycle columns, and none of the
 four visibility columns (`visibility`, `team_id`, `owner_type`, `owner_id`),
 which arrive with the Memory §4/§5 storage amendment. Until they do, the
 C2c join enforces exactly four things and nothing more:
