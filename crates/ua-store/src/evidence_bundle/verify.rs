@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ua_core::UaResult;
 
-use crate::evidence::{CHECKPOINT_FORMAT, CheckpointClass, TrustAnchor, verify_ed25519};
+use crate::evidence::{CHECKPOINT_FORMAT, Checkpoint, CheckpointClass, TrustAnchor, verify_ed25519};
 use crate::ledger::{GENESIS_HASH, HASH_V1, HASH_V2, compute_entry_hash_for_version};
 
 use super::anchor::{
@@ -291,15 +291,66 @@ impl BundleVerdict {
 const NO_ANCHOR_BASIS: &str = "no external anchor: the bundle proves integrity and authorship as its class allows, \
      not that it existed before any time";
 
-/// The authenticity a manifest must show before a field this verifier does
-/// not know is honoured as "cannot verify" (exit 2): its digest recomputes,
-/// and, when the verifier pinned the key the checkpoint names (and has not
-/// revoked it), `manifest.sig` verifies under that key. Otherwise a tampered
-/// bundle with an injected unknown `format`, `artifact_content` or anchor
-/// class would read as "upgrade your verifier" instead of "tampered".
-/// Returns the refusal, or `None` to go on to "cannot verify". A bundle with
-/// no `manifest.sig`, or one naming a key that is not pinned, goes on: such a
-/// bundle is exit 2 whatever its fields say.
+/// A verdict reason, its detail, and the offending field or file.
+type Finding = (&'static str, String, Option<Value>);
+
+type DeferredCannotVerify = Option<Finding>;
+
+/// The claim a [`Refusal`] marks as refused.
+#[derive(Debug, Clone, Copy)]
+enum RefusedClaim {
+    Integrity,
+    Authorship,
+    Completeness,
+}
+
+/// A refusal (exit 1) from a check shared by the main path and
+/// [`unknown_field_gate`].
+struct Refusal {
+    claim: RefusedClaim,
+    basis: String,
+    finding: Finding,
+}
+
+impl Refusal {
+    fn new(
+        claim: RefusedClaim,
+        basis: impl Into<String>,
+        reason: &'static str,
+        detail: impl Into<String>,
+        offending: Option<Value>,
+    ) -> Self {
+        Self { claim, basis: basis.into(), finding: (reason, detail.into(), offending) }
+    }
+
+    fn integrity(reason: &'static str, detail: String, offending: Option<Value>) -> Self {
+        Self::new(RefusedClaim::Integrity, detail.clone(), reason, detail, offending)
+    }
+
+    fn apply(self, mut verdict: BundleVerdict) -> BundleVerdict {
+        let claim = ClaimReport::new(ClaimStatus::Refused, self.basis);
+        match self.claim {
+            RefusedClaim::Integrity => verdict.integrity = claim,
+            RefusedClaim::Authorship => verdict.authorship = claim,
+            RefusedClaim::Completeness => verdict.completeness = claim,
+        }
+        let (reason, detail, offending) = self.finding;
+        verdict.refuse(reason, detail, offending)
+    }
+}
+
+/// What a bundle must show before a field this verifier does not know (the
+/// bundle `format`, `artifact_content`, or the checkpoint's own `format`) is
+/// honoured as "cannot verify" (exit 2): every check that does not depend on
+/// that field holds. Those checks are the manifest digest, the manifest
+/// paths and every listed file's SHA-256, a checkpoint that is listed and
+/// well formed, the checkpoint signature and `manifest.sig` under the key the
+/// checkpoint names when the verifier pinned it, and the pinned `hub`/`org`
+/// head against the checkpoint. Each failure is the refusal (exit 1) the main
+/// path gives for it, so an unknown field injected into a tampered bundle
+/// never turns "tampered" into "upgrade your verifier". The ledger rows are
+/// not read: their schema belongs to the format this verifier does not know.
+/// Returns the refusal, or `Ok` to go on to "cannot verify".
 fn unknown_field_gate(
     bundle_dir: &Path,
     manifest: &BundleManifest,
@@ -307,19 +358,72 @@ fn unknown_field_gate(
     max_file_bytes: u64,
     total_read: &mut u64,
     max_total_bytes: u64,
-) -> DeferredCannotVerify {
-    let digest = match manifest.recompute_digest() {
-        Ok(d) => d,
-        Err(e) => {
-            return Some((
-                "manifest_canonical_error",
-                format!("failed to recompute manifest digest: {e}"),
-                Some(json!({ "file": "manifest.json" })),
-            ));
-        }
+) -> Result<(), Refusal> {
+    let manifest_digest = check_manifest_digest(manifest)?;
+    check_manifest_paths(manifest)?;
+    let files = read_listed_files(bundle_dir, manifest, max_file_bytes, total_read, max_total_bytes)?;
+    let cp_rel = "ledger/checkpoint.json";
+    let Some(cp_bytes) = files.get(cp_rel) else {
+        return Err(Refusal::new(
+            RefusedClaim::Integrity,
+            format!("required file {cp_rel:?} missing from manifest"),
+            "missing_required_file",
+            format!("required bundle file {cp_rel:?} is missing from manifest.files"),
+            Some(json!({ "file": cp_rel })),
+        ));
     };
+    let cp_value = parse_strict_json_bytes(cp_bytes).map_err(invalid_checkpoint)?;
+    let Some(cp_format) = cp_value.get("format").and_then(Value::as_str) else {
+        return Err(invalid_checkpoint("missing string field `format`".into()));
+    };
+    if cp_format != CHECKPOINT_FORMAT {
+        // A checkpoint format this verifier does not know either: only
+        // manifest.sig can be checked, under the key the checkpoint names.
+        if let Some(key_id) = cp_value.get("checkpoint").and_then(|c| c.get("key_id")).and_then(Value::as_str)
+        {
+            check_signatures(bundle_dir, trust, key_id, None, &manifest_digest, total_read, max_total_bytes)?;
+        }
+        return Ok(());
+    }
+    let cp_file: BundleCheckpointFile = parse_strict(cp_bytes).map_err(invalid_checkpoint)?;
+    let cp_digest = check_checkpoint(&cp_file, manifest)?;
+    check_signatures(
+        bundle_dir,
+        trust,
+        &cp_file.checkpoint.key_id,
+        Some((&cp_file, &cp_digest)),
+        &manifest_digest,
+        total_read,
+        max_total_bytes,
+    )?;
+    check_pins_against_checkpoint(&cp_file.checkpoint, trust)
+}
+
+fn invalid_checkpoint(e: String) -> Refusal {
+    Refusal::new(
+        RefusedClaim::Integrity,
+        format!("invalid checkpoint.json: {e}"),
+        "invalid_checkpoint",
+        format!("invalid ledger/checkpoint.json: {e}"),
+        Some(json!({ "file": "ledger/checkpoint.json" })),
+    )
+}
+
+/// The manifest digest, recomputed and compared with the one it claims.
+fn check_manifest_digest(manifest: &BundleManifest) -> Result<String, Refusal> {
+    let digest = manifest.recompute_digest().map_err(|e| {
+        Refusal::new(
+            RefusedClaim::Integrity,
+            format!("canonical encoding failed: {e}"),
+            "manifest_canonical_error",
+            format!("failed to recompute manifest digest: {e}"),
+            Some(json!({ "file": "manifest.json" })),
+        )
+    })?;
     if !manifest.digest.trim().eq_ignore_ascii_case(&digest) {
-        return Some((
+        return Err(Refusal::new(
+            RefusedClaim::Integrity,
+            "manifest.json digest mismatch",
             "manifest_digest_mismatch",
             format!(
                 "manifest.json claims digest {} but recomputed digest is {digest}",
@@ -328,36 +432,373 @@ fn unknown_field_gate(
             Some(json!({ "file": "manifest.json", "field": "digest" })),
         ));
     }
-    let cp = read_bundle_file_checked(
-        bundle_dir,
-        "ledger/checkpoint.json",
-        max_file_bytes,
-        total_read,
-        max_total_bytes,
-    )
-    .ok()
-    .and_then(|b| parse_strict_json_bytes(&b).ok())?;
-    let key_id = cp.get("checkpoint")?.get("key_id")?.as_str()?.trim().to_string();
-    if trust.is_revoked(&key_id) {
-        return None;
+    Ok(digest)
+}
+
+/// Every `manifest.files` path is clean and relative, and none is a file the
+/// manifest cannot hash (`manifest.json`, `manifest.sig`, `producer.json`).
+fn check_manifest_paths(manifest: &BundleManifest) -> Result<(), Refusal> {
+    for rel in manifest.files.keys() {
+        if !is_safe_manifest_rel_path(rel)
+            || matches!(rel.as_str(), "manifest.json" | "manifest.sig" | "producer.json")
+        {
+            return Err(Refusal::new(
+                RefusedClaim::Integrity,
+                format!("illegal path {rel:?} in manifest.files"),
+                "invalid_manifest_path",
+                format!("illegal path {rel:?} listed in manifest.files"),
+                Some(json!({ "file": rel })),
+            ));
+        }
     }
-    let pk = checkpoint_pinned_key(trust, &key_id)?;
-    let sig_raw =
-        read_bundle_file_checked(bundle_dir, "manifest.sig", 4096, total_read, max_total_bytes).ok()?;
-    let refusal = || {
-        Some((
+    Ok(())
+}
+
+/// Read every file `manifest.files` lists and check its SHA-256. The paths
+/// must have passed [`check_manifest_paths`].
+fn read_listed_files(
+    bundle_dir: &Path,
+    manifest: &BundleManifest,
+    max_file_bytes: u64,
+    total_read: &mut u64,
+    max_total_bytes: u64,
+) -> Result<BTreeMap<String, Vec<u8>>, Refusal> {
+    let mut file_bytes = BTreeMap::new();
+    for (rel, expected_sha) in &manifest.files {
+        let offending = Some(json!({ "file": rel }));
+        let bytes =
+            match read_bundle_file_checked(bundle_dir, rel, max_file_bytes, total_read, max_total_bytes) {
+                Ok(b) => b,
+                Err(SafeReadError::Symlink(msg)) => {
+                    return Err(Refusal::integrity("symlink_not_allowed", msg, offending));
+                }
+                Err(SafeReadError::TooLarge(msg)) => {
+                    return Err(Refusal::integrity("file_too_large", msg, offending));
+                }
+                Err(SafeReadError::NonRegular(msg)) => {
+                    return Err(Refusal::integrity("invalid_file_type", msg, offending));
+                }
+                Err(SafeReadError::NotFound) | Err(SafeReadError::Io(_)) => {
+                    return Err(Refusal::new(
+                        RefusedClaim::Integrity,
+                        format!("missing hashed file {rel:?}"),
+                        "missing_file",
+                        format!("hashed file {rel:?} listed in manifest.json is missing on disk"),
+                        offending,
+                    ));
+                }
+            };
+        let actual_sha = sha256_hex(&bytes);
+        if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
+            return Err(Refusal::new(
+                RefusedClaim::Integrity,
+                format!("sha256 mismatch on hashed file {rel:?}"),
+                "file_digest_mismatch",
+                format!(
+                    "hashed file {rel:?} sha256 mismatch (manifest {}, actual {actual_sha})",
+                    expected_sha.trim()
+                ),
+                offending,
+            ));
+        }
+        file_bytes.insert(rel.clone(), bytes);
+    }
+    Ok(file_bytes)
+}
+
+/// The checkpoint's fields, its agreement with the manifest, and its digest.
+/// Returns the recomputed checkpoint digest.
+fn check_checkpoint(cp_file: &BundleCheckpointFile, manifest: &BundleManifest) -> Result<String, Refusal> {
+    let cp_offending = || Some(json!({ "file": "ledger/checkpoint.json" }));
+    if let Err(e) = cp_file.checkpoint.validate_fields() {
+        return Err(Refusal::new(
+            RefusedClaim::Integrity,
+            format!("invalid checkpoint fields: {e}"),
+            "invalid_checkpoint_fields",
+            format!("invalid checkpoint fields: {e}"),
+            cp_offending(),
+        ));
+    }
+    if cp_file.checkpoint.class != manifest.class || cp_file.checkpoint.org_id != manifest.org_id {
+        return Err(Refusal::new(
+            RefusedClaim::Integrity,
+            "manifest class/org_id disagrees with checkpoint",
+            "manifest_checkpoint_mismatch",
+            "manifest class or org_id does not match ledger/checkpoint.json",
+            cp_offending(),
+        ));
+    }
+    let digest = cp_file.checkpoint.digest();
+    if !cp_file.digest.trim().eq_ignore_ascii_case(&digest) {
+        return Err(Refusal::new(
+            RefusedClaim::Integrity,
+            "checkpoint digest mismatch",
+            "checkpoint_digest_mismatch",
+            format!(
+                "ledger/checkpoint.json claims digest {} but recomputed digest is {digest}",
+                cp_file.digest.trim()
+            ),
+            Some(json!({ "file": "ledger/checkpoint.json", "field": "digest" })),
+        ));
+    }
+    Ok(digest)
+}
+
+/// Check 3's outcome when nothing was refused.
+enum Authorship {
+    /// The signatures verify under the pinned key.
+    Verified,
+    /// Authorship cannot be established: exit 2 unless a later check refuses.
+    Unverified { basis: String, finding: Finding },
+}
+
+fn unverified(
+    basis: impl Into<String>,
+    reason: &'static str,
+    detail: impl Into<String>,
+    offending: Value,
+) -> Result<Authorship, Refusal> {
+    Ok(Authorship::Unverified { basis: basis.into(), finding: (reason, detail.into(), Some(offending)) })
+}
+
+/// Check 3: the checkpoint signature and `manifest.sig` against the key the
+/// verifier pinned for `key_id`. `checkpoint` is the parsed checkpoint with
+/// its recomputed digest, or `None` when its format is one this verifier
+/// does not know; only `manifest.sig` is checked then.
+fn check_signatures(
+    bundle_dir: &Path,
+    trust: &BundleVerifyTrust,
+    key_id: &str,
+    checkpoint: Option<(&BundleCheckpointFile, &str)>,
+    manifest_digest: &str,
+    total_read: &mut u64,
+    max_total_bytes: u64,
+) -> Result<Authorship, Refusal> {
+    let sig_file = || Some(json!({ "file": "manifest.sig" }));
+    let manifest_sig_raw =
+        match read_bundle_file_checked(bundle_dir, "manifest.sig", 4096, total_read, max_total_bytes) {
+            Ok(b) => Some(String::from_utf8(b).map_err(|_| {
+                Refusal::new(
+                    RefusedClaim::Authorship,
+                    "manifest.sig is not valid UTF-8",
+                    "invalid_manifest_signature",
+                    "manifest.sig is not valid UTF-8",
+                    sig_file(),
+                )
+            })?),
+            Err(SafeReadError::NotFound) => None,
+            Err(SafeReadError::Symlink(msg)) => {
+                return Err(Refusal::integrity("symlink_not_allowed", msg, sig_file()));
+            }
+            Err(SafeReadError::TooLarge(msg)) => {
+                return Err(Refusal::integrity("file_too_large", msg, sig_file()));
+            }
+            Err(SafeReadError::NonRegular(msg)) | Err(SafeReadError::Io(msg)) => {
+                return Err(Refusal::new(
+                    RefusedClaim::Authorship,
+                    msg.clone(),
+                    "invalid_manifest_signature",
+                    msg,
+                    sig_file(),
+                ));
+            }
+        };
+    if trust.is_revoked(key_id) {
+        return unverified(
+            format!("key {key_id:?} is revoked by verifier trust"),
+            "key_revoked",
+            format!("signing key {key_id:?} is revoked by verifier trust"),
+            json!({ "key_id": key_id }),
+        );
+    }
+    if checkpoint.is_some_and(|(cp, _)| cp.signature.is_none()) {
+        return unverified(
+            "checkpoint is unsigned",
+            "unsigned_checkpoint",
+            "ledger/checkpoint.json carries no signature",
+            json!({ "file": "ledger/checkpoint.json" }),
+        );
+    }
+    let Some(manifest_sig_raw) = manifest_sig_raw else {
+        return unverified(
+            "manifest.sig is missing",
+            "unsigned_bundle",
+            "manifest.sig is missing; bundle proves integrity only, not authorship",
+            json!({ "file": "manifest.sig" }),
+        );
+    };
+    let cp_sig = match checkpoint {
+        Some((cp, _)) => {
+            Some(normalize_signature_hex(cp.signature.as_deref().unwrap_or("")).map_err(|e| {
+                Refusal::new(
+                    RefusedClaim::Authorship,
+                    format!("invalid checkpoint signature: {e}"),
+                    "invalid_checkpoint_signature",
+                    format!("invalid checkpoint signature encoding: {e}"),
+                    Some(json!({ "file": "ledger/checkpoint.json", "field": "signature" })),
+                )
+            })?)
+        }
+        None => None,
+    };
+    let manifest_sig = normalize_signature_hex(&manifest_sig_raw).map_err(|e| {
+        Refusal::new(
+            RefusedClaim::Authorship,
+            format!("invalid manifest.sig: {e}"),
             "invalid_manifest_signature",
-            format!("manifest.sig does not verify against pinned key {key_id:?}"),
-            Some(json!({ "file": "manifest.sig", "key_id": key_id })),
-        ))
+            format!("invalid manifest.sig encoding: {e}"),
+            sig_file(),
+        )
+    })?;
+
+    let pk = if let Some(anchor) = &trust.anchor {
+        if anchor.key_id.trim() != key_id {
+            return Err(Refusal::new(
+                RefusedClaim::Authorship,
+                format!("key_id mismatch: expected {:?}, found {:?}", anchor.key_id.trim(), key_id),
+                "key_mismatch",
+                format!(
+                    "pinned anchor key_id {:?} does not match bundle key_id {:?}",
+                    anchor.key_id.trim(),
+                    key_id
+                ),
+                Some(json!({ "expected": anchor.key_id.trim(), "found": key_id })),
+            ));
+        }
+        anchor.public_key.trim().to_ascii_lowercase()
+    } else if !trust.trust_keys.is_empty() {
+        match trust.trust_keys.iter().find(|k| k.key_id.trim() == key_id) {
+            Some(k) => k.public_key.trim().to_ascii_lowercase(),
+            None => {
+                return unverified(
+                    format!("key {key_id:?} is not present in verifier trust file"),
+                    "unknown_key",
+                    format!("signing key {key_id:?} is unknown to verifier trust"),
+                    json!({ "key_id": key_id }),
+                );
+            }
+        }
+    } else {
+        return unverified(
+            "no out-of-band trust anchor or trust file supplied (integrity only, not authorship)",
+            "unanchored",
+            "no --anchor-key/--anchor-key-id or --trust-file supplied; cannot verify authorship",
+            json!({ "key_id": key_id }),
+        );
     };
-    let Some(sig) = String::from_utf8(sig_raw).ok().and_then(|s| normalize_signature_hex(&s).ok()) else {
-        return refusal();
-    };
-    if verify_ed25519(&hex::encode(pk), &digest, &sig).is_err() {
-        return refusal();
+
+    if let (Some((_, cp_digest)), Some(cp_sig)) = (checkpoint, cp_sig.as_deref())
+        && verify_ed25519(&pk, cp_digest, cp_sig).is_err()
+    {
+        return Err(Refusal::new(
+            RefusedClaim::Authorship,
+            "checkpoint Ed25519 signature invalid",
+            "invalid_checkpoint_signature",
+            "ledger/checkpoint.json Ed25519 signature does not verify against pinned key",
+            Some(json!({ "file": "ledger/checkpoint.json", "key_id": key_id })),
+        ));
     }
-    None
+    if verify_ed25519(&pk, manifest_digest, &manifest_sig).is_err() {
+        return Err(Refusal::new(
+            RefusedClaim::Authorship,
+            "manifest.sig Ed25519 signature invalid",
+            "invalid_manifest_signature",
+            "manifest.sig Ed25519 signature does not verify against pinned key",
+            Some(json!({ "file": "manifest.sig", "key_id": key_id })),
+        ));
+    }
+    Ok(Authorship::Verified)
+}
+
+/// The pinned `hub`/`org` head checks that need only the checkpoint, for a
+/// bundle whose rows this verifier cannot read. The main path makes them
+/// against the rows as well (check 5), which this does not replace.
+fn check_pins_against_checkpoint(cp: &Checkpoint, trust: &BundleVerifyTrust) -> Result<(), Refusal> {
+    match cp.class {
+        CheckpointClass::Hub => {
+            let (Some(pin), Some(seq), Some(hash)) = (&trust.pinned_hub, cp.seq, cp.hash.as_deref()) else {
+                return Ok(());
+            };
+            if pin.seq > seq {
+                return Err(Refusal::new(
+                    RefusedClaim::Completeness,
+                    format!("bundle ends at seq {seq}, earlier than pinned seq {}", pin.seq),
+                    "shortened_range",
+                    format!("hub bundle ends at seq {seq}, before pinned checkpoint seq {}", pin.seq),
+                    Some(json!({ "pinned_seq": pin.seq, "checkpoint_seq": seq })),
+                ));
+            }
+            if pin.seq == seq && !pin.hash.eq_ignore_ascii_case(hash) {
+                return Err(Refusal::new(
+                    RefusedClaim::Completeness,
+                    format!("pinned checkpoint mismatch at seq {}", pin.seq),
+                    "pinned_checkpoint_mismatch",
+                    format!(
+                        "checkpoint hash at pinned seq {} does not match pinned checkpoint hash",
+                        pin.seq
+                    ),
+                    Some(json!({ "seq": pin.seq })),
+                ));
+            }
+        }
+        CheckpointClass::Org => {
+            let Some(pin) = &trust.pinned_org else {
+                return Ok(());
+            };
+            let (Some(org), Some(from), Some(count), Some(chain)) = (
+                cp.org_id.as_deref(),
+                cp.global_from_hash.as_deref(),
+                cp.org_row_count,
+                cp.org_chain_hash.as_deref(),
+            ) else {
+                return Ok(());
+            };
+            if pin.org_id != org {
+                return Err(Refusal::new(
+                    RefusedClaim::Completeness,
+                    "pinned org checkpoint org_id mismatch",
+                    "pinned_org_mismatch",
+                    format!("pinned org checkpoint is for {:?}, bundle is for {org:?}", pin.org_id),
+                    Some(json!({ "expected_org_id": pin.org_id, "found_org_id": org })),
+                ));
+            }
+            if pin.org_row_count > count {
+                return Err(Refusal::new(
+                    RefusedClaim::Completeness,
+                    format!("org_row_count {count} regressed below pinned {}", pin.org_row_count),
+                    "shortened_range",
+                    format!("org checkpoint org_row_count {count} is less than pinned {}", pin.org_row_count),
+                    Some(json!({ "pinned_org_row_count": pin.org_row_count, "org_row_count": count })),
+                ));
+            }
+            if !pin.global_head_hash.eq_ignore_ascii_case(from) {
+                return Err(Refusal::new(
+                    RefusedClaim::Completeness,
+                    "org checkpoint global_from_hash does not continue from pinned global_head_hash",
+                    "org_window_gap",
+                    format!(
+                        "org checkpoint global_from_hash {from:?} does not match pinned global_head_hash {:?}",
+                        pin.global_head_hash
+                    ),
+                    Some(json!({ "expected": pin.global_head_hash, "found": from })),
+                ));
+            }
+            // A window with no rows after the pin: the running hash cannot move.
+            let pinned_chain = if count == 0 { empty_org_chain_hash() } else { pin.org_chain_hash.clone() };
+            if pin.org_row_count == count && !pinned_chain.eq_ignore_ascii_case(chain) {
+                return Err(Refusal::new(
+                    RefusedClaim::Completeness,
+                    "org_chain_hash disagrees with the pinned checkpoint",
+                    "org_chain_hash_mismatch",
+                    format!(
+                        "org checkpoint org_chain_hash {chain} disagrees with pinned {pinned_chain} at the same count"
+                    ),
+                    Some(json!({ "expected": pinned_chain, "found": chain })),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The checkpoint public key the verifier pinned for `key_id`, if any.
@@ -369,8 +810,6 @@ fn checkpoint_pinned_key(trust: &BundleVerifyTrust, key_id: &str) -> Option<[u8;
     }?;
     hex::decode(hex_key).ok()?.try_into().ok()
 }
-
-type DeferredCannotVerify = Option<(&'static str, String, Option<Value>)>;
 
 enum SafeReadError {
     NotFound,
@@ -620,16 +1059,15 @@ pub fn verify_bundle_dir_with_limits(
     };
     verdict = BundleVerdict { class: Some(manifest.class), org_id: manifest.org_id.clone(), ..verdict };
 
-    // A field this verifier does not know (format, artifact_content, anchor
-    // class) is "cannot verify" only for a manifest whose digest holds and,
-    // when the checkpoint key is pinned, whose manifest.sig verifies: an
-    // unknown field injected into a tampered bundle stays a refusal.
+    // A bundle `format` or `artifact_content` this verifier does not know is
+    // "cannot verify" only once every check that does not depend on it holds
+    // (unknown_field_gate): an unknown field injected into a tampered bundle
+    // stays a refusal.
     if manifest.format != BUNDLE_FORMAT {
-        if let Some((reason, detail, offending)) =
+        if let Err(r) =
             unknown_field_gate(bundle_dir, &manifest, trust, max_file_bytes, &mut total_read, max_total_bytes)
         {
-            verdict.integrity = ClaimReport::new(ClaimStatus::Refused, detail.clone());
-            return Ok(verdict.refuse(reason, detail, offending));
+            return Ok(r.apply(verdict));
         }
         return Ok(verdict.cannot_verify(
             "unsupported_format",
@@ -638,11 +1076,10 @@ pub fn verify_bundle_dir_with_limits(
         ));
     }
     if manifest.artifact_content != ARTIFACT_CONTENT_HASH_ONLY {
-        if let Some((reason, detail, offending)) =
+        if let Err(r) =
             unknown_field_gate(bundle_dir, &manifest, trust, max_file_bytes, &mut total_read, max_total_bytes)
         {
-            verdict.integrity = ClaimReport::new(ClaimStatus::Refused, detail.clone());
-            return Ok(verdict.refuse(reason, detail, offending));
+            return Ok(r.apply(verdict));
         }
         return Ok(verdict.cannot_verify(
             "unsupported_artifact_content",
@@ -655,8 +1092,12 @@ pub fn verify_bundle_dir_with_limits(
     }
 
     // The external anchor's class is read before any file rule: a class this
-    // verifier does not know may bring files it does not know, and must end
-    // as "cannot verify", never as a refusal of those files or as a pass.
+    // verifier does not know may bring files it does not know. Such an anchor
+    // (or one it cannot check offline) is "cannot verify", never a pass, but
+    // only once every other check has run: the rest of the bundle is in a
+    // format this verifier knows, so any refusal there wins, and the anchor's
+    // own files are digest-checked but not read.
+    let mut anchor_cannot_verify: DeferredCannotVerify = None;
     let manifest_anchor: Option<GitCommitAnchor> = match &manifest.anchor {
         None => {
             verdict.anchor = ClaimReport::new(ClaimStatus::NotApplicable, NO_ANCHOR_BASIS);
@@ -665,19 +1106,9 @@ pub fn verify_bundle_dir_with_limits(
         Some(v) => match parse_manifest_anchor(v) {
             Ok(a) => Some(a),
             Err(AnchorFailure::CannotVerify(reason, detail)) => {
-                if let Some((reason, detail, offending)) = unknown_field_gate(
-                    bundle_dir,
-                    &manifest,
-                    trust,
-                    max_file_bytes,
-                    &mut total_read,
-                    max_total_bytes,
-                ) {
-                    verdict.integrity = ClaimReport::new(ClaimStatus::Refused, detail.clone());
-                    return Ok(verdict.refuse(reason, detail, offending));
-                }
                 verdict.anchor = ClaimReport::new(ClaimStatus::Unverified, detail.clone());
-                return Ok(verdict.cannot_verify(reason, detail, Some(json!({ "field": "anchor" }))));
+                anchor_cannot_verify = Some((reason, detail, Some(json!({ "field": "anchor" }))));
+                None
             }
             Err(AnchorFailure::Refuse(reason, detail)) => {
                 verdict.anchor = ClaimReport::new(ClaimStatus::Refused, detail.clone());
@@ -687,33 +1118,31 @@ pub fn verify_bundle_dir_with_limits(
     };
 
     // Validate every manifest path is clean, relative, and never includes unhashed files.
-    for rel in manifest.files.keys() {
-        if !is_safe_manifest_rel_path(rel)
-            || matches!(rel.as_str(), "manifest.json" | "manifest.sig" | "producer.json")
-        {
-            verdict.integrity =
-                ClaimReport::new(ClaimStatus::Refused, format!("illegal path {rel:?} in manifest.files"));
-            return Ok(verdict.refuse(
-                "invalid_manifest_path",
-                format!("illegal path {rel:?} listed in manifest.files"),
-                Some(json!({ "file": rel })),
-            ));
-        }
+    if let Err(r) = check_manifest_paths(&manifest) {
+        return Ok(r.apply(verdict));
     }
     for rel in manifest.files.keys() {
         let anchor_file = manifest_anchor.is_some() && rel == ANCHOR_COMMIT_FILE;
-        if !anchor_file && !is_allowed_bundle_file(rel) {
-            verdict.integrity =
-                ClaimReport::new(ClaimStatus::Refused, format!("unexpected file {rel:?} in manifest.files"));
-            return Ok(verdict.refuse(
-                "unexpected_bundle_file",
-                format!(
-                    "manifest.files lists {rel:?}; a bundle holds only the required files and approvals/<id>.json \
-                     with a canonical decimal id"
-                ),
-                Some(json!({ "file": rel })),
-            ));
+        if anchor_file || is_allowed_bundle_file(rel) {
+            continue;
         }
+        // `approvals/` is this format's own namespace, never an anchor's.
+        if anchor_cannot_verify.is_some() && !rel.starts_with("approvals/") {
+            verdict.warnings.push(format!(
+                "file {rel:?} is digest-checked but not read: it belongs to an anchor this verifier cannot check"
+            ));
+            continue;
+        }
+        verdict.integrity =
+            ClaimReport::new(ClaimStatus::Refused, format!("unexpected file {rel:?} in manifest.files"));
+        return Ok(verdict.refuse(
+            "unexpected_bundle_file",
+            format!(
+                "manifest.files lists {rel:?}; a bundle holds only the required files and approvals/<id>.json \
+                 with a canonical decimal id"
+            ),
+            Some(json!({ "file": rel })),
+        ));
     }
     for &req in REQUIRED_BUNDLE_FILES {
         if !manifest.files.contains_key(req) {
@@ -773,256 +1202,56 @@ pub fn verify_bundle_dir_with_limits(
         ));
     }
 
-    let mut file_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for (rel, expected_sha) in &manifest.files {
-        let bytes =
-            match read_bundle_file_checked(bundle_dir, rel, max_file_bytes, &mut total_read, max_total_bytes)
-            {
-                Ok(b) => b,
-                Err(SafeReadError::Symlink(msg)) => {
-                    verdict.integrity = ClaimReport::new(ClaimStatus::Refused, msg.clone());
-                    return Ok(verdict.refuse("symlink_not_allowed", msg, Some(json!({ "file": rel }))));
-                }
-                Err(SafeReadError::TooLarge(msg)) => {
-                    verdict.integrity = ClaimReport::new(ClaimStatus::Refused, msg.clone());
-                    return Ok(verdict.refuse("file_too_large", msg, Some(json!({ "file": rel }))));
-                }
-                Err(SafeReadError::NonRegular(msg)) => {
-                    verdict.integrity = ClaimReport::new(ClaimStatus::Refused, msg.clone());
-                    return Ok(verdict.refuse("invalid_file_type", msg, Some(json!({ "file": rel }))));
-                }
-                Err(SafeReadError::NotFound) | Err(SafeReadError::Io(_)) => {
-                    verdict.integrity =
-                        ClaimReport::new(ClaimStatus::Refused, format!("missing hashed file {rel:?}"));
-                    return Ok(verdict.refuse(
-                        "missing_file",
-                        format!("hashed file {rel:?} listed in manifest.json is missing on disk"),
-                        Some(json!({ "file": rel })),
-                    ));
-                }
-            };
-        let actual_sha = sha256_hex(&bytes);
-        if !actual_sha.eq_ignore_ascii_case(expected_sha.trim()) {
-            verdict.integrity =
-                ClaimReport::new(ClaimStatus::Refused, format!("sha256 mismatch on hashed file {rel:?}"));
-            return Ok(verdict.refuse(
-                "file_digest_mismatch",
-                format!(
-                    "hashed file {rel:?} sha256 mismatch (manifest {}, actual {actual_sha})",
-                    expected_sha.trim()
-                ),
-                Some(json!({ "file": rel })),
-            ));
-        }
-        file_bytes.insert(rel.clone(), bytes);
-    }
+    let file_bytes =
+        match read_listed_files(bundle_dir, &manifest, max_file_bytes, &mut total_read, max_total_bytes) {
+            Ok(f) => f,
+            Err(r) => return Ok(r.apply(verdict)),
+        };
 
     // Parse checkpoint file.
     let cp_file: BundleCheckpointFile =
         match parse_strict::<BundleCheckpointFile>(&file_bytes["ledger/checkpoint.json"]) {
             Ok(c) => c,
-            Err(e) => {
-                verdict.integrity =
-                    ClaimReport::new(ClaimStatus::Refused, format!("invalid checkpoint.json: {e}"));
-                return Ok(verdict.refuse(
-                    "invalid_checkpoint",
-                    format!("invalid ledger/checkpoint.json: {e}"),
-                    Some(json!({ "file": "ledger/checkpoint.json" })),
-                ));
-            }
+            Err(e) => return Ok(invalid_checkpoint(e).apply(verdict)),
         };
     if cp_file.format != CHECKPOINT_FORMAT {
+        // As for an unknown bundle format: the file digests hold, and with the
+        // key the checkpoint names pinned, manifest.sig must verify.
+        if let Err(r) = check_signatures(
+            bundle_dir,
+            trust,
+            &cp_file.checkpoint.key_id,
+            None,
+            &recomputed_manifest_digest,
+            &mut total_read,
+            max_total_bytes,
+        ) {
+            return Ok(r.apply(verdict));
+        }
         return Ok(verdict.cannot_verify(
             "unsupported_checkpoint_format",
             format!("unsupported checkpoint format {:?} (expected {:?})", cp_file.format, CHECKPOINT_FORMAT),
             Some(json!({ "file": "ledger/checkpoint.json", "field": "format" })),
         ));
     }
-    if let Err(e) = cp_file.checkpoint.validate_fields() {
-        verdict.integrity = ClaimReport::new(ClaimStatus::Refused, format!("invalid checkpoint fields: {e}"));
-        return Ok(verdict.refuse(
-            "invalid_checkpoint_fields",
-            format!("invalid checkpoint fields: {e}"),
-            Some(json!({ "file": "ledger/checkpoint.json" })),
-        ));
-    }
-    if cp_file.checkpoint.class != manifest.class || cp_file.checkpoint.org_id != manifest.org_id {
-        verdict.integrity =
-            ClaimReport::new(ClaimStatus::Refused, "manifest class/org_id disagrees with checkpoint");
-        return Ok(verdict.refuse(
-            "manifest_checkpoint_mismatch",
-            "manifest class or org_id does not match ledger/checkpoint.json",
-            Some(json!({ "file": "ledger/checkpoint.json" })),
-        ));
-    }
-    let recomputed_cp_digest = cp_file.checkpoint.digest();
-    if !cp_file.digest.trim().eq_ignore_ascii_case(&recomputed_cp_digest) {
-        verdict.integrity = ClaimReport::new(ClaimStatus::Refused, "checkpoint digest mismatch");
-        return Ok(verdict.refuse(
-            "checkpoint_digest_mismatch",
-            format!(
-                "ledger/checkpoint.json claims digest {} but recomputed digest is {recomputed_cp_digest}",
-                cp_file.digest.trim()
-            ),
-            Some(json!({ "file": "ledger/checkpoint.json", "field": "digest" })),
-        ));
-    }
+    let recomputed_cp_digest = match check_checkpoint(&cp_file, &manifest) {
+        Ok(d) => d,
+        Err(r) => return Ok(r.apply(verdict)),
+    };
 
     // Check 3: Checkpoint & manifest signatures against out-of-band pinned trust.
     let mut deferred_cannot_verify: DeferredCannotVerify = None;
     let cp_key_id = cp_file.checkpoint.key_id.as_str();
-    let manifest_sig_raw: Option<String> =
-        match read_bundle_file_checked(bundle_dir, "manifest.sig", 4096, &mut total_read, max_total_bytes) {
-            Ok(b) => match String::from_utf8(b) {
-                Ok(s) => Some(s),
-                Err(_) => {
-                    verdict.authorship =
-                        ClaimReport::new(ClaimStatus::Refused, "manifest.sig is not valid UTF-8");
-                    return Ok(verdict.refuse(
-                        "invalid_manifest_signature",
-                        "manifest.sig is not valid UTF-8",
-                        Some(json!({ "file": "manifest.sig" })),
-                    ));
-                }
-            },
-            Err(SafeReadError::NotFound) => None,
-            Err(SafeReadError::Symlink(msg)) => {
-                verdict.integrity = ClaimReport::new(ClaimStatus::Refused, msg.clone());
-                return Ok(verdict.refuse(
-                    "symlink_not_allowed",
-                    msg,
-                    Some(json!({ "file": "manifest.sig" })),
-                ));
-            }
-            Err(SafeReadError::TooLarge(msg)) => {
-                verdict.integrity = ClaimReport::new(ClaimStatus::Refused, msg.clone());
-                return Ok(verdict.refuse("file_too_large", msg, Some(json!({ "file": "manifest.sig" }))));
-            }
-            Err(SafeReadError::NonRegular(msg)) | Err(SafeReadError::Io(msg)) => {
-                verdict.authorship = ClaimReport::new(ClaimStatus::Refused, msg.clone());
-                return Ok(verdict.refuse(
-                    "invalid_manifest_signature",
-                    msg,
-                    Some(json!({ "file": "manifest.sig" })),
-                ));
-            }
-        };
-
-    if trust.is_revoked(cp_key_id) {
-        verdict.authorship = ClaimReport::new(
-            ClaimStatus::Unverified,
-            format!("key {cp_key_id:?} is revoked by verifier trust"),
-        );
-        deferred_cannot_verify = Some((
-            "key_revoked",
-            format!("signing key {cp_key_id:?} is revoked by verifier trust"),
-            Some(json!({ "key_id": cp_key_id })),
-        ));
-    } else if cp_file.signature.is_none() {
-        verdict.authorship = ClaimReport::new(ClaimStatus::Unverified, "checkpoint is unsigned");
-        deferred_cannot_verify = Some((
-            "unsigned_checkpoint",
-            "ledger/checkpoint.json carries no signature".into(),
-            Some(json!({ "file": "ledger/checkpoint.json" })),
-        ));
-    } else if manifest_sig_raw.is_none() {
-        verdict.authorship = ClaimReport::new(ClaimStatus::Unverified, "manifest.sig is missing");
-        deferred_cannot_verify = Some((
-            "unsigned_bundle",
-            "manifest.sig is missing; bundle proves integrity only, not authorship".into(),
-            Some(json!({ "file": "manifest.sig" })),
-        ));
-    } else {
-        let cp_sig = match normalize_signature_hex(cp_file.signature.as_deref().unwrap_or("")) {
-            Ok(s) => s,
-            Err(e) => {
-                verdict.authorship =
-                    ClaimReport::new(ClaimStatus::Refused, format!("invalid checkpoint signature: {e}"));
-                return Ok(verdict.refuse(
-                    "invalid_checkpoint_signature",
-                    format!("invalid checkpoint signature encoding: {e}"),
-                    Some(json!({ "file": "ledger/checkpoint.json", "field": "signature" })),
-                ));
-            }
-        };
-        let manifest_sig = match normalize_signature_hex(manifest_sig_raw.as_deref().unwrap_or("")) {
-            Ok(s) => s,
-            Err(e) => {
-                verdict.authorship =
-                    ClaimReport::new(ClaimStatus::Refused, format!("invalid manifest.sig: {e}"));
-                return Ok(verdict.refuse(
-                    "invalid_manifest_signature",
-                    format!("invalid manifest.sig encoding: {e}"),
-                    Some(json!({ "file": "manifest.sig" })),
-                ));
-            }
-        };
-
-        let resolved_pk: Option<String> = if let Some(anchor) = &trust.anchor {
-            if anchor.key_id.trim() != cp_key_id {
-                verdict.authorship = ClaimReport::new(
-                    ClaimStatus::Refused,
-                    format!("key_id mismatch: expected {:?}, found {:?}", anchor.key_id.trim(), cp_key_id),
-                );
-                return Ok(verdict.refuse(
-                    "key_mismatch",
-                    format!(
-                        "pinned anchor key_id {:?} does not match bundle key_id {:?}",
-                        anchor.key_id.trim(),
-                        cp_key_id
-                    ),
-                    Some(json!({ "expected": anchor.key_id.trim(), "found": cp_key_id })),
-                ));
-            }
-            Some(anchor.public_key.trim().to_ascii_lowercase())
-        } else if !trust.trust_keys.is_empty() {
-            match trust.trust_keys.iter().find(|k| k.key_id.trim() == cp_key_id) {
-                Some(k) => Some(k.public_key.trim().to_ascii_lowercase()),
-                None => {
-                    verdict.authorship = ClaimReport::new(
-                        ClaimStatus::Unverified,
-                        format!("key {cp_key_id:?} is not present in verifier trust file"),
-                    );
-                    deferred_cannot_verify = Some((
-                        "unknown_key",
-                        format!("signing key {cp_key_id:?} is unknown to verifier trust"),
-                        Some(json!({ "key_id": cp_key_id })),
-                    ));
-                    None
-                }
-            }
-        } else {
-            verdict.authorship = ClaimReport::new(
-                ClaimStatus::Unverified,
-                "no out-of-band trust anchor or trust file supplied (integrity only, not authorship)",
-            );
-            deferred_cannot_verify = Some((
-                "unanchored",
-                "no --anchor-key/--anchor-key-id or --trust-file supplied; cannot verify authorship".into(),
-                Some(json!({ "key_id": cp_key_id })),
-            ));
-            None
-        };
-
-        if let Some(pk) = resolved_pk {
-            if verify_ed25519(&pk, &recomputed_cp_digest, &cp_sig).is_err() {
-                verdict.authorship =
-                    ClaimReport::new(ClaimStatus::Refused, "checkpoint Ed25519 signature invalid");
-                return Ok(verdict.refuse(
-                    "invalid_checkpoint_signature",
-                    "ledger/checkpoint.json Ed25519 signature does not verify against pinned key",
-                    Some(json!({ "file": "ledger/checkpoint.json", "key_id": cp_key_id })),
-                ));
-            }
-            if verify_ed25519(&pk, &recomputed_manifest_digest, &manifest_sig).is_err() {
-                verdict.authorship =
-                    ClaimReport::new(ClaimStatus::Refused, "manifest.sig Ed25519 signature invalid");
-                return Ok(verdict.refuse(
-                    "invalid_manifest_signature",
-                    "manifest.sig Ed25519 signature does not verify against pinned key",
-                    Some(json!({ "file": "manifest.sig", "key_id": cp_key_id })),
-                ));
-            }
+    match check_signatures(
+        bundle_dir,
+        trust,
+        cp_key_id,
+        Some((&cp_file, &recomputed_cp_digest)),
+        &recomputed_manifest_digest,
+        &mut total_read,
+        max_total_bytes,
+    ) {
+        Ok(Authorship::Verified) => {
             verdict.authorship = ClaimReport::new(
                 ClaimStatus::Verified,
                 format!(
@@ -1030,6 +1259,11 @@ pub fn verify_bundle_dir_with_limits(
                 ),
             );
         }
+        Ok(Authorship::Unverified { basis, finding }) => {
+            verdict.authorship = ClaimReport::new(ClaimStatus::Unverified, basis);
+            deferred_cannot_verify = Some(finding);
+        }
+        Err(r) => return Ok(r.apply(verdict)),
     }
 
     // Check 3b (S6): the external anchor. Every key-independent check first
@@ -1355,6 +1589,20 @@ pub fn verify_bundle_dir_with_limits(
     for (rel, bytes) in &file_bytes {
         // anchor/commit is a raw git object, scanned as text in check 3b.
         if rel == "ledger/events.jsonl" || rel == "withheld.json" || rel == ANCHOR_COMMIT_FILE {
+            continue;
+        }
+        // A file of an anchor this verifier cannot check has no schema here:
+        // it is scanned as text when it is UTF-8, never parsed.
+        if anchor_cannot_verify.is_some() && !is_allowed_bundle_file(rel) {
+            if let Some(v) = std::str::from_utf8(bytes).ok().and_then(find_forbidden_in_text) {
+                verdict.integrity =
+                    ClaimReport::new(ClaimStatus::Refused, format!("forbidden content: {}", v.detail));
+                return Ok(verdict.refuse(
+                    "forbidden_private_content",
+                    format!("{rel} contains forbidden content ({}): {}", v.class, v.detail),
+                    Some(json!({ "file": rel, "class": v.class })),
+                ));
+            }
             continue;
         }
         let values: Vec<Value> = if rel.ends_with(".jsonl") {
@@ -1739,6 +1987,11 @@ pub fn verify_bundle_dir_with_limits(
         }
     }
 
+    // An anchor this verifier cannot check is the reason given once nothing
+    // else refused: it is the one field this verifier could not evaluate.
+    if anchor_cannot_verify.is_some() {
+        deferred_cannot_verify = anchor_cannot_verify;
+    }
     if let Some((reason, detail, offending)) = deferred_cannot_verify {
         return Ok(verdict.cannot_verify(reason, detail, offending));
     }

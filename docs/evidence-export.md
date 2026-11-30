@@ -482,11 +482,34 @@ unsupported version). A refusal is never downgraded to a warning.
    `valid_in_store_only` and is not authorship. Then the **external anchor**
    (S6), when the manifest carries one: its class is read before any file
    rule, and the signed commit is checked as S6 describes. A field this
-   verifier does not know (`format`, `artifact_content`, the anchor class) is
-   `2` only for a manifest whose digest recomputes and, when the checkpoint
-   key is pinned, whose `manifest.sig` verifies; otherwise the bundle is
-   refused (`1`), so an injected unknown field cannot turn a tamper into
-   "cannot verify".
+   verifier does not know is `2` only when every check that does not depend
+   on it passes; a failure there is the refusal (`1`) it would be without
+   the field, so an injected unknown field cannot turn a tamper into "cannot
+   verify", whether or not `manifest.sig` is present, its key pinned, or the
+   key revoked:
+   - An unknown **anchor class** (or an anchor the verifier cannot check
+     offline): the rest of the bundle is in a format the verifier knows, so
+     every other check in this list runs and any refusal wins. Files the
+     manifest lists outside the known layout are taken to belong to the
+     anchor: their digests are checked, they are not parsed (only scanned
+     as text, when they are UTF-8, for content a bundle must never carry),
+     and a warning names each one (a path under `approvals/` is still
+     refused, `unexpected_bundle_file`).
+   - An unknown bundle **`format`** or **`artifact_content`**, or an unknown
+     checkpoint `format`: the ledger rows are in a schema the verifier does
+     not know and are not read. The checks that run first are the manifest
+     digest, the manifest paths and every listed file's digest; a
+     `ledger/checkpoint.json` that is listed, present and strict JSON (else
+     `1`: `missing_required_file`, `missing_file` or `invalid_checkpoint`);
+     for a known checkpoint format, its fields, its agreement with the
+     manifest and its digest; the checkpoint signature and `manifest.sig`
+     under the pinned key the checkpoint names, refused or deferred exactly
+     as in the main path; and the pinned `hub`/`org` head against the
+     checkpoint (`shortened_range`, `pinned_checkpoint_mismatch`,
+     `pinned_org_mismatch`, `org_window_gap`, and `org_chain_hash_mismatch`
+     when the pinned count equals the checkpoint's). A pin cannot be checked
+     against rows the verifier cannot read, so for these fields the pinned
+     head is compared with the checkpoint only.
 4. **Row hashes and chain continuity.** Every unredacted row's `entry_hash` is
    recomputed under its `hash_v`; redacted hash-only stubs are checked for
    stripped fields, `hash_v` rules, and chain linkage, with per-row coverage
@@ -963,12 +986,19 @@ the manifest and `manifest.sig`, under the **checkpoint** key, not by the
 anchor. The anchor adds no time claim about them beyond what their binding to
 the checkpoint already gives.
 
-The line counts only in the commit message's **trailer block**, its final
-paragraph, where `git interpret-trailers` reads trailers. It must appear
-there exactly once, with a 64-character lowercase hex digest, and nowhere
-else in the message: a quoted or pasted line in the body (a squash-merge body,
-a revert) never binds a checkpoint, and its presence anywhere else refuses
-the anchor. The order of work is: `ua evidence
+The line counts only in the commit message's **trailer block**. That is the
+final paragraph of the message as `git interpret-trailers` reads it (which
+ends at a `---` divider line), when that paragraph is not the subject
+paragraph and every line in it is a `Token: value` trailer, the token being
+ASCII letters, digits and `-`. This is stricter than git, which also reads
+continuation lines and a mixed final paragraph that is mostly trailers, so
+every block accepted here is one git reads as trailers, and a final
+paragraph that mixes the line with ordinary text, or a message that is only
+the line, binds nothing. The line must appear there exactly once, with a
+64-character lowercase hex digest, and nowhere else in the message: a quoted
+or pasted line in the body (a squash-merge body, a revert) never binds a
+checkpoint, and its presence anywhere else refuses the anchor. The order of
+work is: `ua evidence
 checkpoint`, offline `sign --checkpoint-file`, `attach`, then the operator makes
 the signed anchor commit in the organization's repository and pushes it, then
 `ua evidence export`, then offline `sign --bundle`.
@@ -1038,14 +1068,14 @@ which pins the **checkpoint** signing key (the older name). The checks:
 | Condition | Result |
 | --- | --- |
 | no `manifest.anchor` | `anchor: not-applicable` ("no external anchor"): never a pass of the anchor claim; the exit code is whatever the other checks give |
-| `anchor.class` not `git_commit_ssh` | `2`, `unknown_anchor_class` (checked before any file rule, after the manifest digest and, with the checkpoint key pinned, `manifest.sig`; a failure there is `1`) |
+| `anchor.class` not `git_commit_ssh` | `2`, `unknown_anchor_class`, only when every other check passes (read before any file rule; any other failure is its own `1`, check 3) |
 | object format not `sha1`; PGP/X.509 signature; non-Ed25519 key | `2`, `unsupported_anchor_object_format` / `unsupported_anchor_signature` |
 | `anchor/commit` does not hash to `anchor.commit` | `1`, `anchor_commit_mismatch` |
 | malformed commit (including two `gpgsig` headers, an unknown `gpgsig*` header, a signed or negative committer time) | `1`, `invalid_anchor_commit` |
 | no signature | `1`, `anchor_unsigned` |
 | signature does not verify (including a small-order key or a non-canonical `S`), or another namespace | `1`, `anchor_signature_invalid` |
 | non-empty SSHSIG `reserved`, or non-canonical armor | `1`, `invalid_anchor_signature` |
-| no trailer, two trailers, a trailer line outside the final paragraph, a digest that is not 64 lowercase hex, or another checkpoint's digest | `1`, `anchor_not_bound` |
+| no trailer, two trailers, a trailer line outside the trailer block (including a final paragraph that is the subject or mixes in other text), a digest that is not 64 lowercase hex, or another checkpoint's digest | `1`, `anchor_not_bound` |
 | anchored, but no git anchor key pinned | `2`, `anchor_key_not_pinned`; `anchor: unverified` (the signature verifies under the key it embeds, which proves nothing about who signed) |
 | signer is not a pinned key | `1`, `anchor_key_mismatch` |
 | all of the above hold | `anchor: verified`, with `anchor_detail`. This is the only case that is `verified` |
