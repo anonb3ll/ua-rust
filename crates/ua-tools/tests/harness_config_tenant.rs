@@ -3,6 +3,11 @@
 //! `harness_config_proposals`, `harness_config_drift`,
 //! `harness_config_report_window`).
 
+#[path = "common/legacy_identity.rs"]
+mod legacy_identity;
+#[path = "common/reference_ids.rs"]
+mod reference_ids;
+
 use serde_json::{Value, json};
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity::Transport};
 use ua_tools::families::harness_config::policy;
@@ -22,7 +27,12 @@ const REBUILT: [&str; 3] =
     ["harness_config_bundles", "harness_config_proposals", "harness_config_report_window"];
 
 fn old_parts() -> Vec<ua_store::Part> {
-    ua_tools::schema_parts().into_iter().filter(|p| !PARTS.contains(&p.name)).collect()
+    // The identity parts (I4, I5) follow every family part, so an old store
+    // leaves them out too: they would meet this family before its org part.
+    ua_tools::schema_parts()
+        .into_iter()
+        .filter(|p| !PARTS.contains(&p.name) && !p.name.starts_with("identity.v1."))
+        .collect()
 }
 
 fn add_org(hub: &Hub, id: &str) {
@@ -265,15 +275,29 @@ async fn the_doctor_reports_approvals_the_upgrade_expired() {
     assert!(db_b["harness_config_approvals_expired_at_upgrade"].is_null(), "{db_b}");
 }
 
+/// The parts registered before the identity parts (I4, I5): the store this
+/// family's rebuild ran on. The identity parts follow it, so a crash before
+/// the rebuild was recorded never meets their columns.
+fn before_identity() -> Vec<ua_store::Part> {
+    ua_tools::schema_parts().into_iter().take_while(|p| !p.name.starts_with("identity.v1.")).collect()
+}
+
 #[test]
 fn the_rebuild_is_safe_to_rerun_after_a_crash_before_recording() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Config::for_home(dir.path());
     {
-        let hub = Hub::open(cfg.clone()).unwrap();
-        add_org(&hub, ORG_B);
-        hub.db()
-            .write(|tx| {
+        let db = ua_store::Db::open(&cfg.db_path(), &before_identity()).unwrap();
+        db.write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at)
+                 VALUES (?1, ?1, 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                [ORG_B],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        db.write(|tx| {
                 for org in [DEFAULT_ORG, ORG_B] {
                     tx.execute(
                         "INSERT INTO harness_config_bundles (org_id, version, published_at, published_by,
@@ -891,4 +915,25 @@ async fn an_unknown_organization_is_refused_before_any_write() {
     assert_eq!(reason(&e), "unknown_organization", "{e:?}");
     let e = h.call(&ghost, "harness_config_status", json!({})).await.unwrap_err();
     assert_eq!(reason(&e), "unknown_organization", "{e:?}");
+}
+
+// --- reference ids (slice I5b) ------------------------------------------------------------------
+
+/// The tables of this family that carry an I5b reference id: harness configuration proposals, drift and report windows.
+const REFERENCE_TABLES: &[&str] =
+    &["harness_config_proposals", "harness_config_drift", "harness_config_report_window"];
+
+/// The legacy fixture through I4 and I5a takes I5b: the columns, indexes and
+/// triggers exist and every legacy row keeps a `NULL` id.
+#[test]
+fn the_harness_config_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
+    reference_ids::upgrade(REFERENCE_TABLES);
+}
+
+/// Rows written afterwards name their principals' ids in both
+/// organizations; another organization's label resolves to nothing; a set id
+/// must agree with its label, and the refusal names nothing.
+#[test]
+fn new_harness_config_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
+    reference_ids::dual_write(REFERENCE_TABLES);
 }

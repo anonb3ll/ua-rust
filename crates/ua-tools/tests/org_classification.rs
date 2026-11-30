@@ -16,7 +16,11 @@
 //!   grows past it;
 //! - a grant table ([`GRANT_TENANT_COLUMN`]: `oauth_grants`, `ui_sessions`)
 //!   lacks a `NOT NULL` `org_id` or either generated trigger, unless it is in
-//!   [`GRANT_MISSING_ORG_ID`], or is still listed there once it has one.
+//!   [`GRANT_MISSING_ORG_ID`], or is still listed there once it has one;
+//! - a reference id of an I5 part (`docs/identity-migration.md`) lacks its
+//!   `<table>_<id>_org_parent` / `_org_parent_update` check, or sits on a
+//!   table whose organization can move (no `<table>_org_immutable`; `orgs`
+//!   is its own organization, and OAuth codes and tokens take their grant's).
 //!
 //! This file, not the table in the design, is the authority on which class a
 //! table is in; the design's table is kept in step with it.
@@ -938,4 +942,54 @@ fn the_insert_guard_catches_a_missing_org_id_and_accepts_a_named_one() {
     let body =
         "CREATE TRIGGER t AFTER UPDATE ON x BEGIN INSERT INTO code_symbols (workspace) VALUES (1); END";
     assert_eq!(insert_findings("trigger t", body, &keyed).0.len(), 1);
+}
+
+/// Every I5 reference argument: the credentials family (I5a), the work
+/// family and the parts of the crates owning `memory`,
+/// `deliverable_releases` and `orgs` (I5b).
+fn reference_args() -> Vec<&'static str> {
+    ua_store::principal_refs::CREDENTIALS_REFS
+        .iter()
+        .chain(ua_store::principal_refs::WORK_REFS)
+        .chain(ua_memory::IDENTITY_REFS)
+        .chain(ua_deliverables::IDENTITY_REFS)
+        .chain(ua_store::principal_refs::ORGS_REFS)
+        .copied()
+        .collect()
+}
+
+/// What is wrong with the reference ids on this schema; empty when each
+/// carries its agreement check on a table whose organization is fixed.
+fn reference_gaps(conn: &Connection) -> Vec<String> {
+    let mut out = Vec::new();
+    for (table, column) in ua_store::principal_refs::reference_columns(&reference_args()) {
+        if column.ends_with("_kind") {
+            continue;
+        }
+        for suffix in ["org_parent", "org_parent_update"] {
+            let trigger = format!("{table}_{column}_{suffix}");
+            if !has_trigger(conn, &table, &trigger) {
+                out.push(format!("{table}.{column}: no {trigger} trigger"));
+            }
+        }
+        let own_org = table == "orgs" || table == "oauth_codes" || table == "oauth_tokens";
+        if !own_org && !has_trigger(conn, &table, &format!("{table}_org_immutable")) {
+            out.push(format!("{table}.{column}: its table's org_id can move"));
+        }
+    }
+    out
+}
+
+#[test]
+fn every_reference_id_keeps_its_agreement_check() {
+    let conn = schema();
+    assert!(reference_args().len() > 30, "the I5 parts' references are listed");
+    assert_eq!(reference_gaps(&conn), Vec::<String>::new());
+    conn.execute_batch("DROP TRIGGER approvals_resolved_by_id_org_parent_update;").unwrap();
+    assert_eq!(
+        reference_gaps(&conn),
+        ["approvals.resolved_by_id: no approvals_resolved_by_id_org_parent_update trigger"]
+    );
+    conn.execute_batch("DROP TRIGGER tasks_org_immutable;").unwrap();
+    assert_eq!(reference_gaps(&conn).len(), 3, "both task references and the dropped check");
 }

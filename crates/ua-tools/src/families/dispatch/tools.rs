@@ -1594,6 +1594,7 @@ fn build_receipt(conn: &rusqlite::Connection, org: &str, run_id: &str) -> UaResu
         .map(|r| {
             r.map(|mut m| {
                 m.remove("org_id");
+                crate::families::tasks::drop_reference_ids("dispatch_receipts", &mut m);
                 Value::Object(m)
             })
         })

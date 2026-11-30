@@ -13,6 +13,11 @@
 //! `ua_org::authz` admits only the default organization's humans, so the
 //! tests that need one seed it by SQL and say so.
 
+#[path = "common/legacy_identity.rs"]
+mod legacy_identity;
+#[path = "common/reference_ids.rs"]
+mod reference_ids;
+
 use serde_json::{Value, json};
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity::Transport};
 use ua_tools::approvals::{self, GateOutcome, RequestState};
@@ -82,15 +87,20 @@ fn reason(e: &UaError) -> String {
     e.reason_code().map(str::to_string).unwrap_or_else(|| e.code().to_string())
 }
 
+/// The organization objects on `approvals`: its triggers or indexes, less
+/// the reference-id ones `identity.v1.tools.work` adds (slice I5b, checked
+/// by its own test below).
 fn names(c: &rusqlite::Connection, kind: &str) -> Vec<String> {
-    c.prepare(
-        "SELECT name FROM sqlite_master WHERE type = ?1 AND tbl_name = 'approvals' AND sql IS NOT NULL ORDER BY name",
-    )
-    .unwrap()
-    .query_map([kind], |r| r.get(0))
-    .unwrap()
-    .collect::<Result<_, _>>()
-    .unwrap()
+    let all: Vec<String> = c
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = ?1 AND tbl_name = 'approvals' AND sql IS NOT NULL ORDER BY name",
+        )
+        .unwrap()
+        .query_map([kind], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    all.into_iter().filter(|n| !n.contains("requested_by_id") && !n.contains("resolved_by_id")).collect()
 }
 
 struct H {
@@ -760,4 +770,30 @@ async fn peek_sees_only_its_organizations_denial_and_pass() {
     );
     assert_eq!(peek(ORG_B, "passed call"), None);
     assert_eq!(peek(ORG_B, "denied call"), None);
+}
+
+// --- reference ids (slice I5b) ------------------------------------------------------------------
+
+/// The tables of this family that carry an I5b reference id: an approval's requester and resolver and a release's requester and approver (writer-passed: never filled).
+const REFERENCE_TABLES: &[&str] = &["approvals", "deliverable_releases"];
+
+/// The legacy fixture through I4 and I5a takes I5b: the columns, indexes and
+/// triggers exist and every legacy row keeps a `NULL` id.
+#[test]
+fn the_approval_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
+    reference_ids::upgrade(REFERENCE_TABLES);
+}
+
+/// Rows written afterwards name their principals' ids in both
+/// organizations; another organization's label resolves to nothing; a set id
+/// must agree with its label, and the refusal names nothing.
+#[test]
+fn new_approval_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
+    reference_ids::dual_write(REFERENCE_TABLES);
+}
+
+/// Adding the release pairs leaves `deliverable_releases_fixed` as it was.
+#[test]
+fn the_release_pairs_leave_the_pending_release_trigger_unchanged() {
+    reference_ids::release_fixed_unchanged();
 }

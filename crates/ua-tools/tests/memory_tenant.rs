@@ -13,6 +13,11 @@
 //! rows of the upgrade test and the defence-in-depth rows are seeded by SQL.
 //! Every value is fake.
 
+#[path = "common/legacy_identity.rs"]
+mod legacy_identity;
+#[path = "common/reference_ids.rs"]
+mod reference_ids;
+
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -39,7 +44,12 @@ const B_BODY: &str = "Wombat cache falcon fake-body-not-real";
 const MODEL: &str = "tenant-concepts";
 
 fn old_parts() -> Vec<ua_store::Part> {
-    ua_tools::schema_parts().into_iter().filter(|p| !PARTS.contains(&p.name)).collect()
+    // The identity parts (I4, I5) follow every family part, so an old store
+    // leaves them out too: they would meet this family before its org part.
+    ua_tools::schema_parts()
+        .into_iter()
+        .filter(|p| !PARTS.contains(&p.name) && !p.name.starts_with("identity.v1."))
+        .collect()
 }
 
 fn add_org(db: &ua_store::Db, id: &str) {
@@ -801,4 +811,24 @@ async fn organization_b_text_and_labels_never_reach_the_default_ledger() {
         p.contains("\"title\":\"A title\"") && p.contains("\"author\":\"lead-1\"") && p.ends_with("|lead-1"),
         "{p}"
     );
+}
+
+// --- reference ids (slice I5b) ------------------------------------------------------------------
+
+/// The tables of this family that carry an I5b reference id: the note author and the organization's memory consolidator.
+const REFERENCE_TABLES: &[&str] = &["memory", "orgs"];
+
+/// The legacy fixture through I4 and I5a takes I5b: the columns, indexes and
+/// triggers exist and every legacy row keeps a `NULL` id.
+#[test]
+fn the_memory_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
+    reference_ids::upgrade(REFERENCE_TABLES);
+}
+
+/// Rows written afterwards name their principals' ids in both
+/// organizations; another organization's label resolves to nothing; a set id
+/// must agree with its label, and the refusal names nothing.
+#[test]
+fn new_memory_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
+    reference_ids::dual_write(REFERENCE_TABLES);
 }

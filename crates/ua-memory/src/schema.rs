@@ -244,6 +244,24 @@ BEGIN SELECT RAISE(ABORT, 'memory_embeddings org_id differs from its note'); END
 pub const CHUNKS_TENANT_PART: Procedure =
     ua_store::org::tenant_part("organization.v1.memory_chunks", &["memory_chunks"]);
 
+/// The name of [`IDENTITY_PART`].
+pub const IDENTITY_PART_NAME: &str = "identity.v1.memory";
+
+/// The note author's id (slice I5b of `docs/identity-migration.md`): the
+/// author decides a private note's visibility. Writer-passed (NULL until a
+/// writer passes it): the author is the caller's *claimed* label for an
+/// anonymous caller, and a person who heartbeats has an `agents` row, so
+/// resolving the label would take an id from a request argument or record a
+/// person's note against an agent. Under the open question 14 ruling the id
+/// comes only from the authenticated credential (`Caller.principal_kind`,
+/// slice I7a); the agreement check, which also watches `author`, refuses an
+/// id the label does not name.
+pub const IDENTITY_REFS: &[&str] = &["memory.author>author_id@agent:passed"];
+
+/// `identity.v1.memory`. Not in [`org_parts`]: `ua-tools` registers it after
+/// the principal ids (`identity.v1.principals`) and the work family's part.
+pub const IDENTITY_PART: Procedure = ua_store::principal_refs::ref_part(IDENTITY_PART_NAME, IDENTITY_REFS);
+
 /// The organization parts, in application order, after [`schema_parts`] and
 /// `organization.v1.store`.
 pub fn org_parts() -> Vec<Part> {

@@ -436,8 +436,16 @@ fn release_queued(tx: &mut WriteTx<'_>) -> UaResult<Vec<i64>> {
 
 /// A routine of `org` by id; another organization's answers as a missing one.
 fn routine_by_id(c: &Connection, org: &str, id: i64) -> UaResult<Option<Map<String, Value>>> {
-    Ok(c.query_row("SELECT * FROM routines WHERE id = ?1 AND org_id = ?2", params![id, org], row_map)
+    Ok(c.query_row("SELECT * FROM routines WHERE id = ?1 AND org_id = ?2", params![id, org], routine_row)
         .optional()?)
+}
+
+/// A routine row without the owner's reference id (slice I5b), so a reply
+/// keeps its shape until a reader keys on the id.
+fn routine_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Map<String, Value>> {
+    let mut m = row_map(r)?;
+    crate::families::tasks::drop_reference_ids("routines", &mut m);
+    Ok(m)
 }
 
 /// The organization a stored routine (or receipt) row belongs to.
@@ -688,7 +696,7 @@ pub async fn tick(hub: &Hub, now: jiff::Timestamp, force: bool) -> UaResult<Valu
             let routines: Vec<Map<String, Value>> = {
                 let mut stmt =
                     tx.prepare("SELECT * FROM routines WHERE trigger = 'cron' AND paused = 0 ORDER BY id")?;
-                stmt.query_map([], row_map)?.collect::<Result<_, _>>()?
+                stmt.query_map([], routine_row)?.collect::<Result<_, _>>()?
             };
             for routine in routines {
                 let id = routine["id"].as_i64().unwrap_or_default();
@@ -975,7 +983,7 @@ async fn routine_list(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
             let mut stmt =
                 c.prepare("SELECT * FROM routines WHERE org_id = ?2 AND (?1 OR paused = 0) ORDER BY id")?;
             let mut routines: Vec<Map<String, Value>> =
-                stmt.query_map(params![a.include_paused, org], row_map)?.collect::<Result<_, _>>()?;
+                stmt.query_map(params![a.include_paused, org], routine_row)?.collect::<Result<_, _>>()?;
             for r in &mut routines {
                 if let Some(text) = r.get("workflow_inputs").and_then(Value::as_str) {
                     let parsed = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);

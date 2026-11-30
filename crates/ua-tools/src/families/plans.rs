@@ -285,6 +285,7 @@ fn plan_from_row(r: &Row<'_>) -> rusqlite::Result<Value> {
 
 fn step_from_row(r: &Row<'_>) -> rusqlite::Result<Step> {
     let mut m = row_map(r)?;
+    crate::families::tasks::drop_reference_ids("plan_steps", &mut m);
     let deps: Vec<i64> =
         serde_json::from_str(m.get("depends_on").and_then(Value::as_str).unwrap_or("[]")).unwrap_or_default();
     m.insert("depends_on".into(), json!(deps));

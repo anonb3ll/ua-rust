@@ -3,6 +3,9 @@
 //! through the governed registry (approval binding, ownership, the skills
 //! registry feeding the served bundle).
 
+#[path = "common/old_store.rs"]
+mod old_store;
+
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
@@ -1329,7 +1332,8 @@ async fn apply_approvals_in_the_old_payload_shape_are_expired_by_the_migration()
     // harness config parts, which need it).
     let later =
         ["harness_config.v2", "harness_config.v3.tenant_keys", "organization.v1.tools.harness_config"];
-    let parts: Vec<_> = ua_tools::schema_parts().into_iter().filter(|p| !later.contains(&p.name)).collect();
+    // The identity parts follow them too (`common/old_store.rs`).
+    let parts = old_store::without(|name| later.contains(&name));
     let old =
         json!({ "node": NODE, "surface": "claude", "change_summary": { "base": "none", "diff": "+x\n" } });
     let new = json!({ "node": NODE, "surface": "claude", "change_summary": { "base": "none", "from_text_sha256": null } });

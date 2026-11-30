@@ -386,6 +386,21 @@ pub(crate) fn ts_le(a: &str, b: &str) -> bool {
 // Rows
 // ---------------------------------------------------------------------------
 
+/// Remove the reference ids slice I5b added to `table`
+/// (`ua_store::principal_refs::WORK_REFS`) from a whole-row reply: a reply
+/// keeps the shape it had until a reader keys on the ids (slice I7), so a
+/// `SELECT *` read does not widen silently.
+pub(crate) fn drop_reference_ids(table: &str, row: &mut Map<String, Value>) {
+    static COLUMNS: std::sync::LazyLock<Vec<(String, String)>> = std::sync::LazyLock::new(|| {
+        ua_store::principal_refs::reference_columns(ua_store::principal_refs::WORK_REFS)
+    });
+    for (t, column) in COLUMNS.iter() {
+        if t == table {
+            row.remove(column);
+        }
+    }
+}
+
 /// Every column of a row as a JSON object.
 pub(crate) fn row_object(row: &rusqlite::Row<'_>) -> rusqlite::Result<Map<String, Value>> {
     let stmt = row.as_ref();
@@ -404,11 +419,13 @@ pub(crate) fn row_object(row: &rusqlite::Row<'_>) -> rusqlite::Result<Map<String
     Ok(out)
 }
 
-/// A task row as a JSON object without its `org_id`: a task reply keeps the
-/// shape it had before tasks carried an organization (the caller's own).
+/// A task row as a JSON object without its `org_id` or its reference ids
+/// (slice I5b): a task reply keeps the shape it had before tasks carried an
+/// organization (the caller's own).
 pub(crate) fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Map<String, Value>> {
     let mut m = row_object(row)?;
     m.remove("org_id");
+    drop_reference_ids("tasks", &mut m);
     Ok(m)
 }
 

@@ -22,6 +22,11 @@
 //! hand; its approvals are granted by SQL because `ua_org::authz` admits no
 //! organization-B human yet. Every value here is fake.
 
+#[path = "common/legacy_identity.rs"]
+mod legacy_identity;
+#[path = "common/reference_ids.rs"]
+mod reference_ids;
+
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -946,8 +951,21 @@ async fn the_organization_and_reference_triggers_refuse_bad_rows() {
     }
     // A row never moves between organizations.
     refuse(format!("UPDATE nodes SET org_id = '{ORG_B}' WHERE node = '{NODE_A}'"), "org_id cannot change");
+    // The item now carries its node's and agent's ids (slice I5b), so the
+    // reference check may refuse the move before the organization trigger
+    // does; either way it is refused and names nothing of B.
+    let e = h.sql(&format!("UPDATE node_dispatch SET org_id = '{ORG_B}' WHERE id = '{a_item}'")).unwrap_err();
+    assert!(e.contains("org_id cannot change") || e.contains("in this organization"), "{e}");
+    // An item whose ids are NULL (its node and agent hold none) meets only the
+    // organization trigger, so the move is refused in its words.
+    h.sql(
+        "INSERT INTO node_dispatch (org_id, id, node, agent, backend, prompt, cwd, timeout_s, created_by, \
+         created_at, updated_at) VALUES ('default', 'nd-00000000000000cc', 'node-held-by-none', 'agent-held-by-none', \
+         'codex', 'p', '/c', 1, 'x', 't', 't')",
+    )
+    .unwrap();
     refuse(
-        format!("UPDATE node_dispatch SET org_id = '{ORG_B}' WHERE id = '{a_item}'"),
+        format!("UPDATE node_dispatch SET org_id = '{ORG_B}' WHERE id = 'nd-00000000000000cc'"),
         "org_id cannot change",
     );
 }
@@ -1443,4 +1461,25 @@ async fn a_suspended_organizations_notices_wait_without_blocking_others() {
     ua_tools::families::node_queue::sweep(&h.hub, None).unwrap();
     assert_eq!(h.count("SELECT COUNT(*) FROM node_command_notice WHERE sent_at IS NULL"), 0);
     assert_eq!(h.count(&format!("SELECT COUNT(*) FROM message_index WHERE org_id = '{ORG_B}'")), 55);
+}
+
+// --- reference ids (slice I5b) ------------------------------------------------------------------
+
+/// The tables of this family that carry an I5b reference id: the node owner and the node queue.
+const REFERENCE_TABLES: &[&str] =
+    &["nodes", "node_dispatch", "node_claim_ops", "node_acceptance", "node_command", "node_command_notice"];
+
+/// The legacy fixture through I4 and I5a takes I5b: the columns, indexes and
+/// triggers exist and every legacy row keeps a `NULL` id.
+#[test]
+fn the_node_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
+    reference_ids::upgrade(REFERENCE_TABLES);
+}
+
+/// Rows written afterwards name their principals' ids in both
+/// organizations; another organization's label resolves to nothing; a set id
+/// must agree with its label, and the refusal names nothing.
+#[test]
+fn new_node_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
+    reference_ids::dual_write(REFERENCE_TABLES);
 }

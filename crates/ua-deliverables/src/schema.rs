@@ -225,6 +225,32 @@ BEGIN SELECT RAISE(ABORT, 'a release is never deleted'); END;
 const RELEASE_CANCELLATION_TENANT_PART: Procedure =
     ua_store::org::tenant_part("organization.v1.deliverable_release_cancellation", &["deliverable_releases"]);
 
+/// The name of [`IDENTITY_PART`].
+pub const IDENTITY_PART_NAME: &str = "identity.v1.deliverables";
+
+/// A release's requester and approver (slice I5b of
+/// `docs/identity-migration.md`), as `(kind, id)` pairs like an approval's
+/// (`requester_kind` / `requester_id`, `approver_kind` / `approver_id`): a
+/// verifier outside the hub asks whether a person or an agent released a
+/// file, and a plain agent id cannot answer that. Writer-passed: a person can
+/// hold either label, and a person who heartbeats has an `agents` row, so
+/// resolving the label would record a person's act against an agent. The
+/// columns, their indexes and the agreement check come now; the pairs stay
+/// `NULL` until a writer passes the kind and id of the authenticated
+/// credential (`Caller.principal_kind`, slice I7a). A fill could not run here
+/// in any case: `deliverable_releases_fixed` refuses every update that leaves
+/// a release's `released_at` and `cancelled_at` both `NULL`, so a fill's
+/// `UPDATE` right after the insert would make every release request fail.
+/// The pairs are added by `ALTER TABLE`, which that trigger does not see.
+pub const IDENTITY_REFS: &[&str] = &[
+    "deliverable_releases.requester>requester_id@principal:passed",
+    "deliverable_releases.approver>approver_id@principal:passed",
+];
+
+/// `identity.v1.deliverables`. Not in [`schema_parts`]: `ua-tools` registers
+/// it after the principal ids and the work family's part.
+pub const IDENTITY_PART: Procedure = ua_store::principal_refs::ref_part(IDENTITY_PART_NAME, IDENTITY_REFS);
+
 /// The crate's schema parts, in application order. They need
 /// `organization.v1.store` applied first.
 pub fn schema_parts() -> Vec<Part> {

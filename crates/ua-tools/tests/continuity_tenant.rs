@@ -45,7 +45,12 @@ fn head(c: char) -> String {
 }
 
 fn old_parts() -> Vec<ua_store::Part> {
-    ua_tools::schema_parts().into_iter().filter(|p| !PARTS.contains(&p.name)).collect()
+    // The identity parts (I4, I5) follow every family part, so an old store
+    // leaves them out too: they would meet this family before its org part.
+    ua_tools::schema_parts()
+        .into_iter()
+        .filter(|p| !PARTS.contains(&p.name) && !p.name.starts_with("identity.v1."))
+        .collect()
 }
 
 fn add_org(hub: &Hub, id: &str) {
