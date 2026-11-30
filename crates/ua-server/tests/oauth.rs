@@ -341,6 +341,81 @@ async fn oauth_rows_carry_the_subjects_agent_id_and_the_grant_its_organization()
     );
 }
 
+/// Slice I5a, the grant side: a code or token keeps naming its subject's
+/// agent in its grant's organization. Moving it to another organization's
+/// grant, writing a grant over it in another organization (`INSERT OR
+/// REPLACE`, or a delete and a new insert of its `family_id`) and re-keying
+/// its grant are all refused.
+#[tokio::test]
+async fn a_code_or_token_never_names_an_agent_outside_its_grants_organization() {
+    let hub = TestHub::new(config());
+    const ID: &str = "0190a5b2-0000-7000-8000-00000000a5a5";
+    let db = hub.state.hub.db();
+    db.write(|tx| {
+        tx.execute_batch(&format!(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) VALUES \
+                 ('default', 'remote-agent', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '{ID}'); \
+             INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) VALUES \
+                 ('org-b', 'org-b', 'B', 'active', '[]', '2026-01-01T00:00:00+00:00'); \
+             INSERT INTO oauth_grants (org_id, family_id, client_id, subject, approved_by, grant_type, scope, \
+                 resource, created_at) VALUES ('org-b', 'fam-b', 'c', 'remote-agent', 'operator', \
+                 'authorization_code', 'mcp', 'r', '2026-01-01T00:00:00+00:00');"
+        ))?;
+        Ok(())
+    })
+    .unwrap();
+    let client_id = public_client(&hub).await;
+    let cookie = hub.sign_in("operator").await;
+    let code = authorize(&hub, &cookie, &client_id, VERIFIER, None).await;
+    let (status, t) = exchange(&hub, &client_id, &code, VERIFIER).await;
+    assert_eq!(status, 200, "{t}");
+    let family: String = db
+        .read(|c| {
+            Ok(c.query_row("SELECT family_id FROM oauth_grants WHERE org_id = 'default'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    let id = Some(ID.to_string());
+    let rows = subject_ids(&hub);
+    let ours = rows.iter().find(|r| r.0 == "default").unwrap();
+    assert_eq!(
+        (&ours.2, &ours.3),
+        (&vec![id.clone()], &vec![id.clone(), id.clone()]),
+        "bound before the probes"
+    );
+
+    let refused = |sql: &str| {
+        let r = db.write(|tx| {
+            tx.execute_batch(sql)?;
+            Ok(())
+        });
+        assert!(r.is_err(), "{sql}");
+    };
+    refused("UPDATE oauth_tokens SET family_id = 'fam-b'");
+    refused("UPDATE oauth_codes SET family_id = 'fam-b'");
+    refused(&format!(
+        "INSERT OR REPLACE INTO oauth_grants (org_id, family_id, client_id, subject, approved_by, grant_type, \
+             scope, resource, created_at) VALUES ('org-b', '{family}', 'c', 'remote-agent', 'operator', \
+             'authorization_code', 'mcp', 'r', '2026-01-01T00:00:00+00:00')"
+    ));
+    refused(&format!(
+        "DELETE FROM oauth_grants WHERE family_id = '{family}'; \
+         INSERT INTO oauth_grants (org_id, family_id, client_id, subject, approved_by, grant_type, scope, \
+             resource, created_at) VALUES ('org-b', '{family}', 'c', 'remote-agent', 'operator', \
+             'authorization_code', 'mcp', 'r', '2026-01-01T00:00:00+00:00')"
+    ));
+    refused(&format!("UPDATE oauth_grants SET family_id = 'fam-moved' WHERE family_id = '{family}'"));
+    assert_eq!(subject_ids(&hub), rows, "every refusal left the rows as they were");
+
+    // Revocation, which names none of those columns, still works.
+    db.write(|tx| {
+        tx.execute("UPDATE oauth_grants SET revoked_at = '2026-01-02T00:00:00+00:00', revoked_reason = 'test' WHERE family_id = ?1", [
+            &family,
+        ])?;
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[tokio::test]
 async fn hub_wide_resource_reaches_the_api_with_the_oauth_profile() {
     let hub = TestHub::new(config());

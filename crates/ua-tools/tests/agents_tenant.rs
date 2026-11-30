@@ -2045,7 +2045,7 @@ async fn a_label_never_resolves_to_another_organizations_id() {
     ] {
         let (theirs, nobody) = refused(&sql);
         assert_eq!(theirs, nobody, "{sql}");
-        assert!(theirs.contains("of this organization"), "{theirs}");
+        assert!(theirs.contains("names in this organization"), "{theirs}");
         assert!(!theirs.contains(ORG_B) && !theirs.contains(B_AGENT) && !theirs.contains(&b_id), "{theirs}");
     }
     // A's own id is accepted where B's was refused.

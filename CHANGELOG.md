@@ -22,10 +22,16 @@ from its commit history.
   `oauth_grants`, `oauth_codes` and `oauth_tokens`, each with an index led by
   the organization. Triggers fill each id from its label in the row's own
   organization as the row is written (`NULL` where the principal has no id
-  yet) and refuse an id that names no principal of that organization, in
-  the same words whether another organization holds it or nothing does.
-  `oauth_grants` gains `org_id` and its organization triggers. Existing rows
-  keep `NULL` ids until the backfill (I6); reads are unchanged.
+  yet), and refuse a set id that is not the one its label names there.
+  The refusal reads the same for another organization's id, an id nothing
+  holds and a same-organization id that disagrees with the label. A code or
+  token cannot be moved to another organization's grant, and a grant cannot
+  be replaced, re-inserted or re-keyed in a way that strands its bound rows
+  in another organization. `oauth_grants` gains `org_id` and its
+  organization triggers, so the evidence bundle's `auth_tokens` class now
+  counts an organization's grants (OAuth codes and tokens still have no
+  `org_id` and are not counted). Existing rows keep `NULL` ids until the
+  backfill (I6); reads are unchanged.
 
 - Stable agent and node ids, a name timeline and org-local case-insensitive
   name keys (slice I4 of `docs/identity-migration.md`, the expand step of
