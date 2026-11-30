@@ -1088,11 +1088,19 @@ C2c join enforces exactly four things and nothing more:
 2. **The organization fence.** `m.org_id` is the caller's organization, so a
    note from another organization cannot be reached through a graph node even
    if that node were mis-scoped.
-3. **Supersession.** `m.superseded_by IS NULL` unless the caller asks for
-   superseded notes.
-4. **Expiry and temporal validity.** `expires_at` is not in the past unless
-   the caller asks for expired notes, and `valid_from` / `valid_to` bracket
-   `as_of` when a point-in-time read is requested.
+3. **Supersession.** `m.superseded_by IS NULL`, unconditionally. A traversal
+   cannot opt out (owner decision, 2026-11-30): a graph walk answers "what is
+   connected to this now", and returning a superseded note would carry an old
+   value along a path the caller never asked to trust. A search may ask for
+   history; a traversal may not. There is therefore no
+   `include_superseded` input on any graph read, and adding one would reverse
+   this decision rather than extend it.
+4. **Expiry and temporal validity.** `expires_at` is not in the past,
+   unconditionally, for the same reason. `valid_from` / `valid_to` bracket the
+   read's `as_of` where the read carries one — the traversal and edge queries
+   do; a node-only read has no `as_of` and therefore no validity bracket, which
+   is stated here rather than implied, so a later slice that adds `as_of` to
+   the node path has to decide the bracket deliberately.
 
 It does **not** enforce private / team / org visibility, because there is no
 column to enforce it from. In that window the `graph_nodes` visibility
