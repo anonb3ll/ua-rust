@@ -19,7 +19,11 @@ label_predicate ua-deliverables/src/lib.rs 2
 # Exception (#2848, PR #193): the importer's pre-copy name check compares
 # a source agent label / node name with the target's in any letter case, one
 # literal probe per table. Names are the data it imports; there is no id to
-# key on in a Python source. Flagged to the ratchet owner for sign-off.
+# key on in a Python source. Approved by the ratchet owner on these terms:
+# the probes stay literal SQL, one per table, never a format!-built column;
+# no third table without a fresh sign-off. The 2 is a ceiling that comes
+# down: when the importer gains an id path (post-cutover, or a source that
+# carries ids), lower or remove this entry in that same change.
 label_predicate ua-import/src/lib.rs 2
 label_predicate ua-memory/src/note.rs 1
 label_predicate ua-server/src/compat_api.rs 1
