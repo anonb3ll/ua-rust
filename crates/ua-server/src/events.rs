@@ -894,6 +894,18 @@ mod tests {
         (AppState::new(hub, Arc::new(builtin_registry())), path)
     }
 
+    /// Replace the policy file at `path` with `text` the way an operator's
+    /// editor or a config revision does: write a sibling file and rename it
+    /// over, so a re-check running at the same moment reads the old policy or
+    /// the new one, never a truncated file (which fails closed as
+    /// `policy_unavailable`). Then drop the cached parse.
+    fn replace_policy(path: &std::path::Path, text: &str) {
+        let tmp = path.with_extension("yaml.tmp");
+        std::fs::write(&tmp, text).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+        ua_tools::policy::invalidate(path);
+    }
+
     /// A private directory under the system temp dir, removed on drop.
     struct TempDir(std::path::PathBuf);
 
@@ -926,8 +938,7 @@ mod tests {
             append(&state, "agent.config.revision");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        std::fs::write(&path, DENY_STREAM).unwrap();
-        ua_tools::policy::invalidate(&path);
+        replace_policy(&path, DENY_STREAM);
         append(&state, "agent.config.revision");
 
         let (item, c) = tokio::time::timeout(Duration::from_secs(5), consumer)
@@ -958,8 +969,7 @@ mod tests {
         assert_eq!(c.rechecks, 1);
 
         // The next change revokes: the row held behind it is never sent.
-        std::fs::write(&path, DENY_STREAM).unwrap();
-        ua_tools::policy::invalidate(&path);
+        replace_policy(&path, DENY_STREAM);
         append(&state, "agent.config.revision");
         append(&state, "test.keep");
         let (item, c) =

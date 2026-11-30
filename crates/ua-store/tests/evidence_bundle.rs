@@ -7482,3 +7482,111 @@ fn an_artifact_citing_no_policy_is_hub_asserted_after_a_legacy_prefix() {
         v.artifacts.basis
     );
 }
+
+/// #2842: in a bundle that is not complete from genesis, `unreleased` (no
+/// release event for the revision) is never left verified unless it is
+/// proven. A release after the bundle's window is after the checkpoint head
+/// (a `hub` bundle ends at `checkpoint.seq`; an `org` bundle must reach the
+/// checkpoint's `org_row_count` and `org_chain_hash`), so the only way to hide
+/// one is a stub, and a stub drops the artifacts claim to partial. A hub whose
+/// release row for revision 5 is exported as a hash-only stub (its payload is
+/// not strict JSON) exports the revision as `unreleased`; the artifacts claim
+/// must not read verified. The same hub without that row stays verified
+/// (complete from genesis, so the absence is proven).
+#[test]
+fn a_release_hidden_in_a_stub_never_leaves_unreleased_verified() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let sha = "d".repeat(64);
+    let seed = |hidden_release: bool| {
+        let (d, db) = open_test_db();
+        let cp = db
+            .write(|tx| {
+                key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+                let doc = json!({ "version": 1, "rules": [] });
+                let doc_canon = ua_core::canonical::to_string(&doc);
+                let doc_sha = sha256_hex(doc_canon.as_bytes());
+                tx.execute(
+                    "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+                     VALUES ('policy', 1, 'commit', 'operator', ?1, ?2, ?2, '2026-11-20T00:01:00Z')",
+                    params![doc_canon, doc_sha],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        "default",
+                        "agent.config.revision",
+                        json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit",
+                                "actor": "operator", "document_sha256": doc_sha, "raw_sha256": doc_sha,
+                                "approval_id": null, "diff": "" }),
+                    )
+                    .by("operator"),
+                )?;
+                tx.execute(
+                    "INSERT INTO tasks (id, org_id, title, created_at) VALUES (8, 'default', 't', '2026-11-20T00:02:00Z')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO deliverables (id, org_id, task_id, kind, title, created_by, created_at) \
+                     VALUES (5, 'default', 8, 'file', 'd', 'builder-1', '2026-11-20T00:03:00Z')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO deliverable_revisions (id, org_id, deliverable_id, rev_no, identity, producer, recorded_at) \
+                     VALUES (5, 'default', 5, 1, ?1, 'builder-1', '2026-11-20T00:03:00Z')",
+                    [&sha],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        "default",
+                        "agent.deliverable.revised",
+                        json!({ "org_id": "default", "task_id": 8, "deliverable_id": 5, "kind": "file",
+                                "revision_id": 5, "rev_no": 1, "identity": sha }),
+                    )
+                    .by("builder-1"),
+                )?;
+                if hidden_release {
+                    // A release row the egress filter stubs: the duplicate
+                    // key makes the payload unparseable as strict JSON.
+                    insert_raw_event(
+                        tx,
+                        "01REL0000000000000000000005",
+                        "agent.deliverable.released",
+                        &format!(
+                            r#"{{"task_id":8,"deliverable_id":5,"revision_id":5,"sha256":"{sha}","approval_id":11,"approval_id":11}}"#
+                        ),
+                    );
+                }
+                write_hub_cp_at_head(tx, "cp-2842", &sk, FIXTURE_KEY_ID)
+            })
+            .unwrap();
+        (d, db, cp)
+    };
+
+    // Control: no stub, complete from genesis, `unreleased` is proven.
+    let (_d, db, cp) = seed(false);
+    let out = tempdir().unwrap();
+    let dir = out.path().join("clean");
+    export_signed(&db, &cp, &dir, &sk);
+    let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+    assert_eq!(arts.iter().map(|a| a.release_status.as_str()).collect::<Vec<_>>(), vec!["unreleased"]);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.artifacts.status, ClaimStatus::Verified, "{v:?}");
+
+    // The release row is a stub after the revised event: the bundle cannot
+    // tell it from any other withheld row, so `unreleased` is the hub's word.
+    let (_d2, db2, cp2) = seed(true);
+    let dir = out.path().join("stubbed");
+    export_signed(&db2, &cp2, &dir, &sk);
+    let evs = read_events(&dir);
+    assert_eq!(evs.iter().filter(|e| e.redacted).count(), 1, "the release row must be a stub");
+    let arts: Vec<ArtifactIndexEntry> = read_json(&dir.join("artifacts/index.json"));
+    assert_eq!(arts.iter().map(|a| a.release_status.as_str()).collect::<Vec<_>>(), vec!["unreleased"]);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.artifacts.status, ClaimStatus::Partial, "{v:?}");
+    assert!(v.artifacts.basis.contains("1 stub(s) in the bundle"), "{}", v.artifacts.basis);
+}
