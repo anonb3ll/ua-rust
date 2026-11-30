@@ -77,7 +77,9 @@ fn old_parts() -> Vec<ua_store::Part> {
     ua_tools::schema_parts()
         .into_iter()
         // The identity parts (I4, I5) follow every family part.
-        .filter(|p| !PARTS.contains(&p.name) && !LATER.contains(&p.name) && !p.name.starts_with("identity.v1."))
+        .filter(|p| {
+            !PARTS.contains(&p.name) && !LATER.contains(&p.name) && !p.name.starts_with("identity.v1.")
+        })
         .collect()
 }
 

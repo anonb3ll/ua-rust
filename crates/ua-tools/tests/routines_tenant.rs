@@ -46,7 +46,9 @@ fn old_parts() -> Vec<ua_store::Part> {
     // leaves them out too: they would meet this family before its org part.
     ua_tools::schema_parts()
         .into_iter()
-        .filter(|p| !PARTS.contains(&p.name) && !p.name.ends_with(".task_org") && !p.name.starts_with("identity.v1."))
+        .filter(|p| {
+            !PARTS.contains(&p.name) && !p.name.ends_with(".task_org") && !p.name.starts_with("identity.v1.")
+        })
         .collect()
 }
 

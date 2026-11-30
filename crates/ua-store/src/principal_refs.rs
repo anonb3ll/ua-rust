@@ -165,7 +165,6 @@ pub const ORGS_REFS: &[&str] = &["orgs.memory_consolidator_label>memory_consolid
 /// deliverable parts.
 pub const ORGS_PART: Procedure = ref_part(ORGS_PART_NAME, ORGS_REFS);
 
-
 /// A reference-id part named `name` over `refs` (see the module comment for
 /// the argument form). Version 1. Needs `identity.v1.principals` applied
 /// first.
@@ -228,7 +227,8 @@ fn parse(arg: &str) -> anyhow::Result<Spec> {
         }
         return Ok(Spec::Org(table.to_string()));
     }
-    let bad = || anyhow::anyhow!("{arg:?} is not <table>.<label>><id>@<resolver>[:passed][?<column>=<value>]");
+    let bad =
+        || anyhow::anyhow!("{arg:?} is not <table>.<label>><id>@<resolver>[:passed][?<column>=<value>]");
     let (columns, resolver) = arg.split_once('@').ok_or_else(bad)?;
     let (table, columns) = columns.split_once('.').ok_or_else(bad)?;
     let (label, id) = columns.split_once('>').ok_or_else(bad)?;
@@ -910,11 +910,19 @@ mod tests {
             "UPDATE asks SET requested_by_kind = 'user', requested_by_id = 'u' WHERE id = 3".to_string(),
         ] {
             let e = conn.execute(&sql, []).unwrap_err().to_string();
-            assert!(e.contains("asks.requested_by_id is not the principal its requested_by names in this organization"), "{sql}: {e}");
+            assert!(
+                e.contains(
+                    "asks.requested_by_id is not the principal its requested_by names in this organization"
+                ),
+                "{sql}: {e}"
+            );
         }
         assert_eq!(
             reference_columns(GUARDED_REFS)[..2],
-            [("asks".to_string(), "requested_by_kind".to_string()), ("asks".into(), "requested_by_id".into())]
+            [
+                ("asks".to_string(), "requested_by_kind".to_string()),
+                ("asks".into(), "requested_by_id".into())
+            ]
         );
     }
 
@@ -936,12 +944,17 @@ mod tests {
         // An id on a row the guard excludes is refused as an orphan is.
         let e = conn
             .execute(
-                &format!("INSERT INTO assignments (target_type, target, target_id) VALUES ('profile', 'p', '{A}')"),
+                &format!(
+                    "INSERT INTO assignments (target_type, target, target_id) VALUES ('profile', 'p', '{A}')"
+                ),
                 [],
             )
             .unwrap_err()
             .to_string();
-        assert!(e.contains("assignments.target_id is not the agent its target names in this organization"), "{e}");
+        assert!(
+            e.contains("assignments.target_id is not the agent its target names in this organization"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -958,14 +971,21 @@ mod tests {
             .execute(&format!("UPDATE orgs SET consolidator_id = '{B}' WHERE id = 'default'"), [])
             .unwrap_err()
             .to_string();
-        assert!(e.contains("orgs.consolidator_id is not the agent its consolidator names in this organization"), "{e}");
+        assert!(
+            e.contains("orgs.consolidator_id is not the agent its consolidator names in this organization"),
+            "{e}"
+        );
         conn.execute(
             "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at, consolidator)
                  VALUES ('org-c', 'org-c', 'C', 'active', '[]', '2026-01-01T00:00:00+00:00', 'alpha-1')",
             [],
         )
         .unwrap();
-        assert_eq!(one(&conn, "SELECT consolidator_id FROM orgs WHERE id = 'org-c'"), None, "alpha-1 is default's");
+        assert_eq!(
+            one(&conn, "SELECT consolidator_id FROM orgs WHERE id = 'org-c'"),
+            None,
+            "alpha-1 is default's"
+        );
         // Nothing else keeps `orgs.id` fixed, so the check watches it: an
         // organization with a consolidator id cannot become another id under
         // it; one without stays free to.
@@ -990,11 +1010,13 @@ mod tests {
     #[test]
     fn a_writer_passed_reference_is_checked_and_never_filled() {
         let conn = guarded_db();
-        assert!(!conn
-            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'passed_%_fill'")
-            .unwrap()
-            .exists([])
-            .unwrap());
+        assert!(
+            !conn
+                .prepare("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'passed_%_fill'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
         conn.execute("INSERT INTO passed (who, approver) VALUES ('alpha-1', 'alpha-1')", []).unwrap();
         assert_eq!(one(&conn, "SELECT who_id FROM passed"), None, "never inferred from the label");
         assert_eq!(one(&conn, "SELECT approver_id FROM passed"), None);
@@ -1052,8 +1074,13 @@ mod tests {
             passed: false,
         };
         let sql = format!("EXPLAIN QUERY PLAN SELECT {} FROM probe", resolve(&r).replace("NEW.", "probe."));
-        let plan: Vec<String> =
-            conn.prepare(&sql).unwrap().query_map([], |r| r.get::<_, String>(3)).unwrap().collect::<Result<_, _>>().unwrap();
+        let plan: Vec<String> = conn
+            .prepare(&sql)
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
         assert!(plan.iter().any(|d| d.contains("USING INDEX agents_org_label_nocase")), "{plan:?}");
     }
 }

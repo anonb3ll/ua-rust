@@ -144,7 +144,10 @@ pub fn upgrade(tables: &[&str]) {
     for r in &refs {
         let (t, id) = (&r.table, &r.id);
         for col in r.kind.iter().chain([id]) {
-            assert_eq!(count(&conn, &format!("SELECT COUNT(*) FROM pragma_table_info('{t}') WHERE name = '{col}'")), 1);
+            assert_eq!(
+                count(&conn, &format!("SELECT COUNT(*) FROM pragma_table_info('{t}') WHERE name = '{col}'")),
+                1
+            );
         }
         let index = if t == "orgs" { format!("idx_{t}_{id}") } else { format!("idx_{t}_org_{id}") };
         assert!(has(&conn, "index", &index), "{index}");
@@ -154,8 +157,15 @@ pub fn upgrade(tables: &[&str]) {
         for suffix in ["fill", "follow"] {
             assert_eq!(has(&conn, "trigger", &format!("{t}_{id}_{suffix}")), !r.passed, "{t}_{id}_{suffix}");
         }
-        assert!(count(&conn, &format!("SELECT COUNT(*) FROM {t} WHERE {} IS NOT NULL", r.label)) > 0, "{t} legacy rows");
-        assert_eq!(count(&conn, &format!("SELECT COUNT(*) FROM {t} WHERE {id} IS NOT NULL")), 0, "{t}.{id}: no backfill");
+        assert!(
+            count(&conn, &format!("SELECT COUNT(*) FROM {t} WHERE {} IS NOT NULL", r.label)) > 0,
+            "{t} legacy rows"
+        );
+        assert_eq!(
+            count(&conn, &format!("SELECT COUNT(*) FROM {t} WHERE {id} IS NOT NULL")),
+            0,
+            "{t}.{id}: no backfill"
+        );
         if let Some(kind) = &r.kind {
             assert_eq!(count(&conn, &format!("SELECT COUNT(*) FROM {t} WHERE {kind} IS NOT NULL")), 0);
         }
@@ -281,7 +291,11 @@ fn spare_int_raw() -> i64 {
 /// is a foreign key.
 fn parent_task(conn: &Connection, org: &Org) -> Value {
     let found: Option<i64> = conn
-        .query_row("SELECT id FROM tasks WHERE org_id = ?1 AND title = 'reference-id parent'", [org.id], |r| r.get(0))
+        .query_row(
+            "SELECT id FROM tasks WHERE org_id = ?1 AND title = 'reference-id parent'",
+            [org.id],
+            |r| r.get(0),
+        )
         .ok();
     Value::Integer(found.unwrap_or_else(|| {
         fx::insert(conn, "tasks", &[("title", t("reference-id parent")), ("org_id", t(org.id))]).unwrap()
@@ -297,7 +311,12 @@ fn parent_hold(conn: &Connection, org: &Org) -> Value {
         fx::insert(
             conn,
             "task_holds",
-            &[("root_task_id", task), ("mode", t("pause")), ("created_by", t("operator")), ("org_id", t(org.id))],
+            &[
+                ("root_task_id", task),
+                ("mode", t("pause")),
+                ("created_by", t("operator")),
+                ("org_id", t(org.id)),
+            ],
         )
         .unwrap()
     }))
@@ -379,7 +398,11 @@ fn template(conn: &Connection, table: &str, org: &Org) -> Vec<(&'static str, Val
         ],
         "tasks" => vec![("title", t("reference-id task"))],
         "task_hold_members" => {
-            vec![("hold_id", parent_hold(conn, org)), ("task_id", parent_task(conn, org)), ("status_at_hold", t("doing"))]
+            vec![
+                ("hold_id", parent_hold(conn, org)),
+                ("task_id", parent_task(conn, org)),
+                ("status_at_hold", t("doing")),
+            ]
         }
         "delegations" => vec![
             ("from_agent", spare_agent()),
@@ -406,8 +429,12 @@ fn template(conn: &Connection, table: &str, org: &Org) -> Vec<(&'static str, Val
         ],
         "plan_steps" => {
             let plan = uniq("plan");
-            fx::insert(conn, "plans", &[("id", t(&plan)), ("goal", t("g")), ("author", t("operator")), ("org_id", t(org.id))])
-                .unwrap();
+            fx::insert(
+                conn,
+                "plans",
+                &[("id", t(&plan)), ("goal", t("g")), ("author", t("operator")), ("org_id", t(org.id))],
+            )
+            .unwrap();
             vec![("plan_id", t(&plan)), ("step_idx", Value::Integer(0))]
         }
         "memory" => vec![("id", t(&uniq("mem"))), ("content", t("note"))],
@@ -520,7 +547,8 @@ fn check(conn: &Connection, r: &Ref) {
     // reference is never filled from its label.
     let mut first = None;
     for o in [&ORG_A, &ORG_B] {
-        let rowid = write(conn, r, o, &label(o).to_uppercase(), None).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let rowid =
+            write(conn, r, o, &label(o).to_uppercase(), None).unwrap_or_else(|e| panic!("{what}: {e}"));
         let want = (!r.passed).then(|| id(o).to_string());
         assert_eq!(id_at(conn, r, rowid), want, "{what} in {}", o.id);
         first.get_or_insert(rowid);
@@ -537,17 +565,20 @@ fn check(conn: &Connection, r: &Ref) {
     let (theirs, nobody, sibling) = (refused(id(&ORG_B)), refused(NOBODY), refused(sibling_id(&ORG_A)));
     assert_eq!(theirs, nobody, "{what}");
     assert_eq!(theirs, sibling, "{what}");
-    assert!(theirs.contains(&format!("{what} is not the")) && theirs.contains("in this organization"), "{theirs}");
+    assert!(
+        theirs.contains(&format!("{what} is not the")) && theirs.contains("in this organization"),
+        "{theirs}"
+    );
     for leak in [ORG_B.id, label(&ORG_B), id(&ORG_B), sibling_id(&ORG_A)] {
         assert!(!theirs.contains(leak), "{what}: {theirs}");
     }
     let first = first.unwrap();
     let set_kind = r.kind.as_ref().map(|k| format!("{k} = 'agent', ")).unwrap_or_default();
     let update = conn
-        .execute(&format!("UPDATE {} SET {set_kind}{} = ?1 WHERE rowid = ?2", r.table, r.id), rusqlite::params![
-            id(&ORG_B),
-            first
-        ])
+        .execute(
+            &format!("UPDATE {} SET {set_kind}{} = ?1 WHERE rowid = ?2", r.table, r.id),
+            rusqlite::params![id(&ORG_B), first],
+        )
         .unwrap_err()
         .to_string();
     assert!(update.contains(&format!("{what} is not the")), "{update}");
@@ -558,10 +589,10 @@ fn check(conn: &Connection, r: &Ref) {
         assert_eq!(id_at(conn, r, rowid).as_deref(), Some(id(&ORG_A)), "{what}");
     } else {
         // The id follows its label.
-        conn.execute(&format!("UPDATE {} SET {} = ?1 WHERE rowid = ?2", r.table, r.label), rusqlite::params![
-            sibling_label(&ORG_A),
-            first
-        ])
+        conn.execute(
+            &format!("UPDATE {} SET {} = ?1 WHERE rowid = ?2", r.table, r.label),
+            rusqlite::params![sibling_label(&ORG_A), first],
+        )
         .unwrap();
         assert_eq!(id_at(conn, r, first).as_deref(), Some(sibling_id(&ORG_A)), "{what} follows");
     }
@@ -572,15 +603,19 @@ fn consolidator(conn: &Connection, r: &Ref) {
     let what = format!("{}.{}", r.table, r.id);
     let set = |org: &str, label: &str| {
         conn.execute(&format!("UPDATE orgs SET {} = ?1 WHERE id = ?2", r.label), [label, org]).unwrap();
-        conn.query_row(&format!("SELECT {} FROM orgs WHERE id = ?1", r.id), [org], |row| row.get::<_, Option<String>>(0))
-            .unwrap()
+        conn.query_row(&format!("SELECT {} FROM orgs WHERE id = ?1", r.id), [org], |row| {
+            row.get::<_, Option<String>>(0)
+        })
+        .unwrap()
     };
     assert_eq!(set(ORG_A.id, &ORG_A.agent.to_uppercase()).as_deref(), Some(ORG_A.agent_id));
     assert_eq!(set(ORG_B.id, ORG_B.agent).as_deref(), Some(ORG_B.agent_id));
     assert_eq!(set(ORG_A.id, ORG_B.agent), None, "another organization's agent");
     set(ORG_A.id, ORG_A.agent);
     let refused = |bad: &str| {
-        conn.execute(&format!("UPDATE orgs SET {} = ?1 WHERE id = ?2", r.id), [bad, ORG_A.id]).unwrap_err().to_string()
+        conn.execute(&format!("UPDATE orgs SET {} = ?1 WHERE id = ?2", r.id), [bad, ORG_A.id])
+            .unwrap_err()
+            .to_string()
     };
     let (theirs, nobody, sibling) = (refused(ORG_B.agent_id), refused(NOBODY), refused(ORG_A.sibling_id));
     assert_eq!(theirs, nobody);
@@ -588,6 +623,9 @@ fn consolidator(conn: &Connection, r: &Ref) {
     assert!(theirs.contains(&format!("{what} is not the agent")), "{theirs}");
     assert!(!theirs.contains(ORG_B.id) && !theirs.contains(ORG_B.agent_id), "{theirs}");
     // Nothing else keeps an organization's id fixed, so the check watches it.
-    let moved = conn.execute("UPDATE orgs SET id = 'org-refs-moved' WHERE id = ?1", [ORG_B.id]).unwrap_err().to_string();
+    let moved = conn
+        .execute("UPDATE orgs SET id = 'org-refs-moved' WHERE id = ?1", [ORG_B.id])
+        .unwrap_err()
+        .to_string();
     assert!(moved.contains(&format!("{what} is not the agent")), "{moved}");
 }

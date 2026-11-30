@@ -391,8 +391,9 @@ pub(crate) fn ts_le(a: &str, b: &str) -> bool {
 /// keeps the shape it had until a reader keys on the ids (slice I7), so a
 /// `SELECT *` read does not widen silently.
 pub(crate) fn drop_reference_ids(table: &str, row: &mut Map<String, Value>) {
-    static COLUMNS: std::sync::LazyLock<Vec<(String, String)>> =
-        std::sync::LazyLock::new(|| ua_store::principal_refs::reference_columns(ua_store::principal_refs::WORK_REFS));
+    static COLUMNS: std::sync::LazyLock<Vec<(String, String)>> = std::sync::LazyLock::new(|| {
+        ua_store::principal_refs::reference_columns(ua_store::principal_refs::WORK_REFS)
+    });
     for (t, column) in COLUMNS.iter() {
         if t == table {
             row.remove(column);

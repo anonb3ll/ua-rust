@@ -1454,7 +1454,8 @@ async fn a_suspended_organizations_notices_wait_without_blocking_others() {
 // --- reference ids (slice I5b) ------------------------------------------------------------------
 
 /// The tables of this family that carry an I5b reference id: the node owner and the node queue.
-const REFERENCE_TABLES: &[&str] = &["nodes", "node_dispatch", "node_claim_ops", "node_acceptance", "node_command", "node_command_notice"];
+const REFERENCE_TABLES: &[&str] =
+    &["nodes", "node_dispatch", "node_claim_ops", "node_acceptance", "node_command", "node_command_notice"];
 
 /// The legacy fixture through I4 and I5a takes I5b: the columns, indexes and
 /// triggers exist and every legacy row keeps a `NULL` id.

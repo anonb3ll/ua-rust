@@ -179,7 +179,8 @@ pub fn parts_before_i5a(all: Vec<Part>) -> Vec<Part> {
 /// every part after it left out): a store with I4's ids and I5a's
 /// credential ids, which is the store I5b upgrades.
 pub fn parts_before_i5b(all: Vec<Part>) -> Vec<Part> {
-    let end = all.iter().position(|p| p.name == ua_store::principal_refs::WORK_PART_NAME).unwrap_or(all.len());
+    let end =
+        all.iter().position(|p| p.name == ua_store::principal_refs::WORK_PART_NAME).unwrap_or(all.len());
     all.into_iter().take(end).collect()
 }
 

@@ -986,7 +986,10 @@ fn every_reference_id_keeps_its_agreement_check() {
     assert!(reference_args().len() > 30, "the I5 parts' references are listed");
     assert_eq!(reference_gaps(&conn), Vec::<String>::new());
     conn.execute_batch("DROP TRIGGER approvals_resolved_by_id_org_parent_update;").unwrap();
-    assert_eq!(reference_gaps(&conn), ["approvals.resolved_by_id: no approvals_resolved_by_id_org_parent_update trigger"]);
+    assert_eq!(
+        reference_gaps(&conn),
+        ["approvals.resolved_by_id: no approvals_resolved_by_id_org_parent_update trigger"]
+    );
     conn.execute_batch("DROP TRIGGER tasks_org_immutable;").unwrap();
     assert_eq!(reference_gaps(&conn).len(), 3, "both task references and the dropped check");
 }

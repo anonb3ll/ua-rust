@@ -920,7 +920,8 @@ async fn an_unknown_organization_is_refused_before_any_write() {
 // --- reference ids (slice I5b) ------------------------------------------------------------------
 
 /// The tables of this family that carry an I5b reference id: harness configuration proposals, drift and report windows.
-const REFERENCE_TABLES: &[&str] = &["harness_config_proposals", "harness_config_drift", "harness_config_report_window"];
+const REFERENCE_TABLES: &[&str] =
+    &["harness_config_proposals", "harness_config_drift", "harness_config_report_window"];
 
 /// The legacy fixture through I4 and I5a takes I5b: the columns, indexes and
 /// triggers exist and every legacy row keeps a `NULL` id.
