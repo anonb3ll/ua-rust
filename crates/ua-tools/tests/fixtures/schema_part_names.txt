@@ -162,3 +162,8 @@ evidence_key_store.v5.no_rowid_update
 identity.v1.store
 identity.v1.principals
 identity.v1.tools.credentials
+identity.v1.tools.work
+identity.v1.memory
+identity.v1.deliverables
+deliverables.v4.reference_ids
+identity.v1.orgs

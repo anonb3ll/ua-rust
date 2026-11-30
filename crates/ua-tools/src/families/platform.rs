@@ -39,6 +39,7 @@ use super::injection;
 use super::memory::mark_untrusted;
 use super::plans::row_map;
 use super::runs;
+use super::tasks::drop_reference_ids;
 use crate::approvals;
 use crate::hub::Hub;
 use crate::policy::{self, Verdict};
@@ -644,8 +645,11 @@ fn board(c: &Connection, org: &str) -> UaResult<Value> {
 fn read(hub: &Hub, caller: &Caller, c: &Connection, kind: &str, id: &str) -> UaResult<Option<Value>> {
     let obj = match kind {
         // A task or comment of the reader's organization, without `org_id`.
-        "task" => org_row(c, "SELECT * FROM tasks WHERE id = ?1 AND org_id = ?2", id, &caller.org_id)?
-            .map(Value::Object),
+        // Without the reference ids either (slice I5b).
+        "task" => org_row(c, "SELECT * FROM tasks WHERE id = ?1 AND org_id = ?2", id, &caller.org_id)?.map(|mut t| {
+            drop_reference_ids("tasks", &mut t);
+            Value::Object(t)
+        }),
         "run" => runs::read_one(hub, caller, c, id)?,
         "approval" => {
             let Ok(n) = id.parse::<i64>() else { return Ok(None) };
@@ -697,6 +701,7 @@ fn read(hub: &Hub, caller: &Caller, c: &Connection, kind: &str, id: &str) -> UaR
                     .map(|r| {
                         r.map(|mut s| {
                             decode(&mut s, &["depends_on", "outputs"]);
+                            drop_reference_ids("plan_steps", &mut s);
                             Value::Object(s)
                         })
                     })
@@ -707,7 +712,10 @@ fn read(hub: &Hub, caller: &Caller, c: &Connection, kind: &str, id: &str) -> UaR
         },
         // A delegation of the reader's organization, without `org_id`.
         "delegation" => org_row(c, "SELECT * FROM delegations WHERE id = ?1 AND org_id = ?2", id, &caller.org_id)?
-            .map(Value::Object),
+            .map(|mut d| {
+                drop_reference_ids("delegations", &mut d);
+                Value::Object(d)
+            }),
         // An agent or session of the reader's organization, without `org_id`.
         // The columns are named, so a column a later part adds (`agent_id`,
         // slice I4) never widens this payload silently.

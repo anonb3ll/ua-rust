@@ -282,6 +282,19 @@ pub fn schema_parts() -> Vec<Part> {
     // from the label in the row's own organization, plus `oauth_grants.org_id`.
     // After the principal ids it resolves to.
     parts.push(ua_store::principal_refs::CREDENTIALS_PART.into());
+    // Reference ids of the work family (slice I5b): node owners and the node
+    // queue, dispatch runs and receipts, task claims and runs, hold members,
+    // delegations, approvals (as `(kind, id)` pairs), harness configuration,
+    // routine, workflow-run and plan-step owners and skill assignments. Then
+    // the tables other crates own, each that crate's part: the note author,
+    // a release's requester and approver (with the trigger change that lets
+    // a pending release's ids be filled), and the organization's memory
+    // consolidator. After the credentials part, in this order.
+    parts.push(ua_store::principal_refs::WORK_PART.into());
+    parts.push(ua_memory::IDENTITY_PART.into());
+    parts.push(ua_deliverables::IDENTITY_PART.into());
+    parts.push(ua_deliverables::REFERENCE_IDS_SCHEMA.into());
+    parts.push(ua_store::principal_refs::ORGS_PART.into());
     parts
 }
 

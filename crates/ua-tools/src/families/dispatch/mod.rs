@@ -244,6 +244,7 @@ pub(crate) fn run_object(conn: &Connection, org: &str, run_id: &str) -> UaResult
     Ok(row.map(|mut m| {
         m.remove("prompt");
         m.remove("org_id");
+        crate::families::tasks::drop_reference_ids("dispatch_runs", &mut m);
         if let Some(Value::String(u)) = m.get("usage").cloned() {
             m.insert("usage".into(), serde_json::from_str(&u).unwrap_or(Value::String(u)));
         }

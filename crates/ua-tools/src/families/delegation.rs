@@ -202,6 +202,7 @@ fn derive_title(task_spec: &str) -> String {
 fn delegation_reply(r: &rusqlite::Row<'_>) -> rusqlite::Result<serde_json::Map<String, Value>> {
     let mut m = row_map(r)?;
     m.remove("org_id");
+    crate::families::tasks::drop_reference_ids("delegations", &mut m);
     Ok(m)
 }
 

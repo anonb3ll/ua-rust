@@ -225,6 +225,62 @@ BEGIN SELECT RAISE(ABORT, 'a release is never deleted'); END;
 const RELEASE_CANCELLATION_TENANT_PART: Procedure =
     ua_store::org::tenant_part("organization.v1.deliverable_release_cancellation", &["deliverable_releases"]);
 
+/// The name of [`IDENTITY_PART`].
+pub const IDENTITY_PART_NAME: &str = "identity.v1.deliverables";
+
+/// A release's requester and approver ids (slice I5b of
+/// `docs/identity-migration.md`), filled by `ua-store`'s reference-id
+/// procedure from the labels in the release's own organization as the release
+/// is written. A person keeps `NULL` until people have ids (M1).
+pub const IDENTITY_REFS: &[&str] =
+    &["deliverable_releases.requester>requester_id@agent", "deliverable_releases.approver>approver_id@agent"];
+
+/// `identity.v1.deliverables`. Not in [`schema_parts`]: `ua-tools` registers
+/// it after the principal ids, then [`REFERENCE_IDS_SCHEMA`].
+pub const IDENTITY_PART: Procedure = ua_store::principal_refs::ref_part(IDENTITY_PART_NAME, IDENTITY_REFS);
+
+/// `deliverables.v4.reference_ids`, after [`IDENTITY_PART`]. A pending
+/// release refused every update but its completion or cancellation, so the
+/// id triggers' fill (an `UPDATE` of the row just inserted) was refused with
+/// it. `deliverable_releases_fixed` now also lets a `NULL` reference id be
+/// filled when nothing else changes (the fill, and the backfill of slice I6
+/// on any release, pending or not), and lets an update that changes nothing
+/// through (the fill of a label that resolves to no id, such as a person's,
+/// writes `NULL` over `NULL`). Once set, an id never changes
+/// (`deliverable_releases_ids_fixed`).
+pub const REFERENCE_IDS_SCHEMA: SchemaPart = SchemaPart {
+    name: "deliverables.v4.reference_ids",
+    sql: "
+DROP TRIGGER deliverable_releases_fixed;
+CREATE TRIGGER deliverable_releases_fixed BEFORE UPDATE ON deliverable_releases
+WHEN NOT (
+        NEW.approval_id IS OLD.approval_id AND NEW.revision_id IS OLD.revision_id
+    AND NEW.org_id IS OLD.org_id AND NEW.requester IS OLD.requester AND NEW.approver IS OLD.approver
+    AND NEW.destination IS OLD.destination AND NEW.root_identity IS OLD.root_identity
+    AND NEW.staging_id IS OLD.staging_id AND NEW.workflow_revision IS OLD.workflow_revision
+    AND NEW.ownership_generation IS OLD.ownership_generation AND NEW.payload IS OLD.payload
+    AND NEW.released_at IS OLD.released_at AND NEW.cancelled_at IS OLD.cancelled_at
+    AND NEW.cancelled_by IS OLD.cancelled_by
+    AND (OLD.requester_id IS NULL OR NEW.requester_id IS OLD.requester_id)
+    AND (OLD.approver_id IS NULL OR NEW.approver_id IS OLD.approver_id)
+) AND (
+        OLD.released_at IS NOT NULL OR OLD.cancelled_at IS NOT NULL
+     OR (NEW.released_at IS NULL AND NEW.cancelled_at IS NULL) OR NEW.payload IS NOT NULL
+     OR NEW.revision_id IS NOT OLD.revision_id OR NEW.org_id IS NOT OLD.org_id
+     OR NEW.approval_id IS NOT OLD.approval_id OR NEW.requester IS NOT OLD.requester
+     OR NEW.approver IS NOT OLD.approver OR NEW.destination IS NOT OLD.destination
+     OR NEW.root_identity IS NOT OLD.root_identity OR NEW.staging_id IS NOT OLD.staging_id
+     OR NEW.workflow_revision IS NOT OLD.workflow_revision
+     OR NEW.ownership_generation IS NOT OLD.ownership_generation
+)
+BEGIN SELECT RAISE(ABORT, 'a pending release may only advance to completed or cancelled'); END;
+CREATE TRIGGER deliverable_releases_ids_fixed BEFORE UPDATE OF requester_id, approver_id ON deliverable_releases
+WHEN (OLD.requester_id IS NOT NULL AND NEW.requester_id IS NOT OLD.requester_id)
+  OR (OLD.approver_id IS NOT NULL AND NEW.approver_id IS NOT OLD.approver_id)
+BEGIN SELECT RAISE(ABORT, 'a release''s reference ids are fixed once set'); END;
+",
+};
+
 /// The crate's schema parts, in application order. They need
 /// `organization.v1.store` applied first.
 pub fn schema_parts() -> Vec<Part> {

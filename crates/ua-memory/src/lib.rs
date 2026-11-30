@@ -57,8 +57,8 @@ pub use note::{Filter, mark_untrusted};
 #[doc(hidden)]
 pub use note::{ledger_label, ledger_originator, ledger_text};
 pub use schema::{
-    CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, ORG_SCOPE, SCHEMA, TENANT_PART, VERSIONS_SCHEMA,
-    org_parts, schema_parts,
+    CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, IDENTITY_PART, IDENTITY_PART_NAME, IDENTITY_REFS,
+    ORG_SCOPE, SCHEMA, TENANT_PART, VERSIONS_SCHEMA, org_parts, schema_parts,
 };
 
 use ua_core::{UaError, UaResult};

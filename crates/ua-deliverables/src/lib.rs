@@ -25,7 +25,9 @@
 pub mod files;
 pub mod schema;
 
-pub use schema::{SCHEMA, TENANT_PART, schema_parts};
+pub use schema::{
+    IDENTITY_PART, IDENTITY_PART_NAME, IDENTITY_REFS, REFERENCE_IDS_SCHEMA, SCHEMA, TENANT_PART, schema_parts,
+};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};

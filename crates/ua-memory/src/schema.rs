@@ -244,6 +244,19 @@ BEGIN SELECT RAISE(ABORT, 'memory_embeddings org_id differs from its note'); END
 pub const CHUNKS_TENANT_PART: Procedure =
     ua_store::org::tenant_part("organization.v1.memory_chunks", &["memory_chunks"]);
 
+/// The name of [`IDENTITY_PART`].
+pub const IDENTITY_PART_NAME: &str = "identity.v1.memory";
+
+/// The note author's id (slice I5b of `docs/identity-migration.md`): the
+/// author decides a private note's visibility. Built by `ua-store`'s
+/// reference-id procedure, which fills the id from the label in the note's
+/// own organization as the note is written; a person's note keeps `NULL`.
+pub const IDENTITY_REFS: &[&str] = &["memory.author>author_id@agent"];
+
+/// `identity.v1.memory`. Not in [`org_parts`]: `ua-tools` registers it after
+/// the principal ids (`identity.v1.principals`) and the work family's part.
+pub const IDENTITY_PART: Procedure = ua_store::principal_refs::ref_part(IDENTITY_PART_NAME, IDENTITY_REFS);
+
 /// The organization parts, in application order, after [`schema_parts`] and
 /// `organization.v1.store`.
 pub fn org_parts() -> Vec<Part> {
