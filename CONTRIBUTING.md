@@ -82,6 +82,15 @@ UA_CI_GCP_PROJECT=<project-id> UA_CI_SERVICE_ACCOUNT=ua-rust-ci@<project-id>.iam
   and `CI / full-verification` fails if it fails. Each status
   names the build and links to its log. A PR number or branch resolves to the
   head GitHub has, so push first.
+- A head that changes only documentation is not compiled. When every changed
+  path is under `docs/` or ends in `.md`, no cargo test can read it, so the
+  `check` and `sdk` steps verify the checkout and report success without
+  running the workspace suite, and the build runs on `E2_STANDARD_2` (the
+  machine type the monthly free build-minute allowance covers) instead of
+  eight vCPUs. The `vocab` step always runs, so the private denylist still
+  scans those files. The classification fails closed: an unreadable
+  changed-file list, an empty diff or a single unrecognised path is an
+  ordinary code head and gets the full build. Every status is still posted.
 - The commit's own code (build scripts, tests) runs inside the build with the
   build's credentials. A PR from a fork is therefore refused unless you have
   reviewed it and pass `--allow-fork`; a SHA is run as given. The build runs as
