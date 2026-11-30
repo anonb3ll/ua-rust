@@ -120,6 +120,11 @@ async fn ingest_status(ctx: ToolCtx, a: IngestStatusArgs) -> UaResult<Value> {
         .collect();
     let reason = a.reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
     let by = ctx.caller.label.clone();
+    // The caller's organization, which `vault` above has already held to the
+    // default one (`require_hub_org`). Naming it rather than the constant keeps
+    // the write in the caller's organization if that fence is ever lifted
+    // (the ledger's `path` key is still hub-wide; see `docs/organization.md`).
+    let org = ctx.caller.org_id.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
@@ -134,13 +139,12 @@ async fn ingest_status(ctx: ToolCtx, a: IngestStatusArgs) -> UaResult<Value> {
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
                  ON CONFLICT(path) DO UPDATE SET content_hash = excluded.content_hash, agent = excluded.agent, \
                  pages = excluded.pages, reason = excluded.reason, ingested_at = excluded.ingested_at",
-                // The vault is the default organization's (every vault tool is
-                // refused elsewhere); the ledger carries `org_id` since I5c.
-                params![c["path"].as_str(), c["content_hash"].as_str(), agent, pages_json, reason, now, ua_core::DEFAULT_ORG],
+                // The ledger carries `org_id` since I5c.
+                params![c["path"].as_str(), c["content_hash"].as_str(), agent, pages_json, reason, now, org],
             )?;
             ledger::append(
                 tx,
-                EventInput::new(ua_core::DEFAULT_ORG,
+                EventInput::new(&org,
                     "agent.vault.ingest_marked",
                     json!({"path": c["path"], "content_hash": c["content_hash"], "agent": agent, "pages": pages}),
                 )

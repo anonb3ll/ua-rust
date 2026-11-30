@@ -46,6 +46,7 @@ pub fn all() -> Vec<Ref> {
         .chain(ua_deliverables::IDENTITY_REFS)
         .chain(ua_store::principal_refs::ORGS_REFS)
         .chain(ua_store::principal_refs::MESSAGING_REFS)
+        .chain(ua_store::principal_refs::REGISTRY_REFS)
         // An `org:` argument gives a table its `org_id`; it names no id.
         .filter(|a| !a.starts_with("org:"))
         .map(|a| parse(a))
@@ -358,6 +359,34 @@ fn parent_run(conn: &Connection, org: &Org) -> Value {
     t(&run)
 }
 
+/// `org`'s office (made on first use), for a seat.
+fn parent_office(conn: &Connection, org: &Org) -> Value {
+    let id = format!("ref-office-{}", org.id);
+    let exists: bool =
+        conn.query_row("SELECT COUNT(*) FROM offices WHERE id = ?1", [&id], |r| r.get::<_, i64>(0)).unwrap()
+            > 0;
+    if !exists {
+        fx::insert(
+            conn,
+            "offices",
+            &[
+                ("id", t(&id)),
+                ("slug", t(&id)),
+                ("name", t("Office")),
+                ("profiles", t("[\"developer\"]")),
+                ("org_id", t(org.id)),
+            ],
+        )
+        .unwrap();
+    }
+    t(&id)
+}
+
+/// Tables whose key is `(org_id, label)` (the registry, until I8d): a second
+/// row for the same label in an organization is a key conflict, not a test of
+/// the reference.
+const LABEL_KEYED: &[&str] = &["org_role_grants", "org_seats", "org_service_identities"];
+
 /// The columns a row of `table` needs besides its reference under test.
 /// Other references name principals nobody holds, so only the one under
 /// test resolves.
@@ -470,6 +499,16 @@ fn template(conn: &Connection, table: &str, org: &Org) -> Vec<(&'static str, Val
             vec![("agent_label", spare_agent()), ("channel", t(&uniq("channel"))), ("topic", t("topic"))]
         }
         "vault_ingest_ledger" => vec![("path", t(&uniq("inbox/note"))), ("agent", spare_agent())],
+        "org_role_grants" => {
+            vec![("label", spare_agent()), ("role", t("member")), ("added_by", spare_agent())]
+        }
+        "org_seats" => vec![
+            ("label", spare_agent()),
+            ("office_id", parent_office(conn, org)),
+            ("profile", t("developer")),
+            ("agent_kind", t("local")),
+        ],
+        "org_service_identities" => vec![("label", spare_agent())],
         "skill_assignments" => vec![
             ("skill_name", t(&uniq("skill"))),
             ("target_type", t("agent")),
@@ -616,6 +655,10 @@ fn check(conn: &Connection, r: &Ref) {
     assert!(update.contains(&format!("{what} is not the")), "{update}");
 
     if r.passed {
+        if LABEL_KEYED.contains(&r.table.as_str()) && r.label == "label" {
+            // The first row holds this label in this organization already.
+            conn.execute(&format!("DELETE FROM {} WHERE rowid = ?1", r.table), [first]).unwrap();
+        }
         // The writer passes the verified id: accepted when it agrees.
         let rowid = write(conn, r, &ORG_A, label(&ORG_A), Some(id(&ORG_A))).unwrap();
         assert_eq!(id_at(conn, r, rowid).as_deref(), Some(id(&ORG_A)), "{what}");

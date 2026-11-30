@@ -949,7 +949,8 @@ fn the_insert_guard_catches_a_missing_org_id_and_accepts_a_named_one() {
 
 /// Every I5 reference argument: the credentials family (I5a), the work
 /// family and the parts of the crates owning `memory`,
-/// `deliverable_releases` and `orgs` (I5b).
+/// `deliverable_releases` and `orgs` (I5b), the messaging family (I5c) and
+/// the organization registry (I5d).
 fn reference_args() -> Vec<&'static str> {
     ua_store::principal_refs::CREDENTIALS_REFS
         .iter()
@@ -958,6 +959,7 @@ fn reference_args() -> Vec<&'static str> {
         .chain(ua_deliverables::IDENTITY_REFS)
         .chain(ua_store::principal_refs::ORGS_REFS)
         .chain(ua_store::principal_refs::MESSAGING_REFS)
+        .chain(ua_store::principal_refs::REGISTRY_REFS)
         .copied()
         .collect()
 }
@@ -996,4 +998,14 @@ fn every_reference_id_keeps_its_agreement_check() {
     );
     conn.execute_batch("DROP TRIGGER tasks_org_immutable;").unwrap();
     assert_eq!(reference_gaps(&conn).len(), 3, "both task references and the dropped check");
+    // The registry's pairs (I5d) lean on the tenant trigger
+    // `organization.v1.registry.tenant` generates.
+    conn.execute_batch("DROP TRIGGER org_role_grants_org_immutable;").unwrap();
+    let gaps = reference_gaps(&conn);
+    for want in [
+        "org_role_grants.principal_id: its table's org_id can move",
+        "org_role_grants.added_by_id: its table's org_id can move",
+    ] {
+        assert!(gaps.iter().any(|g| g == want), "{want}: {gaps:?}");
+    }
 }

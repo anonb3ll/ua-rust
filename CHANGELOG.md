@@ -12,6 +12,16 @@ from its commit history.
 
 ### Added
 
+- Reference ids for the organization registry (slice I5d of
+  `docs/identity-migration.md`). The schema part `identity.v1.org.registry`
+  adds writer-passed `(principal_kind, principal_id)` pairs to
+  `org_role_grants`, `org_seats` and `org_service_identities`, and
+  `(added_by_kind, added_by_id)` to `org_role_grants`. They are never filled
+  from a label (an authority input a person can hold), are checked against
+  the label in the row's organization when a writer passes them, and stay
+  `NULL` until I7a. Each pair has an index led by the organization. The
+  registry keeps its `(org_id, label)` keys until I8d.
+
 - Reference ids for the messaging family (slice I5c of
   `docs/identity-migration.md`). The schema part `identity.v1.tools.messaging`
   adds a label-resolved `message_index.recipient_id` and, as writer-passed
@@ -953,6 +963,12 @@ from its commit history.
   `scripts/vocab-check-selftest.sh` pins both directions and runs in CI.
 
 ### Changed
+
+- `vault_ingest_status` with `mark` writes its ledger row and event in the
+  caller's organization instead of the default-organization constant. Every
+  vault tool still refuses a caller outside the default organization, so the
+  value written is unchanged; the write no longer depends on that fence to
+  land in the right organization (hub #2856 N1).
 
 - `docs/organization.md` publishes the organization contract: the organization
   as the security boundary, immutable identifiers, names local to one

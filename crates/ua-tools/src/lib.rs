@@ -300,6 +300,11 @@ pub fn schema_parts() -> Vec<Part> {
     // notification and Zulip agents, cursor owners and vault ingest marks.
     // `zulip_fetch_cursors` and `vault_ingest_ledger` gain `org_id` here.
     parts.push(ua_store::principal_refs::MESSAGING_PART.into());
+    // Reference ids of the organization registry (slice I5d): the principal
+    // a role grant, seat or service identity names and the actor who added
+    // a role grant, each a writer-passed `(kind, id)` pair (an authority
+    // input a person can hold). After the messaging part.
+    parts.push(ua_store::principal_refs::REGISTRY_PART.into());
     parts
 }
 

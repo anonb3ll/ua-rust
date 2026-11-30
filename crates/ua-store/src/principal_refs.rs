@@ -212,6 +212,32 @@ pub const MESSAGING_REFS: &[&str] = &[
 /// parts.
 pub const MESSAGING_PART: Procedure = ref_part(MESSAGING_PART_NAME, MESSAGING_REFS);
 
+/// The name of [`REGISTRY_PART`].
+pub const REGISTRY_PART_NAME: &str = "identity.v1.org.registry";
+
+/// The organization registry (slice I5d): the principal a role grant, a seat
+/// or a service identity names, and the actor who added a role grant. Each is
+/// an authority input, and a person who heartbeats has an `agents` row, so
+/// the label-resolving `principal` resolver would record a person's role
+/// against an agent (`docs/identity-migration.md`, I5a's note on authority
+/// tables). Under the open question 14 ruling every one is a writer-passed
+/// `(kind, id)` pair: the kind comes from a verified source, never from a
+/// request argument, and stays `NULL` until a writer passes it (I7a). The
+/// three tables already carry an immutable `org_id`
+/// (`organization.v1.registry.tenant`, through `tenant_part`), so the part
+/// needs no `org:` argument. Their `(org_id, label)` keys stay until I8d
+/// rebuilds them around `(org_id, principal_kind, principal_id)`.
+pub const REGISTRY_REFS: &[&str] = &[
+    "org_role_grants.label>principal_id@principal:passed",
+    "org_role_grants.added_by>added_by_id@principal:passed",
+    "org_seats.label>principal_id@principal:passed",
+    "org_service_identities.label>principal_id@principal:passed",
+];
+
+/// `identity.v1.org.registry`. Registered by `ua-tools` after
+/// [`MESSAGING_PART`].
+pub const REGISTRY_PART: Procedure = ref_part(REGISTRY_PART_NAME, REGISTRY_REFS);
+
 /// A reference-id part named `name` over `refs` (see the module comment for
 /// the argument form). Version 1. Needs `identity.v1.principals` applied
 /// first.
@@ -726,6 +752,7 @@ mod tests {
             .chain(WORK_REFS)
             .chain(ORGS_REFS)
             .chain(MESSAGING_REFS)
+            .chain(REGISTRY_REFS)
             .chain(GUARDED_REFS)
         {
             parse(arg).unwrap();
@@ -1232,6 +1259,152 @@ mod tests {
         ] {
             assert!(conn.execute(&sql, []).is_err(), "{sql}");
         }
+    }
+
+    #[test]
+    fn every_registry_reference_is_a_writer_passed_pair() {
+        // Slice I5d: an authority input a person can hold is never resolved
+        // from its label (open question 14).
+        for arg in REGISTRY_REFS {
+            let Spec::Ref(r) = parse(arg).unwrap() else { panic!("{arg}: no org: argument in I5d") };
+            assert!(r.passed && r.resolver == Resolver::Principal && r.guard.is_none(), "{arg}");
+        }
+        assert_eq!(
+            reference_columns(REGISTRY_REFS),
+            [
+                ("org_role_grants", "principal_kind"),
+                ("org_role_grants", "principal_id"),
+                ("org_role_grants", "added_by_kind"),
+                ("org_role_grants", "added_by_id"),
+                ("org_seats", "principal_kind"),
+                ("org_seats", "principal_id"),
+                ("org_service_identities", "principal_kind"),
+                ("org_service_identities", "principal_id"),
+            ]
+            .map(|(t, c)| (t.to_string(), c.to_string()))
+        );
+    }
+
+    /// The registry tables as `organization.registry.v1` creates them (the
+    /// parts of `ua-org`, which this crate cannot name), with the tenant
+    /// triggers `organization.v1.registry.tenant` generates.
+    fn registry_db() -> Connection {
+        const TENANT: Procedure = crate::org::tenant_part(
+            "test.registry.tenant",
+            &["org_role_grants", "org_seats", "org_service_identities"],
+        );
+        let mut conn = db();
+        conn.execute_batch(
+            "CREATE TABLE org_role_grants (org_id TEXT NOT NULL REFERENCES orgs(id),
+                 label TEXT NOT NULL COLLATE NOCASE, role TEXT NOT NULL, added_by TEXT NOT NULL,
+                 added_at TEXT NOT NULL, PRIMARY KEY (org_id, label));
+             CREATE TABLE org_seats (org_id TEXT NOT NULL, label TEXT NOT NULL COLLATE NOCASE,
+                 office_id TEXT NOT NULL, profile TEXT NOT NULL, agent_kind TEXT NOT NULL,
+                 created_at TEXT NOT NULL, PRIMARY KEY (org_id, label));
+             CREATE TABLE org_service_identities (org_id TEXT NOT NULL REFERENCES orgs(id),
+                 label TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY (org_id, label));",
+        )
+        .unwrap();
+        crate::schema::apply(&mut conn, &[TENANT]).unwrap();
+        conn
+    }
+
+    #[test]
+    fn the_registry_part_records_no_id_from_a_label_and_checks_a_passed_one() {
+        let mut conn = registry_db();
+        crate::schema::apply(&mut conn, &[REGISTRY_PART]).unwrap();
+        for (table, id) in [
+            ("org_role_grants", "principal_id"),
+            ("org_role_grants", "added_by_id"),
+            ("org_seats", "principal_id"),
+            ("org_service_identities", "principal_id"),
+        ] {
+            assert!(!trigger_exists(&conn, &format!("{table}_{id}_fill")).unwrap(), "{table}.{id}");
+            assert!(!trigger_exists(&conn, &format!("{table}_{id}_follow")).unwrap(), "{table}.{id}");
+            assert!(trigger_exists(&conn, &format!("{table}_{id}_org_parent")).unwrap(), "{table}.{id}");
+            assert!(!without_rowid(&conn, table).unwrap(), "{table}");
+        }
+        // alpha-1 holds an agents row (a person who heartbeats has one too):
+        // nothing is inferred from the label.
+        conn.execute_batch(
+            "INSERT INTO org_role_grants (org_id, label, role, added_by, added_at)
+                 VALUES ('default', 'alpha-1', 'member', 'alpha-1', 'now');
+             INSERT INTO org_seats (org_id, label, office_id, profile, agent_kind, created_at)
+                 VALUES ('default', 'alpha-1', 'o', 'developer', 'local', 'now');
+             INSERT INTO org_service_identities (org_id, label) VALUES ('default', 'alpha-1');",
+        )
+        .unwrap();
+        for sql in [
+            "SELECT principal_id FROM org_role_grants",
+            "SELECT added_by_id FROM org_role_grants",
+            "SELECT principal_id FROM org_seats",
+            "SELECT principal_id FROM org_service_identities",
+        ] {
+            assert_eq!(one(&conn, sql), None, "{sql}");
+        }
+        // A passed pair that agrees is accepted; another organization's id, an
+        // id nobody holds and a half pair are refused alike.
+        conn.execute(
+            &format!(
+                "INSERT INTO org_service_identities (org_id, label, principal_kind, principal_id)
+                 VALUES ('org-b', 'beta-1', 'agent', '{B}')"
+            ),
+            [],
+        )
+        .unwrap();
+        let why =
+            "org_service_identities.principal_id is not the principal its label names in this organization";
+        for sql in [
+            format!(
+                "INSERT INTO org_service_identities (org_id, label, principal_kind, principal_id) VALUES ('default', 'x', 'agent', '{B}')"
+            ),
+            "INSERT INTO org_service_identities (org_id, label, principal_kind, principal_id) \
+             VALUES ('default', 'y', 'agent', 'dddddddd-0000-7000-8000-000000000004')"
+                .to_string(),
+            "INSERT INTO org_service_identities (org_id, label, principal_kind) VALUES ('default', 'z', 'agent')"
+                .to_string(),
+            format!("UPDATE org_service_identities SET principal_kind = 'agent', principal_id = '{B}' WHERE org_id = 'default'"),
+        ] {
+            let e = conn.execute(&sql, []).unwrap_err().to_string();
+            assert!(e.contains(why), "{sql}: {e}");
+        }
+    }
+
+    /// Hub #2850 (1): a code or token's follow trigger also watches its
+    /// `family_id`, so an unbound row moved onto a grant whose organization
+    /// holds its subject is bound there, and moved off it is unbound.
+    #[test]
+    fn a_grant_agent_id_follows_a_move_to_another_grant() {
+        const GRANTS: Procedure =
+            ref_part("test.grants", &["org:oauth_grants", "codes.subject>subject_id@grant_agent"]);
+        let mut conn = db();
+        conn.execute_batch(
+            "CREATE TABLE oauth_grants (family_id TEXT PRIMARY KEY, subject TEXT NOT NULL);
+             CREATE TABLE codes (code TEXT PRIMARY KEY, family_id TEXT NOT NULL, subject TEXT NOT NULL);",
+        )
+        .unwrap();
+        crate::schema::apply(&mut conn, &[GRANTS]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO oauth_grants (family_id, org_id, subject) VALUES ('g-a', 'default', 'alpha-1');
+             INSERT INTO oauth_grants (family_id, org_id, subject) VALUES ('g-a2', 'default', 'alpha-1');
+             INSERT INTO oauth_grants (family_id, org_id, subject) VALUES ('g-b', 'org-b', 'beta-1');
+             INSERT INTO codes (code, family_id, subject) VALUES ('c1', 'g-gone', 'alpha-1');
+             INSERT INTO codes (code, family_id, subject) VALUES ('c2', 'g-b', 'alpha-1');",
+        )
+        .unwrap();
+        let id = |code: &str| one(&conn, &format!("SELECT subject_id FROM codes WHERE code = '{code}'"));
+        assert_eq!((id("c1"), id("c2")), (None, None), "no grant, and a grant of another organization");
+        conn.execute("UPDATE codes SET family_id = 'g-a' WHERE code = 'c1'", []).unwrap();
+        conn.execute("UPDATE codes SET family_id = 'g-a2' WHERE code = 'c2'", []).unwrap();
+        assert_eq!((id("c1").as_deref(), id("c2").as_deref()), (Some(A), Some(A)), "bound by the move");
+        conn.execute("UPDATE codes SET family_id = 'g-a2' WHERE code = 'c1'", []).unwrap();
+        assert_eq!(id("c1").as_deref(), Some(A), "same organization: still bound");
+        // A bound row moved to org-b's grant, where alpha-1 names nobody, is
+        // refused while it keeps its id; clearing the id in the move is not.
+        let e = conn.execute("UPDATE codes SET family_id = 'g-b' WHERE code = 'c1'", []).unwrap_err();
+        assert!(e.to_string().contains("codes.subject_id is not the agent"), "{e}");
+        conn.execute("UPDATE codes SET family_id = 'g-b', subject_id = NULL WHERE code = 'c1'", []).unwrap();
+        assert_eq!(id("c1"), None);
     }
 
     #[test]
