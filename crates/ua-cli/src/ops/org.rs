@@ -383,7 +383,9 @@ fn rehearsal_check(db: &Path) -> anyhow::Result<ExitCode> {
         pass: rows.is_empty(),
         detail: (!rows.is_empty()).then(|| serde_json::json!(rows)),
     });
-    let orgs = changed(|c| c.org_distribution.clone());
+    // A table that gains `org_id` with every row in `'default'` is
+    // unchanged (`TableCensus::implied_distribution`).
+    let orgs = changed(|c| Some(c.implied_distribution()));
     // The distribution is a digest: a change names only the table.
     let org_tables: Vec<&str> = orgs.keys().copied().collect();
     checks.push(Check {

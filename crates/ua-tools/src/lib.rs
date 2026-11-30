@@ -275,6 +275,13 @@ pub fn schema_parts() -> Vec<Part> {
     // (a schema slice is rehearsed on top of the one before it).
     parts.push(ua_store::principals::STORE_PART.into());
     parts.push(ua_store::principals::PRINCIPALS_PART.into());
+    // Reference ids of the credentials and sessions family
+    // (`docs/identity-migration.md`, slice I5a): the id beside each label a
+    // token, session, credential, note, wake row, lifecycle row, profile
+    // binding or OAuth row names, filled by trigger in the writing statement
+    // from the label in the row's own organization, plus `oauth_grants.org_id`.
+    // After the principal ids it resolves to.
+    parts.push(ua_store::principal_refs::CREDENTIALS_PART.into());
     parts
 }
 

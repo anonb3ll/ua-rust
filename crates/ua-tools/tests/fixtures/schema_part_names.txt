@@ -161,3 +161,4 @@ evidence_bundle_snapshot.v3.no_rowid_update
 evidence_key_store.v5.no_rowid_update
 identity.v1.store
 identity.v1.principals
+identity.v1.tools.credentials

@@ -146,8 +146,13 @@ fn a_fresh_store_gets_the_parts_and_reopening_applies_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ua.db");
     let names: Vec<&str> = ua_tools::schema_parts().iter().map(|p| p.name).collect();
-    let tail: Vec<&str> = names[names.len() - 2..].to_vec();
-    assert_eq!(tail, [STORE_PART_NAME, PRINCIPALS_PART_NAME], "registered last, store part first");
+    let at = names.iter().position(|n| *n == STORE_PART_NAME).unwrap();
+    assert_eq!(names[at..at + 2], [STORE_PART_NAME, PRINCIPALS_PART_NAME], "store part first");
+    assert!(
+        names[at + 2..].iter().all(|n| n.starts_with("identity.v1.")),
+        "registered last; only the reference-id parts (I5) follow: {:?}",
+        &names[at..]
+    );
     drop(ua_store::Db::open(&path, &ua_tools::schema_parts()).unwrap());
     let conn = rusqlite::Connection::open(&path).unwrap();
     for (table, col) in [("agents", "agent_id"), ("nodes", "node_id")] {
@@ -241,8 +246,11 @@ fn the_resolved_legacy_fixture_upgrades_without_a_backfill() {
         conn.execute("DELETE FROM agents WHERE label = ?1", [fx::AGENT_B]).unwrap();
         conn.execute("DELETE FROM nodes WHERE node = ?1", [fx::NODE_B]).unwrap();
     }
+    // I4's parts only: the reference ids after them (I5) are their own
+    // slice's upgrade test (`agents_tenant.rs`).
+    let i4 = fx::parts_before_i5a(ua_tools::schema_parts());
     let before = ua_store::identity::census_at(&path).unwrap();
-    drop(ua_store::Db::open(&path, &ua_tools::schema_parts()).unwrap());
+    drop(ua_store::Db::open(&path, &i4).unwrap());
     let after = ua_store::identity::census_at(&path).unwrap();
     for (table, census) in &before {
         if !["schema_parts", "schema_procedures", "event_log"].contains(&table.as_str()) {
@@ -256,7 +264,7 @@ fn the_resolved_legacy_fixture_upgrades_without_a_backfill() {
     assert_eq!(count("SELECT COUNT(*) FROM nodes WHERE node_id IS NOT NULL"), 0, "no backfill (I6)");
     assert_eq!(count("SELECT COUNT(*) FROM principal_names"), 0);
     drop(conn);
-    drop(ua_store::Db::open(&path, &ua_tools::schema_parts()).unwrap());
+    drop(ua_store::Db::open(&path, &i4).unwrap());
 }
 
 #[tokio::test]
