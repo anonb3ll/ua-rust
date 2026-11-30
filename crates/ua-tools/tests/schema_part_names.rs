@@ -62,8 +62,6 @@ const KEEPS_IDENTITY_PARTS: &[&str] = &[
     "goals_tenant.rs",
     "graph_tenant.rs",
     "managed_secrets_tenant.rs",
-    "messaging_tenant.rs",
-    "notify_tenant.rs",
     "policy_toolcalls_tenant.rs",
     "project_bindings_tenant.rs",
     "serves_goal_graph.rs",

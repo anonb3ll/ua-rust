@@ -1812,9 +1812,10 @@ fn the_credential_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
     for (table, census) in &before {
         match table.as_str() {
             "schema_parts" | "schema_procedures" | "event_log" => {}
-            // The grant table gains its organization: every grant is the
-            // default's, and no row moves.
-            "oauth_grants" => {
+            // The grant table gains its organization (and I5c's Zulip cursors
+            // and vault ledger theirs): every row is the default's, and no
+            // row moves.
+            "oauth_grants" | "zulip_fetch_cursors" | "vault_ingest_ledger" => {
                 assert_eq!(after[table].rows, census.rows);
                 assert_eq!(after[table].orgs, Some(1), "{:?}", after[table]);
             }

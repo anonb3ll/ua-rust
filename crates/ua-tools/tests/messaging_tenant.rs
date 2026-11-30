@@ -15,6 +15,13 @@
 //! level, as no tool creates one yet, and its callers are built by hand.
 //! Every value here is fake.
 
+#[path = "common/legacy_identity.rs"]
+mod legacy_identity;
+#[path = "common/old_store.rs"]
+mod old_store;
+#[path = "common/reference_ids.rs"]
+mod reference_ids;
+
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -58,7 +65,8 @@ const B_DELEGATION: i64 = 4_242_424;
 const SHARED: &str = "shared-label";
 
 fn old_parts() -> Vec<ua_store::Part> {
-    ua_tools::schema_parts().into_iter().filter(|p| !PARTS.contains(&p.name)).collect()
+    // The identity parts follow every family part (`common/old_store.rs`).
+    old_store::without(|name| PARTS.contains(&name))
 }
 
 fn add_org(db: &ua_store::Db, id: &str, status: &str) {
@@ -1496,4 +1504,26 @@ fn every_insert_into_the_messaging_tables_names_its_organization() {
     // messaging.rs (the message, the read receipt and the session ack) and
     // relay/mod.rs (the draft).
     assert!(seen >= 4, "found {seen} inserts");
+}
+
+// --- reference ids (slice I5c) ------------------------------------------------------------------
+
+/// The tables of this family that carry an I5c reference id: a message's recipient (label-resolved) and sender, a relay draft's requester, and the vault ingest ledger's agent (the family's other former hub table).
+const REFERENCE_TABLES: &[&str] = &["message_index", "relay_messages", "vault_ingest_ledger"];
+
+/// The legacy fixture through I4, I5a and I5b takes I5c: the columns,
+/// indexes and triggers exist, every legacy row keeps a `NULL` id, and a
+/// table given `org_id` keeps every row, all in the default organization.
+#[test]
+fn the_message_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
+    reference_ids::upgrade(REFERENCE_TABLES);
+}
+
+/// Rows written afterwards: a recipient names its agent's id in both
+/// organizations, a writer-passed actor pair is never filled and is refused
+/// when it disagrees with its label or the label moves without it, and every
+/// refusal names nothing of another organization.
+#[test]
+fn new_message_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
+    reference_ids::dual_write(REFERENCE_TABLES);
 }

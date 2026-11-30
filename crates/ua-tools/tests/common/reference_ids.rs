@@ -45,6 +45,9 @@ pub fn all() -> Vec<Ref> {
         .chain(ua_memory::IDENTITY_REFS)
         .chain(ua_deliverables::IDENTITY_REFS)
         .chain(ua_store::principal_refs::ORGS_REFS)
+        .chain(ua_store::principal_refs::MESSAGING_REFS)
+        // An `org:` argument gives a table its `org_id`; it names no id.
+        .filter(|a| !a.starts_with("org:"))
         .map(|a| parse(a))
         .collect()
 }
@@ -136,7 +139,15 @@ pub fn upgrade(tables: &[&str]) {
     let after = ua_store::identity::census_at(&path).unwrap();
     for (table, census) in &before {
         if !["schema_parts", "schema_procedures", "event_log"].contains(&table.as_str()) {
-            assert_eq!(after.get(table), Some(census), "{table} unchanged");
+            let now = &after[table];
+            if census.org_distribution.is_none() && now.org_distribution.is_some() {
+                // A table the part gives `org_id` (`org:`): every row lands in
+                // the default organization and none moves.
+                assert_eq!(now.rows, census.rows, "{table}");
+                assert_eq!(now.implied_distribution(), census.implied_distribution(), "{table}");
+            } else {
+                assert_eq!(now, census, "{table} unchanged");
+            }
         }
     }
 
@@ -438,6 +449,27 @@ fn template(conn: &Connection, table: &str, org: &Org) -> Vec<(&'static str, Val
             vec![("plan_id", t(&plan)), ("step_idx", Value::Integer(0))]
         }
         "memory" => vec![("id", t(&uniq("mem"))), ("content", t("note"))],
+        "message_index" => vec![
+            ("message_id", t(&uniq("m"))),
+            ("recipient", spare_agent()),
+            ("sender", spare_agent()),
+            ("act", t("inform")),
+            ("conversation_id", t(&uniq("c"))),
+            ("event_seq", spare_int()),
+        ],
+        "relay_messages" => vec![
+            ("target", t("owner/repo#1")),
+            ("verdict", t("pass")),
+            ("status", t("draft")),
+            ("requested_by", spare_agent()),
+        ],
+        "notify_outbox" => vec![("kind", t("notify")), ("agent", spare_agent()), ("status", t("pending"))],
+        "pending_notifications" => vec![("agent", spare_agent())],
+        "zulip_sends" => vec![("agent_label", spare_agent()), ("status", t("sent"))],
+        "zulip_fetch_cursors" => {
+            vec![("agent_label", spare_agent()), ("channel", t(&uniq("channel"))), ("topic", t("topic"))]
+        }
+        "vault_ingest_ledger" => vec![("path", t(&uniq("inbox/note"))), ("agent", spare_agent())],
         "skill_assignments" => vec![
             ("skill_name", t(&uniq("skill"))),
             ("target_type", t("agent")),

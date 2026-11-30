@@ -1116,3 +1116,38 @@ fn the_delegation_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null
 fn new_delegation_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
     reference_ids::dual_write(REFERENCE_TABLES);
 }
+
+/// Review S1 of I5b, pinned through the tools: a delegation's sender id is
+/// writer-passed and stays `NULL`, for a person with an `agents` row and for
+/// an agent alike, while its destination (`to_agent_id`) is label-resolved.
+#[tokio::test]
+async fn a_delegations_sender_id_is_never_resolved_from_its_label() {
+    assert!(
+        ua_store::principal_refs::WORK_REFS.contains(&"delegations.from_agent>from_agent_id@agent:passed")
+    );
+    assert!(ua_store::principal_refs::WORK_REFS.contains(&"delegations.to_agent>to_agent_id@agent"));
+    let h = H::new();
+    let person = Caller {
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        ..agent_named("operator", DEFAULT_ORG)
+    };
+    let lead = agent_named("lead-1", DEFAULT_ORG);
+    for who in [&person, &lead] {
+        h.ok(who, "agent_heartbeat", json!({})).await;
+        assert!(h.text(&format!("SELECT agent_id FROM agents WHERE label = '{}'", who.label)).is_some());
+        let (id, _) = h.delegate(who, "builder-1").await;
+        assert_eq!(
+            h.text(&format!("SELECT from_agent_id FROM delegations WHERE id = {id}")),
+            None,
+            "{}",
+            who.label
+        );
+        assert_eq!(
+            h.text(&format!("SELECT to_agent_id FROM delegations WHERE id = {id}")),
+            h.text("SELECT agent_id FROM agents WHERE label = 'builder-1'"),
+            "the destination resolves"
+        );
+    }
+}

@@ -12,6 +12,20 @@ from its commit history.
 
 ### Added
 
+- Reference ids for the messaging family (slice I5c of
+  `docs/identity-migration.md`). The schema part `identity.v1.tools.messaging`
+  adds a label-resolved `message_index.recipient_id` and, as writer-passed
+  `(kind, id)` pairs that stay `NULL` until a writer passes the
+  credential's kind and id (I7a), the actor of every other messaging row:
+  `message_index` `sender_*`, `relay_messages` `requested_by_*`, and
+  `agent_kind` / `agent_id` on `notify_outbox`, `pending_notifications`,
+  `zulip_sends`, `zulip_fetch_cursors` and `vault_ingest_ledger`. Each has an
+  index led by the organization and the agreement check of I5a and I5b.
+  `zulip_fetch_cursors` and `vault_ingest_ledger` gain `org_id` and the
+  organization triggers, every existing row in the default organization
+  (their tools are default-only), and move from the hub class to the tenant
+  class.
+
 - Reference ids for the work family (slice I5b of
   `docs/identity-migration.md`). Four schema parts after
   `identity.v1.tools.credentials`: `identity.v1.tools.work` adds nullable ids
@@ -1061,6 +1075,15 @@ from its commit history.
 
 ### Behaviour changes
 
+- `orgs` refuses an insert that collides with an existing organization's
+  `id`, `slug` or rowid (slice I5b, `orgs_replace_refused`), so an
+  `INSERT OR IGNORE INTO orgs` of an organization that already exists, and an
+  `INSERT ... ON CONFLICT DO NOTHING` on `orgs`, now fail with "an
+  organization already holds this id or slug" instead of being skipped. A
+  `BEFORE INSERT` trigger fires before conflict resolution, which is what
+  lets it refuse the `INSERT OR REPLACE` that would delete an organization.
+  No writer in the tree inserts an existing organization after
+  `organization.registry.v1`'s seed.
 - Another organization's `not_configured` notification row no longer
   keeps its message text: it has no destination, and nothing resends from
   the outbox automatically (a resend is manual). The default

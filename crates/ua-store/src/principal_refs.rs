@@ -180,6 +180,38 @@ pub const ORGS_REFS: &[&str] = &["orgs.memory_consolidator_label>memory_consolid
 /// deliverable parts.
 pub const ORGS_PART: Procedure = ref_part(ORGS_PART_NAME, ORGS_REFS);
 
+/// The name of [`MESSAGING_PART`].
+pub const MESSAGING_PART_NAME: &str = "identity.v1.tools.messaging";
+
+/// The messaging family (slice I5c): message recipients and senders, relay
+/// drafts, the notification outbox and pending notifications, Zulip sends and
+/// fetch cursors, and the vault ingest ledger. `zulip_fetch_cursors` and
+/// `vault_ingest_ledger` held no `org_id`; every Zulip and vault tool is
+/// refused outside the default organization, so each of their rows is the
+/// default organization's, and the part gives them `org_id` with its tenant
+/// triggers. A message's recipient is the destination the caller chose, so
+/// it is label-resolved. Every other column says who acted (a sender, a
+/// requester, the label a notification is attributed to, the agent a send,
+/// cursor or ingest mark is made as), so it is a writer-passed `(kind, id)`
+/// pair: filling it from a caller-supplied label would forge the actor (open
+/// question 14). `relay_messages.target` is a GitHub issue, not a principal.
+pub const MESSAGING_REFS: &[&str] = &[
+    "org:zulip_fetch_cursors",
+    "org:vault_ingest_ledger",
+    "message_index.recipient>recipient_id@agent",
+    "message_index.sender>sender_id@principal:passed",
+    "relay_messages.requested_by>requested_by_id@principal:passed",
+    "notify_outbox.agent>agent_id@principal:passed",
+    "pending_notifications.agent>agent_id@principal:passed",
+    "zulip_sends.agent_label>agent_id@principal:passed",
+    "zulip_fetch_cursors.agent_label>agent_id@principal:passed",
+    "vault_ingest_ledger.agent>agent_id@principal:passed",
+];
+
+/// `identity.v1.tools.messaging`. Registered by `ua-tools` after the I5b
+/// parts.
+pub const MESSAGING_PART: Procedure = ref_part(MESSAGING_PART_NAME, MESSAGING_REFS);
+
 /// A reference-id part named `name` over `refs` (see the module comment for
 /// the argument form). Version 1. Needs `identity.v1.principals` applied
 /// first.
@@ -688,7 +720,14 @@ mod tests {
 
     #[test]
     fn arguments_parse_or_are_refused() {
-        for arg in REFS.iter().chain(CREDENTIALS_REFS).chain(WORK_REFS).chain(ORGS_REFS).chain(GUARDED_REFS) {
+        for arg in REFS
+            .iter()
+            .chain(CREDENTIALS_REFS)
+            .chain(WORK_REFS)
+            .chain(ORGS_REFS)
+            .chain(MESSAGING_REFS)
+            .chain(GUARDED_REFS)
+        {
             parse(arg).unwrap();
         }
         for bad in [

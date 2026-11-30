@@ -130,11 +130,13 @@ async fn ingest_status(ctx: ToolCtx, a: IngestStatusArgs) -> UaResult<Value> {
             let now = ua_core::time::now();
             let pages_json = serde_json::to_string(&pages)?;
             tx.execute(
-                "INSERT INTO vault_ingest_ledger (path, content_hash, agent, pages, reason, ingested_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                "INSERT INTO vault_ingest_ledger (path, content_hash, agent, pages, reason, ingested_at, org_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
                  ON CONFLICT(path) DO UPDATE SET content_hash = excluded.content_hash, agent = excluded.agent, \
                  pages = excluded.pages, reason = excluded.reason, ingested_at = excluded.ingested_at",
-                params![c["path"].as_str(), c["content_hash"].as_str(), agent, pages_json, reason, now],
+                // The vault is the default organization's (every vault tool is
+                // refused elsewhere); the ledger carries `org_id` since I5c.
+                params![c["path"].as_str(), c["content_hash"].as_str(), agent, pages_json, reason, now, ua_core::DEFAULT_ORG],
             )?;
             ledger::append(
                 tx,
