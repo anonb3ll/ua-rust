@@ -19,7 +19,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - run: scripts/vocab-check.sh
+      - name: Fetch the trusted checker
+        run: |
+          # The private denylist must never reach head-controlled code. A pull
+          # request that edits scripts/vocab-check.sh could otherwise print the
+          # patterns into a public build log, so the scanner itself is taken
+          # from main - the same rule the Cloud Build step follows by running
+          # the operator's copy instead of the head's.
+          git fetch --no-tags --depth=1 origin main
+          git show FETCH_HEAD:scripts/vocab-check.sh > "$RUNNER_TEMP/vocab-check.sh"
+      - run: bash "$RUNNER_TEMP/vocab-check.sh"
         env:
           VOCAB_DENYLIST: ${{ secrets.VOCAB_DENYLIST }}
       # The allowlist's class scoping is the guard that keeps a role-name

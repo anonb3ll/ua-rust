@@ -24,6 +24,13 @@ substitutions:
   # project's default build account.
   _CI_SA: ''
   _SOURCE_SHA: unknown
+  # 1 when scripts/cloud-ci.sh classified the head as documentation-only, i.e.
+  # every changed path is under docs/ or ends in .md. Then the workspace and
+  # SDK checks are skipped - no cargo test reads docs/, and `vocab` still scans
+  # those files with the private denylist - and cloud-ci.sh submits the same
+  # config with E2_STANDARD_2, the machine type the monthly free build-minute
+  # allowance covers. Set by cloud-ci.sh alone; a hand-submitted build gets 0.
+  _DOCS_ONLY: '0'
 serviceAccount: ${_CI_SA}
 steps:
 - id: vocab
@@ -48,6 +55,7 @@ steps:
   entrypoint: bash
   env:
   - UA_CI_SOURCE_SHA=${_SOURCE_SHA}
+  - UA_CI_DOCS_ONLY=${_DOCS_ONLY}
   args:
   - -c
   - |
@@ -62,6 +70,7 @@ steps:
   entrypoint: bash
   env:
   - UA_CI_SOURCE_SHA=${_SOURCE_SHA}
+  - UA_CI_DOCS_ONLY=${_DOCS_ONLY}
   args:
   - -c
   - |
@@ -90,6 +99,12 @@ options:
   # per-minute price is several times the default's, so a run costs about the
   # same or less overall. E2_HIGHCPU_32 would cut wall time further at about
   # four times this rate.
+  #
+  # A documentation-only head is the exception: scripts/cloud-ci.sh submits
+  # this file with E2_STANDARD_2 and _DOCS_ONLY=1, because the workspace and
+  # SDK checks are skipped and the free monthly build-minute allowance covers
+  # that machine type. The substitution is pinned in docs_config(), which
+  # refuses if anything but this line would change.
   machineType: E2_HIGHCPU_8
   # Required for a user-specified service account, which has no logs bucket.
   logging: CLOUD_LOGGING_ONLY
