@@ -905,6 +905,14 @@ writer-passed id watching its label, an immutable `org_id` required and
   (the keyed-tenant insert guard). `org_classification.rs` moves them from
   the hub class to the tenant class. `zulip_fetch_cursors` keeps its
   `(agent_label, channel, topic)` key until I8c rebuilds it.
+  `vault_ingest_ledger` keeps `path` as its hub-wide `PRIMARY KEY`, so
+  there `org_id` is a classification and guard column, not a partition
+  key: two organizations cannot hold the same path. Its writer names
+  `DEFAULT_ORG` and upserts `ON CONFLICT(path)`. That is a coupling to the
+  default-only vault fence (`families/vault/mod.rs`), not a property of the
+  table: a caller past the fence would overwrite another organization's row
+  rather than fail. Whichever slice lets a second organization use the vault
+  rebuilds the key around `(org_id, path)` first.
 - `message_index.recipient_id` is label-resolved: the recipient is the
   destination the caller chose, and the agreement check holds the id to the
   address written. Condition D3 applies: no authorization or routing
@@ -919,7 +927,16 @@ writer-passed id watching its label, an immutable `org_id` required and
   `zulip_fetch_cursors` (the agent a send or fetch is made as) and
   `vault_ingest_ledger` (the agent an ingest mark is attributed to). Pairs,
   not plain agent ids, for the reason of D2: a person can act through each
-  of them.
+  of them. The two columns are written together or both left `NULL`: a
+  `NULL` pair means **not recorded**, never "kind unknown with an id set".
+  The writer-passed guard refuses a pair with one half set, and I7a fills
+  both halves in the same write, never one half against the other.
+- `zulip_fetch_cursors.agent_kind` / `agent_id` is **provenance only**. It
+  is the agent a fetch is made as (`acting_agent`), which may differ from
+  the caller who triggered it. It may be displayed and read for cache
+  ownership ("this cursor belongs to the fetch this agent ran"). Like D3,
+  no authorization, routing or delivery decision may read it until a
+  verified kind exists.
 - `relay_messages.target` (§1.2) is a GitHub issue (`owner/repo#123`), not a
   principal, so it has no id.
 
