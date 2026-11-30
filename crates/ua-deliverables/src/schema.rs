@@ -228,17 +228,21 @@ const RELEASE_CANCELLATION_TENANT_PART: Procedure =
 /// The name of [`IDENTITY_PART`].
 pub const IDENTITY_PART_NAME: &str = "identity.v1.deliverables";
 
-/// A release's requester and approver ids (slice I5b of
-/// `docs/identity-migration.md`). Writer-passed: a person can hold either
-/// label, and a person who heartbeats has an `agents` row, so resolving the
-/// label would record a person's request or approval against an agent. The
-/// columns, their indexes and the agreement check come now; the ids stay
-/// `NULL` until a writer passes an id taken from the authenticated
-/// credential (open question 14). A release is immutable once written, so
-/// no fill `UPDATE` ever meets `deliverable_releases_fixed`.
+/// A release's requester and approver (slice I5b of
+/// `docs/identity-migration.md`), as `(kind, id)` pairs like an approval's
+/// (`requester_kind` / `requester_id`, `approver_kind` / `approver_id`): a
+/// verifier outside the hub asks whether a person or an agent released a
+/// file, and a plain agent id cannot answer that. Writer-passed: a person can
+/// hold either label, and a person who heartbeats has an `agents` row, so
+/// resolving the label would record a person's act against an agent. The
+/// columns, their indexes and the agreement check come now; the pairs stay
+/// `NULL` until a writer passes the kind and id of the authenticated
+/// credential (`Caller.principal_kind`, slice I7a). Adding the columns is an
+/// `ALTER TABLE`, and no fill runs, so `deliverable_releases_fixed` (which
+/// refuses every update to a pending release) is untouched.
 pub const IDENTITY_REFS: &[&str] = &[
-    "deliverable_releases.requester>requester_id@agent:passed",
-    "deliverable_releases.approver>approver_id@agent:passed",
+    "deliverable_releases.requester>requester_id@principal:passed",
+    "deliverable_releases.approver>approver_id@principal:passed",
 ];
 
 /// `identity.v1.deliverables`. Not in [`schema_parts`]: `ua-tools` registers

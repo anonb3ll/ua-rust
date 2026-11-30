@@ -31,7 +31,13 @@
 //! The builder refuses a table whose `org_id` is not immutable (no
 //! `<table>_org_immutable`) and a `WITHOUT ROWID` table: the check trusts
 //! the column that carries the organization, and the triggers address their
-//! row by rowid.
+//! row by rowid. `orgs`, whose organization is its own `id`, had nothing
+//! keeping that fixed (only `orgs_no_delete`), so an `org_agent` reference
+//! makes it so: `orgs_id_immutable` refuses changing an organization's `id`,
+//! and `orgs_replace_refused` / `orgs_replace_refused_update` refuse a write
+//! whose `slug` another organization holds, which an `INSERT OR REPLACE` or
+//! `UPDATE OR REPLACE` would resolve by deleting that organization's row
+//! (and so re-key it).
 //!
 //! Resolution is the design's (§2, *Resolution*): an exact case-insensitive
 //! match on I4's org-local name index, inside one organization only, never
@@ -48,7 +54,7 @@
 //! | `node` | `nodes.node_id` | the row's `org_id` |
 //! | `grant_agent` | `agents.agent_id` | its OAuth grant's (`oauth_grants.org_id` by `family_id`), for a table with no `org_id` of its own |
 //! | `principal` | a `(<x>_kind, <x>_id)` pair (`principal_kind` / `principal_id`, `requested_by_kind` / `requested_by_id`): an agent today; `node` is accepted; `user` is refused until people exist (`#2791`, M1) | the row's `org_id` |
-//! | `org_agent` | `agents.agent_id` | the row's own `id`, for `orgs` itself (whose `id` the check also watches: nothing else keeps it fixed) |
+//! | `org_agent` | `agents.agent_id` | the row's own `id`, for `orgs` itself, which the part makes fixed (see below) |
 //!
 //! Two modifiers:
 //!
@@ -56,7 +62,11 @@
 //!   label names a principal only on rows whose `<column>` holds `<value>`
 //!   (`skill_assignments.target` names an agent only when `target_type` is
 //!   `agent`). On any other row the id resolves to `NULL`, so a set id is
-//!   refused there, and the follow trigger also watches `<column>`.
+//!   refused there, and the follow trigger also watches `<column>`. The
+//!   value is written into the trigger as a SQL string literal, so **guard
+//!   columns and values are identifiers, never free text**: `[a-z0-9_]`, no
+//!   quote. `parse` refuses anything else, and the builder checks it again
+//!   where it writes the literal.
 //! - Writer-passed, `@agent:passed` or `@principal:passed`: the part adds the
 //!   column, its index and the agreement check, but no fill or follow
 //!   trigger, so the id stays `NULL` unless the writer passes it. For a
@@ -392,16 +402,20 @@ fn ref_sql(conn: &Connection, r: &Ref) -> anyhow::Result<Vec<String>> {
     if without_rowid(conn, table)? {
         bail!("{table} is a WITHOUT ROWID table; a reference id needs a rowid");
     }
-    if let Some((column, _)) = guard
-        && !has_column(conn, table, column)?
-    {
-        bail!("{table} has no column {column} for the guard");
+    if let Some((column, value)) = guard {
+        // Written into the triggers as a SQL string literal: identifiers
+        // only, checked here as well as in `parse`.
+        if !is_identifier(column) || !is_identifier(value) {
+            bail!("{table}: a guard's column and value must be plain identifiers");
+        }
+        if !has_column(conn, table, column)? {
+            bail!("{table} has no column {column} for the guard");
+        }
     }
     let by_grant = *resolver == Resolver::GrantAgent;
     let own_org = *resolver == Resolver::OrgAgent;
     if own_org {
-        // The row is the organization. Nothing else keeps `orgs.id` fixed
-        // (only `orgs_no_delete`), so the check below watches it.
+        // The row is the organization; the part fixes its `id` below.
         if table != "orgs" || !has_column(conn, table, "id")? {
             bail!("{table}: an org_agent reference is on orgs itself");
         }
@@ -494,7 +508,8 @@ fn ref_sql(conn: &Connection, r: &Ref) -> anyhow::Result<Vec<String>> {
     let watched = match resolver {
         Resolver::Principal => format!("{kind}, {id}, org_id"),
         Resolver::GrantAgent => format!("{id}, family_id"),
-        Resolver::OrgAgent => format!("{id}, id"),
+        // `orgs.id` cannot change (`orgs_id_immutable`, below).
+        Resolver::OrgAgent => id.clone(),
         _ => format!("{id}, org_id"),
     };
     let message = format!("{table}.{id} is not the {what} its {label} names in this organization");
@@ -530,6 +545,36 @@ fn ref_sql(conn: &Connection, r: &Ref) -> anyhow::Result<Vec<String>> {
                  (SELECT 1 FROM {table} t WHERE t.family_id = OLD.family_id AND t.{id} IS NOT NULL)) \
              OR EXISTS ({stray}) BEGIN SELECT RAISE(ABORT, '{grant_message}'); END;"
         ));
+    }
+    if own_org {
+        // The organization the check reads is the row's own `id`, so it must
+        // not move: not by `UPDATE`, and not by a REPLACE that deletes the
+        // organization holding a conflicting `slug` (`orgs_no_delete` does
+        // not fire on a REPLACE's delete). A plain `INSERT OR IGNORE` of an
+        // existing organization (same id, same slug) still passes.
+        for (name, sql) in [
+            (
+                "orgs_id_immutable",
+                "CREATE TRIGGER orgs_id_immutable BEFORE UPDATE OF id ON orgs WHEN NEW.id IS NOT OLD.id \
+                 BEGIN SELECT RAISE(ABORT, 'an organization''s id cannot change'); END;",
+            ),
+            (
+                "orgs_replace_refused",
+                "CREATE TRIGGER orgs_replace_refused BEFORE INSERT ON orgs \
+                 WHEN EXISTS (SELECT 1 FROM orgs o WHERE o.slug = NEW.slug AND o.id IS NOT NEW.id) \
+                 BEGIN SELECT RAISE(ABORT, 'another organization holds this slug'); END;",
+            ),
+            (
+                "orgs_replace_refused_update",
+                "CREATE TRIGGER orgs_replace_refused_update BEFORE UPDATE OF slug ON orgs \
+                 WHEN EXISTS (SELECT 1 FROM orgs o WHERE o.slug = NEW.slug AND o.id IS NOT NEW.id) \
+                 BEGIN SELECT RAISE(ABORT, 'another organization holds this slug'); END;",
+            ),
+        ] {
+            if !trigger_exists(conn, name)? {
+                out.push(sql.to_string());
+            }
+        }
     }
     Ok(out)
 }
@@ -986,25 +1031,60 @@ mod tests {
             None,
             "alpha-1 is default's"
         );
-        // Nothing else keeps `orgs.id` fixed, so the check watches it: an
-        // organization with a consolidator id cannot become another id under
-        // it; one without stays free to.
-        let e = conn.execute("UPDATE orgs SET id = 'org-z' WHERE id = 'org-b'", []).unwrap_err().to_string();
-        assert!(e.contains("orgs.consolidator_id is not the agent"), "{e}");
-        conn.execute("UPDATE orgs SET id = 'org-y' WHERE id = 'org-c'", []).unwrap();
-        // REPLACE writes a new row, which the insert check reads.
-        let e = conn
-            .execute(
+        // An organization's id is fixed, with or without a consolidator; the
+        // one UPDATE the tree makes on `orgs` still works.
+        for org in ["org-b", "org-c"] {
+            let e =
+                conn.execute(&format!("UPDATE orgs SET id = 'org-z' WHERE id = '{org}'"), []).unwrap_err();
+            assert!(e.to_string().contains("an organization's id cannot change"), "{e}");
+            let e = conn
+                .execute(&format!("UPDATE OR REPLACE orgs SET id = 'org-z' WHERE id = '{org}'"), [])
+                .unwrap_err();
+            assert!(e.to_string().contains("an organization's id cannot change"), "{e}");
+        }
+        conn.execute("UPDATE orgs SET allow_remote_embedder = 1 WHERE id = 'org-b'", []).unwrap();
+        // A REPLACE that would delete another organization's row to free its
+        // slug (re-keying it) is refused; one that names the same id and slug
+        // is checked as an insert.
+        let insert = |verb: &str, id: &str, slug: &str, extra: &str| {
+            conn.execute(
                 &format!(
-                    "INSERT OR REPLACE INTO orgs (id, slug, display_name, status, allowed_profiles, created_at,
-                         consolidator, consolidator_id)
-                     VALUES ('org-y', 'org-y', 'Y', 'active', '[]', '2026-01-01T00:00:00+00:00', 'beta-1', '{B}')"
+                    "{verb} INTO orgs (id, slug, display_name, status, allowed_profiles, created_at{extra_cols})
+                     VALUES ('{id}', '{slug}', 'Y', 'active', '[]', '2026-01-01T00:00:00+00:00'{extra})",
+                    extra_cols = if extra.is_empty() { "" } else { ", consolidator, consolidator_id" }
                 ),
                 [],
             )
+        };
+        let e = insert("INSERT OR REPLACE", "org-moved", "org-b", "").unwrap_err().to_string();
+        assert!(e.contains("another organization holds this slug"), "{e}");
+        let e = conn.execute("UPDATE OR REPLACE orgs SET slug = 'org-b' WHERE id = 'org-c'", []).unwrap_err();
+        assert!(e.to_string().contains("another organization holds this slug"), "{e}");
+        assert_eq!(one(&conn, "SELECT id FROM orgs WHERE slug = 'org-b'").as_deref(), Some("org-b"));
+        let e = insert("INSERT OR REPLACE", "org-c", "org-c", &format!(", 'beta-1', '{B}'"))
             .unwrap_err()
             .to_string();
         assert!(e.contains("orgs.consolidator_id is not the agent"), "{e}");
+        insert("INSERT OR IGNORE", "org-c", "org-c", "").unwrap();
+    }
+
+    #[test]
+    fn a_guard_value_must_be_an_identifier_where_the_builder_writes_it() {
+        let conn = guarded_db();
+        for (column, value) in
+            [("target_type", "agent' OR '1'='1"), ("target_type", "Agent"), ("x y", "agent")]
+        {
+            let r = Ref {
+                table: "assignments".into(),
+                label: "target".into(),
+                id: "other_id".into(),
+                resolver: Resolver::Agent,
+                guard: Some((column.into(), value.into())),
+                passed: false,
+            };
+            let e = ref_sql(&conn, &r).unwrap_err().to_string();
+            assert!(e.contains("must be plain identifiers"), "{column} {value}: {e}");
+        }
     }
 
     #[test]

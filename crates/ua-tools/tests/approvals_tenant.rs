@@ -791,3 +791,9 @@ fn the_approval_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null()
 fn new_approval_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
     reference_ids::dual_write(REFERENCE_TABLES);
 }
+
+/// Adding the release pairs leaves `deliverable_releases_fixed` as it was.
+#[test]
+fn the_release_pairs_leave_the_pending_release_trigger_unchanged() {
+    reference_ids::release_fixed_unchanged();
+}

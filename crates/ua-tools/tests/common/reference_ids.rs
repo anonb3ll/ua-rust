@@ -622,10 +622,50 @@ fn consolidator(conn: &Connection, r: &Ref) {
     assert_eq!(theirs, sibling);
     assert!(theirs.contains(&format!("{what} is not the agent")), "{theirs}");
     assert!(!theirs.contains(ORG_B.id) && !theirs.contains(ORG_B.agent_id), "{theirs}");
-    // Nothing else keeps an organization's id fixed, so the check watches it.
+    // An organization's id is fixed (the part makes it so); the one UPDATE
+    // the tree makes on `orgs` still works.
     let moved = conn
         .execute("UPDATE orgs SET id = 'org-refs-moved' WHERE id = ?1", [ORG_B.id])
         .unwrap_err()
         .to_string();
-    assert!(moved.contains(&format!("{what} is not the agent")), "{moved}");
+    assert!(moved.contains("an organization's id cannot change"), "{moved}");
+    conn.execute("UPDATE orgs SET allow_remote_embedder = 1 WHERE id = ?1", [ORG_B.id]).unwrap();
+}
+
+/// `deliverable_releases_fixed` is the trigger `deliverables.v3` created,
+/// word for word, after the I5b parts, and still refuses an update to a
+/// pending release: the pairs are added by `ALTER TABLE` and never filled.
+pub fn release_fixed_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ua.db");
+    let all = ua_tools::schema_parts();
+    let sql = |path: &std::path::Path| -> String {
+        Connection::open(path)
+            .unwrap()
+            .query_row("SELECT sql FROM sqlite_master WHERE name = 'deliverable_releases_fixed'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    };
+    drop(ua_store::Db::open(&path, &fx::parts_before_i5b(all.clone())).unwrap());
+    let before = sql(&path);
+    drop(ua_store::Db::open(&path, &all).unwrap());
+    assert_eq!(sql(&path), before);
+
+    let conn = Connection::open(&path).unwrap();
+    let r = parse("deliverable_releases.requester>requester_id@principal:passed");
+    let rowid = write(&conn, &r, &ORG_A, "operator", None).unwrap();
+    let pair: (Option<String>, Option<String>, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT requester_kind, requester_id, approver_kind, approver_id FROM deliverable_releases WHERE rowid = ?1",
+            [rowid],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(pair, (None, None, None, None), "writer-passed pairs are never filled");
+    let e = conn
+        .execute("UPDATE deliverable_releases SET destination = 'elsewhere' WHERE rowid = ?1", [rowid])
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("a pending release may only advance"), "{e}");
 }
