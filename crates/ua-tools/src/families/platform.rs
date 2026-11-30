@@ -724,14 +724,19 @@ fn read(hub: &Hub, caller: &Caller, c: &Connection, kind: &str, id: &str) -> UaR
                 Value::Object(a)
             },
         ),
-        "session" => {
-            org_row(c, "SELECT * FROM agent_sessions WHERE id = ?1 AND org_id = ?2", id, &caller.org_id)?.map(
-                |mut s| {
-                    decode(&mut s, &["meta"]);
-                    Value::Object(s)
-                },
-            )
-        }
+        // Named for the same reason (`agent_id`, slice I5a).
+        "session" => org_row(
+            c,
+            "SELECT id, agent, kind, status, started_at, last_heartbeat_at, ended_at, task_id, delegation_id, \
+             worktree_path, branch, external_session_id, transcript_path, host, pid, episode_id, exit_status, \
+             summary, model, meta, org_id FROM agent_sessions WHERE id = ?1 AND org_id = ?2",
+            id,
+            &caller.org_id,
+        )?
+        .map(|mut s| {
+            decode(&mut s, &["meta"]);
+            Value::Object(s)
+        }),
         // A note of the reader's organization, without `org_id`.
         "memory_note" => org_row(
             c,

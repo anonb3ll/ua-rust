@@ -352,13 +352,13 @@ mod tests {
         .unwrap();
         conn.execute_batch(
             "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at)
-                 VALUES ('org-b', 'org-b', 'B', 'active', '[]', 't');
-             INSERT INTO agents (label, created_at, agent_id) VALUES ('alpha-1', 't', 'aaaaaaaa-0000-7000-8000-000000000001');
+                 VALUES ('org-b', 'org-b', 'B', 'active', '[]', '2026-01-01T00:00:00+00:00');
+             INSERT INTO agents (label, created_at, agent_id) VALUES ('alpha-1', '2026-01-01T00:00:00+00:00', 'aaaaaaaa-0000-7000-8000-000000000001');
              INSERT INTO agents (label, org_id, created_at, agent_id)
-                 VALUES ('beta-1', 'org-b', 't', 'bbbbbbbb-0000-7000-8000-000000000002');
-             INSERT INTO agents (label, created_at) VALUES ('legacy-1', 't');
+                 VALUES ('beta-1', 'org-b', '2026-01-01T00:00:00+00:00', 'bbbbbbbb-0000-7000-8000-000000000002');
+             INSERT INTO agents (label, created_at) VALUES ('legacy-1', '2026-01-01T00:00:00+00:00');
              INSERT INTO nodes (node, registered_at, node_id)
-                 VALUES ('node-1', 't', 'cccccccc-0000-7000-8000-000000000003');",
+                 VALUES ('node-1', '2026-01-01T00:00:00+00:00', 'cccccccc-0000-7000-8000-000000000003');",
         )
         .unwrap();
         conn

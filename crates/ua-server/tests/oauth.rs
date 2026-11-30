@@ -315,7 +315,7 @@ async fn oauth_rows_carry_the_subjects_agent_id_and_the_grant_its_organization()
         .write(|tx| {
             tx.execute(
                 "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
-                 VALUES ('default', 'remote-agent', 't0', 't0', ?1)",
+                 VALUES ('default', 'remote-agent', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', ?1)",
                 [ID],
             )?;
             Ok(())
