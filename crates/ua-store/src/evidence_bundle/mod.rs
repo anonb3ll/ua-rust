@@ -16,6 +16,7 @@
 //!   withheld.json            # withheld classes and counts
 //! ```
 
+pub mod anchor;
 pub mod canonical;
 pub mod egress;
 pub mod export;
@@ -32,6 +33,11 @@ use ua_core::{UaError, UaResult};
 
 use crate::evidence::{Checkpoint, CheckpointClass, Window};
 
+pub use anchor::{
+    ANCHOR_CLASS_GIT_COMMIT_SSH, ANCHOR_COMMIT_FILE, ANCHOR_OBJECT_FORMAT_SHA1, ANCHOR_TRAILER,
+    AnchorFailure, AnchorReport, CheckedAnchor, GitCommitAnchor, check_git_anchor, git_commit_id_sha1,
+    parse_manifest_anchor, parse_ssh_ed25519_public_key, ssh_fingerprint,
+};
 pub use canonical::{
     empty_org_chain_hash, org_chain_fold, sha256_hex, to_canonical_bytes, to_canonical_string,
 };
@@ -44,7 +50,8 @@ pub use egress::{
     parse_strict_json, restricted_channel_class,
 };
 pub use export::{
-    ExportBundleOptions, ExportBundleResult, OrgWindowSummary, compute_org_window_checkpoint, export_bundle,
+    ExportAnchor, ExportBundleOptions, ExportBundleResult, OrgWindowSummary, compute_org_window_checkpoint,
+    export_bundle, export_bundle_anchored,
 };
 pub use export_schema::{CHANNEL_RULES, CLASS_FREE_TEXT_PAYLOAD, CLASS_UNLISTED_PAYLOAD, rule_for};
 pub use snapshot::{
@@ -99,6 +106,10 @@ pub const REQUIRED_BUNDLE_FILES: &[&str] = &[
     "policy/revisions.json",
     "withheld.json",
 ];
+
+fn is_none_ref(v: &&Option<Value>) -> bool {
+    v.is_none()
+}
 
 fn is_false(b: &bool) -> bool {
     !*b
@@ -804,10 +815,18 @@ pub struct BundleManifest {
     pub counts: ManifestCounts,
     pub files: BTreeMap<String, String>,
     pub digest: String,
+    /// The external anchor (S6), when the export recorded one. Absent from
+    /// the digest body when `None`, so an unanchored bundle's digest is the
+    /// one it had before anchors existed. A verifier built before S6 refuses
+    /// an anchored manifest on parse (`deny_unknown_fields`): fail-closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<Value>,
 }
 
 #[derive(Serialize)]
 struct ManifestWithoutDigest<'a> {
+    #[serde(skip_serializing_if = "is_none_ref")]
+    anchor: &'a Option<Value>,
     artifact_content: &'a str,
     class: CheckpointClass,
     counts: &'a ManifestCounts,
@@ -821,6 +840,7 @@ impl BundleManifest {
     /// Recompute the bundle digest: SHA-256 of canonical JSON with `digest` removed.
     pub fn recompute_digest(&self) -> UaResult<String> {
         let body = ManifestWithoutDigest {
+            anchor: &self.anchor,
             artifact_content: &self.artifact_content,
             class: self.class,
             counts: &self.counts,
