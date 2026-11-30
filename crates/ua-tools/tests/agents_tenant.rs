@@ -11,6 +11,12 @@
 //! - An agent belongs to the organization of the credential it
 //!   authenticates with; agent labels stay one hub-wide namespace.
 //!
+//! - `identity.v1.tools.credentials` (slice I5a of
+//!   `docs/identity-migration.md`) puts the principal's id beside every label
+//!   these tables (and the OAuth tables) carry, filled from the label in the
+//!   row's own organization as the row is written; existing rows keep `NULL`
+//!   until the backfill (I6), and reads still use the labels (I7).
+//!
 //! No upgrade moves, rewrites or drops a row: every existing row is the
 //! default organization's. A second organization is created at the storage
 //! level, as no tool creates one yet, and its callers are built by hand.
@@ -18,6 +24,10 @@
 
 use std::path::Path;
 
+#[path = "common/legacy_identity.rs"]
+mod legacy_identity;
+
+use legacy_identity as fx;
 use serde_json::{Value, json};
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity::Transport};
 use ua_tools::{Hub, Registry, builtin_registry};
@@ -1724,4 +1734,349 @@ async fn names_keep_their_letter_case_and_resolve_without_regard_to_it() {
         let e = refusal(h.call(&agent(bad, DEFAULT_ORG), "agent_heartbeat", json!({})).await);
         assert!(e.contains("invalid_label"), "{bad}: {e}");
     }
+}
+
+// --- reference ids (slice I5a, `identity.v1.tools.credentials`) ----------------------------------
+
+/// Every reference column of `identity.v1.tools.credentials`: `(table, id)`.
+const REF_IDS: [(&str, &str); 12] = [
+    ("agent_tokens", "agent_id"),
+    ("agent_sessions", "agent_id"),
+    ("session_credentials", "agent_id"),
+    ("session_credentials", "node_id"),
+    ("session_handoff_notes", "agent_id"),
+    ("session_wake", "node_id"),
+    ("session_wake_offers", "node_id"),
+    ("agent_lifecycle", "agent_id"),
+    ("session_profiles", "principal_id"),
+    ("oauth_grants", "subject_id"),
+    ("oauth_codes", "subject_id"),
+    ("oauth_tokens", "subject_id"),
+];
+
+/// An id no principal holds, in the id shape.
+const NOBODY_ID: &str = "0190a5b2-0000-7000-8000-0000000000ff";
+
+impl H {
+    /// The single value `sql` selects, `NULL` as `None`.
+    fn opt(&self, sql: &str) -> Option<String> {
+        let sql = sql.to_string();
+        self.hub
+            .db()
+            .read(move |c| {
+                use rusqlite::OptionalExtension;
+                Ok(c.query_row(&sql, [], |r| r.get::<_, Option<String>>(0)).optional()?.flatten())
+            })
+            .unwrap()
+    }
+
+    fn agent_id(&self, label: &str) -> String {
+        self.opt(&format!("SELECT agent_id FROM agents WHERE label = '{label}'"))
+            .expect("a new agent has an id")
+    }
+
+    fn node_id(&self, node: &str) -> String {
+        self.opt(&format!("SELECT node_id FROM nodes WHERE node = '{node}'")).expect("a new node has an id")
+    }
+}
+
+#[test]
+fn the_credential_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ua.db");
+    let all = ua_tools::schema_parts();
+    let built = fx::build(&path, &fx::parts_before_i4(all.clone())).unwrap();
+    for (table, _) in REF_IDS {
+        assert!(built.filled.contains(&table), "the legacy fixture fills {table}");
+    }
+    // Resolve the fixture's case-variant pairs, then apply I4: the store
+    // this part upgrades. Its principals then hold ids (as an I4 build's new
+    // rows do), so a `NULL` below is the absence of a backfill, not of an id.
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("DELETE FROM agents WHERE label = ?1", [fx::AGENT_B]).unwrap();
+        conn.execute("DELETE FROM nodes WHERE node = ?1", [fx::NODE_B]).unwrap();
+    }
+    drop(ua_store::Db::open(&path, &fx::parts_before_i5a(all.clone())).unwrap());
+    let (agent_id, node_id) =
+        ("0190a5b2-0000-7000-8000-00000000a001", "0190a5b2-0000-7000-8000-00000000a002");
+    {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute("UPDATE agents SET agent_id = ?2 WHERE label = ?1", [fx::AGENT, agent_id]).unwrap();
+        conn.execute("UPDATE nodes SET node_id = ?2 WHERE node = ?1", [fx::NODE, node_id]).unwrap();
+    }
+
+    let before = ua_store::identity::census_at(&path).unwrap();
+    drop(ua_store::Db::open(&path, &all).unwrap());
+    let after = ua_store::identity::census_at(&path).unwrap();
+    for (table, census) in &before {
+        match table.as_str() {
+            "schema_parts" | "schema_procedures" | "event_log" => {}
+            // The grant table gains its organization: every grant is the
+            // default's, and no row moves.
+            "oauth_grants" => {
+                assert_eq!(after[table].rows, census.rows);
+                assert_eq!(after[table].orgs, Some(1), "{:?}", after[table]);
+            }
+            _ => assert_eq!(after.get(table), Some(census), "{table} unchanged"),
+        }
+    }
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let has = |kind: &str, name: &str| -> bool {
+        count(&format!("SELECT COUNT(*) FROM sqlite_master WHERE type = '{kind}' AND name = '{name}'")) == 1
+    };
+    for (table, id) in REF_IDS {
+        assert_eq!(
+            count(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{id}'")),
+            1
+        );
+        assert!(count(&format!("SELECT COUNT(*) FROM {table}")) > 0, "{table} has legacy rows");
+        assert_eq!(
+            count(&format!("SELECT COUNT(*) FROM {table} WHERE {id} IS NOT NULL")),
+            0,
+            "{table}.{id}: no backfill (I6)"
+        );
+        for suffix in ["fill", "follow", "org_parent", "org_parent_update"] {
+            assert!(has("trigger", &format!("{table}_{id}_{suffix}")), "{table}_{id}_{suffix}");
+        }
+    }
+    assert_eq!(count("SELECT COUNT(*) FROM session_profiles WHERE principal_kind IS NOT NULL"), 0);
+    assert_eq!(count("SELECT COUNT(*) FROM oauth_grants WHERE org_id IS NOT 'default'"), 0);
+    assert!(has("trigger", "oauth_grants_org_exists") && has("trigger", "oauth_grants_org_immutable"));
+
+    // A row written after the upgrade names the id its label resolves to.
+    conn.execute(
+        "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) VALUES ('default', ?1, 'h-new', 't1')",
+        [fx::AGENT.to_uppercase()],
+    )
+    .unwrap();
+    let got: Option<String> = conn
+        .query_row("SELECT agent_id FROM agent_tokens WHERE token_hash = 'h-new'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(got.as_deref(), Some(agent_id), "resolved case-insensitively");
+    drop(conn);
+    // Re-open: idempotent.
+    drop(ua_store::Db::open(&path, &all).unwrap());
+}
+
+#[tokio::test]
+async fn new_token_session_credential_wake_and_lifecycle_rows_carry_their_principals_ids() {
+    let h = H::new();
+    let a = agent(A_AGENT, DEFAULT_ORG);
+    let (b_device, b_lead) = (agent(B_DEVICE, ORG_B), agent(B_PEER, ORG_B));
+    h.ok(&a, "agent_heartbeat", json!({})).await;
+    h.ok(&b_device, "agent_heartbeat", json!({})).await;
+    h.ok(&b_device, "node_register", json!({ "node": B_NODE, "facts": facts(B_ROOT) })).await;
+    let (a_id, b_id, node_id) = (h.agent_id(A_AGENT), h.agent_id(B_DEVICE), h.node_id(B_NODE));
+
+    // A managed token, issued in the default organization.
+    h.ok(&operator(), "agent_token_issue", json!({ "agent_label": A_AGENT, "value": "v".repeat(40) })).await;
+    assert_eq!(
+        h.opt(&format!("SELECT agent_id FROM agent_tokens WHERE agent_label = '{A_AGENT}'")),
+        Some(a_id.clone())
+    );
+
+    // Sessions in both organizations.
+    let a_sid = h.session(&a, json!({ "kind": "interactive" })).await;
+    let b_sid = h
+        .session(&b_device, json!({ "kind": "interactive", "external_session_id": B_EXT, "host": B_NODE }))
+        .await;
+    for (sid, id) in [(&a_sid, &a_id), (&b_sid, &b_id)] {
+        assert_eq!(
+            h.opt(&format!("SELECT agent_id FROM agent_sessions WHERE id = '{sid}'")).as_ref(),
+            Some(id)
+        );
+    }
+
+    // A profile binding names the agent by kind and id.
+    h.ok(&b_device, "profile_activate", json!({ "profile": "developer" })).await;
+    assert_eq!(
+        h.opt(&format!(
+            "SELECT principal_kind || ':' || principal_id FROM session_profiles WHERE identity = '{B_DEVICE}'"
+        )),
+        Some(format!("agent:{b_id}"))
+    );
+
+    // A handoff note and a lifecycle row.
+    let note = h
+        .manage(
+            &b_device,
+            "session_handoff_propose",
+            json!({ "session_id": b_sid, "done": ["d"], "next_steps": ["n"] }),
+        )
+        .await
+        .unwrap();
+    let note_id = note["id"].as_i64().unwrap();
+    assert_eq!(
+        h.opt(&format!("SELECT agent_id FROM session_handoff_notes WHERE id = {note_id}")),
+        Some(b_id.clone())
+    );
+    h.manage(&b_device, "agent_pause", json!({ "agent": B_DEVICE, "reason": "r" })).await.unwrap();
+    assert_eq!(
+        h.opt(&format!("SELECT agent_id FROM agent_lifecycle WHERE agent = '{B_DEVICE}'")),
+        Some(b_id.clone())
+    );
+    h.manage(&b_device, "agent_resume", json!({ "agent": B_DEVICE })).await.unwrap();
+
+    // A node session credential names its agent and its node.
+    let item = h
+        .gated(
+            &b_lead,
+            "node_dispatch",
+            json!({ "node": B_NODE, "backend": "acp:claude", "prompt": "p", "cwd": format!("{B_ROOT}/repo") }),
+        )
+        .await["item_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    h.ok(&b_device, "node_claim", json!({ "node": B_NODE })).await;
+    let minted = h
+        .ok(&b_device, "node_session_credential", json!({ "node": B_NODE, "item_id": item, "attempt": 1 }))
+        .await;
+    let cid = minted["credential_id"].as_str().unwrap();
+    assert_eq!(
+        h.opt(&format!(
+            "SELECT agent_id || ' ' || node_id FROM session_credentials WHERE credential_id = '{cid}'"
+        )),
+        Some(format!("{b_id} {node_id}"))
+    );
+
+    // A wake row and its offer name the node.
+    h.manage(&b_device, "session_wake_opt_in", json!({ "session_id": b_sid, "node": B_NODE })).await.unwrap();
+    h.manage(&unreachable_b_human("b-human-not-real"), "session_wake_grant", json!({ "session_id": b_sid }))
+        .await
+        .unwrap();
+    assert_eq!(
+        h.opt(&format!("SELECT node_id FROM session_wake WHERE session_id = '{b_sid}'")),
+        Some(node_id.clone())
+    );
+    h.ok(&b_lead, "message_send", json!({ "act": "request", "to_agent": B_DEVICE, "body": "wake" })).await;
+    h.sql("UPDATE message_index SET created_at = '2026-01-01T00:00:00+00:00' WHERE org_id = 'org-b';")
+        .unwrap();
+    let polled = h.ok(&b_device, "node_wake", json!({ "node": B_NODE, "offer_version": 3 })).await;
+    assert_eq!(polled["wakes"].as_array().unwrap().len(), 1, "{polled}");
+    assert_eq!(h.opt("SELECT node_id FROM session_wake_offers"), Some(node_id));
+
+    // No default-organization row names organization B's ids.
+    for (table, id) in REF_IDS {
+        let n = h.count(&format!(
+            "SELECT COUNT(*) FROM {table} WHERE {id} IN ('{b_id}', '{}') \
+             AND {}",
+            h.node_id(B_NODE),
+            if table.starts_with("oauth_") && table != "oauth_grants" { "1" } else { "org_id = 'default'" }
+        ));
+        assert_eq!(n, 0, "{table}.{id}");
+    }
+}
+
+/// The two-organization negative: a label never resolves to another
+/// organization's principal, and an id of another organization is refused
+/// in the words used for an id nothing holds.
+#[tokio::test]
+async fn a_label_never_resolves_to_another_organizations_id() {
+    let h = H::new();
+    let (a, b) = (agent(A_AGENT, DEFAULT_ORG), agent(B_AGENT, ORG_B));
+    h.ok(&a, "agent_heartbeat", json!({})).await;
+    h.ok(&b, "agent_heartbeat", json!({})).await;
+    h.ok(&agent(B_DEVICE, ORG_B), "node_register", json!({ "node": B_NODE, "facts": facts(B_ROOT) })).await;
+    let (a_id, b_id, b_node) = (h.agent_id(A_AGENT), h.agent_id(B_AGENT), h.node_id(B_NODE));
+    let a_sid = h.session(&a, json!({ "kind": "interactive" })).await;
+    let a_sid2 = h.session(&a, json!({ "kind": "interactive" })).await;
+
+    // Rows of the default organization that carry B's names (which only SQL
+    // can write: the tools refuse the names first) resolve to nothing.
+    h.sql(&format!(
+        "INSERT INTO session_handoff_notes (org_id, session_id, agent, done, next_steps, created_at, updated_at)
+             VALUES ('default', '{a_sid}', '{B_AGENT}', '[]', '[]', 't0', 't0');
+         INSERT INTO session_handoff_notes (org_id, session_id, agent, done, next_steps, created_at, updated_at)
+             VALUES ('default', '{a_sid2}', '{}', '[]', '[]', 't0', 't0');
+         INSERT INTO oauth_grants (org_id, family_id, client_id, subject, approved_by, grant_type, scope, resource,
+                                   created_at)
+             VALUES ('default', 'fam-a', 'client-1', '{B_AGENT}', 'operator', 'authorization_code', 'mcp', 'r', 't0');
+         INSERT INTO oauth_codes (code_hash, family_id, client_id, redirect_uri, code_challenge, scope, resource,
+                                  subject, created_at, expires_at)
+             VALUES ('code-a', 'fam-a', 'client-1', 'https://client.example.com/cb', 'c', 'mcp', 'r', '{B_AGENT}',
+                     't0', 't9');",
+        B_AGENT.to_uppercase()
+    ))
+    .unwrap();
+    assert_eq!(h.count("SELECT COUNT(*) FROM session_handoff_notes WHERE agent_id IS NOT NULL"), 0);
+    assert_eq!(h.opt("SELECT subject_id FROM oauth_grants WHERE family_id = 'fam-a'"), None);
+    assert_eq!(h.opt("SELECT subject_id FROM oauth_codes WHERE code_hash = 'code-a'"), None);
+    // The same names in B's own rows resolve to B's ids.
+    h.sql(&format!(
+        "INSERT INTO oauth_grants (org_id, family_id, client_id, subject, approved_by, grant_type, scope, resource,
+                                   created_at)
+             VALUES ('{ORG_B}', 'fam-b', 'client-1', '{B_AGENT}', 'operator', 'authorization_code', 'mcp', 'r', 't0');
+         INSERT INTO oauth_codes (code_hash, family_id, client_id, redirect_uri, code_challenge, scope, resource,
+                                  subject, created_at, expires_at)
+             VALUES ('code-b', 'fam-b', 'client-1', 'https://client.example.com/cb', 'c', 'mcp', 'r', '{B_AGENT}',
+                     't0', 't9');"
+    ))
+    .unwrap();
+    assert_eq!(h.opt("SELECT subject_id FROM oauth_grants WHERE family_id = 'fam-b'"), Some(b_id.clone()));
+    assert_eq!(h.opt("SELECT subject_id FROM oauth_codes WHERE code_hash = 'code-b'"), Some(b_id.clone()));
+
+    // An explicit id of B in a default row is refused exactly as an id
+    // nothing holds; the refusal names neither B nor the label.
+    let refused = |sql: &str| -> (String, String) {
+        let theirs = h.sql(&sql.replace("{ID}", &b_id).replace("{NODE}", &b_node)).unwrap_err();
+        let nobody = h.sql(&sql.replace("{ID}", NOBODY_ID).replace("{NODE}", NOBODY_ID)).unwrap_err();
+        (theirs, nobody)
+    };
+    for sql in [
+        format!(
+            "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, agent_id) \
+             VALUES ('default', '{A_AGENT}', 'h-1', 't0', '{{ID}}')"
+        ),
+        format!("UPDATE agent_sessions SET agent_id = '{{ID}}' WHERE id = '{a_sid}'"),
+        format!(
+            "INSERT INTO session_profiles (org_id, identity, session_key, profile, updated_at, principal_kind, \
+             principal_id) VALUES ('default', '{A_AGENT}', 'k-1', 'developer', 't0', 'agent', '{{ID}}')"
+        ),
+        format!(
+            "INSERT INTO session_wake (org_id, session_id, updated_at, node_id) VALUES ('default', '{a_sid}', 't0', \
+             '{{NODE}}')"
+        ),
+        "UPDATE oauth_grants SET subject_id = '{ID}' WHERE family_id = 'fam-a'".to_string(),
+        "UPDATE oauth_codes SET subject_id = '{ID}' WHERE code_hash = 'code-a'".to_string(),
+    ] {
+        let (theirs, nobody) = refused(&sql);
+        assert_eq!(theirs, nobody, "{sql}");
+        assert!(theirs.contains("names in this organization"), "{theirs}");
+        assert!(!theirs.contains(ORG_B) && !theirs.contains(B_AGENT) && !theirs.contains(&b_id), "{theirs}");
+    }
+    // A's own id is accepted where B's was refused.
+    h.sql(&format!("UPDATE agent_sessions SET agent_id = '{a_id}' WHERE id = '{a_sid}'")).unwrap();
+}
+
+/// `oauth_grants` carries its organization with the generated tenant
+/// triggers: an unknown organization and a move are refused, and the
+/// grant's organization is the one its subject id must belong to.
+#[test]
+fn the_grant_organization_triggers_refuse_a_cross_organization_write() {
+    let h = H::new();
+    let grant = |org: &str, family: &str| {
+        format!(
+            "INSERT INTO oauth_grants (org_id, family_id, client_id, subject, approved_by, grant_type, scope, \
+             resource, created_at) VALUES ('{org}', '{family}', 'c-1', 'svc-1', 'operator', 'client_credentials', \
+             'mcp', 'r', 't0');"
+        )
+    };
+    let e = h.sql(&grant(UNKNOWN, "fam-x")).unwrap_err();
+    assert!(e.contains("unknown organization"), "{e}");
+    h.sql(&grant(DEFAULT_ORG, "fam-1")).unwrap();
+    let e =
+        h.sql(&format!("UPDATE oauth_grants SET org_id = '{ORG_B}' WHERE family_id = 'fam-1'")).unwrap_err();
+    assert!(e.contains("org_id cannot change"), "{e}");
+    assert_eq!(h.count(&format!("SELECT COUNT(*) FROM oauth_grants WHERE org_id = '{ORG_B}'")), 0);
+    // A grant left out of the organization column is the default's.
+    h.sql(
+        "INSERT INTO oauth_grants (family_id, client_id, subject, approved_by, grant_type, scope, resource, \
+         created_at) VALUES ('fam-2', 'c-1', 'svc-1', 'operator', 'client_credentials', 'mcp', 'r', 't0');",
+    )
+    .unwrap();
+    assert_eq!(h.text("SELECT org_id FROM oauth_grants WHERE family_id = 'fam-2'"), DEFAULT_ORG);
 }

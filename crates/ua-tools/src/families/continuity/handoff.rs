@@ -135,8 +135,11 @@ fn items(value: Option<&[String]>, field: &str, required: bool) -> UaResult<Vec<
 }
 
 fn note_from(mut row: Map<String, Value>) -> Value {
-    // Replies carry no `org_id` (owner decision (d)).
+    // Replies carry no `org_id` (owner decision (d)), and the reference id
+    // the I5a part added (`agent_id`) does not widen them silently: a reply
+    // names it once a reader keys on it (slice I7).
     row.remove("org_id");
+    row.remove("agent_id");
     for key in ["done", "next_steps", "open_questions"] {
         let parsed = row
             .get(key)

@@ -166,7 +166,7 @@ fn is_identifier(s: &str) -> bool {
 }
 
 /// The SQL that makes `table` tenant-scoped on this database.
-fn tenant_sql(conn: &Connection, table: &str) -> anyhow::Result<Vec<String>> {
+pub(crate) fn tenant_sql(conn: &Connection, table: &str) -> anyhow::Result<Vec<String>> {
     if !is_identifier(table) {
         bail!("{table:?} is not a plain table name");
     }

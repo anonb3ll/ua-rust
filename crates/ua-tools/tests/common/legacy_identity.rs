@@ -164,6 +164,17 @@ pub fn parts_before_i4(all: Vec<Part>) -> Vec<Part> {
     all.into_iter().take(end).collect()
 }
 
+/// The parts registered before slice I5a (`identity.v1.tools.credentials`
+/// and every part after it left out): a store with I4's principal ids, which
+/// is the store I5a upgrades.
+pub fn parts_before_i5a(all: Vec<Part>) -> Vec<Part> {
+    let end = all
+        .iter()
+        .position(|p| p.name == ua_store::principal_refs::CREDENTIALS_PART_NAME)
+        .unwrap_or(all.len());
+    all.into_iter().take(end).collect()
+}
+
 /// Build the populated legacy store at `path` with `parts`. With the I4
 /// parts among them the build fails: the fixture's case-variant pairs are
 /// exactly what the org-local name keys refuse.

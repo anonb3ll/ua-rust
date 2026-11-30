@@ -183,6 +183,13 @@ pub struct GrantInfo<'a> {
 }
 
 /// Record a new grant (one approved sign-in or client-credentials session).
+///
+/// The grant carries its organization (`oauth_grants.org_id`, slice I5a of
+/// `docs/identity-migration.md`). OAuth identities are hub configuration and
+/// act only in the default organization (a subject another organization
+/// holds is refused on use, `held_outside_default`), so every grant is the
+/// default's. The `identity.v1.tools.credentials` triggers fill
+/// `subject_id` from the subject in that organization in this statement.
 pub fn insert_grant(
     tx: &WriteTx<'_>,
     g: &GrantInfo<'_>,
@@ -191,8 +198,8 @@ pub fn insert_grant(
     grant_type: &str,
 ) -> UaResult<()> {
     tx.execute(
-        "INSERT INTO oauth_grants (family_id, client_id, client_name, subject, approved_by, grant_type, scope, \
-         resource, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO oauth_grants (org_id, family_id, client_id, client_name, subject, approved_by, grant_type, \
+         scope, resource, created_at) VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             g.family_id,
             g.client_id,
@@ -202,7 +209,8 @@ pub fn insert_grant(
             grant_type,
             g.scope,
             g.resource,
-            ua_core::time::now()
+            ua_core::time::now(),
+            ua_core::DEFAULT_ORG
         ],
     )?;
     Ok(())

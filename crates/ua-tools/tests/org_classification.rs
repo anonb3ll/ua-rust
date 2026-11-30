@@ -15,8 +15,8 @@
 //! - [`TENANT_MISSING_ORG_ID`] names a table outside its frozen baseline or
 //!   grows past it;
 //! - a grant table ([`GRANT_TENANT_COLUMN`]: `oauth_grants`, `ui_sessions`)
-//!   lacks a `NOT NULL` `org_id`, unless it is in [`GRANT_MISSING_ORG_ID`],
-//!   or is still listed there once it has one.
+//!   lacks a `NOT NULL` `org_id` or either generated trigger, unless it is in
+//!   [`GRANT_MISSING_ORG_ID`], or is still listed there once it has one.
 //!
 //! This file, not the table in the design, is the authority on which class a
 //! table is in; the design's table is kept in step with it.
@@ -340,8 +340,10 @@ const TENANT_MISSING_BASELINE_LEN: usize = 68;
 const GRANT_TENANT_COLUMN: &[&str] = &["oauth_grants", "ui_sessions"];
 
 /// Grant tables that do not have their `org_id` yet: the same temporary
-/// relaxation as [`TENANT_MISSING_ORG_ID`]. May only shrink.
-const GRANT_MISSING_ORG_ID: &[&str] = &["oauth_grants", "ui_sessions"];
+/// relaxation as [`TENANT_MISSING_ORG_ID`]. May only shrink. `oauth_grants`
+/// left it with `identity.v1.tools.credentials` (slice I5a of
+/// `docs/identity-migration.md`); `ui_sessions` leaves it with M1.
+const GRANT_MISSING_ORG_ID: &[&str] = &["ui_sessions"];
 
 /// SQLite's own tables.
 const SQLITE_INTERNAL: &[&str] = &["sqlite_sequence", "sqlite_stat1", "sqlite_stat4"];
@@ -516,7 +518,17 @@ fn problems(conn: &Connection, l: &Lists<'_>) -> Vec<String> {
             (false, false) => out.push(format!(
                 "{name}: a grant table needs a NOT NULL org_id (the grant carries the organization)"
             )),
-            _ => {}
+            // A grant's organization is as fixed as a tenant row's: the
+            // generated triggers refuse an unknown organization and a move.
+            (false, true) => {
+                for suffix in ["org_exists", "org_immutable"] {
+                    let trigger = format!("{name}_{suffix}");
+                    if !has_trigger(conn, name, &trigger) {
+                        out.push(format!("{name}: grant table with no {trigger} trigger"));
+                    }
+                }
+            }
+            (true, false) => {}
         }
     }
     out
@@ -644,15 +656,25 @@ fn a_new_tenant_table_cannot_be_parked_on_the_missing_list() {
 #[test]
 fn grant_tables_are_tracked_until_they_carry_org_id() {
     let conn = schema();
-    // With the relaxation removed, both grant tables fail.
+    // With the relaxation removed, the grant table without its column fails.
     let l = Lists { grants_missing: &[], ..lists() };
     assert_eq!(
         problems(&conn, &l),
-        [
-            "oauth_grants: a grant table needs a NOT NULL org_id (the grant carries the organization)",
-            "ui_sessions: a grant table needs a NOT NULL org_id (the grant carries the organization)",
-        ]
+        ["ui_sessions: a grant table needs a NOT NULL org_id (the grant carries the organization)"]
     );
+    // A converted grant table may not be parked on the list again.
+    let parked = ["oauth_grants", "ui_sessions"];
+    assert_eq!(
+        problems(&conn, &Lists { grants_missing: &parked, ..lists() }),
+        ["oauth_grants: now has a NOT NULL org_id; remove it from GRANT_MISSING_ORG_ID"]
+    );
+    // A converted grant table keeps its generated triggers.
+    conn.execute_batch("DROP TRIGGER oauth_grants_org_immutable;").unwrap();
+    assert_eq!(
+        problems(&conn, &lists()),
+        ["oauth_grants: grant table with no oauth_grants_org_immutable trigger"]
+    );
+    let conn = schema();
     // Once one has its column, it must leave the list.
     conn.execute_batch("ALTER TABLE ui_sessions ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default';").unwrap();
     assert_eq!(
