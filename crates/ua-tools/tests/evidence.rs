@@ -162,16 +162,29 @@ async fn evidence_tool_call_counts_cover_only_the_readers_own_calls() {
         .unwrap();
     call(&reg, &hub, &a, "task_claim", json!({ "id": task })).await;
     call(&reg, &hub, &b, "task_update", json!({ "id": task, "append_note": "progress" })).await;
-    // A tool only B calls, so B's activity is recognisable in by_tool.
+    // One tool only A calls and one only B calls, so each caller's activity
+    // is recognisable in by_tool. Both are stamped at the task's created_at,
+    // the window's inclusive lower bound, so they are inside it whatever the
+    // wall clock does. The real calls are not relied on: the registry stamps
+    // a call's started_at before it runs, so task_add's own row can fall a
+    // second before the created_at it writes and outside the window (#196).
     {
-        let caller = b.label.clone();
+        let created_at: String = hub
+            .db()
+            .read(move |c| {
+                Ok(c.query_row("SELECT created_at FROM tasks WHERE id = ?1", [task], |r| r.get(0))?)
+            })
+            .unwrap();
+        let (a_label, b_label) = (a.label.clone(), b.label.clone());
         hub.db()
             .write(move |tx| {
-                tx.execute(
-                    "INSERT INTO tool_calls (tool, caller, profile, transport, started_at, duration_ms, outcome) \
-                     VALUES ('synthetic_probe', ?1, 'developer', 'mcp', ?2, 10, 'ok')",
-                    rusqlite::params![caller, ua_core::time::now()],
-                )?;
+                for (tool, caller) in [("own_probe", &a_label), ("synthetic_probe", &b_label)] {
+                    tx.execute(
+                        "INSERT INTO tool_calls (tool, caller, profile, transport, started_at, duration_ms, outcome) \
+                         VALUES (?1, ?2, 'developer', 'mcp', ?3, 10, 'ok')",
+                        rusqlite::params![tool, caller, created_at],
+                    )?;
+                }
                 Ok(())
             })
             .unwrap();
@@ -194,7 +207,7 @@ async fn evidence_tool_call_counts_cover_only_the_readers_own_calls() {
     let calls = calls_of(&report);
     assert_eq!(calls["scope"], "own_calls");
     assert_eq!(calls["counted_callers"], json!(["builder-1"]));
-    assert!(calls["total"].as_i64().unwrap() >= 2, "{calls}");
+    assert_eq!(calls["by_tool"]["own_probe"]["calls"], 1, "{calls}");
     assert!(calls["by_tool"].get("synthetic_probe").is_none(), "{calls}");
 
     // A mail-unrestricted reader counts every participant.
@@ -202,7 +215,8 @@ async fn evidence_tool_call_counts_cover_only_the_readers_own_calls() {
     let calls = calls_of(&report);
     assert_eq!(calls["scope"], "all");
     assert_eq!(calls["counted_callers"], json!(["builder-1", "builder-2"]));
-    assert_eq!(calls["by_tool"]["synthetic_probe"]["calls"], 1);
+    assert_eq!(calls["by_tool"]["own_probe"]["calls"], 1, "{calls}");
+    assert_eq!(calls["by_tool"]["synthetic_probe"]["calls"], 1, "{calls}");
 }
 
 #[tokio::test]
