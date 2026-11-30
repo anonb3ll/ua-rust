@@ -328,7 +328,7 @@ async fn forget_closes_the_name_and_a_reregistration_is_a_new_principal() {
     let e = h
         .sql(&format!(
             "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
-             VALUES ('default', 'reuse-old-id', 't', 't', '{old_agent}')"
+             VALUES ('default', 'reuse-old-id', '2026-01-01T00:00:00+00:00', 't', '{old_agent}')"
         ))
         .unwrap_err();
     assert!(e.contains("never reused"), "{e}");
@@ -502,4 +502,29 @@ async fn timeline_refusals_are_typed_and_say_what_to_do() {
     assert_eq!(reason(&e), "name_stranded", "{e:?}");
     assert!(e.to_string().contains("to_at"), "{e}");
     assert!(h.principal("agent", "stranded-1").is_none(), "nothing was written");
+}
+
+/// A name interval's start is a storage-form timestamp or NULL (schema review
+/// N1): an agent row carrying an id whose `created_at` is not
+/// one cannot open its interval, so the insert is refused; a well-formed one
+/// is accepted.
+#[tokio::test]
+async fn an_interval_start_must_be_a_storage_form_timestamp() {
+    let h = H::new();
+    let insert = |label: &str, created: &str| {
+        h.sql(&format!(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES ('default', '{label}', '{created}', 't', '{}')",
+            ua_store::principals::mint_agent_id().as_str()
+        ))
+    };
+    for bad in ["t0", "2026-01-01", "2026-01-01 00:00:00", "2026-01-01T00:00:00Z"] {
+        let e = insert("shape-bad", bad).unwrap_err();
+        assert!(e.contains("storage form"), "{bad}: {e}");
+    }
+    assert!(h.principal("agent", "shape-bad").is_none(), "nothing was written");
+    insert("shape-good", "2026-01-01T00:00:00+00:00").unwrap();
+    let (id, _) = h.principal("agent", "shape-good").unwrap();
+    let iv = h.intervals("agent", &id.unwrap());
+    assert_eq!(iv[0].2.as_deref(), Some("2026-01-01T00:00:00+00:00"));
 }

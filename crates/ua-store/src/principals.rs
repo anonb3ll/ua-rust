@@ -83,8 +83,11 @@ WHEN EXISTS (SELECT 1 FROM principal_names WHERE seq = NEW.seq)
           AND (p.id = NEW.id OR p.label = NEW.label)))
 BEGIN SELECT RAISE(ABORT, 'stranded: an open principal_names interval already holds this name or id; intervals are appended and closed, never replaced'); END;
 CREATE TRIGGER principal_names_append_open BEFORE INSERT ON principal_names
-WHEN NEW.to_at IS NOT NULL OR (NEW.from_at IS NOT NULL AND typeof(NEW.from_at) IS NOT 'text')
-BEGIN SELECT RAISE(ABORT, 'principal_names intervals are appended open (to_at NULL), with a text or NULL from_at'); END;
+WHEN NEW.to_at IS NOT NULL
+  OR (NEW.from_at IS NOT NULL
+      AND (typeof(NEW.from_at) IS NOT 'text'
+           OR NEW.from_at NOT GLOB '[0-9][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-6][0-9]+00:00'))
+BEGIN SELECT RAISE(ABORT, 'principal_names intervals are appended open (to_at NULL), with from_at NULL or a timestamp in the storage form YYYY-MM-DDTHH:MM:SS+00:00'); END;
 CREATE TRIGGER principal_names_to_at_shape BEFORE UPDATE OF to_at ON principal_names
 WHEN typeof(NEW.to_at) IS NOT 'text'
   OR NEW.to_at NOT GLOB '[0-9][0-9][0-9][0-9]-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-6][0-9]+00:00'
@@ -584,9 +587,11 @@ mod tests {
             "INSERT OR REPLACE INTO principal_names (seq, org_id, kind, id, label) VALUES (1, 'default', 'agent', 'z', 'z')",
             "INSERT OR REPLACE INTO principal_names (org_id, kind, id, label) VALUES ('default', 'agent', 'w', 'A')",
             "INSERT INTO principal_names (org_id, kind, id, label) VALUES ('nowhere', 'agent', 'v', 'v')",
-            // Appended closed, or with a non-text start (N1).
+            // Appended closed, or with a malformed start (N1).
             "INSERT INTO principal_names (org_id, kind, id, label, to_at) VALUES ('default', 'agent', 'u', 'u', '2026-01-02T00:00:00+00:00')",
             "INSERT INTO principal_names (org_id, kind, id, label, from_at) VALUES ('default', 'agent', 't', 't', x'00')",
+            "INSERT INTO principal_names (org_id, kind, id, label, from_at) VALUES ('default', 'agent', 's', 's', 't0')",
+            "INSERT INTO principal_names (org_id, kind, id, label, from_at) VALUES ('default', 'agent', 'r', 'r', '2026-01-01')",
             // A close that is not a storage-form timestamp (N1).
             "UPDATE principal_names SET to_at = 0",
             "UPDATE principal_names SET to_at = 'zzz'",
@@ -603,6 +608,27 @@ mod tests {
             conn.execute("UPDATE principal_names SET to_at = '2026-01-03T00:00:00+00:00'", []).is_err(),
             "closed once"
         );
+    }
+
+    /// `from_at` is NULL or a storage-form timestamp (N1); a well-formed start
+    /// and a NULL one (held before the migration, I6) are accepted.
+    #[test]
+    fn an_interval_start_is_null_or_a_storage_form_timestamp() {
+        let conn = db();
+        let insert = |id: &str, from: Option<&str>| {
+            conn.execute(
+                "INSERT INTO principal_names (org_id, kind, id, label, from_at) VALUES ('default', 'agent', ?1, ?1, ?2)",
+                (id, from),
+            )
+        };
+        for (n, bad) in
+            ["t0", "2026-01-01", "2026-01-01T00:00:00Z", "2026-1-01T00:00:00+00:00", ""].iter().enumerate()
+        {
+            let e = insert(&format!("bad-{n}"), Some(bad)).unwrap_err();
+            assert!(e.to_string().contains("storage form"), "{bad:?}: {e}");
+        }
+        insert("good-1", Some("2026-01-01T00:00:00+00:00")).unwrap();
+        insert("good-2", None).unwrap();
     }
 
     /// The three raw-SQL shapes of the schema review (B1), on agents and on

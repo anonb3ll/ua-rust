@@ -508,9 +508,10 @@ principal without its interval, and the writers add no SQL:
   timeline has spent or another row holds (schema review B1), so neither a
   backfill nor an `UPDATE OR REPLACE` can reissue or move an id.
 
-`principal_names` also refuses an interval appended already closed, a
-non-text `from_at`, and a `to_at` that is not a storage-form timestamp, and it
-has `(kind, id)` and `(kind, label)` indexes for the per-insert checks above.
+`principal_names` also refuses an interval appended already closed, and a
+`from_at` or `to_at` that is not a storage-form timestamp (`from_at` may be
+`NULL`: held before the migration, I6). It has `(kind, id)` and
+`(kind, label)` indexes for the per-insert checks above.
 
 **Two clocks (architecture ruling d2a).** Interval stamps do not come from
 `Config.clock`. `from_at` is the writer's `created_at` or `registered_at`; a
