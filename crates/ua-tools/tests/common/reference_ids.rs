@@ -587,6 +587,29 @@ fn check(conn: &Connection, r: &Ref) {
         // The writer passes the verified id: accepted when it agrees.
         let rowid = write(conn, r, &ORG_A, label(&ORG_A), Some(id(&ORG_A))).unwrap();
         assert_eq!(id_at(conn, r, rowid).as_deref(), Some(id(&ORG_A)), "{what}");
+        // No follow trigger moves a passed id, so the check watches the
+        // label: relabelling to a sibling, to another organization's agent or
+        // to a person's label is refused while the id stays set. (A release
+        // refuses every such update already, `deliverable_releases_fixed`.)
+        if r.table != "deliverable_releases" {
+            for other in [sibling_label(&ORG_A), label(&ORG_B), "operator"] {
+                let e = conn
+                    .execute(
+                        &format!("UPDATE {} SET {} = ?1 WHERE rowid = ?2", r.table, r.label),
+                        rusqlite::params![other, rowid],
+                    )
+                    .unwrap_err()
+                    .to_string();
+                assert!(e.contains(&format!("{what} is not the")), "{what} relabelled to {other}: {e}");
+            }
+            // The label and the id moving together, agreeing, is accepted.
+            conn.execute(
+                &format!("UPDATE {} SET {} = ?1, {} = ?2 WHERE rowid = ?3", r.table, r.label, r.id),
+                rusqlite::params![sibling_label(&ORG_A), sibling_id(&ORG_A), rowid],
+            )
+            .unwrap();
+            assert_eq!(id_at(conn, r, rowid).as_deref(), Some(sibling_id(&ORG_A)), "{what}");
+        }
     } else {
         // The id follows its label.
         conn.execute(

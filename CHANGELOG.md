@@ -24,11 +24,13 @@ from its commit history.
   `identity.v1.deliverables` adds a release's requester and approver as the
   same `(kind, id)` pairs; `identity.v1.orgs` adds
   `orgs.memory_consolidator_id` and makes an organization's `id` immutable,
-  refusing a REPLACE that would re-key one through its `slug`. Each id has an
+  refusing a rowid change and any REPLACE that would delete an organization
+  row to resolve a collision on its `id`, `slug` or rowid. Each id has an
   index led by the organization and the same agreement check as I5a. The
-  approval and release pairs are writer-passed: checked, never filled from a
-  label a person might hold, so they stay `NULL` until a writer passes the
-  credential's kind (I7a). Whole-row replies leave the new ids out.
+  approval and release pairs, the note author and the delegation sender are
+  writer-passed: checked (a relabel must move the id with it), never filled
+  from a label a person might hold or a caller might claim, so they stay
+  `NULL` until a writer passes the credential's kind and id (I7a). Whole-row replies leave the new ids out.
   Existing rows keep `NULL` ids until the backfill (I6).
 
 - Reference ids for the credentials and sessions family (slice I5a of

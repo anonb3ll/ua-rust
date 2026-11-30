@@ -237,9 +237,11 @@ pub const IDENTITY_PART_NAME: &str = "identity.v1.deliverables";
 /// resolving the label would record a person's act against an agent. The
 /// columns, their indexes and the agreement check come now; the pairs stay
 /// `NULL` until a writer passes the kind and id of the authenticated
-/// credential (`Caller.principal_kind`, slice I7a). Adding the columns is an
-/// `ALTER TABLE`, and no fill runs, so `deliverable_releases_fixed` (which
-/// refuses every update to a pending release) is untouched.
+/// credential (`Caller.principal_kind`, slice I7a). A fill could not run here
+/// in any case: `deliverable_releases_fixed` refuses every update that leaves
+/// a release's `released_at` and `cancelled_at` both `NULL`, so a fill's
+/// `UPDATE` right after the insert would make every release request fail.
+/// The pairs are added by `ALTER TABLE`, which that trigger does not see.
 pub const IDENTITY_REFS: &[&str] = &[
     "deliverable_releases.requester>requester_id@principal:passed",
     "deliverable_releases.approver>approver_id@principal:passed",

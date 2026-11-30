@@ -956,6 +956,18 @@ async fn the_organization_and_reference_triggers_refuse_bad_rows() {
     // does; either way it is refused and names nothing of B.
     let e = h.sql(&format!("UPDATE node_dispatch SET org_id = '{ORG_B}' WHERE id = '{a_item}'")).unwrap_err();
     assert!(e.contains("org_id cannot change") || e.contains("in this organization"), "{e}");
+    // An item whose ids are NULL (its node and agent hold none) meets only the
+    // organization trigger, so the move is refused in its words.
+    h.sql(
+        "INSERT INTO node_dispatch (org_id, id, node, agent, backend, prompt, cwd, timeout_s, created_by, \
+         created_at, updated_at) VALUES ('default', 'nd-00000000000000cc', 'node-held-by-none', 'agent-held-by-none', \
+         'codex', 'p', '/c', 1, 'x', 't', 't')",
+    )
+    .unwrap();
+    refuse(
+        format!("UPDATE node_dispatch SET org_id = '{ORG_B}' WHERE id = 'nd-00000000000000cc'"),
+        "org_id cannot change",
+    );
 }
 
 /// The insert guard over this family's source: every `INSERT` into one of

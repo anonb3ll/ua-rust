@@ -32,12 +32,14 @@
 //! `<table>_org_immutable`) and a `WITHOUT ROWID` table: the check trusts
 //! the column that carries the organization, and the triggers address their
 //! row by rowid. `orgs`, whose organization is its own `id`, had nothing
-//! keeping that fixed (only `orgs_no_delete`), so an `org_agent` reference
+//! keeping that fixed (only `orgs_no_delete`, which a REPLACE's delete does
+//! not fire while `recursive_triggers` is off), so an `org_agent` reference
 //! makes it so: `orgs_id_immutable` refuses changing an organization's `id`,
-//! and `orgs_replace_refused` / `orgs_replace_refused_update` refuse a write
-//! whose `slug` another organization holds, which an `INSERT OR REPLACE` or
-//! `UPDATE OR REPLACE` would resolve by deleting that organization's row
-//! (and so re-key it).
+//! `orgs_no_rowid_update` its rowid, and `orgs_replace_refused` /
+//! `orgs_replace_refused_update` any insert colliding with an existing
+//! organization's `id`, `slug` or rowid and any `slug` update colliding
+//! with another's: each is a write an `INSERT OR REPLACE` or
+//! `UPDATE OR REPLACE` would resolve by deleting that organization's row.
 //!
 //! Resolution is the design's (§2, *Resolution*): an exact case-insensitive
 //! match on I4's org-local name index, inside one organization only, never
@@ -73,9 +75,12 @@
 //!   reference whose label a person can hold (an approval's requester and
 //!   resolver, a release's requester and approver): a person who heartbeats
 //!   has an `agents` row, so resolving the label would record that person's
-//!   act against an agent. The kind comes from the authenticated credential,
-//!   never from a request argument, and the trigger verifies it
-//!   (`docs/identity-migration.md`, open question 14).
+//!   act against an agent; and for one whose label a caller may claim (a
+//!   note's author, a delegation's sender). The kind and id come from the
+//!   authenticated credential, never from a request argument; the trigger
+//!   checks that the pair agrees with the label (`docs/identity-migration.md`,
+//!   open question 14). It also watches the label, so relabelling a row
+//!   whose id is set is refused unless the id moves with it.
 //!
 //! An argument `"org:<table>"` first gives a table its `org_id` and the
 //! generated `<table>_org_exists` / `<table>_org_immutable` triggers, exactly
@@ -145,7 +150,7 @@ pub const WORK_REFS: &[&str] = &[
     "tasks.claimed_by>claimed_by_id@agent",
     "tasks.current_run_agent>current_run_agent_id@agent",
     "task_hold_members.cancelled_run_agent>cancelled_run_agent_id@agent",
-    "delegations.from_agent>from_agent_id@agent",
+    "delegations.from_agent>from_agent_id@agent:passed",
     "delegations.to_agent>to_agent_id@agent",
     "approvals.requested_by>requested_by_id@principal:passed",
     "approvals.resolved_by>resolved_by_id@principal:passed",
@@ -512,6 +517,9 @@ fn ref_sql(conn: &Connection, r: &Ref) -> anyhow::Result<Vec<String>> {
         Resolver::OrgAgent => id.clone(),
         _ => format!("{id}, org_id"),
     };
+    // A writer-passed id has no follow trigger, so a relabel would leave it
+    // naming the old principal: the check watches the label as well.
+    let watched = if *passed { format!("{watched}, {label}") } else { watched };
     let message = format!("{table}.{id} is not the {what} its {label} names in this organization");
     out.push(format!(
         "CREATE TRIGGER {table}_{id}_org_parent BEFORE INSERT ON {table} WHEN {refused} \
@@ -548,10 +556,10 @@ fn ref_sql(conn: &Connection, r: &Ref) -> anyhow::Result<Vec<String>> {
     }
     if own_org {
         // The organization the check reads is the row's own `id`, so it must
-        // not move: not by `UPDATE`, and not by a REPLACE that deletes the
-        // organization holding a conflicting `slug` (`orgs_no_delete` does
-        // not fire on a REPLACE's delete). A plain `INSERT OR IGNORE` of an
-        // existing organization (same id, same slug) still passes.
+        // not move, and no organization row may be deleted to make room: not
+        // by `UPDATE` of its id or rowid, and not by a REPLACE that resolves
+        // a collision on id, slug or rowid by deleting the existing row
+        // (`orgs_no_delete` does not fire on a REPLACE's delete).
         for (name, sql) in [
             (
                 "orgs_id_immutable",
@@ -559,16 +567,21 @@ fn ref_sql(conn: &Connection, r: &Ref) -> anyhow::Result<Vec<String>> {
                  BEGIN SELECT RAISE(ABORT, 'an organization''s id cannot change'); END;",
             ),
             (
+                "orgs_no_rowid_update",
+                "CREATE TRIGGER orgs_no_rowid_update BEFORE UPDATE ON orgs WHEN NEW.rowid IS NOT OLD.rowid \
+                 BEGIN SELECT RAISE(ABORT, 'an organization''s rowid cannot change'); END;",
+            ),
+            (
                 "orgs_replace_refused",
                 "CREATE TRIGGER orgs_replace_refused BEFORE INSERT ON orgs \
-                 WHEN EXISTS (SELECT 1 FROM orgs o WHERE o.slug = NEW.slug AND o.id IS NOT NEW.id) \
-                 BEGIN SELECT RAISE(ABORT, 'another organization holds this slug'); END;",
+                 WHEN EXISTS (SELECT 1 FROM orgs o WHERE o.id = NEW.id OR o.slug = NEW.slug OR o.rowid = NEW.rowid) \
+                 BEGIN SELECT RAISE(ABORT, 'an organization already holds this id or slug'); END;",
             ),
             (
                 "orgs_replace_refused_update",
                 "CREATE TRIGGER orgs_replace_refused_update BEFORE UPDATE OF slug ON orgs \
-                 WHEN EXISTS (SELECT 1 FROM orgs o WHERE o.slug = NEW.slug AND o.id IS NOT NEW.id) \
-                 BEGIN SELECT RAISE(ABORT, 'another organization holds this slug'); END;",
+                 WHEN EXISTS (SELECT 1 FROM orgs o WHERE o.slug = NEW.slug AND o.rowid IS NOT OLD.rowid) \
+                 BEGIN SELECT RAISE(ABORT, 'an organization already holds this id or slug'); END;",
             ),
         ] {
             if !trigger_exists(conn, name)? {
@@ -1031,41 +1044,103 @@ mod tests {
             None,
             "alpha-1 is default's"
         );
-        // An organization's id is fixed, with or without a consolidator; the
-        // one UPDATE the tree makes on `orgs` still works.
-        for org in ["org-b", "org-c"] {
-            let e =
-                conn.execute(&format!("UPDATE orgs SET id = 'org-z' WHERE id = '{org}'"), []).unwrap_err();
-            assert!(e.to_string().contains("an organization's id cannot change"), "{e}");
-            let e = conn
-                .execute(&format!("UPDATE OR REPLACE orgs SET id = 'org-z' WHERE id = '{org}'"), [])
-                .unwrap_err();
-            assert!(e.to_string().contains("an organization's id cannot change"), "{e}");
-        }
-        conn.execute("UPDATE orgs SET allow_remote_embedder = 1 WHERE id = 'org-b'", []).unwrap();
-        // A REPLACE that would delete another organization's row to free its
-        // slug (re-keying it) is refused; one that names the same id and slug
-        // is checked as an insert.
-        let insert = |verb: &str, id: &str, slug: &str, extra: &str| {
-            conn.execute(
-                &format!(
-                    "{verb} INTO orgs (id, slug, display_name, status, allowed_profiles, created_at{extra_cols})
-                     VALUES ('{id}', '{slug}', 'Y', 'active', '[]', '2026-01-01T00:00:00+00:00'{extra})",
-                    extra_cols = if extra.is_empty() { "" } else { ", consolidator, consolidator_id" }
-                ),
-                [],
+        // Nothing moves or deletes an organization row: each write below is
+        // refused and every organization keeps its id, rowid and slug.
+        let snapshot = |conn: &Connection| -> Vec<(i64, String, String)> {
+            conn.prepare("SELECT rowid, id, slug FROM orgs ORDER BY rowid")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let before = snapshot(&conn);
+        let rowid_of = |id: &str| -> i64 {
+            conn.query_row("SELECT rowid FROM orgs WHERE id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        let (b_rowid, c_rowid) = (rowid_of("org-b"), rowid_of("org-c"));
+        let refused = |sql: &str, why: &str| {
+            let e = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(e.contains(why), "{sql}: {e}");
+        };
+        let row = |verb: &str, rowid: &str, id: &str, slug: &str| {
+            format!(
+                "{verb} INTO orgs ({}id, slug, display_name, status, allowed_profiles, created_at)
+                 VALUES ({rowid}'{id}', '{slug}', 'Y', 'active', '[]', '2026-01-01T00:00:00+00:00')",
+                if rowid.is_empty() { "" } else { "rowid, " }
             )
         };
-        let e = insert("INSERT OR REPLACE", "org-moved", "org-b", "").unwrap_err().to_string();
-        assert!(e.contains("another organization holds this slug"), "{e}");
-        let e = conn.execute("UPDATE OR REPLACE orgs SET slug = 'org-b' WHERE id = 'org-c'", []).unwrap_err();
-        assert!(e.to_string().contains("another organization holds this slug"), "{e}");
-        assert_eq!(one(&conn, "SELECT id FROM orgs WHERE slug = 'org-b'").as_deref(), Some("org-b"));
-        let e = insert("INSERT OR REPLACE", "org-c", "org-c", &format!(", 'beta-1', '{B}'"))
-            .unwrap_err()
-            .to_string();
-        assert!(e.contains("orgs.consolidator_id is not the agent"), "{e}");
-        insert("INSERT OR IGNORE", "org-c", "org-c", "").unwrap();
+        let id_fixed = "an organization's id cannot change";
+        let held = "an organization already holds this id or slug";
+        // A rename, with or without a consolidator id (the NULL-consolidator
+        // rename used to strand every tenant row of the organization).
+        refused("UPDATE orgs SET id = 'org-z' WHERE id = 'org-c'", id_fixed);
+        refused("UPDATE orgs SET id = 'org-z' WHERE id = 'org-b'", id_fixed);
+        refused("UPDATE OR REPLACE orgs SET id = 'org-b' WHERE id = 'org-c'", id_fixed);
+        // A rowid change onto another organization's rowid.
+        refused(
+            &format!("UPDATE OR REPLACE orgs SET rowid = {b_rowid} WHERE id = 'org-c'"),
+            "an organization's rowid cannot change",
+        );
+        // An insert colliding on id, on slug or on rowid.
+        refused(&row("INSERT OR REPLACE", "", "org-c", "org-new"), held);
+        refused(&row("INSERT OR REPLACE", "", "org-new", "org-b"), held);
+        refused(&row("INSERT OR REPLACE", &format!("{c_rowid}, "), "org-new", "org-new"), held);
+        // A slug update colliding with another organization's slug.
+        refused("UPDATE OR REPLACE orgs SET slug = 'org-b' WHERE id = 'org-c'", held);
+        assert_eq!(snapshot(&conn), before);
+        let b_agents: i64 =
+            conn.query_row("SELECT COUNT(*) FROM agents WHERE org_id = 'org-b'", [], |r| r.get(0)).unwrap();
+        assert_eq!(b_agents, 1, "org-b's agents still name a live organization");
+        // What still works: the one UPDATE the tree makes on `orgs`, and a
+        // new organization, whose consolidator id is checked on insert.
+        conn.execute("UPDATE orgs SET allow_remote_embedder = 1 WHERE id = 'org-b'", []).unwrap();
+        conn.execute(&row("INSERT", "", "org-d", "org-d"), []).unwrap();
+        refused(
+            &format!(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at, consolidator,
+                     consolidator_id)
+                 VALUES ('org-e', 'org-e', 'E', 'active', '[]', '2026-01-01T00:00:00+00:00', 'beta-1', '{B}')"
+            ),
+            "orgs.consolidator_id is not the agent",
+        );
+    }
+
+    #[test]
+    fn a_writer_passed_id_must_move_with_its_label() {
+        let conn = guarded_db();
+        conn.execute(
+            &format!("INSERT INTO passed (who, who_kind, who_id, approver, approver_id) VALUES ('alpha-1', 'agent', '{A}', 'alpha-1', '{A}')"),
+            [],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO agents (label, created_at, agent_id) VALUES ('alpha-2', '2026-01-01T00:00:00+00:00', 'aaaaaaaa-0000-7000-8000-00000000000a');",
+        )
+        .unwrap();
+        // Another agent of the organization, another organization's agent and
+        // a person's label: each relabel alone is refused.
+        for label in ["alpha-2", "beta-1", "operator"] {
+            for (col, id) in [("who", "who_id"), ("approver", "approver_id")] {
+                let e = conn
+                    .execute(&format!("UPDATE passed SET {col} = '{label}' WHERE id = 1"), [])
+                    .unwrap_err()
+                    .to_string();
+                assert!(e.contains(&format!("passed.{id} is not the")), "{col} -> {label}: {e}");
+            }
+        }
+        // The label and the id moving together, agreeing, is accepted; so is
+        // clearing the id with a relabel to a person.
+        conn.execute(
+            "UPDATE passed SET who = 'alpha-2', who_id = 'aaaaaaaa-0000-7000-8000-00000000000a' WHERE id = 1",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE passed SET approver = 'operator', approver_id = NULL WHERE id = 1", []).unwrap();
+        // A row whose id was never set relabels freely (an approval being
+        // resolved sets `resolved_by` while its pair is NULL).
+        conn.execute("INSERT INTO passed (who) VALUES ('alpha-1')", []).unwrap();
+        conn.execute("UPDATE passed SET who = 'operator' WHERE id = 2", []).unwrap();
     }
 
     #[test]

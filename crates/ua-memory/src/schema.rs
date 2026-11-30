@@ -248,10 +248,15 @@ pub const CHUNKS_TENANT_PART: Procedure =
 pub const IDENTITY_PART_NAME: &str = "identity.v1.memory";
 
 /// The note author's id (slice I5b of `docs/identity-migration.md`): the
-/// author decides a private note's visibility. Built by `ua-store`'s
-/// reference-id procedure, which fills the id from the label in the note's
-/// own organization as the note is written; a person's note keeps `NULL`.
-pub const IDENTITY_REFS: &[&str] = &["memory.author>author_id@agent"];
+/// author decides a private note's visibility. Writer-passed (NULL until a
+/// writer passes it): the author is the caller's *claimed* label for an
+/// anonymous caller, and a person who heartbeats has an `agents` row, so
+/// resolving the label would take an id from a request argument or record a
+/// person's note against an agent. Under the open question 14 ruling the id
+/// comes only from the authenticated credential (`Caller.principal_kind`,
+/// slice I7a); the agreement check, which also watches `author`, refuses an
+/// id the label does not name.
+pub const IDENTITY_REFS: &[&str] = &["memory.author>author_id@agent:passed"];
 
 /// `identity.v1.memory`. Not in [`org_parts`]: `ua-tools` registers it after
 /// the principal ids (`identity.v1.principals`) and the work family's part.
