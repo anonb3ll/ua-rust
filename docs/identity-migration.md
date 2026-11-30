@@ -741,6 +741,89 @@ and re-keying its grant are all refused), `ua-cli/tests/org_rehearsal.rs`
 and `ua-store` unit tests of the procedure (label agreement, the follow and
 org moves, and the refusal of a table with a mutable `org_id` or no rowid).
 
+*As built for I5b.* Four parts, registered after
+`identity.v1.tools.credentials` in this order, each built by `ref_part`:
+`identity.v1.tools.work` (`ua-store`, the work family's 26 references),
+`identity.v1.memory` (`ua-memory`, `memory.author_id`),
+`identity.v1.deliverables` (`ua-deliverables`, `deliverable_releases`
+`requester_id` and `approver_id`) and `identity.v1.orgs` (`ua-store`,
+`orgs.memory_consolidator_id`). They inherit I5a's agreement check, its
+`org_id` watch, and its refusals of a mutable `org_id` and of a `WITHOUT
+ROWID` table; no I5b table is `WITHOUT ROWID`.
+
+The columns, where the list above and the schema differ:
+
+- The node queue's keys and its references both carry ids:
+  `node_claim_ops.node_id` and `.agent_id` (from `identity`), and
+  `node_acceptance.node_id` and `.agent_id` (from `agent`). §1.2 lists
+  `identity` and `agent`; the list above names the `node` keys (§1.1).
+- The harness configuration ids are `harness_config_proposals.node_id` and
+  `.agent_id`, `harness_config_drift.node_id` and
+  `harness_config_report_window.node_id`.
+- The three owner columns are `routines.owner_id`, `workflow_runs.owner_id`
+  and `plan_steps.owner_id`.
+- `skill_assignments.target_id` names an agent only when `target_type` is
+  `agent`. `ref_part` gains a guard for it (`@agent?target_type=agent`): on any
+  other row the id resolves to `NULL` and a set id is refused, and the follow
+  trigger also watches `target_type`.
+- `orgs` has no `org_id`: the row is the organization. `ref_part` gains the
+  `org_agent` resolver, which resolves in the row's own `id`. Nothing kept
+  `orgs.id` fixed (only `orgs_no_delete`), so the check watches `id` as it
+  watches `org_id` elsewhere: an organization whose consolidator id is set
+  cannot take another id under it, and a `REPLACE` is checked as an insert.
+  A watch, not an immutability trigger, because renaming an organization is
+  not this slice's to forbid.
+
+**Writer-passed pairs (open question 14, as ruled).** An approval's
+`requested_by` and `resolved_by` are `(kind, id)` pairs
+(`requested_by_kind` / `requested_by_id`, `resolved_by_kind` /
+`resolved_by_id`; `ref_part`'s `principal` resolver now takes any
+`<x>_kind` / `<x>_id` pair), and a release's `requester_id` and
+`approver_id` are agent ids. A person can hold any of those labels, and a
+person who heartbeats has an `agents` row, so resolving the label would
+record a person's request or approval against an agent. The ruling is that
+`principal_kind` comes from the authenticated credential, never from a
+request argument, and the trigger verifies it. No writer passes a verified
+kind today, so these four references are **writer-passed**
+(`@principal:passed`, `@agent:passed`): the columns, indexes and the
+agreement check exist, there is no fill or follow trigger, and the ids stay
+`NULL`. A writer that later passes the credential's kind and id is checked
+against the label. Because no fill runs, `deliverable_releases_fixed` (which
+refuses every update to a pending release) needs no change. The other I5b
+references are label-resolved as I5a's are; like `session_profiles`, a
+person who heartbeats resolves to that agent row there, which nothing reads
+before I7.
+
+**Reads stay the same width.** The new ids are left out of every
+whole-row reply: `task_row`, the `task`, `delegation` and `plan` reads of
+`platform_object_get`, delegation replies, plan steps, routines, and
+dispatch runs and receipts (`drop_reference_ids`, from
+`ua_store::principal_refs::reference_columns`). Named-column reads did not
+change.
+
+The resolvers read I4's org-local keys (`agents_org_label_nocase`,
+`nodes_org_node_nocase`); `EXPLAIN QUERY PLAN` shows a `SEARCH` on them, so
+I5b adds no index on `agents` or `nodes`. The propagation of an id to rows
+written before their principal (open question 15) is I6's.
+
+Tests: one upgrade test and one dual-write test per family, in
+`nodes_tenant.rs`, `tasks_tenant.rs`, `delegation_tenant.rs`,
+`approvals_tenant.rs` (approvals and releases), `harness_config_tenant.rs`,
+`routines_tenant.rs` (routines and workflow runs), `plans_tenant.rs`,
+`skill_tenant.rs` and `memory_tenant.rs` (notes and the consolidator),
+through `tests/common/reference_ids.rs`: the legacy fixture through I4,
+I5a and I5b keeps every row `NULL` with no table's rows or organizations
+changed; rows written afterwards resolve in both organizations; another
+organization's label resolves to nothing; another organization's id, an id
+nothing holds and a same-organization id that disagrees are refused alike,
+naming none of them; writer-passed ids are never filled and accept only an
+agreeing id. `tasks_tenant.rs` also claims a task through the tools in both
+organizations and checks the reply's shape. `org_classification.rs`
+requires every I5 reference id's check triggers and a fixed organization
+column; `org_rehearsal.rs` names the I5b parts in the fence; and the
+`ua-store` unit tests cover named pairs, the guard, `org_agent` (the `id`
+watch and `REPLACE`), writer-passed references and the query plan.
+
 **I6. [schema] Backfill.** Standalone procedure `identity.v1.backfill`: mints
 an id for every principal row without one; opens a `principal_names` interval
 per principal (`from_at` = `agents.created_at` / `nodes.registered_at`, else

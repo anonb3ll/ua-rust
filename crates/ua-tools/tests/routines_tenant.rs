@@ -13,6 +13,11 @@
 //! that would refuse it). The one row no tool can make, an unstarted
 //! organization-B fire with a workflow, is seeded by SQL.
 
+#[path = "common/legacy_identity.rs"]
+mod legacy_identity;
+#[path = "common/reference_ids.rs"]
+mod reference_ids;
+
 use serde_json::{Value, json};
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity::Transport};
 use ua_tools::families::routines;
@@ -37,9 +42,11 @@ const VET: &str = "inputs: [command]\nsteps:\n  - name: vet\n    tool: memory_se
 /// The parts before this family's conversion: without its parts, and
 /// without the later `*.task_org` parts, whose triggers read its `org_id`.
 fn old_parts() -> Vec<ua_store::Part> {
+    // The identity parts (I4, I5) follow every family part, so an old store
+    // leaves them out too: they would meet this family before its org part.
     ua_tools::schema_parts()
         .into_iter()
-        .filter(|p| !PARTS.contains(&p.name) && !p.name.ends_with(".task_org"))
+        .filter(|p| !PARTS.contains(&p.name) && !p.name.ends_with(".task_org") && !p.name.starts_with("identity.v1."))
         .collect()
 }
 
@@ -641,4 +648,24 @@ async fn an_unknown_organization_is_refused_before_any_write() {
         .await;
     assert!(e.to_string().contains(&routine_guard), "{e}");
     assert_eq!(snapshot(&h), before);
+}
+
+// --- reference ids (slice I5b) ------------------------------------------------------------------
+
+/// The tables of this family that carry an I5b reference id: routine and workflow-run owners.
+const REFERENCE_TABLES: &[&str] = &["routines", "workflow_runs"];
+
+/// The legacy fixture through I4 and I5a takes I5b: the columns, indexes and
+/// triggers exist and every legacy row keeps a `NULL` id.
+#[test]
+fn the_owner_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
+    reference_ids::upgrade(REFERENCE_TABLES);
+}
+
+/// Rows written afterwards name their principals' ids in both
+/// organizations; another organization's label resolves to nothing; a set id
+/// must agree with its label, and the refusal names nothing.
+#[test]
+fn new_owner_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
+    reference_ids::dual_write(REFERENCE_TABLES);
 }

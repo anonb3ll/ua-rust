@@ -12,6 +12,23 @@ from its commit history.
 
 ### Added
 
+- Reference ids for the work family (slice I5b of
+  `docs/identity-migration.md`). Four schema parts after
+  `identity.v1.tools.credentials`: `identity.v1.tools.work` adds nullable ids
+  beside the labels of node owners, the node queue (dispatch items, claim
+  operations, acceptance runs, commands and their notices), dispatch runs and
+  receipts, task claims and runs, hold members, delegations, harness
+  configuration, routine, workflow-run and plan-step owners and skill
+  assignments to an agent, plus `(kind, id)` pairs for an approval's
+  requester and resolver; `identity.v1.memory` adds `memory.author_id`;
+  `identity.v1.deliverables` adds a release's `requester_id` and
+  `approver_id`; `identity.v1.orgs` adds `orgs.memory_consolidator_id`. Each
+  has an index led by the organization and the same agreement check as I5a.
+  The approval pairs and release ids are writer-passed: checked, never
+  filled from a label a person might hold, so they stay `NULL` until a writer
+  passes the credential's kind. Whole-row replies leave the new ids out.
+  Existing rows keep `NULL` ids until the backfill (I6).
+
 - Reference ids for the credentials and sessions family (slice I5a of
   `docs/identity-migration.md`). The schema part
   `identity.v1.tools.credentials` adds nullable `agent_tokens.agent_id`,

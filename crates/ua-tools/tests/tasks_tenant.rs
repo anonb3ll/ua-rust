@@ -14,6 +14,11 @@
 //! binding (no caller outside the default organization holds operator
 //! authority yet) are seeded by SQL.
 
+#[path = "common/legacy_identity.rs"]
+mod legacy_identity;
+#[path = "common/reference_ids.rs"]
+mod reference_ids;
+
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
@@ -71,7 +76,8 @@ const LATER: [&str; 15] = [
 fn old_parts() -> Vec<ua_store::Part> {
     ua_tools::schema_parts()
         .into_iter()
-        .filter(|p| !PARTS.contains(&p.name) && !LATER.contains(&p.name))
+        // The identity parts (I4, I5) follow every family part.
+        .filter(|p| !PARTS.contains(&p.name) && !LATER.contains(&p.name) && !p.name.starts_with("identity.v1."))
         .collect()
 }
 
@@ -1078,4 +1084,45 @@ async fn github_reconciliation_touches_only_default_organization_tasks() {
     assert_eq!(closed, [ta2], "{out}");
     assert_eq!(h.text(&format!("SELECT status FROM tasks WHERE id = {ta2}")).as_deref(), Some("done"));
     assert_eq!(h.text(&format!("SELECT status FROM tasks WHERE id = {tb2}")).as_deref(), Some("open"));
+}
+
+// --- reference ids (slice I5b) ------------------------------------------------------------------
+
+/// The tables of this family that carry an I5b reference id: task claims and runs, hold members, dispatch runs and receipts.
+const REFERENCE_TABLES: &[&str] = &["tasks", "task_hold_members", "dispatch_runs", "dispatch_receipts"];
+
+/// The legacy fixture through I4 and I5a takes I5b: the columns, indexes and
+/// triggers exist and every legacy row keeps a `NULL` id.
+#[test]
+fn the_task_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
+    reference_ids::upgrade(REFERENCE_TABLES);
+}
+
+/// Rows written afterwards name their principals' ids in both
+/// organizations; another organization's label resolves to nothing; a set id
+/// must agree with its label, and the refusal names nothing.
+#[test]
+fn new_task_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
+    reference_ids::dual_write(REFERENCE_TABLES);
+}
+
+/// Through the tools: a claim in either organization writes the claimer's
+/// id beside its label, and a task reply keeps its shape (the id is not
+/// returned until a reader keys on it, slice I7).
+#[tokio::test]
+async fn a_claim_through_the_tools_records_the_claimers_id_and_replies_keep_their_shape() {
+    let h = H::new();
+    for (who, org) in [(agent(DEFAULT_ORG), DEFAULT_ORG), (agent_named(B_AGENT, ORG_B), ORG_B)] {
+        h.ok(&who, "agent_heartbeat", json!({})).await;
+        let id = h
+            .text(&format!("SELECT agent_id FROM agents WHERE label = '{}' AND org_id = '{org}'", who.label))
+            .expect("a new agent has an id");
+        let task = h.add(&who, json!({ "title": "claimed by id" })).await;
+        let claimed = h.ok(&who, "task_claim", json!({ "id": task })).await;
+        assert_eq!(h.text(&format!("SELECT claimed_by_id FROM tasks WHERE id = {task}")), Some(id), "{org}");
+        let listed = h.ok(&who, "task_list", json!({})).await.to_string();
+        for reply in [claimed.to_string(), listed] {
+            assert!(!reply.contains("claimed_by_id") && !reply.contains("current_run_agent_id"), "{reply}");
+        }
+    }
 }

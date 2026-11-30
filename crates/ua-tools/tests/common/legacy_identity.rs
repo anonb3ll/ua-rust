@@ -175,6 +175,25 @@ pub fn parts_before_i5a(all: Vec<Part>) -> Vec<Part> {
     all.into_iter().take(end).collect()
 }
 
+/// The parts registered before slice I5b (`identity.v1.tools.work` and
+/// every part after it left out): a store with I4's ids and I5a's
+/// credential ids, which is the store I5b upgrades.
+pub fn parts_before_i5b(all: Vec<Part>) -> Vec<Part> {
+    let end = all.iter().position(|p| p.name == ua_store::principal_refs::WORK_PART_NAME).unwrap_or(all.len());
+    all.into_iter().take(end).collect()
+}
+
+/// Insert one row as [`build`] does: `cols` given, every other `NOT NULL`
+/// column without a default filled with a placeholder. Returns the rowid.
+pub fn insert(conn: &Connection, table: &str, cols: &[(&str, Value)]) -> anyhow::Result<i64> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1_000_000);
+    let mut seq = SEQ.fetch_add(1000, std::sync::atomic::Ordering::Relaxed);
+    if !row(conn, &mut seq, table, cols)? {
+        anyhow::bail!("{table} does not exist");
+    }
+    Ok(conn.last_insert_rowid())
+}
+
 /// Build the populated legacy store at `path` with `parts`. With the I4
 /// parts among them the build fails: the fixture's case-variant pairs are
 /// exactly what the org-local name keys refuse.

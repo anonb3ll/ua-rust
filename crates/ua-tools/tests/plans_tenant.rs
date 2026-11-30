@@ -10,6 +10,11 @@
 //! through the tools with an organization-B caller; nothing is seeded by SQL
 //! except the legacy rows of the upgrade test.
 
+#[path = "common/legacy_identity.rs"]
+mod legacy_identity;
+#[path = "common/reference_ids.rs"]
+mod reference_ids;
+
 use serde_json::{Value, json};
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity::Transport};
 use ua_tools::{Hub, Registry, builtin_registry};
@@ -24,7 +29,12 @@ const B_OWNER: &str = "Project Falcon acquisition";
 const B_AGENT: &str = "Kestrel night-shift runner";
 
 fn old_parts() -> Vec<ua_store::Part> {
-    ua_tools::schema_parts().into_iter().filter(|p| !PARTS.contains(&p.name)).collect()
+    // The identity parts (I4, I5) follow every family part, so an old store
+    // leaves them out too: they would meet this family before its org part.
+    ua_tools::schema_parts()
+        .into_iter()
+        .filter(|p| !PARTS.contains(&p.name) && !p.name.starts_with("identity.v1."))
+        .collect()
 }
 
 fn add_org(hub: &Hub, id: &str) {
@@ -153,15 +163,19 @@ impl H {
     }
 }
 
+/// The organization objects on `table`, less the step owner's reference-id
+/// ones `identity.v1.tools.work` adds (slice I5b, `tasks_tenant.rs`).
 fn names(c: &rusqlite::Connection, kind: &str, table: &str) -> Vec<String> {
-    c.prepare(
-        "SELECT name FROM sqlite_master WHERE type = ?1 AND tbl_name = ?2 AND sql IS NOT NULL ORDER BY name",
-    )
-    .unwrap()
-    .query_map([kind, table], |r| r.get(0))
-    .unwrap()
-    .collect::<Result<_, _>>()
-    .unwrap()
+    let all: Vec<String> = c
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = ?1 AND tbl_name = ?2 AND sql IS NOT NULL ORDER BY name",
+        )
+        .unwrap()
+        .query_map([kind, table], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    all.into_iter().filter(|n| !n.contains("owner_id")).collect()
 }
 
 /// Every write action, aimed at `plan_id`. Step 0 is open and step 1 waits
@@ -602,4 +616,24 @@ async fn another_organizations_rows_under_a_plan_id_are_never_read() {
         "numbered against the caller's organization's steps only: {added}"
     );
     assert_eq!(added["steps"].as_array().unwrap().len(), 4, "{added}");
+}
+
+// --- reference ids (slice I5b) ------------------------------------------------------------------
+
+/// The tables of this family that carry an I5b reference id: plan-step owners.
+const REFERENCE_TABLES: &[&str] = &["plan_steps"];
+
+/// The legacy fixture through I4 and I5a takes I5b: the columns, indexes and
+/// triggers exist and every legacy row keeps a `NULL` id.
+#[test]
+fn the_plan_step_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
+    reference_ids::upgrade(REFERENCE_TABLES);
+}
+
+/// Rows written afterwards name their principals' ids in both
+/// organizations; another organization's label resolves to nothing; a set id
+/// must agree with its label, and the refusal names nothing.
+#[test]
+fn new_plan_step_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
+    reference_ids::dual_write(REFERENCE_TABLES);
 }

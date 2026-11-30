@@ -10,6 +10,11 @@
 //! written through the tools with an organization-B caller; only the legacy
 //! rows of the upgrade test and the defence-in-depth rows are seeded by SQL.
 
+#[path = "common/legacy_identity.rs"]
+mod legacy_identity;
+#[path = "common/reference_ids.rs"]
+mod reference_ids;
+
 use serde_json::{Value, json};
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity::Transport};
 use ua_tools::{Hub, Registry, builtin_registry};
@@ -54,7 +59,12 @@ fn b_spec() -> String {
 }
 
 fn old_parts() -> Vec<ua_store::Part> {
-    ua_tools::schema_parts().into_iter().filter(|p| !PARTS.contains(&p.name)).collect()
+    // The identity parts (I4, I5) follow every family part, so an old store
+    // leaves them out too: they would meet this family before its org part.
+    ua_tools::schema_parts()
+        .into_iter()
+        .filter(|p| !PARTS.contains(&p.name) && !p.name.starts_with("identity.v1."))
+        .collect()
 }
 
 fn add_org(db: &ua_store::Db, id: &str) {
@@ -1085,4 +1095,24 @@ async fn a_legal_128_character_acting_label_that_matches_nothing_is_a_miss() {
         let e = r.unwrap_err();
         assert_eq!((e.code(), reason(&e).as_str()), ("invalid_argument", "invalid_label"), "{e:?}");
     }
+}
+
+// --- reference ids (slice I5b) ------------------------------------------------------------------
+
+/// The tables of this family that carry an I5b reference id: a delegation's two agents.
+const REFERENCE_TABLES: &[&str] = &["delegations"];
+
+/// The legacy fixture through I4 and I5a takes I5b: the columns, indexes and
+/// triggers exist and every legacy row keeps a `NULL` id.
+#[test]
+fn the_delegation_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
+    reference_ids::upgrade(REFERENCE_TABLES);
+}
+
+/// Rows written afterwards name their principals' ids in both
+/// organizations; another organization's label resolves to nothing; a set id
+/// must agree with its label, and the refusal names nothing.
+#[test]
+fn new_delegation_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
+    reference_ids::dual_write(REFERENCE_TABLES);
 }

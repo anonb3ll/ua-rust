@@ -26,7 +26,7 @@ pub mod files;
 pub mod schema;
 
 pub use schema::{
-    IDENTITY_PART, IDENTITY_PART_NAME, IDENTITY_REFS, REFERENCE_IDS_SCHEMA, SCHEMA, TENANT_PART, schema_parts,
+    IDENTITY_PART, IDENTITY_PART_NAME, IDENTITY_REFS, SCHEMA, TENANT_PART, schema_parts,
 };
 
 use rusqlite::{Connection, OptionalExtension, params};
