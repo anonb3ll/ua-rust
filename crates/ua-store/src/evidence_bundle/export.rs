@@ -18,6 +18,10 @@ use crate::evidence::{
 };
 use crate::ledger::GENESIS_HASH;
 
+use super::anchor::{
+    ANCHOR_CLASS_GIT_COMMIT_SSH, ANCHOR_COMMIT_FILE, ANCHOR_OBJECT_FORMAT_SHA1, GitCommitAnchor,
+    check_git_anchor, git_commit_id_sha1,
+};
 use super::canonical::{empty_org_chain_hash, org_chain_fold, sha256_hex, to_canonical_bytes};
 use super::egress::{
     CLASS_CROSS_ORG_EVENTS, CLASS_SCANNER_WITHHELD, EgressFilter, LedgerEgressAction, find_forbidden_in_text,
@@ -189,6 +193,16 @@ pub fn compute_org_window_checkpoint(
     })
 }
 
+/// An anchor commit the operator made for the checkpoint (S6): the raw commit
+/// object and the ref the exporter resolved it from.
+#[derive(Debug, Clone)]
+pub struct ExportAnchor {
+    /// The raw commit object (`git cat-file commit <id>`).
+    pub commit: Vec<u8>,
+    /// The ref it was resolved from (`refs/heads/evidence`, ...).
+    pub ref_name: String,
+}
+
 /// Assemble and write a deterministic, canonical evidence bundle into `out_dir`.
 ///
 /// Refuses to write into an existing non-empty directory. Never writes
@@ -197,6 +211,21 @@ pub fn export_bundle(
     conn: &Connection,
     out_dir: &Path,
     opts: &ExportBundleOptions,
+) -> UaResult<ExportBundleResult> {
+    export_bundle_anchored(conn, out_dir, opts, None)
+}
+
+/// [`export_bundle`] with an optional external anchor (S6). The anchor must
+/// pass every check that needs no pinned key before anything is written: a
+/// SHA-1 commit whose SSH signature verifies under the key it embeds, whose
+/// message names this checkpoint's digest in its `UA-Evidence-Checkpoint`
+/// trailer, and whose text the egress backstop passes. The commit is written
+/// to `anchor/commit` and described in `manifest.anchor`.
+pub fn export_bundle_anchored(
+    conn: &Connection,
+    out_dir: &Path,
+    opts: &ExportBundleOptions,
+    anchor: Option<&ExportAnchor>,
 ) -> UaResult<ExportBundleResult> {
     if out_dir.exists() {
         let mut entries = std::fs::read_dir(out_dir)
@@ -219,6 +248,26 @@ pub fn export_bundle(
             opts.checkpoint_id
         )));
     }
+
+    let anchor_record = match anchor {
+        None => None,
+        Some(a) => {
+            let record = GitCommitAnchor {
+                class: ANCHOR_CLASS_GIT_COMMIT_SSH.to_string(),
+                commit: git_commit_id_sha1(&a.commit),
+                object_format: ANCHOR_OBJECT_FORMAT_SHA1.to_string(),
+                ref_name: a.ref_name.clone(),
+            };
+            check_git_anchor(&record, &a.commit, &stored_digest).map_err(|f| {
+                UaError::invalid(format!(
+                    "refusing to export with this anchor ({}): {}",
+                    f.reason(),
+                    f.detail()
+                ))
+            })?;
+            Some((record, a.commit.clone()))
+        }
+    };
 
     let mut filter = EgressFilter::new();
 
@@ -431,6 +480,11 @@ pub fn export_bundle(
     // withheld.json
     staged.insert("withheld.json".into(), to_canonical_bytes(&withheld)?);
 
+    // anchor/commit (S6): the raw commit object, hashed like any bundle file.
+    if let Some((_, commit)) = &anchor_record {
+        staged.insert(ANCHOR_COMMIT_FILE.into(), commit.clone());
+    }
+
     // Build manifest.json
     let mut file_hashes = BTreeMap::new();
     for (rel, bytes) in &staged {
@@ -457,6 +511,13 @@ pub fn export_bundle(
         counts,
         files: file_hashes,
         digest: String::new(),
+        anchor: match &anchor_record {
+            Some((record, _)) => Some(
+                serde_json::to_value(record)
+                    .map_err(|e| UaError::internal(format!("encoding manifest.anchor: {e}")))?,
+            ),
+            None => None,
+        },
     };
     manifest.digest = manifest.recompute_digest()?;
     let manifest_bytes = to_canonical_bytes(&manifest)?;

@@ -28,10 +28,10 @@ use ua_store::evidence::{
     key_revoke, latest_signed_checkpoint, verify_checkpoint_with,
 };
 use ua_store::evidence_bundle::{
-    BUNDLE_FORMAT, BundleCheckpointFile, BundleManifest, BundleVerifyTrust, ExportBundleOptions,
-    MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES, PinnedHubHead, PinnedOrgHead,
-    compute_org_window_checkpoint, export_bundle, load_verified_hub_cross_check, sha256_hex,
-    snapshot_checkpoint, snapshot_load, verify_bundle_dir,
+    BUNDLE_FORMAT, BundleCheckpointFile, BundleManifest, BundleVerifyTrust, ExportAnchor,
+    ExportBundleOptions, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES, PinnedHubHead, PinnedOrgHead,
+    compute_org_window_checkpoint, export_bundle_anchored, load_verified_hub_cross_check,
+    parse_ssh_ed25519_public_key, sha256_hex, snapshot_checkpoint, snapshot_load, verify_bundle_dir,
 };
 use ua_tools::Hub;
 
@@ -94,6 +94,16 @@ pub enum EvidenceCmd {
         /// Optional exclusive start `org_seq` for incremental `org` exports.
         #[arg(long)]
         from_org_seq: Option<i64>,
+        /// Git repository holding the anchor commit for this checkpoint (S6):
+        /// an SSH-signed commit whose message carries
+        /// `UA-Evidence-Checkpoint: <checkpoint digest>`. Read only, with
+        /// `git cat-file`. Requires `--git-anchor-ref`.
+        #[arg(long, requires = "git_anchor_ref")]
+        git_anchor_repo: Option<PathBuf>,
+        /// The ref (or commit) of the anchor commit in `--git-anchor-repo`,
+        /// recorded in the manifest as given.
+        #[arg(long, requires = "git_anchor_repo")]
+        git_anchor_ref: Option<String>,
     },
     /// Sign a checkpoint file or exported evidence bundle offline with a key
     /// file. Recomputes the digest locally and displays its fields before
@@ -168,6 +178,11 @@ pub enum EvidenceCmd {
         /// `global_head_hash` against the global ledger chain.
         #[arg(long)]
         hub_bundle: Option<PathBuf>,
+        /// For `--bundle`: a pinned git anchor key (S6), an OpenSSH
+        /// `ssh-ed25519 AAAA...` public key line (repeatable). Distinct from
+        /// `--anchor-key`, which pins the checkpoint signing key.
+        #[arg(long = "git-anchor-key")]
+        git_anchor_keys: Vec<String>,
     },
 }
 
@@ -358,7 +373,11 @@ pub fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(ExitCode::SUCCESS)
         }
-        EvidenceCmd::Export { checkpoint, out, from_seq, from_org_seq } => {
+        EvidenceCmd::Export { checkpoint, out, from_seq, from_org_seq, git_anchor_repo, git_anchor_ref } => {
+            let anchor = match (git_anchor_repo.as_deref(), git_anchor_ref.as_deref()) {
+                (Some(repo), Some(rev)) => Some(read_git_anchor(repo, rev)?),
+                _ => None,
+            };
             let opts = ExportBundleOptions {
                 checkpoint_id: checkpoint.trim().to_string(),
                 from_seq,
@@ -375,8 +394,9 @@ pub fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
             if !frozen {
                 hub.db().write(|tx| snapshot_checkpoint(tx, &opts.checkpoint_id, &opts.exported_at))?;
             }
-            let result = hub.db().read(|c| export_bundle(c, &out, &opts))?;
+            let result = hub.db().read(|c| export_bundle_anchored(c, &out, &opts, anchor.as_ref()))?;
             let summary = json!({
+                "anchor": result.manifest.anchor,
                 "format": result.manifest.format,
                 "class": result.manifest.class.as_str(),
                 "org_id": result.manifest.org_id,
@@ -413,6 +433,7 @@ pub fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
             revoked_key_ids,
             prev_checkpoints,
             hub_bundle,
+            git_anchor_keys,
         } => {
             if let Some(bundle_dir) = bundle {
                 return run_verify_bundle(
@@ -423,7 +444,12 @@ pub fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
                     revoked_key_ids,
                     prev_checkpoints,
                     hub_bundle.as_deref(),
+                    git_anchor_keys,
                 );
+            }
+            if !git_anchor_keys.is_empty() {
+                eprintln!("cannot verify: --git-anchor-key is only valid with --bundle");
+                return Ok(ExitCode::from(2));
             }
             if hub_bundle.is_some() {
                 eprintln!("cannot verify: --hub-bundle is only valid with --bundle");
@@ -469,6 +495,7 @@ pub fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
 
 /// Verify an exported evidence bundle completely offline without opening or
 /// creating any hub database or reading `$UA_HOME`.
+#[allow(clippy::too_many_arguments)] // one per `verify --bundle` trust input
 pub fn run_verify_bundle(
     bundle_dir: &Path,
     anchor_key: Option<String>,
@@ -477,7 +504,15 @@ pub fn run_verify_bundle(
     revoked_key_ids: Vec<String>,
     prev_checkpoints: Vec<PathBuf>,
     hub_bundle: Option<&Path>,
+    git_anchor_keys: Vec<String>,
 ) -> anyhow::Result<ExitCode> {
+    let git_anchor_keys = match pinned_git_anchor_keys(git_anchor_keys, trust_file) {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("cannot verify: {e:#}");
+            return Ok(ExitCode::from(2));
+        }
+    };
     let base_trust =
         match build_verify_trust(anchor_key, anchor_key_id, trust_file, revoked_key_ids, Vec::new()) {
             Ok(t) => t,
@@ -544,6 +579,7 @@ pub fn run_verify_bundle(
         pinned_hub,
         pinned_org,
         hub_cross_check: None,
+        git_anchor_keys,
     };
 
     if let Some(hub_dir) = hub_bundle {
@@ -679,7 +715,7 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
     let authorship_only = verdict.exit_code == 2
         && matches!(
             verdict.reason.as_deref(),
-            Some("unanchored" | "unsigned_bundle" | "unsigned_checkpoint")
+            Some("unanchored" | "unsigned_bundle" | "unsigned_checkpoint" | "anchor_key_not_pinned")
         );
     if !verdict.ok && !authorship_only {
         anyhow::bail!(
@@ -706,6 +742,9 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
     eprintln!("  approvals:         {}", manifest.counts.approvals);
     eprintln!("  artifacts:         {}", manifest.counts.artifacts);
     eprintln!("  withheld_total:    {}", manifest.counts.withheld_total);
+    if let Some(anchor) = &manifest.anchor {
+        eprintln!("  anchor:            {anchor}");
+    }
     eprintln!("  digest (sha256):   {recomputed}");
 
     let target = out.map(Path::to_path_buf).unwrap_or_else(|| bundle_dir.join("manifest.sig"));
@@ -1017,6 +1056,69 @@ fn validate_hex32(label: &str, raw: &str) -> anyhow::Result<String> {
         anyhow::bail!("{label} must be 32 bytes (64 hex characters), got {} bytes", bytes.len());
     }
     Ok(trimmed)
+}
+
+/// The pinned git anchor keys for bundle verification: `--git-anchor-key`
+/// flags plus `git_anchor_keys` in `--trust-file`, each an OpenSSH
+/// `ssh-ed25519` line that must parse.
+fn pinned_git_anchor_keys(flags: Vec<String>, trust_file: Option<&Path>) -> anyhow::Result<Vec<String>> {
+    let mut keys: Vec<String> = flags;
+    if let Some(path) = trust_file {
+        let bytes = std::fs::read(path).with_context(|| format!("reading trust file {}", path.display()))?;
+        let parsed: TrustFile = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parsing trust file {}", path.display()))?;
+        keys.extend(parsed.git_anchor_keys);
+    }
+    let keys: Vec<String> = keys.into_iter().map(|k| k.trim().to_string()).collect();
+    for k in &keys {
+        parse_ssh_ed25519_public_key(k).map_err(|e| anyhow::anyhow!("invalid git anchor key: {e}"))?;
+    }
+    Ok(keys)
+}
+
+/// Read the anchor commit for `ua evidence export --git-anchor-repo/--git-anchor-ref`:
+/// read only (`git rev-parse`, `git cat-file`), SHA-1 repositories only.
+fn read_git_anchor(repo: &Path, rev: &str) -> anyhow::Result<ExportAnchor> {
+    let rev = rev.trim();
+    if rev.is_empty() || rev.starts_with('-') {
+        anyhow::bail!("--git-anchor-ref must be a ref or commit, not {rev:?}");
+    }
+    let git = |args: &[&str]| -> anyhow::Result<Vec<u8>> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .with_context(|| format!("running git in {}", repo.display()))?;
+        if !out.status.success() {
+            anyhow::bail!(
+                "git {} failed in {}: {}",
+                args.join(" "),
+                repo.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(out.stdout)
+    };
+    let format = String::from_utf8(git(&["rev-parse", "--show-object-format"])?)?.trim().to_string();
+    if format != "sha1" {
+        anyhow::bail!(
+            "anchor repository {} uses object format {format:?}; only sha1 anchors are supported \
+             (unsupported_anchor_object_format)",
+            repo.display()
+        );
+    }
+    let id = String::from_utf8(git(&[
+        "rev-parse",
+        "--verify",
+        "--end-of-options",
+        &format!("{rev}^{{commit}}"),
+    ])?)?
+    .trim()
+    .to_string();
+    let commit = git(&["cat-file", "commit", &id])?;
+    Ok(ExportAnchor { commit, ref_name: rev.to_string() })
 }
 
 fn build_verify_trust(

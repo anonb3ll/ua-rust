@@ -1,11 +1,11 @@
 # Evidence export and the independent verifier
 
 Status: S2 (checkpoint signing and key store), S3 (`ua evidence export`,
-`hash_v = 2`, and offline `sign --bundle`), and S4 (standalone offline
-`ua evidence verify --bundle` and checked-in fixtures) are implemented. S5
-(persisted receipts at decision time), S6 (git anchor), and the
-`/api/evidence/*` HTTP endpoint remain later slices (HTTP routes still return
-`501`). Scope: track G2 (#2716).
+`hash_v = 2`, and offline `sign --bundle`), S4 (standalone offline
+`ua evidence verify --bundle` and checked-in fixtures) and S6 (the signed git
+anchor, see S6 below) are implemented. S5 (persisted receipts at decision
+time) and the `/api/evidence/*` HTTP endpoint remain later slices (HTTP routes
+still return `501`). Scope: track G2 (#2716).
 
 ## What this decides
 
@@ -196,6 +196,7 @@ bundle/
   policy/revisions.json    # the policy revisions the receipts cite
   artifacts/index.json     # artifact id, revision, revision_id, sha256, size, media type, release_status
   withheld.json            # classes deliberately left out, with counts
+  anchor/commit            # optional (S6): the raw anchor commit object, present only with manifest.anchor
 ```
 
 Rules that make the bundle verifiable:
@@ -478,7 +479,10 @@ unsupported version). A refusal is never downgraded to a warning.
 2. **Manifest digest and per-file digests.**
 3. **Checkpoint signature** against the pinned anchor. An unknown key id is `2`,
    never a pass; a key read from the same database is reported as
-   `valid_in_store_only` and is not authorship.
+   `valid_in_store_only` and is not authorship. Then the **external anchor**
+   (S6), when the manifest carries one: its class is read before any file
+   rule (an unknown class is `2`), and the signed commit is checked as S6
+   describes.
 4. **Row hashes and chain continuity.** Every unredacted row's `entry_hash` is
    recomputed under its `hash_v`; redacted hash-only stubs are checked for
    stripped fields, `hash_v` rules, and chain linkage, with per-row coverage
@@ -624,7 +628,7 @@ unsupported version). A refusal is never downgraded to a warning.
     word.
 
 The verdict reports `integrity`, `authorship`, `completeness`,
-`separation_of_duties`, `approvals` and `artifacts`, each with a status
+`separation_of_duties`, `approvals`, `artifacts` and `anchor`, each with a status
 (`verified`, `refused`, `unverified`, `not-applicable`, `hub-asserted` for a
 claim the bundle carries only on the exporting hub's word, or `partial` when
 redacted stubs could hide what the claim is about) and its basis, so a
@@ -765,7 +769,7 @@ The format is testable without a hub:
 | S3 | `ua evidence export` and the bundle writer | Red tier — data egress |
 | S4 | `ua evidence verify` CLI and fixtures | Ships with S3 |
 | S5 | A receipt for every approval, resolved at decision time | Red tier — approval semantics |
-| S6 | Anchor: the signed commit is recorded in the manifest and its signature verified | Red tier |
+| S6 | Anchor: the signed commit is recorded in the manifest and its signature verified (implemented, see S6 below) | Red tier |
 
 S3 without S2 is not shippable: an unsigned bundle proves integrity only, and
 shipping it would invite the wrong reading.
@@ -928,3 +932,113 @@ and the operator signs that digest offline.
   database. Key and checkpoint changes are appended to `event_log`
   (`evidence.key.added`, `evidence.key.retired`, `evidence.key.revoked`,
   `evidence.checkpoint.written`, `evidence.checkpoint.signed`).
+
+## S6: the git anchor
+
+Implemented in `crates/ua-store/src/evidence_bundle/anchor.rs`, the exporter
+and verifier, and `ua evidence export|verify`. It carries out decision 1: the
+external anchor is a signed git commit in a repository the organization
+controls, with no timestamp authority.
+
+**What the commit binds.** The anchor commit names the **checkpoint digest** in
+a message trailer, on a line of its own:
+
+```text
+UA-Evidence-Checkpoint: <64-hex checkpoint digest>
+```
+
+It binds the checkpoint, not the manifest: `manifest.json` records the anchor,
+so a commit naming the manifest digest would be circular. The checkpoint
+signature covers the ledger head, and `manifest.sig` covers the manifest,
+which carries the anchor; together they tie the anchor to the whole bundle.
+Exactly one trailer line is accepted. The order of work is: `ua evidence
+checkpoint`, offline `sign --checkpoint-file`, `attach`, then the operator makes
+the signed anchor commit in the organization's repository and pushes it, then
+`ua evidence export`, then offline `sign --bundle`.
+
+**How the commit is signed.** Git's SSH signing (`gpg.format = ssh`) with an
+`ssh-ed25519` key, so the anchor uses the same Ed25519 scheme as the checkpoint
+keys. The verifier checks the SSHSIG itself (namespace `git`, hash `sha512` or
+`sha256`) over the commit object without its `gpgsig` header, which is what git
+signs; it needs neither git nor `ssh-keygen`. A PGP or X.509 signature, another
+key type, or another SSHSIG version is `2` (`unsupported_anchor_signature`),
+never a pass. Only SHA-1 repositories are supported: a SHA-256 object format,
+or a `gpgsig-sha256` header, is `2` (`unsupported_anchor_object_format`).
+
+**What the bundle carries.** `anchor/commit` holds the raw commit object
+(`git cat-file commit <id>`), listed and hashed in the manifest like any other
+file, so a verifier that has never seen the repository can recompute the commit
+id. `manifest.json` gains an `anchor` object:
+
+```json
+{"class": "git_commit_ssh", "commit": "<40-hex id>", "object_format": "sha1", "ref": "refs/heads/evidence"}
+```
+
+`anchor` is optional. When it is absent it is left out of the digest body, so
+an unanchored bundle has exactly the digest it had before S6 (the fixtures pin
+this). `anchor/commit` is a bundle file only when `manifest.anchor` is set, and
+`manifest.anchor` requires it. The commit is operator-authored text that leaves
+the hub, so its author and committer identity and its message are exported in
+clear. The exporter and verifier run the egress backstop over it, and refuse
+the anchor (`forbidden_private_content`) rather than stub it. Use a role
+identity for anchor commits.
+
+**Export.** `ua evidence export --git-anchor-repo <dir> --git-anchor-ref <ref>`
+resolves the ref read-only (`git rev-parse`, `git cat-file`) and refuses a
+SHA-256 repository. Before writing anything, it runs every anchor check that
+needs no pinned key, and refuses a commit that fails any of them. Those checks
+are the object format, the commit id, a strict parse, the backstop, a signature
+that verifies under the key it embeds, and the trailer naming this checkpoint.
+`sign --bundle` accepts an anchored bundle whose git key is not yet pinned
+(`anchor_key_not_pinned` is an authorship-only stop, like `unanchored`), and
+shows the anchor before signing.
+
+**Verify.** The git anchor key is pinned out of band, as an OpenSSH public key
+line: `--git-anchor-key "ssh-ed25519 AAAA..."` (repeatable) or
+`git_anchor_keys` in `--trust-file`. The flag is separate from `--anchor-key`,
+which pins the **checkpoint** signing key (the older name). The checks:
+
+| Condition | Result |
+| --- | --- |
+| no `manifest.anchor` | `anchor: not-applicable` ("no external anchor": integrity and authorship as the class allows, not existence before any time); exit unchanged |
+| `anchor.class` not `git_commit_ssh` | `2`, `unknown_anchor_class` (checked before any file rule) |
+| object format not `sha1`; PGP/X.509 signature; non-Ed25519 key | `2`, `unsupported_anchor_object_format` / `unsupported_anchor_signature` |
+| `anchor/commit` does not hash to `anchor.commit` | `1`, `anchor_commit_mismatch` |
+| malformed commit | `1`, `invalid_anchor_commit` |
+| no signature | `1`, `anchor_unsigned` |
+| signature does not verify, or another namespace | `1`, `anchor_signature_invalid` |
+| no trailer, two trailers, or another checkpoint's digest | `1`, `anchor_not_bound` |
+| no git anchor key pinned | `2`, `anchor_key_not_pinned`; `anchor: unverified` |
+| signer is not a pinned key | `1`, `anchor_key_mismatch` |
+| all of the above hold | `anchor: verified`, with `anchor_detail` |
+
+`anchor_detail` reports the class, commit, ref, `anchored_at` (the committer
+time, RFC 3339 UTC) and the committer's time zone. It also reports the signer's
+`SHA256:` fingerprint (as `ssh-keygen -l` prints it), whether the signer was
+pinned, and `same_key_as_checkpoint`.
+
+**What a verified anchor proves, and what it does not.** It proves that the
+holder of the pinned git key signed a commit naming this checkpoint, and that
+the bundle's bytes are the ones that commit binds. `anchored_at` is **the time
+the anchor signer asserted**: the key holder writes the committer line, so it is
+not independent evidence that the bundle existed before that time. Such
+evidence comes only from the commit having been published where third parties
+observed it, such as a pushed organization repository whose history others
+hold. That is outside an offline verifier's reach, as is where the recorded
+`ref` points: the ref is reported on the exporter's word. When the pinned git
+key is the checkpoint signing key, the anchor adds nothing beyond authorship.
+The verdict then reports `same_key_as_checkpoint: true` and says so in the
+claim's basis. It is not refused.
+
+**Older verifiers.** `BundleManifest` is `deny_unknown_fields`, so a verifier
+built before S6 refuses an anchored bundle on parse (`invalid_manifest`, exit
+`1`) instead of verifying it as unanchored. That is fail-closed by design, and
+`a_verifier_that_does_not_know_a_manifest_field_refuses_the_bundle` pins it:
+loosening the field rule would let an old verifier report an anchored bundle as
+if its anchor were absent.
+
+**Fixtures.** `anchored_hub` (exit `0` with `git_anchor_key.pub` pinned,
+`2` without), `anchor_bad_signature` (exit `1`, `anchor_signature_invalid`)
+and `anchor_unknown_class` (exit `2`, `unknown_anchor_class`), all derived from
+`good_hub`. A CLI test makes a real SSH-signed commit with git and
+`ssh-keygen` and verifies it; it skips where either tool is missing.

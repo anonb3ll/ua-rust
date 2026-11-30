@@ -373,6 +373,10 @@ pub struct TrustFile {
     pub revoked_key_ids: Vec<String>,
     #[serde(default)]
     pub signed_checkpoints: Vec<PinnedCheckpoint>,
+    /// Pinned git anchor keys for bundle verification (S6), OpenSSH
+    /// `ssh-ed25519 AAAA...` lines. Not used by checkpoint verification.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_anchor_keys: Vec<String>,
 }
 
 /// Verifier-side trust options passed to [`verify_checkpoint_with`].

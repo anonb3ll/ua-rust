@@ -507,6 +507,7 @@ async fn run_cmd(cli: Cli, held: &mut Held) -> anyhow::Result<ExitCode> {
                     revoked_key_ids,
                     prev_checkpoints,
                     hub_bundle,
+                    git_anchor_keys,
                 },
         }) => ops::evidence::run_verify_bundle(
             &bundle,
@@ -516,6 +517,7 @@ async fn run_cmd(cli: Cli, held: &mut Held) -> anyhow::Result<ExitCode> {
             revoked_key_ids,
             prev_checkpoints,
             hub_bundle.as_deref(),
+            git_anchor_keys,
         ),
         cmd => {
             let cfg = load_config(explicit_config.as_deref())?;

@@ -635,3 +635,202 @@ fn a_real_init_hub_with_a_deleted_task_verifies_under_hub_bundle() {
     ok(&v, "verify --hub-bundle");
     assert!(std::fs::read_dir(offline).unwrap().next().is_none(), "offline steps wrote to UA_HOME");
 }
+
+fn tool_available(cmd: &str, arg: &str) -> bool {
+    Command::new(cmd).arg(arg).output().map(|o| o.status.success() || !o.stderr.is_empty()).unwrap_or(false)
+}
+
+/// Run git in `repo` with no user or system configuration.
+fn git(repo: &Path, home: &Path, args: &[&str]) -> Output {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("HOME", home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_COMMITTER_DATE", "2026-11-30T12:00:00Z")
+        .env("GIT_AUTHOR_DATE", "2026-11-30T12:00:00Z")
+        .output()
+        .expect("spawn git");
+    assert!(out.status.success(), "git {args:?} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    out
+}
+
+/// S6 end to end with real tools: `ssh-keygen` makes the anchor key, git
+/// signs the anchor commit with `gpg.format = ssh`, `ua evidence export
+/// --git-anchor-repo` records it, and `verify --git-anchor-key` checks git's
+/// own signature. Skipped (with a note) where git or ssh-keygen is missing;
+/// the store tests cover the format either way.
+#[test]
+fn a_real_ssh_signed_git_commit_anchors_an_exported_bundle() {
+    if !tool_available("git", "--version") || !tool_available("ssh-keygen", "-?") {
+        eprintln!("skipping: git or ssh-keygen is not installed");
+        return;
+    }
+    let hub_home = tempdir().unwrap();
+    let offline_home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let hub = hub_home.path();
+    let offline = offline_home.path();
+    ok(&run_ua(hub, &["init", "--home", hub.to_str().unwrap(), "--agent", "builder-1", "--json"]), "init");
+
+    let key_file = work.path().join("operator.key");
+    let gen_out = run_ua(offline, &["evidence", "key-generate", "--out", key_file.to_str().unwrap()]);
+    ok(&gen_out, "key-generate");
+    let pub_key = json_stdout(&gen_out)["public_key"].as_str().unwrap().to_string();
+    ok(&run_ua(hub, &["evidence", "key-add", "--key-id", "k-anchor-1", "--public-key", &pub_key]), "key-add");
+    let (seq, hash): (i64, String) = rusqlite::Connection::open(hub.join("ua.db"))
+        .unwrap()
+        .query_row("SELECT seq, entry_hash FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    let cp_file = work.path().join("hub-cp.json");
+    checkpoint_signed(
+        hub,
+        offline,
+        &key_file,
+        &cp_file,
+        &[
+            "--id",
+            "cp-anchor-hub",
+            "--class",
+            "hub",
+            "--key-id",
+            "k-anchor-1",
+            "--seq",
+            &seq.to_string(),
+            "--hash",
+            &hash,
+        ],
+    );
+    let cp: Value = serde_json::from_slice(&std::fs::read(&cp_file).unwrap()).unwrap();
+    let digest = cp["digest"].as_str().expect("checkpoint file carries its digest").to_string();
+
+    // The anchor key and a signed commit naming the checkpoint, made by git.
+    let ssh_key = work.path().join("anchor_ed25519");
+    let keygen = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "evidence-anchor", "-f"])
+        .arg(&ssh_key)
+        .output()
+        .unwrap();
+    assert!(keygen.status.success(), "{}", String::from_utf8_lossy(&keygen.stderr));
+    let ssh_pub_path = work.path().join("anchor_ed25519.pub");
+    let ssh_pub = std::fs::read_to_string(&ssh_pub_path).unwrap().trim().to_string();
+    let repo = work.path().join("anchor-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let ghome = work.path();
+    git(&repo, ghome, &["init", "-q", "--object-format=sha1", "-b", "evidence"]);
+    git(&repo, ghome, &["config", "user.name", "Evidence Anchor"]);
+    git(&repo, ghome, &["config", "user.email", "anchor@example.invalid"]);
+    git(&repo, ghome, &["config", "gpg.format", "ssh"]);
+    git(&repo, ghome, &["config", "user.signingkey", ssh_pub_path.to_str().unwrap()]);
+    let trailer = format!("UA-Evidence-Checkpoint: {digest}");
+    git(&repo, ghome, &["commit", "-q", "--allow-empty", "-S", "-m", "Evidence anchor", "-m", &trailer]);
+
+    let bundle = work.path().join("bundle");
+    let exp = run_ua(
+        hub,
+        &[
+            "evidence",
+            "export",
+            "--checkpoint",
+            "cp-anchor-hub",
+            "--out",
+            bundle.to_str().unwrap(),
+            "--git-anchor-repo",
+            repo.to_str().unwrap(),
+            "--git-anchor-ref",
+            "refs/heads/evidence",
+        ],
+    );
+    ok(&exp, "anchored export");
+    let head =
+        String::from_utf8(git(&repo, ghome, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_string();
+    let summary = json_stdout(&exp);
+    assert_eq!(summary["anchor"]["commit"], head.as_str());
+    assert_eq!(summary["anchor"]["ref"], "refs/heads/evidence");
+    // The offline signer accepts an anchored bundle before any git key is pinned.
+    ok(
+        &run_ua(
+            offline,
+            &[
+                "evidence",
+                "sign",
+                "--key-file",
+                key_file.to_str().unwrap(),
+                "--bundle",
+                bundle.to_str().unwrap(),
+            ],
+        ),
+        "bundle sign",
+    );
+
+    let verify = |extra: &[&str]| {
+        let mut args = vec![
+            "evidence",
+            "verify",
+            "--bundle",
+            bundle.to_str().unwrap(),
+            "--anchor-key",
+            &pub_key,
+            "--anchor-key-id",
+            "k-anchor-1",
+        ];
+        args.extend_from_slice(extra);
+        run_ua(offline, &args)
+    };
+
+    // Pinned: verified, signer fingerprint as ssh-keygen prints it.
+    let out = verify(&["--git-anchor-key", &ssh_pub]);
+    ok(&out, "verify with the git anchor key");
+    let v = json_stdout(&out);
+    assert_eq!(v["anchor"]["status"], "verified");
+    let fp = Command::new("ssh-keygen").arg("-lf").arg(&ssh_pub_path).output().unwrap();
+    let fp = String::from_utf8_lossy(&fp.stdout).split_whitespace().nth(1).unwrap().to_string();
+    assert_eq!(v["anchor_detail"]["signer_key"], fp.as_str());
+    assert_eq!(v["anchor_detail"]["anchored_at"], "2026-11-30T12:00:00+00:00");
+    assert_eq!(v["anchor_detail"]["same_key_as_checkpoint"], false);
+
+    // Not pinned: cannot verify. Another key pinned: refused.
+    let out = verify(&[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(json_stdout(&out)["reason"], "anchor_key_not_pinned");
+    let other = work.path().join("other_ed25519");
+    let keygen = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&other)
+        .output()
+        .unwrap();
+    assert!(keygen.status.success());
+    let other_pub = std::fs::read_to_string(work.path().join("other_ed25519.pub")).unwrap();
+    let out = verify(&["--git-anchor-key", other_pub.trim()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(json_stdout(&out)["reason"], "anchor_key_mismatch");
+
+    // A signed commit that names no checkpoint is refused at export.
+    git(&repo, ghome, &["commit", "-q", "--allow-empty", "-S", "-m", "unrelated"]);
+    let exp = run_ua(
+        hub,
+        &[
+            "evidence",
+            "export",
+            "--checkpoint",
+            "cp-anchor-hub",
+            "--out",
+            work.path().join("bundle2").to_str().unwrap(),
+            "--git-anchor-repo",
+            repo.to_str().unwrap(),
+            "--git-anchor-ref",
+            "HEAD",
+        ],
+    );
+    assert!(!exp.status.success());
+    assert!(
+        String::from_utf8_lossy(&exp.stderr).contains("anchor_not_bound"),
+        "{}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    assert!(std::fs::read_dir(offline).unwrap().next().is_none(), "offline steps wrote to UA_HOME");
+}

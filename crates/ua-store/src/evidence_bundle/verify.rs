@@ -33,6 +33,10 @@ use ua_core::UaResult;
 use crate::evidence::{CHECKPOINT_FORMAT, CheckpointClass, TrustAnchor, verify_ed25519};
 use crate::ledger::{GENESIS_HASH, HASH_V1, HASH_V2, compute_entry_hash_for_version};
 
+use super::anchor::{
+    ANCHOR_COMMIT_FILE, AnchorFailure, AnchorReport, GitCommitAnchor, check_git_anchor,
+    parse_manifest_anchor, parse_ssh_ed25519_public_key, ssh_fingerprint,
+};
 use super::canonical::{empty_org_chain_hash, org_chain_fold, sha256_hex};
 use super::egress::{
     CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_CROSS_ORG_EVENTS, STUB_CLASSES, WithheldReport,
@@ -101,6 +105,9 @@ pub struct BundleVerifyTrust {
     pub pinned_org: Option<PinnedOrgHead>,
     /// Optional verified global hub events for cross-checking an `org` bundle.
     pub hub_cross_check: Option<HubCrossCheck>,
+    /// Pinned git anchor keys (S6), OpenSSH `ssh-ed25519 AAAA...` lines
+    /// (`--git-anchor-key`, or `git_anchor_keys` in `--trust-file`).
+    pub git_anchor_keys: Vec<String>,
 }
 
 impl BundleVerifyTrust {
@@ -208,6 +215,14 @@ pub struct BundleVerdict {
     /// otherwise).
     #[serde(default = "ClaimReport::unchecked")]
     pub artifacts: ClaimReport,
+    /// The external anchor (S6): `not-applicable` when the bundle carries
+    /// none, `verified` when its signed commit binds the checkpoint under a
+    /// pinned key. A verified anchor proves the git key holder signed a
+    /// commit naming this checkpoint; its time is the signer's assertion.
+    #[serde(default = "ClaimReport::unchecked")]
+    pub anchor: ClaimReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_detail: Option<AnchorReport>,
     pub unhashed_legacy_prefix: LegacyPrefixReport,
     #[serde(default)]
     pub redacted_events: RedactedEventsReport,
@@ -239,6 +254,8 @@ impl BundleVerdict {
             ),
             approvals: ClaimReport::unchecked(),
             artifacts: ClaimReport::unchecked(),
+            anchor: ClaimReport::unchecked(),
+            anchor_detail: None,
             unhashed_legacy_prefix: LegacyPrefixReport::default(),
             redacted_events: RedactedEventsReport::default(),
             withheld: None,
@@ -268,6 +285,20 @@ impl BundleVerdict {
         self.offending = offending;
         self
     }
+}
+
+/// The anchor claim's basis for a bundle that carries no anchor.
+const NO_ANCHOR_BASIS: &str = "no external anchor: the bundle proves integrity and authorship as its class allows, \
+     not that it existed before any time";
+
+/// The checkpoint public key the verifier pinned for `key_id`, if any.
+fn checkpoint_pinned_key(trust: &BundleVerifyTrust, key_id: &str) -> Option<[u8; 32]> {
+    let hex_key = match &trust.anchor {
+        Some(a) if a.key_id.trim() == key_id => Some(a.public_key.trim()),
+        Some(_) => None,
+        None => trust.trust_keys.iter().find(|k| k.key_id.trim() == key_id).map(|k| k.public_key.trim()),
+    }?;
+    hex::decode(hex_key).ok()?.try_into().ok()
 }
 
 type DeferredCannotVerify = Option<(&'static str, String, Option<Value>)>;
@@ -351,6 +382,7 @@ pub fn load_verified_hub_cross_check(
         pinned_hub: trust.pinned_hub.clone(),
         pinned_org: None,
         hub_cross_check: None,
+        git_anchor_keys: trust.git_anchor_keys.clone(),
     };
     let verdict = verify_bundle_dir(hub_bundle_dir, &hub_trust)?;
     if !verdict.ok {
@@ -537,6 +569,27 @@ pub fn verify_bundle_dir_with_limits(
         ));
     }
 
+    // The external anchor's class is read before any file rule: a class this
+    // verifier does not know may bring files it does not know, and must end
+    // as "cannot verify", never as a refusal of those files or as a pass.
+    let manifest_anchor: Option<GitCommitAnchor> = match &manifest.anchor {
+        None => {
+            verdict.anchor = ClaimReport::new(ClaimStatus::NotApplicable, NO_ANCHOR_BASIS);
+            None
+        }
+        Some(v) => match parse_manifest_anchor(v) {
+            Ok(a) => Some(a),
+            Err(AnchorFailure::CannotVerify(reason, detail)) => {
+                verdict.anchor = ClaimReport::new(ClaimStatus::Unverified, detail.clone());
+                return Ok(verdict.cannot_verify(reason, detail, Some(json!({ "field": "anchor" }))));
+            }
+            Err(AnchorFailure::Refuse(reason, detail)) => {
+                verdict.anchor = ClaimReport::new(ClaimStatus::Refused, detail.clone());
+                return Ok(verdict.refuse(reason, detail, Some(json!({ "field": "anchor" }))));
+            }
+        },
+    };
+
     // Validate every manifest path is clean, relative, and never includes unhashed files.
     for rel in manifest.files.keys() {
         if !is_safe_manifest_rel_path(rel)
@@ -552,7 +605,8 @@ pub fn verify_bundle_dir_with_limits(
         }
     }
     for rel in manifest.files.keys() {
-        if !is_allowed_bundle_file(rel) {
+        let anchor_file = manifest_anchor.is_some() && rel == ANCHOR_COMMIT_FILE;
+        if !anchor_file && !is_allowed_bundle_file(rel) {
             verdict.integrity =
                 ClaimReport::new(ClaimStatus::Refused, format!("unexpected file {rel:?} in manifest.files"));
             return Ok(verdict.refuse(
@@ -577,6 +631,15 @@ pub fn verify_bundle_dir_with_limits(
                 Some(json!({ "file": req })),
             ));
         }
+    }
+
+    if manifest_anchor.is_some() && !manifest.files.contains_key(ANCHOR_COMMIT_FILE) {
+        verdict.anchor = ClaimReport::new(ClaimStatus::Refused, "anchor/commit missing from manifest");
+        return Ok(verdict.refuse(
+            "missing_required_file",
+            format!("manifest.anchor is set but {ANCHOR_COMMIT_FILE:?} is missing from manifest.files"),
+            Some(json!({ "file": ANCHOR_COMMIT_FILE })),
+        ));
     }
 
     // Report any extra unmanifested files (never counted as evidence).
@@ -873,6 +936,98 @@ pub fn verify_bundle_dir_with_limits(
         }
     }
 
+    // Check 3b (S6): the external anchor. Every key-independent check first
+    // (commit id, strict parse, backstop, a signature that verifies under the
+    // key it embeds, the trailer naming this checkpoint), then the signer
+    // against the verifier's pinned git anchor keys.
+    if let Some(anchor) = &manifest_anchor {
+        let commit = &file_bytes[ANCHOR_COMMIT_FILE];
+        let checked = match check_git_anchor(anchor, commit, &recomputed_cp_digest) {
+            Ok(c) => c,
+            Err(AnchorFailure::CannotVerify(reason, detail)) => {
+                verdict.anchor = ClaimReport::new(ClaimStatus::Unverified, detail.clone());
+                return Ok(verdict.cannot_verify(
+                    reason,
+                    detail,
+                    Some(json!({ "file": ANCHOR_COMMIT_FILE })),
+                ));
+            }
+            Err(AnchorFailure::Refuse(reason, detail)) => {
+                verdict.anchor = ClaimReport::new(ClaimStatus::Refused, detail.clone());
+                return Ok(verdict.refuse(reason, detail, Some(json!({ "file": ANCHOR_COMMIT_FILE }))));
+            }
+        };
+        let mut pinned: Vec<[u8; 32]> = Vec::new();
+        for line in &trust.git_anchor_keys {
+            match parse_ssh_ed25519_public_key(line) {
+                Ok(k) => pinned.push(k),
+                Err(e) => {
+                    let detail = format!("invalid pinned git anchor key: {e}");
+                    verdict.anchor = ClaimReport::new(ClaimStatus::Unverified, detail.clone());
+                    return Ok(verdict.cannot_verify("invalid_git_anchor_key", detail, None));
+                }
+            }
+        }
+        let fingerprint = ssh_fingerprint(&checked.signer_key);
+        let key_pinned = pinned.contains(&checked.signer_key);
+        let same_key_as_checkpoint = checkpoint_pinned_key(trust, cp_key_id).map(|k| k == checked.signer_key);
+        verdict.anchor_detail = Some(AnchorReport {
+            class: anchor.class.clone(),
+            commit: anchor.commit.clone(),
+            ref_name: anchor.ref_name.clone(),
+            anchored_at: checked.anchored_at.clone(),
+            committer_tz: checked.committer_tz.clone(),
+            signer_key: fingerprint.clone(),
+            key_pinned,
+            same_key_as_checkpoint,
+        });
+        if pinned.is_empty() {
+            verdict.anchor = ClaimReport::new(
+                ClaimStatus::Unverified,
+                format!(
+                    "anchor commit {} verifies under the key it embeds ({fingerprint}), but no git anchor key is \
+                     pinned (--git-anchor-key or git_anchor_keys), so the signer is not established",
+                    anchor.commit
+                ),
+            );
+            if deferred_cannot_verify.is_none() {
+                deferred_cannot_verify = Some((
+                    "anchor_key_not_pinned",
+                    "the bundle carries an anchor but no git anchor key is pinned".into(),
+                    Some(json!({ "signer_key": fingerprint })),
+                ));
+            }
+        } else if !key_pinned {
+            verdict.anchor = ClaimReport::new(
+                ClaimStatus::Refused,
+                format!("anchor commit is signed by {fingerprint}, which is not a pinned git anchor key"),
+            );
+            return Ok(verdict.refuse(
+                "anchor_key_mismatch",
+                format!(
+                    "anchor commit {} is signed by {fingerprint}, not by a pinned git anchor key",
+                    anchor.commit
+                ),
+                Some(json!({ "file": ANCHOR_COMMIT_FILE, "signer_key": fingerprint })),
+            ));
+        } else {
+            let mut basis = format!(
+                "commit {} on ref {:?} (recorded by the exporter, not checked offline) is signed by pinned git \
+                 anchor key {fingerprint} and names this checkpoint's digest; anchored_at {} is the time the anchor \
+                 signer asserted in the committer line, not independent evidence that the bundle existed before \
+                 it (that needs the commit to have been published where third parties observed it)",
+                anchor.commit, anchor.ref_name, checked.anchored_at
+            );
+            if same_key_as_checkpoint == Some(true) {
+                basis.push_str(
+                    "; the git anchor key is the checkpoint signing key, so the anchor adds nothing beyond \
+                     authorship",
+                );
+            }
+            verdict.anchor = ClaimReport::new(ClaimStatus::Verified, basis);
+        }
+    }
+
     // Parse remaining hashed files.
     let events = match parse_jsonl_strict::<BundleLedgerEvent>(&file_bytes["ledger/events.jsonl"]) {
         Ok(e) => e,
@@ -1097,7 +1252,8 @@ pub fn verify_bundle_dir_with_limits(
         }
     }
     for (rel, bytes) in &file_bytes {
-        if rel == "ledger/events.jsonl" || rel == "withheld.json" {
+        // anchor/commit is a raw git object, scanned as text in check 3b.
+        if rel == "ledger/events.jsonl" || rel == "withheld.json" || rel == ANCHOR_COMMIT_FILE {
             continue;
         }
         let values: Vec<Value> = if rel.ends_with(".jsonl") {
