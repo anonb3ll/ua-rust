@@ -65,9 +65,12 @@ saying what and why.
 
 `scripts/cloud-ci.sh` runs the `check` and `vocab` jobs of
 `.github/workflows/ci.yml` for one exact commit on Google Cloud Build and posts
-the results as GitHub commit statuses. GitHub Actions stays the primary CI
-(its minutes are free for this public repository and it runs the macOS
-dispatch job); Cloud Build is an additional runner for a pinned head.
+the results as GitHub commit statuses. GitHub Actions is the CI: its minutes
+are free for this public repository, it runs the macOS dispatch job, and its
+`vocab`, `check` and `dispatch-macos` runs are what the merge gate requires.
+Cloud Build costs $0.0156 a minute for the same work, so it is **not** run for
+a normal landing - it is the fallback for when Actions is unavailable, about
+$0.25 a run.
 
 ```sh
 UA_CI_GCP_PROJECT=<project-id> UA_CI_SERVICE_ACCOUNT=ua-rust-ci@<project-id>.iam.gserviceaccount.com \
