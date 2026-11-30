@@ -1,0 +1,13 @@
+tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904
+author Evidence Anchor <anchor@example.invalid> 1764504000 +0000
+committer Evidence Anchor <anchor@example.invalid> 1764504000 +0000
+gpgsig -----BEGIN SSH SIGNATURE-----
+ U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgDXVQdU4IAKXSN+71gmA1dmubPl
+ oVhoqUCrKJlYeI47AAAAADZ2l0AAAAAAAAAAZzaGE1MTIAAABTAAAAC3NzaC1lZDI1NTE5
+ AAAAQL3QIilmZ7wJnONwyf1ikx4FXIN6NmCITdzm+89d76vAj69eI6fFsnsL1+IPvyZlQB
+ sQbiSh9s+fEaA/hwBbQQs=
+ -----END SSH SIGNATURE-----
+
+Evidence anchor
+
+UA-Evidence-Checkpoint: 2dead1d595d111e2da0f0391d7e8cbbbfbd1d1a7e805df0ed1423b8aee19f99a
