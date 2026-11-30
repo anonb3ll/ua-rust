@@ -16,6 +16,11 @@ label_predicate ua-cli/src/main.rs 1
 label_predicate ua-cli/src/ops/init.rs 1
 label_predicate ua-deliverables/src/files.rs 1
 label_predicate ua-deliverables/src/lib.rs 2
+# Exception (#2848, PR #193): the importer's pre-copy name check compares
+# a source agent label / node name with the target's in any letter case, one
+# literal probe per table. Names are the data it imports; there is no id to
+# key on in a Python source. Flagged to the ratchet owner for sign-off.
+label_predicate ua-import/src/lib.rs 2
 label_predicate ua-memory/src/note.rs 1
 label_predicate ua-server/src/compat_api.rs 1
 label_predicate ua-server/src/login.rs 2

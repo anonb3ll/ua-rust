@@ -856,7 +856,8 @@ fn a_catch_up_after_the_target_wrote_its_own_events_is_refused_up_front() {
 
 /// Slice I4: agent labels and node names are case-insensitive within an
 /// organization, so a source that spells one name two ways cannot be
-/// imported. The refusal says why.
+/// imported. The refusal says why, names both source rows, and comes before
+/// any write (#2848).
 #[test]
 fn a_source_case_variant_is_refused_with_its_cause() {
     for (table, sql) in [
@@ -878,12 +879,16 @@ fn a_source_case_variant_is_refused_with_its_cause() {
         let f = fixture();
         Connection::open(&f.path).unwrap().execute(&sql, []).unwrap();
         let db = target();
+        let before = counts(&db);
         let err = ua_import::import(&db, &f.path, &opts()).unwrap_err();
         let msg = format!("{err:#}");
         assert!(msg.contains("differs from it only in letter case") && msg.contains(table), "{table}: {msg}");
         assert!(msg.contains("ua org identity-preflight") && msg.contains("not the cause"), "{table}: {msg}");
-        // Both rows are named: the one being stored and the earlier source row.
-        assert!(msg.contains("source rowid 3") && msg.contains("holds source rowid 1,"), "{table}: {msg}");
+        // Both rows are named, and the refusal comes before any write (#2848).
+        assert!(msg.contains("source rowid 3") && msg.contains("holds source rowid 1 ("), "{table}: {msg}");
+        assert_eq!(err.downcast_ref::<ua_core::UaError>().and_then(|e| e.reason_code()), Some("name_taken"));
+        assert!(msg.contains("nothing was written"), "{table}: {msg}");
+        assert_eq!(counts(&db), before, "{table}: nothing was written");
         // The command it points to lists the pair on the Python source.
         let report = ua_store::identity::identity_preflight_at(
             &f.path,
