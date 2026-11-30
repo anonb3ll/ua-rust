@@ -982,8 +982,92 @@ fn check_goal_links_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64
     Ok(())
 }
 
+/// The org-local name of a principal table (slice I4): agent labels and node
+/// names are unique within an organization ignoring letter case (SQLite's
+/// `NOCASE`, which folds ASCII only). The target probe is literal SQL per
+/// table, never a `format!`ed column, so the label-key ratchet
+/// (`ua-store/tests/label_key_guard.rs`) counts it: the importer must compare
+/// names, because names are the data it imports.
+struct PrincipalName {
+    /// The name column, in the source and the target.
+    col: &'static str,
+    /// The default organization's target row holding the name in any case.
+    target_variant: &'static str,
+}
+
+fn principal_name(kind: Kind) -> Option<PrincipalName> {
+    match kind {
+        Kind::Agents => Some(PrincipalName {
+            col: "label",
+            target_variant: "SELECT rowid, label FROM agents \
+                             WHERE org_id = ?1 AND label = ?2 COLLATE NOCASE ORDER BY rowid LIMIT 1",
+        }),
+        Kind::Nodes => Some(PrincipalName {
+            col: "node",
+            target_variant: "SELECT rowid, node FROM nodes \
+                             WHERE org_id = ?1 AND node = ?2 COLLATE NOCASE ORDER BY rowid LIMIT 1",
+        }),
+        _ => None,
+    }
+}
+
+/// An agent or node name the import cannot store (slice I4), and which side
+/// holds the clash.
+enum NameClash {
+    /// The target's default organization holds the name in some letter case.
+    /// `copied_from` is the source row it was imported from, when this
+    /// importer copied it (then the source holds both spellings).
+    Target { s_rowid: i64, s_name: String, t_rowid: i64, t_name: SqlValue, copied_from: Option<i64> },
+    /// Two source rows, neither in the target yet, spell one name two ways.
+    Source { s_rowid: i64, s_name: String, e_rowid: i64, e_name: String },
+}
+
+impl NameClash {
+    fn message(&self, table: &str) -> String {
+        const FIX_SOURCE: &str = "Run `ua org identity-preflight --db <source> --names` to list the case-variant \
+                                  pairs, rename or remove one row of each pair in the source hub, then import into \
+                                  a fresh database (nothing was written)";
+        match self {
+            Self::Target { s_rowid, s_name, t_rowid, t_name, copied_from } => {
+                let shown = as_text(Some(t_name)).map_or_else(|| format!("{t_name:?}"), |t| format!("{t:?}"));
+                let how = if as_text(Some(t_name)) == Some(s_name.as_str()) {
+                    "the same name"
+                } else {
+                    "a name that differs from it only in letter case"
+                };
+                match copied_from {
+                    Some(e_rowid) => format!(
+                        "{table} row with source rowid {s_rowid} ({s_name:?}) cannot be imported: target rowid \
+                         {t_rowid} holds {shown}, which this importer copied from source rowid {e_rowid}, so the \
+                         source holds both spellings and names are case-insensitive within an organization (the \
+                         target is not the cause). {FIX_SOURCE}"
+                    ),
+                    None => format!(
+                        "{table} row with source rowid {s_rowid} ({s_name:?}) cannot be imported: the target \
+                         already holds {table} rowid {t_rowid} named {shown}, {how}, in the default organization, \
+                         and names are case-insensitive within an organization (the target holds the clash, not \
+                         the source). Import into a fresh database, or rename or remove target rowid {t_rowid} \
+                         first (nothing was written)"
+                    ),
+                }
+            }
+            Self::Source { s_rowid, s_name, e_rowid, e_name } => format!(
+                "{table} row with source rowid {s_rowid} ({s_name:?}) cannot be imported: the source holds source \
+                 rowid {e_rowid} ({e_name:?}), whose name differs from it only in letter case, and names are \
+                 case-insensitive within an organization (the target is not the cause). {FIX_SOURCE}"
+            ),
+        }
+    }
+}
+
 /// Refuse when a source row still to be copied has the key of a row already in
 /// the target. Rows at or below the resume key are this importer's own.
+///
+/// For agents and nodes the name is a key too, in any letter case (slice I4):
+/// a clash with the target, or two spellings within the source, is refused
+/// here, before anything is written, naming the side that holds it. Those
+/// tables are scanned from the start so that a clash with a row this importer
+/// already copied (a catch-up) is attributed to the source.
 fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> anyhow::Result<()> {
     let plan = plan_table(src, db, map)?;
     // Target primary key columns, and the source column that feeds each.
@@ -1003,6 +1087,11 @@ fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> an
     if let Some(r) = map.rowid_to {
         keys.push(vec![r.to_string()]);
     }
+    let name = principal_name(map.kind);
+    let name_idx = name.as_ref().map(|n| {
+        keys.push(vec!["org_id".to_string(), n.col.to_string()]);
+        keys.len() - 1
+    });
     // Hub-wide on purpose: the one-active-hold index is keyed by the
     // hub-global root task id across every organization, so a clash in any
     // organization would fail the copy.
@@ -1018,7 +1107,11 @@ fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> an
     );
     let probes: Vec<String> = keys
         .iter()
-        .map(|key| {
+        .enumerate()
+        .map(|(i, key)| {
+            if let (Some(n), true) = (&name, Some(i) == name_idx) {
+                return n.target_variant.to_string();
+            }
             let cond = key
                 .iter()
                 .enumerate()
@@ -1029,9 +1122,15 @@ fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> an
         })
         .collect();
     let mut stmt = src.prepare(&sel)?;
-    let mut rows = stmt.query([last])?;
+    let mut rows = stmt.query([if name.is_some() { 0 } else { last }])?;
     let mut clash: Option<(String, Vec<SqlValue>)> = None;
     let mut active_hold_clash: Option<SqlValue> = None;
+    // Names of source rows this importer already copied (at or below the
+    // resume key), exactly as written, and every source name seen so far,
+    // folded as `NOCASE` folds: `(rowid, name)`.
+    let mut copied_names: BTreeMap<String, i64> = BTreeMap::new();
+    let mut seen_names: BTreeMap<String, (i64, String)> = BTreeMap::new();
+    let mut name_clash: Option<NameClash> = None;
     db.read(|c| {
         let mut prepared = probes.iter().map(|p| c.prepare(p)).collect::<Result<Vec<_>, _>>()?;
         let mut active_hold_probe = active_hold_probe_sql.map(|p| c.prepare(p)).transpose()?;
@@ -1041,7 +1140,17 @@ fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> an
             if filter(map.kind, &plan.cols, &vals).is_some() {
                 continue;
             }
-            for (key, probe) in keys.iter().zip(prepared.iter_mut()) {
+            // A name that is not text is not compared here; the unique
+            // index still refuses it at insert.
+            let row_name = name.as_ref().and_then(|n| as_text(col_value(&plan.cols, &vals, n.col)));
+            if rowid <= last {
+                if let Some(n) = row_name {
+                    copied_names.insert(n.to_string(), rowid);
+                    seen_names.insert(n.to_ascii_lowercase(), (rowid, n.to_string()));
+                }
+                continue;
+            }
+            for (i, (key, probe)) in keys.iter().zip(prepared.iter_mut()).enumerate() {
                 let kv: Vec<SqlValue> = if map.rowid_to == Some(key[0].as_str()) {
                     vec![SqlValue::Integer(rowid)]
                 } else {
@@ -1066,10 +1175,44 @@ fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> an
                 if kv.contains(&SqlValue::Null) {
                     continue;
                 }
-                if probe.exists(params_from_iter(kv.iter()))? {
-                    clash = Some((key.join(", "), kv));
+                // The first column is the target rowid for the name probe; a
+                // key probe selects a constant.
+                let hit = probe
+                    .query_row(params_from_iter(kv.iter()), |r| {
+                        Ok((r.get::<_, SqlValue>(0)?, r.get::<_, SqlValue>(1).ok()))
+                    })
+                    .optional()?;
+                if let Some((t_rowid, t_name)) = hit {
+                    if Some(i) == name_idx
+                        && let (Some(n), SqlValue::Integer(t_rowid)) = (row_name, t_rowid)
+                    {
+                        let t_name = t_name.unwrap_or(SqlValue::Null);
+                        let copied_from = as_text(Some(&t_name)).and_then(|t| copied_names.get(t)).copied();
+                        name_clash = Some(NameClash::Target {
+                            s_rowid: rowid,
+                            s_name: n.to_string(),
+                            t_rowid,
+                            t_name,
+                            copied_from,
+                        });
+                    } else {
+                        clash = Some((key.join(", "), kv));
+                    }
                     break 'rows;
                 }
+            }
+            if let Some(n) = row_name {
+                let folded = n.to_ascii_lowercase();
+                if let Some((e_rowid, e_name)) = seen_names.get(&folded) {
+                    name_clash = Some(NameClash::Source {
+                        s_rowid: rowid,
+                        s_name: n.to_string(),
+                        e_rowid: *e_rowid,
+                        e_name: e_name.clone(),
+                    });
+                    break 'rows;
+                }
+                seen_names.insert(folded, (rowid, n.to_string()));
             }
             if let Some(probe) = active_hold_probe.as_mut() {
                 let eff_status = as_text(col_value(&plan.cols, &vals, "status"));
@@ -1091,6 +1234,10 @@ fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> an
              hold rows with imported keys. Import into a fresh database (nothing was written)",
             map.target
         );
+    }
+    if let Some(nc) = name_clash {
+        // The same code as the copy's own refusal of an org-local name clash.
+        return Err(UaError::conflict_code("name_taken", nc.message(map.target)).into());
     }
     if let Some(root) = active_hold_clash {
         bail!(

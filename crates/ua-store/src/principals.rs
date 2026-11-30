@@ -677,6 +677,28 @@ mod tests {
                 .execute(&format!("UPDATE OR REPLACE {table} SET {col} = ?1 WHERE {name} = 'legacy-1'"), [&a])
                 .unwrap_err();
             assert!(e.to_string().contains("never given to another row"), "{table}: {e}");
+            // 2b. A REPLACE that moves an id another row holds with no
+            // interval yet (I6 fills a legacy id before it opens the row's
+            // interval): only the "another row holds it" arm can refuse it.
+            insert("legacy-2", None).unwrap();
+            let c = mint_agent_id().to_string();
+            conn.execute(&format!("UPDATE {table} SET {col} = ?1 WHERE {name} = 'legacy-2'"), [&c]).unwrap();
+            let c_intervals: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM principal_names WHERE kind = ?1 AND id = ?2",
+                    (kind, &c),
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(c_intervals, 0, "{table}: the fill opens no interval");
+            let e = conn
+                .execute(&format!("UPDATE OR REPLACE {table} SET {col} = ?1 WHERE {name} = 'legacy-1'"), [&c])
+                .unwrap_err();
+            assert!(e.to_string().contains("never given to another row"), "{table}: {e}");
+            let kept: Option<String> = conn
+                .query_row(&format!("SELECT {col} FROM {table} WHERE {name} = 'legacy-2'"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(kept.as_deref(), Some(c.as_str()), "{table}: the holder keeps its row and id");
             // 3. A spent id reissued by filling a NULL (the backfill's shape).
             conn.execute(&format!("DELETE FROM {table} WHERE {name} = 'ra-1'"), []).unwrap();
             let e = conn
