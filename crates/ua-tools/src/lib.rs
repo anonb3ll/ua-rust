@@ -294,6 +294,12 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(ua_memory::IDENTITY_PART.into());
     parts.push(ua_deliverables::IDENTITY_PART.into());
     parts.push(ua_store::principal_refs::ORGS_PART.into());
+    // Reference ids of the messaging family (slice I5c): a message's
+    // recipient (label-resolved: the caller chose it) and, as writer-passed
+    // `(kind, id)` pairs, everyone who acts: senders, relay requesters,
+    // notification and Zulip agents, cursor owners and vault ingest marks.
+    // `zulip_fetch_cursors` and `vault_ingest_ledger` gain `org_id` here.
+    parts.push(ua_store::principal_refs::MESSAGING_PART.into());
     parts
 }
 

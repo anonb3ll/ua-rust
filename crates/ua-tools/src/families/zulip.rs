@@ -1002,8 +1002,8 @@ async fn zulip_fetch_messages(ctx: ToolCtx, a: FetchArgs) -> UaResult<Value> {
     // destination, as for a send: another organization reads nothing from
     // them and keeps no cursor. Refused before any read, request or write,
     // so `zulip_fetch_cursors` (keyed by agent label, channel and topic)
-    // only ever holds the default organization's cursors and needs no
-    // `org_id`.
+    // only ever holds the default organization's cursors; its `org_id`
+    // (slice I5c) says so on every row.
     let org = ctx.caller.org_id.clone();
     ctx.hub.db().read_async(move |c| require_org(c, &org)).await?;
     require_destination(&ctx.caller.org_id)?;
@@ -1085,18 +1085,21 @@ async fn zulip_fetch_messages(ctx: ToolCtx, a: FetchArgs) -> UaResult<Value> {
     let candidate = max_id.or(after);
     let by = agent.clone();
     let (logical_owned, topic_owned, label_owned) = (logical.clone(), topic.clone(), anchor_label.clone());
+    // Always the default organization's (refused above for any other), named
+    // because the table carries `org_id` since slice I5c.
+    let cursor_org = ctx.caller.org_id.clone();
     let cursor = ctx
         .hub
         .db()
         .write_async(move |tx| {
             if let Some(next) = candidate {
                 tx.execute(
-                    "INSERT INTO zulip_fetch_cursors (agent_label, channel, topic, next_anchor, updated_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5) \
+                    "INSERT INTO zulip_fetch_cursors (agent_label, channel, topic, next_anchor, updated_at, org_id) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
                      ON CONFLICT(agent_label, channel, topic) DO UPDATE SET \
                        next_anchor = excluded.next_anchor, updated_at = excluded.updated_at \
                      WHERE excluded.next_anchor > zulip_fetch_cursors.next_anchor",
-                    params![by, logical_owned, topic_key, next, ua_core::time::now()],
+                    params![by, logical_owned, topic_key, next, ua_core::time::now(), cursor_org],
                 )?;
             }
             let cursor = load_cursor(tx, &by, &logical_owned, &topic_key)?;

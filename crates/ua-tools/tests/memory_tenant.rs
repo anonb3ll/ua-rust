@@ -832,3 +832,42 @@ fn the_memory_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
 fn new_memory_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
     reference_ids::dual_write(REFERENCE_TABLES);
 }
+
+/// Review S1 of I5b, pinned through the tools: a note's author id is
+/// writer-passed, so it stays `NULL` whatever the author label is. An
+/// anonymous caller claiming an agent's label, a person who has an `agents`
+/// row (from a heartbeat) and a verified agent all leave it `NULL`. A
+/// label-resolved `memory.author` would fill the first two from a claimed
+/// label and a person's agent row, and fail here.
+#[tokio::test]
+async fn a_notes_author_id_is_never_resolved_from_its_label() {
+    assert_eq!(ua_memory::IDENTITY_REFS, ["memory.author>author_id@agent:passed"]);
+    let h = H::new();
+    let (a, person) = (agent(DEFAULT_ORG), human(DEFAULT_ORG));
+    h.ok(&a, "agent_heartbeat", json!({})).await;
+    h.ok(&person, "agent_heartbeat", json!({})).await;
+    for label in [&a.label, &person.label] {
+        assert_eq!(
+            h.count(&format!("SELECT COUNT(*) FROM agents WHERE label = '{label}' AND agent_id IS NOT NULL")),
+            1,
+            "{label} has an agents row with an id"
+        );
+    }
+    let anonymous = Caller::local("local", Transport::Stdio);
+    let notes = [
+        (h.save(&anonymous, json!({ "content": "claimed note", "author": a.label })).await, &a.label),
+        (h.save(&person, json!({ "content": "a person's note" })).await, &person.label),
+        (h.save(&a, json!({ "content": "an agent's note" })).await, &a.label),
+    ];
+    for (id, author) in notes {
+        assert_eq!(
+            h.count(&format!("SELECT COUNT(*) FROM memory WHERE id = '{id}' AND author = '{author}'")),
+            1
+        );
+        assert_eq!(
+            h.count(&format!("SELECT COUNT(*) FROM memory WHERE id = '{id}' AND author_id IS NOT NULL")),
+            0,
+            "{id} by {author}"
+        );
+    }
+}

@@ -12,6 +12,13 @@
 //! Zulip is the default organization's destination), so organization B's
 //! Zulip sends are seeded by SQL.
 
+#[path = "common/legacy_identity.rs"]
+mod legacy_identity;
+#[path = "common/old_store.rs"]
+mod old_store;
+#[path = "common/reference_ids.rs"]
+mod reference_ids;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -31,7 +38,8 @@ const PARTS: [&str; 3] =
 const TABLES: [&str; 3] = ["notify_outbox", "pending_notifications", "zulip_sends"];
 
 fn old_parts() -> Vec<ua_store::Part> {
-    ua_tools::schema_parts().into_iter().filter(|p| !PARTS.contains(&p.name)).collect()
+    // The identity parts follow every family part (`common/old_store.rs`).
+    old_store::without(|name| PARTS.contains(&name))
 }
 
 fn add_org(hub: &Hub, id: &str) {
@@ -268,15 +276,20 @@ fn sha256(text: &str) -> String {
     hex::encode(sha2::Sha256::digest(text.as_bytes()))
 }
 
+/// The organization objects on `table`, less the reference-id ones
+/// `identity.v1.tools.messaging` adds (slice I5c, checked by its own tests
+/// below).
 fn names(c: &rusqlite::Connection, kind: &str, table: &str) -> Vec<String> {
-    c.prepare(
-        "SELECT name FROM sqlite_master WHERE type = ?1 AND tbl_name = ?2 AND sql IS NOT NULL ORDER BY name",
-    )
-    .unwrap()
-    .query_map([kind, table], |r| r.get(0))
-    .unwrap()
-    .collect::<Result<_, _>>()
-    .unwrap()
+    let all: Vec<String> = c
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = ?1 AND tbl_name = ?2 AND sql IS NOT NULL ORDER BY name",
+        )
+        .unwrap()
+        .query_map([kind, table], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    all.into_iter().filter(|n| !n.contains("agent_id") && !n.contains("agent_kind")).collect()
 }
 
 // --- schema ------------------------------------------------------------------------------------
@@ -643,4 +656,27 @@ async fn zulip_resolve_send_is_isolated_in_both_directions() {
     }
     let e = h.call(&human(UNKNOWN), "zulip_resolve_send", resolve(a_send)).await.unwrap_err();
     assert!(e.to_string().contains("unknown organization"), "{e}");
+}
+
+// --- reference ids (slice I5c) ------------------------------------------------------------------
+
+/// The tables of this family that carry an I5c reference id: the agents notifications are attributed to and Zulip sends and fetch cursors are made as.
+const REFERENCE_TABLES: &[&str] =
+    &["notify_outbox", "pending_notifications", "zulip_sends", "zulip_fetch_cursors"];
+
+/// The legacy fixture through I4, I5a and I5b takes I5c: the columns,
+/// indexes and triggers exist, every legacy row keeps a `NULL` id, and a
+/// table given `org_id` keeps every row, all in the default organization.
+#[test]
+fn the_notification_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
+    reference_ids::upgrade(REFERENCE_TABLES);
+}
+
+/// Rows written afterwards: a recipient names its agent's id in both
+/// organizations, a writer-passed actor pair is never filled and is refused
+/// when it disagrees with its label or the label moves without it, and every
+/// refusal names nothing of another organization.
+#[test]
+fn new_notification_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
+    reference_ids::dual_write(REFERENCE_TABLES);
 }

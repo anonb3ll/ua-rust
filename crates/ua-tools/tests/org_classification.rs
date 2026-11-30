@@ -130,6 +130,11 @@ const TENANT: &[&str] = &[
     "pending_notifications",
     "relay_messages",
     "zulip_sends",
+    // Hub tables until slice I5c (`identity.v1.tools.messaging`): every Zulip
+    // and vault tool is the default organization's, so each row is, and the
+    // part gives both `org_id` and the tenant triggers.
+    "zulip_fetch_cursors",
+    "vault_ingest_ledger",
     // skills and config
     "skill_versions",
     "skill_assignments",
@@ -237,8 +242,6 @@ const HUB: &[&str] = &[
     "github_poll_state",
     "slack_seen_signatures",
     "slack_seen_deliveries",
-    "zulip_fetch_cursors",
-    "vault_ingest_ledger",
     "import_runs",
     "schema_parts",
     // The audit record of applied procedure parts (not in the design's list,
@@ -954,6 +957,7 @@ fn reference_args() -> Vec<&'static str> {
         .chain(ua_memory::IDENTITY_REFS)
         .chain(ua_deliverables::IDENTITY_REFS)
         .chain(ua_store::principal_refs::ORGS_REFS)
+        .chain(ua_store::principal_refs::MESSAGING_REFS)
         .copied()
         .collect()
 }

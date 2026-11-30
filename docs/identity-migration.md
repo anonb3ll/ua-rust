@@ -787,7 +787,12 @@ The columns, where the list above and the schema differ:
   only `UPDATE` on `orgs` in the tree, `allow_remote_embedder`, is
   unaffected. An `INSERT OR IGNORE` of an organization that exists is now
   refused rather than ignored; no writer in the tree does that after
-  `organization.registry.v1`'s seed.
+  `organization.registry.v1`'s seed. One known edge: in a `BEFORE INSERT`
+  trigger SQLite gives `NEW.rowid` as -1 when the insert leaves the rowid to
+  SQLite, so `orgs_replace_refused`'s rowid comparison would refuse every
+  later insert if an organization row were ever written with an explicit
+  rowid of -1. Nothing writes one; changing the released trigger needs its
+  own part, which is left until a writer could.
 
 **Writer-passed pairs (open question 14, as ruled).** An approval's
 `requested_by` and `resolved_by` are `(kind, id)` pairs
@@ -810,16 +815,17 @@ there is no fill or follow trigger, and the ids stay `NULL`. A writer that
 later passes the credential's kind and id is checked against the label, and
 because no follow trigger moves a passed id, the check also watches the
 label: relabelling a row whose id is set is refused unless the id moves
-with it.
+with it. For the release pairs, because no fill runs and the pairs are
+added by `ALTER TABLE`, `deliverable_releases_fixed` (which refuses every
+update to a pending release) is unchanged; a test compares its text across
+the upgrade.
 
 Two more references are writer-passed for the same ruling (review S1):
 `memory.author_id` and `delegations.from_agent_id`. Their writers take the
 caller's *claimed* label for an anonymous caller, and a person who
 heartbeats has an `agents` row, so resolving the label would take an id
 from a request argument or record a person's note or delegation against an
-agent. They stay `NULL` until a writer passes the credential's id. Because no fill runs and the pairs are added by
-`ALTER TABLE`, `deliverable_releases_fixed` (which refuses every update to a
-pending release) is unchanged; a test compares its text across the upgrade.
+agent. They stay `NULL` until a writer passes the credential's id.
 
 *Condition D1 (for I7a and I7c).* The verified kind is built in I7a as
 `Caller.principal_kind`, beside `principal_id`, and set only where a
@@ -833,7 +839,12 @@ release's approver) that is the kind and id of the credential that
 **resolved** it, not the requester's. Until I7a lands, I7c's by-id
 "requester never approves" check reports **not recorded** for a `NULL`
 pair and never passes it: a `NULL` pair read as "not the same principal" is
-the one way this design could approve itself.
+the one way this design could approve itself. A set pair is not sticky
+either: the agreement check accepts `(NULL, NULL)`, so a raw `UPDATE` can
+clear an approval's pair, and can clear a release's pair in the same
+statement that advances the pending release to completed or cancelled (the
+one update `deliverable_releases_fixed` lets through). I7c therefore reads a
+`NULL` pair as **not recorded** whenever it meets one, not only before I7a.
 
 *Condition D3 (for I7).* The other I5b references stay label-resolved as
 I5a's are, and like `session_profiles`, a person who heartbeats resolves to
@@ -843,7 +854,8 @@ routing decision may read** `tasks.claimed_by_id`, the three `owner_id`s or
 and `delegations.from_agent_id` are writer-passed and `NULL`). A slice that
 needs one of them as an authority input converts those columns to
 writer-passed first. If I7 reads delegation authority by id, that slice
-converts `delegations.to_agent_id` too.
+converts `delegations.to_agent_id` too. I5c adds one label-resolved id under
+the same condition: `message_index.recipient_id` (see *As built for I5c*).
 
 **Reads stay the same width.** The new ids are left out of every
 whole-row reply: `task_row`, the `task`, `delegation` and `plan` reads of
@@ -877,6 +889,50 @@ invariant where the literal is written), `org_agent` (the immutable `id`,
 one test per REPLACE and rowid shape), writer-passed references (never
 filled; a relabel without the id refused) and the query plan. `approvals_tenant.rs` also checks that
 `deliverable_releases_fixed` is unchanged by the release pairs.
+
+*As built for I5c.* One part, `identity.v1.tools.messaging` (`ua-store`),
+registered after I5b's parts and built by `ref_part` with every rule of
+I5a and I5b: label agreement, the organization column watched, a
+writer-passed id watching its label, an immutable `org_id` required and
+`WITHOUT ROWID` refused.
+
+- `zulip_fetch_cursors` and `vault_ingest_ledger` had no `org_id` and were
+  hub tables. Every Zulip and vault tool is refused outside the default
+  organization, so each row is the default organization's; the part gives
+  both `org_id NOT NULL DEFAULT 'default'` and the generated
+  `_org_exists` / `_org_immutable` triggers through the `org:` argument, as
+  I5a did for `oauth_grants`, and their writers name the organization
+  (the keyed-tenant insert guard). `org_classification.rs` moves them from
+  the hub class to the tenant class. `zulip_fetch_cursors` keeps its
+  `(agent_label, channel, topic)` key until I8c rebuilds it.
+- `message_index.recipient_id` is label-resolved: the recipient is the
+  destination the caller chose, and the agreement check holds the id to the
+  address written. Condition D3 applies: no authorization or routing
+  decision may read it until a verified kind exists.
+- Every other column records who acted, and filling it from a
+  caller-supplied label would forge the actor (open question 14, as ruled on
+  #195). Each is a **writer-passed `(kind, id)` pair**, `NULL` until I7a's
+  `Caller.principal_kind` reaches its writer: `message_index.sender_kind` /
+  `sender_id`, `relay_messages.requested_by_kind` / `requested_by_id`, and
+  `agent_kind` / `agent_id` on `notify_outbox` and `pending_notifications`
+  (the label a notification is attributed to), `zulip_sends` and
+  `zulip_fetch_cursors` (the agent a send or fetch is made as) and
+  `vault_ingest_ledger` (the agent an ingest mark is attributed to). Pairs,
+  not plain agent ids, for the reason of D2: a person can act through each
+  of them.
+- `relay_messages.target` (§1.2) is a GitHub issue (`owner/repo#123`), not a
+  principal, so it has no id.
+
+Readers are unchanged: every reader of these tables names its columns.
+Tests: an upgrade test and a dual-write test in `messaging_tenant.rs`
+(messages, relay drafts, the vault ledger) and `notify_tenant.rs`
+(notifications, Zulip sends and cursors) through
+`tests/common/reference_ids.rs`, whose upgrade check also accepts a table
+gaining `org_id` with every row in the default organization;
+`org_classification.rs` (the two tables as tenant, the insert guard on
+their writers, and every reference id's check triggers); `org_rehearsal.rs`
+(the fence for I4-only, I5a and I5b builds); and the `ua-store` unit tests
+parse the part's arguments.
 
 **I6. [schema] Backfill.** Standalone procedure `identity.v1.backfill`: mints
 an id for every principal row without one; opens a `principal_names` interval
@@ -917,6 +973,10 @@ the schema is unchanged and dual-write continues.
   `identity_two_org.rs`.
 - **I7c. Work.** Claims, node queue and dispatch, delegation targets
   (`delegation.rs:559`), approvals (requester never approves, by id).
+  `delegations.to_agent_id` stays label-resolved: a destination is chosen by
+  the caller, and the agreement check holds the id to the label written. If
+  delegation acceptance is ever authorized by id, this slice revisits it
+  (D3).
   Tests: `tasks_tenant.rs`, `nodes_tenant.rs`, `delegation_tenant.rs`,
   `approvals_tenant.rs`.
 - **I7d. Messaging, Zulip, registry.** Tests: `messaging_tenant.rs`,
