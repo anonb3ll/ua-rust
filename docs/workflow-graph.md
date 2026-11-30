@@ -159,16 +159,26 @@ already uses. `org_id` is the run's organization, never the caller's.
 Additive, no rebuild, no down-migration. **This part needs the single
 schema slot**; §8 sequences it so C3 is not blocked behind the identity chain.
 
-**What the table records that checkpoints cannot.** A checkpoint exists only
-for a step that ran, and `workflow_runs` stores the definition's *digest*, not
-the definition. From checkpoints alone, a reader cannot tell "not reached"
-from "skipped" without the caller supplying the exact definition that matches
-the digest — and a run report, a doctor read or an audit should not have to.
-The skip row is the durable record that the decision was made, with its reason
-and the time it was made. The derivation from `(definition, checkpoints)` is a
-consistency check on those rows, not a replacement for them: C3c keeps the
-table, and its test asserts the derivation agrees with the stored rows instead
-of asserting the rows are unnecessary.
+**Why the table is still needed, given the run stores its definition.**
+`workflow_runs` does store `definition TEXT NOT NULL` (`engine.rs:574`), so
+"skipped" *can* be re-derived by walking the definition and the checkpoints.
+Three things nonetheless make the row the right record:
+
+1. **It records the decision, not a re-computation.** The row carries the
+   reason and the time the skip was decided. A checkpoint exists only for a
+   step that ran, so neither fact is stored anywhere else; re-derivation
+   reconstructs *that* a step was skipped, never when the executor concluded
+   it, and it makes the answer a function of the definition rather than a
+   record of what happened.
+2. **It keeps reads cheap and honest.** A report, a `doctor` read or an audit
+   that lists many runs would otherwise load and deserialise every run's
+   definition to answer "which steps did not run". One indexed table answers
+   it directly, and it stays answerable if a later change refuses to resume a
+   run whose definition no longer matches its digest.
+3. **The derivation stays the consistency check.** C3c's test asserts the
+   stored rows agree with `(definition, checkpoints)` rather than asserting
+   the rows are unnecessary, so a divergence between the two is a failure
+   instead of a silent second opinion.
 
 **`next_step` is derived, not stored.** In the report it is the lowest
 definition index among steps that are ready — every need `done`, no
