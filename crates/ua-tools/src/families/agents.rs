@@ -525,25 +525,67 @@ pub(crate) enum Touched {
     Blocked,
 }
 
-/// The refusal for an insert the org-local name key (`agents_org_label_nocase`
-/// / `nodes_org_node_nocase`, slice I4) refuses: the caller's own
-/// organization already holds the name in another letter case. Any other
-/// error passes through unchanged.
+/// The typed refusal for a principal write that a slice I4 key or trigger
+/// refused (`docs/identity-migration.md`, I4); any other error passes
+/// through unchanged. Used on every agent and node insert, rename and forget.
+///
+/// - `name_taken`: the org-local name key (`agents_org_label_nocase` /
+///   `nodes_org_node_nocase`): the caller's own organization already holds
+///   the name in another letter case.
+/// - `clock_skew`: closing the name's interval would stamp it before it
+///   opened (`principal_names_close_before_start`): the hub clock is behind
+///   the row's creation time.
+/// - `name_stranded`: the name has an open interval whose row is gone (a
+///   `REPLACE` in SQL removed it), so no principal can take it until that
+///   interval is closed.
 pub(crate) fn case_variant(e: rusqlite::Error, what: &str, name: &str) -> UaError {
-    let hit = matches!(&e, rusqlite::Error::SqliteFailure(f, Some(msg))
-        if f.code == rusqlite::ErrorCode::ConstraintViolation
-            && (msg.contains("agents.org_id, agents.label") || msg.contains("nodes.org_id, nodes.node")));
-    if hit { name_taken(what, name) } else { e.into() }
+    let msg = match &e {
+        rusqlite::Error::SqliteFailure(f, Some(msg))
+            if f.code == rusqlite::ErrorCode::ConstraintViolation =>
+        {
+            msg.clone()
+        }
+        _ => return e.into(),
+    };
+    if msg.contains("agents.org_id, agents.label") || msg.contains("nodes.org_id, nodes.node") {
+        name_taken(what, name, None)
+    } else if msg.starts_with("clock skew") {
+        UaError::conflict_code(
+            "clock_skew",
+            format!(
+                "{what} {name:?} cannot be forgotten or renamed now: its name interval opened at its creation \
+                 time, which is later than the hub clock (the clock was stepped back, or the row was imported \
+                 with a future time). Correct the hub clock, or wait until it passes that time, and retry. \
+                 Nothing was changed"
+            ),
+        )
+    } else if msg.starts_with("stranded") {
+        UaError::conflict_code(
+            "name_stranded",
+            format!(
+                "{what} {name:?} cannot be registered: its name has an open interval in principal_names whose \
+                 row is gone (a REPLACE in SQL removed it). On the hub host, close that interval (set its \
+                 `to_at` to the current time; principal_names allows exactly that change) and retry. Nothing \
+                 was changed"
+            ),
+        )
+    } else {
+        e.into()
+    }
 }
 
 /// `name_taken`: the caller's own organization holds `name` in another
-/// letter case.
-pub(crate) fn name_taken(what: &str, name: &str) -> UaError {
+/// letter case. `held` is that spelling when the caller knows it (it is the
+/// caller's own organization's, so naming it reveals nothing beyond it).
+pub(crate) fn name_taken(what: &str, name: &str, held: Option<&str>) -> UaError {
+    let held = held.map(|h| format!(" as {h:?}")).unwrap_or_default();
     UaError::conflict_code(
         "name_taken",
         format!(
-            "{what} {name:?} differs only in letter case from one this organization already holds; names \
-             compare case-insensitively. Nothing was changed"
+            "{what} {name:?} differs only in letter case from one this organization already holds{held}; names \
+             compare case-insensitively (docs/identity-migration.md, I4). Use the stored spelling (fix the \
+             configured label, token or node name that sends this one), or retire and forget the existing one \
+             first. Nothing was changed"
         ),
     )
 }
@@ -579,8 +621,8 @@ pub(crate) fn touch_agent(
         .query_map(params![org, label], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     let existed = spellings.iter().any(|h| h == label);
-    if !existed && !spellings.is_empty() {
-        return Err(name_taken("agent label", label));
+    if !existed && let Some(held) = spellings.first() {
+        return Err(name_taken("agent label", label, Some(held)));
     }
     let ts = ua_core::time::now();
     // A new row carries a fresh id, and the `agents_name_open` trigger opens

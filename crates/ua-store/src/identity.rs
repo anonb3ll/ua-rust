@@ -726,15 +726,21 @@ fn forget_reuse(conn: &Connection, with_names: bool) -> anyhow::Result<ForgetReu
     if !table_exists(conn, "event_log")? || !table_exists(conn, "agents")? {
         return Ok(out);
     }
-    let mut stmt = conn.prepare(
-        "SELECT seq, ulid, created_at, channel = 'agent.lifecycle', \
+    // Ledger order is `seq`; a store without it (a Python hub source, which
+    // `ua import python-hub` points here) is read in rowid order, and an
+    // event without a `ulid` is named by its rowid.
+    let log_cols = columns(conn, "event_log")?;
+    let order = if log_cols.contains("seq") { "seq" } else { "rowid" };
+    let id = if log_cols.contains("ulid") { "ulid" } else { "'rowid:' || rowid" };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {order}, CAST({id} AS TEXT), created_at, channel = 'agent.lifecycle', \
                 CASE WHEN channel = 'agent.lifecycle' THEN json_extract(payload, '$.agent') \
                      ELSE json_extract(payload, '$.label') END \
          FROM event_log \
          WHERE (channel = 'agent.lifecycle' AND json_extract(payload, '$.kind') = 'lifecycle.forgotten') \
             OR channel = 'agent.agent.registered' \
-         ORDER BY seq",
-    )?;
+         ORDER BY {order}"
+    ))?;
     // By folded label: (ulid, at, is_forget), in ledger (`seq`) order.
     let mut events: BTreeMap<String, Vec<(String, String, bool)>> = BTreeMap::new();
     let rows = stmt.query_map([], |r| {

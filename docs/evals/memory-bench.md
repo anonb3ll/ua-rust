@@ -10,9 +10,16 @@ change: `crates/ua-cli` belongs to another lane. Until that lands, run the
 
 ## Fixture corpus
 
-Checked in at `crates/ua-memory/bench/corpus.json`. Ten queries, lexical
-retrieval (`retrieval.mode` = `lexical_fallback`; the `embeddings` feature is
-off). Each query runs on a fresh copy of the corpus database.
+Checked in at `crates/ua-memory/bench/corpus.json`. Ten queries, each run on a
+fresh copy of the corpus database. A default build scores the lexical path
+(`retrieval.mode` = `lexical_fallback`; the `embeddings` feature is off) and
+holds the floor recorded in `bench/floor.json`.
+
+CI also runs the same fixture with the embedder on and holds the floor there
+too, plus exact-term recall 1.0 and `must_not_share` 0.0. That leg fails
+rather than passes when retrieval falls back to lexical, because the hybrid
+path can sit under the recorded floor while the default build stays green —
+which is what happened before the exact-term guard landed (#2835, #2836).
 
 A query lists three kinds of notes:
 

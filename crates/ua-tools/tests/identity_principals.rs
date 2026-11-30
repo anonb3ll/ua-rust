@@ -336,7 +336,7 @@ async fn forget_closes_the_name_and_a_reregistration_is_a_new_principal() {
     let e = h
         .sql(&format!(
             "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
-             VALUES ('default', 'reuse-old-id', 't', 't', '{old_agent}')"
+             VALUES ('default', 'reuse-old-id', '2026-01-01T00:00:00+00:00', 't', '{old_agent}')"
         ))
         .unwrap_err();
     assert!(e.contains("never reused"), "{e}");
@@ -368,6 +368,21 @@ async fn a_same_organization_case_variant_is_refused() {
     let h = H::new();
     h.ok(&agent("case-1", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
     let e = h.call(&agent("CASE-1", DEFAULT_ORG), "agent_heartbeat", json!({})).await.unwrap_err();
+    assert_eq!(reason(&e), "name_taken", "{e:?}");
+    // Actionable: it names the stored spelling (the caller's own
+    // organization's) and what to change.
+    assert!(e.to_string().contains("as \"case-1\"") && e.to_string().contains("stored spelling"), "{e}");
+    // A node case variant is refused the same way, by the org-local key.
+    h.ok(&agent("case-1", DEFAULT_ORG), "node_register", json!({ "node": "case-node", "facts": facts() }))
+        .await;
+    let e = h
+        .call(
+            &agent("case-1", DEFAULT_ORG),
+            "node_register",
+            json!({ "node": "CASE-NODE", "facts": facts() }),
+        )
+        .await
+        .unwrap_err();
     assert_eq!(reason(&e), "name_taken", "{e:?}");
     let n = h
         .hub
@@ -402,7 +417,7 @@ async fn replacing_a_principal_row_is_refused() {
             .to_string(),
     ] {
         let e = h.sql(&sql).unwrap_err();
-        assert!(e.contains("not supported") || e.contains("never rewritten"), "{sql}: {e}");
+        assert!(e.contains("stranded") || e.contains("not supported"), "{sql}: {e}");
     }
     assert_eq!(h.principal("agent", "held-1").unwrap().0.as_deref(), Some(id.as_str()), "untouched");
     assert!(h.intervals("agent", &id)[0].3.is_none(), "still open, still its row's");
@@ -422,7 +437,7 @@ async fn a_close_stamped_before_its_start_is_refused() {
     ))
     .unwrap();
     let e = h.sql("DELETE FROM agents WHERE label = 'future-1'").unwrap_err();
-    assert!(e.contains("never rewritten"), "{e}");
+    assert!(e.contains("clock skew"), "{e}");
     assert!(h.intervals("agent", id.as_str())[0].3.is_none());
 }
 
@@ -455,4 +470,69 @@ async fn the_generic_agent_read_does_not_widen() {
         ],
         "{got}"
     );
+}
+
+/// The timeline guards answer with a typed, actionable code (schema review
+/// S2): a forget whose close would stamp before the interval opened is
+/// `clock_skew`; a registration over a name whose open interval lost its
+/// row is `name_stranded`.
+#[tokio::test]
+async fn timeline_refusals_are_typed_and_say_what_to_do() {
+    let h = H::new();
+    // A row created "in the future" (the hub clock was stepped back).
+    let id = ua_store::principals::mint_agent_id();
+    h.sql(&format!(
+        "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+         VALUES ('default', 'skewed-1', '2100-01-01T00:00:00+00:00', 't', '{}')",
+        id.as_str()
+    ))
+    .unwrap();
+    h.manage("agent_retire", json!({ "agent": "skewed-1", "reason": "test" })).await;
+    let e = h
+        .call(
+            &agent(FLEET, DEFAULT_ORG),
+            "coordination_manage",
+            json!({ "action": "agent_forget", "params": { "agent": "skewed-1", "reason": "test" } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "clock_skew", "{e:?}");
+    assert!(e.to_string().contains("hub clock"), "{e}");
+    assert!(h.principal("agent", "skewed-1").is_some(), "nothing was changed");
+
+    // An open interval whose row is gone (only raw SQL can make one).
+    h.sql(
+        "INSERT INTO principal_names (org_id, kind, id, label, from_at) \
+         VALUES ('default', 'agent', '0190a5b2-0000-7000-8000-00000000dead', 'stranded-1', '2026-01-01T00:00:00+00:00')",
+    )
+    .unwrap();
+    let e = h.call(&agent("stranded-1", DEFAULT_ORG), "agent_heartbeat", json!({})).await.unwrap_err();
+    assert_eq!(reason(&e), "name_stranded", "{e:?}");
+    assert!(e.to_string().contains("to_at"), "{e}");
+    assert!(h.principal("agent", "stranded-1").is_none(), "nothing was written");
+}
+
+/// A name interval's start is a storage-form timestamp or NULL (schema review
+/// N1): an agent row carrying an id whose `created_at` is not
+/// one cannot open its interval, so the insert is refused; a well-formed one
+/// is accepted.
+#[tokio::test]
+async fn an_interval_start_must_be_a_storage_form_timestamp() {
+    let h = H::new();
+    let insert = |label: &str, created: &str| {
+        h.sql(&format!(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES ('default', '{label}', '{created}', 't', '{}')",
+            ua_store::principals::mint_agent_id().as_str()
+        ))
+    };
+    for bad in ["t0", "2026-01-01", "2026-01-01 00:00:00", "2026-01-01T00:00:00Z"] {
+        let e = insert("shape-bad", bad).unwrap_err();
+        assert!(e.contains("storage form"), "{bad}: {e}");
+    }
+    assert!(h.principal("agent", "shape-bad").is_none(), "nothing was written");
+    insert("shape-good", "2026-01-01T00:00:00+00:00").unwrap();
+    let (id, _) = h.principal("agent", "shape-good").unwrap();
+    let iv = h.intervals("agent", &id.unwrap());
+    assert_eq!(iv[0].2.as_deref(), Some("2026-01-01T00:00:00+00:00"));
 }

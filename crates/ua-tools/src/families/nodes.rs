@@ -1515,7 +1515,8 @@ fn forget(tx: &mut WriteTx<'_>, org: &str, name: &str, who: &str, reason: &str) 
     refuse_open_work(tx, org, name, "forgetting")?;
     super::node_queue::acceptance::void_tx(tx, org, name, "node_forgotten", true)?;
     super::harness_config::close_for_node(tx, org, name, "node_forgotten", who)?;
-    tx.execute("DELETE FROM nodes WHERE node = ?1 AND org_id = ?2", [name, org])?;
+    tx.execute("DELETE FROM nodes WHERE node = ?1 AND org_id = ?2", [name, org])
+        .map_err(|e| super::agents::case_variant(e, "node name", name))?;
     let now = ua_core::time::now();
     let event = super::node_queue::emit(
         tx,

@@ -39,7 +39,12 @@ from its commit history.
   while two rows of one organization spell one name in two letter cases,
   naming each pair by organization and rowid. A new agent or node gets its id
   at creation; existing rows keep `NULL` until the backfill (I6). Reads are
-  unchanged. A same-organization case variant is refused `name_taken`.
+  unchanged. A same-organization case variant is refused `name_taken`, so an
+  agent heartbeat or session start, or a node daemon registering under a name
+  cased differently from the stored one, now gets `name_taken` instead of a
+  silent second row; `ua import python-hub` refuses such a source the same way.
+  Raw-SQL rowid replaces, id moves and id reissues are refused, and the
+  timeline guards answer `clock_skew` and `name_stranded`.
   `ua org identity-preflight` now reports `classes` (separate counters and a
   reason per class), `blocking` and `allowed_remaining`, and a
   forget-and-reuse candidate must name its ledger forget event or it counts
