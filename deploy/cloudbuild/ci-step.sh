@@ -72,7 +72,7 @@ check)
         export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=/workspace/repo
         cd /workspace/repo
         verify_head
-        echo "check: documentation-only head; the workspace suite is not run"
+        echo "check: skipped, documentation-only head; the workspace suite is not run"
         exit 0
     fi
     if [ "$(id -u)" = "0" ]; then

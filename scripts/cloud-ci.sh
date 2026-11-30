@@ -151,26 +151,32 @@ build_url() { url="https://console.cloud.google.com/cloud-build/builds;region=$r
 
 # Whether the head under test changes only documentation.
 #
-# True only when EVERY changed path is under docs/ or ends in .md, and only
-# when the changed-file list could actually be read. An empty list, a failed
-# gh or git call, or a single path outside those two shapes is a code head and
+# True only when EVERY changed path is under docs/ or is a root-level *.md,
+# and only when the changed-file list could actually be read. An empty list, a
+# failed git call, or a single path outside those two shapes is a code head and
 # gets the full build. The classification never runs on a guess: a head is
 # downgraded only on positive evidence that no compiled file changed.
 #
-# The consequence of a wrong "docs-only" is real - the workspace suite would
-# not run - so the failure mode is deliberately "run everything".
+# The list comes from `git diff merge-base origin/main <sha> <sha>` for every
+# ref shape, never from the forge API: `gh pr view --json files` describes the
+# PR's CURRENT head, so a push between resolve and submit would classify one
+# commit and build another, and it is paged at 100 files. The merge base is
+# computed against the same $sha that is then built.
+#
+# `*.md` is not enough on its own: a crate README becomes a doctest through
+# `#[doc = include_str!("../README.md")]`, so a documentation-only head could
+# still fail the suite. While any tracked .rs includes a .md, no head is
+# documentation-only.
 docs_only_head() { # sha -> 0 only when every changed path is documentation
     local sha="$1" list base
-    list=""
-    if [[ "${ref:-}" =~ ^[0-9]+$ ]]; then
-        list="$(bounded gh pr view "$ref" -R "$repo" --json files -q '.files[].path' 2>/dev/null)" || return 1
-    else
-        base="$(git -C "$root" merge-base origin/main "$sha" 2>/dev/null)" || return 1
-        [ -n "$base" ] || return 1
-        list="$(git -C "$root" diff --name-only "$base" "$sha" 2>/dev/null)" || return 1
+    if git -C "$root" grep -qE 'include_str!?[[:space:]]*\([[:space:]]*"[^"]*\.md"' -- '*.rs' 2>/dev/null; then
+        return 1
     fi
+    base="$(git -C "$root" merge-base origin/main "$sha" 2>/dev/null)" || return 1
+    [ -n "$base" ] || return 1
+    list="$(git -C "$root" diff --name-only "$base" "$sha" 2>/dev/null)" || return 1
     [ -n "$list" ] || return 1
-    if printf '%s\n' "$list" | grep -qvE '^(docs/|.*\.md$)'; then
+    if printf '%s\n' "$list" | grep -qvE '^(docs/|[^/]+\.md$)'; then
         return 1
     fi
     return 0
