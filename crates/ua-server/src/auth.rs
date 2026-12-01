@@ -259,6 +259,13 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
         .read(|c| ua_tools::families::tokens::held_outside_default(c, &reserved, &subject))
         .unwrap_or(true);
     (audience_ok
+        // The caller below is built in the default organization
+        // (`AuthIdentity::in_default`), so this is what stops a grant of
+        // another organization resolving as a default-organization identity.
+        // Every grant is the default's today (OAuth identities are hub
+        // configuration); multi-organization OAuth must revisit it and build
+        // the identity in the grant's organization (compare
+        // `tokens::list_oauth_sessions`, which scopes the read the same way).
         && access.org_id == ua_core::DEFAULT_ORG
         && !cfg.is_human(&subject)
         && cfg.explicit_profile(&subject).is_some()

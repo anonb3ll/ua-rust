@@ -134,9 +134,6 @@ fn plus(t: Timestamp, secs: i64) -> Timestamp {
     t.checked_add(SignedDuration::from_secs(secs)).unwrap_or(Timestamp::MAX)
 }
 
-/// The `acp-session` list, narrowed by `label`'s own default profile in its
-/// organization `org`: a credential never reaches a tool its subject could
-/// not.
 /// A label the configuration refuses a session credential: revoked, or a
 /// person's (configured human identities never hold an agent credential).
 /// One definition for the issue-time and present-time checks.
@@ -144,6 +141,9 @@ fn label_refused(hub: &Hub, label: &str) -> bool {
     hub.cfg().revoked_agents.iter().any(|r| r.eq_ignore_ascii_case(label)) || hub.cfg().is_human(label)
 }
 
+/// The `acp-session` list, narrowed by `label`'s own default profile in its
+/// organization `org`: a credential never reaches a tool its subject could
+/// not.
 fn ceiling(hub: &Hub, org: &str, label: &str) -> BTreeSet<String> {
     let own = crate::sessions::default_profile(hub, org, label);
     crate::builtin_registry_shared()

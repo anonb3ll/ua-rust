@@ -311,3 +311,39 @@ async fn a_re_grant_rewrites_added_by_and_its_pair_together() {
         .unwrap();
     assert_eq!(row(), agent_pair(&c));
 }
+
+/// Architecture read on #213: a profile binding round-trips by principal id.
+/// `bind` writes no pair; the dual-write fill trigger gives the row its
+/// `('agent', id)` from `identity` (which is why
+/// `session_profiles.identity>principal_id@principal` must not become
+/// `:passed`). A resolver given that id reads the lower profile, through a
+/// rename by SQL too, and a reset by the id clears it.
+#[tokio::test]
+async fn a_profile_binding_round_trips_by_principal_id() {
+    use ua_core::Profile::{Developer, Research};
+    use ua_tools::sessions::resolve_profile_for;
+    let t = T::new();
+    let a = t.born(AGENT).await;
+    let me = Caller { session_key: Some("s1".into()), ..bound(AGENT, &a) };
+    t.ok(&me, "profile_activate", json!({ "profile": "research" })).await;
+    assert_eq!(t.pair("SELECT principal_kind, principal_id FROM session_profiles"), agent_pair(&a));
+    let org = ua_core::DEFAULT_ORG;
+    assert_eq!(resolve_profile_for(&t.hub, org, AGENT, Some(&a), Some("s1")), Research);
+    assert_eq!(
+        resolve_profile_for(&t.hub, org, AGENT, Some(&a), Some("other")),
+        Developer,
+        "another session"
+    );
+
+    // Renamed by SQL: the id still finds the binding; the new label alone does not.
+    let renamed = "builder-1-renamed";
+    t.sql(&format!("UPDATE agents SET label = '{renamed}' WHERE agent_id = '{a}'")).unwrap();
+    assert_eq!(resolve_profile_for(&t.hub, org, renamed, Some(&a), Some("s1")), Research);
+    assert_eq!(resolve_profile_for(&t.hub, org, renamed, None, Some("s1")), Developer);
+
+    // A reset by the id clears the binding written under the old label.
+    let me = Caller { label: renamed.into(), ..me };
+    t.ok(&me, "profile_reset", json!({})).await;
+    assert_eq!(t.text("SELECT COUNT(*) || '' FROM session_profiles"), Some("0".into()));
+    assert_eq!(resolve_profile_for(&t.hub, org, renamed, Some(&a), Some("s1")), Developer);
+}
