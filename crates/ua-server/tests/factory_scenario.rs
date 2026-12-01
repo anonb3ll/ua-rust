@@ -221,6 +221,11 @@ impl Card {
     }
 }
 
+/// The organization the scenario runs as. One constant so the two-organization
+/// run (#2792) can point the same scenario body at A and at B instead of
+/// forking it. Single-org behaviour is unchanged while this is the default org.
+const SCENARIO_ORG: &str = ua_core::DEFAULT_ORG;
+
 // --- identities -------------------------------------------------------------------------
 
 fn caller(label: &str, kind: ActorKind, profile: Profile, transport: Transport) -> Caller {
@@ -231,7 +236,7 @@ fn caller(label: &str, kind: ActorKind, profile: Profile, transport: Transport) 
         enforce_profile: true,
         session_key: Some(format!("{label}-session")),
         transport,
-        org_id: ua_core::DEFAULT_ORG.into(),
+        org_id: SCENARIO_ORG.into(),
     }
 }
 
@@ -2364,6 +2369,34 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
 }
 
 // --- the test ---------------------------------------------------------------------------
+
+/// An organization the hub holds no row for is refused before anything runs.
+///
+/// This is the first thing the two-organization run (#2792) depends on, and the
+/// property every later slice inherits: an unprovisioned tenant is denied, not
+/// quietly served as `default`. Measured rather than assumed - pointing the
+/// scenario body at a second organization fails exactly here - which is why the
+/// parameterization waits on org provisioning rather than on more refactoring.
+#[tokio::test]
+async fn an_unprovisioned_organization_is_denied_and_serves_nothing() {
+    let s = Scenario::new();
+
+    let stranger = Caller {
+        org_id: "org-b".into(),
+        ..caller("builder-1", ActorKind::Agent, Profile::Developer, Transport::Mcp)
+    };
+    let err = s
+        .call(&stranger, "agent_heartbeat", json!({}))
+        .await
+        .expect_err("an unknown organization must not be served");
+    let text = format!("{err}");
+    assert!(text.contains("unknown organization"), "unexpected refusal: {text}");
+    assert!(text.contains("org-b"), "the refusal must name the organization: {text}");
+
+    // Control: the identical call as the default organization succeeds, so the
+    // refusal above is about the organization and not about the call.
+    s.must(&builder(), "agent_heartbeat", json!({})).await;
+}
 
 #[tokio::test]
 async fn software_factory_scenario_scorecard() {
