@@ -416,14 +416,27 @@ fn has_trigger(conn: &Connection, table: &str, name: &str) -> bool {
 }
 
 /// Whether an `INSERT OR REPLACE` could move a row of `table` to another
-/// organization: its primary key does not name `org_id`, so the row can be
-/// replaced under a different one. Read from the table's own declaration, not
+/// organization. A rowid table always can, because a replace can name the
+/// victim's rowid. A `WITHOUT ROWID` table can when a UNIQUE index does not
+/// include `org_id`. Read from the table's own declaration and its indexes, not
 /// from the guard's logic, so a mistake in that logic shows up here.
 fn guard_required(conn: &Connection, table: &str) -> bool {
-    let mut stmt = conn.prepare("SELECT name, pk FROM pragma_table_info(?1)").unwrap();
-    let cols: Vec<(String, i64)> =
-        stmt.query_map([table], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
-    !cols.iter().any(|(name, pk)| *pk > 0 && name == "org_id")
+    let without_rowid: i64 = conn
+        .query_row("SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = ?1", [table], |r| {
+            r.get(0)
+        })
+        .unwrap_or(0);
+    if without_rowid == 0 {
+        return true;
+    }
+    let mut stmt = conn.prepare("SELECT name FROM pragma_index_list(?1) WHERE \"unique\" = 1").unwrap();
+    let indexes: Vec<String> =
+        stmt.query_map([table], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    indexes.into_iter().any(|index| {
+        let mut info =
+            conn.prepare("SELECT count(*) FROM pragma_index_info(?1) WHERE name = 'org_id'").unwrap();
+        info.query_row([index.as_str()], |r| r.get::<_, i64>(0)).unwrap() == 0
+    })
 }
 
 /// What the tenant check finds wrong with `table`; empty when it passes.
