@@ -1029,6 +1029,12 @@ struct DbFacts {
     /// append to the ledger, so the doctor reports them. Default-organization
     /// readers only.
     serves_goal_migration: Option<Value>,
+    /// What the identity backfill (`identity.v1.backfill`,
+    /// `docs/identity-migration.md` slice I6) could not resolve, one counter
+    /// per table, column and class, never summed
+    /// (`ua_store::principal_backfill::unresolved`); `None` before the part
+    /// ran. Hub-wide counts: default-organization readers only.
+    identity_backfill: Option<Vec<ua_store::principal_backfill::Unresolved>>,
 }
 
 /// Database facts for `system_doctor`. The memory counts and the fleet are
@@ -1103,6 +1109,9 @@ fn db_facts(c: &Connection, cfg: &Config, org: &str, deep: bool) -> UaResult<DbF
             .flatten(),
         serves_goal_migration: (org == ua_core::DEFAULT_ORG)
             .then(|| crate::families::tasks::serves_goal_migration_summary(c))
+            .flatten(),
+        identity_backfill: (org == ua_core::DEFAULT_ORG)
+            .then(|| ua_store::principal_backfill::unresolved(c).ok().flatten())
             .flatten(),
     })
 }
@@ -1675,6 +1684,20 @@ fn database_check(facts: &DbFacts, path: Option<&Path>) -> (Value, Value) {
              hidden behind the task's live edge)"
         ));
     }
+    // Informational: the identity backfill ran in a schema part, which cannot
+    // append to the ledger. Each counter on its own, never summed: a
+    // reference whose label nothing in its organization holds, one left
+    // unbound because its label's holder may not be the principal it meant
+    // (forget and reuse), and forget-and-reuse agents no forget event
+    // explains (dangling, I4 budget).
+    if let Some(counters) = facts.identity_backfill.as_ref().filter(|c| !c.is_empty()) {
+        let listed: Vec<String> =
+            counters.iter().map(|u| format!("{}.{} {}={}", u.table, u.column, u.class, u.count)).collect();
+        detail.push_str(&format!(
+            "; identity.v1.backfill left reference ids unresolved (identity_backfill_unresolved): {}",
+            listed.join(", ")
+        ));
+    }
     let stats = json!({
         "file_bytes": main,
         "wal_bytes": wal,
@@ -1687,6 +1710,7 @@ fn database_check(facts: &DbFacts, path: Option<&Path>) -> (Value, Value) {
         "harness_config_approvals_expired_at_upgrade": facts.harness_approvals_expired_at_upgrade,
         "depends_on_migration": facts.depends_on_migration,
         "serves_goal_migration": facts.serves_goal_migration,
+        "identity_backfill_unresolved": facts.identity_backfill,
     });
     (finding("database", status, detail, "UA_DB_PATH"), stats)
 }

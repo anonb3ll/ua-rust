@@ -179,6 +179,10 @@ const TENANT: &[&str] = &[
     // the principal name timeline (`identity.v1.store`): org_id and both
     // triggers from birth
     "principal_names",
+    // the unknown-start marker of a forget-and-reuse interval
+    // (`identity.v1.backfill`): org_id and both triggers from birth, through
+    // `tenant_sql`
+    "principal_names_start_unknown",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -265,6 +269,14 @@ const HUB: &[&str] = &[
     // frozen withheld counts and org ordinals. Hub-scoped bookkeeping like the
     // checkpoint row it belongs to.
     "evidence_export_snapshot",
+    // The identity backfill's bookkeeping (`identity.v1.backfill`,
+    // `docs/identity-migration.md` slice I6): hub-wide counters of the
+    // references it could not resolve, per table, column and class (counts
+    // only, reported by `system_doctor` to the hub reader), and the per-table
+    // rowid watermark that scopes principal-birth propagation. Neither holds
+    // a label, a name or an organization's row.
+    "identity_backfill_unresolved",
+    "identity_backfill_watermarks",
 ];
 
 /// The frozen baseline the missing list started from when the classification
@@ -996,9 +1008,33 @@ fn reference_args() -> Vec<&'static str> {
         .collect()
 }
 
+/// Review S1 (#205): I6's backfill covers every label-resolved reference of
+/// every registered reference part, derived from the registered parts rather
+/// than a hand-picked list, so a reference part added in any crate cannot
+/// escape it; and it backfills nothing no registered part resolves.
+/// Writer-passed (`:passed`) references and `org:` arguments are never
+/// backfilled.
+#[test]
+fn the_backfill_covers_every_registered_label_resolved_reference() {
+    let backfilled: Vec<&str> = ua_store::principal_backfill::BACKFILL_REFS
+        .iter()
+        .map(|a| a.split_once('~').map_or(*a, |(r, _)| r))
+        .collect();
+    let resolved: Vec<&str> =
+        reference_args().into_iter().filter(|a| !a.starts_with("org:") && !a.contains(":passed")).collect();
+    for arg in &resolved {
+        assert!(backfilled.contains(arg), "{arg} is label-resolved and must be backfilled");
+    }
+    for arg in &backfilled {
+        assert!(resolved.contains(arg), "{arg} is backfilled but no registered part resolves it");
+    }
+    assert_eq!(resolved.len(), backfilled.len(), "each reference once");
+}
+
 /// The derivation finds every identity reference part: each registered
-/// `identity.v1.*` part after I4's own two is one, and its arguments are in
-/// [`reference_args`].
+/// `identity.v1.*` part after I4's own two is one, except I6's backfill,
+/// which reads the reference parts rather than being one, and its arguments
+/// are in [`reference_args`].
 #[test]
 fn every_registered_identity_reference_part_is_derived() {
     let found: Vec<&str> =
@@ -1008,7 +1044,12 @@ fn every_registered_identity_reference_part_is_derived() {
         .map(|p| p.name)
         .filter(|n| n.starts_with("identity.v1."))
         .filter(|n| {
-            ![ua_store::principals::STORE_PART_NAME, ua_store::principals::PRINCIPALS_PART_NAME].contains(n)
+            ![
+                ua_store::principals::STORE_PART_NAME,
+                ua_store::principals::PRINCIPALS_PART_NAME,
+                ua_store::principal_backfill::BACKFILL_PART_NAME,
+            ]
+            .contains(n)
         })
         .collect();
     assert_eq!(found, identity);

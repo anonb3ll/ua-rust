@@ -1784,7 +1784,9 @@ impl H {
 fn the_credential_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ua.db");
-    let all = ua_tools::schema_parts();
+    // Through I5d: the backfill (I6) that fills these rows is checked in
+    // `identity_principals.rs`.
+    let all = fx::parts_before_i6(ua_tools::schema_parts());
     let built = fx::build(&path, &fx::parts_before_i4(all.clone())).unwrap();
     for (table, _) in REF_IDS {
         assert!(built.filled.contains(&table), "the legacy fixture fills {table}");

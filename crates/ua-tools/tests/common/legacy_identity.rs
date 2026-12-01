@@ -184,6 +184,17 @@ pub fn parts_before_i5b(all: Vec<Part>) -> Vec<Part> {
     all.into_iter().take(end).collect()
 }
 
+/// The parts registered before slice I6 (`identity.v1.backfill` and every
+/// part after it left out): a store with I4's principal ids and every I5
+/// reference column, which is the store I6 upgrades.
+pub fn parts_before_i6(all: Vec<Part>) -> Vec<Part> {
+    let end = all
+        .iter()
+        .position(|p| p.name == ua_store::principal_backfill::BACKFILL_PART_NAME)
+        .unwrap_or(all.len());
+    all.into_iter().take(end).collect()
+}
+
 /// Insert one row as [`build`] does: `cols` given, every other `NOT NULL`
 /// column without a default filled with a placeholder. Returns the rowid.
 pub fn insert(conn: &Connection, table: &str, cols: &[(&str, Value)]) -> anyhow::Result<i64> {

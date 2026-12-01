@@ -294,8 +294,9 @@ fn subject_ids(hub: &TestHub) -> Vec<(String, Option<String>, Vec<Option<String>
 
 /// Slice I5a of `docs/identity-migration.md`: a grant carries its
 /// organization, and the grant, its code and its tokens name the subject
-/// agent's id once the agent has one. Before that they carry `NULL`, and a
-/// later id is never written back into them (the backfill is I6).
+/// agent's id once the agent has one. Before that they carry `NULL`; when the
+/// subject agent is born, I6's propagation fills the earlier sign-in's rows
+/// in the grant's organization (open question 15, option (a)).
 #[tokio::test]
 async fn oauth_rows_carry_the_subjects_agent_id_and_the_grant_its_organization() {
     let hub = TestHub::new(config());
@@ -328,7 +329,16 @@ async fn oauth_rows_carry_the_subjects_agent_id_and_the_grant_its_organization()
     assert_eq!(status, 200, "{r}");
     let id = Some(ID.to_string());
     let after = subject_ids(&hub);
-    assert_eq!(after[0], before[0], "the earlier sign-in is not backfilled");
+    assert_eq!(
+        after[0],
+        (
+            "default".to_string(),
+            Some(ID.to_string()),
+            vec![Some(ID.to_string())],
+            vec![Some(ID.to_string()), Some(ID.to_string())]
+        ),
+        "the earlier sign-in binds when its subject agent is born (I6 propagation)"
+    );
     assert_eq!(
         after[1],
         (

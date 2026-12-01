@@ -331,9 +331,11 @@ fn fence_check(db: &Path) -> anyhow::Result<ExitCode> {
     Ok(if pass { ExitCode::SUCCESS } else { ExitCode::from(1) })
 }
 
-/// Tables a migration is expected to grow: the schema bookkeeping and the
-/// ledger (a part may record its own application).
-const MIGRATION_BOOKKEEPING: &[&str] = &["schema_parts", "schema_procedures", "event_log"];
+/// Tables a migration is expected to grow: the schema bookkeeping, the
+/// ledger (a part may record its own application) and the principal name
+/// timeline, where the backfill (slice I6) opens each existing principal's
+/// interval.
+const MIGRATION_BOOKKEEPING: &[&str] = &["schema_parts", "schema_procedures", "event_log", "principal_names"];
 
 fn rehearsal_check(db: &Path) -> anyhow::Result<ExitCode> {
     require_marker(db, "rehearsal-check (it migrates the store it checks)")?;
@@ -420,12 +422,31 @@ fn rehearsal_check(db: &Path) -> anyhow::Result<ExitCode> {
     });
     let fence = identity::fence_at(db, &ua_tools::known_schema_part_names())?;
     checks.push(Check { name: "fence_accepts_migrated_store", pass: !fence.refuses, detail: None });
+    // Gate 4 step 4 (slice I6): every principal has an id and one open
+    // interval, every NULL reference id is what `identity_backfill_unresolved`
+    // counts, and every unknown start names its forget event. Counts and
+    // schema names only.
+    if migrated.is_ok() {
+        let backfill = ua_store::principal_backfill::check_backfill_at(db)?;
+        checks.push(Check {
+            name: "identity_backfill",
+            pass: backfill.pass(),
+            detail: (!backfill.pass()).then(|| serde_json::json!(backfill)),
+        });
+    }
 
     let report = CheckReport {
         pass: checks.iter().all(|c| c.pass),
         opened_marked_store: true,
-        // A refused migration applies nothing: its parts share one transaction.
-        applied_parts: if migrated.is_ok() { pending } else { Vec::new() },
+        // What is recorded now that was not before. A refused shared
+        // transaction applies nothing; a standalone part (the backfill, I6)
+        // that fails after it leaves the parts before it applied.
+        applied_parts: {
+            let conn = rusqlite::Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+                .with_context(|| format!("opening {} read-only", db.display()))?;
+            let still = ua_store::schema::unrecorded_parts(&conn, &names)?;
+            pending.into_iter().filter(|p| !still.contains(p)).collect()
+        },
         migrate_ms,
         tables: after.len(),
         checks,
