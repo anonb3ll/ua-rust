@@ -418,7 +418,8 @@ pub fn reference_columns(refs: &[&str]) -> Vec<(String, String)> {
 }
 
 /// The reference-id parts among `parts`, in registration order: each
-/// procedure whose every argument has [`ref_part`]'s form. Tests derive their
+/// procedure that is not standalone (I6's backfill, which reads the reference
+/// parts, is) and whose every argument has [`ref_part`]'s form. Tests derive their
 /// reference lists from the registered parts with it, so a new reference part
 /// cannot be left out of them.
 pub fn reference_parts(parts: &[crate::Part]) -> Vec<Procedure> {
@@ -426,7 +427,9 @@ pub fn reference_parts(parts: &[crate::Part]) -> Vec<Procedure> {
         .iter()
         .filter_map(|p| match p.kind {
             crate::schema::PartKind::Procedure(proc)
-                if !proc.args.is_empty() && proc.args.iter().all(|a| parse(a).is_ok()) =>
+                if !proc.standalone
+                    && !proc.args.is_empty()
+                    && proc.args.iter().all(|a| parse(a).is_ok()) =>
             {
                 Some(proc)
             }

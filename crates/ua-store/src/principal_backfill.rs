@@ -1194,6 +1194,29 @@ mod tests {
         assert_eq!(token_id(&conn, fresh).as_deref(), Some(second.as_str()));
     }
 
+    /// Scope 2 is per organization: another organization's closed interval for
+    /// the same label never stops this organization's row from binding, with
+    /// or without a write time (review S3: a mutant dropping the organization
+    /// from the closed-interval check survived).
+    #[test]
+    fn another_organizations_closed_interval_does_not_block_propagation() {
+        let mut conn = base();
+        backfill(&mut conn);
+        born(&conn, ORG_B, "shared-x", T1);
+        conn.execute("DELETE FROM agents WHERE org_id = ?1 AND label = 'shared-x'", [ORG_B]).unwrap();
+        let t = token(&conn, "default", "shared-x", Some(T2));
+        conn.execute("INSERT INTO claims (agent) VALUES ('shared-x')", []).unwrap();
+        let c = conn.last_insert_rowid();
+        assert_eq!(token_id(&conn, t), None, "no holder in default yet");
+        let id = born(&conn, "default", "shared-x", "2100-01-01T00:00:00+00:00");
+        assert_eq!(token_id(&conn, t).as_deref(), Some(id.as_str()), "org-b's history is not default's");
+        assert_eq!(
+            one::<Option<String>>(&conn, &format!("SELECT agent_id FROM claims WHERE id = {c}")).as_deref(),
+            Some(id.as_str()),
+            "no write time: only this organization's closed intervals skip the row"
+        );
+    }
+
     /// A rename opens an interval but gives no principal its id: no propagation.
     #[test]
     fn a_rename_does_not_propagate() {

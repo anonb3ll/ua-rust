@@ -971,6 +971,29 @@ fn reference_args() -> Vec<&'static str> {
         .collect()
 }
 
+/// Review S1 (#205): I6's backfill covers every label-resolved reference of
+/// every registered reference part, derived from the registered parts rather
+/// than a hand-picked list, so a reference part added in any crate cannot
+/// escape it; and it backfills nothing no registered part resolves.
+/// Writer-passed (`:passed`) references and `org:` arguments are never
+/// backfilled.
+#[test]
+fn the_backfill_covers_every_registered_label_resolved_reference() {
+    let backfilled: Vec<&str> = ua_store::principal_backfill::BACKFILL_REFS
+        .iter()
+        .map(|a| a.split_once('~').map_or(*a, |(r, _)| r))
+        .collect();
+    let resolved: Vec<&str> =
+        reference_args().into_iter().filter(|a| !a.starts_with("org:") && !a.contains(":passed")).collect();
+    for arg in &resolved {
+        assert!(backfilled.contains(arg), "{arg} is label-resolved and must be backfilled");
+    }
+    for arg in &backfilled {
+        assert!(resolved.contains(arg), "{arg} is backfilled but no registered part resolves it");
+    }
+    assert_eq!(resolved.len(), backfilled.len(), "each reference once");
+}
+
 /// The derivation finds every identity reference part: each registered
 /// `identity.v1.*` part after I4's own two is one, except I6's backfill,
 /// which reads the reference parts rather than being one, and its arguments

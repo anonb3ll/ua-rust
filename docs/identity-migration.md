@@ -1142,7 +1142,7 @@ finds its tables and changes nothing.
   person with no `agents` row, which SQL cannot tell apart; the preflight's
   `person_identity` and `operator_seat` split those), `forget_reuse` (left
   unbound as above), and `forget_reuse_dangling` on `agents.label` (reuses no
-  forget event explains). It is a snapshot taken by the part; rows written
+  forget event explains, including reuses that happened after I4). It is a snapshot taken by the part; rows written
   later are not added. `system_doctor` reports each counter in its
   `database` check and in `database.identity_backfill_unresolved`, to the
   default organization's reader only. `ua org rehearsal-check` asserts gate
@@ -1157,7 +1157,11 @@ finds its tables and changes nothing.
   both.
 - **Propagation (open question 15, as ruled).** The procedure records
   `identity_backfill_watermarks (table_name, max_rowid)`, the largest rowid
-  of each referencing table at the backfill, fixed once written. It then
+  of each referencing table at the backfill, fixed once written. (A table
+  without an `INTEGER PRIMARY KEY` can reuse a rowid after a `VACUUM`, so
+  rowids there do not strictly grow; a new row that takes a rowid at or
+  below the watermark is simply never propagated and stays unbound, which
+  fails safe.) It then
   adds one trigger per reference, `<table>_<id>_propagate`, `AFTER INSERT ON
   principal_names`, when the interval is a principal's first (an `agents` or
   `nodes` row inserted with its id; a rename opens a later interval and
