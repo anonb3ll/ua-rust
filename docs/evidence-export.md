@@ -4,9 +4,10 @@ Status: S2 (checkpoint signing and key store), S3 (`ua evidence export`,
 `hash_v = 2`, and offline `sign --bundle`), S4 (standalone offline
 `ua evidence verify --bundle` and checked-in fixtures) and S6 (the signed git
 anchor, see S6 below) are implemented. S5 (persisted receipts at decision
-time) is specified in "The approval receipt" and "S5 as implemented" below;
-its code lands with #2852. The `/api/evidence/*` HTTP endpoint remains a later
-slice (HTTP routes still return `501`). Scope: track G2 (#2716).
+time) is specified in "The approval receipt" and "S5: the verified pair lives
+in the ledger" below; its code lands with #2852. The `/api/evidence/*` HTTP
+endpoint remains a later slice (HTTP routes still return `501`). Scope: track
+G2 (#2716).
 
 ## What this decides
 
@@ -452,110 +453,90 @@ Binding rules the verifier enforces:
   leave a claim hub-asserted, never verified.
 - A one-time approval names the revisions it covers. A release at a different
   revision is refused even if the approval is still live.
-- `resolver` must be a human. The ledger records no kind, so the receipt
-  carries the kind the hub recorded beside the label at decision time (slice
-  I7a) and reports it hub-asserted; an approval decided before that slice
-  carries none. An approved receipt whose resolver is its requester is
-  refused whatever the policy says: that is the hub's own invariant
+- `resolver` must be a human. The receipt reports the resolver as the hub's
+  word: the resolved event records the label and the transport, no kind. The
+  verified `(kind, id)` that sits beside it from slice I7a on is in that
+  event's payload, and the separation-of-duties claim reads it there rather
+  than from the receipt; an approval decided before that slice carries no
+  pair. An approved receipt whose resolver is its requester is refused
+  whatever the policy says: that is the hub's own invariant
   (`approval_resolve` refuses self-approval). A policy rule that names the
   tool is reported as an extra, never required.
 - In a `hub` bundle another organization's requester and resolver labels are
   the fixed placeholder `[redacted-label]` (the ledger records `null` for
-  them) with `resolver_is_requester` carrying the separation-of-duties fact,
-  and that organization's free-text `reason` is omitted. Those resolvers are
-  reported as hub-asserted.
+  them), their verified pairs are `null` in the events and read as
+  `not-recorded`, with `resolver_is_requester` carrying the
+  separation-of-duties fact, and that organization's free-text `reason` is
+  omitted. Those resolvers are reported as hub-asserted.
 
-## S5 as implemented: the decision record, and what the snapshot already holds
+## S5: the verified pair lives in the ledger, not in a receipt field
 
-The design first written here over-reached: it froze every receipt field at
-decision time and argued that the `approvals` row cannot be re-derived. Two
-facts check that argument, and one of them breaks it.
+Decision (2026-12-01): no receipt table and no new schema part. The verified
+`(kind, id)` of each side of an approval goes into the ledger event that
+already records that fact, and the receipt is read exactly as it is today.
 
-**What the snapshot already does.** An export does not read live state: it
-restores the append-only `evidence_export_snapshot` taken at the checkpoint,
-which carries the approval facts frozen when the checkpoint was taken
-(`export.rs`, `collect_approval_receipts`), and every receipt field is then
-checked against hash-verified ledger events. A re-export of the same
-checkpoint is therefore already byte-identical — that is what the snapshot
-exists for — so "derivation cannot be stable" is not a reason to persist
-anything.
+**Where the pairs go.**
 
-**What the snapshot cannot recover**, because it is taken at the checkpoint
-and not at the decision:
+| Event | Fields | Source |
+| --- | --- | --- |
+| `agent.approval.requested` | `requested_by_kind`, `requested_by_id` | the requester's `Caller.principal_kind` / `principal_id` at request time |
+| `agent.approval.resolved` | `resolved_by_kind`, `resolved_by_id` | the same pair from the resolver's credential |
 
-- **The resolver's verified pair.** A later `revoke` rewrites
-  `approvals.resolved_by` (and, from I7a, its pair), so a checkpoint taken
-  after a revoke freezes the *revoker* as the resolver of the original
-  decision. The ledger's resolved event records the label and transport but no
-  kind or id; the pair exists only in the row, and only until the next
-  resolution overwrites it.
-- **The request digest as the requester submitted it.** For the relay, the
-  decision drops the message text from `approvals.payload` in the resolve
-  transaction (`relay::approval_decided` → `drop_approval_text`), so a
-  checkpoint taken after the decision can only hash the stripped payload. A
-  receipt exported later then cites a digest of something the requester never
-  sent.
+Both come from the credential's own pair (slice I7a, condition D1) and never
+from a tool argument. A caller whose credential names no principal writes
+neither field: the pair is **absent**, never `null` and never a "not recorded"
+sentinel, and an absent pair means only that it was not recorded — never that
+a different principal acted.
 
-**So the record holds only those facts.** At the decision, in the same
-transaction as the status change and after `ledger::append` (the position
-comes from the `Event` it returns), the hub writes one immutable row:
+**Other organizations.** Both events sit in the default organization's ledger,
+and `approvals::ledger_label` already writes another organization's requester
+or resolver label as `null` there. The pairs follow the same rule: when the
+approval's organization is not the default, `requested_by_kind` / `_id` and
+`resolved_by_kind` / `_id` are emitted as **`null`**, exactly as the label is.
+That `null` says "this ledger does not carry it", which is deliberately
+different from an absent field's "not recorded". A `hub` bundle therefore holds
+no other organization's pair, and the verifier reports `not-recorded` for it
+rather than a comparison it did not make.
 
-| Field | Why it cannot wait |
-| --- | --- |
-| `decision_event_ulid`, `approval_id`, `org_id` | Keys: one decision, one row; it joins the record to the event the receipt binds to |
-| `requester_kind`, `requester_id` | The requester's verified pair as of the request; the row keeps its pair, but the event keeps none |
-| `resolver_kind`, `resolver_id`, `resolver_transport` | As of the decision: a later resolution overwrites the row's |
-| `request_digest` (pre-strip) | The digest of the payload the requester submitted, before any relay strip |
+**Why the receipt does not change, and no format bump is needed.** Every
+receipt struct (`ApprovalReceipt`, `ReceiptActor`, `ReceiptResolver`, …) is
+`deny_unknown_fields` (`crates/ua-store/src/evidence_bundle/mod.rs`), so a new
+receipt field is refused by every verifier already deployed; bumping the bundle
+format to carry it would be a second, avoidable cost. The pair does not need to
+be in the receipt: the receipt is bound to the resolved event, and the pair is
+in that event's hash-verified payload. The verifier reads it there. So an
+export produces the same receipt bytes as today for the same checkpoint — a
+pre-upgrade checkpoint re-exports byte-identical, and a post-upgrade one differs
+only because its events differ.
 
-It deliberately does **not** freeze `run_id`, `attempt`, `decision`,
-`decided_at`, `expires_at`, the labels, the policy revision or the ledger
-position. The snapshot and the hash-verified events already carry those, and
-`run_id`/`attempt` are still `NULL` at decision time — a dispatch links
-`run_id` onto the consumed approval afterwards
-(`dispatch/tools.rs`, `UPDATE approvals SET run_id = ...`). Freezing them would
-replace a value the snapshot captures correctly with a `NULL`.
+**Separation of duties.** Check 7 compares `(kind, id)` when both pairs are
+recorded and reports `not-recorded` otherwise. It never compares an id alone:
+an id is only meaningful with its kind, and the kinds are separate namespaces
+(an agent id and a node id cannot be the same principal). Where a `hub` bundle
+omits the pairs, the claim is `not-recorded`, never `pass`.
 
-**How the two fit together.** The exporter keeps deriving the receipt exactly
-as it does today, from the snapshot's approval facts and the hash-verified
-events, and additionally fills the four record-only facts from the persisted
-row when one exists for that decision. The receipt gains no required field:
-an absent record leaves those facts `not_recorded` in the receipt's
-per-field provenance, which is already how a hub-asserted fact is reported.
-`receipt_id` still hashes the receipt body, so it stays stable for a given
-checkpoint and changes when a record adds a fact to the body — which is
-correct, because the body changed.
+**The relay's cancel path.** `relay::cancel` (the withdrawn-draft path) moves a
+pending approval to `denied`, an approved one to `revoked`, rewrites
+`resolved_by`, and emits `relay.cancelled` — not `agent.approval.resolved`.
+That is now stated rather than left implicit: a relay cancel withdraws a draft,
+it is not an approval decision about the action, and it is excluded from
+receipts. A cancelled draft's approval keeps the receipt of its last real
+decision, or has none if it never had one. This is also the case that made a
+frozen row look necessary in the earlier design; with the pair in the event the
+row rewrite cannot damage the evidence, because the evidence was never the row.
 
-**Approvals decided before the part.** Their receipts remain derivable and
-are exported; only the record-only facts are reported `not_recorded`. This is
-why no bundle-format bump is needed and why check 8 (every unredacted
-approval event has a receipt and every receipt has an event) is untouched:
-the record adds provenance to a receipt, it is not the condition for the
-receipt to exist.
+**The pre-strip digest needs nothing new.** The requested event already carries
+`payload_sha256`, computed at request time from the payload as the requester
+submitted it (`approvals.rs`, `canonical_sha256_of`), so the pre-strip digest is
+a ledger fact today and the relay's later strip cannot change it. The verifier
+may bind the receipt's `request_digest` to that event when the bundle carries
+it, and reports it hub-asserted when it does not.
 
-**Separation of duties.** Check 7 compares the requester's and the resolver's
-pairs by id when both are recorded — the record is where the original
-resolver's pair survives a revoke — and reports `not-recorded`, never `pass`,
-when either is missing. Equal ids are a refusal even if the labels differ,
-which a rename cannot defeat. Where a `hub` bundle redacts labels to the
-placeholder, the pair comparison carries the fact and the labels do not.
-
-**Schema.** Three additive parts, registered before the trailing no-move guard
-sweep (`organization.v1.tenant_no_move`, `organization.v1.tenant_no_move_update`),
-so the new table is a tenant table the sweep covers like every other:
-
-| Part | What it does |
-| --- | --- |
-| `approvals.v4.decision_records` | The append-only table. `BEFORE UPDATE` and `BEFORE DELETE` triggers refuse both: a later decision is a new row. |
-| `organization.v1.tools.approval_decisions` | The organization column, its triggers and the two no-move guards `tenant_sql` installs. |
-| `identity.v1.tools.approval_decisions` | The requester's and resolver's writer-passed `(kind, id)` pairs: checked against the label on insert, never filled, never followed. |
-
-There is no backfill part: the pairs are writer-passed by rule, so a decision
-taken by a credential that names no principal keeps a `NULL` pair and reads as
-not-recorded. The table starts empty.
-
-**Retention.** A row is never edited and is not deleted with its approval. An
-export joins the records of the decisions inside its window; a record whose
-event falls outside the window is not exported.
+**Ordering.** The write path belongs to I7a's slice: today I7a writes the pair
+onto the `approvals` row, not into the event, so this change starts after #213
+lands. The code edits the two event payloads, the nulling rule beside
+`ledger_label`, and the verifier's separation-of-duties comparison. Red tier, so
+it needs an exact-head go and one read.
 
 ## What `ua evidence verify` checks
 
