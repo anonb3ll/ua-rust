@@ -7,7 +7,9 @@
 //! - a classified table does not exist (a stale entry);
 //! - a tenant table lacks a `NOT NULL` `org_id` or either generated trigger
 //!   (`<table>_org_exists`, `<table>_org_immutable`), unless it is listed in
-//!   [`TENANT_MISSING_ORG_ID`];
+//!   [`TENANT_MISSING_ORG_ID`]; and, when a replace could move one of its rows
+//!   to another organization (its primary key does not name `org_id`), it
+//!   lacks the `<table>_org_no_move` guard;
 //! - a table in [`TENANT_MISSING_ORG_ID`] is not a tenant table, or already
 //!   has what the tenant check requires (remove it from the list);
 //! - `event_log` (a global table with a tenant column) lacks a `NOT NULL`
@@ -413,6 +415,17 @@ fn has_trigger(conn: &Connection, table: &str, name: &str) -> bool {
     .is_some()
 }
 
+/// Whether an `INSERT OR REPLACE` could move a row of `table` to another
+/// organization: its primary key does not name `org_id`, so the row can be
+/// replaced under a different one. Read from the table's own declaration, not
+/// from the guard's logic, so a mistake in that logic shows up here.
+fn guard_required(conn: &Connection, table: &str) -> bool {
+    let mut stmt = conn.prepare("SELECT name, pk FROM pragma_table_info(?1)").unwrap();
+    let cols: Vec<(String, i64)> =
+        stmt.query_map([table], |r| Ok((r.get(0)?, r.get(1)?))).unwrap().collect::<Result<_, _>>().unwrap();
+    !cols.iter().any(|(name, pk)| *pk > 0 && name == "org_id")
+}
+
 /// What the tenant check finds wrong with `table`; empty when it passes.
 fn tenant_gaps(conn: &Connection, table: &str) -> Vec<String> {
     let mut gaps = Vec::new();
@@ -426,6 +439,11 @@ fn tenant_gaps(conn: &Connection, table: &str) -> Vec<String> {
         if !has_trigger(conn, table, &name) {
             gaps.push(format!("no {name} trigger"));
         }
+    }
+    // The organization must not be movable by `INSERT OR REPLACE` either.
+    let no_move = format!("{table}_org_no_move");
+    if guard_required(conn, table) && !has_trigger(conn, table, &no_move) {
+        gaps.push(format!("no {no_move} trigger"));
     }
     gaps
 }
@@ -533,6 +551,10 @@ fn problems(conn: &Connection, l: &Lists<'_>) -> Vec<String> {
                     if !has_trigger(conn, name, &trigger) {
                         out.push(format!("{name}: grant table with no {trigger} trigger"));
                     }
+                }
+                let no_move = format!("{name}_org_no_move");
+                if guard_required(conn, name) && !has_trigger(conn, name, &no_move) {
+                    out.push(format!("{name}: grant table with no {no_move} trigger"));
                 }
             }
             (true, false) => {}

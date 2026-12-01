@@ -148,7 +148,9 @@ fn store(conn: &Connection, _: &'static [&'static str]) -> anyhow::Result<String
 /// (or, where a nullable `org_id` already exists, fills its `NULL`s with
 /// `'default'`; making that column `NOT NULL` needs a table rebuild), then
 /// creates the generated `<table>_org_exists` and `<table>_org_immutable`
-/// triggers. It needs `organization.v1.store` applied first.
+/// triggers and, where a row can be replaced across organizations, the
+/// `<table>_org_no_move` guard ([`tenant_no_move_sql`]). It needs
+/// `organization.v1.store` applied first.
 ///
 /// The part is a [`Procedure`] whose checksum covers the table list, so
 /// adding a table to a released part is refused on databases that already
@@ -156,6 +158,57 @@ fn store(conn: &Connection, _: &'static [&'static str]) -> anyhow::Result<String
 /// released one.
 pub const fn tenant_part(name: &'static str, tables: &'static [&'static str]) -> Procedure {
     Procedure { name, version: 1, standalone: false, run: tenant_columns, args: tables }
+}
+
+/// `organization.v1.tenant_no_move`: the `INSERT OR REPLACE` guard
+/// ([`tenant_no_move_sql`]) on every tenant table that existed when the part
+/// ran.
+///
+/// [`tenant_sql`] installs the guard on the tables a tenant part converts from
+/// now on, but the parts already released cannot be edited (their checksum
+/// covers the table list), so the tables converted before this guard existed
+/// take a new part. It discovers the tenant tables from their
+/// `<table>_org_immutable` trigger, which every tenant part creates, and skips
+/// a table that already carries the guard. Applied last in `ua_tools::schema_parts`:
+/// it must run after every tenant part.
+pub const NO_MOVE_PART: Procedure = Procedure {
+    name: "organization.v1.tenant_no_move",
+    version: 1,
+    standalone: false,
+    run: tenant_no_move,
+    args: &[],
+};
+
+fn tenant_no_move(conn: &Connection, _: &'static [&'static str]) -> anyhow::Result<String> {
+    if !table_exists(conn, "orgs")? {
+        bail!("orgs does not exist; apply organization.v1.store first");
+    }
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE '%\\_org\\_immutable' ESCAPE '\\' \
+         ORDER BY name",
+    )?;
+    let triggers: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let mut ran = Vec::new();
+    for trigger in triggers {
+        let Some(table) = trigger.strip_suffix("_org_immutable") else { continue };
+        if !table_exists(conn, table)? {
+            continue;
+        }
+        let guard = format!("{table}_org_no_move");
+        let exists: bool = conn
+            .query_row("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1", [&guard], |_| {
+                Ok(true)
+            })
+            .optional()?
+            .unwrap_or(false);
+        if exists {
+            continue;
+        }
+        let Some(sql) = tenant_no_move_sql(conn, table)? else { continue };
+        conn.execute_batch(&sql).with_context(|| format!("{table}: {sql}"))?;
+        ran.push(sql);
+    }
+    Ok(ran.join("\n"))
 }
 
 fn is_identifier(s: &str) -> bool {
@@ -193,7 +246,95 @@ pub(crate) fn tenant_sql(conn: &Connection, table: &str) -> anyhow::Result<Vec<S
          WHEN OLD.org_id IS NOT NULL AND NEW.org_id IS NOT OLD.org_id \
          BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;"
     ));
+    if let Some(guard) = tenant_no_move_sql(conn, table)? {
+        out.push(guard);
+    }
     Ok(out)
+}
+
+/// The `BEFORE INSERT` guard that closes the `INSERT OR REPLACE` path past
+/// `<table>_org_immutable`, or `None` when a row of `table` cannot move.
+///
+/// SQLite resolves a key conflict in `INSERT OR REPLACE` by deleting the
+/// conflicting row and inserting a new one, so the column-scoped `BEFORE
+/// UPDATE OF org_id` trigger never runs and the org-exists trigger is
+/// satisfied by whichever organization the statement names: a replace of an
+/// existing key under another `org_id` moves the row across tenants.
+///
+/// A `BEFORE INSERT` trigger fires before that conflict resolution and can
+/// read the table, so it sees the row about to be replaced. The guard refuses
+/// the insert when a row with the same identity exists under a different
+/// `org_id`. The identity is the primary key, or the implicit `rowid` when a
+/// rowid table has no primary key (or the key is not the rowid, in which case
+/// the attacker can name the victim's `rowid` directly). A same-organization
+/// replace still succeeds: upserts keyed by row id are how the queue and the
+/// dispatch tables write.
+///
+/// `None` when the table cannot be moved this way: its primary key includes
+/// `org_id` (another organization is then a different row, not a move), or it
+/// has neither a primary key nor a rowid.
+pub(crate) fn tenant_no_move_sql(conn: &Connection, table: &str) -> anyhow::Result<Option<String>> {
+    if !is_identifier(table) {
+        bail!("{table:?} is not a plain table name");
+    }
+    // (name, pk position) in table order; pk 0 is not in the key.
+    let mut stmt = conn.prepare("SELECT name, pk FROM pragma_table_info(?1) ORDER BY cid")?;
+    let columns: Vec<(String, i64)> =
+        stmt.query_map([table], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    if columns.is_empty() {
+        bail!("tenant table {table} does not exist");
+    }
+    // A primary key that names the organization cannot be replaced across it.
+    if columns.iter().any(|(name, pk)| *pk > 0 && name == "org_id") {
+        return Ok(None);
+    }
+    let key: Vec<&str> = columns.iter().filter(|(_, pk)| *pk > 0).map(|(n, _)| n.as_str()).collect();
+    let mut identity: Vec<String> = Vec::new();
+    if key.is_empty() {
+        // Rowid table without a primary key: the replace can name the rowid.
+        if is_without_rowid(conn, table)? {
+            return Ok(None);
+        }
+        identity.push("rowid = NEW.rowid".into());
+    } else {
+        identity.push(key.iter().map(|c| format!("{c} IS NEW.{c}")).collect::<Vec<_>>().join(" AND "));
+        // A rowid table whose key is not the rowid can also be replaced by
+        // naming the victim's rowid (see `evidence::NO_ROWID_REPLACE_PART`).
+        let key_is_rowid = key.len() == 1
+            && conn
+                .query_row(
+                    "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 AND pk = 1 \
+                     AND lower(\"type\") = 'integer'",
+                    [table, key[0]],
+                    |_| Ok(true),
+                )
+                .optional()?
+                .unwrap_or(false);
+        if !key_is_rowid && !is_without_rowid(conn, table)? {
+            identity.push("rowid = NEW.rowid".into());
+        }
+    }
+    Ok(Some(format!(
+        "CREATE TRIGGER {table}_org_no_move BEFORE INSERT ON {table} \
+         WHEN EXISTS (SELECT 1 FROM {table} WHERE ({}) AND org_id IS NOT NEW.org_id) \
+         BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;",
+        identity.join(" OR ")
+    )))
+}
+
+fn is_without_rowid(conn: &Connection, table: &str) -> anyhow::Result<bool> {
+    if let Ok(wr) =
+        conn.query_row("SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = ?1", [table], |r| {
+            r.get::<_, i64>(0)
+        })
+    {
+        return Ok(wr != 0);
+    }
+    // An older SQLite without `pragma_table_list`: read the declaration.
+    let sql: Option<String> = conn
+        .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1", [table], |r| r.get(0))
+        .optional()?;
+    Ok(sql.is_some_and(|s| s.to_ascii_uppercase().contains("WITHOUT ROWID")))
 }
 
 fn tenant_columns(conn: &Connection, tables: &'static [&'static str]) -> anyhow::Result<String> {
@@ -721,6 +862,158 @@ mod tests {
                 .to_string();
             assert!(err.contains("org_id cannot change"), "{t}: {err}");
         }
+    }
+
+    fn tenant_db_with_org_b() -> Connection {
+        let conn = tenant_db();
+        conn.execute(
+            "INSERT INTO orgs (id, slug, display_name, status, created_at) \
+             VALUES ('org-b', 'org-b', 'Org B', 'active', '2026-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    /// The hole this guard closes: `INSERT OR REPLACE` resolves the key
+    /// conflict by deleting and re-inserting, so `_org_immutable` never runs.
+    /// The row must stay in its own organization and the write must do
+    /// nothing, while a replace within the organization still upserts.
+    #[test]
+    fn the_no_move_guard_refuses_a_replace_that_moves_a_row_to_another_organization() {
+        let conn = tenant_db_with_org_b();
+        for t in ["widgets", "legacy"] {
+            let before: String =
+                conn.query_row(&format!("SELECT org_id FROM {t} WHERE id = 1"), [], |r| r.get(0)).unwrap();
+            assert_eq!(before, "default", "{t}");
+            // Same organization: an ordinary upsert, still allowed.
+            conn.execute(&format!("INSERT OR REPLACE INTO {t} (id, org_id) VALUES (1, 'default')"), [])
+                .unwrap_or_else(|e| panic!("{t} same-org replace refused: {e}"));
+            let err = conn
+                .execute(&format!("INSERT OR REPLACE INTO {t} (id, org_id) VALUES (1, 'org-b')"), [])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("org_id cannot change"), "{t}: {err}");
+            let after: String =
+                conn.query_row(&format!("SELECT org_id FROM {t} WHERE id = 1"), [], |r| r.get(0)).unwrap();
+            assert_eq!(after, "default", "{t} row stayed in its organization");
+        }
+    }
+
+    /// A rowid table whose primary key is not the rowid can also be replaced
+    /// by naming the victim's rowid, so the guard carries both identities.
+    #[test]
+    fn the_no_move_guard_covers_the_rowid_of_a_rowid_table_with_a_composite_key() {
+        let conn = tenant_db_with_org_b();
+        conn.execute_batch(
+            "CREATE TABLE pairs (a TEXT NOT NULL, b TEXT NOT NULL, org_id TEXT NOT NULL DEFAULT 'default', \
+             v TEXT, PRIMARY KEY (a, b));",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO pairs (a, b, v) VALUES ('x', 'y', 'one')", []).unwrap();
+        conn.execute("INSERT INTO pairs (a, b, v) VALUES ('x', 'z', 'other')", []).unwrap();
+        let sql = tenant_no_move_sql(&conn, "pairs").unwrap().expect("a composite key can move");
+        assert!(sql.contains("a IS NEW.a AND b IS NEW.b"), "{sql}");
+        assert!(sql.contains("rowid = NEW.rowid"), "{sql}");
+        conn.execute_batch(&sql).unwrap();
+        // By key.
+        let err = conn
+            .execute("INSERT OR REPLACE INTO pairs (a, b, org_id) VALUES ('x', 'y', 'org-b')", [])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("org_id cannot change"), "{err}");
+        // By rowid, with a fresh key so the key conflict cannot be what refuses it.
+        let rowid: i64 =
+            conn.query_row("SELECT rowid FROM pairs WHERE a = 'x' AND b = 'z'", [], |r| r.get(0)).unwrap();
+        let err = conn
+            .execute(
+                &format!(
+                    "INSERT OR REPLACE INTO pairs (rowid, a, b, org_id) VALUES ({rowid}, 'n', 'n', 'org-b')"
+                ),
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("org_id cannot change"), "{err}");
+        // The victim is intact.
+        let (a, org): (String, String) = conn
+            .query_row(&format!("SELECT a, org_id FROM pairs WHERE rowid = {rowid}"), [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((a.as_str(), org.as_str()), ("x", "default"));
+    }
+
+    /// A tenant table with no primary key can still be replaced by rowid.
+    #[test]
+    fn the_no_move_guard_covers_a_table_without_a_primary_key() {
+        let conn = tenant_db_with_org_b();
+        conn.execute_batch("CREATE TABLE tail (org_id TEXT NOT NULL DEFAULT 'default', body TEXT);").unwrap();
+        conn.execute("INSERT INTO tail (body) VALUES ('keep')", []).unwrap();
+        let sql = tenant_no_move_sql(&conn, "tail").unwrap().expect("a rowid table can move");
+        assert!(sql.contains("rowid = NEW.rowid"), "{sql}");
+        conn.execute_batch(&sql).unwrap();
+        let err = conn
+            .execute("INSERT OR REPLACE INTO tail (rowid, org_id, body) VALUES (1, 'org-b', 'taken')", [])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("org_id cannot change"), "{err}");
+        let body: String = conn.query_row("SELECT body FROM tail WHERE rowid = 1", [], |r| r.get(0)).unwrap();
+        assert_eq!(body, "keep");
+    }
+
+    /// When the organization is part of the key, another organization's row
+    /// is a different row, not a move: no guard, and the same name may exist
+    /// in two organizations.
+    #[test]
+    fn a_table_keyed_by_org_id_gets_no_no_move_guard() {
+        let conn = tenant_db_with_org_b();
+        conn.execute_batch(
+            "CREATE TABLE per_org (org_id TEXT NOT NULL DEFAULT 'default', name TEXT NOT NULL, \
+             PRIMARY KEY (org_id, name)) WITHOUT ROWID;",
+        )
+        .unwrap();
+        assert!(tenant_no_move_sql(&conn, "per_org").unwrap().is_none());
+        conn.execute("INSERT INTO per_org (org_id, name) VALUES ('default', 'a')", []).unwrap();
+        conn.execute("INSERT INTO per_org (org_id, name) VALUES ('org-b', 'a')", [])
+            .unwrap_or_else(|e| panic!("the same name in another organization must be allowed: {e}"));
+        let n: i64 =
+            conn.query_row("SELECT COUNT(*) FROM per_org WHERE name = 'a'", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2);
+    }
+
+    /// Tables converted before this guard existed take the new part, which
+    /// finds them by their `_org_immutable` trigger and adds the guard once.
+    #[test]
+    fn the_no_move_part_guards_tables_converted_before_it_existed() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply(&mut conn, &[Part::from(ledger::SCHEMA), Part::from(STORE_PART)]).unwrap();
+        // A released tenant part's shape: the two old triggers, no guard.
+        conn.execute_batch(
+            "CREATE TABLE old_widgets (id INTEGER PRIMARY KEY, org_id TEXT NOT NULL DEFAULT 'default');
+             CREATE TABLE old_log (org_id TEXT NOT NULL DEFAULT 'default', body TEXT);
+             CREATE TRIGGER old_widgets_org_immutable BEFORE UPDATE OF org_id ON old_widgets \
+             WHEN OLD.org_id IS NOT NULL AND NEW.org_id IS NOT OLD.org_id \
+             BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;
+             CREATE TRIGGER old_log_org_immutable BEFORE UPDATE OF org_id ON old_log \
+             WHEN OLD.org_id IS NOT NULL AND NEW.org_id IS NOT OLD.org_id \
+             BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;",
+        )
+        .unwrap();
+        let applied = apply(&mut conn, &[Part::from(NO_MOVE_PART)]).unwrap();
+        assert_eq!(applied, ["organization.v1.tenant_no_move"]);
+        for t in ["old_widgets", "old_log"] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = ?1 AND tbl_name = ?2",
+                    [format!("{t}_org_no_move"), t.to_string()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "{t}");
+        }
+        // Already recorded, so a second apply is a no-op.
+        assert!(apply(&mut conn, &[Part::from(NO_MOVE_PART)]).unwrap().is_empty());
     }
 
     #[test]

@@ -300,6 +300,15 @@ pub fn schema_parts() -> Vec<Part> {
     // notification and Zulip agents, cursor owners and vault ingest marks.
     // `zulip_fetch_cursors` and `vault_ingest_ledger` gain `org_id` here.
     parts.push(ua_store::principal_refs::MESSAGING_PART.into());
+    // The `INSERT OR REPLACE` guard on every tenant table (`organization.v1`):
+    // a replace resolves a key conflict by deleting and re-inserting, so the
+    // generated `_org_immutable` trigger never runs and the row can move to
+    // another organization. Installed here, last, because it discovers the
+    // tenant tables from the triggers every tenant part creates; tenant parts
+    // released before it existed cannot be edited (their checksum covers the
+    // table list), and `tenant_sql` installs the guard on tables converted
+    // from now on.
+    parts.push(ua_store::org::NO_MOVE_PART.into());
     parts
 }
 
