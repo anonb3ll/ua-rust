@@ -1213,6 +1213,28 @@ what makes it safe.**
 | `skill_assignments` | `target_id` (only where `target_type = 'agent'`) | none |
 | `orgs` | `memory_consolidator_id` | none: updated |
 
+Later backfill families (`#2876`). A table family converted after I6 ships
+its own backfill part, `backfill_part(<name>, <refs>)`, over tables no
+earlier backfill part lists: each referencing table belongs to one backfill
+part, and a part that lists a table another part already recorded is
+refused with its name, instead of reading as committed. The objects every
+family shares are created once, by the first backfill part on a database,
+and a later part finds them and leaves them: the tenant scoping of
+`principal_names_start_unknown`, its three guards and
+`principal_names_start_known` (all four whole-table, so one set covers every
+family), and the `forget_reuse_dangling` counter, which stays the first
+part's snapshot. The watermark guards are per family: the first part keeps
+`identity_backfill_watermarks_{fixed,no_delete,no_insert}`, scoped by
+`WHEN table_name IN (<its tables>)`; a later part adds
+`identity_backfill_watermarks_{fixed,no_delete,no_insert}_<table>` for each
+of its tables, scoped to that table, so it can record its own watermarks and
+none of them can then change. The propagation triggers are already one per
+reference (`<table>_<id>_propagate`), so the per-table rule keeps them
+apart. A procedure's checksum covers its name, version and arguments, not
+the SQL it generates, so this did not change the released
+`identity.v1.backfill`'s checksum, and its generated DDL is byte-identical
+to its release (`identity_principals.rs` pins both).
+
 Tests: `crates/ua-tools/tests/identity_principals.rs` (the legacy fixture
 backfilled: every principal has an id and one open interval, the clean
 references resolve, the once-ambiguous claim resolves to the surviving row,

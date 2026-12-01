@@ -78,7 +78,8 @@ fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
         .map(|o| o.unwrap_or(false))
 }
 
-fn trigger_exists(conn: &Connection, trigger: &str) -> rusqlite::Result<bool> {
+/// Whether `trigger` exists on this database.
+pub(crate) fn trigger_exists(conn: &Connection, trigger: &str) -> rusqlite::Result<bool> {
     conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1", [trigger], |_| {
         Ok(true)
     })
