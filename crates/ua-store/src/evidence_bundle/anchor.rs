@@ -276,29 +276,27 @@ pub fn parse_commit(bytes: &[u8]) -> Result<ParsedCommit, AnchorFailure> {
 }
 
 /// The checkpoint digest named by the message's `UA-Evidence-Checkpoint`
-/// trailer. The line counts only in the trailer block (the message's final
-/// paragraph), so a quoted or pasted line in the body never binds a
-/// checkpoint; it must appear there exactly once, nowhere else, with a
-/// 64-character lowercase hex digest.
+/// trailer. The line counts only in the trailer block, so a quoted or pasted
+/// line in the body never binds a checkpoint. The trailer block is the final
+/// paragraph of the message as `git interpret-trailers` reads it (up to a
+/// `---` divider line), when that paragraph is not the subject paragraph and
+/// every line in it is a `Token: value` trailer (the token is ASCII letters,
+/// digits and `-`). That is stricter than git, which also accepts
+/// continuation lines and a mixed paragraph that is mostly trailers, so every
+/// block accepted here is one git reads as trailers. The line must appear
+/// there exactly once, nowhere else, with a 64-character lowercase hex digest.
 pub fn trailer_digest(message: &str) -> Result<String, AnchorFailure> {
     let prefix = format!("{ANCHOR_TRAILER}:");
     let lines: Vec<&str> = message.split('\n').collect();
-    let mut end = lines.len();
-    while end > 0 && lines[end - 1].trim().is_empty() {
-        end -= 1;
-    }
-    let mut start = end;
-    while start > 0 && !lines[start - 1].trim().is_empty() {
-        start -= 1;
-    }
+    let block = trailer_block(&lines);
     let is_trailer = |l: &str| l.starts_with(prefix.as_str());
-    let in_block: Vec<&str> = lines[start..end].iter().copied().filter(|l| is_trailer(l)).collect();
+    let in_block: Vec<&str> = block.iter().copied().filter(|l| is_trailer(l)).collect();
     if lines.iter().filter(|l| is_trailer(l)).count() != in_block.len() {
         return Err(refuse(
             "anchor_not_bound",
             format!(
-                "anchor commit message has a {ANCHOR_TRAILER}: line outside its trailer block (the final \
-                 paragraph)"
+                "anchor commit message has a {ANCHOR_TRAILER}: line outside its trailer block (a final \
+                 paragraph after the subject, made only of `Token: value` lines)"
             ),
         ));
     }
@@ -324,6 +322,41 @@ pub fn trailer_digest(message: &str) -> Result<String, AnchorFailure> {
         ));
     }
     Ok(value.to_string())
+}
+
+/// The message's trailer block (see [`trailer_digest`]), or an empty slice
+/// when it has none. `lines` is the message split on `\n`.
+fn trailer_block<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    // C `isspace`, as git's `is_blank_line` uses.
+    let space = |b: u8| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c);
+    let blank = |l: &str| l.bytes().all(space);
+    // git ends the message at a line that is `---`, or `---` and a
+    // whitespace byte (an unterminated last `---` counts too: git adds the
+    // missing newline before it looks).
+    let divider = lines
+        .iter()
+        .position(|l| l.strip_prefix("---").is_some_and(|rest| rest.bytes().next().is_none_or(space)))
+        .unwrap_or(lines.len());
+    let lines = &lines[..divider];
+    // The first paragraph is the subject and is never a trailer block.
+    let title_end = lines.iter().position(|l| blank(l)).unwrap_or(lines.len());
+    let mut end = lines.len();
+    while end > 0 && blank(lines[end - 1]) {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && !blank(lines[start - 1]) {
+        start -= 1;
+    }
+    let is_trailer_line = |l: &str| {
+        l.split_once(':').is_some_and(|(token, _)| {
+            !token.is_empty() && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    };
+    if start <= title_end || start == end || !lines[start..end].iter().all(|l| is_trailer_line(l)) {
+        return Vec::new();
+    }
+    lines[start..end].to_vec()
 }
 
 /// An SSHSIG signature (`ssh-keygen -Y sign`, PROTOCOL.sshsig).
@@ -897,6 +930,43 @@ mod tests {
             format!("Subject\n\n{ANCHOR_TRAILER}: {d}\n\n{ANCHOR_TRAILER}: {d}\n"),
             format!("Subject\n\n{ANCHOR_TRAILER}: {}\n", d.to_ascii_uppercase()),
             format!("Subject\n\n{ANCHOR_TRAILER}: {d}\r\n"),
+        ] {
+            assert_eq!(trailer_digest(&bad).unwrap_err().reason(), "anchor_not_bound", "{bad:?}");
+        }
+    }
+
+    /// N-new1 (#2866): the trailer block follows `git interpret-trailers`.
+    /// Each case was compared with `git interpret-trailers --parse` (git
+    /// 2.56.1): every message accepted here is one git reads the trailer
+    /// from, and git reads none from the refused ones, except the
+    /// continuation line, which this refuses although git folds it in.
+    #[test]
+    fn the_trailer_block_follows_git_interpret_trailers() {
+        let d = "a".repeat(64);
+        let t = format!("{ANCHOR_TRAILER}: {d}");
+        for good in [
+            format!("Subject\n\n{t}\n"),
+            // The message ends at a `---` divider, terminated or not.
+            format!("Subject\n\n{t}\n---"),
+            format!("Subject\n\nBody\n\n{t}\n--- \nmore text\n"),
+            // An empty subject paragraph.
+            format!("\n\n{t}\n"),
+            format!("Subject\n\n---x\n\n{t}\n"),
+        ] {
+            assert_eq!(trailer_digest(&good).unwrap(), d, "{good:?}");
+        }
+        for bad in [
+            // A final paragraph mixing ordinary text with the trailer.
+            format!("Revert \"x\"\n\nThis reverts a commit whose message quoted:\n{t}\n"),
+            format!("Subject\n\n{t}\nnot a trailer\n"),
+            // The subject paragraph is never a trailer block.
+            format!("{t}\n"),
+            format!("Subject\n{t}\n"),
+            // After the divider, the line is not in the message git reads.
+            format!("Subject\n\nBody\n---\n\n{t}\n"),
+            // A continuation line would change the value git reads.
+            format!("Subject\n\n{t}\n  continued\n"),
+            format!("Subject\n\nNot A Token: x\n{t}\n"),
         ] {
             assert_eq!(trailer_digest(&bad).unwrap_err().reason(), "anchor_not_bound", "{bad:?}");
         }
