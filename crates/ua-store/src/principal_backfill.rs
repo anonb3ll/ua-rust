@@ -147,18 +147,18 @@ const STORAGE_FORM: &str = "%Y-%m-%dT%H:%M:%S+00:00";
 /// The tables, fixed DDL: the counters, the watermarks, the unknown-start
 /// marker (made tenant-scoped below by `tenant_sql`), and their guards.
 const TABLES_DDL: &str = "
-CREATE TABLE identity_backfill_unresolved (
+CREATE TABLE IF NOT EXISTS identity_backfill_unresolved (
     table_name  TEXT NOT NULL,
     column_name TEXT NOT NULL,
     class       TEXT NOT NULL,
     count       INTEGER NOT NULL CHECK (count > 0),
     PRIMARY KEY (table_name, column_name, class)
 );
-CREATE TABLE identity_backfill_watermarks (
+CREATE TABLE IF NOT EXISTS identity_backfill_watermarks (
     table_name TEXT PRIMARY KEY,
     max_rowid  INTEGER NOT NULL
 );
-CREATE TABLE principal_names_start_unknown (
+CREATE TABLE IF NOT EXISTS principal_names_start_unknown (
     seq          INTEGER PRIMARY KEY,
     forget_event TEXT NOT NULL,
     recorded_at  TEXT NOT NULL
@@ -168,12 +168,6 @@ CREATE TABLE principal_names_start_unknown (
 /// markers are written once, by this procedure, and never changed; an
 /// unknown start (`from_at NULL`) is never appended again.
 const GUARDS_DDL: &str = "
-CREATE TRIGGER identity_backfill_watermarks_fixed BEFORE UPDATE ON identity_backfill_watermarks
-BEGIN SELECT RAISE(ABORT, 'identity_backfill_watermarks is recorded once by identity.v1.backfill and never changed'); END;
-CREATE TRIGGER identity_backfill_watermarks_no_delete BEFORE DELETE ON identity_backfill_watermarks
-BEGIN SELECT RAISE(ABORT, 'identity_backfill_watermarks is recorded once by identity.v1.backfill and never changed'); END;
-CREATE TRIGGER identity_backfill_watermarks_no_insert BEFORE INSERT ON identity_backfill_watermarks
-BEGIN SELECT RAISE(ABORT, 'identity_backfill_watermarks is recorded once by identity.v1.backfill and never changed'); END;
 CREATE TRIGGER principal_names_start_unknown_fixed BEFORE UPDATE ON principal_names_start_unknown
 BEGIN SELECT RAISE(ABORT, 'an unknown-start marker is recorded once by identity.v1.backfill and never changed'); END;
 CREATE TRIGGER principal_names_start_unknown_no_delete BEFORE DELETE ON principal_names_start_unknown
@@ -390,9 +384,24 @@ fn backfill_run(conn: &Connection, args: &'static [&'static str]) -> anyhow::Res
     }
     let entries = args.iter().map(|a| parse(a)).collect::<anyhow::Result<Vec<_>>>()?;
     // Committed before (a crash between its commit and the part's record):
-    // the procedure is one transaction, so its tables mean it finished.
+    // the procedure is one transaction and records a watermark for each of
+    // its tables, so a watermark row for one of them means it finished (CTO
+    // read, should-fix B: the rows, not the table's existence).
     if principal_refs::table_exists(conn, "identity_backfill_watermarks")? {
-        return Ok("-- identity.v1.backfill had committed; the re-run changed nothing".to_string());
+        let mut tables: Vec<&str> = entries.iter().map(|e| e.r.table.as_str()).collect();
+        tables.sort_unstable();
+        tables.dedup();
+        let list = tables.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(", ");
+        let done: bool = conn.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM identity_backfill_watermarks WHERE table_name IN ({list}))"
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        if done {
+            return Ok("-- identity.v1.backfill had committed; the re-run changed nothing".to_string());
+        }
     }
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let sql = run(&tx, &entries)?;
@@ -532,7 +541,7 @@ fn run(conn: &Connection, entries: &[Entry]) -> anyhow::Result<String> {
     let mut tables: Vec<&str> = entries.iter().map(|e| e.r.table.as_str()).collect();
     tables.sort_unstable();
     tables.dedup();
-    for t in tables {
+    for t in &tables {
         conn.execute(
             &format!(
                 "INSERT INTO identity_backfill_watermarks (table_name, max_rowid) \
@@ -544,10 +553,31 @@ fn run(conn: &Connection, entries: &[Entry]) -> anyhow::Result<String> {
 
     // 5. Guards, then propagation.
     exec(GUARDS_DDL.to_string())?;
+    exec(watermark_guards_sql(&tables))?;
     for e in entries {
         exec(propagate_sql(e))?;
     }
     Ok(ddl.join("\n"))
+}
+
+/// The watermark guards, scoped to the tables this part recorded (CTO read,
+/// should-fix A): a later backfill part for another table family can record
+/// its own watermarks, while these rows can never be changed, deleted or
+/// written again (an `INSERT OR REPLACE` of one is refused before its delete).
+fn watermark_guards_sql(tables: &[&str]) -> String {
+    let list = tables.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(", ");
+    let msg = "the identity backfill watermark of this table is recorded once and never changed";
+    format!(
+        "CREATE TRIGGER identity_backfill_watermarks_fixed BEFORE UPDATE ON identity_backfill_watermarks
+         WHEN OLD.table_name IN ({list}) OR NEW.table_name IN ({list})
+         BEGIN SELECT RAISE(ABORT, '{msg}'); END;
+         CREATE TRIGGER identity_backfill_watermarks_no_delete BEFORE DELETE ON identity_backfill_watermarks
+         WHEN OLD.table_name IN ({list})
+         BEGIN SELECT RAISE(ABORT, '{msg}'); END;
+         CREATE TRIGGER identity_backfill_watermarks_no_insert BEFORE INSERT ON identity_backfill_watermarks
+         WHEN NEW.table_name IN ({list})
+         BEGIN SELECT RAISE(ABORT, '{msg}'); END;"
+    )
 }
 
 /// When a `principal_names` interval began.
@@ -1098,6 +1128,34 @@ mod tests {
         ] {
             assert!(conn.execute(sql, []).is_err(), "{sql}");
         }
+        // CTO read, should-fix A: the guards cover this part's tables only, so
+        // a later backfill part can record a watermark for another table.
+        conn.execute(
+            "INSERT INTO identity_backfill_watermarks (table_name, max_rowid) VALUES ('other_family', 0)",
+            [],
+        )
+        .unwrap();
+    }
+
+    /// CTO read, should-fix B: an existing but empty watermarks table (made by
+    /// some other part) does not read as this part having committed.
+    #[test]
+    fn an_empty_watermarks_table_is_not_a_commit() {
+        let mut conn = base();
+        conn.execute_batch(
+            "CREATE TABLE identity_backfill_watermarks (table_name TEXT PRIMARY KEY, max_rowid INTEGER NOT NULL)",
+        )
+        .unwrap();
+        token(&conn, "default", "ghost-9", Some(T1));
+        backfill(&mut conn);
+        assert_eq!(
+            one::<i64>(
+                &conn,
+                "SELECT count(*) FROM identity_backfill_watermarks WHERE table_name = 'tokens'"
+            ),
+            1,
+            "the backfill ran and recorded its watermark"
+        );
     }
 
     /// Open question 15, option (a): a reference written before its principal
