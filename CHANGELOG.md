@@ -12,6 +12,15 @@ from its commit history.
 
 ### Added
 
+- `oauth_codes(family_id)`, an additive schema part of its own
+  (`oauth.v2.codes_family_index`, gate 1 follow-up, hub #2864). The grant's
+  code lookups scan `oauth_codes` by `family_id` — the rehome check in
+  `identity.v1.tools.credentials` runs that scan once per grant insert — and
+  a code is never purged, so the table only grows. `oauth_codes` carries no
+  organization of its own (its grant does), so no organization part adds an
+  organization column to it, no no-move guard covers it, and the part does not
+  interact with the guard sweep registered last.
+
 - The identity backfill and principal-birth propagation (slice I6 of
   `docs/identity-migration.md`). The standalone schema part
   `identity.v1.backfill` mints an id for every `agents` and `nodes` row

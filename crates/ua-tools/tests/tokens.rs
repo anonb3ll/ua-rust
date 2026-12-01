@@ -187,3 +187,79 @@ async fn device_revoke_needs_approval() {
     assert_eq!(after["session_count"], 1);
     assert_eq!(after["sessions"][0]["session_id"], "fam2");
 }
+
+/// Hub #2864: `oauth_codes(family_id)` is a released part of its own, and the
+/// lookup the grant's rehome check performs uses it.
+#[test]
+fn the_oauth_codes_family_id_index_is_a_registered_part_and_the_lookup_uses_it() {
+    let hub = hub();
+    assert!(
+        ua_tools::schema_parts().iter().any(|p| p.name == "oauth.v2.codes_family_index"),
+        "the part is registered under its shipped name"
+    );
+    let (columns, applied): (Vec<String>, i64) = hub
+        .db()
+        .read(|c| {
+            let columns = c
+                .prepare("SELECT name FROM pragma_index_info('oauth_codes_family_id')")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            let applied: i64 = c.query_row(
+                "SELECT COUNT(*) FROM schema_parts WHERE name = 'oauth.v2.codes_family_index'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((columns, applied))
+        })
+        .unwrap();
+    assert_eq!(columns, ["family_id"], "the index covers exactly the lookup column");
+    assert_eq!(applied, 1, "the applied schema records the part");
+    let plan: String = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM oauth_codes WHERE family_id = 'fam1'",
+                [],
+                |r| r.get(3),
+            )?)
+        })
+        .unwrap();
+    assert!(plan.contains("oauth_codes_family_id"), "the rehome lookup still scans: {plan}");
+}
+
+/// The part is additive: a store built before it gains the index when the
+/// current build opens it, which is the upgrade path a released store takes.
+#[test]
+fn a_store_built_before_the_index_gains_it_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ua.db");
+    let older: Vec<ua_store::Part> =
+        ua_tools::schema_parts().into_iter().filter(|p| p.name != "oauth.v2.codes_family_index").collect();
+    drop(ua_store::Db::open(&path, &older).unwrap());
+    let before: i64 = {
+        let c = rusqlite::Connection::open(&path).unwrap();
+        c.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'oauth_codes_family_id'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(before, 0, "the older store does not have the index");
+    drop(ua_store::Db::open(&path, &ua_tools::schema_parts()).unwrap());
+    let c = rusqlite::Connection::open(&path).unwrap();
+    let after: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'oauth_codes_family_id'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(after, 1, "opening with the current build applies the part");
+    let recorded: i64 = c
+        .query_row("SELECT COUNT(*) FROM schema_parts WHERE name = 'oauth.v2.codes_family_index'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(recorded, 1, "and records it as applied");
+}

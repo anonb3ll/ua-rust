@@ -1069,12 +1069,13 @@ and `tests/common/reference_ids.rs` are derived from the registered parts
 (`principal_refs::reference_parts`), so a new reference part cannot be left
 out of them.
 
-Left out of I5d, because it is not the registry's schema: hub #2850 item 2,
-an `oauth_codes (family_id)` index for the grant's rehome check (which scans
-`oauth_codes` once per grant insert). It is an additive part of the OAuth
-family, `oauth.v2.codes_family_index` beside `oauth.v1`
-(`families/tokens.rs`), and takes the next schema slot after I5d or rides
-with I6.
+Landed after I5d as its own additive part, `oauth.v2.codes_family_index`
+(`families/tokens.rs`): hub #2850 item 2's `oauth_codes (family_id)` index for
+the grant's rehome check, which scans `oauth_codes` once per grant insert.
+`oauth_codes` has no organization of its own (its grant's, above), so no
+organization part adds an organization column to it, no no-move guard covers
+it, and the part therefore does not interact with the guard sweep registered
+last. It is released: a later change is a new part.
 
 **I6. [schema] Backfill** (built in the I6 PR, *As built for I6* below).
 Standalone procedure `identity.v1.backfill`: mints
