@@ -84,6 +84,14 @@ fn seed_node(
                     max_nodes_per_org: 0,
                 },
             )?;
+            // C2c: a `memory_note` node is only as visible as the note it names.
+            if matches!(kind, NodeKind::MemoryNote) {
+                tx.execute(
+                    "INSERT INTO memory (id, content, tags, created_at, updated_at, org_id) \
+                     VALUES (?1, 'fixture', '[]', ?2, ?2, ?3)",
+                    rusqlite::params![ext, ua_core::time::now(), org_id],
+                )?;
+            }
             Ok(row.id)
         })
         .expect("seed node")

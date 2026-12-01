@@ -827,6 +827,18 @@ fn decode_edge(r: &Row<'_>, off: usize) -> rusqlite::Result<GraphEdgeRow> {
     })
 }
 
+/// The one node kind whose eligibility is decided by its owning domain table
+/// (`docs/graph.md`, C2c): a `memory_note` node is only as visible as the note
+/// it names.
+const MEMORY_NOTE_KIND: &str = "memory_note";
+
+/// `ua_memory::note::DELETED_TAG`. A note is soft-deleted by tagging, not by
+/// deleting the row, so a traversal has to apply that tag too or it keeps
+/// returning tombstones. Held as a literal because `ua-store` cannot depend on
+/// `ua-memory`; `crates/ua-graph/tests/graph_store.rs` pins the behaviour, so a
+/// rename there fails a test rather than silently exposing deleted notes.
+const MEMORY_DELETED_TAG: &str = "meta:deleted";
+
 /// Append a parameterized visibility predicate on node alias `alias` (e.g. `"n"` or `""`).
 fn push_visibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, alias: &str, scope: &VisibilityScope) {
     let p = if alias.is_empty() { String::new() } else { format!("{alias}.") };
@@ -849,6 +861,45 @@ fn push_visibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, alias: &str, 
         sql.push_str(&format!(" OR ({p}visibility = 'team' AND {p}team_id IN ({}))", placeholders.join(",")));
     }
     sql.push(')');
+    push_memory_note_eligibility_sql(sql, bind, alias, p);
+}
+
+/// Append the C2c rule (`docs/graph.md`, "What the join enforces until #2799"):
+/// for a `memory_note` node, the note row decides in the same statement.
+///
+/// The graph columns above stay a **pre-filter** — this clause is ANDed on, so
+/// every read is strictly narrower than before and nothing hidden becomes
+/// visible. Eligibility is the memory domain's own node-read rule: the note
+/// exists in this organization, is not superseded, carries no delete tag, and
+/// has not expired. Supersession and expiry are unconditional by owner ruling
+/// (2026-11-30: a graph traversal never returns a superseded or expired note),
+/// which is why no `include_superseded` / `include_expired` input exists.
+///
+/// Validity is deliberately absent: a node-only read carries no `as_of`, so
+/// `valid_from` / `valid_to` cannot be bracketed here until a slice adds one.
+///
+/// `memory.id` is UNIQUE, so the join is one index lookup per candidate row.
+fn push_memory_note_eligibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, alias: &str, p: String) {
+    // Inside the subquery an unqualified `org_id` would bind to `memory`, not to
+    // the node row, because the empty alias leaves `graph_nodes` unqualified.
+    // Name the outer table explicitly in that case.
+    let outer = if alias.is_empty() { "graph_nodes" } else { alias };
+    // The quoted JSON token, so this is a substring test on the tags array and
+    // not a parse per candidate row: `json_each` cost ~2us/row and blew the
+    // exact-PPR floor (graph bench 5b). A tag is stored quoted, and a longer tag
+    // such as `meta:deleted-by-human` does not contain this string.
+    bind.push(SqlValue::Text(format!("\"{MEMORY_DELETED_TAG}\"")));
+    let deleted_idx = bind.len();
+    bind.push(SqlValue::Text(now()));
+    let now_idx = bind.len();
+    sql.push_str(&format!(
+        " AND ({p}kind <> '{MEMORY_NOTE_KIND}' OR EXISTS ( \
+         SELECT 1 FROM memory m \
+         WHERE m.org_id = {outer}.org_id AND m.id = {outer}.external_id \
+         AND m.superseded_by IS NULL \
+         AND instr(m.tags, ?{deleted_idx}) = 0 \
+         AND (m.expires_at IS NULL OR m.expires_at > ?{now_idx})))"
+    ));
 }
 
 /// Append edge temporal, state, and optional kind filters for alias `e` and node alias `n`.
