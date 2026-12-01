@@ -479,8 +479,11 @@ in force at that moment, the requester's label and verified `(kind, id)`
 pair, the resolver's label, verified pair and transport, `decision`,
 `decided_at`, `expires_at`, `run_id`, `attempt`, and the position of the
 resolved event in the ledger (`{seq, hash}` on the hub chain,
-`{org_seq, hash}` on an organization's). Its key is the resolved event's
-ULID and it is indexed by `(org_id, approval_id)`; one decision, one record.
+`{org_seq, hash}` on an organization's). The position is taken from the
+`Event` that `ledger::append` returns in that same transaction, so the
+record's write follows the event's append and cannot invent a position.
+Its key is the resolved event's ULID and it is indexed by
+`(org_id, approval_id)`; one decision, one record.
 
 **What is not written: `covers`.** The artifact revisions an approval
 releases are known only when the release happens, which is after the
@@ -494,12 +497,14 @@ either frozen or hash-verified.
 
 **Why the record exists.** Today every receipt field is re-derived from the
 `approvals` row, and that row is not immutable: a later resolution rewrites
-`status`, `resolved_by`, `resolved_at` and `resolved_transport`, a relay
-strips `payload`, and a dispatch links `run_id` after the resolution. A
-derivation from those columns cannot promise that an export after a second
-resolution matches the export before it. Freezing the facts makes the
-promise structural rather than a property of which columns happen to be
-stable.
+`status`, `resolved_by`, `resolved_at` and `resolved_transport`; the gate's
+consumption or lapse rewrites `status` again (`consumed`, `expired`,
+`consumed_at`); the relay's decision hook drops the message text from
+`payload` in the decision's own transaction; and a dispatch links `run_id`
+onto the consumed row afterwards. A derivation from those columns cannot
+promise that an export after a second resolution matches the export before
+it. Freezing the facts makes the promise structural rather than a property
+of which columns happen to be stable.
 
 **Approvals decided before the part.** Their record does not exist and is
 not invented: the exporter reports that approval as having no receipt (the
