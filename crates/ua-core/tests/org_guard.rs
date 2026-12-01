@@ -8,7 +8,9 @@
 //! - `EventInput::new`'s first argument, and `org_id` in an `EventInput { .. }`
 //!   literal, must be `DEFAULT_ORG`. An event carries the organization of
 //!   the row it is about, never the caller's, so `caller.org_id` or any other
-//!   expression fails;
+//!   expression fails. The one exception is the vault ingest mark
+//!   ([`EVENT_ORG_ALLOWED`]), whose event names the organization its row was
+//!   just written in;
 //! - `org_id` in a `Caller { .. }` literal must be `DEFAULT_ORG`; the
 //!   shorthand `Caller { org_id, .. }` fails too. The one exception is the
 //!   HTTP resolver ([`RESOLVER_ALLOWED`]): `caller_for` builds a caller in
@@ -112,6 +114,18 @@ const SYSTEM_FOR_ALLOWED: &[(&str, usize)] = &[("ua-tools/src/families/github/mo
 /// credential resolved to, `id.org_id`.
 const RESOLVER_ALLOWED: &[(&str, usize)] = &[("ua-server/src/auth.rs", 2)];
 
+/// The only places `EventInput::new` may name an organization other than
+/// `DEFAULT_ORG`, as (path suffix, the exact argument, calls allowed there):
+/// the vault ingest mark's `record_mark`. Its row and its event both carry
+/// `m.org`, the caller's organization, and the upsert's `DO UPDATE ... WHERE
+/// vault_ingest_ledger.org_id = excluded.org_id` (a refusal when it touches
+/// nothing) makes `m.org` the affected row's organization, as the rule
+/// requires. Every vault tool is fenced to the default organization
+/// (`require_hub_org`), so the value is `DEFAULT_ORG` today; naming the
+/// caller's organization keeps the row and the event right if that fence is
+/// lifted. Nothing else may name a non-default organization.
+const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[("ua-tools/src/families/vault/ingest.rs", "m.org", 1)];
+
 /// The value the resolver's literals may set `org_id` to.
 const RESOLVER_ORG: &str = "id.org_id.clone()";
 
@@ -149,10 +163,18 @@ fn findings(files: &[(PathBuf, String)]) -> Vec<String> {
                 }
             }
         }
+        let (mut event_left, event_org) = EVENT_ORG_ALLOWED
+            .iter()
+            .find(|(suffix, _, _)| unix_path.ends_with(suffix))
+            .map_or((0, ""), |(_, v, n)| (*n, *v));
         for at in find_all(&m, "EventInput::new(") {
             let from = at + "EventInput::new(".len();
             let arg = expr_at(&m, from, m.len());
             if !is_default_org(arg) {
+                if event_left > 0 && arg == event_org {
+                    event_left -= 1;
+                    continue;
+                }
                 out.push(format!(
                     "{name}:{}: EventInput::new names organization `{arg}`, not DEFAULT_ORG (an event carries the \
                      organization of the affected row)",
@@ -294,6 +316,27 @@ fn the_guard_catches_an_event_in_the_callers_organization() {
     assert!(
         one("fn f() { EventInput {\n org_id: ua_core::DEFAULT_ORG.into(),\n channel: c,\n }; }").is_empty()
     );
+}
+
+/// The vault ingest mark's one event may name `m.org`; a second such call
+/// there, another value there, or the same call in any other file fails.
+#[test]
+fn the_vault_ingest_mark_is_the_one_event_in_the_callers_organization() {
+    let at = |path: &str, src: &str| findings(&[(PathBuf::from(path), src.to_string())]);
+    let call = "ledger::append(tx, EventInput::new(m.org, \"agent.vault.ingest_marked\", p));";
+    let ingest =
+        |src: String| at("crates/ua-tools/src/families/vault/ingest.rs", &format!("fn f() {{ {src} }}"));
+    assert!(ingest(call.to_string()).is_empty());
+    assert_eq!(ingest(call.repeat(2)).len(), 1, "a second call there");
+    for other in ["ctx.caller.org_id.clone()", "&org", "\"org-b\""] {
+        let found = ingest(call.replace("m.org", other));
+        assert_eq!(found.len(), 1, "{other}: {found:?}");
+        assert!(found[0].contains("affected row"), "{found:?}");
+    }
+    for path in ["crates/ua-tools/src/families/vault/mod.rs", "crates/ua-tools/src/families/zulip/mod.rs"] {
+        let found = at(path, &format!("fn f() {{ {call} }}"));
+        assert_eq!(found.len(), 1, "{path}: {found:?}");
+    }
 }
 
 #[test]

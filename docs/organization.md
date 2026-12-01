@@ -3272,9 +3272,16 @@ and that its `org_exists` and `org_immutable` triggers exist.
 | Global identity | `users`, `passkeys`, `webauthn_states`, `login_links`, `oauth_clients`, `oauth_codes`, `oauth_grants`, `oauth_requests`, `oauth_tokens`, `ui_keys`, `ui_sessions`, `org_bootstrap` | Identity is global; the **grant** carries the organization (`oauth_grants.org_id`, `ui_sessions.org_id`, `agent_tokens.org_id`) |
 | Hub | `orgs`, `config_revisions`, `mcp_servers`, `provider_accounts`, `dispatch_meta`, `github_deliveries`, `github_delivery_bodies`, `github_poll_state` (unread since `github.v2.poll_repos`), `slack_seen_signatures`, `slack_seen_deliveries`, `import_runs`, `import_org_map`, `import_finalized`, `schema_parts`, `ledger_meta` | Hub-scoped tools only; hub owners |
 
-The vault is hub-scoped, so anything that copies tenant data into it —
-`memory_promote` above all — is allowed only in `'default'` (see
-`docs/memory.md`). Reading it is too: every `vault_*` and `obsidian_*`
+The vault itself (the notes on disk) belongs to the default organization
+alone: there is one vault per hub and no per-organization view of it. Its
+ingest ledger, `vault_ingest_ledger`, is a tenant table since slice I5c, but
+it is keyed hub-wide by `path`, so `org_id` classifies and guards each row
+rather than partitioning the table (see the messages row above). The `path`
+key's future: whichever slice first lets a second organization use the vault
+rebuilds it around `(org_id, path)` first, as I8c does for
+`zulip_fetch_cursors`; no slice has it yet. Until then anything that copies
+tenant data into the vault — `memory_promote` above all — is allowed only in
+`'default'` (see `docs/memory.md`). Reading it is too: every `vault_*` and `obsidian_*`
 tool and `export_journal` refuse another organization's caller
 (`org_unsupported`) before touching the vault or the plugin. The other hub
 resources refused the same way are listed under "No workspace outside the
@@ -3531,6 +3538,14 @@ plans, topology, self-organization and blueprints are later slices.
   gap #2794 owns: the tenancy design keys seats and grants by `agent_id` /
   `user_id`, so a recreated label cannot inherit a seat. Until then the label
   is the key and the registry refuses a label that is both a seat and a role.
+  Slice I5d of `docs/identity-migration.md` (`identity.v1.org.registry`)
+  adds the id half: a `(principal_kind, principal_id)` pair on role grants,
+  seats and service identities, and `(added_by_kind, added_by_id)` on role
+  grants. Each is writer-passed (never filled from the label, because a
+  person who heartbeats has an `agents` row) and checked against its label
+  in the row's organization; every pair is `NULL` until I7a's writers pass
+  a verified kind. The keys stay `(org_id, label)` until I8d rebuilds them
+  around the pair.
 - **The ledger append is redacted across organizations.** A registry row
   belongs to its organization, but the ledger event lands in the default
   organization's ledger (`ORG-EVENT-DEFAULT`). A row outside the default

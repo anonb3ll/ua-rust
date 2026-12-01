@@ -878,7 +878,7 @@ async fn a_stdio_mcp_server_refuses_another_organizations_caller_without_secrets
 /// (here loopback), so another organization's caller is refused its `call`
 /// and `list`, live or static, even when it injects no secret, before the
 /// policy, the slot, any approval or any connection: the listener sees no
-/// connection attempt. The default organization's caller does connect,
+/// request from the gateway. The default organization's caller does connect,
 /// which shows the listener would have seen one.
 #[tokio::test]
 async fn a_secretless_http_mcp_server_refuses_another_organizations_caller() {
@@ -888,12 +888,14 @@ async fn a_secretless_http_mcp_server_refuses_another_organizations_caller() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
+    // Only a request for this path counts as the gateway's (`requests_for`).
+    let path = format!("/mcp-tenant-probe-{}-{port}", std::process::id());
     let h = H::with(|c| {
         c.mcp_servers.insert(
             "lan-docs".into(),
             json!({
                 "transport": "streamable_http",
-                "url": format!("http://127.0.0.1:{port}/mcp"),
+                "url": format!("http://127.0.0.1:{port}{path}"),
                 "address_scope": "loopback",
                 "tools": { "echo": "read", "store": "write" },
                 "read_profiles": ["developer", "operator"],
@@ -924,9 +926,9 @@ async fn a_secretless_http_mcp_server_refuses_another_organizations_caller() {
         }
     }
     assert_eq!(
-        listener.accept().map(|_| ()).unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock,
-        "nothing connected for another organization"
+        requests_for(&listener, &path),
+        Vec::<String>::new(),
+        "the gateway sent nothing for another organization"
     );
     assert_eq!(approvals(), before, "no approval was parked for the write");
 
@@ -935,8 +937,41 @@ async fn a_secretless_http_mcp_server_refuses_another_organizations_caller() {
     let e =
         h.err(&dev(agent(DEFAULT_ORG)), "mcp_gateway", json!({ "server": "lan-docs", "tool": "echo" })).await;
     assert_ne!(reason(&e), "org_unsupported", "{e:?}");
-    listener.set_nonblocking(false).unwrap();
-    assert!(listener.accept().is_ok(), "the default organization's call reached the server");
+    assert!(!requests_for(&listener, &path).is_empty(), "the default organization's call reached the server");
+}
+
+/// The request lines, among the connections waiting on `listener`, that
+/// name `path`; every waiting connection is drained. A loopback port is
+/// open to every process on the host, and some connect to any new listener
+/// (a local service probing for dev servers sends `GET /`), so a connection
+/// alone does not show the gateway made it. The gateway's request names the
+/// server's URL path, which here is unique to the test run.
+fn requests_for(listener: &std::net::TcpListener, path: &str) -> Vec<String> {
+    use std::io::Read;
+    let mut found = Vec::new();
+    loop {
+        let mut stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return found,
+            Err(e) => panic!("accept failed: {e:?}"),
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        // The gateway's request is already buffered when its call returns;
+        // a prober that sends nothing ends the read at the timeout.
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !head.contains(&b'\n') && head.len() < 8192 {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => head.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let line = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
+        if line.split(' ').nth(1).is_some_and(|target| target.starts_with(path)) {
+            found.push(line);
+        }
+    }
 }
 
 /// The MCP server registry is the hub's configuration: `mcp_server_list`

@@ -465,6 +465,32 @@ async fn ingest_status_gate_and_archive_plan() {
     assert_eq!(t.events("agent.vault.ingest_marked").await.len(), 1);
 }
 
+/// N1 of the I5d review, pinned: a mark writes the caller's organization on
+/// both the ledger row and its `agent.vault.ingest_marked` event (the default
+/// organization, under the vault's default-only fence), not a constant.
+#[tokio::test]
+async fn an_ingest_mark_and_its_event_carry_the_callers_organization() {
+    let t = T::new();
+    let a = agent("curator-1");
+    assert_eq!(a.org_id, ua_core::DEFAULT_ORG);
+    t.put("Inbox/idea.md", "An idea.\n");
+    t.ok(&a, "vault_ingest_status", json!({"path": "Inbox/idea.md", "mark": true, "agent": "curator-1"}))
+        .await;
+    let (row, event): (String, String) = t
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT (SELECT org_id FROM vault_ingest_ledger WHERE path = 'Inbox/idea.md'),
+                        (SELECT org_id FROM event_log WHERE channel = 'agent.vault.ingest_marked')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!((row.as_str(), event.as_str()), (a.org_id.as_str(), a.org_id.as_str()));
+}
+
 #[tokio::test]
 async fn memory_promote_dry_run_and_write() {
     let t = T::new();

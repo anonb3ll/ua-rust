@@ -167,4 +167,5 @@ identity.v1.memory
 identity.v1.deliverables
 identity.v1.orgs
 identity.v1.tools.messaging
+identity.v1.org.registry
 organization.v1.tenant_no_move

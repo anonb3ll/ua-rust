@@ -56,6 +56,7 @@
 //! | `node` | `nodes.node_id` | the row's `org_id` |
 //! | `grant_agent` | `agents.agent_id` | its OAuth grant's (`oauth_grants.org_id` by `family_id`), for a table with no `org_id` of its own |
 //! | `principal` | a `(<x>_kind, <x>_id)` pair (`principal_kind` / `principal_id`, `requested_by_kind` / `requested_by_id`): an agent today; `node` is accepted; `user` is refused until people exist (`#2791`, M1) | the row's `org_id` |
+//! | `principal_agent` | the same `(<x>_kind, <x>_id)` pair, but only `agent` is accepted: `node` and `user` are refused (see below) | the row's `org_id` |
 //! | `org_agent` | `agents.agent_id` | the row's own `id`, for `orgs` itself, which the part makes fixed (see below) |
 //!
 //! Two modifiers:
@@ -81,6 +82,18 @@
 //!   checks that the pair agrees with the label (`docs/identity-migration.md`,
 //!   open question 14). It also watches the label, so relabelling a row
 //!   whose id is set is refused unless the id moves with it.
+//!
+//! `principal_agent` is writer-passed only (`@principal_agent:passed`). It is
+//! for an authority input a node never holds: a role grant, a seat, a service
+//! identity and who added a grant (slice I5d). One label can name an agent
+//! and a node of the same organization (`principal_names` is unique per
+//! kind), so the `principal` check would accept `('node', <node_id>)` on such
+//! a row, and once a grant is keyed by `(org_id, principal_kind,
+//! principal_id)` (I8d) that node would hold the agent's role. The pair keeps
+//! its shape and its kind column still admits `node` and `user`, so I8d keys
+//! every pair the same way; only the check is narrower. Until M1 the pair
+//! names an agent only (`docs/identity-migration.md`, open question 14); M1
+//! replaces this check, as it does `principal`'s, when people exist.
 //!
 //! An argument `"org:<table>"` first gives a table its `org_id` and the
 //! generated `<table>_org_exists` / `<table>_org_immutable` triggers, exactly
@@ -212,6 +225,35 @@ pub const MESSAGING_REFS: &[&str] = &[
 /// parts.
 pub const MESSAGING_PART: Procedure = ref_part(MESSAGING_PART_NAME, MESSAGING_REFS);
 
+/// The name of [`REGISTRY_PART`].
+pub const REGISTRY_PART_NAME: &str = "identity.v1.org.registry";
+
+/// The organization registry (slice I5d): the principal a role grant, a seat
+/// or a service identity names, and the actor who added a role grant. Each is
+/// an authority input, and a person who heartbeats has an `agents` row, so
+/// the label-resolving `principal` resolver would record a person's role
+/// against an agent (`docs/identity-migration.md`, I5a's note on authority
+/// tables). Under the open question 14 ruling every one is a writer-passed
+/// `(kind, id)` pair: the kind comes from a verified source, never from a
+/// request argument, and stays `NULL` until a writer passes it (I7a). Until
+/// M1 each names an agent only (`principal_agent`): no registry row names a
+/// node, and a `('node', …)` pair on a label an agent and a node share would
+/// give the node the agent's grant once I8d keys grants by the pair. The
+/// three tables already carry an immutable `org_id`
+/// (`organization.v1.registry.tenant`, through `tenant_part`), so the part
+/// needs no `org:` argument. Their `(org_id, label)` keys stay until I8d
+/// rebuilds them around `(org_id, principal_kind, principal_id)`.
+pub const REGISTRY_REFS: &[&str] = &[
+    "org_role_grants.label>principal_id@principal_agent:passed",
+    "org_role_grants.added_by>added_by_id@principal_agent:passed",
+    "org_seats.label>principal_id@principal_agent:passed",
+    "org_service_identities.label>principal_id@principal_agent:passed",
+];
+
+/// `identity.v1.org.registry`. Registered by `ua-tools` after
+/// [`MESSAGING_PART`].
+pub const REGISTRY_PART: Procedure = ref_part(REGISTRY_PART_NAME, REGISTRY_REFS);
+
 /// A reference-id part named `name` over `refs` (see the module comment for
 /// the argument form). Version 1. Needs `identity.v1.principals` applied
 /// first.
@@ -225,7 +267,16 @@ enum Resolver {
     Node,
     GrantAgent,
     Principal,
+    /// A `principal` pair whose check accepts only `agent` (until M1).
+    PrincipalAgent,
     OrgAgent,
+}
+
+impl Resolver {
+    /// A `(<x>_kind, <x>_id)` pair rather than a bare id.
+    fn is_pair(self) -> bool {
+        matches!(self, Resolver::Principal | Resolver::PrincipalAgent)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,6 +344,7 @@ fn parse(arg: &str) -> anyhow::Result<Spec> {
         "node" => Resolver::Node,
         "grant_agent" => Resolver::GrantAgent,
         "principal" => Resolver::Principal,
+        "principal_agent" => Resolver::PrincipalAgent,
         "org_agent" => Resolver::OrgAgent,
         other => bail!("{arg:?}: unknown resolver {other:?}"),
     };
@@ -307,10 +359,13 @@ fn parse(arg: &str) -> anyhow::Result<Spec> {
     if guard.is_some() && passed {
         bail!("{arg:?}: a writer-passed reference takes no guard");
     }
-    if passed && !matches!(resolver, Resolver::Agent | Resolver::Principal) {
+    if passed && !matches!(resolver, Resolver::Agent | Resolver::Principal | Resolver::PrincipalAgent) {
         bail!("{arg:?}: only an agent or principal reference is writer-passed");
     }
-    if resolver == Resolver::Principal && !(id.len() > 3 && id.ends_with("_id")) {
+    if resolver == Resolver::PrincipalAgent && !passed {
+        bail!("{arg:?}: a principal_agent reference is writer-passed");
+    }
+    if resolver.is_pair() && !(id.len() > 3 && id.ends_with("_id")) {
         bail!("{arg:?}: a principal reference is a (<x>_kind, <x>_id) pair");
     }
     Ok(Spec::Ref(Ref {
@@ -332,13 +387,31 @@ pub fn reference_columns(refs: &[&str]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for arg in refs {
         if let Ok(Spec::Ref(r)) = parse(arg) {
-            if r.resolver == Resolver::Principal {
+            if r.resolver.is_pair() {
                 out.push((r.table.clone(), r.kind()));
             }
             out.push((r.table, r.id));
         }
     }
     out
+}
+
+/// The reference-id parts among `parts`, in registration order: each
+/// procedure whose every argument has [`ref_part`]'s form. Tests derive their
+/// reference lists from the registered parts with it, so a new reference part
+/// cannot be left out of them.
+pub fn reference_parts(parts: &[crate::Part]) -> Vec<Procedure> {
+    parts
+        .iter()
+        .filter_map(|p| match p.kind {
+            crate::schema::PartKind::Procedure(proc)
+                if !proc.args.is_empty() && proc.args.iter().all(|a| parse(a).is_ok()) =>
+            {
+                Some(proc)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
@@ -370,7 +443,7 @@ fn resolve(r: &Ref) -> String {
             "(SELECT p.agent_id FROM oauth_grants g JOIN agents p ON p.org_id = g.org_id \
              AND p.label = NEW.{label} COLLATE NOCASE WHERE g.family_id = NEW.family_id)"
         ),
-        Resolver::Principal => format!(
+        Resolver::Principal | Resolver::PrincipalAgent => format!(
             "(SELECT 'agent', p.agent_id FROM agents p WHERE p.org_id = {org} \
              AND p.label = NEW.{label} COLLATE NOCASE AND p.agent_id IS NOT NULL)"
         ),
@@ -399,16 +472,26 @@ fn mismatch(r: &Ref) -> String {
         }
         // A kind without an id, or an id without a kind, is refused too. A
         // `user` id names nothing until people exist (M1 replaces this
-        // trigger with one that reads `org_memberships`).
-        Resolver::Principal => {
+        // trigger with one that reads `org_memberships`). `principal_agent`
+        // accepts no `node` either.
+        Resolver::Principal | Resolver::PrincipalAgent => {
             let kind = r.kind();
+            let agent = format!(
+                "(NEW.{kind} = 'agent' AND NEW.{id} IS (SELECT p.agent_id FROM agents p \
+                     WHERE p.org_id = {org} AND p.label = NEW.{label} COLLATE NOCASE))"
+            );
+            let accepted = if r.resolver == Resolver::Principal {
+                format!(
+                    "{agent} \
+              OR (NEW.{kind} = 'node' AND NEW.{id} IS (SELECT p.node_id FROM nodes p \
+                     WHERE p.org_id = {org} AND p.node = NEW.{label} COLLATE NOCASE))"
+                )
+            } else {
+                agent
+            };
             format!(
                 "(NEW.{kind} IS NULL) IS NOT (NEW.{id} IS NULL) \
-             OR (NEW.{id} IS NOT NULL AND NOT ( \
-                 (NEW.{kind} = 'agent' AND NEW.{id} IS (SELECT p.agent_id FROM agents p \
-                     WHERE p.org_id = {org} AND p.label = NEW.{label} COLLATE NOCASE)) \
-              OR (NEW.{kind} = 'node' AND NEW.{id} IS (SELECT p.node_id FROM nodes p \
-                     WHERE p.org_id = {org} AND p.node = NEW.{label} COLLATE NOCASE))))"
+             OR (NEW.{id} IS NOT NULL AND NOT ( {accepted}))"
             )
         }
     }
@@ -472,7 +555,7 @@ fn ref_sql(conn: &Connection, r: &Ref) -> anyhow::Result<Vec<String>> {
     }
 
     let mut out = Vec::new();
-    let principal = *resolver == Resolver::Principal;
+    let principal = resolver.is_pair();
     let kind = r.kind();
     if principal && !has_column(conn, table, &kind)? {
         out.push(format!(
@@ -536,14 +619,14 @@ fn ref_sql(conn: &Connection, r: &Ref) -> anyhow::Result<Vec<String>> {
 
     let what = match resolver {
         Resolver::Node => "node",
-        Resolver::Principal => "principal",
+        Resolver::Principal | Resolver::PrincipalAgent => "principal",
         _ => "agent",
     };
     let refused = mismatch(r);
     // Every column the check reads from the row: the id, and whatever names
     // its organization (the row's `org_id`, or a code's or token's grant).
     let watched = match resolver {
-        Resolver::Principal => format!("{kind}, {id}, org_id"),
+        Resolver::Principal | Resolver::PrincipalAgent => format!("{kind}, {id}, org_id"),
         Resolver::GrantAgent => format!("{id}, family_id"),
         // `orgs.id` cannot change (`orgs_id_immutable`, below).
         Resolver::OrgAgent => id.clone(),
@@ -726,6 +809,7 @@ mod tests {
             .chain(WORK_REFS)
             .chain(ORGS_REFS)
             .chain(MESSAGING_REFS)
+            .chain(REGISTRY_REFS)
             .chain(GUARDED_REFS)
         {
             parse(arg).unwrap();
@@ -1232,6 +1316,269 @@ mod tests {
         ] {
             assert!(conn.execute(&sql, []).is_err(), "{sql}");
         }
+    }
+
+    #[test]
+    fn every_registry_reference_is_a_writer_passed_pair() {
+        // Slice I5d: an authority input a person can hold is never resolved
+        // from its label (open question 14).
+        for arg in REGISTRY_REFS {
+            let Spec::Ref(r) = parse(arg).unwrap() else { panic!("{arg}: no org: argument in I5d") };
+            assert!(r.passed && r.resolver == Resolver::PrincipalAgent && r.guard.is_none(), "{arg}");
+        }
+        assert_eq!(
+            reference_columns(REGISTRY_REFS),
+            [
+                ("org_role_grants", "principal_kind"),
+                ("org_role_grants", "principal_id"),
+                ("org_role_grants", "added_by_kind"),
+                ("org_role_grants", "added_by_id"),
+                ("org_seats", "principal_kind"),
+                ("org_seats", "principal_id"),
+                ("org_service_identities", "principal_kind"),
+                ("org_service_identities", "principal_id"),
+            ]
+            .map(|(t, c)| (t.to_string(), c.to_string()))
+        );
+    }
+
+    /// The registry tables as `organization.registry.v1` creates them (the
+    /// parts of `ua-org`, which this crate cannot name), with the tenant
+    /// triggers `organization.v1.registry.tenant` generates.
+    fn registry_db() -> Connection {
+        const TENANT: Procedure = crate::org::tenant_part(
+            "test.registry.tenant",
+            &["org_role_grants", "org_seats", "org_service_identities"],
+        );
+        let mut conn = db();
+        conn.execute_batch(
+            "CREATE TABLE org_role_grants (org_id TEXT NOT NULL REFERENCES orgs(id),
+                 label TEXT NOT NULL COLLATE NOCASE, role TEXT NOT NULL, added_by TEXT NOT NULL,
+                 added_at TEXT NOT NULL, PRIMARY KEY (org_id, label));
+             CREATE TABLE org_seats (org_id TEXT NOT NULL, label TEXT NOT NULL COLLATE NOCASE,
+                 office_id TEXT NOT NULL, profile TEXT NOT NULL, agent_kind TEXT NOT NULL,
+                 created_at TEXT NOT NULL, PRIMARY KEY (org_id, label));
+             CREATE TABLE org_service_identities (org_id TEXT NOT NULL REFERENCES orgs(id),
+                 label TEXT NOT NULL COLLATE NOCASE, PRIMARY KEY (org_id, label));",
+        )
+        .unwrap();
+        crate::schema::apply(&mut conn, &[TENANT]).unwrap();
+        conn
+    }
+
+    #[test]
+    fn the_registry_part_records_no_id_from_a_label_and_checks_a_passed_one() {
+        let mut conn = registry_db();
+        crate::schema::apply(&mut conn, &[REGISTRY_PART]).unwrap();
+        for (table, id) in [
+            ("org_role_grants", "principal_id"),
+            ("org_role_grants", "added_by_id"),
+            ("org_seats", "principal_id"),
+            ("org_service_identities", "principal_id"),
+        ] {
+            assert!(!trigger_exists(&conn, &format!("{table}_{id}_fill")).unwrap(), "{table}.{id}");
+            assert!(!trigger_exists(&conn, &format!("{table}_{id}_follow")).unwrap(), "{table}.{id}");
+            assert!(trigger_exists(&conn, &format!("{table}_{id}_org_parent")).unwrap(), "{table}.{id}");
+            assert!(!without_rowid(&conn, table).unwrap(), "{table}");
+        }
+        // alpha-1 holds an agents row (a person who heartbeats has one too):
+        // nothing is inferred from the label.
+        conn.execute_batch(
+            "INSERT INTO org_role_grants (org_id, label, role, added_by, added_at)
+                 VALUES ('default', 'alpha-1', 'member', 'alpha-1', 'now');
+             INSERT INTO org_seats (org_id, label, office_id, profile, agent_kind, created_at)
+                 VALUES ('default', 'alpha-1', 'o', 'developer', 'local', 'now');
+             INSERT INTO org_service_identities (org_id, label) VALUES ('default', 'alpha-1');",
+        )
+        .unwrap();
+        for sql in [
+            "SELECT principal_id FROM org_role_grants",
+            "SELECT added_by_id FROM org_role_grants",
+            "SELECT principal_id FROM org_seats",
+            "SELECT principal_id FROM org_service_identities",
+        ] {
+            assert_eq!(one(&conn, sql), None, "{sql}");
+        }
+        // A passed pair that agrees is accepted; another organization's id, an
+        // id nobody holds and a half pair are refused alike.
+        conn.execute(
+            &format!(
+                "INSERT INTO org_service_identities (org_id, label, principal_kind, principal_id)
+                 VALUES ('org-b', 'beta-1', 'agent', '{B}')"
+            ),
+            [],
+        )
+        .unwrap();
+        let why =
+            "org_service_identities.principal_id is not the principal its label names in this organization";
+        for sql in [
+            format!(
+                "INSERT INTO org_service_identities (org_id, label, principal_kind, principal_id) VALUES ('default', 'x', 'agent', '{B}')"
+            ),
+            "INSERT INTO org_service_identities (org_id, label, principal_kind, principal_id) \
+             VALUES ('default', 'y', 'agent', 'dddddddd-0000-7000-8000-000000000004')"
+                .to_string(),
+            "INSERT INTO org_service_identities (org_id, label, principal_kind) VALUES ('default', 'z', 'agent')"
+                .to_string(),
+            format!("UPDATE org_service_identities SET principal_kind = 'agent', principal_id = '{B}' WHERE org_id = 'default'"),
+        ] {
+            let e = conn.execute(&sql, []).unwrap_err().to_string();
+            assert!(e.contains(why), "{sql}: {e}");
+        }
+    }
+
+    /// S1 of the I5d review: one label can name an agent and a node of the same
+    /// organization. `principal` accepts the node's pair there; `principal_agent`
+    /// refuses it, and a `user` pair, and accepts only the agent's.
+    #[test]
+    fn a_principal_agent_pair_names_an_agent_only() {
+        const TWIN: &str = "eeeeeeee-0000-7000-8000-000000000005";
+        const PAIRS: Procedure = ref_part(
+            "test.twin",
+            &["twins.wide>wide_id@principal:passed", "twins.narrow>narrow_id@principal_agent:passed"],
+        );
+        for bad in ["twins.narrow>narrow_id@principal_agent", "twins.narrow>narrow@principal_agent:passed"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        let mut conn = db();
+        conn.execute_batch(&format!(
+            "INSERT INTO nodes (node, registered_at, node_id) VALUES ('alpha-1', '2026-01-01T00:00:00+00:00', '{TWIN}');
+             CREATE TABLE twins (id INTEGER PRIMARY KEY, org_id TEXT NOT NULL DEFAULT 'default',
+                                 wide TEXT, narrow TEXT);
+             CREATE TRIGGER twins_org_immutable BEFORE UPDATE OF org_id ON twins
+                 BEGIN SELECT RAISE(ABORT, 'immutable'); END;"
+        ))
+        .unwrap();
+        crate::schema::apply(&mut conn, &[PAIRS]).unwrap();
+        // The control: the same node pair on the same label is a `principal`'s.
+        conn.execute(
+            &format!("INSERT INTO twins (wide, wide_kind, wide_id) VALUES ('alpha-1', 'node', '{TWIN}')"),
+            [],
+        )
+        .unwrap();
+        let why = "twins.narrow_id is not the principal its narrow names in this organization";
+        for (kind, id) in [("node", TWIN), ("user", "u-1"), ("agent", TWIN), ("node", A)] {
+            let e = conn
+                .execute(
+                    &format!("INSERT INTO twins (narrow, narrow_kind, narrow_id) VALUES ('alpha-1', '{kind}', '{id}')"),
+                    [],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(why), "{kind} {id}: {e}");
+        }
+        conn.execute(
+            &format!("INSERT INTO twins (narrow, narrow_kind, narrow_id) VALUES ('alpha-1', 'agent', '{A}')"),
+            [],
+        )
+        .unwrap();
+        for (kind, id) in [("node", TWIN), ("user", "u-1")] {
+            let e = conn
+                .execute(
+                    &format!("UPDATE twins SET narrow_kind = '{kind}', narrow_id = '{id}' WHERE id = 2"),
+                    [],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(why), "update to {kind}: {e}");
+        }
+        assert_eq!(
+            one(&conn, "SELECT narrow_kind || ':' || narrow_id FROM twins WHERE id = 2"),
+            Some(format!("agent:{A}"))
+        );
+        // Every registry reference is this form: a node pair on a label that
+        // also names an agent is refused on each, and the agent's accepted.
+        let mut conn = registry_db();
+        conn.execute_batch(&format!(
+            "INSERT INTO nodes (node, registered_at, node_id) VALUES ('alpha-1', '2026-01-01T00:00:00+00:00', '{TWIN}');"
+        ))
+        .unwrap();
+        crate::schema::apply(&mut conn, &[REGISTRY_PART]).unwrap();
+        let row = |table: &str, kind: &str, id: &str, by: (&str, &str)| {
+            match table {
+            "org_role_grants" => format!(
+                "INSERT INTO org_role_grants (org_id, label, role, added_by, added_at, principal_kind, principal_id, added_by_kind, added_by_id)
+                 VALUES ('default', 'alpha-1', 'org_admin', 'alpha-1', 'now', {kind}, {id}, {}, {})",
+                by.0, by.1
+            ),
+            "org_seats" => format!(
+                "INSERT INTO org_seats (org_id, label, office_id, profile, agent_kind, created_at, principal_kind, principal_id)
+                 VALUES ('default', 'alpha-1', 'o', 'developer', 'local', 'now', {kind}, {id})"
+            ),
+            _ => format!(
+                "INSERT INTO org_service_identities (org_id, label, principal_kind, principal_id) VALUES ('default', 'alpha-1', {kind}, {id})"
+            ),
+        }
+        };
+        let (agent, node, user) = (format!("'{A}'"), format!("'{TWIN}'"), "'u-1'".to_string());
+        for table in ["org_role_grants", "org_seats", "org_service_identities"] {
+            for (kind, id, by, column) in [
+                ("'node'", &node, ("NULL", "NULL"), "principal_id"),
+                ("'user'", &user, ("NULL", "NULL"), "principal_id"),
+                ("NULL", &"NULL".to_string(), ("'node'", node.as_str()), "added_by_id"),
+                ("NULL", &"NULL".to_string(), ("'user'", user.as_str()), "added_by_id"),
+            ] {
+                if column == "added_by_id" && table != "org_role_grants" {
+                    continue;
+                }
+                let e = conn.execute(&row(table, kind, id, by), []).unwrap_err().to_string();
+                assert!(
+                    e.contains(&format!("{table}.{column} is not the principal")),
+                    "{table} {kind} {by:?}: {e}"
+                );
+            }
+            conn.execute(&row(table, "'agent'", &agent, ("'agent'", agent.as_str())), []).unwrap();
+        }
+    }
+
+    #[test]
+    fn reference_parts_are_found_by_their_arguments() {
+        const TENANT: Procedure = crate::org::tenant_part("test.tenant", &["org_seats"]);
+        let parts = [
+            crate::Part::from(crate::ledger::SCHEMA),
+            crate::Part::from(TENANT),
+            crate::Part::from(CREDENTIALS_PART),
+            crate::Part::from(REGISTRY_PART),
+        ];
+        let names: Vec<&str> = reference_parts(&parts).iter().map(|p| p.name).collect();
+        assert_eq!(names, [CREDENTIALS_PART_NAME, REGISTRY_PART_NAME]);
+    }
+
+    /// Hub #2850 (1): a code or token's follow trigger also watches its
+    /// `family_id`, so an unbound row moved onto a grant whose organization
+    /// holds its subject is bound there, and moved off it is unbound.
+    #[test]
+    fn a_grant_agent_id_follows_a_move_to_another_grant() {
+        const GRANTS: Procedure =
+            ref_part("test.grants", &["org:oauth_grants", "codes.subject>subject_id@grant_agent"]);
+        let mut conn = db();
+        conn.execute_batch(
+            "CREATE TABLE oauth_grants (family_id TEXT PRIMARY KEY, subject TEXT NOT NULL);
+             CREATE TABLE codes (code TEXT PRIMARY KEY, family_id TEXT NOT NULL, subject TEXT NOT NULL);",
+        )
+        .unwrap();
+        crate::schema::apply(&mut conn, &[GRANTS]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO oauth_grants (family_id, org_id, subject) VALUES ('g-a', 'default', 'alpha-1');
+             INSERT INTO oauth_grants (family_id, org_id, subject) VALUES ('g-a2', 'default', 'alpha-1');
+             INSERT INTO oauth_grants (family_id, org_id, subject) VALUES ('g-b', 'org-b', 'beta-1');
+             INSERT INTO codes (code, family_id, subject) VALUES ('c1', 'g-gone', 'alpha-1');
+             INSERT INTO codes (code, family_id, subject) VALUES ('c2', 'g-b', 'alpha-1');",
+        )
+        .unwrap();
+        let id = |code: &str| one(&conn, &format!("SELECT subject_id FROM codes WHERE code = '{code}'"));
+        assert_eq!((id("c1"), id("c2")), (None, None), "no grant, and a grant of another organization");
+        conn.execute("UPDATE codes SET family_id = 'g-a' WHERE code = 'c1'", []).unwrap();
+        conn.execute("UPDATE codes SET family_id = 'g-a2' WHERE code = 'c2'", []).unwrap();
+        assert_eq!((id("c1").as_deref(), id("c2").as_deref()), (Some(A), Some(A)), "bound by the move");
+        conn.execute("UPDATE codes SET family_id = 'g-a2' WHERE code = 'c1'", []).unwrap();
+        assert_eq!(id("c1").as_deref(), Some(A), "same organization: still bound");
+        // A bound row moved to org-b's grant, where alpha-1 names nobody, is
+        // refused while it keeps its id; clearing the id in the move is not.
+        let e = conn.execute("UPDATE codes SET family_id = 'g-b' WHERE code = 'c1'", []).unwrap_err();
+        assert!(e.to_string().contains("codes.subject_id is not the agent"), "{e}");
+        conn.execute("UPDATE codes SET family_id = 'g-b', subject_id = NULL WHERE code = 'c1'", []).unwrap();
+        assert_eq!(id("c1"), None);
     }
 
     #[test]

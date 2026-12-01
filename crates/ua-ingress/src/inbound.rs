@@ -69,8 +69,8 @@ CREATE INDEX IF NOT EXISTS idx_inbound_deliveries_received
 };
 
 /// The organization triggers for the table (`inbound_deliveries_org_exists`,
-/// `inbound_deliveries_org_immutable`). Its `org_id` is `NOT NULL` from the
-/// table's first part.
+/// `inbound_deliveries_org_immutable`, `inbound_deliveries_org_no_move`). Its
+/// `org_id` is `NOT NULL` from the table's first part.
 pub const TENANT_PART: Procedure =
     ua_store::org::tenant_part("organization.v1.ingress", &["inbound_deliveries"]);
 
