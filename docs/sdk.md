@@ -169,10 +169,11 @@ events the same way.
 | `GET /api/evidence/export`, `GET /api/platform/provenance-graph` | `501` |
 | `org_unit`, `org_proposal`, `agent_token` platform objects | not declared |
 
-Work products (submit, named-reviewer approval, release) are not ported
-pending an explicit product decision.
-Until that decision, `/api/work-products*` answers `501` and the manifest
-lists `work_product` with `served: false`.
+Work products (submit, named-reviewer approval, release) are not ported as
+they were. The redesign is decided: they become generic deliverables reviewed
+through task stages ([parity.md](parity.md), [deliverables.md](deliverables.md)).
+`/api/work-products*` answers `501` and the manifest lists `work_product` with
+`served: false`; the SDK's work-product calls get that answer.
 
 `requestApproval` (`POST /api/approvals/request`, body `{tool, payload}`)
 queues a human approval ahead of a call and never runs anything. This is the
