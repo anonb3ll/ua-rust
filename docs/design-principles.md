@@ -1,8 +1,9 @@
 # Design principles
 
-> **Status: draft for the maintainer's review.** Companion to
+> **Status.** Proposed: reviews use these principles as guidance, but the
+> maintainer has not approved the page as a whole. Companion to
 > [parity.md](parity.md), which covers what is brought over from the Python
-> hub and what is not. This page is the shape every change builds toward.
+> hub and what is not, and where the decided parts are marked "Approved".
 
 A change that needs to break one of these says so in its pull request, and the
 maintainer reads it.

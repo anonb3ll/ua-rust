@@ -1,8 +1,9 @@
 # Parity with the Python hub
 
-> **Status: draft for the maintainer's review.** The measure of parity (the
-> three levels below) and the dispositions marked "Approved" are decided. The
-> rest is proposed and not in force until the page is approved.
+> **Status.** In force: the measure of parity (the three levels below), the
+> review steps, and every disposition marked "Approved". Proposed: every other
+> disposition and the open questions, which take effect only when the
+> maintainer approves them.
 
 ua-rust is the next version of the Python unified-agent hub, not a copy of it.
 This page says what "parity" means for that work, what is deliberately left
