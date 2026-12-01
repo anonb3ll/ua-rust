@@ -95,7 +95,9 @@ fn trigger_exists(conn: &Connection, trigger: &str) -> rusqlite::Result<bool> {
 /// backstop; the translation only chooses the wording. It reads the trigger's
 /// message because a trigger cannot tell `INSERT OR REPLACE` from
 /// `ON CONFLICT DO UPDATE`, and the message is the only thing the abort
-/// carries.
+/// carries. The update guard (`<table>_org_no_move_update`) and
+/// `<table>_org_immutable` abort with the same message, so an `UPDATE` refused
+/// by either reads the same here.
 pub fn is_org_no_move(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("org_id cannot change"))
 }
@@ -171,7 +173,8 @@ fn store(conn: &Connection, _: &'static [&'static str]) -> anyhow::Result<String
 /// `'default'`; making that column `NOT NULL` needs a table rebuild), then
 /// creates the generated `<table>_org_exists` and `<table>_org_immutable`
 /// triggers and, where a row can be replaced across organizations, the
-/// `<table>_org_no_move` guard ([`tenant_no_move_sql`]). It needs
+/// `<table>_org_no_move` and `<table>_org_no_move_update` guards
+/// ([`tenant_no_move_sql`], [`tenant_no_move_update_sql`]). It needs
 /// `organization.v1.store` applied first.
 ///
 /// The part is a [`Procedure`] whose checksum covers the table list, so
@@ -203,7 +206,93 @@ pub const NO_MOVE_PART: Procedure = Procedure {
     args: &[],
 };
 
+/// `organization.v1.tenant_no_move_update`: the `UPDATE OR REPLACE` guard
+/// ([`tenant_no_move_update_sql`]) on every tenant table, and both no-move
+/// guards brought up to the live schema ([`no_move_refresh_part`]).
+///
+/// The `BEFORE INSERT` guard of [`NO_MOVE_PART`] does not see an `UPDATE`:
+/// `UPDATE OR REPLACE t SET id = <victim key> WHERE id = <own key>` resolves
+/// the key conflict by deleting the victim row, whichever organization holds
+/// it, and the updated row takes its key. [`NO_MOVE_PART`] is released, so the
+/// update guard takes this part. It runs after [`NO_MOVE_PART`]; [`tenant_sql`]
+/// installs the update guard on the tables a tenant part converts from now on.
+///
+/// It is a refresh rather than a create-if-absent sweep because the guards'
+/// identities are fixed when each trigger is created: `agents_agent_id`,
+/// `nodes_node_id` and `idx_graph_edges_depends_on_dep_id` were added after
+/// their tables' guards, so those guards (and the update guards `tenant_sql`
+/// created at conversion time) left the indexes out.
+pub const NO_MOVE_UPDATE_PART: Procedure = no_move_refresh_part("organization.v1.tenant_no_move_update");
+
+/// A part that brings both no-move guards (`<table>_org_no_move` and
+/// `<table>_org_no_move_update`) on every tenant table up to the live schema.
+///
+/// A guard's identity terms are read when the trigger is created, so a part
+/// that later adds a UNIQUE index to a guarded table, or rebuilds the table
+/// (which drops its triggers), leaves the guard behind; the classification test
+/// (`org_classification.rs`) fails when that happens. The remedy is a new part
+/// of this shape, registered after the part that changed the table, because a
+/// released part never runs again. For each tenant table (found by its
+/// `<table>_org_immutable` trigger) it creates a missing guard and replaces a
+/// guard whose SQL differs from what the generator writes now; a guard that is
+/// already current is left alone, so a re-run after a crash, or on a database
+/// that is already current, changes nothing. A replaced trigger is the newest
+/// on its table, and SQLite fires the newest trigger first, so on such a table
+/// the guard's message wins over an older trigger's when both refuse a write.
+pub const fn no_move_refresh_part(name: &'static str) -> Procedure {
+    Procedure { name, version: 1, standalone: false, run: refresh_no_move_guards, args: &[] }
+}
+
 fn tenant_no_move(conn: &Connection, _: &'static [&'static str]) -> anyhow::Result<String> {
+    let mut ran = Vec::new();
+    for table in tenant_tables(conn)? {
+        let guard = format!("{table}_org_no_move");
+        if trigger_exists(conn, &guard)? {
+            continue;
+        }
+        let Some(sql) = tenant_no_move_sql(conn, &table)? else { continue };
+        conn.execute_batch(&sql).with_context(|| format!("{table}: {sql}"))?;
+        ran.push(sql);
+    }
+    Ok(ran.join("\n"))
+}
+
+fn refresh_no_move_guards(conn: &Connection, _: &'static [&'static str]) -> anyhow::Result<String> {
+    type Generate = fn(&Connection, &str) -> anyhow::Result<Option<String>>;
+    let guards: [(&str, Generate); 2] =
+        [("org_no_move", tenant_no_move_sql), ("org_no_move_update", tenant_no_move_update_sql)];
+    let mut ran = Vec::new();
+    for table in tenant_tables(conn)? {
+        for (suffix, generate) in guards {
+            let Some(sql) = generate(conn, &table)? else { continue };
+            let name = format!("{table}_{suffix}");
+            let stored: Option<String> = conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1",
+                    [&name],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            // SQLite stores the statement without its closing semicolon.
+            match stored {
+                Some(s) if s.trim() == sql.trim().trim_end_matches(';') => continue,
+                Some(_) => {
+                    let drop = format!("DROP TRIGGER {name};");
+                    conn.execute_batch(&drop).with_context(|| format!("{table}: {drop}"))?;
+                    ran.push(drop);
+                }
+                None => {}
+            }
+            conn.execute_batch(&sql).with_context(|| format!("{table}: {sql}"))?;
+            ran.push(sql);
+        }
+    }
+    Ok(ran.join("\n"))
+}
+
+/// Every tenant table, found by the `<table>_org_immutable` trigger every
+/// tenant part creates.
+fn tenant_tables(conn: &Connection) -> anyhow::Result<Vec<String>> {
     if !table_exists(conn, "orgs")? {
         bail!("orgs does not exist; apply organization.v1.store first");
     }
@@ -212,21 +301,14 @@ fn tenant_no_move(conn: &Connection, _: &'static [&'static str]) -> anyhow::Resu
          ORDER BY name",
     )?;
     let triggers: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    let mut ran = Vec::new();
+    let mut out = Vec::new();
     for trigger in triggers {
         let Some(table) = trigger.strip_suffix("_org_immutable") else { continue };
-        if !table_exists(conn, table)? {
-            continue;
+        if table_exists(conn, table)? {
+            out.push(table.to_string());
         }
-        let guard = format!("{table}_org_no_move");
-        if trigger_exists(conn, &guard)? {
-            continue;
-        }
-        let Some(sql) = tenant_no_move_sql(conn, table)? else { continue };
-        conn.execute_batch(&sql).with_context(|| format!("{table}: {sql}"))?;
-        ran.push(sql);
     }
-    Ok(ran.join("\n"))
+    Ok(out)
 }
 
 fn is_identifier(s: &str) -> bool {
@@ -264,14 +346,21 @@ pub(crate) fn tenant_sql(conn: &Connection, table: &str) -> anyhow::Result<Vec<S
          WHEN OLD.org_id IS NOT NULL AND NEW.org_id IS NOT OLD.org_id \
          BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;"
     ));
-    // The guard is created only when the table does not carry it yet: a part
-    // re-run after a crash (the tenant columns and triggers committed, the
-    // schema part did not) drops the two triggers above and reinstalls them,
-    // but it does not drop the guard, so creating it unconditionally would
-    // fail with "trigger ... already exists".
+    // The two no-move guards (insert and update) are created only when the
+    // table does not carry them yet: a part re-run after a crash (the tenant
+    // columns and triggers committed, the schema part did not) drops the two
+    // triggers above and reinstalls them, but it does not drop the guards, so
+    // creating them unconditionally would fail with "trigger ... already
+    // exists".
     let guard = format!("{table}_org_no_move");
     if !trigger_exists(conn, &guard)?
         && let Some(guard) = tenant_no_move_sql(conn, table)?
+    {
+        out.push(guard);
+    }
+    let guard = format!("{table}_org_no_move_update");
+    if !trigger_exists(conn, &guard)?
+        && let Some(guard) = tenant_no_move_update_sql(conn, table)?
     {
         out.push(guard);
     }
@@ -284,6 +373,9 @@ struct UniqueKey {
     term: String,
     /// A partial index's `WHERE` predicate, evaluated on the stored row.
     predicate: Option<String>,
+    /// The same predicate evaluated on the new row (`NEW.<column>`). Only the
+    /// update guard reads it; see [`tenant_no_move_update_sql`].
+    new_predicate: Option<String>,
 }
 
 /// The UNIQUE indexes on `table` whose columns do not include `org_id`.
@@ -291,6 +383,10 @@ struct UniqueKey {
 /// A key that names `org_id` cannot collide across organizations, so it is not
 /// an identity a replace could use to move a row. Every other UNIQUE index is:
 /// REPLACE resolves a conflict on any of them, not only on the primary key.
+///
+/// An index whose statement this cannot read (an element list or a partial
+/// index's `WHERE` it does not find) is an error, not a skipped index: a
+/// guard that silently left an identity out would let a replace through it.
 fn unique_keys(conn: &Connection, table: &str) -> anyhow::Result<Vec<UniqueKey>> {
     let mut stmt = conn.prepare(
         "SELECT name, partial FROM pragma_index_list(?1) WHERE \"unique\" = 1 AND origin <> 'pk' ORDER BY seq",
@@ -317,50 +413,70 @@ fn unique_keys(conn: &Connection, table: &str) -> anyhow::Result<Vec<UniqueKey>>
             .flatten();
         let mut terms = Vec::new();
         let mut predicate = None;
-        match sql.as_deref().and_then(index_elements) {
-            Some(elements) => {
+        let mut new_predicate = None;
+        match sql.as_deref() {
+            Some(sql) => {
+                let Some(elements) = index_elements(sql) else {
+                    bail!("{table}: cannot read the columns of unique index {name}: {sql}");
+                };
                 for element in elements {
                     let element = element.trim();
                     terms.push(format!("({element}) = ({})", new_form(element, table, conn)?));
                 }
                 if partial != 0 {
-                    predicate = sql.as_deref().and_then(index_where);
+                    let Some(p) = index_where(sql) else {
+                        bail!("{table}: cannot read the WHERE of partial unique index {name}: {sql}");
+                    };
+                    new_predicate = Some(new_form(&p, table, conn)?);
+                    predicate = Some(p);
                 }
             }
             None => {
-                for column in columns.iter().flatten() {
+                for column in &columns {
+                    let Some(column) = column else {
+                        bail!("{table}: unique index {name} has an expression column but no SQL text");
+                    };
                     terms.push(format!("({column}) = (NEW.{column})"));
                 }
             }
         }
         if terms.is_empty() {
-            continue;
+            bail!("{table}: unique index {name} has no columns");
         }
-        out.push(UniqueKey { term: terms.join(" AND "), predicate });
+        out.push(UniqueKey { term: terms.join(" AND "), predicate, new_predicate });
     }
     Ok(out)
 }
 
-/// The expressions between the outermost parentheses of a `CREATE INDEX`
-/// statement, split on top-level commas.
-fn index_elements(sql: &str) -> Option<Vec<String>> {
+/// The byte offsets of the outermost parentheses of a `CREATE INDEX`
+/// statement's element list, or `None` when they do not balance.
+fn element_list(sql: &str) -> Option<(usize, usize)> {
     let open = sql.find('(')?;
     let mut depth = 0i32;
-    let mut end = None;
+    let mut quoted = false;
     for (i, c) in sql[open..].char_indices() {
         match c {
-            '(' => depth += 1,
-            ')' => {
+            '\'' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => {
                 depth -= 1;
                 if depth == 0 {
-                    end = Some(open + i);
-                    break;
+                    return Some((open, open + i));
                 }
             }
             _ => {}
         }
     }
-    let body = &sql[open + 1..end?];
+    None
+}
+
+/// The expressions between the outermost parentheses of a `CREATE INDEX`
+/// statement, split on top-level commas, each without a trailing `ASC` or
+/// `DESC` (a sort order is not part of the value and is not valid inside the
+/// guard's comparison). `COLLATE` stays: it is part of what the index compares.
+fn index_elements(sql: &str) -> Option<Vec<String>> {
+    let (open, close) = element_list(sql)?;
+    let body = &sql[open + 1..close];
     let mut out = Vec::new();
     let mut current = String::new();
     let mut depth = 0i32;
@@ -386,14 +502,38 @@ fn index_elements(sql: &str) -> Option<Vec<String>> {
     if !current.trim().is_empty() {
         out.push(current);
     }
-    Some(out)
+    Some(out.iter().map(|e| strip_sort_order(e.trim()).to_string()).collect())
 }
 
-/// A partial index's `WHERE` predicate, or `None` when it is not partial.
+/// `element` without a trailing `ASC` / `DESC` keyword.
+fn strip_sort_order(element: &str) -> &str {
+    for word in ["ASC", "DESC"] {
+        let n = element.len();
+        if n > word.len()
+            && element[n - word.len()..].eq_ignore_ascii_case(word)
+            && element.as_bytes()[n - word.len() - 1].is_ascii_whitespace()
+        {
+            return element[..n - word.len()].trim_end();
+        }
+    }
+    element
+}
+
+/// A partial index's `WHERE` predicate, or `None` when there is none: the text
+/// after a `WHERE` keyword that follows the element list, whatever whitespace
+/// surrounds it.
 fn index_where(sql: &str) -> Option<String> {
-    let upper = sql.to_ascii_uppercase();
-    let at = upper.rfind(" WHERE ")?;
-    Some(sql[at + 7..].trim().to_string())
+    let (_, close) = element_list(sql)?;
+    let after = sql[close + 1..].trim_start();
+    let keyword = after.get(..5)?;
+    let tail = &after[5..];
+    if !keyword.eq_ignore_ascii_case("WHERE")
+        || !tail.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+    {
+        return None;
+    }
+    let predicate = tail.trim();
+    (!predicate.is_empty()).then(|| predicate.to_string())
 }
 
 /// The index expression rewritten against the new row: every column of the
@@ -436,6 +576,63 @@ fn new_form(expr: &str, table: &str, conn: &Connection) -> anyhow::Result<String
     Ok(out)
 }
 
+/// What a row of a tenant table can be reached by: every identity a REPLACE
+/// conflict can resolve on, read from the live schema. Both guards are
+/// generated from it, so they cover the same identities.
+struct Identity {
+    /// The primary key's columns in table order; empty without a declared key.
+    key: Vec<String>,
+    /// Whether the primary key is an identity term: it does not name `org_id`.
+    key_term: bool,
+    /// Whether the table is `WITHOUT ROWID`.
+    without_rowid: bool,
+    /// Whether the implicit `rowid` is a term of its own: a rowid table whose
+    /// key is not the `INTEGER PRIMARY KEY` alias of the rowid.
+    rowid_term: bool,
+    /// The UNIQUE indexes that do not name `org_id`.
+    uniques: Vec<UniqueKey>,
+}
+
+impl Identity {
+    fn read(conn: &Connection, table: &str) -> anyhow::Result<Identity> {
+        if !is_identifier(table) {
+            bail!("{table:?} is not a plain table name");
+        }
+        // (name, pk position) in table order; pk 0 is not in the key.
+        let mut stmt = conn.prepare("SELECT name, pk FROM pragma_table_info(?1) ORDER BY cid")?;
+        let columns: Vec<(String, i64)> =
+            stmt.query_map([table], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        if columns.is_empty() {
+            bail!("tenant table {table} does not exist");
+        }
+        let key: Vec<String> = columns.iter().filter(|(_, pk)| *pk > 0).map(|(n, _)| n.clone()).collect();
+        // A primary key that names the organization cannot be replaced across it.
+        let key_term = !key.is_empty() && !key.iter().any(|c| c == "org_id");
+        let without_rowid = is_without_rowid(conn, table)?;
+        let key_is_rowid = key.len() == 1
+            && conn
+                .query_row(
+                    "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 AND pk = 1 AND lower(\"type\") = 'integer'",
+                    [table, key[0].as_str()],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+        // A rowid table can be replaced by naming the victim's rowid, whatever
+        // its key.
+        let rowid_term = !without_rowid && !key_is_rowid;
+        Ok(Identity { key, key_term, without_rowid, rowid_term, uniques: unique_keys(conn, table)? })
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.key_term && !self.rowid_term && self.uniques.is_empty()
+    }
+
+    fn key_comparison(&self) -> String {
+        self.key.iter().map(|c| format!("({c}) = (NEW.{c})")).collect::<Vec<_>>().join(" AND ")
+    }
+}
+
 /// The `BEFORE INSERT` guard that closes the `INSERT OR REPLACE` path past
 /// `<table>_org_immutable`, or `None` when no row of `table` can move.
 ///
@@ -466,56 +663,95 @@ fn new_form(expr: &str, table: &str, conn: &Connection) -> anyhow::Result<String
 /// table is never exempt, because a replace can name another organization's
 /// rowid even when the key names `org_id`.
 pub(crate) fn tenant_no_move_sql(conn: &Connection, table: &str) -> anyhow::Result<Option<String>> {
-    if !is_identifier(table) {
-        bail!("{table:?} is not a plain table name");
-    }
-    // (name, pk position) in table order; pk 0 is not in the key.
-    let mut stmt = conn.prepare("SELECT name, pk FROM pragma_table_info(?1) ORDER BY cid")?;
-    let columns: Vec<(String, i64)> =
-        stmt.query_map([table], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-    if columns.is_empty() {
-        bail!("tenant table {table} does not exist");
-    }
-    let key: Vec<&str> = columns.iter().filter(|(_, pk)| *pk > 0).map(|(n, _)| n.as_str()).collect();
-    let key_includes_org = key.contains(&"org_id");
-    let without_rowid = is_without_rowid(conn, table)?;
-    let mut terms: Vec<UniqueKey> = Vec::new();
-    // A primary key that names the organization cannot be replaced across it.
-    if !key_includes_org && !key.is_empty() {
-        terms.push(UniqueKey {
-            term: key.iter().map(|c| format!("({c}) = (NEW.{c})")).collect::<Vec<_>>().join(" AND "),
-            predicate: None,
-        });
-    }
-    // A rowid table can be replaced by naming the victim's rowid, whatever its
-    // key. `NEW.rowid` is -1 in a `BEFORE INSERT` trigger when the statement
-    // leaves the rowid to be assigned, so the term only applies to a named one.
-    let key_is_rowid = key.len() == 1
-        && conn
-            .query_row(
-                "SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2 AND pk = 1 AND lower(\"type\") = 'integer'",
-                [table, key[0]],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-    if !without_rowid && !key_is_rowid {
-        terms.push(UniqueKey { term: "(NEW.rowid >= 0 AND rowid = NEW.rowid)".into(), predicate: None });
-    }
-    terms.extend(unique_keys(conn, table)?);
-    if terms.is_empty() {
+    let id = Identity::read(conn, table)?;
+    if id.is_empty() {
         return Ok(None);
     }
-    let disjuncts: Vec<String> = terms
-        .iter()
-        .map(|k| match &k.predicate {
+    let mut disjuncts = Vec::new();
+    if id.key_term {
+        disjuncts.push(format!("({})", id.key_comparison()));
+    }
+    // `NEW.rowid` is -1 in a `BEFORE INSERT` trigger when the statement leaves
+    // the rowid to be assigned, so the term only applies to a named one.
+    if id.rowid_term {
+        disjuncts.push("((NEW.rowid >= 0 AND rowid = NEW.rowid))".to_string());
+    }
+    for k in &id.uniques {
+        disjuncts.push(match &k.predicate {
             Some(p) => format!("(({}) AND ({}))", k.term, p),
             None => format!("({})", k.term),
-        })
-        .collect();
+        });
+    }
     Ok(Some(format!(
         "CREATE TRIGGER {table}_org_no_move BEFORE INSERT ON {table} \
          WHEN EXISTS (SELECT 1 FROM {table} WHERE org_id IS NOT NEW.org_id AND ({})) \
+         BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;",
+        disjuncts.join(" OR ")
+    )))
+}
+
+/// The `BEFORE UPDATE` guard that closes the `UPDATE OR REPLACE` path, or
+/// `None` when no row of `table` can move (the same tables
+/// [`tenant_no_move_sql`] exempts).
+///
+/// `UPDATE OR REPLACE t SET id = <victim key> WHERE id = <own key>` resolves the
+/// key conflict by deleting the victim row, whichever organization holds it,
+/// and the updated row takes its key; the same works through any UNIQUE index
+/// and, on a rowid table, through `SET rowid = <victim rowid>`. Neither
+/// `<table>_org_immutable` (the row's own `org_id` does not change) nor the
+/// insert guard (no `INSERT` runs) sees it, and the delete fires no trigger.
+///
+/// The guard has the insert guard's identity terms, compared against the new
+/// values: it refuses the update when a row other than the one being updated,
+/// under a different `org_id`, already holds the primary key, the rowid or a
+/// UNIQUE index value the row is about to take. The updated row itself is left
+/// out by `rowid IS NOT OLD.rowid` (by its old primary key on a `WITHOUT
+/// ROWID` table), so an update that keeps its own key passes. The rowid term
+/// is `rowid = NEW.rowid` with that row left out, which matches exactly when
+/// the update moves the row onto another row's rowid. A partial index's
+/// predicate is required of both rows, as the index requires it for a
+/// conflict, so an update of a row outside the index never collides with one
+/// inside it. A same-organization `UPDATE OR REPLACE` still replaces.
+///
+/// The trigger is a plain `BEFORE UPDATE`, not `BEFORE UPDATE OF <columns>`,
+/// and must stay one: a rowid change cannot be named in an `UPDATE OF` column
+/// list (`rowid` is not a declared column), so a column-scoped trigger would
+/// not fire on `UPDATE OR REPLACE t SET rowid = <victim>`, and a partial
+/// index's predicate columns can bring a row into an index without touching
+/// its key. It costs one indexed lookup per identity on every update.
+///
+/// A plain `UPDATE` that collides across organizations now fails here with
+/// the guard's message rather than with SQLite's `UNIQUE constraint failed`;
+/// it failed before too, only the wording changed.
+pub(crate) fn tenant_no_move_update_sql(conn: &Connection, table: &str) -> anyhow::Result<Option<String>> {
+    let id = Identity::read(conn, table)?;
+    if id.is_empty() {
+        return Ok(None);
+    }
+    let mut disjuncts = Vec::new();
+    if id.key_term {
+        disjuncts.push(format!("({})", id.key_comparison()));
+    }
+    if id.rowid_term {
+        disjuncts.push("(rowid = NEW.rowid)".to_string());
+    }
+    for k in &id.uniques {
+        disjuncts.push(match (&k.predicate, &k.new_predicate) {
+            (Some(p), Some(np)) => format!("(({}) AND ({}) AND ({}))", k.term, p, np),
+            (Some(p), None) => format!("(({}) AND ({}))", k.term, p),
+            (None, _) => format!("({})", k.term),
+        });
+    }
+    let own_row = if id.without_rowid {
+        // A `WITHOUT ROWID` table always declares a primary key.
+        let key: Vec<String> = id.key.iter().map(|c| format!("{c} IS OLD.{c}")).collect();
+        format!("NOT ({})", key.join(" AND "))
+    } else {
+        "rowid IS NOT OLD.rowid".to_string()
+    };
+    Ok(Some(format!(
+        "CREATE TRIGGER {table}_org_no_move_update BEFORE UPDATE ON {table} \
+         WHEN EXISTS (SELECT 1 FROM {table} WHERE org_id IS NOT NEW.org_id AND {own_row} AND ({})) \
          BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;",
         disjuncts.join(" OR ")
     )))
@@ -1257,6 +1493,230 @@ mod tests {
         }
         // Already recorded, so a second apply is a no-op.
         assert!(apply(&mut conn, &[Part::from(NO_MOVE_PART)]).unwrap().is_empty());
+    }
+
+    fn org_of(conn: &Connection, sql: &str) -> String {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+
+    /// `UPDATE OR REPLACE` resolves a key conflict by deleting the row that
+    /// holds the key, so an update that takes another organization's key
+    /// deletes that organization's row. The update guard refuses it and the
+    /// write changes nothing; inside one organization it still replaces.
+    #[test]
+    fn the_update_guard_refuses_an_update_or_replace_that_takes_another_organizations_key() {
+        let conn = tenant_db_with_org_b();
+        conn.execute("INSERT INTO widgets (id, org_id) VALUES (2, 'org-b')", []).unwrap();
+        conn.execute("INSERT INTO widgets (id, org_id) VALUES (3, 'default')", []).unwrap();
+        let err = conn.execute("UPDATE OR REPLACE widgets SET id = 1 WHERE id = 2", []).unwrap_err();
+        assert!(is_org_no_move(&err), "{err}");
+        assert_eq!(org_of(&conn, "SELECT org_id FROM widgets WHERE id = 1"), "default");
+        assert_eq!(org_of(&conn, "SELECT org_id FROM widgets WHERE id = 2"), "org-b");
+        // Same organization: an ordinary replace, still allowed.
+        conn.execute("UPDATE OR REPLACE widgets SET id = 1 WHERE id = 3", []).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM widgets", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2, "the same-organization replace deleted its own organization's row");
+        // An update that keeps the row's own key is not a collision.
+        conn.execute("UPDATE widgets SET id = id WHERE id = 2", []).unwrap();
+        // A plain org_id change is still `_org_immutable`'s refusal.
+        let err = conn.execute("UPDATE widgets SET org_id = 'default' WHERE id = 2", []).unwrap_err();
+        assert!(err.to_string().contains("org_id cannot change"), "{err}");
+    }
+
+    /// A rowid table whose key is not the rowid: the update can take the
+    /// victim's key or, through `SET rowid`, its rowid. Both are refused.
+    #[test]
+    fn the_update_guard_covers_the_key_and_the_rowid_of_a_composite_key_table() {
+        let conn = tenant_db_with_org_b();
+        conn.execute_batch(
+            "CREATE TABLE pairs (a TEXT NOT NULL, b TEXT NOT NULL, org_id TEXT NOT NULL DEFAULT 'default', \
+             PRIMARY KEY (a, b));",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO pairs (a, b) VALUES ('x', 'y')", []).unwrap();
+        conn.execute("INSERT INTO pairs (a, b, org_id) VALUES ('p', 'q', 'org-b')", []).unwrap();
+        let sql = tenant_no_move_update_sql(&conn, "pairs").unwrap().expect("a composite key can move");
+        assert!(sql.contains("BEFORE UPDATE ON pairs"), "{sql}");
+        assert!(sql.contains("(a) = (NEW.a) AND (b) = (NEW.b)"), "{sql}");
+        assert!(sql.contains("(rowid = NEW.rowid)"), "{sql}");
+        conn.execute_batch(&sql).unwrap();
+        let victim: i64 = conn.query_row("SELECT rowid FROM pairs WHERE a = 'x'", [], |r| r.get(0)).unwrap();
+        for update in [
+            "UPDATE OR REPLACE pairs SET a = 'x', b = 'y' WHERE a = 'p'".to_string(),
+            format!("UPDATE OR REPLACE pairs SET rowid = {victim} WHERE a = 'p'"),
+        ] {
+            let err = conn.execute(&update, []).unwrap_err();
+            assert!(is_org_no_move(&err), "{update}: {err}");
+        }
+        assert_eq!(org_of(&conn, &format!("SELECT org_id FROM pairs WHERE rowid = {victim}")), "default");
+        // A rowid change onto a free rowid moves nothing.
+        conn.execute("UPDATE pairs SET rowid = 9000 WHERE a = 'p'", []).unwrap();
+    }
+
+    /// A `WITHOUT ROWID` table keyed by organization has no key to take, but a
+    /// UNIQUE index that does not name `org_id` is still an identity. The
+    /// updated row is left out by its old key.
+    #[test]
+    fn the_update_guard_covers_a_unique_index_on_a_without_rowid_table() {
+        let conn = tenant_db_with_org_b();
+        conn.execute_batch(
+            "CREATE TABLE per_org (org_id TEXT NOT NULL DEFAULT 'default', name TEXT NOT NULL, \
+             slug TEXT NOT NULL, PRIMARY KEY (org_id, name)) WITHOUT ROWID;
+             CREATE UNIQUE INDEX per_org_slug ON per_org (slug);
+             INSERT INTO per_org (org_id, name, slug) VALUES ('default', 'a', 'shared');
+             INSERT INTO per_org (org_id, name, slug) VALUES ('org-b', 'b', 'mine');
+             INSERT INTO per_org (org_id, name, slug) VALUES ('org-b', 'c', 'other');",
+        )
+        .unwrap();
+        let sql = tenant_no_move_update_sql(&conn, "per_org").unwrap().expect("the slug can move");
+        assert!(sql.contains("NOT (org_id IS OLD.org_id AND name IS OLD.name)"), "{sql}");
+        assert!(!sql.contains("rowid"), "{sql}");
+        conn.execute_batch(&sql).unwrap();
+        let err =
+            conn.execute("UPDATE OR REPLACE per_org SET slug = 'shared' WHERE name = 'b'", []).unwrap_err();
+        assert!(is_org_no_move(&err), "{err}");
+        assert_eq!(org_of(&conn, "SELECT org_id FROM per_org WHERE slug = 'shared'"), "default");
+        // The row's own slug, and another slug of its own organization.
+        conn.execute("UPDATE per_org SET slug = 'mine' WHERE name = 'b'", []).unwrap();
+        conn.execute("UPDATE OR REPLACE per_org SET slug = 'other' WHERE name = 'b'", []).unwrap();
+        let n: i64 = conn.query_row("SELECT COUNT(*) FROM per_org", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2, "the same-organization replace took its own organization's row");
+    }
+
+    /// A partial UNIQUE index collides only when both rows are inside it, so
+    /// the update guard requires the predicate of both: a row outside the index
+    /// may share the value (a backfill that moves such a row passes), a row
+    /// brought into the index onto another organization's value may not.
+    #[test]
+    fn the_update_guard_reads_a_partial_index_on_both_rows() {
+        let conn = tenant_db_with_org_b();
+        conn.execute_batch(
+            "CREATE TABLE holds (id INTEGER PRIMARY KEY, org_id TEXT NOT NULL DEFAULT 'default', \
+             task INTEGER NOT NULL, status TEXT NOT NULL);
+             CREATE UNIQUE INDEX holds_active
+             ON holds (task)
+             WHERE status = 'active';
+             INSERT INTO holds (id, task, status) VALUES (1, 7, 'active');
+             INSERT INTO holds (id, org_id, task, status) VALUES (2, 'org-b', 7, 'done');",
+        )
+        .unwrap();
+        let sql = tenant_no_move_update_sql(&conn, "holds").unwrap().unwrap();
+        assert!(sql.contains("(status = 'active') AND (NEW.status = 'active')"), "{sql}");
+        conn.execute_batch(&sql).unwrap();
+        conn.execute("UPDATE holds SET status = 'cancelled' WHERE id = 2", []).unwrap();
+        let err = conn.execute("UPDATE OR REPLACE holds SET status = 'active' WHERE id = 2", []).unwrap_err();
+        assert!(is_org_no_move(&err), "{err}");
+        assert_eq!(org_of(&conn, "SELECT org_id FROM holds WHERE status = 'active'"), "default");
+    }
+
+    /// Tables converted before the update guard existed take its part, which
+    /// finds them by `_org_immutable` and creates only the guards that are
+    /// missing, so a re-run after a crash that left some guards in place
+    /// succeeds.
+    #[test]
+    fn the_update_part_guards_existing_tables_and_creates_only_what_is_missing() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        apply(&mut conn, &[Part::from(ledger::SCHEMA), Part::from(STORE_PART)]).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE old_widgets (id INTEGER PRIMARY KEY, org_id TEXT NOT NULL DEFAULT 'default');
+             CREATE TABLE old_log (org_id TEXT NOT NULL DEFAULT 'default', body TEXT);
+             CREATE TRIGGER old_widgets_org_immutable BEFORE UPDATE OF org_id ON old_widgets \
+             WHEN OLD.org_id IS NOT NULL AND NEW.org_id IS NOT OLD.org_id \
+             BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;
+             CREATE TRIGGER old_log_org_immutable BEFORE UPDATE OF org_id ON old_log \
+             WHEN OLD.org_id IS NOT NULL AND NEW.org_id IS NOT OLD.org_id \
+             BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;",
+        )
+        .unwrap();
+        // One table already carries the update guard, as after a crash.
+        conn.execute_batch(&tenant_no_move_update_sql(&conn, "old_widgets").unwrap().unwrap()).unwrap();
+        let applied = apply(&mut conn, &[Part::from(NO_MOVE_PART), Part::from(NO_MOVE_UPDATE_PART)]).unwrap();
+        assert_eq!(applied, ["organization.v1.tenant_no_move", "organization.v1.tenant_no_move_update"]);
+        for t in ["old_widgets", "old_log"] {
+            for g in ["org_no_move", "org_no_move_update"] {
+                assert!(trigger_exists(&conn, &format!("{t}_{g}")).unwrap(), "{t}_{g}");
+            }
+        }
+        assert!(apply(&mut conn, &[Part::from(NO_MOVE_UPDATE_PART)]).unwrap().is_empty());
+    }
+
+    /// Hub #2872: a guard's identities are fixed when it is created, so a
+    /// UNIQUE index added later is outside it. A refresh part replaces both
+    /// stale guards with ones that cover the index, and a second refresh
+    /// changes nothing.
+    #[test]
+    fn a_refresh_part_brings_stale_guards_up_to_the_live_schema() {
+        let mut conn = tenant_db_with_org_b();
+        conn.execute_batch(
+            "ALTER TABLE widgets ADD COLUMN slug TEXT;
+             CREATE UNIQUE INDEX widgets_slug ON widgets (slug);
+             UPDATE widgets SET slug = 'held' WHERE id = 1;",
+        )
+        .unwrap();
+        // Stale: org-b takes the slug, deleting the default organization's row.
+        conn.execute("INSERT INTO widgets (id, org_id, slug) VALUES (2, 'org-b', 'mine')", []).unwrap();
+        const REFRESH: Procedure = no_move_refresh_part("organization.v1.test_refresh");
+        const AGAIN: Procedure = no_move_refresh_part("organization.v1.test_refresh_again");
+        assert_eq!(apply(&mut conn, &[Part::from(REFRESH)]).unwrap(), ["organization.v1.test_refresh"]);
+        let err = conn.execute("UPDATE OR REPLACE widgets SET slug = 'held' WHERE id = 2", []).unwrap_err();
+        assert!(is_org_no_move(&err), "{err}");
+        let err = conn
+            .execute("INSERT OR REPLACE INTO widgets (id, org_id, slug) VALUES (3, 'org-b', 'held')", [])
+            .unwrap_err();
+        assert!(is_org_no_move(&err), "{err}");
+        assert_eq!(org_of(&conn, "SELECT org_id FROM widgets WHERE slug = 'held'"), "default");
+        apply(&mut conn, &[Part::from(AGAIN)]).unwrap();
+        let generated: String = conn
+            .query_row(
+                "SELECT generated_sql FROM schema_procedures WHERE name = 'organization.v1.test_refresh_again'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(generated, "", "every guard was already current");
+    }
+
+    /// A tenant part converts a table with both guards from now on.
+    #[test]
+    fn a_tenant_part_installs_the_update_guard() {
+        let conn = tenant_db();
+        for t in ["widgets", "legacy"] {
+            assert!(trigger_exists(&conn, &format!("{t}_org_no_move_update")).unwrap(), "{t}");
+        }
+    }
+
+    /// The two parser nits: a sort order is not part of the compared value,
+    /// and a partial index's `WHERE` may follow any whitespace. An index the
+    /// parser cannot read is an error, not a skipped identity.
+    #[test]
+    fn index_parsing_strips_sort_order_and_finds_where_after_any_whitespace() {
+        assert_eq!(
+            index_elements("CREATE UNIQUE INDEX i ON t (a DESC, lower(b) asc, c COLLATE NOCASE)").unwrap(),
+            ["a", "lower(b)", "c COLLATE NOCASE"]
+        );
+        assert_eq!(index_where("CREATE UNIQUE INDEX i ON t (a)\nWHERE\tb = 1").as_deref(), Some("b = 1"));
+        assert_eq!(index_where("CREATE UNIQUE INDEX i ON t (a) WHERE(b = 1)").as_deref(), Some("(b = 1)"));
+        assert_eq!(index_where("CREATE UNIQUE INDEX i ON t (a)"), None);
+        assert_eq!(index_where("CREATE UNIQUE INDEX i ON t (a, ' WHERE x')"), None);
+
+        let conn = tenant_db_with_org_b();
+        conn.execute_batch(
+            "CREATE TABLE sorted (id INTEGER PRIMARY KEY, org_id TEXT NOT NULL DEFAULT 'default', \
+             slug TEXT NOT NULL, live INTEGER NOT NULL);
+             CREATE UNIQUE INDEX sorted_slug ON sorted (slug DESC)
+             WHERE live = 1;
+             INSERT INTO sorted (id, slug, live) VALUES (1, 's', 1);",
+        )
+        .unwrap();
+        for sql in [tenant_no_move_sql(&conn, "sorted"), tenant_no_move_update_sql(&conn, "sorted")] {
+            let sql = sql.unwrap().unwrap();
+            assert!(sql.contains("(slug) = (NEW.slug)") && sql.contains("(live = 1)"), "{sql}");
+            conn.execute_batch(&sql).unwrap();
+        }
+        let err = conn
+            .execute("INSERT OR REPLACE INTO sorted (id, org_id, slug, live) VALUES (2, 'org-b', 's', 1)", [])
+            .unwrap_err();
+        assert!(is_org_no_move(&err), "{err}");
     }
 
     #[test]

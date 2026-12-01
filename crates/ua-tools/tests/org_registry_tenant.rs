@@ -276,22 +276,22 @@ fn a_replace_into_another_organization_keeping_the_id_is_refused() {
 }
 
 /// A rowid change keeps the row's organization and pair, so the invariant
-/// holds. `UPDATE OR REPLACE` onto another organization's rowid deletes that
-/// row, though: the REPLACE hole of #2849 again (no tenant table refuses a
-/// rowid change). Pinned so #2849's guard flips it visibly.
+/// holds. `UPDATE OR REPLACE` onto another organization's rowid used to delete
+/// that row (the UPDATE form of the REPLACE hole); the tenant update guard
+/// (`<table>_org_no_move_update`, hub #2871) now refuses it before conflict
+/// resolution, and a plain `UPDATE` onto that rowid fails on the same guard
+/// rather than on the rowid's uniqueness. Both rows survive.
 #[test]
-fn a_rowid_change_keeps_the_pair_and_the_replace_hole_is_2849s() {
+fn a_rowid_change_keeps_the_pair_and_an_update_onto_another_organizations_rowid_is_refused() {
     let (_dir, conn) = bound_store();
     for table in TABLES {
         let (a, b) = (rowid(&conn, table, ORG_A.id), rowid(&conn, table, ORG_B.id));
         conn.execute(&format!("UPDATE {table} SET rowid = 9000 + rowid WHERE rowid = {a}"), []).unwrap();
         assert_eq!(invariant(&conn), Vec::<String>::new(), "{table}");
-        refused(&conn, &format!("UPDATE {table} SET rowid = {b} WHERE rowid = 9000 + {a}"), "UNIQUE");
-        conn.execute(&format!("UPDATE OR REPLACE {table} SET rowid = {b} WHERE rowid = 9000 + {a}"), [])
-            .unwrap();
-        let left = rows(&conn, table);
-        assert_eq!(left.len(), 1, "{table}: org-b's row was deleted by the REPLACE (#2849)");
-        assert_eq!((left[0].0, left[0].1.as_str()), (b, ORG_A.id), "{table}");
+        let before = rows(&conn, table);
+        refused(&conn, &format!("UPDATE {table} SET rowid = {b} WHERE rowid = 9000 + {a}"), MOVED);
+        refused(&conn, &format!("UPDATE OR REPLACE {table} SET rowid = {b} WHERE rowid = 9000 + {a}"), MOVED);
+        assert_eq!(rows(&conn, table), before, "{table}: org-b's row survives (#2871)");
         assert_eq!(invariant(&conn), Vec::<String>::new(), "{table}");
     }
 }

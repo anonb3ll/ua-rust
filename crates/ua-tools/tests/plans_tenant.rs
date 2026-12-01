@@ -239,7 +239,12 @@ fn a_legacy_database_upgrades_into_the_default_organization() {
                 }
                 assert_eq!(
                     names(c, "trigger", "plans"),
-                    ["plans_org_exists", "plans_org_immutable", "plans_org_no_move"]
+                    [
+                        "plans_org_exists",
+                        "plans_org_immutable",
+                        "plans_org_no_move",
+                        "plans_org_no_move_update"
+                    ]
                 );
                 for t in ["plan_steps", "plan_checkpoints"] {
                     assert_eq!(
@@ -248,6 +253,7 @@ fn a_legacy_database_upgrades_into_the_default_organization() {
                             format!("{t}_org_exists"),
                             format!("{t}_org_immutable"),
                             format!("{t}_org_no_move"),
+                            format!("{t}_org_no_move_update"),
                             format!("{t}_org_parent"),
                             format!("{t}_org_parent_update"),
                         ],
