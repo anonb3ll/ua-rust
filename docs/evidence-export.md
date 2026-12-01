@@ -488,6 +488,16 @@ neither field: the pair is **absent**, never `null` and never a "not recorded"
 sentinel, and an absent pair means only that it was not recorded — never that
 a different principal acted.
 
+**What lands now, and what waits for people.** The requester's pair is recorded
+today, because an agent credential names an agent id. The resolver's is
+recorded for a deny or revoke made by the requester (an agent). For a *human*
+resolver it stays absent: people have no principal id until memberships (M1),
+so `AuthIdentity::principal` is `None` and the resolved event carries no pair.
+The wiring lands now and the resolver pair begins to appear with M1; until then
+every approved receipt reports it not-recorded, which is the truthful answer
+and not a fabricated one. This is stated here because it changes what "the
+approver's kind and id" can mean for #2852 today.
+
 **Other organizations.** Both events sit in the default organization's ledger,
 and `approvals::ledger_label` already writes another organization's requester
 or resolver label as `null` there. The pairs follow the same rule: when the
@@ -512,8 +522,12 @@ only because its events differ.
 **Separation of duties.** Check 7 compares `(kind, id)` when both pairs are
 recorded and reports `not-recorded` otherwise. It never compares an id alone:
 an id is only meaningful with its kind, and the kinds are separate namespaces
-(an agent id and a node id cannot be the same principal). Where a `hub` bundle
-omits the pairs, the claim is `not-recorded`, never `pass`.
+(an agent id and a node id cannot be the same principal). When either pair is
+absent or `null` — a pre-upgrade approval, a hub bundle, or a human resolver
+before M1 — the check falls back to the labels it compares today, cannot be
+`verified`, and its basis names the approvals whose pair is not recorded.
+Where a `hub` bundle omits the pairs, the claim is `not-recorded`, never
+`pass`.
 
 **The relay's cancel path.** `relay::cancel` (the withdrawn-draft path) moves a
 pending approval to `denied`, an approved one to `revoked`, rewrites
