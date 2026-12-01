@@ -728,6 +728,13 @@ fn create(
         .clone()
         .or_else(|| (p.epistemic.is_some() || !p.evidence.is_empty()).then(|| ts.to_string()));
     let host = note::source_host(tx, caller);
+    // The author's verified agent id (slice I7a, condition D1): only when the
+    // note is written as the caller itself by a credential bound to an agent
+    // id; a claimed author (an anonymous caller naming one) is never given
+    // an id. It is written in this transaction, after the row, and only when
+    // there is one, so a memory store without the identity parts (the
+    // domain tests, the bench) never names the column.
+    let author_id = author.and_then(|a| caller.actor_agent_id(a));
     tx.execute(
         "INSERT INTO memory (org_id, id, title, content, tags, author, updated_by, created_at, updated_at, \
          salience, confidence, source_host, expires_at, epistemic, evidence, valid_from, contradicts) \
@@ -750,6 +757,9 @@ fn create(
             org
         ],
     )?;
+    if let Some(author_id) = author_id {
+        ua_store::principal_ids::set_memory_author_id(tx, org, &id, author_id)?;
+    }
 
     if let Some(target) = &target {
         // Invalidate, never delete: the old note keeps its content and

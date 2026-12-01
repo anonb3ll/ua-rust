@@ -24,6 +24,8 @@ fn agent() -> Caller {
         session_key: None,
         org_id: ua_core::DEFAULT_ORG.into(),
         transport: Transport::Mcp,
+        principal_kind: None,
+        principal_id: None,
     }
 }
 
@@ -36,6 +38,8 @@ fn human(transport: Transport) -> Caller {
         session_key: None,
         org_id: ua_core::DEFAULT_ORG.into(),
         transport,
+        principal_kind: None,
+        principal_id: None,
     }
 }
 

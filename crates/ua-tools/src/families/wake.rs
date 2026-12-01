@@ -1597,6 +1597,8 @@ mod tests {
             session_key: None,
             transport: Transport::Http,
             org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
         };
         let me = who("builder-1", ActorKind::Agent);
         reg.call(&hub, &me, "node_register", json!({ "node": "box", "facts": { "backends": ["codex"] } }))

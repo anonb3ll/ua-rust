@@ -727,10 +727,14 @@ fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
         )?;
         let task_id = tx.last_insert_rowid();
         // The delegation and its task are both the caller's organization's.
+        // The sender's verified agent id (slice I7a, condition D1) only when
+        // the caller delegates as itself; a claimed sender gets none.
+        let from_agent_id = caller.actor_agent_id(&from_agent);
         tx.execute(
             "INSERT INTO delegations (org_id, from_agent, to_agent, task_id, task_spec, deadline, callback, \
-             status, created_at, updated_at) VALUES (?8, ?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7)",
-            params![from_agent, to_agent, task_id, task_spec, deadline, callback, ts, org],
+             status, created_at, updated_at, from_agent_id) \
+             VALUES (?8, ?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?7, ?9)",
+            params![from_agent, to_agent, task_id, task_spec, deadline, callback, ts, org, from_agent_id],
         )?;
         let delegation_id = tx.last_insert_rowid();
         org_emit(

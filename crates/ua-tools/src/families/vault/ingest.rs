@@ -102,6 +102,10 @@ struct Mark<'a> {
     path: &'a str,
     content_hash: &'a str,
     agent: &'a str,
+    /// The verified `(kind, id)` pair of `agent` (slice I7a, condition D1):
+    /// the caller's own when it marks as itself, else both `None`, a `NULL`
+    /// pair (an anonymous caller's claimed label is not recorded).
+    agent_pair: (Option<&'a str>, Option<&'a str>),
     pages: &'a [String],
     reason: Option<&'a str>,
     now: &'a str,
@@ -116,6 +120,12 @@ struct Mark<'a> {
 /// claims a mark. A silent no-op would reply `marked` and log an event for a
 /// write that did not happen, and a second row for the path cannot exist under
 /// the hub-wide key, so refusing is the one consistent outcome.
+///
+/// A re-mark rewrites the attributed `agent`, so it rewrites its
+/// writer-passed pair in the same statement (slice I7a, hub #2856 N2): the
+/// new marker's pair, or `NULL` for an anonymous claim. Otherwise a pair set
+/// by one principal would stay beside another's label, which the pair's
+/// agreement check refuses, and a re-mark by anyone else would fail.
 fn record_mark(tx: &mut WriteTx<'_>, m: &Mark<'_>) -> UaResult<()> {
     let pages_json = serde_json::to_string(m.pages)?;
     // The `vault_ingest_ledger_org_no_move` guard aborts the upsert's insert
@@ -123,12 +133,23 @@ fn record_mark(tx: &mut WriteTx<'_>, m: &Mark<'_>) -> UaResult<()> {
     // no-op. The abort means the same as the zero-row case below, so it answers
     // the same way.
     let changed = match tx.execute(
-        "INSERT INTO vault_ingest_ledger (path, content_hash, agent, pages, reason, ingested_at, org_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+        "INSERT INTO vault_ingest_ledger (path, content_hash, agent, pages, reason, ingested_at, org_id, \
+         agent_kind, agent_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
          ON CONFLICT(path) DO UPDATE SET content_hash = excluded.content_hash, agent = excluded.agent, \
+         agent_kind = excluded.agent_kind, agent_id = excluded.agent_id, \
          pages = excluded.pages, reason = excluded.reason, ingested_at = excluded.ingested_at \
          WHERE vault_ingest_ledger.org_id = excluded.org_id",
-        params![m.path, m.content_hash, m.agent, pages_json, m.reason, m.now, m.org],
+        params![
+            m.path,
+            m.content_hash,
+            m.agent,
+            pages_json,
+            m.reason,
+            m.now,
+            m.org,
+            m.agent_pair.0,
+            m.agent_pair.1
+        ],
     ) {
         Ok(n) => n,
         Err(e) if ua_store::org::is_org_no_move(&e) => 0,
@@ -178,6 +199,8 @@ async fn ingest_status(ctx: ToolCtx, a: IngestStatusArgs) -> UaResult<Value> {
         .collect();
     let reason = a.reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
     let by = ctx.caller.label.clone();
+    let (pair_kind, pair_id) = ctx.caller.actor_pair(&agent);
+    let pair_id = pair_id.map(str::to_string);
     // The caller's organization, which `vault` above has already held to the
     // default one (`require_hub_org`). The row and its event both carry it,
     // and `record_mark` refuses to rewrite another organization's row. What
@@ -204,6 +227,7 @@ async fn ingest_status(ctx: ToolCtx, a: IngestStatusArgs) -> UaResult<Value> {
                     path: c["path"].as_str().unwrap_or_default(),
                     content_hash: c["content_hash"].as_str().unwrap_or_default(),
                     agent: &agent,
+                    agent_pair: (pair_kind, pair_id.as_deref()),
                     pages: &pages,
                     reason: reason.as_deref(),
                     now: &now,
@@ -446,10 +470,65 @@ mod tests {
             path: "Inbox/idea.md",
             content_hash: hash,
             agent,
+            agent_pair: (None, None),
             pages: &[],
             reason: None,
             now: "2026-01-01T00:00:00+00:00",
         }
+    }
+
+    /// Hub #2856 N2 (slice I7a): a re-mark rewrites the attributed agent and
+    /// its writer-passed pair in one statement. Another principal's re-mark
+    /// records its own pair rather than being refused, and an anonymous
+    /// claim records a `NULL` pair. A write that changes the label alone,
+    /// leaving the old pair, is what the pair's check refuses.
+    #[test]
+    fn a_re_mark_rewrites_the_pair_with_the_agent() {
+        const A: &str = "0190a5b2-0000-7000-8000-00000000000a";
+        const B: &str = "0190a5b2-0000-7000-8000-00000000000b";
+        let hub = crate::Hub::in_memory(ua_core::Config::for_home(std::env::temp_dir())).unwrap();
+        hub.db()
+            .write(|tx| {
+                tx.execute_batch(&format!(
+                    "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) VALUES
+                         ('default', 'curator-1', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '{A}'),
+                         ('default', 'curator-2', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '{B}');"
+                ))?;
+                let first = Mark { agent_pair: (Some("agent"), Some(A)), ..mark(ua_core::DEFAULT_ORG, "h1", "curator-1") };
+                record_mark(tx, &first)
+            })
+            .unwrap();
+        let row = |hub: &crate::Hub| -> String {
+            one(
+                hub,
+                "SELECT agent || ':' || COALESCE(agent_kind, '-') || ':' || COALESCE(agent_id, '-') \
+                 FROM vault_ingest_ledger",
+            )
+        };
+        assert_eq!(row(&hub), format!("curator-1:agent:{A}"));
+        // The label alone, leaving curator-1's pair, is refused by the check.
+        let e = hub
+            .db()
+            .write(|tx| {
+                tx.execute("UPDATE vault_ingest_ledger SET agent = 'curator-2'", [])?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("agent_id"), "{e}");
+        // Another principal's re-mark records its own pair.
+        hub.db()
+            .write(|tx| {
+                let again = Mark {
+                    agent_pair: (Some("agent"), Some(B)),
+                    ..mark(ua_core::DEFAULT_ORG, "h2", "curator-2")
+                };
+                record_mark(tx, &again)
+            })
+            .unwrap();
+        assert_eq!(row(&hub), format!("curator-2:agent:{B}"));
+        // An anonymous claim (no verified pair) records a NULL pair.
+        hub.db().write(|tx| record_mark(tx, &mark(ua_core::DEFAULT_ORG, "h3", "claimed-1"))).unwrap();
+        assert_eq!(row(&hub), "claimed-1:-:-");
     }
 
     fn one<T: rusqlite::types::FromSql>(hub: &crate::Hub, sql: &str) -> T {

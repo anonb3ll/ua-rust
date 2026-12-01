@@ -808,6 +808,8 @@ async fn client_credentials_refuses_a_retired_identity() {
         session_key: None,
         transport: ua_core::identity::Transport::Http,
         org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     };
     let manage = |action: &'static str| json!({ "action": action, "params": { "agent": "svc-agent", "reason": "decommissioned" } });
     hub.state
@@ -870,6 +872,8 @@ async fn a_code_for_an_identity_retired_after_consent_is_refused() {
         session_key: None,
         transport: ua_core::identity::Transport::Http,
         org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     };
     hub.state
         .registry
@@ -1015,4 +1019,136 @@ async fn without_an_mcp_server_the_mcp_resource_is_refused() {
     let (status, t) = cc_token(&hub, "svc-1", &[]).await;
     assert_eq!(status, 200, "{t}");
     assert_eq!(hub.send(get("/api/whoami", None, t["access_token"].as_str())).await.status(), 200);
+}
+
+/// The subject agent `remote-agent`, born with a known id (slice I7a tests).
+const REMOTE_ID: &str = "0190a5b2-0000-7000-8000-0000000007a1";
+
+fn birth_remote_agent(hub: &TestHub) {
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES ('default', 'remote-agent', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', ?1)",
+                [REMOTE_ID],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Slice I7a, condition D1 and rename by SQL: an OAuth access token resolves
+/// through its grant's `subject_id` to `('agent', id)`. After the subject's
+/// label is changed directly in the database the sign-in keeps resolving to
+/// the same agent, under the label it holds now, and every configuration
+/// check (an explicit profile, not a person) applies to that label: a
+/// renamed subject without a profile of its own is refused.
+#[tokio::test]
+async fn a_grant_resolves_by_its_subject_id_and_survives_a_rename() {
+    use ua_core::PrincipalKind::Agent;
+    let hub = TestHub::new(config());
+    birth_remote_agent(&hub);
+    let (_, t) = remote_agent_tokens(&hub).await;
+    let access = t["access_token"].as_str().unwrap().to_string();
+    let resolve = |hub: &TestHub| {
+        ua_server::auth::resolve_bearer_blocking(&hub.state, &access, "/api/whoami")
+            .map(|id| (id.label, id.principal))
+    };
+    assert_eq!(resolve(&hub), Some(("remote-agent".to_string(), Some((Agent, REMOTE_ID.to_string())))));
+
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE agents SET label = 'remote-agent-2' WHERE agent_id = ?1", [REMOTE_ID])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(resolve(&hub), None, "the new label has no explicit profile: refused");
+    let later = reconfigured(&hub, |c| {
+        c.profiles.insert("remote-agent-2".into(), "public".into());
+    });
+    assert_eq!(resolve(&later), Some(("remote-agent-2".to_string(), Some((Agent, REMOTE_ID.to_string())))));
+    let resp = later.send(get("/api/whoami", None, Some(&access))).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(json_body(resp).await["identity"], "remote-agent-2");
+    // A person's label is never an OAuth subject, renamed or not.
+    let person = reconfigured(&later, |c| c.human_identities.push("remote-agent-2".into()));
+    assert_eq!(resolve(&person), None);
+}
+
+/// Hub #2850 item 4 (slice I7a): revoking a grant removes its authorization
+/// codes with it, so an unexchanged code of a revoked grant mints nothing
+/// and no code keeps the grant's family and subject id. A code whose grant
+/// was revoked or deleted some other way (raw SQL; `oauth_codes` has no
+/// foreign key) is refused as unknown, and nothing is issued.
+#[tokio::test]
+async fn revoking_a_grant_takes_its_codes_and_a_code_without_a_live_grant_is_refused() {
+    let hub = TestHub::new(config());
+    birth_remote_agent(&hub);
+    let client_id = public_client(&hub).await;
+    let cookie = hub.sign_in("operator").await;
+    let count = |sql: &str| -> i64 {
+        let sql = sql.to_string();
+        hub.state.hub.db().read(move |c| Ok(c.query_row(&sql, [], |r| r.get(0))?)).unwrap()
+    };
+    let family = |code: &str| -> String {
+        let hash = ua_tools::families::tokens::digest(code);
+        hub.state
+            .hub
+            .db()
+            .read(move |c| {
+                Ok(c.query_row("SELECT family_id FROM oauth_codes WHERE code_hash = ?1", [hash], |r| {
+                    r.get(0)
+                })?)
+            })
+            .unwrap()
+    };
+
+    // The revocation path: the grant's codes go with it.
+    let code = authorize(&hub, &cookie, &client_id, VERIFIER, None).await;
+    let f = family(&code);
+    assert_eq!(
+        count(&format!(
+            "SELECT COUNT(*) FROM oauth_codes WHERE family_id = '{f}' AND subject_id IS NOT NULL"
+        )),
+        1
+    );
+    let fam = f.clone();
+    let revoked = hub
+        .state
+        .hub
+        .db()
+        .write(move |tx| ua_tools::families::tokens::revoke_family(tx, &fam, "operator_revoke"))
+        .unwrap();
+    assert_eq!(revoked, 0, "no token was issued yet");
+    assert_eq!(count(&format!("SELECT COUNT(*) FROM oauth_codes WHERE family_id = '{f}'")), 0);
+    let (status, e) = exchange(&hub, &client_id, &code, VERIFIER).await;
+    assert_eq!(status, 400, "{e}");
+    assert_eq!(e["error"], "invalid_grant");
+    assert_eq!(count(&format!("SELECT COUNT(*) FROM oauth_tokens WHERE family_id = '{f}'")), 0);
+
+    // A code whose grant was revoked by SQL, or deleted, mints nothing.
+    for how in
+        ["UPDATE oauth_grants SET revoked_at = 'now', revoked_reason = 'test'", "DELETE FROM oauth_grants"]
+    {
+        let code = authorize(&hub, &cookie, &client_id, VERIFIER, None).await;
+        let f = family(&code);
+        let sql = format!("{how} WHERE family_id = '{f}'");
+        hub.state
+            .hub
+            .db()
+            .write(move |tx| {
+                tx.execute(&sql, [])?;
+                Ok(())
+            })
+            .unwrap();
+        let (status, e) = exchange(&hub, &client_id, &code, VERIFIER).await;
+        assert_eq!(status, 400, "{how}: {e}");
+        assert_eq!(e["error"], "invalid_grant", "{how}");
+        assert_eq!(e["error_description"], "authorization code is not valid", "{how}");
+        assert_eq!(count(&format!("SELECT COUNT(*) FROM oauth_tokens WHERE family_id = '{f}'")), 0, "{how}");
+    }
 }

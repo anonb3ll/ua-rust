@@ -9,8 +9,19 @@ use ua_org::{
 };
 use ua_store::Db;
 
+/// The role grant's writer-passed `added_by` pair. In the hub it comes from
+/// `identity.v1.org.registry` (slice I5d), which needs the principal tables
+/// of `ua-tools`; here the two columns alone stand in for it, since the
+/// role writers name them (slice I7a). The pair's checks are tested where
+/// the part is (`ua-store`, `org_registry_tenant.rs`).
+const PAIR_COLUMNS: ua_store::SchemaPart = ua_store::SchemaPart {
+    name: "test.registry.added_by_pair",
+    sql: "ALTER TABLE org_role_grants ADD COLUMN added_by_kind TEXT;
+          ALTER TABLE org_role_grants ADD COLUMN added_by_id TEXT;",
+};
+
 fn db() -> Db {
-    Db::open_in_memory(&[ua_store::ledger::SCHEMA, ua_org::SCHEMA]).unwrap()
+    Db::open_in_memory(&[ua_store::ledger::SCHEMA, ua_org::SCHEMA, PAIR_COLUMNS]).unwrap()
 }
 
 fn office(slug: &str, profiles: &[&str]) -> RegisterOffice {

@@ -29,6 +29,7 @@ const STATIC_TOKEN: &str = "static-token-not-real-0123456789abcdef01";
 const SQUAT_TOKEN: &str = "squat-managed-token-not-real-0123456789ab";
 const OPERATOR_TOKEN: &str = "operator-static-token-not-real-012345678";
 const DEPLOY_TOKEN: &str = "deploy-static-token-not-real-0123456789ab";
+const AGENT_STATIC_TOKEN: &str = "agent-static-token-not-real-0123456789ab";
 
 fn sql(hub: &TestHub, sql: &str) {
     let sql = sql.to_string();
@@ -54,8 +55,9 @@ fn digest(v: &str) -> String {
 fn hub() -> TestHub {
     let mut cfg = common::config();
     cfg.oauth_enabled = false;
-    cfg.agent_tokens =
-        Some(SecretString::from(format!("squatted-label:{STATIC_TOKEN},operator:{OPERATOR_TOKEN}")));
+    cfg.agent_tokens = Some(SecretString::from(format!(
+        "squatted-label:{STATIC_TOKEN},operator:{OPERATOR_TOKEN},static-agent:{AGENT_STATIC_TOKEN}"
+    )));
     let hub = TestHub::new(cfg);
     sql(
         &hub,
@@ -294,4 +296,81 @@ async fn retire_then_forget_never_revives_a_static_or_managed_token() {
         text(&hub, "SELECT group_concat(status) FROM agent_tokens WHERE agent_label = 'plain-bot'"),
         "revoked,revoked"
     );
+}
+
+/// `(label, organization, principal)` of a resolved bearer.
+type Resolved = (String, String, Option<(ua_core::PrincipalKind, String)>);
+
+/// The principal a bearer resolves to, as `caller_for` gives it to tools.
+fn principal(hub: &TestHub, token: &str) -> Option<Resolved> {
+    let id = ua_server::auth::resolve_bearer_blocking(&hub.state, token, "/api/tools/session_list")?;
+    let caller = ua_server::auth::caller_for(&hub.state, &id, None, ua_core::identity::Transport::Http);
+    assert_eq!(
+        caller.principal().map(|(k, i)| (k, i.to_string())),
+        id.principal,
+        "the caller carries the resolved principal, both halves"
+    );
+    Some((id.label, id.org_id, id.principal))
+}
+
+/// Slice I7a, condition D1: the resolver sets the caller's principal from
+/// the credential row's own type. A managed token gives its row's agent id;
+/// a static token the id of the default organization's agent row its label
+/// names, once that row exists; a person's token none (until memberships
+/// exist, a person's act is never recorded against an agent row the person
+/// may have). Then a rename by SQL: the managed token keeps resolving to
+/// the same principal, under the new label, and the caller acts as it.
+#[tokio::test]
+async fn each_token_resolves_to_its_principal_id_and_survives_a_rename() {
+    use ua_core::PrincipalKind::Agent;
+    let hub = hub();
+    assert_eq!(call(&hub, B_TOKEN, "agent_heartbeat", json!({})).await.status(), StatusCode::OK);
+    let b_id = text(&hub, &format!("SELECT agent_id FROM agents WHERE label = '{B_AGENT}'"));
+    assert_eq!(
+        text(&hub, &format!("SELECT agent_id FROM agent_tokens WHERE agent_label = '{B_AGENT}'")),
+        b_id
+    );
+    assert_eq!(
+        principal(&hub, B_TOKEN),
+        Some((B_AGENT.to_string(), ORG_B.to_string(), Some((Agent, b_id.clone()))))
+    );
+
+    // A static token: no principal until its agent row exists, then that row's id.
+    assert_eq!(principal(&hub, AGENT_STATIC_TOKEN).unwrap().2, None, "no agent row yet");
+    assert_eq!(call(&hub, AGENT_STATIC_TOKEN, "agent_heartbeat", json!({})).await.status(), StatusCode::OK);
+    let s_id = text(&hub, "SELECT agent_id FROM agents WHERE label = 'static-agent'");
+    assert_eq!(principal(&hub, AGENT_STATIC_TOKEN).unwrap().2, Some((Agent, s_id)));
+
+    // A person: no principal, even after a heartbeat gave the label an agents row.
+    assert_eq!(call(&hub, OPERATOR_TOKEN, "agent_heartbeat", json!({})).await.status(), StatusCode::OK);
+    assert_eq!(text(&hub, "SELECT COUNT(*) || '' FROM agents WHERE label = 'operator'"), "1");
+    assert_eq!(principal(&hub, OPERATOR_TOKEN).unwrap().2, None);
+
+    // Rename by SQL: the binding holds, by id, under the new label.
+    let renamed = "osprey-renamed-not-real";
+    sql(&hub, &format!("UPDATE agents SET label = '{renamed}' WHERE agent_id = '{b_id}'"));
+    assert_eq!(
+        principal(&hub, B_TOKEN),
+        Some((renamed.to_string(), ORG_B.to_string(), Some((Agent, b_id.clone()))))
+    );
+    let resp = hub.send(common::get("/api/whoami", None, Some(B_TOKEN))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(json_body(resp).await["identity"], renamed);
+    let resp = call(&hub, B_TOKEN, "session_start", json!({ "kind": "interactive" })).await;
+    assert_eq!(resp.status(), StatusCode::OK, "the renamed agent acts with its token");
+    assert_eq!(
+        text(&hub, &format!("SELECT agent_id FROM agent_sessions WHERE agent = '{renamed}'")),
+        b_id,
+        "and its writes resolve to the same agent"
+    );
+
+    // A retirement recorded under the old label still stops the token.
+    sql(
+        &hub,
+        &format!(
+            "INSERT INTO agent_lifecycle (org_id, agent, state, action, actor, since) VALUES \
+             ('{ORG_B}', '{B_AGENT}', 'retired', 'retire', 'operator', 't0')"
+        ),
+    );
+    assert_eq!(principal(&hub, B_TOKEN), None, "retired under the label the token was issued for");
 }

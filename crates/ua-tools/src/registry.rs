@@ -1173,6 +1173,8 @@ mod family_org_guards {
             session_key: Some("builder-1-s".into()),
             transport: Transport::Mcp,
             org_id: GHOST.into(),
+            principal_kind: None,
+            principal_id: None,
         }
     }
 

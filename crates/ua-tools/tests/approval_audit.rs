@@ -25,6 +25,8 @@ fn caller(label: &str, kind: ActorKind) -> Caller {
         session_key: None,
         org_id: ua_core::DEFAULT_ORG.into(),
         transport: Transport::Mcp,
+        principal_kind: None,
+        principal_id: None,
     }
 }
 

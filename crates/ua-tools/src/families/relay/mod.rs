@@ -554,10 +554,11 @@ async fn draft(ctx: ToolCtx, p: DraftParams) -> UaResult<Value> {
             // A blocked draft is kept without its text: it may hold the very
             // secret or personal data the gates caught.
             let stored_text = passed.then_some(d.text.as_str());
+            let (kind, id) = caller.actor_pair(&caller.label);
             tx.execute(
                 "INSERT INTO relay_messages (org_id, channel, target, text, text_sha256, chars, bytes, verdict, \
-                 findings, status, requested_by, created_at, updated_at) \
-                 VALUES (?12, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                 findings, status, requested_by, created_at, updated_at, requested_by_kind, requested_by_id) \
+                 VALUES (?12, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?13, ?14)",
                 params![
                     CHANNEL,
                     d.target.canonical(),
@@ -570,7 +571,9 @@ async fn draft(ctx: ToolCtx, p: DraftParams) -> UaResult<Value> {
                     status,
                     caller.label,
                     now,
-                    caller.org_id
+                    caller.org_id,
+                    kind,
+                    id
                 ],
             )?;
             let id = tx.last_insert_rowid();
@@ -1208,9 +1211,11 @@ async fn cancel(ctx: ToolCtx, p: CancelParams) -> UaResult<Value> {
                     _ => None,
                 };
                 if let Some(new) = new {
+                    let (kind, id) = caller.actor_pair(&caller.label);
                     tx.execute(
                         "UPDATE approvals SET status = ?2, reason = ?3, resolved_by = ?4, resolved_at = ?5, \
-                         updated_at = ?5, resolved_transport = ?6 WHERE org_id = ?7 AND id = ?1",
+                         updated_at = ?5, resolved_transport = ?6, resolved_by_kind = ?8, resolved_by_id = ?9 \
+                         WHERE org_id = ?7 AND id = ?1",
                         params![
                             a,
                             new,
@@ -1218,7 +1223,9 @@ async fn cancel(ctx: ToolCtx, p: CancelParams) -> UaResult<Value> {
                             caller.label,
                             now,
                             approvals::transport_name(&caller),
-                            approval.org_id
+                            approval.org_id,
+                            kind,
+                            id
                         ],
                     )?;
                     approval_status = Some(new);
