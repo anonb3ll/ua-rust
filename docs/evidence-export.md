@@ -465,87 +465,97 @@ Binding rules the verifier enforces:
   and that organization's free-text `reason` is omitted. Those resolvers are
   reported as hub-asserted.
 
-## S5 as implemented: the persisted decision record
+## S5 as implemented: the decision record, and what the snapshot already holds
 
-S5 freezes the facts a receipt needs at the moment the decision is taken,
-instead of re-reading them at export. The receipt file itself is still
-assembled at export, because one of its fields cannot exist yet.
+The design first written here over-reached: it froze every receipt field at
+decision time and argued that the `approvals` row cannot be re-derived. Two
+facts check that argument, and one of them breaks it.
 
-**What is written, and when.** In the same transaction that changes the
-approval's status and appends its `agent.approval.resolved` event, the hub
-writes one immutable record: `approval_id`, `org_id`, `tool`,
-`action_digest`, `request_digest`, the `policy_revision` and `policy_digest`
-in force at that moment, the requester's label and verified `(kind, id)`
-pair, the resolver's label, verified pair and transport, `decision`,
-`decided_at`, `expires_at`, `run_id`, `attempt`, and the position of the
-resolved event in the ledger (`{seq, hash}` on the hub chain,
-`{org_seq, hash}` on an organization's). The position is taken from the
-`Event` that `ledger::append` returns in that same transaction, so the
-record's write follows the event's append and cannot invent a position.
-Its key is the resolved event's ULID and it is indexed by
-`(org_id, approval_id)`; one decision, one record.
+**What the snapshot already does.** An export does not read live state: it
+restores the append-only `evidence_export_snapshot` taken at the checkpoint,
+which carries the approval facts frozen when the checkpoint was taken
+(`export.rs`, `collect_approval_receipts`), and every receipt field is then
+checked against hash-verified ledger events. A re-export of the same
+checkpoint is therefore already byte-identical — that is what the snapshot
+exists for — so "derivation cannot be stable" is not a reason to persist
+anything.
 
-**What is not written: `covers`.** The artifact revisions an approval
-releases are known only when the release happens, which is after the
-decision, so `covers` is derived at export from the hash-verified
-`agent.deliverable.released` events, as it is today. The receipt body — and
-therefore `receipt_id` — is assembled at export from the frozen record plus
-the derived `covers`. That is the one place a literal reading of "persisted
-at decision time" cannot hold, and it costs nothing the property needs: a
-re-export of the same checkpoint is byte-identical, because every input is
-either frozen or hash-verified.
+**What the snapshot cannot recover**, because it is taken at the checkpoint
+and not at the decision:
 
-**Why the record exists.** Today every receipt field is re-derived from the
-`approvals` row, and that row is not immutable: a later resolution rewrites
-`status`, `resolved_by`, `resolved_at` and `resolved_transport`; the gate's
-consumption or lapse rewrites `status` again (`consumed`, `expired`,
-`consumed_at`); the relay's decision hook drops the message text from
-`payload` in the decision's own transaction; and a dispatch links `run_id`
-onto the consumed row afterwards. A derivation from those columns cannot
-promise that an export after a second resolution matches the export before
-it. Freezing the facts makes the promise structural rather than a property
-of which columns happen to be stable.
+- **The resolver's verified pair.** A later `revoke` rewrites
+  `approvals.resolved_by` (and, from I7a, its pair), so a checkpoint taken
+  after a revoke freezes the *revoker* as the resolver of the original
+  decision. The ledger's resolved event records the label and transport but no
+  kind or id; the pair exists only in the row, and only until the next
+  resolution overwrites it.
+- **The request digest as the requester submitted it.** For the relay, the
+  decision drops the message text from `approvals.payload` in the resolve
+  transaction (`relay::approval_decided` → `drop_approval_text`), so a
+  checkpoint taken after the decision can only hash the stripped payload. A
+  receipt exported later then cites a digest of something the requester never
+  sent.
 
-**Approvals decided before the part.** Their record does not exist and is
-not invented: the exporter reports that approval as having no receipt (the
-`approvals` claim reports it as absent and names the approval), instead of
-deriving one from columns a later resolution may have rewritten.
+**So the record holds only those facts.** At the decision, in the same
+transaction as the status change and after `ledger::append` (the position
+comes from the `Event` it returns), the hub writes one immutable row:
 
-**The verified pair.** From slice I7a a credential's verified `(kind, id)`
-reaches the writer and never a request argument, and the record's pairs are
-checked against their labels on insert by the same reference check the other
-writer-passed pairs use. They are never filled from a label and never follow
-a rename: a receipt records who acted, under the name held then. An outside
-verifier cannot re-derive a kind from the ledger, so the pair is reported as
-hub-asserted, like the rest of the record; a record whose fields disagree
-with the resolved event is still a refusal, not a warning.
+| Field | Why it cannot wait |
+| --- | --- |
+| `decision_event_ulid`, `approval_id`, `org_id` | Keys: one decision, one row; it joins the record to the event the receipt binds to |
+| `requester_kind`, `requester_id` | The requester's verified pair as of the request; the row keeps its pair, but the event keeps none |
+| `resolver_kind`, `resolver_id`, `resolver_transport` | As of the decision: a later resolution overwrites the row's |
+| `request_digest` (pre-strip) | The digest of the payload the requester submitted, before any relay strip |
 
-**Separation of duties by id.** Check 7 compares the requester's and the
-resolver's pairs by id when both are recorded: equal ids are a refusal even
-if the labels differ, which a rename cannot defeat. When either pair is
-`NULL` — a pre-part decision, or a credential that named no principal — the
-claim is `not-recorded`, never `pass`. Where a `hub` bundle redacts labels to
-the placeholder, the pair comparison carries the fact and the labels do not.
+It deliberately does **not** freeze `run_id`, `attempt`, `decision`,
+`decided_at`, `expires_at`, the labels, the policy revision or the ledger
+position. The snapshot and the hash-verified events already carry those, and
+`run_id`/`attempt` are still `NULL` at decision time — a dispatch links
+`run_id` onto the consumed approval afterwards
+(`dispatch/tools.rs`, `UPDATE approvals SET run_id = ...`). Freezing them would
+replace a value the snapshot captures correctly with a `NULL`.
 
-**Schema, and why the parts come where they do.** Three additive parts, all
-registered before the trailing no-move guard sweep
-(`organization.v1.tenant_no_move`, `organization.v1.tenant_no_move_update`),
+**How the two fit together.** The exporter keeps deriving the receipt exactly
+as it does today, from the snapshot's approval facts and the hash-verified
+events, and additionally fills the four record-only facts from the persisted
+row when one exists for that decision. The receipt gains no required field:
+an absent record leaves those facts `not_recorded` in the receipt's
+per-field provenance, which is already how a hub-asserted fact is reported.
+`receipt_id` still hashes the receipt body, so it stays stable for a given
+checkpoint and changes when a record adds a fact to the body — which is
+correct, because the body changed.
+
+**Approvals decided before the part.** Their receipts remain derivable and
+are exported; only the record-only facts are reported `not_recorded`. This is
+why no bundle-format bump is needed and why check 8 (every unredacted
+approval event has a receipt and every receipt has an event) is untouched:
+the record adds provenance to a receipt, it is not the condition for the
+receipt to exist.
+
+**Separation of duties.** Check 7 compares the requester's and the resolver's
+pairs by id when both are recorded — the record is where the original
+resolver's pair survives a revoke — and reports `not-recorded`, never `pass`,
+when either is missing. Equal ids are a refusal even if the labels differ,
+which a rename cannot defeat. Where a `hub` bundle redacts labels to the
+placeholder, the pair comparison carries the fact and the labels do not.
+
+**Schema.** Three additive parts, registered before the trailing no-move guard
+sweep (`organization.v1.tenant_no_move`, `organization.v1.tenant_no_move_update`),
 so the new table is a tenant table the sweep covers like every other:
 
 | Part | What it does |
 | --- | --- |
-| `approvals.v4.receipts` | The append-only table. `BEFORE UPDATE` and `BEFORE DELETE` triggers refuse both: a later decision is a new record, never an edit. |
-| `organization.v1.tools.approval_receipts` | The organization column, its triggers and the two no-move guards `tenant_sql` installs, which is what makes the table one the sweep knows. |
-| `identity.v1.tools.approval_receipts` | The requester's and resolver's writer-passed `(kind, id)` pairs: checked against the label on insert, never filled, never followed. |
+| `approvals.v4.decision_records` | The append-only table. `BEFORE UPDATE` and `BEFORE DELETE` triggers refuse both: a later decision is a new row. |
+| `organization.v1.tools.approval_decisions` | The organization column, its triggers and the two no-move guards `tenant_sql` installs. |
+| `identity.v1.tools.approval_decisions` | The requester's and resolver's writer-passed `(kind, id)` pairs: checked against the label on insert, never filled, never followed. |
 
-No backfill part covers these pairs: both are writer-passed by rule, so a row
-written by a credential that names no principal keeps a `NULL` pair and reads
-as not-recorded. The table starts empty, so there is nothing to backfill.
+There is no backfill part: the pairs are writer-passed by rule, so a decision
+taken by a credential that names no principal keeps a `NULL` pair and reads as
+not-recorded. The table starts empty.
 
-**Retention.** A record is never edited and is not deleted with its approval.
-An export carries the records of the decisions inside its window; a record
-whose approval falls outside the window is not exported, and the approvals
-claim says so rather than implying a decision without one.
+**Retention.** A row is never edited and is not deleted with its approval. An
+export joins the records of the decisions inside its window; a record whose
+event falls outside the window is not exported.
 
 ## What `ua evidence verify` checks
 
