@@ -136,30 +136,25 @@ async fn bind(ctx: ToolCtx, profile: Option<Profile>) -> UaResult<Value> {
             crate::families::agents::require_org(tx, &org)?;
             crate::families::agents::require_label_free(tx, &reserved, &org, &label2)?;
             // Another organization's binding of this label and key is never
-            // changed. The `session_profiles_org_no_move` guard refuses the
-            // upsert's insert before its conflict branch can no-op, so report
-            // the label as taken before writing rather than as a trigger error.
-            if profile.is_some() {
-                let elsewhere = tx
-                    .query_row(
-                        "SELECT 1 FROM session_profiles WHERE identity = ?1 AND session_key = ?2 AND org_id != ?3 LIMIT 1",
-                        params![label2, key, org],
-                        |_| Ok(()),
-                    )
-                    .optional()?
-                    .is_some();
-                if elsewhere {
-                    return Err(crate::families::agents::label_taken(&label2));
-                }
-            }
+            // changed. The `session_profiles_org_no_move` guard aborts the
+            // upsert's insert before its conflict branch can no-op, and a
+            // trigger cannot tell `INSERT OR REPLACE` from `ON CONFLICT DO
+            // UPDATE`. The abort means the same as the no-op (`n == 0` below),
+            // so it answers the same way.
             let n = match profile {
-                Some(p) => tx.execute(
+                Some(p) => match tx.execute(
                     "INSERT INTO session_profiles (org_id, identity, session_key, profile, updated_at) \
                      VALUES (?5, ?1, ?2, ?3, ?4) \
                      ON CONFLICT(identity, session_key) DO UPDATE SET profile = excluded.profile, \
                      updated_at = excluded.updated_at WHERE session_profiles.org_id = excluded.org_id",
                     params![label2, key, p.as_str(), now, org],
-                )?,
+                ) {
+                    Ok(n) => n,
+                    Err(e) if crate::families::agents::is_org_no_move(&e) => {
+                        return Err(crate::families::agents::label_taken(&label2));
+                    }
+                    Err(e) => return Err(e.into()),
+                },
                 None => tx.execute(
                     "DELETE FROM session_profiles WHERE org_id = ?3 AND identity = ?1 AND session_key = ?2",
                     params![label2, key, org],

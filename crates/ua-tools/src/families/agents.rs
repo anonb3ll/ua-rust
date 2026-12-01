@@ -574,6 +574,22 @@ pub(crate) fn case_variant(e: rusqlite::Error, what: &str, name: &str) -> UaErro
     }
 }
 
+/// Whether a write failed on a table's `_org_no_move` guard: another
+/// organization holds the row's unique key. The guard runs BEFORE INSERT, so
+/// it aborts an upsert whose conflict branch would have been an org-scoped
+/// no-op. A caller that designed an answer for that no-op (`recorded =
+/// false`, `label_taken`) translates the abort into that answer instead of
+/// surfacing the trigger's text. The guard stays the backstop; the
+/// translation only chooses the wording. It reads the trigger's message
+/// because a trigger cannot tell `INSERT OR REPLACE` from `ON CONFLICT DO
+/// UPDATE`, and the message is the only thing the abort carries.
+pub(crate) fn is_org_no_move(e: &rusqlite::Error) -> bool {
+    match e {
+        rusqlite::Error::SqliteFailure(_, Some(msg)) => msg.contains("org_id cannot change"),
+        _ => false,
+    }
+}
+
 /// `name_taken`: the caller's own organization holds `name` in another
 /// letter case. `held` is that spelling when the caller knows it (it is the
 /// caller's own organization's, so naming it reveals nothing beyond it).
@@ -627,29 +643,17 @@ pub(crate) fn touch_agent(
     // A reserved label whose stale row is in another organization reaches here
     // (`require_label_free` reads a reserved label as the default
     // organization's), but the row cannot be written: the `agents_org_no_move`
-    // guard refuses the insert that the conflict branch would otherwise no-op,
-    // and a trigger cannot tell `INSERT OR REPLACE` from `ON CONFLICT DO
-    // UPDATE`. Report the block before writing instead of as a trigger error.
-    let elsewhere = tx
-        .query_row(
-            "SELECT 1 FROM agents WHERE label = ?1 AND org_id != ?2 LIMIT 1",
-            params![label, org],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if elsewhere {
-        return Ok(Touched::Blocked);
-    }
+    // guard aborts the insert, and a trigger cannot tell `INSERT OR REPLACE`
+    // from `ON CONFLICT DO UPDATE`. The abort means the same as the conflict
+    // branch's org-scoped no-op (`n == 0` below), so it answers the same way.
     let ts = ua_core::time::now();
     // A new row carries a fresh id, and the `agents_name_open` trigger opens
     // its name interval in this statement (slice I4). The conflict branch
     // never touches `agent_id`: an existing row keeps its id, or its `NULL`
     // until the backfill (slice I6).
     let agent_id = ua_store::principals::mint_agent_id();
-    let n = tx
-        .execute(
-            "INSERT INTO agents (org_id, label, kind, host, known, first_seen, last_seen, last_seen_via, version, \
+    let n = match tx.execute(
+        "INSERT INTO agents (org_id, label, kind, host, known, first_seen, last_seen, last_seen_via, version, \
          created_at, updated_at, meta, agent_id) \
          VALUES (?8, ?1, COALESCE(?2, 'unknown'), ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?5, '{}', ?9) \
          ON CONFLICT(label) DO UPDATE SET \
@@ -662,9 +666,14 @@ pub(crate) fn touch_agent(
            version = COALESCE(excluded.version, agents.version), \
            updated_at = excluded.updated_at \
          WHERE agents.org_id = excluded.org_id",
-            params![label, kind, host, i64::from(verified_self), ts, via, version, org, agent_id.as_str()],
-        )
-        .map_err(|e| case_variant(e, "agent label", label))?;
+        params![label, kind, host, i64::from(verified_self), ts, via, version, org, agent_id.as_str()],
+    ) {
+        Ok(n) => n,
+        // Another organization holds this label: the guard aborted the upsert
+        // the conflict branch would have no-op'd. Nothing was written.
+        Err(e) if is_org_no_move(&e) => return Ok(Touched::Blocked),
+        Err(e) => return Err(case_variant(e, "agent label", label)),
+    };
     if n == 0 {
         return Ok(Touched::Blocked);
     }
