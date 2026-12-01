@@ -3,7 +3,11 @@
 //! [`Registry::call`] is the single chokepoint every adapter (MCP, HTTP, CLI,
 //! UI) goes through. In order it:
 //!
-//! 1. finds the tool, refuses any call outside the narrow grant of a
+//! 1. finds the tool, refuses a caller whose organization `orgs` does not
+//!    hold or holds as suspended (one primary-key read, skipped for the
+//!    default organization; nothing runs and nothing is written, not even a
+//!    `tool_calls` row or a decision event), refuses any call outside the
+//!    narrow grant of a
 //!    hub-internal identity that holds one (the GitHub connector's
 //!    `hub-github`: see [`families::github`]), and holds a session-credential
 //!    request to its grant ([`grant`]),
@@ -17,12 +21,17 @@
 //!    require_approval, failing closed when the file cannot be loaded,
 //! 4. for always-gated (prod) tools, refuses anonymous network callers and
 //!    revoked or unscoped agents before any approval pass is looked at,
+//!    then runs the tool's own pre-gate, if it has one: a refusal decided on
+//!    the caller alone (`crew_intervene` outside the default organization),
+//!    which parks no approval and is recorded as the call's failure,
 //! 5. evaluates the approval gate: a matching one-time approval is consumed,
 //!    a denial is returned, otherwise a pending approval is parked,
 //! 6. validates and deserializes the arguments (unknown fields are refused),
 //! 7. runs the tool.
 //!
-//! Refusals are written to the ledger as `agent.gateway.decision` events.
+//! Refusals are written to the ledger as `agent.gateway.decision` events,
+//! except an unknown or suspended organization's (step 1), which writes
+//! nothing.
 
 pub mod approvals;
 pub mod ci;
@@ -54,6 +63,8 @@ pub fn schema_parts() -> Vec<Part> {
     // `orgs`, the default organization and the ledger's organization columns.
     parts.push(ua_store::org::STORE_PART.into());
     parts.extend(families::schema_parts().into_iter().map(Part::from));
+    // The generated triggers of the registry tables (their org_id already exists).
+    parts.push(families::org::TENANT_PART.into());
     // The organization column and triggers of the code family's table.
     parts.push(families::code::TENANT_PART.into());
     parts.push(families::graph::TENANT_KEYS.into());
@@ -61,17 +72,263 @@ pub fn schema_parts() -> Vec<Part> {
     // The organization key rebuild and triggers of the web search cache table.
     parts.push(families::web::TENANT_KEYS.into());
     parts.push(families::web::TENANT_PART.into());
+    // The organization key rebuild and triggers of the skill registry tables.
+    parts.push(families::skill_registry::TENANT_KEYS.into());
+    parts.push(families::skill_registry::TENANT_PART.into());
+    // The organization key rebuild and triggers of the project repository bindings table.
+    parts.push(families::governance::PROJECT_BINDINGS_TENANT_KEYS.into());
+    parts.push(families::governance::PROJECT_BINDINGS_TENANT_PART.into());
+    // The organization column and triggers of the notification tables (no
+    // key rebuild: neither family has a key beyond an AUTOINCREMENT id).
+    parts.push(families::notify::TENANT_PART.into());
+    parts.push(families::notify::ORG_INDEXES.into());
+    parts.push(families::zulip::TENANT_PART.into());
+    // The organization key rebuild and triggers of the harness config tables.
+    parts.push(families::harness_config::TENANT_KEYS.into());
+    parts.push(families::harness_config::TENANT_PART.into());
+    // The organization column, triggers, indexes and same-organization rules
+    // of the routine and workflow-run tables (no key rebuild: their keys are
+    // AUTOINCREMENT ids and hub-generated run ids).
+    parts.push(families::routines::TENANT_PART.into());
+    parts.push(families::routines::ORG_SCHEMA.into());
+    parts.push(families::workflows::TENANT_PART.into());
+    parts.push(families::workflows::ORG_SCHEMA.into());
+    // The organization column and triggers of the plans tables (no key
+    // rebuild: a plan id is hub-generated, and the step and checkpoint keys
+    // hang off it), then the organization-led index and same-organization
+    // parent triggers.
+    parts.push(families::plans::TENANT_PART.into());
+    parts.push(families::plans::ORG_SCOPE.into());
+    // The organization column and triggers of the autonomous-cycle tables
+    // (no key rebuild: a cycle id is hub-generated, and the transition and
+    // usage keys are led by it), then the organization-led index and
+    // same-organization parent triggers.
+    parts.push(families::cycles::TENANT_PART.into());
+    parts.push(families::cycles::ORG_SCOPE.into());
+    // The organization column and triggers of the approval queue (no key
+    // rebuild: its only key is an AUTOINCREMENT id), then its
+    // organization-led indexes.
+    parts.push(approvals::TENANT_PART.into());
+    parts.push(approvals::ORG_INDEXES.into());
     parts.push(config_revisions::SCHEMA.into());
     // The inbound-delivery table (`ua-ingress`), then the copy of the GitHub
     // family's delivery rows into it. Both need `organization.v1.store` and
     // the GitHub parts above.
     parts.extend(ua_ingress::inbound::schema_parts());
     parts.push(families::github::INBOUND_COPY.into());
+    // The poller's per-organization state, its rows copied from the
+    // hub-wide table, then its organization triggers.
+    parts.push(families::github::POLL_REPOS_SCHEMA.into());
+    parts.push(families::github::POLL_REPOS_TENANT_PART.into());
     // Then the Slack family's replay keys and delivery ids.
     parts.push(families::slack::INBOUND_COPY.into());
     // Deliverables and their revisions (`ua-deliverables`), born
     // tenant-scoped: they need `organization.v1.store`.
     parts.extend(families::deliverables::schema_parts());
+    // The organization column and triggers of the core task tables (no key
+    // rebuild: task ids stay hub-global AUTOINCREMENT ids and every child key
+    // is led by one), the organization-led indexes and same-organization
+    // reference triggers, then the rule, on each family already converted,
+    // that its `task_id` points inside its own organization.
+    parts.push(families::tasks::TENANT_PART.into());
+    parts.push(families::tasks::ORG_SCOPE.into());
+    parts.push(families::routines::TASK_ORG_SCHEMA.into());
+    parts.push(families::workflows::TASK_ORG_SCHEMA.into());
+    parts.push(families::cycles::TASK_ORG_SCHEMA.into());
+    parts.push(families::deliverables::TASK_ORG_SCHEMA.into());
+    // The task workflow record, its checks and review notices, then the task
+    // holds and their members: `org_id` (no key rebuild: every key is led by
+    // a hub-global task or hold id), each existing row moved to its task's
+    // organization, organization-led indexes and same-organization triggers.
+    parts.push(families::continuity::TENANT_PART.into());
+    parts.push(families::continuity::ORG_SCOPE.into());
+    parts.push(families::governance::HOLDS_TENANT_PART.into());
+    parts.push(families::governance::HOLDS_ORG_SCOPE.into());
+    // The organization column and triggers of `delegations` (no key rebuild:
+    // its only key is an AUTOINCREMENT id), then each delegation moved to its
+    // task's organization, the organization-led indexes and the rule that a
+    // delegation's task is in its own organization.
+    parts.push(families::delegation::TENANT_PART.into());
+    parts.push(families::delegation::ORG_SCOPE.into());
+    // The organization column and triggers of the goal and work-proposal
+    // tables (no key rebuild: a goal id is an AUTOINCREMENT id, a proposal id
+    // is hub-generated, and the link and item keys are led by a task or
+    // proposal id), then each link moved to its task's organization and each
+    // item to its proposal's, the organization-led indexes and the
+    // same-organization triggers.
+    parts.push(families::tasks::GOALS_TENANT_PART.into());
+    parts.push(families::tasks::GOALS_ORG_SCOPE.into());
+    parts.push(families::governance::PROPOSALS_TENANT_PART.into());
+    parts.push(families::governance::PROPOSALS_ORG_SCOPE.into());
+    // The organization key rebuild and triggers of the managed-secret store
+    // (a secret is keyed by its organization and name), which holds another
+    // organization's GitHub credentials.
+    parts.push(families::managed_secrets::TENANT_KEYS.into());
+    parts.push(families::managed_secrets::TENANT_PART.into());
+    // The organization column and triggers of `policy_authorizations` (no
+    // key rebuild: its only key is an AUTOINCREMENT id), then each
+    // authorization moved to its task's organization, the organization-led
+    // indexes and the rule that an authorization's task is in its own
+    // organization.
+    parts.push(families::github::POLICY_AUTH_TENANT_PART.into());
+    parts.push(families::github::POLICY_AUTH_ORG_SCOPE.into());
+    // The organization column and triggers of the per-call telemetry (no key
+    // rebuild: its only key is an AUTOINCREMENT id; every existing row is the
+    // default organization's), then its organization-led indexes.
+    parts.push(families::core_schema::TOOL_CALLS_TENANT_PART.into());
+    parts.push(families::core_schema::TOOL_CALLS_ORG_SCOPE.into());
+    // The organization column and triggers of the memory tables (no key
+    // rebuild: a note id is hub-generated and the version and vector keys are
+    // led by it), then the version-capture trigger that names its note's
+    // organization, the same-organization triggers and the org-led indexes.
+    parts.push(families::memory::TENANT_PART.into());
+    parts.push(families::memory::ORG_SCOPE.into());
+    // The organization column and triggers of the mailbox tables and the
+    // relay's drafts (no key rebuild: message ids and event ulids are
+    // hub-minted, receipts are keyed by them, and drafts by an
+    // AUTOINCREMENT id; every existing row is the default organization's),
+    // then the organization-led indexes, another organization's message
+    // payload column, and the rules that a receipt, a reply and a draft's
+    // approval stay in their own organization. After the approvals parts.
+    parts.push(families::messaging::TENANT_PART.into());
+    parts.push(families::messaging::ORG_SCOPE.into());
+    parts.push(families::relay::TENANT_PART.into());
+    parts.push(families::relay::ORG_SCOPE.into());
+    // The organization column and triggers of the dispatch runs and their
+    // receipts (no key rebuild: a run id is hub-generated, a receipt's key an
+    // AUTOINCREMENT id), then the organization-led indexes and the rule that
+    // a run's task, and a receipt's run, is in its own organization. Then the
+    // node work queue's launch keys rebuilt per organization, the
+    // organization column and triggers of the node tables, and their
+    // organization-led indexes and same-organization reference triggers.
+    // Every existing row lands in the default organization.
+    parts.push(families::node_queue::DISPATCH_TENANT_PART.into());
+    parts.push(families::node_queue::DISPATCH_ORG_SCOPE.into());
+    parts.push(families::node_queue::TENANT_KEYS.into());
+    parts.push(families::node_queue::TENANT_PART.into());
+    parts.push(families::node_queue::ORG_SCOPE.into());
+    // The idempotency receipts rebuilt with the organization in their key
+    // (`(org_id, key)`), each existing row placed by its interim
+    // organization prefix or else in the default organization, then their
+    // organization triggers. Before the agents parts: the rebuild reads
+    // `orgs`, and no other part reads this table.
+    parts.push(families::idempotency::TENANT_KEYS.into());
+    parts.push(families::idempotency::TENANT_PART.into());
+    // The organization column and triggers of the nine agent and session
+    // tables (no key rebuild: agent labels stay one hub-wide namespace, and
+    // every other key is hub-generated or led by a label or a session id),
+    // then the organization-led indexes and the rules that a session, token,
+    // lifecycle row, profile binding, session credential, handoff note and
+    // wake row stay in their agent's, session's, node's and item's
+    // organization. Every existing row lands in the default organization.
+    // After the node parts: the triggers read `nodes` and `node_dispatch`.
+    parts.push(families::agents::TENANT_PART.into());
+    parts.push(families::agents::ORG_SCOPE.into());
+    // The evidence key store and checkpoint table. Public keys only; the hub
+    // never holds a private key (docs/evidence-export.md, S2). Self-contained
+    // beyond its own `evidence_key` foreign key.
+    parts.push(ua_store::evidence::KEY_STORE_PART.into());
+    // Org-scoped Git skill source allowlist (born tenant-scoped; D2a) and
+    // staged import source_id binding (D2b).
+    parts.push(families::skill_sources::SCHEMA.into());
+    parts.push(families::skill_sources::TENANT_PART.into());
+    parts.push(families::skill_registry::SOURCE_ID_SCHEMA.into());
+    // Shared tenant-scoped graph store (`ua-graph`, born tenant-scoped; C1).
+    parts.extend(families::graph_store::schema_parts());
+    // Permanent per-org skill version yanks (`skill_version_yanks`, born
+    // tenant-scoped; D2c).
+    parts.push(families::skill_registry::YANKS_SCHEMA.into());
+    parts.push(families::skill_registry::YANKS_TENANT_PART.into());
+    // Per-class column invariants and org-existence trigger on
+    // `evidence_checkpoint` (additive; `evidence_key_store.v1` is frozen).
+    parts.push(ua_store::evidence::CHECKPOINT_CHECKS_PART.into());
+    // C2a: migrate default-org `task_dependencies` into `graph_edges(kind='depends_on')`
+    // and freeze `task_dependencies` read-only.
+    parts.push(families::tasks::DEPENDS_ON_GRAPH_PART.into());
+    // The default organization's task goal links copied onto `serves_goal`
+    // graph edges, and the old table frozen for that organization (C2b).
+    // After the goal parts and the graph parts.
+    parts.push(families::tasks::SERVES_GOAL_GRAPH.into());
+    // Overlapping chunk vectors for long memory notes (`memory_chunks`, born
+    // tenant-scoped) plus parent-org fences and generated org triggers.
+    parts.push(families::memory::CHUNKS_SCHEMA.into());
+    parts.push(families::memory::CHUNKS_TENANT_PART.into());
+    // The append-only export snapshot frozen per checkpoint (withheld counts
+    // and org ordinals), so a re-export after deletes stays byte-identical
+    // (docs/evidence-export.md, Determinism). After the checkpoint parts.
+    parts.push(ua_store::evidence_bundle::EXPORT_SNAPSHOT_PART.into());
+    // REPLACE-proof key store and checkpoint table (docs/evidence-export.md, S2).
+    parts.push(ua_store::evidence::NO_REPLACE_PART.into());
+    // Insert guards on the snapshot table (key, rowid, checkpoint exists) and
+    // the rowid guard on the key store and checkpoint table.
+    parts.push(ua_store::evidence_bundle::EXPORT_SNAPSHOT_GUARDS_PART.into());
+    parts.push(ua_store::evidence::NO_ROWID_REPLACE_PART.into());
+    // Rowid guards on UPDATE (`UPDATE OR REPLACE ... SET rowid`).
+    parts.push(ua_store::evidence_bundle::EXPORT_SNAPSHOT_ROWID_UPDATE_PART.into());
+    parts.push(ua_store::evidence::NO_ROWID_UPDATE_PART.into());
+    // Principal ids and the name timeline (`docs/identity-migration.md`,
+    // slice I4): `principal_names`, then `agents.agent_id`, `nodes.node_id`,
+    // their immutability and timeline triggers and the org-local
+    // case-insensitive name keys. After the agent and node organization
+    // parts; the procedure refuses while a same-organization case collision
+    // exists. Keep these after every part registered before them on main
+    // (a schema slice is rehearsed on top of the one before it).
+    parts.push(ua_store::principals::STORE_PART.into());
+    parts.push(ua_store::principals::PRINCIPALS_PART.into());
+    // Reference ids of the credentials and sessions family
+    // (`docs/identity-migration.md`, slice I5a): the id beside each label a
+    // token, session, credential, note, wake row, lifecycle row, profile
+    // binding or OAuth row names, filled by trigger in the writing statement
+    // from the label in the row's own organization, plus `oauth_grants.org_id`.
+    // After the principal ids it resolves to.
+    parts.push(ua_store::principal_refs::CREDENTIALS_PART.into());
+    // Reference ids of the work family (slice I5b): node owners and the node
+    // queue, dispatch runs and receipts, task claims and runs, hold members,
+    // delegations, approvals (as `(kind, id)` pairs), harness configuration,
+    // routine, workflow-run and plan-step owners and skill assignments. Then
+    // the tables other crates own, each that crate's part: the note author,
+    // a release's requester and approver (writer-passed, like an approval's
+    // pairs), and the organization's memory consolidator. After the
+    // credentials part, in this order.
+    parts.push(ua_store::principal_refs::WORK_PART.into());
+    parts.push(ua_memory::IDENTITY_PART.into());
+    parts.push(ua_deliverables::IDENTITY_PART.into());
+    parts.push(ua_store::principal_refs::ORGS_PART.into());
+    // Reference ids of the messaging family (slice I5c): a message's
+    // recipient (label-resolved: the caller chose it) and, as writer-passed
+    // `(kind, id)` pairs, everyone who acts: senders, relay requesters,
+    // notification and Zulip agents, cursor owners and vault ingest marks.
+    // `zulip_fetch_cursors` and `vault_ingest_ledger` gain `org_id` here.
+    parts.push(ua_store::principal_refs::MESSAGING_PART.into());
+    // Reference ids of the organization registry (slice I5d): the principal
+    // a role grant, seat or service identity names and the actor who added
+    // a role grant, each a writer-passed `(kind, id)` pair (an authority
+    // input a person can hold). After the messaging part.
+    parts.push(ua_store::principal_refs::REGISTRY_PART.into());
+    // The identity backfill and principal-birth propagation (slice I6):
+    // mints every missing principal id, opens each principal's name
+    // interval, fills every label-resolved reference id in the row's own
+    // organization (writer-passed pairs never), counts what it cannot
+    // resolve, and adds the propagation triggers scoped by the per-table
+    // watermark it records. Standalone (it commits its own transaction),
+    // after every reference part.
+    parts.push(ua_store::principal_backfill::BACKFILL_PART.into());
+    // The `INSERT OR REPLACE` guard on every tenant table (`organization.v1`):
+    // a replace resolves a key conflict by deleting and re-inserting, so the
+    // generated `_org_immutable` trigger never runs and the row can move to
+    // another organization. Installed here, after every tenant part released
+    // before it, because it discovers the tenant tables from the triggers those
+    // parts create; their checksums cover the table list, so they cannot be
+    // edited. `tenant_sql` installs the guard on tables converted from now on,
+    // and a part that writes `_org_immutable` by hand must write the guard too.
+    parts.push(ua_store::org::NO_MOVE_PART.into());
+    // The `UPDATE OR REPLACE` guard on every tenant table: an update that takes
+    // another organization's key (primary key, rowid or a UNIQUE index value)
+    // deletes that row by conflict resolution, which neither `_org_immutable`
+    // nor the insert guard sees. A new part because `tenant_no_move` is
+    // released; it finds the tenant tables the same way and runs last.
+    // `tenant_sql` installs this guard on tables converted from now on too.
+    parts.push(ua_store::org::NO_MOVE_UPDATE_PART.into());
     parts
 }
 
@@ -85,6 +342,22 @@ pub fn schema_parts() -> Vec<Part> {
 /// ([`known_schema_part_names`]).
 pub fn optional_schema_parts() -> Vec<Part> {
     vec![ua_store::schema::IMPORT_SCHEMA.into()]
+}
+
+/// The labels the configuration grants an authority to (the human
+/// identities and the lifecycle operators), read through `ua_org::authz`,
+/// the one path to identity configuration (`crates/ua-core/tests/authz_guard.rs`).
+/// For hub-host operations that report on a store without opening a hub
+/// (`ua org identity-preflight`), which ua-cli cannot reach `ua_org` for.
+pub fn configured_authority_labels(cfg: &ua_core::Config) -> Vec<String> {
+    ua_org::authz::authority_labels(cfg).map(str::to_string).collect()
+}
+
+/// The labels the configuration names as people (`ua_org::authz::person_labels`):
+/// a subset of [`configured_authority_labels`] without the lifecycle operators
+/// that are not people. For the same hub-host operations.
+pub fn configured_person_labels(cfg: &ua_core::Config) -> Vec<String> {
+    ua_org::authz::person_labels(cfg).map(str::to_string).collect()
 }
 
 /// Every part name this build knows: [`schema_parts`] and

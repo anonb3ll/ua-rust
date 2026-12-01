@@ -432,14 +432,15 @@ async fn webhook_signatures_are_checked_and_replays_refused() {
     assert!(matches!(send(Some(good.clone()), "bad id!").await, Err(WebhookError::BadRequest(_))));
     assert_eq!(h.events("agent.github.webhook.received").await.len(), 1);
 
-    // Without a secret, everything is refused.
+    // Without a secret, everything is refused, with the same answer as a
+    // bad signature.
     let h2 = H::with(|c| c.github_webhook_secret_value = None).await;
     let r = receive(
         &h2.hub,
         WebhookDelivery { event: "ping", delivery_id: "d-2", signature: Some(&good), body: &body },
     )
     .await;
-    assert_eq!(r.unwrap_err(), WebhookError::NotConfigured);
+    assert_eq!(r.unwrap_err(), WebhookError::BadSignature);
 }
 
 #[tokio::test]
@@ -642,6 +643,11 @@ async fn review_ready_notifies_once_when_every_expected_check_is_verified() {
         format!("Task #{t} is ready for review (head {}; verified checks: ci, lint)", &FULL[..12])
     );
     assert!(!text.contains("wire funds"), "the agent-written title never reaches the channel: {text}");
+    // The hub-originated notice is in its task's organization (the default,
+    // until tasks carry `org_id`), not in whichever caller recorded the check.
+    let org: String =
+        h.hub.db().read(|c| Ok(c.query_row("SELECT org_id FROM notify_outbox", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(org, ua_core::DEFAULT_ORG);
     // Verifying again at the same head does not notify twice.
     h.act_ok(&builder(), "task_check_verify", json!({ "task_id": t, "name": "ci", "head_sha": FULL })).await;
     assert_eq!(outbox(&h.hub).len(), 1);
@@ -1574,7 +1580,11 @@ async fn deliveries_seen_before_the_upgrade_are_still_replays_after_it() {
         .read(|c| Ok(c.query_row("SELECT count(*) FROM inbound_deliveries", [], |r| r.get(0))?))
         .unwrap();
     assert_eq!(rows, 2);
-    // Replays of what the old hub saw are refused, by id and by body.
+    // Replays of what the old hub saw are refused, by id and by body. A hub
+    // opened with `Hub::open` does not serve, so it has not checked the
+    // webhook secrets for sharing and refuses every route until it does.
+    assert!(hub.shared_webhook_routes().is_none(), "only a serving hub checks at open");
+    hub.rescan_shared_webhook_secrets().await;
     let body = serde_json::to_vec(&ping).unwrap();
     let sig = signature_for(SECRET.as_bytes(), &body);
     for id in ["old-1", "new-id"] {

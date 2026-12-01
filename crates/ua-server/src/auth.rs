@@ -18,18 +18,20 @@
 //! must carry the session's CSRF token in `X-CSRF-Token`.
 //!
 //! Comparison is constant time. A 401 carries the RFC 9728 challenge
-//! (`resource_metadata`) when OAuth is on. With `enforce_auth` off, requests
-//! without a credential run as the local anonymous identity with the full
-//! tool surface, like stdio.
+//! (`resource_metadata`) when OAuth is on. With `enforce_auth` off — a
+//! single-organization mode only, refused whenever `orgs` holds any
+//! organization other than `default` (active or suspended) — requests without
+//! a credential run as the local anonymous identity with the full tool
+//! surface, like stdio.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use secrecy::ExposeSecret;
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use ua_core::{ActorKind, Profile};
 use ua_tools::families::node_queue::credentials;
@@ -47,6 +49,18 @@ pub struct AuthIdentity {
     pub verified: bool,
     /// Set for a node session credential: the request runs under this grant.
     pub grant: Option<Arc<SessionGrant>>,
+    /// The organization the credential resolves to: a managed token's
+    /// (`agent_tokens.org_id`, its agent's), a session credential's
+    /// (`session_credentials.org_id`), else the default organization (static
+    /// tokens, OAuth grants, Control Center sessions and anonymous callers).
+    pub org_id: String,
+}
+
+impl AuthIdentity {
+    /// An identity in the default organization.
+    pub fn in_default(label: impl Into<String>, kind: ActorKind, verified: bool) -> Self {
+        Self { label: label.into(), kind, verified, grant: None, org_id: ua_core::DEFAULT_ORG.to_string() }
+    }
 }
 
 /// Label used for unauthenticated local callers.
@@ -56,9 +70,14 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ").map(str::trim)
 }
 
-/// Resolve a presented static or managed token to an identity label.
-/// Blocking: it reads `agent_tokens`.
-pub fn lookup_token(state: &AppState, token: &str) -> Option<String> {
+/// Resolve a presented static or managed token to an identity label and
+/// its organization. Blocking: it reads `agent_tokens` and `agents`.
+///
+/// A static token is hub configuration and always resolves to the default
+/// organization; it is refused while another organization's agent holds
+/// its label. A managed token resolves to its own organization, which must
+/// be its agent's ([`ua_tools::families::tokens::resolve_managed_token`]).
+pub fn lookup_token(state: &AppState, token: &str) -> Option<(String, String)> {
     let presented = token.as_bytes();
     let mut found = None;
     // Check every static entry so timing does not depend on the match position.
@@ -67,29 +86,39 @@ pub fn lookup_token(state: &AppState, token: &str) -> Option<String> {
             found = Some(label);
         }
     }
-    if found.is_some() {
-        return found;
+    let reserved = ua_tools::families::agents::Reserved::of(state.hub.cfg());
+    if let Some(label) = found {
+        let elsewhere = state
+            .hub
+            .db()
+            .read(|c| ua_tools::families::tokens::held_outside_default(c, &reserved, &label))
+            .unwrap_or(true);
+        return (!elsewhere).then(|| (label, ua_core::DEFAULT_ORG.to_string()));
     }
-    let hash = hex::encode(Sha256::digest(presented));
     state
         .hub
         .db()
-        .read(|c| {
-            use rusqlite::OptionalExtension;
-            Ok(c.query_row(
-                "SELECT agent_label FROM agent_tokens WHERE token_hash = ?1 AND status = 'active' \
-                 AND (expires_at IS NULL OR expires_at > ?2)",
-                rusqlite::params![hash, ua_core::time::now()],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?)
-        })
+        .read(|c| ua_tools::families::tokens::resolve_managed_token(c, &reserved, token))
         .ok()
         .flatten()
 }
 
 fn path_is(path: &str, prefix: &str) -> bool {
     path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether a row of another organization holds `label`, for a credential
+/// that always resolves to the default organization (a Control Center
+/// session, a Slack human). Fails closed: an unreadable state refuses.
+pub async fn held_outside_default(state: &AppState, label: &str) -> bool {
+    let label = label.to_string();
+    let reserved = ua_tools::families::agents::Reserved::of(state.hub.cfg());
+    state
+        .hub
+        .db()
+        .read_async(move |c| ua_tools::families::tokens::held_outside_default(c, &reserved, &label))
+        .await
+        .unwrap_or(true)
 }
 
 /// Whether `label` is a retired agent identity. Fails closed: an unreadable
@@ -115,12 +144,17 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
         return None;
     }
     let cfg = state.hub.cfg();
-    if let Some(label) = lookup_token(state, token) {
-        let kind = if cfg.is_human(&label) { ActorKind::Human } else { ActorKind::Agent };
+    if let Some((label, org_id)) = lookup_token(state, token) {
+        // Human identities are hub configuration, the default organization's.
+        let kind = if org_id == ua_core::DEFAULT_ORG && cfg.is_human(&label) {
+            ActorKind::Human
+        } else {
+            ActorKind::Agent
+        };
         if kind == ActorKind::Agent && retired(state, &label) {
             return None;
         }
-        return Some(AuthIdentity { label, kind, verified: true, grant: None });
+        return Some(AuthIdentity { label, kind, verified: true, grant: None, org_id });
     }
     if !cfg.oauth_enabled || !token.starts_with(oauth::ACCESS_PREFIX) {
         return None;
@@ -132,12 +166,21 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
     let audience_ok = hub_wide || (access.resource == oauth::mcp_resource(cfg) && path_is(path, "/mcp"));
     // OAuth grants never act as a human, even if the configuration changed,
     // and never fall back to the `developer` default: an identity whose
-    // explicit profile was removed from configuration is refused.
+    // explicit profile was removed from configuration is refused. A grant
+    // carries no organization yet, so it resolves to the default one and is
+    // refused for a subject another organization's agent holds.
+    let reserved = ua_tools::families::agents::Reserved::of(cfg);
+    let elsewhere = state
+        .hub
+        .db()
+        .read(|c| ua_tools::families::tokens::held_outside_default(c, &reserved, &access.subject))
+        .unwrap_or(true);
     (audience_ok
         && !cfg.is_human(&access.subject)
         && cfg.explicit_profile(&access.subject).is_some()
+        && !elsewhere
         && !retired(state, &access.subject))
-    .then_some(AuthIdentity { label: access.subject, kind: ActorKind::Agent, verified: true, grant: None })
+    .then(|| AuthIdentity::in_default(access.subject, ActorKind::Agent, true))
 }
 
 /// The paths a session credential is accepted on: each runs its registry
@@ -168,6 +211,7 @@ async fn resolve_session_credential(
             kind: ActorKind::Agent,
             verified: true,
             grant: Some(Arc::new(v.grant)),
+            org_id: v.org,
         }),
         Ok(Err(refused)) => Err(Box::new(unauthorized(
             state,
@@ -186,10 +230,117 @@ fn is_public_path(path: &str) -> bool {
         || path_is(path, "/oauth")
         || path_is(path, "/login")
         || path == "/logout"
-        // GitHub signs its deliveries instead (see `github_api`).
-        || path == crate::github_api::WEBHOOK_PATH
+        // GitHub signs its deliveries instead (see `github_api`): the default
+        // organization's route and each organization's one segment below it.
+        || crate::github_api::is_webhook_path(path)
         // Slack signs its requests too (see `slack_api`); 404 unless mounted.
         || crate::slack_api::is_slack_path(path)
+}
+
+/// Enforce the single-organization rule for unauthenticated mode (`enforce_auth = false`).
+///
+/// When `enforce_auth` is `false`, `orgs` must hold no organization other than
+/// `default` (active or suspended). Counts are read directly from the store,
+/// never from a caller, and any unreadable or missing `orgs` table fails
+/// closed.
+pub fn check_auth_policy(hub: &ua_tools::Hub) -> ua_core::UaResult<()> {
+    if hub.cfg().enforce_auth {
+        return Ok(());
+    }
+    let counts = hub.db().read(ua_store::org::org_counts)?.ok_or_else(|| {
+        ua_core::UaError::denied(
+            "auth_required_multi_org",
+            "refusing to run with enforce_auth = false: orgs table is missing",
+        )
+    })?;
+    if counts.has_non_default() {
+        return Err(ua_core::UaError::denied(
+            "auth_required_multi_org",
+            format!(
+                "refusing to run with enforce_auth = false while the store holds {} organizations \
+                 ({} non-default, active or suspended): unauthenticated mode is single-organization \
+                 only; set enforce_auth = true (UA_ENFORCE_AUTH=true)",
+                counts.total, counts.non_default
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// TTL for caching a passing (`Ok(())`) single-organization auth-policy check
+/// on live unauthenticated event streams. Keeps per-event delivery from taking
+/// a pooled reader on every broadcast while bounding any stale window to ~1 s
+/// (HTTP requests and `StreamAuth::recheck` still bypass the cache, and any
+/// failure invalidates it immediately).
+pub const AUTH_POLICY_CACHE_TTL: Duration = Duration::from_secs(1);
+
+/// Short-TTL cache for the single-organization auth-policy check on live
+/// unauthenticated event streams. Only `Ok(())` is cached; failures are never
+/// cached and immediately clear any cached entry.
+pub struct AuthPolicyCache {
+    ttl: Duration,
+    last_ok: Mutex<Option<Instant>>,
+}
+
+impl AuthPolicyCache {
+    pub fn new() -> Self {
+        Self::with_ttl(AUTH_POLICY_CACHE_TTL)
+    }
+
+    pub fn with_ttl(ttl: Duration) -> Self {
+        Self { ttl, last_ok: Mutex::new(None) }
+    }
+
+    /// True when a passing check completed within `ttl`.
+    pub fn is_fresh(&self) -> bool {
+        let guard = self.last_ok.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_some_and(|at| at.elapsed() < self.ttl)
+    }
+
+    /// Record a passing single-organization check.
+    pub fn record_ok(&self) {
+        *self.last_ok.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    }
+
+    /// Clear any cached passing check immediately (called on any failure).
+    pub fn invalidate(&self) {
+        *self.last_ok.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl Default for AuthPolicyCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Fixed response message for refused unauthenticated requests so internal
+/// store errors or organization metadata never leak to anonymous callers.
+const UNAUTH_REFUSED_MSG: &str =
+    "authentication required: unauthenticated mode is single-organization only; set enforce_auth = true";
+
+/// Request-time fail-closed check for unauthenticated non-public HTTP requests
+/// when `enforce_auth` is `false`. Re-reads `orgs` from the store (uncached)
+/// so creating a second organization while the hub is running closes anonymous
+/// HTTP access immediately with zero window.
+async fn check_unauthenticated_allowed(state: &AppState) -> Result<(), &'static str> {
+    let hub = state.hub.clone();
+    match tokio::task::spawn_blocking(move || check_auth_policy(&hub)).await {
+        Ok(Ok(())) => {
+            state.auth_policy.record_ok();
+            Ok(())
+        }
+        Ok(Err(e)) => {
+            state.auth_policy.invalidate();
+            tracing::warn!(error = %e, "refusing unauthenticated request");
+            Err(UNAUTH_REFUSED_MSG)
+        }
+        Err(e) => {
+            state.auth_policy.invalidate();
+            tracing::warn!(error = %e, "refusing unauthenticated request: auth policy check task failed");
+            Err(UNAUTH_REFUSED_MSG)
+        }
+    }
 }
 
 pub async fn authenticate(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
@@ -219,12 +370,17 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
                 return (StatusCode::FORBIDDEN, axum::Json(body)).into_response();
             }
         }
-        let id = AuthIdentity {
-            label: session.label.clone(),
-            kind: ActorKind::Human,
-            verified: true,
-            grant: None,
-        };
+        // A Control Center session is a configured human, the default
+        // organization's: refused, like a static token, while a row of
+        // another organization holds its label. Defence in depth: it cannot
+        // fire today, because a human identity is a configuration-reserved
+        // label (`agents::Reserved`), which `held_outside_default` always
+        // answers as the default organization's. It stays so a later change
+        // to the reservation cannot quietly let such a session in.
+        if held_outside_default(&state, &session.label).await {
+            return unauthorized(&state, Some("invalid_token"), "session refused");
+        }
+        let id = AuthIdentity::in_default(session.label.clone(), ActorKind::Human, true);
         req.extensions_mut().insert(session);
         id
     } else if state.hub.cfg().enforce_auth && !public {
@@ -234,6 +390,11 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
             return Redirect::to(&format!("/login?{q}")).into_response();
         }
         return unauthorized(&state, None, "bearer token required");
+    } else if !public {
+        match check_unauthenticated_allowed(&state).await {
+            Ok(()) => anonymous(),
+            Err(msg) => return unauthorized(&state, None, msg),
+        }
     } else {
         anonymous()
     };
@@ -242,7 +403,7 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
 }
 
 fn anonymous() -> AuthIdentity {
-    AuthIdentity { label: LOCAL_LABEL.into(), kind: ActorKind::Anonymous, verified: false, grant: None }
+    AuthIdentity::in_default(LOCAL_LABEL, ActorKind::Anonymous, false)
 }
 
 fn unauthorized(state: &AppState, error: Option<&str>, msg: &str) -> Response {
@@ -251,7 +412,9 @@ fn unauthorized(state: &AppState, error: Option<&str>, msg: &str) -> Response {
     (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, challenge)], axum::Json(body)).into_response()
 }
 
-/// Build the governed caller for one request.
+/// Build the governed caller for one request, in the organization the
+/// credential resolved to ([`AuthIdentity::org_id`]): the resolver is the one
+/// source of a caller's organization besides the hub's own jobs.
 pub fn caller_for(
     state: &AppState,
     id: &AuthIdentity,
@@ -268,10 +431,11 @@ pub fn caller_for(
             enforce_profile: true,
             session_key: None,
             transport,
-            org_id: ua_core::DEFAULT_ORG.into(),
+            org_id: id.org_id.clone(),
         };
     }
-    let profile = ua_tools::sessions::resolve_profile(&state.hub, &id.label, session_key.as_deref());
+    let profile =
+        ua_tools::sessions::resolve_profile(&state.hub, &id.org_id, &id.label, session_key.as_deref());
     ua_core::Caller {
         label: id.label.clone(),
         kind: id.kind,
@@ -281,7 +445,7 @@ pub fn caller_for(
         enforce_profile: id.verified,
         session_key,
         transport,
-        org_id: ua_core::DEFAULT_ORG.into(),
+        org_id: id.org_id.clone(),
     }
 }
 

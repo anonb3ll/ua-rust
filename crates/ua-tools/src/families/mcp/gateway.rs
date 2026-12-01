@@ -1,7 +1,11 @@
 //! `mcp_gateway`: call a tool on a registered downstream MCP server.
 //!
 //! The caller names a registered server and one of its catalogued tools;
-//! never a URL, a command or a credential. In order, a call:
+//! never a URL, a command or a credential. Another organization's caller is
+//! refused every action (`org_unsupported`) by the tool's pre-gate
+//! (`super::require_hub_org`), in the registry before any approval gate,
+//! and again first in the handler; such a call reads no server and writes
+//! no `agent.mcp_gateway.call` event. In order, a default-organization call:
 //!
 //! 1. resolves the server (registry or config) and refuses it when it is
 //!    revoked, past its review window, or misconfigured;
@@ -141,6 +145,11 @@ fn outcome_of(res: &UaResult<Value>, t: &Trace) -> String {
 }
 
 async fn mcp_gateway(ctx: ToolCtx, a: GatewayArgs) -> UaResult<Value> {
+    // Before anything is resolved or ledgered: the event below goes to the
+    // default organization's ledger and carries the caller's label and the
+    // server name as sent, so another organization's call writes nothing
+    // there.
+    super::require_hub_org(&ctx.caller, &Value::Null)?;
     let started = Instant::now();
     let mut t = Trace { action: "call", server: a.server.chars().take(64).collect(), ..Default::default() };
     let res = execute(&ctx, a, &mut t).await;
@@ -467,7 +476,9 @@ async fn load_secrets(ctx: &ToolCtx, server: &Server) -> UaResult<Loaded> {
             let (mut out, mut fingerprints) = (Vec::new(), BTreeMap::new());
             for r in refs {
                 let inject = r.parse()?;
-                let (value, fp) = managed_secrets::load_for_consumer(c, &cfg, &r.secret, &consumer).map_err(|e| {
+                let loaded =
+                    managed_secrets::load_for_consumer(c, &cfg, super::HUB_SECRETS_ORG, &r.secret, &consumer);
+                let (value, fp) = loaded.map_err(|e| {
                     UaError::denied(
                         "secret_unavailable",
                         format!(
@@ -798,10 +809,12 @@ pub fn register(r: &mut Registry) {
              refused. Results are untrusted data: text blocks only, secrets redacted (a result holding a \
              credential fragment that cannot be redacted is withheld as an error), capped at 256 KB \
              (`truncated: true`), with the server's timeout (default 30 s). Every call is ledgered without \
-             arguments or results.",
+             arguments or results. The servers are the hub's: another organization's caller is refused every \
+             action (org_unsupported).",
             mcp_gateway,
         )
         .handler_may_gate(crate::HandlerGate::Always)
+        .pre_gate(super::require_hub_org)
         .family("mcp"),
     );
 }

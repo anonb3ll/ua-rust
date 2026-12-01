@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use ua_core::{Config, UaError, UaResult};
 use ua_store::Db;
 
-use super::embed::{self, BruteForceIndex, VectorIndex, embedder_for};
+use super::embed::{self, BruteForceIndex, VectorIndex, embedder_for_org};
 use super::note::{self, Eligibility, NOTE_COLS, Note, json_list, json_text, mark_untrusted};
 use super::rank;
 use crate::blocking;
@@ -79,7 +79,7 @@ fn lexical_leg(
         "SELECT m.id, bm25(memory_fts, {w_title}, {w_content}, {w_tags}) AS score, \
          snippet(memory_fts, 1, '[', ']', ' … ', 20) \
          FROM memory_fts JOIN memory m ON m.seq = memory_fts.rowid \
-         WHERE memory_fts MATCH ? AND {} ORDER BY score, m.id LIMIT ?",
+         WHERE memory_fts MATCH ? AND {} ORDER BY score, m.seq LIMIT ?",
         filter.sql
     );
     let run = |query: &str, and_mode: bool| -> UaResult<Vec<(String, LexHit)>> {
@@ -150,11 +150,11 @@ fn gather(
         Some(v) => {
             let outside: Vec<String> =
                 ids.iter().filter(|id| !semantic.iter().any(|(s, _)| s == *id)).cloned().collect();
-            index.similarities(conn, model, v, &outside)?
+            index.similarities(conn, &elig.org, model, v, &outside)?
         }
         None => HashMap::new(),
     };
-    let contradictions = note::open_contradictions(conn, elig.as_of.as_deref())?;
+    let contradictions = note::open_contradictions(conn, &elig.org, elig.as_of.as_deref(), &elig.now)?;
     Ok(Gathered { lexical, semantic, sims, notes, contradictions })
 }
 
@@ -174,6 +174,22 @@ fn round9(x: f64) -> f64 {
     (x * 1e9).round() / 1e9
 }
 
+/// Separators that make a token an identifier when they sit inside it.
+const IDENTIFIER_SEPARATORS: [char; 5] = ['-', '_', '.', '/', ':'];
+
+/// Whether a query token looks like an identifier (`quartz-falcon-17`,
+/// `v2`, `src/main.rs`, `ns:key`) rather than a plain word: it contains an
+/// ASCII digit anywhere, or one of `-` `_` `.` `/` `:` at a position other
+/// than its first or last character. Leading or trailing punctuation alone
+/// (`-car`, `car.`) does not count, and non-ASCII digits do not count.
+fn is_identifier_token(token: &str) -> bool {
+    if token.bytes().any(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    let chars: Vec<char> = token.chars().collect();
+    chars.len() > 2 && chars[1..chars.len() - 1].iter().any(|c| IDENTIFIER_SEPARATORS.contains(c))
+}
+
 struct Candidate {
     note: Note,
     item: Value,
@@ -183,9 +199,16 @@ struct Candidate {
     semantic_hit: bool,
 }
 
-/// Hybrid search: returns `{results, retrieval}` (and `as_of` when given).
-/// Hits get their access and recall counters bumped, best effort.
-pub async fn search(db: &Db, cfg: &Config, a: SearchRequest) -> UaResult<Value> {
+/// Hybrid search over organization `org`'s notes: returns `{results,
+/// retrieval}` (and `as_of` when given). Hits get their access and recall
+/// counters bumped, best effort.
+///
+/// Both legs filter on `org` inside their query, so another organization's
+/// notes never take a candidate slot, a rank or a result. The lexical score
+/// is FTS5's bm25 over the one hub-wide `memory_fts` index, whose corpus
+/// statistics count every organization's notes (`docs/organization.md`,
+/// accepted leak candidates).
+pub async fn search(db: &Db, cfg: &Config, org: &str, a: SearchRequest) -> UaResult<Value> {
     let cleaned = a.query.replace('"', " ");
     let tokens: Vec<String> = cleaned.split_whitespace().map(str::to_string).collect();
     if tokens.is_empty() {
@@ -193,8 +216,9 @@ pub async fn search(db: &Db, cfg: &Config, a: SearchRequest) -> UaResult<Value> 
     }
     let as_of = a.as_of.as_deref().map(|v| note::parse_instant(v, "as_of", false)).transpose()?;
     let limit = a.limit.unwrap_or(10).clamp(1, 50) as usize;
-    let now = ua_core::time::now();
+    let now = cfg.clock.now();
     let elig = Eligibility {
+        org: org.to_string(),
         tags: a
             .tags
             .unwrap_or_default()
@@ -209,9 +233,9 @@ pub async fn search(db: &Db, cfg: &Config, a: SearchRequest) -> UaResult<Value> 
         now: now.clone(),
     };
 
-    // Semantic leg: embed the query when an embedder is available.
-    let embedder = embedder_for(cfg);
-    let model = embedder.model().to_string();
+    // Semantic leg: embed the query when an embedder is available for this org.
+    let embedder = embedder_for_org(db, cfg, org).await;
+    let model = embedder.identity();
     let (qvec, semantic_failure) = if embedder.available() {
         let (e, text) = (embedder.clone(), a.query.clone());
         match blocking(move || Ok(embed::embed_one(&*e, text))).await? {
@@ -231,16 +255,34 @@ pub async fn search(db: &Db, cfg: &Config, a: SearchRequest) -> UaResult<Value> 
         db.read_async(move |c| gather(c, &tokens, &elig, qvec.as_deref(), &model)).await?
     };
 
+    // Lever B: exact/phrase guard for single-token identifier queries.
+    // A one-token query shaped like an identifier (`is_identifier_token`: an
+    // ASCII digit, or an internal `-` `_` `.` `/` `:`) is an exact lookup, not
+    // a paraphrase. When FTS5's phrase (AND) pass matched it, a candidate the
+    // lexical leg rejected is a semantic-only near-miss — the fixture's
+    // `exact-noise` (`quartz-falcon-71` for `quartz-falcon-17`) — and is
+    // dropped so it cannot take a top-5 slot. A plain word (`car`) is not
+    // gated: one note that uses it in passing must not cost the query its
+    // semantic neighbours, so it keeps normal hybrid ranking. When the
+    // lexical leg found nothing, the semantic leg stays the only source of
+    // hits either way, so a single-word paraphrase (`sedan` -> `automobile`)
+    // still works.
+    let exact_guard =
+        tokens.len() == 1 && is_identifier_token(&tokens[0]) && g.lexical.iter().any(|(_, hit)| hit.and_mode);
+
     let lex: HashMap<&str, &LexHit> = g.lexical.iter().map(|(id, h)| (id.as_str(), h)).collect();
     let sem: HashMap<&str, f32> = g.semantic.iter().map(|(id, s)| (id.as_str(), *s)).collect();
     let at = as_of.clone().unwrap_or_else(|| now.clone());
-    let at_ms = note::ts_ms(&at).unwrap_or_else(ua_core::time::now_ms);
+    let at_ms = note::ts_ms(&at).unwrap_or_else(|| cfg.clock.now_ms());
 
     let mut cands: Vec<Candidate> = Vec::new();
     for n in g.notes {
         let lexical_hit = lex.contains_key(n.id.as_str());
         let semantic_hit = sem.contains_key(n.id.as_str());
         if !lexical_hit && !semantic_hit {
+            continue;
+        }
+        if exact_guard && !lexical_hit {
             continue;
         }
         let fts = lex.get(n.id.as_str());
@@ -330,30 +372,43 @@ pub async fn search(db: &Db, cfg: &Config, a: SearchRequest) -> UaResult<Value> 
         expl["rrf"] = json!((rrf * 1e6).round() / 1e6);
         expl["why"] = json!(rank::why(&parts, c.lexical_hit, c.semantic_hit, &prior_inputs));
     }
+    // Lever A: on an exact RRF tie, prefer the candidate the lexical leg ranked
+    // higher. `exact-title` (`signing key`) ties `exact-key` (lex #1, sem #2)
+    // with `exact-near` (lex #2, sem #1); the title tie-break used to invert
+    // them alphabetically. Lexical rank is the retrieval evidence that the
+    // query's terms actually occur in the note, so it decides the tie before
+    // title or insertion order.
     cands.sort_by(|a, b| {
         let (sa, sb) = (
             a.item["combined_score"].as_f64().unwrap_or(0.0),
             b.item["combined_score"].as_f64().unwrap_or(0.0),
         );
+        let (la, lb) = (
+            lexical_rank.get(a.note.id.as_str()).copied().unwrap_or(usize::MAX),
+            lexical_rank.get(b.note.id.as_str()).copied().unwrap_or(usize::MAX),
+        );
         sb.partial_cmp(&sa)
             .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| la.cmp(&lb))
             .then_with(|| a.note.title.as_deref().unwrap_or("").cmp(b.note.title.as_deref().unwrap_or("")))
-            .then_with(|| a.note.id.cmp(&b.note.id))
+            // Insertion order, not the random note id, so a tie (two notes
+            // with the same score and title) orders the same on every run.
+            .then_with(|| a.note.seq.cmp(&b.note.seq))
     });
     cands.truncate(limit);
 
     // Side write: access and recall counters. Best effort; never fails the search.
     let hit_ids: Vec<String> = cands.iter().map(|c| c.note.id.clone()).collect();
-    let ts = ua_core::time::now();
+    let ts = cfg.clock.now();
     if !hit_ids.is_empty() {
-        let (ids, ts2) = (json_text(&hit_ids), ts.clone());
+        let (ids, ts2, org) = (json_text(&hit_ids), ts.clone(), org.to_string());
         let res = db
             .write_async(move |tx| {
                 tx.execute(
                     "UPDATE memory SET access_count = access_count + 1, last_accessed = ?1, \
                      recalled_count = recalled_count + 1, last_recalled_at = ?1 \
-                     WHERE id IN (SELECT value FROM json_each(?2))",
-                    params![ts2, ids],
+                     WHERE org_id = ?3 AND id IN (SELECT value FROM json_each(?2))",
+                    params![ts2, ids, org],
                 )?;
                 Ok(())
             })
@@ -381,6 +436,7 @@ pub async fn search(db: &Db, cfg: &Config, a: SearchRequest) -> UaResult<Value> 
         "retrieval": {
             "version": 1,
             "mode": if has_semantic { "hybrid" } else { "lexical_fallback" },
+            "exact_guard": exact_guard,
             "lexical": { "status": "queried", "matched_count": g.lexical.len() },
             "semantic": {
                 "status": if has_semantic { "available" } else { "unavailable" },
@@ -431,8 +487,9 @@ pub struct ListRequest {
     pub tags: Option<Vec<String>>,
 }
 
-/// Live notes newest first: returns `{items}`.
-pub async fn list(db: &Db, a: ListRequest) -> UaResult<Value> {
+/// Organization `org`'s live notes newest first: returns `{items}`.
+/// `cfg.clock` decides expiry.
+pub async fn list(db: &Db, cfg: &Config, org: &str, a: ListRequest) -> UaResult<Value> {
     let limit = a.limit.unwrap_or(50).clamp(1, 200);
     let mut wanted: Vec<String> = a.tags.unwrap_or_default();
     if let Some(t) = a.tag {
@@ -441,10 +498,11 @@ pub async fn list(db: &Db, a: ListRequest) -> UaResult<Value> {
     wanted.sort();
     wanted.dedup();
     let elig = Eligibility {
+        org: org.to_string(),
         tags: wanted,
         author: a.author,
         include_expired: a.include_expired,
-        now: ua_core::time::now(),
+        now: cfg.clock.now(),
         ..Default::default()
     };
     db.read_async(move |c| {
@@ -483,12 +541,12 @@ pub struct GetRequest {
 
 const MAX_VERSIONS_SHOWN: usize = 20;
 
-fn versions(conn: &Connection, id: &str, as_of: Option<&str>) -> UaResult<(Vec<Value>, usize)> {
+fn versions(conn: &Connection, org: &str, id: &str, as_of: Option<&str>) -> UaResult<(Vec<Value>, usize)> {
     let mut stmt = conn.prepare(
         "SELECT version, content, tags, updated_at, actor, recorded_at FROM memory_versions \
-         WHERE note_id = ?1 ORDER BY version DESC",
+         WHERE note_id = ?1 AND org_id = ?2 ORDER BY version DESC",
     )?;
-    let rows = stmt.query_map([id], |r| {
+    let rows = stmt.query_map(params![id, org], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, String>(1)?,
@@ -520,8 +578,15 @@ fn versions(conn: &Connection, id: &str, as_of: Option<&str>) -> UaResult<(Vec<V
     Ok((out, total))
 }
 
-fn compose(conn: &Connection, id: &str, as_of: Option<&str>, include_versions: bool) -> UaResult<Value> {
-    let n = note::require(conn, id)?;
+fn compose(
+    conn: &Connection,
+    org: &str,
+    id: &str,
+    as_of: Option<&str>,
+    include_versions: bool,
+    now: &str,
+) -> UaResult<Value> {
+    let n = note::require(conn, org, id)?;
     if let Some(at) = as_of
         && !n.valid_at(at)
     {
@@ -546,42 +611,42 @@ fn compose(conn: &Connection, id: &str, as_of: Option<&str>, include_versions: b
     if n.is_deleted() {
         res["deleted"] = json!(true);
     }
-    let replaced: Vec<String> = {
-        let mut stmt =
-            conn.prepare("SELECT id FROM memory WHERE superseded_by = ?1 ORDER BY created_at, id")?;
-        stmt.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?
-    };
+    let replaced = note::superseded_notes(conn, org, id)?;
     if !replaced.is_empty() {
         res["supersedes"] = json!(replaced);
     }
-    res["links"] = note::note_links(conn, &n)?;
-    let open = note::open_contradictions(conn, as_of)?.get(id).copied().unwrap_or(0);
+    res["links"] = note::note_links(conn, org, &n)?;
+    let open = note::open_contradictions(conn, org, as_of, now)?.get(id).copied().unwrap_or(0);
     res["confidence_posterior"] = n.confidence_block(open);
     if include_versions {
-        let (v, total) = versions(conn, id, as_of)?;
+        let (v, total) = versions(conn, org, id, as_of)?;
         res["versions"] = json!(v);
         res["versions_total"] = json!(total);
     }
     Ok(res)
 }
 
-/// One note with its content, revision, links and confidence posterior,
-/// including a superseded or deleted one.
-pub async fn get(db: &Db, a: GetRequest) -> UaResult<Value> {
+/// One note of organization `org` with its content, revision, links and
+/// confidence posterior, including a superseded or deleted one. Another
+/// organization's note answers `not_found`, exactly like a missing one.
+pub async fn get(db: &Db, cfg: &Config, org: &str, a: GetRequest) -> UaResult<Value> {
     let as_of = a.as_of.as_deref().map(|v| note::parse_instant(v, "as_of", false)).transpose()?;
     let (id, include_versions) = (a.id, a.include_versions);
-    let read_id = id.clone();
-    let mut res = db.read_async(move |c| compose(c, &read_id, as_of.as_deref(), include_versions)).await?;
+    let (read_id, read_org, now) = (id.clone(), org.to_string(), cfg.clock.now());
+    let mut res = db
+        .read_async(move |c| compose(c, &read_org, &read_id, as_of.as_deref(), include_versions, &now))
+        .await?;
     if a.count_access {
         // Access telemetry, best effort (see the module docs): it never
         // fails the read.
-        let ts = ua_core::time::now();
-        let ts2 = ts.clone();
+        let ts = cfg.clock.now();
+        let (ts2, org) = (ts.clone(), org.to_string());
         let counted = db
             .write_async(move |tx| {
                 Ok(tx.execute(
-                    "UPDATE memory SET access_count = access_count + 1, last_accessed = ?1 WHERE id = ?2",
-                    params![ts2, id],
+                    "UPDATE memory SET access_count = access_count + 1, last_accessed = ?1 \
+                     WHERE id = ?2 AND org_id = ?3",
+                    params![ts2, id, org],
                 )?)
             })
             .await;
@@ -596,4 +661,58 @@ pub async fn get(db: &Db, a: GetRequest) -> UaResult<Value> {
     }
     mark_untrusted(&mut res);
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_identifier_token;
+
+    #[test]
+    fn identifier_shape_takes_a_digit_or_an_internal_separator() {
+        for t in [
+            "quartz-falcon-17",
+            "quartz-17",
+            "snake_case",
+            "main.rs",
+            "src/lib",
+            "ns:key",
+            "v2",
+            "17",
+            "2023",
+        ] {
+            assert!(is_identifier_token(t), "{t} is identifier-shaped");
+        }
+    }
+
+    #[test]
+    fn plain_words_are_not_identifiers() {
+        for t in ["car", "quartz", "automobile", "Sedan", "x", ""] {
+            assert!(!is_identifier_token(t), "{t} is a plain word");
+        }
+    }
+
+    #[test]
+    fn leading_or_trailing_separators_do_not_count() {
+        for t in ["-car", "car-", "car.", ".car", "_car_", "/car", "car:", "--", "-", "::"] {
+            assert!(!is_identifier_token(t), "{t} has no internal separator");
+        }
+        // A separator next to the edge is still internal when it is not the edge.
+        assert!(is_identifier_token("a-b"));
+        assert!(is_identifier_token("-a-b-"));
+    }
+
+    #[test]
+    fn unicode_is_counted_by_character_not_byte() {
+        // Plain words outside ASCII stay plain.
+        for t in ["café", "naïve", "über", "日本語", "—car—"] {
+            assert!(!is_identifier_token(t), "{t} is a plain word");
+        }
+        // Non-ASCII digits are not ASCII digits.
+        assert!(!is_identifier_token("٣٤"));
+        assert!(!is_identifier_token("１７"));
+        // An internal separator between multi-byte characters still counts.
+        assert!(is_identifier_token("é-ü"));
+        assert!(is_identifier_token("日本:語"));
+        assert!(is_identifier_token("café2"));
+    }
 }

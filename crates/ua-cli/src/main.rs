@@ -95,10 +95,17 @@ enum Cmd {
     Init(ops::init::InitArgs),
     /// Run read-only health, security, permission, database, and ledger checks.
     Doctor(ops::doctor::DoctorArgs),
+    /// Manage evidence signing keys and checkpoint signatures.
+    Evidence(ops::evidence::EvidenceArgs),
+    /// Manage memory subsystem assets (pinned local embedding models).
+    Memory(ops::memory_models::MemoryArgs),
     /// Take a verified, consistent SQLite snapshot of the hub database (safe while serving).
     Backup(ops::backup::BackupArgs),
     /// Verify and atomically restore a hub database snapshot (requires hub to be stopped).
     Restore(ops::backup::RestoreArgs),
+    /// Identity-migration operations on the hub host: preflight, rehearsal
+    /// copy and rehearsal check (docs/identity-migration.md).
+    Org(ops::org::OrgArgs),
 }
 
 #[derive(Subcommand)]
@@ -160,11 +167,22 @@ pub(crate) fn issue_agent_token(
     let token = format!("ua_{}", hex::encode(raw));
     let hash = hex::encode(Sha256::digest(token.as_bytes()));
     let now = ua_core::time::now();
+    let reserved = ua_tools::families::agents::Reserved::of(hub.cfg());
     hub.db().write(|tx| {
+        // The CLI runs on the hub host and issues default-organization
+        // tokens; a label another organization's agent holds is refused.
+        if ua_tools::families::tokens::held_outside_default(tx, &reserved, label)? {
+            return Err(ua_core::UaError::conflict_code(
+                "agent_label_taken",
+                format!("agent label {label:?} is taken; agent labels are one hub-wide namespace"),
+            ));
+        }
+        // A label held nowhere yet is a new name: the §3 charset applies.
+        ua_tools::families::agents::require_new_label_clean(tx, &reserved, label)?;
         tx.execute(
-            "INSERT INTO agent_tokens (agent_label, token_hash, issued_at, issued_by, note) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![label, hash, now, by, note],
+            "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, issued_by, note) \
+             VALUES (?6, ?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![label, hash, now, by, note, ua_core::DEFAULT_ORG],
         )?;
         ua_store::ledger::append(
             tx,
@@ -424,6 +442,24 @@ async fn run(held: &mut Held) -> anyhow::Result<ExitCode> {
         tracing_subscriber::registry().with(log_layer(filter, std::io::stderr)).init();
     }
 
+    let is_evidence_verify = matches!(
+        &cli.cmd,
+        Cmd::Evidence(ops::evidence::EvidenceArgs { cmd: ops::evidence::EvidenceCmd::Verify { .. } })
+    );
+    match run_cmd(cli, held).await {
+        Ok(code) => Ok(code),
+        Err(e) if is_evidence_verify => {
+            // `ua evidence verify` reserves exit 1 for cryptographic or ledger
+            // refusals; config, lock, open (including newer-schema refusal),
+            // and database errors exit 2 ("cannot verify").
+            eprintln!("Error: {e:#}");
+            Ok(ExitCode::from(2))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn run_cmd(cli: Cli, held: &mut Held) -> anyhow::Result<ExitCode> {
     let explicit_config = cli.config.clone();
     // Read before any `.env` file is loaded (`load_config`): the override comes
     // only from the command line or the real process environment.
@@ -432,10 +468,57 @@ async fn run(held: &mut Held) -> anyhow::Result<ExitCode> {
     let allow_newer = || allow_newer_schema(allow_newer_flag, allow_newer_var.clone());
     match cli.cmd {
         Cmd::Init(args) => {
-            ops::init::run(args, explicit_config.as_deref(), allow_newer()?)?;
+            ops::init::run(args, explicit_config.as_deref(), allow_newer()?).await?;
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Doctor(args) => ops::doctor::run(args, explicit_config.as_deref()),
+        // Operations on database files named on the command line: no hub lock
+        // on the configured database, no hub open. rehearsal-create reads the
+        // configuration itself, to refuse the configured database.
+        Cmd::Org(args) => ops::org::run(args, explicit_config.as_deref()),
+        // Offline evidence commands never touch the hub database: no lock, no
+        // open, no migration. A signing key must not require a hub to exist.
+        Cmd::Evidence(ops::evidence::EvidenceArgs {
+            cmd: ops::evidence::EvidenceCmd::KeyGenerate { out },
+        }) => {
+            ops::evidence::run_key_generate(&out)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Evidence(ops::evidence::EvidenceArgs {
+            cmd: ops::evidence::EvidenceCmd::Sign { key_file, checkpoint_file, bundle, prev_checkpoint, out },
+        }) => {
+            ops::evidence::run_sign_cmd(
+                &key_file,
+                checkpoint_file.as_deref(),
+                bundle.as_deref(),
+                prev_checkpoint.as_deref(),
+                out.as_deref(),
+            )?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Evidence(ops::evidence::EvidenceArgs {
+            cmd:
+                ops::evidence::EvidenceCmd::Verify {
+                    checkpoint: None,
+                    bundle: Some(bundle),
+                    anchor_key,
+                    anchor_key_id,
+                    trust_file,
+                    revoked_key_ids,
+                    prev_checkpoints,
+                    hub_bundle,
+                    git_anchor_keys,
+                },
+        }) => ops::evidence::run_verify_bundle(
+            &bundle,
+            anchor_key,
+            anchor_key_id,
+            trust_file.as_deref(),
+            revoked_key_ids,
+            prev_checkpoints,
+            hub_bundle.as_deref(),
+            git_anchor_keys,
+        ),
         cmd => {
             let cfg = load_config(explicit_config.as_deref())?;
 
@@ -451,11 +534,18 @@ async fn run(held: &mut Held) -> anyhow::Result<ExitCode> {
                     println!("{}", serde_json::to_string_pretty(&cfg)?);
                     Ok(ExitCode::SUCCESS)
                 }
+                Cmd::Memory(args) => {
+                    ops::memory_models::run(&cfg, args).await?;
+                    Ok(ExitCode::SUCCESS)
+                }
                 Cmd::Import { cmd: ImportCmd::PythonHub { from, dry_run, drop_org_scope } } => {
                     let report = if dry_run {
                         ua_import::dry_run(&from)?
                     } else {
                         // Held until the import ends: no hub may run on this database.
+                        // As every hub open: never into a rehearsal copy (checked
+                        // read-only, before the exclusive lock).
+                        ua_store::identity::refuse_opening_rehearsal(&cfg.db_path())?;
                         let _lock = ua_import::HubLock::acquire(&cfg.db_path(), "import")?;
                         let db = ua_tools::hub::open_db(
                             &cfg.db_path(),
@@ -501,6 +591,9 @@ async fn run(held: &mut Held) -> anyhow::Result<ExitCode> {
 
                     match cmd {
                         Cmd::Serve => {
+                            // Fail closed before starting background loops or binding any port:
+                            // `enforce_auth = false` is single-organization mode only.
+                            ua_server::auth::check_auth_policy(&hub)?;
                             warn_if_locked_out(&state).await;
                             // One token for the server and every background loop: a signal
                             // cancels it, then `serve_until_shutdown` drains them.
@@ -551,6 +644,10 @@ async fn run(held: &mut Held) -> anyhow::Result<ExitCode> {
                             // Poll the bound repositories' open pull requests when no webhook
                             // can reach this hub (github_poll_interval_s; 0 = off).
                             background.extend(ua_tools::families::github::spawn_poller(&hub, ct.clone()));
+                            // Automatically backfill missing or stale memory vectors/chunks on
+                            // startup (e.g. after an upgrade or identity change) and periodically
+                            // thereafter, strictly per active organization.
+                            background.extend(ua_tools::families::memory::spawn_backfill(&hub, ct.clone()));
                             // Routine fires a previous process left mid-workflow or unstarted.
                             let h = hub.clone();
                             background.push(tokio::spawn(async move {
@@ -635,8 +732,8 @@ async fn run(held: &mut Held) -> anyhow::Result<ExitCode> {
                                 let n = hub.db().write(|tx| {
                                     let n = tx.execute(
                                         "UPDATE agent_tokens SET status = 'revoked', revoked_at = ?2 \
-                                         WHERE agent_label = ?1 AND status = 'active'",
-                                        rusqlite::params![label, now],
+                                         WHERE org_id = ?3 AND agent_label = ?1 AND status = 'active'",
+                                        rusqlite::params![label, now, ua_core::DEFAULT_ORG],
                                     )?;
                                     ua_store::ledger::append(
                                         tx,
@@ -652,6 +749,7 @@ async fn run(held: &mut Held) -> anyhow::Result<ExitCode> {
                                 println!("revoked {n} token(s) for {label}");
                             }
                         },
+                        Cmd::Evidence(args) => return ops::evidence::run(&hub, args),
                         Cmd::LoginLink { label } => {
                             // A login link signs a browser in as a human; same bar as acting
                             // as a human from the CLI.
@@ -669,7 +767,9 @@ async fn run(held: &mut Held) -> anyhow::Result<ExitCode> {
                         }
                         Cmd::Init(_)
                         | Cmd::Doctor(_)
+                        | Cmd::Org(_)
                         | Cmd::Config
+                        | Cmd::Memory(_)
                         | Cmd::Import { .. }
                         | Cmd::Backup(_)
                         | Cmd::Restore(_) => unreachable!(),

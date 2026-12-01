@@ -9,35 +9,54 @@
 //! configured secret header, and retried on network errors, 429 and 5xx up to
 //! `notify_max_attempts` times. Without a URL the row stays in the outbox with
 //! status `not_configured`. A delivered row's text is cleared; failed and
-//! unconfigured rows keep it so an operator can resend. The delivery status
-//! tool never returns message text.
+//! unconfigured rows keep it so an operator can resend, except another
+//! organization's `not_configured` row, which never stores its text (that
+//! organization has no destination to resend to). The delivery status tool
+//! never returns message text.
 //!
 //! `batch_notify` queues messages per category in `pending_notifications`;
 //! `flush_digest` (or reaching `max_batch_size`) sends them as one digest.
 //! `notify` is denied to the developer and reviewer profiles by the profile
 //! lists, as in the original hub.
 //!
+//! Both tables are tenant data (`org_id`, `organization.v1.tools.notify`).
+//! Every row, read and write is scoped to one organization: the caller's for
+//! the tools, and for a hub-originated notification the organization of the
+//! row it is about. The webhook in the hub configuration is the default
+//! organization's destination, so it only ever receives the default
+//! organization's notifications: another organization's are kept in its own
+//! outbox as `not_configured` until organizations configure their own
+//! destinations. A caller whose organization `orgs` does not hold is refused
+//! before anything is written.
+//!
 //! Deliveries go through `ua_ingress::Outbound` under `notify.webhook`. The
 //! URL is the operator's, so it may name a private network or this host,
 //! over http or https; link-local (cloud metadata), multicast and reserved
 //! addresses are refused. No redirect is followed (the secret header would
 //! go with it) and no proxy is used. The secret header, and credentials in
-//! the URL (sent as basic auth), are bound to the URL's origin.
+//! the URL (sent as basic auth), are bound to the URL's origin and are
+//! refused over plain `http` to any non-loopback address (enforced both
+//! early on configuration here and on the resolved address at connect time
+//! in `ua_ingress::Outbound`); loopback `http` with credentials, and plain
+//! `http` without credentials to an operator-configured destination, stay
+//! allowed.
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use base64::Engine;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{Config, UaError, UaResult};
+use ua_ingress::addr::is_loopback;
 use ua_ingress::{Outbound, OutboundError, Request, Url, policy};
-use ua_store::{EventInput, SchemaPart, WriteTx, ledger};
+use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
 
-use crate::families::plans::write_identity;
+use crate::families::plans::{ledger_text, write_identity};
 use crate::registry::{Registry, ToolCtx, tool};
 
 pub const SCHEMA: SchemaPart = SchemaPart {
@@ -68,6 +87,24 @@ CREATE TABLE IF NOT EXISTS pending_notifications (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_pending_notifications_cat ON pending_notifications(category, id);
+",
+};
+
+/// `organization.v1.tools.notify`: `org_id` on `notify_outbox` and
+/// `pending_notifications` (existing rows backfilled to the default
+/// organization) and their generated `*_org_exists` / `*_org_immutable`
+/// triggers. Neither table has a key beyond its AUTOINCREMENT id, so no
+/// rebuild is needed. Applied after `notify.v1` and `organization.v1.store`.
+pub const TENANT_PART: Procedure =
+    ua_store::org::tenant_part("organization.v1.tools.notify", &["notify_outbox", "pending_notifications"]);
+
+/// `notify.v2.org_indexes`: the indexes the per-organization reads use.
+/// Applied after [`TENANT_PART`], which adds the column.
+pub const ORG_INDEXES: SchemaPart = SchemaPart {
+    name: "notify.v2.org_indexes",
+    sql: "
+CREATE INDEX IF NOT EXISTS idx_notify_outbox_org ON notify_outbox(org_id, id);
+CREATE INDEX IF NOT EXISTS idx_pending_notifications_org_cat ON pending_notifications(org_id, category, id);
 ",
 };
 
@@ -121,6 +158,39 @@ fn take_basic_auth(url: &mut Url) -> UaResult<Option<String>> {
     Ok(Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(pair))))
 }
 
+/// Refuse an organization `orgs` does not hold, before anything is written.
+/// Organizations are never deleted, so the check cannot go stale.
+fn require_org(c: &Connection, org: &str) -> UaResult<()> {
+    let known = c.query_row("SELECT 1 FROM orgs WHERE id = ?1", [org], |_| Ok(())).optional()?;
+    if known.is_none() {
+        return Err(UaError::invalid(format!("unknown organization {org:?}; no notification was recorded")));
+    }
+    Ok(())
+}
+
+/// The webhook that may carry `org`'s notifications. The hub configuration's
+/// webhook is the default organization's destination: another organization's
+/// content is never sent to it.
+fn webhook_for(cfg: &Config, org: &str) -> UaResult<Option<Webhook>> {
+    if org != ua_core::DEFAULT_ORG {
+        return Ok(None);
+    }
+    webhook(cfg)
+}
+
+/// Whether `url`'s host is syntactically loopback (`localhost` or a loopback
+/// IP literal per `ua_ingress::addr::is_loopback`). Used only for early config
+/// validation before DNS resolution; `ua_ingress::Outbound` enforces the real
+/// guard on the resolved address at connect time.
+fn is_loopback_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(v4)) => is_loopback(IpAddr::V4(v4)),
+        Some(url::Host::Ipv6(v6)) => is_loopback(IpAddr::V6(v6)),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
 fn webhook(cfg: &Config) -> UaResult<Option<Webhook>> {
     let Some(raw) = cfg.notify_webhook_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -131,6 +201,12 @@ fn webhook(cfg: &Config) -> UaResult<Option<Webhook>> {
         return Err(UaError::invalid("notify_webhook_url must be http or https"));
     }
     let basic = take_basic_auth(&mut url)?;
+    let has_credentials = basic.is_some() || cfg.notify_webhook_secret.is_some();
+    if url.scheme() == "http" && has_credentials && !is_loopback_host(&url) {
+        return Err(UaError::invalid(
+            "refusing to send webhook credentials over plain http to a non-loopback host; use https",
+        ));
+    }
     let mut request = Request::post(url);
     if let Some(value) = basic {
         request = request.secret_header("authorization", &value).map_err(|_| {
@@ -175,6 +251,11 @@ fn failure(e: &OutboundError) -> (String, bool) {
             (format!("webhook address refused ({reason})"), false)
         }
         OutboundError::UrlRefused { why, .. } => (format!("webhook URL refused ({why})"), false),
+        OutboundError::CleartextSecret { .. } => (
+            "webhook refused: credentials cannot be sent over plain http to a non-loopback address; use https"
+                .into(),
+            false,
+        ),
         OutboundError::Unverified => ("webhook peer address could not be checked".into(), false),
         _ => ("webhook request failed".into(), true),
     }
@@ -235,74 +316,112 @@ async fn post(hook: &Webhook, body: &Value, timeout: Duration) -> Delivery {
 /// A new outbox row plus its ledger event, in one transaction.
 fn enqueue(
     tx: &mut WriteTx<'_>,
+    org: &str,
     kind: &str,
     category: Option<&str>,
     agent: &str,
     message: &str,
     configured: bool,
 ) -> UaResult<i64> {
+    require_org(tx, org)?;
     let now = ua_core::time::now();
     let status = if configured { "pending" } else { "not_configured" };
     let chars = message.chars().count() as i64;
+    // Another organization has no destination at all (`webhook_for`), so its
+    // unsendable text is not kept: the row records the attempt (kind,
+    // category, size, status) with `message` NULL, as a delivered row does.
+    // The default organization's `not_configured` row keeps its text for an
+    // operator's resend once the hub's webhook is configured.
+    let stored = (configured || org == ua_core::DEFAULT_ORG).then_some(message);
     tx.execute(
-        "INSERT INTO notify_outbox (kind, category, agent, message, chars, status, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-        params![kind, category, agent, message, chars, status, now],
+        "INSERT INTO notify_outbox (org_id, kind, category, agent, message, chars, status, created_at, \
+         updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+        params![org, kind, category, agent, stored, chars, status, now],
     )?;
     let id = tx.last_insert_rowid();
-    ledger::append(
+    // The payload carries ids and counts, never the message.
+    emit(
         tx,
-        EventInput::new(
-            ua_core::DEFAULT_ORG,
-            "agent.notify.queued",
-            json!({ "outbox_id": id, "kind": kind, "category": category, "chars": chars, "status": status }),
-        )
-        .by(agent.to_string()),
+        org,
+        "agent.notify.queued",
+        json!({
+            "outbox_id": id,
+            "kind": kind,
+            "category": category.map(|c| ledger_text(org, c)),
+            "chars": chars,
+            "status": status,
+        }),
+        agent,
     )?;
     Ok(id)
 }
 
-/// Write the delivery outcome and its ledger event.
-fn settle(tx: &mut WriteTx<'_>, id: i64, agent: &str, d: &Delivery) -> UaResult<()> {
-    let now = ua_core::time::now();
-    let status = if d.delivered { "delivered" } else { "failed" };
-    tx.execute(
-        "UPDATE notify_outbox SET status = ?1, attempts = attempts + ?2, http_status = ?3, last_error = ?4, \
-         updated_at = ?5, delivered_at = CASE WHEN ?1 = 'delivered' THEN ?5 ELSE delivered_at END, \
-         message = CASE WHEN ?1 = 'delivered' THEN NULL ELSE message END WHERE id = ?6",
-        params![status, d.attempts, d.http_status, d.error, now, id],
-    )?;
+/// Append a notification event about a row of organization `org`.
+///
+/// ORG-EVENT-DEFAULT: the ledger row stays in the default organization (the
+/// `org_guard` test admits no other value). For another organization the
+/// caller passes the category, a caller-chosen name, through [`ledger_text`]
+/// (`null` there), and the originator is the neutral `system`, never the
+/// acting label: only ids, kinds, counts, statuses and HTTP codes reach the
+/// default ledger. Message text never does, for any organization.
+fn emit(tx: &mut WriteTx<'_>, org: &str, channel: &str, payload: Value, by: &str) -> UaResult<()> {
     ledger::append(
         tx,
-        EventInput::new(
-            ua_core::DEFAULT_ORG,
-            format!("agent.notify.{status}"),
-            json!({ "outbox_id": id, "attempts": d.attempts, "http_status": d.http_status }),
-        )
-        .by(agent.to_string()),
+        EventInput::new(ua_core::DEFAULT_ORG, channel, payload)
+            .by(crate::approvals::ledger_originator(org, by)),
     )?;
     Ok(())
 }
 
-/// Record a message in the outbox and deliver it when a webhook is configured.
+/// Write the delivery outcome and its ledger event.
+fn settle(tx: &mut WriteTx<'_>, org: &str, id: i64, agent: &str, d: &Delivery) -> UaResult<()> {
+    let now = ua_core::time::now();
+    let status = if d.delivered { "delivered" } else { "failed" };
+    let changed = tx.execute(
+        "UPDATE notify_outbox SET status = ?1, attempts = attempts + ?2, http_status = ?3, last_error = ?4, \
+         updated_at = ?5, delivered_at = CASE WHEN ?1 = 'delivered' THEN ?5 ELSE delivered_at END, \
+         message = CASE WHEN ?1 = 'delivered' THEN NULL ELSE message END WHERE org_id = ?6 AND id = ?7",
+        params![status, d.attempts, d.http_status, d.error, now, org, id],
+    )?;
+    if changed == 0 {
+        return Err(UaError::not_found(format!("no notification {id}")));
+    }
+    emit(
+        tx,
+        org,
+        &format!("agent.notify.{status}"),
+        json!({ "outbox_id": id, "attempts": d.attempts, "http_status": d.http_status }),
+        agent,
+    )?;
+    Ok(())
+}
+
+/// Record a message in `org`'s outbox and deliver it when a webhook is
+/// configured for `org` ([`webhook_for`]).
 async fn send(
     hub: &crate::Hub,
+    org: String,
     kind: &'static str,
     category: Option<String>,
     agent: String,
     message: String,
     timeout: Duration,
 ) -> UaResult<Value> {
-    let hook = webhook(hub.cfg())?;
+    let hook = webhook_for(hub.cfg(), &org)?;
     let configured = hook.is_some();
     let chars = message.chars().count();
-    let (a, m, c) = (agent.clone(), message.clone(), category.clone());
-    let id = hub.db().write_async(move |tx| enqueue(tx, kind, c.as_deref(), &a, &m, configured)).await?;
+    let (o, a, m, c) = (org.clone(), agent.clone(), message.clone(), category.clone());
+    let id = hub.db().write_async(move |tx| enqueue(tx, &o, kind, c.as_deref(), &a, &m, configured)).await?;
     let Some(hook) = hook else {
+        let error = if org == ua_core::DEFAULT_ORG {
+            "no notification webhook is configured (UA_NOTIFY_WEBHOOK_URL)"
+        } else {
+            "no notification webhook is configured for this organization"
+        };
         return Ok(json!({
             "delivered": false,
             "chars": chars,
-            "error": "no notification webhook is configured (UA_NOTIFY_WEBHOOK_URL)",
+            "error": error,
             "status": "not_configured",
             "outbox_id": id,
             "attempts": 0,
@@ -327,21 +446,25 @@ async fn send(
         "attempts": d.attempts,
         "http_status": d.http_status,
     });
-    hub.db().write_async(move |tx| settle(tx, id, &agent, &d)).await?;
+    hub.db().write_async(move |tx| settle(tx, &org, id, &agent, &d)).await?;
     Ok(out)
 }
 
 /// A hub-originated notification (for example `review_ready`): the same
-/// outbox and webhook as `notify`, with `category` naming the event.
+/// outbox and webhook as `notify`, with `category` naming the event. `org`
+/// is the organization of the row the notification is about, never a
+/// caller's: it picks the outbox row's organization and its destination.
 pub(crate) async fn send_event(
     hub: &crate::Hub,
+    org: &str,
     category: &str,
     agent: &str,
     message: &str,
 ) -> UaResult<Value> {
     let message = prepare_message(message)?;
     let category = clean_category(Some(category))?;
-    send(hub, "notify", Some(category), agent.to_string(), message, timeout_of(Some(20))).await
+    send(hub, org.to_string(), "notify", Some(category), agent.to_string(), message, timeout_of(Some(20)))
+        .await
 }
 
 // ---------------------------------------------------------------------------
@@ -376,7 +499,8 @@ fn timeout_of(raw: Option<i64>) -> Duration {
 async fn notify(ctx: ToolCtx, a: NotifyArgs) -> UaResult<Value> {
     let message = prepare_message(&a.message)?;
     let agent = ctx.caller.label.clone();
-    send(&ctx.hub, "notify", None, agent, message, timeout_of(a.timeout_s)).await
+    let org = ctx.caller.org_id.clone();
+    send(&ctx.hub, org, "notify", None, agent, message, timeout_of(a.timeout_s)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -438,26 +562,32 @@ async fn batch_notify(ctx: ToolCtx, a: BatchArgs) -> UaResult<Value> {
     let agent = write_identity(&ctx.caller, a.agent.as_deref())?;
     let max_batch = a.max_batch_size.unwrap_or(5).clamp(1, 100);
     let queued = valid.len();
-    let (cat, who) = (category.clone(), agent.clone());
+    let (cat, who, org) = (category.clone(), agent.clone(), ctx.caller.org_id.clone());
     let total: i64 = ctx
         .hub
         .db()
         .write_async(move |tx| {
+            require_org(tx, &org)?;
             let now = ua_core::time::now();
             for m in &valid {
                 tx.execute(
-                    "INSERT INTO pending_notifications (category, message, agent, created_at) VALUES (?1, ?2, ?3, ?4)",
-                    params![cat, m, who, now],
+                    "INSERT INTO pending_notifications (org_id, category, message, agent, created_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![org, cat, m, who, now],
                 )?;
             }
-            ledger::append(
+            emit(
                 tx,
-                EventInput::new(ua_core::DEFAULT_ORG, "agent.notify.batched", json!({ "category": cat, "queued": valid.len() }))
-                    .by(who.clone()),
+                &org,
+                "agent.notify.batched",
+                json!({ "category": ledger_text(&org, &cat), "queued": valid.len() }),
+                &who,
             )?;
-            Ok(tx.query_row("SELECT COUNT(*) FROM pending_notifications WHERE category = ?1", [&cat], |r| {
-                r.get(0)
-            })?)
+            Ok(tx.query_row(
+                "SELECT COUNT(*) FROM pending_notifications WHERE org_id = ?1 AND category = ?2",
+                params![org, cat],
+                |r| r.get(0),
+            )?)
         })
         .await?;
     let flush = a.flush_now || total >= max_batch;
@@ -492,19 +622,21 @@ async fn flush_digest(ctx: ToolCtx, a: FlushArgs) -> UaResult<Value> {
         Some(c) => Some(clean_category(Some(c))?),
         None => None,
     };
-    let cat = category.clone();
+    let (cat, org) = (category.clone(), ctx.caller.org_id.clone());
     // Take the rows in the same transaction that removes them, so two
-    // concurrent flushes never send the same message twice.
+    // concurrent flushes never send the same message twice. Only the
+    // caller's organization's rows: one digest never mixes organizations.
     let rows: Vec<PendingRow> = ctx
         .hub
         .db()
         .write_async(move |tx| {
+            require_org(tx, &org)?;
             let rows = {
                 let mut stmt = tx.prepare(
                     "SELECT id, category, message, agent FROM pending_notifications \
-                     WHERE ?1 IS NULL OR category = ?1 ORDER BY id",
+                     WHERE org_id = ?1 AND (?2 IS NULL OR category = ?2) ORDER BY id",
                 )?;
-                let mapped = stmt.query_map([&cat], |r| {
+                let mapped = stmt.query_map(params![org, cat], |r| {
                     Ok(PendingRow {
                         id: r.get(0)?,
                         category: r.get(1)?,
@@ -515,7 +647,10 @@ async fn flush_digest(ctx: ToolCtx, a: FlushArgs) -> UaResult<Value> {
                 mapped.collect::<Result<Vec<_>, _>>()?
             };
             for r in &rows {
-                tx.execute("DELETE FROM pending_notifications WHERE id = ?1", [r.id])?;
+                tx.execute(
+                    "DELETE FROM pending_notifications WHERE org_id = ?1 AND id = ?2",
+                    params![org, r.id],
+                )?;
             }
             Ok(rows)
         })
@@ -530,7 +665,8 @@ async fn flush_digest(ctx: ToolCtx, a: FlushArgs) -> UaResult<Value> {
         text = text.chars().take(MAX_CHARS).collect::<String>() + TRUNCATED;
     }
     // The digest is a system send: entries were attributed when queued.
-    let res = send(&ctx.hub, "digest", category, "system".into(), text, timeout_of(None)).await?;
+    let org = ctx.caller.org_id.clone();
+    let res = send(&ctx.hub, org, "digest", category, "system".into(), text, timeout_of(None)).await?;
     Ok(json!({
         "flushed_count": rows.len(),
         "delivered": res["delivered"],
@@ -543,13 +679,13 @@ async fn flush_digest(ctx: ToolCtx, a: FlushArgs) -> UaResult<Value> {
 // ---------------------------------------------------------------------------
 // notify_delivery_status
 
-fn delivery_status(c: &Connection, limit: i64, configured: bool) -> UaResult<Value> {
+fn delivery_status(c: &Connection, org: &str, limit: i64, configured: bool) -> UaResult<Value> {
     let lim = limit.clamp(1, 200);
     let mut stmt = c.prepare(
         "SELECT id, kind, category, agent, status, chars, attempts, http_status, last_error, created_at, \
-         delivered_at FROM notify_outbox ORDER BY id DESC LIMIT ?1",
+         delivered_at FROM notify_outbox WHERE org_id = ?1 ORDER BY id DESC LIMIT ?2",
     )?;
-    let rows = stmt.query_map([lim], |r| {
+    let rows = stmt.query_map(params![org, lim], |r| {
         let status: String = r.get(4)?;
         Ok(json!({
             "id": r.get::<_, i64>(0)?,
@@ -570,8 +706,10 @@ fn delivery_status(c: &Connection, limit: i64, configured: bool) -> UaResult<Val
     let success = deliveries.iter().filter(|d| d["delivered"] == true).count();
     let mut pending = serde_json::Map::new();
     {
-        let mut stmt = c.prepare("SELECT category, COUNT(*) FROM pending_notifications GROUP BY category")?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut stmt = c.prepare(
+            "SELECT category, COUNT(*) FROM pending_notifications WHERE org_id = ?1 GROUP BY category",
+        )?;
+        let rows = stmt.query_map([org], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
         for row in rows {
             let (cat, n) = row?;
             pending.insert(cat, json!(n));
@@ -589,9 +727,12 @@ fn delivery_status(c: &Connection, limit: i64, configured: bool) -> UaResult<Val
 }
 
 async fn notify_delivery_status(ctx: ToolCtx, a: StatusArgs) -> UaResult<Value> {
-    let configured = ctx.hub.cfg().notify_webhook_url.as_deref().is_some_and(|u| !u.trim().is_empty());
+    let org = ctx.caller.org_id.clone();
+    // The hub's webhook is the default organization's destination.
+    let configured = org == ua_core::DEFAULT_ORG
+        && ctx.hub.cfg().notify_webhook_url.as_deref().is_some_and(|u| !u.trim().is_empty());
     let limit = a.limit.unwrap_or(20);
-    ctx.hub.db().read_async(move |c| delivery_status(c, limit, configured)).await
+    ctx.hub.db().read_async(move |c| delivery_status(c, &org, limit, configured)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -638,4 +779,59 @@ pub fn register(r: &mut Registry) {
         .family("notify")
         .read_only(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use secrecy::SecretString;
+
+    use super::*;
+
+    fn cfg_with(url: &str, secret: Option<&str>) -> Config {
+        let mut cfg = Config::for_home(std::env::temp_dir());
+        cfg.notify_webhook_url = Some(url.to_string());
+        cfg.notify_webhook_secret = secret.map(SecretString::from);
+        cfg
+    }
+
+    #[test]
+    fn webhook_early_check_allows_https_loopback_and_unauthenticated_http() {
+        for (url, secret) in [
+            ("https://93.184.215.14/hooks/x", Some("Bearer s")),
+            ("https://10.20.30.40/hooks/x", Some("Bearer s")),
+            ("https://hooks.example.com/hooks/x", Some("Bearer s")),
+            ("https://hook-user:pass@10.20.30.40/hooks/x", None),
+            ("http://127.0.0.1:8080/hooks/x", Some("Bearer s")),
+            ("http://[::1]:8080/hooks/x", Some("Bearer s")),
+            ("http://[::ffff:127.0.0.1]:8080/hooks/x", Some("Bearer s")),
+            ("http://localhost:8080/hooks/x", Some("Bearer s")),
+            ("http://hook-user:pass@127.0.0.1:8080/hooks/x", None),
+            ("http://10.20.30.40/hooks/x", None),
+            ("http://93.184.215.14/hooks/x", None),
+            ("http://hooks.example.com/hooks/x", None),
+        ] {
+            assert!(webhook(&cfg_with(url, secret)).unwrap().is_some(), "{url} (secret={secret:?})");
+        }
+    }
+
+    #[test]
+    fn webhook_early_check_refuses_non_loopback_http_with_credentials() {
+        for (url, secret) in [
+            ("http://93.184.215.14/hooks/x", Some("Bearer s")),
+            ("http://10.20.30.40/hooks/x", Some("Bearer s")),
+            ("http://172.16.5.4/hooks/x", Some("Bearer s")),
+            ("http://192.168.1.10/hooks/x", Some("Bearer s")),
+            ("http://[fd00::7]/hooks/x", Some("Bearer s")),
+            ("http://[::ffff:10.20.30.40]/hooks/x", Some("Bearer s")),
+            ("http://hooks.example.com/hooks/x", Some("Bearer s")),
+            ("http://hook-user:pass@10.20.30.40/hooks/x", None),
+            ("http://hook-user:pass@93.184.215.14/hooks/x", None),
+            ("http://hook-user:pass@hooks.example.com/hooks/x", None),
+        ] {
+            let err =
+                webhook(&cfg_with(url, secret)).err().unwrap_or_else(|| panic!("expected err for {url}"));
+            assert_eq!(err.code(), "invalid_argument", "{url}: {err}");
+            assert!(err.to_string().contains("plain http"), "{url}: {err}");
+        }
+    }
 }

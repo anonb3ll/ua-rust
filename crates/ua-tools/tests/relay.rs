@@ -897,7 +897,8 @@ async fn a_denied_approval_drops_the_text_everywhere() {
 /// approval stays in the ledger with its own approver and transport.
 #[tokio::test]
 async fn the_approval_row_records_the_latest_decision_on_both_revoke_paths() {
-    let row = |h: &H, id: i64| h.hub.db().read(|c| ua_tools::approvals::get(c, id)).unwrap();
+    let row =
+        |h: &H, id: i64| h.hub.db().read(|c| ua_tools::approvals::get(c, ua_core::DEFAULT_ORG, id)).unwrap();
     let via = |c: Caller, t: Transport| Caller { transport: t, ..c };
 
     // Path 1: approved from Slack, then the relay withdraws the draft (CLI).
@@ -960,4 +961,43 @@ async fn the_approval_row_records_the_latest_decision_on_both_revoke_paths() {
         [("approve".to_string(), "slack".to_string()), ("revoke".to_string(), "ui".to_string())]
     );
     assert_eq!(h.events("relay.cancelled")[0]["transport"], "ui");
+}
+
+/// A draft and its approval are in one organization: the
+/// `relay_messages_org_approval` triggers refuse to link a draft to another
+/// organization's approval (the case an earlier review found reading as "no
+/// approval"), so a draft's status and cancel always see its own approval.
+#[tokio::test]
+async fn a_draft_cannot_point_at_another_organizations_approval() {
+    let h = H::new().await;
+    let (id, approval_id) = h.requested(CLEAN).await;
+    let err = h
+        .hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) VALUES \
+                 ('org-b', 'org-b', 'Org B', '[\"coordinator\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, requested_by, status, created_at, updated_at) \
+                 VALUES ('org-b', 'relay_manage', '{}', 'relay-agent', 'pending', 'x', 'x')",
+                [],
+            )?;
+            let other = tx.last_insert_rowid();
+            tx.execute("UPDATE relay_messages SET approval_id = ?1 WHERE id = ?2", [other, id])?;
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("approval belongs to another organization"), "{err}");
+
+    for who in [human(), agent()] {
+        let st = h.relay(&who, "status", json!({ "draft_id": id })).await;
+        assert_eq!(
+            (st["status"].clone(), st["approval_id"].clone()),
+            (json!("pending_approval"), json!(approval_id))
+        );
+        assert_eq!(st["approval_status"], "pending", "{st}");
+    }
 }

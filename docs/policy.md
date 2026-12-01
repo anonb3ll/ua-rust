@@ -234,8 +234,29 @@ The event names what was refused without carrying it: `tool`,
 `task_id`, `approved_payload_sha256`, `presented_payload_sha256`,
 `changed_fields` (the top-level field names that differ, never their
 values), `approval_status`, `expired_at`, `detail` and `via`. It never
-holds payload content. Its organization is the organization of the
-approval row, which is the default organization.
+holds payload content. Every event is still written to the default
+organization's ledger (`ORG-EVENT-DEFAULT`); when the approval belongs to
+another organization, `requested_by` is `null` there and the event's
+`originator` is `system`, never the requester's label. The same holds for
+the `requested`, `resolved` and `consumed` events: another organization's
+requester or resolver label is in neither the payload nor the originator.
+
+## The approval queue and organizations
+
+An approval belongs to its requester's organization (the gate caller's
+`org_id`), and the queue is scoped to it (`docs/organization.md`, the
+approvals family). A gate matches a denial, pass or pending request only
+within the caller's organization, so a pass granted in one organization
+never satisfies an identical call (same tool, payload and requester label)
+in another, and expiry runs per organization. `approval_pending`, the
+approval detail and list routes, the Control Center inbox, the session
+packet, the evidence report, `platform_object_get` and the anomaly check
+show only the reader's organization's approvals. `approval_resolve`, on
+every transport (MCP, HTTP, UI, CLI, Slack), answers another
+organization's approval exactly as a missing id. Approving needs a human in
+the approval's organization; until memberships exist `ua_org::authz` admits
+only the default organization's humans (`org_mismatch` otherwise), and the
+requester may still deny or revoke its own request in its organization.
 
 A refusal is often decided inside the refused call's write transaction,
 which then fails and rolls back. The event is appended with
@@ -454,6 +475,18 @@ a held task's items, which stay queued until the hold is released.
 | `agent_terminate` (`agent`, `reason`) | An operator, or the agent itself | As pause, and the agent's `doing` claims return to `open` and its queued node items are cancelled. |
 | `agent_retire` (`agent`, `reason`, `owner`) | Lifecycle operators only | Refused while the agent holds `doing` claims. Revokes its `agent_tokens` rows and OAuth sign-ins; the HTTP adapter refuses its static token too. |
 | `agent_unretire` (`agent`) | Lifecycle operators only | Back to `active`; re-issues nothing. |
+| `agent_forget` (`agent`, `reason`) | Lifecycle operators only | Refused unless the agent is retired. Deletes its agent row, lifecycle row and profile bindings so the label can be registered again; its sessions, notes and revoked tokens stay as history in its organization. |
+
+Every action works in the caller's organization; a label another
+organization holds is refused (`agent_label_taken`). That hub-wide refusal is
+the compatibility rule while existing data is migrated: the contract is a label
+local to one organization and resource type, behind an immutable agent id
+([organization.md](organization.md#3-names-are-local-to-one-organization-and-one-resource-type)).
+`agent_retire` and
+`agent_forget` take `any_org=true` for hub recovery by the default
+organization's lifecycle operators: the agent of whichever organization holds
+the label is retired or forgotten there, and the answer is only `{agent,
+org_id, changed, retired or forgotten, hub_recovery}`.
 
 An operator is a `lifecycle_operators` identity (default: the human
 identities) or a human. Each result lists `stops` with an honest `control`

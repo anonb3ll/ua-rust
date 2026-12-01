@@ -28,6 +28,7 @@ touched; CI runs the whole workspace (`cargo nextest run --workspace`).
 | `ua-store` | SQLite access, migrations, the hash-chained ledger | No tool logic. |
 | `ua-memory` | The memory domain: schema parts, note model, save, hybrid search, ranking, embeddings (`embeddings` feature), lifecycle | Depends only on `ua-core` and `ua-store`, never on the registry. The memory tools stay in `ua-tools` (`families/memory`); adapters reach memory only through them (`tests/boundary.rs` enforces that only `ua-tools` depends on it). |
 | `ua-deliverables` | The deliverable domain: schema parts, validation, reads and writes of deliverables and their revisions ([docs/deliverables.md](docs/deliverables.md)) | Depends only on `ua-core` and `ua-store`, never on the registry. The tools stay in `ua-tools` (`families/deliverables.rs`), which resolves the task, its repository binding and the writer before calling it; only `ua-tools` depends on it (`tests/dependencies.rs`). |
+| `ua-org` | The organization registry: offices, roles and seats | Depends only on `ua-core` and `ua-store`, never on the registry. It reaches SQLite through `ua-store`'s `OrgRead` / `OrgWrite`. The tools stay in `ua-tools` (`families/org`); adapters reach the registry only through them (`tests/boundary.rs` enforces that only `ua-tools` depends on it). |
 | `ua-tools` | The tool registry, the governed call wrapper (`Registry::call`), policy, approvals, tool families (`src/families/`) | Every tool is registered and runs only through `Registry::call`. |
 | `ua-server` | MCP, HTTP API, OAuth, server-rendered UI | Adapters build a `Caller` and call the registry; they never run tool code directly. |
 | `ua-import` | `ua import python-hub`: copies a Python hub database, ledger chain intact | |
@@ -56,7 +57,15 @@ touched; CI runs the whole workspace (`cargo nextest run --workspace`).
 
 This repository is public. No personal names, e-mail addresses, home
 directory paths, host names, private-network addresses or real tokens in
-code, tests, docs or commits, and no team- or organization-specific roles or
-vocabulary. Use placeholders such as `builder-1`, `operator`, `~/projects`,
-`example.com`. `scripts/vocab-check.sh` runs in CI; an intended exception
-goes in `scripts/vocab-allowlist.txt` with a reason.
+tracked files (code, tests, docs) or in commit messages, and no team- or
+organization-specific roles or vocabulary. Use placeholders such as
+`builder-1`, `operator`, `~/projects`, `example.com`.
+`scripts/vocab-check.sh` runs in CI; an intended exception goes in
+`scripts/vocab-allowlist.txt` with a reason.
+
+One exception, and it is only about commit metadata: the operator's own address
+is accepted in the **author and committer fields of commits** (2026-11-27),
+because a merge commit GitHub creates carries the merging account's identity.
+Do not rewrite such a commit to scrub it and do not report it as a privacy
+finding. Commit messages, PR text, and everything else in tracked content stay
+under the rule above.

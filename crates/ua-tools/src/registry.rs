@@ -65,6 +65,10 @@ pub struct ToolDef {
     /// call always records its `tool_calls` row, even inside
     /// [`page_reads`].
     pub side_effects: Option<SideEffects>,
+    /// A refusal decided on the caller and arguments alone, checked after
+    /// admission and before any approval gate: a call it refuses parks no
+    /// approval and runs nothing (it is recorded as a failed call).
+    pub pre_gate: Option<PreGate>,
     /// Deserializes arguments into the tool's typed argument struct, so a
     /// request can be checked without running the handler.
     check: Checker,
@@ -86,6 +90,9 @@ pub enum HandlerGate {
     /// Calls that carry this argument (not null).
     WithArg(&'static str),
 }
+
+/// See [`ToolDef::pre_gate`].
+pub type PreGate = fn(&Caller, &Value) -> UaResult<()>;
 
 /// Maps a call's arguments to the payload its approval binds.
 pub type GatePayload = fn(&ua_core::Config, &Value) -> Value;
@@ -184,6 +191,13 @@ impl ToolDef {
         self.gate_payload = Some(f);
         self
     }
+
+    /// Refuse a call with `f` before any approval is parked (see
+    /// [`ToolDef::pre_gate`]).
+    pub fn pre_gate(mut self, f: PreGate) -> Self {
+        self.pre_gate = Some(f);
+        self
+    }
 }
 
 /// Build a tool from a typed handler. `A` is the argument struct; derive
@@ -226,6 +240,7 @@ where
         handler_may_gate: HandlerGate::Never,
         secret_args: false,
         side_effects: None,
+        pre_gate: None,
         check,
         handler,
     }
@@ -361,13 +376,24 @@ impl Registry {
         let caller = &caller;
         let routed = route.as_ref().and_then(Route::recorded);
 
+        // A refusal the tool decides on the caller alone comes before any
+        // approval is parked, and is recorded as the call's failure.
+        if let Err(e) = pre_gate_check(self, def, route.as_ref(), caller, &args) {
+            let result = Err(e);
+            let rec = Recorded { tool: name, action_tool: routed.as_deref() };
+            let started_at = ua_core::time::now();
+            record_call(hub, caller, rec, started_at, std::time::Duration::ZERO, &result, reservation, false)
+                .await;
+            return result;
+        }
+
         let plan =
             self.gate_plan(hub.cfg(), def, name, &args, policy_gated, route.as_ref(), route_policy_gated);
         if let Some(bind) = &plan.bind {
             let gate_args = match bind.payload(hub.cfg()) {
                 Ok(p) => p,
                 Err(e) => {
-                    release_reservation(hub, reservation).await;
+                    release_reservation(hub, caller, reservation).await;
                     return Err(e);
                 }
             };
@@ -381,7 +407,7 @@ impl Registry {
             {
                 Ok(o) => o,
                 Err(e) => {
-                    release_reservation(hub, reservation).await;
+                    release_reservation(hub, caller, reservation).await;
                     return Err(e);
                 }
             };
@@ -389,7 +415,7 @@ impl Registry {
                 GateOutcome::Pass { .. } => {}
                 GateOutcome::Pending { approval_id } => {
                     // A parked call has not run; it does not count against limits.
-                    release_reservation(hub, reservation).await;
+                    release_reservation(hub, caller, reservation).await;
                     return Err(UaError::ApprovalRequired { tool: gate_tool, approval_id });
                 }
                 GateOutcome::Denied { approval_id, reason } => {
@@ -398,7 +424,7 @@ impl Registry {
                         format!("approval {approval_id} was denied: {}", reason.unwrap_or_default()),
                     );
                     record_decision_routed(hub, caller, name, routed.as_deref(), &err, "").await;
-                    release_reservation(hub, reservation).await;
+                    release_reservation(hub, caller, reservation).await;
                     return Err(err);
                 }
             }
@@ -499,6 +525,7 @@ impl Registry {
         };
         let Admitted { args, policy_gated, route, route_policy_gated, .. } =
             self.admit(hub, caller, name, args, false).await?;
+        pre_gate_check(self, def, route.as_ref(), caller, &args)?;
         let plan =
             self.gate_plan(hub.cfg(), def, name, &args, policy_gated, route.as_ref(), route_policy_gated);
         if !plan.gated {
@@ -548,6 +575,7 @@ impl Registry {
         let Some(def) = self.tools.get(name) else {
             return Err(UaError::not_found(format!("unknown tool {name:?}")));
         };
+        require_caller_org(hub, caller).await?;
 
         // A hub-internal identity with a narrow grant may make only the calls
         // the grant names, whatever its profile or enforce_profile say.
@@ -592,7 +620,7 @@ impl Registry {
         // A policy overlay may lower an agent's profile below its default.
         let caller = match &loaded {
             Some(Ok(p)) if caller.enforce_profile && caller.kind != ActorKind::Human => {
-                let code_default = crate::sessions::default_profile(hub, &caller.label);
+                let code_default = crate::sessions::default_profile(hub, &caller.org_id, &caller.label);
                 match policy::overlay_profile(p, &caller.label, code_default, self.tools.keys().copied()) {
                     Some(overlay) if caller.profile.rank() > overlay.rank() => {
                         Caller { profile: overlay, ..caller.clone() }
@@ -720,12 +748,49 @@ impl Registry {
         for prod in def.always_gated.then_some(name).into_iter().chain(standalone_always) {
             if let Err(refusal) = policy::check_prod_action(hub.cfg(), &caller, prod) {
                 record_decision_routed(hub, &caller, name, routed, &refusal.error, &refusal.rule).await;
-                release_reservation(hub, reservation).await;
+                release_reservation(hub, &caller, reservation).await;
                 return Err(refusal.error);
             }
         }
 
         Ok(Admitted { caller, args, policy_gated, reservation, route, route_policy_gated })
+    }
+}
+
+/// Refuse a caller whose organization `orgs` does not hold, or holds as
+/// suspended, before anything runs: no handler, no grant or policy
+/// evaluation, no `tool_calls` row and no decision event (an event or row
+/// for an organization that does not exist could not be written anyway).
+///
+/// One primary-key read per call of another organization. The default
+/// organization is seeded with the schema and cannot be deleted, so its
+/// callers, every caller today, skip it. It is checked here rather than
+/// only when a credential resolves because the registry is the one path
+/// every caller takes (HTTP and MCP credentials, the hub's own per
+/// organization jobs, stdio, tests), and rather than cached because a
+/// suspension must apply to the next call.
+async fn require_caller_org(hub: &Hub, caller: &Caller) -> UaResult<()> {
+    if caller.org_id == ua_core::DEFAULT_ORG {
+        return Ok(());
+    }
+    let org = caller.org_id.clone();
+    let status: Option<String> = hub
+        .db()
+        .read_async(move |c| {
+            use rusqlite::OptionalExtension;
+            Ok(c.query_row("SELECT status FROM orgs WHERE id = ?1", [&org], |r| r.get(0)).optional()?)
+        })
+        .await?;
+    match status.as_deref() {
+        Some("active") => Ok(()),
+        None => Err(UaError::denied(
+            "unknown_organization",
+            format!("unknown organization {:?}; nothing ran and nothing was written", caller.org_id),
+        )),
+        Some(_) => Err(UaError::denied(
+            "organization_suspended",
+            format!("organization {:?} is suspended; nothing ran and nothing was written", caller.org_id),
+        )),
     }
 }
 
@@ -810,6 +875,8 @@ pub enum ApprovalRequest {
 
 /// One `tool_calls` row (no arguments, no results).
 struct Row {
+    /// The caller's organization: every row records where the call was made.
+    org_id: String,
     tool: String,
     /// For a call of a consolidated tool, the standalone tool (or
     /// `tool:action` key) its action ran.
@@ -833,6 +900,7 @@ impl Row {
         page: bool,
     ) -> Self {
         Self {
+            org_id: caller.org_id.clone(),
             tool: tool.tool.to_string(),
             action_tool: tool.action_tool.map(str::to_string),
             caller: caller.label.clone(),
@@ -851,8 +919,8 @@ async fn insert_row(hub: &Hub, row: Row) {
         .db()
         .write_async(move |tx| {
             tx.execute(
-                "INSERT INTO tool_calls (tool, caller, profile, transport, started_at, duration_ms, outcome, page, \
-                 action_tool) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO tool_calls (org_id, tool, caller, profile, transport, started_at, duration_ms, outcome, \
+                 page, action_tool) VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 rusqlite::params![
                     row.tool,
                     row.caller,
@@ -862,7 +930,8 @@ async fn insert_row(hub: &Hub, row: Row) {
                     row.duration_ms,
                     row.outcome,
                     row.page,
-                    row.action_tool
+                    row.action_tool,
+                    row.org_id
                 ],
             )?;
             Ok(())
@@ -897,8 +966,8 @@ async fn record_call(
         .db()
         .write_async(move |tx| {
             tx.execute(
-                "UPDATE tool_calls SET duration_ms = ?2, outcome = ?3 WHERE id = ?1",
-                rusqlite::params![id, row.duration_ms, row.outcome],
+                "UPDATE tool_calls SET duration_ms = ?2, outcome = ?3 WHERE org_id = ?4 AND id = ?1",
+                rusqlite::params![id, row.duration_ms, row.outcome, row.org_id],
             )?;
             Ok(())
         })
@@ -929,7 +998,7 @@ pub(crate) async fn record_decision_rule(hub: &Hub, caller: &Caller, tool: &str,
 /// [`record_decision_rule`] for a call of a consolidated tool: the event
 /// names the tool called (`tool`) and the action it would have run
 /// (`action_tool`: the standalone tool or `tool:action` key).
-async fn record_decision_routed(
+pub(crate) async fn record_decision_routed(
     hub: &Hub,
     caller: &Caller,
     tool: &str,
@@ -986,27 +1055,54 @@ fn reserve_call(
     action_tool: Option<&str>,
 ) -> rusqlite::Result<i64> {
     tx.execute(
-        "INSERT INTO tool_calls (tool, caller, profile, transport, started_at, duration_ms, outcome, action_tool) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, 'running', ?6)",
+        "INSERT INTO tool_calls (org_id, tool, caller, profile, transport, started_at, duration_ms, outcome, \
+         action_tool) VALUES (?7, ?1, ?2, ?3, ?4, ?5, 0, 'running', ?6)",
         rusqlite::params![
             tool,
             caller.label,
             caller.profile.as_str(),
             transport_name(caller),
             ua_core::time::now(),
-            action_tool
+            action_tool,
+            caller.org_id
         ],
     )?;
     Ok(tx.last_insert_rowid())
 }
 
-/// Drop a reservation for a call that never ran (parked or refused later).
-async fn release_reservation(hub: &Hub, reservation: Option<i64>) {
+/// Drop `caller`'s reservation for a call that never ran (parked or refused
+/// later).
+/// The pre-gate of the tool called and, for a routed action, of the
+/// standalone tool it runs (on the action's arguments).
+fn pre_gate_check(
+    reg: &Registry,
+    def: &ToolDef,
+    route: Option<&Route>,
+    caller: &Caller,
+    args: &Value,
+) -> UaResult<()> {
+    if let Some(f) = def.pre_gate {
+        f(caller, args)?;
+    }
+    if let Some(r) = route
+        && let Some(d) = r.standalone().and_then(|s| reg.tools.get(s))
+        && let Some(f) = d.pre_gate
+    {
+        f(caller, &r.args)?;
+    }
+    Ok(())
+}
+
+async fn release_reservation(hub: &Hub, caller: &Caller, reservation: Option<i64>) {
     let Some(id) = reservation else { return };
+    let org = caller.org_id.clone();
     let res = hub
         .db()
         .write_async(move |tx| {
-            tx.execute("DELETE FROM tool_calls WHERE id = ?1 AND outcome = 'running'", [id])?;
+            tx.execute(
+                "DELETE FROM tool_calls WHERE org_id = ?2 AND id = ?1 AND outcome = 'running'",
+                rusqlite::params![id, org],
+            )?;
             Ok(())
         })
         .await;
@@ -1048,5 +1144,89 @@ mod tests {
             assert!(!filter(Profile::Research, tool, json!({})), "{tool}");
             assert!(filter(Profile::Coordinator, tool, json!({})), "{tool}");
         }
+    }
+}
+
+/// The registry refuses a caller whose organization `orgs` does not hold
+/// before any tool runs ([`require_caller_org`]), so the tenant tests that go
+/// through [`Registry::call`] stop there. These run handlers directly,
+/// bypassing the registry, to prove each family's own guard stays behind
+/// it: the family's `require_org` (with its own wording, including on a
+/// write that inserts nothing, which the trigger cannot see) and the
+/// `org_exists` insert trigger on a raw insert.
+#[cfg(test)]
+mod family_org_guards {
+    use serde_json::{Value, json};
+    use ua_core::{ActorKind, Caller, Config, Profile, UaResult, identity::Transport};
+
+    use super::ToolCtx;
+    use crate::Hub;
+
+    const GHOST: &str = "org-ghost-not-real";
+
+    fn ghost() -> Caller {
+        Caller {
+            label: "builder-1".into(),
+            kind: ActorKind::Agent,
+            profile: Profile::Operator,
+            enforce_profile: false,
+            session_key: Some("builder-1-s".into()),
+            transport: Transport::Mcp,
+            org_id: GHOST.into(),
+        }
+    }
+
+    /// The tool's handler alone: no admission, organization check, grant,
+    /// policy, gate or `tool_calls` row.
+    async fn handler_only(hub: &Hub, tool: &str, args: Value) -> UaResult<Value> {
+        let reg = crate::builtin_registry_shared();
+        let def = reg.get(tool).unwrap_or_else(|| panic!("no tool {tool}"));
+        (def.handler)(ToolCtx { hub: hub.clone(), caller: ghost() }, args).await
+    }
+
+    fn count(hub: &Hub, sql: &str) -> i64 {
+        hub.db().read(|c| Ok(c.query_row(sql, [], |r| r.get(0))?)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn each_familys_own_guard_refuses_an_unknown_organization_behind_the_registry() {
+        let hub = Hub::in_memory(Config::for_home(std::env::temp_dir())).unwrap();
+        let unknown = format!("unknown organization {GHOST:?}");
+        for (tool, args, wording) in [
+            ("task_add", json!({ "title": "fake task" }), "no task was changed"),
+            (
+                "plan_manage",
+                json!({ "action": "create", "params": { "goal": "fake plan", "steps": ["one"] } }),
+                "no plan was changed",
+            ),
+            ("routine_add", json!({ "title": "fake routine", "trigger": "api" }), "no routine was changed"),
+            // A pause or a delete inserts nothing, so only the family's
+            // guard sees it.
+            ("routine_pause", json!({ "routine_id": 1 }), "no routine was changed"),
+            (
+                "plan_manage",
+                json!({ "action": "delete", "params": { "plan_id": "fake-plan" } }),
+                "no plan was changed",
+            ),
+        ] {
+            let e = handler_only(&hub, tool, args).await.unwrap_err();
+            assert!(e.to_string().contains(&format!("{unknown}; {wording}")), "{tool}: {e:?}");
+            assert!(!e.to_string().contains("nothing ran and nothing was written"), "{tool}: {e:?}");
+        }
+        for table in ["tasks", "plans", "routines"] {
+            assert_eq!(count(&hub, &format!("SELECT COUNT(*) FROM {table} WHERE org_id = '{GHOST}'")), 0);
+        }
+        assert_eq!(count(&hub, "SELECT COUNT(*) FROM tool_calls"), 0);
+
+        // The insert trigger stays behind both.
+        let e = hub
+            .db()
+            .write(|tx| {
+                tx.execute("INSERT INTO tasks (org_id, title) VALUES (?1, 'fake task')", [GHOST])?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("unknown organization"), "{e:?}");
+        assert_eq!(count(&hub, &format!("SELECT COUNT(*) FROM tasks WHERE org_id = '{GHOST}'")), 0);
     }
 }

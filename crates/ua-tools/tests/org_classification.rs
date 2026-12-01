@@ -7,7 +7,12 @@
 //! - a classified table does not exist (a stale entry);
 //! - a tenant table lacks a `NOT NULL` `org_id` or either generated trigger
 //!   (`<table>_org_exists`, `<table>_org_immutable`), unless it is listed in
-//!   [`TENANT_MISSING_ORG_ID`];
+//!   [`TENANT_MISSING_ORG_ID`]; and, when a replace could move one of its rows
+//!   to another organization (a rowid table, or a `WITHOUT ROWID` table with a
+//!   UNIQUE index that does not name `org_id`), it lacks the
+//!   `<table>_org_no_move` or `<table>_org_no_move_update` guard, or either
+//!   guard's SQL leaves out an identity the live schema has (see
+//!   [`identity_terms`]);
 //! - a table in [`TENANT_MISSING_ORG_ID`] is not a tenant table, or already
 //!   has what the tenant check requires (remove it from the list);
 //! - `event_log` (a global table with a tenant column) lacks a `NOT NULL`
@@ -15,8 +20,12 @@
 //! - [`TENANT_MISSING_ORG_ID`] names a table outside its frozen baseline or
 //!   grows past it;
 //! - a grant table ([`GRANT_TENANT_COLUMN`]: `oauth_grants`, `ui_sessions`)
-//!   lacks a `NOT NULL` `org_id`, unless it is in [`GRANT_MISSING_ORG_ID`],
-//!   or is still listed there once it has one.
+//!   lacks a `NOT NULL` `org_id` or either generated trigger, unless it is in
+//!   [`GRANT_MISSING_ORG_ID`], or is still listed there once it has one;
+//! - a reference id of an I5 part (`docs/identity-migration.md`) lacks its
+//!   `<table>_<id>_org_parent` / `_org_parent_update` check, or sits on a
+//!   table whose organization can move (no `<table>_org_immutable`; `orgs`
+//!   is its own organization, and OAuth codes and tokens take their grant's).
 //!
 //! This file, not the table in the design, is the authority on which class a
 //! table is in; the design's table is kept in step with it.
@@ -52,7 +61,8 @@ mod support;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
-    /// Tenant data: `org_id NOT NULL` plus both generated triggers.
+    /// Tenant data: `org_id NOT NULL` plus the generated triggers (the guard
+    /// when a replace could move one of its rows).
     Tenant,
     /// FTS5 indexes. No `org_id`; every read joins through the owner table.
     DerivedIndex,
@@ -115,6 +125,7 @@ const TENANT: &[&str] = &[
     "memory",
     "memory_versions",
     "memory_embeddings",
+    "memory_chunks",
     // approvals and policy
     "approvals",
     "policy_authorizations",
@@ -125,10 +136,17 @@ const TENANT: &[&str] = &[
     "pending_notifications",
     "relay_messages",
     "zulip_sends",
+    // Hub tables until slice I5c (`identity.v1.tools.messaging`): every Zulip
+    // and vault tool is the default organization's, so each row is, and the
+    // part gives both `org_id` and the tenant triggers.
+    "zulip_fetch_cursors",
+    "vault_ingest_ledger",
     // skills and config
     "skill_versions",
     "skill_assignments",
     "skill_publish_staging",
+    "skill_sources",
+    "skill_version_yanks",
     "harness_config_bundles",
     "harness_config_proposals",
     "harness_config_drift",
@@ -141,86 +159,67 @@ const TENANT: &[&str] = &[
     "tool_calls",
     "web_search_cache",
     "code_symbols",
+    // the GitHub poller's per-organization state: org_id and the triggers from birth
+    "github_poll_repos",
     // inbound deliveries (`ua-ingress`): org_id and the triggers from birth
     "inbound_deliveries",
     // deliverables (`ua-deliverables`): org_id and the triggers from birth
     "deliverables",
     "deliverable_revisions",
+    "deliverable_files",
+    "deliverable_releases",
+    // the organization registry (`ua-org`): org_id from birth, the generated
+    // triggers from `organization.v1.registry.tenant`
+    "offices",
+    "org_role_grants",
+    "org_seats",
+    "org_service_identities",
+    // shared graph store (`ua-graph`): org_id from birth, triggers from `organization.v1.graph`
+    "graph_nodes",
+    "graph_edges",
+    "graph_org_counts",
+    // the principal name timeline (`identity.v1.store`): org_id and both
+    // triggers from birth
+    "principal_names",
+    // the unknown-start marker of a forget-and-reuse interval
+    // (`identity.v1.backfill`): org_id and both triggers from birth, through
+    // `tenant_sql`
+    "principal_names_start_unknown",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
 /// Today that is every tenant table except `inbound_deliveries` (born with
 /// its `org_id`), `deliverables` and `deliverable_revisions` (born with their
-/// `org_id`), `code_symbols`, the two graph canvas tables, and
-/// `web_search_cache` (`web.v2.tenant_keys`, `organization.v1.tools.web`):
-/// `harness_config_bundles` and `harness_config_proposals` carry a nullable
-/// `org_id` and no triggers.
-const TENANT_MISSING_ORG_ID: &[&str] = &[
-    "agent_lifecycle",
-    "agent_sessions",
-    "agent_tokens",
-    "agents",
-    "approvals",
-    "autonomous_cycle_transitions",
-    "autonomous_cycle_usage",
-    "autonomous_cycles",
-    "delegations",
-    "dispatch_receipts",
-    "dispatch_runs",
-    "goals",
-    "harness_config_bundles",
-    "harness_config_drift",
-    "harness_config_proposals",
-    "harness_config_report_window",
-    "idempotency_keys",
-    "managed_secrets",
-    "memory",
-    "memory_embeddings",
-    "memory_versions",
-    "message_index",
-    "message_reads",
-    "node_acceptance",
-    "node_claim_ops",
-    "node_command",
-    "node_command_notice",
-    "node_dispatch",
-    "node_followups",
-    "nodes",
-    "notify_outbox",
-    "pending_notifications",
-    "plan_checkpoints",
-    "plan_steps",
-    "plans",
-    "policy_authorizations",
-    "project_repo_bindings",
-    "relay_messages",
-    "review_ready_notices",
-    "routine_runs",
-    "routines",
-    "session_credentials",
-    "session_handoff_notes",
-    "session_profiles",
-    "session_wake",
-    "session_wake_offers",
-    "skill_assignments",
-    "skill_publish_staging",
-    "skill_versions",
-    "task_checks",
-    "task_comment_threads",
-    "task_comments",
-    "task_dependencies",
-    "task_goal_links",
-    "task_hold_members",
-    "task_holds",
-    "task_workflow",
-    "tasks",
-    "tool_calls",
-    "work_proposal_items",
-    "work_proposals",
-    "workflow_checkpoints",
-    "workflow_runs",
-    "zulip_sends",
-];
+/// `org_id`), `code_symbols`, the two graph canvas tables,
+/// `web_search_cache` (`web.v2.tenant_keys`, `organization.v1.tools.web`),
+/// the three skill registry tables (`skill_registry.v2.tenant_keys`,
+/// `organization.v1.tools.skills`), `project_repo_bindings`
+/// (`governance.v2.project_bindings_tenant_keys`,
+/// `organization.v1.tools.project_bindings`), `notify_outbox` and
+/// `pending_notifications` (`organization.v1.tools.notify`), `zulip_sends`
+/// (`organization.v1.tools.zulip`), the four harness config tables
+/// (`harness_config.v3.tenant_keys`, `organization.v1.tools.harness_config`),
+/// `routines` and `routine_runs` (`organization.v1.tools.routines`),
+/// `workflow_runs` and `workflow_checkpoints`
+/// (`organization.v1.tools.workflows`), the three plans tables
+/// (`organization.v1.tools.plans`), the three autonomous-cycle tables
+/// (`organization.v1.tools.cycles`), `approvals`
+/// (`organization.v1.tools.approvals`), `tasks`, `task_dependencies`,
+/// `task_comments` and `task_comment_threads` (`organization.v1.tools.tasks`),
+/// `managed_secrets` (`managed_secrets.v2.tenant_keys`,
+/// `organization.v1.tools.managed_secrets`), `policy_authorizations`
+/// (`organization.v1.tools.policy_authorizations`), `tool_calls`
+/// (`organization.v1.tools.tool_calls`), `memory`, `memory_versions`
+/// and `memory_embeddings` (`organization.v1.memory`, `memory.v2.org_scope`),
+/// `message_index` and `message_reads` (`organization.v1.tools.messaging`),
+/// `relay_messages` (`organization.v1.tools.relay`), the seven node tables
+/// (`node_queue.v2.tenant_keys`, `organization.v1.tools.nodes`),
+/// `dispatch_runs` and `dispatch_receipts` (`organization.v1.tools.dispatch`)
+/// `idempotency_keys` (`idempotency.v2.tenant_keys`,
+/// `organization.v1.tools.idempotency`) and the nine agent and session
+/// tables (`organization.v1.tools.agents`): every tenant table, so the list
+/// is empty and the guard now holds every tenant table to the full check.
+const TENANT_MISSING_ORG_ID: &[&str] = &[];
 
 const DERIVED_INDEX: &[&str] = &["task_fts", "memory_fts"];
 
@@ -253,14 +252,33 @@ const HUB: &[&str] = &[
     "github_poll_state",
     "slack_seen_signatures",
     "slack_seen_deliveries",
-    "zulip_fetch_cursors",
-    "vault_ingest_ledger",
     "import_runs",
     "schema_parts",
     // The audit record of applied procedure parts (not in the design's list,
     // which predates it).
     "schema_procedures",
     "ledger_meta",
+    // The evidence key store and checkpoint table (`evidence_key_store.v1` and
+    // `evidence_key_store.v2.checkpoint_checks`, `docs/evidence-export.md` S2).
+    // The key store is hub-wide and holds public keys only. A checkpoint row is
+    // hub-scoped bookkeeping: its `org_id` is nullable and set only on an
+    // `org`-class row (checked against `orgs` by trigger), so neither table is
+    // a tenant table and neither takes the tenant triggers.
+    "evidence_key",
+    "evidence_checkpoint",
+    // The append-only export snapshot (`evidence_bundle_snapshot.v1`): one row
+    // per checkpoint, keyed by `checkpoint_id`, holding that checkpoint's
+    // frozen withheld counts and org ordinals. Hub-scoped bookkeeping like the
+    // checkpoint row it belongs to.
+    "evidence_export_snapshot",
+    // The identity backfill's bookkeeping (`identity.v1.backfill`,
+    // `docs/identity-migration.md` slice I6): hub-wide counters of the
+    // references it could not resolve, per table, column and class (counts
+    // only, reported by `system_doctor` to the hub reader), and the per-table
+    // rowid watermark that scopes principal-birth propagation. Neither holds
+    // a label, a name or an organization's row.
+    "identity_backfill_unresolved",
+    "identity_backfill_watermarks",
 ];
 
 /// The frozen baseline the missing list started from when the classification
@@ -347,8 +365,10 @@ const TENANT_MISSING_BASELINE_LEN: usize = 68;
 const GRANT_TENANT_COLUMN: &[&str] = &["oauth_grants", "ui_sessions"];
 
 /// Grant tables that do not have their `org_id` yet: the same temporary
-/// relaxation as [`TENANT_MISSING_ORG_ID`]. May only shrink.
-const GRANT_MISSING_ORG_ID: &[&str] = &["oauth_grants", "ui_sessions"];
+/// relaxation as [`TENANT_MISSING_ORG_ID`]. May only shrink. `oauth_grants`
+/// left it with `identity.v1.tools.credentials` (slice I5a of
+/// `docs/identity-migration.md`); `ui_sessions` leaves it with M1.
+const GRANT_MISSING_ORG_ID: &[&str] = &["ui_sessions"];
 
 /// SQLite's own tables.
 const SQLITE_INTERNAL: &[&str] = &["sqlite_sequence", "sqlite_stat1", "sqlite_stat4"];
@@ -411,6 +431,210 @@ fn has_trigger(conn: &Connection, table: &str, name: &str) -> bool {
     .is_some()
 }
 
+/// Whether an `INSERT OR REPLACE` could move a row of `table` to another
+/// organization. A rowid table always can, because a replace can name the
+/// victim's rowid. A `WITHOUT ROWID` table can when a UNIQUE index does not
+/// include `org_id`. Read from the table's own declaration and its indexes, not
+/// from the guard's logic, so a mistake in that logic shows up here.
+fn guard_required(conn: &Connection, table: &str) -> bool {
+    let without_rowid: i64 = conn
+        .query_row("SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = ?1", [table], |r| {
+            r.get(0)
+        })
+        .unwrap_or(0);
+    if without_rowid == 0 {
+        return true;
+    }
+    let mut stmt = conn.prepare("SELECT name FROM pragma_index_list(?1) WHERE \"unique\" = 1").unwrap();
+    let indexes: Vec<String> =
+        stmt.query_map([table], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    indexes.into_iter().any(|index| {
+        let mut info =
+            conn.prepare("SELECT count(*) FROM pragma_index_info(?1) WHERE name = 'org_id'").unwrap();
+        info.query_row([index.as_str()], |r| r.get::<_, i64>(0)).unwrap() == 0
+    })
+}
+
+/// The two no-move guards a movable table carries: `INSERT OR REPLACE`
+/// (`BEFORE INSERT`) and `UPDATE OR REPLACE` (`BEFORE UPDATE`).
+const NO_MOVE_GUARDS: [&str; 2] = ["org_no_move", "org_no_move_update"];
+
+/// Lowercase, with every run of whitespace one space: the form both sides of
+/// the coverage check are compared in, so a newline in an index's `WHERE`
+/// matches the same text inside a trigger.
+fn normalized(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// The elements between the outermost parentheses of a `CREATE INDEX`, split on
+/// top-level commas, and the `WHERE` predicate after them, if any. The test's
+/// own reading, not the generator's.
+fn index_parts(sql: &str) -> (Vec<String>, Option<String>) {
+    let open = sql.find('(').expect("an index statement has an element list");
+    let (mut depth, mut quoted, mut current, mut elements) = (0i32, false, String::new(), Vec::new());
+    let mut close = None;
+    for (i, c) in sql[open..].char_indices() {
+        match c {
+            '\'' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            ',' if !quoted && depth == 1 => {
+                elements.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        if i > 0 {
+            current.push(c);
+        }
+    }
+    elements.push(current);
+    let rest = sql[close.expect("balanced") + 1..].trim();
+    let predicate =
+        (rest.len() > 5 && rest[..5].eq_ignore_ascii_case("where")).then(|| rest[5..].trim().to_string());
+    (elements.into_iter().map(|e| e.trim().to_string()).collect(), predicate)
+}
+
+/// The identities a no-move guard on `table` must cover, read from the live
+/// schema each time this runs: one entry per identity, each a list of text
+/// fragments the guard's SQL must contain (compared [`normalized`]).
+///
+/// - the primary key, unless it names `org_id`: `(c) = (NEW.c)` for its
+///   columns, joined as the guard joins them;
+/// - the implicit rowid of a rowid table whose key is not the rowid alias:
+///   `rowid = NEW.rowid`;
+/// - every UNIQUE index whose columns do not include `org_id`: the comparison
+///   of its columns (a column element in full, `(c) = (NEW.c)`; an expression
+///   element by its left side, `(<expr>) = (`), and a partial index's `WHERE`.
+///
+/// The guards' identity terms are computed once, when each trigger is created,
+/// so a part that later adds a UNIQUE index to a guarded table leaves the index
+/// out of both guards. Reading the expected identities from the live schema
+/// here, rather than trusting that the trigger exists, is what catches that.
+fn identity_terms(conn: &Connection, table: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut stmt = conn.prepare("SELECT name, type, pk FROM pragma_table_info(?1) ORDER BY cid").unwrap();
+    let columns: Vec<(String, String, i64)> = stmt
+        .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let key: Vec<&(String, String, i64)> = columns.iter().filter(|c| c.2 > 0).collect();
+    if !key.is_empty() && !key.iter().any(|c| c.0 == "org_id") {
+        let term = key.iter().map(|c| format!("({}) = (new.{})", c.0, c.0)).collect::<Vec<_>>().join(" and ");
+        out.push(("primary key".to_string(), vec![term]));
+    }
+    let without_rowid: i64 = conn
+        .query_row("SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = ?1", [table], |r| {
+            r.get(0)
+        })
+        .unwrap_or(0);
+    let rowid_alias = key.len() == 1 && key[0].1.eq_ignore_ascii_case("integer");
+    if without_rowid == 0 && !rowid_alias {
+        out.push(("rowid".to_string(), vec!["rowid = new.rowid".to_string()]));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT name FROM pragma_index_list(?1) WHERE \"unique\" = 1 AND origin <> 'pk' ORDER BY name",
+        )
+        .unwrap();
+    let indexes: Vec<String> =
+        stmt.query_map([table], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    for index in indexes {
+        let mut info = conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno").unwrap();
+        let cols: Vec<Option<String>> =
+            info.query_map([&index], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        if cols.iter().flatten().any(|c| c == "org_id") {
+            continue;
+        }
+        let sql: Option<String> = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1", [&index], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut fragments = Vec::new();
+        match sql {
+            // A UNIQUE constraint's auto-index: plain columns.
+            None => fragments.push(
+                cols.iter().flatten().map(|c| format!("({c}) = (new.{c})")).collect::<Vec<_>>().join(" and "),
+            ),
+            Some(sql) => {
+                let (elements, predicate) = index_parts(&sql);
+                let mut plain = Vec::new();
+                for element in elements {
+                    // A sort order is not part of the compared value.
+                    let mut words: Vec<&str> = element.split_whitespace().collect();
+                    if words.len() > 1
+                        && ["asc", "desc"].contains(&words[words.len() - 1].to_lowercase().as_str())
+                    {
+                        words.pop();
+                    }
+                    // A column, alone or with a `COLLATE`, is compared in
+                    // full; an expression by its stored side.
+                    let is_column = columns.iter().any(|c| c.0 == words[0])
+                        && (words.len() == 1 || words[1].eq_ignore_ascii_case("collate"));
+                    let element = words.join(" ");
+                    if is_column {
+                        let rest = &element[words[0].len()..];
+                        plain.push(format!("({element}) = (new.{}{rest})", words[0]));
+                    } else {
+                        fragments.push(format!("({element}) = ("));
+                    }
+                }
+                if !plain.is_empty() {
+                    fragments.push(plain.join(" and "));
+                }
+                if let Some(p) = predicate {
+                    fragments.push(p);
+                }
+            }
+        }
+        out.push((format!("unique index {index}"), fragments));
+    }
+    out.into_iter().map(|(what, f)| (what, f.iter().map(|x| normalized(x)).collect())).collect()
+}
+
+/// What is wrong with `table`'s two no-move guards: a guard that is missing,
+/// or one whose SQL does not cover an identity the live schema has.
+fn guard_gaps(conn: &Connection, table: &str) -> Vec<String> {
+    if !guard_required(conn, table) {
+        return Vec::new();
+    }
+    let terms = identity_terms(conn, table);
+    let mut gaps = Vec::new();
+    for suffix in NO_MOVE_GUARDS {
+        let guard = format!("{table}_{suffix}");
+        let Some(sql) = trigger_sql(conn, table, &guard) else {
+            gaps.push(format!("no {guard} trigger"));
+            continue;
+        };
+        let sql = normalized(&sql);
+        for (what, fragments) in &terms {
+            if let Some(missing) = fragments.iter().find(|f| !sql.contains(f.as_str())) {
+                gaps.push(format!("{guard} does not cover its {what} (no `{missing}`)"));
+            }
+        }
+    }
+    gaps
+}
+
+/// `name`'s SQL when it is a trigger on `table`.
+fn trigger_sql(conn: &Connection, table: &str, name: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1 AND tbl_name = ?2",
+        [name, table],
+        |r| r.get(0),
+    )
+    .optional()
+    .unwrap()
+}
+
 /// What the tenant check finds wrong with `table`; empty when it passes.
 fn tenant_gaps(conn: &Connection, table: &str) -> Vec<String> {
     let mut gaps = Vec::new();
@@ -425,6 +649,9 @@ fn tenant_gaps(conn: &Connection, table: &str) -> Vec<String> {
             gaps.push(format!("no {name} trigger"));
         }
     }
+    // The organization must not be movable by `INSERT OR REPLACE` or
+    // `UPDATE OR REPLACE` either, through any identity the table has now.
+    gaps.extend(guard_gaps(conn, table));
     gaps
 }
 
@@ -523,7 +750,20 @@ fn problems(conn: &Connection, l: &Lists<'_>) -> Vec<String> {
             (false, false) => out.push(format!(
                 "{name}: a grant table needs a NOT NULL org_id (the grant carries the organization)"
             )),
-            _ => {}
+            // A grant's organization is as fixed as a tenant row's: the
+            // generated triggers refuse an unknown organization and a move.
+            (false, true) => {
+                for suffix in ["org_exists", "org_immutable"] {
+                    let trigger = format!("{name}_{suffix}");
+                    if !has_trigger(conn, name, &trigger) {
+                        out.push(format!("{name}: grant table with no {trigger} trigger"));
+                    }
+                }
+                for gap in guard_gaps(conn, name) {
+                    out.push(format!("{name}: grant table with {gap}"));
+                }
+            }
+            (true, false) => {}
         }
     }
     out
@@ -568,55 +808,46 @@ fn a_stale_entry_fails() {
 
 #[test]
 fn a_tenant_table_must_leave_the_missing_list_once_it_passes_and_fail_otherwise() {
+    // The live list is empty, so park a converted baseline table on a list
+    // built here: a table that passes may not stay listed.
     let conn = schema();
-    // Give `goals` its tenant shape by hand, as its part will.
-    conn.execute_batch(
-        "ALTER TABLE goals ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default';
-         CREATE TRIGGER goals_org_exists BEFORE INSERT ON goals
-         WHEN NOT EXISTS (SELECT 1 FROM orgs WHERE id = NEW.org_id)
-         BEGIN SELECT RAISE(ABORT, 'unknown organization'); END;
-         CREATE TRIGGER goals_org_immutable BEFORE UPDATE OF org_id ON goals
-         WHEN OLD.org_id IS NOT NULL AND NEW.org_id IS NOT OLD.org_id
-         BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;",
-    )
-    .unwrap();
-    let found = problems(&conn, &lists());
-    assert_eq!(found, ["goals: now passes the tenant check; remove it from TENANT_MISSING_ORG_ID"]);
+    let parked = ["agent_lifecycle"];
+    let found = problems(&conn, &Lists { missing: &parked, ..lists() });
+    assert_eq!(found, ["agent_lifecycle: now passes the tenant check; remove it from TENANT_MISSING_ORG_ID"]);
 
-    // Off the list, `goals` passes, and `tasks` (still without org_id) fails.
-    let shrunk: Vec<&str> =
-        TENANT_MISSING_ORG_ID.iter().copied().filter(|t| !["goals", "tasks"].contains(t)).collect();
-    let l = Lists { missing: &shrunk, ..lists() };
-    let found = problems(&conn, &l);
+    // Strip a generated trigger: listed, it is a tolerated gap; off the
+    // list, the same gap fails, as does a gap in any other converted table.
+    conn.execute_batch("DROP TRIGGER agent_lifecycle_org_immutable; DROP TRIGGER agents_org_exists;")
+        .unwrap();
+    let found = problems(&conn, &Lists { missing: &parked, ..lists() });
+    assert_eq!(found, ["agents: tenant table with no agents_org_exists trigger"]);
+    let found = problems(&conn, &lists());
     assert_eq!(
         found,
         [
-            "tasks: tenant table with no org_id",
-            "tasks: tenant table with no tasks_org_exists trigger",
-            "tasks: tenant table with no tasks_org_immutable trigger",
+            "agent_lifecycle: tenant table with no agent_lifecycle_org_immutable trigger",
+            "agents: tenant table with no agents_org_exists trigger",
         ]
     );
+
+    // A synthetic tenant table with no org_id at all fails off the list too.
+    conn.execute_batch("CREATE TABLE synthetic_widgets (id INTEGER PRIMARY KEY);").unwrap();
+    let tenant: Vec<&str> = TENANT.iter().copied().chain(["synthetic_widgets"]).collect();
+    let mut l: Lists<'_> = lists();
+    l.classes.retain(|(c, _)| *c != Class::Tenant);
+    l.classes.push((Class::Tenant, tenant.as_slice()));
+    let found = problems(&conn, &l);
+    assert!(found.contains(&"synthetic_widgets: tenant table with no org_id".to_string()), "{found:?}");
 }
 
 #[test]
 fn only_tenant_tables_may_be_listed_as_missing() {
     let conn = schema();
-    // Swap one entry for a hub table, so the list keeps its length.
-    let missing: Vec<&str> =
-        TENANT_MISSING_ORG_ID.iter().copied().filter(|t| *t != "goals").chain(["orgs"]).collect();
-    // Give `goals` its tenant shape, so leaving the list is not itself a finding.
-    conn.execute_batch(
-        "ALTER TABLE goals ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default';
-         CREATE TRIGGER goals_org_exists BEFORE INSERT ON goals
-         WHEN NOT EXISTS (SELECT 1 FROM orgs WHERE id = NEW.org_id)
-         BEGIN SELECT RAISE(ABORT, 'unknown organization'); END;
-         CREATE TRIGGER goals_org_immutable BEFORE UPDATE OF org_id ON goals
-         WHEN OLD.org_id IS NOT NULL AND NEW.org_id IS NOT OLD.org_id
-         BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;",
-    )
-    .unwrap();
-    let l = Lists { missing: &missing, ..lists() };
-    let found = problems(&conn, &l);
+    // A hub table on the list fails; a genuinely gapped tenant table beside
+    // it does not, so the hub entry is the only finding.
+    conn.execute_batch("DROP TRIGGER agent_lifecycle_org_immutable;").unwrap();
+    let missing = ["agent_lifecycle", "orgs"];
+    let found = problems(&conn, &Lists { missing: &missing, ..lists() });
     assert_eq!(found, ["orgs: listed as missing org_id but is not a tenant table"]);
 }
 
@@ -646,11 +877,13 @@ fn a_new_tenant_table_cannot_be_parked_on_the_missing_list() {
         "{found:?}"
     );
 
-    // A list longer than the baseline fails on its length alone (the list has
-    // shrunk below the baseline, so pad it with entries already on it).
-    let padded: Vec<&str> =
-        TENANT_MISSING_ORG_ID.iter().copied().cycle().take(TENANT_MISSING_BASELINE_LEN + 1).collect();
-    let found = problems(&schema(), &Lists { missing: &padded, ..lists() });
+    // A list longer than the baseline fails on its length alone (the live
+    // list is empty, so pad with one baseline table whose trigger is
+    // stripped, which may legitimately stay listed).
+    let conn = schema();
+    conn.execute_batch("DROP TRIGGER agent_lifecycle_org_immutable;").unwrap();
+    let padded: Vec<&str> = std::iter::repeat_n("agent_lifecycle", TENANT_MISSING_BASELINE_LEN + 1).collect();
+    let found = problems(&conn, &Lists { missing: &padded, ..lists() });
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].starts_with("TENANT_MISSING_ORG_ID has 69 entries"), "{found:?}");
 }
@@ -658,15 +891,25 @@ fn a_new_tenant_table_cannot_be_parked_on_the_missing_list() {
 #[test]
 fn grant_tables_are_tracked_until_they_carry_org_id() {
     let conn = schema();
-    // With the relaxation removed, both grant tables fail.
+    // With the relaxation removed, the grant table without its column fails.
     let l = Lists { grants_missing: &[], ..lists() };
     assert_eq!(
         problems(&conn, &l),
-        [
-            "oauth_grants: a grant table needs a NOT NULL org_id (the grant carries the organization)",
-            "ui_sessions: a grant table needs a NOT NULL org_id (the grant carries the organization)",
-        ]
+        ["ui_sessions: a grant table needs a NOT NULL org_id (the grant carries the organization)"]
     );
+    // A converted grant table may not be parked on the list again.
+    let parked = ["oauth_grants", "ui_sessions"];
+    assert_eq!(
+        problems(&conn, &Lists { grants_missing: &parked, ..lists() }),
+        ["oauth_grants: now has a NOT NULL org_id; remove it from GRANT_MISSING_ORG_ID"]
+    );
+    // A converted grant table keeps its generated triggers.
+    conn.execute_batch("DROP TRIGGER oauth_grants_org_immutable;").unwrap();
+    assert_eq!(
+        problems(&conn, &lists()),
+        ["oauth_grants: grant table with no oauth_grants_org_immutable trigger"]
+    );
+    let conn = schema();
     // Once one has its column, it must leave the list.
     conn.execute_batch("ALTER TABLE ui_sessions ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default';").unwrap();
     assert_eq!(
@@ -819,6 +1062,36 @@ fn insert_findings(origin: &str, text: &str, keyed: &BTreeSet<&str>) -> (Vec<Str
     (out, seen)
 }
 
+/// Released, checksum-locked parts whose SQL creates a trigger that inserts
+/// into a tenant table without naming `org_id`, and that a later part drops
+/// and recreates naming it. The released text cannot change (`ua-store`
+/// refuses an edited part), so it is excused here by its exact text, in its
+/// own file only; the trigger scan below still checks the live trigger, which
+/// is the one that runs. Each entry must still be found, so none goes stale.
+///
+/// - `memory_versions.v1`'s `memory_versions_capture`, recreated by
+///   `memory.v2.org_scope` with `OLD.org_id`.
+fn released_superseded() -> [(&'static str, &'static str); 1] {
+    [("crates/ua-memory/src/schema.rs", ua_memory::VERSIONS_SCHEMA.sql)]
+}
+
+/// `src` with each excused released text in it blanked (newlines kept, so
+/// line numbers hold), and how many were blanked.
+fn without_released_superseded(path: &str, src: &str) -> (String, usize) {
+    let mut out = src.to_string();
+    let mut hits = 0;
+    for (file, sql) in released_superseded() {
+        if path.ends_with(file)
+            && let Some(at) = out.find(sql)
+        {
+            let blank: String = sql.chars().map(|c| if c == '\n' { c } else { ' ' }).collect();
+            out.replace_range(at..at + sql.len(), &blank);
+            hits += 1;
+        }
+    }
+    (out, hits)
+}
+
 #[test]
 fn every_insert_into_a_keyed_tenant_table_names_org_id() {
     let keyed = keyed_tenant_tables();
@@ -827,8 +1100,12 @@ fn every_insert_into_a_keyed_tenant_table_names_org_id() {
     let mut seen = 0;
     let files = support::sources();
     assert!(files.len() > 100, "found only {} source files", files.len());
+    let mut excused = 0;
     for (path, src) in &files {
-        let (f, n) = insert_findings(&path.display().to_string(), &support::without_tests_raw(src), &keyed);
+        let path = path.display().to_string();
+        let (text, hits) = without_released_superseded(&path, &support::without_tests_raw(src));
+        excused += hits;
+        let (f, n) = insert_findings(&path, &text, &keyed);
         found.extend(f);
         seen += n;
     }
@@ -848,6 +1125,11 @@ fn every_insert_into_a_keyed_tenant_table_names_org_id() {
         seen += n;
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
+    assert_eq!(
+        excused,
+        released_superseded().len(),
+        "an excused released part was not found; drop its entry"
+    );
     // The scan sees the inserts it is meant to: the code family's, the
     // inbound table's and its two copies (GitHub, Slack).
     assert!(seen >= 5, "saw only {seen} inserts into keyed tenant tables");
@@ -891,4 +1173,218 @@ fn the_insert_guard_catches_a_missing_org_id_and_accepts_a_named_one() {
     let body =
         "CREATE TRIGGER t AFTER UPDATE ON x BEGIN INSERT INTO code_symbols (workspace) VALUES (1); END";
     assert_eq!(insert_findings("trigger t", body, &keyed).0.len(), 1);
+}
+
+/// Every I5 reference argument, derived from the registered parts: the
+/// credentials family (I5a), the work family and the parts of the crates
+/// owning `memory`, `deliverable_releases` and `orgs` (I5b), the messaging
+/// family (I5c), the organization registry (I5d), and any reference part
+/// registered after them.
+fn reference_args() -> Vec<&'static str> {
+    ua_store::principal_refs::reference_parts(&ua_tools::schema_parts())
+        .into_iter()
+        .flat_map(|p| p.args.iter().copied())
+        .collect()
+}
+
+/// Review S1 (#205): I6's backfill covers every label-resolved reference of
+/// every registered reference part, derived from the registered parts rather
+/// than a hand-picked list, so a reference part added in any crate cannot
+/// escape it; and it backfills nothing no registered part resolves.
+/// Writer-passed (`:passed`) references and `org:` arguments are never
+/// backfilled.
+#[test]
+fn the_backfill_covers_every_registered_label_resolved_reference() {
+    let backfilled: Vec<&str> = ua_store::principal_backfill::BACKFILL_REFS
+        .iter()
+        .map(|a| a.split_once('~').map_or(*a, |(r, _)| r))
+        .collect();
+    let resolved: Vec<&str> =
+        reference_args().into_iter().filter(|a| !a.starts_with("org:") && !a.contains(":passed")).collect();
+    for arg in &resolved {
+        assert!(backfilled.contains(arg), "{arg} is label-resolved and must be backfilled");
+    }
+    for arg in &backfilled {
+        assert!(resolved.contains(arg), "{arg} is backfilled but no registered part resolves it");
+    }
+    assert_eq!(resolved.len(), backfilled.len(), "each reference once");
+}
+
+/// The derivation finds every identity reference part: each registered
+/// `identity.v1.*` part after I4's own two is one, except I6's backfill,
+/// which reads the reference parts rather than being one, and its arguments
+/// are in [`reference_args`].
+#[test]
+fn every_registered_identity_reference_part_is_derived() {
+    let found: Vec<&str> =
+        ua_store::principal_refs::reference_parts(&ua_tools::schema_parts()).iter().map(|p| p.name).collect();
+    let identity: Vec<&str> = ua_tools::schema_parts()
+        .iter()
+        .map(|p| p.name)
+        .filter(|n| n.starts_with("identity.v1."))
+        .filter(|n| {
+            ![
+                ua_store::principals::STORE_PART_NAME,
+                ua_store::principals::PRINCIPALS_PART_NAME,
+                ua_store::principal_backfill::BACKFILL_PART_NAME,
+            ]
+            .contains(n)
+        })
+        .collect();
+    assert_eq!(found, identity);
+    let args = reference_args();
+    for arg in
+        ua_store::principal_refs::REGISTRY_REFS.iter().chain(ua_store::principal_refs::CREDENTIALS_REFS)
+    {
+        assert!(args.contains(arg), "{arg}");
+    }
+}
+
+/// What is wrong with the reference ids on this schema; empty when each
+/// carries its agreement check on a table whose organization is fixed.
+fn reference_gaps(conn: &Connection) -> Vec<String> {
+    let mut out = Vec::new();
+    for (table, column) in ua_store::principal_refs::reference_columns(&reference_args()) {
+        if column.ends_with("_kind") {
+            continue;
+        }
+        for suffix in ["org_parent", "org_parent_update"] {
+            let trigger = format!("{table}_{column}_{suffix}");
+            if !has_trigger(conn, &table, &trigger) {
+                out.push(format!("{table}.{column}: no {trigger} trigger"));
+            }
+        }
+        let own_org = table == "orgs" || table == "oauth_codes" || table == "oauth_tokens";
+        if !own_org && !has_trigger(conn, &table, &format!("{table}_org_immutable")) {
+            out.push(format!("{table}.{column}: its table's org_id can move"));
+        }
+    }
+    out
+}
+
+#[test]
+fn every_reference_id_keeps_its_agreement_check() {
+    let conn = schema();
+    assert!(reference_args().len() > 30, "the I5 parts' references are listed");
+    assert_eq!(reference_gaps(&conn), Vec::<String>::new());
+    conn.execute_batch("DROP TRIGGER approvals_resolved_by_id_org_parent_update;").unwrap();
+    assert_eq!(
+        reference_gaps(&conn),
+        ["approvals.resolved_by_id: no approvals_resolved_by_id_org_parent_update trigger"]
+    );
+    conn.execute_batch("DROP TRIGGER tasks_org_immutable;").unwrap();
+    assert_eq!(reference_gaps(&conn).len(), 3, "both task references and the dropped check");
+    // The registry's pairs (I5d) lean on the tenant trigger
+    // `organization.v1.registry.tenant` generates.
+    conn.execute_batch("DROP TRIGGER org_role_grants_org_immutable;").unwrap();
+    let gaps = reference_gaps(&conn);
+    for want in [
+        "org_role_grants.principal_id: its table's org_id can move",
+        "org_role_grants.added_by_id: its table's org_id can move",
+    ] {
+        assert!(gaps.iter().any(|g| g == want), "{want}: {gaps:?}");
+    }
+}
+
+/// Hub #2872: a guard's identity terms are fixed when the trigger is created.
+/// A part that runs after the guard parts and adds a UNIQUE index to a guarded
+/// table (here a hub-wide unique `offices.slug`, which a replace could then
+/// collide on across organizations) leaves that index out of both guards. The
+/// trigger still exists, so only the coverage check, which reads the identities
+/// from the live schema, fails.
+#[test]
+fn a_unique_index_added_after_the_guards_fails_the_coverage_check() {
+    const LATER: ua_store::SchemaPart = ua_store::SchemaPart {
+        name: "synthetic.v1.offices_slug",
+        sql: "CREATE UNIQUE INDEX offices_slug_global ON offices (slug);",
+    };
+    let mut parts = ua_tools::schema_parts();
+    parts.extend(ua_tools::optional_schema_parts());
+    parts.push(LATER.into());
+    let mut conn = Connection::open_in_memory().unwrap();
+    ua_store::schema::apply(&mut conn, &parts).unwrap();
+    let found = problems(&conn, &lists());
+    assert_eq!(
+        found,
+        [
+            "offices: tenant table with offices_org_no_move does not cover its unique index offices_slug_global \
+             (no `(slug) = (new.slug)`)",
+            "offices: tenant table with offices_org_no_move_update does not cover its unique index \
+             offices_slug_global (no `(slug) = (new.slug)`)",
+        ]
+    );
+    // The remedy: a refresh part after the one that added the index.
+    let refresh = ua_store::org::no_move_refresh_part("synthetic.v1.no_move_refresh");
+    ua_store::schema::apply(&mut conn, &[refresh]).unwrap();
+    assert_eq!(problems(&conn, &lists()), Vec::<String>::new());
+}
+
+/// A missing update guard is a gap of its own, like a missing insert guard.
+#[test]
+fn a_tenant_table_without_its_update_guard_fails() {
+    let conn = schema();
+    conn.execute_batch("DROP TRIGGER tasks_org_no_move_update;").unwrap();
+    assert_eq!(problems(&conn, &lists()), ["tasks: tenant table with no tasks_org_no_move_update trigger"]);
+}
+
+/// A part that rebuilds a guarded table (drop and create) after the guard parts
+/// drops every trigger on it. On a fresh schema this test sees the missing
+/// guards; on an existing database nothing re-creates them, because the guard
+/// parts are recorded and never run again: only re-running guard creation does.
+/// No part in `schema_parts` runs after the guard parts today; this pins what
+/// one that rebuilt a table would need.
+#[test]
+fn a_table_rebuilt_after_the_guard_parts_loses_its_guards_until_guard_creation_runs_again() {
+    let conn = schema();
+    let saved = |kind: &str| -> Vec<String> {
+        conn.prepare(
+            "SELECT sql FROM sqlite_master WHERE type = ?1 AND tbl_name = 'offices' AND sql IS NOT NULL",
+        )
+        .unwrap()
+        .query_map([kind], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    };
+    let create: String = conn
+        .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'offices'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let (indexes, triggers) = (saved("index"), saved("trigger"));
+    conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE offices;").unwrap();
+    conn.execute_batch(&create).unwrap();
+    for sql in indexes.iter().chain(triggers.iter().filter(|t| !t.contains("_org_no_move"))) {
+        conn.execute_batch(sql).unwrap();
+    }
+    assert_eq!(
+        problems(&conn, &lists()),
+        [
+            "offices: tenant table with no offices_org_no_move trigger",
+            "offices: tenant table with no offices_org_no_move_update trigger",
+        ]
+    );
+    for part in [ua_store::org::NO_MOVE_PART, ua_store::org::NO_MOVE_UPDATE_PART] {
+        (part.run)(&conn, part.args).unwrap();
+    }
+    assert_eq!(problems(&conn, &lists()), Vec::<String>::new());
+}
+
+/// The coverage check reads every identity shape the guarded tables have: a
+/// primary key, a rowid, a plain, `COLLATE`, partial and expression UNIQUE
+/// index. Each check here must find its fragment in both guards; a shape the
+/// reader got wrong would fail `every_table_is_classified` instead.
+#[test]
+fn the_coverage_check_reads_every_identity_shape_in_the_schema() {
+    let conn = schema();
+    let has = |table: &str, what: &str| identity_terms(&conn, table).iter().any(|(w, _)| w == what);
+    assert!(has("tasks", "primary key"));
+    assert!(has("offices", "rowid"));
+    assert!(has("message_index", "unique index sqlite_autoindex_message_index_2"));
+    assert!(has("task_holds", "unique index idx_task_holds_active_root"));
+    assert!(has("graph_edges", "unique index idx_graph_edges_depends_on_dep_id"));
+    let terms = identity_terms(&conn, "deliverable_releases");
+    let collate =
+        terms.iter().find(|(w, _)| w == "unique index idx_deliverable_releases_active_destination").unwrap();
+    assert!(collate.1.iter().any(|f| f.contains("collate nocase")), "{collate:?}");
 }

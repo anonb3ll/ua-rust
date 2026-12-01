@@ -41,6 +41,8 @@ pub struct Config {
     pub db_path: Option<PathBuf>,
     /// Root that `fs_write`, `run_cmd` and `git_*` are confined to.
     pub workspace: Option<PathBuf>,
+    /// Existing private directory for approval-gated file deliverable releases.
+    pub deliverable_release_root: Option<PathBuf>,
     /// Extra read-only roots for `fs_read`/`fs_list`/`fs_search`.
     #[serde(deserialize_with = "string_or_list")]
     pub read_roots: Vec<PathBuf>,
@@ -121,6 +123,15 @@ pub struct Config {
     /// revisions are dropped first, whatever `graph_canvas_history_max`
     /// allows; a single revision larger than the budget is not kept.
     pub graph_canvas_history_max_bytes: u64,
+    /// Maximum graph nodes one organization may hold in `graph_nodes`.
+    /// Creating a new node past it is refused (`graph_quota_exceeded`).
+    pub graph_max_nodes_per_org: u64,
+    /// Maximum graph edges one organization may hold in `graph_edges`.
+    /// Asserting a new edge past it is refused (`graph_quota_exceeded`).
+    pub graph_max_edges_per_org: u64,
+    /// Maximum live (`valid_to IS NULL`) incident edges a single graph node
+    /// may carry. Prevents unbounded parallel-edge fanout DoS on a single node.
+    pub graph_max_live_edges_per_node: u64,
     /// Client evidence events (`evidence_append`) one identity may append per
     /// rolling hour. Past it the call is refused (`rate_limited`). Counted
     /// from the ledger, so it holds across restarts.
@@ -157,6 +168,12 @@ pub struct Config {
     pub agent_workspaces: BTreeMap<String, String>,
     /// Embedding model for semantic memory search (needs the `embeddings` feature).
     pub embed_model: String,
+    /// Memory embedder backend configuration (`[memory]` table).
+    pub memory: MemoryConfig,
+    /// Test hook: OpenAI-compatible embedder API key handed in directly instead
+    /// of through `UA_EMBED_API_KEY`. It cannot be set from TOML or the environment.
+    #[serde(skip)]
+    pub embed_api_key_value: Option<SecretString>,
     /// Edition: `full` (default) or `core`, which hides ledger features.
     pub edition: String,
     /// Public base URL of the hub, e.g. `https://hub.example.com`. It is the
@@ -236,11 +253,17 @@ pub struct Config {
     #[serde(skip)]
     pub python_lint_timeout: Option<std::time::Duration>,
     /// Outbound notification webhook (`notify`, `flush_digest`). Unset keeps
-    /// notifications in the outbox with status `not_configured`.
+    /// notifications in the outbox with status `not_configured`. Must use
+    /// `https` for any non-loopback destination when `notify_webhook_secret`
+    /// or URL credentials are set; plain `http` with credentials is allowed
+    /// only on loopback, while unauthenticated plain `http` remains allowed
+    /// for operator-configured peers.
     pub notify_webhook_url: Option<String>,
     /// Header name that carries `notify_webhook_secret`.
     pub notify_webhook_header: String,
     /// Header value sent with every webhook delivery (e.g. `Bearer ...`).
+    /// Never sent over plain `http` to a non-loopback address (`https` is
+    /// required; loopback `http` is allowed).
     #[serde(skip_serializing)]
     pub notify_webhook_secret: Option<SecretString>,
     /// Delivery attempts per notification (1-10) before it is marked failed.
@@ -357,8 +380,9 @@ pub struct Config {
     /// Unset: no GitHub lookups at all.
     pub github_token_env: Option<String>,
     /// Name of the environment variable holding the secret that
-    /// `POST /api/github/webhook` verifies `X-Hub-Signature-256` with.
-    /// Unset: the endpoint refuses every delivery.
+    /// the default organization's webhook routes (`POST /api/github/webhook`
+    /// and `POST /api/github/webhook/default`) verify `X-Hub-Signature-256`
+    /// with. Unset: those routes refuse every delivery.
     pub github_webhook_secret_env: Option<String>,
     /// Seconds between polls of the bound repositories' open pull requests
     /// under `ua serve` (a fallback for hubs GitHub cannot reach). 0 (the
@@ -389,6 +413,21 @@ pub struct Config {
     /// `completed_at`, ...) may lag behind the hub clock before the delivery
     /// is refused as stale. 0 turns the check off. Default 24.
     pub github_webhook_max_age_hours: u64,
+    /// Most GitHub webhook deliveries handled at once, across both
+    /// unauthenticated routes (`POST /api/github/webhook` and
+    /// `POST /api/github/webhook/{org}`), body read included. A delivery
+    /// over the cap waits up to `github_webhook_busy_wait_ms` for a slot,
+    /// then is answered 429 before its body is read. 0 is taken as 1.
+    /// Default 16.
+    pub github_webhook_max_in_flight: usize,
+    /// Milliseconds a delivery may take to send its whole body once it holds
+    /// a slot; a slower one is answered 408 and its slot freed. Clamped to
+    /// 50-60000. Default 10000 (GitHub's own delivery timeout).
+    pub github_webhook_read_timeout_ms: u64,
+    /// Milliseconds a delivery waits for a slot when
+    /// `github_webhook_max_in_flight` are taken, before it is answered 429.
+    /// Clamped to 0-10000. Default 2000.
+    pub github_webhook_busy_wait_ms: u64,
     /// The branch a merged pull request must target to close its task, by
     /// project. Unlisted projects use the repository's default branch.
     pub github_merge_branches: BTreeMap<String, String>,
@@ -453,7 +492,48 @@ pub struct Config {
     /// Gate runs (`check` and `draft`) one caller may make per hour, so the
     /// private denylist cannot be probed term by term. 0 refuses every run.
     pub relay_checks_per_hour: u32,
+    /// The clock the memory domain reads for "now" (search recency and age
+    /// discount, expiry, stored timestamps). Always the wall clock in a
+    /// running hub; tests and the retrieval bench inject a fixed one. Not
+    /// configurable from a file or the environment.
+    #[serde(skip)]
+    pub clock: crate::time::Clock,
 }
+
+/// Memory embedder configuration (`[memory]` table in `config.toml`).
+///
+/// The local model name remains the top-level `embed_model` setting. API keys
+/// for `openai_compat` come exclusively from the `UA_EMBED_API_KEY` environment
+/// variable, never from `config.toml`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryConfig {
+    /// Embedder backend: `auto` (default), `local`, `ollama`, `openai_compat`, or `off`.
+    pub embedder: String,
+    /// Model name sent to Ollama (Ollama model names differ from Hugging Face ids).
+    pub ollama_model: String,
+    /// Ollama server base URL. Defaults to loopback `http://127.0.0.1:11434`.
+    pub ollama_url: String,
+    /// OpenAI-compatible `/v1/embeddings` base URL (or full endpoint URL).
+    pub openai_compat_url: Option<String>,
+    /// Optional model name for `openai_compat`; defaults to top-level `embed_model`.
+    pub openai_compat_model: Option<String>,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            embedder: "auto".into(),
+            ollama_model: "nomic-embed-text".into(),
+            ollama_url: "http://127.0.0.1:11434".into(),
+            openai_compat_url: None,
+            openai_compat_model: None,
+        }
+    }
+}
+
+/// Valid `[memory].embedder` values.
+pub const MEMORY_EMBEDDER_MODES: &[&str] = &["auto", "local", "ollama", "openai_compat", "off"];
 
 /// One Slack user the Slack routes accept, and the hub identity it acts as.
 /// Slack's `user_name` and display names are never used for identity: only
@@ -681,6 +761,7 @@ impl Default for Config {
             home: default_home(),
             db_path: None,
             workspace: None,
+            deliverable_release_root: None,
             read_roots: Vec::new(),
             vault_path: None,
             vault_write_dirs: DEFAULT_VAULT_WRITE_DIRS.iter().map(|s| s.to_string()).collect(),
@@ -706,6 +787,9 @@ impl Default for Config {
             graph_canvas_max_boards: 1000,
             graph_canvas_history_max: 20,
             graph_canvas_history_max_bytes: 10_000_000,
+            graph_max_nodes_per_org: 500_000,
+            graph_max_edges_per_org: 2_000_000,
+            graph_max_live_edges_per_node: 5_000,
             evidence_append_max_per_hour: 120,
             evidence_append_max_bytes_per_hour: 2 * 1024 * 1024,
             shell_allowlist: Vec::new(),
@@ -718,6 +802,8 @@ impl Default for Config {
             profiles: BTreeMap::new(),
             agent_workspaces: BTreeMap::new(),
             embed_model: "BAAI/bge-small-en-v1.5".into(),
+            memory: MemoryConfig::default(),
+            embed_api_key_value: None,
             edition: "full".into(),
             public_url: None,
             oauth_enabled: false,
@@ -782,6 +868,9 @@ impl Default for Config {
             github_require_default_branch_workflow: false,
             github_ci_latest_attempt_only: false,
             github_webhook_max_age_hours: 24,
+            github_webhook_max_in_flight: 16,
+            github_webhook_read_timeout_ms: 10_000,
+            github_webhook_busy_wait_ms: 2_000,
             github_merge_branches: BTreeMap::new(),
             github_web_host: None,
             source_host: None,
@@ -799,6 +888,7 @@ impl Default for Config {
             relay_mention_allowlist: Vec::new(),
             relay_redirector_hosts: DEFAULT_REDIRECTOR_HOSTS.iter().map(|h| h.to_string()).collect(),
             relay_checks_per_hour: 60,
+            clock: crate::time::Clock::System,
         }
     }
 }
@@ -851,6 +941,7 @@ impl Config {
     fn load_inner(explicit: Option<&Path>, with_env: bool) -> anyhow::Result<Self> {
         let cfg = Self::figment(explicit, with_env).extract::<Config>().map(Self::normalized)?;
         cfg.check_profiles()?;
+        cfg.check_memory()?;
         cfg.check_slack_identities()?;
         for (name, h) in &cfg.harnesses {
             h.check(name)?;
@@ -924,6 +1015,25 @@ impl Config {
         (hits.next().is_none() && self.is_human(&first.identity)).then_some(first)
     }
 
+    /// Validate `[memory]` settings.
+    pub fn check_memory(&self) -> anyhow::Result<()> {
+        let mode = self.memory.embedder.as_str();
+        if !MEMORY_EMBEDDER_MODES.contains(&mode) {
+            anyhow::bail!(
+                "memory.embedder = {:?}: must be one of {}",
+                mode,
+                MEMORY_EMBEDDER_MODES.join(", ")
+            );
+        }
+        Ok(())
+    }
+
+    /// API key for `openai_compat` embeddings, from `UA_EMBED_API_KEY` only
+    /// (never from `config.toml`), trimmed; `None` when unset or blank.
+    pub fn embed_api_key(&self) -> Option<SecretString> {
+        secret_from(&self.embed_api_key_value, Some("UA_EMBED_API_KEY"))
+    }
+
     /// The Slack signing secret, trimmed; `None` when unset or blank.
     pub fn slack_signing_secret(&self) -> Option<SecretString> {
         secret_from(&self.slack_signing_secret, None)
@@ -952,7 +1062,27 @@ impl Config {
         if with_env {
             // MCP servers and the Slack identity map come from TOML only: no
             // JSON-in-an-environment-variable form.
-            fig = fig.merge(Env::prefixed("UA_").ignore(&["config", "mcp_servers", "slack_identities"]));
+            fig = fig.merge(Env::prefixed("UA_").ignore(&[
+                "config",
+                "mcp_servers",
+                "slack_identities",
+                "embed_api_key",
+            ]));
+            // `[memory]` table overrides: map ONLY the five supported keys so
+            // unrelated `UA_MEMORY_*` variables (e.g. from a shared Python hub
+            // env file such as `UA_MEMORY_PROVIDER` or `UA_MEMORY_RRF_K`) do
+            // not collide with `MemoryConfig`'s `deny_unknown_fields`.
+            fig = fig.merge(
+                Env::prefixed("UA_MEMORY_")
+                    .only(&[
+                        "embedder",
+                        "ollama_model",
+                        "ollama_url",
+                        "openai_compat_url",
+                        "openai_compat_model",
+                    ])
+                    .map(|k| format!("memory.{}", k.as_str().to_ascii_lowercase()).into()),
+            );
         }
         fig
     }
@@ -981,6 +1111,20 @@ impl Config {
             t.path = expand_tilde(&t.path);
             t.sha256 = t.sha256.trim().to_ascii_lowercase();
         }
+        self.memory.embedder = self.memory.embedder.trim().to_ascii_lowercase();
+        self.memory.ollama_model = self.memory.ollama_model.trim().to_string();
+        self.memory.ollama_url = self.memory.ollama_url.trim().trim_end_matches('/').to_string();
+        if self.memory.ollama_url.is_empty() {
+            self.memory.ollama_url = MemoryConfig::default().ollama_url;
+        }
+        self.memory.openai_compat_url = self
+            .memory
+            .openai_compat_url
+            .take()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+        self.memory.openai_compat_model =
+            self.memory.openai_compat_model.take().map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
         self
     }
 
@@ -1510,6 +1654,9 @@ provider_fallback = true
         assert_eq!(d.github_web_host(), "github.com");
         assert_eq!(d.github_ci_apps, vec!["github-actions".to_string()]);
         assert_eq!(d.github_webhook_max_age_hours, 24);
+        assert_eq!(d.github_webhook_max_in_flight, 16);
+        assert_eq!(d.github_webhook_read_timeout_ms, 10_000);
+        assert_eq!(d.github_webhook_busy_wait_ms, 2_000);
         assert!(!d.github_require_default_branch_workflow && !d.github_ci_latest_attempt_only);
     }
 

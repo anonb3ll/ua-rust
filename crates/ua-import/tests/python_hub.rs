@@ -232,6 +232,14 @@ CREATE TABLE memory_embeddings (
   embedding BLOB NOT NULL,
   model TEXT
 );
+CREATE TABLE memory_chunks (
+  note_id TEXT NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+  chunk_index INTEGER NOT NULL CHECK (chunk_index >= 0),
+  embedding BLOB NOT NULL,
+  model TEXT,
+  org_id TEXT,
+  PRIMARY KEY (note_id, chunk_index)
+);
 CREATE TABLE approvals (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   tool TEXT NOT NULL,
@@ -427,20 +435,25 @@ INSERT INTO task_dependencies (task_id, depends_on_task_id, created_by, created_
 INSERT INTO task_comment_threads (task_id, revision, updated_at) VALUES (1, 1, '{T0}');
 INSERT INTO task_comments (task_id, author, body, thread_revision, created_at) VALUES
   (1, 'agent-1', 'first comment', 1, '{T0}');
-INSERT INTO goals (id, title, created_at, updated_at) VALUES (1, 'Ship it', '{T0}', '{T0}');
+INSERT INTO goals (id, title, created_at, updated_at, org_id) VALUES (1, 'Ship it', '{T0}', '{T0}', 'org-a');
 INSERT INTO task_goal_links (task_id, goal_id, linked_at) VALUES (1, 1, '{T0}');
 INSERT INTO plans (id, goal, created_at, updated_at) VALUES ('p1', 'Plan the work', '{T0}', '{T0}');
 INSERT INTO plan_steps (plan_id, step_idx, description, created_at, updated_at) VALUES
   ('p1', 0, 'step zero', '{T0}', '{T0}'), ('p1', 1, 'step one', '{T0}', '{T0}');
 INSERT INTO plan_checkpoints (plan_id, seq, created_at) VALUES ('p1', 1, '{T0}');
-INSERT INTO delegations (from_agent, to_agent, task_id, task_spec, created_at, updated_at) VALUES
-  ('agent-1', 'agent-2', 1, '{{}}', '{T0}', '{T0}');
+INSERT INTO delegations (from_agent, to_agent, task_id, task_spec, created_at, updated_at, org_id) VALUES
+  ('agent-1', 'agent-2', 1, '{{}}', '{T0}', '{T0}', 'org-a');
 INSERT INTO memory (id, title, content, tags, author, created_at, updated_at) VALUES
   ('note-a', 'Wombat facts', 'wombats have cube shaped droppings', '[\"zoo\"]', 'agent-1', '{T0}', '{T0}'),
   ('note-b', 'Other', 'nothing to see', '[]', 'agent-2', '{T0}', '{T0}');
 INSERT INTO memory_versions (note_id, version, content, tags, updated_at, recorded_at) VALUES
   ('note-a', 1, 'old text', '[]', '{T0}', '{T0}');
-INSERT INTO memory_embeddings (note_id, embedding, model) VALUES ('note-a', x'00000000', 'm');
+INSERT INTO memory_embeddings (note_id, embedding, model) VALUES
+  ('note-a', x'0000803f00000040', 'm'),
+  ('note-b', x'0000803f', NULL);
+INSERT INTO memory_chunks (note_id, chunk_index, embedding, model, org_id) VALUES
+  ('note-a', 0, x'0000803f00000040', 'm', NULL),
+  ('note-a', 1, x'000000000000803f', NULL, NULL);
 INSERT INTO approvals (id, tool, requested_by, status, created_at, updated_at) VALUES
   (1, 'fs_write', 'agent-1', 'consumed', '{T0}', '{T0}'),
   (2, 'fs_write', 'agent-1', 'denied', '{T0}', '{T0}'),
@@ -523,20 +536,101 @@ async fn import_copies_mapped_tables_and_the_chain_verifies() {
     // Counts.
     assert_eq!(n(&db, "SELECT COUNT(*) FROM agents"), 2);
     assert_eq!(n(&db, "SELECT COUNT(*) FROM tasks"), 4);
-    assert_eq!(n(&db, "SELECT COUNT(*) FROM task_dependencies"), 1);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM task_dependencies"), 0);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM graph_edges WHERE kind = 'depends_on' AND valid_to IS NULL"), 1);
     assert_eq!(table(&r, "task_dependencies").skipped.get("missing_depends_on_task_id"), Some(&1));
+    // Source task_dependencies had 2 AUTOINCREMENT rows (row 2 was skipped); carrying
+    // sqlite_sequence ensures post-import dependency_add never reuses id 2.
+    assert_eq!(
+        n(&db, "SELECT COALESCE(MAX(seq), 0) FROM sqlite_sequence WHERE name = 'task_dependencies'"),
+        2
+    );
     assert_eq!(n(&db, "SELECT COUNT(*) FROM task_comments"), 1);
     assert_eq!(n(&db, "SELECT COUNT(*) FROM task_comment_threads"), 1);
     assert_eq!(n(&db, "SELECT COUNT(*) FROM goals"), 1);
-    assert_eq!(n(&db, "SELECT COUNT(*) FROM task_goal_links"), 1);
+    // The link becomes the default organization's `serves_goal` graph edge
+    // (an import, `valid_from` its `linked_at`), never a frozen
+    // `task_goal_links` row.
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM task_goal_links"), 0);
+    assert_eq!(
+        n(
+            &db,
+            &format!(
+                "SELECT COUNT(*) FROM graph_edges e \
+                 JOIN graph_nodes t ON t.id = e.src_id AND t.kind = 'task' AND t.external_id = '1' \
+                 JOIN graph_nodes g ON g.id = e.dst_id AND g.kind = 'goal' AND g.external_id = '1' \
+                 WHERE e.org_id = 'default' AND e.kind = 'serves_goal' AND e.valid_to IS NULL \
+                 AND e.source_kind = 'import' AND e.asserted_by = 'system' AND e.valid_from = '{T0}' \
+                 AND e.source_ref LIKE 'import:%'"
+            )
+        ),
+        1
+    );
+    assert_eq!(table(&r, "task_goal_links").copied, 1);
+    // Goals and their links land in the default organization, with their
+    // tasks: the source `org_id` is never copied.
+    for t in ["goals", "task_goal_links", "graph_nodes", "graph_edges"] {
+        assert_eq!(n(&db, &format!("SELECT COUNT(*) FROM {t} WHERE org_id <> 'default'")), 0, "{t}");
+    }
     assert_eq!(n(&db, "SELECT COUNT(*) FROM plans"), 1);
     assert_eq!(n(&db, "SELECT COUNT(*) FROM plan_steps"), 2);
     assert_eq!(n(&db, "SELECT COUNT(*) FROM plan_checkpoints"), 1);
+    // Plans, steps and checkpoints land in the default organization.
+    for t in ["plans", "plan_steps", "plan_checkpoints"] {
+        assert_eq!(n(&db, &format!("SELECT COUNT(*) FROM {t} WHERE org_id <> 'default'")), 0, "{t}");
+    }
     assert_eq!(n(&db, "SELECT COUNT(*) FROM delegations"), 1);
+    // Delegations land in the default organization, with their tasks: the
+    // source `org_id` is never copied.
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM delegations WHERE org_id <> 'default'"), 0);
     assert_eq!(n(&db, "SELECT COUNT(*) FROM memory"), 2);
     assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_versions"), 1);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_embeddings"), 2);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_chunks"), 2);
+    // Imported vectors and chunks are stale by construction: `import:<model or unknown>`,
+    // empty `content_sha`, `dim` computed from the blob, and default org.
+    assert_eq!(
+        n(
+            &db,
+            "SELECT COUNT(*) FROM memory_embeddings \
+             WHERE note_id = 'note-a' AND model = 'import:m' AND dim = 2 AND content_sha = '' AND org_id = 'default'"
+        ),
+        1
+    );
+    assert_eq!(
+        n(
+            &db,
+            "SELECT COUNT(*) FROM memory_embeddings \
+             WHERE note_id = 'note-b' AND model = 'import:unknown' AND dim = 1 AND content_sha = '' AND org_id = 'default'"
+        ),
+        1
+    );
+    assert_eq!(
+        n(
+            &db,
+            "SELECT COUNT(*) FROM memory_chunks \
+             WHERE note_id = 'note-a' AND idx = 0 AND model = 'import:m' AND dim = 2 AND content_sha = '' AND org_id = 'default'"
+        ),
+        1
+    );
+    assert_eq!(
+        n(
+            &db,
+            "SELECT COUNT(*) FROM memory_chunks \
+             WHERE note_id = 'note-a' AND idx = 1 AND model = 'import:unknown' AND dim = 2 AND content_sha = '' AND org_id = 'default'"
+        ),
+        1
+    );
+    // Notes, versions, embeddings and chunks land in the default organization.
+    for t in ["memory", "memory_versions", "memory_embeddings", "memory_chunks"] {
+        assert_eq!(n(&db, &format!("SELECT COUNT(*) FROM {t} WHERE org_id <> 'default'")), 0, "{t}");
+    }
     assert_eq!(n(&db, "SELECT COUNT(*) FROM message_index"), 1);
     assert_eq!(n(&db, "SELECT COUNT(*) FROM message_reads"), 1);
+    // Messages and their read receipts land in the default organization.
+    for t in ["message_index", "message_reads"] {
+        assert_eq!(n(&db, &format!("SELECT COUNT(*) FROM {t} WHERE org_id <> 'default'")), 0, "{t}");
+    }
     assert_eq!(table(&r, "tasks").copied, 4);
 
     // Nodes: owner, version and retirement move across; host facts do not,
@@ -545,6 +639,13 @@ async fn import_copies_mapped_tables_and_the_chain_verifies() {
     assert_eq!(n(&db, "SELECT COUNT(*) FROM nodes WHERE facts_json = '{}'"), 2);
     assert_eq!(n(&db, "SELECT COUNT(*) FROM nodes WHERE node = 'old-box' AND retired_by = 'operator'"), 1);
     assert_eq!(n(&db, "SELECT COUNT(*) FROM nodes WHERE node = 'mac-1' AND version = '0.9.1'"), 1);
+    // Legacy nodes land in the default organization.
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM nodes WHERE org_id <> 'default'"), 0);
+    // So do legacy agents, their tokens and their handoff notes.
+    for t in ["agents", "agent_tokens", "session_handoff_notes"] {
+        assert_eq!(n(&db, &format!("SELECT COUNT(*) FROM {t} WHERE org_id <> 'default'")), 0, "{t}");
+    }
+    assert!(n(&db, "SELECT COUNT(*) FROM agents") > 0);
     assert_eq!(r.unmapped_columns["nodes"]["device_node"], 1);
     assert_eq!(n(&db, "SELECT COUNT(*) FROM graph_canvas_scenes WHERE org_id = 'default'"), 1);
 
@@ -566,6 +667,8 @@ async fn import_copies_mapped_tables_and_the_chain_verifies() {
     assert_eq!(n(&db, "SELECT COUNT(*) FROM approvals"), 2);
     assert_eq!(n(&db, "SELECT COUNT(*) FROM approvals WHERE status IN ('pending','approved')"), 0);
     assert_eq!(table(&r, "approvals").skipped.get("live_approval"), Some(&2));
+    // Approval history lands in the default organization.
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM approvals WHERE org_id <> 'default'"), 0);
 
     // Memory keeps ids, and the rebuilt index finds the note.
     let hit: String = db
@@ -616,8 +719,11 @@ async fn import_copies_mapped_tables_and_the_chain_verifies() {
 
     // Unmapped columns are reported, with how many values they held.
     assert_eq!(r.unmapped_columns["tasks"]["org_id"], 1);
+    assert_eq!(r.unmapped_columns["delegations"]["org_id"], 1);
+    assert_eq!(r.unmapped_columns["goals"]["org_id"], 1);
     assert!(r.unmapped_tables.contains(&"zulip_cursors".to_string()));
-    assert!(r.unmapped_tables.contains(&"memory_embeddings".to_string()));
+    assert!(!r.unmapped_tables.contains(&"memory_embeddings".to_string()));
+    assert!(!r.unmapped_tables.contains(&"memory_chunks".to_string()));
     assert!(r.derived_tables.contains(&"memory_fts".to_string()));
     // SQLite's own bookkeeping tables are neither unmapped nor derived.
     assert!(!r.unmapped_tables.iter().chain(&r.derived_tables).any(|t| t.starts_with("sqlite_")), "{r:?}");
@@ -748,6 +854,132 @@ fn a_catch_up_after_the_target_wrote_its_own_events_is_refused_up_front() {
     assert_eq!(counts(&db), before);
 }
 
+/// Slice I4: agent labels and node names are case-insensitive within an
+/// organization, so a source that spells one name two ways cannot be
+/// imported. The refusal says why, names both source rows, and comes before
+/// any write (#2848).
+#[test]
+fn a_source_case_variant_is_refused_with_its_cause() {
+    for (table, sql) in [
+        (
+            "agents",
+            format!(
+                "INSERT INTO agents (label, kind, known, created_at, updated_at) \
+                 VALUES ('AGENT-1', 'claude', 1, '{T0}', '{T0}')"
+            ),
+        ),
+        (
+            "nodes",
+            format!(
+                "INSERT INTO nodes (node, agent, registered_at, updated_at) \
+                 VALUES ('MAC-1', 'agent-1', '{T0}', '{T0}')"
+            ),
+        ),
+    ] {
+        let f = fixture();
+        Connection::open(&f.path).unwrap().execute(&sql, []).unwrap();
+        let db = target();
+        let before = counts(&db);
+        let err = ua_import::import(&db, &f.path, &opts()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("differs from it only in letter case") && msg.contains(table), "{table}: {msg}");
+        assert!(msg.contains("ua org identity-preflight") && msg.contains("not the cause"), "{table}: {msg}");
+        // Both rows are named, and the refusal comes before any write (#2848).
+        assert!(msg.contains("source rowid 3") && msg.contains("holds source rowid 1 ("), "{table}: {msg}");
+        assert_eq!(err.downcast_ref::<ua_core::UaError>().and_then(|e| e.reason_code()), Some("name_taken"));
+        assert!(msg.contains("nothing was written"), "{table}: {msg}");
+        assert_eq!(counts(&db), before, "{table}: nothing was written");
+        // The command it points to lists the pair on the Python source.
+        let report = ua_store::identity::identity_preflight_at(
+            &f.path,
+            &ua_store::identity::ConfiguredLabels::default(),
+            true,
+        )
+        .unwrap();
+        let resource = report.resources.iter().find(|r| r.table == table).unwrap();
+        assert_eq!(resource.case_collisions.count, 1, "{table}: {resource:?}");
+    }
+}
+
+/// #2848 F1: when a non-fresh target already holds a case variant of a source
+/// name, the refusal comes before any write, blames the target (not the
+/// source), and names the target row and the source row.
+#[test]
+fn a_target_case_variant_is_refused_before_any_write_and_blames_the_target() {
+    for (table, sql, source_name) in [
+        (
+            "agents",
+            format!("INSERT INTO agents (label, created_at, updated_at) VALUES ('AGENT-1', '{T0}', '{T0}')"),
+            "agent-1",
+        ),
+        (
+            "nodes",
+            format!(
+                "INSERT INTO nodes (node, agent, registered_at, updated_at) VALUES ('MAC-1', 'ops-1', '{T0}', '{T0}')"
+            ),
+            "mac-1",
+        ),
+    ] {
+        let f = fixture();
+        let db = target();
+        db.write(|tx| Ok(tx.execute(&sql, [])?)).unwrap();
+        let target_rowid = n(&db, &format!("SELECT rowid FROM {table}"));
+        let source_rowid: i64 = Connection::open(&f.path)
+            .unwrap()
+            .query_row(
+                &format!(
+                    "SELECT rowid FROM {table} WHERE {} = ?1",
+                    if table == "agents" { "label" } else { "node" }
+                ),
+                [source_name],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let before = counts(&db);
+        let err = ua_import::import(&db, &f.path, &opts()).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("the target holds the clash, not the source"), "{table}: {msg}");
+        assert!(!msg.contains("the target is not the cause"), "{table}: {msg}");
+        assert!(msg.contains("differs from it only in letter case"), "{table}: {msg}");
+        assert!(msg.contains(&format!("source rowid {source_rowid} (\"{source_name}\")")), "{table}: {msg}");
+        assert!(msg.contains(&format!("{table} rowid {target_rowid} named")), "{table}: {msg}");
+        assert!(msg.contains("nothing was written"), "{table}: {msg}");
+        assert_eq!(
+            err.downcast_ref::<ua_core::UaError>().and_then(|e| e.reason_code()),
+            Some("name_taken"),
+            "{table}: {msg}"
+        );
+        assert_eq!(counts(&db), before, "{table}: nothing was written");
+    }
+}
+
+/// #2848 F1: on a catch-up, a new source row whose name is a case variant of
+/// one this importer already copied is the source's clash: the refusal names
+/// both source rows and the target copy, and nothing is written.
+#[test]
+fn a_catch_up_case_variant_of_an_imported_name_blames_the_source() {
+    let f = fixture();
+    let db = target();
+    ua_import::import(&db, &f.path, &opts()).unwrap();
+    let c = Connection::open(&f.path).unwrap();
+    c.execute(
+        "INSERT INTO agents (label, kind, known, created_at, updated_at) VALUES ('AGENT-1', 'claude', 1, ?1, ?1)",
+        [T0],
+    )
+    .unwrap();
+    let new_rowid = c.last_insert_rowid();
+    drop(c);
+    let target_rowid = n(&db, "SELECT rowid FROM agents WHERE label = 'agent-1'");
+    let before = counts(&db);
+    let err = ua_import::import(&db, &f.path, &opts()).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains(&format!("source rowid {new_rowid} (\"AGENT-1\")")), "{msg}");
+    assert!(msg.contains(&format!("target rowid {target_rowid} holds \"agent-1\"")), "{msg}");
+    assert!(msg.contains("copied from source rowid 1,"), "{msg}");
+    assert!(msg.contains("the target is not the cause") && msg.contains("nothing was written"), "{msg}");
+    assert_eq!(counts(&db), before);
+}
+
 #[test]
 fn an_id_collision_refuses_before_any_write() {
     let f = fixture();
@@ -805,6 +1037,69 @@ fn canvas_import_checks_for_collisions_in_the_default_organization() {
     }
 }
 
+/// Legacy skill versions and assignments land in the default organization,
+/// keeping their ids. A source `org_id` is never copied by name, even when the
+/// target holds an organization of that id, and another organization's row
+/// with the same name and version does not collide.
+#[test]
+fn skill_rows_import_into_the_default_organization() {
+    let f = fixture();
+    let c = Connection::open(&f.path).unwrap();
+    c.execute_batch(&format!(
+        "
+CREATE TABLE skill_versions (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, version INTEGER NOT NULL,
+  content_hash TEXT NOT NULL, source TEXT NOT NULL, content TEXT NOT NULL, published_by TEXT,
+  published_at TEXT NOT NULL, package_manifest TEXT, package_payload TEXT, org_id TEXT, UNIQUE(name, version));
+CREATE TABLE skill_assignments (id INTEGER PRIMARY KEY AUTOINCREMENT, skill_name TEXT NOT NULL,
+  target_type TEXT NOT NULL, target TEXT NOT NULL, pinned_version INTEGER, assigned_by TEXT,
+  assigned_at TEXT NOT NULL, UNIQUE(skill_name, target_type, target));
+INSERT INTO skill_versions (id, name, version, content_hash, source, content, published_at, org_id) VALUES
+  (7, 'review-diff', 1, 'h1', 'skills/review-diff/SKILL.md', 'body', '{T0}', 'org-a');
+INSERT INTO skill_assignments (id, skill_name, target_type, target, pinned_version, assigned_at) VALUES
+  (3, 'review-diff', 'agent', 'agent-1', 1, '{T0}');
+"
+    ))
+    .unwrap();
+    drop(c);
+
+    let db = target();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO orgs (id, slug, display_name, created_at) VALUES ('org-a', 'org-a', 'Org A', ?1)",
+            [T0],
+        )?;
+        tx.execute(
+            "INSERT INTO skill_versions (id, org_id, name, version, content_hash, source, content, published_at)
+             VALUES (100, 'org-a', 'review-diff', 1, 'other', 's', 'theirs', ?1)",
+            [T0],
+        )?;
+        tx.execute(
+            "INSERT INTO skill_assignments (id, org_id, skill_name, target_type, target, pinned_version, assigned_at)
+             VALUES (100, 'org-a', 'review-diff', 'agent', 'agent-1', 1, ?1)",
+            [T0],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let r = ua_import::import(&db, &f.path, &opts()).unwrap();
+    assert_eq!(r.org_scoped_rows.get("skill_versions"), Some(&1), "{:?}", r.org_scoped_rows);
+    assert_eq!(table(&r, "skill_versions").copied, 1);
+    assert_eq!(table(&r, "skill_assignments").copied, 1);
+    assert_eq!(
+        n(
+            &db,
+            "SELECT COUNT(*) FROM skill_versions WHERE id = 7 AND org_id = 'default' AND content = 'body'"
+        ),
+        1
+    );
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM skill_assignments WHERE id = 3 AND org_id = 'default'"), 1);
+    // Organization A keeps exactly its own rows.
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM skill_versions WHERE org_id = 'org-a'"), 1);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM skill_assignments WHERE org_id = 'org-a'"), 1);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM skill_versions WHERE id = 100 AND content = 'theirs'"), 1);
+}
+
 #[test]
 fn org_scoped_rows_refuse_unless_the_scope_is_dropped() {
     let f = fixture();
@@ -842,12 +1137,87 @@ fn a_source_ledger_org_id_is_refused_and_never_copied() {
     assert!(n(&db, "SELECT COUNT(*) FROM event_log") > 0);
 }
 
+/// Imported ledger rows stay `hash_v = 1`. Once the Rust hub appends a
+/// `hash_v = 2` row, the mixed `v1 -> v2` chain verifies cleanly, and a
+/// subsequent catch-up import is refused so `hash_v = 1` rows cannot be
+/// appended after `hash_v = 2` rows.
+#[test]
+fn catch_up_import_refuses_target_with_hash_v_2_rows() {
+    let f = fixture();
+    let db = target();
+    ua_import::import(&db, &f.path, &opts()).unwrap();
+    let imported_count = n(&db, "SELECT COUNT(*) FROM event_log");
+    assert!(imported_count > 0);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM event_log WHERE hash_v <> 1"), 0);
+
+    // Rust hub appends a hash_v = 2 row after the imported hash_v = 1 chain.
+    db.write(|tx| {
+        ua_store::ledger::append(
+            tx,
+            ua_store::EventInput::new(ua_core::DEFAULT_ORG, "hub.after_import", json!({ "ok": true })),
+        )
+    })
+    .unwrap();
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM event_log WHERE hash_v = 2"), 1);
+    let report = db.read(ua_store::ledger::verify).unwrap();
+    assert!(report.ok, "mixed imported v1 + hub v2 chain must verify: {report:?}");
+
+    // Add a new v1 row to the Python source DB and attempt a catch-up import.
+    let c = Connection::open(&f.path).unwrap();
+    let last_hash: String = c
+        .query_row("SELECT entry_hash FROM event_log ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    let next_ulid = "01JZZZZZZZZZZZZZZZZZZZZZZ1";
+    let next_ts = "2026-07-02T00:00:00+00:00";
+    let next_hash = ua_store::ledger::compute_entry_hash(
+        Some(&last_hash),
+        next_ulid,
+        "agent.task.updated",
+        "{}",
+        Some("builder-1"),
+        None,
+        None,
+        next_ts,
+        None,
+    );
+    c.execute(
+        "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash) \
+         VALUES (?1, 'agent.task.updated', '{}', 'builder-1', ?2, ?3, ?4)",
+        rusqlite::params![next_ulid, next_ts, last_hash, next_hash],
+    )
+    .unwrap();
+    drop(c);
+
+    let err = ua_import::import(&db, &f.path, &opts()).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("hash_v >= 2") && msg.contains("downgrade"), "{msg}");
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM event_log"), imported_count + 1);
+    assert!(db.read(ua_store::ledger::verify).unwrap().ok);
+
+    // Even when `import_runs.last_key` equals `MAX(seq)`, the `hash_v >= 2`
+    // guard refuses independently of the `target_max > last` check.
+    let max_seq: i64 =
+        db.read(|c| Ok(c.query_row("SELECT MAX(seq) FROM event_log", [], |r| r.get(0))?)).unwrap();
+    db.write(|tx| {
+        tx.execute("UPDATE import_runs SET last_key = ?1 WHERE table_name = 'event_log'", [max_seq])?;
+        Ok(())
+    })
+    .unwrap();
+    let err2 = ua_import::import(&db, &f.path, &opts()).unwrap_err();
+    let msg2 = format!("{err2:#}");
+    assert!(msg2.contains("hash_v >= 2") && msg2.contains("downgrade"), "{msg2}");
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM event_log"), imported_count + 1);
+    assert!(db.read(ua_store::ledger::verify).unwrap().ok);
+}
+
 #[test]
 fn the_dry_run_reports_org_scope_either_way() {
     let f = fixture();
     let r = ua_import::dry_run(&f.path).unwrap();
     assert_eq!(r.org_scoped_rows.get("tasks"), Some(&1));
-    assert_eq!(r.org_scoped_rows.len(), 1);
+    assert_eq!(r.org_scoped_rows.get("delegations"), Some(&1));
+    assert_eq!(r.org_scoped_rows.get("goals"), Some(&1));
+    assert_eq!(r.org_scoped_rows.len(), 3, "{:?}", r.org_scoped_rows);
 }
 
 #[test]
@@ -864,7 +1234,7 @@ fn dry_run_reports_without_writing() {
     assert_eq!(table(&r, "agent_tokens").skipped.get("unsupported_token_hash"), Some(&1));
     assert_eq!(table(&r, "event_log").copied, 3);
     assert!(r.source_ledger.ok && r.source_ledger.checked == 3, "{:?}", r.source_ledger);
-    assert_eq!(r.unmapped_tables, ["memory_embeddings", "zulip_cursors"]);
+    assert_eq!(r.unmapped_tables, ["zulip_cursors"]);
     assert!(r.derived_tables.iter().all(|t| t.starts_with("memory_fts")), "{:?}", r.derived_tables);
     assert_eq!(r.unmapped_columns["agent_tokens"].keys().collect::<Vec<_>>(), ["agent_kind", "org_id"]);
     assert_eq!(r.unmapped_columns["tasks"]["org_id"], 1);
@@ -1143,4 +1513,105 @@ async fn an_out_of_order_ulid_keeps_manifest_chain_ok() {
     let log = &exported["manifest"]["event_log"];
     assert_eq!(log["chain_ok"], json!(true), "{log}");
     assert_eq!(log["entry_hash_mismatches"], json!(0), "{log}");
+}
+
+/// Imported `memory_embeddings` and `memory_chunks` rows stay stale by
+/// construction and contribute nothing to `memory_search` until the
+/// maintenance backfill re-embeds them under the active vector identity.
+#[tokio::test]
+async fn imported_vectors_and_chunks_do_not_score_until_backfill_reembeds() {
+    use std::sync::Arc;
+    use ua_tools::families::memory::{EmbedError, Embedder, register_embedder, vector_identity};
+
+    struct ImportTestEmbedder;
+    impl Embedder for ImportTestEmbedder {
+        fn model(&self) -> &str {
+            "import-e2e-embedder"
+        }
+        fn backend(&self) -> &str {
+            "local"
+        }
+        fn revision(&self) -> &str {
+            "rev-import"
+        }
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            Ok(texts
+                .iter()
+                .map(|t| {
+                    let low = t.to_lowercase();
+                    if low.contains("wombat") || low.contains("marsupial") {
+                        vec![1.0, 0.0]
+                    } else {
+                        vec![0.0, 1.0]
+                    }
+                })
+                .collect())
+        }
+    }
+
+    register_embedder(Arc::new(ImportTestEmbedder));
+    let f = fixture();
+    // Point `note-a`'s source single vector and chunk 0 directly at [1.0, 0.0]
+    // (cosine = 1.0 >= SEMANTIC_MIN_SIMILARITY 0.65 against the "marsupial"
+    // query vector [1.0, 0.0]), so the test fails immediately if imported rows
+    // are ever scored before backfill.
+    {
+        let unit_x: Vec<u8> = [1.0f32, 0.0f32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let src = Connection::open(&f.path).unwrap();
+        src.execute("UPDATE memory_embeddings SET embedding = ?1 WHERE note_id = 'note-a'", [&unit_x])
+            .unwrap();
+        src.execute(
+            "UPDATE memory_chunks SET embedding = ?1 WHERE note_id = 'note-a' AND chunk_index = 0",
+            [&unit_x],
+        )
+        .unwrap();
+    }
+    let db = target();
+    ua_import::import(&db, &f.path, &opts()).unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_home(home.path());
+    cfg.embed_model = "import-e2e-embedder".into();
+    let hub = Hub::new(cfg, db.clone());
+    let caller = Caller {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Developer,
+        enforce_profile: true,
+        session_key: Some("builder-1-key".into()),
+        transport: Transport::Mcp,
+        org_id: ua_core::DEFAULT_ORG.into(),
+    };
+    let reg = builtin_registry();
+
+    // Synonym query ("marsupial") has zero lexical overlap with "wombat";
+    // imported vectors must contribute nothing before backfill.
+    let before = reg.call(&hub, &caller, "memory_search", json!({ "query": "marsupial" })).await.unwrap();
+    assert_eq!(before["retrieval"]["mode"], "hybrid", "{before}");
+    assert_eq!(
+        before["retrieval"]["semantic"]["matched_count"], 0,
+        "imported vectors must not score before backfill: {before}"
+    );
+    assert_eq!(before["results"], json!([]), "{before}");
+
+    // Run maintenance backfill: re-embeds both imported notes under the active
+    // identity and removes stale imported chunks from short notes.
+    let maint = reg.call(&hub, &caller, "recall_maintenance", json!({})).await.unwrap();
+    assert_eq!(maint["embeddings"]["notes_embedded"], 2, "{maint}");
+    let want_id = vector_identity("local", "import-e2e-embedder", "rev-import");
+    assert_eq!(
+        n(
+            &db,
+            &format!(
+                "SELECT COUNT(*) FROM memory_embeddings WHERE model = '{want_id}' AND content_sha <> ''"
+            )
+        ),
+        2
+    );
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_chunks"), 0);
+
+    // After backfill, semantic search finds `note-a` via "marsupial".
+    let after = reg.call(&hub, &caller, "memory_search", json!({ "query": "marsupial" })).await.unwrap();
+    assert_eq!(after["retrieval"]["semantic"]["matched_count"], 1, "{after}");
+    assert_eq!(after["results"][0]["id"], "note-a", "{after}");
 }

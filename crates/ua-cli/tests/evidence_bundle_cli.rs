@@ -1,0 +1,836 @@
+//! End-to-end CLI tests for `ua evidence export`, offline `ua evidence sign --bundle`,
+//! and offline `ua evidence verify --bundle` (`docs/evidence-export.md`, S3 + S4).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+use tempfile::tempdir;
+
+fn ua_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_ua")
+}
+
+fn fixtures_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("ua-store/tests/fixtures/evidence_bundles")
+}
+
+fn run_ua(home: &Path, args: &[&str]) -> Output {
+    Command::new(ua_bin())
+        .env("UA_HOME", home)
+        .env_remove("UA_CONFIG")
+        .env_remove("UA_AGENT_LABEL")
+        .args(args)
+        .output()
+        .expect("spawn ua")
+}
+
+fn json_stdout(out: &Output) -> Value {
+    let text = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(&text).unwrap_or_else(|e| {
+        panic!("stdout not JSON ({e}):\nstdout:\n{text}\nstderr:\n{}", String::from_utf8_lossy(&out.stderr))
+    })
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Proves that `ua evidence verify --bundle` and `ua evidence sign --bundle`
+/// never open or create a hub database or write anything into `$UA_HOME`.
+#[test]
+fn offline_verify_and_sign_bundle_never_open_or_create_hub_db() {
+    let empty_home = tempdir().unwrap();
+    let root = fixtures_root();
+    let trust = root.join("trust.json");
+
+    // 1. Verify good_hub completely offline against an empty UA_HOME.
+    let out = run_ua(
+        empty_home.path(),
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            root.join("good_hub").to_str().unwrap(),
+            "--trust-file",
+            trust.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "expected exit 0:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v = json_stdout(&out);
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["integrity"]["status"], "verified");
+    assert_eq!(v["authorship"]["status"], "verified");
+    assert_eq!(v["completeness"]["status"], "verified");
+    assert!(
+        std::fs::read_dir(empty_home.path()).unwrap().next().is_none(),
+        "UA_HOME must remain completely empty after `ua evidence verify --bundle`"
+    );
+
+    // 2. Verify exit code 1 (refused) on flipped_byte, UA_HOME still empty.
+    let out = run_ua(
+        empty_home.path(),
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            root.join("flipped_byte").to_str().unwrap(),
+            "--trust-file",
+            trust.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(json_stdout(&out)["reason"], "file_digest_mismatch");
+
+    // 3. Verify exit code 2 (cannot verify) on unknown_key, unanchored, and revoked key.
+    let out = run_ua(
+        empty_home.path(),
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            root.join("unknown_key").to_str().unwrap(),
+            "--trust-file",
+            trust.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(json_stdout(&out)["reason"], "unknown_key");
+
+    let out = run_ua(
+        empty_home.path(),
+        &["evidence", "verify", "--bundle", root.join("good_hub").to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(json_stdout(&out)["reason"], "unanchored");
+
+    let out = run_ua(
+        empty_home.path(),
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            root.join("good_hub").to_str().unwrap(),
+            "--trust-file",
+            trust.to_str().unwrap(),
+            "--revoked-key-id",
+            "k-fixture-1",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(json_stdout(&out)["reason"], "key_revoked");
+
+    // 4. Offline sign --bundle with an empty UA_HOME must also leave UA_HOME empty.
+    let work = tempdir().unwrap();
+    let key_path = work.path().join("op.key");
+    let gen_out =
+        run_ua(empty_home.path(), &["evidence", "key-generate", "--out", key_path.to_str().unwrap()]);
+    assert_eq!(gen_out.status.code(), Some(0));
+
+    let copied_bundle = work.path().join("bundle");
+    copy_dir_recursive(&root.join("good_hub"), &copied_bundle);
+    std::fs::remove_file(copied_bundle.join("manifest.sig")).unwrap();
+
+    let signed = run_ua(
+        empty_home.path(),
+        &[
+            "evidence",
+            "sign",
+            "--key-file",
+            key_path.to_str().unwrap(),
+            "--bundle",
+            copied_bundle.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        signed.status.code(),
+        Some(0),
+        "offline sign --bundle failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    assert!(copied_bundle.join("manifest.sig").exists());
+    assert!(
+        std::fs::read_dir(empty_home.path()).unwrap().next().is_none(),
+        "UA_HOME must remain completely empty after offline key-generate, sign --bundle, and verify --bundle"
+    );
+}
+
+/// Full end-to-end hub + org export -> offline sign -> offline verify workflow
+/// across the real `ua` binary.
+#[test]
+fn end_to_end_export_offline_sign_and_verify_hub_and_org_bundles() {
+    let hub_home = tempdir().unwrap();
+    let offline_home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+
+    // 1. Operator generates key offline.
+    let key_file = work.path().join("operator.key");
+    let gen_out =
+        run_ua(offline_home.path(), &["evidence", "key-generate", "--out", key_file.to_str().unwrap()]);
+    assert_eq!(gen_out.status.code(), Some(0));
+    let pub_key = json_stdout(&gen_out)["public_key"].as_str().unwrap().to_string();
+
+    // 2. Hub registers public key (this creates the hub DB and writes an event_log row).
+    let add =
+        run_ua(hub_home.path(), &["evidence", "key-add", "--key-id", "k-e2e-1", "--public-key", &pub_key]);
+    assert_eq!(add.status.code(), Some(0));
+
+    // Read latest ledger seq/hash from the hub DB via sqlite to create a hub checkpoint.
+    let db_path = hub_home.path().join("ua.db");
+    let (head_seq, head_hash): (i64, String) = {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.query_row("SELECT seq, entry_hash FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
+    };
+
+    // 3. Create + sign + attach `org` checkpoint using `--derive` (default org).
+    let org_cp_file = work.path().join("org-cp.json");
+    let org_cp_out = run_ua(
+        hub_home.path(),
+        &[
+            "evidence",
+            "checkpoint",
+            "--id",
+            "cp-e2e-org",
+            "--class",
+            "org",
+            "--org",
+            "default",
+            "--key-id",
+            "k-e2e-1",
+            "--window-from",
+            "2020-01-01T00:00:00Z",
+            "--window-to",
+            "2099-12-31T23:59:59Z",
+            "--derive",
+            "--out",
+            org_cp_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        org_cp_out.status.code(),
+        Some(0),
+        "org checkpoint failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&org_cp_out.stderr)
+    );
+    // `ua evidence checkpoint` freezes the export snapshot in the same
+    // transaction (review M04).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM evidence_export_snapshot WHERE checkpoint_id = 'cp-e2e-org'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "the checkpoint command must freeze its export snapshot");
+    }
+    let org_sig_out = run_ua(
+        offline_home.path(),
+        &[
+            "evidence",
+            "sign",
+            "--key-file",
+            key_file.to_str().unwrap(),
+            "--checkpoint-file",
+            org_cp_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(org_sig_out.status.code(), Some(0));
+    let org_sig = String::from_utf8_lossy(&org_sig_out.stdout).trim().to_string();
+    let att_org = run_ua(
+        hub_home.path(),
+        &["evidence", "attach", "--checkpoint", "cp-e2e-org", "--signature", &org_sig],
+    );
+    assert_eq!(att_org.status.code(), Some(0));
+
+    // 4. Create + sign + attach `hub` checkpoint covering the latest seq (after org checkpoint events).
+    let (latest_seq, latest_hash): (i64, String) = {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.query_row("SELECT seq, entry_hash FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap()
+    };
+    assert!(latest_seq >= head_seq);
+    let _ = head_hash;
+
+    let hub_cp_file = work.path().join("hub-cp.json");
+    let hub_cp_out = run_ua(
+        hub_home.path(),
+        &[
+            "evidence",
+            "checkpoint",
+            "--id",
+            "cp-e2e-hub",
+            "--class",
+            "hub",
+            "--key-id",
+            "k-e2e-1",
+            "--seq",
+            &latest_seq.to_string(),
+            "--hash",
+            &latest_hash,
+            "--out",
+            hub_cp_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(hub_cp_out.status.code(), Some(0));
+    let hub_sig_out = run_ua(
+        offline_home.path(),
+        &[
+            "evidence",
+            "sign",
+            "--key-file",
+            key_file.to_str().unwrap(),
+            "--checkpoint-file",
+            hub_cp_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(hub_sig_out.status.code(), Some(0));
+    let hub_sig = String::from_utf8_lossy(&hub_sig_out.stdout).trim().to_string();
+    let att_hub = run_ua(
+        hub_home.path(),
+        &["evidence", "attach", "--checkpoint", "cp-e2e-hub", "--signature", &hub_sig],
+    );
+    assert_eq!(att_hub.status.code(), Some(0));
+
+    // 5. Export both bundles on the hub (must NOT write manifest.sig!).
+    let hub_bundle = work.path().join("bundle-hub");
+    let org_bundle = work.path().join("bundle-org");
+    let exp_hub = run_ua(
+        hub_home.path(),
+        &["evidence", "export", "--checkpoint", "cp-e2e-hub", "--out", hub_bundle.to_str().unwrap()],
+    );
+    assert_eq!(
+        exp_hub.status.code(),
+        Some(0),
+        "hub export failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&exp_hub.stderr)
+    );
+    assert!(!hub_bundle.join("manifest.sig").exists(), "hub export must never write manifest.sig");
+
+    let exp_org = run_ua(
+        hub_home.path(),
+        &["evidence", "export", "--checkpoint", "cp-e2e-org", "--out", org_bundle.to_str().unwrap()],
+    );
+    assert_eq!(
+        exp_org.status.code(),
+        Some(0),
+        "org export failed:\nstderr:\n{}",
+        String::from_utf8_lossy(&exp_org.stderr)
+    );
+    assert!(!org_bundle.join("manifest.sig").exists(), "hub export must never write manifest.sig");
+
+    // 6. Sign both bundles offline.
+    for dir in [&hub_bundle, &org_bundle] {
+        let s = run_ua(
+            offline_home.path(),
+            &[
+                "evidence",
+                "sign",
+                "--key-file",
+                key_file.to_str().unwrap(),
+                "--bundle",
+                dir.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(s.status.code(), Some(0), "sign failed: {}", String::from_utf8_lossy(&s.stderr));
+    }
+
+    // 7. Verify hub bundle offline against pinned anchor key -> exit 0!
+    let v_hub = run_ua(
+        offline_home.path(),
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            hub_bundle.to_str().unwrap(),
+            "--anchor-key",
+            &pub_key,
+            "--anchor-key-id",
+            "k-e2e-1",
+        ],
+    );
+    assert_eq!(
+        v_hub.status.code(),
+        Some(0),
+        "hub verify failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&v_hub.stdout),
+        String::from_utf8_lossy(&v_hub.stderr)
+    );
+    assert_eq!(json_stdout(&v_hub)["completeness"]["status"], "verified");
+
+    // 8. Verify org bundle alone -> exit 0, completeness = unverified.
+    let v_org = run_ua(
+        offline_home.path(),
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            org_bundle.to_str().unwrap(),
+            "--anchor-key",
+            &pub_key,
+            "--anchor-key-id",
+            "k-e2e-1",
+        ],
+    );
+    assert_eq!(v_org.status.code(), Some(0));
+    assert_eq!(json_stdout(&v_org)["completeness"]["status"], "unverified");
+
+    // 9. Verify org bundle WITH --hub-bundle -> exit 0, completeness = verified!
+    let v_org_cc = run_ua(
+        offline_home.path(),
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            org_bundle.to_str().unwrap(),
+            "--anchor-key",
+            &pub_key,
+            "--anchor-key-id",
+            "k-e2e-1",
+            "--hub-bundle",
+            hub_bundle.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        v_org_cc.status.code(),
+        Some(0),
+        "org verify with --hub-bundle failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&v_org_cc.stdout),
+        String::from_utf8_lossy(&v_org_cc.stderr)
+    );
+    assert_eq!(json_stdout(&v_org_cc)["completeness"]["status"], "verified");
+
+    // Offline UA_HOME stayed 100% empty through all offline steps!
+    assert!(std::fs::read_dir(offline_home.path()).unwrap().next().is_none());
+}
+
+/// `sign --bundle` runs the verifier's non-authorship checks first and refuses
+/// to sign a bundle the verifier would refuse (review B-B3): a private record,
+/// or an extra file listed in the manifest. A refused sign leaves the old
+/// `manifest.sig` untouched.
+#[test]
+fn sign_bundle_refuses_a_bundle_the_verifier_refuses() {
+    let empty_home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let root = fixtures_root();
+    let key_path = work.path().join("op.key");
+    let keygen =
+        run_ua(empty_home.path(), &["evidence", "key-generate", "--out", key_path.to_str().unwrap()]);
+    assert_eq!(keygen.status.code(), Some(0));
+
+    // The checked-in private_record fixture has valid hashes but a private label.
+    let private = work.path().join("private");
+    copy_dir_recursive(&root.join("private_record"), &private);
+    let sig_before = std::fs::read(private.join("manifest.sig")).unwrap();
+    let out = run_ua(
+        empty_home.path(),
+        &[
+            "evidence",
+            "sign",
+            "--key-file",
+            key_path.to_str().unwrap(),
+            "--bundle",
+            private.to_str().unwrap(),
+        ],
+    );
+    assert_ne!(out.status.code(), Some(0), "signing a refused bundle must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("forbidden_private_content"), "stderr: {stderr}");
+    assert_eq!(std::fs::read(private.join("manifest.sig")).unwrap(), sig_before);
+
+    // An extra file listed in the manifest with a correct hash.
+    let extra = work.path().join("extra");
+    copy_dir_recursive(&root.join("good_hub"), &extra);
+    std::fs::create_dir_all(extra.join("notes")).unwrap();
+    std::fs::write(extra.join("notes/ops.txt"), b"operator notes").unwrap();
+    let mp = extra.join("manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&std::fs::read(&mp).unwrap()).unwrap();
+    let sha = ua_store::evidence_bundle::sha256_hex(b"operator notes");
+    manifest["files"]["notes/ops.txt"] = Value::String(sha);
+    let m: ua_store::evidence_bundle::BundleManifest = serde_json::from_value(manifest).unwrap();
+    let mut m = m;
+    m.digest = m.recompute_digest().unwrap();
+    std::fs::write(&mp, ua_store::evidence_bundle::to_canonical_bytes(&m).unwrap()).unwrap();
+    let out = run_ua(
+        empty_home.path(),
+        &["evidence", "sign", "--key-file", key_path.to_str().unwrap(), "--bundle", extra.to_str().unwrap()],
+    );
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unexpected_bundle_file"));
+}
+
+fn ok(out: &Output, what: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{what} failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Write a checkpoint on the hub, sign it offline and attach it.
+fn checkpoint_signed(hub: &Path, offline: &Path, key_file: &Path, out: &Path, args: &[&str]) {
+    let mut full = vec!["evidence", "checkpoint"];
+    full.extend_from_slice(args);
+    full.extend_from_slice(&["--out", out.to_str().unwrap()]);
+    ok(&run_ua(hub, &full), "checkpoint");
+    let sig = run_ua(
+        offline,
+        &[
+            "evidence",
+            "sign",
+            "--key-file",
+            key_file.to_str().unwrap(),
+            "--checkpoint-file",
+            out.to_str().unwrap(),
+        ],
+    );
+    ok(&sig, "checkpoint sign");
+    let sig = String::from_utf8_lossy(&sig.stdout).trim().to_string();
+    let id = args[args.iter().position(|a| *a == "--id").unwrap() + 1];
+    ok(&run_ua(hub, &["evidence", "attach", "--checkpoint", id, "--signature", &sig]), "attach");
+}
+
+/// r171j-1 on a real hub: `ua init` and `ua token issue|revoke` write token
+/// rows with no token id, and a task completed then deleted leaves a
+/// completion row whose task is gone. The default-organization bundle carries
+/// them in clear, and `verify --hub-bundle` accepts it.
+#[test]
+fn a_real_init_hub_with_a_deleted_task_verifies_under_hub_bundle() {
+    let hub_home = tempdir().unwrap();
+    let offline_home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let hub = hub_home.path();
+    let offline = offline_home.path();
+    ok(&run_ua(hub, &["init", "--home", hub.to_str().unwrap(), "--agent", "builder-1", "--json"]), "init");
+    ok(&run_ua(hub, &["token", "issue", "builder-2"]), "token issue");
+    ok(&run_ua(hub, &["token", "revoke", "builder-2"]), "token revoke");
+    let add = run_ua(hub, &["call", "task_add", r#"{"title":"short-lived"}"#]);
+    ok(&add, "task_add");
+    let id = json_stdout(&add)["id"].as_i64().unwrap();
+    ok(&run_ua(hub, &["call", "task_update", &format!(r#"{{"id":{id},"status":"done"}}"#)]), "task_update");
+    ok(&run_ua(hub, &["call", "task_delete", &format!(r#"{{"id":{id}}}"#)]), "task_delete");
+
+    let key_file = work.path().join("operator.key");
+    let gen_out = run_ua(offline, &["evidence", "key-generate", "--out", key_file.to_str().unwrap()]);
+    ok(&gen_out, "key-generate");
+    let pub_key = json_stdout(&gen_out)["public_key"].as_str().unwrap().to_string();
+    ok(&run_ua(hub, &["evidence", "key-add", "--key-id", "k-init-1", "--public-key", &pub_key]), "key-add");
+    checkpoint_signed(
+        hub,
+        offline,
+        &key_file,
+        &work.path().join("org-cp.json"),
+        &[
+            "--id",
+            "cp-init-org",
+            "--class",
+            "org",
+            "--org",
+            "default",
+            "--key-id",
+            "k-init-1",
+            "--window-from",
+            "2020-01-01T00:00:00Z",
+            "--window-to",
+            "2099-12-31T23:59:59Z",
+            "--derive",
+        ],
+    );
+    let (seq, hash): (i64, String) = rusqlite::Connection::open(hub.join("ua.db"))
+        .unwrap()
+        .query_row("SELECT seq, entry_hash FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    checkpoint_signed(
+        hub,
+        offline,
+        &key_file,
+        &work.path().join("hub-cp.json"),
+        &[
+            "--id",
+            "cp-init-hub",
+            "--class",
+            "hub",
+            "--key-id",
+            "k-init-1",
+            "--seq",
+            &seq.to_string(),
+            "--hash",
+            &hash,
+        ],
+    );
+    let hub_bundle = work.path().join("bundle-hub");
+    let org_bundle = work.path().join("bundle-org");
+    for (cp, dir) in [("cp-init-hub", &hub_bundle), ("cp-init-org", &org_bundle)] {
+        ok(
+            &run_ua(hub, &["evidence", "export", "--checkpoint", cp, "--out", dir.to_str().unwrap()]),
+            "export",
+        );
+        ok(
+            &run_ua(
+                offline,
+                &[
+                    "evidence",
+                    "sign",
+                    "--key-file",
+                    key_file.to_str().unwrap(),
+                    "--bundle",
+                    dir.to_str().unwrap(),
+                ],
+            ),
+            "bundle sign",
+        );
+    }
+    let events = std::fs::read_to_string(org_bundle.join("ledger/events.jsonl")).unwrap();
+    for ch in ["agent.token.issued", "agent.token.revoked", "agent.task.completed"] {
+        assert!(
+            events.lines().any(|l| l.contains(&format!("\"channel\":\"{ch}\""))),
+            "the default-org bundle stubs the default organization's own {ch} row"
+        );
+    }
+    assert!(
+        !events.contains("cross_org_events"),
+        "a single-organization hub has no cross-org row:\n{events}"
+    );
+    let v = run_ua(
+        offline,
+        &[
+            "evidence",
+            "verify",
+            "--bundle",
+            org_bundle.to_str().unwrap(),
+            "--anchor-key",
+            &pub_key,
+            "--anchor-key-id",
+            "k-init-1",
+            "--hub-bundle",
+            hub_bundle.to_str().unwrap(),
+        ],
+    );
+    ok(&v, "verify --hub-bundle");
+    assert!(std::fs::read_dir(offline).unwrap().next().is_none(), "offline steps wrote to UA_HOME");
+}
+
+fn tool_available(cmd: &str, arg: &str) -> bool {
+    Command::new(cmd).arg(arg).output().map(|o| o.status.success() || !o.stderr.is_empty()).unwrap_or(false)
+}
+
+/// Run git in `repo` with no user or system configuration.
+fn git(repo: &Path, home: &Path, args: &[&str]) -> Output {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .env("HOME", home)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_COMMITTER_DATE", "2026-11-30T12:00:00Z")
+        .env("GIT_AUTHOR_DATE", "2026-11-30T12:00:00Z")
+        .output()
+        .expect("spawn git");
+    assert!(out.status.success(), "git {args:?} failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    out
+}
+
+/// S6 end to end with real tools: `ssh-keygen` makes the anchor key, git
+/// signs the anchor commit with `gpg.format = ssh`, `ua evidence export
+/// --git-anchor-repo` records it, and `verify --git-anchor-key` checks git's
+/// own signature. Skipped (with a note) where git or ssh-keygen is missing;
+/// the store tests cover the format either way.
+#[test]
+fn a_real_ssh_signed_git_commit_anchors_an_exported_bundle() {
+    if !tool_available("git", "--version") || !tool_available("ssh-keygen", "-?") {
+        eprintln!("skipping: git or ssh-keygen is not installed");
+        return;
+    }
+    let hub_home = tempdir().unwrap();
+    let offline_home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let hub = hub_home.path();
+    let offline = offline_home.path();
+    ok(&run_ua(hub, &["init", "--home", hub.to_str().unwrap(), "--agent", "builder-1", "--json"]), "init");
+
+    let key_file = work.path().join("operator.key");
+    let gen_out = run_ua(offline, &["evidence", "key-generate", "--out", key_file.to_str().unwrap()]);
+    ok(&gen_out, "key-generate");
+    let pub_key = json_stdout(&gen_out)["public_key"].as_str().unwrap().to_string();
+    ok(&run_ua(hub, &["evidence", "key-add", "--key-id", "k-anchor-1", "--public-key", &pub_key]), "key-add");
+    let (seq, hash): (i64, String) = rusqlite::Connection::open(hub.join("ua.db"))
+        .unwrap()
+        .query_row("SELECT seq, entry_hash FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    let cp_file = work.path().join("hub-cp.json");
+    checkpoint_signed(
+        hub,
+        offline,
+        &key_file,
+        &cp_file,
+        &[
+            "--id",
+            "cp-anchor-hub",
+            "--class",
+            "hub",
+            "--key-id",
+            "k-anchor-1",
+            "--seq",
+            &seq.to_string(),
+            "--hash",
+            &hash,
+        ],
+    );
+    let cp: Value = serde_json::from_slice(&std::fs::read(&cp_file).unwrap()).unwrap();
+    let digest = cp["digest"].as_str().expect("checkpoint file carries its digest").to_string();
+
+    // The anchor key and a signed commit naming the checkpoint, made by git.
+    let ssh_key = work.path().join("anchor_ed25519");
+    let keygen = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "evidence-anchor", "-f"])
+        .arg(&ssh_key)
+        .output()
+        .unwrap();
+    assert!(keygen.status.success(), "{}", String::from_utf8_lossy(&keygen.stderr));
+    let ssh_pub_path = work.path().join("anchor_ed25519.pub");
+    let ssh_pub = std::fs::read_to_string(&ssh_pub_path).unwrap().trim().to_string();
+    let repo = work.path().join("anchor-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let ghome = work.path();
+    git(&repo, ghome, &["init", "-q", "--object-format=sha1", "-b", "evidence"]);
+    git(&repo, ghome, &["config", "user.name", "Evidence Anchor"]);
+    git(&repo, ghome, &["config", "user.email", "anchor@example.invalid"]);
+    git(&repo, ghome, &["config", "gpg.format", "ssh"]);
+    git(&repo, ghome, &["config", "user.signingkey", ssh_pub_path.to_str().unwrap()]);
+    let trailer = format!("UA-Evidence-Checkpoint: {digest}");
+    git(&repo, ghome, &["commit", "-q", "--allow-empty", "-S", "-m", "Evidence anchor", "-m", &trailer]);
+
+    let bundle = work.path().join("bundle");
+    let exp = run_ua(
+        hub,
+        &[
+            "evidence",
+            "export",
+            "--checkpoint",
+            "cp-anchor-hub",
+            "--out",
+            bundle.to_str().unwrap(),
+            "--git-anchor-repo",
+            repo.to_str().unwrap(),
+            "--git-anchor-ref",
+            "refs/heads/evidence",
+        ],
+    );
+    ok(&exp, "anchored export");
+    let head =
+        String::from_utf8(git(&repo, ghome, &["rev-parse", "HEAD"]).stdout).unwrap().trim().to_string();
+    let summary = json_stdout(&exp);
+    assert_eq!(summary["anchor"]["commit"], head.as_str());
+    assert_eq!(summary["anchor"]["ref"], "refs/heads/evidence");
+    // The offline signer accepts an anchored bundle before any git key is pinned.
+    ok(
+        &run_ua(
+            offline,
+            &[
+                "evidence",
+                "sign",
+                "--key-file",
+                key_file.to_str().unwrap(),
+                "--bundle",
+                bundle.to_str().unwrap(),
+            ],
+        ),
+        "bundle sign",
+    );
+
+    let verify = |extra: &[&str]| {
+        let mut args = vec![
+            "evidence",
+            "verify",
+            "--bundle",
+            bundle.to_str().unwrap(),
+            "--anchor-key",
+            &pub_key,
+            "--anchor-key-id",
+            "k-anchor-1",
+        ];
+        args.extend_from_slice(extra);
+        run_ua(offline, &args)
+    };
+
+    // Pinned: verified, signer fingerprint as ssh-keygen prints it.
+    let out = verify(&["--git-anchor-key", &ssh_pub]);
+    ok(&out, "verify with the git anchor key");
+    let v = json_stdout(&out);
+    assert_eq!(v["anchor"]["status"], "verified");
+    let fp = Command::new("ssh-keygen").arg("-lf").arg(&ssh_pub_path).output().unwrap();
+    let fp = String::from_utf8_lossy(&fp.stdout).split_whitespace().nth(1).unwrap().to_string();
+    assert_eq!(v["anchor_detail"]["signer_key"], fp.as_str());
+    assert_eq!(v["anchor_detail"]["anchored_at"], "2026-11-30T12:00:00+00:00");
+    assert_eq!(v["anchor_detail"]["same_key_as_checkpoint"], false);
+
+    // Not pinned: cannot verify. Another key pinned: refused.
+    let out = verify(&[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(json_stdout(&out)["reason"], "anchor_key_not_pinned");
+    let other = work.path().join("other_ed25519");
+    let keygen = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&other)
+        .output()
+        .unwrap();
+    assert!(keygen.status.success());
+    let other_pub = std::fs::read_to_string(work.path().join("other_ed25519.pub")).unwrap();
+    let out = verify(&["--git-anchor-key", other_pub.trim()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(json_stdout(&out)["reason"], "anchor_key_mismatch");
+
+    // A signed commit that names no checkpoint is refused at export.
+    git(&repo, ghome, &["commit", "-q", "--allow-empty", "-S", "-m", "unrelated"]);
+    let exp = run_ua(
+        hub,
+        &[
+            "evidence",
+            "export",
+            "--checkpoint",
+            "cp-anchor-hub",
+            "--out",
+            work.path().join("bundle2").to_str().unwrap(),
+            "--git-anchor-repo",
+            repo.to_str().unwrap(),
+            "--git-anchor-ref",
+            "HEAD",
+        ],
+    );
+    assert!(!exp.status.success());
+    assert!(
+        String::from_utf8_lossy(&exp.stderr).contains("anchor_not_bound"),
+        "{}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    assert!(std::fs::read_dir(offline).unwrap().next().is_none(), "offline steps wrote to UA_HOME");
+}

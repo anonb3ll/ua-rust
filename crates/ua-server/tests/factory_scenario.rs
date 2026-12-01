@@ -616,7 +616,9 @@ fn check_of<'a>(view: &'a Value, name: &str) -> Option<&'a Value> {
 // --- step 1: plan and delegate ----------------------------------------------------------
 
 async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
-    // A lead delegates the task; the first harness accepts it.
+    // A lead delegates the task to a registered agent of its organization
+    // (the first harness has connected); the harness accepts it.
+    s.must(&builder(), "agent_heartbeat", json!({})).await;
     let delegated = s.must(&lead(), "delegate", json!({ "task_spec": SPEC, "to_agent": "builder-1" })).await;
     cx.task = delegated["task_id"].as_i64().unwrap();
     let delegation = delegated["delegation_id"].as_i64().unwrap();
@@ -1527,6 +1529,10 @@ impl View {
 
 /// Fields that change with the clock or with every ledger append (the
 /// caller's own appends included), never with someone else's hidden record.
+/// The chain fields among them (head_ulid, head_hash, total_verified) are
+/// also the owner-accepted integrity exception for task 2775: ledger chain
+/// metadata stays visible to restricted readers so the chain still proves
+/// intact, and the scorecard strips it here rather than scoring it.
 const VOLATILE: [&str; 8] = [
     "generated_at",
     "head_hash",
@@ -1538,9 +1544,26 @@ const VOLATILE: [&str; 8] = [
     "bytes",
 ];
 
+/// Drop `until` from each evidence record's `tool_calls.window`: it is the
+/// capture's own clock (the task's `completed_at`, or now for an open task),
+/// not another reader's hidden record. Kept out of [`VOLATILE`] because
+/// `until` is a stable argument echo on other surfaces (holds, approvals).
+fn strip_tool_call_window_until(mut v: Value) -> Value {
+    if let Some(records) = v.get_mut("records").and_then(Value::as_array_mut) {
+        for r in records {
+            if let Some(window) = r["tool_calls"]["window"].as_object_mut() {
+                window.remove("until");
+            }
+        }
+    }
+    v
+}
+
 /// `v` without the [`VOLATILE`] fields, without rows the caller wrote itself
 /// (`originator`, `created_by` or `author` naming it) and without its own
-/// sentinel tasks.
+/// sentinel tasks. Chain metadata on a compared row (seq, prev_hash,
+/// entry_hash) is left in place: it is the owner-accepted integrity
+/// exception for task 2775 and stays identical while the visible rows do.
 fn normalized(v: Value, me: &str) -> Value {
     match v {
         Value::Object(m) => Value::Object(
@@ -1707,6 +1730,30 @@ async fn outsider_view(
     }
     v.surfaces.insert("ledger", normalized(Value::Array(ledger), "builder-3"));
     v.surfaces.insert(
+        "observability",
+        json!({
+            "activity builder-1": shown(
+                s.call(&me, "observability_manage", json!({ "action": "activity", "params": { "agent": "builder-1" } })).await,
+            ),
+            "activity builder-2": shown(
+                s.call(&me, "observability_manage", json!({ "action": "activity", "params": { "agent": "builder-2" } })).await,
+            ),
+            // Only the per-agent event counts are compared: the rest of the
+            // snapshot (task counts, tool-call totals, db size) is not
+            // visibility-scoped and moves with builder-3's own calls.
+            "metrics": match s.call(&me, "observability_manage", json!({ "action": "metrics", "params": {} })).await
+            {
+                Ok(mut v) => {
+                    if let Some(m) = v["events_last_7_days"].as_object_mut() {
+                        m.remove("builder-3");
+                    }
+                    normalized(v["events_last_7_days"].clone(), "builder-3")
+                }
+                Err(e) => Value::String(format!("refused: {}", reason(&e))),
+            },
+        }),
+    );
+    v.surfaces.insert(
         "handoff-note",
         shown(s.act(&me, "session_handoff_recover", json!({ "session_id": hidden_session })).await),
     );
@@ -1714,10 +1761,38 @@ async fn outsider_view(
         "conversation",
         shown(s.act(&me, "conversation_handoffs", json!({ "conversation_id": conversation })).await),
     );
+    // Naming the conversation to join it: a missing id ("before") and a
+    // foreign one ("after") must answer alike.
+    v.surfaces.insert(
+        "conversation-send",
+        shown(
+            s.call(
+                &me,
+                "message_send",
+                json!({ "act": "inform", "to_agent": "builder-2", "body": "let me in",
+                        "conversation_id": conversation, "message_id": format!("probe-{tag}") }),
+            )
+            .await,
+        ),
+    );
+    // The crew view of the owner's session lists only builder-3's own mail.
+    v.surfaces.insert(
+        "crew",
+        match s.call(&me, "crew_view", json!({ "session_id": hidden_session })).await {
+            Ok(c) => {
+                normalized(json!({ "messages": c["messages"], "total": c["message_total"] }), "builder-3")
+            }
+            Err(e) => Value::String(format!("refused: {}", reason(&e))),
+        },
+    );
     v.surfaces
         .insert("packet", shown(s.call(&me, "session_packet", json!({ "task_id": hidden_task })).await));
-    v.surfaces
-        .insert("evidence", shown(s.call(&me, "evidence_report", json!({ "task_id": hidden_task })).await));
+    v.surfaces.insert(
+        "evidence",
+        strip_tool_call_window_until(shown(
+            s.call(&me, "evidence_report", json!({ "task_id": hidden_task })).await,
+        )),
+    );
     v.surfaces.insert(
         "retrieval",
         json!({
@@ -1788,15 +1863,20 @@ async fn check_isolation(s: &Scenario, card: &mut Card) {
         .as_str()
         .unwrap()
         .to_string();
+    // Not yet minted: the outsider's "before" probe names a missing id.
     let conversation = "conv-signing-key";
     let before = outsider_view(s, "before", hidden, &session, conversation).await;
-    s.must(
-        &builder(),
-        "message_send",
-        json!({ "act": "request", "to_agent": "builder-2", "task_id": hidden, "conversation_id": conversation,
-                "body": format!("Private: the old key is in the vault ({}).", MARKERS[0]) }),
-    )
-    .await;
+    let real_conversation = s
+        .must(
+            &builder(),
+            "message_send",
+            json!({ "act": "request", "to_agent": "builder-2", "task_id": hidden,
+                    "body": format!("Private: the old key is in the vault ({}).", MARKERS[0]) }),
+        )
+        .await["conversation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     s.must(
         &builder(),
         "message_send",
@@ -1815,10 +1895,14 @@ async fn check_isolation(s: &Scenario, card: &mut Card) {
     s.must_act(
         &reviewer(),
         "conversation_handoff",
-        json!({ "conversation_id": conversation, "task_id": hidden }),
+        json!({ "conversation_id": real_conversation, "task_id": hidden }),
     )
     .await;
-    let after = outsider_view(s, "after", hidden, &session, conversation).await;
+    // Reading its inbox writes the owner's own agent.mailbox.* receipts.
+    s.must_act(&reviewer(), "message_inbox", json!({})).await;
+    // "before" probed a conversation id that does not exist; "after" probes
+    // the real, foreign one. The two must answer alike.
+    let after = outsider_view(s, "after", hidden, &session, &real_conversation).await;
 
     // The owner reads what the outsider must not, so the records are real.
     let owner_mailbox = shown(s.call(&reviewer(), "message_list", json!({})).await).to_string();
@@ -1860,6 +1944,11 @@ async fn check_isolation(s: &Scenario, card: &mut Card) {
     );
     card.check(
         4,
+        "isolation.same-org-conversation-naming",
+        unchanged_refusal("conversation-send", "message_send(conversation_id)"),
+    );
+    card.check(
+        4,
         "isolation.same-org-own-inbox",
         unchanged("inbox")
             .map(|()| {
@@ -1883,13 +1972,19 @@ async fn check_isolation(s: &Scenario, card: &mut Card) {
     card.check(
         4,
         "isolation.same-org-ledger-read",
-        compared(
-            "ledger",
-            "event_log_query",
-            "Ledger reads (event_log_query) are not scoped per caller: message and handoff events are returned to \
-             every caller whose profile allows ledger reads",
-            "the mailbox and handoff restriction applied to ledger reads",
-        ),
+        match unchanged("ledger").and_then(|()| unchanged("observability")) {
+            Ok(()) => Ok(
+                "event_log_query and observability: builder-3's view is identical before and after the hidden \
+                 records exist"
+                    .to_string(),
+            ),
+            Err(d) => Err(format!(
+                "scored: the mailbox and handoff restriction applied to ledger reads. Ledger reads \
+                 (event_log_query) and observability (agent_activity, metrics_snapshot) are not scoped per \
+                 caller: message and handoff events are returned to every caller whose profile allows them. \
+                 builder-3's ledger/observability view changes once the hidden records exist: {d}"
+            )),
+        },
     );
     card.check(
         4,
@@ -1900,6 +1995,17 @@ async fn check_isolation(s: &Scenario, card: &mut Card) {
             "The event stream (/api/events/stream, backfilled from the start) uses the same unscoped rule as \
              ledger reads",
             "the mailbox and handoff restriction applied to the event stream",
+        ),
+    );
+    card.check(
+        4,
+        "isolation.same-org-crew-view",
+        compared(
+            "crew",
+            "crew_view(owner's session)",
+            "crew_view on a session lists every message on its task, delegation or crew thread, with bodies, \
+             whoever they are addressed to",
+            "the mailbox restriction applied to crew views",
         ),
     );
     card.check(

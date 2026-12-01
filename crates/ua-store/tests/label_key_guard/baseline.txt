@@ -1,0 +1,91 @@
+# Label-key ratchet baseline (crates/ua-store/tests/label_key_guard.rs,
+# docs/store.md "Label-key ratchet"). One line per file and category:
+#   <category> <crate>/<path under the crate> <count>
+# A file not listed has a baseline of 0. Counts may only go down: when a
+# change removes a label-keyed predicate, lower the count here in the same
+# change (delete the line at 0). Never raise a count or add a line.
+#
+# Measured at 347f8e0. The design's §1.4 grep reports 194 label predicates in
+# 40 files; this scanner counts 183 in the same 40 files, because the grep also
+# counts 12 `UPDATE .. SET col = ?` assignments (not predicates) and leaves
+# out the one `node IN (SELECT ..)` subquery. See docs/store.md.
+#
+
+# label_predicate: 183 in 40 files
+label_predicate ua-cli/src/main.rs 1
+label_predicate ua-cli/src/ops/init.rs 1
+label_predicate ua-deliverables/src/files.rs 1
+label_predicate ua-deliverables/src/lib.rs 2
+# Exception (#2848, PR #193): the importer's pre-copy name check compares
+# a source agent label / node name with the target's in any letter case, one
+# literal probe per table. Names are the data it imports; there is no id to
+# key on in a Python source. Approved by the ratchet owner on these terms:
+# the probes stay literal SQL, one per table, never a format!-built column;
+# no third table without a fresh sign-off. The 2 is a ceiling that comes
+# down: when the importer gains an id path (post-cutover, or a source that
+# carries ids), lower or remove this entry in that same change.
+label_predicate ua-import/src/lib.rs 2
+label_predicate ua-memory/src/note.rs 1
+label_predicate ua-server/src/compat_api.rs 1
+label_predicate ua-server/src/login.rs 2
+label_predicate ua-store/src/org.rs 2
+label_predicate ua-tools/src/approvals.rs 7
+label_predicate ua-tools/src/families/agents.rs 13
+label_predicate ua-tools/src/families/capability.rs 4
+label_predicate ua-tools/src/families/continuity/conversation.rs 2
+label_predicate ua-tools/src/families/delegation.rs 12
+label_predicate ua-tools/src/families/dispatch/tools.rs 1
+label_predicate ua-tools/src/families/events.rs 5
+label_predicate ua-tools/src/families/evidence.rs 1
+label_predicate ua-tools/src/families/governance/claim_release.rs 1
+label_predicate ua-tools/src/families/governance/lifecycle.rs 15
+label_predicate ua-tools/src/families/harness_config/mod.rs 17
+label_predicate ua-tools/src/families/messaging.rs 11
+label_predicate ua-tools/src/families/node_queue/acceptance.rs 5
+label_predicate ua-tools/src/families/node_queue/claim.rs 9
+label_predicate ua-tools/src/families/node_queue/command.rs 1
+label_predicate ua-tools/src/families/node_queue/credentials.rs 3
+label_predicate ua-tools/src/families/node_queue/mod.rs 5
+label_predicate ua-tools/src/families/nodes.rs 14
+label_predicate ua-tools/src/families/observability.rs 2
+label_predicate ua-tools/src/families/plans.rs 1
+label_predicate ua-tools/src/families/platform.rs 1
+label_predicate ua-tools/src/families/provider_accounts.rs 7
+label_predicate ua-tools/src/families/relay/mod.rs 2
+label_predicate ua-tools/src/families/runs.rs 1
+label_predicate ua-tools/src/families/sessions_lifecycle.rs 7
+label_predicate ua-tools/src/families/skill_registry.rs 5
+label_predicate ua-tools/src/families/tasks/write.rs 1
+label_predicate ua-tools/src/families/tokens.rs 3
+label_predicate ua-tools/src/families/wake.rs 12
+label_predicate ua-tools/src/families/zulip.rs 1
+label_predicate ua-tools/src/policy.rs 1
+label_predicate ua-tools/src/sessions.rs 2
+
+# attribution_predicate: 19 in 15 files
+attribution_predicate ua-memory/src/note.rs 1
+attribution_predicate ua-store/src/ledger.rs 1
+attribution_predicate ua-store/src/task_comments.rs 1
+attribution_predicate ua-tools/src/families/events.rs 2
+attribution_predicate ua-tools/src/families/evidence.rs 3
+attribution_predicate ua-tools/src/families/export.rs 1
+attribution_predicate ua-tools/src/families/github/authz.rs 1
+attribution_predicate ua-tools/src/families/governance/proposals.rs 1
+attribution_predicate ua-tools/src/families/graph.rs 1
+attribution_predicate ua-tools/src/families/node_queue/mod.rs 1
+attribution_predicate ua-tools/src/families/observability.rs 1
+attribution_predicate ua-tools/src/families/relay/mod.rs 1
+attribution_predicate ua-tools/src/families/runs.rs 1
+attribution_predicate ua-tools/src/families/zulip.rs 1
+attribution_predicate ua-tools/src/policy.rs 2
+
+# caller_label_bind: 18 in 9 files
+caller_label_bind ua-tools/src/approvals.rs 4
+caller_label_bind ua-tools/src/families/dispatch/tools.rs 1
+caller_label_bind ua-tools/src/families/managed_secrets.rs 1
+caller_label_bind ua-tools/src/families/mcp/mod.rs 5
+caller_label_bind ua-tools/src/families/relay/mod.rs 3
+caller_label_bind ua-tools/src/families/workflows/engine.rs 1
+caller_label_bind ua-tools/src/families/zulip.rs 1
+caller_label_bind ua-tools/src/policy.rs 1
+caller_label_bind ua-tools/src/registry.rs 1

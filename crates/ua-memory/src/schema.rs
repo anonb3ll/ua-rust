@@ -4,7 +4,7 @@
 //! Released parts are checksum-locked by `ua-store` (SHA-256 of `sql`): never
 //! edit one; add a new versioned part (`"memory.v2"`) instead.
 
-use ua_store::SchemaPart;
+use ua_store::{Part, Procedure, SchemaPart};
 
 /// Notes, their full-text index and the triggers that keep it current.
 ///
@@ -126,6 +126,144 @@ CREATE INDEX IF NOT EXISTS idx_memory_embeddings_model ON memory_embeddings(mode
 ",
 };
 
+/// The released, organization-free parts, in application order. The
+/// organization parts ([`TENANT_PART`], [`ORG_SCOPE`]) need
+/// `organization.v1.store` and are listed by [`org_parts`].
 pub fn schema_parts() -> Vec<SchemaPart> {
     vec![SCHEMA, VERSIONS_SCHEMA, EMBEDDINGS_SCHEMA]
+}
+
+/// `organization.v1.memory`: `org_id` on `memory`, `memory_versions` and
+/// `memory_embeddings` (every existing row filled with the default
+/// organization, so nothing is moved or dropped) and their generated
+/// `*_org_exists` / `*_org_immutable` triggers. No key rebuild: a note id is
+/// hub-generated (random, never caller-chosen) and the version and vector
+/// keys are led by it, so two organizations can never collide on a key.
+/// Applied after [`schema_parts`] and `organization.v1.store`.
+pub const TENANT_PART: Procedure =
+    ua_store::org::tenant_part("organization.v1.memory", &["memory", "memory_versions", "memory_embeddings"]);
+
+/// `memory.v2.org_scope`: the version-capture trigger recreated so the
+/// history row names its note's organization (the `memory_versions.v1`
+/// trigger leaves `org_id` to its default, which would file another
+/// organization's history under the default one), triggers that keep a
+/// version, a vector and a supersede pointer (set by an update, or already
+/// set on an insert) in their note's organization,
+/// and indexes led by `org_id` for the listing and the vector scan.
+///
+/// Every row is in the default organization when this part runs (the tenant
+/// part has just added the column), so no row moves and none is dropped.
+pub const ORG_SCOPE: SchemaPart = SchemaPart {
+    name: "memory.v2.org_scope",
+    sql: "
+DROP TRIGGER IF EXISTS memory_versions_capture;
+CREATE TRIGGER memory_versions_capture
+BEFORE UPDATE OF content, tags ON memory
+FOR EACH ROW
+WHEN (OLD.content IS NOT NEW.content OR OLD.tags IS NOT NEW.tags)
+BEGIN
+    INSERT INTO memory_versions (org_id, note_id, version, content, tags, updated_at, actor, recorded_at)
+    VALUES (
+        OLD.org_id,
+        OLD.id,
+        COALESCE((SELECT MAX(version) FROM memory_versions WHERE note_id = OLD.id), 0) + 1,
+        OLD.content,
+        OLD.tags,
+        OLD.updated_at,
+        COALESCE(OLD.updated_by, OLD.author),
+        strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')
+    );
+    DELETE FROM memory_versions
+    WHERE note_id = OLD.id
+      AND version <= (SELECT MAX(version) FROM memory_versions WHERE note_id = OLD.id) - 50;
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_versions_org_parent BEFORE INSERT ON memory_versions
+WHEN EXISTS (SELECT 1 FROM memory WHERE id = NEW.note_id AND org_id IS NOT NEW.org_id)
+BEGIN SELECT RAISE(ABORT, 'memory note belongs to another organization'); END;
+CREATE TRIGGER IF NOT EXISTS memory_versions_org_parent_update BEFORE UPDATE OF note_id ON memory_versions
+WHEN EXISTS (SELECT 1 FROM memory WHERE id = NEW.note_id AND org_id IS NOT NEW.org_id)
+BEGIN SELECT RAISE(ABORT, 'memory note belongs to another organization'); END;
+
+CREATE TRIGGER IF NOT EXISTS memory_embeddings_org_parent BEFORE INSERT ON memory_embeddings
+WHEN EXISTS (SELECT 1 FROM memory WHERE id = NEW.note_id AND org_id IS NOT NEW.org_id)
+BEGIN SELECT RAISE(ABORT, 'memory note belongs to another organization'); END;
+CREATE TRIGGER IF NOT EXISTS memory_embeddings_org_parent_update BEFORE UPDATE OF note_id ON memory_embeddings
+WHEN EXISTS (SELECT 1 FROM memory WHERE id = NEW.note_id AND org_id IS NOT NEW.org_id)
+BEGIN SELECT RAISE(ABORT, 'memory note belongs to another organization'); END;
+
+CREATE TRIGGER IF NOT EXISTS memory_org_superseded_by BEFORE UPDATE OF superseded_by ON memory
+WHEN NEW.superseded_by IS NOT NULL
+ AND EXISTS (SELECT 1 FROM memory WHERE id = NEW.superseded_by AND org_id IS NOT NEW.org_id)
+BEGIN SELECT RAISE(ABORT, 'memory note belongs to another organization'); END;
+CREATE TRIGGER IF NOT EXISTS memory_org_superseded_by_insert BEFORE INSERT ON memory
+WHEN NEW.superseded_by IS NOT NULL
+ AND EXISTS (SELECT 1 FROM memory WHERE id = NEW.superseded_by AND org_id IS NOT NEW.org_id)
+BEGIN SELECT RAISE(ABORT, 'memory note belongs to another organization'); END;
+
+CREATE INDEX IF NOT EXISTS idx_memory_org_updated ON memory(org_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_memory_embeddings_org_model ON memory_embeddings(org_id, model);
+",
+};
+
+/// `memory.chunks.v1`: overlapping chunk vectors for long notes, born
+/// tenant-scoped (`org_id NOT NULL`), plus same-organization parent fences
+/// on both `memory_chunks` and `memory_embeddings`.
+pub const CHUNKS_SCHEMA: SchemaPart = SchemaPart {
+    name: "memory.chunks.v1",
+    sql: "
+CREATE TABLE IF NOT EXISTS memory_chunks (
+    org_id      TEXT NOT NULL,
+    note_id     TEXT NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+    idx         INTEGER NOT NULL CHECK (idx >= 0),
+    model       TEXT NOT NULL,
+    dim         INTEGER NOT NULL,
+    embedding   BLOB NOT NULL,
+    content_sha TEXT NOT NULL,
+    PRIMARY KEY (note_id, idx)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_chunks_org_model ON memory_chunks(org_id, model);
+CREATE TRIGGER IF NOT EXISTS memory_chunks_org_fence
+BEFORE INSERT ON memory_chunks
+WHEN NEW.org_id IS NOT (SELECT org_id FROM memory WHERE id = NEW.note_id)
+BEGIN SELECT RAISE(ABORT, 'memory_chunks org_id differs from its note'); END;
+CREATE TRIGGER IF NOT EXISTS memory_chunks_org_fence_update
+BEFORE UPDATE OF note_id ON memory_chunks
+WHEN NEW.org_id IS NOT (SELECT org_id FROM memory WHERE id = NEW.note_id)
+BEGIN SELECT RAISE(ABORT, 'memory_chunks org_id differs from its note'); END;
+CREATE TRIGGER IF NOT EXISTS memory_embeddings_org_fence
+BEFORE INSERT ON memory_embeddings
+WHEN NEW.org_id IS NOT (SELECT org_id FROM memory WHERE id = NEW.note_id)
+BEGIN SELECT RAISE(ABORT, 'memory_embeddings org_id differs from its note'); END;
+",
+};
+
+/// `organization.v1.memory_chunks`: generated `memory_chunks_org_exists` and
+/// `memory_chunks_org_immutable` triggers. `memory_chunks` already carries
+/// `org_id NOT NULL` from [`CHUNKS_SCHEMA`].
+pub const CHUNKS_TENANT_PART: Procedure =
+    ua_store::org::tenant_part("organization.v1.memory_chunks", &["memory_chunks"]);
+
+/// The name of [`IDENTITY_PART`].
+pub const IDENTITY_PART_NAME: &str = "identity.v1.memory";
+
+/// The note author's id (slice I5b of `docs/identity-migration.md`): the
+/// author decides a private note's visibility. Writer-passed (NULL until a
+/// writer passes it): the author is the caller's *claimed* label for an
+/// anonymous caller, and a person who heartbeats has an `agents` row, so
+/// resolving the label would take an id from a request argument or record a
+/// person's note against an agent. Under the open question 14 ruling the id
+/// comes only from the authenticated credential (`Caller.principal_kind`,
+/// slice I7a); the agreement check, which also watches `author`, refuses an
+/// id the label does not name.
+pub const IDENTITY_REFS: &[&str] = &["memory.author>author_id@agent:passed"];
+
+/// `identity.v1.memory`. Not in [`org_parts`]: `ua-tools` registers it after
+/// the principal ids (`identity.v1.principals`) and the work family's part.
+pub const IDENTITY_PART: Procedure = ua_store::principal_refs::ref_part(IDENTITY_PART_NAME, IDENTITY_REFS);
+
+/// The organization parts, in application order, after [`schema_parts`] and
+/// `organization.v1.store`.
+pub fn org_parts() -> Vec<Part> {
+    vec![TENANT_PART.into(), ORG_SCOPE.into(), CHUNKS_SCHEMA.into(), CHUNKS_TENANT_PART.into()]
 }

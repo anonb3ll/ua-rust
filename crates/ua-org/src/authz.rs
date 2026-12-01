@@ -27,7 +27,9 @@ pub enum Authority {
     /// `lifecycle_operators` is never an operator either.
     ///
     /// Replaced by `OrgRole { min: OrgAdmin }` (and `HubOwner` for hub-scoped
-    /// rows) once users and memberships exist (`organization.v2`).
+    /// rows) once users and memberships exist (`organization.v2`). Exception:
+    /// `org_settings_update` (`allow_remote_embedder`) must map to
+    /// `OrgRole { min: OrgOwner }`, not `OrgAdmin` (`docs/organization.md`).
     Operator,
     /// A configured lifecycle operator, verified. A separate, explicitly
     /// named grant. It holds for a human whose label is in
@@ -94,9 +96,26 @@ pub fn lifecycle_rule(cfg: &Config, caller: &Caller) -> bool {
     }
 }
 
+/// Every identity label the configuration grants an authority to: the
+/// human identities and the lifecycle operators. The agents family reserves
+/// these (with the configuration's other labels) for the default
+/// organization, so no other organization can register one.
+pub fn authority_labels(cfg: &Config) -> impl Iterator<Item = &str> {
+    cfg.human_identities.iter().chain(cfg.lifecycle_operators()).map(String::as_str)
+}
+
+/// The labels the configuration names as **people**: the human identities
+/// only, never a lifecycle operator that is not one. The identity-migration
+/// preflight forgives a reference to one of these as a person without a
+/// membership yet (`docs/identity-migration.md`, slice I3); a configured label
+/// that is not a person gets no such allowance.
+pub fn person_labels(cfg: &Config) -> impl Iterator<Item = &str> {
+    cfg.human_identities.iter().map(String::as_str)
+}
+
 /// The caller's verified label: an authenticated agent or human. Anonymous,
 /// system and internal callers have none.
-fn verified_label(caller: &Caller) -> Option<&str> {
+pub fn verified_label(caller: &Caller) -> Option<&str> {
     matches!(caller.kind, ActorKind::Agent | ActorKind::Human).then_some(caller.label.as_str())
 }
 

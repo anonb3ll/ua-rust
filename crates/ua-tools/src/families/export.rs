@@ -11,8 +11,13 @@
 //! new file under `exports/` in the caller's workspace (capped at 32 MB). The
 //! file name carries a UTC timestamp and a counter, and is created exclusively
 //! so concurrent exports never overwrite each other. Writes are recorded on
-//! `agent.export.written`. The manifest applies mailbox visibility to message
-//! event rows, which carry only their id and stored hash when restricted.
+//! `agent.export.written`. The manifest applies the ledger's event visibility
+//! to message, session-handoff and conversation-handoff event rows, which
+//! carry only their id and stored hash when restricted. A file export is
+//! refused (`org_unsupported`) outside the default organization, whose
+//! workspace the file would land in; an inline export works for every
+//! organization, except `export_journal`, which reads the hub's vault and is
+//! refused (`org_unsupported`) outside the default organization.
 //!
 //! A migration manifest is streamed from one read transaction: rows go to
 //! the fingerprint hash and to the output as they are read, the output is
@@ -32,7 +37,7 @@ use sha2::{Digest, Sha256};
 use ua_core::{UaError, UaResult};
 use ua_store::{EventInput, ledger};
 
-use super::events::{EventReader, VISIBLE_MESSAGE};
+use super::events::{EventReader, VISIBLE_EVENT};
 use super::evidence::{CLIENT_EVIDENCE_SOURCE, is_client_channel};
 use super::harness_config::render::py_dumps;
 use super::injection::mark_untrusted;
@@ -96,6 +101,12 @@ fn create_exclusive(dir: &Path, stem: &str, ext: &str, data: &[u8]) -> UaResult<
 }
 
 /// Return the export inline or write it to the workspace.
+///
+/// A file lands in the hub's shared workspace root, which belongs to the
+/// default organization, so another organization's caller is refused a file
+/// (`org_unsupported`, nothing written or ledgered) and asked for an inline
+/// export instead; its export is never silently switched to inline, so the
+/// reply's shape always matches the request.
 async fn deliver(
     ctx: &ToolCtx,
     name: &'static str,
@@ -104,6 +115,14 @@ async fn deliver(
     rows: usize,
     to_file: bool,
 ) -> UaResult<Value> {
+    let org = ctx.caller.org_id.as_str();
+    if to_file && org != ua_core::DEFAULT_ORG {
+        return Err(UaError::denied(
+            "org_unsupported",
+            "a file export is written to the hub's shared workspace and is available to the default \
+             organization only; nothing was written. Pass write_to_vault=false for an inline export",
+        ));
+    }
     let cap = if to_file { FILE_MAX_BYTES } else { INLINE_MAX_BYTES };
     if content.len() > cap {
         return Err(UaError::invalid(format!(
@@ -125,7 +144,10 @@ async fn deliver(
         Ok(file.strip_prefix(&root).unwrap_or(&file).to_string_lossy().into_owned())
     })
     .await?;
-    let (by, rel) = (ctx.caller.label.clone(), path.clone());
+    // ORG-EVENT-DEFAULT: only a default-organization file export reaches
+    // here; the originator rule matches the other families' anyway.
+    let by = if org == ua_core::DEFAULT_ORG { ctx.caller.label.clone() } else { "system".to_string() };
+    let rel = path.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
@@ -178,13 +200,15 @@ fn md_cell(v: &Value) -> String {
     s.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
 
+/// Organization `org`'s tasks.
 fn task_rows(
     c: &Connection,
+    org: &str,
     status: Option<&str>,
     project: Option<&str>,
 ) -> UaResult<Vec<Map<String, Value>>> {
-    let mut sql = format!("SELECT {} FROM tasks WHERE 1=1", TASK_COLUMNS.join(", "));
-    let mut args: Vec<SqlValue> = Vec::new();
+    let mut sql = format!("SELECT {} FROM tasks WHERE org_id = ?", TASK_COLUMNS.join(", "));
+    let mut args: Vec<SqlValue> = vec![SqlValue::Text(org.into())];
     if let Some(s) = status {
         sql.push_str(" AND status = ?");
         args.push(SqlValue::Text(s.into()));
@@ -212,7 +236,9 @@ async fn export_tasks(ctx: ToolCtx, a: TasksArgs) -> UaResult<Value> {
         return Err(UaError::invalid(format!("status must be one of {TASK_STATUSES:?} or all, got {s:?}")));
     }
     let project = a.project.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let rows = ctx.hub.db().read_async(move |c| task_rows(c, status.as_deref(), project.as_deref())).await?;
+    let org = ctx.caller.org_id.clone();
+    let rows =
+        ctx.hub.db().read_async(move |c| task_rows(c, &org, status.as_deref(), project.as_deref())).await?;
     let n = rows.len();
     let null = Value::Null;
     let cell = |r: &Map<String, Value>, k: &str| -> Value { r.get(k).unwrap_or(&null).clone() };
@@ -270,12 +296,19 @@ fn is_index_id(id: &str) -> bool {
     id.starts_with("masterindex") || id.starts_with("tagindex_")
 }
 
-fn memory_records(c: &Connection, tag: Option<&str>, since_day: Option<&str>) -> UaResult<Vec<Value>> {
+/// Organization `org`'s notes.
+fn memory_records(
+    c: &Connection,
+    org: &str,
+    tag: Option<&str>,
+    since_day: Option<&str>,
+) -> UaResult<Vec<Value>> {
     let mut stmt = c.prepare(
         "SELECT id, title, content, tags, author, created_at, updated_at, salience, confidence, superseded_by, \
-         source_host, epistemic, evidence, valid_from, contradicts, valid_to FROM memory ORDER BY updated_at, id",
+         source_host, epistemic, evidence, valid_from, contradicts, valid_to FROM memory WHERE org_id = ?1 \
+         ORDER BY updated_at, id",
     )?;
-    let rows = stmt.query_map([], row_map)?;
+    let rows = stmt.query_map([org], row_map)?;
     let mut out = Vec::new();
     for row in rows {
         let r = row?;
@@ -326,9 +359,12 @@ async fn export_memory(ctx: ToolCtx, a: MemoryArgs) -> UaResult<Value> {
     }
     let since_day =
         a.since.as_deref().map(|s| normalize_since("since", s)).transpose()?.map(|s| s[..10].to_string());
-    let tag = a.tag.clone();
-    let records =
-        ctx.hub.db().read_async(move |c| memory_records(c, tag.as_deref(), since_day.as_deref())).await?;
+    let (tag, org) = (a.tag.clone(), ctx.caller.org_id.clone());
+    let records = ctx
+        .hub
+        .db()
+        .read_async(move |c| memory_records(c, &org, tag.as_deref(), since_day.as_deref()))
+        .await?;
     let n = records.len();
     let (content, ext) = if format == "jsonl" {
         let mut out = String::new();
@@ -429,6 +465,10 @@ fn journal_entries_in(
 }
 
 async fn export_journal(ctx: ToolCtx, a: JournalArgs) -> UaResult<Value> {
+    // The journal is read from the hub's vault, the default organization's:
+    // another organization's caller is refused before any file is read,
+    // inline or not.
+    crate::families::vault::require_hub_org(&ctx)?;
     let Some(vault) = ctx.hub.cfg().vault_path.clone() else {
         return Err(UaError::invalid("no vault is configured (UA_VAULT_PATH)"));
     };
@@ -766,7 +806,7 @@ fn event_log_summary(c: &Connection) -> UaResult<Map<String, Value>> {
     let ledger_ok = ledger_report.as_ref().is_none_or(|r| r.ok);
     if has_log {
         let mut want: Vec<&str> = ROLLING_ROW_COLUMNS.to_vec();
-        want.extend(["dedupe_key", "prev_hash", "entry_hash"]);
+        want.extend(["dedupe_key", "prev_hash", "entry_hash", "org_id", "hash_v"]);
         // Separate from ledger::verify (seq order): rolling_hash and ulid bounds follow ulid order, which can differ in imported logs.
         for_each_row(c, "event_log", &want, "ulid", None, |mut row| {
             let ulid = row.get("ulid").cloned().unwrap_or(Value::Null);
@@ -778,24 +818,43 @@ fn event_log_summary(c: &Connection) -> UaResult<Map<String, Value>> {
             let stored = row.remove("entry_hash");
             let dedupe_key = row.remove("dedupe_key");
             let prev_hash = row.remove("prev_hash");
+            let org_id = row.remove("org_id");
+            let hash_v = row.remove("hash_v");
             match stored {
                 Some(Value::String(h)) if !h.is_empty() => {
                     let text = |k: &str| row.get(k).and_then(Value::as_str);
-                    let recomputed = ledger::compute_entry_hash(
-                        prev_hash.as_ref().and_then(Value::as_str),
-                        text("ulid").unwrap_or_default(),
-                        text("channel").unwrap_or_default(),
-                        text("payload").unwrap_or_default(),
-                        text("originator"),
-                        text("episode_id"),
-                        text("causal_parent_id"),
-                        text("created_at").unwrap_or_default(),
-                        dedupe_key.as_ref().and_then(Value::as_str),
-                    );
-                    if recomputed != h {
-                        mismatches += 1;
+                    let form = match &hash_v {
+                        None => Some(ledger::HASH_V1),
+                        Some(Value::Number(n)) => n.as_i64(),
+                        Some(_) => None,
+                    };
+                    let recomputed = form.and_then(|v| {
+                        ledger::compute_entry_hash_for_version(
+                            v,
+                            prev_hash.as_ref().and_then(Value::as_str),
+                            text("ulid").unwrap_or_default(),
+                            text("channel").unwrap_or_default(),
+                            text("payload").unwrap_or_default(),
+                            text("originator"),
+                            text("episode_id"),
+                            text("causal_parent_id"),
+                            text("created_at").unwrap_or_default(),
+                            dedupe_key.as_ref().and_then(Value::as_str),
+                            org_id.as_ref().and_then(Value::as_str),
+                        )
+                    });
+                    match recomputed {
+                        Some(r) => {
+                            if r != h {
+                                mismatches += 1;
+                            }
+                            hasher.update(r.as_bytes());
+                        }
+                        None => {
+                            mismatches += 1;
+                            hasher.update(py_dumps(&Value::Object(row), None).as_bytes());
+                        }
                     }
-                    hasher.update(recomputed.as_bytes());
                 }
                 Some(Value::String(_)) => {
                     // Blank `""` entry_hash is not a NULL legacy prefix row: count it as a
@@ -875,7 +934,7 @@ fn write_manifest(
             }
             let columns = MANIFEST_EVENT_COLUMNS.join(", ");
             let sql = format!(
-                "SELECT {columns}, ({VISIBLE_MESSAGE}) AS _visible FROM event_log WHERE ulid > ? ORDER BY ulid"
+                "SELECT {columns}, ({VISIBLE_EVENT}) AS _visible FROM event_log WHERE ulid > ? ORDER BY ulid"
             );
             let bindings = reader.bindings().into_iter().chain([&since as &dyn ToSql]);
             let mut stmt = tx.prepare(&sql)?;
@@ -995,7 +1054,24 @@ fn parse_cursor(raw: Option<&str>) -> UaResult<Option<String>> {
         .map_err(|_| UaError::invalid(format!("events_since_ulid must be a ulid, got {raw:?}")))
 }
 
+/// The migration manifest is a hub-wide snapshot (every organization's
+/// tasks and notes, the whole event-log summary), so only the default
+/// organization, which operates the hub, may build or compare one. Another
+/// organization's caller is refused before anything is read.
+fn manifest_org_guard(ctx: &ToolCtx, what: &str) -> UaResult<()> {
+    if ctx.caller.org_id != ua_core::DEFAULT_ORG {
+        return Err(UaError::denied(
+            "org_unsupported",
+            format!(
+                "{what} covers the whole hub and is available to the default organization only; nothing was read"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 async fn export_migration_manifest(ctx: ToolCtx, a: ManifestArgs) -> UaResult<Value> {
+    manifest_org_guard(&ctx, "the migration manifest")?;
     let source_host = source_host_label(ctx.hub.cfg());
     let since = parse_cursor(a.events_since_ulid.as_deref())?;
     let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
@@ -1524,6 +1600,7 @@ fn missing_parents(side: &str, tasks: &BTreeMap<String, &Map<String, Value>>, co
 }
 
 async fn compare_migration_manifests(ctx: ToolCtx, a: CompareArgs) -> UaResult<Value> {
+    manifest_org_guard(&ctx, "comparing migration manifests")?;
     let left = side_manifest(&ctx, "left", a.left, a.left_path).await?;
     let right = side_manifest(&ctx, "right", a.right, a.right_path).await?;
     compare_manifests(&left, &right)
@@ -1655,7 +1732,8 @@ pub fn register(r: &mut Registry) {
             "export_tasks",
             "Export tasks as csv (RFC 4180), json or markdown. status is one status or all; project restricts \
              to one stream. write_to_vault (default true) writes exports/tasks-<UTC>.<ext> in the workspace and \
-             returns {path, rows, bytes}; false returns {content, rows}. Inline cap 2 MB; file cap 32 MB.",
+             returns {path, rows, bytes} (default organization only); false returns {content, rows}. Inline cap 2 MB; \
+             file cap 32 MB.",
             export_tasks,
         )
         .family("export"),
@@ -1665,7 +1743,8 @@ pub fn register(r: &mut Registry) {
             "export_memory",
             "Export memory notes as jsonl or json. Index notes are excluded; superseded notes are included and \
              flagged. Optional tag and since (ISO date) filters. write_to_vault (default true) writes a file under \
-             exports/ in the workspace; false returns it inline. Inline cap 2 MB; file cap 32 MB.",
+             exports/ in the workspace (default organization only); false returns it inline. Inline cap 2 MB; file \
+             cap 32 MB.",
             export_memory,
         )
         .family("export"),
@@ -1675,7 +1754,8 @@ pub fn register(r: &mut Registry) {
             "export_journal",
             "Export vault journal lines (`- **HH:MM** [Agent] text #tags`) from Logs/YYYY-MM-DD.md and every \
              Logs/<machine>/ folder as jsonl, each row tagged with machine. Optional agent and since filters. \
-             write_to_vault (default true) writes a file under exports/ in the workspace. Needs UA_VAULT_PATH.",
+             write_to_vault (default true) writes a file under exports/ in the workspace (default organization \
+             only). Needs UA_VAULT_PATH.",
             export_journal,
         )
         .family("export"),
@@ -1703,8 +1783,10 @@ pub fn register(r: &mut Registry) {
              and chain_error report where and why the chain broke (omitted on healthy logs). The summary has \
              no anchor: compare against an earlier \
              manifest to detect a truncated or rewritten tail. events_since_ulid also lists the rows after that ulid, with \
-             client evidence (sdk. channels) carrying a trust label. Restricted message rows contain \
-             only their ULID, stored entry hash, and a redacted flag. Row comparisons compare the \
+             client evidence (sdk. channels) carrying a trust label. Restricted message, session-handoff and \
+             conversation-handoff rows contain \
+             only their ULID, stored entry hash, and a redacted flag — the accepted integrity exception \
+             that keeps the chain checkable without revealing the rows. Row comparisons compare the \
              listed views. The listing and cursor are outside \
              the fingerprint. Stable ids, claims, source hosts and provenance are preserved. \
              The manifest's origin is the `source_host` config value (default `local`). Does not import, \
@@ -1754,14 +1836,20 @@ mod tests {
                 ledger::META_SCHEMA.into(),
                 ua_store::org::STORE_PART.into(),
                 super::super::messaging::SCHEMA.into(),
+                super::super::messaging::TENANT_PART.into(),
             ],
         )
         .unwrap();
         c.execute_batch(
             "INSERT INTO schema_parts (name, checksum, applied_at)
              VALUES ('core.v1', 'test', '2026-01-01T00:00:00+00:00');
-             CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT);
-             CREATE TABLE memory (id TEXT PRIMARY KEY, title TEXT, content TEXT);",
+             CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT, claimed_by TEXT, next_owner TEXT, org_id TEXT NOT NULL DEFAULT 'default');
+             CREATE TABLE memory (id TEXT PRIMARY KEY, title TEXT, content TEXT);
+             -- The columns VISIBLE_EVENT joins on, minimal versions of the
+             -- real tables.
+             CREATE TABLE session_handoff_notes (id INTEGER PRIMARY KEY, agent TEXT,
+                 assigned_to TEXT, delivered_to TEXT, org_id TEXT NOT NULL DEFAULT 'default');
+             CREATE TABLE agent_sessions (id TEXT PRIMARY KEY, agent TEXT, org_id TEXT NOT NULL DEFAULT 'default');",
         )
         .unwrap();
         c
@@ -2207,5 +2295,57 @@ mod tests {
         let mut bad_err = base;
         bad_err["event_log"]["chain_error"] = json!(42);
         assert!(event_log_of("right", &bad_err).unwrap_err().to_string().contains("chain_error"));
+    }
+
+    #[test]
+    fn v2_rows_verify_and_tampered_org_id_counts_as_mismatch() {
+        let store = ua_store::Db::open_in_memory(&[
+            ua_store::Part::from(ledger::SCHEMA),
+            ua_store::Part::from(ledger::META_SCHEMA),
+            ua_store::Part::from(ua_store::org::STORE_PART),
+        ])
+        .unwrap();
+        let ev1 = store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                     VALUES ('org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                    [],
+                )?;
+                ledger::append(
+                    tx,
+                    ua_store::EventInput::new(ua_core::DEFAULT_ORG, "agent.x", json!({ "n": 1 })),
+                )
+            })
+            .unwrap()
+            .unwrap();
+        let ev2 = store
+            .write(|tx| ledger::append(tx, ua_store::EventInput::new("org-b", "agent.y", json!({ "n": 2 }))))
+            .unwrap()
+            .unwrap();
+
+        let before = store.read(event_log_summary).unwrap();
+        assert_eq!(before["chain_ok"], true, "{before:?}");
+        assert_eq!(before["entry_hash_mismatches"], 0, "{before:?}");
+        assert_eq!(before["count"], 2);
+        let expected_rolling = hex::encode(Sha256::digest(
+            format!("{}\n{}\n", ev1.entry_hash.as_deref().unwrap(), ev2.entry_hash.as_deref().unwrap())
+                .as_bytes(),
+        ));
+        assert_eq!(before["rolling_hash"], expected_rolling);
+
+        // Tamper org_id on a hash_v = 2 row in place: must fail chain_ok and count as a mismatch.
+        store
+            .write(|tx| {
+                tx.execute_batch("DROP TRIGGER event_log_no_update;")?;
+                tx.execute("UPDATE event_log SET org_id = 'org-b' WHERE seq = ?1", [ev1.seq])?;
+                Ok(())
+            })
+            .unwrap();
+        let after = store.read(event_log_summary).unwrap();
+        assert_eq!(after["chain_ok"], false, "{after:?}");
+        assert_eq!(after["entry_hash_mismatches"], 1, "{after:?}");
+        assert_eq!(after["first_bad_seq"], ev1.seq);
+        assert_ne!(after["rolling_hash"], before["rolling_hash"]);
     }
 }

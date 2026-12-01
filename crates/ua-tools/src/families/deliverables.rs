@@ -26,14 +26,22 @@
 //! deliverable is readable by every caller of the task's organization, and
 //! by nobody else (a row of another organization answers `not_found`).
 
+#[cfg(unix)]
+mod file_io;
+mod files;
+#[cfg(not(unix))]
+mod unsupported_io;
+
+pub(crate) use files::{RELEASE_TOOL, require_independent as require_independent_approver};
+
 use rusqlite::Connection;
 use rusqlite::types::Value as Sql;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use ua_core::{DEFAULT_ORG, UaError, UaResult};
+use ua_core::{UaError, UaResult};
 use ua_deliverables::{Kind, NewDeliverable, NewRevision, REVISIONS_PER_READ};
-use ua_store::Part;
+use ua_store::{Part, SchemaPart};
 
 use crate::families::continuity::{capsule_head, require_writer, review_ready, task_repo, write_capsule};
 use crate::families::tasks::{acting_identity, require_task};
@@ -44,6 +52,21 @@ const FAMILY: &str = "deliverables";
 pub fn schema_parts() -> Vec<Part> {
     ua_deliverables::schema_parts()
 }
+
+/// `deliverables.v2.task_org`: a deliverable's `task_id` points at a task in
+/// the deliverable's own organization. It lives here, not in
+/// `ua-deliverables`, because that crate's store has no `tasks` table.
+/// `task_id` carries no foreign key, so a missing task passes as before, and
+/// `deliverables_fixed` already refuses any change of `task_id`. Applied
+/// after `organization.v1.tools.tasks` and `organization.v1.deliverables`.
+pub const TASK_ORG_SCHEMA: SchemaPart = SchemaPart {
+    name: "deliverables.v2.task_org",
+    sql: "
+CREATE TRIGGER IF NOT EXISTS deliverables_task_org BEFORE INSERT ON deliverables
+WHEN EXISTS (SELECT 1 FROM tasks WHERE id = NEW.task_id AND org_id IS NOT NEW.org_id)
+BEGIN SELECT RAISE(ABORT, 'a deliverable must point at a task in its own organization'); END;
+",
+};
 
 // --- arguments ----------------------------------------------------------------------
 
@@ -95,20 +118,29 @@ fn positive(id: i64, field: &str) -> UaResult<i64> {
     if id > 0 { Ok(id) } else { Err(UaError::invalid(format!("{field} must be a positive integer"))) }
 }
 
-/// The organization a task's rows are in. Tasks carry no `org_id` yet, so
-/// every task is in the default organization.
-const TASK_ORG: &str = DEFAULT_ORG;
-
-/// Refuse a caller of an unknown organization, or of another organization
-/// than the task's.
+/// Refuse a caller of an unknown organization, and run the organization
+/// half of the authority check against the caller's organization, which is
+/// the organization of every task it can name (`caller_task`).
 fn require_caller_org(conn: &Connection, ctx: &ToolCtx) -> UaResult<()> {
     ua_deliverables::require_org_exists(conn, &ctx.caller.org_id)?;
-    ua_org::authz::require_same_org(&ctx.caller, TASK_ORG)
+    ua_org::authz::require_same_org(&ctx.caller, &ctx.caller.org_id)
+}
+
+/// Task `id` as the caller's organization sees it: another organization's
+/// task answers as a missing one, so a deliverable is always in its task
+/// row's organization.
+fn caller_task(conn: &Connection, ctx: &ToolCtx, id: i64) -> UaResult<serde_json::Map<String, Value>> {
+    require_task(conn, &ctx.caller.org_id, id)
 }
 
 /// The task's bound repository, or a refusal: a commit deliverable needs one.
-fn bound_repo(conn: &Connection, task: &serde_json::Map<String, Value>, id: i64) -> UaResult<String> {
-    task_repo(conn, task)?.ok_or_else(|| {
+fn bound_repo(
+    conn: &Connection,
+    org: &str,
+    task: &serde_json::Map<String, Value>,
+    id: i64,
+) -> UaResult<String> {
+    task_repo(conn, org, task)?.ok_or_else(|| {
         UaError::denied(
             "repo_unbound",
             format!(
@@ -123,7 +155,7 @@ fn bound_repo(conn: &Connection, task: &serde_json::Map<String, Value>, id: i64)
 fn view(conn: &Connection, d: &ua_deliverables::Deliverable) -> UaResult<Value> {
     let revisions = ua_deliverables::revisions(conn, &d.org_id, d.id, REVISIONS_PER_READ)?;
     let count = ua_deliverables::revision_count(conn, &d.org_id, d.id)?;
-    let head = capsule_head(conn, d.task_id)?;
+    let head = capsule_head(conn, &d.org_id, d.task_id)?;
     let latest = revisions.first();
     Ok(json!({
         "deliverable": d.to_json(),
@@ -145,12 +177,13 @@ async fn create(ctx: ToolCtx, a: CreateArgs) -> UaResult<Value> {
         .db()
         .write_async(move |tx| {
             require_caller_org(tx, &ctx2)?;
-            let task = require_task(tx, task_id)?;
+            let org = ctx2.caller.org_id.as_str();
+            let task = caller_task(tx, &ctx2, task_id)?;
             require_writer(&ctx2, &task, &who, task_id)?;
-            let repo = bound_repo(tx, &task, task_id)?;
+            let repo = bound_repo(tx, org, &task, task_id)?;
             let (d, created) = ua_deliverables::create(
                 tx,
-                NewDeliverable { org_id: TASK_ORG, task_id, kind, title: &title, repo: &repo, by: &who },
+                NewDeliverable { org_id: org, task_id, kind, title: &title, repo: &repo, by: &who },
             )?;
             let mut out = view(tx, &d)?;
             out["created"] = json!(created);
@@ -172,13 +205,14 @@ async fn revise(ctx: ToolCtx, a: ReviseArgs) -> UaResult<Value> {
             require_caller_org(tx, &ctx2)?;
             let d = ua_deliverables::deliverable(tx, &ctx2.caller.org_id, id)?
                 .ok_or_else(|| UaError::not_found(format!("no deliverable with id {id}")))?;
-            let task = require_task(tx, d.task_id)?;
+            let org = ctx2.caller.org_id.as_str();
+            let task = caller_task(tx, &ctx2, d.task_id)?;
             require_writer(&ctx2, &task, &who, d.task_id)?;
-            let repo = bound_repo(tx, &task, d.task_id)?;
+            let repo = bound_repo(tx, org, &task, d.task_id)?;
             let (d, rev, recorded) = ua_deliverables::record_revision(
                 tx,
                 NewRevision {
-                    org_id: TASK_ORG,
+                    org_id: org,
                     deliverable_id: d.id,
                     commit: &commit,
                     repo: &repo,
@@ -188,7 +222,7 @@ async fn revise(ctx: ToolCtx, a: ReviseArgs) -> UaResult<Value> {
             )?;
             // The capsule head moves to the revision through the workflow
             // record's own write (and its ledger event), in this transaction.
-            let moved = capsule_head(tx, d.task_id)?.as_deref() != Some(rev.identity.as_str());
+            let moved = capsule_head(tx, org, d.task_id)?.as_deref() != Some(rev.identity.as_str());
             if moved {
                 write_capsule(
                     tx,
@@ -228,7 +262,7 @@ async fn list(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
     let db = ctx.hub.db().clone();
     db.read_async(move |c| {
         require_caller_org(c, &ctx)?;
-        require_task(c, task_id)?;
+        caller_task(c, &ctx, task_id)?;
         let rows = ua_deliverables::for_task(c, &ctx.caller.org_id, task_id)?;
         let mut items = Vec::with_capacity(rows.len());
         for d in &rows {
@@ -240,7 +274,7 @@ async fn list(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
         }
         Ok(json!({
             "task_id": task_id,
-            "workflow_head": capsule_head(c, task_id)?,
+            "workflow_head": capsule_head(c, &ctx.caller.org_id, task_id)?,
             "deliverables": items,
         }))
     })
@@ -250,6 +284,7 @@ async fn list(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
 // --- registration -------------------------------------------------------------------
 
 pub fn register(r: &mut Registry) {
+    files::register(r);
     r.add(
         tool(
             "deliverable_create",

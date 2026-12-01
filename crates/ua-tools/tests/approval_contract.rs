@@ -122,7 +122,13 @@ fn every_secret_bearing_tool_is_marked_and_projected() {
     marked.sort_unstable();
     assert_eq!(
         marked,
-        ["agent_token_issue", "agent_token_rotate", "managed_secret_set", "mcp_server_register"],
+        [
+            "agent_token_issue",
+            "agent_token_rotate",
+            "github_credential_set",
+            "managed_secret_set",
+            "mcp_server_register"
+        ],
         "update this list (and the tool's projection) when a secret argument is added"
     );
 }
@@ -169,6 +175,7 @@ fn handler_gate_sites() -> BTreeMap<&'static str, (usize, Vec<GatedCall>)> {
                 ],
             ),
         ),
+        ("families/deliverables/files.rs", (1, vec![("deliverable_release", json!({}))])),
         ("families/audit/mod.rs", (1, vec![("security_audit", json!({ "remediate": true }))])),
         (
             "families/cycles.rs",
@@ -186,7 +193,15 @@ fn handler_gate_sites() -> BTreeMap<&'static str, (usize, Vec<GatedCall>)> {
         ),
         (
             "families/managed_secrets.rs",
-            (2, vec![("managed_secret_set", json!({})), ("managed_secret_delete", json!({}))]),
+            (
+                2,
+                vec![
+                    ("managed_secret_set", json!({})),
+                    ("managed_secret_delete", json!({})),
+                    ("github_credential_set", json!({})),
+                    ("github_credential_clear", json!({})),
+                ],
+            ),
         ),
         (
             "families/harness_config/mod.rs",
@@ -220,7 +235,17 @@ fn handler_gate_sites() -> BTreeMap<&'static str, (usize, Vec<GatedCall>)> {
             (2, vec![("node_followup", json!({})), ("node_permission", json!({}))]),
         ),
         ("families/relay/mod.rs", (2, vec![("relay_manage", action("send"))])),
-        ("families/skill_registry.rs", (1, vec![("skill_registry", action("publish"))])),
+        (
+            "families/skill_registry.rs",
+            (
+                1,
+                vec![
+                    ("skill_registry", action("publish")),
+                    ("skill_registry", action("source_add")),
+                    ("skill_registry", action("source_revoke")),
+                ],
+            ),
+        ),
         ("families/tokens.rs", (1, vec![("oauth_device_manage", action("revoke"))])),
         (
             "families/workflows/engine.rs",

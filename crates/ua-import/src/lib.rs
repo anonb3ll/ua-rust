@@ -366,15 +366,16 @@ fn closure_line(notes: &str) -> Option<(&'static str, Option<i64>, String, Strin
 }
 
 /// Move Python-style parked rows to the parking columns. Idempotent: a row
-/// already parked, finished or not archived is left alone.
+/// already parked, finished or not archived is left alone. Imported tasks
+/// are all the default organization's, so only its rows are read.
 fn translate_parked(db: &Db) -> anyhow::Result<usize> {
     db.write(|tx| {
         let rows: Vec<(i64, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT id, notes FROM tasks WHERE archived_at IS NOT NULL AND parked_at IS NULL \
+                "SELECT id, notes FROM tasks WHERE org_id = ?1 AND archived_at IS NOT NULL AND parked_at IS NULL \
                  AND status NOT IN ('done','cancelled') AND notes IS NOT NULL",
             )?;
-            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+            stmt.query_map([ua_core::DEFAULT_ORG], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
         };
         let mut moved = 0;
         for (id, notes) in rows {
@@ -383,15 +384,17 @@ fn translate_parked(db: &Db) -> anyhow::Result<usize> {
                 continue;
             }
             let root = root.filter(|r| {
-                tx.query_row("SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?1)", [r], |row| {
-                    row.get::<_, bool>(0)
-                })
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tasks WHERE org_id = ?2 AND id = ?1)",
+                    params![r, ua_core::DEFAULT_ORG],
+                    |row| row.get::<_, bool>(0),
+                )
                 .unwrap_or(false)
             });
             moved += tx.execute(
                 "UPDATE tasks SET parked_at = ?1, parked_by = ?2, parked_reason = ?3, folded_into = ?4, \
-                 archived_at = NULL WHERE id = ?5",
-                params![at, by, reason, root, id],
+                 archived_at = NULL WHERE id = ?5 AND org_id = ?6",
+                params![at, by, reason, root, id, ua_core::DEFAULT_ORG],
             )?;
         }
         Ok(moved)
@@ -500,14 +503,38 @@ fn survey(src: &Connection, target: &Db, source_hash: String, dry_run: bool) -> 
 /// The columns copied for one table.
 struct Plan<'m> {
     map: &'m TableMap,
-    /// Source columns copied to the same-named target column.
+    /// Source columns selected from the source table, in SELECT order.
     cols: Vec<String>,
     /// Source columns the target does not have.
     unmapped: Vec<String>,
-    /// Target columns, in insert order: `cols`, then the extras below.
+    /// Target columns, in insert order: the 1-to-1 mapped columns for `cols`
+    /// (with any column rename applied, e.g. `chunk_index` -> `idx`), then
+    /// the extras below.
     insert_cols: Vec<String>,
     /// `message_index.event_seq` is absent in the source and filled per row.
     append_event_seq: bool,
+    /// Target columns synthesized and appended for `memory_embeddings` and
+    /// `memory_chunks` when absent from the source table.
+    append_vector_cols: Vec<&'static str>,
+}
+
+fn target_col_for_source(
+    kind: Kind,
+    src_col: &str,
+    src_cols: &[String],
+    dst_cols: &[String],
+) -> Option<String> {
+    if src_col == "org_id" {
+        return None;
+    }
+    if kind == Kind::MemoryChunks
+        && src_col == "chunk_index"
+        && dst_cols.iter().any(|c| c == "idx")
+        && !src_cols.iter().any(|c| c == "idx")
+    {
+        return Some("idx".to_string());
+    }
+    dst_cols.iter().any(|c| c == src_col).then(|| src_col.to_string())
 }
 
 fn plan_table<'m>(src: &Connection, target: &Db, map: &'m TableMap) -> anyhow::Result<Plan<'m>> {
@@ -516,10 +543,19 @@ fn plan_table<'m>(src: &Connection, target: &Db, map: &'m TableMap) -> anyhow::R
     if dst_cols.is_empty() {
         bail!("target table {} does not exist; open the target with ua_import::schema_parts()", map.target);
     }
-    let (cols, unmapped): (Vec<String>, Vec<String>) = src_cols
-        .into_iter()
-        .partition(|c| c != "org_id" && dst_cols.contains(c) && Some(c.as_str()) != map.rowid_to);
-    let mut insert_cols = cols.clone();
+    let mut cols = Vec::new();
+    let mut insert_cols = Vec::new();
+    let mut unmapped = Vec::new();
+    for c in &src_cols {
+        if Some(c.as_str()) != map.rowid_to
+            && let Some(dst_name) = target_col_for_source(map.kind, c, &src_cols, &dst_cols)
+        {
+            cols.push(c.clone());
+            insert_cols.push(dst_name);
+        } else {
+            unmapped.push(c.clone());
+        }
+    }
     if let Some(r) = map.rowid_to {
         insert_cols.push(r.to_string());
     }
@@ -527,13 +563,27 @@ fn plan_table<'m>(src: &Connection, target: &Db, map: &'m TableMap) -> anyhow::R
     if append_event_seq {
         insert_cols.push("event_seq".into());
     }
-    if map.kind == Kind::GraphCanvas {
+    let mut append_vector_cols = Vec::new();
+    if matches!(map.kind, Kind::MemoryEmbeddings | Kind::MemoryChunks) {
+        let required: &[&'static str] = if map.kind == Kind::MemoryEmbeddings {
+            &["model", "dim", "content_sha", "updated_at"]
+        } else {
+            &["model", "dim", "content_sha"]
+        };
+        for &col in required {
+            if !insert_cols.iter().any(|c| c == col) {
+                insert_cols.push(col.to_string());
+                append_vector_cols.push(col);
+            }
+        }
+    }
+    if map.kind.writes_default_org() {
         insert_cols.push("org_id".into());
     }
     if map.kind == Kind::MessageIndex && !cols.iter().any(|c| c == "event_ulid") {
         bail!("source message_index has no event_ulid column; cannot link messages to the ledger");
     }
-    Ok(Plan { map, cols, unmapped, insert_cols, append_event_seq })
+    Ok(Plan { map, cols, unmapped, insert_cols, append_event_seq, append_vector_cols })
 }
 
 // ---------------------------------------------------------------------------
@@ -684,6 +734,24 @@ fn filter(kind: Kind, cols: &[String], vals: &[SqlValue]) -> Option<&'static str
                 None
             }
         }
+        Kind::MemoryEmbeddings => match col_value(cols, vals, "embedding") {
+            Some(SqlValue::Blob(b)) if !b.is_empty() && b.len().is_multiple_of(4) => None,
+            _ => Some("invalid_embedding"),
+        },
+        Kind::MemoryChunks => {
+            let blob_ok = matches!(
+                col_value(cols, vals, "embedding"),
+                Some(SqlValue::Blob(b)) if !b.is_empty() && b.len().is_multiple_of(4)
+            );
+            if !blob_ok {
+                return Some("invalid_embedding");
+            }
+            let idx_val = col_value(cols, vals, "chunk_index").or_else(|| col_value(cols, vals, "idx"));
+            match idx_val {
+                Some(SqlValue::Integer(i)) if *i >= 0 => None,
+                _ => Some("invalid_chunk_index"),
+            }
+        }
         _ => None,
     }
 }
@@ -725,6 +793,8 @@ fn check_target(src: &Connection, db: &Db, report: &Report, opts: &Options) -> a
                 check_source_bindings_overlap(src, db, map, rep.last_key)?;
                 check_key_overlap(src, db, map, rep.last_key)?;
             }
+            Kind::TaskDependencies => check_task_dependencies_overlap(src, db, map, rep.last_key)?,
+            Kind::GoalLinks => check_goal_links_overlap(src, db, map, rep.last_key)?,
             _ => check_key_overlap(src, db, map, rep.last_key)?,
         }
     }
@@ -778,16 +848,29 @@ fn check_source_bindings_overlap(src: &Connection, db: &Db, map: &TableMap, last
     Ok(())
 }
 
-/// The target ledger must hold exactly the rows this importer wrote so far.
+/// The target ledger must hold exactly the rows this importer wrote so far,
+/// and must not hold any `hash_v >= 2` rows (appending `hash_v = 1` imported
+/// rows after `hash_v = 2` rows would downgrade the hash chain).
 fn check_ledger_target(src: &Connection, db: &Db, last: i64) -> anyhow::Result<()> {
-    let target_max: Option<i64> =
-        db.read(|c| Ok(c.query_row("SELECT MAX(seq) FROM event_log", [], |r| r.get(0))?))?;
+    let (target_max, has_v2): (Option<i64>, bool) = db.read(|c| {
+        let max = c.query_row("SELECT MAX(seq) FROM event_log", [], |r| r.get(0))?;
+        let v2 = ledger::has_hash_v_above(c, ledger::HASH_V1)?;
+        Ok((max, v2))
+    })?;
     if target_max.unwrap_or(0) > last {
+        let extra =
+            if has_v2 { " and downgrade the hash chain (target already holds hash_v >= 2 rows)" } else { "" };
         bail!(
             "target ledger already holds events this import did not write (max seq {} > imported {last}); \
-             importing the Python ledger would interleave two histories. Import into a fresh database. \
+             importing the Python ledger would interleave two histories{extra}. Import into a fresh database. \
              Catch-up imports only work before the Rust hub writes its own events (nothing was written)",
             target_max.unwrap_or(0)
+        );
+    }
+    if has_v2 {
+        bail!(
+            "target ledger already holds hash_v >= 2 rows; importing hash_v = 1 rows would downgrade the \
+             hash chain. Catch-up imports only work before the Rust hub writes its own events (nothing was written)"
         );
     }
     if last > 0 {
@@ -812,8 +895,179 @@ fn check_ledger_target(src: &Connection, db: &Db, last: i64) -> anyhow::Result<(
     Ok(())
 }
 
+fn check_task_dependencies_overlap(
+    src: &Connection,
+    db: &Db,
+    map: &TableMap,
+    last: i64,
+) -> anyhow::Result<()> {
+    let plan = plan_table(src, db, map)?;
+    let sel = format!(
+        "SELECT rowid, {} FROM {} WHERE rowid > ?1 ORDER BY rowid",
+        select_list(&plan.cols),
+        q(map.source)
+    );
+    let id_idx = plan.cols.iter().position(|c| c == "id");
+    let mut stmt = src.prepare(&sel)?;
+    let mut rows = stmt.query([last])?;
+    let mut clash: Option<i64> = None;
+    db.read(|c| {
+        let mut probe = c.prepare(
+            "SELECT 1 FROM graph_edges \
+             WHERE kind = 'depends_on' AND json_extract(meta_json, '$.dependency_id') = ?1 LIMIT 1",
+        )?;
+        while let Some(r) = rows.next()? {
+            let rowid: i64 = r.get(0)?;
+            let vals = row_values(r, 1, plan.cols.len())?;
+            let dep_id = id_idx
+                .and_then(|i| match vals.get(i) {
+                    Some(SqlValue::Integer(n)) => Some(*n),
+                    _ => None,
+                })
+                .unwrap_or(rowid);
+            if probe.exists([dep_id])? {
+                clash = Some(dep_id);
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    if let Some(dep_id) = clash {
+        bail!(
+            "graph_edges already holds a depends_on edge with dependency_id = {dep_id} that this import \
+             would copy; the target must not hold rows with imported keys. Import into a fresh database \
+             (nothing was written)"
+        );
+    }
+    Ok(())
+}
+
+/// Refuse, before anything is written, when a source `task_goal_links` row
+/// still to be copied names a task that already serves a goal in the target
+/// (a live `serves_goal` edge from its task node).
+fn check_goal_links_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> anyhow::Result<()> {
+    let plan = plan_table(src, db, map)?;
+    let sel = format!(
+        "SELECT rowid, {} FROM {} WHERE rowid > ?1 ORDER BY rowid",
+        select_list(&plan.cols),
+        q(map.source)
+    );
+    let mut stmt = src.prepare(&sel)?;
+    let mut rows = stmt.query([last])?;
+    let mut clash: Option<i64> = None;
+    db.read(|c| {
+        let mut probe = c.prepare(
+            "SELECT 1 FROM graph_edges e JOIN graph_nodes n ON n.org_id = e.org_id AND n.id = e.src_id \
+             WHERE e.org_id = 'default' AND e.kind = 'serves_goal' AND e.valid_to IS NULL \
+             AND n.kind = 'task' AND n.external_id = ?1 LIMIT 1",
+        )?;
+        while let Some(r) = rows.next()? {
+            let vals = row_values(r, 1, plan.cols.len())?;
+            if let Some(SqlValue::Integer(task_id)) = col_value(&plan.cols, &vals, "task_id")
+                && probe.exists([task_id.to_string()])?
+            {
+                clash = Some(*task_id);
+                break;
+            }
+        }
+        Ok(())
+    })?;
+    if let Some(task_id) = clash {
+        bail!(
+            "graph_edges already holds a live serves_goal edge for task {task_id}, whose task_goal_links row this \
+             import would copy; the target must not hold rows with imported keys. Import into a fresh database \
+             (nothing was written)"
+        );
+    }
+    Ok(())
+}
+
+/// The org-local name of a principal table (slice I4): agent labels and node
+/// names are unique within an organization ignoring letter case (SQLite's
+/// `NOCASE`, which folds ASCII only). The target probe is literal SQL per
+/// table, never a `format!`ed column, so the label-key ratchet
+/// (`ua-store/tests/label_key_guard.rs`) counts it: the importer must compare
+/// names, because names are the data it imports.
+struct PrincipalName {
+    /// The name column, in the source and the target.
+    col: &'static str,
+    /// The default organization's target row holding the name in any case.
+    target_variant: &'static str,
+}
+
+fn principal_name(kind: Kind) -> Option<PrincipalName> {
+    match kind {
+        Kind::Agents => Some(PrincipalName {
+            col: "label",
+            target_variant: "SELECT rowid, label FROM agents \
+                             WHERE org_id = ?1 AND label = ?2 COLLATE NOCASE ORDER BY rowid LIMIT 1",
+        }),
+        Kind::Nodes => Some(PrincipalName {
+            col: "node",
+            target_variant: "SELECT rowid, node FROM nodes \
+                             WHERE org_id = ?1 AND node = ?2 COLLATE NOCASE ORDER BY rowid LIMIT 1",
+        }),
+        _ => None,
+    }
+}
+
+/// An agent or node name the import cannot store (slice I4), and which side
+/// holds the clash.
+enum NameClash {
+    /// The target's default organization holds the name in some letter case.
+    /// `copied_from` is the source row it was imported from, when this
+    /// importer copied it (then the source holds both spellings).
+    Target { s_rowid: i64, s_name: String, t_rowid: i64, t_name: SqlValue, copied_from: Option<i64> },
+    /// Two source rows, neither in the target yet, spell one name two ways.
+    Source { s_rowid: i64, s_name: String, e_rowid: i64, e_name: String },
+}
+
+impl NameClash {
+    fn message(&self, table: &str) -> String {
+        const FIX_SOURCE: &str = "Run `ua org identity-preflight --db <source> --names` to list the case-variant \
+                                  pairs, rename or remove one row of each pair in the source hub, then import into \
+                                  a fresh database (nothing was written)";
+        match self {
+            Self::Target { s_rowid, s_name, t_rowid, t_name, copied_from } => {
+                let shown = as_text(Some(t_name)).map_or_else(|| format!("{t_name:?}"), |t| format!("{t:?}"));
+                let how = if as_text(Some(t_name)) == Some(s_name.as_str()) {
+                    "the same name"
+                } else {
+                    "a name that differs from it only in letter case"
+                };
+                match copied_from {
+                    Some(e_rowid) => format!(
+                        "{table} row with source rowid {s_rowid} ({s_name:?}) cannot be imported: target rowid \
+                         {t_rowid} holds {shown}, which this importer copied from source rowid {e_rowid}, so the \
+                         source holds both spellings and names are case-insensitive within an organization (the \
+                         target is not the cause). {FIX_SOURCE}"
+                    ),
+                    None => format!(
+                        "{table} row with source rowid {s_rowid} ({s_name:?}) cannot be imported: the target \
+                         already holds {table} rowid {t_rowid} named {shown}, {how}, in the default organization, \
+                         and names are case-insensitive within an organization (the target holds the clash, not \
+                         the source). Import into a fresh database, or rename or remove target rowid {t_rowid} \
+                         first (nothing was written)"
+                    ),
+                }
+            }
+            Self::Source { s_rowid, s_name, e_rowid, e_name } => format!(
+                "{table} row with source rowid {s_rowid} ({s_name:?}) cannot be imported: the source holds source \
+                 rowid {e_rowid} ({e_name:?}), whose name differs from it only in letter case, and names are \
+                 case-insensitive within an organization (the target is not the cause). {FIX_SOURCE}"
+            ),
+        }
+    }
+}
+
 /// Refuse when a source row still to be copied has the key of a row already in
 /// the target. Rows at or below the resume key are this importer's own.
+///
+/// For agents and nodes the name is a key too, in any letter case (slice I4):
+/// a clash with the target, or two spellings within the source, is refused
+/// here, before anything is written, naming the side that holds it. Those
+/// tables are scanned from the start so that a clash with a row this importer
+/// already copied (a catch-up) is attributed to the source.
 fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> anyhow::Result<()> {
     let plan = plan_table(src, db, map)?;
     // Target primary key columns, and the source column that feeds each.
@@ -823,15 +1077,24 @@ fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> an
         Ok(rows.collect::<Result<_, _>>()?)
     })?;
     // A key whose values come from copied columns, the default org, or the source rowid.
+    let copied_targets = &plan.insert_cols[..plan.cols.len()];
     let mut keys: Vec<Vec<String>> = Vec::new();
     if !pk.is_empty()
-        && pk.iter().all(|c| plan.cols.contains(c) || (map.kind == Kind::GraphCanvas && c == "org_id"))
+        && pk.iter().all(|c| copied_targets.contains(c) || (map.kind.writes_default_org() && c == "org_id"))
     {
         keys.push(pk);
     }
     if let Some(r) = map.rowid_to {
         keys.push(vec![r.to_string()]);
     }
+    let name = principal_name(map.kind);
+    let name_idx = name.as_ref().map(|n| {
+        keys.push(vec!["org_id".to_string(), n.col.to_string()]);
+        keys.len() - 1
+    });
+    // Hub-wide on purpose: the one-active-hold index is keyed by the
+    // hub-global root task id across every organization, so a clash in any
+    // organization would fail the copy.
     let active_hold_probe_sql = (map.kind == Kind::TaskHolds)
         .then_some("SELECT 1 FROM task_holds WHERE root_task_id = ?1 AND status = 'active' LIMIT 1");
     if keys.is_empty() && active_hold_probe_sql.is_none() {
@@ -844,7 +1107,11 @@ fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> an
     );
     let probes: Vec<String> = keys
         .iter()
-        .map(|key| {
+        .enumerate()
+        .map(|(i, key)| {
+            if let (Some(n), true) = (&name, Some(i) == name_idx) {
+                return n.target_variant.to_string();
+            }
             let cond = key
                 .iter()
                 .enumerate()
@@ -855,9 +1122,15 @@ fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> an
         })
         .collect();
     let mut stmt = src.prepare(&sel)?;
-    let mut rows = stmt.query([last])?;
+    let mut rows = stmt.query([if name.is_some() { 0 } else { last }])?;
     let mut clash: Option<(String, Vec<SqlValue>)> = None;
     let mut active_hold_clash: Option<SqlValue> = None;
+    // Names of source rows this importer already copied (at or below the
+    // resume key), exactly as written, and every source name seen so far,
+    // folded as `NOCASE` folds: `(rowid, name)`.
+    let mut copied_names: BTreeMap<String, i64> = BTreeMap::new();
+    let mut seen_names: BTreeMap<String, (i64, String)> = BTreeMap::new();
+    let mut name_clash: Option<NameClash> = None;
     db.read(|c| {
         let mut prepared = probes.iter().map(|p| c.prepare(p)).collect::<Result<Vec<_>, _>>()?;
         let mut active_hold_probe = active_hold_probe_sql.map(|p| c.prepare(p)).transpose()?;
@@ -867,16 +1140,26 @@ fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> an
             if filter(map.kind, &plan.cols, &vals).is_some() {
                 continue;
             }
-            for (key, probe) in keys.iter().zip(prepared.iter_mut()) {
+            // A name that is not text is not compared here; the unique
+            // index still refuses it at insert.
+            let row_name = name.as_ref().and_then(|n| as_text(col_value(&plan.cols, &vals, n.col)));
+            if rowid <= last {
+                if let Some(n) = row_name {
+                    copied_names.insert(n.to_string(), rowid);
+                    seen_names.insert(n.to_ascii_lowercase(), (rowid, n.to_string()));
+                }
+                continue;
+            }
+            for (i, (key, probe)) in keys.iter().zip(prepared.iter_mut()).enumerate() {
                 let kv: Vec<SqlValue> = if map.rowid_to == Some(key[0].as_str()) {
                     vec![SqlValue::Integer(rowid)]
                 } else {
                     key.iter()
                         .map(|k| {
-                            if map.kind == Kind::GraphCanvas && k == "org_id" {
+                            if map.kind.writes_default_org() && k == "org_id" {
                                 return SqlValue::Text(ua_core::DEFAULT_ORG.into());
                             }
-                            let raw = col_value(&plan.cols, &vals, k).cloned().unwrap_or(SqlValue::Null);
+                            let raw = col_value(copied_targets, &vals, k).cloned().unwrap_or(SqlValue::Null);
                             if map.kind == Kind::ProjectRepoBindings
                                 && k == "project"
                                 && let Some(norm) =
@@ -892,10 +1175,44 @@ fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> an
                 if kv.contains(&SqlValue::Null) {
                     continue;
                 }
-                if probe.exists(params_from_iter(kv.iter()))? {
-                    clash = Some((key.join(", "), kv));
+                // The first column is the target rowid for the name probe; a
+                // key probe selects a constant.
+                let hit = probe
+                    .query_row(params_from_iter(kv.iter()), |r| {
+                        Ok((r.get::<_, SqlValue>(0)?, r.get::<_, SqlValue>(1).ok()))
+                    })
+                    .optional()?;
+                if let Some((t_rowid, t_name)) = hit {
+                    if Some(i) == name_idx
+                        && let (Some(n), SqlValue::Integer(t_rowid)) = (row_name, t_rowid)
+                    {
+                        let t_name = t_name.unwrap_or(SqlValue::Null);
+                        let copied_from = as_text(Some(&t_name)).and_then(|t| copied_names.get(t)).copied();
+                        name_clash = Some(NameClash::Target {
+                            s_rowid: rowid,
+                            s_name: n.to_string(),
+                            t_rowid,
+                            t_name,
+                            copied_from,
+                        });
+                    } else {
+                        clash = Some((key.join(", "), kv));
+                    }
                     break 'rows;
                 }
+            }
+            if let Some(n) = row_name {
+                let folded = n.to_ascii_lowercase();
+                if let Some((e_rowid, e_name)) = seen_names.get(&folded) {
+                    name_clash = Some(NameClash::Source {
+                        s_rowid: rowid,
+                        s_name: n.to_string(),
+                        e_rowid: *e_rowid,
+                        e_name: e_name.clone(),
+                    });
+                    break 'rows;
+                }
+                seen_names.insert(folded, (rowid, n.to_string()));
             }
             if let Some(probe) = active_hold_probe.as_mut() {
                 let eff_status = as_text(col_value(&plan.cols, &vals, "status"));
@@ -917,6 +1234,10 @@ fn check_key_overlap(src: &Connection, db: &Db, map: &TableMap, last: i64) -> an
              hold rows with imported keys. Import into a fresh database (nothing was written)",
             map.target
         );
+    }
+    if let Some(nc) = name_clash {
+        // The same code as the copy's own refusal of an org-local name clash.
+        return Err(UaError::conflict_code("name_taken", nc.message(map.target)).into());
     }
     if let Some(root) = active_hold_clash {
         bail!(
@@ -1048,13 +1369,71 @@ fn copy_table(
                             }
                         }
                     }
+                    if map.kind == Kind::GoalLinks {
+                        // The default organization's links are graph edges.
+                        let int = |name: &str| match col_value(&plan.cols, &vals, name) {
+                            Some(SqlValue::Integer(i)) => Some(*i),
+                            _ => None,
+                        };
+                        let (Some(task_id), Some(goal_id)) = (int("task_id"), int("goal_id")) else {
+                            bump(&mut skipped, "invalid_link");
+                            continue;
+                        };
+                        match ua_tools::families::tasks::import_legacy_link(
+                            tx,
+                            task_id,
+                            goal_id,
+                            as_text(col_value(&plan.cols, &vals, "linked_by")),
+                            as_text(col_value(&plan.cols, &vals, "linked_at")),
+                            &format!("import:{source_hash}"),
+                        )? {
+                            None => copied += 1,
+                            Some(reason) => bump(&mut skipped, reason),
+                        }
+                        continue;
+                    }
                     if map.rowid_to.is_some() {
                         vals.push(SqlValue::Integer(rowid));
                     }
                     if plan.append_event_seq {
                         vals.push(SqlValue::Null);
                     }
-                    if map.kind == Kind::GraphCanvas {
+                    if matches!(map.kind, Kind::MemoryEmbeddings | Kind::MemoryChunks) {
+                        let copied_targets = &plan.insert_cols[..plan.cols.len()];
+                        let dim = match col_value(copied_targets, &vals, "embedding") {
+                            Some(SqlValue::Blob(b)) => (b.len() / 4) as i64,
+                            _ => 0,
+                        };
+                        let raw_model = as_text(col_value(copied_targets, &vals, "model"))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("unknown");
+                        let stale_model = SqlValue::Text(format!("import:{raw_model}"));
+                        let dim_val = SqlValue::Integer(dim);
+                        let empty_sha = SqlValue::Text(String::new());
+                        let updated_at = as_text(col_value(copied_targets, &vals, "updated_at"))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| SqlValue::Text(s.to_string()))
+                            .unwrap_or_else(|| SqlValue::Text(ua_core::time::now()));
+
+                        let value_for = |col: &str| match col {
+                            "model" => stale_model.clone(),
+                            "dim" => dim_val.clone(),
+                            "content_sha" => empty_sha.clone(),
+                            "updated_at" => updated_at.clone(),
+                            _ => SqlValue::Null,
+                        };
+                        for col in ["model", "dim", "content_sha", "updated_at"] {
+                            if let Some(pos) = copied_targets.iter().position(|c| c == col) {
+                                vals[pos] = value_for(col);
+                            }
+                        }
+                        for &col in &plan.append_vector_cols {
+                            vals.push(value_for(col));
+                        }
+                    }
+                    if map.kind.writes_default_org() {
                         vals.push(SqlValue::Text(ua_core::DEFAULT_ORG.into()));
                     }
                     if let (Some(si), Some(ui)) = (seq_idx, ulid_idx)
@@ -1071,7 +1450,60 @@ fn copy_table(
                             }
                         }
                     }
+                    if map.kind == Kind::TaskDependencies {
+                        let dep_id = id_idx
+                            .and_then(|i| match vals.get(i) {
+                                Some(SqlValue::Integer(n)) => Some(*n),
+                                _ => None,
+                            })
+                            .unwrap_or(rowid);
+                        let Some(SqlValue::Integer(task_id)) = col_value(&plan.cols, &vals, "task_id") else {
+                            bump(&mut skipped, "invalid_task_id");
+                            continue;
+                        };
+                        let Some(SqlValue::Integer(depends_on_task_id)) =
+                            col_value(&plan.cols, &vals, "depends_on_task_id")
+                        else {
+                            bump(&mut skipped, "invalid_depends_on_task_id");
+                            continue;
+                        };
+                        let created_by = as_text(col_value(&plan.cols, &vals, "created_by")).unwrap_or("");
+                        let created_at = as_text(col_value(&plan.cols, &vals, "created_at")).unwrap_or("");
+                        match ua_tools::families::tasks::import_task_dependency(
+                            tx,
+                            dep_id,
+                            *task_id,
+                            *depends_on_task_id,
+                            created_by,
+                            created_at,
+                        )? {
+                            None => copied += 1,
+                            Some(reason) => bump(&mut skipped, reason),
+                        }
+                        continue;
+                    }
                     tx.execute(&insert, params_from_iter(vals.iter())).map_err(|e| {
+                        // The org-local, case-insensitive name keys (slice I4
+                        // of docs/identity-migration.md): the source spells
+                        // one agent label or node name two ways. Say so; the
+                        // generic cause below would blame the target.
+                        let text = e.to_string();
+                        if text.contains("agents.org_id, agents.label")
+                            || text.contains("nodes.org_id, nodes.node")
+                        {
+                            return UaError::conflict_code(
+                                "name_taken",
+                                format!(
+                                    "{} row with source rowid {rowid} could not be stored: the source holds \
+                                     an earlier row whose name differs from it only in letter case, and \
+                                     names are case-insensitive within an organization (the target is not \
+                                     the cause). Run `ua org identity-preflight --db <source> --names` to \
+                                     list the case-variant pairs, rename or remove one row of each pair in \
+                                     the source hub, then import into a fresh database",
+                                    map.target
+                                ),
+                            );
+                        }
                         UaError::conflict(format!(
                             "{} row with source rowid {rowid} could not be stored: {e}; \
                              the target must not already hold rows with imported keys",
@@ -1360,8 +1792,15 @@ fn copy_ledger(
         let copied = db
             .write(|tx| {
                 // Re-check inside the write transaction: the target ledger must
-                // still end exactly where this import left it. Another writer
-                // appending in between would interleave two histories.
+                // still hold no `hash_v >= 2` rows and end exactly where this
+                // import left it. Another writer appending in between would
+                // interleave two histories or downgrade the hash chain.
+                if ledger::has_hash_v_above(tx, ledger::HASH_V1)? {
+                    return Err(UaError::conflict(
+                        "target ledger holds hash_v >= 2 rows; importing hash_v = 1 rows would downgrade \
+                         the hash chain",
+                    ));
+                }
                 let target_max: Option<i64> =
                     tx.query_row("SELECT MAX(seq) FROM event_log", [], |r| r.get(0))?;
                 let expected = (cursor > 0).then_some(cursor);

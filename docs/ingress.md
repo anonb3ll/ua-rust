@@ -96,41 +96,47 @@ class.
 ### Relaxed policies
 
 A policy is relaxed when it uses `OperatorConfigured` or sets
-`accept_invalid_certs` (`Policy::is_relaxed`). There are three:
-`github.enterprise`, `notify.webhook` and `obsidian.local_rest`. By
-construction:
+`accept_invalid_certs` (`Policy::is_relaxed`). There are four:
+`github.enterprise`, `notify.webhook`, `obsidian.local_rest` and
+`memory.embedder_remote`. By construction:
 
 - **Not obtainable by name.** They are not in `policy::POLICIES` (the
   public list, every entry of which is strict); `policy::lookup` and
   `Outbound::named` refuse their names, however the name was built.
 - **No unpinned client.** `Outbound::new` refuses a relaxed policy. The
-  only constructor that accepts one is `Outbound::pinned(policy, origin)`,
-  and only for one of the three as `ua_ingress` defines them (or one of them
+  only constructors that accept one are `Outbound::pinned(policy, origin)`
+  and `Outbound::pinned_to_addrs(policy, origin, addrs)`,
+  and only for one of the four as `ua_ingress` defines them (or one of them
   under the loopback test hook); a hand-made policy with a relaxed class or
   the certificate flag is refused.
-- **Pinned to one origin.** A pinned client refuses every request whose
-  scheme, host or port differs from the origin it was built for, before
-  anything is sent: another port, another scheme, another name for the same
-  address, or an IP literal that is not the origin. Requests to the origin
-  are still checked against the policy, so a configured origin outside it
-  fails on first use.
+- **Pinned to one origin (and optionally checked addresses).** A pinned client
+  refuses every request whose scheme, host or port differs from the origin it
+  was built for, before anything is sent: another port, another scheme,
+  another name for the same address, or an IP literal that is not the origin.
+  `pinned_to_addrs` additionally validates every address in `addrs` upfront and
+  pins DNS resolution to that exact list, preventing DNS rebinding between a
+  caller's policy check (such as `allow_remote_embedder`) and the TCP connect.
+  Requests to the origin are still checked against the policy, so a configured
+  origin outside it fails on first use.
 
 What this guarantees is one origin per client. That the origin is the
 operator's own configured value (`github_api_url`, `notify_webhook_url`,
-`obsidian_api_url`) and never one a caller supplies is not enforced by the
-crate or the tests: it remains a review duty in the three consumer files
+`obsidian_api_url`, `memory.ollama_url` / `memory.openai_compat_url`) and
+never one a caller supplies is not enforced by the
+crate or the tests: it remains a review duty in the four consumer files
 (`ua-tools/src/families/github/client.rs`,
 `ua-tools/src/families/notify.rs`,
-`ua-tools/src/families/vault/obsidian.rs`).
+`ua-tools/src/families/vault/obsidian.rs`,
+`ua-tools/src/families/memory/remote.rs`).
 
 The ratchet test is a second line of defence
 (`relaxed_policies_stay_with_their_one_consumer`): outside `ua-ingress`,
 no file names `OperatorConfigured` or the certificate flag, and each
 relaxed policy's constant is named only by its one consumer file. Since a
 pinned client needs one of those constants, that check is what keeps
-relaxed clients in the three files. The test also refuses the text
-`Outbound::pinned(` elsewhere, as a convenience only: an alias or other
-spacing would get past it.
+relaxed clients in the four files. The test also refuses the text
+`Outbound::pinned(` and `Outbound::pinned_to_addrs(` elsewhere, as a
+convenience only: an alias or other spacing would get past it.
 
 A limit that predates this policy: the client cannot tell the plugin from
 any other local process. Whatever answers on the configured loopback port,
@@ -152,14 +158,20 @@ Each property is enforced in the crate and has a test there:
   `json()` (both fail past the cap, before reading when `Content-Length`
   already says so).
 - **A connect-time address check** (below).
-- **Headers stay with their origin.** `Request::secret_header` binds a
-  header to the origin (scheme, host, port) of the request URL; it is
-  attached only to a hop with that origin. Plain headers do the same,
-  except the short cross-origin list below. `Request::header` also refuses
-  names that look like credentials (`authorization`, `proxy-authorization`,
-  `cookie`, and any name containing `token`, `secret`, `api-key`, `apikey`
-  or `password`); that word list is an extra refusal, and cross-origin
-  safety does not depend on it.
+- **Headers stay with their origin, and credentials never leave loopback
+  over plain `http`.** `Request::secret_header` binds a header to the origin
+  (scheme, host, port) of the request URL; it is attached only to a hop with
+  that origin. Plain headers do the same, except the short cross-origin list
+  below. On any plain `http` hop carrying a secret header (or URL
+  credentials), every resolved address at connect time and the connection's
+  peer address must be loopback (`addr::is_loopback`); any non-loopback
+  address is refused with `OutboundError::CleartextSecret` on every hop,
+  redirects included, using a separate connection pool so an unauthenticated
+  `http` keep-alive connection is never reused. `Request::header` also
+  refuses names that look like credentials (`authorization`,
+  `proxy-authorization`, `cookie`, and any name containing `token`, `secret`,
+  `api-key`, `apikey` or `password`); that word list is an extra refusal, and
+  cross-origin safety does not depend on it.
 - **Timeouts.** Connect (which also bounds the DNS lookup), per request
   including the body, and a deadline for the whole call that also bounds
   body reads.
@@ -199,7 +211,8 @@ origin of the URL it was built for. On each redirect hop:
 
 Errors never include the request URL's path or query or any header value.
 `OutboundError` converts into `UaError` (`ssrf_blocked` for an address
-refusal, `outbound_refused` for a URL outside the policy).
+refusal, `outbound_refused` for a URL outside the policy or credentials
+refused over plain `http`).
 
 ### What the connect-time check guarantees
 
@@ -229,8 +242,12 @@ Guaranteed:
 
 Not guaranteed:
 
-- The peer check runs after the request was sent. It stops the caller from
-  using the answer; it does not unsend the request.
+- The peer check is detection, not prevention. It runs after the connection
+  was made, when the request may already have been written, so it cannot
+  unsend the request; it only stops the caller from using the answer.
+  Prevention rests on the checks before anything is sent: the resolver's
+  classification of every address a DNS name returns, and `Policy::check_url`
+  for an IP-literal host.
 - The check judges the IP address, not the network path. Something on the
   network that forwards a public address to an internal host is not seen.
 - A pooled keep-alive connection was checked when it was opened and is not
@@ -511,7 +528,7 @@ calls `ua_ingress::addr`, so it no longer counts.
 | GitHub REST (`github/client.rs`: CI checks, polling, merged pull requests), public API | `github.rest`: https to `api.github.com`, public addresses, no redirects, 8 MiB cap (refused past it), 10 s to connect, 20 s for the call; one client per API base, reused |
 | GitHub REST against a GHES root in `github_api_url` | `github.enterprise`: as `github.rest` for any host, with `OperatorConfigured` addresses |
 | The Obsidian Local REST API (`vault/obsidian.rs`: `obsidian_status`, `_open`, `_active_note`, `_search`, `_append`) | `obsidian.local_rest`: http or https to `obsidian_api_url` (which must name `localhost` or a loopback address), `LoopbackOnly` addresses, certificates not verified, no redirects, 16 MiB cap (refused past it), 20 s for everything |
-| Notification webhook (`notify.rs`: `notify`, `batch_notify`, `flush_digest`, hub events such as `review_ready`) | `notify.webhook`: http or https to `notify_webhook_url`, any host and port, `OperatorConfigured` addresses, no redirects, the body never read (64 KiB cap), 120 s, with each attempt bounded by the caller's timeout (1 to 120 s, default 60; 20 for hub events) |
+| Notification webhook (`notify.rs`: `notify`, `batch_notify`, `flush_digest`, hub events such as `review_ready`) | `notify.webhook`: http or https to `notify_webhook_url`, any host and port, `OperatorConfigured` addresses, no redirects, the body never read (64 KiB cap), 120 s, with each attempt bounded by the caller's timeout (1 to 120 s, default 60; 20 for hub events); credentials (`notify_webhook_secret` or URL credentials) require `https` for any non-loopback address (plain `http` with credentials is loopback-only; plain `http` without credentials stays allowed) |
 
 The loopback test hooks (`fetch_allow_loopback`, `slack_socket_test_api`,
 neither settable from TOML or the environment) apply

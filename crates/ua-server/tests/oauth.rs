@@ -265,6 +265,167 @@ async fn full_authorization_code_flow() {
     assert_eq!(mcp_initialize_status(&hub, access).await, StatusCode::UNAUTHORIZED);
 }
 
+/// `(org_id, subject_id)` of every grant, and the `subject_id` of every code
+/// and token of each, in creation order (slice I5a).
+#[allow(clippy::type_complexity)]
+fn subject_ids(hub: &TestHub) -> Vec<(String, Option<String>, Vec<Option<String>>, Vec<Option<String>>)> {
+    hub.state
+        .hub
+        .db()
+        .read(|c| {
+            let mut grants =
+                c.prepare("SELECT family_id, org_id, subject_id FROM oauth_grants ORDER BY rowid")?;
+            let grants = grants
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<(String, String, Option<String>)>, _>>()?;
+            let mut out = Vec::new();
+            for (family, org, subject_id) in grants {
+                let ids = |table: &str| -> rusqlite::Result<Vec<Option<String>>> {
+                    c.prepare(&format!("SELECT subject_id FROM {table} WHERE family_id = ?1 ORDER BY rowid"))?
+                        .query_map([&family], |r| r.get(0))?
+                        .collect()
+                };
+                out.push((org, subject_id, ids("oauth_codes")?, ids("oauth_tokens")?));
+            }
+            Ok(out)
+        })
+        .unwrap()
+}
+
+/// Slice I5a of `docs/identity-migration.md`: a grant carries its
+/// organization, and the grant, its code and its tokens name the subject
+/// agent's id once the agent has one. Before that they carry `NULL`; when the
+/// subject agent is born, I6's propagation fills the earlier sign-in's rows
+/// in the grant's organization (open question 15, option (a)).
+#[tokio::test]
+async fn oauth_rows_carry_the_subjects_agent_id_and_the_grant_its_organization() {
+    let hub = TestHub::new(config());
+    let client_id = public_client(&hub).await;
+    let cookie = hub.sign_in("operator").await;
+    let code = authorize(&hub, &cookie, &client_id, VERIFIER, None).await;
+    let (status, t) = exchange(&hub, &client_id, &code, VERIFIER).await;
+    assert_eq!(status, 200, "{t}");
+    let before = subject_ids(&hub);
+    assert_eq!(before, [("default".to_string(), None, vec![None], vec![None, None])], "no agent row yet");
+
+    // The subject agent now exists with an id.
+    const ID: &str = "0190a5b2-0000-7000-8000-00000000a5a5";
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES ('default', 'remote-agent', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', ?1)",
+                [ID],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let code = authorize(&hub, &cookie, &client_id, VERIFIER, None).await;
+    let (status, t) = exchange(&hub, &client_id, &code, VERIFIER).await;
+    assert_eq!(status, 200, "{t}");
+    let (status, r) = refresh(&hub, &client_id, t["refresh_token"].as_str().unwrap()).await;
+    assert_eq!(status, 200, "{r}");
+    let id = Some(ID.to_string());
+    let after = subject_ids(&hub);
+    assert_eq!(
+        after[0],
+        (
+            "default".to_string(),
+            Some(ID.to_string()),
+            vec![Some(ID.to_string())],
+            vec![Some(ID.to_string()), Some(ID.to_string())]
+        ),
+        "the earlier sign-in binds when its subject agent is born (I6 propagation)"
+    );
+    assert_eq!(
+        after[1],
+        (
+            "default".to_string(),
+            id.clone(),
+            vec![id.clone()],
+            vec![id.clone(), id.clone(), id.clone(), id.clone()]
+        ),
+        "the grant, its code and every token, the refreshed pair included"
+    );
+}
+
+/// Slice I5a, the grant side: a code or token keeps naming its subject's
+/// agent in its grant's organization. Moving it to another organization's
+/// grant, writing a grant over it in another organization (`INSERT OR
+/// REPLACE`, or a delete and a new insert of its `family_id`) and re-keying
+/// its grant are all refused.
+#[tokio::test]
+async fn a_code_or_token_never_names_an_agent_outside_its_grants_organization() {
+    let hub = TestHub::new(config());
+    const ID: &str = "0190a5b2-0000-7000-8000-00000000a5a5";
+    let db = hub.state.hub.db();
+    db.write(|tx| {
+        tx.execute_batch(&format!(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) VALUES \
+                 ('default', 'remote-agent', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', '{ID}'); \
+             INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) VALUES \
+                 ('org-b', 'org-b', 'B', 'active', '[]', '2026-01-01T00:00:00+00:00'); \
+             INSERT INTO oauth_grants (org_id, family_id, client_id, subject, approved_by, grant_type, scope, \
+                 resource, created_at) VALUES ('org-b', 'fam-b', 'c', 'remote-agent', 'operator', \
+                 'authorization_code', 'mcp', 'r', '2026-01-01T00:00:00+00:00');"
+        ))?;
+        Ok(())
+    })
+    .unwrap();
+    let client_id = public_client(&hub).await;
+    let cookie = hub.sign_in("operator").await;
+    let code = authorize(&hub, &cookie, &client_id, VERIFIER, None).await;
+    let (status, t) = exchange(&hub, &client_id, &code, VERIFIER).await;
+    assert_eq!(status, 200, "{t}");
+    let family: String = db
+        .read(|c| {
+            Ok(c.query_row("SELECT family_id FROM oauth_grants WHERE org_id = 'default'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    let id = Some(ID.to_string());
+    let rows = subject_ids(&hub);
+    let ours = rows.iter().find(|r| r.0 == "default").unwrap();
+    assert_eq!(
+        (&ours.2, &ours.3),
+        (&vec![id.clone()], &vec![id.clone(), id.clone()]),
+        "bound before the probes"
+    );
+
+    let refused = |sql: &str| {
+        let r = db.write(|tx| {
+            tx.execute_batch(sql)?;
+            Ok(())
+        });
+        assert!(r.is_err(), "{sql}");
+    };
+    refused("UPDATE oauth_tokens SET family_id = 'fam-b'");
+    refused("UPDATE oauth_codes SET family_id = 'fam-b'");
+    refused(&format!(
+        "INSERT OR REPLACE INTO oauth_grants (org_id, family_id, client_id, subject, approved_by, grant_type, \
+             scope, resource, created_at) VALUES ('org-b', '{family}', 'c', 'remote-agent', 'operator', \
+             'authorization_code', 'mcp', 'r', '2026-01-01T00:00:00+00:00')"
+    ));
+    refused(&format!(
+        "DELETE FROM oauth_grants WHERE family_id = '{family}'; \
+         INSERT INTO oauth_grants (org_id, family_id, client_id, subject, approved_by, grant_type, scope, \
+             resource, created_at) VALUES ('org-b', '{family}', 'c', 'remote-agent', 'operator', \
+             'authorization_code', 'mcp', 'r', '2026-01-01T00:00:00+00:00')"
+    ));
+    refused(&format!("UPDATE oauth_grants SET family_id = 'fam-moved' WHERE family_id = '{family}'"));
+    assert_eq!(subject_ids(&hub), rows, "every refusal left the rows as they were");
+
+    // Revocation, which names none of those columns, still works.
+    db.write(|tx| {
+        tx.execute("UPDATE oauth_grants SET revoked_at = '2026-01-02T00:00:00+00:00', revoked_reason = 'test' WHERE family_id = ?1", [
+            &family,
+        ])?;
+        Ok(())
+    })
+    .unwrap();
+}
+
 #[tokio::test]
 async fn hub_wide_resource_reaches_the_api_with_the_oauth_profile() {
     let hub = TestHub::new(config());

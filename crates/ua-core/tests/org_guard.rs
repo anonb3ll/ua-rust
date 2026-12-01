@@ -8,11 +8,23 @@
 //! - `EventInput::new`'s first argument, and `org_id` in an `EventInput { .. }`
 //!   literal, must be `DEFAULT_ORG`. An event carries the organization of
 //!   the row it is about, never the caller's, so `caller.org_id` or any other
-//!   expression fails;
+//!   expression fails. The one exception is the vault ingest mark
+//!   ([`EVENT_ORG_ALLOWED`]), whose event names the organization its row was
+//!   just written in;
 //! - `org_id` in a `Caller { .. }` literal must be `DEFAULT_ORG`; the
-//!   shorthand `Caller { org_id, .. }` fails too;
+//!   shorthand `Caller { org_id, .. }` fails too. The one exception is the
+//!   HTTP resolver ([`RESOLVER_ALLOWED`]): `caller_for` builds a caller in
+//!   the organization its credential resolved to (`AuthIdentity::org_id`,
+//!   a managed token's or a session credential's, which must be its
+//!   agent's), and nowhere else does;
 //! - nothing assigns `.org_id = ...` except from `DEFAULT_ORG`;
-//! - `Caller::system_for` is called nowhere yet.
+//! - `Caller::system_for` is called nowhere except the GitHub family's
+//!   [`SYSTEM_FOR_ALLOWED`] site: callerless per-organization work (a
+//!   webhook delivery verified by an organization's own secret, a poll with
+//!   its own token) acts as the hub identity in that organization, and
+//!   nowhere else does;
+//! - `github_caller_for(` (that site's wrapper, a caller for any
+//!   organization) is called only inside `families/github/`.
 //!
 //! Test code is excluded by removing each `#[cfg(test)]` item (a `mod`
 //! block found by brace matching, or the single item that follows), wherever
@@ -20,8 +32,10 @@
 //! are blanked before matching, so braces and code-like text inside them do
 //! not count.
 //!
-//! When memberships land, the resolver becomes the one other source of an
-//! organization, and this test changes with it.
+//! The resolver is the one other source of an organization: since the
+//! agents family converted, a managed token or a session credential carries
+//! its agent's organization, and `caller_for` builds its caller there. When
+//! memberships land, the resolver's other credentials join it.
 
 mod support;
 
@@ -88,11 +102,44 @@ fn org_field(body: &str) -> Option<&str> {
     None
 }
 
+/// The only places `Caller::system_for` may be called outside tests, as
+/// (path suffix, calls allowed there): the GitHub family's
+/// `github_caller_for`, the hub identity acting for the organization a
+/// delivery or a poll belongs to.
+const SYSTEM_FOR_ALLOWED: &[(&str, usize)] = &[("ua-tools/src/families/github/mod.rs", 1)];
+
+/// The only places a `Caller { .. }` literal may set `org_id` from anything
+/// but `DEFAULT_ORG`, as (path suffix, literals allowed there): the HTTP
+/// resolver's `caller_for`, whose two literals take the organization the
+/// credential resolved to, `id.org_id`.
+const RESOLVER_ALLOWED: &[(&str, usize)] = &[("ua-server/src/auth.rs", 2)];
+
+/// The only places `EventInput::new` may name an organization other than
+/// `DEFAULT_ORG`, as (path suffix, the exact argument, calls allowed there):
+/// the vault ingest mark's `record_mark`. Its row and its event both carry
+/// `m.org`, the caller's organization, and the upsert's `DO UPDATE ... WHERE
+/// vault_ingest_ledger.org_id = excluded.org_id` (a refusal when it touches
+/// nothing) makes `m.org` the affected row's organization, as the rule
+/// requires. Every vault tool is fenced to the default organization
+/// (`require_hub_org`), so the value is `DEFAULT_ORG` today; naming the
+/// caller's organization keeps the row and the event right if that fence is
+/// lifted. Nothing else may name a non-default organization.
+const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[("ua-tools/src/families/vault/ingest.rs", "m.org", 1)];
+
+/// The value the resolver's literals may set `org_id` to.
+const RESOLVER_ORG: &str = "id.org_id.clone()";
+
+/// The one directory whose code may call `github_caller_for`.
+const GITHUB_CALLER_FOR_HOME: &str = "ua-tools/src/families/github/";
+
 fn findings(files: &[(PathBuf, String)]) -> Vec<String> {
     let mut out = Vec::new();
     for (path, src) in files {
         let name = path.display();
         let m = without_tests(src);
+        let unix_path = path.to_string_lossy().replace('\\', "/");
+        let mut resolver_left =
+            RESOLVER_ALLOWED.iter().find(|(suffix, _)| unix_path.ends_with(suffix)).map_or(0, |(_, n)| *n);
         for ty in ["Caller", "EventInput"] {
             for at in find_all(&m, &format!("{ty} {{")) {
                 let before = m[..at].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == ':');
@@ -105,6 +152,10 @@ fn findings(files: &[(PathBuf, String)]) -> Vec<String> {
                 if let Some(v) = org_field(body)
                     && !is_default_org(v)
                 {
+                    if ty == "Caller" && resolver_left > 0 && v == RESOLVER_ORG {
+                        resolver_left -= 1;
+                        continue;
+                    }
                     out.push(format!(
                         "{name}:{}: {ty} literal sets org_id to `{v}`, not DEFAULT_ORG",
                         line_of(&m, at)
@@ -112,10 +163,18 @@ fn findings(files: &[(PathBuf, String)]) -> Vec<String> {
                 }
             }
         }
+        let (mut event_left, event_org) = EVENT_ORG_ALLOWED
+            .iter()
+            .find(|(suffix, _, _)| unix_path.ends_with(suffix))
+            .map_or((0, ""), |(_, v, n)| (*n, *v));
         for at in find_all(&m, "EventInput::new(") {
             let from = at + "EventInput::new(".len();
             let arg = expr_at(&m, from, m.len());
             if !is_default_org(arg) {
+                if event_left > 0 && arg == event_org {
+                    event_left -= 1;
+                    continue;
+                }
                 out.push(format!(
                     "{name}:{}: EventInput::new names organization `{arg}`, not DEFAULT_ORG (an event carries the \
                      organization of the affected row)",
@@ -134,16 +193,36 @@ fn findings(files: &[(PathBuf, String)]) -> Vec<String> {
                 out.push(format!("{name}:{}: assigns org_id from `{v}`, not DEFAULT_ORG", line_of(&m, at)));
             }
         }
+        let unix = path.to_string_lossy().replace('\\', "/");
+        let mut allowed =
+            SYSTEM_FOR_ALLOWED.iter().find(|(suffix, _)| unix.ends_with(suffix)).map_or(0, |(_, n)| *n);
         for at in find_all(&m, "system_for(") {
             let line_start = m[..at].rfind('\n').map_or(0, |n| n + 1);
             let line = m[line_start..].lines().next().unwrap_or("");
             if line.contains("fn system_for(") || line.contains("Self::system_for(DEFAULT_ORG)") {
                 continue;
             }
+            if allowed > 0 {
+                allowed -= 1;
+                continue;
+            }
             out.push(format!(
                 "{name}:{}: calls Caller::system_for before memberships exist",
                 line_of(&m, at)
             ));
+        }
+        if !unix.contains(GITHUB_CALLER_FOR_HOME) {
+            for at in find_all(&m, "github_caller_for(") {
+                // Its definition is not a call.
+                if m[..at].trim_end().strip_suffix("fn").is_some_and(|b| b.ends_with(char::is_whitespace)) {
+                    continue;
+                }
+                out.push(format!(
+                    "{name}:{}: calls github_caller_for outside the GitHub family (a caller for any \
+                     organization)",
+                    line_of(&m, at)
+                ));
+            }
         }
     }
     out
@@ -157,9 +236,19 @@ fn one(src: &str) -> Vec<String> {
 fn non_test_callers_and_events_are_in_the_default_organization() {
     let files = sources();
     assert!(files.len() > 100, "found only {} source files", files.len());
-    let events: usize =
-        files.iter().map(|(_, s)| find_all(&without_tests(s), "EventInput::new(").count()).sum();
-    assert!(events > 100, "found only {events} EventInput::new calls outside tests");
+    // A sanity floor for the scanner, not a quota. Families route their
+    // events through an `emit` helper as often as they build an
+    // `EventInput` in place, so both spellings count; an `fn emit(`
+    // definition is not a call.
+    let events: usize = files
+        .iter()
+        .map(|(_, s)| {
+            let m = without_tests(s);
+            let emits = find_all(&m, "emit(").count().saturating_sub(find_all(&m, "fn emit(").count());
+            find_all(&m, "EventInput::new(").count() + emits
+        })
+        .sum();
+    assert!(events > 100, "found only {events} EventInput::new and emit( calls outside tests");
     let found = findings(&files);
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
@@ -173,10 +262,39 @@ fn the_guard_catches_a_caller_in_another_organization() {
     assert!(found[0].contains("org_id to `org_id`"), "{found:?}");
     assert_eq!(one("fn f() { c.org_id = other; }").len(), 1);
     assert_eq!(one("fn f() { Caller::system_for(\"org-b\"); }").len(), 1);
+    // The GitHub family's one site is allowed, a second call there is not.
+    let github = |src: &str| {
+        findings(&[(PathBuf::from("crates/ua-tools/src/families/github/mod.rs"), src.to_string())])
+    };
+    assert!(github("fn f(o: &str) { Caller::system_for(o); }").is_empty());
+    assert_eq!(github("fn f(o: &str) { Caller::system_for(o); Caller::system_for(o); }").len(), 1);
+    // `github_caller_for` is callable inside the GitHub family only.
+    let at = |path: &str, src: &str| findings(&[(PathBuf::from(path), src.to_string())]);
+    let call = "fn f(o: &str) { let c = github_caller_for(o); }";
+    assert!(at("crates/ua-tools/src/families/github/webhook.rs", call).is_empty());
+    let found = at("crates/ua-tools/src/families/tasks/mod.rs", call);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("outside the GitHub family"), "{found:?}");
+    assert_eq!(
+        at("crates/ua-tools/src/ci.rs", "fn f() { super::github::github_caller_for(\"org-b\"); }").len(),
+        1
+    );
+    // Its definition is not a call.
+    assert!(
+        at("crates/ua-tools/src/families/other.rs", "pub(crate) fn github_caller_for(o: &str) {}").is_empty()
+    );
     assert!(
         one("fn f() -> Caller { Caller { label: x, org_id: ua_core::DEFAULT_ORG.into(), kind: k } }")
             .is_empty()
     );
+    // The HTTP resolver's two literals take the credential's organization;
+    // a third there, another value there, or the same literal elsewhere fails.
+    let lit = "let c = Caller { label: x, org_id: id.org_id.clone(), kind: k };";
+    let resolver = |n: usize| at("crates/ua-server/src/auth.rs", &format!("fn f() {{ {} }}", lit.repeat(n)));
+    assert!(resolver(2).is_empty());
+    assert_eq!(resolver(3).len(), 1);
+    assert_eq!(at("crates/ua-server/src/auth.rs", "fn f() { Caller { org_id: other, kind: k }; }").len(), 1);
+    assert_eq!(at("crates/ua-server/src/api.rs", &format!("fn f() {{ {lit} }}")).len(), 1);
 }
 
 #[test]
@@ -198,6 +316,27 @@ fn the_guard_catches_an_event_in_the_callers_organization() {
     assert!(
         one("fn f() { EventInput {\n org_id: ua_core::DEFAULT_ORG.into(),\n channel: c,\n }; }").is_empty()
     );
+}
+
+/// The vault ingest mark's one event may name `m.org`; a second such call
+/// there, another value there, or the same call in any other file fails.
+#[test]
+fn the_vault_ingest_mark_is_the_one_event_in_the_callers_organization() {
+    let at = |path: &str, src: &str| findings(&[(PathBuf::from(path), src.to_string())]);
+    let call = "ledger::append(tx, EventInput::new(m.org, \"agent.vault.ingest_marked\", p));";
+    let ingest =
+        |src: String| at("crates/ua-tools/src/families/vault/ingest.rs", &format!("fn f() {{ {src} }}"));
+    assert!(ingest(call.to_string()).is_empty());
+    assert_eq!(ingest(call.repeat(2)).len(), 1, "a second call there");
+    for other in ["ctx.caller.org_id.clone()", "&org", "\"org-b\""] {
+        let found = ingest(call.replace("m.org", other));
+        assert_eq!(found.len(), 1, "{other}: {found:?}");
+        assert!(found[0].contains("affected row"), "{found:?}");
+    }
+    for path in ["crates/ua-tools/src/families/vault/mod.rs", "crates/ua-tools/src/families/zulip/mod.rs"] {
+        let found = at(path, &format!("fn f() {{ {call} }}"));
+        assert_eq!(found.len(), 1, "{path}: {found:?}");
+    }
 }
 
 #[test]

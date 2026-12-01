@@ -34,6 +34,7 @@ slack-socket = [
 ]
 # Off by default, as in ua-tools.
 embeddings = ["ua-tools/embeddings"]
+embeddings-dynamic = ["ua-tools/embeddings-dynamic"]
 
 [dependencies]
 ua-core.workspace = true
@@ -49,6 +50,7 @@ axum = "0.8.9"
 tower-http = { version = "0.7", features = ["trace"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 futures = "0.3"
+http-body-util = "0.1"
 sha2.workspace = true
 hex.workspace = true
 subtle.workspace = true
@@ -84,4 +86,3 @@ memory-serve = "2.4.0"
 tower = { version = "0.5", features = ["util"] }
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 tracing-subscriber.workspace = true
-http-body-util = "0.1"

@@ -12,10 +12,18 @@
 
 pub mod backup;
 pub mod db;
+pub mod evidence;
+pub mod evidence_bundle;
+pub mod graph;
+pub mod identity;
 pub mod ledger;
 pub mod lock;
 pub mod org;
+pub mod principal_backfill;
+pub mod principal_refs;
+pub mod principals;
 pub mod schema;
+pub mod task_comments;
 
 pub use db::{Db, Fence, WriteTx};
 pub use ledger::{Event, EventInput};

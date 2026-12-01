@@ -10,7 +10,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{UaError, UaResult};
-use ua_store::{EventInput, ledger};
+use ua_store::{EventInput, WriteTx, ledger};
 
 use super::{
     READ_MAX_BYTES, Vault, attributed_agent, frontmatter, read_note, read_text_lossy, sha256_hex, vault,
@@ -94,6 +94,64 @@ pub(crate) fn classify(v: &Vault, conn: &Connection, p: &Path) -> UaResult<Value
     }))
 }
 
+/// One ingest mark, as [`record_mark`] writes it.
+struct Mark<'a> {
+    /// The caller's organization: the row's and the event's.
+    org: &'a str,
+    by: &'a str,
+    path: &'a str,
+    content_hash: &'a str,
+    agent: &'a str,
+    pages: &'a [String],
+    reason: Option<&'a str>,
+    now: &'a str,
+}
+
+/// Record `m` in the ingest ledger and append `agent.vault.ingest_marked`,
+/// both in `m.org`. The ledger's `path` key is still hub-wide (the
+/// `(org_id, path)` rebuild is in `docs/organization.md`), so a path whose row
+/// is another organization's is refused (`org_unsupported`) rather than
+/// rewritten: the `DO UPDATE` touches only a row of the caller's own
+/// organization, and when it touches none nothing is recorded and no event
+/// claims a mark. A silent no-op would reply `marked` and log an event for a
+/// write that did not happen, and a second row for the path cannot exist under
+/// the hub-wide key, so refusing is the one consistent outcome.
+fn record_mark(tx: &mut WriteTx<'_>, m: &Mark<'_>) -> UaResult<()> {
+    let pages_json = serde_json::to_string(m.pages)?;
+    // The `vault_ingest_ledger_org_no_move` guard aborts the upsert's insert
+    // when another organization holds the path, before the conflict branch can
+    // no-op. The abort means the same as the zero-row case below, so it answers
+    // the same way.
+    let changed = match tx.execute(
+        "INSERT INTO vault_ingest_ledger (path, content_hash, agent, pages, reason, ingested_at, org_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+         ON CONFLICT(path) DO UPDATE SET content_hash = excluded.content_hash, agent = excluded.agent, \
+         pages = excluded.pages, reason = excluded.reason, ingested_at = excluded.ingested_at \
+         WHERE vault_ingest_ledger.org_id = excluded.org_id",
+        params![m.path, m.content_hash, m.agent, pages_json, m.reason, m.now, m.org],
+    ) {
+        Ok(n) => n,
+        Err(e) if ua_store::org::is_org_no_move(&e) => 0,
+        Err(e) => return Err(e.into()),
+    };
+    if changed == 0 {
+        return Err(UaError::denied(
+            "org_unsupported",
+            "this note's ingest mark is not this organization's to change; nothing was marked",
+        ));
+    }
+    ledger::append(
+        tx,
+        EventInput::new(
+            m.org,
+            "agent.vault.ingest_marked",
+            json!({"path": m.path, "content_hash": m.content_hash, "agent": m.agent, "pages": m.pages}),
+        )
+        .by(m.by),
+    )?;
+    Ok(())
+}
+
 async fn ingest_status(ctx: ToolCtx, a: IngestStatusArgs) -> UaResult<Value> {
     let v = vault(&ctx)?;
     let p = v.resolve(&a.path)?;
@@ -120,29 +178,36 @@ async fn ingest_status(ctx: ToolCtx, a: IngestStatusArgs) -> UaResult<Value> {
         .collect();
     let reason = a.reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
     let by = ctx.caller.label.clone();
+    // The caller's organization, which `vault` above has already held to the
+    // default one (`require_hub_org`). The row and its event both carry it,
+    // and `record_mark` refuses to rewrite another organization's row. What
+    // still depends on the fence: `classify` reads the ledger by `path` alone
+    // (hub-wide until the `(org_id, path)` rebuild in `docs/organization.md`),
+    // and another organization's mark of a path blocks this one's.
+    let org = ctx.caller.org_id.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
             let c = classify(&v, tx, &p)?;
             if c["status"] == "empty" {
-                return Err(UaError::invalid(format!("note {:?} is empty; refusing to mark it ingested", a.path)));
+                return Err(UaError::invalid(format!(
+                    "note {:?} is empty; refusing to mark it ingested",
+                    a.path
+                )));
             }
             let now = ua_core::time::now();
-            let pages_json = serde_json::to_string(&pages)?;
-            tx.execute(
-                "INSERT INTO vault_ingest_ledger (path, content_hash, agent, pages, reason, ingested_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-                 ON CONFLICT(path) DO UPDATE SET content_hash = excluded.content_hash, agent = excluded.agent, \
-                 pages = excluded.pages, reason = excluded.reason, ingested_at = excluded.ingested_at",
-                params![c["path"].as_str(), c["content_hash"].as_str(), agent, pages_json, reason, now],
-            )?;
-            ledger::append(
+            record_mark(
                 tx,
-                EventInput::new(ua_core::DEFAULT_ORG,
-                    "agent.vault.ingest_marked",
-                    json!({"path": c["path"], "content_hash": c["content_hash"], "agent": agent, "pages": pages}),
-                )
-                .by(by),
+                &Mark {
+                    org: &org,
+                    by: &by,
+                    path: c["path"].as_str().unwrap_or_default(),
+                    content_hash: c["content_hash"].as_str().unwrap_or_default(),
+                    agent: &agent,
+                    pages: &pages,
+                    reason: reason.as_deref(),
+                    now: &now,
+                },
             )?;
             Ok(json!({
                 "path": c["path"],
@@ -279,19 +344,20 @@ async fn to_memory(ctx: ToolCtx, a: ToMemoryArgs) -> UaResult<Value> {
             continue;
         }
         let sub_tag = format!("vault:{}", sub.trim_matches('/').to_lowercase().replace(' ', "_"));
-        let (t, st) = (title.clone(), sub_tag.clone());
-        // The note this vault page was copied into before, if any.
+        let (t, st, org) = (title.clone(), sub_tag.clone(), ctx.caller.org_id.clone());
+        // The note this vault page was copied into before, if any, in the
+        // caller's organization (the save below writes there too).
         let existing: Option<(String, String)> = ctx
             .hub
             .db()
             .read_async(move |conn| {
                 Ok(conn
                     .query_row(
-                        "SELECT id, content FROM memory WHERE title = ?1 \
+                        "SELECT id, content FROM memory WHERE title = ?1 AND org_id = ?3 \
                          AND EXISTS (SELECT 1 FROM json_each(memory.tags) WHERE value = ?2) \
                          AND NOT EXISTS (SELECT 1 FROM json_each(memory.tags) WHERE value = 'meta:deleted') \
                          ORDER BY seq LIMIT 1",
-                        params![t, st],
+                        params![t, st, org],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?)
@@ -367,4 +433,68 @@ pub fn register(r: &mut Registry) {
         )
         .family("vault"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mark<'a>(org: &'a str, hash: &'a str, agent: &'a str) -> Mark<'a> {
+        Mark {
+            org,
+            by: agent,
+            path: "Inbox/idea.md",
+            content_hash: hash,
+            agent,
+            pages: &[],
+            reason: None,
+            now: "2026-01-01T00:00:00+00:00",
+        }
+    }
+
+    fn one<T: rusqlite::types::FromSql>(hub: &crate::Hub, sql: &str) -> T {
+        hub.db().read(|c| Ok(c.query_row(sql, [], |r| r.get(0))?)).unwrap()
+    }
+
+    /// S2 of the I5d review, at the store level (the vault tools refuse every
+    /// organization but the default one before they reach the ledger): a
+    /// mark from another organization of a path the default organization
+    /// marked is refused, the default row is not rewritten, and no event is
+    /// appended in either organization. The default organization's own
+    /// re-mark still updates its row, and the row and its event both carry
+    /// the marking organization.
+    #[test]
+    fn another_organizations_mark_of_a_marked_path_is_refused_and_logs_nothing() {
+        let hub = crate::Hub::in_memory(ua_core::Config::for_home(std::env::temp_dir())).unwrap();
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                     VALUES ('org-b', 'org-b', 'B', '[]', '2026-01-01T00:00:00+00:00')",
+                    [],
+                )?;
+                record_mark(tx, &mark(ua_core::DEFAULT_ORG, "h1", "curator-1"))
+            })
+            .unwrap();
+        let e = hub.db().write(|tx| record_mark(tx, &mark("org-b", "h2", "intruder-1"))).unwrap_err();
+        assert_eq!(e.reason_code(), Some("org_unsupported"), "{e}");
+        let row: String =
+            one(&hub, "SELECT org_id || ':' || content_hash || ':' || agent FROM vault_ingest_ledger");
+        assert_eq!(row, "default:h1:curator-1", "the default organization's row is untouched");
+        let events = "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.vault.ingest_marked'";
+        assert_eq!(
+            one::<i64>(&hub, &format!("{events} AND org_id = 'org-b'")),
+            0,
+            "no event claims the mark"
+        );
+        assert_eq!(one::<i64>(&hub, &format!("{events} AND org_id = 'default'")), 1);
+
+        hub.db().write(|tx| record_mark(tx, &mark(ua_core::DEFAULT_ORG, "h3", "curator-2"))).unwrap();
+        let row: String =
+            one(&hub, "SELECT org_id || ':' || content_hash || ':' || agent FROM vault_ingest_ledger");
+        assert_eq!(row, "default:h3:curator-2", "the owner's re-mark updates its row");
+        assert_eq!(one::<i64>(&hub, "SELECT COUNT(*) FROM vault_ingest_ledger"), 1);
+        assert_eq!(one::<i64>(&hub, &format!("{events} AND org_id = 'default'")), 2);
+        assert_eq!(one::<i64>(&hub, &format!("{events} AND org_id IS NOT 'default'")), 0);
+    }
 }

@@ -19,7 +19,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      - run: scripts/vocab-check.sh
+      - name: Fetch the trusted checker
+        run: |
+          # The private denylist must never reach head-controlled code. A pull
+          # request that edits scripts/vocab-check.sh could otherwise print the
+          # patterns into a public build log, so the scanner itself is taken
+          # from main - the same rule the Cloud Build step follows by running
+          # the operator's copy instead of the head's.
+          git fetch --no-tags --depth=1 origin main
+          git show FETCH_HEAD:scripts/vocab-check.sh > "$RUNNER_TEMP/vocab-check.sh"
+      - run: bash "$RUNNER_TEMP/vocab-check.sh"
         env:
           VOCAB_DENYLIST: ${{ secrets.VOCAB_DENYLIST }}
       # The allowlist's class scoping is the guard that keeps a role-name
@@ -47,6 +56,33 @@ jobs:
       - run: cargo nextest run --workspace --no-tests=pass
       - run: cargo nextest run --workspace --no-tests=pass --no-default-features
       - run: cargo test --workspace --doc
+
+  # Local ONNX embeddings (`--features embeddings`, off by default): compile
+  # and run unit and integration tests so the feature stays exercised on every PR.
+  embeddings:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p ua-memory -p ua-tools -p ua-cli --all-targets --features embeddings -- -D warnings
+      # #2836: the recorded fixture floor is a lexical-build number, so a
+      # hybrid path can sit under it unnoticed. Fetch the pinned model (its
+      # per-file SHA-256 is verified) and run the floor with the embedder on.
+      # The model is ~130 MB, so cache it; a poisoned cache fails the fetch's
+      # own verification rather than the floor.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ua-rust/models
+          key: ua-embed-models-${{ runner.os }}-${{ hashFiles('crates/ua-memory/src/models.rs') }}
+      - run: cargo run -p ua-cli --features embeddings -- memory models fetch --model BAAI/bge-small-en-v1.5
+      - run: cargo test -p ua-memory --features embeddings --test bench fixture_floor_holds_with_the_embedder_on -- --nocapture
+      - run: cargo test -p ua-memory --features embeddings
+      - run: cargo test -p ua-tools --features embeddings --test memory --test memory_chunks --test memory_embedder --test memory_embedder_no_proxy --test observability
+      - run: cargo build -p ua-cli --release --features embeddings
+      - run: scripts/check-binary-size.sh target/release/ua
 
   # The hub also runs on macOS, where orphan recovery and the stale-worktree
   # sweep read processes through proc_pidinfo instead of /proc, and where the
