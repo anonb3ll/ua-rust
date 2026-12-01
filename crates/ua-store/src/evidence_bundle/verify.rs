@@ -379,10 +379,13 @@ fn unknown_field_gate(
     if cp_format != CHECKPOINT_FORMAT {
         // A checkpoint format this verifier does not know either: only
         // manifest.sig can be checked, under the key the checkpoint names.
-        if let Some(key_id) = cp_value.get("checkpoint").and_then(|c| c.get("key_id")).and_then(Value::as_str)
-        {
-            check_signatures(bundle_dir, trust, key_id, None, &manifest_digest, total_read, max_total_bytes)?;
-        }
+        // A checkpoint that names no key names "", which is never the key
+        // pinned with --anchor-key (`key_mismatch`) and never in a trust
+        // file (`unknown_key`). No pinned head is compared: the checkpoint's
+        // fields are not read.
+        let key_id =
+            cp_value.get("checkpoint").and_then(|c| c.get("key_id")).and_then(Value::as_str).unwrap_or("");
+        check_signatures(bundle_dir, trust, key_id, None, &manifest_digest, total_read, max_total_bytes)?;
         return Ok(());
     }
     let cp_file: BundleCheckpointFile = parse_strict(cp_bytes).map_err(invalid_checkpoint)?;
@@ -1177,30 +1180,12 @@ pub fn verify_bundle_dir_with_limits(
     }
 
     // Check 2: manifest digest and per-file SHA-256 digests.
-    let recomputed_manifest_digest = match manifest.recompute_digest() {
+    // The verdict reports the recomputed digest even when it disagrees.
+    verdict.bundle_digest = manifest.recompute_digest().ok();
+    let recomputed_manifest_digest = match check_manifest_digest(&manifest) {
         Ok(d) => d,
-        Err(e) => {
-            verdict.integrity =
-                ClaimReport::new(ClaimStatus::Refused, format!("canonical encoding failed: {e}"));
-            return Ok(verdict.refuse(
-                "manifest_canonical_error",
-                format!("failed to recompute manifest digest: {e}"),
-                Some(json!({ "file": "manifest.json" })),
-            ));
-        }
+        Err(r) => return Ok(r.apply(verdict)),
     };
-    verdict.bundle_digest = Some(recomputed_manifest_digest.clone());
-    if !manifest.digest.trim().eq_ignore_ascii_case(&recomputed_manifest_digest) {
-        verdict.integrity = ClaimReport::new(ClaimStatus::Refused, "manifest.json digest mismatch");
-        return Ok(verdict.refuse(
-            "manifest_digest_mismatch",
-            format!(
-                "manifest.json claims digest {} but recomputed digest is {recomputed_manifest_digest}",
-                manifest.digest.trim()
-            ),
-            Some(json!({ "file": "manifest.json", "field": "digest" })),
-        ));
-    }
 
     let file_bytes =
         match read_listed_files(bundle_dir, &manifest, max_file_bytes, &mut total_read, max_total_bytes) {
@@ -1587,8 +1572,12 @@ pub fn verify_bundle_dir_with_limits(
         }
     }
     for (rel, bytes) in &file_bytes {
-        // anchor/commit is a raw git object, scanned as text in check 3b.
-        if rel == "ledger/events.jsonl" || rel == "withheld.json" || rel == ANCHOR_COMMIT_FILE {
+        // anchor/commit is a raw git object, scanned as text in check 3b when
+        // the anchor's class is known (else below, with the anchor's files).
+        if rel == "ledger/events.jsonl"
+            || rel == "withheld.json"
+            || (rel == ANCHOR_COMMIT_FILE && manifest_anchor.is_some())
+        {
             continue;
         }
         // A file of an anchor this verifier cannot check has no schema here:

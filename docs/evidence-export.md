@@ -495,21 +495,32 @@ unsupported version). A refusal is never downgraded to a warning.
      as text, when they are UTF-8, for content a bundle must never carry),
      and a warning names each one (a path under `approvals/` is still
      refused, `unexpected_bundle_file`).
-   - An unknown bundle **`format`** or **`artifact_content`**, or an unknown
-     checkpoint `format`: the ledger rows are in a schema the verifier does
-     not know and are not read. The checks that run first are the manifest
-     digest, the manifest paths and every listed file's digest; a
-     `ledger/checkpoint.json` that is listed, present and strict JSON (else
+   - An unknown bundle **`format`** or **`artifact_content`** with a
+     checkpoint in the known format: the ledger rows are in a schema the
+     verifier does not know and are not read. The checks that run first are
+     the manifest digest, the manifest paths and every listed file's digest;
+     a `ledger/checkpoint.json` that is listed, present and strict JSON (else
      `1`: `missing_required_file`, `missing_file` or `invalid_checkpoint`);
-     for a known checkpoint format, its fields, its agreement with the
-     manifest and its digest; the checkpoint signature and `manifest.sig`
-     under the pinned key the checkpoint names, refused or deferred exactly
-     as in the main path; and the pinned `hub`/`org` head against the
-     checkpoint (`shortened_range`, `pinned_checkpoint_mismatch`,
-     `pinned_org_mismatch`, `org_window_gap`, and `org_chain_hash_mismatch`
-     when the pinned count equals the checkpoint's). A pin cannot be checked
-     against rows the verifier cannot read, so for these fields the pinned
-     head is compared with the checkpoint only.
+     its fields, its agreement with the manifest and its digest; the
+     checkpoint signature and `manifest.sig` under the pinned key the
+     checkpoint names, refused or deferred exactly as in the main path; and
+     the pinned `hub`/`org` head against the checkpoint (`shortened_range`,
+     `pinned_checkpoint_mismatch`, `pinned_org_mismatch`, `org_window_gap`,
+     and `org_chain_hash_mismatch` when the pinned count equals the
+     checkpoint's). A pin cannot be checked against rows the verifier cannot
+     read, so for these fields the pinned head is compared with the
+     checkpoint only.
+   - An unknown **checkpoint `format`** (with any bundle format): the
+     checkpoint's fields are not read either. The manifest digest, paths and
+     file digests are checked, and `manifest.sig` is checked under the key
+     the checkpoint's `checkpoint.key_id` names, refused or deferred as in the
+     main path; a checkpoint that names no key (the field missing or not a
+     string) names `""`, so with `--anchor-key` it is `key_mismatch` (`1`)
+     and with a trust file an unknown key (`2`). **Neither the checkpoint
+     signature nor any pinned `hub`/`org` head is checked: with a pin set, a
+     bundle whose checkpoint format is unknown stays `2`** (cannot verify),
+     never `0`. That is the owner's decision: refusing it would turn a
+     genuine future-format bundle into a refusal for every pinned verifier.
 4. **Row hashes and chain continuity.** Every unredacted row's `entry_hash` is
    recomputed under its `hash_v`; redacted hash-only stubs are checked for
    stripped fields, `hash_v` rules, and chain linkage, with per-row coverage
@@ -994,7 +1005,12 @@ ASCII letters, digits and `-`. This is stricter than git, which also reads
 continuation lines and a mixed final paragraph that is mostly trailers, so
 every block accepted here is one git reads as trailers, and a final
 paragraph that mixes the line with ordinary text, or a message that is only
-the line, binds nothing. The line must appear there exactly once, with a
+the line, binds nothing. The `---` divider is `git interpret-trailers`'
+default (patch and email) reading; git reads a stored commit's trailers
+with no divider (`git log --format=%(trailers)`, `interpret-trailers
+--no-divider`), so text after a `---` line can make git read no trailer
+from a message accepted here, and a trailer after one is refused here
+although git log reads it. The line must appear there exactly once, with a
 64-character lowercase hex digest, and nowhere else in the message: a quoted
 or pasted line in the body (a squash-merge body, a revert) never binds a
 checkpoint, and its presence anywhere else refuses the anchor. The order of

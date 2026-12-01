@@ -8020,8 +8020,8 @@ fn an_anchored_export_records_the_commit_and_its_ref_and_verifies() {
 /// A copy of fixture `base` that an attacker without the signing key has
 /// edited (#2866): `edit` changes files and the manifest, the manifest
 /// digests of the files in `refresh` are recomputed (`"*"`: every listed
-/// file), and the manifest digest is recomputed. manifest.sig stays as it
-/// was unless `edit` removes it.
+/// file), and the manifest digest is recomputed unless `edit` set it to
+/// [`STALE_DIGEST`]. manifest.sig stays as it was unless `edit` removes it.
 fn forged(
     root: &Path,
     name: &str,
@@ -8040,11 +8040,16 @@ fn forged(
             m["files"][rel] = json!(sha256_hex(&bytes));
         }
     }
-    let parsed: BundleManifest = serde_json::from_value(m.clone()).unwrap();
-    m["digest"] = json!(parsed.recompute_digest().unwrap());
+    if m["digest"] != json!(STALE_DIGEST) {
+        let parsed: BundleManifest = serde_json::from_value(m.clone()).unwrap();
+        m["digest"] = json!(parsed.recompute_digest().unwrap());
+    }
     std::fs::write(&mp, to_canonical_bytes(&m).unwrap()).unwrap();
     dir
 }
+
+/// A manifest digest [`forged`] leaves stale.
+const STALE_DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Flip one byte of `ledger/events.jsonl`.
 fn flip_event_byte(dir: &Path) {
@@ -8364,7 +8369,8 @@ fn an_unknown_format_is_checked_against_the_pinned_heads() {
 fn a_missing_or_garbled_checkpoint_is_refused_behind_an_unknown_field() {
     let tmp = tempdir().unwrap();
     let trust = anchor_trust();
-    let cases: [(&str, fn(&Path, &mut Value), &[&str], &str); 4] = [
+    type Case = (&'static str, fn(&Path, &mut Value), &'static [&'static str], &'static str);
+    let cases: [Case; 4] = [
         (
             "unlisted",
             |d, m| {
@@ -8464,4 +8470,417 @@ fn an_unknown_checkpoint_format_does_not_turn_a_tamper_into_cannot_verify() {
         &["*"],
     );
     assert_refused(&verify_bundle_dir(&dir, &trust).unwrap(), "invalid_manifest_signature");
+}
+
+/// Set `ledger/checkpoint.json`'s digest to the one its fields give, as an
+/// attacker editing a field would.
+fn redigest_checkpoint(dir: &Path) {
+    let p = dir.join("ledger/checkpoint.json");
+    let mut cp: BundleCheckpointFile = read_json(&p);
+    cp.digest = cp.checkpoint.digest();
+    std::fs::write(&p, to_canonical_bytes(&cp).unwrap()).unwrap();
+}
+
+fn fixture_checkpoint(base: &str) -> Checkpoint {
+    read_json::<BundleCheckpointFile>(&fixtures_root().join(base).join("ledger/checkpoint.json")).checkpoint
+}
+
+fn pinned_anchor_key_trust() -> BundleVerifyTrust {
+    let (_, pk) = signing_key(FIXTURE_KEY_SEED);
+    BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk })
+}
+
+fn hub_pin(seq_offset: i64, hash: Option<&str>) -> BundleVerifyTrust {
+    let c = fixture_checkpoint("good_hub");
+    let hash = hash.map(str::to_string).unwrap_or_else(|| c.hash.clone().unwrap());
+    BundleVerifyTrust {
+        pinned_hub: Some(PinnedHubHead { seq: c.seq.unwrap() + seq_offset, hash }),
+        ..anchor_trust()
+    }
+}
+
+fn org_pin(
+    org_id: Option<&str>,
+    count_offset: i64,
+    head: Option<&str>,
+    chain: Option<&str>,
+) -> BundleVerifyTrust {
+    let c = fixture_checkpoint("good_org");
+    BundleVerifyTrust {
+        pinned_org: Some(PinnedOrgHead {
+            org_id: org_id.map(str::to_string).unwrap_or_else(|| c.org_id.clone().unwrap()),
+            global_head_hash: head.map(str::to_string).unwrap_or_else(|| c.global_from_hash.clone().unwrap()),
+            org_row_count: c.org_row_count.unwrap() + count_offset,
+            org_chain_hash: chain.map(str::to_string).unwrap_or_else(|| c.org_chain_hash.clone().unwrap()),
+        }),
+        ..anchor_trust()
+    }
+}
+
+/// One tamper for [`unknown_fields_keep_every_main_path_refusal`].
+struct ParityRow {
+    name: &'static str,
+    base: &'static str,
+    edit: fn(&Path, &mut Value),
+    refresh: &'static [&'static str],
+    trust: fn() -> BundleVerifyTrust,
+    /// The main path's refusal, when the row pins it.
+    reason: Option<&'static str>,
+    /// The refusal behind an unknown `format`/`artifact_content` when it
+    /// differs: that gate sees the checkpoint, not the rows.
+    gate_reason: Option<&'static str>,
+    /// The check reads the ledger rows, whose schema an unknown `format` or
+    /// `artifact_content` takes away: exit 2 there, by design.
+    reads_rows: bool,
+}
+
+const ZERO_SIG: &str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
+fn parity_rows() -> Vec<ParityRow> {
+    let row = |name, base, edit, refresh, reason| ParityRow {
+        name,
+        base,
+        edit,
+        refresh,
+        trust: anchor_trust,
+        reason: Some(reason),
+        gate_reason: None,
+        reads_rows: false,
+    };
+    vec![
+        row(
+            "manifest-digest",
+            "good_hub",
+            |_, m| m["digest"] = json!(STALE_DIGEST),
+            &[],
+            "manifest_digest_mismatch",
+        ),
+        row(
+            "path",
+            "good_hub",
+            |_, m| m["files"]["../x"] = json!(STALE_DIGEST),
+            &[],
+            "invalid_manifest_path",
+        ),
+        row("file-digest", "good_hub", |d, _| flip_event_byte(d), &[], "file_digest_mismatch"),
+        row(
+            "missing-file",
+            "good_hub",
+            |d, _| std::fs::remove_file(d.join("withheld.json")).unwrap(),
+            &[],
+            "missing_file",
+        ),
+        row(
+            "checkpoint-unlisted",
+            "good_hub",
+            |d, m| {
+                std::fs::remove_file(d.join("ledger/checkpoint.json")).unwrap();
+                m["files"].as_object_mut().unwrap().remove("ledger/checkpoint.json");
+            },
+            &[],
+            "missing_required_file",
+        ),
+        row(
+            "checkpoint-garbled",
+            "good_hub",
+            |d, _| std::fs::write(d.join("ledger/checkpoint.json"), b"{").unwrap(),
+            &["ledger/checkpoint.json"],
+            "invalid_checkpoint",
+        ),
+        row(
+            "checkpoint-fields",
+            "good_hub",
+            |d, _| edit_checkpoint_json(d, |cp| cp["checkpoint"]["checkpoint_id"] = json!("")),
+            &["ledger/checkpoint.json"],
+            "invalid_checkpoint_fields",
+        ),
+        row(
+            "manifest-org",
+            "good_hub",
+            |_, m| m["org_id"] = json!("acme"),
+            &[],
+            "manifest_checkpoint_mismatch",
+        ),
+        row(
+            "checkpoint-digest",
+            "good_hub",
+            |d, _| edit_checkpoint_json(d, |cp| cp["digest"] = json!(STALE_DIGEST)),
+            &["ledger/checkpoint.json"],
+            "checkpoint_digest_mismatch",
+        ),
+        ParityRow {
+            trust: pinned_anchor_key_trust,
+            ..row(
+                "key-mismatch",
+                "good_hub",
+                |d, _| {
+                    edit_checkpoint_json(d, |cp| cp["checkpoint"]["key_id"] = json!(UNKNOWN_KEY_ID));
+                    redigest_checkpoint(d);
+                },
+                &["ledger/checkpoint.json"],
+                "key_mismatch",
+            )
+        },
+        row(
+            "checkpoint-signature",
+            "good_hub",
+            |d, _| edit_checkpoint_json(d, |cp| cp["signature"] = json!(ZERO_SIG)),
+            &["ledger/checkpoint.json"],
+            "invalid_checkpoint_signature",
+        ),
+        row(
+            "manifest-signature",
+            "good_hub",
+            |d, _| flip_event_byte(d),
+            &["*"],
+            "invalid_manifest_signature",
+        ),
+        ParityRow {
+            trust: || hub_pin(1, None),
+            ..row("hub-shortened", "good_hub", |d, _| remove_manifest_sig(d), &[], "shortened_range")
+        },
+        ParityRow {
+            trust: || hub_pin(0, Some(STALE_DIGEST)),
+            ..row(
+                "hub-pin-hash",
+                "good_hub",
+                |d, _| remove_manifest_sig(d),
+                &[],
+                "pinned_checkpoint_mismatch",
+            )
+        },
+        ParityRow {
+            trust: || org_pin(Some("other-org"), 0, None, None),
+            ..row("org-pin-id", "good_org", |d, _| remove_manifest_sig(d), &[], "pinned_org_mismatch")
+        },
+        ParityRow {
+            trust: || org_pin(None, 1, None, None),
+            ..row("org-shortened", "good_org", |d, _| remove_manifest_sig(d), &[], "shortened_range")
+        },
+        ParityRow {
+            trust: || org_pin(None, -3, Some(STALE_DIGEST), None),
+            ..row("org-gap", "good_org", |d, _| remove_manifest_sig(d), &[], "org_window_gap")
+        },
+        // The main path sees rows past the pinned count; the gate sees the
+        // checkpoint's running hash disagree at an equal count.
+        ParityRow {
+            trust: || org_pin(None, 0, None, Some(STALE_DIGEST)),
+            reason: None,
+            gate_reason: Some("org_chain_hash_mismatch"),
+            ..row("org-pin-chain", "good_org", |d, _| remove_manifest_sig(d), &[], "")
+        },
+        // Checks that read the rows (row hashes, receipts): an unknown
+        // anchor class keeps them, an unknown format cannot run them.
+        ParityRow {
+            reason: None,
+            reads_rows: true,
+            ..row(
+                "rows",
+                "good_hub",
+                |d, _| {
+                    flip_event_byte(d);
+                    remove_manifest_sig(d);
+                },
+                &["*"],
+                "",
+            )
+        },
+        ParityRow {
+            reason: None,
+            reads_rows: true,
+            ..row(
+                "receipt",
+                "good_hub",
+                |d, _| {
+                    let p = d.join("approvals/10.json");
+                    let mut r: Value = read_json(&p);
+                    r["decision"] = json!("deny");
+                    write_json(&p, &r);
+                    remove_manifest_sig(d);
+                },
+                &["*"],
+                "",
+            )
+        },
+    ]
+}
+
+/// Refusals the main path gives inline before reading the rows, with why an
+/// unknown field cannot change them. Every other inline refusal there must
+/// have a row in [`parity_rows`].
+const PARITY_EXEMPT: &[(&str, &str)] = &[
+    (
+        "symlink_not_allowed",
+        "the bundle root, producer.json and manifest.json, read before any field is known",
+    ),
+    ("file_too_large", "producer.json and manifest.json, read before any field is known"),
+    ("invalid_manifest", "manifest.json does not parse, so no field is known"),
+    (
+        "unexpected_bundle_file",
+        "the file layout belongs to the format; an unknown anchor class owns unknown files",
+    ),
+    ("anchor_key_mismatch", "a check of a known anchor class, which an unknown field replaces"),
+];
+
+/// Parity guard (#2866): every refusal the main path reaches stays a
+/// refusal (exit 1) behind an injected unknown field. An unknown anchor
+/// class keeps the same refusal for every row; an unknown `format` or
+/// `artifact_content` keeps it for every check that does not read the rows,
+/// and gives exit 2 for the ones that do. The source scan fails when a
+/// refusal is added inline to the main path's checks before the rows are
+/// read without a row here, so a check added only to the main path is seen.
+#[test]
+fn unknown_fields_keep_every_main_path_refusal() {
+    let tmp = tempdir().unwrap();
+    let rows = parity_rows();
+    for r in &rows {
+        let trust = (r.trust)();
+        let control = forged(tmp.path(), &format!("{}-control", r.name), r.base, r.edit, r.refresh);
+        let base = verify_bundle_dir(&control, &trust).unwrap();
+        assert_eq!(base.exit_code, 1, "{}: {base:?}", r.name);
+        if let Some(reason) = r.reason {
+            assert_eq!(base.reason.as_deref(), Some(reason), "{}: {base:?}", r.name);
+        }
+        for (field, value) in unknown_fields() {
+            let edit = r.edit;
+            let dir = forged(
+                tmp.path(),
+                &format!("{}-{field}", r.name),
+                r.base,
+                |d, m| {
+                    edit(d, m);
+                    m[field] = value;
+                },
+                r.refresh,
+            );
+            let v = verify_bundle_dir(&dir, &trust).unwrap();
+            if field == "anchor" {
+                assert_eq!(
+                    (v.exit_code, &v.reason, &v.offending),
+                    (1, &base.reason, &base.offending),
+                    "{} {field}: {v:?}",
+                    r.name
+                );
+            } else if r.reads_rows {
+                assert_eq!(v.exit_code, 2, "{} {field}: {v:?}", r.name);
+            } else {
+                let expected = r.gate_reason.or(base.reason.as_deref());
+                assert_eq!((v.exit_code, v.reason.as_deref()), (1, expected), "{} {field}: {v:?}", r.name);
+            }
+        }
+    }
+
+    let src =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/evidence_bundle/verify.rs"))
+            .unwrap();
+    let start = src.find("pub fn verify_bundle_dir_with_limits").unwrap();
+    let end = src.find("// Parse remaining hashed files.").unwrap();
+    let mut inline = Vec::new();
+    let mut rest = &src[start..end];
+    while let Some(i) = rest.find("refuse(") {
+        rest = &rest[i + "refuse(".len()..];
+        let arg = rest.trim_start();
+        if let Some(lit) = arg.strip_prefix('"') {
+            inline.push(lit[..lit.find('"').unwrap()].to_string());
+        }
+    }
+    assert!(inline.len() >= PARITY_EXEMPT.len(), "scan found {inline:?}");
+    let covered: Vec<&str> = rows.iter().filter_map(|r| r.reason).collect();
+    for reason in &inline {
+        assert!(
+            covered.contains(&reason.as_str()) || PARITY_EXEMPT.iter().any(|(e, _)| e == reason),
+            "main-path refusal {reason:?} has no parity row: add one to parity_rows, or an exemption with its \
+             reason to PARITY_EXEMPT"
+        );
+    }
+}
+
+/// S1 of the #207 review, owner decision: with an unknown checkpoint
+/// `format` the checkpoint's fields are not read, so a pinned `hub`/`org`
+/// head cannot be compared and the bundle stays exit 2 (cannot verify), with
+/// or without an unknown bundle `format`. Never exit 0.
+#[test]
+fn a_pinned_head_cannot_be_compared_with_an_unknown_checkpoint_format() {
+    let tmp = tempdir().unwrap();
+    let cp_v9 = |d: &Path| edit_checkpoint_json(d, |cp| cp["format"] = json!("ua.evidence.checkpoint.v9"));
+    for (base, trust) in [("good_hub", hub_pin(1, None)), ("good_org", org_pin(None, 1, None, None))] {
+        let control =
+            forged(tmp.path(), &format!("{base}-control"), base, |d, _| remove_manifest_sig(d), &[]);
+        assert_refused(&verify_bundle_dir(&control, &trust).unwrap(), "shortened_range");
+        let edit = |d: &Path, _: &mut Value| {
+            remove_manifest_sig(d);
+            cp_v9(d);
+        };
+        let dir = forged(tmp.path(), &format!("{base}-cp"), base, edit, &["ledger/checkpoint.json"]);
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        assert_eq!((v.exit_code, v.reason.as_deref()), (2, Some("unsupported_checkpoint_format")), "{v:?}");
+        let both = |d: &Path, m: &mut Value| {
+            edit(d, m);
+            m["format"] = json!("ua.evidence.bundle.v9");
+        };
+        let dir = forged(tmp.path(), &format!("{base}-both"), base, both, &["ledger/checkpoint.json"]);
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        assert_eq!((v.exit_code, v.reason.as_deref()), (2, Some("unsupported_format")), "{v:?}");
+    }
+}
+
+/// S2 of the #207 review: with `--anchor-key` pinned, a checkpoint in an
+/// unknown format that names no key (removed, or not a string) names "",
+/// which is not the pinned key: `key_mismatch`, exit 1. With a trust file it
+/// is an unknown key: exit 2, the main path's ceiling for an unknown key.
+#[test]
+fn an_unknown_checkpoint_format_naming_no_key_is_a_key_mismatch_under_anchor_key() {
+    let tmp = tempdir().unwrap();
+    type KeyEdit = (&'static str, fn(&mut Value));
+    let key_edits: [KeyEdit; 2] = [
+        ("removed", |cp| {
+            cp["checkpoint"].as_object_mut().unwrap().remove("key_id");
+        }),
+        ("number", |cp| cp["checkpoint"]["key_id"] = json!(7)),
+    ];
+    for (name, key_edit) in key_edits {
+        for (field, value) in
+            [("format", json!("ua.evidence.bundle.v9")), ("artifact_content", json!("with_bytes"))]
+        {
+            let dir = forged(
+                tmp.path(),
+                &format!("{name}-{field}"),
+                "good_hub",
+                |d, m| {
+                    flip_event_byte(d);
+                    edit_checkpoint_json(d, |cp| {
+                        cp["format"] = json!("ua.evidence.checkpoint.v9");
+                        key_edit(cp);
+                    });
+                    m[field] = value;
+                },
+                &["*"],
+            );
+            assert_refused(&verify_bundle_dir(&dir, &pinned_anchor_key_trust()).unwrap(), "key_mismatch");
+            let v = verify_bundle_dir(&dir, &anchor_trust()).unwrap();
+            assert_eq!(v.exit_code, 2, "{name} {field}: {v:?}");
+        }
+    }
+}
+
+/// N1 of the #207 review: under an unknown anchor class a listed
+/// `anchor/commit` is one of the anchor's files, scanned as text like the
+/// others.
+#[test]
+fn an_unknown_anchor_class_scans_a_listed_anchor_commit() {
+    let tmp = tempdir().unwrap();
+    let dir = forged(
+        tmp.path(),
+        "commit",
+        "good_hub",
+        |d, m| {
+            std::fs::create_dir_all(d.join("anchor")).unwrap();
+            std::fs::write(d.join("anchor/commit"), b"see ghp_0123456789abcdefFAKEFAKEFAKEFAKE0123").unwrap();
+            m["files"]["anchor/commit"] = json!(STALE_DIGEST);
+            m["anchor"] = json!({ "class": "zzz" });
+        },
+        &["anchor/commit"],
+    );
+    sign_bundle_offline(&dir, &signing_key(FIXTURE_KEY_SEED).0);
+    assert_refused(&verify_bundle_dir(&dir, &anchor_trust()).unwrap(), "forbidden_private_content");
 }
