@@ -3,11 +3,11 @@
 Status: S2 (checkpoint signing and key store), S3 (`ua evidence export`,
 `hash_v = 2`, and offline `sign --bundle`), S4 (standalone offline
 `ua evidence verify --bundle` and checked-in fixtures) and S6 (the signed git
-anchor, see S6 below) are implemented. S5 (persisted receipts at decision
-time) is specified in "The approval receipt" and "S5: the verified pair lives
-in the ledger" below; its code lands with #2852. The `/api/evidence/*` HTTP
-endpoint remains a later slice (HTTP routes still return `501`). Scope: track
-G2 (#2716).
+anchor, see S6 below) are implemented. S5 (the verified `(kind, id)` pair,
+recorded in the approval events at decision time) is specified in "The approval
+receipt" and "S5: the verified pair lives in the ledger" below; its code lands
+with #2852. The `/api/evidence/*` HTTP endpoint remains a later slice (HTTP
+routes still return `501`). Scope: track G2 (#2716).
 
 ## What this decides
 
@@ -897,7 +897,7 @@ The format is testable without a hub:
 | S2 | Checkpoint signing and the key store | Red tier — ledger semantics |
 | S3 | `ua evidence export` and the bundle writer | Red tier — data egress |
 | S4 | `ua evidence verify` CLI and fixtures | Ships with S3 |
-| S5 | A receipt for every approval, resolved at decision time | Red tier — approval semantics |
+| S5 | A receipt for every approval; the verified `(kind, id)` recorded in the approval events at decision time | Red tier — approval semantics |
 | S6 | Anchor: the signed commit is recorded in the manifest and its signature verified (implemented, see S6 below) | Red tier |
 
 S3 without S2 is not shippable: an unsigned bundle proves integrity only, and
