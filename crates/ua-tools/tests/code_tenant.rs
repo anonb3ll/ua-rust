@@ -116,7 +116,12 @@ fn the_table_carries_the_organization_and_its_triggers() {
     let env = setup();
     assert_eq!(
         trigger_names(&env.hub),
-        ["code_symbols_org_exists", "code_symbols_org_immutable", "code_symbols_org_no_move"]
+        [
+            "code_symbols_org_exists",
+            "code_symbols_org_immutable",
+            "code_symbols_org_no_move",
+            "code_symbols_org_no_move_update"
+        ]
     );
     let notnull: i64 = env
         .hub
@@ -193,7 +198,12 @@ fn an_upgraded_database_keeps_its_symbols_in_the_default_organization() {
     assert_eq!(stored(&hub), [("default".to_string(), "before_upgrade".to_string())]);
     assert_eq!(
         trigger_names(&hub),
-        ["code_symbols_org_exists", "code_symbols_org_immutable", "code_symbols_org_no_move"]
+        [
+            "code_symbols_org_exists",
+            "code_symbols_org_immutable",
+            "code_symbols_org_no_move",
+            "code_symbols_org_no_move_update"
+        ]
     );
     let generated: String = hub
         .db()
@@ -216,7 +226,12 @@ fn an_upgraded_database_keeps_its_symbols_in_the_default_organization() {
     assert_eq!(stored(&hub), [("default".to_string(), "before_upgrade".to_string())]);
     assert_eq!(
         trigger_names(&hub),
-        ["code_symbols_org_exists", "code_symbols_org_immutable", "code_symbols_org_no_move"]
+        [
+            "code_symbols_org_exists",
+            "code_symbols_org_immutable",
+            "code_symbols_org_no_move",
+            "code_symbols_org_no_move_update"
+        ]
     );
 }
 

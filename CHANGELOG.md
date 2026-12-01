@@ -955,6 +955,16 @@ from its commit history.
 
 ### Fixed
 
+- A second identity backfill part, for a table family converted after I6,
+  now applies beside `identity.v1.backfill` instead of aborting on a trigger
+  or counter the first part already created. The shared objects (the marker
+  table's tenant scoping and guards, `principal_names_start_known`, the
+  `forget_reuse_dangling` snapshot) are created once, by the first part; a
+  later part guards its own watermarks with per-table triggers
+  (`identity_backfill_watermarks_*_<table>`). A part naming a table another
+  part already recorded is refused by name rather than read as committed.
+  The released part's checksum and generated DDL are unchanged (#2876).
+
 - Organization-tenancy review follow-ups (latent while `authz` admits only
   the default organization):
   - Another organization's node command notices are now mailed within that

@@ -1040,17 +1040,15 @@ names in its row's organization, returns nothing):
 | the same without a pair | refused by the tenant guard (`_org_no_move`); the default row survives |
 | `INSERT OR REPLACE` / `REPLACE` of another organization's row keeping an id (default's, nobody's, a sibling's) | refused; the row survives |
 | rowid change | accepted; the row keeps its organization and pair |
-| `UPDATE OR REPLACE` of rowid onto another organization's row | **accepted, and that row is deleted**: the UPDATE form of the hole, hub #2871 |
+| `UPDATE` / `UPDATE OR REPLACE` of rowid onto another organization's row | refused by the tenant update guard (`_org_no_move_update`, hub #2871); both rows survive |
 | relabel with the id set | refused unless the id moves with it or is cleared |
 | half-set pair, another organization's id, an id nobody holds, `user` | refused, one message naming none of them |
 | `('node', id)` or `('user', id)` on a label an agent and a node share, on every pair (an `org_admin` grant, a seat, a service identity, `added_by`), by `UPDATE`, `INSERT OR REPLACE` and `REPLACE` | refused; the agent's own pair is accepted |
 
-The one accepted deletion left keeps the invariant (no set pair disagrees),
-but it deletes a tenant row across organizations by `UPDATE OR REPLACE`,
-which no tenant table refuses yet; hub #2871 tracks the UPDATE guard.
-`org_registry_tenant.rs` asserts it as observed, so #2871's guard flips that
-assertion visibly. A test that drops
-`org_seats_principal_id_org_parent` shows the invariant query catching the
+No accepted write deletes a tenant row across organizations any more:
+`org_registry_tenant.rs` pinned the `UPDATE OR REPLACE` deletion as observed
+until hub #2871's update guard flipped that assertion to a refusal. A test
+that drops `org_seats_principal_id_org_parent` shows the invariant query catching the
 REPLACE that check refuses, and one that drops
 `org_service_identities_principal_id_org_parent_update` shows it catching a
 node pair.
@@ -1214,6 +1212,28 @@ what makes it safe.**
 | `plan_steps` | `owner_id` | none: updated |
 | `skill_assignments` | `target_id` (only where `target_type = 'agent'`) | none |
 | `orgs` | `memory_consolidator_id` | none: updated |
+
+Later backfill families (`#2876`). A table family converted after I6 ships
+its own backfill part, `backfill_part(<name>, <refs>)`, over tables no
+earlier backfill part lists: each referencing table belongs to one backfill
+part, and a part that lists a table another part already recorded is
+refused with its name, instead of reading as committed. The objects every
+family shares are created once, by the first backfill part on a database,
+and a later part finds them and leaves them: the tenant scoping of
+`principal_names_start_unknown`, its three guards and
+`principal_names_start_known` (all four whole-table, so one set covers every
+family), and the `forget_reuse_dangling` counter, which stays the first
+part's snapshot. The watermark guards are per family: the first part keeps
+`identity_backfill_watermarks_{fixed,no_delete,no_insert}`, scoped by
+`WHEN table_name IN (<its tables>)`; a later part adds
+`identity_backfill_watermarks_{fixed,no_delete,no_insert}_<table>` for each
+of its tables, scoped to that table, so it can record its own watermarks and
+none of them can then change. The propagation triggers are already one per
+reference (`<table>_<id>_propagate`), so the per-table rule keeps them
+apart. A procedure's checksum covers its name, version and arguments, not
+the SQL it generates, so this did not change the released
+`identity.v1.backfill`'s checksum, and its generated DDL is byte-identical
+to its release (`identity_principals.rs` pins both).
 
 Tests: `crates/ua-tools/tests/identity_principals.rs` (the legacy fixture
 backfilled: every principal has an id and one open interval, the clean

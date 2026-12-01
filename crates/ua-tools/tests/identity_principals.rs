@@ -150,17 +150,21 @@ fn a_fresh_store_gets_the_parts_and_reopening_applies_nothing() {
     let names: Vec<&str> = ua_tools::schema_parts().iter().map(|p| p.name).collect();
     let at = names.iter().position(|n| *n == STORE_PART_NAME).unwrap();
     assert_eq!(names[at..at + 2], [STORE_PART_NAME, PRINCIPALS_PART_NAME], "store part first");
-    // The guard part sweeps the tenant tables the earlier parts converted, so it
-    // runs after all of them; everything between the store part and it is an
-    // identity part.
+    // The two guard parts sweep the tenant tables the earlier parts converted,
+    // so they run after all of them; everything between the store part and
+    // them is an identity part.
     let tail = &names[at + 2..];
-    let (identity, guard) = tail.split_at(tail.len().saturating_sub(1));
+    let (identity, guard) = tail.split_at(tail.len().saturating_sub(2));
     assert!(
         identity.iter().all(|n| n.starts_with("identity.v1.")),
         "registered last; only the reference-id parts (I5) follow: {:?}",
         &names[at..]
     );
-    assert_eq!(guard, [ua_store::org::NO_MOVE_PART.name], "the tenant guard runs last");
+    assert_eq!(
+        guard,
+        [ua_store::org::NO_MOVE_PART.name, ua_store::org::NO_MOVE_UPDATE_PART.name],
+        "the tenant guards run last"
+    );
     drop(ua_store::Db::open(&path, &ua_tools::schema_parts()).unwrap());
     let conn = rusqlite::Connection::open(&path).unwrap();
     for (table, col) in [("agents", "agent_id"), ("nodes", "node_id")] {
@@ -603,12 +607,13 @@ fn the_backfill_resolves_the_legacy_fixture_and_counts_what_it_cannot() {
         let mut conn = rusqlite::Connection::open(&path).unwrap();
         ua_store::schema::apply(&mut conn, &ua_tools::schema_parts()).unwrap()
     };
-    // The tenant guard (`organization.v1.tenant_no_move`) follows the
-    // backfill, so it was pending too.
+    // The tenant guards (`organization.v1.tenant_no_move` and
+    // `organization.v1.tenant_no_move_update`) follow the backfill, so they
+    // were pending too.
     assert_eq!(
         applied,
-        [BACKFILL_PART_NAME, ua_store::org::NO_MOVE_PART.name],
-        "only I6 and the guard were pending"
+        [BACKFILL_PART_NAME, ua_store::org::NO_MOVE_PART.name, ua_store::org::NO_MOVE_UPDATE_PART.name],
+        "only I6 and the guards were pending"
     );
     let after = ua_store::identity::census_at(&path).unwrap();
     for (table, census) in &before {
@@ -871,4 +876,50 @@ async fn a_forget_and_reuse_after_the_backfill_does_not_bind_the_old_row() {
         })
         .unwrap();
     assert_eq!(era, None, "the label's closed interval began before the row: never bound to the new holder");
+}
+
+/// `identity.v1.backfill` is released: its recorded checksum covers only its
+/// name, version and arguments, never the SQL it generates, so the generator
+/// can change for later backfill families without refusing a store that
+/// already applied it. The released part's own DDL must still stay
+/// byte-identical, so a fresh store and an upgraded one hold the same schema
+/// objects under the same names. The checksum was taken at the release.
+///
+/// The DDL includes `tenant_sql`'s output for the part's marker table
+/// (`principal_names_start_unknown`), so a deliberate change to `tenant_sql`
+/// moves this hash. That is allowed only when an upgraded store converges on
+/// the same objects. The hash was re-taken once, when
+/// `organization.v1.tenant_no_move_update` (#2871) added
+/// `principal_names_start_unknown_org_no_move_update` to `tenant_sql`: a store
+/// that applied the backfill earlier gets the identical trigger from that
+/// part's refresh, which runs last. Any other change to this hash is a change
+/// to a released part.
+#[test]
+fn the_released_backfill_part_keeps_its_checksum_and_its_ddl() {
+    use sha2::{Digest, Sha256};
+    use ua_store::principal_backfill::BACKFILL_PART;
+    const CHECKSUM: &str = "fd718404b96929223d80fbba942b2cc8dc0189cc81bd66938f6a6bcf4f2dbe9d";
+    const DDL_SHA256: &str = "e6fb7882d2e292b78b4b382340e6f5eee6ad675515bd14c1dfa855c12a8cd001";
+    let h = H::new();
+    let (recorded, ddl): (String, String) = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok((
+                c.query_row(
+                    "SELECT checksum FROM schema_parts WHERE name = ?1",
+                    [BACKFILL_PART_NAME],
+                    |r| r.get(0),
+                )?,
+                c.query_row(
+                    "SELECT generated_sql FROM schema_procedures WHERE name = ?1",
+                    [BACKFILL_PART_NAME],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(ua_store::Part::from(BACKFILL_PART).checksum(), CHECKSUM, "the released part's checksum");
+    assert_eq!(recorded, CHECKSUM, "the checksum a store records");
+    assert_eq!(hex::encode(Sha256::digest(ddl.as_bytes())), DDL_SHA256, "the released part's DDL:\n{ddl}");
 }

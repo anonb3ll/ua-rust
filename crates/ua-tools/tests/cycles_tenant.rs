@@ -283,6 +283,7 @@ fn a_legacy_database_upgrades_into_the_default_organization() {
                         "autonomous_cycles_org_exists",
                         "autonomous_cycles_org_immutable",
                         "autonomous_cycles_org_no_move",
+                        "autonomous_cycles_org_no_move_update",
                         "autonomous_cycles_task_org",
                         "autonomous_cycles_task_org_update",
                     ]
@@ -294,6 +295,7 @@ fn a_legacy_database_upgrades_into_the_default_organization() {
                             format!("{t}_org_exists"),
                             format!("{t}_org_immutable"),
                             format!("{t}_org_no_move"),
+                            format!("{t}_org_no_move_update"),
                             format!("{t}_org_parent"),
                             format!("{t}_org_parent_update"),
                         ],

@@ -344,7 +344,12 @@ fn a_legacy_database_upgrades_into_the_default_organization() {
                     let triggers = names(c, "trigger", t);
                     assert_eq!(
                         triggers,
-                        [format!("{t}_org_exists"), format!("{t}_org_immutable"), format!("{t}_org_no_move")],
+                        [
+                            format!("{t}_org_exists"),
+                            format!("{t}_org_immutable"),
+                            format!("{t}_org_no_move"),
+                            format!("{t}_org_no_move_update"),
+                        ],
                         "{t}"
                     );
                 }
