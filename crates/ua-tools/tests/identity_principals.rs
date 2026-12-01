@@ -881,13 +881,23 @@ async fn a_forget_and_reuse_after_the_backfill_does_not_bind_the_old_row() {
 /// can change for later backfill families without refusing a store that
 /// already applied it. The released part's own DDL must still stay
 /// byte-identical, so a fresh store and an upgraded one hold the same schema
-/// objects under the same names. Both values were taken at the release.
+/// objects under the same names. The checksum was taken at the release.
+///
+/// The DDL includes `tenant_sql`'s output for the part's marker table
+/// (`principal_names_start_unknown`), so a deliberate change to `tenant_sql`
+/// moves this hash. That is allowed only when an upgraded store converges on
+/// the same objects. The hash was re-taken once, when
+/// `organization.v1.tenant_no_move_update` (#2871) added
+/// `principal_names_start_unknown_org_no_move_update` to `tenant_sql`: a store
+/// that applied the backfill earlier gets the identical trigger from that
+/// part's refresh, which runs last. Any other change to this hash is a change
+/// to a released part.
 #[test]
 fn the_released_backfill_part_keeps_its_checksum_and_its_ddl() {
     use sha2::{Digest, Sha256};
     use ua_store::principal_backfill::BACKFILL_PART;
     const CHECKSUM: &str = "fd718404b96929223d80fbba942b2cc8dc0189cc81bd66938f6a6bcf4f2dbe9d";
-    const DDL_SHA256: &str = "2656501e4ceb9c134e4e9706245368a300c114d87b3b2950e9ee2cfbf966c7e7";
+    const DDL_SHA256: &str = "e6fb7882d2e292b78b4b382340e6f5eee6ad675515bd14c1dfa855c12a8cd001";
     let h = H::new();
     let (recorded, ddl): (String, String) = h
         .hub
