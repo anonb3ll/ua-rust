@@ -870,3 +870,39 @@ async fn a_forget_and_reuse_after_the_backfill_does_not_bind_the_old_row() {
         .unwrap();
     assert_eq!(era, None, "the label's closed interval began before the row: never bound to the new holder");
 }
+
+/// `identity.v1.backfill` is released: its recorded checksum covers only its
+/// name, version and arguments, never the SQL it generates, so the generator
+/// can change for later backfill families without refusing a store that
+/// already applied it. The released part's own DDL must still stay
+/// byte-identical, so a fresh store and an upgraded one hold the same schema
+/// objects under the same names. Both values were taken at the release.
+#[test]
+fn the_released_backfill_part_keeps_its_checksum_and_its_ddl() {
+    use sha2::{Digest, Sha256};
+    use ua_store::principal_backfill::BACKFILL_PART;
+    const CHECKSUM: &str = "fd718404b96929223d80fbba942b2cc8dc0189cc81bd66938f6a6bcf4f2dbe9d";
+    const DDL_SHA256: &str = "2656501e4ceb9c134e4e9706245368a300c114d87b3b2950e9ee2cfbf966c7e7";
+    let h = H::new();
+    let (recorded, ddl): (String, String) = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok((
+                c.query_row(
+                    "SELECT checksum FROM schema_parts WHERE name = ?1",
+                    [BACKFILL_PART_NAME],
+                    |r| r.get(0),
+                )?,
+                c.query_row(
+                    "SELECT generated_sql FROM schema_procedures WHERE name = ?1",
+                    [BACKFILL_PART_NAME],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(ua_store::Part::from(BACKFILL_PART).checksum(), CHECKSUM, "the released part's checksum");
+    assert_eq!(recorded, CHECKSUM, "the checksum a store records");
+    assert_eq!(hex::encode(Sha256::digest(ddl.as_bytes())), DDL_SHA256, "the released part's DDL:\n{ddl}");
+}
