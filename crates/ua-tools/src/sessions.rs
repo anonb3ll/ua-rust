@@ -135,6 +135,23 @@ async fn bind(ctx: ToolCtx, profile: Option<Profile>) -> UaResult<Value> {
             let org = org2;
             crate::families::agents::require_org(tx, &org)?;
             crate::families::agents::require_label_free(tx, &reserved, &org, &label2)?;
+            // Another organization's binding of this label and key is never
+            // changed. The `session_profiles_org_no_move` guard refuses the
+            // upsert's insert before its conflict branch can no-op, so report
+            // the label as taken before writing rather than as a trigger error.
+            if profile.is_some() {
+                let elsewhere = tx
+                    .query_row(
+                        "SELECT 1 FROM session_profiles WHERE identity = ?1 AND session_key = ?2 AND org_id != ?3 LIMIT 1",
+                        params![label2, key, org],
+                        |_| Ok(()),
+                    )
+                    .optional()?
+                    .is_some();
+                if elsewhere {
+                    return Err(crate::families::agents::label_taken(&label2));
+                }
+            }
             let n = match profile {
                 Some(p) => tx.execute(
                     "INSERT INTO session_profiles (org_id, identity, session_key, profile, updated_at) \

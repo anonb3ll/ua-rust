@@ -235,6 +235,21 @@ impl TaskCommentsRead for WriteTx<'_> {
 
 impl TaskCommentsWrite for WriteTx<'_> {
     fn bump_task_comment_thread(&mut self, org_id: &str, task_id: i64, updated_at: &str) -> UaResult<i64> {
+        // A thread row of another organization holding the task id would make
+        // the upsert's conflict branch a no-op; the `_org_no_move` guard refuses
+        // the insert before that happens, so report the unknown task without
+        // writing, the same NotFound the read path gives.
+        let elsewhere = self
+            .query_row(
+                "SELECT 1 FROM task_comment_threads WHERE task_id = ?1 AND org_id != ?2 LIMIT 1",
+                params![task_id, org_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if elsewhere {
+            return Err(UaError::not_found(format!("unknown task: {task_id}")));
+        }
         self.execute(
             "INSERT INTO task_comment_threads (org_id, task_id, revision, updated_at) \
              VALUES (?1, ?2, 1, ?3) \

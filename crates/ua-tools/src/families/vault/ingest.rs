@@ -118,6 +118,23 @@ struct Mark<'a> {
 /// the hub-wide key, so refusing is the one consistent outcome.
 fn record_mark(tx: &mut WriteTx<'_>, m: &Mark<'_>) -> UaResult<()> {
     let pages_json = serde_json::to_string(m.pages)?;
+    // The `vault_ingest_ledger_org_no_move` guard refuses the upsert's insert
+    // when another organization holds the path, before its conflict branch can
+    // no-op; refuse here with the same reason the zero-row case gives.
+    let elsewhere = tx
+        .query_row(
+            "SELECT 1 FROM vault_ingest_ledger WHERE path = ?1 AND org_id != ?2 LIMIT 1",
+            params![m.path, m.org],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if elsewhere {
+        return Err(UaError::denied(
+            "org_unsupported",
+            "this note's ingest mark is not this organization's to change; nothing was marked",
+        ));
+    }
     let changed = tx.execute(
         "INSERT INTO vault_ingest_ledger (path, content_hash, agent, pages, reason, ingested_at, org_id) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \

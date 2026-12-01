@@ -785,6 +785,21 @@ async fn change(
             } else {
                 current.as_ref().and_then(|r| r.imposed_by.clone())
             };
+            // A lifecycle row another organization holds for this label is never
+            // changed. The `agent_lifecycle_org_no_move` guard refuses the
+            // upsert's insert before its conflict branch can no-op, so report
+            // the label as taken before writing rather than as a trigger error.
+            let elsewhere = tx
+                .query_row(
+                    "SELECT 1 FROM agent_lifecycle WHERE agent = ?1 AND org_id != ?2 LIMIT 1",
+                    params![stored, org],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if elsewhere {
+                return Err(agents::label_taken(&label));
+            }
             let n = tx.execute(
                 "INSERT INTO agent_lifecycle (org_id, agent, state, previous, action, reason, actor, imposed_by, \
                  owner, since) VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
