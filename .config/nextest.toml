@@ -1,0 +1,17 @@
+# A per-test cap for the workspace suite: a hang detector, not a performance
+# target.
+#
+# The slowest legitimate test is the manager_gates parity check. It took 288 s
+# and 284 s in a green CI run before #2874, because the schema was migrated
+# about 260 times (three hubs per manager action); after #2874 the same test
+# takes 32 s. Nothing else in the suite comes close.
+#
+# A test that has not finished after six minutes is not slow, it is stuck - an
+# unfulfilled wait, a deadlock, a migration loop. nextest then fails that test
+# with its own output instead of leaving the job to the runner's timeout, which
+# kills the whole run and loses every other result.
+#
+# `period` is when nextest first calls a test slow and how often it repeats the
+# warning; `terminate-after` is how many periods pass before it is killed.
+[profile.default]
+slow-timeout = { period = "120s", terminate-after = 3 }
