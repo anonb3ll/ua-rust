@@ -624,6 +624,23 @@ pub(crate) fn touch_agent(
     if !existed && let Some(held) = spellings.first() {
         return Err(name_taken("agent label", label, Some(held)));
     }
+    // A reserved label whose stale row is in another organization reaches here
+    // (`require_label_free` reads a reserved label as the default
+    // organization's), but the row cannot be written: the `agents_org_no_move`
+    // guard refuses the insert that the conflict branch would otherwise no-op,
+    // and a trigger cannot tell `INSERT OR REPLACE` from `ON CONFLICT DO
+    // UPDATE`. Report the block before writing instead of as a trigger error.
+    let elsewhere = tx
+        .query_row(
+            "SELECT 1 FROM agents WHERE label = ?1 AND org_id != ?2 LIMIT 1",
+            params![label, org],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if elsewhere {
+        return Ok(Touched::Blocked);
+    }
     let ts = ua_core::time::now();
     // A new row carries a fresh id, and the `agents_name_open` trigger opens
     // its name interval in this statement (slice I4). The conflict branch

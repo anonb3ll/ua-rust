@@ -429,6 +429,14 @@ fn new_form(expr: &str, table: &str, conn: &Connection) -> anyhow::Result<String
 /// same-organization replace still succeeds: upserts keyed by row id are how
 /// the queue and the dispatch tables write.
 ///
+/// A trigger cannot tell `INSERT OR REPLACE` from `INSERT ... ON CONFLICT DO
+/// UPDATE`, so the guard also refuses an upsert whose conflict branch would
+/// have been a no-op because another organization holds the key. A writer whose
+/// upsert is meant to skip in that case must look for the foreign row and
+/// report the block before the statement, as `touch_agent` does for the
+/// reserved-label heartbeat; the guard stays the backstop for every writer that
+/// does not.
+///
 /// `None` when no row can move: a `WITHOUT ROWID` table whose primary key
 /// includes `org_id` and whose every UNIQUE index includes it too. A rowid
 /// table is never exempt, because a replace can name another organization's
