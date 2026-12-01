@@ -509,8 +509,10 @@ fn index_elements(sql: &str) -> Option<Vec<String>> {
 fn strip_sort_order(element: &str) -> &str {
     for word in ["ASC", "DESC"] {
         let n = element.len();
+        // `get` rather than slicing: an expression element may end in a
+        // multibyte character, and `n - word.len()` need not be a boundary.
         if n > word.len()
-            && element[n - word.len()..].eq_ignore_ascii_case(word)
+            && element.get(n - word.len()..).is_some_and(|tail| tail.eq_ignore_ascii_case(word))
             && element.as_bytes()[n - word.len() - 1].is_ascii_whitespace()
         {
             return element[..n - word.len()].trim_end();
@@ -1693,6 +1695,11 @@ mod tests {
         assert_eq!(
             index_elements("CREATE UNIQUE INDEX i ON t (a DESC, lower(b) asc, c COLLATE NOCASE)").unwrap(),
             ["a", "lower(b)", "c COLLATE NOCASE"]
+        );
+        // A multibyte character at the end of an element is not a panic.
+        assert_eq!(
+            index_elements("CREATE UNIQUE INDEX i ON t (lower(b) || 'éa', 'ñé' DESC)").unwrap(),
+            ["lower(b) || 'éa'", "'ñé'"]
         );
         assert_eq!(index_where("CREATE UNIQUE INDEX i ON t (a)\nWHERE\tb = 1").as_deref(), Some("b = 1"));
         assert_eq!(index_where("CREATE UNIQUE INDEX i ON t (a) WHERE(b = 1)").as_deref(), Some("(b = 1)"));
