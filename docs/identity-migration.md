@@ -971,6 +971,19 @@ refused. It lives in `ua-store` beside the other I5 parts rather than in
   against an agent; I5a's note forbids it here. There is no fill and no
   follow trigger, the agreement check is kept, and every pair stays `NULL`
   until I7a. `added_by` is the actor as I5c's actors are.
+- **Agent references only until M1** (open question 14, the architecture
+  ruling on the I5d review's S1). Each pair is `@principal_agent:passed`, a
+  `principal` pair whose check accepts only `'agent'`: a `('node', id)` pair
+  and a `('user', id)` pair are refused. One label can name an agent and a
+  node of the same organization (`principal_names` is unique per kind), and
+  the plain `principal` check accepts the node's pair there; once I8d keys
+  grants by `(org_id, principal_kind, principal_id)`, that node would hold
+  the agent's role. No registry row names a node (a seat is an agent's, a
+  service identity must be an agent label, a role is a person's or an
+  agent's). The pair keeps its shape, and its kind column still admits
+  `node` and `user`, so I8d rekeys these tables as it rekeys every pair; M1
+  replaces the check with one that also reads `org_memberships`. Every other
+  `principal` reference keeps accepting `node`.
 - **Where the kind comes from.** For `added_by` it is the caller's verified
   kind (D1: `Caller.principal_kind`). The `label` pairs name the **subject**
   of a grant, seat or service identity, who is not the caller and holds no
@@ -1005,10 +1018,20 @@ refused. It lives in `ua-store` beside the other I5 parts rather than in
   the new actor; once a pair is set, that update is refused unless the same
   statement writes the new actor's pair (or clears it). I7a's writer passes
   both in the same `UPDATE`.
+- **A rename strands a set pair (owner: I7a/I7b).** The check watches a
+  writer-passed pair's label, and renaming the principal itself
+  (`UPDATE agents SET label = …`) is accepted. After that, any later update
+  of a watched column on a row whose pair names the old label is refused,
+  even a no-op `SET added_by = added_by`, because the pair no longer agrees
+  with the label. `update_role` always names `added_by`, so a re-grant after
+  the old actor is renamed fails unless the writer passes the new actor's
+  pair. The same holds for every writer-passed reference (I5b, I5c), and
+  for a forgotten label that is reused. I7a's writers, and the I7b rename
+  path, must re-pass or clear the pairs a rename leaves stale.
 
 Attacks (each pinned in `org_registry_tenant.rs`; after each, the
-invariant query, every set or half-set pair that disagrees with its label in
-its row's organization, returns nothing):
+invariant query, every set or half-set pair that is not the agent its label
+names in its row's organization, returns nothing):
 
 | Write | Result |
 |---|---|
@@ -1020,13 +1043,16 @@ its row's organization, returns nothing):
 | `UPDATE OR REPLACE` of rowid onto another organization's row | **accepted, and that row is deleted**: #2849 again |
 | relabel with the id set | refused unless the id moves with it or is cleared |
 | half-set pair, another organization's id, an id nobody holds, `user` | refused, one message naming none of them |
+| `('node', id)` or `('user', id)` on a label an agent and a node share, on every pair (an `org_admin` grant, a seat, a service identity, `added_by`), by `UPDATE`, `INSERT OR REPLACE` and `REPLACE` | refused; the agent's own pair is accepted |
 
 The two accepted deletions keep the invariant (no set pair disagrees), but
 they delete a tenant row across organizations by REPLACE, which no tenant
 table refuses today. `org_registry_tenant.rs` asserts them as observed, so
 #2849's guard flips those assertions visibly. A test that drops
 `org_seats_principal_id_org_parent` shows the invariant query catching the
-REPLACE that check refuses.
+REPLACE that check refuses, and one that drops
+`org_service_identities_principal_id_org_parent_update` shows it catching a
+node pair.
 
 Tests: `org_registry_tenant.rs` (new: the upgrade and dual-write checks
 through `tests/common/reference_ids.rs`, the attack set above, and the
@@ -1035,9 +1061,14 @@ row with an id, with unchanged replies); `org_classification.rs` (every
 registry pair keeps its check triggers and a fixed organization column);
 `org_rehearsal.rs` (the fence refuses the migrated store on an I5c build,
 naming only `identity.v1.org.registry`); and the `ua-store` unit tests
-(the part's arguments parse as writer-passed pairs, no fill or follow on
-the registry tables, a passed pair is checked; and hub #2850 item 1, a
-code's id following a move to another grant).
+(the part's arguments parse as writer-passed `principal_agent` pairs, no
+fill or follow on the registry tables, a passed pair is checked, a
+`principal_agent` pair refuses a node and a `user` pair that a `principal`
+pair on the same label accepts; and hub #2850 item 1, a code's id following
+a move to another grant). The I5 reference lists in `org_classification.rs`
+and `tests/common/reference_ids.rs` are derived from the registered parts
+(`principal_refs::reference_parts`), so a new reference part cannot be left
+out of them.
 
 Left out of I5d, because it is not the registry's schema: hub #2850 item 2,
 an `oauth_codes (family_id)` index for the grant's rehome check (which scans
@@ -1579,6 +1610,11 @@ serialization rule behind #171 stands.
     organization, even if the same string also names an agent (hub #2850
     item 3): a writer must pass the kind it verified, and the check cannot
     tell which one it meant.
+    **Ruled for the registry (I5d review, S1):** until M1, I5d carries agent
+    references only. Its pairs use `principal_agent`, which refuses
+    `('node', id)` and `('user', id)`; the pair shape is kept for I8d's
+    `(org_id, principal_kind, principal_id)` keys. Other `principal`
+    references are unchanged.
 15. **References written before their principal (I6, I7a, I8).** A token or
     grant issued before its agent's row exists keeps a `NULL` id (I5a, *As
     built*). *Recommended:* I6 adds a propagation trigger on principal-id

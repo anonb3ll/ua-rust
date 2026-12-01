@@ -330,6 +330,48 @@ Re-run at `c6725b04` (deterministic bench clock and tie-break):
 `as_of` accuracy: `0.4803` (`n=127`). `older_non_evidence_share`: `0.3861`
 (`139/360`). Search p95: `16.4 ms`.
 
+##### LongMemEval-S: full 470 hybrid (`737b3384`)
+
+The first full-470 hybrid run. Earlier notes in this document called it
+impractical on a 4-core box at roughly 22 hours; it was measured in `7h 14m`
+(`26,083 s`) on an eight-vCPU cloud VM instead, one-shot, gating nothing.
+
+Provenance: `ua-rust 737b3384`, `--features embeddings`, session granularity,
+`bge-small-en-v1.5` pinned at `ea104dac`, LongMemEval-S revision `98d7416c`
+(`sha256 d6f21ea9…`), all 470 answerable questions, `BENCH_EXIT=0`.
+
+| Type | n | Lexical R@5 (`c6725b04`) | Hybrid R@5 | Delta | Hybrid MRR@10 |
+|---|---:|---:|---:|---:|---:|
+| overall | 470 | 0.8511 (400) | **0.8745 (411)** | **+0.0234 (+11)** | **0.9263** |
+| single-session-user | 64 | 1.0000 (64) | 1.0000 (64) | +0.0000 | 0.9216 |
+| single-session-assistant | 56 | 1.0000 (56) | 1.0000 (56) | +0.0000 | 0.9643 |
+| single-session-preference | 30 | 0.9000 (27) | 0.9000 (27) | +0.0000 | 0.7800 |
+| **multi-session** | 121 | 0.7025 (85) | **0.7603 (92)** | **+0.0579 (+7)** | 0.9310 |
+| knowledge-update | 72 | 0.9722 (70) | 0.9861 (71) | +0.0139 (+1) | 0.9792 |
+| temporal-reasoning | 127 | 0.7717 (98) | 0.7953 (101) | +0.0236 (+3) | 0.9110 |
+
+`as_of` accuracy: `0.5039` (`n=127`, from `0.4803`).
+`older_non_evidence_share`: `0.3917` (`141/360`, from `0.3861`).
+Search p95: `43.8 ms` (`18 ms` earlier, `16.4 ms` in the lexical run above).
+`recall_any@5` is `0.9809` and `recall_frac@5` `0.9411`; the comparable figure
+to every other row here is strict `recall@5`.
+
+How to read it. The gain is real and it is mostly ranking, not coverage: MRR
+moves `+0.0801` while strict recall moves `+0.0234` (11 questions). The class
+the lexical leg was worst at, multi-session, improves most (`+0.0579`), and
+temporal reasoning moves with it; the three single-session classes are
+unchanged, which is what a semantic leg should do where FTS5 already found the
+answer. Nothing here reaches the `0.955` leading standalone figure, and
+`single-session-preference` (`0.9000`) has not moved in any mode.
+
+Two limits on the comparison, stated rather than buried. First, the hybrid run
+is at `737b3384` and the lexical column is the `c6725b04` re-run, so a code
+change between them could account for part of the delta; the controlled
+same-head comparison remains the 120-question stratified sample below. Second,
+the latency figures come from different machines (`p95` here is a cloud VM with
+a cold page cache per question), so `43.8 ms` is a cost reading, not a
+like-for-like regression measurement.
+
 ##### LongMemEval-S: 120-question stratified sample (`20/type`, seed `2145`)
 
 In this 120-question sample, 5,464 of 5,766 haystack sessions (`94.8%`) exceed
@@ -428,7 +470,11 @@ both corpora. This section records both halves. The 470-question set is not
 used here: on this 4-core desktop a hybrid pass costs roughly three minutes
 per question, so a full 470 run would take about 22 hours and the 120-question
 stratified set (`longmemeval-strat120-seed2145.txt`, the same set the table
-above measures) already carries the comparison baselines.
+above measures) already carries the comparison baselines. That was true of this
+desktop; the full 470 set has since been measured once on an eight-vCPU cloud
+VM in `7h 14m`, and the result is recorded under "full 470 hybrid" above. The
+120-question set remains the controlled same-head comparison, because the 470
+run is a single head and a single machine.
 
 **Changes.** In `crates/ua-memory/src/search.rs`:
 

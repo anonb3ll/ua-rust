@@ -17,11 +17,11 @@ use ua_store::evidence_bundle::{
     ApprovalReceipt, ArtifactIndexEntry, BundleCheckpointFile, BundleLedgerEvent, BundleManifest,
     BundleVerifyTrust, CLASS_APPROVALS_IN_DEFAULT_LEDGER, CLASS_CROSS_ORG_EVENTS, CLASS_FREE_TEXT_PAYLOAD,
     CLASS_PRIVATE_MESSAGES, CLASS_PRIVATE_RECORDS, CLASS_SCANNER_WITHHELD, CLASS_UNLISTED_PAYLOAD,
-    CLASS_UNPARSEABLE_PAYLOAD, ClaimStatus, EXPORT_SNAPSHOT_PART, EvidenceRow, ExportBundleOptions,
-    LABEL_PLACEHOLDER, PinnedHubHead, PinnedOrgHead, PolicyRevisionRecord, ProducerInfo, REDACTED_CHANNEL,
-    WithheldReport, compute_org_window_checkpoint, export_bundle, load_verified_hub_cross_check,
-    org_chain_fold, sha256_hex, snapshot_checkpoint, to_canonical_bytes, verify_bundle_dir,
-    verify_bundle_dir_with_limits,
+    CLASS_UNPARSEABLE_PAYLOAD, ClaimStatus, EXPORT_SNAPSHOT_PART, EvidenceRow, ExportAnchor,
+    ExportBundleOptions, LABEL_PLACEHOLDER, PinnedHubHead, PinnedOrgHead, PolicyRevisionRecord, ProducerInfo,
+    REDACTED_CHANNEL, WithheldReport, compute_org_window_checkpoint, export_bundle, export_bundle_anchored,
+    load_verified_hub_cross_check, org_chain_fold, sha256_hex, snapshot_checkpoint, to_canonical_bytes,
+    verify_bundle_dir, verify_bundle_dir_with_limits,
 };
 use ua_store::ledger::{
     self, EventInput, GENESIS_HASH, HASH_V1, HASH_V2, compute_entry_hash, compute_entry_hash_v2,
@@ -620,6 +620,7 @@ fn regenerate_checked_in_fixtures() {
         keys: vec![TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk }],
         revoked_key_ids: Vec::new(),
         signed_checkpoints: Vec::new(),
+        git_anchor_keys: Vec::new(),
     };
     std::fs::write(root.join("trust.json"), serde_json::to_vec_pretty(&trust_file).unwrap()).unwrap();
 
@@ -713,6 +714,9 @@ fn regenerate_checked_in_fixtures() {
     }
     std::fs::write(&rows_path, new_rows).unwrap();
     remanifest_and_resign(&private_dir, &sk, false);
+
+    // 10-12. The S6 anchor fixtures, derived from good_hub.
+    build_anchor_fixtures(&root, &sk);
 }
 
 fn fixture_trust() -> BundleVerifyTrust {
@@ -4170,6 +4174,7 @@ fn verification_is_linear_on_large_unsigned_bundles() {
         files.insert(rel.to_string(), sha256_hex(&std::fs::read(dir.path().join(rel)).unwrap()));
     }
     let mut m = BundleManifest {
+        anchor: None,
         format: "ua.evidence.bundle.v1".into(),
         class: CheckpointClass::Hub,
         org_id: None,
@@ -4736,6 +4741,7 @@ fn synthetic_hub_bundle(
         files.insert(rel.to_string(), sha256_hex(&std::fs::read(dir.join(rel)).unwrap()));
     }
     let mut m = BundleManifest {
+        anchor: None,
         format: "ua.evidence.bundle.v1".into(),
         class: CheckpointClass::Hub,
         org_id: None,
@@ -7589,4 +7595,477 @@ fn a_release_hidden_in_a_stub_never_leaves_unreleased_verified() {
     assert!(v.ok, "{v:?}");
     assert_eq!(v.artifacts.status, ClaimStatus::Partial, "{v:?}");
     assert!(v.artifacts.basis.contains("1 stub(s) in the bundle"), "{}", v.artifacts.basis);
+}
+
+// ---------------------------------------------------------------------------
+// S6: the git anchor (`docs/evidence-export.md`, "S6: the git anchor").
+// ---------------------------------------------------------------------------
+
+/// The fixture git anchor key: a different key from the checkpoint key.
+const GIT_ANCHOR_SEED: [u8; 32] = [0x5a; 32];
+
+mod git_anchor {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha512};
+
+    fn ssh_string(out: &mut Vec<u8>, data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(data);
+    }
+
+    fn public_blob(sk: &SigningKey) -> Vec<u8> {
+        let mut out = Vec::new();
+        ssh_string(&mut out, b"ssh-ed25519");
+        ssh_string(&mut out, &sk.verifying_key().to_bytes());
+        out
+    }
+
+    /// The OpenSSH public key line a verifier pins.
+    pub fn public_line(sk: &SigningKey) -> String {
+        format!("ssh-ed25519 {} evidence-anchor", STANDARD.encode(public_blob(sk)))
+    }
+
+    /// An armored SSHSIG over `msg`, as `ssh-keygen -Y sign -n <namespace>` writes it.
+    pub fn sshsig(sk: &SigningKey, namespace: &str, msg: &[u8]) -> String {
+        let mut data = b"SSHSIG".to_vec();
+        ssh_string(&mut data, namespace.as_bytes());
+        ssh_string(&mut data, b"");
+        ssh_string(&mut data, b"sha512");
+        ssh_string(&mut data, &Sha512::digest(msg));
+        let sig = sk.sign(&data).to_bytes();
+        let mut sig_blob = Vec::new();
+        ssh_string(&mut sig_blob, b"ssh-ed25519");
+        ssh_string(&mut sig_blob, &sig);
+        let mut blob = b"SSHSIG".to_vec();
+        blob.extend_from_slice(&1u32.to_be_bytes());
+        ssh_string(&mut blob, &public_blob(sk));
+        ssh_string(&mut blob, namespace.as_bytes());
+        ssh_string(&mut blob, b"");
+        ssh_string(&mut blob, b"sha512");
+        ssh_string(&mut blob, &sig_blob);
+        let b64 = STANDARD.encode(blob);
+        let mut out = String::from("-----BEGIN SSH SIGNATURE-----");
+        for chunk in b64.as_bytes().chunks(70) {
+            out.push('\n');
+            out.push_str(std::str::from_utf8(chunk).unwrap());
+        }
+        out.push_str("\n-----END SSH SIGNATURE-----");
+        out
+    }
+
+    /// A commit object signed the way git signs with `gpg.format = ssh`:
+    /// the signature covers the commit without its `gpgsig` header.
+    pub fn signed_commit(sk: &SigningKey, message: &str) -> Vec<u8> {
+        let payload = format!(
+            "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n\
+             author Evidence Anchor <anchor@example.invalid> 1764504000 +0000\n\
+             committer Evidence Anchor <anchor@example.invalid> 1764504000 +0000\n\n{message}"
+        );
+        let sig = sshsig(sk, "git", payload.as_bytes());
+        let (head, msg) = payload.split_once("\n\n").unwrap();
+        format!("{head}\ngpgsig {}\n\n{msg}", sig.replace('\n', "\n ")).into_bytes()
+    }
+
+    pub fn anchor_message(digest: &str) -> String {
+        format!("Evidence anchor\n\nUA-Evidence-Checkpoint: {digest}\n")
+    }
+}
+
+fn git_anchor_value(commit: &[u8], ref_name: &str) -> Value {
+    json!({
+        "class": "git_commit_ssh",
+        "commit": ua_store::evidence_bundle::git_commit_id_sha1(commit),
+        "object_format": "sha1",
+        "ref": ref_name,
+    })
+}
+
+/// Add `anchor/commit` and `manifest.anchor` to an exported bundle, then
+/// recompute the manifest digest and re-sign `manifest.sig`.
+fn attach_anchor(bundle_dir: &Path, commit: &[u8], anchor: Value, sk: &SigningKey) {
+    std::fs::create_dir_all(bundle_dir.join("anchor")).unwrap();
+    std::fs::write(bundle_dir.join("anchor/commit"), commit).unwrap();
+    let manifest_path = bundle_dir.join("manifest.json");
+    let mut manifest: BundleManifest =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.files.insert("anchor/commit".into(), sha256_hex(commit));
+    manifest.anchor = Some(anchor);
+    manifest.digest = manifest.recompute_digest().unwrap();
+    std::fs::write(&manifest_path, to_canonical_bytes(&manifest).unwrap()).unwrap();
+    sign_bundle_offline(bundle_dir, sk);
+}
+
+fn bundle_checkpoint_digest(bundle_dir: &Path) -> String {
+    let cp: BundleCheckpointFile =
+        serde_json::from_slice(&std::fs::read(bundle_dir.join("ledger/checkpoint.json")).unwrap()).unwrap();
+    cp.digest
+}
+
+/// The S6 fixtures, derived from the checked-in `good_hub`:
+/// - `anchored_hub`: a signed anchor commit that binds the checkpoint;
+/// - `anchor_bad_signature`: its message edited after signing (exit 1);
+/// - `anchor_unknown_class`: an anchor class no verifier knows (exit 2);
+/// - `git_anchor_key.pub`: the pinned git anchor key.
+fn build_anchor_fixtures(root: &Path, sk: &SigningKey) {
+    let git_sk = SigningKey::from_bytes(&GIT_ANCHOR_SEED);
+    std::fs::write(root.join("git_anchor_key.pub"), format!("{}\n", git_anchor::public_line(&git_sk)))
+        .unwrap();
+    let digest = bundle_checkpoint_digest(&root.join("good_hub"));
+
+    let anchored = root.join("anchored_hub");
+    let _ = std::fs::remove_dir_all(&anchored);
+    copy_dir_recursive(&root.join("good_hub"), &anchored);
+    let commit = git_anchor::signed_commit(&git_sk, &git_anchor::anchor_message(&digest));
+    attach_anchor(&anchored, &commit, git_anchor_value(&commit, "refs/heads/evidence"), sk);
+
+    // The message changes after signing; the commit id is recomputed so the
+    // id check passes and the signature is what refuses.
+    let bad = root.join("anchor_bad_signature");
+    let _ = std::fs::remove_dir_all(&bad);
+    copy_dir_recursive(&root.join("good_hub"), &bad);
+    let tampered = String::from_utf8(commit.clone())
+        .unwrap()
+        .replace("Evidence anchor\n", "Evidence anchor (edited)\n")
+        .into_bytes();
+    attach_anchor(&bad, &tampered, git_anchor_value(&tampered, "refs/heads/evidence"), sk);
+
+    let unknown = root.join("anchor_unknown_class");
+    let _ = std::fs::remove_dir_all(&unknown);
+    copy_dir_recursive(&root.join("good_hub"), &unknown);
+    let manifest_path = unknown.join("manifest.json");
+    let mut manifest: BundleManifest =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest.anchor = Some(json!({ "class": "rfc3161_token", "token_sha256": "0".repeat(64) }));
+    manifest.digest = manifest.recompute_digest().unwrap();
+    std::fs::write(&manifest_path, to_canonical_bytes(&manifest).unwrap()).unwrap();
+    sign_bundle_offline(&unknown, sk);
+}
+
+/// Regenerate only the S6 anchor fixtures. Run manually with
+/// `cargo test -p ua-store --test evidence_bundle regenerate_anchor_fixtures -- --ignored`.
+#[test]
+#[ignore]
+fn regenerate_anchor_fixtures() {
+    let (sk, _) = signing_key(FIXTURE_KEY_SEED);
+    build_anchor_fixtures(&fixtures_root(), &sk);
+}
+
+fn anchor_trust() -> BundleVerifyTrust {
+    let key = std::fs::read_to_string(fixtures_root().join("git_anchor_key.pub")).unwrap();
+    BundleVerifyTrust { git_anchor_keys: vec![key.trim().to_string()], ..fixture_trust() }
+}
+
+#[test]
+fn anchor_fixtures_match_expected_verdicts() {
+    let root = fixtures_root();
+
+    // anchored_hub with the pinned git key: exit 0, anchor verified, its time
+    // reported as the signer's assertion, a different key from the checkpoint's.
+    let v = verify_bundle_dir(&root.join("anchored_hub"), &anchor_trust()).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.anchor.status, ClaimStatus::Verified, "{v:?}");
+    assert!(v.anchor.basis.contains("the time the anchor signer asserted"), "{}", v.anchor.basis);
+    assert!(v.anchor.basis.contains("not independent evidence"), "{}", v.anchor.basis);
+    let d = v.anchor_detail.as_ref().unwrap();
+    assert_eq!(d.anchored_at, "2025-11-30T12:00:00+00:00");
+    assert_eq!(d.ref_name, "refs/heads/evidence");
+    assert!(d.key_pinned);
+    assert_eq!(d.same_key_as_checkpoint, Some(false));
+    assert_eq!(v.integrity.status, ClaimStatus::Verified);
+    assert_eq!(v.authorship.status, ClaimStatus::Verified);
+
+    // The same bundle with no git key pinned: exit 2, never a pass.
+    let v = verify_bundle_dir(&root.join("anchored_hub"), &fixture_trust()).unwrap();
+    assert_eq!(v.exit_code, 2, "{v:?}");
+    assert_eq!(v.reason.as_deref(), Some("anchor_key_not_pinned"));
+    assert_eq!(v.anchor.status, ClaimStatus::Unverified);
+
+    // Another git key pinned: refused.
+    let other = SigningKey::from_bytes(&[0x33; 32]);
+    let trust =
+        BundleVerifyTrust { git_anchor_keys: vec![git_anchor::public_line(&other)], ..fixture_trust() };
+    let v = verify_bundle_dir(&root.join("anchored_hub"), &trust).unwrap();
+    assert_eq!(v.exit_code, 1, "{v:?}");
+    assert_eq!(v.reason.as_deref(), Some("anchor_key_mismatch"));
+
+    // A bad signature is refused even with the right key pinned.
+    let v = verify_bundle_dir(&root.join("anchor_bad_signature"), &anchor_trust()).unwrap();
+    assert_eq!(v.exit_code, 1, "{v:?}");
+    assert_eq!(v.reason.as_deref(), Some("anchor_signature_invalid"));
+    assert_eq!(v.anchor.status, ClaimStatus::Refused);
+
+    // An unknown anchor class cannot be verified: exit 2, never a pass.
+    let v = verify_bundle_dir(&root.join("anchor_unknown_class"), &anchor_trust()).unwrap();
+    assert_eq!(v.exit_code, 2, "{v:?}");
+    assert_eq!(v.reason.as_deref(), Some("unknown_anchor_class"));
+    assert!(!v.ok);
+
+    // A bundle with no anchor verifies as its class, and says it is not anchored.
+    let v = verify_bundle_dir(&root.join("good_hub"), &anchor_trust()).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.anchor.status, ClaimStatus::NotApplicable);
+    assert!(v.anchor.basis.starts_with("no external anchor"), "{}", v.anchor.basis);
+    assert!(v.anchor_detail.is_none());
+}
+
+/// Adding `manifest.anchor` changed no unanchored bundle's digest: the field
+/// is left out of the digest body when absent.
+#[test]
+fn unanchored_fixture_digests_did_not_change() {
+    for (name, digest) in [
+        ("good_hub", "a0259e22984e86a0ea94d454af6b8a86d6e19b6503249a8e58592e98c1af06b8"),
+        ("good_org", "13dca071d7d5d7a8f7446fa23d10bfd629d58194ce611cc518bc0c947301bed9"),
+    ] {
+        let m: BundleManifest =
+            serde_json::from_slice(&std::fs::read(fixtures_root().join(name).join("manifest.json")).unwrap())
+                .unwrap();
+        assert!(m.anchor.is_none());
+        assert_eq!(m.digest, digest, "{name}");
+        assert_eq!(m.recompute_digest().unwrap(), digest, "{name}");
+    }
+}
+
+/// The manifest is `deny_unknown_fields`, so a verifier built before S6
+/// refuses an anchored bundle on parse instead of verifying it as if it were
+/// unanchored. That is the fail-closed rule: this test pins it, so nobody
+/// loosens the field rule to "accept" anchored bundles in an old shape.
+#[test]
+fn a_verifier_that_does_not_know_a_manifest_field_refuses_the_bundle() {
+    /// `BundleManifest` as it was before S6.
+    #[allow(dead_code)]
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PreAnchorManifest {
+        format: String,
+        class: CheckpointClass,
+        org_id: Option<String>,
+        artifact_content: String,
+        window: Window,
+        counts: Value,
+        files: BTreeMap<String, String>,
+        digest: String,
+    }
+    let anchored = std::fs::read(fixtures_root().join("anchored_hub/manifest.json")).unwrap();
+    let err = serde_json::from_slice::<PreAnchorManifest>(&anchored).err().expect("a pre-S6 parser refuses");
+    assert!(err.to_string().contains("unknown field `anchor`"), "{err}");
+    let plain = std::fs::read(fixtures_root().join("good_hub/manifest.json")).unwrap();
+    assert!(
+        serde_json::from_slice::<PreAnchorManifest>(&plain).is_ok(),
+        "an unanchored manifest still parses"
+    );
+
+    // Today's verifier does the same for a field it does not know.
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("b");
+    copy_dir_recursive(&fixtures_root().join("anchored_hub"), &dir);
+    let path = dir.join("manifest.json");
+    let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    m["anchor_v2"] = json!({ "class": "git_commit_ssh" });
+    std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+    let v = verify_bundle_dir(&dir, &anchor_trust()).unwrap();
+    assert_eq!(v.exit_code, 1, "{v:?}");
+    assert_eq!(v.reason.as_deref(), Some("invalid_manifest"));
+}
+
+#[test]
+fn the_anchor_file_and_field_travel_together() {
+    let (sk, _) = signing_key(FIXTURE_KEY_SEED);
+    let tmp = tempdir().unwrap();
+
+    // anchor/commit listed without manifest.anchor: not a bundle file.
+    let dir = tmp.path().join("file_only");
+    copy_dir_recursive(&fixtures_root().join("good_hub"), &dir);
+    let commit = std::fs::read(fixtures_root().join("anchored_hub/anchor/commit")).unwrap();
+    std::fs::create_dir_all(dir.join("anchor")).unwrap();
+    std::fs::write(dir.join("anchor/commit"), &commit).unwrap();
+    let mp = dir.join("manifest.json");
+    let mut m: BundleManifest = serde_json::from_slice(&std::fs::read(&mp).unwrap()).unwrap();
+    m.files.insert("anchor/commit".into(), sha256_hex(&commit));
+    m.digest = m.recompute_digest().unwrap();
+    std::fs::write(&mp, to_canonical_bytes(&m).unwrap()).unwrap();
+    sign_bundle_offline(&dir, &sk);
+    let v = verify_bundle_dir(&dir, &anchor_trust()).unwrap();
+    assert_eq!(v.exit_code, 1, "{v:?}");
+    assert_eq!(v.reason.as_deref(), Some("unexpected_bundle_file"));
+
+    // manifest.anchor without anchor/commit: refused.
+    let dir = tmp.path().join("field_only");
+    copy_dir_recursive(&fixtures_root().join("anchored_hub"), &dir);
+    let mp = dir.join("manifest.json");
+    let mut m: BundleManifest = serde_json::from_slice(&std::fs::read(&mp).unwrap()).unwrap();
+    m.files.remove("anchor/commit");
+    m.digest = m.recompute_digest().unwrap();
+    std::fs::write(&mp, to_canonical_bytes(&m).unwrap()).unwrap();
+    std::fs::remove_file(dir.join("anchor/commit")).unwrap();
+    sign_bundle_offline(&dir, &sk);
+    let v = verify_bundle_dir(&dir, &anchor_trust()).unwrap();
+    assert_eq!(v.exit_code, 1, "{v:?}");
+    assert_eq!(v.reason.as_deref(), Some("missing_required_file"));
+
+    // A commit for another checkpoint: refused as not bound.
+    let dir = tmp.path().join("other_checkpoint");
+    copy_dir_recursive(&fixtures_root().join("good_hub"), &dir);
+    let git_sk = SigningKey::from_bytes(&GIT_ANCHOR_SEED);
+    let other = git_anchor::signed_commit(&git_sk, &git_anchor::anchor_message(&"c".repeat(64)));
+    attach_anchor(&dir, &other, git_anchor_value(&other, "refs/heads/evidence"), &sk);
+    let v = verify_bundle_dir(&dir, &anchor_trust()).unwrap();
+    assert_eq!(v.exit_code, 1, "{v:?}");
+    assert_eq!(v.reason.as_deref(), Some("anchor_not_bound"));
+
+    // A recorded commit id the bytes do not hash to: refused.
+    let dir = tmp.path().join("wrong_id");
+    copy_dir_recursive(&fixtures_root().join("good_hub"), &dir);
+    let commit = git_anchor::signed_commit(
+        &git_sk,
+        &git_anchor::anchor_message(&bundle_checkpoint_digest(&fixtures_root().join("good_hub"))),
+    );
+    let mut anchor = git_anchor_value(&commit, "refs/heads/evidence");
+    anchor["commit"] = json!("1".repeat(40));
+    attach_anchor(&dir, &commit, anchor, &sk);
+    let v = verify_bundle_dir(&dir, &anchor_trust()).unwrap();
+    assert_eq!(v.exit_code, 1, "{v:?}");
+    assert_eq!(v.reason.as_deref(), Some("anchor_commit_mismatch"));
+
+    // A SHA-256 object format: cannot verify.
+    let dir = tmp.path().join("sha256");
+    copy_dir_recursive(&fixtures_root().join("good_hub"), &dir);
+    let mut anchor = git_anchor_value(&commit, "refs/heads/evidence");
+    anchor["object_format"] = json!("sha256");
+    attach_anchor(&dir, &commit, anchor, &sk);
+    let v = verify_bundle_dir(&dir, &anchor_trust()).unwrap();
+    assert_eq!(v.exit_code, 2, "{v:?}");
+    assert_eq!(v.reason.as_deref(), Some("unsupported_anchor_object_format"));
+}
+
+/// When the pinned git anchor key is the checkpoint key, the anchor verifies
+/// but the verdict says it adds nothing beyond authorship.
+#[test]
+fn an_anchor_signed_by_the_checkpoint_key_says_it_adds_nothing_beyond_authorship() {
+    let (sk, _) = signing_key(FIXTURE_KEY_SEED);
+    let tmp = tempdir().unwrap();
+    let dir = tmp.path().join("same_key");
+    copy_dir_recursive(&fixtures_root().join("good_hub"), &dir);
+    let digest = bundle_checkpoint_digest(&dir);
+    let commit = git_anchor::signed_commit(&sk, &git_anchor::anchor_message(&digest));
+    attach_anchor(&dir, &commit, git_anchor_value(&commit, "refs/heads/evidence"), &sk);
+    let trust = BundleVerifyTrust { git_anchor_keys: vec![git_anchor::public_line(&sk)], ..fixture_trust() };
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.anchor.status, ClaimStatus::Verified);
+    assert_eq!(v.anchor_detail.as_ref().unwrap().same_key_as_checkpoint, Some(true));
+    assert!(v.anchor.basis.contains("adds nothing beyond authorship"), "{}", v.anchor.basis);
+    assert!(v.warnings.iter().any(|w| w.contains("use a distinct anchor key")), "{:?}", v.warnings);
+}
+
+/// `export_bundle_anchored` writes the anchor only after it passes every
+/// key-independent check, and refuses one that does not bind the checkpoint.
+#[test]
+fn an_anchored_export_records_the_commit_and_its_ref_and_verifies() {
+    let (sk, _) = signing_key(FIXTURE_KEY_SEED);
+    let git_sk = SigningKey::from_bytes(&GIT_ANCHOR_SEED);
+    let (_tmp, db) = open_test_db();
+    let (hub_cp, _) = populate_sample_db(&db, &sk, FIXTURE_KEY_ID);
+    let digest = db.read(|c| Ok(ua_store::evidence::checkpoint_get(c, &hub_cp)?.unwrap().digest())).unwrap();
+    let out = tempdir().unwrap();
+
+    // A commit naming another checkpoint is refused before anything is written.
+    let wrong = git_anchor::signed_commit(&git_sk, &git_anchor::anchor_message(&"d".repeat(64)));
+    let anchor = ExportAnchor { commit: wrong, ref_name: "refs/heads/evidence".into() };
+    let dir = out.path().join("refused");
+    let err = db.read(|c| export_bundle_anchored(c, &dir, &export_opts(&hub_cp), Some(&anchor))).unwrap_err();
+    assert!(err.to_string().contains("anchor_not_bound"), "{err}");
+    assert!(!dir.exists(), "nothing is written for a refused anchor");
+
+    // An unsigned commit is refused too.
+    let unsigned = format!(
+        "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor A <a@example.invalid> 1764504000 +0000\n\
+         committer A <a@example.invalid> 1764504000 +0000\n\n{}",
+        git_anchor::anchor_message(&digest)
+    );
+    let anchor = ExportAnchor { commit: unsigned.into_bytes(), ref_name: "refs/heads/evidence".into() };
+    let err = db
+        .read(|c| {
+            export_bundle_anchored(c, &out.path().join("unsigned"), &export_opts(&hub_cp), Some(&anchor))
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("anchor_unsigned"), "{err}");
+
+    // The bound, signed commit is recorded with its ref and verifies.
+    let commit = git_anchor::signed_commit(&git_sk, &git_anchor::anchor_message(&digest));
+    let anchor = ExportAnchor { commit: commit.clone(), ref_name: "refs/heads/evidence".into() };
+    let dir = out.path().join("anchored");
+    let result = db.read(|c| export_bundle_anchored(c, &dir, &export_opts(&hub_cp), Some(&anchor))).unwrap();
+    let recorded = result.manifest.anchor.clone().unwrap();
+    assert_eq!(recorded, git_anchor_value(&commit, "refs/heads/evidence"));
+    assert_eq!(std::fs::read(dir.join("anchor/commit")).unwrap(), commit);
+    sign_bundle_offline(&dir, &sk);
+    let trust =
+        BundleVerifyTrust { git_anchor_keys: vec![git_anchor::public_line(&git_sk)], ..fixture_trust() };
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.anchor.status, ClaimStatus::Verified);
+
+    // The same checkpoint exported without an anchor is byte-identical to
+    // what it was before S6 in every file but the anchor and the manifest.
+    let plain = out.path().join("plain");
+    let r = db.read(|c| export_bundle(c, &plain, &export_opts(&hub_cp))).unwrap();
+    assert!(r.manifest.anchor.is_none());
+    let mut anchored_files = result.manifest.files.clone();
+    assert!(anchored_files.remove("anchor/commit").is_some());
+    assert_eq!(anchored_files, r.manifest.files);
+}
+
+/// S2 (review of #203): an unknown anchor class or format injected into a
+/// tampered bundle stays a refusal (exit 1). "Cannot verify" (exit 2) is
+/// given only for a manifest whose digest holds and, with the checkpoint key
+/// pinned, whose manifest.sig verifies.
+#[test]
+fn an_injected_unknown_field_does_not_turn_a_tamper_into_cannot_verify() {
+    let tmp = tempdir().unwrap();
+    let tampered = |name: &str, field: &str, value: Value, recompute: bool| -> PathBuf {
+        let dir = tmp.path().join(name);
+        copy_dir_recursive(&fixtures_root().join("good_hub"), &dir);
+        let ev = dir.join("ledger/events.jsonl");
+        let mut bytes = std::fs::read(&ev).unwrap();
+        bytes[10] ^= 0x01;
+        std::fs::write(&ev, bytes).unwrap();
+        let mp = dir.join("manifest.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&mp).unwrap()).unwrap();
+        m[field] = value;
+        if recompute {
+            // The attacker recomputes the digest but cannot re-sign.
+            let parsed: BundleManifest = serde_json::from_value(m.clone()).unwrap();
+            m["digest"] = json!(parsed.recompute_digest().unwrap());
+        }
+        std::fs::write(&mp, to_canonical_bytes(&m).unwrap()).unwrap();
+        dir
+    };
+    let trust = anchor_trust();
+    for (field, value) in [
+        ("anchor", json!({ "class": "zzz" })),
+        ("format", json!("ua.evidence.bundle.v9")),
+        ("artifact_content", json!("with_bytes")),
+    ] {
+        let dir = tampered(&format!("{field}-stale"), field, value.clone(), false);
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        assert_eq!(v.exit_code, 1, "{field}: {v:?}");
+        assert_eq!(v.reason.as_deref(), Some("manifest_digest_mismatch"), "{field}");
+
+        let dir = tampered(&format!("{field}-recomputed"), field, value, true);
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        assert_eq!(v.exit_code, 1, "{field}: {v:?}");
+        assert_eq!(v.reason.as_deref(), Some("invalid_manifest_signature"), "{field}");
+    }
+
+    // The signed unknown-class fixture is still "cannot verify".
+    let v = verify_bundle_dir(&fixtures_root().join("anchor_unknown_class"), &trust).unwrap();
+    assert_eq!((v.exit_code, v.reason.as_deref()), (2, Some("unknown_anchor_class")));
+
+    // Without the checkpoint key pinned there is no signature to check: the
+    // digest still has to hold, and an unsigned bundle is exit 2 regardless.
+    let dir = tampered("anchor-unpinned", "anchor", json!({ "class": "zzz" }), true);
+    let v = verify_bundle_dir(&dir, &BundleVerifyTrust::default()).unwrap();
+    assert_eq!((v.exit_code, v.reason.as_deref()), (2, Some("unknown_anchor_class")));
 }
