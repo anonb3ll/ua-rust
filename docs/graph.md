@@ -1075,6 +1075,20 @@ retrofitted.
   differently-shaped query could also satisfy. A later "optimisation" that
   trusts the mirror then fails CI rather than review.
 
+**`memory.v1` is a dependency of a graph database.** The join is
+unconditional: a database without the memory schema cannot read nodes at all —
+the read fails naming the missing table rather than returning `memory_note`
+rows unfiltered. Skipping the predicate when the table is absent was
+considered and refused, because it reopens the disclosure the join exists to
+close. The store tests build the real memory parts for their fixtures and pin
+that refusal.
+
+**One choke point.** `push_visibility_sql` in `crates/ua-store/src/graph.rs`
+builds this predicate for every node read, so a new node query inherits it
+without repeating it. A source-scan test fails if a `FROM graph_nodes` reader
+skips it; the only exempt sites are the `find_node_by_*_internal_sql` writer
+lookups, which must see a row regardless of the caller's visibility.
+
 **What the join enforces until `#2799` lands.** `memory` today carries
 `org_id` (`organization.v1.memory`; `memory.v2.org_scope` only recreates the
 version-capture trigger) and the lifecycle columns, and none of the
