@@ -229,12 +229,20 @@ fn the_oauth_codes_family_id_index_is_a_registered_part_and_the_lookup_uses_it()
 
 /// The part is additive: a store built before it gains the index when the
 /// current build opens it, which is the upgrade path a released store takes.
+///
+/// The older store is a registration-order prefix that stops at this part
+/// (`take_while`), not a filter that keeps the identity parts: the I5 parts
+/// refuse a table whose `org_id` is not immutable, so a store assembled by
+/// removing one family part must drop them too (`schema_part_names.rs`
+/// enforces that). A prefix never reaches them.
 #[test]
 fn a_store_built_before_the_index_gains_it_on_open() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ua.db");
-    let older: Vec<ua_store::Part> =
-        ua_tools::schema_parts().into_iter().filter(|p| p.name != "oauth.v2.codes_family_index").collect();
+    let older: Vec<ua_store::Part> = ua_tools::schema_parts()
+        .into_iter()
+        .take_while(|p| p.name != "oauth.v2.codes_family_index")
+        .collect();
     drop(ua_store::Db::open(&path, &older).unwrap());
     let before: i64 = {
         let c = rusqlite::Connection::open(&path).unwrap();
