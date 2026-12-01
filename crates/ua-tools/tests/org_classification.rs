@@ -10,7 +10,9 @@
 //!   [`TENANT_MISSING_ORG_ID`]; and, when a replace could move one of its rows
 //!   to another organization (a rowid table, or a `WITHOUT ROWID` table with a
 //!   UNIQUE index that does not name `org_id`), it lacks the
-//!   `<table>_org_no_move` guard;
+//!   `<table>_org_no_move` or `<table>_org_no_move_update` guard, or either
+//!   guard's SQL leaves out an identity the live schema has (see
+//!   [`identity_terms`]);
 //! - a table in [`TENANT_MISSING_ORG_ID`] is not a tenant table, or already
 //!   has what the tenant check requires (remove it from the list);
 //! - `event_log` (a global table with a tenant column) lacks a `NOT NULL`
@@ -453,6 +455,186 @@ fn guard_required(conn: &Connection, table: &str) -> bool {
     })
 }
 
+/// The two no-move guards a movable table carries: `INSERT OR REPLACE`
+/// (`BEFORE INSERT`) and `UPDATE OR REPLACE` (`BEFORE UPDATE`).
+const NO_MOVE_GUARDS: [&str; 2] = ["org_no_move", "org_no_move_update"];
+
+/// Lowercase, with every run of whitespace one space: the form both sides of
+/// the coverage check are compared in, so a newline in an index's `WHERE`
+/// matches the same text inside a trigger.
+fn normalized(sql: &str) -> String {
+    sql.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// The elements between the outermost parentheses of a `CREATE INDEX`, split on
+/// top-level commas, and the `WHERE` predicate after them, if any. The test's
+/// own reading, not the generator's.
+fn index_parts(sql: &str) -> (Vec<String>, Option<String>) {
+    let open = sql.find('(').expect("an index statement has an element list");
+    let (mut depth, mut quoted, mut current, mut elements) = (0i32, false, String::new(), Vec::new());
+    let mut close = None;
+    for (i, c) in sql[open..].char_indices() {
+        match c {
+            '\'' => quoted = !quoted,
+            '(' if !quoted => depth += 1,
+            ')' if !quoted => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(open + i);
+                    break;
+                }
+            }
+            ',' if !quoted && depth == 1 => {
+                elements.push(std::mem::take(&mut current));
+                continue;
+            }
+            _ => {}
+        }
+        if i > 0 {
+            current.push(c);
+        }
+    }
+    elements.push(current);
+    let rest = sql[close.expect("balanced") + 1..].trim();
+    let predicate =
+        (rest.len() > 5 && rest[..5].eq_ignore_ascii_case("where")).then(|| rest[5..].trim().to_string());
+    (elements.into_iter().map(|e| e.trim().to_string()).collect(), predicate)
+}
+
+/// The identities a no-move guard on `table` must cover, read from the live
+/// schema each time this runs: one entry per identity, each a list of text
+/// fragments the guard's SQL must contain (compared [`normalized`]).
+///
+/// - the primary key, unless it names `org_id`: `(c) = (NEW.c)` for its
+///   columns, joined as the guard joins them;
+/// - the implicit rowid of a rowid table whose key is not the rowid alias:
+///   `rowid = NEW.rowid`;
+/// - every UNIQUE index whose columns do not include `org_id`: the comparison
+///   of its columns (a column element in full, `(c) = (NEW.c)`; an expression
+///   element by its left side, `(<expr>) = (`), and a partial index's `WHERE`.
+///
+/// The guards' identity terms are computed once, when each trigger is created,
+/// so a part that later adds a UNIQUE index to a guarded table leaves the index
+/// out of both guards. Reading the expected identities from the live schema
+/// here, rather than trusting that the trigger exists, is what catches that.
+fn identity_terms(conn: &Connection, table: &str) -> Vec<(String, Vec<String>)> {
+    let mut out = Vec::new();
+    let mut stmt = conn.prepare("SELECT name, type, pk FROM pragma_table_info(?1) ORDER BY cid").unwrap();
+    let columns: Vec<(String, String, i64)> = stmt
+        .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let key: Vec<&(String, String, i64)> = columns.iter().filter(|c| c.2 > 0).collect();
+    if !key.is_empty() && !key.iter().any(|c| c.0 == "org_id") {
+        let term = key.iter().map(|c| format!("({}) = (new.{})", c.0, c.0)).collect::<Vec<_>>().join(" and ");
+        out.push(("primary key".to_string(), vec![term]));
+    }
+    let without_rowid: i64 = conn
+        .query_row("SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = ?1", [table], |r| {
+            r.get(0)
+        })
+        .unwrap_or(0);
+    let rowid_alias = key.len() == 1 && key[0].1.eq_ignore_ascii_case("integer");
+    if without_rowid == 0 && !rowid_alias {
+        out.push(("rowid".to_string(), vec!["rowid = new.rowid".to_string()]));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT name FROM pragma_index_list(?1) WHERE \"unique\" = 1 AND origin <> 'pk' ORDER BY name",
+        )
+        .unwrap();
+    let indexes: Vec<String> =
+        stmt.query_map([table], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    for index in indexes {
+        let mut info = conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno").unwrap();
+        let cols: Vec<Option<String>> =
+            info.query_map([&index], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+        if cols.iter().flatten().any(|c| c == "org_id") {
+            continue;
+        }
+        let sql: Option<String> = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1", [&index], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut fragments = Vec::new();
+        match sql {
+            // A UNIQUE constraint's auto-index: plain columns.
+            None => fragments.push(
+                cols.iter().flatten().map(|c| format!("({c}) = (new.{c})")).collect::<Vec<_>>().join(" and "),
+            ),
+            Some(sql) => {
+                let (elements, predicate) = index_parts(&sql);
+                let mut plain = Vec::new();
+                for element in elements {
+                    // A sort order is not part of the compared value.
+                    let mut words: Vec<&str> = element.split_whitespace().collect();
+                    if words.len() > 1
+                        && ["asc", "desc"].contains(&words[words.len() - 1].to_lowercase().as_str())
+                    {
+                        words.pop();
+                    }
+                    // A column, alone or with a `COLLATE`, is compared in
+                    // full; an expression by its stored side.
+                    let is_column = columns.iter().any(|c| c.0 == words[0])
+                        && (words.len() == 1 || words[1].eq_ignore_ascii_case("collate"));
+                    let element = words.join(" ");
+                    if is_column {
+                        let rest = &element[words[0].len()..];
+                        plain.push(format!("({element}) = (new.{}{rest})", words[0]));
+                    } else {
+                        fragments.push(format!("({element}) = ("));
+                    }
+                }
+                if !plain.is_empty() {
+                    fragments.push(plain.join(" and "));
+                }
+                if let Some(p) = predicate {
+                    fragments.push(p);
+                }
+            }
+        }
+        out.push((format!("unique index {index}"), fragments));
+    }
+    out.into_iter().map(|(what, f)| (what, f.iter().map(|x| normalized(x)).collect())).collect()
+}
+
+/// What is wrong with `table`'s two no-move guards: a guard that is missing,
+/// or one whose SQL does not cover an identity the live schema has.
+fn guard_gaps(conn: &Connection, table: &str) -> Vec<String> {
+    if !guard_required(conn, table) {
+        return Vec::new();
+    }
+    let terms = identity_terms(conn, table);
+    let mut gaps = Vec::new();
+    for suffix in NO_MOVE_GUARDS {
+        let guard = format!("{table}_{suffix}");
+        let Some(sql) = trigger_sql(conn, table, &guard) else {
+            gaps.push(format!("no {guard} trigger"));
+            continue;
+        };
+        let sql = normalized(&sql);
+        for (what, fragments) in &terms {
+            if let Some(missing) = fragments.iter().find(|f| !sql.contains(f.as_str())) {
+                gaps.push(format!("{guard} does not cover its {what} (no `{missing}`)"));
+            }
+        }
+    }
+    gaps
+}
+
+/// `name`'s SQL when it is a trigger on `table`.
+fn trigger_sql(conn: &Connection, table: &str, name: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?1 AND tbl_name = ?2",
+        [name, table],
+        |r| r.get(0),
+    )
+    .optional()
+    .unwrap()
+}
+
 /// What the tenant check finds wrong with `table`; empty when it passes.
 fn tenant_gaps(conn: &Connection, table: &str) -> Vec<String> {
     let mut gaps = Vec::new();
@@ -467,11 +649,9 @@ fn tenant_gaps(conn: &Connection, table: &str) -> Vec<String> {
             gaps.push(format!("no {name} trigger"));
         }
     }
-    // The organization must not be movable by `INSERT OR REPLACE` either.
-    let no_move = format!("{table}_org_no_move");
-    if guard_required(conn, table) && !has_trigger(conn, table, &no_move) {
-        gaps.push(format!("no {no_move} trigger"));
-    }
+    // The organization must not be movable by `INSERT OR REPLACE` or
+    // `UPDATE OR REPLACE` either, through any identity the table has now.
+    gaps.extend(guard_gaps(conn, table));
     gaps
 }
 
@@ -579,9 +759,8 @@ fn problems(conn: &Connection, l: &Lists<'_>) -> Vec<String> {
                         out.push(format!("{name}: grant table with no {trigger} trigger"));
                     }
                 }
-                let no_move = format!("{name}_org_no_move");
-                if guard_required(conn, name) && !has_trigger(conn, name, &no_move) {
-                    out.push(format!("{name}: grant table with no {no_move} trigger"));
+                for gap in guard_gaps(conn, name) {
+                    out.push(format!("{name}: grant table with {gap}"));
                 }
             }
             (true, false) => {}
@@ -1105,4 +1284,107 @@ fn every_reference_id_keeps_its_agreement_check() {
     ] {
         assert!(gaps.iter().any(|g| g == want), "{want}: {gaps:?}");
     }
+}
+
+/// Hub #2872: a guard's identity terms are fixed when the trigger is created.
+/// A part that runs after the guard parts and adds a UNIQUE index to a guarded
+/// table (here a hub-wide unique `offices.slug`, which a replace could then
+/// collide on across organizations) leaves that index out of both guards. The
+/// trigger still exists, so only the coverage check, which reads the identities
+/// from the live schema, fails.
+#[test]
+fn a_unique_index_added_after_the_guards_fails_the_coverage_check() {
+    const LATER: ua_store::SchemaPart = ua_store::SchemaPart {
+        name: "synthetic.v1.offices_slug",
+        sql: "CREATE UNIQUE INDEX offices_slug_global ON offices (slug);",
+    };
+    let mut parts = ua_tools::schema_parts();
+    parts.extend(ua_tools::optional_schema_parts());
+    parts.push(LATER.into());
+    let mut conn = Connection::open_in_memory().unwrap();
+    ua_store::schema::apply(&mut conn, &parts).unwrap();
+    let found = problems(&conn, &lists());
+    assert_eq!(
+        found,
+        [
+            "offices: tenant table with offices_org_no_move does not cover its unique index offices_slug_global \
+             (no `(slug) = (new.slug)`)",
+            "offices: tenant table with offices_org_no_move_update does not cover its unique index \
+             offices_slug_global (no `(slug) = (new.slug)`)",
+        ]
+    );
+    // The remedy: a refresh part after the one that added the index.
+    let refresh = ua_store::org::no_move_refresh_part("synthetic.v1.no_move_refresh");
+    ua_store::schema::apply(&mut conn, &[refresh]).unwrap();
+    assert_eq!(problems(&conn, &lists()), Vec::<String>::new());
+}
+
+/// A missing update guard is a gap of its own, like a missing insert guard.
+#[test]
+fn a_tenant_table_without_its_update_guard_fails() {
+    let conn = schema();
+    conn.execute_batch("DROP TRIGGER tasks_org_no_move_update;").unwrap();
+    assert_eq!(problems(&conn, &lists()), ["tasks: tenant table with no tasks_org_no_move_update trigger"]);
+}
+
+/// A part that rebuilds a guarded table (drop and create) after the guard parts
+/// drops every trigger on it. On a fresh schema this test sees the missing
+/// guards; on an existing database nothing re-creates them, because the guard
+/// parts are recorded and never run again: only re-running guard creation does.
+/// No part in `schema_parts` runs after the guard parts today; this pins what
+/// one that rebuilt a table would need.
+#[test]
+fn a_table_rebuilt_after_the_guard_parts_loses_its_guards_until_guard_creation_runs_again() {
+    let conn = schema();
+    let saved = |kind: &str| -> Vec<String> {
+        conn.prepare(
+            "SELECT sql FROM sqlite_master WHERE type = ?1 AND tbl_name = 'offices' AND sql IS NOT NULL",
+        )
+        .unwrap()
+        .query_map([kind], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    };
+    let create: String = conn
+        .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'offices'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let (indexes, triggers) = (saved("index"), saved("trigger"));
+    conn.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE offices;").unwrap();
+    conn.execute_batch(&create).unwrap();
+    for sql in indexes.iter().chain(triggers.iter().filter(|t| !t.contains("_org_no_move"))) {
+        conn.execute_batch(sql).unwrap();
+    }
+    assert_eq!(
+        problems(&conn, &lists()),
+        [
+            "offices: tenant table with no offices_org_no_move trigger",
+            "offices: tenant table with no offices_org_no_move_update trigger",
+        ]
+    );
+    for part in [ua_store::org::NO_MOVE_PART, ua_store::org::NO_MOVE_UPDATE_PART] {
+        (part.run)(&conn, part.args).unwrap();
+    }
+    assert_eq!(problems(&conn, &lists()), Vec::<String>::new());
+}
+
+/// The coverage check reads every identity shape the guarded tables have: a
+/// primary key, a rowid, a plain, `COLLATE`, partial and expression UNIQUE
+/// index. Each check here must find its fragment in both guards; a shape the
+/// reader got wrong would fail `every_table_is_classified` instead.
+#[test]
+fn the_coverage_check_reads_every_identity_shape_in_the_schema() {
+    let conn = schema();
+    let has = |table: &str, what: &str| identity_terms(&conn, table).iter().any(|(w, _)| w == what);
+    assert!(has("tasks", "primary key"));
+    assert!(has("offices", "rowid"));
+    assert!(has("message_index", "unique index sqlite_autoindex_message_index_2"));
+    assert!(has("task_holds", "unique index idx_task_holds_active_root"));
+    assert!(has("graph_edges", "unique index idx_graph_edges_depends_on_dep_id"));
+    let terms = identity_terms(&conn, "deliverable_releases");
+    let collate =
+        terms.iter().find(|(w, _)| w == "unique index idx_deliverable_releases_active_destination").unwrap();
+    assert!(collate.1.iter().any(|f| f.contains("collate nocase")), "{collate:?}");
 }
