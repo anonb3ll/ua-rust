@@ -322,6 +322,13 @@ pub fn schema_parts() -> Vec<Part> {
     // edited. `tenant_sql` installs the guard on tables converted from now on,
     // and a part that writes `_org_immutable` by hand must write the guard too.
     parts.push(ua_store::org::NO_MOVE_PART.into());
+    // The `UPDATE OR REPLACE` guard on every tenant table: an update that takes
+    // another organization's key (primary key, rowid or a UNIQUE index value)
+    // deletes that row by conflict resolution, which neither `_org_immutable`
+    // nor the insert guard sees. A new part because `tenant_no_move` is
+    // released; it finds the tenant tables the same way and runs last.
+    // `tenant_sql` installs this guard on tables converted from now on too.
+    parts.push(ua_store::org::NO_MOVE_UPDATE_PART.into());
     parts
 }
 

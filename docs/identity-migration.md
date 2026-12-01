@@ -1040,17 +1040,15 @@ names in its row's organization, returns nothing):
 | the same without a pair | refused by the tenant guard (`_org_no_move`); the default row survives |
 | `INSERT OR REPLACE` / `REPLACE` of another organization's row keeping an id (default's, nobody's, a sibling's) | refused; the row survives |
 | rowid change | accepted; the row keeps its organization and pair |
-| `UPDATE OR REPLACE` of rowid onto another organization's row | **accepted, and that row is deleted**: the UPDATE form of the hole, hub #2871 |
+| `UPDATE` / `UPDATE OR REPLACE` of rowid onto another organization's row | refused by the tenant update guard (`_org_no_move_update`, hub #2871); both rows survive |
 | relabel with the id set | refused unless the id moves with it or is cleared |
 | half-set pair, another organization's id, an id nobody holds, `user` | refused, one message naming none of them |
 | `('node', id)` or `('user', id)` on a label an agent and a node share, on every pair (an `org_admin` grant, a seat, a service identity, `added_by`), by `UPDATE`, `INSERT OR REPLACE` and `REPLACE` | refused; the agent's own pair is accepted |
 
-The one accepted deletion left keeps the invariant (no set pair disagrees),
-but it deletes a tenant row across organizations by `UPDATE OR REPLACE`,
-which no tenant table refuses yet; hub #2871 tracks the UPDATE guard.
-`org_registry_tenant.rs` asserts it as observed, so #2871's guard flips that
-assertion visibly. A test that drops
-`org_seats_principal_id_org_parent` shows the invariant query catching the
+No accepted write deletes a tenant row across organizations any more:
+`org_registry_tenant.rs` pinned the `UPDATE OR REPLACE` deletion as observed
+until hub #2871's update guard flipped that assertion to a refusal. A test
+that drops `org_seats_principal_id_org_parent` shows the invariant query catching the
 REPLACE that check refuses, and one that drops
 `org_service_identities_principal_id_org_parent_update` shows it catching a
 node pair.

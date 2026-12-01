@@ -363,7 +363,8 @@ fn the_table_is_tenant_scoped() {
         [
             "inbound_deliveries_org_exists",
             "inbound_deliveries_org_immutable",
-            "inbound_deliveries_org_no_move"
+            "inbound_deliveries_org_no_move",
+            "inbound_deliveries_org_no_move_update"
         ]
     );
     let notnull: i64 = db

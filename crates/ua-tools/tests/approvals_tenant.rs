@@ -271,7 +271,12 @@ async fn a_legacy_database_upgrades_into_the_default_organization() {
                 assert_eq!(notnull, 1);
                 assert_eq!(
                     names(c, "trigger"),
-                    ["approvals_org_exists", "approvals_org_immutable", "approvals_org_no_move"]
+                    [
+                        "approvals_org_exists",
+                        "approvals_org_immutable",
+                        "approvals_org_no_move",
+                        "approvals_org_no_move_update"
+                    ]
                 );
                 assert_eq!(
                     names(c, "index"),
