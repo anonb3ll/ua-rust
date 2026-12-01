@@ -4,8 +4,9 @@ Status: S2 (checkpoint signing and key store), S3 (`ua evidence export`,
 `hash_v = 2`, and offline `sign --bundle`), S4 (standalone offline
 `ua evidence verify --bundle` and checked-in fixtures) and S6 (the signed git
 anchor, see S6 below) are implemented. S5 (persisted receipts at decision
-time) and the `/api/evidence/*` HTTP endpoint remain later slices (HTTP routes
-still return `501`). Scope: track G2 (#2716).
+time) is specified in "The approval receipt" and "S5 as implemented" below;
+its code lands with #2852. The `/api/evidence/*` HTTP endpoint remains a later
+slice (HTTP routes still return `501`). Scope: track G2 (#2716).
 
 ## What this decides
 
@@ -451,15 +452,95 @@ Binding rules the verifier enforces:
   leave a claim hub-asserted, never verified.
 - A one-time approval names the revisions it covers. A release at a different
   revision is refused even if the approval is still live.
-- `resolver` must be a human (the hub's word: the ledger records no kind), and an approved receipt whose resolver
-  is its requester is refused whatever the policy says: that is the hub's own
-  invariant (`approval_resolve` refuses self-approval). A policy rule that
-  names the tool is reported as an extra, never required.
+- `resolver` must be a human. The ledger records no kind, so the receipt
+  carries the kind the hub recorded beside the label at decision time (slice
+  I7a) and reports it hub-asserted; an approval decided before that slice
+  carries none. An approved receipt whose resolver is its requester is
+  refused whatever the policy says: that is the hub's own invariant
+  (`approval_resolve` refuses self-approval). A policy rule that names the
+  tool is reported as an extra, never required.
 - In a `hub` bundle another organization's requester and resolver labels are
   the fixed placeholder `[redacted-label]` (the ledger records `null` for
   them) with `resolver_is_requester` carrying the separation-of-duties fact,
   and that organization's free-text `reason` is omitted. Those resolvers are
   reported as hub-asserted.
+
+## S5 as implemented: the persisted decision record
+
+S5 freezes the facts a receipt needs at the moment the decision is taken,
+instead of re-reading them at export. The receipt file itself is still
+assembled at export, because one of its fields cannot exist yet.
+
+**What is written, and when.** In the same transaction that changes the
+approval's status and appends its `agent.approval.resolved` event, the hub
+writes one immutable record: `approval_id`, `org_id`, `tool`,
+`action_digest`, `request_digest`, the `policy_revision` and `policy_digest`
+in force at that moment, the requester's label and verified `(kind, id)`
+pair, the resolver's label, verified pair and transport, `decision`,
+`decided_at`, `expires_at`, `run_id`, `attempt`, and the position of the
+resolved event in the ledger (`{seq, hash}` on the hub chain,
+`{org_seq, hash}` on an organization's). Its key is the resolved event's
+ULID and it is indexed by `(org_id, approval_id)`; one decision, one record.
+
+**What is not written: `covers`.** The artifact revisions an approval
+releases are known only when the release happens, which is after the
+decision, so `covers` is derived at export from the hash-verified
+`agent.deliverable.released` events, as it is today. The receipt body — and
+therefore `receipt_id` — is assembled at export from the frozen record plus
+the derived `covers`. That is the one place a literal reading of "persisted
+at decision time" cannot hold, and it costs nothing the property needs: a
+re-export of the same checkpoint is byte-identical, because every input is
+either frozen or hash-verified.
+
+**Why the record exists.** Today every receipt field is re-derived from the
+`approvals` row, and that row is not immutable: a later resolution rewrites
+`status`, `resolved_by`, `resolved_at` and `resolved_transport`, a relay
+strips `payload`, and a dispatch links `run_id` after the resolution. A
+derivation from those columns cannot promise that an export after a second
+resolution matches the export before it. Freezing the facts makes the
+promise structural rather than a property of which columns happen to be
+stable.
+
+**Approvals decided before the part.** Their record does not exist and is
+not invented: the exporter reports that approval as having no receipt (the
+`approvals` claim reports it as absent and names the approval), instead of
+deriving one from columns a later resolution may have rewritten.
+
+**The verified pair.** From slice I7a a credential's verified `(kind, id)`
+reaches the writer and never a request argument, and the record's pairs are
+checked against their labels on insert by the same reference check the other
+writer-passed pairs use. They are never filled from a label and never follow
+a rename: a receipt records who acted, under the name held then. An outside
+verifier cannot re-derive a kind from the ledger, so the pair is reported as
+hub-asserted, like the rest of the record; a record whose fields disagree
+with the resolved event is still a refusal, not a warning.
+
+**Separation of duties by id.** Check 7 compares the requester's and the
+resolver's pairs by id when both are recorded: equal ids are a refusal even
+if the labels differ, which a rename cannot defeat. When either pair is
+`NULL` — a pre-part decision, or a credential that named no principal — the
+claim is `not-recorded`, never `pass`. Where a `hub` bundle redacts labels to
+the placeholder, the pair comparison carries the fact and the labels do not.
+
+**Schema, and why the parts come where they do.** Three additive parts, all
+registered before the trailing no-move guard sweep
+(`organization.v1.tenant_no_move`, `organization.v1.tenant_no_move_update`),
+so the new table is a tenant table the sweep covers like every other:
+
+| Part | What it does |
+| --- | --- |
+| `approvals.v4.receipts` | The append-only table. `BEFORE UPDATE` and `BEFORE DELETE` triggers refuse both: a later decision is a new record, never an edit. |
+| `organization.v1.tools.approval_receipts` | The organization column, its triggers and the two no-move guards `tenant_sql` installs, which is what makes the table one the sweep knows. |
+| `identity.v1.tools.approval_receipts` | The requester's and resolver's writer-passed `(kind, id)` pairs: checked against the label on insert, never filled, never followed. |
+
+No backfill part covers these pairs: both are writer-passed by rule, so a row
+written by a credential that names no principal keeps a `NULL` pair and reads
+as not-recorded. The table starts empty, so there is nothing to backfill.
+
+**Retention.** A record is never edited and is not deleted with its approval.
+An export carries the records of the decisions inside its window; a record
+whose approval falls outside the window is not exported, and the approvals
+claim says so rather than implying a decision without one.
 
 ## What `ua evidence verify` checks
 
