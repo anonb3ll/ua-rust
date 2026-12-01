@@ -78,6 +78,28 @@ fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
         .map(|o| o.unwrap_or(false))
 }
 
+fn trigger_exists(conn: &Connection, trigger: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1", [trigger], |_| {
+        Ok(true)
+    })
+    .optional()
+    .map(|o| o.unwrap_or(false))
+}
+
+/// Whether a write failed on a table's `_org_no_move` guard: the statement's
+/// unique key is held by another organization's row, so the guard aborted it
+/// instead of letting the statement move that row. The guard runs BEFORE
+/// INSERT, so it fires ahead of an upsert's conflict branch; a caller that
+/// designed an answer for the org-scoped no-op translates the abort into that
+/// answer rather than surfacing the trigger's text. The guard stays the
+/// backstop; the translation only chooses the wording. It reads the trigger's
+/// message because a trigger cannot tell `INSERT OR REPLACE` from
+/// `ON CONFLICT DO UPDATE`, and the message is the only thing the abort
+/// carries.
+pub fn is_org_no_move(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("org_id cannot change"))
+}
+
 /// Organization counts read directly from `orgs` (active and suspended alike).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OrgCounts {
@@ -197,13 +219,7 @@ fn tenant_no_move(conn: &Connection, _: &'static [&'static str]) -> anyhow::Resu
             continue;
         }
         let guard = format!("{table}_org_no_move");
-        let exists: bool = conn
-            .query_row("SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND name = ?1", [&guard], |_| {
-                Ok(true)
-            })
-            .optional()?
-            .unwrap_or(false);
-        if exists {
+        if trigger_exists(conn, &guard)? {
             continue;
         }
         let Some(sql) = tenant_no_move_sql(conn, table)? else { continue };
@@ -248,7 +264,15 @@ pub(crate) fn tenant_sql(conn: &Connection, table: &str) -> anyhow::Result<Vec<S
          WHEN OLD.org_id IS NOT NULL AND NEW.org_id IS NOT OLD.org_id \
          BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;"
     ));
-    if let Some(guard) = tenant_no_move_sql(conn, table)? {
+    // The guard is created only when the table does not carry it yet: a part
+    // re-run after a crash (the tenant columns and triggers committed, the
+    // schema part did not) drops the two triggers above and reinstalls them,
+    // but it does not drop the guard, so creating it unconditionally would
+    // fail with "trigger ... already exists".
+    let guard = format!("{table}_org_no_move");
+    if !trigger_exists(conn, &guard)?
+        && let Some(guard) = tenant_no_move_sql(conn, table)?
+    {
         out.push(guard);
     }
     Ok(out)

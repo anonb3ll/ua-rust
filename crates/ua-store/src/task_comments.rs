@@ -235,28 +235,24 @@ impl TaskCommentsRead for WriteTx<'_> {
 
 impl TaskCommentsWrite for WriteTx<'_> {
     fn bump_task_comment_thread(&mut self, org_id: &str, task_id: i64, updated_at: &str) -> UaResult<i64> {
-        // A thread row of another organization holding the task id would make
-        // the upsert's conflict branch a no-op; the `_org_no_move` guard refuses
-        // the insert before that happens, so report the unknown task without
-        // writing, the same NotFound the read path gives.
-        let elsewhere = self
-            .query_row(
-                "SELECT 1 FROM task_comment_threads WHERE task_id = ?1 AND org_id != ?2 LIMIT 1",
-                params![task_id, org_id],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some();
-        if elsewhere {
-            return Err(UaError::not_found(format!("unknown task: {task_id}")));
-        }
-        self.execute(
+        // The `task_comment_threads_org_no_move` guard aborts the upsert's
+        // insert when another organization holds the task id, before the
+        // conflict branch can no-op. The abort means the same as the zero-row
+        // case below, so it answers the same way: the unknown task the read
+        // path reports, without writing.
+        match self.execute(
             "INSERT INTO task_comment_threads (org_id, task_id, revision, updated_at) \
              VALUES (?1, ?2, 1, ?3) \
              ON CONFLICT(task_id) DO UPDATE SET revision = revision + 1, updated_at = excluded.updated_at \
              WHERE org_id = excluded.org_id",
             params![org_id, task_id, updated_at],
-        )?;
+        ) {
+            Ok(_) => {}
+            Err(e) if crate::org::is_org_no_move(&e) => {
+                return Err(UaError::not_found(format!("unknown task: {task_id}")));
+            }
+            Err(e) => return Err(e.into()),
+        }
         let rev: Option<i64> = self
             .query_row(
                 "SELECT revision FROM task_comment_threads WHERE org_id = ?1 AND task_id = ?2",

@@ -574,21 +574,9 @@ pub(crate) fn case_variant(e: rusqlite::Error, what: &str, name: &str) -> UaErro
     }
 }
 
-/// Whether a write failed on a table's `_org_no_move` guard: another
-/// organization holds the row's unique key. The guard runs BEFORE INSERT, so
-/// it aborts an upsert whose conflict branch would have been an org-scoped
-/// no-op. A caller that designed an answer for that no-op (`recorded =
-/// false`, `label_taken`) translates the abort into that answer instead of
-/// surfacing the trigger's text. The guard stays the backstop; the
-/// translation only chooses the wording. It reads the trigger's message
-/// because a trigger cannot tell `INSERT OR REPLACE` from `ON CONFLICT DO
-/// UPDATE`, and the message is the only thing the abort carries.
-pub(crate) fn is_org_no_move(e: &rusqlite::Error) -> bool {
-    match e {
-        rusqlite::Error::SqliteFailure(_, Some(msg)) => msg.contains("org_id cannot change"),
-        _ => false,
-    }
-}
+/// [`ua_store::org::is_org_no_move`], re-exported so the writers in this crate
+/// reach the guard's one predicate without a second copy.
+pub(crate) use ua_store::org::is_org_no_move;
 
 /// `name_taken`: the caller's own organization holds `name` in another
 /// letter case. `held` is that spelling when the caller knows it (it is the
