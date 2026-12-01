@@ -8,8 +8,9 @@
 //! - a tenant table lacks a `NOT NULL` `org_id` or either generated trigger
 //!   (`<table>_org_exists`, `<table>_org_immutable`), unless it is listed in
 //!   [`TENANT_MISSING_ORG_ID`]; and, when a replace could move one of its rows
-//!   to another organization (its primary key does not name `org_id`), it
-//!   lacks the `<table>_org_no_move` guard;
+//!   to another organization (a rowid table, or a `WITHOUT ROWID` table with a
+//!   UNIQUE index that does not name `org_id`), it lacks the
+//!   `<table>_org_no_move` guard;
 //! - a table in [`TENANT_MISSING_ORG_ID`] is not a tenant table, or already
 //!   has what the tenant check requires (remove it from the list);
 //! - `event_log` (a global table with a tenant column) lacks a `NOT NULL`
@@ -58,7 +59,8 @@ mod support;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
-    /// Tenant data: `org_id NOT NULL` plus both generated triggers.
+    /// Tenant data: `org_id NOT NULL` plus the generated triggers (the guard
+    /// when a replace could move one of its rows).
     Tenant,
     /// FTS5 indexes. No `org_id`; every read joins through the owner table.
     DerivedIndex,
