@@ -313,6 +313,15 @@ pub fn schema_parts() -> Vec<Part> {
     // watermark it records. Standalone (it commits its own transaction),
     // after every reference part.
     parts.push(ua_store::principal_backfill::BACKFILL_PART.into());
+    // The `INSERT OR REPLACE` guard on every tenant table (`organization.v1`):
+    // a replace resolves a key conflict by deleting and re-inserting, so the
+    // generated `_org_immutable` trigger never runs and the row can move to
+    // another organization. Installed here, after every tenant part released
+    // before it, because it discovers the tenant tables from the triggers those
+    // parts create; their checksums cover the table list, so they cannot be
+    // edited. `tenant_sql` installs the guard on tables converted from now on,
+    // and a part that writes `_org_immutable` by hand must write the guard too.
+    parts.push(ua_store::org::NO_MOVE_PART.into());
     parts
 }
 

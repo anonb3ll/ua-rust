@@ -574,6 +574,10 @@ pub(crate) fn case_variant(e: rusqlite::Error, what: &str, name: &str) -> UaErro
     }
 }
 
+/// [`ua_store::org::is_org_no_move`], re-exported so the writers in this crate
+/// reach the guard's one predicate without a second copy.
+pub(crate) use ua_store::org::is_org_no_move;
+
 /// `name_taken`: the caller's own organization holds `name` in another
 /// letter case. `held` is that spelling when the caller knows it (it is the
 /// caller's own organization's, so naming it reveals nothing beyond it).
@@ -624,15 +628,20 @@ pub(crate) fn touch_agent(
     if !existed && let Some(held) = spellings.first() {
         return Err(name_taken("agent label", label, Some(held)));
     }
+    // A reserved label whose stale row is in another organization reaches here
+    // (`require_label_free` reads a reserved label as the default
+    // organization's), but the row cannot be written: the `agents_org_no_move`
+    // guard aborts the insert, and a trigger cannot tell `INSERT OR REPLACE`
+    // from `ON CONFLICT DO UPDATE`. The abort means the same as the conflict
+    // branch's org-scoped no-op (`n == 0` below), so it answers the same way.
     let ts = ua_core::time::now();
     // A new row carries a fresh id, and the `agents_name_open` trigger opens
     // its name interval in this statement (slice I4). The conflict branch
     // never touches `agent_id`: an existing row keeps its id, or its `NULL`
     // until the backfill (slice I6).
     let agent_id = ua_store::principals::mint_agent_id();
-    let n = tx
-        .execute(
-            "INSERT INTO agents (org_id, label, kind, host, known, first_seen, last_seen, last_seen_via, version, \
+    let n = match tx.execute(
+        "INSERT INTO agents (org_id, label, kind, host, known, first_seen, last_seen, last_seen_via, version, \
          created_at, updated_at, meta, agent_id) \
          VALUES (?8, ?1, COALESCE(?2, 'unknown'), ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?5, '{}', ?9) \
          ON CONFLICT(label) DO UPDATE SET \
@@ -645,9 +654,14 @@ pub(crate) fn touch_agent(
            version = COALESCE(excluded.version, agents.version), \
            updated_at = excluded.updated_at \
          WHERE agents.org_id = excluded.org_id",
-            params![label, kind, host, i64::from(verified_self), ts, via, version, org, agent_id.as_str()],
-        )
-        .map_err(|e| case_variant(e, "agent label", label))?;
+        params![label, kind, host, i64::from(verified_self), ts, via, version, org, agent_id.as_str()],
+    ) {
+        Ok(n) => n,
+        // Another organization holds this label: the guard aborted the upsert
+        // the conflict branch would have no-op'd. Nothing was written.
+        Err(e) if is_org_no_move(&e) => return Ok(Touched::Blocked),
+        Err(e) => return Err(case_variant(e, "agent label", label)),
+    };
     if n == 0 {
         return Ok(Touched::Blocked);
     }

@@ -785,7 +785,13 @@ async fn change(
             } else {
                 current.as_ref().and_then(|r| r.imposed_by.clone())
             };
-            let n = tx.execute(
+            // A lifecycle row another organization holds for this label is never
+            // changed. The `agent_lifecycle_org_no_move` guard aborts the
+            // upsert's insert before its conflict branch can no-op, and a
+            // trigger cannot tell `INSERT OR REPLACE` from `ON CONFLICT DO
+            // UPDATE`. The abort means the same as the no-op (`n == 0` below),
+            // so it answers the same way.
+            let n = match tx.execute(
                 "INSERT INTO agent_lifecycle (org_id, agent, state, previous, action, reason, actor, imposed_by, \
                  owner, since) VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
                  ON CONFLICT(agent) DO UPDATE SET state = excluded.state, previous = excluded.previous, \
@@ -805,7 +811,11 @@ async fn change(
                     at,
                     org
                 ],
-            )?;
+            ) {
+                Ok(n) => n,
+                Err(e) if agents::is_org_no_move(&e) => return Err(agents::label_taken(&label)),
+                Err(e) => return Err(e.into()),
+            };
             // Another organization's lifecycle row for this label (one made
             // before the label was registered there) is never changed.
             if n == 0 {

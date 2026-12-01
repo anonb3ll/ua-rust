@@ -1037,18 +1037,19 @@ names in its row's organization, returns nothing):
 |---|---|
 | `UPDATE` / `UPDATE OR REPLACE` of `org_id`, alone or onto another organization's key | refused (`_org_immutable`, and the pair check when a pair is set) |
 | `INSERT OR REPLACE` onto a default row's rowid in another organization, keeping its pair | refused (the pair names nobody there) |
-| the same without a pair | **accepted, and the default row is deleted**: the general REPLACE hole, hub #2849 |
+| the same without a pair | refused by the tenant guard (`_org_no_move`); the default row survives |
 | `INSERT OR REPLACE` / `REPLACE` of another organization's row keeping an id (default's, nobody's, a sibling's) | refused; the row survives |
 | rowid change | accepted; the row keeps its organization and pair |
-| `UPDATE OR REPLACE` of rowid onto another organization's row | **accepted, and that row is deleted**: #2849 again |
+| `UPDATE OR REPLACE` of rowid onto another organization's row | **accepted, and that row is deleted**: the UPDATE form of the hole, hub #2871 |
 | relabel with the id set | refused unless the id moves with it or is cleared |
 | half-set pair, another organization's id, an id nobody holds, `user` | refused, one message naming none of them |
 | `('node', id)` or `('user', id)` on a label an agent and a node share, on every pair (an `org_admin` grant, a seat, a service identity, `added_by`), by `UPDATE`, `INSERT OR REPLACE` and `REPLACE` | refused; the agent's own pair is accepted |
 
-The two accepted deletions keep the invariant (no set pair disagrees), but
-they delete a tenant row across organizations by REPLACE, which no tenant
-table refuses today. `org_registry_tenant.rs` asserts them as observed, so
-#2849's guard flips those assertions visibly. A test that drops
+The one accepted deletion left keeps the invariant (no set pair disagrees),
+but it deletes a tenant row across organizations by `UPDATE OR REPLACE`,
+which no tenant table refuses yet; hub #2871 tracks the UPDATE guard.
+`org_registry_tenant.rs` asserts it as observed, so #2871's guard flips that
+assertion visibly. A test that drops
 `org_seats_principal_id_org_parent` shows the invariant query catching the
 REPLACE that check refuses, and one that drops
 `org_service_identities_principal_id_org_parent_update` shows it catching a

@@ -169,3 +169,4 @@ identity.v1.orgs
 identity.v1.tools.messaging
 identity.v1.org.registry
 identity.v1.backfill
+organization.v1.tenant_no_move

@@ -148,11 +148,17 @@ fn a_fresh_store_gets_the_parts_and_reopening_applies_nothing() {
     let names: Vec<&str> = ua_tools::schema_parts().iter().map(|p| p.name).collect();
     let at = names.iter().position(|n| *n == STORE_PART_NAME).unwrap();
     assert_eq!(names[at..at + 2], [STORE_PART_NAME, PRINCIPALS_PART_NAME], "store part first");
+    // The guard part sweeps the tenant tables the earlier parts converted, so it
+    // runs after all of them; everything between the store part and it is an
+    // identity part.
+    let tail = &names[at + 2..];
+    let (identity, guard) = tail.split_at(tail.len().saturating_sub(1));
     assert!(
-        names[at + 2..].iter().all(|n| n.starts_with("identity.v1.")),
+        identity.iter().all(|n| n.starts_with("identity.v1.")),
         "registered last; only the reference-id parts (I5) follow: {:?}",
         &names[at..]
     );
+    assert_eq!(guard, [ua_store::org::NO_MOVE_PART.name], "the tenant guard runs last");
     drop(ua_store::Db::open(&path, &ua_tools::schema_parts()).unwrap());
     let conn = rusqlite::Connection::open(&path).unwrap();
     for (table, col) in [("agents", "agent_id"), ("nodes", "node_id")] {
@@ -595,7 +601,13 @@ fn the_backfill_resolves_the_legacy_fixture_and_counts_what_it_cannot() {
         let mut conn = rusqlite::Connection::open(&path).unwrap();
         ua_store::schema::apply(&mut conn, &ua_tools::schema_parts()).unwrap()
     };
-    assert_eq!(applied, [BACKFILL_PART_NAME], "only I6 was pending");
+    // The tenant guard (`organization.v1.tenant_no_move`) follows the
+    // backfill, so it was pending too.
+    assert_eq!(
+        applied,
+        [BACKFILL_PART_NAME, ua_store::org::NO_MOVE_PART.name],
+        "only I6 and the guard were pending"
+    );
     let after = ua_store::identity::census_at(&path).unwrap();
     for (table, census) in &before {
         if !["schema_parts", "schema_procedures", "event_log", "principal_names"].contains(&table.as_str()) {

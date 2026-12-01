@@ -112,7 +112,10 @@ impl Env {
 #[test]
 fn the_table_carries_the_organization_and_its_triggers() {
     let env = setup();
-    assert_eq!(trigger_names(&env.hub), ["code_symbols_org_exists", "code_symbols_org_immutable"]);
+    assert_eq!(
+        trigger_names(&env.hub),
+        ["code_symbols_org_exists", "code_symbols_org_immutable", "code_symbols_org_no_move"]
+    );
     let notnull: i64 = env
         .hub
         .db()
@@ -186,7 +189,10 @@ fn an_upgraded_database_keeps_its_symbols_in_the_default_organization() {
     }
     let hub = Hub::open(cfg.clone()).unwrap();
     assert_eq!(stored(&hub), [("default".to_string(), "before_upgrade".to_string())]);
-    assert_eq!(trigger_names(&hub), ["code_symbols_org_exists", "code_symbols_org_immutable"]);
+    assert_eq!(
+        trigger_names(&hub),
+        ["code_symbols_org_exists", "code_symbols_org_immutable", "code_symbols_org_no_move"]
+    );
     let generated: String = hub
         .db()
         .read(|c| {
@@ -206,7 +212,10 @@ fn an_upgraded_database_keeps_its_symbols_in_the_default_organization() {
         .unwrap();
     assert_eq!(recorded, 1);
     assert_eq!(stored(&hub), [("default".to_string(), "before_upgrade".to_string())]);
-    assert_eq!(trigger_names(&hub), ["code_symbols_org_exists", "code_symbols_org_immutable"]);
+    assert_eq!(
+        trigger_names(&hub),
+        ["code_symbols_org_exists", "code_symbols_org_immutable", "code_symbols_org_no_move"]
+    );
 }
 
 /// The hub workspace is the default organization's (`workspace::sandbox`):
