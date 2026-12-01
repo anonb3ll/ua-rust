@@ -972,8 +972,9 @@ fn reference_args() -> Vec<&'static str> {
 }
 
 /// The derivation finds every identity reference part: each registered
-/// `identity.v1.*` part after I4's own two is one, and its arguments are in
-/// [`reference_args`].
+/// `identity.v1.*` part after I4's own two is one, except I6's backfill,
+/// which reads the reference parts rather than being one, and its arguments
+/// are in [`reference_args`].
 #[test]
 fn every_registered_identity_reference_part_is_derived() {
     let found: Vec<&str> =
@@ -983,7 +984,12 @@ fn every_registered_identity_reference_part_is_derived() {
         .map(|p| p.name)
         .filter(|n| n.starts_with("identity.v1."))
         .filter(|n| {
-            ![ua_store::principals::STORE_PART_NAME, ua_store::principals::PRINCIPALS_PART_NAME].contains(n)
+            ![
+                ua_store::principals::STORE_PART_NAME,
+                ua_store::principals::PRINCIPALS_PART_NAME,
+                ua_store::principal_backfill::BACKFILL_PART_NAME,
+            ]
+            .contains(n)
         })
         .collect();
     assert_eq!(found, identity);
