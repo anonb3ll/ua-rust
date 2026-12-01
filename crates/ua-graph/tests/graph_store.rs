@@ -3871,19 +3871,23 @@ fn graph_reads_require_the_memory_schema() {
 #[test]
 fn every_graph_nodes_read_applies_the_visibility_predicate() {
     // C2c guard. `push_visibility_sql` is the single choke point for node reads,
-    // so a new `FROM graph_nodes` query that skips it re-opens the disclosure for
-    // memory_note nodes. The only exempt readers are the write path's
-    // `find_node_by_*_internal_sql` lookups, which must see a row regardless of
-    // the caller's visibility.
+    // so a new node query that skips it re-opens the disclosure for
+    // `memory_note` nodes. Both shapes count: a query that opens the table
+    // (`FROM graph_nodes`) and one that joins it (`JOIN graph_nodes`), since
+    // the neighbors, k_hop/PPR and degree readers join. The only exempt readers
+    // are the write path's `find_node_by_*_internal_sql` lookups, which must see
+    // a row regardless of the caller's visibility.
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ua-store/src/graph.rs");
     let src = std::fs::read_to_string(&path).expect("read ua-store/src/graph.rs");
     let lower = src.to_lowercase();
-    let mut at = 0;
+    let mut hits: Vec<usize> = Vec::new();
+    for pat in ["from graph_nodes", "join graph_nodes"] {
+        hits.extend(lower.match_indices(pat).map(|(p, _)| p));
+    }
+    hits.sort_unstable();
     let mut checked = 0;
     let mut offenders = Vec::new();
-    while let Some(found) = lower[at..].find("from graph_nodes") {
-        let pos = at + found;
-        at = pos + 1;
+    for pos in hits {
         let head = &src[..pos];
         let fn_start = head.rfind("\nfn ").map(|p| p + 1).unwrap_or(0);
         let fn_name = head[fn_start..]
@@ -3901,10 +3905,10 @@ fn every_graph_nodes_read_applies_the_visibility_predicate() {
         }
         checked += 1;
     }
-    assert!(checked >= 6, "expected at least 6 graph_nodes reads, found {checked}");
+    assert!(checked >= 9, "expected at least 9 graph_nodes reads, found {checked}");
     assert!(
         offenders.is_empty(),
-        "every `FROM graph_nodes` read must apply push_visibility_sql, and only the \
-         find_node_by_*_internal_sql writer lookups may skip it: {offenders:?}"
+        "every `FROM graph_nodes` or `JOIN graph_nodes` read must apply push_visibility_sql, and \
+         only the find_node_by_*_internal_sql writer lookups may skip it: {offenders:?}"
     );
 }
