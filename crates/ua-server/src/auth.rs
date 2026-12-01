@@ -191,8 +191,8 @@ fn retired(state: &AppState, label: &str, agent_id: Option<&str>) -> bool {
 /// heartbeats has an `agents` row, and recording a person's act against
 /// that agent is what the writer-passed pairs exist to prevent (open
 /// question 14 of `docs/identity-migration.md`).
-fn agent_principal(kind: ActorKind, agent_id: Option<String>) -> Option<(PrincipalKind, String)> {
-    (kind == ActorKind::Agent).then_some(agent_id).flatten().map(|id| (PrincipalKind::Agent, id))
+fn agent_principal(is_agent: bool, agent_id: Option<String>) -> Option<(PrincipalKind, String)> {
+    is_agent.then_some(agent_id).flatten().map(|id| (PrincipalKind::Agent, id))
 }
 
 /// Resolve any bearer credential for a request to `path`. A retired agent
@@ -214,18 +214,15 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
     let cfg = state.hub.cfg();
     if let Some(TokenIdentity { label, org_id, agent_id, recorded }) = lookup_token(state, token) {
         // Human identities are hub configuration, the default organization's.
-        let kind = if org_id == ua_core::DEFAULT_ORG && cfg.is_human(&label) {
-            ActorKind::Human
-        } else {
-            ActorKind::Agent
-        };
-        if kind == ActorKind::Agent
+        let human = org_id == ua_core::DEFAULT_ORG && cfg.is_human(&label);
+        let kind = if human { ActorKind::Human } else { ActorKind::Agent };
+        if !human
             && (retired(state, &label, agent_id.as_deref())
                 || recorded.as_deref().is_some_and(|r| retired(state, r, None)))
         {
             return None;
         }
-        let principal = agent_principal(kind, agent_id);
+        let principal = agent_principal(!human, agent_id);
         return Some(AuthIdentity { label, kind, verified: true, grant: None, org_id, principal });
     }
     if !cfg.oauth_enabled || !token.starts_with(oauth::ACCESS_PREFIX) {
@@ -269,7 +266,7 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
         && !retired(state, &subject, access.subject_id.as_deref())
         && (subject == access.subject || !retired(state, &access.subject, None)))
     .then(|| AuthIdentity {
-        principal: agent_principal(ActorKind::Agent, access.subject_id),
+        principal: agent_principal(true, access.subject_id),
         ..AuthIdentity::in_default(subject, ActorKind::Agent, true)
     })
 }

@@ -137,6 +137,13 @@ fn plus(t: Timestamp, secs: i64) -> Timestamp {
 /// The `acp-session` list, narrowed by `label`'s own default profile in its
 /// organization `org`: a credential never reaches a tool its subject could
 /// not.
+/// A label the configuration refuses a session credential: revoked, or a
+/// person's (configured human identities never hold an agent credential).
+/// One definition for the issue-time and present-time checks.
+fn label_refused(hub: &Hub, label: &str) -> bool {
+    hub.cfg().revoked_agents.iter().any(|r| r.eq_ignore_ascii_case(label)) || hub.cfg().is_human(label)
+}
+
 fn ceiling(hub: &Hub, org: &str, label: &str) -> BTreeSet<String> {
     let own = crate::sessions::default_profile(hub, org, label);
     crate::builtin_registry_shared()
@@ -667,7 +674,7 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
     if governance::is_retired(c, &agent)? {
         return Ok(Decision::Lapse("agent_retired", id));
     }
-    if hub.cfg().revoked_agents.iter().any(|r| r.eq_ignore_ascii_case(&agent)) || hub.cfg().is_human(&agent) {
+    if label_refused(hub, &agent) {
         return Ok(Decision::Refuse("label_revoked", Some(id)));
     }
     // Defence in depth, as for a managed token: the credential's
@@ -699,9 +706,7 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
                 return Ok(Decision::Lapse("agent_retired", id));
             }
             let current = now_held.label;
-            if hub.cfg().revoked_agents.iter().any(|r| r.eq_ignore_ascii_case(&current))
-                || hub.cfg().is_human(&current)
-            {
+            if label_refused(hub, &current) {
                 return Ok(Decision::Refuse("label_revoked", Some(id)));
             }
             if crate::families::agents::label_org(c, &reserved, &current)?.is_some_and(|held| held != org) {
