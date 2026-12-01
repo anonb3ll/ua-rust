@@ -674,7 +674,8 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
             DELIVERABLE_IDS,
             ua_store::principal_refs::ORGS_PART_NAME,
             ua_store::principal_refs::MESSAGING_PART_NAME,
-            ua_store::principal_refs::REGISTRY_PART_NAME
+            ua_store::principal_refs::REGISTRY_PART_NAME,
+            ua_store::org::NO_MOVE_PART.name
         ]),
         "{report:#}"
     );

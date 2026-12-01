@@ -338,7 +338,11 @@ fn a_legacy_database_upgrades_into_the_default_organization() {
                     )?;
                     assert_eq!(notnull, 1, "{t}");
                     let triggers = names(c, "trigger", t);
-                    assert_eq!(triggers, [format!("{t}_org_exists"), format!("{t}_org_immutable")], "{t}");
+                    assert_eq!(
+                        triggers,
+                        [format!("{t}_org_exists"), format!("{t}_org_immutable"), format!("{t}_org_no_move")],
+                        "{t}"
+                    );
                 }
                 // The legacy indexes stay and the organization-led ones exist.
                 assert_eq!(

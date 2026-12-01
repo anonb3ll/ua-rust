@@ -237,13 +237,17 @@ fn a_legacy_database_upgrades_into_the_default_organization() {
                     )?;
                     assert_eq!(notnull, 1, "{t}");
                 }
-                assert_eq!(names(c, "trigger", "plans"), ["plans_org_exists", "plans_org_immutable"]);
+                assert_eq!(
+                    names(c, "trigger", "plans"),
+                    ["plans_org_exists", "plans_org_immutable", "plans_org_no_move"]
+                );
                 for t in ["plan_steps", "plan_checkpoints"] {
                     assert_eq!(
                         names(c, "trigger", t),
                         [
                             format!("{t}_org_exists"),
                             format!("{t}_org_immutable"),
+                            format!("{t}_org_no_move"),
                             format!("{t}_org_parent"),
                             format!("{t}_org_parent_update"),
                         ],

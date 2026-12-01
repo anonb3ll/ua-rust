@@ -239,15 +239,13 @@ fn an_organization_move_by_insert_or_replace_keeps_no_pair() {
         assert!(e.contains(&disagrees(table, "principal_id")), "{table}: {e}");
         assert_eq!(rows(&conn, table).len(), 2, "{table}: nothing deleted");
 
-        // #2849: the pairless REPLACE onto the default row's rowid.
+        // #2849: the pairless REPLACE onto the default row's rowid is refused
+        // by the tenant guard, and the default row survives.
         let bare = format!("rowid = {a}, org_id = '{}', label = 'moved'{extra}", ORG_B.id);
-        insert(&conn, "INSERT OR REPLACE", table, &bare).unwrap();
+        let e = insert(&conn, "INSERT OR REPLACE", table, &bare).unwrap_err().to_string();
+        assert!(e.contains("org_id cannot change"), "{table}: {e}");
         let orgs: Vec<String> = rows(&conn, table).into_iter().map(|(_, o, _, _)| o).collect();
-        assert_eq!(
-            orgs,
-            [ORG_B.id, ORG_B.id],
-            "{table}: the REPLACE hole (#2849) still deletes the default row"
-        );
+        assert_eq!(orgs, [ORG_A.id, ORG_B.id], "{table}: the default row survives");
         assert_eq!(invariant(&conn), Vec::<String>::new(), "{table}");
     }
 }

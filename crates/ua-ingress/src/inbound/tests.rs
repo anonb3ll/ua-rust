@@ -358,7 +358,14 @@ fn the_table_is_tenant_scoped() {
             Ok(stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
         })
         .unwrap();
-    assert_eq!(triggers, ["inbound_deliveries_org_exists", "inbound_deliveries_org_immutable"]);
+    assert_eq!(
+        triggers,
+        [
+            "inbound_deliveries_org_exists",
+            "inbound_deliveries_org_immutable",
+            "inbound_deliveries_org_no_move"
+        ]
+    );
     let notnull: i64 = db
         .read(|c| {
             Ok(c.query_row(

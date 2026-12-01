@@ -7,7 +7,10 @@
 //! - a classified table does not exist (a stale entry);
 //! - a tenant table lacks a `NOT NULL` `org_id` or either generated trigger
 //!   (`<table>_org_exists`, `<table>_org_immutable`), unless it is listed in
-//!   [`TENANT_MISSING_ORG_ID`];
+//!   [`TENANT_MISSING_ORG_ID`]; and, when a replace could move one of its rows
+//!   to another organization (a rowid table, or a `WITHOUT ROWID` table with a
+//!   UNIQUE index that does not name `org_id`), it lacks the
+//!   `<table>_org_no_move` guard;
 //! - a table in [`TENANT_MISSING_ORG_ID`] is not a tenant table, or already
 //!   has what the tenant check requires (remove it from the list);
 //! - `event_log` (a global table with a tenant column) lacks a `NOT NULL`
@@ -56,7 +59,8 @@ mod support;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Class {
-    /// Tenant data: `org_id NOT NULL` plus both generated triggers.
+    /// Tenant data: `org_id NOT NULL` plus the generated triggers (the guard
+    /// when a replace could move one of its rows).
     Tenant,
     /// FTS5 indexes. No `org_id`; every read joins through the owner table.
     DerivedIndex,
@@ -413,6 +417,30 @@ fn has_trigger(conn: &Connection, table: &str, name: &str) -> bool {
     .is_some()
 }
 
+/// Whether an `INSERT OR REPLACE` could move a row of `table` to another
+/// organization. A rowid table always can, because a replace can name the
+/// victim's rowid. A `WITHOUT ROWID` table can when a UNIQUE index does not
+/// include `org_id`. Read from the table's own declaration and its indexes, not
+/// from the guard's logic, so a mistake in that logic shows up here.
+fn guard_required(conn: &Connection, table: &str) -> bool {
+    let without_rowid: i64 = conn
+        .query_row("SELECT wr FROM pragma_table_list WHERE schema = 'main' AND name = ?1", [table], |r| {
+            r.get(0)
+        })
+        .unwrap_or(0);
+    if without_rowid == 0 {
+        return true;
+    }
+    let mut stmt = conn.prepare("SELECT name FROM pragma_index_list(?1) WHERE \"unique\" = 1").unwrap();
+    let indexes: Vec<String> =
+        stmt.query_map([table], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    indexes.into_iter().any(|index| {
+        let mut info =
+            conn.prepare("SELECT count(*) FROM pragma_index_info(?1) WHERE name = 'org_id'").unwrap();
+        info.query_row([index.as_str()], |r| r.get::<_, i64>(0)).unwrap() == 0
+    })
+}
+
 /// What the tenant check finds wrong with `table`; empty when it passes.
 fn tenant_gaps(conn: &Connection, table: &str) -> Vec<String> {
     let mut gaps = Vec::new();
@@ -426,6 +454,11 @@ fn tenant_gaps(conn: &Connection, table: &str) -> Vec<String> {
         if !has_trigger(conn, table, &name) {
             gaps.push(format!("no {name} trigger"));
         }
+    }
+    // The organization must not be movable by `INSERT OR REPLACE` either.
+    let no_move = format!("{table}_org_no_move");
+    if guard_required(conn, table) && !has_trigger(conn, table, &no_move) {
+        gaps.push(format!("no {no_move} trigger"));
     }
     gaps
 }
@@ -533,6 +566,10 @@ fn problems(conn: &Connection, l: &Lists<'_>) -> Vec<String> {
                     if !has_trigger(conn, name, &trigger) {
                         out.push(format!("{name}: grant table with no {trigger} trigger"));
                     }
+                }
+                let no_move = format!("{name}_org_no_move");
+                if guard_required(conn, name) && !has_trigger(conn, name, &no_move) {
+                    out.push(format!("{name}: grant table with no {no_move} trigger"));
                 }
             }
             (true, false) => {}
