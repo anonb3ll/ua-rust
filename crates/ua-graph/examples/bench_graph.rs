@@ -67,12 +67,35 @@ fn format_ulid_like(prefix: &str, idx: usize) -> String {
     format!("{prefix}{idx:020}")
 }
 
+/// See the note beside `part` in `main`: the `memory` columns the C2c predicate
+/// reads, and nothing else.
+const MEMORY_STUB_DDL: &str = "
+CREATE TABLE IF NOT EXISTS memory (
+    id            TEXT PRIMARY KEY,
+    org_id        TEXT NOT NULL,
+    content       TEXT NOT NULL,
+    tags          TEXT NOT NULL DEFAULT '[]',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    superseded_by TEXT,
+    expires_at    TEXT
+);";
+
 fn main() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let db_path = tmp.path().join("bench_graph.db");
 
     let mut parts: Vec<Part> =
         vec![ledger::SCHEMA.into(), ledger::META_SCHEMA.into(), org::STORE_PART.into()];
+    // C2c: a `memory_note` node is only as visible as the note it names, so the
+    // corpus needs a note per memory-note node, or 40% of the nodes would be
+    // filtered out and the floor would measure a graph nobody reads. This is a
+    // SHAPE STUB of `memory` (`ua-graph` may not depend on `ua-memory`: every
+    // dependency kind counts, crates/ua-memory/tests/boundary.rs), so it holds
+    // only the columns the predicate reads and its rows are narrower than the
+    // real table's. The floors here are therefore optimistic by the cost of the
+    // columns it omits; the recorded floor run used the full schema.
+    parts.push(ua_store::SchemaPart { name: "test.memory.stub", sql: MEMORY_STUB_DDL }.into());
     parts.extend(schema_parts());
     let db = Db::open_with(&db_path, &parts, Fence::default()).expect("open wal db");
 
@@ -179,10 +202,17 @@ fn main() {
         });
     }
 
-    // Insert 20,000 nodes in batches of 2,000.
+    // Insert 20,000 nodes in batches of 2,000, with a memory row for every
+    // `memory_note` (C2c eligibility).
     for chunk in all_nodes.chunks(2_000) {
         db.write(|tx| {
             tx.insert_nodes_batch(chunk)?;
+            for node in chunk.iter().filter(|n| n.kind == "memory_note") {
+                tx.execute(
+                    "INSERT INTO memory (id, content, tags, created_at, updated_at, org_id)                      VALUES (?1, 'bench', '[]', ?2, ?2, ?3)",
+                    rusqlite::params![&node.external_id, &node.created_at, &node.org_id],
+                )?;
+            }
             Ok(())
         })
         .expect("insert nodes batch");
