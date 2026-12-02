@@ -1,10 +1,12 @@
 # A per-test cap for the workspace suite: a hang detector, not a performance
 # target.
 #
-# The slowest legitimate test is the manager_gates parity check. It took 288 s
-# and 284 s in a green CI run before #2874, because the schema was migrated
-# about 260 times (three hubs per manager action); after #2874 the same test
-# takes 32 s. Nothing else in the suite comes close.
+# Measured in the green CI run at 5b15b53e, from the check job's own log: the
+# slowest legitimate test is
+# ua-tools::memory_embedder system_doctor_makes_zero_network_or_dns_calls_for_ollama_and_unflagged_orgs
+# at 77.6 s, four tests take 60 s or more, and none takes 120 s. Before #2874
+# the manager_gates parity test alone took 288 s and 284 s (the schema was
+# migrated about 260 times); it now takes 45 s and 44 s.
 #
 # A test that has not finished after six minutes is not slow, it is stuck - an
 # unfulfilled wait, a deadlock, a migration loop. nextest then fails that test
