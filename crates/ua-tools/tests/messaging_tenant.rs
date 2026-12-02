@@ -1241,7 +1241,9 @@ async fn relay_status_and_cancel_answer_another_organizations_draft_as_missing()
 /// requester's agent row is gone and its label is registered again, the new
 /// holder neither sees the draft's text or status, lists it, nor cancels it;
 /// the forgotten requester's credential would still be its owner, and a
-/// caller with no id holds no bound draft under the label. A draft that
+/// caller with no id holds no bound draft under the label. The whole
+/// `(kind, id)` pair is compared: a caller whose verified id equals the
+/// recorded id under another kind is not the requester. A draft that
 /// recorded no pair (a legacy row) stays matched by its label.
 #[tokio::test]
 async fn a_relay_draft_is_its_requesters_by_id_not_its_labels_next_holders() {
@@ -1282,9 +1284,11 @@ async fn a_relay_draft_is_its_requesters_by_id_not_its_labels_next_holders() {
     let listed = |v: &Value| -> Vec<i64> {
         v["drafts"].as_array().unwrap().iter().map(|d| d["draft_id"].as_i64().unwrap()).collect()
     };
+    // The recorded id under another kind (a node principal) is not the pair.
+    let other_kind = Caller { principal_kind: Some(ua_core::PrincipalKind::Node), ..verified(&x) };
     let before = h.snapshot();
-    for who in [verified(&y), relay_agent(LABEL, DEFAULT_ORG)] {
-        let what = format!("{:?}", who.principal_id);
+    for who in [verified(&y), relay_agent(LABEL, DEFAULT_ORG), other_kind] {
+        let what = format!("{:?}", who.principal());
         let e = h.call(&who, "relay_manage", relay("status", json!({ "draft_id": 60 }))).await.unwrap_err();
         assert_eq!(reason(&e), "not_found", "{what}: {e:?}");
         let e = h.call(&who, "relay_manage", relay("cancel", json!({ "draft_id": 60 }))).await.unwrap_err();

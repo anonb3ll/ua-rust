@@ -30,8 +30,10 @@ from its commit history.
   match a bound row by its id only and an unbound row by its label, so a
   forgotten agent's grant or seat is not its label's next holder's.
   Granting or seating the label again rebinds the row to its holder now and
-  reports a change. `relay_manage` status, list and cancel match a draft
-  by the requester id it recorded, and by label only when it recorded none.
+  reports a change; the `role.updated` and `seat.updated` events name the
+  `previous_principal_id` and the new `principal_id`. `relay_manage` status,
+  list and cancel match a draft by the requester `(kind, id)` pair it
+  recorded, and by label only when it recorded none.
   Mailbox reads (condition D3), Zulip fetch cursors (I8c) and service
   identities stay by label.
 - Credentials and sessions resolve by principal id (slice I7a of

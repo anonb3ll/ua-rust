@@ -13,7 +13,11 @@
 //! row with no id (a person's, a label no agent held when it was written, a
 //! legacy row) is matched by its label. That is [`holds`]: `<id> = ? OR (<id>
 //! IS NULL AND <label> = ?)`, so a grant of a forgotten agent is not its
-//! label's next holder's. No id is read from a label (open question 15).
+//! label's next holder's. No id is read from a label (open question 15), so
+//! an unbound legacy grant or seat is label-matched and passes to the label's
+//! next holder until it is granted again. An authority check that consults
+//! grants or seats calls [`holds`] with the caller's verified id, never a
+//! comparison of labels.
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -177,7 +181,10 @@ pub fn find_office<'a>(registry: &'a Registry, query: &str) -> Option<&'a Office
 /// Whether a row naming `row_label`, bound to `row_id`, is held by the
 /// identity `label` with the verified agent id `id`: a bound row by its id
 /// only, an unbound row by its label (see the module docs). An identity
-/// with no id holds no bound row, whatever label it gives.
+/// with no id holds no bound row, whatever label it gives. An unbound legacy
+/// row is label-matched, so it passes to the label's next holder after a
+/// forget until it is granted again. `id` is the caller's verified id
+/// (`Caller::principal()`), never one derived from `label`.
 pub fn holds(row_label: &str, row_id: Option<&str>, label: &str, id: Option<&str>) -> bool {
     match row_id {
         Some(bound) => id == Some(bound),
@@ -296,6 +303,15 @@ fn ledger_text(org_id: &str, value: &str) -> Value {
     if org_id == DEFAULT_ORG_ID { json!(value) } else { Value::Null }
 }
 
+/// A bound row's principal id for a registry event payload, as
+/// [`ledger_text`] gives a label: the id in the default organization, `null`
+/// elsewhere and for an unbound row. A rebind (`role.updated`,
+/// `seat.updated`) names both the previous and the new id, so a grant or
+/// seat moving between principals leaves its trace (slice I7d).
+fn ledger_id(org_id: &str, id: Option<&str>) -> Value {
+    id.map_or(Value::Null, |id| ledger_text(org_id, id))
+}
+
 pub fn register_office(
     repo: &mut impl OrgWrite,
     org_id: &str,
@@ -394,6 +410,8 @@ pub fn register_role_by(
                 "label": ledger_text(org_id, &value.label),
                 "role": &value.role,
                 "previous": &prev.role,
+                "principal_id": ledger_id(org_id, value.principal_id.as_deref()),
+                "previous_principal_id": ledger_id(org_id, prev.principal_id.as_deref()),
             }),
             &ledger_originator(org_id, actor),
         )?;
@@ -493,6 +511,8 @@ pub fn register_seat_by(
                 "profile": &value.profile,
                 "agent_kind": &value.agent_kind,
                 "previous_office": ledger_text(org_id, &prev.office_slug),
+                "principal_id": ledger_id(org_id, value.principal_id.as_deref()),
+                "previous_principal_id": ledger_id(org_id, prev.principal_id.as_deref()),
             }),
             &ledger_originator(org_id, actor),
         )?;

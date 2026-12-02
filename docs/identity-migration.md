@@ -1368,7 +1368,8 @@ the schema is unchanged and dual-write continues.
     `oauth_tokens` under `auth_tokens` through their grant's organization
     (`evidence_bundle::snapshot`); a hub bundle counts them all.
 
-  *Deferred, and why.*
+  *Still on labels (deferred), and why.* None of these grants an authority
+  today, so leaving them label-keyed is a scope decision.
 
   - **The registry's subject pairs** (`principal_kind` / `principal_id` on
     `org_role_grants`, `org_seats`, `org_service_identities`) stay `NULL`.
@@ -1566,21 +1567,36 @@ the schema is unchanged and dual-write continues.
     `<id> = ? OR (<id> IS NULL AND <label> = ?)` over the organization's
     whole-table read. An identity with no id holds no bound row. The
     findings read each agent row's `(label, agent_id)`. No id is read from
-    a label (open question 15).
+    a label (open question 15), so an unbound legacy grant or seat is
+    label-matched and passes to the label's next holder after a forget,
+    until it is granted again (which binds it) or I8d rekeys the tables.
+  - **When `ua_org::authz` consults the registry.** `authz` decides from
+    configuration only today, so the ids bound here change no authority
+    decision yet. When it starts consulting grants or seats, it must call
+    `ua_org::holds(label, id, …)` with the caller's verified id
+    (`Caller::principal()`), never compare labels; a label comparison there
+    would bring back the path this slice removes.
   - **Granting again rebinds.** Granting the same role, or seating with the
     same office, profile and kind, on a row bound to another id (a forgotten
     agent's) rewrites its subject pair to the label's holder now and is a
-    change (`role.updated`, `seat.updated`). `update_role` and `update_seat`
+    change (`role.updated`, `seat.updated`, each naming the row's
+    `previous_principal_id` and new `principal_id`, `null` for an unbound
+    side and outside the default organization as `ledger_text` redacts a
+    label, so a grant or seat moving between principals leaves its trace).
+    `update_role` and `update_seat`
     write the pair in the same statement as the rest of the row, so a stale
     pair never survives a write. Replies keep their width (`principal_id`
     is not serialized).
   - **Relay drafts.** The requester checks of `relay_manage` (`status`,
     `list`, `cancel`, who sees the text) compare the draft's
-    `requested_by_id` (writer-passed, written since I7a) with the caller's
-    verified principal id, and the label only for a draft that recorded
-    none (the list in one literal, `requested_by_id = ? OR (requested_by_id
-    IS NULL AND requested_by = ?)`). The label's next holder after a forget
-    neither sees, lists nor cancels the forgotten requester's drafts.
+    `(requested_by_kind, requested_by_id)` pair (writer-passed, written
+    since I7a) with the caller's verified principal pair, kind and id
+    together as `approvals::is_requester` does, and the label only for a
+    draft that recorded none (the list in one literal, `(requested_by_kind
+    = ? AND requested_by_id = ?) OR (requested_by_id IS NULL AND
+    requested_by = ?)`). The label's next holder after a forget neither
+    sees, lists nor cancels the forgotten requester's drafts, nor does a
+    caller whose id matches under another kind.
 
   *Deferred, and why.*
 
@@ -1622,10 +1638,11 @@ the schema is unchanged and dual-write continues.
   agent's seat, and leave a person's grant, a label no agent holds and a
   service identity unbound; replies carry no id); `messaging_tenant.rs` (a
   relay draft bound to its requester's id is not the label's next holder's,
-  nor a principal-less caller's; a legacy draft stays matched by its
-  label); the `ua-org` unit and registry tests (`holds`,
-  `role_for_identity`, `offices_for_identity`, the findings by id, rebinding
-  as a change, the event kinds).
+  nor a principal-less caller's, nor one whose id matches under another
+  kind; a legacy draft stays matched by its label); the `ua-org` unit and
+  registry tests (`holds`, `role_for_identity`, `offices_for_identity`, the
+  findings by id, rebinding as a change, the event kinds, and the rebind
+  events naming the previous and new principal ids).
 - **I7e. Attribution and the ledger.** New events carry `actor: {org_id,
   kind, id}`; readers resolve legacy labels through `principal_names` at the
   event's `at`; the graph's `principal_id_required` fence takes ids. Tests:

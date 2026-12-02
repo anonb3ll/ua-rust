@@ -149,8 +149,10 @@ struct Row {
     status: String,
     approval_id: Option<i64>,
     requested_by: String,
-    /// The requester's verified id (`requested_by_id`, writer-passed since
-    /// slice I7a), `None` when not recorded. Never serialized.
+    /// The requester's verified `(kind, id)` pair (`requested_by_kind`,
+    /// `requested_by_id`, writer-passed since slice I7a), `None` when not
+    /// recorded. Never serialized.
+    requested_by_kind: Option<String>,
     requested_by_id: Option<String>,
     receipt: Option<Value>,
     error: Option<String>,
@@ -174,6 +176,7 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         status: r.get("status")?,
         approval_id: r.get("approval_id")?,
         requested_by: r.get("requested_by")?,
+        requested_by_kind: r.get("requested_by_kind")?,
         requested_by_id: r.get("requested_by_id")?,
         receipt: json_col(r.get("receipt")?),
         error: r.get("error")?,
@@ -263,10 +266,15 @@ impl Row {
     /// requester pair is recorded is its principal's only, whatever label
     /// either holds now, so the label's next holder after a forget does not
     /// get it; a draft with no pair (a legacy row, a principal-less
-    /// requester) is matched by its label. No id is read from a label.
+    /// requester) is matched by its label. The whole `(kind, id)` pair is
+    /// compared, never the id alone: a caller whose verified id equals the
+    /// recorded id under another kind is not the requester. No id is read
+    /// from a label.
     fn requested_by_caller(&self, caller: &Caller) -> bool {
         match &self.requested_by_id {
-            Some(id) => caller.principal().is_some_and(|(_, own)| own == id),
+            Some(id) => caller.principal().is_some_and(|(kind, own)| {
+                self.requested_by_kind.as_deref() == Some(kind.as_str()) && own == id
+            }),
             None => self.requested_by == caller.label,
         }
     }
@@ -1172,21 +1180,25 @@ async fn list(ctx: ToolCtx, p: ListParams) -> UaResult<Value> {
     }
     let limit = p.limit.clamp(1, 200);
     // Humans see every draft of their organization; an agent sees its own:
-    // by its verified id where the draft recorded one, by label where it did
-    // not (slice I7d; `<id> = ? OR (<id> IS NULL AND <label> = ?)`).
+    // by its verified `(kind, id)` pair where the draft recorded one, by
+    // label where it did not (slice I7d; the pair, never the id alone, as
+    // `Row::requested_by_caller` compares it).
     let who = (!ctx.caller.is_human()).then(|| ctx.caller.label.clone());
-    let who_id = who.as_ref().and_then(|_| ctx.caller.principal().map(|(_, id)| id.to_string()));
+    let who_pair = who.as_ref().and_then(|_| ctx.caller.principal());
+    let who_kind = who_pair.map(|(kind, _)| kind.as_str());
+    let who_id = who_pair.map(|(_, id)| id.to_string());
     let org = ctx.caller.org_id.clone();
     ctx.hub
         .db()
         .read_async(move |c| {
             let mut stmt = c.prepare(
                 "SELECT * FROM relay_messages WHERE org_id = ?4 AND (?1 IS NULL OR status = ?1) \
-                 AND (?2 IS NULL OR requested_by_id = ?5 OR (requested_by_id IS NULL AND requested_by = ?2)) \
+                 AND (?2 IS NULL OR (requested_by_kind = ?6 AND requested_by_id = ?5) \
+                      OR (requested_by_id IS NULL AND requested_by = ?2)) \
                  ORDER BY id DESC LIMIT ?3",
             )?;
             let rows: Vec<Value> = stmt
-                .query_map(params![p.status, who, limit, org, who_id], row_from)?
+                .query_map(params![p.status, who, limit, org, who_id, who_kind], row_from)?
                 .map(|r| r.map(|r| r.summary()))
                 .collect::<Result<_, _>>()?;
             Ok(json!({ "drafts": rows, "count": rows.len() }))

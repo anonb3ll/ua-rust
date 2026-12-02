@@ -377,8 +377,8 @@ fn a_grant_or_seat_is_bound_to_its_holder_and_rebinding_it_is_a_change() {
     })
     .unwrap();
     assert_eq!(bound(&db, "org_role_grants").as_deref(), Some("agent:id-y"));
-    let kinds: Vec<String> =
-        events(&db).into_iter().map(|e| e["kind"].as_str().unwrap().to_string()).collect();
+    let events = events(&db);
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
     assert_eq!(
         kinds,
         [
@@ -390,4 +390,10 @@ fn a_grant_or_seat_is_bound_to_its_holder_and_rebinding_it_is_a_change() {
             "seat.updated"
         ]
     );
+    // A rebind names the principal the row moved from and the one it moved
+    // to, so a grant or seat changing hands leaves its trace in the ledger.
+    for e in &events[4..] {
+        assert_eq!(e["previous_principal_id"], "id-x", "{e}");
+        assert_eq!(e["principal_id"], "id-y", "{e}");
+    }
 }
