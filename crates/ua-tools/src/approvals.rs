@@ -1000,6 +1000,17 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             "tool": row.tool,
             "decision": args.decision,
             "resolved_by": ledger_label(&row.org_id, &resolver),
+            // Whether this decision was made by the requester, recorded as a
+            // fact rather than inferred later from a label. Two things read it
+            // and neither may lose it: a cross-organization receipt, whose
+            // labels are redacted but whose facts are not, and an export taken
+            // after a relay withdrawal overwrote the row's `resolved_by` with
+            // the canceller (#2880). Compared case-insensitively, as the
+            // receipt compares labels.
+            "resolver_is_requester": row
+                .requested_by
+                .as_deref()
+                .is_some_and(|req| req.trim().eq_ignore_ascii_case(resolver.trim())),
             "transport": transport,
             "payload_sha256": payload_sha256(&row.tool, &row.payload),
         });

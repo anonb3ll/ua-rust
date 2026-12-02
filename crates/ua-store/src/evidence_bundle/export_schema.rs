@@ -159,6 +159,10 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("expires_at", Timestamp),
             ("resolved_by_kind", Enum(PRINCIPAL_KINDS)),
             ("resolved_by_id", Id),
+            // The decision's own answer to "was this the requester?", which
+            // the receipt needs when the label is redacted (#2880). Absent on
+            // a decision recorded before the field existed.
+            ("resolver_is_requester", Bool),
         ],
     ),
     export(

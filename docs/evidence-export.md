@@ -373,7 +373,7 @@ without replaying the whole hub.
 | `policy_revision`, `policy_digest` | The policy in force when the decision was recorded | the verifier's policy timeline |
 | `requester` | Identity label and kind | label: `agent.approval.requested` when in the bundle; kind hub-asserted |
 | `resolver` | Identity label, kind, and transport (`ui`, `http`, `mcp`, `cli`, `slack`) | label and transport: the resolved event; kind hub-asserted |
-| `resolver_is_requester` | Whether the resolver is the requester | recomputed from clear labels; hub-asserted for placeholder labels |
+| `resolver_is_requester` | Whether the resolver is the requester | recomputed from clear labels, else the resolved event's own `resolver_is_requester`, which redaction does not touch and a later withdrawal cannot rewrite |
 | `decision` | `approved`, `denied` or `revoked` | the resolved event |
 | `decided_at`, `expires_at` | Decision time and any one-time window | `decided_at` is exactly the resolved event's time; `expires_at` the event's |
 | `ledger` | `{seq, hash}` (class `hub`) or `{org_seq, hash}` (class `org`) of the event that recorded the decision | the event |
@@ -385,8 +385,10 @@ with a later resolution. Its fields come from the hash-verified resolved event o
 from the approval's columns as they stood at the checkpoint. The resolver's
 *label* is one of the latter, and a relay cancel rewrites `resolved_by` after the
 fact, so the snapshot freezes the self-resolved list it computes at the
-checkpoint instead of trusting the row on every export. #2880 tracks the case
-where that freeze still reads the row and can flag a legitimate approve.
+checkpoint instead of trusting the row on every export. That list takes the
+decision's own `resolver_is_requester` fact from the resolved event where the
+hub recorded one (#2880), so a rewrite after the fact cannot change it; the row
+answers only for a decision recorded before that field existed.
 
 The receipt's own `kind` fields are hub-asserted and speak their own vocabulary
 (`human`, `agent`, `service`); nothing in the bundle checks them. The *verified*
@@ -574,12 +576,17 @@ a relay cancel is a withdrawal of a draft, not an approval decision about the
 action, and it is excluded from receipts: the draft's approval keeps the receipt
 of its last real decision, or has none if it never had one.
 
-The pair in the event does not by itself make that row rewrite harmless. The
-snapshot's self-resolved list, the placeholder labels and check 7's last-approve
-read still consult `approvals.resolved_by` (`snapshot.rs`, `export.rs`), so a
-requester's cancel can still make a legitimate approve look like
-self-approval. That is pre-existing, it is latent while humans act only in the
-default organization, and it is tracked as #2880 — not claimed as fixed here.
+The pair in the event does not by itself make that row rewrite harmless: a
+receipt whose labels are redacted could not otherwise tell who resolved the
+approval, and check 7's last-approve read falls back to the receipt's flag.
+#2880 fixed that at the decision rather than at the rewrite: `approval_resolve`
+records `resolver_is_requester` in the `agent.approval.resolved` payload — a
+fact, not a label, so the cross-organization redaction that nulls `resolved_by`
+leaves it in place — and the snapshot's self-resolved list prefers it, falling
+back to `approvals.resolved_by` only for a decision recorded before the field
+existed. A withdrawal still rewrites the row, and the row is still what the UI
+shows; what the row can no longer do is change what a later checkpoint records.
+Re-exporting an older checkpoint is unaffected: it serves the list it froze.
 
 **The pre-strip digest needs nothing new.** The requested event already carries
 `payload_sha256`, computed at request time from the payload as the requester

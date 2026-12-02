@@ -1702,6 +1702,55 @@ fn all_twelve_review_egress_probes_are_blocked_or_hash_only_redacted() {
     }
 }
 
+/// A requester who cancels their own relay draft after somebody else approved
+/// it must not turn that approve into a self-approval in the evidence.
+/// `relay::cancel` rewrites `approvals.resolved_by` and appends no
+/// `agent.approval.resolved` event, so what the export records about who
+/// resolved the approval has to come from the ledger event, not from the row
+/// (hub #2880).
+#[test]
+fn a_relay_cancel_does_not_turn_a_legitimate_approve_into_a_violation() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let policy =
+        json!({ "version": 1, "rules": [{ "tool": "deliverable_release", "action": "require_approval" }] });
+    seed_release_hub(
+        &db,
+        &sk,
+        &pk,
+        &ReleaseSeed {
+            policy: Some(policy),
+            config_event: true,
+            requester: "builder-1",
+            resolver: "operator",
+            second_policy: false,
+            resolutions: &[],
+        },
+    );
+
+    // Exactly what `relay::cancel` does to an approved draft: the requester's
+    // own label lands in `resolved_by`, and no new resolved event is written.
+    db.write(|tx| {
+        tx.execute("UPDATE approvals SET resolved_by = 'builder-1' WHERE id = 1", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let cp = db.write(|tx| write_hub_cp_at_head(tx, "cp-cancelled", &sk, FIXTURE_KEY_ID)).unwrap();
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("cancelled");
+    export_signed(&db, &cp, &dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "a cancel is not a resolution: {v:?}");
+    assert_ne!(
+        v.separation_of_duties.status,
+        ClaimStatus::Refused,
+        "the approve was made by operator, not by the requester: {v:?}"
+    );
+}
+
 /// Real-hub compatibility tests:
 /// 1. ORG-EVENT-DEFAULT: another org's (`acme`) `agent.approval.resolved` sits
 ///    in the `default` ledger -> `default`'s `org` bundle redacts it to a
@@ -9278,4 +9327,154 @@ fn an_unknown_anchor_class_scans_a_listed_anchor_commit() {
     );
     sign_bundle_offline(&dir, &signing_key(FIXTURE_KEY_SEED).0);
     assert_refused(&verify_bundle_dir(&dir, &anchor_trust()).unwrap(), "forbidden_private_content");
+}
+
+/// A relay cancel must not fabricate a separation-of-duties violation in the
+/// exported evidence of another organization (#2880).
+///
+/// `relay::cancel` moves an approved draft to denied or revoked and rewrites
+/// `approvals.resolved_by` to the canceller. In a `hub` bundle another
+/// organization's labels are a placeholder, so the receipt's
+/// `resolver_is_requester` is the checkpoint's self-resolved list, and that
+/// list reads the row. A requester who cancels their own draft after someone
+/// else approved it therefore turns a legitimate approve into "the requester
+/// resolved it", and check 7 refuses the bundle with `receipt_sod_violation`.
+///
+/// The row rewrite below is what `relay::cancel` does, with no new resolved
+/// event; the event records `resolved_by: null`, as a cross-organization
+/// approve sits in the default ledger, and carries the decision's own
+/// `resolver_is_requester` fact, which redaction does not touch.
+#[test]
+fn a_relay_cancel_in_another_organization_does_not_invent_a_receipt_sod_violation() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let payload = json!({ "action": "acme-deploy" });
+    let canon = ua_core::canonical::to_string(&payload);
+    let digest = sha256_hex(canon.as_bytes());
+
+    let cp = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            // An approval in another organization, approved by someone who is
+            // not the requester.
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (55, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-approver', \
+                 'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                [&canon],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.approval.resolved",
+                    json!({
+                        "approval_id": 55,
+                        "tool": "deploy_prod",
+                        "decision": "approve",
+                        // Redacted: another organization's label never
+                        // reaches the default ledger.
+                        "resolved_by": Value::Null,
+                        // The decision's own fact, which redaction does not
+                        // touch and a later withdrawal cannot rewrite.
+                        "resolver_is_requester": false,
+                        "transport": "ui",
+                        "payload_sha256": digest
+                    }),
+                )
+                .by("system"),
+            )?;
+            // Exactly what `relay::cancel` does to the row: the canceller's
+            // label lands in `resolved_by` and no new resolved event is
+            // written. A cancel is not a resolution.
+            tx.execute("UPDATE approvals SET status = 'revoked', resolved_by = 'acme-requester' WHERE id = 55", [])?;
+            write_hub_cp_at_head(tx, "cp-acme-cancel", &sk, FIXTURE_KEY_ID)
+        })
+        .unwrap();
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
+    sign_bundle_offline(&dir, &sk);
+
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    let receipt: ApprovalReceipt =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("approvals/55.json")).unwrap()).unwrap();
+    assert!(
+        !receipt.resolver_is_requester,
+        "a cancel is not a resolution: acme-approver resolved this, not the requester"
+    );
+    assert_ne!(
+        v.separation_of_duties.status,
+        ClaimStatus::Refused,
+        "a cancel created a separation-of-duties violation: {v:?}"
+    );
+    assert!(v.ok, "{v:?}");
+}
+
+/// The guard on the fix for #2880: a decision whose requester and resolver
+/// really are the same person is still refused in another organization. The
+/// reproducer above proves the decision's own fact wins over a rewritten row;
+/// this proves the fact is not simply answered "no" for everyone.
+#[test]
+fn a_self_resolved_decision_in_another_organization_is_still_refused() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let payload = json!({ "action": "acme-deploy" });
+    let canon = ua_core::canonical::to_string(&payload);
+    let digest = sha256_hex(canon.as_bytes());
+
+    let cp = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (56, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-requester', \
+                 'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                [&canon],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.approval.resolved",
+                    json!({
+                        "approval_id": 56,
+                        "tool": "deploy_prod",
+                        "decision": "approve",
+                        "resolved_by": Value::Null,
+                        "resolver_is_requester": true,
+                        "transport": "ui",
+                        "payload_sha256": digest
+                    }),
+                )
+                .by("system"),
+            )?;
+            write_hub_cp_at_head(tx, "cp-acme-self", &sk, FIXTURE_KEY_ID)
+        })
+        .unwrap();
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
+    sign_bundle_offline(&dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert_eq!(v.exit_code, 1, "a self-approval must still be refused: {v:?}");
+    assert_eq!(v.reason.as_deref(), Some("receipt_sod_violation"), "{v:?}");
 }

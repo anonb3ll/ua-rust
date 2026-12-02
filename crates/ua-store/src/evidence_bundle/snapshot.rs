@@ -736,6 +736,50 @@ fn live_release_revisions(conn: &Connection, org: Option<&str>) -> UaResult<Vec<
     Ok(ids)
 }
 
+/// The decision-time `resolver_is_requester` fact each
+/// `agent.approval.resolved` event carries, per approval, taking the last such
+/// event at or before the cutoff.
+///
+/// A checkpoint cannot take this from [`self_resolved_approvals`]' row alone.
+/// A relay withdrawal records no resolved event but does rewrite the row's
+/// `resolved_by` (and `resolved_at`) to the canceller, so a requester who
+/// cancels their own draft after someone else approved it makes the row read
+/// as self-resolved. The fact is a boolean, not a label, so the
+/// cross-organization redaction that nulls `resolved_by` leaves it intact.
+/// An event written before the field existed is absent from the map, which
+/// keeps the row rule for it.
+fn decision_self_resolution(conn: &Connection, cutoff_ts: &str) -> UaResult<BTreeMap<i64, bool>> {
+    let mut facts = BTreeMap::new();
+    if !table_exists(conn, "event_log")? {
+        return Ok(facts);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT payload, created_at FROM event_log WHERE channel = 'agent.approval.resolved' ORDER BY seq",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (payload, created_at) = row?;
+        if cmp_ts(&created_at, cutoff_ts) == Ordering::Greater {
+            continue;
+        }
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload) else { continue };
+        let Some(approval_id) = payload.get("approval_id").and_then(serde_json::Value::as_i64) else {
+            continue;
+        };
+        match payload.get("resolver_is_requester").and_then(serde_json::Value::as_bool) {
+            Some(flag) => {
+                facts.insert(approval_id, flag);
+            }
+            // The latest decision at this cutoff predates the fact: the row
+            // answers for this approval, never an older event's answer.
+            None => {
+                facts.remove(&approval_id);
+            }
+        }
+    }
+    Ok(facts)
+}
+
 fn self_resolved_approvals(conn: &Connection, org: Option<&str>, cutoff_ts: &str) -> UaResult<Vec<i64>> {
     if !table_exists(conn, "approvals")?
         || !column_exists(conn, "approvals", "resolved_by")?
@@ -760,11 +804,20 @@ fn self_resolved_approvals(conn: &Connection, org: Option<&str>, cutoff_ts: &str
             stmt.query_map([], map)?.collect::<Result<_, _>>()?
         }
     };
+    // The decision's own fact wins where the hub recorded one: a relay
+    // withdrawal overwrites the row after the decision, so the row cannot be
+    // the last word on who resolved it.
+    let decided = decision_self_resolution(conn, cutoff_ts)?;
     let mut ids: Vec<i64> = rows
         .into_iter()
-        .filter(|(_, req, res, at)| {
+        .filter(|(id, req, res, at)| {
             cmp_ts(at, cutoff_ts) != Ordering::Greater
-                && matches!((req, res), (Some(a), Some(b)) if a.trim().eq_ignore_ascii_case(b.trim()))
+                && match decided.get(id) {
+                    Some(flag) => *flag,
+                    None => {
+                        matches!((req, res), (Some(a), Some(b)) if a.trim().eq_ignore_ascii_case(b.trim()))
+                    }
+                }
         })
         .map(|(id, ..)| id)
         .collect();
