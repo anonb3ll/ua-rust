@@ -651,15 +651,23 @@ unsupported version). A refusal is never downgraded to a warning.
      checkpoint's). A pin cannot be checked against rows the verifier cannot
      read, so for these fields the pinned head is compared with the
      checkpoint only.
-   - An unknown **checkpoint `format`** (with any bundle format): the
-     checkpoint's fields are not read either. The manifest digest, paths and
-     file digests are checked, and `manifest.sig` is checked under the key
-     the checkpoint's `checkpoint.key_id` names, refused or deferred as in the
-     main path; a checkpoint that names no key (the field missing or not a
-     string) names `""`, so with `--anchor-key` it is `key_mismatch` (`1`)
-     and with a trust file an unknown key (`2`). **Neither the checkpoint
-     signature nor any pinned `hub`/`org` head is checked: with a pin set, a
-     bundle whose checkpoint format is unknown stays `2`** (cannot verify),
+   - An unknown **checkpoint `format`**: the checkpoint's fields are not
+     checked either. The manifest digest, paths and file digests are
+     checked, and `manifest.sig` is checked under the key the checkpoint's
+     `checkpoint.key_id` names, refused or deferred as in the main path.
+     How the checkpoint is read depends on the bundle format. With a
+     **known** bundle format (and `artifact_content`), `checkpoint.json`
+     must still parse strictly as a checkpoint file of the known shape
+     before its `format` is looked at, so a checkpoint whose `key_id` is
+     missing or not a string (or that lacks another field of that shape, or
+     carries a top-level field it does not have) is `invalid_checkpoint`
+     (`1`), whatever the trust. With an **unknown** bundle `format` or
+     `artifact_content`, only its `format` and `checkpoint.key_id` are read
+     from the JSON, and a checkpoint that names no key (the field missing or
+     not a string) names `""`, so with `--anchor-key` it is `key_mismatch`
+     (`1`) and with a trust file an unknown key (`2`). **Neither the
+     checkpoint signature nor any pinned `hub`/`org` head is checked: with a
+     pin set, a bundle whose checkpoint format is unknown stays `2`** (cannot verify),
      never `0`. That is the owner's decision: refusing it would turn a
      genuine future-format bundle into a refusal for every pinned verifier.
 4. **Row hashes and chain continuity.** Every unredacted row's `entry_hash` is

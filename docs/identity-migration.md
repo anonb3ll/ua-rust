@@ -1215,16 +1215,22 @@ what makes it safe.**
 | `orgs` | `memory_consolidator_id` | none: updated |
 
 Later backfill families (`#2876`). A table family converted after I6 ships
-its own backfill part, `backfill_part(<name>, <refs>)`, over tables no
-earlier backfill part lists: each referencing table belongs to one backfill
-part, and a part that lists a table another part already recorded is
-refused with its name, instead of reading as committed. The objects every
-family shares are created once, by the first backfill part on a database,
-and a later part finds them and leaves them: the tenant scoping of
+its own backfill part, `backfill_part(<name>, <refs>, false)`, over tables
+no earlier backfill part lists: each referencing table belongs to one
+backfill part, and a part that lists a table another part already recorded
+is refused with its name, instead of reading as committed (the same refusal
+covers a propagation trigger dropped by hand after a part committed, and its
+message names both causes). The objects every family shares are created
+once, by the released part (`identity.v1.backfill`, built with `released:
+true`), and a later part finds them and leaves them: the tenant scoping of
 `principal_names_start_unknown`, its three guards and
 `principal_names_start_known` (all four whole-table, so one set covers every
-family), and the `forget_reuse_dangling` counter, which stays the first
-part's snapshot. The watermark guards are per family: the first part keeps
+family), and the `forget_reuse_dangling` counter, which stays the released
+part's snapshot. This is keyed on the flag, not on which part runs first
+(`#2877`): a later part registered ahead of the released one is refused
+before it writes anything, and the released part refuses to run where the
+shared objects already exist, so its DDL cannot depend on registration
+order. The watermark guards are per family: the released part keeps
 `identity_backfill_watermarks_{fixed,no_delete,no_insert}`, scoped by
 `WHEN table_name IN (<its tables>)`; a later part adds
 `identity_backfill_watermarks_{fixed,no_delete,no_insert}_<table>` for each

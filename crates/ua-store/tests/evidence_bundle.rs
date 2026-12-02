@@ -9015,6 +9015,16 @@ fn parity_rows() -> Vec<ParityRow> {
             "missing_file",
         ),
         row(
+            "listed-file-dir",
+            "good_hub",
+            |d, _| {
+                std::fs::remove_file(d.join("withheld.json")).unwrap();
+                std::fs::create_dir(d.join("withheld.json")).unwrap();
+            },
+            &[],
+            "invalid_file_type",
+        ),
+        row(
             "checkpoint-unlisted",
             "good_hub",
             |d, m| {
@@ -9078,6 +9088,13 @@ fn parity_rows() -> Vec<ParityRow> {
             |d, _| flip_event_byte(d),
             &["*"],
             "invalid_manifest_signature",
+        ),
+        row(
+            "manifest-signature-size",
+            "good_hub",
+            |d, _| std::fs::write(d.join("manifest.sig"), "0".repeat(4097)).unwrap(),
+            &[],
+            "file_too_large",
         ),
         ParityRow {
             trust: || hub_pin(1, None),
@@ -9149,30 +9166,441 @@ fn parity_rows() -> Vec<ParityRow> {
     ]
 }
 
-/// Refusals the main path gives inline before reading the rows, with why an
-/// unknown field cannot change them. Every other inline refusal there must
-/// have a row in [`parity_rows`].
-const PARITY_EXEMPT: &[(&str, &str)] = &[
+/// How a refusal site the main path reaches before it reads the rows is held
+/// to parity behind an unknown field.
+#[derive(Debug, Clone, Copy)]
+enum Parity {
+    /// A row in [`parity_rows`] pins this reason (as its `reason` or
+    /// `gate_reason`).
+    Row,
+    /// No row can, or need, reach it; the text says why an unknown field
+    /// cannot change the refusal.
+    Exempt(&'static str),
+}
+
+/// The registry of every refusal site in `verify.rs` that the main path
+/// reaches before it reads the rows (#2868 N-b): the function the site is in,
+/// its reason, how many sites in that function give it, and how it is held
+/// to parity. "Before the rows" is `verify_bundle_dir_with_limits` up to
+/// [`ROWS_MARKER`], plus every function in `verify.rs` it calls from there,
+/// transitively (so a new `check_*` helper is in scope as soon as the main
+/// path calls it). A reason is the string literal, the value of the `const`
+/// it names, or `via <callee>` when it is a variable bound from the error of
+/// the call the enclosing `match` / `if let` examines.
+///
+/// The scan in [`unknown_fields_keep_every_main_path_refusal`] must find
+/// exactly these sites, counts included: a new check, even one that reuses
+/// a reason a row already covers, changes a count and fails it until the
+/// check has a parity row (or an exemption) and its entry here.
+const MAIN_PATH_REFUSALS: &[(&str, &str, usize, Parity)] = &[
     (
+        MAIN_PATH,
         "symlink_not_allowed",
-        "the bundle root, producer.json and manifest.json, read before any field is known",
+        3,
+        Parity::Exempt("the bundle root, producer.json and manifest.json, read before any field is known"),
     ),
-    ("file_too_large", "producer.json and manifest.json, read before any field is known"),
-    ("invalid_manifest", "manifest.json does not parse, so no field is known"),
     (
-        "unexpected_bundle_file",
-        "the file layout belongs to the format; an unknown anchor class owns unknown files",
+        MAIN_PATH,
+        "file_too_large",
+        2,
+        Parity::Exempt("producer.json and manifest.json, read before any field is known"),
     ),
-    ("anchor_key_mismatch", "a check of a known anchor class, which an unknown field replaces"),
+    (
+        MAIN_PATH,
+        "invalid_manifest",
+        2,
+        Parity::Exempt("manifest.json is not a regular file or does not parse, so no field is known"),
+    ),
+    (
+        MAIN_PATH,
+        "via collect_relative_files_safe",
+        1,
+        Parity::Exempt("the bundle walk (symlinks, non-regular files, size), before any field is known"),
+    ),
+    (
+        MAIN_PATH,
+        "via parse_manifest_anchor",
+        1,
+        Parity::Exempt(
+            "the anchor's own fields: an unknown anchor class replaces them, and the gate behind an unknown format never reads them",
+        ),
+    ),
+    (
+        MAIN_PATH,
+        "unexpected_bundle_file",
+        1,
+        Parity::Exempt("the file layout belongs to the format; an unknown anchor class owns unknown files"),
+    ),
+    // A required file, and `anchor/commit` when the manifest names an anchor.
+    (MAIN_PATH, "missing_required_file", 2, Parity::Row),
+    (
+        MAIN_PATH,
+        "via check_git_anchor",
+        1,
+        Parity::Exempt("a check of a known anchor class, which an unknown field replaces"),
+    ),
+    (
+        MAIN_PATH,
+        "anchor_key_mismatch",
+        1,
+        Parity::Exempt("a check of a known anchor class, which an unknown field replaces"),
+    ),
+    ("unknown_field_gate", "missing_required_file", 1, Parity::Row),
+    ("invalid_checkpoint", "invalid_checkpoint", 1, Parity::Row),
+    (
+        "check_manifest_digest",
+        "manifest_canonical_error",
+        1,
+        Parity::Exempt(
+            "needs a float in the manifest, which the bundle's canonical encoding cannot write; the gate runs this same helper first",
+        ),
+    ),
+    ("check_manifest_digest", "manifest_digest_mismatch", 1, Parity::Row),
+    ("check_manifest_paths", "invalid_manifest_path", 1, Parity::Row),
+    (
+        "read_listed_files",
+        "symlink_not_allowed",
+        1,
+        Parity::Exempt("the bundle walk refuses every symlink first; this branch catches only a race"),
+    ),
+    (
+        "read_listed_files",
+        "file_too_large",
+        1,
+        Parity::Exempt(
+            "needs a size cap the parity rows do not set; the gate reads the listed files through this same helper",
+        ),
+    ),
+    ("read_listed_files", "invalid_file_type", 1, Parity::Row),
+    ("read_listed_files", "missing_file", 1, Parity::Row),
+    ("read_listed_files", "file_digest_mismatch", 1, Parity::Row),
+    ("check_checkpoint", "invalid_checkpoint_fields", 1, Parity::Row),
+    ("check_checkpoint", "manifest_checkpoint_mismatch", 1, Parity::Row),
+    ("check_checkpoint", "checkpoint_digest_mismatch", 1, Parity::Row),
+    // Not UTF-8, unreadable, a bad encoding, and a signature that does not verify.
+    ("check_signatures", "invalid_manifest_signature", 4, Parity::Row),
+    (
+        "check_signatures",
+        "symlink_not_allowed",
+        1,
+        Parity::Exempt("the bundle walk refuses every symlink first; this branch catches only a race"),
+    ),
+    ("check_signatures", "file_too_large", 1, Parity::Row),
+    ("check_signatures", "key_mismatch", 1, Parity::Row),
+    // A bad encoding, and a signature that does not verify.
+    ("check_signatures", "invalid_checkpoint_signature", 2, Parity::Row),
+    ("check_pins_against_checkpoint", "shortened_range", 2, Parity::Row),
+    ("check_pins_against_checkpoint", "pinned_checkpoint_mismatch", 1, Parity::Row),
+    ("check_pins_against_checkpoint", "pinned_org_mismatch", 1, Parity::Row),
+    ("check_pins_against_checkpoint", "org_window_gap", 1, Parity::Row),
+    ("check_pins_against_checkpoint", "org_chain_hash_mismatch", 1, Parity::Row),
 ];
+
+/// The refusals `verify_bundle_dir_with_limits` gives inline after
+/// [`ROWS_MARKER`], with their counts. Each reads the ledger rows (or a file
+/// in the format's own schema), so an unknown `format` or `artifact_content`
+/// gives exit 2 there by design and the `rows`/`receipt` parity rows stand
+/// for them. A check added after the marker changes this list, so it is
+/// seen: if it does not read the rows, it belongs before the marker with a
+/// parity row.
+const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
+    ("count_mismatch", 7),
+    ("forbidden_private_content", 2),
+    ("hash_v_downgrade", 1),
+    ("invalid_artifacts_index", 1),
+    ("invalid_bundle_json", 2),
+    ("invalid_event_json", 1),
+    ("invalid_evidence_rows", 1),
+    ("invalid_policy_revisions", 1),
+    ("invalid_receipt_filename", 2),
+    ("invalid_receipt_json", 1),
+    ("invalid_redacted_event", 3),
+    ("invalid_withheld", 1),
+    ("manifest_window_mismatch", 1),
+    ("policy_revision_unbound", 1),
+    ("receipt_id_filename_mismatch", 1),
+    ("row_hash_mismatch", 1),
+    ("unhashed_row_after_hashed", 1),
+    ("unsupported_hash_v", 1),
+    // `unlisted_payload_in_clear` or `forbidden_private_content`, by the
+    // class a row's content scan finds.
+    ("var reason", 1),
+    ("withheld_count_mismatch", 2),
+];
+
+/// The functions the main path calls once it reads the rows (and does not
+/// call before) that can refuse. Each takes the parsed rows or receipts. A
+/// new helper there is seen here, with the same rule as
+/// [`ROWS_REGION_REFUSALS`].
+const ROW_CHECKS: &[&str] = &[
+    "policy_ledger_bindings",
+    "refuse_receipt",
+    "refuse_trace",
+    "verify_artifact_traces",
+    "verify_evidence_rows",
+    "verify_hub_chain",
+    "verify_org_chain",
+    "verify_policy_revisions",
+    "verify_receipts_and_cross_links",
+];
+
+/// The main path's function and the comment where it starts reading the rows.
+const MAIN_PATH: &str = "verify_bundle_dir_with_limits";
+const ROWS_MARKER: &str = "// Parse remaining hashed files.";
+
+/// The refusal sites of `verify.rs`, found with `syn` (#2868 N-b).
+mod refusal_scan {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use syn::spanned::Spanned;
+    use syn::visit::{self, Visit};
+    use syn::{Expr, Item};
+
+    /// One place that gives a refusal (exit 1).
+    #[derive(Debug, Clone)]
+    pub struct Site {
+        pub func: String,
+        pub line: usize,
+        pub reason: String,
+    }
+
+    /// The refusal sites and the calls between the file's own functions.
+    pub struct Scan {
+        pub sites: Vec<Site>,
+        /// `(caller, line, callee)` for every call of a plain function name.
+        pub calls: Vec<(String, usize, String)>,
+        pub fns: BTreeSet<String>,
+    }
+
+    /// What the main path reaches, split at the rows marker.
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct Scope {
+        /// `(function, reason) -> sites` before the rows.
+        pub main: BTreeMap<(String, String), usize>,
+        /// `reason -> sites` inline in the main function after the marker.
+        pub rows_inline: BTreeMap<String, usize>,
+        /// Functions reached only after the marker that hold a site.
+        pub row_checks: BTreeSet<String>,
+    }
+
+    pub fn scan(src: &str) -> Scan {
+        let file = syn::parse_file(src).expect("verify.rs parses");
+        let mut consts = BTreeMap::new();
+        for item in &file.items {
+            if let Item::Const(c) = item
+                && let Expr::Lit(l) = &*c.expr
+                && let syn::Lit::Str(s) = &l.lit
+            {
+                consts.insert(c.ident.to_string(), s.value());
+            }
+        }
+        let mut v = Visitor {
+            consts,
+            func: None,
+            plumbing: false,
+            scrutinee: Vec::new(),
+            sites: Vec::new(),
+            calls: Vec::new(),
+            fns: BTreeSet::new(),
+        };
+        v.visit_file(&file);
+        Scan { sites: v.sites, calls: v.calls, fns: v.fns }
+    }
+
+    /// Split `scan` at the line of `marker` inside `main_fn`.
+    pub fn scope(src: &str, scan: &Scan, main_fn: &str, marker: &str) -> Scope {
+        let marker_line = src
+            .lines()
+            .position(|l| l.trim() == marker)
+            .unwrap_or_else(|| panic!("the rows marker {marker:?} is missing from verify.rs"))
+            + 1;
+        let reach = |pre: bool| -> BTreeSet<String> {
+            let mut seen = BTreeSet::new();
+            let mut todo: Vec<String> = scan
+                .calls
+                .iter()
+                .filter(|(f, line, _)| f == main_fn && (*line < marker_line) == pre)
+                .map(|(_, _, callee)| callee.clone())
+                .collect();
+            while let Some(f) = todo.pop() {
+                if f == main_fn || !scan.fns.contains(&f) || !seen.insert(f.clone()) {
+                    continue;
+                }
+                todo.extend(scan.calls.iter().filter(|(c, ..)| *c == f).map(|(_, _, callee)| callee.clone()));
+            }
+            seen
+        };
+        let pre = reach(true);
+        let post = reach(false);
+        let mut out =
+            Scope { main: BTreeMap::new(), rows_inline: BTreeMap::new(), row_checks: BTreeSet::new() };
+        for s in &scan.sites {
+            if s.func == main_fn {
+                if s.line < marker_line {
+                    *out.main.entry((s.func.clone(), s.reason.clone())).or_default() += 1;
+                } else {
+                    *out.rows_inline.entry(s.reason.clone()).or_default() += 1;
+                }
+            } else if pre.contains(&s.func) {
+                *out.main.entry((s.func.clone(), s.reason.clone())).or_default() += 1;
+            } else if post.contains(&s.func) {
+                out.row_checks.insert(s.func.clone());
+            }
+        }
+        out
+    }
+
+    struct Visitor {
+        consts: BTreeMap<String, String>,
+        func: Option<String>,
+        /// Inside `impl BundleVerdict` / `impl Refusal`: the constructors
+        /// themselves, which forward a reason they are given.
+        plumbing: bool,
+        /// The callee each enclosing `match` / `if let` examines.
+        scrutinee: Vec<Option<String>>,
+        sites: Vec<Site>,
+        calls: Vec<(String, usize, String)>,
+        fns: BTreeSet<String>,
+    }
+
+    /// The function a scrutinee calls, through `?`, `&` and parentheses.
+    fn callee(e: &Expr) -> Option<String> {
+        match e {
+            Expr::Call(c) => match &*c.func {
+                Expr::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+                _ => None,
+            },
+            Expr::MethodCall(m) => Some(m.method.to_string()),
+            Expr::Try(t) => callee(&t.expr),
+            Expr::Reference(r) => callee(&r.expr),
+            Expr::Paren(p) => callee(&p.expr),
+            _ => None,
+        }
+    }
+
+    impl Visitor {
+        fn site(&mut self, arg: Option<&Expr>, line: usize) {
+            if self.plumbing {
+                return;
+            }
+            let Some(func) = self.func.clone() else { return };
+            let reason = match arg {
+                Some(Expr::Lit(l)) => match &l.lit {
+                    syn::Lit::Str(s) => s.value(),
+                    _ => "expression".to_string(),
+                },
+                Some(Expr::Path(p)) if p.path.get_ident().is_some() => {
+                    let name = p.path.get_ident().unwrap().to_string();
+                    match self.consts.get(&name) {
+                        Some(v) => v.clone(),
+                        None => match self.scrutinee.last().cloned().flatten() {
+                            Some(c) => format!("via {c}"),
+                            None => format!("var {name}"),
+                        },
+                    }
+                }
+                _ => "expression".to_string(),
+            };
+            self.sites.push(Site { func, line, reason });
+        }
+    }
+
+    impl<'ast> Visit<'ast> for Visitor {
+        fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+            let test_only = m.attrs.iter().any(|a| {
+                a.path().is_ident("cfg")
+                    && a.meta.require_list().is_ok_and(|l| l.tokens.to_string().contains("test"))
+            });
+            if !test_only {
+                visit::visit_item_mod(self, m);
+            }
+        }
+
+        fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
+            let ty = match &*i.self_ty {
+                syn::Type::Path(p) => p.path.segments.last().map(|s| s.ident.to_string()),
+                _ => None,
+            };
+            let prev = self.plumbing;
+            self.plumbing = matches!(ty.as_deref(), Some("BundleVerdict" | "Refusal"));
+            visit::visit_item_impl(self, i);
+            self.plumbing = prev;
+        }
+
+        fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
+            self.fns.insert(f.sig.ident.to_string());
+            let prev = self.func.replace(f.sig.ident.to_string());
+            visit::visit_item_fn(self, f);
+            self.func = prev;
+        }
+
+        fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+            let prev = self.func.replace(f.sig.ident.to_string());
+            visit::visit_impl_item_fn(self, f);
+            self.func = prev;
+        }
+
+        fn visit_expr_match(&mut self, m: &'ast syn::ExprMatch) {
+            self.visit_expr(&m.expr);
+            self.scrutinee.push(callee(&m.expr));
+            for arm in &m.arms {
+                self.visit_arm(arm);
+            }
+            self.scrutinee.pop();
+        }
+
+        fn visit_expr_if(&mut self, i: &'ast syn::ExprIf) {
+            if let Expr::Let(l) = &*i.cond {
+                self.visit_expr(&l.expr);
+                self.scrutinee.push(callee(&l.expr));
+                self.visit_block(&i.then_branch);
+                self.scrutinee.pop();
+                if let Some((_, e)) = &i.else_branch {
+                    self.visit_expr(e);
+                }
+            } else {
+                visit::visit_expr_if(self, i);
+            }
+        }
+
+        fn visit_expr_method_call(&mut self, m: &'ast syn::ExprMethodCall) {
+            if m.method == "refuse" || m.method == "set_refuse" {
+                self.site(m.args.first(), m.method.span().start().line);
+            }
+            visit::visit_expr_method_call(self, m);
+        }
+
+        fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
+            if let Expr::Path(p) = &*c.func {
+                let segs: Vec<String> = p.path.segments.iter().map(|s| s.ident.to_string()).collect();
+                let line = c.span().start().line;
+                match segs.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                    ["Refusal", "new"] => self.site(c.args.iter().nth(2), line),
+                    ["Refusal", "integrity"] => self.site(c.args.first(), line),
+                    [name] => {
+                        if let Some(f) = &self.func {
+                            self.calls.push((f.clone(), line, name.to_string()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            visit::visit_expr_call(self, c);
+        }
+    }
+}
 
 /// Parity guard (#2866): every refusal the main path reaches stays a
 /// refusal (exit 1) behind an injected unknown field. An unknown anchor
 /// class keeps the same refusal for every row; an unknown `format` or
 /// `artifact_content` keeps it for every check that does not read the rows,
-/// and gives exit 2 for the ones that do. The source scan fails when a
-/// refusal is added inline to the main path's checks before the rows are
-/// read without a row here, so a check added only to the main path is seen.
+/// and gives exit 2 for the ones that do. The source scan (#2868 N-b)
+/// parses `verify.rs` with `syn` and must find exactly the refusal sites
+/// [`MAIN_PATH_REFUSALS`], [`ROWS_REGION_REFUSALS`] and [`ROW_CHECKS`]
+/// list: inline or in a helper the main path calls, with a literal, a
+/// `const` or a variable reason, before the rows marker or after it. Each
+/// site before the rows has a parity row or a stated exemption, and every
+/// row's reason is a site there.
 #[test]
 fn unknown_fields_keep_every_main_path_refusal() {
     let tmp = tempdir().unwrap();
@@ -9217,26 +9645,100 @@ fn unknown_fields_keep_every_main_path_refusal() {
     let src =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/evidence_bundle/verify.rs"))
             .unwrap();
-    let start = src.find("pub fn verify_bundle_dir_with_limits").unwrap();
-    let end = src.find("// Parse remaining hashed files.").unwrap();
-    let mut inline = Vec::new();
-    let mut rest = &src[start..end];
-    while let Some(i) = rest.find("refuse(") {
-        rest = &rest[i + "refuse(".len()..];
-        let arg = rest.trim_start();
-        if let Some(lit) = arg.strip_prefix('"') {
-            inline.push(lit[..lit.find('"').unwrap()].to_string());
+    let scan = refusal_scan::scan(&src);
+    let found = refusal_scan::scope(&src, &scan, MAIN_PATH, ROWS_MARKER);
+    let registered: BTreeMap<(String, String), usize> =
+        MAIN_PATH_REFUSALS.iter().map(|(f, r, n, _)| ((f.to_string(), r.to_string()), *n)).collect();
+    assert_eq!(registered.len(), MAIN_PATH_REFUSALS.len(), "MAIN_PATH_REFUSALS lists a site twice");
+    assert_eq!(
+        found.main, registered,
+        "the refusal sites the main path reaches before the rows changed: give a new check a row in \
+         parity_rows (or an exemption) and its entry in MAIN_PATH_REFUSALS"
+    );
+    let rows_region: BTreeMap<String, usize> =
+        ROWS_REGION_REFUSALS.iter().map(|(r, n)| (r.to_string(), *n)).collect();
+    assert_eq!(
+        found.rows_inline, rows_region,
+        "the refusals after {ROWS_MARKER:?} changed: a check that does not read the rows belongs before \
+         the marker, with a parity row; one that does goes in ROWS_REGION_REFUSALS"
+    );
+    let row_checks: std::collections::BTreeSet<String> = ROW_CHECKS.iter().map(|f| f.to_string()).collect();
+    assert_eq!(
+        found.row_checks, row_checks,
+        "the functions that refuse after {ROWS_MARKER:?} changed: one that does not read the rows belongs \
+         before the marker, with a parity row; one that does goes in ROW_CHECKS"
+    );
+
+    let covered: Vec<&str> = rows.iter().flat_map(|r| [r.reason, r.gate_reason]).flatten().collect();
+    for (func, reason, _, parity) in MAIN_PATH_REFUSALS {
+        match parity {
+            Parity::Row => assert!(
+                covered.contains(reason),
+                "{func}: main-path refusal {reason:?} has no parity row: add one to parity_rows, or give \
+                 it Parity::Exempt with its reason"
+            ),
+            Parity::Exempt(why) => {
+                assert!(!why.trim().is_empty(), "{func}: exempt {reason:?} states no reason")
+            }
         }
     }
-    assert!(inline.len() >= PARITY_EXEMPT.len(), "scan found {inline:?}");
-    let covered: Vec<&str> = rows.iter().filter_map(|r| r.reason).collect();
-    for reason in &inline {
+    for reason in covered {
         assert!(
-            covered.contains(&reason.as_str()) || PARITY_EXEMPT.iter().any(|(e, _)| e == reason),
-            "main-path refusal {reason:?} has no parity row: add one to parity_rows, or an exemption with its \
-             reason to PARITY_EXEMPT"
+            MAIN_PATH_REFUSALS.iter().any(|(_, r, _, p)| *r == reason && matches!(p, Parity::Row)),
+            "parity row reason {reason:?} is no Parity::Row site of MAIN_PATH_REFUSALS"
         );
     }
+}
+
+/// #2868 N-b: the scan behind the parity guard sees each shape the old
+/// text scan missed: a refusal in a helper the main path calls, a reason
+/// passed as a `const` or bound from a callee's error, a second site reusing
+/// a reason, and a refusal after the rows marker (inline or in a helper).
+#[test]
+fn the_parity_scan_sees_helpers_consts_variables_reuse_and_the_rows_region() {
+    let src = r#"
+const NAMED: &str = "const_reason";
+impl BundleVerdict {
+    fn refuse(self, reason: &str) -> Self { self.set_refuse(reason, "", None); self }
+}
+fn check_new() -> Result<(), Refusal> {
+    Err(Refusal::integrity("helper_reason", String::new(), None))
+}
+fn deeper() -> Result<(), Refusal> {
+    Err(Refusal::new(RefusedClaim::Integrity, "", "deep_reason", "", None))
+}
+fn check_outer() -> Result<(), Refusal> { deeper() }
+fn produce() -> Result<(), (&'static str, String)> { Ok(()) }
+fn row_check(v: &mut BundleVerdict) { v.set_refuse("row_helper_reason", "", None); }
+fn unreached(v: BundleVerdict) -> BundleVerdict { v.refuse("unreached_reason", "", None) }
+pub fn main_path(v: BundleVerdict) -> BundleVerdict {
+    if let Err(r) = check_new() { return r.apply(v); }
+    if let Err(r) = check_outer() { return r.apply(v); }
+    if let Err((reason, detail)) = produce() { return v.refuse(reason, detail, None); }
+    if a { return v.refuse(NAMED, "", None); }
+    if b { return v.refuse("covered_reason", "", None); }
+    if c { return v.refuse("covered_reason", "", None); }
+    // rows start
+    if d { return v.refuse("after_marker", "", None); }
+    row_check(&mut v);
+    v
+}
+"#;
+    let scan = refusal_scan::scan(src);
+    let found = refusal_scan::scope(src, &scan, "main_path", "// rows start");
+    let key = |f: &str, r: &str| (f.to_string(), r.to_string());
+    assert_eq!(
+        found.main,
+        BTreeMap::from([
+            (key("check_new", "helper_reason"), 1),
+            (key("deeper", "deep_reason"), 1),
+            (key("main_path", "const_reason"), 1),
+            (key("main_path", "covered_reason"), 2),
+            (key("main_path", "via produce"), 1),
+        ])
+    );
+    assert_eq!(found.rows_inline, BTreeMap::from([("after_marker".to_string(), 1)]));
+    assert_eq!(found.row_checks, std::collections::BTreeSet::from(["row_check".to_string()]));
 }
 
 /// S1 of the #207 review, owner decision: with an unknown checkpoint
@@ -9303,6 +9805,24 @@ fn an_unknown_checkpoint_format_naming_no_key_is_a_key_mismatch_under_anchor_key
             assert_refused(&verify_bundle_dir(&dir, &pinned_anchor_key_trust()).unwrap(), "key_mismatch");
             let v = verify_bundle_dir(&dir, &anchor_trust()).unwrap();
             assert_eq!(v.exit_code, 2, "{name} {field}: {v:?}");
+        }
+        // #2868 N-a: with a known bundle format the checkpoint is parsed
+        // strictly as the known shape before its format is read, so the same
+        // checkpoint is invalid_checkpoint (exit 1) under either trust.
+        let dir = forged(
+            tmp.path(),
+            &format!("{name}-known"),
+            "good_hub",
+            |d, _| {
+                edit_checkpoint_json(d, |cp| {
+                    cp["format"] = json!("ua.evidence.checkpoint.v9");
+                    key_edit(cp);
+                })
+            },
+            &["ledger/checkpoint.json"],
+        );
+        for trust in [pinned_anchor_key_trust(), anchor_trust()] {
+            assert_refused(&verify_bundle_dir(&dir, &trust).unwrap(), "invalid_checkpoint");
         }
     }
 }
