@@ -9342,7 +9342,8 @@ fn an_unknown_anchor_class_scans_a_listed_anchor_commit() {
 ///
 /// The row rewrite below is what `relay::cancel` does, with no new resolved
 /// event; the event records `resolved_by: null`, as a cross-organization
-/// approve sits in the default ledger.
+/// approve sits in the default ledger, and carries the decision's own
+/// `resolver_is_requester` fact, which redaction does not touch.
 #[test]
 fn a_relay_cancel_in_another_organization_does_not_invent_a_receipt_sod_violation() {
     let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
@@ -9379,7 +9380,12 @@ fn a_relay_cancel_in_another_organization_does_not_invent_a_receipt_sod_violatio
                         "approval_id": 55,
                         "tool": "deploy_prod",
                         "decision": "approve",
+                        // Redacted: another organization's label never
+                        // reaches the default ledger.
                         "resolved_by": Value::Null,
+                        // The decision's own fact, which redaction does not
+                        // touch and a later withdrawal cannot rewrite.
+                        "resolver_is_requester": false,
                         "transport": "ui",
                         "payload_sha256": digest
                     }),
@@ -9412,4 +9418,63 @@ fn a_relay_cancel_in_another_organization_does_not_invent_a_receipt_sod_violatio
         "a cancel created a separation-of-duties violation: {v:?}"
     );
     assert!(v.ok, "{v:?}");
+}
+
+/// The guard on the fix for #2880: a decision whose requester and resolver
+/// really are the same person is still refused in another organization. The
+/// reproducer above proves the decision's own fact wins over a rewritten row;
+/// this proves the fact is not simply answered "no" for everyone.
+#[test]
+fn a_self_resolved_decision_in_another_organization_is_still_refused() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let payload = json!({ "action": "acme-deploy" });
+    let canon = ua_core::canonical::to_string(&payload);
+    let digest = sha256_hex(canon.as_bytes());
+
+    let cp = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (56, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-requester', \
+                 'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                [&canon],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.approval.resolved",
+                    json!({
+                        "approval_id": 56,
+                        "tool": "deploy_prod",
+                        "decision": "approve",
+                        "resolved_by": Value::Null,
+                        "resolver_is_requester": true,
+                        "transport": "ui",
+                        "payload_sha256": digest
+                    }),
+                )
+                .by("system"),
+            )?;
+            write_hub_cp_at_head(tx, "cp-acme-self", &sk, FIXTURE_KEY_ID)
+        })
+        .unwrap();
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
+    sign_bundle_offline(&dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert_eq!(v.exit_code, 1, "a self-approval must still be refused: {v:?}");
+    assert_eq!(v.reason.as_deref(), Some("receipt_sod_violation"), "{v:?}");
 }
