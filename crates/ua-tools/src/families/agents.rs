@@ -279,6 +279,7 @@ pub(crate) fn row_label_org(c: &Connection, label: &str) -> UaResult<Option<Stri
 pub(crate) fn label_holder(c: &Connection, label: &str) -> UaResult<Option<(String, Option<String>)>> {
     for sql in [
         "SELECT org_id, agent_id FROM agents WHERE label = ?1 COLLATE NOCASE ORDER BY (label = ?1) DESC LIMIT 1",
+        // `agent_lifecycle.agent` is `COLLATE NOCASE`: this matches any case.
         "SELECT org_id, NULL FROM agent_lifecycle WHERE agent = ?1",
         "SELECT org_id, NULL FROM agent_tokens WHERE agent_label = ?1 COLLATE NOCASE AND status = 'active' \
          ORDER BY (agent_label = ?1) DESC, id LIMIT 1",

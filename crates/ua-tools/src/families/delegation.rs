@@ -900,6 +900,12 @@ fn run_guard(
         sql.push_str(" AND t.id = ?");
         p.push(SqlValue::Integer(t));
     }
+    // Refuse-only (slice I7c; ruling 3 of the I7c read): the task's
+    // `claimed_by` and `current_run_agent` are the labels the claim and the
+    // dispatch recorded, compared by label. They are AND-ed onto the id match
+    // above, so they can only narrow it: after a rename the agent's new label
+    // no longer equals them and the fenced transition is refused
+    // (`run_not_current`), never granted to anyone.
     sql.push_str(
         " AND t.claimed_by = ? AND t.cancel_requested = 0 AND t.current_run_id = ? AND t.current_run_agent = ? \
          AND t.status = 'doing')",

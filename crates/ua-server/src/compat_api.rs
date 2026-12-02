@@ -708,7 +708,7 @@ async fn approval_request(
             // A request already on record for this exact call (denied, a
             // live pass, or pending) answers as it stands, whatever the caps
             // say. Read-only: nothing is consumed.
-            if let Some(state) = approvals::peek(tx, cfg, &c.org_id, &c.label, &t, &p)? {
+            if let Some(state) = approvals::peek(tx, cfg, &c.org_id, &c.label, c.actor_agent_id(&c.label), &t, &p)? {
                 return Ok(RequestOutcome::Recorded(state));
             }
             // Bound the human inbox: one requester cannot queue more than

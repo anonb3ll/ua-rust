@@ -81,8 +81,13 @@ from its commit history.
   approval's resolver is its requester compares the verified
   `(kind, id)` pairs when both sides have one, and the labels otherwise;
   people have no principal until memberships exist, so a person's approval
-  is still compared by label. `delegations.to_agent_id` stays
-  label-resolved (condition D3).
+  is still compared by label. The approval gate matches a call to its
+  requester's denial, pass or pending request the same way, so the label's
+  next holder after a forget never spends the forgotten agent's approved
+  pass. The delegation run fence and the dispatch
+  run checks still compare recorded labels but are refuse-only: a recorded
+  agent id that differs from the caller's refuses. `delegations.to_agent_id`
+  stays label-resolved (condition D3).
 
 - The identity backfill and principal-birth propagation (slice I6 of
   `docs/identity-migration.md`). The standalone schema part

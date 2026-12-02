@@ -212,6 +212,12 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 ///   as before: a stop recorded under a name is still honoured for a
 ///   credential or a row that names the agent by that name only. This fails
 ///   closed; it reads no id from a label (open question 15).
+/// - The label half matches without regard to case, as the agent-row
+///   lookup does: `agent_lifecycle.agent` is declared `COLLATE NOCASE` (its
+///   key), and SQLite compares `agent = ?1` under the column's collation, so
+///   a case variant of a stopped label is never read as `active`. The key
+///   holds one row per label whatever its case, so there is no exact match
+///   to put first.
 fn load(c: &Connection, agent: &str, id: Option<&str>) -> UaResult<Option<Row>> {
     let id = match id {
         Some(id) => Some(id.to_string()),

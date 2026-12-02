@@ -1222,3 +1222,59 @@ async fn a_stop_written_before_a_rename_holds_at_the_claim_gate_under_the_new_na
         assert_eq!(out["claimed"], true, "{out}");
     }
 }
+
+/// Slice I7c, ruling 1 of the I7c read: when no agent row holds a label (a
+/// rename left it behind), the claim gate has no id to key on and reads
+/// every lifecycle row under the label, so a stop bound to *another* id
+/// (the renamed agent's) still refuses a caller presenting that label
+/// alone. The no-holder branch fails closed; this pins it.
+#[tokio::test]
+async fn a_stop_bound_to_another_id_still_refuses_under_a_label_no_agent_holds() {
+    use ua_tools::families::governance::is_retired;
+    let h = H::new();
+    let op = operator();
+    for (old, renamed, verb, code) in [
+        ("builder-3", "builder-7", "agent_pause", "agent_paused"),
+        ("builder-4", "builder-6", "agent_retire", "agent_retired"),
+    ] {
+        h.ok(&agent_named(old, DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+        let x = h.agent_id(old);
+        h.coord(&op, verb, json!({ "agent": old, "reason": "maintenance" })).await.unwrap();
+        h.rename(&x, renamed);
+        assert_eq!(h.count(&format!("SELECT COUNT(*) FROM agents WHERE label = '{old}' COLLATE NOCASE")), 0);
+        assert_eq!(
+            h.text(&format!("SELECT agent_id FROM agent_lifecycle WHERE agent = '{old}'")).as_deref(),
+            Some(x.as_str()),
+            "the row under the label is bound to another id"
+        );
+        let task = h.add(&op, json!({ "title": format!("work for {old}") })).await;
+        let e = h.err(&agent_named(old, DEFAULT_ORG), "task_claim", json!({ "id": task })).await;
+        assert_eq!(reason(&e), code, "{e:?}");
+        assert_eq!(h.hub.db().read(move |c| is_retired(c, old)).unwrap(), code == "agent_retired");
+    }
+}
+
+/// Slice I7c, the I7c read's should-fix: with no id to key on, the label
+/// half of the lifecycle read matches without regard to case, as the
+/// agent-row lookup does (`agent_lifecycle.agent` is `COLLATE NOCASE`, so
+/// `agent = ?` already compares under it). A case variant of a stopped label
+/// is refused, not read as `active`; this pins it.
+#[tokio::test]
+async fn a_stop_is_read_without_regard_to_case_when_no_agent_holds_the_label() {
+    use ua_tools::families::governance::is_retired;
+    let h = H::new();
+    let op = operator();
+    for (old, variant, renamed, verb, code) in [
+        ("builder-5", "Builder-5", "builder-55", "agent_pause", "agent_paused"),
+        ("builder-2", "BUILDER-2", "builder-22", "agent_retire", "agent_retired"),
+    ] {
+        h.ok(&agent_named(old, DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+        let x = h.agent_id(old);
+        h.coord(&op, verb, json!({ "agent": old, "reason": "maintenance" })).await.unwrap();
+        h.rename(&x, renamed);
+        let task = h.add(&op, json!({ "title": format!("work for {variant}") })).await;
+        let e = h.err(&agent_named(variant, DEFAULT_ORG), "task_claim", json!({ "id": task })).await;
+        assert_eq!(reason(&e), code, "{e:?}");
+        assert_eq!(h.hub.db().read(move |c| is_retired(c, variant)).unwrap(), code == "agent_retired");
+    }
+}

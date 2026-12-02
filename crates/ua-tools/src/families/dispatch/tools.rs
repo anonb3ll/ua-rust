@@ -17,7 +17,7 @@ use super::{
 use crate::approvals::{self, GateOutcome, Refusal, RefusalReason};
 use crate::families::node_queue::require_org;
 use crate::families::tasks::{check_slug, next_revision, require_task, row_object, str_field, ts_le};
-use crate::families::{governance, node_queue, provider_accounts};
+use crate::families::{agents, governance, node_queue, provider_accounts};
 use crate::hub::Hub;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
@@ -308,7 +308,7 @@ fn check_task_free(
     conn: &rusqlite::Connection,
     org: &str,
     task_id: i64,
-    agent: &str,
+    agent: (&str, Option<&str>),
     run_id: Option<&str>,
 ) -> UaResult<()> {
     let task = require_task(conn, org, task_id)?;
@@ -316,8 +316,17 @@ fn check_task_free(
     if crate::families::tasks::is_terminal(status) {
         return Err(UaError::conflict(format!("task_terminal: task {task_id} is {status}")));
     }
+    // Refuse-only (slice I7c): the claim is the agent's when the labels
+    // match and, when both the claim and the agent carry an id, the ids do
+    // too. A claim a renamed agent holds under its old label is never free
+    // for the label's next holder; the renamed agent is refused too, until
+    // the lease lapses.
     if let Some(holder) = str_field(&task, "claimed_by")
-        && holder != agent
+        && !(holder == agent.0
+            && match (ua_store::principal_ids::task_claimant_id(conn, org, task_id)?, agent.1) {
+                (Some(held), Some(id)) => held == id,
+                _ => true,
+            })
         && str_field(&task, "lock_expires_at").is_some_and(|exp| !ts_le(exp, &now()))
     {
         return Err(UaError::conflict(format!("task_claimed: task {task_id} is claimed by {holder:?}")));
@@ -512,17 +521,22 @@ fn stale_pass(
     cfg: &ua_core::Config,
     org: &str,
     requester: &str,
+    requester_id: Option<&str>,
     payload: &Value,
 ) -> UaResult<Option<(i64, Vec<String>, String)>> {
     let ttl = jiff::SignedDuration::from_secs((cfg.approval_pass_ttl_hours.max(0.0) * 3600.0) as i64);
     let cutoff =
         ua_core::time::format_ts(jiff::Timestamp::now().checked_sub(ttl).unwrap_or(jiff::Timestamp::MIN));
     let mut stmt = tx.prepare(
-        "SELECT id, payload FROM approvals WHERE org_id = ?4 AND tool = 'dispatch_task' AND requested_by = ?1 \
+        "SELECT id, payload FROM approvals WHERE org_id = ?4 AND tool = 'dispatch_task' \
+         AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?1)) \
          AND status = 'approved' AND resolved_at >= ?2 ORDER BY id DESC LIMIT ?3",
     )?;
     let rows: Vec<(i64, String)> = stmt
-        .query_map(params![requester, cutoff, STALE_PASS_SCAN, org], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![requester, cutoff, STALE_PASS_SCAN, org, requester_id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
         .collect::<Result<_, _>>()?;
     for (id, text) in rows {
         let Ok(old) = serde_json::from_str::<Value>(&text) else { continue };
@@ -691,7 +705,7 @@ fn route_to_node(
 
 async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
     let agent = check_slug("agent", &a.agent)?;
-    check_agent_or_operator(ctx.hub.cfg(), &ctx.caller, "dispatch_task", &agent)?;
+    check_agent_or_operator(ctx.hub.cfg(), &ctx.caller, "dispatch_task", &agent, None)?;
     if let Err(refusal) = crate::policy::check_prod_action(ctx.hub.cfg(), &ctx.caller, "dispatch_task") {
         return Err(refusal.error);
     }
@@ -749,9 +763,10 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
         .write_async(move |tx| {
             require_org(tx, &caller.org_id)?;
             let task = require_task(tx, &caller.org_id, tid)?;
-            check_task_free(tx, &caller.org_id, tid, &ag, None)?;
+            let ag_id = agents::holder_id(tx, &caller.org_id, &ag)?;
+            check_task_free(tx, &caller.org_id, tid, (&ag, ag_id.as_deref()), None)?;
             // The one claim gate: a stopped agent or a held task takes no run.
-            governance::check_claim(tx, &caller.org_id, Some((&ag, None)), Some(tid), false)?;
+            governance::check_claim(tx, &caller.org_id, Some((&ag, ag_id.as_deref())), Some(tid), false)?;
             // A proposal-spawned task must still match its frozen contract,
             // and its work order is the contract block: notes appended after
             // it never reach a prompt the hub builds.
@@ -842,7 +857,7 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
             let approval_id = match approvals::gate(tx, hub.cfg(), &caller, "dispatch_task", &payload)? {
                 GateOutcome::Pass { approval_id } => approval_id,
                 GateOutcome::Pending { approval_id } => {
-                    let stale = stale_pass(tx, hub.cfg(), &caller.org_id, &caller.label, &payload)?;
+                    let stale = stale_pass(tx, hub.cfg(), &caller.org_id, &caller.label, caller.actor_agent_id(&caller.label), &payload)?;
                     let stale = match stale {
                         Some((old, changed, approved_sha)) => {
                             let r = Refusal::new("dispatch_task", RefusalReason::BindingChanged)
@@ -1050,7 +1065,13 @@ async fn cancel(ctx: ToolCtx, a: CancelArgs) -> UaResult<Value> {
     verified(&ctx.caller, "dispatch_cancel")?;
     let rid = trimmed("run_id", &a.run_id)?;
     let run = require_run(&ctx, &rid).await?;
-    check_agent_or_operator(ctx.hub.cfg(), &ctx.caller, "dispatch_cancel", &run.agent_label)?;
+    check_agent_or_operator(
+        ctx.hub.cfg(),
+        &ctx.caller,
+        "dispatch_cancel",
+        &run.agent_label,
+        run.agent_id.as_deref(),
+    )?;
     let reason =
         a.reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).unwrap_or("client cancelled".into());
     cancel_run(&ctx.hub, ctx.caller.org_id.clone(), ctx.caller.label.clone(), rid, reason).await
@@ -1413,14 +1434,20 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
                 provider_accounts::check_available(tx, name, h)?;
                 provider_accounts::check_billing_env(tx, name, h)?;
             }
-            check_task_free(tx, &caller.org_id, run.task_id, &run.agent_label, Some(&rid2))
-                .map_err(|e| UaError::conflict(format!("dispatch resume failed: {e}")))?;
+            check_task_free(
+                tx,
+                &caller.org_id,
+                run.task_id,
+                (&run.agent_label, run.agent_id.as_deref()),
+                Some(&rid2),
+            )
+            .map_err(|e| UaError::conflict(format!("dispatch resume failed: {e}")))?;
             // A resumed attempt is new work: the one claim gate applies, and
             // a proposal-spawned task must still match its frozen contract.
             governance::check_claim(
                 tx,
                 &caller.org_id,
-                Some((&run.agent_label, None)),
+                Some((&run.agent_label, run.agent_id.as_deref())),
                 Some(run.task_id),
                 false,
             )?;
