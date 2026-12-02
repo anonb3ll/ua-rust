@@ -9328,3 +9328,88 @@ fn an_unknown_anchor_class_scans_a_listed_anchor_commit() {
     sign_bundle_offline(&dir, &signing_key(FIXTURE_KEY_SEED).0);
     assert_refused(&verify_bundle_dir(&dir, &anchor_trust()).unwrap(), "forbidden_private_content");
 }
+
+/// A relay cancel must not fabricate a separation-of-duties violation in the
+/// exported evidence of another organization (#2880).
+///
+/// `relay::cancel` moves an approved draft to denied or revoked and rewrites
+/// `approvals.resolved_by` to the canceller. In a `hub` bundle another
+/// organization's labels are a placeholder, so the receipt's
+/// `resolver_is_requester` is the checkpoint's self-resolved list, and that
+/// list reads the row. A requester who cancels their own draft after someone
+/// else approved it therefore turns a legitimate approve into "the requester
+/// resolved it", and check 7 refuses the bundle with `receipt_sod_violation`.
+///
+/// The row rewrite below is what `relay::cancel` does, with no new resolved
+/// event; the event records `resolved_by: null`, as a cross-organization
+/// approve sits in the default ledger.
+#[test]
+fn a_relay_cancel_in_another_organization_does_not_invent_a_receipt_sod_violation() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let payload = json!({ "action": "acme-deploy" });
+    let canon = ua_core::canonical::to_string(&payload);
+    let digest = sha256_hex(canon.as_bytes());
+
+    let cp = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            // An approval in another organization, approved by someone who is
+            // not the requester.
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (55, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-approver', \
+                 'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                [&canon],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.approval.resolved",
+                    json!({
+                        "approval_id": 55,
+                        "tool": "deploy_prod",
+                        "decision": "approve",
+                        "resolved_by": Value::Null,
+                        "transport": "ui",
+                        "payload_sha256": digest
+                    }),
+                )
+                .by("system"),
+            )?;
+            // Exactly what `relay::cancel` does to the row: the canceller's
+            // label lands in `resolved_by` and no new resolved event is
+            // written. A cancel is not a resolution.
+            tx.execute("UPDATE approvals SET status = 'revoked', resolved_by = 'acme-requester' WHERE id = 55", [])?;
+            write_hub_cp_at_head(tx, "cp-acme-cancel", &sk, FIXTURE_KEY_ID)
+        })
+        .unwrap();
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
+    sign_bundle_offline(&dir, &sk);
+
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    let receipt: ApprovalReceipt =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("approvals/55.json")).unwrap()).unwrap();
+    assert!(
+        !receipt.resolver_is_requester,
+        "a cancel is not a resolution: acme-approver resolved this, not the requester"
+    );
+    assert_ne!(
+        v.separation_of_duties.status,
+        ClaimStatus::Refused,
+        "a cancel created a separation-of-duties violation: {v:?}"
+    );
+    assert!(v.ok, "{v:?}");
+}
