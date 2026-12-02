@@ -1702,6 +1702,55 @@ fn all_twelve_review_egress_probes_are_blocked_or_hash_only_redacted() {
     }
 }
 
+/// A requester who cancels their own relay draft after somebody else approved
+/// it must not turn that approve into a self-approval in the evidence.
+/// `relay::cancel` rewrites `approvals.resolved_by` and appends no
+/// `agent.approval.resolved` event, so what the export records about who
+/// resolved the approval has to come from the ledger event, not from the row
+/// (hub #2880).
+#[test]
+fn a_relay_cancel_does_not_turn_a_legitimate_approve_into_a_violation() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let policy =
+        json!({ "version": 1, "rules": [{ "tool": "deliverable_release", "action": "require_approval" }] });
+    seed_release_hub(
+        &db,
+        &sk,
+        &pk,
+        &ReleaseSeed {
+            policy: Some(policy),
+            config_event: true,
+            requester: "builder-1",
+            resolver: "operator",
+            second_policy: false,
+            resolutions: &[],
+        },
+    );
+
+    // Exactly what `relay::cancel` does to an approved draft: the requester's
+    // own label lands in `resolved_by`, and no new resolved event is written.
+    db.write(|tx| {
+        tx.execute("UPDATE approvals SET resolved_by = 'builder-1' WHERE id = 1", [])?;
+        Ok(())
+    })
+    .unwrap();
+    let cp = db.write(|tx| write_hub_cp_at_head(tx, "cp-cancelled", &sk, FIXTURE_KEY_ID)).unwrap();
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("cancelled");
+    export_signed(&db, &cp, &dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "a cancel is not a resolution: {v:?}");
+    assert_ne!(
+        v.separation_of_duties.status,
+        ClaimStatus::Refused,
+        "the approve was made by operator, not by the requester: {v:?}"
+    );
+}
+
 /// Real-hub compatibility tests:
 /// 1. ORG-EVENT-DEFAULT: another org's (`acme`) `agent.approval.resolved` sits
 ///    in the `default` ledger -> `default`'s `org` bundle redacts it to a
