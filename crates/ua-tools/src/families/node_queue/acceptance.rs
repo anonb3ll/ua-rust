@@ -389,9 +389,10 @@ fn revocation_probe(node: Option<&NodeRow>) -> Value {
     let Some(n) = node else { return check(FAIL, "node is not registered") };
     let mut refused = Vec::new();
     let mut admitted = Vec::new();
+    let owner = (n.agent.as_str(), n.agent_id.as_deref());
     for (label, probe) in [
-        ("foreign_agent", nodes::check_owner(&n.agent, n.retired, &n.node, PROBE_IDENTITY)),
-        ("retired_node", nodes::check_owner(&n.agent, true, &n.node, &n.agent)),
+        ("foreign_agent", nodes::check_owner(owner, n.retired, &n.node, (PROBE_IDENTITY, None))),
+        ("retired_node", nodes::check_owner(owner, true, &n.node, owner)),
     ] {
         match probe {
             Err(UaError::Denied { .. }) => refused.push(label),

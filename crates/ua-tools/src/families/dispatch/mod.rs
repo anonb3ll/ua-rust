@@ -166,6 +166,9 @@ pub(crate) struct Run {
     pub org_id: String,
     pub task_id: i64,
     pub agent_label: String,
+    /// The run's agent id (`dispatch_runs.agent_id`, filled from the label
+    /// when the run was written; slice I5b), `None` when not recorded.
+    pub agent_id: Option<String>,
     pub harness: Option<String>,
     pub state: String,
     pub fence: i64,
@@ -185,7 +188,7 @@ pub(crate) struct Run {
 
 const RUN_COLUMNS: &str = "run_id, task_id, agent_label, harness, state, fence, attempt, termination_outcome, \
                            pid, evidence_ref, failure_reason, lease_expires_at, workdir, prompt, pgid, \
-                           pid_start_time, supervisor_pid, supervisor_start_time, org_id";
+                           pid_start_time, supervisor_pid, supervisor_start_time, org_id, agent_id";
 
 fn run_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
     Ok(Run {
@@ -208,6 +211,7 @@ fn run_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         supervisor_pid: r.get(16)?,
         supervisor_start_time: r.get(17)?,
         org_id: r.get(18)?,
+        agent_id: r.get(19)?,
     })
 }
 
@@ -683,6 +687,7 @@ pub(crate) fn check_agent_or_operator(
     caller: &ua_core::Caller,
     tool: &str,
     agent: &str,
+    agent_id: Option<&str>,
 ) -> UaResult<()> {
     if caller.kind == ua_core::ActorKind::Anonymous {
         return Err(UaError::denied(
@@ -690,7 +695,10 @@ pub(crate) fn check_agent_or_operator(
             format!("{tool} requires an authenticated hub identity; anonymous callers cannot bind a run"),
         ));
     }
-    if caller.label != agent && !is_operator(cfg, caller) {
+    // Refuse-only (slice I7c): the label must match, and when both the run
+    // and the caller carry an agent id they must match too, so a rename can
+    // only refuse a caller here, never admit one ([`same_agent`]).
+    if !same_agent(caller, agent, agent_id) && !is_operator(cfg, caller) {
         return Err(UaError::denied(
             "identity_mismatch",
             format!(
@@ -702,6 +710,21 @@ pub(crate) fn check_agent_or_operator(
     Ok(())
 }
 
+/// Whether `caller` is the agent `(label, id)` a run or a dispatch names.
+/// The label must match, as before; when the row records an id and the
+/// caller is a verified agent, the ids must match too. This only narrows the
+/// label match: dispatch runs are still keyed by the label they recorded, so
+/// after a rename by SQL the renamed agent is refused under its new label,
+/// and the label's next holder is refused by its different id. Neither is
+/// ever admitted (refuse-only; ruling 3 of the I7c read).
+pub(crate) fn same_agent(caller: &ua_core::Caller, label: &str, id: Option<&str>) -> bool {
+    caller.label == label
+        && match (id, caller.actor_agent_id(&caller.label)) {
+            (Some(id), Some(caller_id)) => id == caller_id,
+            _ => true,
+        }
+}
+
 /// Check an identity-bound tool's caller: verified, and the run's agent.
 pub(crate) fn check_run_owner(caller: &ua_core::Caller, tool: &str, run: &Run) -> UaResult<()> {
     if caller.kind == ua_core::ActorKind::Anonymous {
@@ -710,7 +733,8 @@ pub(crate) fn check_run_owner(caller: &ua_core::Caller, tool: &str, run: &Run) -
             format!("{tool} requires an authenticated hub identity; anonymous callers cannot bind a run"),
         ));
     }
-    if caller.label != run.agent_label {
+    // Refuse-only (slice I7c): see [`same_agent`].
+    if !same_agent(caller, &run.agent_label, run.agent_id.as_deref()) {
         return Err(UaError::denied(
             "identity_mismatch",
             format!(

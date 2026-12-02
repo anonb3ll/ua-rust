@@ -18,7 +18,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use ua_core::{Caller, Config, UaError, UaResult};
+use ua_core::{Caller, Config, PrincipalKind, UaError, UaResult};
 use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
 
 use crate::registry::{Registry, ToolCtx, blocking, tool};
@@ -408,8 +408,9 @@ pub struct Stale {
 /// Live passes [`stale_pass`] looks at, newest first.
 const STALE_SCAN: i64 = 200;
 
-/// The newest live (approved, unexpired, unconsumed) pass of `requester` in
-/// organization `org` for `tool` that agrees with `presented` on every `subject` field (the
+/// The newest live (approved, unexpired, unconsumed) pass of the requester
+/// `(label, agent id)` (the id when the caller is a verified agent; matched
+/// as in [`gate_via`]) in organization `org` for `tool` that agrees with `presented` on every `subject` field (the
 /// same task, say) but differs from it elsewhere: the human approved this
 /// action for other values (an older head, another target). `None` when
 /// there is none, or when `subject` is empty.
@@ -417,7 +418,7 @@ pub fn stale_pass(
     c: &rusqlite::Connection,
     cfg: &Config,
     org: &str,
-    requester: &str,
+    (requester, requester_id): (&str, Option<&str>),
     tool: &str,
     presented: &Value,
     subject: &[&str],
@@ -426,11 +427,15 @@ pub fn stale_pass(
         return Ok(None);
     }
     let mut stmt = c.prepare(
-        "SELECT id, payload, resolved_at FROM approvals WHERE org_id = ?4 AND tool = ?1 AND requested_by = ?2 \
+        "SELECT id, payload, resolved_at FROM approvals WHERE org_id = ?4 AND tool = ?1 \
+         AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?2)) \
          AND status = 'approved' ORDER BY id DESC LIMIT ?3",
     )?;
     let rows: Vec<(i64, String, Option<String>)> = stmt
-        .query_map(params![tool, requester, STALE_SCAN, org], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map(params![tool, requester, STALE_SCAN, org, requester_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
         .collect::<Result<_, _>>()?;
     for (id, text, resolved_at) in rows {
         if pass_expired(cfg, resolved_at.as_deref()) {
@@ -470,6 +475,14 @@ fn jiff_now_s() -> i64 {
 /// Evaluate the gate for one call inside the caller's write transaction.
 /// Only approvals of the caller's organization are matched, and a new
 /// request is parked in it.
+///
+/// A call is matched to its requester's denial, pass or pending request as
+/// [`is_requester`] matches it (slice I7c, ruling 2 of the I7c read): by the
+/// recorded agent id when the row records a pair and the caller is a
+/// verified agent, so a pass follows its agent through a rename and is
+/// never spent by the label's next holder after a forget; otherwise by
+/// label, as before. CLI and stdio callers, people, and rows written before
+/// slice I7a carry no pair and keep the label match.
 pub fn gate(
     tx: &mut WriteTx<'_>,
     cfg: &Config,
@@ -498,13 +511,16 @@ pub fn gate_via(
     let sha = payload_sha256(tool, args);
     let now = ua_core::time::now();
     let task_id = args.get("task_id").and_then(Value::as_i64);
+    let requester_id = caller.actor_agent_id(&caller.label);
 
     // A recorded denial of this exact call wins.
     let denied: Option<(i64, Option<String>)> = tx
         .query_row(
             "SELECT id, reason FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-             AND requested_by = ?3 AND status = 'denied' ORDER BY id DESC LIMIT 1",
-            params![tool, canon, caller.label, org],
+             AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?3)) \
+             AND status = 'denied' ORDER BY id DESC LIMIT 1",
+            params![tool, canon, caller.label, org, requester_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -522,9 +538,11 @@ pub fn gate_via(
     let passes: Vec<(i64, Option<String>)> = {
         let mut stmt = tx.prepare(
             "SELECT id, resolved_at FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-             AND requested_by = ?3 AND status = 'approved' ORDER BY id ASC",
+             AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?3)) \
+             AND status = 'approved' ORDER BY id ASC",
         )?;
-        stmt.query_map(params![tool, canon, caller.label, org], |r| Ok((r.get(0)?, r.get(1)?)))?
+        stmt.query_map(params![tool, canon, caller.label, org, requester_id], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?
     };
     // The newest pass found expired, if no live one covers the call.
@@ -570,9 +588,11 @@ pub fn gate_via(
     // Reuse an identical pending request, or park a new one.
     let pending: Option<i64> = tx
         .query_row(
-            "SELECT id FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 AND requested_by = ?3 \
+            "SELECT id FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
+             AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?3)) \
              AND status = 'pending' ORDER BY id ASC LIMIT 1",
-            params![tool, canon, caller.label, org],
+            params![tool, canon, caller.label, org, requester_id],
             |r| r.get(0),
         )
         .optional()?;
@@ -665,13 +685,15 @@ impl RequestState {
 }
 
 /// The state of `requester`'s approval in organization `org` for this exact
-/// call, read-only: a denial wins (as in [`gate`]), then a live pass, then a
+/// call (`requester_id` is its agent id when it is a verified agent; the
+/// match is [`gate_via`]'s), read-only: a denial wins (as in [`gate`]), then a live pass, then a
 /// pending request. `None` when nothing was asked yet in `org`.
 pub fn peek(
     c: &rusqlite::Connection,
     cfg: &Config,
     org: &str,
     requester: &str,
+    requester_id: Option<&str>,
     tool: &str,
     args: &Value,
 ) -> UaResult<Option<RequestState>> {
@@ -679,8 +701,10 @@ pub fn peek(
     let denied: Option<(i64, Option<String>)> = c
         .query_row(
             "SELECT id, reason FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-             AND requested_by = ?3 AND status = 'denied' ORDER BY id DESC LIMIT 1",
-            params![tool, canon, requester, org],
+             AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?3)) \
+             AND status = 'denied' ORDER BY id DESC LIMIT 1",
+            params![tool, canon, requester, org, requester_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
@@ -689,19 +713,23 @@ pub fn peek(
     }
     let mut stmt = c.prepare(
         "SELECT id, resolved_at FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-         AND requested_by = ?3 AND status = 'approved' ORDER BY id ASC",
+         AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?3)) \
+             AND status = 'approved' ORDER BY id ASC",
     )?;
     let passes: Vec<(i64, Option<String>)> = stmt
-        .query_map(params![tool, canon, requester, org], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![tool, canon, requester, org, requester_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     if let Some((approval_id, _)) = passes.into_iter().find(|(_, at)| !pass_expired(cfg, at.as_deref())) {
         return Ok(Some(RequestState::Approved { approval_id }));
     }
     let pending: Option<i64> = c
         .query_row(
-            "SELECT id FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 AND requested_by = ?3 \
+            "SELECT id FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
+             AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?3)) \
              AND status = 'pending' ORDER BY id ASC LIMIT 1",
-            params![tool, canon, requester, org],
+            params![tool, canon, requester, org, requester_id],
             |r| r.get(0),
         )
         .optional()?;
@@ -720,7 +748,9 @@ pub fn request(
     args: &Value,
 ) -> UaResult<RequestState> {
     require_org(tx, &caller.org_id)?;
-    if let Some(state) = peek(tx, cfg, &caller.org_id, &caller.label, tool, args)? {
+    if let Some(state) =
+        peek(tx, cfg, &caller.org_id, &caller.label, caller.actor_agent_id(&caller.label), tool, args)?
+    {
         return Ok(state);
     }
     let now = ua_core::time::now();
@@ -740,6 +770,14 @@ pub struct ApprovalRow {
     pub tool: String,
     pub payload: Value,
     pub requested_by: Option<String>,
+    /// The verified `(kind, id)` pair of [`Self::requested_by`] (slice I7a,
+    /// condition D1), `None` when not recorded. Not serialized, as
+    /// [`Self::resolved_by_kind`] is not; read by the requester-never-approves
+    /// check ([`is_requester`], slice I7c).
+    #[serde(skip_serializing)]
+    pub requested_by_kind: Option<String>,
+    #[serde(skip_serializing)]
+    pub requested_by_id: Option<String>,
     pub status: String,
     pub reason: Option<String>,
     pub resolved_by: Option<String>,
@@ -788,6 +826,8 @@ fn row_to_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRow> {
         tool: r.get("tool")?,
         payload: serde_json::from_str(&payload).unwrap_or(Value::String(payload)),
         requested_by: r.get("requested_by")?,
+        requested_by_kind: r.get("requested_by_kind")?,
+        requested_by_id: r.get("requested_by_id")?,
         status: r.get("status")?,
         reason: r.get("reason")?,
         resolved_by: r.get("resolved_by")?,
@@ -908,6 +948,29 @@ fn list_pending(ctx: &ToolCtx, args: PendingArgs) -> UaResult<Value> {
     })
 }
 
+/// Whether `caller` is the principal that requested approval `row` (slice
+/// I7c; condition D1 of `docs/identity-migration.md`). When the approval
+/// records its requester's verified `(kind, id)` pair and the caller acts
+/// as a verified agent ([`Caller::actor_agent_id`], the pair [`park`]
+/// records), the pairs are compared, whatever labels either holds now: a
+/// renamed agent is still its own requester, and the label's next holder
+/// after a forget is not. Otherwise the labels are compared, as before: a
+/// `NULL` pair means *not recorded*, never "a different principal", so it
+/// can never let a requester through. People have no principal until
+/// memberships exist (slice M1), so a person's request and a person's
+/// resolution are compared by label. The gate's match of a call to its
+/// denial, pass or pending request ([`gate_via`], [`peek`],
+/// [`stale_pass`]) applies the same rule in SQL.
+fn is_requester(row: &ApprovalRow, caller: &Caller) -> bool {
+    match (
+        row.requested_by_kind.as_deref().zip(row.requested_by_id.as_deref()),
+        caller.actor_agent_id(&caller.label),
+    ) {
+        (Some((kind, id)), Some(caller_id)) => kind == PrincipalKind::Agent.as_str() && id == caller_id,
+        _ => row.requested_by.as_deref() == Some(caller.label.as_str()),
+    }
+}
+
 fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     let cfg = ctx.hub.cfg().clone();
@@ -938,7 +1001,7 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
                         "only a verified human operator can approve (a human bearer token, or `ua call --label <human>` on the hub host)",
                     ));
                 }
-                if row.requested_by.as_deref() == Some(resolver.as_str()) {
+                if is_requester(&row, &caller) {
                     return Err(UaError::denied("self_approval", "the approver must differ from the requester"));
                 }
                 if row.tool == crate::families::deliverables::RELEASE_TOOL {
@@ -965,7 +1028,16 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             }
             other => return Err(UaError::invalid(format!("decision must be approve, deny or revoke, not {other:?}"))),
         };
-        let by_requester = row.requested_by.as_deref() == Some(resolver.as_str());
+        // A requester's own deny or revoke: the pair must match (so the
+        // label's next holder after a forget is not the requester) *and* the
+        // label must be the one the request recorded. The receipt decides
+        // "the requester withdrew it" by comparing labels (export and verify,
+        // `resolver_is_requester`), so a renamed agent withdrawing under its
+        // new name would be exported as a human decision. Until receipts
+        // carry the pairs, that withdrawal is refused and waits for a human:
+        // refuse-only against both the label check before I7c and the pair
+        // check alone.
+        let by_requester = is_requester(&row, &caller) && row.requested_by.as_deref() == Some(resolver.as_str());
         if new_status != "approved" && !caller.is_human() {
             // Deny and revoke stay open to the requester.
             if !by_requester {

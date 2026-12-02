@@ -170,7 +170,8 @@ pub async fn held_outside_default(state: &AppState, label: &str) -> bool {
 
 /// Whether `label`, or the agent `agent_id` names, is a retired agent
 /// identity. A lifecycle row keeps the label it was written under, so a
-/// renamed agent is found by its id too (slice I7a). Fails closed: an
+/// renamed agent is found by its id too: the credential's own id (slice
+/// I7a), and `label`'s holder's id inside `is_retired` (slice I7c). Fails closed: an
 /// unreadable lifecycle state refuses the credential for now.
 fn retired(state: &AppState, label: &str, agent_id: Option<&str>) -> bool {
     state

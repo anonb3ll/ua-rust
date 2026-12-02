@@ -1256,3 +1256,44 @@ async fn a_local_harness_refuses_another_organization_before_its_worktree() {
         .await;
     assert!(matches!(e, UaError::ApprovalRequired { .. }), "{e}");
 }
+
+/// Slice I7c, ruling 3 of the I7c read: a dispatch run is keyed by the label
+/// it recorded, and its agent id (`dispatch_runs.agent_id`) only narrows
+/// that match. After its agent is renamed by SQL and a new agent registers
+/// the old label, the new holder (a different id) can neither report on nor
+/// cancel the run, nor take over a task the renamed agent claimed; the
+/// renamed agent is refused under its new label too. Nothing is admitted.
+#[tokio::test]
+async fn a_run_is_refused_not_passed_to_the_labels_next_holder_after_a_rename() {
+    use ua_core::PrincipalKind;
+    let h = H::new();
+    let verified = |label: &str, id: &str| Caller {
+        principal_kind: Some(PrincipalKind::Agent),
+        principal_id: Some(id.into()),
+        ..agent(label)
+    };
+    h.ok(&agent("agent-1"), "agent_heartbeat", json!({})).await;
+    let x = h.scalar("SELECT agent_id FROM agents WHERE label = 'agent-1'").as_str().unwrap().to_string();
+    let tid = h.task().await;
+    let rid = h.dispatch(tid, None).await["run_id"].as_str().unwrap().to_string();
+    assert_eq!(h.scalar(&format!("SELECT agent_id FROM dispatch_runs WHERE run_id = '{rid}'")), json!(x));
+    let held = h.task().await;
+    h.ok(&agent("agent-1"), "task_claim", json!({ "id": held })).await;
+
+    h.sql(&format!("UPDATE agents SET label = 'agent-9' WHERE agent_id = '{x}'"));
+    let second = Caller { session_key: Some("s2".into()), ..agent("agent-1") };
+    h.ok(&second, "agent_heartbeat", json!({})).await;
+    let y = h.scalar("SELECT agent_id FROM agents WHERE label = 'agent-1'").as_str().unwrap().to_string();
+    assert_ne!(x, y);
+
+    let report = json!({ "state": "finished", "run_id": rid, "evidence": "abc" });
+    for who in [verified("agent-1", &y), verified("agent-9", &x)] {
+        let e = h.err(&who, "dispatch_report_self", report.clone()).await;
+        assert_eq!(reason(&e), "identity_mismatch", "{}: {e}", who.label);
+    }
+    let e = h.err(&verified("agent-1", &y), "dispatch_cancel", json!({ "run_id": rid })).await;
+    assert_eq!(reason(&e), "identity_mismatch", "{e}");
+    let e = h.err(&human(), "dispatch_task", json!({ "task_id": held, "agent": "agent-1" })).await;
+    assert!(e.to_string().contains("task_claimed"), "{e}");
+    assert_eq!(h.receipt(&rid).await["run_state"], "launched", "the run is untouched");
+}

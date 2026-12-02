@@ -678,8 +678,20 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
             _ => {}
         }
     }
+    // The node must still be the credential's agent's: by the node's owner
+    // id when it records one, against the credential's own agent id (or, for
+    // a row with none, the id of the label's holder), so a rename by SQL
+    // keeps the node and another agent's node never passes (slice I7c).
     let node_row = load_node(c, org, &node)?;
-    if node_row.as_ref().is_none_or(|n| n.agent != agent || n.retired || !n.liveness().live) {
+    let agent_id = match &ids.0 {
+        Some(agent_id) => Some(agent_id.clone()),
+        None => crate::families::agents::holder_id(c, org, &agent)?,
+    };
+    if node_row.as_ref().is_none_or(|n| {
+        !crate::families::agents::names_agent(&n.agent, n.agent_id.as_deref(), &agent, agent_id.as_deref())
+            || n.retired
+            || !n.liveness().live
+    }) {
         return Ok(Decision::Refuse("node_stale", Some(id)));
     }
     if governance::is_retired(c, &agent)? {
@@ -698,10 +710,10 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
         return Ok(Decision::Refuse("org_mismatch", Some(id)));
     }
     // Slice I7a: a row bound to an agent id runs as the agent that id names,
-    // under the label it holds now. The item, node and task checks above
-    // stay on the labels the rows recorded (slice I7c moves them); a renamed
-    // agent keeps its credential, and every label refusal also applies to
-    // the name it holds now.
+    // under the label it holds now. The node check above is by id (slice
+    // I7c); the item and task checks are keyed by the item and task the
+    // credential names, not a label. A renamed agent keeps its credential,
+    // and every label refusal also applies to the name it holds now.
     let (agent_id, node_id) = ids;
     let (agent, principal) = match (agent_id, node_id) {
         (Some(agent_id), _) => {

@@ -185,9 +185,19 @@ fn retired_message(node: &str) -> String {
 }
 
 /// The stored owner and retirement of `node`, checked against `agent`:
-/// another label's node is refused before retirement is revealed.
-pub(crate) fn check_owner(owner: &str, retired: bool, node: &str, agent: &str) -> UaResult<()> {
-    if owner != agent {
+/// another agent's node is refused before retirement is revealed. Each side
+/// is a label and an id (`nodes.agent_id`; the caller's, resolved from its
+/// label by the lookup). A node bound to an owner id is that agent's,
+/// whatever label it recorded, so a rename by SQL keeps the node and the
+/// label's next holder (after a forget) never gets it; a node with no owner
+/// id is matched by its label, as before (slice I7c, open question 15).
+pub(crate) fn check_owner(
+    owner: (&str, Option<&str>),
+    retired: bool,
+    node: &str,
+    agent: (&str, Option<&str>),
+) -> UaResult<()> {
+    if !super::agents::names_agent(owner.0, owner.1, agent.0, agent.1) {
         return Err(UaError::denied(
             "node_owned_elsewhere",
             format!("node {node:?} is bound to a different agent"),
@@ -937,7 +947,14 @@ pub struct ReassignArgs {
 // --- tools ----------------------------------------------------------------------
 
 /// `agent, retired_at, version, facts_json, org_id` of a registered node.
-type RegisteredRow = (String, Option<String>, Option<String>, String, String, Option<String>);
+/// A heartbeating node's owner label, retirement, facts, node id and owner
+/// id.
+type BeatRow = (String, Option<String>, String, Option<String>, Option<String>);
+
+/// A registered node's owner (label, id), retirement, version, facts,
+/// organization and id.
+type RegisteredRow =
+    ((String, Option<String>), Option<String>, Option<String>, String, String, Option<String>);
 
 fn bounded_version(v: Option<String>) -> UaResult<Option<String>> {
     match v.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -969,11 +986,14 @@ async fn node_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
             // organization) a configuration-reserved one, never owns a node
             // here, so no label-keyed setting follows the node.
             super::agents::require_label_free(tx, &reserved, &org, &agent)?;
+            // The caller's id, by its label (the lookup key): ownership and
+            // the node count key on it (slice I7c).
+            let agent_id = super::agents::holder_id(tx, &org, &agent)?;
             let existing: Option<RegisteredRow> = tx
                 .query_row(
-                    "SELECT agent, retired_at, version, facts_json, org_id, node_id FROM nodes WHERE node = ?1",
+                    "SELECT agent, retired_at, version, facts_json, org_id, node_id, agent_id FROM nodes WHERE node = ?1",
                     [&name],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+                    |r| Ok(((r.get(0)?, r.get(6)?), r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
                 )
                 .optional()?;
             if let Some((owner, retired_at, _, _, node_org, _)) = &existing {
@@ -986,11 +1006,19 @@ async fn node_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
                         format!("node {name:?} is bound to a different agent"),
                     ));
                 }
-                check_owner(owner, retired_at.is_some(), &name, &agent)?;
+                check_owner(
+                    (&owner.0, owner.1.as_deref()),
+                    retired_at.is_some(),
+                    &name,
+                    (&agent, agent_id.as_deref()),
+                )?;
             } else {
+                // Its nodes in service: those bound to its id, whatever label
+                // they recorded, and its label's with no owner id.
                 let held: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM nodes WHERE agent = ?1 AND org_id = ?2 AND retired_at IS NULL",
-                    params![agent, org],
+                    "SELECT COUNT(*) FROM nodes WHERE org_id = ?2 AND retired_at IS NULL \
+                     AND (agent_id = ?3 OR (agent_id IS NULL AND agent = ?1))",
+                    params![agent, org, agent_id],
                     |r| r.get(0),
                 )?;
                 if held >= cap {
@@ -1096,17 +1124,18 @@ async fn node_heartbeat(ctx: ToolCtx, a: HeartbeatArgs) -> UaResult<Value> {
         .db()
         .write_async(move |tx| {
             super::node_queue::require_org(tx, &org)?;
-            let row: Option<(String, Option<String>, String, Option<String>)> = tx
+            let row: Option<BeatRow> = tx
                 .query_row(
-                    "SELECT agent, retired_at, facts_json, node_id FROM nodes WHERE node = ?1 AND org_id = ?2",
+                    "SELECT agent, retired_at, facts_json, node_id, agent_id FROM nodes WHERE node = ?1 AND org_id = ?2",
                     params![name, org],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            let Some((owner, retired_at, stored, node_id)) = row else {
+            let Some((owner, retired_at, stored, node_id, owner_id)) = row else {
                 return Err(UaError::not_found(format!("node {name:?} is not registered")));
             };
-            check_owner(&owner, retired_at.is_some(), &name, &agent)?;
+            let agent_id = super::agents::holder_id(tx, &org, &agent)?;
+            check_owner((&owner, owner_id.as_deref()), retired_at.is_some(), &name, (&agent, agent_id.as_deref()))?;
             let now = ua_core::time::now();
             let mut dropped = Vec::new();
             if let Some(update) = update.filter(|u| !u.is_empty()) {
@@ -1463,10 +1492,13 @@ fn reassign(
     let now = ua_core::time::now();
     // The stored beat was the previous owner's: the new owner's node is not
     // live until it registers or beats itself. The node stays in its
-    // organization.
+    // organization. The row is the one holding the node's id (slice I7c), by
+    // name only when it has none; the owner's id follows the new label
+    // (`nodes_agent_id_follow`).
     tx.execute(
-        "UPDATE nodes SET agent = ?2, heartbeat_floor = last_heartbeat, updated_at = ?3 WHERE node = ?1 AND org_id = ?4",
-        params![name, to, now, org],
+        "UPDATE nodes SET agent = ?2, heartbeat_floor = last_heartbeat, updated_at = ?3 \
+         WHERE org_id = ?4 AND (node_id = ?5 OR (node_id IS NULL AND node = ?1))",
+        params![name, to, now, org, node_id],
     )?;
     super::node_queue::acceptance::void_tx(tx, org, name, node_id.as_deref(), "node_reassigned", false)?;
     super::harness_config::close_for_node(tx, org, name, node_id.as_deref(), "node_reassigned", who)?;

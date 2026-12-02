@@ -170,7 +170,7 @@ fn review_binding(
     require_live(task)?;
     let org = &ctx.caller.org_id;
     let task_id = file.deliverable.task_id;
-    governance::check_claim(tx, org, Some(&ctx.caller.label), Some(task_id), false)?;
+    governance::check_claim(tx, org, Some((&ctx.caller.label, None)), Some(task_id), false)?;
     if ua_deliverables::latest(tx, org, file.deliverable.id)?.is_none_or(|r| r.id != file.revision.id) {
         return Err(UaError::conflict_code(
             "revision_not_latest",

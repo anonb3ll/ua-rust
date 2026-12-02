@@ -62,9 +62,34 @@ from its commit history.
   a name the node once had. A lifecycle row written for a label before it was
   registered, and left unbound by the birth propagation, is bound to the
   agent's id by its next lifecycle write.
-  Delegations, approvals and node ownership (slice I7c) and role
-  grants and seats (slice I7d) are still read by label and carry over to a
-  label's next holder.
+  Role grants and seats (slice I7d) are still read by label and carry over
+  to a label's next holder.
+
+- Work is matched by principal id (slice I7c of
+  `docs/identity-migration.md`; no schema). The claim gate and `is_retired`
+  read the lifecycle row bound to the agent's id (the label's holder's, or
+  the id the row naming the agent records), so a stop written before a
+  rename by SQL holds under the new name; a label no agent holds still reads
+  every row under it. A task claim, a node's owner, a delegation's
+  destination and sender, and the operator claim release compare the id the
+  row records, and the label only when it records none
+  (`<id> = ? OR (<id> IS NULL AND <label> = ?)`): a renamed agent keeps its
+  claims, nodes and delegations, and the label's next holder after a forget
+  takes none of them (`node_owned_elsewhere` for the forgotten agent's
+  node). The node count per agent and the session credential's node check
+  are by id; `node_reassign` updates the row by `node_id`. Whether an
+  approval's resolver is its requester compares the verified
+  `(kind, id)` pairs when both sides have one, and the labels otherwise;
+  people have no principal until memberships exist, so a person's approval
+  is still compared by label; an agent's own deny or revoke also needs the
+  label its request recorded, so a renamed agent's withdrawal, which the
+  receipt would read as a human's, waits for a human. The approval gate matches a call to its
+  requester's denial, pass or pending request the same way, so the label's
+  next holder after a forget never spends the forgotten agent's approved
+  pass. The delegation run fence and the dispatch
+  run checks still compare recorded labels but are refuse-only: a recorded
+  agent id that differs from the caller's refuses. `delegations.to_agent_id`
+  stays label-resolved (condition D3).
 
 - The identity backfill and principal-birth propagation (slice I6 of
   `docs/identity-migration.md`). The standalone schema part

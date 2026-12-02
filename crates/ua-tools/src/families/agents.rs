@@ -279,6 +279,7 @@ pub(crate) fn row_label_org(c: &Connection, label: &str) -> UaResult<Option<Stri
 pub(crate) fn label_holder(c: &Connection, label: &str) -> UaResult<Option<(String, Option<String>)>> {
     for sql in [
         "SELECT org_id, agent_id FROM agents WHERE label = ?1 COLLATE NOCASE ORDER BY (label = ?1) DESC LIMIT 1",
+        // `agent_lifecycle.agent` is `COLLATE NOCASE`: this matches any case.
         "SELECT org_id, NULL FROM agent_lifecycle WHERE agent = ?1",
         "SELECT org_id, NULL FROM agent_tokens WHERE agent_label = ?1 COLLATE NOCASE AND status = 'active' \
          ORDER BY (agent_label = ?1) DESC, id LIMIT 1",
@@ -290,6 +291,29 @@ pub(crate) fn label_holder(c: &Connection, label: &str) -> UaResult<Option<(Stri
         }
     }
     Ok(None)
+}
+
+/// The id of the agent `label` names in organization `org`: the agent row
+/// holding it there (matched without regard to case), or `None` when no agent
+/// row of `org` holds it or the row has no id. The label is the lookup key,
+/// resolved once; every row a work or lifecycle check reads after it keys on
+/// the id ([`names_agent`]), never on an id read from a label
+/// (`docs/identity-migration.md`, open question 15; slices I7b, I7c).
+pub(crate) fn holder_id(c: &Connection, org: &str, label: &str) -> UaResult<Option<String>> {
+    Ok(label_holder(c, label)?.filter(|(held, _)| held == org).and_then(|(_, id)| id))
+}
+
+/// Whether a row's reference `(row_label, row_id)` names the agent
+/// `(label, id)`: by the row's id when it has one, whatever label the row
+/// recorded, and by the label only when the row's id is `NULL` (a legacy row,
+/// or one written for a label no agent held). The Rust form of the SQL
+/// literal `<id> = ? OR (<id> IS NULL AND <label> = ?)` (open question 15):
+/// a row bound to another id is never this agent's, even under its label.
+pub(crate) fn names_agent(row_label: &str, row_id: Option<&str>, label: &str, id: Option<&str>) -> bool {
+    match row_id {
+        Some(row_id) => Some(row_id) == id,
+        None => row_label == label,
+    }
 }
 
 /// The refusal of a label another organization holds. It says only that the

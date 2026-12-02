@@ -424,6 +424,9 @@ pub(crate) struct NodeRow {
     pub org_id: String,
     pub node: String,
     pub agent: String,
+    /// The owner's id (`nodes.agent_id`, slice I5b's dual-write), `NULL` on a
+    /// legacy row. Ownership is checked by it when set (slice I7c).
+    pub agent_id: Option<String>,
     pub facts: Map<String, Value>,
     pub last_heartbeat: Option<String>,
     pub heartbeat_floor: Option<String>,
@@ -465,7 +468,7 @@ impl NodeRow {
 /// answers exactly like a missing one.
 pub(crate) fn load_node(c: &Connection, org: &str, node: &str) -> UaResult<Option<NodeRow>> {
     Ok(c.query_row(
-        "SELECT node, agent, facts_json, last_heartbeat, heartbeat_floor, retired_at, org_id FROM nodes \
+        "SELECT node, agent, facts_json, last_heartbeat, heartbeat_floor, retired_at, org_id, agent_id FROM nodes \
          WHERE node = ?1 AND org_id = ?2",
         params![node, org],
         |r| {
@@ -474,6 +477,7 @@ pub(crate) fn load_node(c: &Connection, org: &str, node: &str) -> UaResult<Optio
                 org_id: r.get(6)?,
                 node: r.get(0)?,
                 agent: r.get(1)?,
+                agent_id: r.get(7)?,
                 facts: serde_json::from_str::<Value>(&facts)
                     .ok()
                     .and_then(|v| v.as_object().cloned())
@@ -488,15 +492,24 @@ pub(crate) fn load_node(c: &Connection, org: &str, node: &str) -> UaResult<Optio
 }
 
 /// The node `name` of organization `org`, owned by `agent` and in service:
-/// the device plane's gate. Another label's node is refused before
+/// the device plane's gate. Another agent's node is refused before
 /// retirement is revealed; another organization's answers as unregistered,
 /// so a node token of one organization never reaches another's node.
+/// Ownership is by the owner's id when the node records one (slice I7c,
+/// [`nodes::check_owner`]): `agent` is the lookup key, resolved once to the
+/// id of the agent row holding it in `org`.
 pub(crate) fn owned_node(c: &Connection, org: &str, name: &str, agent: &str) -> UaResult<NodeRow> {
     let name = nodes::validate_node_name(name)?;
     let Some(row) = load_node(c, org, &name)? else {
         return Err(UaError::not_found(format!("node {name:?} is not registered")));
     };
-    nodes::check_owner(&row.agent, row.retired, &name, agent)?;
+    let agent_id = crate::families::agents::holder_id(c, org, agent)?;
+    nodes::check_owner(
+        (&row.agent, row.agent_id.as_deref()),
+        row.retired,
+        &name,
+        (agent, agent_id.as_deref()),
+    )?;
     Ok(row)
 }
 
@@ -1073,7 +1086,7 @@ pub(crate) fn insert_item(
         return Err(UaError::not_found(format!("node {:?} is not registered", n.node)));
     }
     // The one claim gate, again at the enqueue itself (every path queues here).
-    governance::check_claim(tx, org, Some(&node.agent), n.task_id, false)?;
+    governance::check_claim(tx, org, Some((&node.agent, node.agent_id.as_deref())), n.task_id, false)?;
     acceptance::require_accepted(tx, hub.cfg(), node, &n.backend)?;
     if let Some(t) = n.task_id {
         let exists: Option<String> = tx
@@ -1216,7 +1229,13 @@ pub(crate) async fn request_dispatch(hub: &Hub, caller: &Caller, n: NewItem) -> 
             let node = accepting_node(tx, hub2.cfg(), &caller.org_id, &n)?;
             // Before the approval gate, so stopped, held or drifted work never
             // consumes one.
-            governance::check_claim(tx, &caller.org_id, Some(&node.agent), n.task_id, false)?;
+            governance::check_claim(
+                tx,
+                &caller.org_id,
+                Some((&node.agent, node.agent_id.as_deref())),
+                n.task_id,
+                false,
+            )?;
             if let Some(t) = n.task_id {
                 governance::task_contract(tx, &caller.org_id, t)?;
             }

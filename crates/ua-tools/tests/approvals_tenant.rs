@@ -356,8 +356,8 @@ async fn pending_queues_are_isolated_in_both_directions() {
         .db()
         .read(move |c| {
             Ok((
-                approvals::peek(c, &cfg, DEFAULT_ORG, AGENT, TOOL, &args)?,
-                approvals::peek(c, &cfg, ORG_B, AGENT, TOOL, &args)?,
+                approvals::peek(c, &cfg, DEFAULT_ORG, AGENT, None, TOOL, &args)?,
+                approvals::peek(c, &cfg, ORG_B, AGENT, None, TOOL, &args)?,
             ))
         })
         .unwrap();
@@ -747,8 +747,16 @@ fn a_stale_pass_is_found_only_in_its_organization() {
         .db()
         .read(move |c| {
             Ok((
-                approvals::stale_pass(c, &cfg, DEFAULT_ORG, AGENT, "merge", &presented, &["task_id"])?,
-                approvals::stale_pass(c, &cfg, ORG_B, AGENT, "merge", &presented, &["task_id"])?,
+                approvals::stale_pass(
+                    c,
+                    &cfg,
+                    DEFAULT_ORG,
+                    (AGENT, None),
+                    "merge",
+                    &presented,
+                    &["task_id"],
+                )?,
+                approvals::stale_pass(c, &cfg, ORG_B, (AGENT, None), "merge", &presented, &["task_id"])?,
             ))
         })
         .unwrap();
@@ -771,7 +779,7 @@ async fn peek_sees_only_its_organizations_denial_and_pass() {
         let cfg = cfg.clone();
         h.hub
             .db()
-            .read(move |c| approvals::peek(c, &cfg, org, AGENT, TOOL, &json!({ "title": title })))
+            .read(move |c| approvals::peek(c, &cfg, org, AGENT, None, TOOL, &json!({ "title": title })))
             .unwrap()
     };
     assert_eq!(peek(DEFAULT_ORG, "passed call"), Some(RequestState::Approved { approval_id: pass }));
@@ -890,4 +898,155 @@ async fn another_organizations_pair_is_null_in_the_default_ledger() {
     assert!(requested[0]["requested_by"].is_null(), "{:?}", requested[0]);
     assert!(requested[0]["requested_by_kind"].is_null(), "{:?}", requested[0]);
     assert!(requested[0]["requested_by_id"].is_null(), "{:?}", requested[0]);
+}
+
+/// Slice I7c (condition D1), rename by SQL: whether the resolver is the
+/// requester is decided by the verified `(kind, id)` pairs when the approval
+/// records one and the resolver has a principal. The requesting agent is
+/// renamed directly in the database and a new agent, with its own id,
+/// registers the old label. The new holder of the label is not the requester
+/// (an agent that is not the requester cannot deny), though the label
+/// matches. The renamed agent's own withdrawal under its new name is refused
+/// too: the receipt compares labels to decide that the requester withdrew,
+/// so it would export the withdrawal as a human decision. A human denies it.
+#[tokio::test]
+async fn the_requester_is_matched_by_its_principal_through_a_rename() {
+    use ua_core::PrincipalKind;
+    let h = H::new();
+    let (old, renamed) = (AGENT, "builder-9");
+    let id_of = |label: &str| -> String {
+        let label = label.to_string();
+        h.hub
+            .db()
+            .read(move |c| {
+                Ok(c.query_row("SELECT agent_id FROM agents WHERE label = ?1", [label], |r| r.get(0))?)
+            })
+            .unwrap()
+    };
+    let verified = |label: &str, id: &str| Caller {
+        principal_kind: Some(PrincipalKind::Agent),
+        principal_id: Some(id.into()),
+        ..caller(label, ActorKind::Agent, DEFAULT_ORG)
+    };
+    h.call(&agent(DEFAULT_ORG), "agent_heartbeat", json!({})).await.unwrap();
+    let x = id_of(old);
+    let request = h.pending(&verified(old, &x), "rename-safe request");
+    assert_eq!(
+        h.count(&format!(
+            "SELECT COUNT(*) FROM approvals WHERE id = {request} AND requested_by = '{old}' \
+             AND requested_by_kind = 'agent' AND requested_by_id = '{x}'"
+        )),
+        1
+    );
+
+    h.hub
+        .db()
+        .write(move |tx| {
+            tx.execute("UPDATE agents SET label = ?1 WHERE agent_id = ?2", [renamed, x.as_str()])?;
+            Ok(())
+        })
+        .unwrap();
+    let x = id_of(renamed);
+    let second = Caller { session_key: Some("second-s".into()), ..agent(DEFAULT_ORG) };
+    h.call(&second, "agent_heartbeat", json!({})).await.unwrap();
+    let y = id_of(old);
+    assert_ne!(x, y);
+
+    // The label's new holder is not the requester: an agent may deny only
+    // its own request.
+    let e = h
+        .call(&verified(old, &y), "approval_resolve", json!({ "id": request, "decision": "deny" }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "not_human", "{e:?}");
+    assert_eq!(h.status(request), "pending");
+
+    // The renamed agent is the requester by its pair, but under a label the
+    // request did not record its withdrawal would read in the receipt as a
+    // human's: refused, and the request stays pending.
+    let e = h
+        .call(&verified(renamed, &x), "approval_resolve", json!({ "id": request, "decision": "deny" }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "not_human", "{e:?}");
+    assert_eq!(h.status(request), "pending");
+    assert!(h.payloads("agent.approval.resolved").is_empty());
+
+    // A human resolves it, recorded as a human decision.
+    let out = h
+        .call(&human(DEFAULT_ORG), "approval_resolve", json!({ "id": request, "decision": "deny" }))
+        .await
+        .unwrap();
+    assert_eq!(out["approval"]["status"], "denied", "{out}");
+    let resolved = h.payloads("agent.approval.resolved");
+    assert_eq!(resolved[0]["resolver_is_requester"], false, "{:?}", resolved[0]);
+}
+
+/// Slice I7c, ruling 2 of the I7c read: an approved pass is spent by the
+/// principal that requested it. After `agent_forget` and a new registration
+/// of the same label, the forgotten agent's unexpired pass for the identical
+/// call is not the new holder's: its call parks a request of its own and
+/// the pass stays unspent. A principal-less caller (CLI, MCP stdio) still
+/// matches by label, as before.
+#[tokio::test]
+async fn an_approved_pass_is_never_spent_by_the_labels_next_holder_after_a_forget() {
+    use ua_core::PrincipalKind;
+    let h = H::new();
+    let op = Caller { profile: Profile::Operator, enforce_profile: false, ..human(DEFAULT_ORG) };
+    let id_of = |label: &str| -> String {
+        let label = label.to_string();
+        h.hub
+            .db()
+            .read(move |c| {
+                Ok(c.query_row("SELECT agent_id FROM agents WHERE label = ?1", [label], |r| r.get(0))?)
+            })
+            .unwrap()
+    };
+    let verified = |id: &str| Caller {
+        principal_kind: Some(PrincipalKind::Agent),
+        principal_id: Some(id.into()),
+        ..agent(DEFAULT_ORG)
+    };
+    let title = "forget-safe call";
+    h.call(&agent(DEFAULT_ORG), "agent_heartbeat", json!({})).await.unwrap();
+    let x = id_of(AGENT);
+    let pass = h.pending(&verified(&x), title);
+    h.call(&human(DEFAULT_ORG), "approval_resolve", json!({ "id": pass, "decision": "approve" }))
+        .await
+        .unwrap();
+    assert_eq!(h.status(pass), "approved");
+
+    let manage = |action: &str| json!({ "action": action, "params": { "agent": AGENT, "reason": "decommissioned in a test" } });
+    h.call(&op, "coordination_manage", manage("agent_retire")).await.unwrap();
+    let out = h.call(&op, "coordination_manage", manage("agent_forget")).await.unwrap();
+    assert_eq!(out["forgotten"], true, "{out}");
+    let second = Caller { session_key: Some("second-s".into()), ..agent(DEFAULT_ORG) };
+    h.call(&second, "agent_heartbeat", json!({})).await.unwrap();
+    let y = id_of(AGENT);
+    assert_ne!(x, y);
+
+    // The new holder's identical call is not covered by the old pass.
+    let cfg = h.hub.cfg().clone();
+    let (yy, args) = (y.clone(), json!({ "title": title }));
+    let seen = h
+        .hub
+        .db()
+        .read(move |c| approvals::peek(c, &cfg, DEFAULT_ORG, AGENT, Some(&yy), TOOL, &args))
+        .unwrap();
+    assert_eq!(seen, None, "the old pass is not the new holder's");
+    let own = match h.gate(&verified(&y), title).unwrap() {
+        GateOutcome::Pending { approval_id } => approval_id,
+        other => panic!("the new holder spent another principal's pass: {other:?}"),
+    };
+    assert_ne!(own, pass);
+    assert_eq!(h.status(pass), "approved", "the old pass is unspent");
+    assert_eq!(
+        h.count(&format!("SELECT COUNT(*) FROM approvals WHERE id = {own} AND requested_by_id = '{y}'")),
+        1
+    );
+
+    // A caller with no verified principal keeps the label match.
+    assert!(
+        matches!(h.gate(&agent(DEFAULT_ORG), title).unwrap(), GateOutcome::Pass { approval_id } if approval_id == pass)
+    );
 }
