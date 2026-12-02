@@ -1339,6 +1339,41 @@ mod tests {
         assert!(token_id(&conn, after).is_some());
     }
 
+    /// Scope 1 when a rowid is reused (gate 4 acceptance, audit finding):
+    /// `tokens.id` is an `INTEGER PRIMARY KEY` without `AUTOINCREMENT`, so
+    /// after an ordinary delete of the highest-rowid row SQLite gives that
+    /// rowid to the next insert. A row written after the backfill can then
+    /// sit at or below the watermark, and propagation never binds it: it
+    /// stays `NULL`, which fails safe (it authenticates by label as before
+    /// and carries no principal). A row above the watermark still binds.
+    #[test]
+    fn a_rowid_reused_after_a_delete_stays_at_the_watermark_and_unbound() {
+        let mut conn = base();
+        let kept = token(&conn, "default", "late-3", Some(T1));
+        let top = token(&conn, "default", "late-3", Some(T1));
+        backfill(&mut conn);
+        let watermark: i64 =
+            one(&conn, "SELECT max_rowid FROM identity_backfill_watermarks WHERE table_name = 'tokens'");
+        assert_eq!(watermark, top, "the watermark is the highest rowid at the backfill");
+        conn.execute("DELETE FROM tokens WHERE id = ?1", [top]).unwrap();
+        let reused = token(&conn, "default", "late-3", Some(T2));
+        assert_eq!(reused, top, "SQLite reissued the deleted highest rowid");
+        let above = token(&conn, "default", "late-3", Some(T2));
+        assert!(above > watermark);
+        let id = born(&conn, "default", "late-3", T3);
+        assert_eq!(
+            token_id(&conn, reused),
+            None,
+            "written after the backfill, at the watermark: never propagated"
+        );
+        assert_eq!(token_id(&conn, kept), None, "below the watermark: the backfill's");
+        assert_eq!(
+            token_id(&conn, above).as_deref(),
+            Some(id.as_str()),
+            "above the watermark: bound at birth"
+        );
+    }
+
     /// Scope 2: after a forget and a reuse following the backfill, a row the old
     /// holder's era left `NULL` does not bind to the new holder.
     #[test]

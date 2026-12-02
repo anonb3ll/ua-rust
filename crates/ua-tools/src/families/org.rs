@@ -29,6 +29,14 @@ pub fn schema_parts() -> Vec<SchemaPart> {
     ua_org::schema_parts()
 }
 
+/// The people parts of `ua-org` (`organization.v2.people` and its tenant
+/// triggers; slice M1 of `docs/identity-migration.md`). Registered by
+/// [`crate::schema_parts`] after the identity backfill, not with
+/// [`schema_parts`], because a membership writes the name timeline.
+pub fn people_parts() -> Vec<ua_store::Part> {
+    ua_org::people_parts()
+}
+
 /// `organization.v1.registry.tenant`: the generated `_org_exists` and
 /// `_org_immutable` triggers of the four registry tables. They already carry
 /// `org_id NOT NULL`, so this part adds no column and backfills nothing.

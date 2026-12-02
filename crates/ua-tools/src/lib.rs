@@ -329,6 +329,19 @@ pub fn schema_parts() -> Vec<Part> {
     // released; it finds the tenant tables the same way and runs last.
     // `tenant_sql` installs this guard on tables converted from now on too.
     parts.push(ua_store::org::NO_MOVE_UPDATE_PART.into());
+    // People (`docs/identity-migration.md`, slice M1): `users`,
+    // `org_memberships` (with its name timeline in `principal_names`) and
+    // `org_bootstrap`, then the membership's generated tenant triggers (the
+    // no-move guards from `tenant_sql`, since the sweep above has run);
+    // `ui_sessions` gets its organization; the Control Center credential
+    // tables get `user_id`; and the I5 pair checks a person can be named by
+    // also accept a member of the row's organization. Schema only: nothing
+    // writes a user or a membership until M2 and M3. After the backfill (I6)
+    // and the guard sweep, in this order.
+    parts.extend(families::org::people_parts());
+    parts.push(families::tokens::UI_SESSIONS_TENANT_PART.into());
+    parts.push(families::tokens::UI_AUTH_USERS_PART.into());
+    parts.push(ua_store::principal_refs::PEOPLE_PART.into());
     parts
 }
 

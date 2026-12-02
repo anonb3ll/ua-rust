@@ -618,10 +618,12 @@ token issuance off until these proofs pass.
   `agent_tokens`, `agent_lifecycle`, `session_profiles`,
   `session_credentials`, `session_handoff_notes`, `session_wake` and
   `session_wake_offers` having left it;
-  a new table cannot join it), and the grant table `ui_sessions`, which
-  must carry `org_id` and does not yet (`oauth_grants` gained its `org_id`
-  and its generated organization triggers with `identity.v1.tools.credentials`, slice
-  I5a of `docs/identity-migration.md`).
+  a new table cannot join it). The grant tables now both carry `org_id`
+  and their generated organization triggers: `oauth_grants` with
+  `identity.v1.tools.credentials` (slice I5a of
+  `docs/identity-migration.md`) and `ui_sessions` with
+  `organization.v1.tools.ui_sessions` (slice M1), so
+  `GRANT_MISSING_ORG_ID` is empty and a grant table cannot join it.
 - The procedure checksum covers the part's name, `version` and arguments,
   so a table added to a released tenant part is refused, not skipped.
 - A rollback fence: opening the store, and every append, refuses a ledger
