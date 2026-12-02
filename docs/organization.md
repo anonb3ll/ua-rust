@@ -2237,7 +2237,7 @@ operator resolves it — the same treatment as Bootstrap's unadopted row. Rows i
 CREATE TABLE IF NOT EXISTS users (
     id           TEXT PRIMARY KEY,
     label        TEXT NOT NULL UNIQUE COLLATE NOCASE,  -- compatibility (hub-wide, §3); #2791 moves the name
-    display_name TEXT NOT NULL,
+                                   --   no display name: a person's name is org-local (the membership's)
     status       TEXT NOT NULL DEFAULT 'active'
                  CHECK (status IN ('active','suspended')),
     bootstrap    INTEGER NOT NULL DEFAULT 0 CHECK (bootstrap IN (0,1)),

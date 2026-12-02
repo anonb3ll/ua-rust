@@ -95,11 +95,13 @@ pub const PEOPLE_PART_NAME: &str = "organization.v2.people";
 /// one are M2; adding and changing memberships is M3; enrolment stays closed.
 ///
 /// - `users`: one row per human, global across organizations, carrying **no
-///   name** (open question 3): a person's name is org-local and lives on the
-///   membership. The id is a hub-minted UUIDv7, never derived from a name; it
-///   never changes, a row's rowid never changes, a row is never deleted (a
-///   user is suspended instead), and an insert colliding with an existing
-///   row is refused rather than replacing it.
+///   name** (open question 3), not even a display name: a person's name is
+///   org-local and lives on the membership, so nothing global can carry one
+///   person's name across an organization boundary. The id is a hub-minted
+///   UUIDv7, never derived from a name; it never changes, a row's rowid never
+///   changes, a row is never deleted (a user is suspended instead), and an
+///   insert colliding with an existing row is refused rather than replacing
+///   it.
 /// - `org_memberships`: one row per user and organization, `PRIMARY KEY
 ///   (org_id, user_id)`, and the person's name in that organization, unique
 ///   per organization case-insensitively (`org_memberships_org_name_nocase`),
@@ -110,11 +112,16 @@ pub const PEOPLE_PART_NAME: &str = "organization.v2.people";
 ///   never changes, and a write that would replace another membership
 ///   (`INSERT OR REPLACE`, `UPDATE OR REPLACE` of the name) is refused,
 ///   because REPLACE deletes the other row without its delete trigger.
+///   No separate guard covers an `UPDATE OR REPLACE` that changes
+///   `user_id`: `org_memberships_user_immutable` fires first and aborts.
 ///   Every insert, rename and delete writes `principal_names` (kind `user`)
 ///   in the same statement, as I4's triggers do for agents and nodes: an
 ///   insert opens an interval from `added_at`, a rename closes it and opens
-///   the new name, a delete closes it. Its `org_id` triggers come from
-///   [`PEOPLE_TENANT_PART`].
+///   the new name, a delete closes it. A close stamps SQLite's `now`, clamped
+///   to the interval's `from_at` so an interval never closes before it opens
+///   (`added_at` comes from the writer's clock, which may be ahead of
+///   SQLite's), and a rename's new interval opens at that close. Its `org_id`
+///   triggers come from [`PEOPLE_TENANT_PART`].
 /// - `org_bootstrap`: the once-only tombstone of the bootstrap (M2), one row
 ///   per configured label, naming the user it created. Written once, never
 ///   changed or deleted, so a restart never re-promotes a removed owner.
@@ -124,11 +131,10 @@ pub const PEOPLE_PART: SchemaPart = SchemaPart {
     name: PEOPLE_PART_NAME,
     sql: "
 CREATE TABLE users (
-    id           TEXT PRIMARY KEY NOT NULL,
-    display_name TEXT NOT NULL,
-    status       TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended')),
-    bootstrap    INTEGER NOT NULL DEFAULT 0 CHECK (bootstrap IN (0,1)),
-    created_at   TEXT NOT NULL
+    id         TEXT PRIMARY KEY NOT NULL,
+    status     TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','suspended')),
+    bootstrap  INTEGER NOT NULL DEFAULT 0 CHECK (bootstrap IN (0,1)),
+    created_at TEXT NOT NULL
 );
 CREATE TRIGGER users_id_immutable BEFORE UPDATE OF id ON users
 WHEN NEW.id IS NOT OLD.id
@@ -156,6 +162,10 @@ CREATE TABLE org_memberships (
 );
 CREATE UNIQUE INDEX org_memberships_org_name_nocase ON org_memberships (org_id, name COLLATE NOCASE);
 CREATE INDEX org_memberships_by_user ON org_memberships (user_id);
+-- No separate replace guard for an `UPDATE OR REPLACE` that changes
+-- `user_id`: `org_memberships_user_immutable` is a BEFORE trigger and aborts
+-- any change of the user before conflict resolution runs, so the REPLACE
+-- never gets to delete the row it would collide with.
 CREATE TRIGGER org_memberships_user_immutable BEFORE UPDATE OF user_id ON org_memberships
 WHEN NEW.user_id IS NOT OLD.user_id
 BEGIN SELECT RAISE(ABORT, 'a membership''s user cannot change'); END;
@@ -176,17 +186,28 @@ BEGIN
     INSERT INTO principal_names (org_id, kind, id, label, from_at)
     VALUES (NEW.org_id, 'user', NEW.user_id, NEW.name, NEW.added_at);
 END;
+-- A close stamps SQLite's `now` but never before the interval opened
+-- (`from_at` is the writer's `added_at`, from a clock that may be ahead of
+-- SQLite's), and the renamed interval opens where the old one closed.
 CREATE TRIGGER org_memberships_name_rename AFTER UPDATE OF name ON org_memberships
 WHEN NEW.name IS NOT OLD.name COLLATE BINARY
 BEGIN
-    UPDATE principal_names SET to_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')
+    UPDATE principal_names
+    SET to_at = CASE WHEN strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') < from_at THEN from_at
+                     ELSE strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') END
     WHERE org_id = OLD.org_id AND kind = 'user' AND id = OLD.user_id AND to_at IS NULL;
     INSERT INTO principal_names (org_id, kind, id, label, from_at)
-    VALUES (NEW.org_id, 'user', NEW.user_id, NEW.name, strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now'));
+    VALUES (NEW.org_id, 'user', NEW.user_id, NEW.name,
+            COALESCE((SELECT p.to_at FROM principal_names p
+                      WHERE p.org_id = OLD.org_id AND p.kind = 'user' AND p.id = OLD.user_id
+                      ORDER BY p.seq DESC LIMIT 1),
+                     strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')));
 END;
 CREATE TRIGGER org_memberships_name_close AFTER DELETE ON org_memberships
 BEGIN
-    UPDATE principal_names SET to_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')
+    UPDATE principal_names
+    SET to_at = CASE WHEN strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') < from_at THEN from_at
+                     ELSE strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now') END
     WHERE org_id = OLD.org_id AND kind = 'user' AND id = OLD.user_id AND to_at IS NULL;
 END;
 

@@ -315,7 +315,8 @@ No refusal carries another organization's id, name, slug, count or status.
 
 ### People and sessions (`#2791`)
 
-- `users (id, display_name, status, bootstrap, created_at)`: global, no name.
+- `users (id, status, bootstrap, created_at)`: global, no name (not even a
+  display name).
 - `org_memberships (org_id, user_id, name, role, profile, added_by, added_at)`,
   `PRIMARY KEY (org_id, user_id)`, `UNIQUE (org_id, name COLLATE NOCASE)`, the
   `role` `CHECK` holding the contract's five values (open question 7).
@@ -1619,9 +1620,11 @@ enrolment and token issuance stay closed (`#2800`). Five parts, registered
 after the no-move guard sweep (`organization.v1.tenant.no_move*`), in this
 order:
 
-- `organization.v2.people` (`ua-org`, static SQL): `users (id, display_name,
-  status, bootstrap, created_at)`, carrying no name (open question 3, as
-  recommended): a person's name is org-local and lives on the membership. A
+- `organization.v2.people` (`ua-org`, static SQL): `users (id, status,
+  bootstrap, created_at)`, carrying no name (open question 3, as
+  recommended), not even a display name: a person's name is org-local and
+  lives on the membership, so nothing global carries it across an
+  organization boundary. A
   user's id and rowid never change, a user is never deleted (suspended
   instead), and an insert colliding with an existing id is refused rather
   than replacing it. `org_memberships (org_id, user_id, name, role, profile,
@@ -1631,7 +1634,11 @@ order:
   `INSERT OR REPLACE` or a rename onto another membership's name is refused
   (REPLACE would delete that row without its delete trigger). Every insert,
   rename and delete writes `principal_names` with kind `user` in the same
-  statement, as I4's triggers do for agents and nodes. `org_bootstrap (label,
+  statement, as I4's triggers do for agents and nodes; a close stamps
+  SQLite's `now` clamped to the interval's `from_at` (never before it
+  opened), and a rename's new interval opens at that close. An `UPDATE OR
+  REPLACE` that changes `user_id` needs no guard of its own: the
+  `_user_immutable` trigger aborts first. `org_bootstrap (label,
   user_id, synced_at)`: the M2 tombstone, written once, never changed or
   deleted. The tables are plain `CREATE TABLE` (a store from before M1 has
   none of them).
@@ -1651,7 +1658,8 @@ order:
   session's organization (`ui_sessions_user_id_member`, on insert and
   update). Every existing row keeps `NULL`; nothing writes the column until
   M2. It is writer-passed with no fill trigger: login goes by credential,
-  never by name.
+  never by name. Invariant: no code path may read `ui_sessions.user_id`
+  before M2's `user_id`-to-label check lands.
 - `identity.v1.people` (`ua-store` `principal_refs::PEOPLE_PART`, a
   procedure): replaces the I5 parent triggers (`<t>_<id>_org_parent` and
   `_update`) of the 14 pairs a person can hold, so a `('user', id)` pair is
@@ -1676,9 +1684,10 @@ order:
 The label-key ratchet is unchanged (the membership check compares column to
 column). Tests: `crates/ua-org/tests/people.rs` (checksum pins, the upgrade
 of a pre-M1 store and its reopen, user and membership keys, no replace, one
-user with two names in two organizations through rename and delete, the
-tombstone written once); `crates/ua-tools/tests/people_schema.rs` (order and
-checksums; the legacy fixture through I6 then M1: census and implied
+user with two names in two organizations through rename and delete, a name
+interval that never closes before it opens, the tombstone written once);
+`crates/ua-tools/tests/people_schema.rs` (order and checksums; the old-store
+skip list equal to the registered parts after the guard sweep; the legacy fixture through I6 then M1: census and implied
 distributions unchanged except `ui_sessions` gaining `org_id`, every
 `user_id` `NULL`, a reopen applies nothing; a Control Center credential
 names only a member; every person pair names a member of its row's

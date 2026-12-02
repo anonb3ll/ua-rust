@@ -26,13 +26,19 @@ pub fn without(leave_out: impl Fn(&str) -> bool) -> Vec<Part> {
 /// store whose other tables do not yet carry their guards, and the rest need
 /// it or the identity store.
 pub fn is_identity(name: &str) -> bool {
-    name.starts_with("identity.v1.") || M1.contains(&name)
+    name.starts_with("identity.v1.") || people_parts().contains(&name)
 }
 
-/// The parts of slice M1 that do not carry the `identity.v1.` prefix.
-const M1: [&str; 4] = [
-    "organization.v2.people",
-    "organization.v2.people.tenant",
-    "organization.v1.tools.ui_sessions",
-    "organization.v2.tools.ui_auth",
-];
+/// The parts of slice M1 that do not carry the `identity.v1.` prefix, read
+/// from the constants `ua_tools::schema_parts` registers rather than written
+/// out, so the skip list cannot drift from the registration.
+/// `people_schema.rs` asserts that the parts [`is_identity`] skips are
+/// exactly the `identity.v1.` parts and every part registered after the
+/// guard sweep.
+pub fn people_parts() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> =
+        ua_tools::families::org::people_parts().iter().map(|p| p.name).collect();
+    names.push(ua_tools::families::tokens::UI_SESSIONS_TENANT_PART.name);
+    names.push(ua_tools::families::tokens::UI_AUTH_USERS_PART.name);
+    names
+}

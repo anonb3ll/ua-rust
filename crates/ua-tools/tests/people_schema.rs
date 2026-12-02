@@ -24,6 +24,8 @@
 
 #[path = "common/legacy_identity.rs"]
 mod legacy_identity;
+#[path = "common/old_store.rs"]
+mod old_store;
 #[path = "common/reference_ids.rs"]
 mod reference_ids;
 
@@ -81,6 +83,38 @@ fn the_m1_parts_follow_every_earlier_part_and_keep_their_checksums() {
     ] {
         assert_eq!(part.checksum(), sum, "{}: released procedure part (name, version, arguments)", part.name);
     }
+}
+
+/// The old-store skip list (`common/old_store.rs`) is derived, not written
+/// out: the parts it leaves out are exactly the `identity.v1.` parts and
+/// every part registered after the no-move guard sweep (the people parts),
+/// so a legacy-upgrade fixture cannot silently keep or drop a part the
+/// registration moved.
+#[test]
+fn the_old_store_skip_list_is_the_registered_parts_after_the_guard_sweep() {
+    let names: Vec<&str> = ua_tools::schema_parts().iter().map(|p| p.name).collect();
+    let sweep = names.iter().position(|n| *n == ua_store::org::NO_MOVE_UPDATE_PART.name).unwrap();
+    let after_sweep: Vec<&str> = names[sweep + 1..].to_vec();
+    let people: Vec<&str> = after_sweep.iter().copied().filter(|n| !n.starts_with("identity.v1.")).collect();
+    assert_eq!(
+        old_store::people_parts(),
+        people,
+        "old_store::people_parts must be the registered parts after the guard sweep, less the identity parts"
+    );
+    let skipped: Vec<&str> = names.iter().copied().filter(|n| old_store::is_identity(n)).collect();
+    let expected: Vec<&str> = names
+        .iter()
+        .enumerate()
+        .filter(|(i, n)| n.starts_with("identity.v1.") || *i > sweep)
+        .map(|(_, n)| *n)
+        .collect();
+    assert_eq!(skipped, expected, "old_store skips the identity parts and every people part, nothing else");
+    let kept: Vec<&str> = old_store::without(|_| false).iter().map(|p| p.name).collect();
+    assert_eq!(
+        kept,
+        names.iter().copied().filter(|n| !expected.contains(n)).collect::<Vec<_>>(),
+        "old_store::without keeps every other registered part"
+    );
 }
 
 /// The legacy fixture through I6 (`identity_principals.rs` builds the same
@@ -164,8 +198,7 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
 fn people_store() -> (tempfile::TempDir, Connection) {
     let (dir, conn) = reference_ids::store();
     for (id, org, name) in [(U_A, ORG_A.id, "pat-a"), (U_B, ORG_B.id, "pat-b")] {
-        conn.execute("INSERT INTO users (id, display_name, created_at) VALUES (?1, 'Person', ?2)", [id, AT])
-            .unwrap();
+        conn.execute("INSERT INTO users (id, created_at) VALUES (?1, ?2)", [id, AT]).unwrap();
         conn.execute(
             "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
              VALUES (?1, ?2, ?3, 'member', 'operator', ?4)",
@@ -276,7 +309,7 @@ fn a_person_pair_names_the_member_its_label_names_in_its_rows_organization() {
     let (_dir, conn) = people_store();
     // A third person holds `pat-a` in B: a name alone never picks a person.
     conn.execute(
-        "INSERT INTO users (id, display_name, created_at) VALUES ('0190a5b2-0000-7000-8000-0000000e00c1', 'P', ?1)",
+        "INSERT INTO users (id, created_at) VALUES ('0190a5b2-0000-7000-8000-0000000e00c1', ?1)",
         [AT],
     )
     .unwrap();

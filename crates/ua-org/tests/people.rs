@@ -59,7 +59,7 @@ fn store() -> Connection {
 }
 
 fn user(conn: &Connection, id: &str) -> rusqlite::Result<usize> {
-    conn.execute("INSERT INTO users (id, display_name, created_at) VALUES (?1, 'Person', ?2)", [id, AT])
+    conn.execute("INSERT INTO users (id, created_at) VALUES (?1, ?2)", [id, AT])
 }
 
 fn member(conn: &Connection, org: &str, user: &str, name: &str) -> rusqlite::Result<usize> {
@@ -96,7 +96,7 @@ fn the_people_parts_keep_their_names_and_checksums() {
     let sum = hex::encode(Sha256::digest(ua_org::PEOPLE_PART.sql.as_bytes()));
     assert_eq!(
         (ua_org::PEOPLE_PART.name, sum.as_str()),
-        ("organization.v2.people", "780e896bb59b20e4001c8a76fd228674b0b6bde644552c7fce040f0a8e998148"),
+        ("organization.v2.people", "3bbbfc4fe9304d890e97cbc7ce82b42afd3cde0a4dab1854412d4ae054451e71"),
         "released schema part checksum"
     );
     let tenant = Part::from(ua_org::PEOPLE_TENANT_PART);
@@ -165,7 +165,8 @@ fn a_store_from_before_m1_upgrades_and_reopening_applies_nothing() {
             .unwrap();
         assert_eq!(found.as_deref(), Some(trigger));
     }
-    // `users` carries no name (open question 3): nothing could key on one.
+    // `users` carries no name (open question 3), not even a display name:
+    // nothing could key on one or carry it across an organization.
     let columns: Vec<String> = conn
         .prepare("SELECT name FROM pragma_table_info('users') ORDER BY cid")
         .unwrap()
@@ -173,7 +174,7 @@ fn a_store_from_before_m1_upgrades_and_reopening_applies_nothing() {
         .unwrap()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert_eq!(columns, ["id", "display_name", "status", "bootstrap", "created_at"]);
+    assert_eq!(columns, ["id", "status", "bootstrap", "created_at"]);
 
     assert!(apply(&mut conn, &all()).is_empty(), "a re-open applies nothing");
     assert_eq!(digest(&conn), before);
@@ -193,14 +194,14 @@ fn a_user_is_fixed_global_and_never_deleted() {
     let e = err(user(&conn, U1));
     assert!(e.contains("a user already holds this id"), "{e}");
     let e = err(conn.execute(
-        "INSERT OR REPLACE INTO users (id, display_name, created_at) VALUES (?1, 'Other', ?2)",
+        "INSERT OR REPLACE INTO users (id, status, created_at) VALUES (?1, 'suspended', ?2)",
         [U1, AT],
     ));
     assert!(
         e.contains("a user already holds this id"),
         "a REPLACE is refused, not resolved by a delete: {e}"
     );
-    assert_eq!(one::<String>(&conn, "SELECT display_name FROM users"), "Person");
+    assert_eq!(one::<String>(&conn, "SELECT status FROM users"), "active");
     let e = err(conn.execute("UPDATE users SET id = ?1", [U2]));
     assert!(e.contains("a user's id cannot change"), "{e}");
     let e = err(conn.execute("UPDATE users SET rowid = 99", []));
@@ -210,8 +211,9 @@ fn a_user_is_fixed_global_and_never_deleted() {
     for bad in [
         "UPDATE users SET status = 'gone'",
         "UPDATE users SET bootstrap = 2",
-        "INSERT INTO users (id, display_name, created_at) VALUES (NULL, 'x', 'now')",
-        "INSERT INTO users (id, created_at) VALUES ('x', 'now')",
+        "INSERT INTO users (id, created_at) VALUES (NULL, 'now')",
+        "INSERT INTO users (id) VALUES ('x')",
+        "INSERT INTO users (id, display_name, created_at) VALUES ('x', 'Person', 'now')",
     ] {
         assert!(conn.execute(bad, []).is_err(), "{bad}");
     }
@@ -399,5 +401,37 @@ fn the_bootstrap_tombstone_is_written_once() {
         )
         .is_err(),
         "a tombstone names an existing user"
+    );
+}
+
+/// A close stamps SQLite's `now`, but `from_at` is the writer's `added_at`:
+/// a writer whose clock is ahead would close the interval before it opened
+/// (which `principal_names_close_before_start` refuses, failing the rename
+/// or the removal). The close is clamped to `from_at`, and the renamed
+/// interval opens where the old one closed.
+#[test]
+fn a_name_interval_never_closes_before_it_opens() {
+    let conn = store();
+    user(&conn, U1).unwrap();
+    let ahead = "2999-01-01T00:00:00+00:00";
+    conn.execute(
+        "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+         VALUES ('default', ?1, 'pat-a', 'member', 'operator', ?2)",
+        [U1, ahead],
+    )
+    .unwrap();
+    conn.execute("UPDATE org_memberships SET name = 'pat-b' WHERE user_id = ?1", [U1]).unwrap();
+    conn.execute("DELETE FROM org_memberships WHERE user_id = ?1", [U1]).unwrap();
+    let rows: Vec<(String, String, String)> = conn
+        .prepare("SELECT label, from_at, to_at FROM principal_names WHERE kind = 'user' ORDER BY seq")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        [("pat-a".into(), ahead.into(), ahead.into()), ("pat-b".into(), ahead.into(), ahead.into())],
+        "each close is clamped to its interval's start, and the rename opens at the close"
     );
 }

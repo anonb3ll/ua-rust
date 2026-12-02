@@ -197,6 +197,12 @@ pub const UI_SESSIONS_TENANT_PART: ua_store::Procedure =
 /// - An index per table for M2's revocations (a removed membership revokes
 ///   that organization's sessions and the user's links).
 ///
+/// **Invariant until M2:** no code path may read `ui_sessions.user_id`
+/// before M2's check that a session's `user_id` is the member its `label`
+/// names in the session's organization lands. Nothing reads the column
+/// today; the first M2 change that logs a person in must add that check in
+/// the same change, before any read.
+///
 /// Needs `organization.v2.people` and [`UI_SESSIONS_TENANT_PART`] first.
 /// It is a released part once merged: never edit it. A change is a new part.
 pub const UI_AUTH_USERS_PART: SchemaPart = SchemaPart {
