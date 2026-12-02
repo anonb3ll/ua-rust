@@ -2699,6 +2699,20 @@ OF` column list (`rowid` is not a declared column), so a column-scoped trigger
 would not fire on `UPDATE OR REPLACE t SET rowid = <victim>`; and a partial
 index's predicate columns can bring a row into an index without touching its
 key. It costs one indexed lookup per identity on every update of a tenant row.
+`EXPLAIN QUERY PLAN` of the guard's inner `SELECT` (with `NEW`/`OLD` bound
+to literals) shows no table scan: `tasks` is `SEARCH tasks USING INTEGER
+PRIMARY KEY (rowid=?)`, and `agents`, whose identity has three terms (label,
+rowid, `agent_id`), is a `MULTI-INDEX OR` of three `SEARCH`es (the label's
+autoindex, the rowid, and `agents_agent_id`). SQLite's OR optimisation
+survives the `org_id IS NOT NEW.org_id` and `rowid IS NOT OLD.rowid`
+conjuncts.
+
+**The update guard depends on `_org_immutable`.** `org_id IS NOT NEW.org_id`
+finds a victim row in another organization, so it cannot see an update that
+moves the row into the victim's organization in the same statement (the
+victim's `org_id` then equals `NEW.org_id`). Only `_org_immutable`, which
+refuses every `org_id` change, closes that path; the two triggers are not
+independent, and the classification test requires both on every tenant table.
 
 The guards' identity terms are read from the schema when each trigger is
 created. A part that later adds a UNIQUE index to a guarded table, or rebuilds
@@ -2709,6 +2723,9 @@ identities from the live schema (primary key, rowid, every UNIQUE index without
 The remedy is a new `ua_store::org::no_move_refresh_part`, registered after the
 part that changed the table: it creates a missing guard, replaces a guard whose
 SQL differs from what the generator writes now, and leaves a current one alone.
+"Differs" is an exact comparison of the stored trigger text, so a
+whitespace-only or other cosmetic change to the generator makes the next
+refresh part drop and recreate that guard on every tenant table.
 `organization.v1.tenant_no_move_update` is the first such part: it installs the
 update guard on the tables converted before it and replaces the stale guards it
 found (`agents_agent_id`, `nodes_node_id` and

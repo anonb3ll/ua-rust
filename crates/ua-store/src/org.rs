@@ -726,6 +726,16 @@ pub(crate) fn tenant_no_move_sql(conn: &Connection, table: &str) -> anyhow::Resu
 /// A plain `UPDATE` that collides across organizations now fails here with
 /// the guard's message rather than with SQLite's `UNIQUE constraint failed`;
 /// it failed before too, only the wording changed.
+///
+/// The guard is correct only beside `<table>_org_immutable`, and the two are
+/// not independent: `org_id IS NOT NEW.org_id` finds a victim in another
+/// organization, so it cannot see an update that also moves the row *into*
+/// the victim's organization (`SET org_id = <victim org>, id = <victim
+/// key>`), where the victim's `org_id` equals `NEW.org_id`. That path is
+/// refused only because `_org_immutable` refuses every `org_id` change.
+/// Dropping or relaxing `_org_immutable` reopens it; the classification
+/// test (`org_classification.rs`) requires both triggers on every tenant
+/// table.
 pub(crate) fn tenant_no_move_update_sql(conn: &Connection, table: &str) -> anyhow::Result<Option<String>> {
     let id = Identity::read(conn, table)?;
     if id.is_empty() {
