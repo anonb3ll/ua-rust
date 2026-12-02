@@ -906,7 +906,9 @@ async fn another_organizations_pair_is_null_in_the_default_ledger() {
 /// renamed directly in the database and a new agent, with its own id,
 /// registers the old label. The new holder of the label is not the requester
 /// (an agent that is not the requester cannot deny), though the label
-/// matches; the renamed agent still is, though the label does not.
+/// matches. The renamed agent's own withdrawal under its new name is refused
+/// too: the receipt compares labels to decide that the requester withdrew,
+/// so it would export the withdrawal as a human decision. A human denies it.
 #[tokio::test]
 async fn the_requester_is_matched_by_its_principal_through_a_rename() {
     use ua_core::PrincipalKind;
@@ -959,12 +961,25 @@ async fn the_requester_is_matched_by_its_principal_through_a_rename() {
     assert_eq!(reason(&e), "not_human", "{e:?}");
     assert_eq!(h.status(request), "pending");
 
-    // The renamed agent is, under its new name.
-    let out = h
+    // The renamed agent is the requester by its pair, but under a label the
+    // request did not record its withdrawal would read in the receipt as a
+    // human's: refused, and the request stays pending.
+    let e = h
         .call(&verified(renamed, &x), "approval_resolve", json!({ "id": request, "decision": "deny" }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "not_human", "{e:?}");
+    assert_eq!(h.status(request), "pending");
+    assert!(h.payloads("agent.approval.resolved").is_empty());
+
+    // A human resolves it, recorded as a human decision.
+    let out = h
+        .call(&human(DEFAULT_ORG), "approval_resolve", json!({ "id": request, "decision": "deny" }))
         .await
         .unwrap();
     assert_eq!(out["approval"]["status"], "denied", "{out}");
+    let resolved = h.payloads("agent.approval.resolved");
+    assert_eq!(resolved[0]["resolver_is_requester"], false, "{:?}", resolved[0]);
 }
 
 /// Slice I7c, ruling 2 of the I7c read: an approved pass is spent by the

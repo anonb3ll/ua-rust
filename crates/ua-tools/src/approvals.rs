@@ -1028,7 +1028,16 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             }
             other => return Err(UaError::invalid(format!("decision must be approve, deny or revoke, not {other:?}"))),
         };
-        let by_requester = is_requester(&row, &caller);
+        // A requester's own deny or revoke: the pair must match (so the
+        // label's next holder after a forget is not the requester) *and* the
+        // label must be the one the request recorded. The receipt decides
+        // "the requester withdrew it" by comparing labels (export and verify,
+        // `resolver_is_requester`), so a renamed agent withdrawing under its
+        // new name would be exported as a human decision. Until receipts
+        // carry the pairs, that withdrawal is refused and waits for a human:
+        // refuse-only against both the label check before I7c and the pair
+        // check alone.
+        let by_requester = is_requester(&row, &caller) && row.requested_by.as_deref() == Some(resolver.as_str());
         if new_status != "approved" && !caller.is_human() {
             // Deny and revoke stay open to the requester.
             if !by_requester {
