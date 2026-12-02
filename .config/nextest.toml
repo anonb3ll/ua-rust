@@ -1,0 +1,19 @@
+# A per-test cap for the workspace suite: a hang detector, not a performance
+# target.
+#
+# Measured in the green CI run at 5b15b53e, from the check job's own log: the
+# slowest legitimate test is
+# ua-tools::memory_embedder system_doctor_makes_zero_network_or_dns_calls_for_ollama_and_unflagged_orgs
+# at 77.6 s, four tests take 60 s or more, and none takes 120 s. Before #2874
+# the manager_gates parity test alone took 288 s and 284 s (the schema was
+# migrated about 260 times); it now takes 45 s and 44 s.
+#
+# A test that has not finished after six minutes is not slow, it is stuck - an
+# unfulfilled wait, a deadlock, a migration loop. nextest then fails that test
+# with its own output instead of leaving the job to the runner's timeout, which
+# kills the whole run and loses every other result.
+#
+# `period` is when nextest first calls a test slow and how often it repeats the
+# warning; `terminate-after` is how many periods pass before it is killed.
+[profile.default]
+slow-timeout = { period = "120s", terminate-after = 3 }
