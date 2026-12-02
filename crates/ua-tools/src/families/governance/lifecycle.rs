@@ -70,6 +70,10 @@
 //! is bound to the agent's id by the next lifecycle write; until then it
 //! reads under the label only and does not follow a rename.
 //! Forget deletes the agent row by its id, which closes its name interval.
+//! The claim gate ([`stopped`]) and the HTTP adapter ([`is_retired`]) read
+//! the state the same way (slice I7c): the label finds its holder, and the
+//! row bound to the holder's id is its state, so a stop written before a
+//! rename by SQL still holds under the new name.
 //!
 //! Organizations: a lifecycle row is in its agent's organization, and every
 //! action works in the caller's organization. The stops an action requests
@@ -187,12 +191,42 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     })
 }
 
-/// `agent`'s lifecycle row in any organization. An agent label is one
-/// hub-wide namespace and an agent belongs to one organization, so the claim
-/// gate and the HTTP adapter read a label's state wherever it is.
-fn load(c: &Connection, agent: &str) -> UaResult<Option<Row>> {
-    Ok(c.query_row(&format!("SELECT {COLUMNS} FROM agent_lifecycle WHERE agent = ?1"), [agent], row_from)
-        .optional()?)
+/// The lifecycle row of the agent `agent` names, in any organization. An
+/// agent label is one hub-wide namespace and an agent belongs to one
+/// organization, so the claim gate and the HTTP adapter read a label's state
+/// wherever it is (slice I7c):
+///
+/// - The agent's id is `id` when the caller read it from the row that names
+///   the agent (a claim's `claimed_by_id`, a node's `agent_id`), else the id
+///   of the agent row holding the label (`agents::label_holder`, matched
+///   without regard to case): the label is the lookup key, resolved once.
+/// - With an id, the row read is the one bound to it, whatever label it was
+///   written under, else a row of the label whose id is `NULL`
+///   (`agent_id = ?2 OR (agent_id IS NULL AND agent = ?1)`): a stop written
+///   before a rename by SQL still holds under the new name, and a row bound
+///   to another id (a renamed agent's, left under its earlier name) is never
+///   the state of the agent that holds that name now.
+/// - With no id (no agent row holds the label, or its row has none: a label
+///   a rename left behind, a configuration token's label before its agent
+///   row exists), the label is the only key, so any row under it is read,
+///   as before: a stop recorded under a name is still honoured for a
+///   credential or a row that names the agent by that name only. This fails
+///   closed; it reads no id from a label (open question 15).
+fn load(c: &Connection, agent: &str, id: Option<&str>) -> UaResult<Option<Row>> {
+    let id = match id {
+        Some(id) => Some(id.to_string()),
+        None => agents::label_holder(c, agent)?.and_then(|(_, id)| id),
+    };
+    Ok(c.query_row(
+        &format!(
+            "SELECT {COLUMNS} FROM agent_lifecycle \
+             WHERE agent_id = ?2 OR (agent = ?1 AND (agent_id IS NULL OR ?2 IS NULL)) \
+             ORDER BY agent_id IS NOT ?2, agent_id IS NULL LIMIT 1"
+        ),
+        params![agent, id],
+        row_from,
+    )
+    .optional()?)
 }
 
 /// The lifecycle row in organization `org` of the agent `agent` names, `id`
@@ -219,7 +253,7 @@ fn load_in(c: &Connection, org: &str, agent: &str, id: Option<&str>) -> UaResult
 /// row has no id. The label is the lookup key; every lifecycle read and
 /// write after it keys on the id (slice I7b).
 fn target_id(c: &Connection, org: &str, label: &str) -> UaResult<Option<String>> {
-    Ok(agents::label_holder(c, label)?.filter(|(held, _)| held == org).and_then(|(_, id)| id))
+    agents::holder_id(c, org, label)
 }
 
 fn state_json(agent: &str, row: Option<&Row>) -> Value {
@@ -276,20 +310,23 @@ impl Stopped {
     }
 }
 
-/// `agent`'s state when it is paused, terminated or retired (matched
-/// without regard to case), else `None`.
-pub(crate) fn stopped(c: &Connection, agent: &str) -> UaResult<Option<Stopped>> {
-    Ok(load(c, agent.trim())?.filter(|r| r.state != "active").map(|r| Stopped {
+/// `agent`'s state when it is paused, terminated or retired, else `None`:
+/// read by `id` when the caller has the agent's id from the row naming it,
+/// else by the id of the label's holder (matched without regard to case),
+/// [`load`].
+pub(crate) fn stopped(c: &Connection, agent: &str, id: Option<&str>) -> UaResult<Option<Stopped>> {
+    Ok(load(c, agent.trim(), id)?.filter(|r| r.state != "active").map(|r| Stopped {
         state: r.state,
         reason: r.reason,
         actor: r.imposed_by.unwrap_or(r.actor),
     }))
 }
 
-/// Whether `label` is a retired identity. The HTTP adapter refuses such a
-/// bearer whatever credential it presents.
+/// Whether `label` is a retired identity, read by its holder's id as
+/// [`stopped`] is. The HTTP adapter refuses such a bearer whatever credential
+/// it presents.
 pub fn is_retired(c: &Connection, label: &str) -> UaResult<bool> {
-    Ok(load(c, label.trim())?.is_some_and(|r| r.state == "retired"))
+    Ok(load(c, label.trim(), None)?.is_some_and(|r| r.state == "retired"))
 }
 
 // --- arguments ------------------------------------------------------------------

@@ -740,6 +740,14 @@ pub struct ApprovalRow {
     pub tool: String,
     pub payload: Value,
     pub requested_by: Option<String>,
+    /// The verified `(kind, id)` pair of [`Self::requested_by`] (slice I7a,
+    /// condition D1), `None` when not recorded. Not serialized, as
+    /// [`Self::resolved_by_kind`] is not; read by the requester-never-approves
+    /// check ([`is_requester`], slice I7c).
+    #[serde(skip_serializing)]
+    pub requested_by_kind: Option<String>,
+    #[serde(skip_serializing)]
+    pub requested_by_id: Option<String>,
     pub status: String,
     pub reason: Option<String>,
     pub resolved_by: Option<String>,
@@ -788,6 +796,8 @@ fn row_to_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRow> {
         tool: r.get("tool")?,
         payload: serde_json::from_str(&payload).unwrap_or(Value::String(payload)),
         requested_by: r.get("requested_by")?,
+        requested_by_kind: r.get("requested_by_kind")?,
+        requested_by_id: r.get("requested_by_id")?,
         status: r.get("status")?,
         reason: r.get("reason")?,
         resolved_by: r.get("resolved_by")?,
@@ -908,6 +918,23 @@ fn list_pending(ctx: &ToolCtx, args: PendingArgs) -> UaResult<Value> {
     })
 }
 
+/// Whether `caller` is the principal that requested approval `row` (slice
+/// I7c; condition D1 of `docs/identity-migration.md`). When the approval
+/// records its requester's verified `(kind, id)` pair and the caller has a
+/// verified principal, the pairs are compared, whatever labels either holds
+/// now: a renamed agent is still its own requester, and the label's next
+/// holder after a forget is not. Otherwise the labels are compared, as
+/// before: a `NULL` pair means *not recorded*, never "a different
+/// principal", so it can never let a requester through. People have no
+/// principal until memberships exist (slice M1), so a person's request and a
+/// person's resolution are compared by label.
+fn is_requester(row: &ApprovalRow, caller: &Caller) -> bool {
+    match (row.requested_by_kind.as_deref().zip(row.requested_by_id.as_deref()), caller.principal()) {
+        (Some((kind, id)), Some((caller_kind, caller_id))) => kind == caller_kind.as_str() && id == caller_id,
+        _ => row.requested_by.as_deref() == Some(caller.label.as_str()),
+    }
+}
+
 fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     let cfg = ctx.hub.cfg().clone();
@@ -938,7 +965,7 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
                         "only a verified human operator can approve (a human bearer token, or `ua call --label <human>` on the hub host)",
                     ));
                 }
-                if row.requested_by.as_deref() == Some(resolver.as_str()) {
+                if is_requester(&row, &caller) {
                     return Err(UaError::denied("self_approval", "the approver must differ from the requester"));
                 }
                 if row.tool == crate::families::deliverables::RELEASE_TOOL {
@@ -965,7 +992,7 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             }
             other => return Err(UaError::invalid(format!("decision must be approve, deny or revoke, not {other:?}"))),
         };
-        let by_requester = row.requested_by.as_deref() == Some(resolver.as_str());
+        let by_requester = is_requester(&row, &caller);
         if new_status != "approved" && !caller.is_human() {
             // Deny and revoke stay open to the requester.
             if !by_requester {

@@ -1011,7 +1011,7 @@ fn step_claim(ctx: &ToolCtx, a: ClaimArgs) -> UaResult<Value> {
         }
         // The one claim gate, agent part: a paused, terminated or retired
         // agent claims no plan step either.
-        crate::families::governance::check_claim(tx, &org, Some(&agent), None, false)?;
+        crate::families::governance::check_claim(tx, &org, Some((&agent, None)), None, false)?;
         let n = tx.execute(
             "UPDATE plan_steps SET owner = ?3, status = 'doing', updated_at = ?4 \
              WHERE org_id = ?1 AND id = ?2 AND status IN ('open','failed') AND (owner IS NULL OR owner = ?3)",

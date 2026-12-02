@@ -1153,3 +1153,54 @@ async fn a_delegations_sender_id_is_never_resolved_from_its_label() {
         );
     }
 }
+
+/// Slice I7c, rename by SQL: a delegation's destination is matched by the id
+/// it recorded (`to_agent_id`, label-resolved when the delegation was made;
+/// condition D3 holds the id to the label written). The target is renamed
+/// directly in the database and a new agent registers its old label (a new
+/// id). The label's new holder can neither claim nor finish the delegations
+/// made to the renamed agent; the renamed agent claims and completes one,
+/// and completes the other while it is still pending, under its new name.
+#[tokio::test]
+async fn a_delegation_follows_its_target_through_a_rename_and_never_passes_to_the_labels_next_holder() {
+    let h = H::new();
+    let (old, renamed) = ("builder-1", "builder-9");
+    let lead = agent_named("lead-1", DEFAULT_ORG);
+    let target = agent_named(old, DEFAULT_ORG);
+    for who in [&lead, &target] {
+        h.ok(who, "agent_heartbeat", json!({})).await;
+    }
+    let x = h.text(&format!("SELECT agent_id FROM agents WHERE label = '{old}'")).unwrap();
+    let (claimed, _) = h.delegate(&lead, old).await;
+    let (pending, _) = h.delegate(&lead, old).await;
+    assert_eq!(h.text(&format!("SELECT to_agent_id FROM delegations WHERE id = {claimed}")), Some(x.clone()));
+
+    h.sql(&format!("UPDATE agents SET label = '{renamed}' WHERE agent_id = '{x}'")).unwrap();
+    let second = Caller { session_key: Some("second-s".into()), ..agent_named(old, DEFAULT_ORG) };
+    h.ok(&second, "agent_heartbeat", json!({})).await;
+
+    // The label's new holder: neither delegation is its.
+    let before = h.snapshot();
+    let out = h.ok(&second, "delegate_claim", json!({ "id": claimed })).await;
+    assert_eq!(out["claimed"], false, "{out}");
+    let out = h.manage(&second, "complete", json!({ "id": pending })).await.unwrap();
+    assert_eq!(out["completed"], false, "{out}");
+    let out = h.ok(&second, "delegate_cancel", json!({ "id": pending })).await;
+    assert_eq!(out["cancelled"], false, "{out}");
+    assert_eq!(h.snapshot(), before, "nothing moved");
+
+    // The renamed agent: both are its, under its new name.
+    let me = agent_named(renamed, DEFAULT_ORG);
+    let g = h.claim(&me, claimed).await;
+    let out =
+        h.manage(&me, "complete", json!({ "id": claimed, "expected_claim_generation": g })).await.unwrap();
+    assert_eq!(out["completed"], true, "{out}");
+    let out = h.manage(&me, "complete", json!({ "id": pending })).await.unwrap();
+    assert_eq!(out["completed"], true, "{out}");
+    assert_eq!(
+        h.count(&format!(
+            "SELECT COUNT(*) FROM delegations WHERE to_agent_id = '{x}' AND status = 'completed'"
+        )),
+        2
+    );
+}

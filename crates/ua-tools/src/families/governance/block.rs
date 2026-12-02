@@ -28,9 +28,12 @@ impl Blocked {
 /// Runs inside the caller's write transaction, so the answer holds for the
 /// write that follows it:
 ///
-/// - `agent` (the agent that would hold the work): refused while it is
-///   paused, terminated or retired. This applies to lease renewals too, so a
-///   stopped agent cannot keep extending a claim.
+/// - `agent` (the agent that would hold the work, as its label and, when the
+///   caller read it from the row naming the agent, its id): refused while it
+///   is paused, terminated or retired. This applies to lease renewals too, so
+///   a stopped agent cannot keep extending a claim. The state is read by the
+///   agent's id (the one given, else the label's holder's), so a rename by
+///   SQL does not hide a stop (slice I7c, `lifecycle::stopped`).
 /// - `task_id`: refused while an active subtree hold covers it, unless
 ///   `renewal` is set (a live renewal of the caller's own lease, which a hold
 ///   lets through so an in-flight run can finish and report). A due
@@ -52,12 +55,12 @@ impl Blocked {
 pub(crate) fn claim_block(
     tx: &mut WriteTx<'_>,
     org: &str,
-    agent: Option<&str>,
+    agent: Option<(&str, Option<&str>)>,
     task_id: Option<i64>,
     renewal: bool,
 ) -> UaResult<Option<Blocked>> {
-    if let Some(agent) = agent
-        && let Some(stopped) = lifecycle::stopped(tx, agent)?
+    if let Some((agent, agent_id)) = agent
+        && let Some(stopped) = lifecycle::stopped(tx, agent, agent_id)?
     {
         return Ok(Some(Blocked { code: stopped.code(), message: stopped.refusal(agent) }));
     }
@@ -79,7 +82,7 @@ pub(crate) fn claim_block(
 pub(crate) fn check_claim(
     tx: &mut WriteTx<'_>,
     org: &str,
-    agent: Option<&str>,
+    agent: Option<(&str, Option<&str>)>,
     task_id: Option<i64>,
     renewal: bool,
 ) -> UaResult<()> {

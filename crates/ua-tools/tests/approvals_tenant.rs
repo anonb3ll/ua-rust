@@ -891,3 +891,70 @@ async fn another_organizations_pair_is_null_in_the_default_ledger() {
     assert!(requested[0]["requested_by_kind"].is_null(), "{:?}", requested[0]);
     assert!(requested[0]["requested_by_id"].is_null(), "{:?}", requested[0]);
 }
+
+/// Slice I7c (condition D1), rename by SQL: whether the resolver is the
+/// requester is decided by the verified `(kind, id)` pairs when the approval
+/// records one and the resolver has a principal. The requesting agent is
+/// renamed directly in the database and a new agent, with its own id,
+/// registers the old label. The new holder of the label is not the requester
+/// (an agent that is not the requester cannot deny), though the label
+/// matches; the renamed agent still is, though the label does not.
+#[tokio::test]
+async fn the_requester_is_matched_by_its_principal_through_a_rename() {
+    use ua_core::PrincipalKind;
+    let h = H::new();
+    let (old, renamed) = (AGENT, "builder-9");
+    let id_of = |label: &str| -> String {
+        let label = label.to_string();
+        h.hub
+            .db()
+            .read(move |c| {
+                Ok(c.query_row("SELECT agent_id FROM agents WHERE label = ?1", [label], |r| r.get(0))?)
+            })
+            .unwrap()
+    };
+    let verified = |label: &str, id: &str| Caller {
+        principal_kind: Some(PrincipalKind::Agent),
+        principal_id: Some(id.into()),
+        ..caller(label, ActorKind::Agent, DEFAULT_ORG)
+    };
+    h.call(&agent(DEFAULT_ORG), "agent_heartbeat", json!({})).await.unwrap();
+    let x = id_of(old);
+    let request = h.pending(&verified(old, &x), "rename-safe request");
+    assert_eq!(
+        h.count(&format!(
+            "SELECT COUNT(*) FROM approvals WHERE id = {request} AND requested_by = '{old}' \
+             AND requested_by_kind = 'agent' AND requested_by_id = '{x}'"
+        )),
+        1
+    );
+
+    h.hub
+        .db()
+        .write(move |tx| {
+            tx.execute("UPDATE agents SET label = ?1 WHERE agent_id = ?2", [renamed, x.as_str()])?;
+            Ok(())
+        })
+        .unwrap();
+    let x = id_of(renamed);
+    let second = Caller { session_key: Some("second-s".into()), ..agent(DEFAULT_ORG) };
+    h.call(&second, "agent_heartbeat", json!({})).await.unwrap();
+    let y = id_of(old);
+    assert_ne!(x, y);
+
+    // The label's new holder is not the requester: an agent may deny only
+    // its own request.
+    let e = h
+        .call(&verified(old, &y), "approval_resolve", json!({ "id": request, "decision": "deny" }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "not_human", "{e:?}");
+    assert_eq!(h.status(request), "pending");
+
+    // The renamed agent is, under its new name.
+    let out = h
+        .call(&verified(renamed, &x), "approval_resolve", json!({ "id": request, "decision": "deny" }))
+        .await
+        .unwrap();
+    assert_eq!(out["approval"]["status"], "denied", "{out}");
+}

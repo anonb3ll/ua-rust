@@ -751,7 +751,7 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
             let task = require_task(tx, &caller.org_id, tid)?;
             check_task_free(tx, &caller.org_id, tid, &ag, None)?;
             // The one claim gate: a stopped agent or a held task takes no run.
-            governance::check_claim(tx, &caller.org_id, Some(&ag), Some(tid), false)?;
+            governance::check_claim(tx, &caller.org_id, Some((&ag, None)), Some(tid), false)?;
             // A proposal-spawned task must still match its frozen contract,
             // and its work order is the contract block: notes appended after
             // it never reach a prompt the hub builds.
@@ -1417,7 +1417,13 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
                 .map_err(|e| UaError::conflict(format!("dispatch resume failed: {e}")))?;
             // A resumed attempt is new work: the one claim gate applies, and
             // a proposal-spawned task must still match its frozen contract.
-            governance::check_claim(tx, &caller.org_id, Some(&run.agent_label), Some(run.task_id), false)?;
+            governance::check_claim(
+                tx,
+                &caller.org_id,
+                Some((&run.agent_label, None)),
+                Some(run.task_id),
+                false,
+            )?;
             governance::task_contract(tx, &caller.org_id, run.task_id)?;
             // The approver sees what will run, and the attempt it replaces:
             // a pass resumes this attempt only.

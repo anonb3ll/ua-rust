@@ -1487,14 +1487,14 @@ the schema is unchanged and dual-write continues.
 
   *Deferred, and why.*
 
-  - **Reads still by label, owned by I7c:** the claim gate
-    (`governance::stopped`) and the HTTP adapter's `is_retired` read the
-    lifecycle row by label (the I7a resolver also checks by id); delegation
-    acceptance reads `delegations.to_agent`; the requester-never-approves
-    check reads approvals by label; `node_register` / `node_heartbeat`
-    check a node's owner by label. So after a forget, the label's next holder
-    still claims a delegation made to the forgotten agent (pinned in
-    `identity_two_org.rs`).
+  - **Reads still by label, owned by I7c** (built there, *As built for
+    I7c*): the claim gate (`governance::stopped`) and the HTTP adapter's
+    `is_retired` read the lifecycle row by label (the I7a resolver also
+    checks by id); delegation acceptance reads `delegations.to_agent`; the
+    requester-never-approves check reads approvals by label;
+    `node_register` / `node_heartbeat` check a node's owner by label. So
+    after a forget, the label's next holder still claims a delegation made
+    to the forgotten agent (pinned in `identity_two_org.rs` until I7c).
   - **Registry authority, owned by I7d:** role grants and seats are read by
     label (`ua_org::authz`) and their subject pairs are `NULL` (open question
     14), so a forget leaves them with the label (pinned in
@@ -1529,6 +1529,81 @@ the schema is unchanged and dual-write continues.
   (D3).
   Tests: `tasks_tenant.rs`, `nodes_tenant.rs`, `delegation_tenant.rs`,
   `approvals_tenant.rs`.
+
+  *As built for I7c.* No schema part; every column and index it reads came
+  with I4–I6. The one new statement is in `ua_store::principal_ids`
+  (`task_claimant_id`, raw-SQL ratchet).
+
+  - **One lookup, then the id.** A work check names its agent by label, the
+    lookup key, and resolves the id once (`agents::holder_id`, through
+    `label_holder`: no new label predicate). It then compares the id the row
+    records, and the label only when the row's id is `NULL`, in the same
+    literal (`<id> = ? OR (<id> IS NULL AND <label> = ?)`, or
+    `agents::names_agent` where the check is in Rust). No id is read from a
+    label (open question 15). Sites: the task claim (`task_claim`'s
+    held-by-another test and its `UPDATE` guard, `task_update`'s claimant
+    checks, `claim_release`'s expected claimant, by `tasks.claimed_by_id`);
+    node ownership (`nodes::check_owner` for `node_register`,
+    `node_heartbeat` and every `owned_node` caller, by `nodes.agent_id`; the
+    per-agent node count; the session credential's node check, against the
+    credential's own agent id); `node_reassign`'s update, by `node_id`; and
+    delegations (claim, release, retry, fail, complete and cancel, by
+    `to_agent_id`, and `from_agent_id` where the sender may act). A
+    transition binds the actor's id through a one-row `WITH actor(id)`
+    prefix, resolved in its own transaction.
+  - **The claim gate and `is_retired`.** Both read the lifecycle row bound
+    to the agent's id: the id the caller read from the row naming the agent
+    (a claim's `claimed_by_id`, a node's `agent_id`) or else the label's
+    holder's. A stop written before a rename by SQL holds under the new name
+    until the agent's next lifecycle write moves the row (the window I7b
+    left), and a row a rename left under a name is never the state of that
+    name's next holder. **Deviation, fail-closed:** when no agent row holds
+    the label (or it has no id), every row under the label is read, not only
+    `NULL`-id ones: a configuration token's label, or a row naming an agent
+    by a name a rename left behind, still meets a stop recorded under it.
+    No id is read from the label either way.
+  - **Delegation targets (D3).** `delegations.to_agent_id` stays
+    label-resolved: the caller chooses the destination by label, the fill
+    resolves it, and the agreement check holds the id to the label written.
+    Acceptance reads it as a narrowing input: a row whose id is set is the
+    agent's that id names, whatever label either holds now.
+  - **Approvals (D1).** Whether the resolver is the requester (the
+    `self_approval` refusal, and the requester's own deny or revoke)
+    compares `(requested_by_kind, requested_by_id)` with the caller's
+    verified principal when both are set, and the labels otherwise. A
+    `NULL` pair is *not recorded*, never "a different principal". People
+    have no principal until M1, and only a person approves, so the approve
+    path stays label-compared today; the pair decides an agent's deny or
+    revoke of its own request.
+
+  *Deferred, and why.*
+
+  - **Approval passes** (the gate finding a requester's approved pass,
+    `requested_by = ?`) stay keyed by label: matching by pair would stop a
+    principal-less caller (the CLI, MCP stdio) from consuming a pass its
+    own agent's credential requested, which needs its own ruling. After a
+    forget, the label's next holder can still consume a pass the forgotten
+    agent was granted for the same payload.
+  - **The run fence** in a delegation transition (`tasks.claimed_by`,
+    `current_run_agent`) and dispatch runs' labels stay as recorded: they
+    only narrow, so after a rename they refuse rather than grant.
+  - **The label-key ratchet is unchanged: 184 label predicates in 41 files,
+    19 attribution predicates, 18 `caller.label` binds.** Every moved read
+    keeps its label branch for `NULL`-id rows in the same literal, as I7a's
+    and I7b's did; those go when I8 makes the ids `NOT NULL`.
+
+  Tests: `crates/ua-tools/tests/tasks_tenant.rs` (rename by SQL: the renamed
+  agent renews its claim and the label's next holder gets `safe_wait`; a
+  pause or retirement written before the rename refuses the claim under the
+  new name and `is_retired` reads it, and the old name's next holder is not
+  stopped); `nodes_tenant.rs` (the renamed owner heartbeats, claims from
+  and counts its node, `node_limit`; the label's next holder is refused
+  `node_owned_elsewhere`); `delegation_tenant.rs` (the renamed target
+  claims and completes; the label's next holder can neither claim, complete
+  nor cancel); `approvals_tenant.rs` (the renamed requester denies its own
+  request; the label's next holder is not the requester, `not_human`);
+  `identity_two_org.rs` (§10 row 8 flipped for delegations, approvals and
+  nodes). Each fails on the I7b head.
 - **I7d. Messaging, Zulip, registry.** The registry's authority reads
   (`ua_org::authz`, seats and roles) move to the `(principal_kind,
   principal_id)` pairs once I7a's writers fill them. Tests:
@@ -1679,7 +1754,7 @@ test file is `crates/ua-tools/tests/identity_two_org.rs` unless named.
 | 5 | Read B's id as A | partial: `not_found` parity built for hub ids (`same_as_missing` in `agents_tenant.rs:165`, `nodes_tenant.rs:141`, `delegation_tenant.rs:238`); no `agent_id` / `node_id` exists | I4, I7a |
 | 6 | Secret, skill, project, team, office with B's name in A | partial: secret, skill and project built (`managed_secrets_tenant`, `skill_tenant`, `project_bindings_tenant`); **team not-built**; **office not-built** (the registry admits only `'default'`) | M4, M3 |
 | 7 | Approve A's request from B as one human with both memberships | **not-built**: no memberships | M5 |
-| 8 | Forget `agent-1` in A, re-register | partial: built by I7b for what the forget owns (`identity_two_org.rs`, `row_8_*`): the forget acts on the id, revokes every token, OAuth sign-in (by `oauth_grants.org_id`, in B too) and session credential bound to it, including one issued under an earlier name, deletes the agent row (closing its interval), lifecycle row and profile bindings by id; the label registered again gets a new id that no credential, binding or lifecycle row names. **Not-built, pinned as carry-over in the same test:** a delegation to the label is claimed by the new holder and approvals and retired nodes stay matched by label (I7c); role grants and seats stay held by the label, their subject pairs `NULL` (I7d) | I7c, I7d |
+| 8 | Forget `agent-1` in A, re-register | partial: built by I7b for what the forget owns (`identity_two_org.rs`, `row_8_*`): the forget acts on the id, revokes every token, OAuth sign-in (by `oauth_grants.org_id`, in B too) and session credential bound to it, including one issued under an earlier name, deletes the agent row (closing its interval), lifecycle row and profile bindings by id; the label registered again gets a new id that no credential, binding or lifecycle row names. Built by I7c in the same test: a delegation to the forgotten id is neither claimed nor completed by the new holder, an approval it requested with its pair is not the new holder's to deny, and its retired node is refused to the new holder as `node_owned_elsewhere`. **Not-built, pinned as carry-over:** role grants and seats stay held by the label, their subject pairs `NULL` (I7d); an approved pass is still matched by label (*As built for I7c*, deferred) | I7d |
 | 9 | `enforce_auth` off while B active | built (`auth_multi_org.rs:99`, `:271`) | — |
 | 10 | Suspend B, act as B and A | partial: refusal built as `organization_suspended` (`agents_tenant.rs:930`, `nodes_tenant.rs:772`); **owner/auditor reads and the suspend action not-built** | M7 |
 | 11 | Rename `agent-1` in A | **not-built**: no rename | I10 |

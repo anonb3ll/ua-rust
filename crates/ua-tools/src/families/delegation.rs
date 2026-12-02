@@ -892,8 +892,8 @@ fn run_guard(
         return Err(UaError::invalid("expected_run_id must be a nonempty bounded string"));
     }
     let mut sql = String::from(
-        " AND to_agent = ? AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = delegations.task_id \
-             AND t.org_id = delegations.org_id",
+        " AND (to_agent_id = (SELECT id FROM actor) OR (to_agent_id IS NULL AND to_agent = ?)) \
+         AND EXISTS (SELECT 1 FROM tasks t WHERE t.id = delegations.task_id AND t.org_id = delegations.org_id",
     );
     let mut p = vec![SqlValue::Text(agent.into())];
     if let Some(t) = task_id {
@@ -917,9 +917,23 @@ fn transition_result(key: &str, changed: bool, expected_run_id: Option<&str>) ->
 }
 
 /// Run one guarded UPDATE and, when it changed the row, append `channel`.
+///
+/// `agent` is the agent the transition acts as. `sql` matches it with the
+/// one-row table `actor(id)`, which this prefixes to the statement: the id
+/// of the agent row holding `agent` in the caller's organization (the label
+/// is the lookup key, resolved once, in the write's own transaction), `NULL`
+/// when none does. A delegation's destination (`to_agent_id`, label-resolved
+/// when the delegation was made: the caller chose the destination by label,
+/// and the agreement check holds the id to the label written, condition D3)
+/// and its sender (`from_agent_id`, writer-passed from the delegator's
+/// credential) are matched by that id when the row records one, and by label
+/// only when it does not (slice I7c, open question 15). So a renamed agent
+/// keeps the delegations made to it, and the label's next holder after a
+/// forget never takes or finishes one made to the forgotten agent.
 fn transition(
     ctx: &ToolCtx,
     id: i64,
+    agent: &str,
     sql: String,
     params: Vec<SqlValue>,
     channel: &'static str,
@@ -927,13 +941,16 @@ fn transition(
 ) -> UaResult<bool> {
     let caller = ctx.caller.clone();
     let org = caller.org_id.clone();
+    let agent = agent.to_string();
     // Only a delegation of the caller's organization moves; another
     // organization's changes nothing and answers as a missing one would.
-    let sql = format!("{sql} AND org_id = ?");
+    let sql = format!("WITH actor(id) AS (SELECT ?) {sql} AND org_id = ?");
     let mut params = params;
     params.push(SqlValue::Text(org.clone()));
     ctx.hub.db().write(move |tx: &mut WriteTx<'_>| {
         crate::families::tasks::require_org(tx, &org)?;
+        let actor = crate::families::agents::holder_id(tx, &org, &agent)?;
+        params.insert(0, actor.map_or(SqlValue::Null, SqlValue::Text));
         let n = tx.execute(&sql, params_from_iter(params))?;
         if n > 0 {
             let row = delegation_row(tx, &org, id)?;
@@ -959,11 +976,15 @@ fn claim(ctx: &ToolCtx, a: ClaimArgs) -> UaResult<Value> {
     ctx.hub.db().write(|tx| {
         crate::families::tasks::require_org(tx, &org)?;
         let ts = ua_core::time::now();
+        // The destination is the claimant's by id when the delegation records
+        // one (see [`transition`]).
+        let agent_id = crate::families::agents::holder_id(tx, &org, &agent)?;
         let n = tx.execute(
             "UPDATE delegations SET status = 'in_flight', attempts = attempts + 1, \
              claim_generation = claim_generation + 1, last_attempt_at = ?3, updated_at = ?3 \
-             WHERE id = ?1 AND status = 'pending' AND to_agent = ?2 AND org_id = ?4",
-            params![a.id, agent, ts, org],
+             WHERE id = ?1 AND status = 'pending' AND org_id = ?4 \
+             AND (to_agent_id = ?5 OR (to_agent_id IS NULL AND to_agent = ?2))",
+            params![a.id, agent, ts, org, agent_id],
         )?;
         // Read inside the same transaction so a later release and reclaim
         // cannot swap a successor's generation into this response.
@@ -1000,7 +1021,9 @@ fn release(ctx: &ToolCtx, a: FencedArgs) -> UaResult<Value> {
     let (guard, gp) = run_guard(&agent, a.task_id, a.expected_run_id.as_deref())?;
     let sql = format!(
         "UPDATE delegations SET status = 'pending', attempts = MAX(0, attempts - 1), last_attempt_at = NULL, \
-         updated_at = ? WHERE id = ? AND status = 'in_flight' AND to_agent = ? AND claim_generation = ?{guard}"
+         updated_at = ? WHERE id = ? AND status = 'in_flight' \
+         AND (to_agent_id = (SELECT id FROM actor) OR (to_agent_id IS NULL AND to_agent = ?)) \
+         AND claim_generation = ?{guard}"
     );
     let mut p = vec![
         SqlValue::Text(ua_core::time::now()),
@@ -1012,6 +1035,7 @@ fn release(ctx: &ToolCtx, a: FencedArgs) -> UaResult<Value> {
     let changed = transition(
         ctx,
         a.id,
+        &agent,
         sql,
         p,
         "agent.delegation.released",
@@ -1036,7 +1060,9 @@ fn cancel(ctx: &ToolCtx, a: CancelArgs) -> UaResult<Value> {
     let ts = ua_core::time::now();
     let mut sql = String::from(
         "UPDATE delegations SET status = 'cancelled', completed_at = ?, updated_at = ?, callback_result = ? \
-         WHERE id = ? AND status IN ('pending','in_flight') AND (from_agent = ? OR to_agent = ?)",
+         WHERE id = ? AND status IN ('pending','in_flight') \
+         AND ((from_agent_id = (SELECT id FROM actor) OR (from_agent_id IS NULL AND from_agent = ?)) \
+              OR (to_agent_id = (SELECT id FROM actor) OR (to_agent_id IS NULL AND to_agent = ?)))",
     );
     let mut p = vec![
         SqlValue::Text(ts.clone()),
@@ -1068,6 +1094,7 @@ fn cancel(ctx: &ToolCtx, a: CancelArgs) -> UaResult<Value> {
     let changed = transition(
         ctx,
         a.id,
+        &agent,
         sql,
         p,
         "agent.delegation.cancelled",
@@ -1096,7 +1123,9 @@ fn finish(
     let completed_at = if status == "completed" { SqlValue::Text(ts.clone()) } else { SqlValue::Null };
     let sql = format!(
         "UPDATE delegations SET status = ?, completed_at = COALESCE(?, completed_at), updated_at = ?, \
-         callback_result = ? WHERE id = ? AND (from_agent = ? OR to_agent = ?) \
+         callback_result = ? WHERE id = ? \
+         AND ((from_agent_id = (SELECT id FROM actor) OR (from_agent_id IS NULL AND from_agent = ?)) \
+              OR (to_agent_id = (SELECT id FROM actor) OR (to_agent_id IS NULL AND to_agent = ?))) \
          AND ((? IS NULL AND status = 'pending') OR (claim_generation = ? AND status = 'in_flight')){guard}"
     );
     let g = generation.map_or(SqlValue::Null, SqlValue::Integer);
@@ -1115,6 +1144,7 @@ fn finish(
     let changed = transition(
         ctx,
         a.id,
+        &agent,
         sql,
         p,
         channel,
@@ -1163,7 +1193,8 @@ fn retry(ctx: &ToolCtx, a: RetryArgs) -> UaResult<Value> {
     let sql = format!(
         "UPDATE delegations SET status = 'pending', updated_at = ?, callback_result = ?, \
          last_attempt_at = CASE WHEN ? THEN NULL ELSE last_attempt_at END \
-         WHERE id = ? AND to_agent = ? AND claim_generation = ? AND status = 'in_flight'{guard}"
+         WHERE id = ? AND (to_agent_id = (SELECT id FROM actor) OR (to_agent_id IS NULL AND to_agent = ?)) \
+         AND claim_generation = ? AND status = 'in_flight'{guard}"
     );
     let mut p = vec![
         SqlValue::Text(ua_core::time::now()),
@@ -1177,6 +1208,7 @@ fn retry(ctx: &ToolCtx, a: RetryArgs) -> UaResult<Value> {
     let changed = transition(
         ctx,
         a.id,
+        &agent,
         sql,
         p,
         "agent.delegation.retried",

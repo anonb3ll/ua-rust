@@ -9,7 +9,7 @@ use ua_core::{Profile, UaError, UaResult};
 use ua_org::authz::{Authority, Authz};
 
 use super::*;
-use crate::families::governance;
+use crate::families::{agents, governance};
 use crate::registry::{Registry, ToolCtx, tool};
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -507,6 +507,13 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             let old_project = str_field(&old, "project").unwrap_or("default").to_string();
             let old_lane = str_field(&old, "lane").unwrap_or("default").to_string();
             let claimed_by = str_field(&old, "claimed_by").map(String::from);
+            // Whether the claim is the caller's: by its id when it records
+            // one, else by its label (slice I7c, as in `task_claim`).
+            let claimed_by_id = ua_store::principal_ids::task_claimant_id(tx, &org, id)?;
+            let identity_id = agents::holder_id(tx, &org, &identity)?;
+            let mine = claimed_by.as_deref().is_some_and(|h| {
+                agents::names_agent(h, claimed_by_id.as_deref(), &identity, identity_id.as_deref())
+            });
             let ts = now();
             let claim_expired = claimed_by.is_some()
                 && str_field(&old, "lock_expires_at").is_some_and(|exp| ts_le(exp, &ts));
@@ -526,7 +533,7 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
                 )));
             }
             if let Some(holder) = &claimed_by
-                && holder != &identity
+                && !mine
             {
                 if a.release_claim && !claim_expired {
                     return Err(UaError::conflict(format!(
@@ -689,11 +696,8 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
                         )));
                     }
                     // A lapsed claim survives only for its own claimant.
-                    if let Some(holder) = &claimed_by
-                        && claim_expired
-                        && !clear_claim
-                    {
-                        if holder == &identity {
+                    if claimed_by.is_some() && claim_expired && !clear_claim {
+                        if mine {
                             s.set("lock_expires_at", text(after_seconds(DEFAULT_LEASE_SECONDS)));
                         } else {
                             clear_claim = true;
@@ -702,8 +706,12 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
                     // Entering doing from another status is a new claim: the one
                     // claim gate applies to the agent that will hold it, and a
                     // proposal-spawned task must still match its contract.
-                    let doing_agent = claimed_by.clone().filter(|_| !clear_claim).unwrap_or_else(|| identity.clone());
-                    governance::check_claim(tx, &org, Some(&doing_agent), Some(id), false)?;
+                    // The holder kept is checked by the id its claim records.
+                    let doing_agent = match claimed_by.clone().filter(|_| !clear_claim) {
+                        Some(holder) => (holder, claimed_by_id.clone()),
+                        None => (identity.clone(), identity_id.clone()),
+                    };
+                    governance::check_claim(tx, &org, Some((&doing_agent.0, doing_agent.1.as_deref())), Some(id), false)?;
                     let title_after = a.title.as_deref().or(str_field(&old, "title")).unwrap_or_default();
                     governance::check_contract(tx, &org, id, title_after, &notes_after)?;
                 }
@@ -946,9 +954,19 @@ async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
 
             let ts = now();
             let holder = str_field(&row, "claimed_by").map(String::from);
+            // The claim is the caller's when it is bound to the caller's id
+            // (the agent row holding its label here), whatever label it
+            // recorded; a claim with no id is matched by its label (slice
+            // I7c). So a rename by SQL keeps the claim, and a claim bound to
+            // another agent is never the caller's under the same label.
+            let agent_id = agents::holder_id(tx, &org, &agent)?;
+            let holder_id = ua_store::principal_ids::task_claimant_id(tx, &org, id)?;
+            let mine = holder
+                .as_deref()
+                .is_some_and(|h| agents::names_agent(h, holder_id.as_deref(), &agent, agent_id.as_deref()));
             let expires = str_field(&row, "lock_expires_at").map(String::from);
             let lock_active = holder.is_some() && expires.as_deref().is_none_or(|e| !ts_le(e, &ts));
-            if lock_active && holder.as_deref() != Some(agent.as_str()) {
+            if lock_active && !mine {
                 let next_owner = str_field(&row, "next_owner").map(String::from);
                 return Ok(json!({
                     "id": id,
@@ -966,8 +984,8 @@ async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
             // The one claim gate. A live renewal of the caller's own lease
             // passes a subtree hold (an in-flight run may finish); a lease with
             // no expiry is not a renewal, since it would renew forever.
-            governance::check_claim(tx, &org, Some(&agent), Some(id), renewal && expires.is_some())?;
-            let takeover = if !lock_active { holder.clone().filter(|h| h != &agent) } else { None };
+            governance::check_claim(tx, &org, Some((&agent, agent_id.as_deref())), Some(id), renewal && expires.is_some())?;
+            let takeover = if !lock_active { holder.clone().filter(|_| !mine) } else { None };
 
             let mut notes = str_field(&row, "notes").unwrap_or_default().to_string();
             if notes_claimant(&notes).as_deref() != Some(agent.as_str()) {
@@ -995,7 +1013,8 @@ async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
                  updated_at = ?5, next_owner = ?6, waiting_on = ?7, ownership_generation = ?8, \
                  worktree_path = COALESCE(?9, worktree_path), branch = COALESCE(?10, branch) \
                  WHERE id = ?11 AND org_id = ?13 AND status NOT IN ('done', 'cancelled') \
-                 AND (claimed_by IS NULL OR claimed_by = ?1 OR lock_expires_at <= ?12)",
+                 AND (claimed_by IS NULL OR claimed_by_id = ?14 OR (claimed_by_id IS NULL AND claimed_by = ?1) \
+                      OR lock_expires_at <= ?12)",
                 params![
                     agent,
                     claimed_at,
@@ -1009,7 +1028,8 @@ async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
                     branch,
                     id,
                     ts,
-                    org
+                    org,
+                    agent_id
                 ],
             )?;
             if n == 0 {

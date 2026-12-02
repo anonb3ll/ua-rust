@@ -537,7 +537,7 @@ fn evaluate(c: &Connection, row: &WakeRow, now: f64) -> UaResult<(Verdict, bool)
     if row.retry_at.is_some_and(|r| now < r) {
         return Ok((Verdict::Hold("retry_wait"), false));
     }
-    if governance::stopped(c, &row.agent)?.is_some() {
+    if governance::stopped(c, &row.agent, None)?.is_some() {
         return Ok((Verdict::Hold("agent_stopped"), false));
     }
     let (hold, reset) = budget(c, row, now)?;

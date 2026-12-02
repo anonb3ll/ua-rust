@@ -110,7 +110,13 @@ pub(crate) async fn task_claim_release(ctx: ToolCtx, a: ReleaseArgs) -> UaResult
                      who did the work"
                 )));
             }
-            if holder != claimant {
+            // The expected claimant names the claim's holder: by the id the
+            // claim records when it has one (the claimant label is the lookup
+            // key), else by its label (slice I7c).
+            let holder_id = ua_store::principal_ids::task_claimant_id(tx, &org, id)?;
+            let claimant_id = crate::families::agents::holder_id(tx, &org, &claimant)?;
+            if !crate::families::agents::names_agent(&holder, holder_id.as_deref(), &claimant, claimant_id.as_deref())
+            {
                 return Err(UaError::conflict(format!(
                     "task {id} is claimed by {holder:?}, not the expected {claimant:?}; refresh and retry"
                 )));
