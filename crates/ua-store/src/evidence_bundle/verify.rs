@@ -339,18 +339,28 @@ impl Refusal {
     }
 }
 
-/// What a bundle must show before a field this verifier does not know (the
-/// bundle `format`, `artifact_content`, or the checkpoint's own `format`) is
-/// honoured as "cannot verify" (exit 2): every check that does not depend on
-/// that field holds. Those checks are the manifest digest, the manifest
-/// paths and every listed file's SHA-256, a checkpoint that is listed and
-/// well formed, the checkpoint signature and `manifest.sig` under the key the
-/// checkpoint names when the verifier pinned it, and the pinned `hub`/`org`
-/// head against the checkpoint. Each failure is the refusal (exit 1) the main
-/// path gives for it, so an unknown field injected into a tampered bundle
-/// never turns "tampered" into "upgrade your verifier". The ledger rows are
-/// not read: their schema belongs to the format this verifier does not know.
-/// Returns the refusal, or `Ok` to go on to "cannot verify".
+/// What a bundle with an unknown bundle `format` or `artifact_content` must
+/// show before that field is honoured as "cannot verify" (exit 2): every
+/// check that does not depend on it holds. Those checks are the manifest
+/// digest, the manifest paths and every listed file's SHA-256, and a
+/// `ledger/checkpoint.json` that is listed and strict JSON with a string
+/// `format`. Then it depends on the checkpoint's own `format`:
+///
+/// - **Known**: the checkpoint's fields, its agreement with the manifest and
+///   its digest; the checkpoint signature and `manifest.sig` under the key
+///   the checkpoint names when the verifier pinned it; and the pinned
+///   `hub`/`org` head against the checkpoint.
+/// - **Unknown** as well: the checkpoint's fields are not read. Only
+///   `manifest.sig` is checked, under the key `checkpoint.key_id` names (`""`
+///   when it names none). Neither the checkpoint signature nor a pinned head
+///   is checked, so a bundle with a pin set stays exit 2 unchecked (the
+///   owner's decision, `docs/evidence-export.md`, check 3).
+///
+/// Each failure is the refusal (exit 1) the main path gives for it, so an
+/// unknown field injected into a tampered bundle never turns "tampered" into
+/// "upgrade your verifier". The ledger rows are not read: their schema
+/// belongs to the format this verifier does not know. Returns the refusal,
+/// or `Ok` to go on to "cannot verify".
 fn unknown_field_gate(
     bundle_dir: &Path,
     manifest: &BundleManifest,
