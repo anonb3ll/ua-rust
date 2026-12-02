@@ -8,6 +8,21 @@ on:
 permissions:
   contents: read
 
+# One run per pull request. A push to a branch supersedes the run for the
+# commit before it, and until this existed the superseded run kept a runner
+# until it finished: on 2026-12-02 seven `ci` runs were alive at once and four
+# were on heads no longer on any branch (#2879). `check` is the merge gate, so
+# that starvation is what turns 53 minutes into 90.
+#
+# A push to main keeps its own group and is never cancelled, so the
+# verification of a merge commit cannot be cut short by the next landing;
+# landings are serialized, and that run is the record for the commit that is
+# on main. `pull_request` runs are keyed by PR number, which is unique across
+# forks, and a PR's run is cancelled only by the next push to that same PR.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
