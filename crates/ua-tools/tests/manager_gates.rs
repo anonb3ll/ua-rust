@@ -62,8 +62,13 @@ fn template_db() -> (tempfile::TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
-/// [`env`] (no policy file), from a copy of [`template_db`]: a full database
-/// with the same blank schema, in its own directory.
+/// [`env`] without its policy file and without `tweak`: a full database with
+/// the same blank schema, in its own directory, from a copy of [`template_db`].
+///
+/// It takes neither, so a test that needs a policy or a configuration tweak
+/// cannot use this and must build its [`Env`] from the copy itself (open the
+/// copied database with its own [`Config`]); it is only for a door that runs
+/// under the defaults.
 fn env_from(template: &std::path::Path) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ua.db");
