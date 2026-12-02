@@ -1,8 +1,9 @@
 //! Reads and writes keyed by principal id (`docs/identity-migration.md`,
-//! slices I7a and I7b): the credential reads, the grant revocation's codes,
-//! the one writer-passed id a domain crate records after its row, and the two
-//! by-id reaches the lifecycle actions need (a lifecycle row brought to its
-//! agent's current name, a node's side rows recorded under an earlier name).
+//! slices I7a, I7b and I7c): the credential reads, the grant revocation's
+//! codes, the one writer-passed id a domain crate records after its row, the
+//! two by-id reaches the lifecycle actions need (a lifecycle row brought to
+//! its agent's current name, a node's side rows recorded under an earlier
+//! name), and a task claim's holder id for the claim checks.
 //!
 //! A credential row carries the id of the principal it is bound to
 //! (`agent_tokens.agent_id`, `session_credentials.agent_id` / `.node_id`,
@@ -60,10 +61,11 @@ pub fn agent_retired_by_id(c: &Connection, agent_id: &str) -> UaResult<bool> {
 /// Bring agent `agent_id`'s lifecycle row in organization `org` to the label
 /// the agent holds now, when a rename left it under an earlier one (slice
 /// I7b). A lifecycle row is found by its id (`agent_lifecycle.agent_id`)
-/// after a rename, but the claim gate and the HTTP adapter still read it by
-/// label (`governance::stopped`, `is_retired`, slice I7c), and its label is
-/// the table's key: left behind, it would read as the state of whoever
-/// registers the old name next, and keep that name's key. The lifecycle
+/// after a rename, by the lifecycle actions and, since slice I7c, by the
+/// claim gate and the HTTP adapter (`governance::stopped`, `is_retired`),
+/// but its label is the table's key: left behind, it would keep that name's
+/// key, so whoever registers the old name next could write no lifecycle row
+/// of its own. The lifecycle
 /// actions call this before they write, so the row they write is keyed by
 /// the current name. The id does not change (the follow trigger resolves the
 /// new label to the same agent).
@@ -109,6 +111,21 @@ pub fn node_acceptance_runs(c: &Connection, org: &str, node_id: &str) -> UaResul
         c.prepare("SELECT node FROM node_acceptance WHERE org_id = ?1 AND node_id = ?2 ORDER BY node")?;
     let names = stmt.query_map(params![org, node_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
     Ok(names)
+}
+
+/// The id of the agent holding task `task_id`'s claim in organization `org`
+/// (`tasks.claimed_by_id`, slice I5b's label-resolved dual-write), `None`
+/// for an unclaimed task, a claim whose label named no agent, or a legacy
+/// row (slice I7c). Whole-row task reads leave the id columns out, so the
+/// claim checks read it here and compare by it when it is set.
+pub fn task_claimant_id(c: &Connection, org: &str, task_id: i64) -> UaResult<Option<String>> {
+    Ok(c.query_row(
+        "SELECT claimed_by_id FROM tasks WHERE org_id = ?1 AND id = ?2",
+        params![org, task_id],
+        |r| r.get(0),
+    )
+    .optional()?
+    .flatten())
 }
 
 /// Remove every authorization code of grant `family_id`, used or not.

@@ -1130,3 +1130,151 @@ async fn a_claim_through_the_tools_records_the_claimers_id_and_replies_keep_thei
         }
     }
 }
+
+// --- claims by id (slice I7c) -------------------------------------------------------------------
+
+fn operator() -> Caller {
+    Caller { kind: ActorKind::Human, profile: Profile::Coordinator, ..agent_named("operator", DEFAULT_ORG) }
+}
+
+impl H {
+    fn agent_id(&self, label: &str) -> String {
+        self.text(&format!("SELECT agent_id FROM agents WHERE label = '{label}' AND org_id = 'default'"))
+            .expect("the agent has an id")
+    }
+
+    fn rename(&self, id: &str, label: &str) {
+        self.sql(&format!("UPDATE agents SET label = '{label}' WHERE agent_id = '{id}'")).unwrap();
+    }
+}
+
+/// Slice I7c, rename by SQL: a claim belongs to the agent id it records. The
+/// claimant is renamed directly in the database and a new agent registers its
+/// old label (a new id). The new holder of the label finds the claim held
+/// (`safe_wait`), not its own, and cannot release it; the renamed agent
+/// renews it under its new name, and the claim keeps its id.
+#[tokio::test]
+async fn a_claim_follows_its_agent_through_a_rename_and_never_passes_to_the_labels_next_holder() {
+    let h = H::new();
+    let (old, renamed) = ("builder-1", "builder-9");
+    let first = agent_named(old, DEFAULT_ORG);
+    h.ok(&first, "agent_heartbeat", json!({})).await;
+    let x = h.agent_id(old);
+    let task = h.add(&first, json!({ "title": "claimed before a rename" })).await;
+    h.ok(&first, "task_claim", json!({ "id": task })).await;
+
+    h.rename(&x, renamed);
+    let second = Caller { session_key: Some("second-s".into()), ..agent_named(old, DEFAULT_ORG) };
+    h.ok(&second, "agent_heartbeat", json!({})).await;
+    assert_ne!(h.agent_id(old), x);
+
+    // The label's new holder: the claim recorded under the label is not its.
+    let out = h.ok(&second, "task_claim", json!({ "id": task })).await;
+    assert_eq!(out["claimed"], false, "{out}");
+    assert_eq!(out["safe_wait"]["claimed_by"], old, "{out}");
+    let e = h.err(&second, "task_update", json!({ "id": task, "release_claim": true })).await;
+    assert_eq!(e.code(), "conflict", "{e:?}");
+    assert_eq!(h.text(&format!("SELECT claimed_by_id FROM tasks WHERE id = {task}")), Some(x.clone()));
+
+    // The renamed agent renews its own claim under its new name.
+    let out = h.ok(&agent_named(renamed, DEFAULT_ORG), "task_claim", json!({ "id": task })).await;
+    assert_eq!((out["claimed"].as_bool(), out["renewal"].as_bool()), (Some(true), Some(true)), "{out}");
+    assert_eq!(
+        h.text(&format!("SELECT claimed_by || ':' || claimed_by_id FROM tasks WHERE id = {task}")),
+        Some(format!("{renamed}:{x}"))
+    );
+}
+
+/// Slice I7c, rename by SQL: the claim gate and `is_retired` read the
+/// lifecycle row by the agent's id. A stop written before a rename still
+/// holds under the new name until the agent's next lifecycle write moves
+/// the row (the window I7b left open), and a stop a rename left under the old
+/// name is never the state of the agent that registers that name next.
+#[tokio::test]
+async fn a_stop_written_before_a_rename_holds_at_the_claim_gate_under_the_new_name() {
+    use ua_tools::families::governance::is_retired;
+    let h = H::new();
+    let op = operator();
+    for (old, renamed, verb, code) in [
+        ("builder-1", "builder-9", "agent_pause", "agent_paused"),
+        ("builder-2", "builder-8", "agent_retire", "agent_retired"),
+    ] {
+        let first = agent_named(old, DEFAULT_ORG);
+        h.ok(&first, "agent_heartbeat", json!({})).await;
+        let x = h.agent_id(old);
+        h.coord(&op, verb, json!({ "agent": old, "reason": "maintenance" })).await.unwrap();
+        h.rename(&x, renamed);
+        assert_eq!(
+            h.text(&format!("SELECT agent FROM agent_lifecycle WHERE agent_id = '{x}'")).as_deref(),
+            Some(old),
+            "the row stays under the old name until a lifecycle write"
+        );
+        let task = h.add(&op, json!({ "title": format!("work for {renamed}") })).await;
+        let e = h.err(&agent_named(renamed, DEFAULT_ORG), "task_claim", json!({ "id": task })).await;
+        assert_eq!(reason(&e), code, "{e:?}");
+        assert_eq!(h.hub.db().read(move |c| is_retired(c, renamed)).unwrap(), code == "agent_retired");
+
+        // The old name's next holder is not stopped by the row left there.
+        let second = Caller { session_key: Some(format!("{old}-second")), ..agent_named(old, DEFAULT_ORG) };
+        h.ok(&second, "agent_heartbeat", json!({})).await;
+        assert!(!h.hub.db().read(move |c| is_retired(c, old)).unwrap());
+        let out = h.ok(&second, "task_claim", json!({ "id": task })).await;
+        assert_eq!(out["claimed"], true, "{out}");
+    }
+}
+
+/// Slice I7c, ruling 1 of the I7c read: when no agent row holds a label (a
+/// rename left it behind), the claim gate has no id to key on and reads
+/// every lifecycle row under the label, so a stop bound to *another* id
+/// (the renamed agent's) still refuses a caller presenting that label
+/// alone. The no-holder branch fails closed; this pins it.
+#[tokio::test]
+async fn a_stop_bound_to_another_id_still_refuses_under_a_label_no_agent_holds() {
+    use ua_tools::families::governance::is_retired;
+    let h = H::new();
+    let op = operator();
+    for (old, renamed, verb, code) in [
+        ("builder-3", "builder-7", "agent_pause", "agent_paused"),
+        ("builder-4", "builder-6", "agent_retire", "agent_retired"),
+    ] {
+        h.ok(&agent_named(old, DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+        let x = h.agent_id(old);
+        h.coord(&op, verb, json!({ "agent": old, "reason": "maintenance" })).await.unwrap();
+        h.rename(&x, renamed);
+        assert_eq!(h.count(&format!("SELECT COUNT(*) FROM agents WHERE label = '{old}' COLLATE NOCASE")), 0);
+        assert_eq!(
+            h.text(&format!("SELECT agent_id FROM agent_lifecycle WHERE agent = '{old}'")).as_deref(),
+            Some(x.as_str()),
+            "the row under the label is bound to another id"
+        );
+        let task = h.add(&op, json!({ "title": format!("work for {old}") })).await;
+        let e = h.err(&agent_named(old, DEFAULT_ORG), "task_claim", json!({ "id": task })).await;
+        assert_eq!(reason(&e), code, "{e:?}");
+        assert_eq!(h.hub.db().read(move |c| is_retired(c, old)).unwrap(), code == "agent_retired");
+    }
+}
+
+/// Slice I7c, the I7c read's should-fix: with no id to key on, the label
+/// half of the lifecycle read matches without regard to case, as the
+/// agent-row lookup does (`agent_lifecycle.agent` is `COLLATE NOCASE`, so
+/// `agent = ?` already compares under it). A case variant of a stopped label
+/// is refused, not read as `active`; this pins it.
+#[tokio::test]
+async fn a_stop_is_read_without_regard_to_case_when_no_agent_holds_the_label() {
+    use ua_tools::families::governance::is_retired;
+    let h = H::new();
+    let op = operator();
+    for (old, variant, renamed, verb, code) in [
+        ("builder-5", "Builder-5", "builder-55", "agent_pause", "agent_paused"),
+        ("builder-2", "BUILDER-2", "builder-22", "agent_retire", "agent_retired"),
+    ] {
+        h.ok(&agent_named(old, DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+        let x = h.agent_id(old);
+        h.coord(&op, verb, json!({ "agent": old, "reason": "maintenance" })).await.unwrap();
+        h.rename(&x, renamed);
+        let task = h.add(&op, json!({ "title": format!("work for {variant}") })).await;
+        let e = h.err(&agent_named(variant, DEFAULT_ORG), "task_claim", json!({ "id": task })).await;
+        assert_eq!(reason(&e), code, "{e:?}");
+        assert_eq!(h.hub.db().read(move |c| is_retired(c, variant)).unwrap(), code == "agent_retired");
+    }
+}

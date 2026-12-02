@@ -1622,3 +1622,45 @@ async fn a_renamed_nodes_retire_and_forget_never_touch_the_node_now_holding_its_
         1
     );
 }
+
+/// Slice I7c, rename by SQL: a node belongs to its owner's id. The owning
+/// agent is renamed directly in the database and a new agent registers its
+/// old label (a new id). The renamed agent still heartbeats, claims from and
+/// counts its node under its new name; the label's new holder is refused the
+/// node as another agent's (`node_owned_elsewhere`), though the node still
+/// records the label.
+#[tokio::test]
+async fn a_node_follows_its_owners_id_through_a_rename_and_never_passes_to_the_labels_next_holder() {
+    let h = H::with(|cfg| cfg.node_max_per_agent = 1);
+    let (old, renamed) = ("builder-1", "builder-7");
+    h.ok(&device_a(), "agent_heartbeat", json!({})).await;
+    h.register(&device_a(), NODE_A, ROOT_A).await;
+    let x = h.text(&format!("SELECT agent_id FROM agents WHERE label = '{old}'"));
+    assert_eq!(h.text(&format!("SELECT agent_id FROM nodes WHERE node = '{NODE_A}'")), x);
+
+    h.sql(&format!("UPDATE agents SET label = '{renamed}' WHERE agent_id = '{x}'")).unwrap();
+    let owner = caller(renamed, ActorKind::Agent, DEFAULT_ORG);
+    h.ok(&owner, "node_heartbeat", json!({ "node": NODE_A })).await;
+    h.ok(&owner, "node_claim", json!({ "node": NODE_A })).await;
+    h.ok(&owner, "node_register", json!({ "node": NODE_A, "facts": facts(ROOT_A) })).await;
+    // Its node in service counts against it under the new name too.
+    let e = h
+        .call(&owner, "node_register", json!({ "node": "node-a2", "facts": facts(ROOT_A) }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "node_limit", "{e:?}");
+
+    // The label's new holder: the node still records the label, but not its id.
+    let second = Caller { session_key: Some("second-s".into()), ..device_a() };
+    h.ok(&second, "agent_heartbeat", json!({})).await;
+    assert_eq!(h.text(&format!("SELECT agent FROM nodes WHERE node = '{NODE_A}'")), old);
+    for (tool, args) in [
+        ("node_register", json!({ "node": NODE_A, "facts": facts(ROOT_A) })),
+        ("node_heartbeat", json!({ "node": NODE_A })),
+        ("node_claim", json!({ "node": NODE_A })),
+    ] {
+        let e = h.call(&second, tool, args).await.unwrap_err();
+        assert_eq!(reason(&e), "node_owned_elsewhere", "{tool}: {e:?}");
+    }
+    assert_eq!(h.text(&format!("SELECT agent_id FROM nodes WHERE node = '{NODE_A}'")), x);
+}

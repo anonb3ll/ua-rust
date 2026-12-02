@@ -5,10 +5,11 @@
 //! yet. Rows that are not built have no test here and are not claimed to
 //! pass. Every value here is fake.
 //!
-//! - Row 8 (slice I7b): forget `agent-1` in A, then register the label again.
+//! - Row 8 (slices I7b, I7c): forget `agent-1` in A, then register the label
+//!   again.
 
 use serde_json::{Value, json};
-use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity::Transport};
+use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, PrincipalKind, Profile, UaError, identity::Transport};
 use ua_tools::{Hub, Registry, builtin_registry};
 
 const ORG_A: &str = DEFAULT_ORG;
@@ -24,6 +25,10 @@ const B_AGENT: &str = "agent-b-1";
 /// Fake managed token values (never real credentials).
 const OLD_TOKEN: &str = "old-token-value-not-real-0123456789abcdef";
 const B_TOKEN: &str = "b-token-value-not-real-0123456789abcdef";
+/// The forgotten agent's node, retired before the forget.
+const NODE: &str = "node-1";
+/// The tool the approval gate holds in these tests.
+const GATED: &str = "task_add";
 
 const SPEC: &str = "\
 ### Objective
@@ -62,6 +67,12 @@ fn agent(label: &str, org: &str) -> Caller {
     caller(label, ActorKind::Agent, Profile::Coordinator, org)
 }
 
+/// `agent` with the verified principal an agent credential bound to `id`
+/// gives it (slice I7a).
+fn verified(label: &str, org: &str, id: &str) -> Caller {
+    Caller { principal_kind: Some(PrincipalKind::Agent), principal_id: Some(id.into()), ..agent(label, org) }
+}
+
 fn operator() -> Caller {
     caller("operator", ActorKind::Human, Profile::Operator, ORG_A)
 }
@@ -78,6 +89,7 @@ impl H {
         let mut cfg = Config::for_home(dir.path().join("home"));
         cfg.human_identities = vec!["operator".into(), "lead".into()];
         cfg.lifecycle_operators = Some(vec!["operator".into()]);
+        cfg.approval_tools = vec![GATED.into()];
         let hub = Hub::in_memory(cfg).unwrap();
         hub.db()
             .write(|tx| {
@@ -178,17 +190,20 @@ impl H {
 /// id, and its state is `active`. B's agent, credentials and rows are not
 /// touched.
 ///
-/// Not built, and owned elsewhere (each pinned below so the slice that closes
-/// it flips the assertion, not silently): rows that are still **read by
+/// Built by I7c, and asserted here: the work the forgotten agent held is
+/// matched by its id, so none of it passes to the new `agent-1`. A
+/// delegation made to it (`to_agent_id`, which still names the forgotten id)
+/// is neither claimed nor finished by the new holder; an approval it
+/// requested with its verified pair is not the new holder's to deny (the
+/// requester-never-approves check compares pairs when both sides have one);
+/// and its retired node, still recorded under the label, is refused to the
+/// new holder as another agent's (`node_owned_elsewhere`, by the node's
+/// owner id), not offered back as merely retired.
+///
+/// Not built, and owned elsewhere (pinned below so the slice that closes it
+/// flips the assertion, not silently): rows that are still **read by
 /// label** carry over to whoever holds the label next.
 ///
-/// - I7c (work): a delegation to `agent-1` made before the forget is claimed
-///   by the new `agent-1`, because delegation acceptance reads
-///   `delegations.to_agent` by label (its `to_agent_id` still names the
-///   forgotten id). Approvals the forgotten agent requested are matched by
-///   label in the requester-never-approves check, and its retired nodes stay
-///   owned by the label (`node_register` and `node_heartbeat` check the
-///   owner by label).
 /// - Registry (I7d, built for rows the tools write; see
 ///   `row_8_a_forgotten_agents_grant_and_seat_are_not_its_labels_next_holders`):
 ///   a role grant written by SQL with no subject pair, as a legacy row is, has
@@ -229,9 +244,26 @@ async fn row_8_forget_then_register_again_inherits_nothing_of_the_forgotten_id()
     }
     assert_eq!(h.token_holder(OLD_TOKEN), Some((AGENT.to_string(), Some(x.clone()))));
 
-    // Work keyed by the label that I7c and I7d still read by label.
+    // Work addressed to the agent by label, matched by id since I7c: a
+    // delegation, a pending approval it requested with its verified pair, and
+    // a node it registered (retired before the forget, which refuses an
+    // agent with a node in service).
     let delegated = h.ok(&peer, "delegate", json!({ "task_spec": SPEC, "to_agent": AGENT })).await;
     let delegation = delegated["delegation_id"].as_i64().unwrap();
+    let requested = {
+        let who = verified(AGENT, ORG_A, &x);
+        let args = json!({ "title": "gated work" });
+        let cfg = h.hub.cfg().clone();
+        match h.hub.db().write(move |tx| ua_tools::approvals::gate(tx, &cfg, &who, GATED, &args)).unwrap() {
+            ua_tools::approvals::GateOutcome::Pending { approval_id } => approval_id,
+            other => panic!("expected a pending request, got {other:?}"),
+        }
+    };
+    assert_eq!(h.text(&format!("SELECT requested_by_id FROM approvals WHERE id = {requested}")), x);
+    h.ok(&old, "node_register", json!({ "node": NODE })).await;
+    assert_eq!(h.text(&format!("SELECT agent_id FROM nodes WHERE node = '{NODE}'")), x);
+    h.manage(&op, "node_retire", json!({ "node": NODE, "reason": "decommissioned" })).await;
+    // Work I7d still reads by label.
     h.sql(&format!(
         "INSERT INTO org_role_grants (org_id, label, role, added_by, added_at)
          VALUES ('{ORG_A}', '{AGENT}', 'member', 'operator', 't0');"
@@ -315,12 +347,38 @@ async fn row_8_forget_then_register_again_inherits_nothing_of_the_forgotten_id()
         1
     );
 
-    // Not built (I7c): the delegation made to the forgotten agent is still
-    // addressed to the label, so the new holder claims it. Its id column
-    // still names the forgotten agent. I7c flips this to a refusal.
+    // Built (I7c): the work made to the forgotten agent is matched by its id
+    // and never passes to the label's new holder. The delegation's id column
+    // still names the forgotten agent: the new holder neither claims nor
+    // finishes it.
     assert_eq!(h.text(&format!("SELECT to_agent_id FROM delegations WHERE id = {delegation}")), x);
     let claimed = h.ok(&new, "delegate_claim", json!({ "id": delegation })).await;
-    assert_eq!(claimed["claimed"], true, "carry-over owned by I7c: {claimed}");
+    assert_eq!(claimed["claimed"], false, "{claimed}");
+    let completed = h
+        .ok(&new, "delegation_manage", json!({ "action": "complete", "params": { "id": delegation } }))
+        .await;
+    assert_eq!(completed["completed"], false, "{completed}");
+    assert_eq!(h.text(&format!("SELECT status FROM delegations WHERE id = {delegation}")), "pending");
+    // The approval the forgotten agent requested is not the new holder's: an
+    // agent may deny only its own request.
+    let e = h
+        .call(&verified(AGENT, ORG_A, &y), "approval_resolve", json!({ "id": requested, "decision": "deny" }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.reason_code(), Some("not_human"), "{e:?}");
+    assert_eq!(h.text(&format!("SELECT status FROM approvals WHERE id = {requested}")), "pending");
+    // The retired node is another agent's, not the new holder's to un-retire
+    // into: it still records the label, and the forgotten id.
+    assert_eq!(
+        h.text(&format!("SELECT agent || ':' || agent_id FROM nodes WHERE node = '{NODE}'")),
+        format!("{AGENT}:{x}")
+    );
+    for (tool, args) in
+        [("node_register", json!({ "node": NODE })), ("node_heartbeat", json!({ "node": NODE }))]
+    {
+        let e = h.call(&new, tool, args).await.unwrap_err();
+        assert_eq!(e.reason_code(), Some("node_owned_elsewhere"), "{tool}: {e:?}");
+    }
 
     // By design (I7d, open question 15): a grant with no subject pair is a
     // legacy row with no id to read, so it stays matched by its label and the

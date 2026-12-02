@@ -289,7 +289,7 @@ fn claim_once(
     // queued. Checked after the sweep above, which commits despite the
     // refusal; the queued items stay queued for a resume.
     // No task: only the agent half of the gate runs.
-    if let Some(refused) = governance::claim_block(tx, org, Some(agent), None, false)? {
+    if let Some(refused) = governance::claim_block(tx, org, Some((agent, None)), None, false)? {
         return Ok(ClaimOutcome { item: None, disposition: None, pending: false, refused: Some(refused) });
     }
 
