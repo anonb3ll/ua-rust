@@ -2915,8 +2915,37 @@ fn seed_pair_hub(
     db: &Db,
     sk: &SigningKey,
     pk: &str,
-    requester: &'static str,
-    resolver: &'static str,
+    requester: Option<&'static str>,
+    resolver: Option<&'static str>,
+    requested_pair: PairSeed,
+    resolved_pair: PairSeed,
+    bound_policy: bool,
+) -> String {
+    seed_pair_hub_in_org(
+        db,
+        sk,
+        pk,
+        "default",
+        requester,
+        resolver,
+        requested_pair,
+        resolved_pair,
+        bound_policy,
+    )
+}
+
+/// [`seed_pair_hub`] in organization `org`. Another organization's approval is
+/// written with `null` labels, `null` pairs and the neutral originator, which is
+/// exactly what `approvals::ledger_label` / `ledger_originator` do, and is the
+/// shape a `hub` bundle exports with a `[redacted-label]` placeholder receipt.
+#[allow(clippy::too_many_arguments)]
+fn seed_pair_hub_in_org(
+    db: &Db,
+    sk: &SigningKey,
+    pk: &str,
+    org: &'static str,
+    requester: Option<&'static str>,
+    resolver: Option<&'static str>,
     requested_pair: PairSeed,
     resolved_pair: PairSeed,
     bound_policy: bool,
@@ -2956,135 +2985,284 @@ fn seed_pair_hub(
                 .by("operator"),
             )?;
         }
+        if org != "default" {
+            tx.execute(
+                "INSERT OR IGNORE INTO orgs (id, slug, display_name, created_at) \
+                 VALUES (?1, ?1, ?1, '2026-11-20T00:00:00Z')",
+                [org],
+            )?;
+        }
         tx.execute(
             "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, resolved_transport, created_at, updated_at, resolved_at) \
-             VALUES (10, 'default', 'deliverable_release', ?1, ?2, 'approved', ?3, 'ui', \
+             VALUES (10, ?4, 'deliverable_release', ?1, ?2, 'approved', ?3, 'ui', \
              '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
-            params![canon, requester, resolver],
+            params![canon, requester, resolver, org],
         )?;
         let mut requested = json!({ "approval_id": 10, "tool": "deliverable_release",
                                     "requested_by": requester, "payload_sha256": digest });
         requested_pair.write(&mut requested, "requested_by");
-        ledger::append(tx, EventInput::new("default", "agent.approval.requested", requested).by(requester))?;
+        ledger::append(
+            tx,
+            EventInput::new(org, "agent.approval.requested", requested)
+                .by(requester.unwrap_or("system")),
+        )?;
         let mut resolved = json!({ "approval_id": 10, "tool": "deliverable_release", "decision": "approve",
                                    "resolved_by": resolver, "transport": "ui",
                                    "payload_sha256": digest, "expires_at": "2026-11-21T00:05:00Z" });
         resolved_pair.write(&mut resolved, "resolved_by");
-        ledger::append(tx, EventInput::new("default", "agent.approval.resolved", resolved).by(resolver))?;
+        ledger::append(
+            tx,
+            EventInput::new(org, "agent.approval.resolved", resolved)
+                .by(resolver.unwrap_or("system")),
+        )?;
         write_hub_cp_at_head(tx, "cp-pair", sk, FIXTURE_KEY_ID)
     })
     .unwrap()
 }
 
-/// Check 7 decides separation of duties on the verified `(kind, id)` pairs,
-/// never on the display labels: equal pairs refuse whatever the labels say;
-/// different pairs verify only when both labels and the policy in force are
-/// bound; a pair or the policy missing is hub-asserted, named in the basis;
-/// no approve at all is not applicable.
-#[test]
-fn check_seven_decides_by_the_verified_pair() {
+/// One hub bundle with a single approve, verify it, and hand back the verdict.
+fn pair_bundle(
+    out: &std::path::Path,
+    name: &str,
+    requester: Option<&'static str>,
+    resolver: Option<&'static str>,
+    requested_pair: PairSeed,
+    resolved_pair: PairSeed,
+    bound_policy: bool,
+) -> ua_store::evidence_bundle::BundleVerdict {
     let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
     let trust =
         BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let cp = seed_pair_hub(&db, &sk, &pk, requester, resolver, requested_pair, resolved_pair, bound_policy);
+    let dir = out.join(name);
+    export_signed(&db, &cp, &dir, &sk);
+    verify_bundle_dir(&dir, &trust).unwrap()
+}
+
+/// [`pair_bundle`] with the approval in another organization, which is the
+/// shape that exports `null` labels, `null` pairs and a placeholder receipt.
+#[allow(clippy::too_many_arguments)]
+fn pair_bundle_in_org(
+    out: &std::path::Path,
+    name: &str,
+    org: &'static str,
+    requester: Option<&'static str>,
+    resolver: Option<&'static str>,
+    requested_pair: PairSeed,
+    resolved_pair: PairSeed,
+    bound_policy: bool,
+) -> ua_store::evidence_bundle::BundleVerdict {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let cp = seed_pair_hub_in_org(
+        &db,
+        &sk,
+        &pk,
+        org,
+        requester,
+        resolver,
+        requested_pair,
+        resolved_pair,
+        bound_policy,
+    );
+    let dir = out.join(name);
+    export_signed(&db, &cp, &dir, &sk);
+    verify_bundle_dir(&dir, &trust).unwrap()
+}
+
+/// Row 1: both pairs recorded and equal -> refused, whatever the labels say
+/// (here the labels differ, so only the pair can decide).
+#[test]
+fn check_seven_refuses_equal_pairs_whatever_the_labels_say() {
     let out = tempdir().unwrap();
-    let export_and_verify = |name: &str, db: &Db, cp: &str| {
-        let dir = out.path().join(name);
-        export_signed(db, cp, &dir, &sk);
-        verify_bundle_dir(&dir, &trust).unwrap()
-    };
+    let v = pair_bundle(
+        out.path(),
+        "equal-pair",
+        Some("builder-1"),
+        Some("operator"),
+        PairSeed::Of("user", "principal-7"),
+        PairSeed::Of("user", "principal-7"),
+        true,
+    );
+    assert_refused(&v, "receipt_sod_violation");
+    assert_eq!(v.separation_of_duties.status, ClaimStatus::Refused, "{v:?}");
+    assert!(v.separation_of_duties.basis.contains("resolved by its requester"), "{v:?}");
+}
 
-    // Row 1: both pairs recorded and EQUAL -> refused, whatever the labels
-    // say (here the labels differ, so only the pair can decide).
-    {
-        let (_d, db) = open_test_db();
-        let cp = seed_pair_hub(
-            &db,
-            &sk,
-            &pk,
-            "builder-1",
-            "operator",
-            PairSeed::Of("user", "principal-7"),
-            PairSeed::Of("user", "principal-7"),
-            true,
-        );
-        let v = export_and_verify("equal-pair", &db, &cp);
-        assert_refused(&v, "receipt_sod_violation");
-        assert_eq!(v.separation_of_duties.status, ClaimStatus::Refused, "{v:?}");
-        assert!(v.separation_of_duties.basis.contains("resolved by its requester"), "{v:?}");
-    }
+/// Row 2: different pairs, both labels bound and the policy in force bound ->
+/// verified, and the basis says the pair is what decided.
+#[test]
+fn check_seven_verifies_different_pairs_when_labels_and_policy_bind() {
+    let out = tempdir().unwrap();
+    let v = pair_bundle(
+        out.path(),
+        "differing-pair",
+        Some("builder-1"),
+        Some("operator"),
+        PairSeed::Of("user", "principal-7"),
+        PairSeed::Of("user", "principal-9"),
+        true,
+    );
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.separation_of_duties.status, ClaimStatus::Verified, "{v:?}");
+    assert!(v.separation_of_duties.basis.contains("pairs differ"), "{v:?}");
+}
 
-    // Row 2: both pairs recorded and DIFFERENT, both labels bound and the
-    // policy in force bound -> verified.
-    {
-        let (_d, db) = open_test_db();
-        let cp = seed_pair_hub(
-            &db,
-            &sk,
-            &pk,
-            "builder-1",
-            "operator",
-            PairSeed::Of("user", "principal-7"),
-            PairSeed::Of("user", "principal-9"),
-            true,
-        );
-        let v = export_and_verify("differing-pair", &db, &cp);
-        assert!(v.ok, "{v:?}");
-        assert_eq!(v.separation_of_duties.status, ClaimStatus::Verified, "{v:?}");
-        assert!(v.separation_of_duties.basis.contains("pairs differ"), "{v:?}");
-    }
+/// Row 3a: different pairs but the policy in force is not bound -> the pair
+/// comparison alone does not verify; the basis names the unbound policy.
+#[test]
+fn check_seven_reports_an_unbound_policy_as_hub_asserted() {
+    let out = tempdir().unwrap();
+    let v = pair_bundle(
+        out.path(),
+        "unbound-policy",
+        Some("builder-1"),
+        Some("operator"),
+        PairSeed::Of("user", "principal-7"),
+        PairSeed::Of("user", "principal-9"),
+        false,
+    );
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.separation_of_duties.status, ClaimStatus::HubAsserted, "{v:?}");
+    assert!(v.separation_of_duties.basis.contains("policy in force not bound"), "{v:?}");
+    assert!(v.separation_of_duties.basis.contains("agent.config.revision"), "{v:?}");
+}
 
-    // Row 3: both pairs recorded and DIFFERENT, but the policy in force is not
-    // bound -> hub-asserted, and the basis names the unbound policy.
-    {
-        let (_d, db) = open_test_db();
-        let cp = seed_pair_hub(
-            &db,
-            &sk,
-            &pk,
-            "builder-1",
-            "operator",
-            PairSeed::Of("user", "principal-7"),
-            PairSeed::Of("user", "principal-9"),
-            false,
-        );
-        let v = export_and_verify("unbound-policy", &db, &cp);
-        assert!(v.ok, "{v:?}");
-        assert_eq!(v.separation_of_duties.status, ClaimStatus::HubAsserted, "{v:?}");
-        assert!(v.separation_of_duties.basis.contains("policy in force not bound"), "{v:?}");
-        assert!(v.separation_of_duties.basis.contains("agent.config.revision"), "{v:?}");
-    }
+/// Row 3b: a LABEL unbound instead of the policy. A default-organization
+/// bundle cannot carry one: the receipt's label becomes a placeholder, and the
+/// exporter refuses that outside another organization's receipt. So this row
+/// pins the refusal that makes the case unreachable here, and the reachable
+/// version is the other-organization bundle (row 7), where the writer itself
+/// nulls the labels.
+#[test]
+fn check_seven_needs_a_bound_label_and_a_default_org_bundle_cannot_supply_an_unbound_one() {
+    let out = tempdir().unwrap();
+    let v = pair_bundle(
+        out.path(),
+        "null-label-default-org",
+        None,
+        None,
+        PairSeed::Of("user", "principal-7"),
+        PairSeed::Of("user", "principal-9"),
+        true,
+    );
+    assert_refused(&v, "receipt_label_placeholder");
+}
 
-    // Row 4: one side not recorded (an absent key, then JSON null) -> the
-    // labels are the only comparison; hub-asserted at best, and the basis
-    // names the side that is not recorded.
-    let resolver_pair = PairSeed::Of("user", "principal-9");
+/// Row 4: the pair is compared WHOLE. The same id under two kinds is two
+/// principals, so this must not refuse - an id-only comparison would.
+#[test]
+fn check_seven_does_not_compare_an_id_without_its_kind() {
+    let out = tempdir().unwrap();
+    let v = pair_bundle(
+        out.path(),
+        "same-id-two-kinds",
+        Some("builder-1"),
+        Some("operator"),
+        PairSeed::Of("agent", "01930000-0000-7000-8000-000000000001"),
+        PairSeed::Of("node", "01930000-0000-7000-8000-000000000001"),
+        true,
+    );
+    assert!(v.ok, "{v:?}");
+    assert_eq!(
+        v.separation_of_duties.status,
+        ClaimStatus::Verified,
+        "an agent id and a node id are different principals: {v:?}"
+    );
+}
+
+/// Row 5: the pairs say two principals and the labels say one. The pair
+/// decides, so it is not a violation - but equal labels on an approve point at
+/// a hub defect (the self-approval guard compares labels), so the claim cannot
+/// be verified and the disagreement is named.
+#[test]
+fn check_seven_reports_agreeing_labels_with_differing_pairs_as_hub_asserted() {
+    let out = tempdir().unwrap();
+    let v = pair_bundle(
+        out.path(),
+        "labels-agree-pairs-differ",
+        Some("operator"),
+        Some("operator"),
+        PairSeed::Of("user", "principal-7"),
+        PairSeed::Of("user", "principal-9"),
+        true,
+    );
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.separation_of_duties.status, ClaimStatus::HubAsserted, "{v:?}");
+    assert!(v.separation_of_duties.basis.contains("the labels agree but the pairs"), "{v:?}");
+}
+
+/// Row 6: one side not recorded - an absent key, then JSON `null` - falls back
+/// to the labels, never verifies, and names the side that is missing.
+#[test]
+fn check_seven_reports_a_missing_pair_as_not_recorded() {
+    let out = tempdir().unwrap();
     let requester_pair = PairSeed::Of("user", "principal-7");
+    let resolver_pair = PairSeed::Of("user", "principal-9");
     for (name, requested_pair, resolved_pair, side) in [
         ("resolver-absent", requester_pair, PairSeed::Absent, "resolver"),
         ("resolver-null", requester_pair, PairSeed::Null, "resolver"),
         ("requester-absent", PairSeed::Absent, resolver_pair, "requester"),
         ("requester-null", PairSeed::Null, resolver_pair, "requester"),
     ] {
-        let (_d, db) = open_test_db();
-        let cp = seed_pair_hub(&db, &sk, &pk, "builder-1", "operator", requested_pair, resolved_pair, true);
-        let v = export_and_verify(&format!("missing-{name}"), &db, &cp);
+        let v = pair_bundle(
+            out.path(),
+            name,
+            Some("builder-1"),
+            Some("operator"),
+            requested_pair,
+            resolved_pair,
+            true,
+        );
         assert!(v.ok, "{name}: {v:?}");
         assert_eq!(v.separation_of_duties.status, ClaimStatus::HubAsserted, "{name}: {v:?}");
         let phrase = format!("without a recorded {side} pair");
         assert!(v.separation_of_duties.basis.contains(&phrase), "{name}: {v:?}");
     }
+}
 
-    // Row 5: no approve resolution in this bundle -> not applicable. The only
-    // row is one that exports in clear, so no stub turns the claim Partial.
-    {
-        let (_d, db, cp) =
-            seed_hub_rows(&[("agent.token.issued", json!({ "agent": "builder-1", "token_id": 7 }))]);
-        let v = export_and_verify("no-approve", &db, &cp);
-        assert!(v.ok, "{v:?}");
-        assert_eq!(v.redacted_events.count, 0, "{v:?}");
-        assert_eq!(v.separation_of_duties.status, ClaimStatus::NotApplicable, "{v:?}");
-        assert!(v.separation_of_duties.basis.contains("no approve resolution"), "{v:?}");
-    }
+/// Row 7: another organization's approval in a `hub` ledger carries BOTH pairs
+/// as `null` and both labels as `null`. That is "this ledger does not carry it",
+/// so check 7 reports both sides as not recorded rather than a comparison it
+/// did not make.
+#[test]
+fn check_seven_reports_another_organizations_nulled_pairs_as_not_recorded() {
+    let out = tempdir().unwrap();
+    let v = pair_bundle_in_org(
+        out.path(),
+        "other-org-nulled",
+        "acme",
+        None,
+        None,
+        PairSeed::Null,
+        PairSeed::Null,
+        true,
+    );
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.separation_of_duties.status, ClaimStatus::HubAsserted, "{v:?}");
+    assert!(v.separation_of_duties.basis.contains("without a recorded resolver pair"), "{v:?}");
+    assert!(v.separation_of_duties.basis.contains("without a recorded requester pair"), "{v:?}");
+}
+
+/// Row 8: no approve resolution in this bundle -> not applicable. The only row
+/// is one that exports in clear, so no stub turns the claim partial.
+#[test]
+fn check_seven_is_not_applicable_without_an_approve() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust = BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk });
+    let (_d, db, cp) =
+        seed_hub_rows(&[("agent.token.issued", json!({ "agent": "builder-1", "token_id": 7 }))]);
+    let out = tempdir().unwrap();
+    let dir = out.path().join("no-approve");
+    export_signed(&db, &cp, &dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert_eq!(v.redacted_events.count, 0, "{v:?}");
+    assert_eq!(v.separation_of_duties.status, ClaimStatus::NotApplicable, "{v:?}");
+    assert!(v.separation_of_duties.basis.contains("no approve resolution"), "{v:?}");
 }
 
 /// Insert a raw `event_log` row (hash_v 2) chained to the current head.

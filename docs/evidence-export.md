@@ -493,8 +493,10 @@ a different principal acted.
 enum and an opaque id. That is not cosmetic: the exporter stubs any row carrying
 an unlisted key, so a pair left off the list would turn both approval events
 into hash-only stubs and take every receipt with them. The field check accepts
-`null`, so an unrecorded or redacted pair exports as `null` instead of stubbing
-the row.
+`null`, so a **redacted** pair — another organization's — exports as `null`
+rather than stubbing the row. An **unrecorded** pair is different: the writer
+omits both keys, so it is absent from the payload altogether, and nothing
+exports it as `null`.
 
 **What lands now, and what waits for people.** The requester's pair is recorded
 today, because an agent credential names an agent id. The resolver's is
@@ -540,9 +542,12 @@ principal). The comparison decides in this order:
    events *and* the policy in force is bound to its `agent.config.revision`
    event; with any of those unbound it is `hub-asserted`, and the basis names
    what is unbound. A pair comparison does not upgrade a claim on its own.
-3. **Pairs different while the labels agree** — the pair decides, because a
-   label is a display name that two principals can share; the basis records the
-   disagreement so it is visible, and the approval is not a violation.
+3. **Pairs different while the labels agree** — not a violation, because the
+   pair is the identity and a label is a display name two principals can share.
+   But the claim cannot be `verified`: two equal labels on an approve point at a
+   hub defect, since the hub's own self-approval guard compares labels. The
+   basis records the disagreement so it is visible, and the claim is
+   `hub-asserted`.
 4. **Either pair absent or `null`** — a pre-upgrade approval, a `hub` bundle
    that nulled another organization's pair, or a human resolver before M1. The
    check falls back to the labels it compares today and the best it can report

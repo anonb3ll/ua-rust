@@ -3525,11 +3525,15 @@ fn verify_receipts_and_cross_links(
     } else if receipts.is_empty() {
         ClaimReport::new(ClaimStatus::NotApplicable, "no approval resolution in clear in this bundle")
     } else {
+        // `resolver kind` and `requester kind` stay hub-asserted on purpose: they
+        // are the receipt's own fields, nothing in the bundle checks them, and
+        // they use a different vocabulary from the events' verified pairs (the
+        // receipt says human / agent / service, the pair says agent / node /
+        // user / system). The pair comparison is reported by check 7, not here.
         let base = format!(
             "{} receipt(s) bound to hash-verified agent.approval.resolved events (tool, decision, transport, \
-             expiry, action digest, decision time{}); hub-asserted: request_digest, run_id/attempt; the requester \
-             and resolver kinds are read from the events' verified pairs where this bundle carries them (see \
-             separation of duties)",
+             expiry, action digest, decision time{}); hub-asserted: resolver kind, requester kind, \
+             request_digest, run_id/attempt",
             receipts.len(),
             if resolver_asserted == 0 { ", resolver label" } else { "" }
         );
@@ -3551,7 +3555,7 @@ fn verify_receipts_and_cross_links(
         ClaimReport::new(ClaimStatus::NotApplicable, "no approvals of this organization are in an org bundle")
     } else if approves == 0 {
         ClaimReport::new(ClaimStatus::NotApplicable, "no approve resolution in clear in this bundle")
-    } else if approves_bound == approves && approves_by_pair == approves {
+    } else if approves_bound == approves && approves_by_pair == approves && label_agreed_pair_differed == 0 {
         ClaimReport::new(
             ClaimStatus::Verified,
             format!(
