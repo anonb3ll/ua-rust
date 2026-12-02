@@ -116,6 +116,29 @@ pub(crate) fn ledger_originator(org: &str, label: &str) -> String {
     if org == ua_core::DEFAULT_ORG { label.to_string() } else { NEUTRAL_ORIGINATOR.to_string() }
 }
 
+/// Write a verified `(kind, id)` pair into an approval event payload.
+///
+/// Three cases, and they mean different things (`docs/evidence-export.md`,
+/// S5 — the pair lives in the event, not in a receipt field):
+///
+/// - the credential names a principal and the event belongs to the default
+///   organization's ledger: both halves are written;
+/// - it names one but the approval is another organization's: both halves are
+///   `null`, exactly as [`ledger_label`] writes that label `null`, so a `hub`
+///   ledger never carries another organization's pair;
+/// - it names none (a person before memberships exist, or a caller with no
+///   principal): both keys are **absent**, which a verifier reads as "not
+///   recorded" and never as a different principal.
+fn put_pair(event: &mut Value, side: &str, pair: (Option<&str>, Option<&str>), org: &str) {
+    let (Some(kind), Some(id)) = pair else {
+        return;
+    };
+    let (kind, id) =
+        if org == ua_core::DEFAULT_ORG { (json!(kind), json!(id)) } else { (Value::Null, Value::Null) };
+    event[format!("{side}_kind")] = kind;
+    event[format!("{side}_id")] = id;
+}
+
 /// The originator recorded for another organization's approval events: the
 /// label the hub's own system events (Slack, agent registry) already use.
 pub const NEUTRAL_ORIGINATOR: &str = "system";
@@ -596,6 +619,7 @@ fn park(
     if let Some(v) = via {
         event["via"] = json!(v);
     }
+    put_pair(&mut event, "requested_by", (kind, id), org);
     // ORG-EVENT-DEFAULT: another organization's requester label is `null`
     // in the payload and absent from the originator.
     ledger::append(
@@ -983,6 +1007,7 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             // The expiry under the TTL configured when the human approved.
             event["expires_at"] = json!(pass_expires_at(&cfg, Some(&now)));
         }
+        put_pair(&mut event, "resolved_by", (kind, id), &row.org_id);
         // ORG-EVENT-DEFAULT: another organization's resolver label is `null`
         // in the payload and absent from the originator.
         ledger::append(

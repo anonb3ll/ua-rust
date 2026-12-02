@@ -807,3 +807,87 @@ fn new_approval_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused(
 fn the_release_pairs_leave_the_pending_release_trigger_unchanged() {
     reference_ids::release_fixed_unchanged();
 }
+
+/// The verified `(kind, id)` pair of each side of an approval is recorded in
+/// the ledger event, taken from the credential and never from a tool argument
+/// (`docs/evidence-export.md`, S5).
+/// The approvals guard checks a recorded pair against the agent row its label
+/// names, so a test that records one seeds that row: a minted v7 id, and a
+/// storage-form `created_at` so the row can open its name interval.
+fn seed_agent(h: &H, org: &str, label: &str) -> String {
+    let id = ua_store::principals::mint_agent_id().as_str().to_string();
+    let (org_s, label_s, id_s) = (org.to_string(), label.to_string(), id.clone());
+    h.hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES (?1, ?2, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00', ?3)",
+                rusqlite::params![org_s, label_s, id_s],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn the_approval_events_carry_the_credentials_verified_pair() {
+    let h = H::new();
+    let id = seed_agent(&h, DEFAULT_ORG, AGENT);
+    let mut who = agent(DEFAULT_ORG);
+    who.principal_kind = Some(ua_core::PrincipalKind::Agent);
+    who.principal_id = Some(id.clone());
+    let a = h.pending(&who, "alpha");
+
+    let requested = h.payloads("agent.approval.requested");
+    assert_eq!(requested[0]["requested_by"], AGENT);
+    assert_eq!(requested[0]["requested_by_kind"], "agent", "{:?}", requested[0]);
+    assert_eq!(requested[0]["requested_by_id"], id.as_str(), "{:?}", requested[0]);
+
+    // The requester withdraws its own request: an agent resolution, so the
+    // resolved event carries the resolver's pair as well.
+    h.call(&who, "approval_resolve", json!({ "id": a, "decision": "deny" })).await.unwrap();
+    let resolved = h.payloads("agent.approval.resolved");
+    assert_eq!(resolved[0]["resolved_by"], AGENT);
+    assert_eq!(resolved[0]["resolved_by_kind"], "agent", "{:?}", resolved[0]);
+    assert_eq!(resolved[0]["resolved_by_id"], id.as_str(), "{:?}", resolved[0]);
+}
+
+/// A credential that names no principal writes neither key. Absent is "not
+/// recorded", which the verifier must never read as a different principal -
+/// and it is not the `null` a `hub` ledger writes for another organization.
+#[tokio::test]
+async fn a_caller_with_no_principal_omits_the_pair_instead_of_nulling_it() {
+    let h = H::new();
+    let a = h.pending(&agent(DEFAULT_ORG), "alpha");
+    let requested = h.payloads("agent.approval.requested");
+    assert!(requested[0].get("requested_by_kind").is_none(), "{:?}", requested[0]);
+    assert!(requested[0].get("requested_by_id").is_none(), "{:?}", requested[0]);
+
+    // A human approval. People have no principal id until memberships exist
+    // (M1), so the resolved event records the label and the transport only.
+    h.call(&human(DEFAULT_ORG), "approval_resolve", json!({ "id": a, "decision": "approve" })).await.unwrap();
+    let resolved = h.payloads("agent.approval.resolved");
+    assert_eq!(resolved[0]["resolved_by"], "operator");
+    assert!(resolved[0].get("resolved_by_kind").is_none(), "{:?}", resolved[0]);
+    assert!(resolved[0].get("resolved_by_id").is_none(), "{:?}", resolved[0]);
+}
+
+/// Another organization's pair is `null` in the default organization's ledger,
+/// exactly as its label already is: the pair is not withheld by omission, which
+/// would read as "this caller has no principal".
+#[tokio::test]
+async fn another_organizations_pair_is_null_in_the_default_ledger() {
+    let h = H::new();
+    let id = seed_agent(&h, ORG_B, "builder-b");
+    let mut who = caller("builder-b", ActorKind::Agent, ORG_B);
+    who.principal_kind = Some(ua_core::PrincipalKind::Agent);
+    who.principal_id = Some(id);
+    h.pending(&who, "beta");
+
+    let requested = h.payloads("agent.approval.requested");
+    assert!(requested[0]["requested_by"].is_null(), "{:?}", requested[0]);
+    assert!(requested[0]["requested_by_kind"].is_null(), "{:?}", requested[0]);
+    assert!(requested[0]["requested_by_id"].is_null(), "{:?}", requested[0]);
+}

@@ -738,7 +738,11 @@ fn checked_in_fixtures_match_expected_verdicts() {
     assert_eq!(v.integrity.status, ClaimStatus::Verified);
     assert_eq!(v.authorship.status, ClaimStatus::Verified);
     assert_eq!(v.completeness.status, ClaimStatus::Verified);
-    assert_eq!(v.separation_of_duties.status, ClaimStatus::Verified);
+    // The fixture predates the verified pair: its approval events carry none,
+    // so check 7 can compare only the labels and reports hub-asserted, naming
+    // the sides that are not recorded. A bundle whose events carry both pairs
+    // is `verified` - `check_seven_decides_by_the_verified_pair` is that case.
+    assert_eq!(v.separation_of_duties.status, ClaimStatus::HubAsserted);
     assert!(v.withheld.as_ref().unwrap().total >= 5);
     assert!(v.producer.is_some());
 
@@ -2534,7 +2538,9 @@ fn receipts_bind_every_field_to_the_hash_verified_approval_event() {
     let base = verify_bundle_dir(&fixtures_root().join("good_hub"), &trust).unwrap();
     assert!(base.ok);
     assert_eq!(base.approvals.status, ClaimStatus::Verified);
-    assert_eq!(base.separation_of_duties.status, ClaimStatus::Verified);
+    // Same fixture, same reason as above: no recorded pair, so check 7 reports
+    // the comparison as not made rather than verified.
+    assert_eq!(base.separation_of_duties.status, ClaimStatus::HubAsserted);
 
     type Mutation = (&'static str, Box<dyn Fn(&mut ApprovalReceipt)>);
     let cases: Vec<(Mutation, &str)> = vec![
@@ -2786,7 +2792,10 @@ fn self_approval_is_refused_whatever_the_policy_says() {
     export_signed(&db, &cp, &out.path().join("c"), &sk);
     let v = verify_bundle_dir(&out.path().join("c"), &trust).unwrap();
     assert!(v.ok, "{v:?}");
-    assert_eq!(v.separation_of_duties.status, ClaimStatus::Verified, "{v:?}");
+    // The seeded resolution records labels only, so the pair comparison cannot
+    // be made and the claim is hub-asserted; the self-approval refusal below is
+    // driven by the labels and is unaffected.
+    assert_eq!(v.separation_of_duties.status, ClaimStatus::HubAsserted, "{v:?}");
 
     // Honest approval, policy not bound to an agent.config.revision event ->
     // SoD hub-asserted, never verified. Only a pre-ledger revision has no
@@ -2868,6 +2877,214 @@ fn self_approval_is_refused_whatever_the_policy_says() {
     write_json(&pp, &revs);
     remanifest_and_resign(tmp.path(), &sk, false);
     assert_refused(&verify_bundle_dir(tmp.path(), &fixture_trust()).unwrap(), "policy_sod_unverifiable");
+}
+
+/// The verified `(kind, id)` pair written on an approval event. `Absent`
+/// leaves the keys out (a caller whose credential names no principal), `Null`
+/// writes both keys as JSON `null` (another organization's pair in a `hub`
+/// ledger), and `Of` writes a pair. A bundle's own rows always carry one.
+#[derive(Clone, Copy)]
+enum PairSeed {
+    Absent,
+    Null,
+    Of(&'static str, &'static str),
+}
+
+impl PairSeed {
+    fn write(self, payload: &mut Value, side: &str) {
+        let obj = payload.as_object_mut().unwrap();
+        let (kind, id) = match self {
+            Self::Absent => return,
+            Self::Null => (Value::Null, Value::Null),
+            Self::Of(kind, id) => (Value::String(kind.into()), Value::String(id.into())),
+        };
+        obj.insert(format!("{side}_kind"), kind);
+        obj.insert(format!("{side}_id"), id);
+    }
+}
+
+/// A hub bundle with one approve whose `agent.approval.requested` and
+/// `.resolved` events carry the given verified pairs, mirrored by an
+/// `approvals` row so check 8a (every resolution has a receipt) passes.
+/// `bound_policy` writes the policy's `agent.config.revision` event; without
+/// it the revision is unbound, which a bundle complete from genesis accepts
+/// only behind an unhashed legacy prefix (the shape
+/// `self_approval_is_refused_whatever_the_policy_says` uses).
+#[allow(clippy::too_many_arguments)]
+fn seed_pair_hub(
+    db: &Db,
+    sk: &SigningKey,
+    pk: &str,
+    requester: &'static str,
+    resolver: &'static str,
+    requested_pair: PairSeed,
+    resolved_pair: PairSeed,
+    bound_policy: bool,
+) -> String {
+    let payload_obj = json!({ "deliverable_id": 1, "revision": 1, "destination": "release/report.md" });
+    let canon = ua_core::canonical::to_string(&payload_obj);
+    let digest = sha256_hex(canon.as_bytes());
+    let doc =
+        json!({ "version": 1, "rules": [{ "tool": "deliverable_release", "action": "require_approval" }] });
+    let doc_canon = ua_core::canonical::to_string(&doc);
+    let doc_sha = sha256_hex(doc_canon.as_bytes());
+    db.write(|tx| {
+        if !bound_policy {
+            tx.execute(
+                "INSERT INTO event_log (ulid, channel, payload, originator, created_at, org_id, hash_v) \
+                 VALUES ('01LEGPAIR0000000000000001', 'legacy.init', '{}', 'sys', \
+                 '2026-10-01T00:00:00Z', 'default', 1)",
+                [],
+            )?;
+        }
+        key_add(tx, FIXTURE_KEY_ID, pk, "2026-11-20T00:00:00Z", None)?;
+        tx.execute(
+            "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+             VALUES ('policy', 1, 'commit', 'operator', ?1, ?2, ?2, '2026-11-20T00:01:00Z')",
+            params![doc_canon, doc_sha],
+        )?;
+        if bound_policy {
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.config.revision",
+                    json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit",
+                            "actor": "operator", "document_sha256": doc_sha, "raw_sha256": doc_sha,
+                            "approval_id": null, "diff": "" }),
+                )
+                .by("operator"),
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, resolved_transport, created_at, updated_at, resolved_at) \
+             VALUES (10, 'default', 'deliverable_release', ?1, ?2, 'approved', ?3, 'ui', \
+             '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+            params![canon, requester, resolver],
+        )?;
+        let mut requested = json!({ "approval_id": 10, "tool": "deliverable_release",
+                                    "requested_by": requester, "payload_sha256": digest });
+        requested_pair.write(&mut requested, "requested_by");
+        ledger::append(tx, EventInput::new("default", "agent.approval.requested", requested).by(requester))?;
+        let mut resolved = json!({ "approval_id": 10, "tool": "deliverable_release", "decision": "approve",
+                                   "resolved_by": resolver, "transport": "ui",
+                                   "payload_sha256": digest, "expires_at": "2026-11-21T00:05:00Z" });
+        resolved_pair.write(&mut resolved, "resolved_by");
+        ledger::append(tx, EventInput::new("default", "agent.approval.resolved", resolved).by(resolver))?;
+        write_hub_cp_at_head(tx, "cp-pair", sk, FIXTURE_KEY_ID)
+    })
+    .unwrap()
+}
+
+/// Check 7 decides separation of duties on the verified `(kind, id)` pairs,
+/// never on the display labels: equal pairs refuse whatever the labels say;
+/// different pairs verify only when both labels and the policy in force are
+/// bound; a pair or the policy missing is hub-asserted, named in the basis;
+/// no approve at all is not applicable.
+#[test]
+fn check_seven_decides_by_the_verified_pair() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let out = tempdir().unwrap();
+    let export_and_verify = |name: &str, db: &Db, cp: &str| {
+        let dir = out.path().join(name);
+        export_signed(db, cp, &dir, &sk);
+        verify_bundle_dir(&dir, &trust).unwrap()
+    };
+
+    // Row 1: both pairs recorded and EQUAL -> refused, whatever the labels
+    // say (here the labels differ, so only the pair can decide).
+    {
+        let (_d, db) = open_test_db();
+        let cp = seed_pair_hub(
+            &db,
+            &sk,
+            &pk,
+            "builder-1",
+            "operator",
+            PairSeed::Of("user", "principal-7"),
+            PairSeed::Of("user", "principal-7"),
+            true,
+        );
+        let v = export_and_verify("equal-pair", &db, &cp);
+        assert_refused(&v, "receipt_sod_violation");
+        assert_eq!(v.separation_of_duties.status, ClaimStatus::Refused, "{v:?}");
+        assert!(v.separation_of_duties.basis.contains("resolved by its requester"), "{v:?}");
+    }
+
+    // Row 2: both pairs recorded and DIFFERENT, both labels bound and the
+    // policy in force bound -> verified.
+    {
+        let (_d, db) = open_test_db();
+        let cp = seed_pair_hub(
+            &db,
+            &sk,
+            &pk,
+            "builder-1",
+            "operator",
+            PairSeed::Of("user", "principal-7"),
+            PairSeed::Of("user", "principal-9"),
+            true,
+        );
+        let v = export_and_verify("differing-pair", &db, &cp);
+        assert!(v.ok, "{v:?}");
+        assert_eq!(v.separation_of_duties.status, ClaimStatus::Verified, "{v:?}");
+        assert!(v.separation_of_duties.basis.contains("pairs differ"), "{v:?}");
+    }
+
+    // Row 3: both pairs recorded and DIFFERENT, but the policy in force is not
+    // bound -> hub-asserted, and the basis names the unbound policy.
+    {
+        let (_d, db) = open_test_db();
+        let cp = seed_pair_hub(
+            &db,
+            &sk,
+            &pk,
+            "builder-1",
+            "operator",
+            PairSeed::Of("user", "principal-7"),
+            PairSeed::Of("user", "principal-9"),
+            false,
+        );
+        let v = export_and_verify("unbound-policy", &db, &cp);
+        assert!(v.ok, "{v:?}");
+        assert_eq!(v.separation_of_duties.status, ClaimStatus::HubAsserted, "{v:?}");
+        assert!(v.separation_of_duties.basis.contains("policy in force not bound"), "{v:?}");
+        assert!(v.separation_of_duties.basis.contains("agent.config.revision"), "{v:?}");
+    }
+
+    // Row 4: one side not recorded (an absent key, then JSON null) -> the
+    // labels are the only comparison; hub-asserted at best, and the basis
+    // names the side that is not recorded.
+    let resolver_pair = PairSeed::Of("user", "principal-9");
+    let requester_pair = PairSeed::Of("user", "principal-7");
+    for (name, requested_pair, resolved_pair, side) in [
+        ("resolver-absent", requester_pair, PairSeed::Absent, "resolver"),
+        ("resolver-null", requester_pair, PairSeed::Null, "resolver"),
+        ("requester-absent", PairSeed::Absent, resolver_pair, "requester"),
+        ("requester-null", PairSeed::Null, resolver_pair, "requester"),
+    ] {
+        let (_d, db) = open_test_db();
+        let cp = seed_pair_hub(&db, &sk, &pk, "builder-1", "operator", requested_pair, resolved_pair, true);
+        let v = export_and_verify(&format!("missing-{name}"), &db, &cp);
+        assert!(v.ok, "{name}: {v:?}");
+        assert_eq!(v.separation_of_duties.status, ClaimStatus::HubAsserted, "{name}: {v:?}");
+        let phrase = format!("without a recorded {side} pair");
+        assert!(v.separation_of_duties.basis.contains(&phrase), "{name}: {v:?}");
+    }
+
+    // Row 5: no approve resolution in this bundle -> not applicable. The only
+    // row is one that exports in clear, so no stub turns the claim Partial.
+    {
+        let (_d, db, cp) =
+            seed_hub_rows(&[("agent.token.issued", json!({ "agent": "builder-1", "token_id": 7 }))]);
+        let v = export_and_verify("no-approve", &db, &cp);
+        assert!(v.ok, "{v:?}");
+        assert_eq!(v.redacted_events.count, 0, "{v:?}");
+        assert_eq!(v.separation_of_duties.status, ClaimStatus::NotApplicable, "{v:?}");
+        assert!(v.separation_of_duties.basis.contains("no approve resolution"), "{v:?}");
+    }
 }
 
 /// Insert a raw `event_log` row (hash_v 2) chained to the current head.

@@ -3395,6 +3395,10 @@ fn verify_receipts_and_cross_links(
     // latest resolution: the hub refuses self-approval whatever the policy.
     let mut approves = 0usize;
     let mut approves_bound = 0usize;
+    let mut approves_by_pair = 0usize;
+    let mut pair_missing_resolver = 0usize;
+    let mut pair_missing_requester = 0usize;
+    let mut label_agreed_pair_differed = 0usize;
     let mut sod_policy_governed = 0usize;
     let mut asserted_notes: BTreeSet<&'static str> = BTreeSet::new();
     for (raw_aid, idxs) in &history.resolved {
@@ -3404,6 +3408,8 @@ fn verify_receipts_and_cross_links(
             .get(raw_aid)
             .and_then(|i| history.payloads[i].get("requested_by"))
             .and_then(Value::as_str);
+        let requested_pair =
+            history.requested.get(raw_aid).and_then(|i| pair_of(&history.payloads[i], "requested_by"));
         for idx in idxs {
             let p = &history.payloads[idx];
             if p.get("decision").and_then(Value::as_str).map(normalize_decision).as_deref()
@@ -3415,9 +3421,27 @@ fn verify_receipts_and_cross_links(
             let resolver = p.get("resolved_by").and_then(Value::as_str);
             let requester = requested_label
                 .or_else(|| receipt.map(|r| r.requester.label.as_str()).filter(|l| *l != LABEL_PLACEHOLDER));
-            let same = match (resolver, requester) {
-                (Some(a), Some(b)) => labels_equal(a, b),
-                _ => receipt.is_some_and(|r| r.resolver_is_requester && idxs.last() == Some(idx)),
+            // The verified pairs, when this bundle carries them: the resolved
+            // event's own pair and the requester's from the requested event. A
+            // pair is compared whole and never as an id alone (the kinds are
+            // separate namespaces), and a side that is absent or `null` means
+            // not recorded, not "a different principal".
+            let resolver_pair = pair_of(p, "resolved_by");
+            let by_pair = match (resolver_pair, requested_pair) {
+                (Some(a), Some(b)) => Some(a == b),
+                _ => None,
+            };
+            let same = match by_pair {
+                // A recorded pair decides, whatever the labels say: a label is
+                // a display name, and two principals can hold the same one.
+                Some(same) => same,
+                // One side is not recorded (a pre-upgrade event, a `hub` bundle,
+                // or a person before memberships exist): the labels are the only
+                // comparison left, and they can refuse but never verify.
+                None => match (resolver, requester) {
+                    (Some(a), Some(b)) => labels_equal(a, b),
+                    _ => receipt.is_some_and(|r| r.resolver_is_requester && idxs.last() == Some(idx)),
+                },
             };
             if same {
                 let aid = receipt.map_or(*raw_aid, |r| r.approval_id);
@@ -3464,6 +3488,24 @@ fn verify_receipts_and_cross_links(
             if resolver.is_some() && requested_label.is_some() && policy_bound {
                 approves_bound += 1;
             }
+            match by_pair {
+                Some(_) => approves_by_pair += 1,
+                None => {
+                    if resolver_pair.is_none() {
+                        pair_missing_resolver += 1;
+                    }
+                    if requested_pair.is_none() {
+                        pair_missing_requester += 1;
+                    }
+                }
+            }
+            if by_pair == Some(false) && resolver.zip(requester).is_some_and(|(a, b)| labels_equal(a, b)) {
+                // The pairs name two principals and the labels name one. The
+                // pair decides, but the disagreement is reported rather than
+                // silently overruled: it is the case a shared display name
+                // makes possible.
+                label_agreed_pair_differed += 1;
+            }
         }
     }
 
@@ -3485,8 +3527,9 @@ fn verify_receipts_and_cross_links(
     } else {
         let base = format!(
             "{} receipt(s) bound to hash-verified agent.approval.resolved events (tool, decision, transport, \
-             expiry, action digest, decision time{}); hub-asserted: resolver kind, requester kind, request_digest, \
-             run_id/attempt",
+             expiry, action digest, decision time{}); hub-asserted: request_digest, run_id/attempt; the requester \
+             and resolver kinds are read from the events' verified pairs where this bundle carries them (see \
+             separation of duties)",
             receipts.len(),
             if resolver_asserted == 0 { ", resolver label" } else { "" }
         );
@@ -3508,26 +3551,62 @@ fn verify_receipts_and_cross_links(
         ClaimReport::new(ClaimStatus::NotApplicable, "no approvals of this organization are in an org bundle")
     } else if approves == 0 {
         ClaimReport::new(ClaimStatus::NotApplicable, "no approve resolution in clear in this bundle")
-    } else if approves_bound == approves {
+    } else if approves_bound == approves && approves_by_pair == approves {
         ClaimReport::new(
             ClaimStatus::Verified,
             format!(
-                "{approves} approve resolution(s): resolver differs from requester (the hub invariant), both labels \
-                 bound to hash-verified approval events and the policy in force bound to its agent.config.revision \
-                 event; {sod_policy_governed} also named by a policy separation-of-duties rule"
+                "{approves} approve resolution(s): the verified (kind, id) pairs differ (the hub invariant), both \
+                 pairs recorded in hash-verified approval events, both labels bound and the policy in force bound \
+                 to its agent.config.revision event; {sod_policy_governed} also named by a policy \
+                 separation-of-duties rule"
             ),
         )
     } else {
+        // Not verified: name every comparison this bundle could not make, so a
+        // reader can tell "no violation" from "could not look".
+        let mut missing: Vec<String> = Vec::new();
+        if approves_by_pair > 0 {
+            missing.push(format!("{approves_by_pair} of them compared by pair"));
+        }
+        if pair_missing_resolver > 0 {
+            missing.push(format!("{pair_missing_resolver} without a recorded resolver pair"));
+        }
+        if pair_missing_requester > 0 {
+            missing.push(format!("{pair_missing_requester} without a recorded requester pair"));
+        }
+        if approves_bound < approves {
+            missing.push(format!("{} with a label or the policy unbound", approves - approves_bound));
+        }
+        if label_agreed_pair_differed > 0 {
+            missing.push(format!(
+                "{label_agreed_pair_differed} where the labels agree but the pairs name different principals; \
+                 the pair decides and no violation is reported"
+            ));
+        }
+        missing.extend(asserted_notes.into_iter().map(str::to_string));
         ClaimReport::new(
             ClaimStatus::HubAsserted,
             format!(
-                "{approves} approve resolution(s) show resolver != requester, {} of them hub-asserted: {}",
-                approves - approves_bound,
-                asserted_notes.into_iter().collect::<Vec<_>>().join("; ")
+                "{approves} approve resolution(s) show resolver != requester, not verified: {}",
+                missing.join("; ")
             ),
         )
     };
     Ok(())
+}
+
+/// The verified `(kind, id)` pair on an approval event payload, or `None` when
+/// it was not recorded.
+///
+/// Both halves are required: an id alone is not a pair, because the kinds are
+/// separate namespaces and an agent id can never be a node id. An absent key (a
+/// caller whose credential names no principal, or an event written before this
+/// existed) and a `null` key (another organization's pair in a `hub` ledger)
+/// both mean not recorded, and neither means "a different principal".
+fn pair_of<'a>(payload: &'a Value, side: &str) -> Option<(&'a str, &'a str)> {
+    let kind = payload.get(format!("{side}_kind"))?.as_str()?;
+    let id = payload.get(format!("{side}_id"))?.as_str()?;
+    Some((kind, id))
 }
 
 fn refuse_trace(
