@@ -884,12 +884,18 @@ fn push_memory_note_eligibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, 
     // the node row, because the empty alias leaves `graph_nodes` unqualified.
     // Name the outer table explicitly in that case.
     let outer = if alias.is_empty() { "graph_nodes" } else { alias };
-    // The quoted JSON token, so this is a substring test on the tags array and
-    // not a parse per candidate row: `json_each` cost ~2us/row and blew the
-    // exact-PPR floor (graph bench 5b). A tag is stored quoted, and a longer tag
-    // such as `meta:deleted-by-human` does not contain this string.
+    // The quoted JSON token is a cheap pre-filter, not the decision: `json_each`
+    // on every candidate row cost ~2us/row and blew the exact-PPR floor (graph
+    // bench 5b). But text can contain the quoted token without the array
+    // holding that tag — a crafted tag such as `foo"meta:deleted` closes the
+    // quote — so the token only decides when a decoded element equals the tag.
+    // `CASE` keeps `json_each` off every row the pre-filter rejects, and the
+    // token test comes before `json_valid` so the common path does no JSON
+    // parse at all (`json_valid` would parse every row otherwise).
     bind.push(SqlValue::Text(format!("\"{MEMORY_DELETED_TAG}\"")));
-    let deleted_idx = bind.len();
+    let token_idx = bind.len();
+    bind.push(SqlValue::Text(MEMORY_DELETED_TAG.to_string()));
+    let tag_idx = bind.len();
     bind.push(SqlValue::Text(now()));
     let now_idx = bind.len();
     sql.push_str(&format!(
@@ -897,7 +903,9 @@ fn push_memory_note_eligibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, 
          SELECT 1 FROM memory m \
          WHERE m.org_id = {outer}.org_id AND m.id = {outer}.external_id \
          AND m.superseded_by IS NULL \
-         AND instr(m.tags, ?{deleted_idx}) = 0 \
+         AND (CASE WHEN instr(m.tags, ?{token_idx}) > 0 AND json_valid(m.tags) \
+              THEN (SELECT COUNT(*) FROM json_each(m.tags) WHERE json_each.value = ?{tag_idx}) \
+              ELSE 0 END) = 0 \
          AND (m.expires_at IS NULL OR m.expires_at > ?{now_idx})))"
     ));
 }
