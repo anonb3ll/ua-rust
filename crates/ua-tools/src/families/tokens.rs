@@ -148,8 +148,24 @@ CREATE TABLE IF NOT EXISTS ui_keys (
 ",
 };
 
+/// `oauth_codes(family_id)`, an additive part beside `oauth.v1` (gate 1
+/// follow-up, hub #2864): the grant's code lookups scan this table by
+/// `family_id` — `identity.v1.tools.credentials`' `oauth_codes_family_id_rehome`
+/// check runs that scan once per grant insert, and the code is never purged,
+/// so the table only grows. `oauth_codes` carries no organization of its own
+/// (its grant does, `docs/identity-migration.md` I5a), so no organization
+/// part adds an organization column to it and no no-move guard covers it: it
+/// is not a tenant table by the `_org_immutable` rule, and this part therefore
+/// does not interact with the guard sweep registered last.
+///
+/// It is a released part now: never edit it. A change is a new part.
+pub const CODES_FAMILY_INDEX: SchemaPart = SchemaPart {
+    name: "oauth.v2.codes_family_index",
+    sql: "CREATE INDEX IF NOT EXISTS oauth_codes_family_id ON oauth_codes(family_id);",
+};
+
 pub fn schema_parts() -> Vec<SchemaPart> {
-    vec![OAUTH_SCHEMA, UI_AUTH_SCHEMA]
+    vec![OAUTH_SCHEMA, CODES_FAMILY_INDEX, UI_AUTH_SCHEMA]
 }
 
 /// SHA-256 hex digest: how every credential in this family is stored.
