@@ -68,6 +68,16 @@ fn sse_ids(text: &str) -> Vec<i64> {
     text.lines().filter_map(|l| l.strip_prefix("id: ")).filter_map(|s| s.trim().parse().ok()).collect()
 }
 
+/// [`sse_ids`] without the frame of the ledger's stamping-boundary marker,
+/// which the first append of a ledger writes and every default-organization
+/// reader may see (named by its channel on both streams).
+fn sse_ids_but_marker(text: &str) -> Vec<i64> {
+    text.split("\n\n")
+        .filter(|frame| !frame.contains(ledger::ACTOR_MARKER_CHANNEL))
+        .flat_map(sse_ids)
+        .collect()
+}
+
 #[tokio::test]
 async fn streams_share_mailbox_visibility_for_replayed_and_live_messages() {
     for path in ["/api/events/stream", "/ui/activity/stream"] {
@@ -108,7 +118,7 @@ async fn streams_share_mailbox_visibility_for_replayed_and_live_messages() {
         send("builder-2").await;
         let live = send("agent-a").await;
         let text = read_sse(resp, |t| t.contains(&format!("id: {live}\n"))).await;
-        assert_eq!(sse_ids(&text), vec![replayed, live], "{path}: {text}");
+        assert_eq!(sse_ids_but_marker(&text), vec![replayed, live], "{path}: {text}");
     }
 }
 
