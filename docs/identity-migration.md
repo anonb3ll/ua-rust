@@ -1585,7 +1585,7 @@ the schema is unchanged and dual-write continues.
 
     Moving each label to a key of its own (so the ledger can stamp the id)
     is a payload change for that channel's readers, filed as its own
-    writer-migration task.
+    writer-migration task (`#2887`).
   - **Legacy versus stamped.** The first event a stamping build appends is
     followed, in the same transaction, by one boundary event on the default
     ledger: channel `identity.actor.stamped_from`, originator `system`,
@@ -1595,7 +1595,12 @@ the schema is unchanged and dual-write continues.
     keeps a copy (`actor_from_seq`, a row, not a schema change) for
     operators; nothing reads it for attribution, so moving or deleting it
     changes nothing. `WriteTx` caches the boundary, so a transaction looks
-    it up at most once. The reader
+    it up at most once. The boundary is hub-scoped: an organization's
+    evidence bundle carries no marker, so its reader treats every event as
+    legacy and its attribution is label-derived (through `principal_names`),
+    the weaker answer a rename can get wrong. Copying the marker into
+    organization checkpoints is deferred until an organization bundle's
+    attribution is read as evidence. The reader
     (`ua_store::attribution::attribute`) chooses by `seq`, never by what a
     payload claims. A stamped event is attributed to its `actor` id, whatever
     its label is now; with no `actor` object it is **not recorded** and
