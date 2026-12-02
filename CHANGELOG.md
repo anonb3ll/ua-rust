@@ -40,6 +40,31 @@ from its commit history.
   refused, `oauth_device_manage` reads and revokes only the caller's
   organization's grants, and an organization evidence bundle counts OAuth
   codes and tokens through their grant.
+- Agent and node lifecycle act on the principal id (slice I7b of
+  `docs/identity-migration.md`; no schema). Pause, resume, terminate, retire,
+  unretire and forget resolve the agent's id once from its label and then
+  read and write by it: the lifecycle row, the tokens, OAuth sign-ins and
+  session credentials they revoke, the claims, node items and runs they
+  stop, and, for forget, the owned-nodes check, the agent row, the
+  lifecycle row and the profile bindings. A renamed agent's rows recorded
+  under its old label are found, a row bound to another agent's id is never
+  touched under the same label, and the label reaches only rows whose id is
+  `NULL`. Forget deletes the agent row by id, closing its name interval, so
+  the label registered again gets a new id that nothing of the old one
+  names. OAuth sign-ins are revoked in the agent's own organization by
+  `oauth_grants.org_id` and subject id, in every organization (before, only
+  the default organization's were). A lifecycle row a rename left under an
+  old label is moved to the agent's current one before a lifecycle write
+  (`agent_lifecycle_conflict` when that name is taken). Node retire,
+  un-retire and forget act on `node_id`, including the open-work refusal and
+  the acceptance and harness configuration rows recorded under an earlier
+  name; a row another node's id holds is never voided or closed, even under
+  a name the node once had. A lifecycle row written for a label before it was
+  registered, and left unbound by the birth propagation, is bound to the
+  agent's id by its next lifecycle write.
+  Delegations, approvals and node ownership (slice I7c) and role
+  grants and seats (slice I7d) are still read by label and carry over to a
+  label's next holder.
 
 - The identity backfill and principal-birth propagation (slice I6 of
   `docs/identity-migration.md`). The standalone schema part

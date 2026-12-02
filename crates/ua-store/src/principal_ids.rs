@@ -1,6 +1,8 @@
 //! Reads and writes keyed by principal id (`docs/identity-migration.md`,
-//! slice I7a): the credential reads, the grant revocation's codes, and the
-//! one writer-passed id a domain crate records after its row.
+//! slices I7a and I7b): the credential reads, the grant revocation's codes,
+//! the one writer-passed id a domain crate records after its row, and the two
+//! by-id reaches the lifecycle actions need (a lifecycle row brought to its
+//! agent's current name, a node's side rows recorded under an earlier name).
 //!
 //! A credential row carries the id of the principal it is bound to
 //! (`agent_tokens.agent_id`, `session_credentials.agent_id` / `.node_id`,
@@ -53,6 +55,60 @@ pub fn agent_retired_by_id(c: &Connection, agent_id: &str) -> UaResult<bool> {
     )
     .optional()?
     .unwrap_or(false))
+}
+
+/// Bring agent `agent_id`'s lifecycle row in organization `org` to the label
+/// the agent holds now, when a rename left it under an earlier one (slice
+/// I7b). A lifecycle row is found by its id (`agent_lifecycle.agent_id`)
+/// after a rename, but the claim gate and the HTTP adapter still read it by
+/// label (`governance::stopped`, `is_retired`, slice I7c), and its label is
+/// the table's key: left behind, it would read as the state of whoever
+/// registers the old name next, and keep that name's key. The lifecycle
+/// actions call this before they write, so the row they write is keyed by
+/// the current name. The id does not change (the follow trigger resolves the
+/// new label to the same agent).
+///
+/// Refused as `agent_lifecycle_conflict` when another lifecycle row already
+/// holds the current name (a row of a label that had no id, or a row another
+/// rename stranded there): which of the two is the agent's state is not
+/// for this write to decide. Returns how many rows moved (0 or 1).
+pub fn lifecycle_follow_rename(c: &Connection, org: &str, agent_id: &str) -> UaResult<usize> {
+    let moved = c.execute(
+        "UPDATE agent_lifecycle SET agent = (SELECT a.label FROM agents a WHERE a.agent_id = ?2) \
+         WHERE org_id = ?1 AND agent_id = ?2 \
+         AND EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = ?2 AND a.org_id = ?1 \
+                     AND a.label <> agent_lifecycle.agent COLLATE BINARY)",
+        params![org, agent_id],
+    );
+    match moved {
+        Ok(n) => Ok(n),
+        Err(rusqlite::Error::SqliteFailure(e, _))
+            if matches!(
+                e.extended_code,
+                rusqlite::ffi::SQLITE_CONSTRAINT_PRIMARYKEY | rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+            ) =>
+        {
+            Err(ua_core::UaError::conflict_code(
+                "agent_lifecycle_conflict",
+                "the agent was renamed and another lifecycle row already holds its current name; \
+                 resolve the two rows before changing its lifecycle. Nothing was changed",
+            ))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The names of the acceptance runs bound to node `node_id` in organization
+/// `org`, under whatever name the node had when each run started (slice
+/// I7b). A run bound to another node's id is never one of them, even under a
+/// name this node once had; a run with no id is the caller's to find under
+/// the node's current name. `node_acceptance` is keyed by the name, so the
+/// caller acts on each run by the name returned.
+pub fn node_acceptance_runs(c: &Connection, org: &str, node_id: &str) -> UaResult<Vec<String>> {
+    let mut stmt =
+        c.prepare("SELECT node FROM node_acceptance WHERE org_id = ?1 AND node_id = ?2 ORDER BY node")?;
+    let names = stmt.query_map(params![org, node_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(names)
 }
 
 /// Remove every authorization code of grant `family_id`, used or not.
@@ -113,6 +169,52 @@ mod tests {
         assert!(agent_retired_by_id(&c, "id-1").unwrap(), "the row kept an old label");
         assert!(!agent_retired_by_id(&c, "id-2").unwrap(), "paused is not retired");
         assert!(!agent_retired_by_id(&c, "id-9").unwrap());
+    }
+
+    #[test]
+    fn a_lifecycle_row_follows_its_agents_rename_and_refuses_a_taken_name() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE agents (label TEXT PRIMARY KEY, org_id TEXT NOT NULL, agent_id TEXT UNIQUE);
+             CREATE TABLE agent_lifecycle (agent TEXT PRIMARY KEY COLLATE NOCASE, org_id TEXT NOT NULL,
+                                           state TEXT NOT NULL, agent_id TEXT);
+             INSERT INTO agents VALUES ('renamed-1', 'default', 'id-1'), ('builder-2', 'default', 'id-2'),
+                                       ('builder-3', 'org-b', 'id-3');
+             INSERT INTO agent_lifecycle VALUES ('builder-1', 'default', 'retired', 'id-1'),
+                                                ('builder-2', 'default', 'paused', 'id-2'),
+                                                ('builder-3', 'org-b', 'paused', 'id-3');",
+        )
+        .unwrap();
+        let label = |id: &str| -> String {
+            c.query_row("SELECT agent FROM agent_lifecycle WHERE agent_id = ?1", [id], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(lifecycle_follow_rename(&c, "default", "id-1").unwrap(), 1);
+        assert_eq!(label("id-1"), "renamed-1");
+        assert_eq!(lifecycle_follow_rename(&c, "default", "id-1").unwrap(), 0, "already current");
+        assert_eq!(lifecycle_follow_rename(&c, "default", "id-2").unwrap(), 0, "never renamed");
+        assert_eq!(lifecycle_follow_rename(&c, "default", "id-3").unwrap(), 0, "another organization's");
+        // A rename onto a name another lifecycle row holds is refused, and
+        // nothing moves.
+        c.execute("UPDATE agents SET label = 'renamed-1-b' WHERE agent_id = 'id-1'", []).unwrap();
+        c.execute("UPDATE agents SET label = 'RENAMED-1' WHERE agent_id = 'id-2'", []).unwrap();
+        let e = lifecycle_follow_rename(&c, "default", "id-2").unwrap_err();
+        assert_eq!(e.reason_code(), Some("agent_lifecycle_conflict"), "{e:?}");
+        assert_eq!(label("id-2"), "builder-2");
+    }
+
+    #[test]
+    fn a_nodes_acceptance_runs_are_found_by_its_id_and_never_another_nodes() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE node_acceptance (node TEXT PRIMARY KEY, org_id TEXT NOT NULL, node_id TEXT);
+             INSERT INTO node_acceptance VALUES ('node-1', 'default', 'n-1'), ('node-0', 'default', 'n-2'),
+                                                ('node-2', 'default', 'n-1'), ('node-3', 'default', NULL),
+                                                ('node-9', 'org-b', 'n-1');",
+        )
+        .unwrap();
+        assert_eq!(node_acceptance_runs(&c, "default", "n-1").unwrap(), ["node-1", "node-2"]);
+        assert_eq!(node_acceptance_runs(&c, "org-b", "n-1").unwrap(), ["node-9"]);
+        assert!(node_acceptance_runs(&c, "default", "n-7").unwrap().is_empty());
     }
 
     #[test]

@@ -655,6 +655,205 @@ async fn a_managed_token_follows_its_agent_id_through_a_rename() {
     assert_eq!(resolve(), None, "a token naming a forgotten agent's id is refused");
 }
 
+/// `agent_state` of `label`, read by the operator.
+async fn state_of(h: &H, label: &str) -> Value {
+    h.manage(&operator(), "agent_state", json!({ "agent": label })).await.unwrap()
+}
+
+/// Slice I7b, rename by SQL: retire, un-retire and forget act on the agent's
+/// id. The agent is paused and given a token, a profile binding, a session
+/// credential and an OAuth sign-in under its old label, then renamed directly
+/// in the database, and a new agent registers the old label (a new id). A
+/// read of the old label is the new agent's (active), not the renamed one's
+/// stale row; retiring the new label finds the renamed agent's row by id,
+/// moves it to the new label, and revokes the credentials bound to its id
+/// (recorded under the old label) and none of the new agent's; un-retire and
+/// forget find it the same way, and forget deletes the agent row, the
+/// lifecycle row and the binding by id, leaving the new agent whole.
+#[tokio::test]
+async fn retire_unretire_and_forget_act_on_the_agent_id_through_a_rename() {
+    use ua_tools::families::governance::is_retired;
+    let h = H::new();
+    let op = operator();
+    let (old, renamed) = ("heron-old-name", "heron-new-name");
+    let first = agent(old, DEFAULT_ORG);
+    h.ok(&first, "agent_heartbeat", json!({})).await;
+    let x = h.agent_id(old);
+    h.ok(&op, "agent_token_issue", json!({ "agent_label": old, "value": "x".repeat(40) })).await;
+    h.ok(&first, "profile_activate", json!({ "profile": "developer" })).await;
+    h.sql(&format!(
+        "INSERT INTO session_credentials (org_id, credential_id, token_sha256, agent_label, node, item_id,
+             attempt, tools_json, issued_by, issued_at, idle_expires_at, expires_at)
+         VALUES ('default', 'cred-x', 'cred-hash-x', '{old}', 'node-x', 'nd-x', 1, '[]', 'operator', 't0',
+                 '2999-01-01T00:00:00+00:00', '2999-01-01T00:00:00+00:00');
+         INSERT INTO oauth_grants (org_id, family_id, client_id, client_name, subject, approved_by, grant_type,
+             scope, resource, created_at)
+         VALUES ('default', 'grant-x', 'client-x', 'Client', '{old}', 'operator', 'authorization_code', 'mcp',
+                 'https://hub.example.com/mcp', 't0');"
+    ))
+    .unwrap();
+    h.manage(&op, "agent_pause", json!({ "agent": old, "reason": "maintenance" })).await.unwrap();
+    assert_eq!(
+        h.opt(&format!("SELECT agent_id FROM agent_lifecycle WHERE agent = '{old}'")),
+        Some(x.clone())
+    );
+
+    // Rename by SQL; a new agent takes the old label, with its own token.
+    h.sql(&format!("UPDATE agents SET label = '{renamed}' WHERE agent_id = '{x}'")).unwrap();
+    let second = Caller { session_key: Some("second-s".into()), ..agent(old, DEFAULT_ORG) };
+    h.ok(&second, "agent_heartbeat", json!({})).await;
+    let y = h.agent_id(old);
+    assert_ne!(x, y);
+    h.ok(&op, "agent_token_issue", json!({ "agent_label": old, "value": "y".repeat(40) })).await;
+    h.sql(&format!(
+        "INSERT INTO oauth_grants (org_id, family_id, client_id, client_name, subject, approved_by, grant_type,
+             scope, resource, created_at)
+         VALUES ('default', 'grant-y', 'client-y', 'Client', '{old}', 'operator', 'authorization_code', 'mcp',
+                 'https://hub.example.com/mcp', 't0');"
+    ))
+    .unwrap();
+    assert_eq!(h.opt("SELECT subject_id FROM oauth_grants WHERE family_id = 'grant-y'"), Some(y.clone()));
+
+    // The old label reads as the new agent's; the new label as the renamed one's.
+    assert_eq!(state_of(&h, old).await["state"], "active");
+    let s = state_of(&h, renamed).await;
+    assert_eq!((s["agent"].as_str(), s["state"].as_str()), (Some(renamed), Some("paused")), "{s}");
+
+    // Retire by the new label: the row bound to the id moves to it, and only
+    // the credentials bound to the id are revoked.
+    let out =
+        h.manage(&op, "agent_retire", json!({ "agent": renamed, "reason": "decommissioned" })).await.unwrap();
+    assert_eq!(out["state"], "retired", "{out}");
+    assert_eq!(out["revoked"]["agent_tokens"].as_array().map(Vec::len), Some(1), "{out}");
+    assert_eq!(out["revoked"]["oauth_sessions"], json!(["grant-x"]), "{out}");
+    assert_eq!(out["revoked"]["session_credentials"], json!(["cred-x"]), "{out}");
+    assert_eq!(
+        h.text(&format!("SELECT agent || ':' || state FROM agent_lifecycle WHERE agent_id = '{x}'")),
+        format!("{renamed}:retired")
+    );
+    assert_eq!(h.count("SELECT COUNT(*) FROM agent_lifecycle"), 1, "one row, moved, not a second one");
+    assert_eq!(
+        h.text(&format!("SELECT group_concat(status) FROM agent_tokens WHERE agent_id = '{x}'")),
+        "revoked"
+    );
+    assert_eq!(
+        h.text(&format!("SELECT group_concat(status) FROM agent_tokens WHERE agent_id = '{y}'")),
+        "active"
+    );
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM oauth_grants WHERE family_id = 'grant-y' AND revoked_at IS NULL"),
+        1
+    );
+    assert!(h.hub.db().read(move |c| is_retired(c, renamed)).unwrap());
+    assert!(!h.hub.db().read(move |c| is_retired(c, old)).unwrap(), "the old label is the new agent's");
+    assert_eq!(state_of(&h, old).await["state"], "active");
+
+    // Un-retire and retire again by the new label.
+    let out = h.manage(&op, "agent_unretire", json!({ "agent": renamed })).await.unwrap();
+    assert_eq!((out["state"].as_str(), out["changed"].as_bool()), (Some("active"), Some(true)), "{out}");
+    h.manage(&op, "agent_retire", json!({ "agent": renamed, "reason": "decommissioned" })).await.unwrap();
+
+    // Forget by the new label: the agent row, the lifecycle row and the
+    // binding recorded under the old label go by id; the new agent stays.
+    let out =
+        h.manage(&op, "agent_forget", json!({ "agent": renamed, "reason": "decommissioned" })).await.unwrap();
+    assert_eq!(out["forgotten"], true, "{out}");
+    for (table, column) in
+        [("agents", "agent_id"), ("agent_lifecycle", "agent_id"), ("session_profiles", "principal_id")]
+    {
+        assert_eq!(h.count(&format!("SELECT COUNT(*) FROM {table} WHERE {column} = '{x}'")), 0, "{table}");
+    }
+    assert_eq!(
+        h.count(&format!("SELECT COUNT(*) FROM principal_names WHERE id = '{x}' AND to_at IS NULL")),
+        0,
+        "the forget closed the renamed agent's interval"
+    );
+    assert_eq!(h.agent_id(old), y);
+    assert_eq!(
+        h.text(&format!("SELECT group_concat(status) FROM agent_tokens WHERE agent_id = '{y}'")),
+        "active"
+    );
+    assert_eq!(state_of(&h, old).await["state"], "active");
+}
+
+/// Slice I7b: a lifecycle row a rename stranded under a label is never
+/// another agent's. A new agent holding that label cannot change the stale
+/// row (refused as taken, nothing written); once the renamed agent's own
+/// lifecycle action moves its row to its new name, the label is free.
+#[tokio::test]
+async fn a_lifecycle_row_stranded_by_a_rename_is_never_another_agents() {
+    let h = H::new();
+    let op = operator();
+    let (old, renamed) = ("heron-old-name", "heron-new-name");
+    h.ok(&agent(old, DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+    let x = h.agent_id(old);
+    h.manage(&op, "agent_pause", json!({ "agent": old, "reason": "maintenance" })).await.unwrap();
+    h.sql(&format!("UPDATE agents SET label = '{renamed}' WHERE agent_id = '{x}'")).unwrap();
+    let second = Caller { session_key: Some("second-s".into()), ..agent(old, DEFAULT_ORG) };
+    h.ok(&second, "agent_heartbeat", json!({})).await;
+    let before = h.snapshot();
+    let e = h.manage(&op, "agent_pause", json!({ "agent": old, "reason": "maintenance" })).await.unwrap_err();
+    assert_eq!(reason(&e), "agent_label_taken", "{e:?}");
+    assert_eq!(h.snapshot(), before, "the stale row is not overwritten");
+    assert_eq!(h.text(&format!("SELECT agent_id FROM agent_lifecycle WHERE agent = '{old}'")), x);
+    // The renamed agent's resume moves its row to its new name.
+    h.manage(&op, "agent_resume", json!({ "agent": renamed })).await.unwrap();
+    assert_eq!(h.text(&format!("SELECT agent FROM agent_lifecycle WHERE agent_id = '{x}'")), renamed);
+    let out = h.manage(&op, "agent_pause", json!({ "agent": old, "reason": "maintenance" })).await.unwrap();
+    assert_eq!(out["state"], "paused", "{out}");
+    let y = h.agent_id(old);
+    assert_eq!(h.text(&format!("SELECT agent_id FROM agent_lifecycle WHERE agent = '{old}'")), y);
+}
+
+/// Slice I7b: a stop written for a label no agent holds has no id. When the
+/// label is then registered, I6's birth propagation binds the row, except
+/// where the label's earlier holder was forgotten before the stop was
+/// written (open question 15: the row might be the earlier holder's). Such
+/// a row is bound to the new agent's id by its next lifecycle write, so the
+/// stop then follows a rename; without one it stays unbound and reads under
+/// the old label only.
+#[tokio::test]
+async fn a_stop_written_before_registration_is_bound_by_the_next_lifecycle_write() {
+    let h = H::new();
+    let op = operator();
+    let bound =
+        |h: &H, label: &str| h.opt(&format!("SELECT agent_id FROM agent_lifecycle WHERE agent = '{label}'"));
+    // The label is registered, retired and forgotten, paused while no agent
+    // holds it, then registered again (a new id) with the row still unbound.
+    let reregistered_while_paused = async |label: &str| {
+        let who = agent(label, DEFAULT_ORG);
+        h.ok(&who, "agent_heartbeat", json!({})).await;
+        let first = h.agent_id(label);
+        h.manage(&op, "agent_retire", json!({ "agent": label, "reason": "decommissioned" })).await.unwrap();
+        h.manage(&op, "agent_forget", json!({ "agent": label, "reason": "decommissioned" })).await.unwrap();
+        h.manage(&op, "agent_pause", json!({ "agent": label, "reason": "maintenance" })).await.unwrap();
+        assert_eq!(bound(&h, label), None, "no agent held the label");
+        h.ok(&who, "agent_heartbeat", json!({})).await;
+        let id = h.agent_id(label);
+        assert_ne!(id, first);
+        assert_eq!(bound(&h, label), None, "registering binds nothing");
+        id
+    };
+
+    // Bound by the next lifecycle write (a retire), then renamed.
+    let (old, renamed) = ("egret-old-name", "egret-new-name");
+    let x = reregistered_while_paused(old).await;
+    let out =
+        h.manage(&op, "agent_retire", json!({ "agent": old, "reason": "decommissioned" })).await.unwrap();
+    assert_eq!(out["changed"], true, "{out}");
+    assert_eq!(bound(&h, old).as_deref(), Some(x.as_str()), "the write binds the row");
+    h.sql(&format!("UPDATE agents SET label = '{renamed}' WHERE agent_id = '{x}'")).unwrap();
+    assert_eq!(state_of(&h, renamed).await["state"], "retired");
+
+    // Renamed with no lifecycle write between: the row stays unbound.
+    let (old, renamed) = ("ibis-old-name", "ibis-new-name");
+    let y = reregistered_while_paused(old).await;
+    h.sql(&format!("UPDATE agents SET label = '{renamed}' WHERE agent_id = '{y}'")).unwrap();
+    assert_eq!(bound(&h, old), None);
+    assert_eq!(state_of(&h, old).await["state"], "paused", "the stop stays under the old label");
+    assert_eq!(state_of(&h, renamed).await["state"], "active", "and does not follow the rename");
+}
+
 // --- the label namespace and hub recovery --------------------------------------------------------
 
 #[tokio::test]

@@ -146,10 +146,12 @@ struct Row {
     accepted_at: Option<String>,
     attested_by: Option<String>,
     attestation_ref: Option<String>,
+    /// The node's id (`nodes.node_id`), `NULL` on a legacy row.
+    node_id: Option<String>,
 }
 
 const ROW_COLS: &str = "node, run_id, agent, state, complete_item_id, cancel_item_id, checks_json, reason, code_sha, \
-    started_by, started_at, evaluated_at, accepted_at, attested_by, attestation_ref, org_id";
+    started_by, started_at, evaluated_at, accepted_at, attested_by, attestation_ref, org_id, node_id";
 
 fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     let checks: String = r.get(6)?;
@@ -173,6 +175,7 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         attested_by: r.get(13)?,
         attestation_ref: r.get(14)?,
         org_id: r.get(15)?,
+        node_id: r.get(16)?,
     })
 }
 
@@ -548,41 +551,59 @@ pub(crate) fn evaluate_tx(tx: &mut WriteTx<'_>, cfg: &Config, org: &str, node: &
 /// marked `failed` with `voided: <why>` (its open items cancelled); with
 /// `forget` the row is deleted as well. Returns whether a run was ended.
 ///
-/// `org` is the node's organization.
+/// `org` is the node's organization. The runs are the node's by its id
+/// `node_id`, under whatever name each was started (a rename leaves one
+/// under the earlier name), and a run with no id only under `node`, its
+/// current name (slice I7b): a run another node's id holds is never ended,
+/// even under a name this node once had. The ledger names the node by
+/// `node`.
 pub(crate) fn void_tx(
     tx: &mut WriteTx<'_>,
     org: &str,
     node: &str,
+    node_id: Option<&str>,
     why: &str,
     forget: bool,
 ) -> UaResult<bool> {
-    let Some(row) = load_row(tx, org, node)? else { return Ok(false) };
-    let live = row.state != "failed";
-    if live {
-        let reason = format!("voided: {why}; start a fresh run");
-        let ts = now();
-        tx.execute(
-            "UPDATE node_acceptance SET state = 'failed', reason = ?2, accepted_at = NULL, updated_at = ?3 \
-             WHERE node = ?1 AND org_id = ?4",
-            params![node, reason, ts, org],
-        )?;
-        for id in [&row.complete_item_id, &row.cancel_item_id].into_iter().flatten() {
-            if load_item(tx, org, id)?.is_some_and(|i| matches!(i.status.as_str(), "queued" | "claimed")) {
-                cancel_item(tx, org, id, ACTOR, "device acceptance voided")?;
+    let mut runs = match node_id {
+        Some(id) => ua_store::principal_ids::node_acceptance_runs(tx, org, id)?,
+        None => Vec::new(),
+    };
+    if load_row(tx, org, node)?.is_some_and(|r| r.node_id.is_none()) {
+        runs.push(node.to_string());
+    }
+    let mut ended = false;
+    for run in runs {
+        let Some(row) = load_row(tx, org, &run)? else { continue };
+        let live = row.state != "failed";
+        if live {
+            let reason = format!("voided: {why}; start a fresh run");
+            let ts = now();
+            tx.execute(
+                "UPDATE node_acceptance SET state = 'failed', reason = ?2, accepted_at = NULL, updated_at = ?3 \
+                 WHERE node = ?1 AND org_id = ?4",
+                params![run, reason, ts, org],
+            )?;
+            for id in [&row.complete_item_id, &row.cancel_item_id].into_iter().flatten() {
+                if load_item(tx, org, id)?.is_some_and(|i| matches!(i.status.as_str(), "queued" | "claimed"))
+                {
+                    cancel_item(tx, org, id, ACTOR, "device acceptance voided")?;
+                }
             }
+            record(
+                tx,
+                org,
+                "acceptance_failed",
+                json!({ "node": node, "run_id": row.run_id, "reason": reason, "previous_state": row.state }),
+                ACTOR,
+            )?;
         }
-        record(
-            tx,
-            org,
-            "acceptance_failed",
-            json!({ "node": node, "run_id": row.run_id, "reason": reason, "previous_state": row.state }),
-            ACTOR,
-        )?;
+        if forget {
+            tx.execute("DELETE FROM node_acceptance WHERE node = ?1 AND org_id = ?2", [run.as_str(), org])?;
+        }
+        ended |= live;
     }
-    if forget {
-        tx.execute("DELETE FROM node_acceptance WHERE node = ?1 AND org_id = ?2", [node, org])?;
-    }
-    Ok(live)
+    Ok(ended)
 }
 
 // --- hooks from the queue -------------------------------------------------------

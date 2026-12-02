@@ -38,7 +38,7 @@ label_predicate ua-tools/src/families/dispatch/tools.rs 1
 label_predicate ua-tools/src/families/events.rs 5
 label_predicate ua-tools/src/families/evidence.rs 1
 label_predicate ua-tools/src/families/governance/claim_release.rs 1
-label_predicate ua-tools/src/families/governance/lifecycle.rs 15
+label_predicate ua-tools/src/families/governance/lifecycle.rs 14
 label_predicate ua-tools/src/families/harness_config/mod.rs 17
 label_predicate ua-tools/src/families/messaging.rs 11
 label_predicate ua-tools/src/families/node_queue/acceptance.rs 5

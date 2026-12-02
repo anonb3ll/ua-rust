@@ -672,12 +672,19 @@ impl Item {
 
 /// Every queued or claimed item of `node`: the open-work probe that keeps a
 /// node from being retired, reassigned or forgotten while it holds work.
-pub(crate) fn open_work(c: &Connection, org: &str, node: &str) -> UaResult<Vec<String>> {
+pub(crate) fn open_work(
+    c: &Connection,
+    org: &str,
+    node: &str,
+    node_id: Option<&str>,
+) -> UaResult<Vec<String>> {
     let mut stmt = c.prepare(
-        "SELECT id FROM node_dispatch WHERE org_id = ?1 AND node = ?2 AND status IN ('queued','claimed') \
+        "SELECT id FROM node_dispatch WHERE org_id = ?1 \
+         AND (node_id = ?3 OR (node_id IS NULL AND node = ?2)) AND status IN ('queued','claimed') \
          ORDER BY created_at, rowid LIMIT 20",
     )?;
-    let ids = stmt.query_map([org, node], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+    let ids =
+        stmt.query_map(params![org, node, node_id], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
     Ok(ids)
 }
 

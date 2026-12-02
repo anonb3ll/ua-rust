@@ -213,15 +213,26 @@ pub(crate) fn revoke_for_item(
 }
 
 /// Revoke the credentials running as `agent`, an agent of organization
-/// `org` (agent retirement).
+/// `org` whose id is `agent_id` (agent retirement and forget). A credential
+/// bound to the id is revoked whatever label it recorded; one bound to
+/// another agent's id is not, even under this label; the label reaches only
+/// credentials whose id is `NULL` (slice I7b).
 pub(crate) fn revoke_for_agent(
     tx: &mut WriteTx<'_>,
     org: &str,
     agent: &str,
+    agent_id: Option<&str>,
     reason: &str,
     actor: &str,
 ) -> UaResult<Vec<String>> {
-    revoke_where(tx, Some(org), "agent_label = ?1 COLLATE NOCASE", &[&agent], reason, Some(actor))
+    revoke_where(
+        tx,
+        Some(org),
+        "agent_id = ?2 OR (agent_id IS NULL AND agent_label = ?1 COLLATE NOCASE)",
+        &[&agent, &agent_id],
+        reason,
+        Some(actor),
+    )
 }
 
 /// Slide the idle window of `item_id`'s live credentials (in organization
