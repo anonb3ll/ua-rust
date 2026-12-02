@@ -23,6 +23,8 @@ fn caller(label: &str, kind: ActorKind) -> Caller {
         session_key: Some("s1".into()),
         transport: Transport::Mcp,
         org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 
@@ -137,6 +139,8 @@ impl H {
             session_key: None,
             transport: Transport::Mcp,
             org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
         };
         grant::scope(Some(Arc::new(v.grant.clone())), self.reg.call(&self.hub, &c, tool, args)).await
     }

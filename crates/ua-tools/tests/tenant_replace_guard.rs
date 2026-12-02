@@ -451,6 +451,8 @@ fn agent(org: &str) -> Caller {
         session_key: Some("builder-1-s".into()),
         transport: Transport::Mcp,
         org_id: org.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 

@@ -313,13 +313,20 @@ async fn post(hook: &Webhook, body: &Value, timeout: Duration) -> Delivery {
     last
 }
 
+/// The verified `(kind, id)` pair of the label a notification is attributed
+/// to (slice I7a, condition D1): the caller's own, or both `None` (not
+/// recorded) for a hub-originated notification or a caller with none.
+type ActorPair = (Option<&'static str>, Option<String>);
+
 /// A new outbox row plus its ledger event, in one transaction.
+#[allow(clippy::too_many_arguments)]
 fn enqueue(
     tx: &mut WriteTx<'_>,
     org: &str,
     kind: &str,
     category: Option<&str>,
     agent: &str,
+    pair: &ActorPair,
     message: &str,
     configured: bool,
 ) -> UaResult<i64> {
@@ -335,8 +342,8 @@ fn enqueue(
     let stored = (configured || org == ua_core::DEFAULT_ORG).then_some(message);
     tx.execute(
         "INSERT INTO notify_outbox (org_id, kind, category, agent, message, chars, status, created_at, \
-         updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
-        params![org, kind, category, agent, stored, chars, status, now],
+         updated_at, agent_kind, agent_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9, ?10)",
+        params![org, kind, category, agent, stored, chars, status, now, pair.0, pair.1],
     )?;
     let id = tx.last_insert_rowid();
     // The payload carries ids and counts, never the message.
@@ -398,12 +405,14 @@ fn settle(tx: &mut WriteTx<'_>, org: &str, id: i64, agent: &str, d: &Delivery) -
 
 /// Record a message in `org`'s outbox and deliver it when a webhook is
 /// configured for `org` ([`webhook_for`]).
+#[allow(clippy::too_many_arguments)]
 async fn send(
     hub: &crate::Hub,
     org: String,
     kind: &'static str,
     category: Option<String>,
     agent: String,
+    pair: ActorPair,
     message: String,
     timeout: Duration,
 ) -> UaResult<Value> {
@@ -411,7 +420,10 @@ async fn send(
     let configured = hook.is_some();
     let chars = message.chars().count();
     let (o, a, m, c) = (org.clone(), agent.clone(), message.clone(), category.clone());
-    let id = hub.db().write_async(move |tx| enqueue(tx, &o, kind, c.as_deref(), &a, &m, configured)).await?;
+    let id = hub
+        .db()
+        .write_async(move |tx| enqueue(tx, &o, kind, c.as_deref(), &a, &pair, &m, configured))
+        .await?;
     let Some(hook) = hook else {
         let error = if org == ua_core::DEFAULT_ORG {
             "no notification webhook is configured (UA_NOTIFY_WEBHOOK_URL)"
@@ -463,8 +475,17 @@ pub(crate) async fn send_event(
 ) -> UaResult<Value> {
     let message = prepare_message(message)?;
     let category = clean_category(Some(category))?;
-    send(hub, org.to_string(), "notify", Some(category), agent.to_string(), message, timeout_of(Some(20)))
-        .await
+    send(
+        hub,
+        org.to_string(),
+        "notify",
+        Some(category),
+        agent.to_string(),
+        (None, None),
+        message,
+        timeout_of(Some(20)),
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -500,7 +521,9 @@ async fn notify(ctx: ToolCtx, a: NotifyArgs) -> UaResult<Value> {
     let message = prepare_message(&a.message)?;
     let agent = ctx.caller.label.clone();
     let org = ctx.caller.org_id.clone();
-    send(&ctx.hub, org, "notify", None, agent, message, timeout_of(a.timeout_s)).await
+    let (kind, id) = ctx.caller.actor_pair(&agent);
+    let pair = (kind, id.map(str::to_string));
+    send(&ctx.hub, org, "notify", None, agent, pair, message, timeout_of(a.timeout_s)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -563,6 +586,9 @@ async fn batch_notify(ctx: ToolCtx, a: BatchArgs) -> UaResult<Value> {
     let max_batch = a.max_batch_size.unwrap_or(5).clamp(1, 100);
     let queued = valid.len();
     let (cat, who, org) = (category.clone(), agent.clone(), ctx.caller.org_id.clone());
+    // A claimed label (an anonymous caller naming one) is never given an id.
+    let (kind, id) = ctx.caller.actor_pair(&agent);
+    let id = id.map(str::to_string);
     let total: i64 = ctx
         .hub
         .db()
@@ -571,9 +597,9 @@ async fn batch_notify(ctx: ToolCtx, a: BatchArgs) -> UaResult<Value> {
             let now = ua_core::time::now();
             for m in &valid {
                 tx.execute(
-                    "INSERT INTO pending_notifications (org_id, category, message, agent, created_at) \
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![org, cat, m, who, now],
+                    "INSERT INTO pending_notifications (org_id, category, message, agent, created_at, \
+                     agent_kind, agent_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![org, cat, m, who, now, kind, id],
                 )?;
             }
             emit(
@@ -666,7 +692,8 @@ async fn flush_digest(ctx: ToolCtx, a: FlushArgs) -> UaResult<Value> {
     }
     // The digest is a system send: entries were attributed when queued.
     let org = ctx.caller.org_id.clone();
-    let res = send(&ctx.hub, org, "digest", category, "system".into(), text, timeout_of(None)).await?;
+    let res = send(&ctx.hub, org, "digest", category, "system".into(), (None, None), text, timeout_of(None))
+        .await?;
     Ok(json!({
         "flushed_count": rows.len(),
         "delivered": res["delivered"],

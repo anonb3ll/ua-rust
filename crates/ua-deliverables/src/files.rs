@@ -218,16 +218,33 @@ pub fn destination_reserved(conn: &Connection, org: &str, root: &str, name: &str
     )?)
 }
 
-pub fn authorize(tx: &mut WriteTx<'_>, file: &FileRevision, release: &Release) -> UaResult<()> {
+/// The verified `(kind, id)` pairs of a release's requester and approver
+/// (slice I7a of `docs/identity-migration.md`, owner decision D2): the
+/// requester's from its own credential, the approver's copied from the
+/// approval it resolved. Each is both halves or neither (`NULL`: not
+/// recorded); the schema checks each against its label.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReleasePairs<'a> {
+    pub requester: (Option<&'a str>, Option<&'a str>),
+    pub approver: (Option<&'a str>, Option<&'a str>),
+}
+
+pub fn authorize(
+    tx: &mut WriteTx<'_>,
+    file: &FileRevision,
+    release: &Release,
+    pairs: ReleasePairs<'_>,
+) -> UaResult<()> {
     let org = row_org(tx, &file.deliverable.org_id)?;
     let revision_id = file.revision.id;
     tx.execute(
         "INSERT INTO deliverable_releases (org_id, revision_id, approval_id, requester, approver, destination,
-            root_identity, staging_id, workflow_revision, ownership_generation, payload)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            root_identity, staging_id, workflow_revision, ownership_generation, payload,
+            requester_kind, requester_id, approver_kind, approver_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![org, revision_id, release.approval_id, release.requester, release.approver, release.destination,
             release.root_identity, release.staging_id, release.workflow_revision, release.ownership_generation,
-            release.payload],
+            release.payload, pairs.requester.0, pairs.requester.1, pairs.approver.0, pairs.approver.1],
     )?;
     release_event(tx, file, release, AUTHORIZED, &release.requester)
 }

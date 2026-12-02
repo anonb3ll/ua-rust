@@ -157,30 +157,86 @@ pub fn digest(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
 
-/// The identity a presented managed token resolves to: its agent label and
-/// organization (`agent_tokens.org_id`), when the token is active and
-/// unexpired. A token whose organization disagrees with its agent's
-/// (`agents.org_id`) is refused (`None`): an agent belongs to exactly one
-/// organization, and a token never authenticates it into another.
+/// What a presented managed token resolves to (slice I7a of
+/// `docs/identity-migration.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenSubject {
+    /// The label the caller acts under: for a token bound by id, the label
+    /// its agent holds now, whatever label the token row recorded.
+    pub label: String,
+    /// The token's organization (`agent_tokens.org_id`), which is its
+    /// agent's.
+    pub org_id: String,
+    /// The agent the token is bound to (`agent_tokens.agent_id`); `None` for
+    /// a legacy row whose id is still `NULL`.
+    pub agent_id: Option<String>,
+    /// The label the token row recorded (`agent_tokens.agent_label`), which
+    /// differs from [`Self::label`] once its agent is renamed: label refusals
+    /// (retirement) apply to both names.
+    pub recorded: String,
+}
+
+/// The identity a presented managed token resolves to, when the token is
+/// active and unexpired.
+///
+/// A token bound to an agent id resolves **by that id**: to the agent row
+/// holding it, under the label that row holds now, so a renamed agent keeps
+/// its tokens. The row must be in the token's own organization; a token
+/// whose agent row is gone (forgotten) or in another organization is
+/// refused (`None`). A token whose id is still `NULL` (a legacy row I6 could
+/// not resolve) resolves by its recorded label, as before, and carries no
+/// id: there is no label fallback for the id (open question 15). Either way
+/// a token whose organization disagrees with its label's holder
+/// ([`crate::families::agents::label_org`]) is refused: an agent belongs to
+/// exactly one organization, and a token never authenticates it into
+/// another.
 pub fn resolve_managed_token(
     c: &rusqlite::Connection,
     reserved: &crate::families::agents::Reserved,
     presented: &str,
-) -> UaResult<Option<(String, String)>> {
-    let row: Option<(String, String)> = c
+) -> UaResult<Option<TokenSubject>> {
+    let row: Option<(String, String, Option<String>)> = c
         .query_row(
-            "SELECT agent_label, org_id FROM agent_tokens WHERE token_hash = ?1 AND status = 'active' \
+            "SELECT agent_label, org_id, agent_id FROM agent_tokens WHERE token_hash = ?1 AND status = 'active' \
              AND (expires_at IS NULL OR expires_at > ?2)",
             params![digest(presented), ua_core::time::now()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
-    let Some((label, org)) = row else { return Ok(None) };
+    let Some((recorded, org, agent_id)) = row else { return Ok(None) };
+    let label = match &agent_id {
+        Some(id) => match ua_store::principal_ids::agent_by_id(c, id)? {
+            Some(agent) if agent.org_id == org => agent.label,
+            Some(_) => {
+                tracing::warn!(
+                    "a managed token's agent id names another organization's agent; the token is refused"
+                );
+                return Ok(None);
+            }
+            None => {
+                tracing::warn!("a managed token's agent id names no agent (forgotten); the token is refused");
+                return Ok(None);
+            }
+        },
+        None => recorded.clone(),
+    };
     if crate::families::agents::label_org(c, reserved, &label)?.is_some_and(|held| held != org) {
         tracing::warn!("a managed token's organization disagrees with its agent's; the token is refused");
         return Ok(None);
     }
-    Ok(Some((label, org)))
+    Ok(Some(TokenSubject { label, org_id: org, agent_id, recorded }))
+}
+
+/// The agent a static configuration token names: the **default**
+/// organization's agent row holding `label` (hub configuration is the
+/// default organization's, §6), by its id, or `None` when no default row
+/// holds the label yet or the row has no id. Slice I7a: the resolver sets
+/// the caller's principal from it, once per request.
+pub fn static_token_agent_id(c: &rusqlite::Connection, label: &str) -> UaResult<Option<String>> {
+    Ok(match crate::families::agents::label_holder(c, label)? {
+        Some((org, id)) if org == ua_core::DEFAULT_ORG => id,
+        _ => None,
+    })
 }
 
 /// Whether `label`, presented by a credential that always resolves to the
@@ -494,18 +550,21 @@ async fn list(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
         .await
 }
 
-/// Live OAuth sessions (grants with an unexpired, unrevoked token).
-pub fn list_oauth_sessions(c: &rusqlite::Connection) -> UaResult<Vec<Value>> {
+/// Live OAuth sessions (grants with an unexpired, unrevoked token) of
+/// organization `org` (`oauth_grants.org_id`, slice I5a). Slice I7a scopes
+/// the read: another organization's caller never sees the default
+/// organization's sign-ins (every grant is the default's today).
+pub fn list_oauth_sessions(c: &rusqlite::Connection, org: &str) -> UaResult<Vec<Value>> {
     let now = ua_core::time::now();
     let mut stmt = c.prepare(
         "SELECT g.family_id, g.client_id, g.client_name, g.subject, g.approved_by, g.grant_type, g.scope, \
                 g.resource, g.created_at, MAX(t.expires_at) AS live_until \
          FROM oauth_grants g JOIN oauth_tokens t ON t.family_id = g.family_id \
-         WHERE g.revoked_at IS NULL AND t.status = 'active' AND t.expires_at > ?1 \
+         WHERE g.org_id = ?2 AND g.revoked_at IS NULL AND t.status = 'active' AND t.expires_at > ?1 \
          GROUP BY g.family_id ORDER BY g.created_at DESC",
     )?;
     let rows = stmt
-        .query_map([&now], |r| {
+        .query_map(params![now, org], |r| {
             Ok(json!({
                 "session_id": r.get::<_, String>(0)?,
                 "client_id": r.get::<_, String>(1)?,
@@ -523,8 +582,9 @@ pub fn list_oauth_sessions(c: &rusqlite::Connection) -> UaResult<Vec<Value>> {
     Ok(rows)
 }
 
-/// Revoke one grant family: the grant row and every token in it.
-/// Returns the number of tokens revoked.
+/// Revoke one grant family: the grant row, every token in it (marked
+/// revoked) and every authorization code of it (removed). Returns the
+/// number of tokens revoked.
 pub fn revoke_family(tx: &rusqlite::Transaction<'_>, family_id: &str, reason: &str) -> UaResult<usize> {
     let now = ua_core::time::now();
     tx.execute(
@@ -535,13 +595,18 @@ pub fn revoke_family(tx: &rusqlite::Transaction<'_>, family_id: &str, reason: &s
         "UPDATE oauth_tokens SET status = 'revoked', revoked_at = ?2 WHERE family_id = ?1 AND status != 'revoked'",
         params![family_id, now],
     )?;
+    // The grant's authorization codes go with it (hub #2850 item 4): an
+    // unexchanged code of a revoked grant must not mint tokens into it, and
+    // no code keeps naming the grant's family and subject id afterwards.
+    ua_store::principal_ids::drop_grant_codes(tx, family_id)?;
     Ok(n)
 }
 
 async fn device_manage(ctx: ToolCtx, a: DeviceArgs) -> UaResult<Value> {
     match crate::routes::action_of("oauth_device_manage", Some(&a.action))? {
         "list" => {
-            let sessions = ctx.hub.db().read_async(list_oauth_sessions).await?;
+            let org = ctx.caller.org_id.clone();
+            let sessions = ctx.hub.db().read_async(move |c| list_oauth_sessions(c, &org)).await?;
             Ok(json!({
                 "oauth_enabled": ctx.hub.cfg().oauth_enabled,
                 "session_count": sessions.len(),
@@ -579,15 +644,17 @@ async fn device_manage(ctx: ToolCtx, a: DeviceArgs) -> UaResult<Value> {
                 }
             }
             let actor = ctx.caller.label.clone();
+            let org = ctx.caller.org_id.clone();
             ctx.hub
                 .db()
                 .write_async(move |tx| {
+                    // Only the caller's own organization's grants (slice I7a).
                     let families: Vec<String> = {
                         let mut stmt = tx.prepare(
-                            "SELECT family_id FROM oauth_grants WHERE revoked_at IS NULL \
+                            "SELECT family_id FROM oauth_grants WHERE org_id = ?3 AND revoked_at IS NULL \
                              AND ((?1 IS NOT NULL AND family_id = ?1) OR (?2 IS NOT NULL AND subject = ?2))",
                         )?;
-                        stmt.query_map(params![session_id, identity], |r| r.get(0))?.collect::<Result<_, _>>()?
+                        stmt.query_map(params![session_id, identity, org], |r| r.get(0))?.collect::<Result<_, _>>()?
                     };
                     let mut tokens = 0;
                     for f in &families {

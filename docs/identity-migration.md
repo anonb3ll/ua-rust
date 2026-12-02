@@ -1292,6 +1292,128 @@ the schema is unchanged and dual-write continues.
   foreign key, and nothing refuses deleting a grant with bound rows); the
   grant revocation path this slice builds removes or revokes them with the
   grant (hub #2850 item 4).
+
+  *As built for I7a.* No schema part; every column and index it reads came
+  with I4–I6.
+
+  - **The verified principal (D1).** `Caller` gains `principal_kind:
+    Option<PrincipalKind>` and `principal_id: Option<String>`, read through
+    `Caller::principal()` (both halves or neither). Neither deserializes
+    (`skip_deserializing`), so a serialized caller cannot carry one in, and
+    a source guard (`ua-core/tests/principal_guard.rs`) holds every `Caller`
+    literal to `None` except the resolver's two in `caller_for`, refuses any
+    `.principal_kind =` / `.principal_id =` assignment, and keeps
+    `AuthIdentity::principal` to `ua-server/src/auth.rs`. The resolver sets
+    it from the credential row's own type: a managed token's `agent_id`; a
+    static token's `'default'` agent row (`tokens::static_token_agent_id`,
+    reusing `row_label_org`'s one agents query, so no label predicate is
+    added); an OAuth grant's `subject_id`; a session credential's `agent_id`,
+    else its `node_id`. **A person never gets one** (a human static or
+    managed token, a Control Center session): a person who heartbeats has
+    an `agents` row, and recording a person's act against it is what the
+    writer-passed pairs exist to prevent. `user` arrives with M1. The CLI,
+    MCP stdio and anonymous callers get none.
+  - **Reads by id.** A credential row whose id is set resolves through it
+    (`ua_store::principal_ids::agent_by_id`): to the agent row holding the
+    id, which must be in the credential's organization, **under the label
+    that row holds now**. A row whose agent is gone (forgotten) is refused
+    (a managed token, an OAuth grant) or lapses (`agent_forgotten`, a
+    session credential). A row whose id is still `NULL` (a legacy row I6
+    could not resolve) authenticates by its label as before and carries no
+    principal: there is no label fallback for the id (open question 15).
+    Every label refusal applies to the current name and to the one the row
+    recorded: retirement is checked by label on both and by id
+    (`agent_lifecycle.agent_id`, `principal_ids::agent_retired_by_id`),
+    since a lifecycle row keeps the label it was written under; the OAuth
+    configuration checks (an explicit profile, not a person) apply to the
+    current label. A session credential's item, node and task checks stay
+    on the labels those rows recorded (I7c). Profile bindings are read by
+    `(principal_kind, principal_id)` for a caller bound to an agent id
+    (`sessions::resolve_profile_for`, and `profile_reset` deletes by it),
+    and by label otherwise.
+  - **Writers pass their pairs.** Each writer-passed reference is written
+    with `Caller::actor_pair(label)`: the caller's `('agent', id)` only
+    when the label written is exactly the caller's own, else a `NULL` pair.
+    So a claimed label (an anonymous caller naming one, an acting agent
+    that is not the caller) is never given an id, and a node principal is
+    never written beside the agent label it acts as. Approvals
+    (`requested_by` on park; `resolved_by` on every resolution, including
+    the relay's withdrawal, from the **resolving** credential), releases
+    (the requester's own; the approver's copied from the approval it
+    resolved, `ApprovalRow::resolved_by_kind` / `_id`, not serialized),
+    `memory.author_id` (written after the row by `ua_store::principal_ids::
+    set_memory_author_id`, only when there is one, so `ua-memory`'s own
+    stores never name the column), `delegations.from_agent_id`, message
+    senders, relay requesters, notifications, Zulip sends and fetch cursors,
+    the vault ingest ledger, and `org_role_grants.added_by`.
+  - **The two that needed care.** The vault upsert's `DO UPDATE` now sets
+    `agent_kind` and `agent_id` with `agent` (hub #2856 N2): another
+    principal's re-mark records its own pair, an anonymous claim a `NULL`
+    pair. `update_role` sets `added_by_kind` / `added_by_id` in the same
+    `UPDATE` as `added_by`, `NULL` when not recorded, which also clears a
+    pair a rename stranded. `OrgWrite::insert_role` / `update_role` take the
+    pair; `ua_org::register_role_by` passes it (`register_role` passes
+    none).
+  - **Grant revocation (hub #2850 item 4).** `tokens::revoke_family` also
+    removes the grant's authorization codes, used or not
+    (`principal_ids::drop_grant_codes`), and the code exchange refuses a
+    code whose grant is revoked or gone as unknown, before anything is
+    written. A grant deleted by SQL leaves its codes, which nothing can
+    exchange; its tokens cascade (`oauth_tokens.family_id`'s foreign key).
+  - **The OAuth reads.** `oauth_device_manage` lists and revokes only the
+    caller's organization's grants (`oauth_grants.org_id`), so another
+    organization's caller no longer sees the default organization's
+    sign-ins. An organization evidence bundle counts `oauth_codes` and
+    `oauth_tokens` under `auth_tokens` through their grant's organization
+    (`evidence_bundle::snapshot`); a hub bundle counts them all.
+
+  *Deferred, and why.*
+
+  - **The registry's subject pairs** (`principal_kind` / `principal_id` on
+    `org_role_grants`, `org_seats`, `org_service_identities`) stay `NULL`.
+    They name the subject of a grant, not the caller, and their verified
+    source is an owner decision still open (*As built for I5d*, open
+    question 14). Only `added_by` is written.
+  - **The label-key ratchet is unchanged: 185 label predicates in 41 files,
+    19 attribution predicates, 18 `caller.label` binds** (the header's 183
+    is the count at `347f8e0`; #193's importer exception added 2). I7a adds
+    no predicate, but removes none either: every read it moves to an id
+    keeps a label branch for a principal-less caller (a person, an
+    anonymous caller) or a legacy row whose id is `NULL`, in the same
+    literal, and the ruling on open question 15 forbids reading an id from
+    a label instead. Those branches, and their predicates, go when I8 makes
+    the ids `NOT NULL`.
+  - **An index for `oauth_codes (family_id)`** (hub #2850 item 2, #2864):
+    the revocation's delete and the exchange's grant check key on it, and
+    without an index each scans `oauth_codes`, which holds short-lived rows
+    only. It is a schema part, so it waits for the next schema slot
+    (`oauth.v2.codes_family_index`, above).
+  - **The lifecycle's OAuth revocation** still selects grants by subject
+    label in the default organization (`governance/lifecycle.rs`,
+    `revoke_credentials`); by id and by `oauth_grants.org_id` is I7b's.
+  - **A grant delete with bound rows** is still not refused (no schema);
+    revocation is the supported path and removes the codes.
+
+  Tests: `crates/ua-server/tests/org_tokens.rs` (each token's principal:
+  a managed token's id, a static token's once its row exists, none for a
+  person who heartbeated; a rename by SQL keeps the managed token on the
+  same id under the new label, its writes resolve to that id, and a
+  retirement recorded under the old label still stops it);
+  `node_session.rs` (a credential naming only its node is the node; the
+  agent's birth binds it; a rename by SQL keeps it, `whoami` names the new
+  label; a deleted agent row lapses it, `agent_forgotten`); `oauth.rs` (a
+  grant resolves by `subject_id` through a rename, under the new label's
+  configuration; revocation removes the codes; a code of a revoked or
+  deleted grant mints nothing); `crates/ua-tools/tests/agents_tenant.rs`
+  (`resolve_managed_token` by id through a rename and refused once the agent
+  is gone); `writer_pairs.rs` (new: each writer records the caller's pair and
+  never a claimed one, a person's resolution records none, the vault re-mark
+  by another principal and the anonymous claim, a re-grant clearing a pair
+  a rename stranded, and `principal_kind` / `principal_id` / `author_id`
+  refused as tool arguments); `tokens.rs` (the OAuth reads per
+  organization, codes removed with the grant); the vault ingest and
+  `principal_ids` unit tests; `ua-core/tests/principal_guard.rs` and the
+  `Caller` unit tests (both halves or neither, never deserialized).
 - **I7b. Lifecycle.** Retire, unretire and forget act on the id
   (`governance/lifecycle.rs`, `nodes.rs:1505`); forget closes the interval and
   revokes by id. Tests: `agents_tenant.rs`, `nodes_tenant.rs`; §10 row 8 in

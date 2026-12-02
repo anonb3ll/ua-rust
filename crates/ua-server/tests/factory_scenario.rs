@@ -232,6 +232,8 @@ fn caller(label: &str, kind: ActorKind, profile: Profile, transport: Transport) 
         session_key: Some(format!("{label}-session")),
         transport,
         org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 

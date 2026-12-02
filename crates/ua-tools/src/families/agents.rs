@@ -267,13 +267,24 @@ pub(crate) fn label_org(c: &Connection, reserved: &Reserved, label: &str) -> UaR
 /// recovery reads this, so it can reach another organization's stale row
 /// for a configuration-reserved label.
 pub(crate) fn row_label_org(c: &Connection, label: &str) -> UaResult<Option<String>> {
+    Ok(label_holder(c, label)?.map(|(org, _)| org))
+}
+
+/// [`row_label_org`] with the holder's agent id (`agents.agent_id`) when an
+/// agent row holds `label` (`None` beside a lifecycle row or a token, which
+/// are no principal of their own, and beside an agent row without an id).
+/// The one lookup of a principal by label in the credential path: a static
+/// configuration token names its agent by label (slice I7a), so the
+/// resolver reads the id here, once.
+pub(crate) fn label_holder(c: &Connection, label: &str) -> UaResult<Option<(String, Option<String>)>> {
     for sql in [
-        "SELECT org_id FROM agents WHERE label = ?1 COLLATE NOCASE ORDER BY (label = ?1) DESC LIMIT 1",
-        "SELECT org_id FROM agent_lifecycle WHERE agent = ?1",
-        "SELECT org_id FROM agent_tokens WHERE agent_label = ?1 COLLATE NOCASE AND status = 'active' \
+        "SELECT org_id, agent_id FROM agents WHERE label = ?1 COLLATE NOCASE ORDER BY (label = ?1) DESC LIMIT 1",
+        "SELECT org_id, NULL FROM agent_lifecycle WHERE agent = ?1",
+        "SELECT org_id, NULL FROM agent_tokens WHERE agent_label = ?1 COLLATE NOCASE AND status = 'active' \
          ORDER BY (agent_label = ?1) DESC, id LIMIT 1",
     ] {
-        let held: Option<String> = c.query_row(sql, [label], |r| r.get(0)).optional()?;
+        let held: Option<(String, Option<String>)> =
+            c.query_row(sql, [label], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         if held.is_some() {
             return Ok(held);
         }

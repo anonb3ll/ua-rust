@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::names::PrincipalKind;
 use crate::org::DEFAULT_ORG;
 
 use crate::profiles::Profile;
@@ -56,6 +57,21 @@ pub struct Caller {
     /// authority yet. Missing in serialized form means the default.
     #[serde(default = "default_org")]
     pub org_id: String,
+    /// The verified kind of [`Self::principal_id`] (condition D1 of
+    /// `docs/identity-migration.md`): set only where a credential becomes a
+    /// caller (`ua-server`'s `caller_for`), from the credential row's own
+    /// type, never from a tool argument. `None` for a caller whose
+    /// credential names no principal id (anonymous, stdio, the CLI, a
+    /// person until memberships exist, a legacy row the backfill could not
+    /// resolve). Never deserialized: a serialized caller cannot carry one.
+    #[serde(default, skip_deserializing)]
+    pub principal_kind: Option<PrincipalKind>,
+    /// The immutable id of the principal the credential is bound to
+    /// (`agents.agent_id`, or `nodes.node_id` for a session credential that
+    /// names no agent id). Set together with [`Self::principal_kind`], or
+    /// neither: read it through [`Caller::principal`].
+    #[serde(default, skip_deserializing)]
+    pub principal_id: Option<String>,
 }
 
 fn default_org() -> String {
@@ -77,6 +93,8 @@ impl Caller {
             session_key: None,
             transport,
             org_id: DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
         }
     }
 
@@ -97,11 +115,43 @@ impl Caller {
             session_key: None,
             transport: Transport::Internal,
             org_id: org_id.into(),
+            principal_kind: None,
+            principal_id: None,
         }
     }
 
     pub fn is_human(&self) -> bool {
         self.kind == ActorKind::Human
+    }
+
+    /// The verified principal, both halves or neither: a caller with one
+    /// half set reads as having none.
+    pub fn principal(&self) -> Option<(PrincipalKind, &str)> {
+        Some((self.principal_kind?, self.principal_id.as_deref()?))
+    }
+
+    /// The writer-passed `(kind, id)` pair to record beside `label` when a
+    /// row names this caller as its actor (open question 14 and condition
+    /// D1 of `docs/identity-migration.md`). Both halves are `Some` only when
+    /// `label` is exactly this caller's label and the verified principal is
+    /// an agent; otherwise both are `None`, a `NULL` pair that means *not
+    /// recorded*. A node principal (a session credential naming no agent
+    /// id) is never recorded beside the agent label the caller acts as:
+    /// the pair would disagree with that label.
+    pub fn actor_pair(&self, label: &str) -> (Option<&'static str>, Option<&str>) {
+        match self.principal() {
+            Some((PrincipalKind::Agent, id)) if label == self.label => {
+                (Some(PrincipalKind::Agent.as_str()), Some(id))
+            }
+            _ => (None, None),
+        }
+    }
+
+    /// [`Self::actor_pair`]'s id alone, for a writer-passed reference that
+    /// records an agent id without a kind (`memory.author_id`,
+    /// `delegations.from_agent_id`).
+    pub fn actor_agent_id(&self, label: &str) -> Option<&str> {
+        self.actor_pair(label).1
     }
 }
 
@@ -118,6 +168,39 @@ mod tests {
             (job.org_id.as_str(), job.label.as_str(), job.kind),
             ("org-b", "system", ActorKind::System)
         );
+    }
+
+    #[test]
+    fn the_actor_pair_is_both_halves_or_neither() {
+        let mut c = Caller::local("builder-1", Transport::Http);
+        assert_eq!(c.principal(), None);
+        assert_eq!(c.actor_pair("builder-1"), (None, None));
+        c.principal_id = Some("id-1".into());
+        assert_eq!(c.principal(), None, "an id without a kind is no principal");
+        assert_eq!(c.actor_pair("builder-1"), (None, None));
+        c.principal_kind = Some(PrincipalKind::Agent);
+        assert_eq!(c.actor_pair("builder-1"), (Some("agent"), Some("id-1")));
+        assert_eq!(c.actor_agent_id("builder-1"), Some("id-1"));
+        assert_eq!(c.actor_pair("builder-2"), (None, None), "another label is not the caller");
+        assert_eq!(c.actor_pair("Builder-1"), (None, None), "only the caller's exact label");
+        c.principal_kind = Some(PrincipalKind::Node);
+        assert_eq!(c.actor_pair("builder-1"), (None, None), "a node is never recorded beside an agent label");
+    }
+
+    #[test]
+    fn a_serialized_caller_never_carries_a_principal_back() {
+        let mut c = Caller::local("builder-1", Transport::Http);
+        c.principal_kind = Some(PrincipalKind::Agent);
+        c.principal_id = Some("id-1".into());
+        let v = serde_json::to_value(&c).unwrap();
+        let back: Caller = serde_json::from_value(v).unwrap();
+        assert_eq!(back.principal(), None);
+        let forged = serde_json::json!({
+            "label": "builder-1", "kind": "agent", "profile": "developer", "enforce_profile": true,
+            "session_key": null, "transport": "http", "principal_kind": "agent", "principal_id": "id-1",
+        });
+        let back: Caller = serde_json::from_value(forged).unwrap();
+        assert_eq!((back.principal_kind, back.principal_id), (None, None));
     }
 
     #[test]

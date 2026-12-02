@@ -40,6 +40,8 @@ fn caller(label: &str, kind: ActorKind, profile: Profile, org_id: &str) -> Calle
         session_key: None,
         transport: Transport::Http,
         org_id: org_id.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 

@@ -327,6 +327,10 @@ const WITHHELD_TABLES: &[(&str, &str, &[&str])] = &[
     ("session_handoff_notes", CLASS_PRIVATE_MESSAGES, &["created_at"]),
 ];
 
+/// Withheld tables whose rows belong to an organization through their OAuth
+/// grant (`family_id`), not an `org_id` of their own.
+const GRANT_SCOPED: &[&str] = &["oauth_codes", "oauth_tokens"];
+
 fn table_timestamps(
     conn: &Connection,
     table: &str,
@@ -338,7 +342,17 @@ fn table_timestamps(
         return Ok(Vec::new());
     }
     let has_org = column_exists(conn, table, "org_id")?;
-    if org_id.is_some() && !has_org {
+    // OAuth codes and tokens carry no organization of their own: they are
+    // their grant's (`oauth_grants.org_id`, slice I5a), and an organization
+    // bundle counts them through it (slice I7a of
+    // `docs/identity-migration.md`). A row whose grant is gone is counted in
+    // no organization.
+    let via_grant = org_id.is_some()
+        && !has_org
+        && GRANT_SCOPED.contains(&table)
+        && column_exists(conn, table, "family_id")?
+        && column_exists(conn, "oauth_grants", "org_id")?;
+    if org_id.is_some() && !has_org && !via_grant {
         // A hub-global table is never counted in an `org` bundle: its counts
         // would reveal hub-wide volume.
         return Ok(Vec::new());
@@ -353,8 +367,12 @@ fn table_timestamps(
     let Some(ts_col) = ts_col else { return Ok(Vec::new()) };
     let stamps: Vec<Option<String>> = match org_id {
         Some(org) => {
-            let mut stmt =
-                conn.prepare(&format!("SELECT \"{ts_col}\" FROM \"{table}\" WHERE org_id = ?1"))?;
+            let scope = if via_grant {
+                "family_id IN (SELECT family_id FROM oauth_grants WHERE org_id = ?1)"
+            } else {
+                "org_id = ?1"
+            };
+            let mut stmt = conn.prepare(&format!("SELECT \"{ts_col}\" FROM \"{table}\" WHERE {scope}"))?;
             stmt.query_map([org], |r| r.get(0))?.collect::<Result<_, _>>()?
         }
         None => {
@@ -817,4 +835,41 @@ pub fn snapshot_checkpoint(conn: &Connection, checkpoint_id: &str, now: &str) ->
         ],
     )?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Slice I7a: an organization bundle counts OAuth codes and tokens
+    /// through their grant's organization, never another organization's,
+    /// and never a row whose grant is gone; a hub bundle counts them all.
+    #[test]
+    fn oauth_codes_and_tokens_count_in_their_grants_organization() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE oauth_grants (family_id TEXT PRIMARY KEY, org_id TEXT NOT NULL, created_at TEXT);
+             CREATE TABLE oauth_codes (code_hash TEXT PRIMARY KEY, family_id TEXT NOT NULL, created_at TEXT);
+             CREATE TABLE oauth_tokens (token_hash TEXT PRIMARY KEY, family_id TEXT NOT NULL, issued_at TEXT);
+             INSERT INTO oauth_grants VALUES ('ga', 'default', '2026-01-01T00:00:00+00:00'),
+                                             ('gb', 'org-b', '2026-01-01T00:00:00+00:00');
+             INSERT INTO oauth_codes VALUES ('c1', 'ga', '2026-01-01T00:00:00+00:00'),
+                                            ('c2', 'gb', '2026-01-01T00:00:00+00:00'),
+                                            ('c3', 'gone', '2026-01-01T00:00:00+00:00');
+             INSERT INTO oauth_tokens VALUES ('t1', 'ga', '2026-01-01T00:00:00+00:00'),
+                                             ('t2', 'ga', '2026-01-01T00:00:00+00:00'),
+                                             ('t3', 'gb', '2026-01-01T00:00:00+00:00');",
+        )
+        .unwrap();
+        let cutoff = "2026-02-01T00:00:00+00:00";
+        let n = |table: &str, org: Option<&str>, ts: &str| {
+            table_timestamps(&c, table, org, &[ts], cutoff).unwrap().len()
+        };
+        assert_eq!(n("oauth_codes", Some("default"), "created_at"), 1);
+        assert_eq!(n("oauth_codes", Some("org-b"), "created_at"), 1);
+        assert_eq!(n("oauth_codes", None, "created_at"), 3);
+        assert_eq!(n("oauth_tokens", Some("default"), "issued_at"), 2);
+        assert_eq!(n("oauth_tokens", Some("org-b"), "issued_at"), 1);
+        assert_eq!(n("oauth_tokens", Some("org-c"), "issued_at"), 0);
+    }
 }

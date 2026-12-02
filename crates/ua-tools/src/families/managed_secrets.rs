@@ -1197,6 +1197,8 @@ mod tests {
             session_key: Some(format!("{label}-s")),
             transport: ua_core::identity::Transport::Mcp,
             org_id: org.into(),
+            principal_kind: None,
+            principal_id: None,
         }
     }
 

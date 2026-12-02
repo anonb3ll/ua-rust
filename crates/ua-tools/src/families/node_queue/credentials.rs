@@ -47,7 +47,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use ua_core::time::{format_ts, parse_ts};
-use ua_core::{Profile, UaError, UaResult};
+use ua_core::{PrincipalKind, Profile, UaError, UaResult};
 use ua_store::{EventInput, SchemaPart, WriteTx, ledger};
 
 use super::{
@@ -132,6 +132,13 @@ fn valid_credential_id(id: &str) -> bool {
 
 fn plus(t: Timestamp, secs: i64) -> Timestamp {
     t.checked_add(SignedDuration::from_secs(secs)).unwrap_or(Timestamp::MAX)
+}
+
+/// A label the configuration refuses a session credential: revoked, or a
+/// person's (configured human identities never hold an agent credential).
+/// One definition for the issue-time and present-time checks.
+fn label_refused(hub: &Hub, label: &str) -> bool {
+    hub.cfg().revoked_agents.iter().any(|r| r.eq_ignore_ascii_case(label)) || hub.cfg().is_human(label)
 }
 
 /// The `acp-session` list, narrowed by `label`'s own default profile in its
@@ -532,9 +539,16 @@ async fn node_session_credential(ctx: ToolCtx, a: MintArgs) -> UaResult<Value> {
 /// credential's, so its item's and node's), and its grant.
 #[derive(Debug, Clone)]
 pub struct Verified {
+    /// The label the request runs as: for a credential bound to an agent
+    /// id, the label that agent holds now.
     pub subject: String,
     pub org: String,
     pub grant: SessionGrant,
+    /// The principal the credential row is bound to (slice I7a, condition
+    /// D1 of `docs/identity-migration.md`): `('agent', agent_id)` when the
+    /// row names an agent id, else `('node', node_id)` when it names a node
+    /// id, else `None` (a legacy row whose ids are still `NULL`).
+    pub principal: Option<(PrincipalKind, String)>,
 }
 
 /// Why a presented credential was refused: a short check name, never secret.
@@ -554,6 +568,7 @@ struct CredRow {
     credential_id: String,
     org: String,
     agent_label: String,
+    principal: Option<(PrincipalKind, String)>,
     item_id: String,
     task_id: Option<i64>,
     tools: Vec<String>,
@@ -573,11 +588,13 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
         String,
         Option<String>,
         Option<String>,
+        (Option<String>, Option<String>),
     );
     let raw: Option<Raw> = c
         .query_row(
             "SELECT credential_id, agent_label, node, item_id, attempt, task_id, tools_json, idle_expires_at, \
-             expires_at, last_used_at, revoked_at, org_id FROM session_credentials WHERE token_sha256 = ?1",
+             expires_at, last_used_at, revoked_at, org_id, agent_id, node_id FROM session_credentials \
+             WHERE token_sha256 = ?1",
             [digest(token)],
             |r| {
                 Ok((
@@ -593,12 +610,26 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
                     r.get(8)?,
                     r.get(9)?,
                     r.get(10)?,
+                    (r.get(12)?, r.get(13)?),
                 ))
             },
         )
         .optional()?;
-    let Some((org, id, agent, node, item_id, attempt, task_id, tools, idle, expires, last_used, revoked)) =
-        raw
+    let Some((
+        org,
+        id,
+        agent,
+        node,
+        item_id,
+        attempt,
+        task_id,
+        tools,
+        idle,
+        expires,
+        last_used,
+        revoked,
+        ids,
+    )) = raw
     else {
         return Ok(Decision::Refuse("unknown_or_revoked", None));
     };
@@ -643,7 +674,7 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
     if governance::is_retired(c, &agent)? {
         return Ok(Decision::Lapse("agent_retired", id));
     }
-    if hub.cfg().revoked_agents.iter().any(|r| r.eq_ignore_ascii_case(&agent)) || hub.cfg().is_human(&agent) {
+    if label_refused(hub, &agent) {
         return Ok(Decision::Refuse("label_revoked", Some(id)));
     }
     // Defence in depth, as for a managed token: the credential's
@@ -655,11 +686,50 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
     if crate::families::agents::label_org(c, &reserved, &agent)?.is_some_and(|held| held != org) {
         return Ok(Decision::Refuse("org_mismatch", Some(id)));
     }
+    // Slice I7a: a row bound to an agent id runs as the agent that id names,
+    // under the label it holds now. The item, node and task checks above
+    // stay on the labels the rows recorded (slice I7c moves them); a renamed
+    // agent keeps its credential, and every label refusal also applies to
+    // the name it holds now.
+    let (agent_id, node_id) = ids;
+    let (agent, principal) = match (agent_id, node_id) {
+        (Some(agent_id), _) => {
+            let Some(now_held) = ua_store::principal_ids::agent_by_id(c, &agent_id)? else {
+                return Ok(Decision::Lapse("agent_forgotten", id));
+            };
+            if now_held.org_id != org {
+                return Ok(Decision::Refuse("org_mismatch", Some(id)));
+            }
+            if ua_store::principal_ids::agent_retired_by_id(c, &agent_id)?
+                || governance::is_retired(c, &now_held.label)?
+            {
+                return Ok(Decision::Lapse("agent_retired", id));
+            }
+            let current = now_held.label;
+            if label_refused(hub, &current) {
+                return Ok(Decision::Refuse("label_revoked", Some(id)));
+            }
+            if crate::families::agents::label_org(c, &reserved, &current)?.is_some_and(|held| held != org) {
+                return Ok(Decision::Refuse("org_mismatch", Some(id)));
+            }
+            (current, Some((PrincipalKind::Agent, agent_id)))
+        }
+        (None, Some(node_id)) => (agent, Some((PrincipalKind::Node, node_id))),
+        (None, None) => (agent, None),
+    };
     let touch =
         last_used.as_deref().and_then(parse_ts).is_none_or(|t| (now - t).as_secs() >= LAST_USED_RESOLUTION_S);
     let tools: Vec<String> = serde_json::from_str::<Vec<String>>(&tools).unwrap_or_default();
     Ok(Decision::Admit {
-        row: CredRow { credential_id: id, org: org.to_string(), agent_label: agent, item_id, task_id, tools },
+        row: CredRow {
+            credential_id: id,
+            org: org.to_string(),
+            agent_label: agent,
+            principal,
+            item_id,
+            task_id,
+            tools,
+        },
         touch,
     })
 }
@@ -716,6 +786,7 @@ pub fn verify(hub: &Hub, token: &str) -> Result<Verified, Refused> {
             Ok(Verified {
                 subject: row.agent_label,
                 org: row.org,
+                principal: row.principal,
                 grant: SessionGrant {
                     tools,
                     credential_id: row.credential_id,

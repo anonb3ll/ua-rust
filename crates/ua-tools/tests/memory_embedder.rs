@@ -36,6 +36,8 @@ fn agent(label: &str, org: &str) -> Caller {
         session_key: Some(format!("{label}-s")),
         transport: Transport::Mcp,
         org_id: org.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 
@@ -48,6 +50,8 @@ fn human(org: &str) -> Caller {
         session_key: Some("op-s".into()),
         transport: Transport::Mcp,
         org_id: org.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 
@@ -2086,6 +2090,8 @@ async fn org_settings_update_toggles_remote_embedder_on_and_back_off() {
         session_key: Some(format!("{label}-s")),
         transport: Transport::Mcp,
         org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     };
     let op = human("operator");
     let approver = human("lead");

@@ -262,6 +262,12 @@ pub struct AccessInfo {
     pub client_id: String,
     pub resource: String,
     pub scope: String,
+    /// The grant's organization (`oauth_grants.org_id`).
+    pub org_id: String,
+    /// The agent the grant is bound to (`oauth_grants.subject_id`, slice
+    /// I7a): the resolver reads the subject through it. `None` for a legacy
+    /// grant whose id is still `NULL`.
+    pub subject_id: Option<String>,
 }
 
 /// Look up a presented access token: active, unexpired, its grant unrevoked.
@@ -275,7 +281,7 @@ pub fn lookup_access(state: &AppState, token: &str) -> Option<AccessInfo> {
         .db()
         .read(|c| {
             Ok(c.query_row(
-                "SELECT t.subject, t.client_id, t.resource, t.scope FROM oauth_tokens t \
+                "SELECT t.subject, t.client_id, t.resource, t.scope, g.org_id, g.subject_id FROM oauth_tokens t \
                  JOIN oauth_grants g ON g.family_id = t.family_id \
                  WHERE t.token_hash = ?1 AND t.kind = 'access' AND t.status = 'active' AND t.expires_at > ?2 \
                  AND g.revoked_at IS NULL",
@@ -286,6 +292,8 @@ pub fn lookup_access(state: &AppState, token: &str) -> Option<AccessInfo> {
                         client_id: r.get(1)?,
                         resource: r.get(2)?,
                         scope: r.get(3)?,
+                        org_id: r.get(4)?,
+                        subject_id: r.get(5)?,
                     })
                 },
             )

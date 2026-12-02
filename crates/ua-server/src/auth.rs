@@ -33,7 +33,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
 use secrecy::ExposeSecret;
 use subtle::ConstantTimeEq;
-use ua_core::{ActorKind, Profile};
+use ua_core::{ActorKind, PrincipalKind, Profile};
 use ua_tools::families::node_queue::credentials;
 use ua_tools::grant::SessionGrant;
 
@@ -54,13 +54,46 @@ pub struct AuthIdentity {
     /// (`session_credentials.org_id`), else the default organization (static
     /// tokens, OAuth grants, Control Center sessions and anonymous callers).
     pub org_id: String,
+    /// The principal the credential row is bound to, by its own type
+    /// (condition D1 of `docs/identity-migration.md`, slice I7a): a managed
+    /// token's `agent_id`, a static token's `'default'` agent row, an OAuth
+    /// grant's `subject_id`, a session credential's agent id (else its node
+    /// id). `None` for a person (until memberships exist, slice M1), an
+    /// anonymous caller, and a legacy row whose id is still `NULL`. It
+    /// becomes [`ua_core::Caller::principal_kind`] / `principal_id` in
+    /// [`caller_for`], and nowhere else.
+    pub principal: Option<(PrincipalKind, String)>,
 }
 
 impl AuthIdentity {
-    /// An identity in the default organization.
+    /// An identity in the default organization, bound to no principal id.
     pub fn in_default(label: impl Into<String>, kind: ActorKind, verified: bool) -> Self {
-        Self { label: label.into(), kind, verified, grant: None, org_id: ua_core::DEFAULT_ORG.to_string() }
+        Self {
+            label: label.into(),
+            kind,
+            verified,
+            grant: None,
+            org_id: ua_core::DEFAULT_ORG.to_string(),
+            principal: None,
+        }
     }
+}
+
+/// What a static or managed token resolves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenIdentity {
+    /// The label the caller acts under.
+    pub label: String,
+    /// The token's organization.
+    pub org_id: String,
+    /// The agent the token is bound to, read by id (a managed token) or
+    /// once by its configured label in the default organization (a static
+    /// token). `None` when no agent row holds an id for it yet.
+    pub agent_id: Option<String>,
+    /// The label the credential row recorded, when it differs from
+    /// [`Self::label`] (a managed token whose agent was renamed): label
+    /// refusals apply to both names.
+    pub recorded: Option<String>,
 }
 
 /// Label used for unauthenticated local callers.
@@ -70,14 +103,18 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ").map(str::trim)
 }
 
-/// Resolve a presented static or managed token to an identity label and
-/// its organization. Blocking: it reads `agent_tokens` and `agents`.
+/// Resolve a presented static or managed token to an identity label, its
+/// organization and the agent it is bound to. Blocking: it reads
+/// `agent_tokens` and `agents`.
 ///
 /// A static token is hub configuration and always resolves to the default
 /// organization; it is refused while another organization's agent holds
-/// its label. A managed token resolves to its own organization, which must
-/// be its agent's ([`ua_tools::families::tokens::resolve_managed_token`]).
-pub fn lookup_token(state: &AppState, token: &str) -> Option<(String, String)> {
+/// its label, and is bound to the default organization's agent row its
+/// label names. A managed token resolves to its own organization, which
+/// must be its agent's, and, when its row carries an agent id, to that
+/// agent under the label it holds now
+/// ([`ua_tools::families::tokens::resolve_managed_token`]).
+pub fn lookup_token(state: &AppState, token: &str) -> Option<TokenIdentity> {
     let presented = token.as_bytes();
     let mut found = None;
     // Check every static entry so timing does not depend on the match position.
@@ -88,19 +125,29 @@ pub fn lookup_token(state: &AppState, token: &str) -> Option<(String, String)> {
     }
     let reserved = ua_tools::families::agents::Reserved::of(state.hub.cfg());
     if let Some(label) = found {
-        let elsewhere = state
-            .hub
-            .db()
-            .read(|c| ua_tools::families::tokens::held_outside_default(c, &reserved, &label))
-            .unwrap_or(true);
-        return (!elsewhere).then(|| (label, ua_core::DEFAULT_ORG.to_string()));
+        let bound = state.hub.db().read(|c| {
+            if ua_tools::families::tokens::held_outside_default(c, &reserved, &label)? {
+                return Ok(None);
+            }
+            Ok(Some(ua_tools::families::tokens::static_token_agent_id(c, &label)?))
+        });
+        // Fails closed: an unreadable state refuses the token.
+        let agent_id = bound.ok().flatten()?;
+        return Some(TokenIdentity {
+            label,
+            org_id: ua_core::DEFAULT_ORG.to_string(),
+            agent_id,
+            recorded: None,
+        });
     }
-    state
+    let found = state
         .hub
         .db()
         .read(|c| ua_tools::families::tokens::resolve_managed_token(c, &reserved, token))
         .ok()
-        .flatten()
+        .flatten()?;
+    let recorded = (found.recorded != found.label).then_some(found.recorded);
+    Some(TokenIdentity { label: found.label, org_id: found.org_id, agent_id: found.agent_id, recorded })
 }
 
 fn path_is(path: &str, prefix: &str) -> bool {
@@ -121,10 +168,31 @@ pub async fn held_outside_default(state: &AppState, label: &str) -> bool {
         .unwrap_or(true)
 }
 
-/// Whether `label` is a retired agent identity. Fails closed: an unreadable
-/// lifecycle state refuses the credential for now.
-fn retired(state: &AppState, label: &str) -> bool {
-    state.hub.db().read(|c| ua_tools::families::governance::is_retired(c, label)).unwrap_or(true)
+/// Whether `label`, or the agent `agent_id` names, is a retired agent
+/// identity. A lifecycle row keeps the label it was written under, so a
+/// renamed agent is found by its id too (slice I7a). Fails closed: an
+/// unreadable lifecycle state refuses the credential for now.
+fn retired(state: &AppState, label: &str, agent_id: Option<&str>) -> bool {
+    state
+        .hub
+        .db()
+        .read(|c| {
+            Ok(ua_tools::families::governance::is_retired(c, label)?
+                || match agent_id {
+                    Some(id) => ua_store::principal_ids::agent_retired_by_id(c, id)?,
+                    None => false,
+                })
+        })
+        .unwrap_or(true)
+}
+
+/// The principal an agent credential names, when it names an id. A person's
+/// credential names none until memberships exist (slice M1): a person who
+/// heartbeats has an `agents` row, and recording a person's act against
+/// that agent is what the writer-passed pairs exist to prevent (open
+/// question 14 of `docs/identity-migration.md`).
+fn agent_principal(is_agent: bool, agent_id: Option<String>) -> Option<(PrincipalKind, String)> {
+    is_agent.then_some(agent_id).flatten().map(|id| (PrincipalKind::Agent, id))
 }
 
 /// Resolve any bearer credential for a request to `path`. A retired agent
@@ -144,22 +212,37 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
         return None;
     }
     let cfg = state.hub.cfg();
-    if let Some((label, org_id)) = lookup_token(state, token) {
+    if let Some(TokenIdentity { label, org_id, agent_id, recorded }) = lookup_token(state, token) {
         // Human identities are hub configuration, the default organization's.
-        let kind = if org_id == ua_core::DEFAULT_ORG && cfg.is_human(&label) {
-            ActorKind::Human
-        } else {
-            ActorKind::Agent
-        };
-        if kind == ActorKind::Agent && retired(state, &label) {
+        let human = org_id == ua_core::DEFAULT_ORG && cfg.is_human(&label);
+        let kind = if human { ActorKind::Human } else { ActorKind::Agent };
+        if !human
+            && (retired(state, &label, agent_id.as_deref())
+                || recorded.as_deref().is_some_and(|r| retired(state, r, None)))
+        {
             return None;
         }
-        return Some(AuthIdentity { label, kind, verified: true, grant: None, org_id });
+        let principal = agent_principal(!human, agent_id);
+        return Some(AuthIdentity { label, kind, verified: true, grant: None, org_id, principal });
     }
     if !cfg.oauth_enabled || !token.starts_with(oauth::ACCESS_PREFIX) {
         return None;
     }
     let access = oauth::store::lookup_access(state, token)?;
+    // Slice I7a: a grant bound to an agent id signs in as that agent, under
+    // the label it holds now; the agent must be in the grant's organization.
+    // A legacy grant whose id is still `NULL` signs in by its subject label.
+    let subject = match &access.subject_id {
+        Some(id) => {
+            let agent =
+                state.hub.db().read(|c| ua_store::principal_ids::agent_by_id(c, id)).ok().flatten()?;
+            if agent.org_id != access.org_id {
+                return None;
+            }
+            agent.label
+        }
+        None => access.subject.clone(),
+    };
     // Audience (RFC 8707): the hub-wide resource covers /mcp and /api; the
     // MCP resource covers /mcp only.
     let hub_wide = access.resource == oauth::issuer(cfg);
@@ -173,14 +256,26 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
     let elsewhere = state
         .hub
         .db()
-        .read(|c| ua_tools::families::tokens::held_outside_default(c, &reserved, &access.subject))
+        .read(|c| ua_tools::families::tokens::held_outside_default(c, &reserved, &subject))
         .unwrap_or(true);
     (audience_ok
-        && !cfg.is_human(&access.subject)
-        && cfg.explicit_profile(&access.subject).is_some()
+        // The caller below is built in the default organization
+        // (`AuthIdentity::in_default`), so this is what stops a grant of
+        // another organization resolving as a default-organization identity.
+        // Every grant is the default's today (OAuth identities are hub
+        // configuration); multi-organization OAuth must revisit it and build
+        // the identity in the grant's organization (compare
+        // `tokens::list_oauth_sessions`, which scopes the read the same way).
+        && access.org_id == ua_core::DEFAULT_ORG
+        && !cfg.is_human(&subject)
+        && cfg.explicit_profile(&subject).is_some()
         && !elsewhere
-        && !retired(state, &access.subject))
-    .then(|| AuthIdentity::in_default(access.subject, ActorKind::Agent, true))
+        && !retired(state, &subject, access.subject_id.as_deref())
+        && (subject == access.subject || !retired(state, &access.subject, None)))
+    .then(|| AuthIdentity {
+        principal: agent_principal(true, access.subject_id),
+        ..AuthIdentity::in_default(subject, ActorKind::Agent, true)
+    })
 }
 
 /// The paths a session credential is accepted on: each runs its registry
@@ -212,6 +307,7 @@ async fn resolve_session_credential(
             verified: true,
             grant: Some(Arc::new(v.grant)),
             org_id: v.org,
+            principal: v.principal,
         }),
         Ok(Err(refused)) => Err(Box::new(unauthorized(
             state,
@@ -432,10 +528,21 @@ pub fn caller_for(
             session_key: None,
             transport,
             org_id: id.org_id.clone(),
+            principal_kind: id.principal.as_ref().map(|p| p.0),
+            principal_id: id.principal.as_ref().map(|p| p.1.clone()),
         };
     }
-    let profile =
-        ua_tools::sessions::resolve_profile(&state.hub, &id.org_id, &id.label, session_key.as_deref());
+    let agent_id = match &id.principal {
+        Some((PrincipalKind::Agent, agent_id)) => Some(agent_id.as_str()),
+        _ => None,
+    };
+    let profile = ua_tools::sessions::resolve_profile_for(
+        &state.hub,
+        &id.org_id,
+        &id.label,
+        agent_id,
+        session_key.as_deref(),
+    );
     ua_core::Caller {
         label: id.label.clone(),
         kind: id.kind,
@@ -446,6 +553,10 @@ pub fn caller_for(
         session_key,
         transport,
         org_id: id.org_id.clone(),
+        // Condition D1: the verified principal comes from the credential
+        // row's own type (`AuthIdentity::principal`), never from a request.
+        principal_kind: id.principal.as_ref().map(|p| p.0),
+        principal_id: id.principal.as_ref().map(|p| p.1.clone()),
     }
 }
 

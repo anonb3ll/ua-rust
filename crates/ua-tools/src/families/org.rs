@@ -147,8 +147,16 @@ async fn role(ctx: ToolCtx, args: RoleArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
     require_operator(&ctx, &org)?;
     let actor = ctx.caller.label.clone();
+    // The actor's verified pair (slice I7a, condition D1), passed with
+    // `added_by` in the same statement on insert and on re-grant.
+    let (kind, id) = ctx.caller.actor_pair(&actor);
+    let id = id.map(str::to_string);
     let input = RegisterRole { label: args.label, role: args.role };
-    let outcome = ctx.hub.db().write_async(move |tx| ua_org::register_role(tx, &org, input, &actor)).await?;
+    let outcome = ctx
+        .hub
+        .db()
+        .write_async(move |tx| ua_org::register_role_by(tx, &org, input, &actor, (kind, id.as_deref())))
+        .await?;
     Ok(json!({ "changed": outcome.changed, "role": outcome.value }))
 }
 

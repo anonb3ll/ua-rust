@@ -33,6 +33,8 @@ fn agent() -> Caller {
         session_key: None,
         transport: Transport::Cli,
         org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 

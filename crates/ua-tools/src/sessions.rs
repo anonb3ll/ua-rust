@@ -67,12 +67,31 @@ pub fn default_profile(hub: &Hub, org: &str, label: &str) -> Profile {
 /// `org`, else the default. Another organization's binding of the same
 /// label and session key is never read.
 pub fn resolve_profile(hub: &Hub, org: &str, label: &str, session_key: Option<&str>) -> Profile {
+    resolve_profile_for(hub, org, label, None, session_key)
+}
+
+/// [`resolve_profile`] for a caller whose credential is bound to agent id
+/// `agent_id` (slice I7a): its binding is read **by that id**
+/// (`session_profiles.principal_kind` / `principal_id`), so a renamed agent
+/// keeps the profile it activated, and a label another principal held
+/// before never hands that principal's binding over. A caller with no
+/// principal id (a person until memberships exist, an anonymous caller, a
+/// legacy credential) reads by label, as before.
+pub fn resolve_profile_for(
+    hub: &Hub,
+    org: &str,
+    label: &str,
+    agent_id: Option<&str>,
+    session_key: Option<&str>,
+) -> Profile {
     let bound = session_key.and_then(|key| {
         hub.db()
             .read(|c| {
                 Ok(c.query_row(
-                    "SELECT profile FROM session_profiles WHERE org_id = ?3 AND identity = ?1 AND session_key = ?2",
-                    params![label, key, org],
+                    "SELECT profile FROM session_profiles WHERE org_id = ?3 AND session_key = ?2 AND CASE \
+                     WHEN ?4 IS NULL THEN identity = ?1 ELSE principal_kind = 'agent' AND principal_id = ?4 END \
+                     ORDER BY updated_at DESC LIMIT 1",
+                    params![label, key, org, agent_id],
                     |r| r.get::<_, String>(0),
                 )
                 .optional()?)
@@ -128,6 +147,12 @@ async fn bind(ctx: ToolCtx, profile: Option<Profile>) -> UaResult<Value> {
     }
     let now = ua_core::time::now();
     let (label2, org2) = (label.clone(), org.clone());
+    // A reset clears this principal's bindings for the session by its id
+    // (every label it held), as [`resolve_profile_for`] reads them.
+    let agent_id = match ctx.caller.principal() {
+        Some((ua_core::PrincipalKind::Agent, id)) => Some(id.to_string()),
+        _ => None,
+    };
     let reserved = crate::families::agents::Reserved::of(ctx.hub.cfg());
     ctx.hub
         .db()
@@ -156,8 +181,9 @@ async fn bind(ctx: ToolCtx, profile: Option<Profile>) -> UaResult<Value> {
                     Err(e) => return Err(e.into()),
                 },
                 None => tx.execute(
-                    "DELETE FROM session_profiles WHERE org_id = ?3 AND identity = ?1 AND session_key = ?2",
-                    params![label2, key, org],
+                    "DELETE FROM session_profiles WHERE org_id = ?3 AND session_key = ?2 AND CASE \
+                     WHEN ?4 IS NULL THEN identity = ?1 ELSE principal_kind = 'agent' AND principal_id = ?4 END",
+                    params![label2, key, org, agent_id],
                 )?,
             };
             // Another organization's binding of this label and key (a label

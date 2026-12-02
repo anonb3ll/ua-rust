@@ -617,6 +617,8 @@ mod tests {
                 session_key: Some("s1".into()),
                 transport: Transport::Mcp,
                 org_id: "org-b".into(),
+                principal_kind: None,
+                principal_id: None,
             },
         };
         let sha = "a".repeat(40);
@@ -791,6 +793,8 @@ mod tests {
                 session_key: Some("s1".into()),
                 transport: Transport::Mcp,
                 org_id: "org-b".into(),
+                principal_kind: None,
+                principal_id: None,
             },
         };
         let staged = source_import_as(

@@ -10,7 +10,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use ua_core::names::{self, NameKind};
 use ua_core::{Profile, UaError, UaResult};
-use ua_store::org::{NewSeat, OfficeRow, OrgRead, OrgWrite, RoleRow};
+use ua_store::org::{ActorPair, NewSeat, OfficeRow, OrgRead, OrgWrite, RoleRow};
 
 /// Ledger channel for a registry change. The payload's `kind` says which.
 pub const CHANNEL: &str = "agent.org.registry";
@@ -294,6 +294,20 @@ pub fn register_role(
     input: RegisterRole,
     actor: &str,
 ) -> UaResult<Outcome<RoleGrant>> {
+    register_role_by(repo, org_id, input, actor, (None, None))
+}
+
+/// [`register_role`] recording `actor`'s verified `(kind, id)` pair beside
+/// `added_by` (slice I7a of `docs/identity-migration.md`): the caller's own
+/// pair from its credential (`Caller::actor_pair`), both halves or neither.
+/// A re-grant writes the pair with the new `added_by` in one statement.
+pub fn register_role_by(
+    repo: &mut impl OrgWrite,
+    org_id: &str,
+    input: RegisterRole,
+    actor: &str,
+    actor_pair: ActorPair<'_>,
+) -> UaResult<Outcome<RoleGrant>> {
     let label = clean_label(&input.label)?;
     let role = clean_role(&input.role)?;
     refuse_service(repo, org_id, &label)?;
@@ -316,7 +330,7 @@ pub fn register_role(
             added_by: actor.to_string(),
             added_at: ua_core::time::now(),
         };
-        repo.update_role(&row)?;
+        repo.update_role(&row, actor_pair)?;
         let value = role_view(row);
         repo.record(
             CHANNEL,
@@ -338,7 +352,7 @@ pub fn register_role(
         added_by: actor.to_string(),
         added_at: ua_core::time::now(),
     };
-    repo.insert_role(&row)?;
+    repo.insert_role(&row, actor_pair)?;
     let value = role_view(row);
     repo.record(
         CHANNEL,
