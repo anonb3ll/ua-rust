@@ -333,10 +333,23 @@ impl Db {
     /// or the commit does, they are appended again in a separate small
     /// transaction on the same writer, still under the writer lock, and the
     /// original error is returned.
+    ///
+    /// The transaction carries the [`crate::ledger::LedgerActor`] scoped over
+    /// the calling task, if any ([`crate::ledger::scope_actor`]).
     pub fn write<T>(&self, f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>) -> UaResult<T> {
+        self.write_as(crate::ledger::current_actor(), f)
+    }
+
+    /// [`Db::write`] with an explicit actor: the one [`Db::write_async`]
+    /// captured on the calling task before moving to a blocking thread.
+    fn write_as<T>(
+        &self,
+        actor: Option<crate::ledger::LedgerActor>,
+        f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
+    ) -> UaResult<T> {
         let (out, pending) = {
             let mut conn = self.inner.writer.lock().map_err(|_| UaError::internal("writer lock poisoned"))?;
-            run_write(&mut conn, Some(&self.inner.writer_deadline), f)
+            run_write(&mut conn, Some(&self.inner.writer_deadline), actor, f)
         };
         for ev in pending {
             let _ = self.inner.events.send(ev);
@@ -445,7 +458,8 @@ impl Db {
         f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T> + Send + 'static,
     ) -> UaResult<T> {
         let db = self.clone();
-        tokio::task::spawn_blocking(move || db.write(f))
+        let actor = crate::ledger::current_actor();
+        tokio::task::spawn_blocking(move || db.write_as(actor, f))
             .await
             .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
     }
@@ -482,6 +496,10 @@ pub struct WriteTx<'c> {
     /// [`crate::ledger::append_surviving`], recorded again if this
     /// transaction rolls back.
     pub(crate) surviving: Vec<EventInput>,
+    /// The verified principal of the tool call this transaction runs in,
+    /// stamped by [`crate::ledger::append`] on the events it attributes to
+    /// that caller (slice I7e).
+    pub(crate) actor: Option<crate::ledger::LedgerActor>,
 }
 
 impl WriteTx<'_> {
@@ -497,7 +515,7 @@ pub(crate) fn write_on_connection<T>(
     conn: &mut Connection,
     f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
 ) -> UaResult<T> {
-    run_write(conn, None, f).0
+    run_write(conn, None, None, f).0
 }
 
 /// One write transaction on `conn`: the result of `f` (or of the commit)
@@ -506,6 +524,7 @@ pub(crate) fn write_on_connection<T>(
 fn run_write<T>(
     conn: &mut Connection,
     deadline: Option<&Arc<AtomicU64>>,
+    actor: Option<crate::ledger::LedgerActor>,
     f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>,
 ) -> (UaResult<T>, Vec<Event>) {
     let (failure, surviving) = {
@@ -513,8 +532,13 @@ fn run_write<T>(
             Ok(tx) => tx,
             Err(e) => return (Err(e.into()), Vec::new()),
         };
-        let mut wtx =
-            WriteTx { tx, deadline: deadline.map(Arc::clone), pending: Vec::new(), surviving: Vec::new() };
+        let mut wtx = WriteTx {
+            tx,
+            deadline: deadline.map(Arc::clone),
+            pending: Vec::new(),
+            surviving: Vec::new(),
+            actor: actor.clone(),
+        };
         let out = f(&mut wtx);
         let WriteTx { tx, pending, surviving, .. } = wtx;
         match out {
@@ -529,17 +553,23 @@ fn run_write<T>(
     if surviving.is_empty() {
         return (Err(failure), Vec::new());
     }
-    (Err(failure), record_surviving(conn, surviving))
+    (Err(failure), record_surviving(conn, actor, surviving))
 }
 
 /// Append `events` in a transaction of their own, after the transaction
 /// that first appended them rolled back. A failure here is logged, never
 /// returned: the caller reports the original error.
-fn record_surviving(conn: &mut Connection, events: Vec<EventInput>) -> Vec<Event> {
+fn record_surviving(
+    conn: &mut Connection,
+    actor: Option<crate::ledger::LedgerActor>,
+    events: Vec<EventInput>,
+) -> Vec<Event> {
     let n = events.len();
     let recorded = (|| -> UaResult<Vec<Event>> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut wtx = WriteTx { tx, deadline: None, pending: Vec::new(), surviving: Vec::new() };
+        // The same actor as the transaction that first appended them, so a
+        // surviving event is stamped as it was the first time.
+        let mut wtx = WriteTx { tx, deadline: None, pending: Vec::new(), surviving: Vec::new(), actor };
         for ev in events {
             crate::ledger::append(&mut wtx, ev)?;
         }

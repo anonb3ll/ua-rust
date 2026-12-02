@@ -9478,3 +9478,69 @@ fn a_self_resolved_decision_in_another_organization_is_still_refused() {
     assert_eq!(v.exit_code, 1, "a self-approval must still be refused: {v:?}");
     assert_eq!(v.reason.as_deref(), Some("receipt_sod_violation"), "{v:?}");
 }
+
+/// Slice I7e: an event the ledger stamps with its caller's `actor` exports in
+/// clear and verifies; an event another organization's caller wrote to the
+/// default ledger carries `actor: null` (never that organization's id) and
+/// still exports. Without `actor` in the channel's rule, both rows would be
+/// withheld as `unlisted_payload`.
+#[tokio::test]
+async fn stamped_actors_export_in_clear_and_verify() {
+    use ua_core::identity::Transport;
+    use ua_core::{ActorKind, Caller, PrincipalKind, Profile};
+    use ua_store::ledger::LedgerActor;
+
+    const AGENT_ID: &str = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    const OTHER_ID: &str = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c";
+    let bound = |org: &str, label: &str, id: &str| Caller {
+        label: label.into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Developer,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: org.into(),
+        principal_kind: Some(PrincipalKind::Agent),
+        principal_id: Some(id.into()),
+    };
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    db.write(|tx| key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)).unwrap();
+    for (who, task) in
+        [(bound("default", "builder-1", AGENT_ID), 1), (bound("org-b", "builder-b", OTHER_ID), 2)]
+    {
+        let label = who.label.clone();
+        let db2 = db.clone();
+        ledger::scope_actor(LedgerActor::of(&who), async move {
+            db2.write_async(move |tx| {
+                ledger::append(
+                    tx,
+                    EventInput::new("default", "agent.task.completed", json!({ "task_id": task })).by(label),
+                )
+            })
+            .await
+        })
+        .await
+        .unwrap();
+    }
+    let cp = db.write(|tx| write_hub_cp_at_head(tx, "cp-actor", &sk, FIXTURE_KEY_ID)).unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("actor");
+    export_signed(&db, &cp, &dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    let done: Vec<BundleLedgerEvent> =
+        read_events(&dir).into_iter().filter(|e| e.channel == "agent.task.completed").collect();
+    assert_eq!(done.len(), 2);
+    for e in &done {
+        assert!(!e.redacted, "a stamped row is not withheld: {e:?}");
+    }
+    let p0: Value = serde_json::from_str(&done[0].payload).unwrap();
+    let p1: Value = serde_json::from_str(&done[1].payload).unwrap();
+    assert_eq!(p0["actor"], json!({ "org_id": "default", "kind": "agent", "id": AGENT_ID }));
+    assert_eq!(p1["actor"], Value::Null);
+    let all = std::fs::read_to_string(dir.join("ledger/events.jsonl")).unwrap();
+    assert!(!all.contains(OTHER_ID), "another organization's id never reaches the default ledger");
+}

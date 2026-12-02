@@ -211,6 +211,22 @@ wrapper without blocking on #2790, under two strict rules:
    (`families/graph_store.rs`) before opening a write transaction, and as a
    defense-in-depth invariant inside `GraphRepo` in `ua-store` on every insert.
 
+   **As moved to ids (slice I7e of [identity-migration.md](identity-migration.md)):**
+   outside `'default'` the fence now takes ids. `graph_edge_assert` and
+   `graph_edge_retract` record the caller's verified principal id
+   (`Caller::principal`, set only by the credential resolver; an agent's, or a
+   node's for a session credential naming no agent) with `asserted_by_kind`
+   `'agent'` or `'node'`, never its label. A caller without one (a person until
+   memberships exist, a legacy credential, an anonymous caller) is still
+   refused `principal_id_required`. `ua-graph` accepts a non-system writer
+   there only when its value has the id shape of its kind, and `ua-store`
+   accepts the row only when an open `principal_names` interval of the row's
+   organization holds that id under that kind, so a label, a forgotten
+   principal's id and another organization's id are refused. The default
+   organization keeps the provisional label of rule 1, and the domain paths
+   that stay on their legacy tables outside `'default'` (`task_dependencies`,
+   `task_goal_links`) are unchanged.
+
 **Ledger linkage.** Every node creation, node update, edge assertion, edge
 weight update, and edge retraction appends an `agent.graph.node_created`,
 `agent.graph.node_updated`, `agent.graph.edge_asserted`,

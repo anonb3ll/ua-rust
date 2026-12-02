@@ -68,6 +68,10 @@ pub enum FieldType {
     HubOnlyText,
     /// Free text: `null` or `""` export; anything else stubs the row.
     FreeText,
+    /// The ledger's stamped actor (slice I7e of `docs/identity-migration.md`):
+    /// exactly `{org_id, kind, id}`, an organization label, a principal kind
+    /// and an id. `null` is the cross-organization redaction.
+    Actor,
 }
 
 /// What a bundle does with a channel's rows.
@@ -102,7 +106,7 @@ const fn stub_exact(channel: &'static str) -> ChannelRule {
 }
 
 use FieldType::{
-    Bool, Enum, FreeText, Hex, HubOnlyText, Id, IdArray, Int, IntArray, Label, LabelArray, Timestamp,
+    Actor, Bool, Enum, FreeText, Hex, HubOnlyText, Id, IdArray, Int, IntArray, Label, LabelArray, Timestamp,
 };
 
 /// The revocation reason codes the hub writes on token and OAuth session
@@ -121,10 +125,14 @@ const DELIVERABLE_RELEASE_FIELDS: &[(&str, FieldType)] = &[
     ("approver", Label),
     ("destination", Label),
     ("root_identity", Label),
+    ("actor", Actor),
 ];
 
 /// The verified principal kinds a recorded pair can name (S5).
 const PRINCIPAL_KINDS: &[&str] = &["agent", "node", "user", "system"];
+
+/// The principal kinds a stamped `actor` can name (`principal_names.kind`).
+const ACTOR_KINDS: &[&str] = &["agent", "node", "user"];
 
 /// The checked-in egress table. Exact `Export` rules name the hub-authored
 /// channels an auditor reads in clear; `Stub` family rules classify every
@@ -145,6 +153,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             // an unlisted key would stub the whole row, so both are here.
             ("requested_by_kind", Enum(PRINCIPAL_KINDS)),
             ("requested_by_id", Id),
+            ("actor", Actor),
         ],
     ),
     export(
@@ -163,11 +172,12 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             // the receipt needs when the label is redacted (#2880). Absent on
             // a decision recorded before the field existed.
             ("resolver_is_requester", Bool),
+            ("actor", Actor),
         ],
     ),
     export(
         "agent.approval.consumed",
-        &[("approval_id", Int), ("tool", Label), ("payload_sha256", Hex), ("via", Label)],
+        &[("approval_id", Int), ("tool", Label), ("payload_sha256", Hex), ("via", Label), ("actor", Actor)],
     ),
     // Refusals carry the presented payload's changed field names and a reason.
     stub_exact("agent.approval.refused"),
@@ -192,7 +202,14 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     // Deliverables (`ua-deliverables`).
     export(
         "agent.deliverable.created",
-        &[("org_id", Label), ("deliverable_id", Int), ("task_id", Int), ("kind", Label), ("repo", Label)],
+        &[
+            ("org_id", Label),
+            ("deliverable_id", Int),
+            ("task_id", Int),
+            ("kind", Label),
+            ("repo", Label),
+            ("actor", Actor),
+        ],
     ),
     export(
         "agent.deliverable.revised",
@@ -206,6 +223,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("identity", Hex),
             ("repo", Label),
             ("size_bytes", Int),
+            ("actor", Actor),
         ],
     ),
     export("agent.deliverable.release_authorized", DELIVERABLE_RELEASE_FIELDS),
@@ -213,12 +231,15 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     export("agent.deliverable.release_cancelled", DELIVERABLE_RELEASE_FIELDS),
     export(
         "agent.deliverable.tampered",
-        &[("task_id", Int), ("deliverable_id", Int), ("revision_id", Int), ("sha256", Hex)],
+        &[("task_id", Int), ("deliverable_id", Int), ("revision_id", Int), ("sha256", Hex), ("actor", Actor)],
     ),
     // Agent tokens and OAuth sessions (`ua-tools/src/families/tokens.rs`,
     // `governance/lifecycle.rs`, `ua-server/src/oauth`).
-    export("agent.token.issued", &[("agent", Label), ("token_id", Int)]),
-    export("agent.token.rotated", &[("agent", Label), ("previous_token_id", Int), ("new_token_id", Int)]),
+    export("agent.token.issued", &[("agent", Label), ("token_id", Int), ("actor", Actor)]),
+    export(
+        "agent.token.rotated",
+        &[("agent", Label), ("previous_token_id", Int), ("new_token_id", Int), ("actor", Actor)],
+    ),
     export(
         "agent.token.revoked",
         &[
@@ -226,6 +247,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("token_ids", IntArray),
             ("reason", Enum(REVOKE_REASONS)),
             ("revoked_at", Timestamp),
+            ("actor", Actor),
         ],
     ),
     export(
@@ -237,13 +259,20 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("reason", Enum(REVOKE_REASONS)),
             ("session_id", Id),
             ("sessions", Int),
+            ("actor", Actor),
         ],
     ),
     export(
         "agent.oauth.refresh_reuse",
-        &[("client_id", Id), ("identity", Label), ("session_id", Id), ("revoked_tokens", Int)],
+        &[
+            ("client_id", Id),
+            ("identity", Label),
+            ("session_id", Id),
+            ("revoked_tokens", Int),
+            ("actor", Actor),
+        ],
     ),
-    export("agent.oauth.code_reuse", &[("client_id", Id), ("session_id", Id)]),
+    export("agent.oauth.code_reuse", &[("client_id", Id), ("session_id", Id), ("actor", Actor)]),
     // Node session credentials (`ua-tools/src/families/node_queue/credentials.rs`).
     export(
         "hub.session_credential.minted",
@@ -259,10 +288,11 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("idle_expires_at", Timestamp),
             ("expires_at", Timestamp),
             ("superseded", IdArray),
+            ("actor", Actor),
         ],
     ),
     export("hub.session_credential.revoked", &[("credential_id", Id), ("reason", Label), ("actor", Label)]),
-    export("hub.session_credential.refused", &[("check", Label), ("credential_id", Id)]),
+    export("hub.session_credential.refused", &[("check", Label), ("credential_id", Id), ("actor", Actor)]),
     // MCP server registry (`ua-tools/src/families/mcp/mod.rs`): secret names
     // only, never values.
     export(
@@ -274,24 +304,25 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("review_expires_at", Timestamp),
             ("approval_id", Int),
             ("orphaned_secrets", LabelArray),
+            ("actor", Actor),
         ],
     ),
     // Tasks: ids only; a title is free text.
     export(
         "agent.task.created",
-        &[("task_id", Int), ("title", FreeText), ("priority", Int), ("parent_id", Int)],
+        &[("task_id", Int), ("title", FreeText), ("priority", Int), ("parent_id", Int), ("actor", Actor)],
     ),
-    export("agent.task.completed", &[("task_id", Int)]),
-    export("agent.session.reaped", &[("session_ids", IdArray), ("count", Int)]),
+    export("agent.task.completed", &[("task_id", Int), ("actor", Actor)]),
+    export("agent.session.reaped", &[("session_ids", IdArray), ("count", Int), ("actor", Actor)]),
     // Evidence key store and checkpoints (`ua-store/src/evidence.rs`).
-    export("evidence.key.added", &[("key_id", Label), ("algorithm", Label)]),
-    export("evidence.key.retired", &[("key_id", Label), ("retired_at", Timestamp)]),
-    export("evidence.key.revoked", &[("key_id", Label), ("revoked_at", Timestamp)]),
+    export("evidence.key.added", &[("key_id", Label), ("algorithm", Label), ("actor", Actor)]),
+    export("evidence.key.retired", &[("key_id", Label), ("retired_at", Timestamp), ("actor", Actor)]),
+    export("evidence.key.revoked", &[("key_id", Label), ("revoked_at", Timestamp), ("actor", Actor)]),
     export(
         "evidence.checkpoint.written",
-        &[("checkpoint_id", Label), ("class", Enum(&["hub", "org"])), ("key_id", Label)],
+        &[("checkpoint_id", Label), ("class", Enum(&["hub", "org"])), ("key_id", Label), ("actor", Actor)],
     ),
-    export("evidence.checkpoint.signed", &[("checkpoint_id", Label), ("key_id", Label)]),
+    export("evidence.checkpoint.signed", &[("checkpoint_id", Label), ("key_id", Label), ("actor", Actor)]),
     // Every other hub family is stubbed whole: their payloads carry titles,
     // notes, bodies, paths, commands or caller-supplied text.
     stub_family("agent.agent"),
@@ -436,6 +467,12 @@ pub fn check_field(ty: FieldType, v: &Value, class: CheckpointClass) -> FieldChe
             Some(_) => FieldCheck::FreeText,
             None => FieldCheck::Invalid,
         },
+        Actor => ok(v.as_object().is_some_and(|o| {
+            o.len() == 3
+                && o.get("org_id").and_then(Value::as_str).is_some_and(is_safe_label)
+                && o.get("kind").and_then(Value::as_str).is_some_and(|k| ACTOR_KINDS.contains(&k))
+                && o.get("id").and_then(Value::as_str).is_some_and(is_id_str)
+        })),
     }
 }
 
@@ -564,6 +601,42 @@ mod tests {
         let rev = json!({"kind":"policy","revision":1,"document_sha256":"ab","diff":"+ rule"});
         assert_eq!(schema_stub_class("agent.config.revision", &rev, HUB), None);
         assert_eq!(schema_stub_class("agent.config.revision", &rev, ORG), Some(CLASS_FREE_TEXT_PAYLOAD));
+    }
+
+    /// Slice I7e: every channel exported in clear declares the ledger's
+    /// stamped `actor` (else a stamped row would be withheld as unlisted),
+    /// typed as exactly `{org_id, kind, id}` or the `null` redaction; the
+    /// two channels that record their actor by label keep the label.
+    #[test]
+    fn the_stamped_actor_is_declared_and_typed_on_every_exported_channel() {
+        let actor = json!({"org_id":"default","kind":"agent","id":"0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"});
+        for rule in CHANNEL_RULES {
+            let Disposition::Export(fields) = rule.disposition else { continue };
+            let declared = fields.iter().find(|(k, _)| *k == "actor").map(|(_, t)| *t);
+            let expected =
+                if matches!(rule.channel, "agent.config.revision" | "hub.session_credential.revoked") {
+                    Label
+                } else {
+                    Actor
+                };
+            assert_eq!(declared, Some(expected), "{}", rule.channel);
+        }
+        let issued = |a: Value| json!({"agent":"builder-1","token_id":7,"actor":a});
+        assert_eq!(schema_stub_class("agent.token.issued", &issued(actor.clone()), HUB), None);
+        assert_eq!(schema_stub_class("agent.token.issued", &issued(Value::Null), ORG), None);
+        for bad in [
+            json!({"org_id":"default","kind":"robot","id":"x1"}),
+            json!({"org_id":"default","kind":"agent"}),
+            json!({"org_id":"default","kind":"agent","id":"x1","label":"builder-1"}),
+            json!({"org_id":"has space","kind":"agent","id":"x1"}),
+            json!("builder-1"),
+        ] {
+            assert_eq!(
+                schema_stub_class("agent.token.issued", &issued(bad.clone()), HUB),
+                Some(CLASS_UNLISTED_PAYLOAD),
+                "{bad}"
+            );
+        }
     }
 
     /// r171h nit 5 and the round-4 typing nits: strict RFC 3339 only, hub

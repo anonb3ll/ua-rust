@@ -12,6 +12,25 @@ from its commit history.
 
 ### Added
 
+- Ledger attribution by principal id (slice I7e of
+  `docs/identity-migration.md`; no schema, no new hash form). An event a
+  governed call writes under its caller's own label carries
+  `actor: {org_id, kind, id}` in its payload, from the credential's verified
+  principal (`Registry::call` scopes it over the call; `ledger::append`
+  stamps it). A claimed label, a person, the CLI and system jobs stamp
+  nothing; an event of another organization than the caller's carries
+  `actor: null`; client channels are never stamped, and a hub payload's own
+  `actor` object is refused (`actor_reserved`). `ua_store::attribution`
+  reads who an event is attributed to: a stamped event by its id, through
+  any later rename, and never by label when it has none; a legacy event (before
+  `ledger_meta.actor_from_seq`) by resolving its originator through
+  `principal_names` at the event's own time, so a reused label never takes
+  the old holder's events. Evidence bundles declare `actor` on every
+  channel they export in clear. The graph's non-default-organization fence
+  takes ids: `graph_edge_assert` / `graph_edge_retract` outside `'default'`
+  record the caller's verified principal id, and the store accepts only an
+  id a live principal of that organization holds.
+
 - `oauth_codes(family_id)`, an additive schema part of its own
   (`oauth.v2.codes_family_index`, gate 1 follow-up, hub #2864). The grant's
   code lookups scan `oauth_codes` by `family_id` — the rehome check in

@@ -234,19 +234,40 @@ pub struct RetractEdgeRequest {
     pub generic: bool,
 }
 
+/// Whether `who` is shaped as the immutable id of a `kind` principal (an
+/// agent's or a node's UUIDv7, slice I7e of `docs/identity-migration.md`).
+/// Only the shape: `ua-store` checks that the id is a live principal of the
+/// organization when a node or edge row is written (`principal_id_required`).
+fn is_principal_id(who: &PrincipalId, kind: AssertedByKind) -> bool {
+    match kind {
+        AssertedByKind::Agent => who.as_str().parse::<ua_core::names::AgentId>().is_ok(),
+        AssertedByKind::Node => who.as_str().parse::<ua_core::names::NodeId>().is_ok(),
+        AssertedByKind::Person | AssertedByKind::System => false,
+    }
+}
+
+/// The non-default-organization fence (`docs/graph.md`, ruling 2, moved to
+/// ids by slice I7e): outside `'default'`, a write names its principal by
+/// immutable id (an agent's or a node's), never by label, or is the hub's
+/// own mirror or import. A person has no id until memberships exist, so a
+/// person's write there is still refused.
+fn principal_id_refusal(org_id: &str) -> UaError {
+    UaError::denied(
+        "principal_id_required",
+        format!(
+            "non-system graph writes in non-default organization {org_id:?} must name the writer by its \
+             immutable principal id (an agent's or a node's); a label, or a principal without an id, is refused"
+        ),
+    )
+}
+
 fn check_non_default_org_principal(org_id: &str, prov: &Provenance) -> UaResult<()> {
     if org_id != DEFAULT_ORG {
         let is_system_mirror_or_import = prov.asserted_by.is_system()
             && prov.asserted_by_kind == AssertedByKind::System
             && matches!(prov.source_kind, SourceKind::Mirror | SourceKind::Import);
-        if !is_system_mirror_or_import {
-            return Err(UaError::denied(
-                "principal_id_required",
-                format!(
-                    "non-system graph writes in non-default organization {org_id:?} are refused until \
-                     immutable principal IDs (#2790) land"
-                ),
-            ));
+        if !is_system_mirror_or_import && !is_principal_id(&prov.asserted_by, prov.asserted_by_kind) {
+            return Err(principal_id_refusal(org_id));
         }
     }
     Ok(())
@@ -736,14 +757,8 @@ fn validate_actor(org_id: &str, actor: &PrincipalId, actor_kind: AssertedByKind)
     if actor.is_system() != (actor_kind == AssertedByKind::System) {
         return Err(UaError::invalid("actor = 'system' requires actor_kind = 'system' and vice versa"));
     }
-    if org_id != DEFAULT_ORG && actor_kind != AssertedByKind::System {
-        return Err(UaError::denied(
-            "principal_id_required",
-            format!(
-                "non-system graph writes in non-default organization {org_id:?} are refused until \
-                 immutable principal IDs (#2790) land"
-            ),
-        ));
+    if org_id != DEFAULT_ORG && actor_kind != AssertedByKind::System && !is_principal_id(actor, actor_kind) {
+        return Err(principal_id_refusal(org_id));
     }
     Ok(())
 }
@@ -985,15 +1000,11 @@ pub fn graph_edge_update_weight<R: GraphRepo>(
 /// this function.
 pub fn retract_edge<R: GraphRepo>(repo: &mut R, req: RetractEdgeRequest) -> UaResult<GraphEdgeRow> {
     repo.require_org_exists(&req.org_id)?;
-    if req.org_id != DEFAULT_ORG && req.retractor_kind != AssertedByKind::System {
-        return Err(UaError::denied(
-            "principal_id_required",
-            format!(
-                "non-system graph writes in non-default organization {:?} are refused until \
-                 immutable principal IDs (#2790) land",
-                req.org_id
-            ),
-        ));
+    if req.org_id != DEFAULT_ORG
+        && req.retractor_kind != AssertedByKind::System
+        && !is_principal_id(&req.retractor, req.retractor_kind)
+    {
+        return Err(principal_id_refusal(&req.org_id));
     }
 
     let edge = repo

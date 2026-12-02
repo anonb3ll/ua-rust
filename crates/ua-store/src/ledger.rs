@@ -16,6 +16,27 @@
 //! Pre-migration and imported rows keep `hash_v = 1` (the nine-field Python-
 //! compatible form). [`verify`] checks both forms per row, refuses any other
 //! `hash_v`, and refuses any `hash_v = 1` row after the first `hash_v = 2` row.
+//!
+//! # The actor (slice I7e of `docs/identity-migration.md`)
+//!
+//! An event written inside a tool call whose caller has a verified principal
+//! (`Caller::principal`, set only by the credential resolver) carries
+//! `actor: {org_id, kind, id}` in its payload, which `entry_hash` already
+//! covers, so the hash form is unchanged (open question 5). The registry
+//! scopes the caller's [`LedgerActor`] over the call ([`scope_actor`]); every
+//! write transaction opened inside it carries the actor, and [`append`]
+//! stamps it on an event only when the event's `originator` is exactly the
+//! caller's label (`Caller::actor_pair`): a label the caller only claims, or
+//! an event attributed to someone else, is never given the caller's id. An
+//! event written to another organization's ledger than the caller's carries
+//! `actor: null`, as the approval pairs do (`ORG-EVENT-DEFAULT`). Client
+//! channels ([`is_client_channel`]) are never stamped, and a payload that
+//! already has an `actor` key (a label, on the channels that record one) is
+//! left as it is. A hub payload may not carry an `actor` object of its own:
+//! only the ledger writes one. The first event this build appends records
+//! its `seq` under [`ACTOR_FROM_KEY`]; events before it are legacy, and
+//! their readers resolve the originator's label through `principal_names`
+//! at the event's own time (`crate::attribution`).
 
 use std::fmt::Write as _;
 
@@ -148,6 +169,135 @@ CREATE TABLE IF NOT EXISTS ledger_meta (
 
 /// The `ledger_meta` key recording the imported unhashed prefix.
 pub const LEGACY_PREFIX_KEY: &str = "unhashed_legacy_prefix";
+
+/// The `ledger_meta` key recording the `seq` of the first event appended by
+/// a build that stamps [`LedgerActor`]s (slice I7e). An event at or after it
+/// carries its actor or none; an event before it is legacy, attributed by
+/// its originator's label at its own time (`crate::attribution`).
+pub const ACTOR_FROM_KEY: &str = "actor_from_seq";
+
+/// The payload key [`append`] writes the actor under.
+pub const ACTOR_KEY: &str = "actor";
+
+/// Channels whose payload the client writes (`sdk.*` through
+/// `evidence_append`, `agent.log`): never stamped with an actor, and an
+/// `actor` there is never read as one.
+pub fn is_client_channel(channel: &str) -> bool {
+    channel.starts_with("sdk.") || channel == "agent.log" || channel.starts_with("agent.log.")
+}
+
+/// The verified principal of the tool call an event is written in (slice
+/// I7e). Built only from a [`ua_core::Caller`], so its pair is the one the
+/// credential resolver set (`Caller::actor_pair`): an agent's id beside the
+/// caller's own label, never a claimed one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerActor {
+    org_id: String,
+    kind: &'static str,
+    id: String,
+    label: String,
+}
+
+impl LedgerActor {
+    /// The caller's actor, or `None` when its credential names no verified
+    /// principal (anonymous, stdio, the CLI, a person, a legacy credential).
+    pub fn of(caller: &ua_core::Caller) -> Option<Self> {
+        let (Some(kind), Some(id)) = caller.actor_pair(&caller.label) else {
+            return None;
+        };
+        Some(Self { org_id: caller.org_id.clone(), kind, id: id.to_string(), label: caller.label.clone() })
+    }
+
+    /// The payload value for an event of organization `event_org`: the pair
+    /// with its organization, or `null` when the event is another
+    /// organization's ledger row than the caller's (`ORG-EVENT-DEFAULT`), so
+    /// no ledger carries another organization's id.
+    fn payload_for(&self, event_org: &str) -> Value {
+        if event_org == self.org_id {
+            serde_json::json!({ "org_id": self.org_id, "kind": self.kind, "id": self.id })
+        } else {
+            Value::Null
+        }
+    }
+}
+
+tokio::task_local! {
+    /// The actor of the tool call running on this task, set by
+    /// [`scope_actor`].
+    static CALL_ACTOR: Option<LedgerActor>;
+}
+
+/// Run `fut` with `actor` as the actor of every write transaction it opens
+/// through [`crate::Db::write`] or [`crate::Db::write_async`]. The registry
+/// wraps each governed call in it; a task spawned from inside does not
+/// inherit it, and its events carry no actor.
+pub async fn scope_actor<F: std::future::Future>(actor: Option<LedgerActor>, fut: F) -> F::Output {
+    CALL_ACTOR.scope(actor, fut).await
+}
+
+/// The actor scoped over the current task, if any.
+pub(crate) fn current_actor() -> Option<LedgerActor> {
+    CALL_ACTOR.try_with(Clone::clone).ok().flatten()
+}
+
+/// Stamp the transaction's actor on `input` (see the module docs).
+fn stamp_actor(actor: Option<&LedgerActor>, input: &mut EventInput) -> UaResult<()> {
+    let client = is_client_channel(&input.channel);
+    let Some(obj) = input.payload.as_object_mut() else {
+        return Ok(());
+    };
+    if !client && obj.get(ACTOR_KEY).is_some_and(Value::is_object) {
+        return Err(UaError::invalid_code(
+            "actor_reserved",
+            "an event payload's `actor` object is written by the ledger from the caller's verified \
+             principal, never by the event's writer; the event was not recorded",
+        ));
+    }
+    let Some(actor) = actor else {
+        return Ok(());
+    };
+    if client || obj.contains_key(ACTOR_KEY) || input.originator.as_deref() != Some(actor.label.as_str()) {
+        return Ok(());
+    }
+    obj.insert(ACTOR_KEY.to_string(), actor.payload_for(&input.org_id));
+    Ok(())
+}
+
+/// Record the first stamping build's first `seq` (once; see
+/// [`ACTOR_FROM_KEY`]). A store without `ledger_meta` records nothing, and
+/// its readers treat every event as legacy.
+fn mark_actor_from(tx: &WriteTx<'_>, seq: i64) -> UaResult<()> {
+    let has_meta: bool = tx
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_meta'", [], |_| {
+            Ok(true)
+        })
+        .optional()?
+        .unwrap_or(false);
+    if has_meta {
+        tx.execute(
+            "INSERT OR IGNORE INTO ledger_meta (key, value) VALUES (?1, ?2)",
+            params![ACTOR_FROM_KEY, seq],
+        )?;
+    }
+    Ok(())
+}
+
+/// The recorded [`ACTOR_FROM_KEY`], or `None` when no stamping build has
+/// appended to this ledger (or it has no `ledger_meta`).
+pub fn actor_from_seq(conn: &Connection) -> UaResult<Option<i64>> {
+    let has_meta: bool = conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_meta'", [], |_| {
+            Ok(true)
+        })
+        .optional()?
+        .unwrap_or(false);
+    if !has_meta {
+        return Ok(None);
+    }
+    Ok(conn
+        .query_row("SELECT value FROM ledger_meta WHERE key = ?1", [ACTOR_FROM_KEY], |r| r.get(0))
+        .optional()?)
+}
 
 /// Add `n` unhashed rows to the recorded legacy prefix, inside the write
 /// transaction that copies them.
@@ -425,7 +575,7 @@ fn mint_ulid(conn: &Connection) -> UaResult<String> {
 
 /// Append an event inside the caller's transaction. Returns `None` when the
 /// dedupe key was already used.
-pub fn append(tx: &mut WriteTx<'_>, input: EventInput) -> UaResult<Option<Event>> {
+pub fn append(tx: &mut WriteTx<'_>, mut input: EventInput) -> UaResult<Option<Event>> {
     if input.channel.trim().is_empty() {
         return Err(UaError::invalid("event channel must not be empty"));
     }
@@ -463,6 +613,7 @@ pub fn append(tx: &mut WriteTx<'_>, input: EventInput) -> UaResult<Option<Event>
             return Ok(None);
         }
     }
+    stamp_actor(tx.actor.as_ref(), &mut input)?;
     let payload_str = serde_json::to_string(&input.payload)?;
     let created_at = ua_core::time::now();
     let ulid = mint_ulid(tx)?;
@@ -538,8 +689,10 @@ pub fn append(tx: &mut WriteTx<'_>, input: EventInput) -> UaResult<Option<Event>
             ],
         )?;
     }
+    let seq = tx.last_insert_rowid();
+    mark_actor_from(tx, seq)?;
     let event = Event {
-        seq: tx.last_insert_rowid(),
+        seq,
         ulid,
         channel: input.channel,
         payload: input.payload,
