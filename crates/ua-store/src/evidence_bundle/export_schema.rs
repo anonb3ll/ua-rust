@@ -123,6 +123,9 @@ const DELIVERABLE_RELEASE_FIELDS: &[(&str, FieldType)] = &[
     ("root_identity", Label),
 ];
 
+/// The verified principal kinds a recorded pair can name (S5).
+const PRINCIPAL_KINDS: &[&str] = &["agent", "node", "user", "system"];
+
 /// The checked-in egress table. Exact `Export` rules name the hub-authored
 /// channels an auditor reads in clear; `Stub` family rules classify every
 /// other hub channel on purpose. A channel no rule matches is stubbed as
@@ -137,6 +140,11 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("requested_by", Label),
             ("payload_sha256", Hex),
             ("via", Label),
+            // S5: the requester's verified pair. Absent when the credential
+            // names no principal, `null` for another organization's approval;
+            // an unlisted key would stub the whole row, so both are here.
+            ("requested_by_kind", Enum(PRINCIPAL_KINDS)),
+            ("requested_by_id", Id),
         ],
     ),
     export(
@@ -149,6 +157,8 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("transport", Label),
             ("payload_sha256", Hex),
             ("expires_at", Timestamp),
+            ("resolved_by_kind", Enum(PRINCIPAL_KINDS)),
+            ("resolved_by_id", Id),
         ],
     ),
     export(

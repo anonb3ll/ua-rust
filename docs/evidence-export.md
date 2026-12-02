@@ -381,12 +381,18 @@ without replaying the whole hub.
 | `covers` | Artifact revisions (`id`, `sha256`) released under the approval | `agent.deliverable.released` events |
 
 A receipt carries no free-text reason: reasons are not in the ledger and change
-with a later resolution. Every receipt field comes from hash-verified ledger
-rows or from the approval's immutable columns (tool, payload, requester, run),
-never from columns a later resolution rewrites, so a revoke after the
-checkpoint never changes a re-export. The resolver kind is not recorded in the
-ledger: an approval's resolver is reported as `human` because the hub admits
-only a verified human to approve, and that is the hub's word.
+with a later resolution. Its fields come from the hash-verified resolved event or
+from the approval's columns as they stood at the checkpoint. The resolver's
+*label* is one of the latter, and a relay cancel rewrites `resolved_by` after the
+fact, so the snapshot freezes the self-resolved list it computes at the
+checkpoint instead of trusting the row on every export. #2880 tracks the case
+where that freeze still reads the row and can flag a legitimate approve.
+
+The receipt's own `kind` fields are hub-asserted and speak their own vocabulary
+(`human`, `agent`, `service`); nothing in the bundle checks them. The *verified*
+pair — agent / node / user / system — is a different fact, recorded in the
+`agent.approval.requested` and `agent.approval.resolved` events, and check 7 is
+what reports it (S5 below).
 
 A receipt carries no signature of its own. Its digest is listed in the manifest,
 which the operator's checkpoint signature covers, so a receipt's authorship is
@@ -453,21 +459,21 @@ Binding rules the verifier enforces:
   leave a claim hub-asserted, never verified.
 - A one-time approval names the revisions it covers. A release at a different
   revision is refused even if the approval is still live.
-- `resolver` must be a human. The receipt reports the resolver as the hub's
-  word: the resolved event records the label and the transport, no kind. The
-  verified `(kind, id)` that sits beside it from slice I7a on is in that
-  event's payload, and the separation-of-duties claim reads it there rather
-  than from the receipt; an approval decided before that slice carries no
-  pair. An approved receipt whose resolver is its requester is refused
-  whatever the policy says: that is the hub's own invariant
-  (`approval_resolve` refuses self-approval). A policy rule that names the
-  tool is reported as an extra, never required.
+- `resolver` must be a human. The *receipt's* resolver kind is the hub's word:
+  the receipt's own `kind` vocabulary (`human`) is not something a bundle can
+  check. Beside it, the resolved event records the resolver's verified
+  `(kind, id)` from slice I7a on (a human carries none until memberships exist),
+  and the separation-of-duties claim reads that pair there rather than from the
+  receipt; an approval decided before that slice carries none. An approved
+  receipt whose resolver is its requester is refused whatever the policy says:
+  that is the hub's own invariant (`approval_resolve` refuses self-approval). A
+  policy rule that names the tool is reported as an extra, never required.
 - In a `hub` bundle another organization's requester and resolver labels are
   the fixed placeholder `[redacted-label]` (the ledger records `null` for
-  them), their verified pairs are `null` in the events and read as
-  `not-recorded`, with `resolver_is_requester` carrying the
-  separation-of-duties fact, and that organization's free-text `reason` is
-  omitted. Those resolvers are reported as hub-asserted.
+  them), their verified pairs are `null` in the events and check 7 reads them
+  as not recorded (its case 4), with `resolver_is_requester` carrying the
+  labels' separation-of-duties fact, and that organization's free-text `reason`
+  is omitted. Those resolvers are reported as hub-asserted.
 
 ## S5: the verified pair lives in the ledger, not in a receipt field
 
@@ -488,13 +494,23 @@ neither field: the pair is **absent**, never `null` and never a "not recorded"
 sentinel, and an absent pair means only that it was not recorded — never that
 a different principal acted.
 
+**Egress.** Both pairs are on the export allow-list
+(`crates/ua-store/src/evidence_bundle/export_schema.rs`), as a principal-kind
+enum and an opaque id. That is not cosmetic: the exporter stubs any row carrying
+an unlisted key, so a pair left off the list would turn both approval events
+into hash-only stubs and take every receipt with them. The field check accepts
+`null`, so a **redacted** pair — another organization's — exports as `null`
+rather than stubbing the row. An **unrecorded** pair is different: the writer
+omits both keys, so it is absent from the payload altogether, and nothing
+exports it as `null`.
+
 **What lands now, and what waits for people.** The requester's pair is recorded
 today, because an agent credential names an agent id. The resolver's is
 recorded for a deny or revoke made by the requester (an agent). For a *human*
 resolver it stays absent: people have no principal id until memberships (M1),
 so `AuthIdentity::principal` is `None` and the resolved event carries no pair.
 The wiring lands now and the resolver pair begins to appear with M1; until then
-every approved receipt reports it not-recorded, which is the truthful answer
+every approved receipt's resolver pair is reported not recorded, which is the truthful answer
 and not a fabricated one. This is stated here because it changes what "the
 approver's kind and id" can mean for #2852 today.
 
@@ -505,8 +521,8 @@ approval's organization is not the default, `requested_by_kind` / `_id` and
 `resolved_by_kind` / `_id` are emitted as **`null`**, exactly as the label is.
 That `null` says "this ledger does not carry it", which is deliberately
 different from an absent field's "not recorded". A `hub` bundle therefore holds
-no other organization's pair, and the verifier reports `not-recorded` for it
-rather than a comparison it did not make.
+no other organization's pair, and check 7 takes case 4 for it — `hub-asserted`,
+naming the side — rather than a comparison it did not make.
 
 **Why the receipt does not change, and no format bump is needed.** Every
 receipt struct (`ApprovalReceipt`, `ReceiptActor`, `ReceiptResolver`, …) is
@@ -520,37 +536,64 @@ pre-upgrade checkpoint re-exports byte-identical, and a post-upgrade one differs
 only because its events differ.
 
 **Separation of duties.** Check 7 compares `(kind, id)` when both pairs are
-recorded and reports `not-recorded` otherwise. It never compares an id alone:
-an id is only meaningful with its kind, and the kinds are separate namespaces
-(an agent id and a node id cannot be the same principal). When either pair is
-absent or `null` — a pre-upgrade approval, a hub bundle, or a human resolver
-before M1 — the check falls back to the labels it compares today, cannot be
-`verified`, and its basis names the approvals whose pair is not recorded.
-Where a `hub` bundle omits the pairs, the claim is `not-recorded`, never
-`pass`.
+recorded, and never an id alone: an id is only meaningful with its kind, and
+the kinds are separate namespaces (an agent id and a node id cannot be the same
+principal). The comparison decides in this order:
+
+1. **Both pairs recorded and equal** — refused, with `receipt_sod_violation`,
+   whatever the labels say and whatever the policy says. A matching pair is
+   self-approval in its strongest form.
+2. **Both pairs recorded and different** — not a violation. The claim is
+   `verified` only when the receipt's two labels are bound to hash-verified
+   events *and* the policy in force is bound to its `agent.config.revision`
+   event; with any of those unbound it is `hub-asserted`, and the basis names
+   what is unbound. A pair comparison does not upgrade a claim on its own.
+3. **Pairs different while the labels agree** — not a violation, because the
+   pair is the identity and a label is a display name two principals can share.
+   But the claim cannot be `verified`: two equal labels on an approve point at a
+   hub defect, since the hub's own self-approval guard compares labels. The
+   basis records the disagreement so it is visible, and the claim is
+   `hub-asserted`.
+4. **Either pair absent or `null`** — a pre-upgrade approval, a `hub` bundle
+   that nulled another organization's pair, or a human resolver before M1. The
+   check falls back to the labels it compares today and the best it can report
+   is `hub-asserted`, with the basis naming the side that is not recorded. It
+   is never `verified`, and never `pass`.
+5. **No approve in clear in this bundle** — `not-applicable`.
+
+The requester's pair is read from the `agent.approval.requested` event, so a
+bundle that does not carry that event (an incremental or `org` bundle) cannot
+compare by pair and takes case 4. That is expected, and it is why the same
+checkpoint can be `verified` in a `hub` bundle and `hub-asserted` in a slice of
+it.
 
 **The relay's cancel path.** `relay::cancel` (the withdrawn-draft path) moves a
-pending approval to `denied`, an approved one to `revoked`, rewrites
-`resolved_by`, and emits `relay.cancelled` — not `agent.approval.resolved`.
-That is now stated rather than left implicit: a relay cancel withdraws a draft,
-it is not an approval decision about the action, and it is excluded from
-receipts. A cancelled draft's approval keeps the receipt of its last real
-decision, or has none if it never had one. This is also the case that made a
-frozen row look necessary in the earlier design; with the pair in the event the
-row rewrite cannot damage the evidence, because the evidence was never the row.
+pending approval to `denied`, an approved one to `revoked`, rewrites the row's
+`resolved_by`, and emits `relay.cancelled` — not `agent.approval.resolved`. So
+a relay cancel is a withdrawal of a draft, not an approval decision about the
+action, and it is excluded from receipts: the draft's approval keeps the receipt
+of its last real decision, or has none if it never had one.
+
+The pair in the event does not by itself make that row rewrite harmless. The
+snapshot's self-resolved list, the placeholder labels and check 7's last-approve
+read still consult `approvals.resolved_by` (`snapshot.rs`, `export.rs`), so a
+requester's cancel can still make a legitimate approve look like
+self-approval. That is pre-existing, it is latent while humans act only in the
+default organization, and it is tracked as #2880 — not claimed as fixed here.
 
 **The pre-strip digest needs nothing new.** The requested event already carries
 `payload_sha256`, computed at request time from the payload as the requester
 submitted it (`approvals.rs`, `canonical_sha256_of`), so the pre-strip digest is
-a ledger fact today and the relay's later strip cannot change it. The verifier
-may bind the receipt's `request_digest` to that event when the bundle carries
-it, and reports it hub-asserted when it does not.
+a ledger fact today and the relay's later strip cannot change it. The receipt's
+`request_digest` is a different value and stays hub-asserted: it covers the raw
+payload, the requester label and the tool (`snapshot.rs`), so it cannot be
+checked against the requested event without that payload in clear.
 
-**Ordering.** The write path belongs to I7a's slice: today I7a writes the pair
-onto the `approvals` row, not into the event, so this change starts after #213
-lands. The code edits the two event payloads, the nulling rule beside
-`ledger_label`, and the verifier's separation-of-duties comparison. Red tier, so
-it needs an exact-head go and one read.
+**What the code changes.** I7a (#213, landed) writes the pair onto the
+`approvals` row. This slice adds the same values to the two event payloads, with
+the nulling rule beside `ledger_label`, and teaches check 7 the comparison
+above. No schema part, no migration, no change to the receipt's bytes: the
+verifier reads the pair from events it already binds to.
 
 ## What `ua evidence verify` checks
 
