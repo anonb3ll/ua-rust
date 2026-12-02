@@ -1236,6 +1236,75 @@ async fn relay_status_and_cancel_answer_another_organizations_draft_as_missing()
     assert_no_b(&h.ledger_text(), "the ledger");
 }
 
+/// Slice I7d: a relay draft is its requester's by the verified id it
+/// recorded (`requested_by_id`, written since slice I7a). After the
+/// requester's agent row is gone and its label is registered again, the new
+/// holder neither sees the draft's text or status, lists it, nor cancels it;
+/// the forgotten requester's credential would still be its owner, and a
+/// caller with no id holds no bound draft under the label. A draft that
+/// recorded no pair (a legacy row) stays matched by its label.
+#[tokio::test]
+async fn a_relay_draft_is_its_requesters_by_id_not_its_labels_next_holders() {
+    const LABEL: &str = "relay-x";
+    let h = H::new();
+    let verified = |id: &str| Caller {
+        principal_kind: Some(ua_core::PrincipalKind::Agent),
+        principal_id: Some(id.into()),
+        ..relay_agent(LABEL, DEFAULT_ORG)
+    };
+    let agent_id = |h: &H| -> String {
+        h.hub
+            .db()
+            .read(|c| {
+                Ok(c.query_row("SELECT agent_id FROM agents WHERE label = 'relay-x'", [], |r| r.get(0))?)
+            })
+            .unwrap()
+    };
+    h.ok(&relay_agent(LABEL, DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+    let x = agent_id(&h);
+    h.sql(&format!(
+        "INSERT INTO relay_messages (id, org_id, channel, target, text, text_sha256, chars, bytes, verdict, status,
+             requested_by, requested_by_kind, requested_by_id, created_at, updated_at)
+             VALUES (60, 'default', 'github', 'owner-a/repo#1', 'bound text', 'h', 1, 1, 'pass', 'draft',
+                     '{LABEL}', 'agent', '{x}', 'x', 'x'),
+                    (61, 'default', 'github', 'owner-a/repo#1', 'legacy text', 'h', 1, 1, 'pass', 'draft',
+                     '{LABEL}', NULL, NULL, 'x', 'x');"
+    ))
+    .unwrap();
+    // The requester's agent row goes (as a forget deletes it) and the label
+    // is registered again, with a new id.
+    h.sql(&format!("DELETE FROM agents WHERE agent_id = '{x}'")).unwrap();
+    h.ok(&relay_agent(LABEL, DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+    let y = agent_id(&h);
+    assert_ne!(x, y);
+
+    let relay = |action: &str, params: Value| json!({ "action": action, "params": params });
+    let listed = |v: &Value| -> Vec<i64> {
+        v["drafts"].as_array().unwrap().iter().map(|d| d["draft_id"].as_i64().unwrap()).collect()
+    };
+    let before = h.snapshot();
+    for who in [verified(&y), relay_agent(LABEL, DEFAULT_ORG)] {
+        let what = format!("{:?}", who.principal_id);
+        let e = h.call(&who, "relay_manage", relay("status", json!({ "draft_id": 60 }))).await.unwrap_err();
+        assert_eq!(reason(&e), "not_found", "{what}: {e:?}");
+        let e = h.call(&who, "relay_manage", relay("cancel", json!({ "draft_id": 60 }))).await.unwrap_err();
+        assert_eq!(reason(&e), "not_requester", "{what}: {e:?}");
+        let list = h.ok(&who, "relay_manage", relay("list", json!({}))).await;
+        assert_eq!(listed(&list), [61], "{what}: {list}");
+        let legacy = h.ok(&who, "relay_manage", relay("status", json!({ "draft_id": 61 }))).await;
+        assert_eq!(legacy["text"], "legacy text", "{what}: {legacy}");
+    }
+    assert_eq!(h.snapshot(), before, "no refused call changed a draft");
+    // The id that recorded it is still its requester.
+    let st = h.ok(&verified(&x), "relay_manage", relay("status", json!({ "draft_id": 60 }))).await;
+    assert_eq!(st["text"], "bound text", "{st}");
+    let list = h.ok(&verified(&x), "relay_manage", relay("list", json!({}))).await;
+    assert_eq!(listed(&list), [61, 60], "{list}");
+    // A person sees every draft of the organization.
+    let list = h.ok(&human("operator", DEFAULT_ORG), "relay_manage", relay("list", json!({}))).await;
+    assert_eq!(listed(&list), [61, 60], "{list}");
+}
+
 // --- ledger events -----------------------------------------------------------------------------
 
 /// Another organization's message event carries no `task_id` or

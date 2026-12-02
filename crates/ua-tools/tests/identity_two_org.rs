@@ -76,7 +76,7 @@ impl H {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::for_home(dir.path().join("home"));
-        cfg.human_identities = vec!["operator".into()];
+        cfg.human_identities = vec!["operator".into(), "lead".into()];
         cfg.lifecycle_operators = Some(vec!["operator".into()]);
         let hub = Hub::in_memory(cfg).unwrap();
         hub.db()
@@ -189,10 +189,12 @@ impl H {
 ///   label in the requester-never-approves check, and its retired nodes stay
 ///   owned by the label (`node_register` and `node_heartbeat` check the
 ///   owner by label).
-/// - I7d (registry): a role grant or seat held by `agent-1` stays: the
-///   registry's subject pairs are still `NULL` (their verified source is open
-///   question 14), and `ua_org::authz` reads grants and seats by label, so
-///   the new `agent-1` holds them.
+/// - Registry (I7d, built for rows the tools write; see
+///   `row_8_a_forgotten_agents_grant_and_seat_are_not_its_labels_next_holders`):
+///   a role grant written by SQL with no subject pair, as a legacy row is, has
+///   no id to read, so it stays matched by its label and the new `agent-1`
+///   holds it. No id is read from a label (open question 15); the label
+///   branch goes when I8d makes the pairs `NOT NULL`.
 #[tokio::test]
 async fn row_8_forget_then_register_again_inherits_nothing_of_the_forgotten_id() {
     let h = H::new();
@@ -320,16 +322,17 @@ async fn row_8_forget_then_register_again_inherits_nothing_of_the_forgotten_id()
     let claimed = h.ok(&new, "delegate_claim", json!({ "id": delegation })).await;
     assert_eq!(claimed["claimed"], true, "carry-over owned by I7c: {claimed}");
 
-    // Not built (I7d): the role grant held by the label stays, with no pair
-    // binding it to the forgotten id, so a label read gives it to the new
-    // holder. I7d moves the registry's authority reads to the pairs.
+    // By design (I7d, open question 15): a grant with no subject pair is a
+    // legacy row with no id to read, so it stays matched by its label and the
+    // new holder holds it. A grant the tools write is bound to its agent's id
+    // and is not (`row_8_a_forgotten_agents_grant_and_seat_are_...`).
     assert_eq!(
         h.text(&format!(
             "SELECT role || ':' || COALESCE(principal_id, 'unbound') FROM org_role_grants \
              WHERE org_id = '{ORG_A}' AND label = '{AGENT}'"
         )),
         "member:unbound",
-        "carry-over owned by I7d"
+        "a legacy grant is matched by its label until I8d"
     );
 }
 
@@ -391,4 +394,102 @@ async fn row_8_in_a_second_organization_revokes_its_sign_ins_by_id() {
     for (table, column) in [("session_credentials", "agent_id"), ("oauth_grants", "subject_id")] {
         assert_eq!(h.count(&format!("SELECT COUNT(*) FROM {table} WHERE {column} = '{y}'")), 0, "{table}");
     }
+}
+
+impl H {
+    /// A gated registry write: the operator asks, a second person approves,
+    /// the operator asks again.
+    async fn approved(&self, tool: &str, args: Value) -> Value {
+        let op = operator();
+        let Err(UaError::ApprovalRequired { approval_id, .. }) = self.call(&op, tool, args.clone()).await
+        else {
+            panic!("{tool} is always gated");
+        };
+        let lead = caller("lead", ActorKind::Human, Profile::Operator, ORG_A);
+        self.ok(&lead, "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+        self.ok(&op, tool, args).await
+    }
+
+    fn subject(&self, table: &str, label: &str) -> String {
+        self.text(&format!(
+            "SELECT COALESCE(principal_kind || ':' || principal_id, 'unbound') FROM {table} \
+             WHERE org_id = '{ORG_A}' AND label = '{label}'"
+        ))
+    }
+
+    async fn findings(&self, label: &str) -> Vec<String> {
+        let view = self.ok(&operator(), "org_registry_read", json!({})).await;
+        view["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["identity"] == label)
+            .map(|f| f["issue"].as_str().unwrap().to_string())
+            .collect()
+    }
+}
+
+/// §10 row 8, the registry (slice I7d): forget an agent that holds a role
+/// grant and one that holds a seat, register both labels again, and neither
+/// the grant nor the seat is the new holder's.
+///
+/// The registry tools bind each row to the agent that holds its label when it
+/// is written (its `('agent', id)` subject pair), and the registry's reads
+/// match a bound row by that id only (`ua_org::holds`; `<id> = ? OR (<id> IS
+/// NULL AND <label> = ?)`). So after the forget the new `agent-3` is an
+/// active identity without an office (its label's seat is the forgotten
+/// agent's), and the grant still names the forgotten id. Granting or seating
+/// the label again rebinds the row to the new holder, and is a change even
+/// with the same role, office and profile.
+#[tokio::test]
+async fn row_8_a_forgotten_agents_grant_and_seat_are_not_its_labels_next_holders() {
+    const SEATED: &str = "agent-3";
+    let h = H::new();
+    let op = operator();
+    for label in [AGENT, SEATED] {
+        h.ok(&agent(label, ORG_A), "agent_heartbeat", json!({})).await;
+    }
+    let (x, x3) = (h.agent_id(ORG_A, AGENT), h.agent_id(ORG_A, SEATED));
+    h.ok(
+        &op,
+        "org_office_register",
+        json!({ "slug": "platform", "name": "Platform", "profiles": ["developer"] }),
+    )
+    .await;
+    let seat = json!({ "label": SEATED, "office": "platform", "profile": "developer" });
+    let grant = json!({ "label": AGENT, "role": "member" });
+    h.approved("org_role_register", grant.clone()).await;
+    h.ok(&op, "org_seat_register", seat.clone()).await;
+    assert_eq!(h.subject("org_role_grants", AGENT), format!("agent:{x}"));
+    assert_eq!(h.subject("org_seats", SEATED), format!("agent:{x3}"));
+    assert_eq!(h.findings(SEATED).await, Vec::<String>::new(), "seated");
+
+    for label in [AGENT, SEATED] {
+        for action in ["agent_retire", "agent_forget"] {
+            h.manage(&op, action, json!({ "agent": label, "reason": "decommissioned" })).await;
+        }
+        h.ok(&agent(label, ORG_A), "agent_heartbeat", json!({})).await;
+    }
+    let (y, y3) = (h.agent_id(ORG_A, AGENT), h.agent_id(ORG_A, SEATED));
+    assert!(y != x && y3 != x3, "new ids");
+
+    // Neither row is the new holder's: both still name the forgotten ids,
+    // and the new agent-3 holds no office.
+    assert_eq!(h.subject("org_role_grants", AGENT), format!("agent:{x}"));
+    assert_eq!(h.subject("org_seats", SEATED), format!("agent:{x3}"));
+    assert_eq!(
+        h.findings(SEATED).await,
+        ["active_identity_without_office"],
+        "the seat is the forgotten agent's"
+    );
+
+    // An operator grants and seats the labels again: each row is rebound to
+    // the new holder, and that is a change.
+    let regranted = h.approved("org_role_register", grant).await;
+    assert_eq!(regranted["changed"], true, "{regranted}");
+    let reseated = h.ok(&op, "org_seat_register", seat).await;
+    assert_eq!(reseated["changed"], true, "{reseated}");
+    assert_eq!(h.subject("org_role_grants", AGENT), format!("agent:{y}"));
+    assert_eq!(h.subject("org_seats", SEATED), format!("agent:{y3}"));
+    assert_eq!(h.findings(SEATED).await, Vec::<String>::new());
 }

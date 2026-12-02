@@ -303,6 +303,7 @@ async fn a_re_grant_rewrites_added_by_and_its_pair_together() {
                 tx,
                 ua_core::DEFAULT_ORG,
                 ua_org::RegisterRole { label: AGENT.into(), role: "member".into() },
+                None,
                 "builder-3",
                 pair,
             )?;

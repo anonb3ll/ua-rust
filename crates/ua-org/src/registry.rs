@@ -5,6 +5,15 @@
 //! office is the office of its seat, and the findings are the same four issue
 //! codes. Identity labels compare case-insensitively, which is the
 //! organization rule for the shared label namespace.
+//!
+//! **Who holds a grant or a seat** (slice I7d of `docs/identity-migration.md`).
+//! A role grant and a seat bound to an agent's id (`principal_id`, written by
+//! the tools for a label an agent of the organization holds) are that agent's,
+//! whatever label it holds now, and never another's under the same label; a
+//! row with no id (a person's, a label no agent held when it was written, a
+//! legacy row) is matched by its label. That is [`holds`]: `<id> = ? OR (<id>
+//! IS NULL AND <label> = ?)`, so a grant of a forgotten agent is not its
+//! label's next holder's. No id is read from a label (open question 15).
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -50,6 +59,10 @@ pub struct RoleGrant {
     pub role: String,
     pub added_by: String,
     pub added_at: String,
+    /// The agent the grant is bound to; not in the reply (reads stay the
+    /// same width).
+    #[serde(skip)]
+    pub principal_id: Option<String>,
 }
 
 /// An agent seat. `office` is the office slug.
@@ -60,6 +73,9 @@ pub struct Seat {
     pub profile: String,
     pub agent_kind: String,
     pub created_at: String,
+    /// The agent the seat is bound to; not in the reply.
+    #[serde(skip)]
+    pub principal_id: Option<String>,
 }
 
 /// One validation finding. `office` is the office slug, when the identity has one.
@@ -121,7 +137,11 @@ pub struct RegisterService {
     pub label: String,
 }
 
-/// The registry for `org_id`, with findings against `active` labels.
+/// An active identity: an agent row's label and its id (`agents.agent_id`,
+/// `None` for a row without one).
+pub type Active = (String, Option<String>);
+
+/// The registry for `org_id`, with findings against the `active` agents.
 ///
 /// `roster` is the closed identity roster. `None` is an open roster: every
 /// label counts as admitted, so the two "not in the roster" findings stay quiet.
@@ -129,7 +149,7 @@ pub fn load(
     repo: &mut impl OrgRead,
     org_id: &str,
     roster: Option<&[String]>,
-    active: &[String],
+    active: &[Active],
 ) -> UaResult<Registry> {
     let offices: Vec<Office> = repo.offices(org_id)?.into_iter().map(office_view).collect();
     let roles: Vec<RoleGrant> = repo.roles(org_id)?.into_iter().map(role_view).collect();
@@ -154,29 +174,55 @@ pub fn find_office<'a>(registry: &'a Registry, query: &str) -> Option<&'a Office
         .or_else(|| registry.offices.iter().find(|o| o.name.eq_ignore_ascii_case(token)))
 }
 
-/// Office slugs that seat `label`, in charter order.
-pub fn offices_for_identity(registry: &Registry, label: &str) -> Vec<String> {
+/// Whether a row naming `row_label`, bound to `row_id`, is held by the
+/// identity `label` with the verified agent id `id`: a bound row by its id
+/// only, an unbound row by its label (see the module docs). An identity
+/// with no id holds no bound row, whatever label it gives.
+pub fn holds(row_label: &str, row_id: Option<&str>, label: &str, id: Option<&str>) -> bool {
+    match row_id {
+        Some(bound) => id == Some(bound),
+        None => row_label.eq_ignore_ascii_case(label.trim()),
+    }
+}
+
+/// Office slugs that seat the identity `label` with agent id `id` (`None`
+/// for an identity that has none: a person, an unverified caller), in charter
+/// order. A seat bound to another id is not this identity's, even under its
+/// label.
+pub fn offices_for_identity(registry: &Registry, label: &str, id: Option<&str>) -> Vec<String> {
     registry
         .seats
         .iter()
-        .filter(|s| s.label.eq_ignore_ascii_case(label.trim()))
+        .filter(|s| holds(&s.label, s.principal_id.as_deref(), label, id))
         .map(|s| s.office.clone())
         .collect()
 }
 
-/// The first office that seats `label`.
-pub fn office_for_identity(registry: &Registry, label: &str) -> Option<String> {
-    offices_for_identity(registry, label).into_iter().next()
+/// The first office that seats the identity, as [`offices_for_identity`].
+pub fn office_for_identity(registry: &Registry, label: &str, id: Option<&str>) -> Option<String> {
+    offices_for_identity(registry, label, id).into_iter().next()
+}
+
+/// The role granted to the identity `label` with agent id `id`, matched as
+/// [`offices_for_identity`] matches seats.
+pub fn role_for_identity<'a>(registry: &'a Registry, label: &str, id: Option<&str>) -> Option<&'a str> {
+    registry
+        .roles
+        .iter()
+        .find(|r| holds(&r.label, r.principal_id.as_deref(), label, id))
+        .map(|r| r.role.as_str())
 }
 
 /// Findings in the original order: services, then seated members, then active
-/// labels that have no office and are not service identities.
+/// agents that have no office and are not service identities. An active
+/// agent's office is a seat it [`holds`]: a seat bound to another agent's id
+/// does not seat it, even under its label.
 pub fn validate(
     offices: &[Office],
     seats: &[Seat],
     services: &[String],
     roster: Option<&[String]>,
-    active: &[String],
+    active: &[Active],
 ) -> Vec<Finding> {
     let mut services_sorted = services.to_vec();
     services_sorted.sort_by(|a, b| fold(a).cmp(&fold(b)).then(a.cmp(b)));
@@ -196,9 +242,9 @@ pub fn validate(
         }
     }
     let mut active_sorted = active.to_vec();
-    active_sorted.sort_by(|a, b| fold(a).cmp(&fold(b)).then(a.cmp(b)));
-    for label in active_sorted {
-        let seated = seat_office(seats, &label).is_some();
+    active_sorted.sort_by(|(a, _), (b, _)| fold(a).cmp(&fold(b)).then(a.cmp(b)));
+    for (label, id) in active_sorted {
+        let seated = seats.iter().any(|s| holds(&s.label, s.principal_id.as_deref(), &label, id.as_deref()));
         let service = services.iter().any(|s| s.eq_ignore_ascii_case(&label));
         if !seated && !service {
             findings.push(finding(&label, None, ISSUE_ACTIVE_WITHOUT_OFFICE));
@@ -294,17 +340,24 @@ pub fn register_role(
     input: RegisterRole,
     actor: &str,
 ) -> UaResult<Outcome<RoleGrant>> {
-    register_role_by(repo, org_id, input, actor, (None, None))
+    register_role_by(repo, org_id, input, None, actor, (None, None))
 }
 
 /// [`register_role`] recording `actor`'s verified `(kind, id)` pair beside
 /// `added_by` (slice I7a of `docs/identity-migration.md`): the caller's own
 /// pair from its credential (`Caller::actor_pair`), both halves or neither.
 /// A re-grant writes the pair with the new `added_by` in one statement.
+///
+/// `holder` is the agent id the grant is bound to (slice I7d): the id of the
+/// agent of `org_id` that holds the label now, verified by the caller (never
+/// a request argument), or `None` to leave it unbound. Granting the same
+/// role again to a row bound to another id (a forgotten agent's) rebinds it
+/// to `holder` and is a change.
 pub fn register_role_by(
     repo: &mut impl OrgWrite,
     org_id: &str,
     input: RegisterRole,
+    holder: Option<&str>,
     actor: &str,
     actor_pair: ActorPair<'_>,
 ) -> UaResult<Outcome<RoleGrant>> {
@@ -314,7 +367,7 @@ pub fn register_role_by(
     refuse_seat(repo, org_id, &label, "an identity label is a seat or a role, not both")?;
     let existing = repo.roles(org_id)?;
     if let Some(prev) = existing.iter().find(|r| r.label.eq_ignore_ascii_case(&label)) {
-        if prev.role == role {
+        if prev.role == role && prev.principal_id.as_deref() == holder {
             return Ok(Outcome { changed: false, value: role_view(prev.clone()) });
         }
         if prev.role == "org_owner"
@@ -329,6 +382,7 @@ pub fn register_role_by(
             role: role.to_string(),
             added_by: actor.to_string(),
             added_at: ua_core::time::now(),
+            principal_id: holder.map(str::to_string),
         };
         repo.update_role(&row, actor_pair)?;
         let value = role_view(row);
@@ -351,6 +405,7 @@ pub fn register_role_by(
         role: role.to_string(),
         added_by: actor.to_string(),
         added_at: ua_core::time::now(),
+        principal_id: holder.map(str::to_string),
     };
     repo.insert_role(&row, actor_pair)?;
     let value = role_view(row);
@@ -373,6 +428,19 @@ pub fn register_seat(
     input: RegisterSeat,
     actor: &str,
 ) -> UaResult<Outcome<Seat>> {
+    register_seat_by(repo, org_id, input, None, actor)
+}
+
+/// [`register_seat`] binding the seat to `holder`, as [`register_role_by`]
+/// binds a grant: seating a label again with the same office, profile and
+/// kind on a row bound to another id rebinds it and is a change.
+pub fn register_seat_by(
+    repo: &mut impl OrgWrite,
+    org_id: &str,
+    input: RegisterSeat,
+    holder: Option<&str>,
+    actor: &str,
+) -> UaResult<Outcome<Seat>> {
     let label = clean_label(&input.label)?;
     let kind = clean_kind(input.agent_kind.as_deref())?;
     let office_query = input.office.trim();
@@ -390,7 +458,11 @@ pub fn register_seat(
     refuse_role(repo, org_id, &label, "an identity label is a seat or a role, not both")?;
     let existing = repo.seats(org_id)?;
     if let Some(prev) = existing.iter().find(|s| s.label.eq_ignore_ascii_case(&label)) {
-        if prev.office_id == office.id && prev.profile == profile && prev.agent_kind == kind {
+        if prev.office_id == office.id
+            && prev.profile == profile
+            && prev.agent_kind == kind
+            && prev.principal_id.as_deref() == holder
+        {
             return Ok(Outcome { changed: false, value: seat_view(prev) });
         }
         let row = NewSeat {
@@ -400,6 +472,7 @@ pub fn register_seat(
             profile: profile.to_string(),
             agent_kind: kind.to_string(),
             created_at: prev.created_at.clone(),
+            principal_id: holder.map(str::to_string),
         };
         repo.update_seat(&row)?;
         let value = Seat {
@@ -408,6 +481,7 @@ pub fn register_seat(
             profile: profile.to_string(),
             agent_kind: kind.to_string(),
             created_at: prev.created_at.clone(),
+            principal_id: holder.map(str::to_string),
         };
         repo.record(
             CHANNEL,
@@ -432,6 +506,7 @@ pub fn register_seat(
         profile: profile.to_string(),
         agent_kind: kind.to_string(),
         created_at: created_at.clone(),
+        principal_id: holder.map(str::to_string),
     };
     repo.insert_seat(&row)?;
     let value = Seat {
@@ -440,6 +515,7 @@ pub fn register_seat(
         profile: profile.to_string(),
         agent_kind: kind.to_string(),
         created_at,
+        principal_id: holder.map(str::to_string),
     };
     repo.record(
         CHANNEL,
@@ -540,7 +616,13 @@ fn office_view(row: OfficeRow) -> Office {
 }
 
 fn role_view(row: RoleRow) -> RoleGrant {
-    RoleGrant { label: row.label, role: row.role, added_by: row.added_by, added_at: row.added_at }
+    RoleGrant {
+        label: row.label,
+        role: row.role,
+        added_by: row.added_by,
+        added_at: row.added_at,
+        principal_id: row.principal_id,
+    }
 }
 
 fn seat_view(row: &ua_store::org::SeatRow) -> Seat {
@@ -550,6 +632,7 @@ fn seat_view(row: &ua_store::org::SeatRow) -> Seat {
         profile: row.profile.clone(),
         agent_kind: row.agent_kind.clone(),
         created_at: row.created_at.clone(),
+        principal_id: row.principal_id.clone(),
     }
 }
 
@@ -655,6 +738,7 @@ mod tests {
             profile: "developer".into(),
             agent_kind: "local".into(),
             created_at: String::new(),
+            principal_id: None,
         }
     }
 
@@ -677,7 +761,7 @@ mod tests {
         assert_eq!(unknown[0].issue, ISSUE_MEMBER_NOT_IN_ROSTER);
         assert_eq!(unknown[0].office.as_deref(), Some("platform"));
 
-        let active = validate(&offices, &seats, &[], None, &["mystery-agent".into()]);
+        let active = validate(&offices, &seats, &[], None, &[("mystery-agent".into(), None)]);
         assert_eq!(active[0].issue, ISSUE_ACTIVE_WITHOUT_OFFICE);
 
         let services = vec!["bridge-sender".into()];
@@ -686,7 +770,7 @@ mod tests {
             &seats,
             &services,
             Some(&["builder-1".into(), "bridge-sender".into()]),
-            &["bridge-sender".into(), "mystery-agent".into()],
+            &[("bridge-sender".into(), None), ("mystery-agent".into(), None)],
         );
         assert_eq!(exempt.len(), 1);
         assert_eq!(exempt[0].identity, "mystery-agent");
@@ -729,9 +813,70 @@ mod tests {
         assert_eq!(find_office(&registry, " Platform ").map(|o| o.slug.as_str()), Some("platform"));
         // "Review" matches the slug `review` before the other office's name.
         assert_eq!(find_office(&registry, "Review").map(|o| o.slug.as_str()), Some("review"));
-        assert_eq!(offices_for_identity(&registry, "Builder-1"), vec!["platform".to_string()]);
-        assert_eq!(office_for_identity(&registry, "reviewer-1").as_deref(), Some("review"));
-        assert_eq!(office_for_identity(&registry, "nobody"), None);
+        assert_eq!(offices_for_identity(&registry, "Builder-1", None), vec!["platform".to_string()]);
+        assert_eq!(office_for_identity(&registry, "reviewer-1", None).as_deref(), Some("review"));
+        assert_eq!(office_for_identity(&registry, "nobody", None), None);
+    }
+
+    fn bound(mut s: Seat, id: &str) -> Seat {
+        s.principal_id = Some(id.into());
+        s
+    }
+
+    fn grant(label: &str, role: &str, id: Option<&str>) -> RoleGrant {
+        RoleGrant {
+            label: label.into(),
+            role: role.into(),
+            added_by: "operator".into(),
+            added_at: String::new(),
+            principal_id: id.map(str::to_string),
+        }
+    }
+
+    /// Slice I7d: a grant or seat bound to an agent's id is that agent's
+    /// under any label and never another's under its label; an unbound one
+    /// is matched by its label, by an identity with an id or without one.
+    #[test]
+    fn a_bound_grant_or_seat_is_held_by_its_id_and_an_unbound_one_by_its_label() {
+        let registry = Registry {
+            org_id: DEFAULT_ORG_ID.into(),
+            offices: vec![office("platform", "Platform"), office("review", "Review")],
+            roles: vec![grant("agent-1", "member", Some("id-x")), grant("operator", "org_owner", None)],
+            seats: vec![bound(seat("agent-1", "platform"), "id-x"), seat("reviewer-1", "review")],
+            service_identities: vec![],
+            findings: vec![],
+        };
+        // The bound rows: the agent's id holds them under its label or a new one.
+        assert_eq!(role_for_identity(&registry, "agent-1", Some("id-x")), Some("member"));
+        assert_eq!(role_for_identity(&registry, "agent-9", Some("id-x")), Some("member"));
+        assert_eq!(office_for_identity(&registry, "Agent-1", Some("id-x")).as_deref(), Some("platform"));
+        // The label's next holder, and an identity with no id, hold neither.
+        for id in [Some("id-y"), None] {
+            assert_eq!(role_for_identity(&registry, "agent-1", id), None, "{id:?}");
+            assert!(offices_for_identity(&registry, "agent-1", id).is_empty(), "{id:?}");
+        }
+        // The unbound rows, by label, with an id or without one.
+        for id in [Some("id-z"), None] {
+            assert_eq!(role_for_identity(&registry, "Operator", id), Some("org_owner"));
+            assert_eq!(office_for_identity(&registry, "reviewer-1", id).as_deref(), Some("review"));
+        }
+        assert!(holds("a", None, " A ", None));
+        assert!(!holds("a", Some("x"), "a", None));
+
+        // The findings: a seat bound to another id leaves the label's holder
+        // without an office; the bound agent is seated under a new label.
+        let seats = registry.seats.clone();
+        let offices = registry.offices.clone();
+        let next = validate(&offices, &seats, &[], None, &[("agent-1".into(), Some("id-y".into()))]);
+        assert_eq!(next.len(), 1);
+        assert_eq!(
+            (next[0].identity.as_str(), next[0].issue.as_str()),
+            ("agent-1", ISSUE_ACTIVE_WITHOUT_OFFICE)
+        );
+        let renamed = validate(&offices, &seats, &[], None, &[("agent-9".into(), Some("id-x".into()))]);
+        assert!(renamed.is_empty(), "{renamed:?}");
+        let unbound = validate(&offices, &seats, &[], None, &[("reviewer-1".into(), Some("id-r".into()))]);
+        assert!(unbound.is_empty(), "{unbound:?}");
     }
 
     #[test]
