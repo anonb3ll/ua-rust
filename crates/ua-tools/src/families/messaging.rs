@@ -475,6 +475,10 @@ struct Viewer {
     humans: Vec<String>,
     /// The caller's organization: the only one whose mail it sends or reads.
     org: String,
+    /// The verified `(kind, id)` pair recorded as a message's sender (slice
+    /// I7a, condition D1): the caller's own, beside its verified label only;
+    /// both `None` (not recorded) for an unverified or in-process sender.
+    sender_pair: (Option<&'static str>, Option<String>),
 }
 
 impl Viewer {
@@ -487,7 +491,12 @@ impl Viewer {
         let unrestricted = may_read_all_mail(cfg, &ctx.caller);
         let own_local = (identity.is_none() && ctx.caller.label != ua_core::identity::LOCAL_LABEL)
             .then(|| ctx.caller.label.clone());
+        let sender_pair = match identity.as_deref().map(|i| ctx.caller.actor_pair(i)) {
+            Some((kind, id)) => (kind, id.map(str::to_string)),
+            None => (None, None),
+        };
         Self {
+            sender_pair,
             identity,
             unrestricted,
             own_local,
@@ -1171,11 +1180,13 @@ fn send(tx: &mut WriteTx<'_>, v: &Viewer, a: SendArgs, crew: Option<&str>) -> Ua
     )?
     .ok_or_else(|| UaError::internal("message event was not appended"))?;
     let org_payload = (!default).then(|| payload.to_string());
+    let sender_pair =
+        if v.identity.as_deref() == Some(sender.as_str()) { v.sender_pair.clone() } else { (None, None) };
     tx.execute(
         "INSERT INTO message_index (org_id, message_id, recipient, sender, act, conversation_id, reply_to, \
          expects_reply, task_id, delegation_id, event_ulid, event_seq, created_at, target_session, sender_session, \
-         org_payload) \
-         VALUES (?15, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?16)",
+         org_payload, sender_kind, sender_id) \
+         VALUES (?15, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?16, ?17, ?18)",
         params![
             mid,
             recipient,
@@ -1192,7 +1203,9 @@ fn send(tx: &mut WriteTx<'_>, v: &Viewer, a: SendArgs, crew: Option<&str>) -> Ua
             target,
             sender_session,
             org,
-            org_payload
+            org_payload,
+            sender_pair.0,
+            sender_pair.1
         ],
     )?;
     let mut result = json!({
@@ -1836,6 +1849,7 @@ pub(crate) fn send_system(
         local_label: from.to_string(),
         humans: Vec::new(),
         org: org.into(),
+        sender_pair: (None, None),
     };
     send(
         tx,

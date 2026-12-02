@@ -18,9 +18,34 @@ use ua_store::graph::{
 };
 use ua_store::{Db, Part, ledger, org};
 
+/// The `memory` columns `push_memory_note_eligibility_sql` reads. See the note
+/// in `open_graph_db`: a stub, so `ua-graph` keeps no dependency on `ua-memory`.
+const MEMORY_STUB_PART: &str = "test.memory.stub";
+const MEMORY_STUB_DDL: &str = "
+CREATE TABLE IF NOT EXISTS memory (
+    id            TEXT PRIMARY KEY,
+    org_id        TEXT NOT NULL,
+    content       TEXT NOT NULL,
+    tags          TEXT NOT NULL DEFAULT '[]',
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL,
+    superseded_by TEXT,
+    expires_at    TEXT
+);";
+
 fn open_graph_db() -> Db {
     let mut parts: Vec<Part> =
         vec![ledger::SCHEMA.into(), ledger::META_SCHEMA.into(), org::STORE_PART.into()];
+    // C2c: a graph read of a `memory_note` node is decided by the note row it
+    // names, so a graph database needs a `memory` table to read nodes at all.
+    // This is a SHAPE STUB, not the memory schema: `ua-graph` may not depend on
+    // `ua-memory` (`crates/ua-memory/tests/boundary.rs`: every dependency kind
+    // counts, because a direct call path skips the registry), so the fixture
+    // carries only the columns the predicate reads. The real schema and the
+    // governed path are exercised in `crates/ua-tools/tests/graph_store.rs`,
+    // which runs against the hub's full registry; a column renamed there fails
+    // there, not here.
+    parts.push(ua_store::SchemaPart { name: MEMORY_STUB_PART, sql: MEMORY_STUB_DDL }.into());
     parts.extend(schema_parts());
     let db = Db::open_in_memory(&parts).expect("open in-memory graph db");
     // Seed a second organization (`org-b`) for cross-org tests.
@@ -34,6 +59,18 @@ fn open_graph_db() -> Db {
     })
     .expect("seed org-b");
     db
+}
+
+/// The note row a `memory_note` node names. A node without one is invisible
+/// (`push_memory_note_eligibility_sql`), so every fixture that ensures a
+/// memory-note node creates its note in the same transaction.
+fn ensure_note_row_in(tx: &rusqlite::Transaction<'_>, org_id: &str, id: &str) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO memory (id, content, tags, created_at, updated_at, org_id) \
+         VALUES (?1, 'fixture', '[]', ?2, ?2, ?3)",
+        rusqlite::params![id, ua_core::time::now(), org_id],
+    )?;
+    Ok(())
 }
 
 fn prov_agent(label: &str) -> Provenance {
@@ -73,6 +110,9 @@ fn ensure_org_node(db: &Db, org_id: &str, kind: NodeKind, ext: &str) -> ua_store
                 max_nodes_per_org: 0,
             },
         )?;
+        if matches!(kind, NodeKind::MemoryNote) {
+            ensure_note_row_in(tx, org_id, ext)?;
+        }
         Ok(row)
     })
     .expect("ensure node")
@@ -1023,6 +1063,7 @@ fn same_org_visibility_before_after_invariant_and_as_of_reads() {
                     max_nodes_per_org: 0,
                 },
             )?;
+            ensure_note_row_in(tx, DEFAULT_ORG, &format!("secret-{i}"))?;
             assert_edge(
                 tx,
                 AssertEdgeRequest {
@@ -1971,6 +2012,7 @@ fn generic_assertion_scope_refused_per_node_live_cap_and_source_kind_fallback() 
     // 3. No-ledger-seq fallback: when record_event returns None, SourceKind::Event falls back to `tool`.
     let (nl_node, nl_edge) = db
         .write(|tx| {
+            ensure_note_row_in(tx, DEFAULT_ORG, "no-ledger-node")?;
             let mut repo = NoLedgerRepo(tx);
             let (node, _) = graph_node_ensure(
                 &mut repo,
@@ -2122,6 +2164,7 @@ fn sql_deadline_enforcement_exact_ppr_scan_cap_skip_hubs_clamp_and_endpoint_node
                     max_nodes_per_org: 0,
                 },
             )?;
+            ensure_note_row_in(tx, DEFAULT_ORG, &format!("scan-priv-{i}"))?;
             priv_nodes.push(pn);
         }
         for w in priv_nodes.windows(2) {
@@ -3592,4 +3635,280 @@ fn graph_edge_update_weight_records_same_tx_event_rolls_back_redacts_and_updates
     assert_eq!(ob_ev["old_weight"], 1.0);
     assert_eq!(ob_ev["new_weight"], 4.5);
     assert!(ob_ev.get("updated_by").is_none());
+}
+
+// ---------------------------------------------------------------------------
+// C2c: a `memory_note` node is only as visible as the note it names
+// (`docs/graph.md`, "What the join enforces until #2799").
+// ---------------------------------------------------------------------------
+
+fn note_scope() -> VisibilityScope {
+    VisibilityScope::org_only()
+}
+
+fn read_note_ids(
+    db: &Db,
+    probe: &str,
+    seed: &str,
+    scope: &VisibilityScope,
+) -> (Option<String>, Vec<String>, Vec<String>) {
+    db.read_mut(|c| {
+        let mut repo = SqliteGraph::new(c);
+        let got = node_get(&mut repo, DEFAULT_ORG, Some(probe), None, None, scope).ok().map(|n| n.id);
+        let nbrs = neighbors(
+            &mut repo,
+            NeighborsRequest {
+                org_id: DEFAULT_ORG.into(),
+                node_id: Some(seed.to_string()),
+                kind: None,
+                external_id: None,
+                direction: EdgeDirection::Both,
+                edge_kinds: vec![],
+                node_kinds: vec![NodeKind::MemoryNote],
+                as_of: None,
+                include_proposed: false,
+                limit: Some(50),
+                cursor: None,
+                deadline_ms: None,
+                scope: scope.clone(),
+            },
+        )?;
+        let nbr_ids: Vec<String> = nbrs.neighbors.iter().map(|e| e.node.id.clone()).collect();
+        let kh = k_hop(
+            &mut repo,
+            KHopRequest {
+                org_id: DEFAULT_ORG.into(),
+                seed_ids: vec![seed.to_string()],
+                max_hops: Some(2),
+                direction: EdgeDirection::Both,
+                edge_kinds: vec![],
+                node_kinds: vec![NodeKind::MemoryNote],
+                as_of: None,
+                include_proposed: false,
+                max_nodes: Some(50),
+                max_edges: Some(50),
+                max_degree_per_node: Some(50),
+                max_visited_edges: Some(100),
+                skip_hubs_over: None,
+                deadline_ms: None,
+                scope: scope.clone(),
+            },
+        )?;
+        let kh_ids: Vec<String> = kh.nodes.iter().map(|n| n.id.clone()).collect();
+        Ok((got, nbr_ids, kh_ids))
+    })
+    .expect("read note ids")
+}
+
+#[test]
+fn narrowing_a_note_in_memory_alone_removes_its_node_from_graph_reads() {
+    let db = open_graph_db();
+    let scope = note_scope();
+    let hub = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, "note-hub");
+    let note = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, "note-narrow");
+    db.write(|tx| {
+        assert_edge(
+            tx,
+            AssertEdgeRequest {
+                org_id: DEFAULT_ORG.into(),
+                src_id: hub.id.clone(),
+                dst_id: note.id.clone(),
+                kind: EdgeKind::Extends,
+                assertion_scope: String::new(),
+                state: EdgeState::Active,
+                weight: 1.0,
+                provenance: prov_agent("builder-1"),
+                valid_from: None,
+                valid_to: None,
+                meta_json: None,
+                scope: scope.clone(),
+                generic: true,
+                max_edges_per_org: 0,
+                max_live_edges_per_node: 0,
+                cycle_bounds: CycleCheckPolicy::default(),
+            },
+        )?;
+        Ok(())
+    })
+    .expect("assert edge to the note");
+
+    // Control: while the note is live, every read finds it.
+    let (got, nbrs, kh) = read_note_ids(&db, &note.id, &hub.id, &scope);
+    assert_eq!(got.as_deref(), Some(note.id.as_str()), "node_get sees the live note");
+    assert_eq!(nbrs, vec![note.id.clone()], "neighbors sees the live note");
+    assert!(kh.contains(&note.id), "k_hop sees the live note: {kh:?}");
+
+    // Narrow in `memory` ONLY: the graph row is untouched.
+    db.write(|tx| {
+        tx.execute("UPDATE memory SET superseded_by = 'note-narrow-successor' WHERE id = 'note-narrow'", [])?;
+        Ok(())
+    })
+    .expect("supersede the note");
+
+    let (got, nbrs, kh) = read_note_ids(&db, &note.id, &hub.id, &scope);
+    assert_eq!(got, None, "a superseded note's node is no longer readable");
+    assert!(nbrs.is_empty(), "neighbors drops a superseded note: {nbrs:?}");
+    assert!(!kh.contains(&note.id), "k_hop drops a superseded note: {kh:?}");
+}
+
+#[test]
+fn widening_a_graph_node_does_not_expose_a_note_that_does_not_exist() {
+    let db = open_graph_db();
+    let scope = note_scope();
+    // A node with no note row at all: the shape a half-written or hand-imported
+    // graph row takes.
+    let ghost = db
+        .write(|tx| {
+            graph_node_ensure(
+                tx,
+                EnsureNodeRequest {
+                    org_id: DEFAULT_ORG.into(),
+                    kind: NodeKind::MemoryNote,
+                    external_id: "note-ghost".into(),
+                    display_label: None,
+                    visibility: Visibility::Private,
+                    team_id: None,
+                    owner_type: Some(OwnerType::Agent),
+                    owner_id: Some("someone-else".into()),
+                    provenance: prov_agent("builder-1"),
+                    meta_json: None,
+                    max_nodes_per_org: 0,
+                },
+            )
+            .map(|(row, _)| row)
+        })
+        .expect("ensure a note node without a note");
+
+    let read = |db: &Db| {
+        db.read_mut(|c| {
+            Ok(node_get(&mut SqliteGraph::new(c), DEFAULT_ORG, Some(&ghost.id), None, None, &scope).ok())
+        })
+        .expect("node_get")
+    };
+    assert!(read(&db).is_none(), "an absent note is not readable through its node");
+
+    // Widen the graph columns. Under the old rule this alone made the node
+    // readable, which is what made the columns authoritative and the hole real.
+    db.write(|tx| {
+        tx.execute("UPDATE graph_nodes SET visibility = 'org' WHERE id = ?1", [&ghost.id])?;
+        Ok(())
+    })
+    .expect("widen the node to org visibility");
+
+    assert!(
+        read(&db).is_none(),
+        "visibility on graph_nodes is a pre-filter, never sufficient for a memory_note"
+    );
+}
+
+#[test]
+fn deleted_and_expired_notes_are_not_returned_by_graph_reads() {
+    let db = open_graph_db();
+    let scope = note_scope();
+    let live = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, "note-live");
+    let deleted = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, "note-deleted");
+    let expired = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, "note-expired");
+
+    db.write(|tx| {
+        // A note is soft-deleted by tag (`ua_memory::note::DELETED_TAG`).
+        tx.execute("UPDATE memory SET tags = ?1 WHERE id = 'note-deleted'", ["[\"meta:deleted\"]"])?;
+        tx.execute("UPDATE memory SET expires_at = ?1 WHERE id = 'note-expired'", ["2000-01-01T00:00:00Z"])?;
+        Ok(())
+    })
+    .expect("soft-delete and expire");
+
+    let read = |id: &str| {
+        db.read_mut(
+            |c| Ok(node_get(&mut SqliteGraph::new(c), DEFAULT_ORG, Some(id), None, None, &scope).ok()),
+        )
+        .expect("node_get")
+    };
+    assert_eq!(read(&live.id).map(|n| n.id), Some(live.id.clone()), "a live note still reads");
+    assert!(read(&deleted.id).is_none(), "a delete-tagged note must not be readable");
+    assert!(read(&expired.id).is_none(), "an expired note must not be readable");
+}
+
+#[test]
+fn graph_reads_require_the_memory_schema() {
+    // The dependency is asserted, not assumed: a graph database holds the memory
+    // schema the way it holds `orgs`, and a read fails closed without it rather
+    // than silently returning memory_note rows unfiltered.
+    let mut parts: Vec<Part> =
+        vec![ledger::SCHEMA.into(), ledger::META_SCHEMA.into(), org::STORE_PART.into()];
+    parts.extend(schema_parts());
+    let db = Db::open_in_memory(&parts).expect("open a graph db with no memory schema");
+    let note = db
+        .write(|tx| {
+            graph_node_ensure(
+                tx,
+                EnsureNodeRequest {
+                    org_id: DEFAULT_ORG.into(),
+                    kind: NodeKind::MemoryNote,
+                    external_id: "note-no-schema".into(),
+                    display_label: None,
+                    visibility: Visibility::Org,
+                    team_id: None,
+                    owner_type: None,
+                    owner_id: None,
+                    provenance: prov_agent("builder-1"),
+                    meta_json: None,
+                    max_nodes_per_org: 0,
+                },
+            )
+            .map(|(row, _)| row)
+        })
+        .expect("ensure a node in a db with no memory schema");
+
+    let err = db
+        .read_mut(|c| {
+            node_get(&mut SqliteGraph::new(c), DEFAULT_ORG, Some(&note.id), None, None, &note_scope())
+        })
+        .expect_err("a graph read without the memory schema must fail closed");
+    let text = format!("{err:?}");
+    assert!(text.contains("memory"), "the refusal must name the missing dependency, got: {text}");
+}
+
+#[test]
+fn every_graph_nodes_read_applies_the_visibility_predicate() {
+    // C2c guard. `push_visibility_sql` is the single choke point for node reads,
+    // so a new node query that skips it re-opens the disclosure for
+    // `memory_note` nodes. Both shapes count: a query that opens the table
+    // (`FROM graph_nodes`) and one that joins it (`JOIN graph_nodes`), since
+    // the neighbors, k_hop/PPR and degree readers join. The only exempt readers
+    // are the write path's `find_node_by_*_internal_sql` lookups, which must see
+    // a row regardless of the caller's visibility.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ua-store/src/graph.rs");
+    let src = std::fs::read_to_string(&path).expect("read ua-store/src/graph.rs");
+    let lower = src.to_lowercase();
+    let mut hits: Vec<usize> = Vec::new();
+    for pat in ["from graph_nodes", "join graph_nodes"] {
+        hits.extend(lower.match_indices(pat).map(|(p, _)| p));
+    }
+    hits.sort_unstable();
+    let mut checked = 0;
+    let mut offenders = Vec::new();
+    for pos in hits {
+        let head = &src[..pos];
+        let fn_start = head.rfind("\nfn ").map(|p| p + 1).unwrap_or(0);
+        let fn_name = head[fn_start..]
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .nth(1)
+            .unwrap_or("")
+            .to_string();
+        let body_end = src[pos..].find("\nfn ").map(|p| pos + p).unwrap_or(src.len());
+        let body = &src[fn_start..body_end];
+        let internal_writer_lookup =
+            fn_name.starts_with("find_node_by_") && fn_name.ends_with("_internal_sql");
+        let applies_predicate = body.contains("push_visibility_sql(");
+        if internal_writer_lookup == applies_predicate {
+            offenders.push(format!("{fn_name} (byte {pos})"));
+        }
+        checked += 1;
+    }
+    assert!(checked >= 9, "expected at least 9 graph_nodes reads, found {checked}");
+    assert!(
+        offenders.is_empty(),
+        "every `FROM graph_nodes` or `JOIN graph_nodes` read must apply push_visibility_sql, and \
+         only the find_node_by_*_internal_sql writer lookups may skip it: {offenders:?}"
+    );
 }

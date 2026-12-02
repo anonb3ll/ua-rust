@@ -9,7 +9,7 @@ use ua_graph::{
     OwnerType, PrincipalId, Provenance, SourceKind, Visibility, assert_edge, graph_node_ensure,
 };
 use ua_store::graph::VisibilityScope;
-use ua_tools::{Hub, builtin_registry};
+use ua_tools::{Hub, Registry, builtin_registry};
 
 fn hub_with_config(cfg: Config) -> (Hub, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -40,6 +40,8 @@ fn caller(label: &str, kind: ActorKind, profile: Profile, org_id: &str) -> Calle
         session_key: None,
         transport: Transport::Http,
         org_id: org_id.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 
@@ -84,6 +86,14 @@ fn seed_node(
                     max_nodes_per_org: 0,
                 },
             )?;
+            // C2c: a `memory_note` node is only as visible as the note it names.
+            if matches!(kind, NodeKind::MemoryNote) {
+                tx.execute(
+                    "INSERT INTO memory (id, content, tags, created_at, updated_at, org_id) \
+                     VALUES (?1, 'fixture', '[]', ?2, ?2, ?3)",
+                    rusqlite::params![ext, ua_core::time::now(), org_id],
+                )?;
+            }
             Ok(row.id)
         })
         .expect("seed node")
@@ -609,4 +619,114 @@ async fn retract_checks_asserted_by_kind_and_tool_layer_refusals_are_not_masked(
         assert_eq!(retract_err.code(), "invalid_argument", "{reserved}: {retract_err:?}");
         assert_eq!(retract_err.reason_code(), Some("reserved_principal_id"), "{reserved}: {retract_err:?}");
     }
+}
+
+/// A `memory_note` node with no fixture row of its own: the note is created
+/// through the memory tools, so only the node is seeded here. (`seed_node`
+/// above inserts a fixture note, which is what the other tests want.)
+fn seed_memory_note_node(hub: &Hub, note_id: &str) -> String {
+    hub.db()
+        .write(|tx| {
+            Ok(graph_node_ensure(
+                tx,
+                EnsureNodeRequest {
+                    org_id: DEFAULT_ORG.into(),
+                    kind: NodeKind::MemoryNote,
+                    external_id: note_id.into(),
+                    display_label: Some(format!("note {note_id}")),
+                    visibility: Visibility::Org,
+                    team_id: None,
+                    owner_type: None,
+                    owner_id: None,
+                    provenance: Provenance {
+                        asserted_by: PrincipalId::system(),
+                        asserted_by_kind: AssertedByKind::System,
+                        source_kind: SourceKind::Import,
+                        source_ref: "import:test".into(),
+                    },
+                    meta_json: None,
+                    max_nodes_per_org: 0,
+                },
+            )?
+            .0
+            .id)
+        })
+        .expect("seed memory_note node")
+}
+
+/// Whether the node reads for this caller. `graph_node_get` answers
+/// `not_found` for a node the predicate filtered, exactly as it does for an
+/// absent one; any other error fails the test rather than counting as hidden.
+async fn note_node_is_readable(reg: &Registry, hub: &Hub, who: &Caller, node: &str) -> bool {
+    match reg.call(hub, who, "graph_node_get", json!({ "node_id": node })).await {
+        Ok(v) => !v["node"].is_null(),
+        Err(ua_core::UaError::NotFound(_)) => false,
+        Err(e) => panic!("unexpected graph_node_get error: {e:?}"),
+    }
+}
+
+async fn save_note(reg: &Registry, hub: &Hub, who: &Caller, content: &str, extra: Value) -> String {
+    let mut args = json!({ "content": content, "title": "Note" });
+    for (k, v) in extra.as_object().unwrap() {
+        args[k] = v.clone();
+    }
+    let v = reg.call(hub, who, "memory_save", args).await.expect("memory_save");
+    v["id"].as_str().expect("a saved note id").to_string()
+}
+
+/// C2c through the governed path: the note row decides, so a note the memory
+/// tools hide leaves its graph node unreadable, with no write to
+/// `graph_nodes`. The store-level test in `ua-graph` pins the predicate
+/// against a documented shape stub and hardcodes the delete tag there; this
+/// runs the real `memory_save` / `memory_delete` paths against the real memory
+/// schema, which is what the `graph.rs` comment claims.
+#[tokio::test]
+async fn a_note_hidden_through_the_memory_tools_leaves_its_node_unreadable() {
+    let (hub, _dir) = hub_with_config(Config::default());
+    let reg = builtin_registry();
+    let dev = caller("builder-1", ActorKind::Agent, Profile::Developer, DEFAULT_ORG);
+
+    // A live note's node reads.
+    let live = save_note(&reg, &hub, &dev, "live", json!({})).await;
+    let live_node = seed_memory_note_node(&hub, &live);
+    assert!(note_node_is_readable(&reg, &hub, &dev, &live_node).await, "a live note's node is readable");
+
+    // Soft delete (the real `meta:deleted` tag path) hides it.
+    let deleted = save_note(&reg, &hub, &dev, "deleted", json!({})).await;
+    let deleted_node = seed_memory_note_node(&hub, &deleted);
+    assert!(note_node_is_readable(&reg, &hub, &dev, &deleted_node).await);
+    reg.call(&hub, &dev, "memory_delete", json!({ "id": deleted })).await.expect("memory_delete");
+    assert!(
+        !note_node_is_readable(&reg, &hub, &dev, &deleted_node).await,
+        "a soft-deleted note's node is unreadable"
+    );
+
+    // Supersession set by `memory_save` hides the replaced note.
+    let old = save_note(&reg, &hub, &dev, "old value", json!({})).await;
+    let old_node = seed_memory_note_node(&hub, &old);
+    assert!(note_node_is_readable(&reg, &hub, &dev, &old_node).await);
+    let _replacement = save_note(&reg, &hub, &dev, "new value", json!({ "supersedes": old })).await;
+    assert!(
+        !note_node_is_readable(&reg, &hub, &dev, &old_node).await,
+        "a superseded note's node is unreadable"
+    );
+
+    // Expiry: the instant is moved into the past on the memory row itself (the
+    // note's own domain), which is the column the predicate reads; `graph_nodes`
+    // is never written.
+    let expiring =
+        save_note(&reg, &hub, &dev, "expiring", json!({ "expires_at": "2999-01-01T00:00:00Z" })).await;
+    let expiring_node = seed_memory_note_node(&hub, &expiring);
+    assert!(note_node_is_readable(&reg, &hub, &dev, &expiring_node).await);
+    let id = expiring.clone();
+    hub.db()
+        .write(move |tx| {
+            tx.execute("UPDATE memory SET expires_at = '2000-01-01T00:00:00Z' WHERE id = ?1", [&id])?;
+            Ok(())
+        })
+        .expect("expire the note");
+    assert!(
+        !note_node_is_readable(&reg, &hub, &dev, &expiring_node).await,
+        "an expired note's node is unreadable"
+    );
 }

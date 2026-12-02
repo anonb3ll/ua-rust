@@ -123,6 +123,8 @@ async fn a_retired_node_is_refused_with_node_retired() {
         session_key: None,
         transport: Transport::Http,
         org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     };
     hub.state
         .registry
@@ -167,6 +169,8 @@ async fn work_round_trips_through_the_device_plane() {
         session_key: None,
         transport: Transport::Http,
         org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     };
     hub.state
         .registry
@@ -257,6 +261,8 @@ async fn a_retired_agents_static_token_is_refused_until_it_is_unretired() {
         session_key: None,
         transport: Transport::Http,
         org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     };
     let manage = |action: &'static str| json!({ "action": action, "params": { "agent": "builder-1", "reason": "decommissioned" } });
     hub.state
@@ -297,6 +303,8 @@ async fn a_node_long_polls_checks_and_reports_a_wake_over_http() {
         session_key: None,
         transport: Transport::Http,
         org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     };
     let (reg, h) = (&hub.state.registry, &hub.state.hub);
     // The node wakes only its own agent's sessions.

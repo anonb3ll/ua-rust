@@ -1193,6 +1193,8 @@ mod tests {
             session_key: None,
             transport: Transport::Internal,
             org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
         };
         let count =
             |sql: &'static str| hub.db().read(move |c| Ok(c.query_row(sql, [], |r| r.get::<_, i64>(0))?));

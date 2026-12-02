@@ -52,6 +52,8 @@ fn builder() -> Caller {
         session_key: None,
         transport: Transport::Mcp,
         org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 
@@ -310,6 +312,8 @@ async fn the_inbox_shows_how_each_pass_was_approved() {
         session_key: None,
         org_id: ua_core::DEFAULT_ORG.into(),
         transport: ua_core::identity::Transport::Slack,
+        principal_kind: None,
+        principal_id: None,
     };
     call(&state, &slack_human, "approval_resolve", json!({ "id": via_slack, "decision": "approve" }))
         .await

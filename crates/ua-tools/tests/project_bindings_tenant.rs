@@ -45,6 +45,8 @@ fn agent(org: &str) -> Caller {
         session_key: Some("lead-1-s".into()),
         transport: Transport::Mcp,
         org_id: org.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 
@@ -57,6 +59,8 @@ fn human(org: &str) -> Caller {
         session_key: Some("operator-s".into()),
         transport: Transport::Mcp,
         org_id: org.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 

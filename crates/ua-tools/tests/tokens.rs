@@ -23,6 +23,8 @@ fn agent(label: &str) -> Caller {
         session_key: Some("s1".into()),
         transport: Transport::Mcp,
         org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 
@@ -186,6 +188,79 @@ async fn device_revoke_needs_approval() {
     let after = reg.call(&hub, &me, "oauth_device_manage", json!({})).await.unwrap();
     assert_eq!(after["session_count"], 1);
     assert_eq!(after["sessions"][0]["session_id"], "fam2");
+}
+
+/// Slice I7a: the OAuth session reads are scoped to the caller's
+/// organization (`oauth_grants.org_id`), so another organization's caller
+/// neither lists nor revokes the default organization's sign-ins; and a
+/// revoked grant's authorization codes are removed with it (hub #2850 item
+/// 4).
+#[tokio::test]
+async fn oauth_sessions_are_read_and_revoked_in_the_callers_organization_only() {
+    let (hub, reg) = (hub(), builtin_registry());
+    seed_grant(&hub, "fam1", "remote-agent");
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org-b', 'org-b', 'B', '[\"coordinator\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO oauth_codes (code_hash, family_id, client_id, redirect_uri, code_challenge, scope, \
+                 resource, subject, created_at, expires_at) VALUES ('code-1', 'fam1', 'c1', 'https://c.example.com/cb', \
+                 'x', 'mcp', 'https://hub.example.com/mcp', 'remote-agent', '2026-01-01T00:00:00Z', \
+                 '9999-01-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let b = Caller { org_id: "org-b".into(), ..agent("osprey-agent-not-real") };
+    let listed = reg.call(&hub, &b, "oauth_device_manage", json!({ "action": "list" })).await.unwrap();
+    assert_eq!(listed["session_count"], 0, "{listed}");
+    let me = agent("builder-1");
+    let listed = reg.call(&hub, &me, "oauth_device_manage", json!({ "action": "list" })).await.unwrap();
+    assert_eq!(listed["session_count"], 1);
+
+    // B's revoke of the default organization's session revokes nothing.
+    let args = json!({ "action": "revoke", "session_id": "fam1" });
+    let pending = reg.call(&hub, &b, "oauth_device_manage", args.clone()).await.unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id, .. } = pending else {
+        panic!("expected approval_required")
+    };
+    // No person of B can resolve it yet (memberships, M1): approve by SQL.
+    let now = ua_core::time::now();
+    hub.db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE approvals SET status = 'approved', resolved_by = 'operator', resolved_at = ?2, \
+                 updated_at = ?2 WHERE id = ?1",
+                rusqlite::params![approval_id, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let done = reg.call(&hub, &b, "oauth_device_manage", args.clone()).await.unwrap();
+    assert_eq!(done["revoked_sessions"], 0, "{done}");
+    let count = |sql: &str| -> i64 { hub.db().read(|c| Ok(c.query_row(sql, [], |r| r.get(0))?)).unwrap() };
+    assert_eq!(count("SELECT COUNT(*) FROM oauth_codes WHERE family_id = 'fam1'"), 1);
+
+    // The default organization's own revoke takes the grant's code with it.
+    let pending = reg.call(&hub, &me, "oauth_device_manage", args.clone()).await.unwrap_err();
+    let ua_core::UaError::ApprovalRequired { approval_id, .. } = pending else {
+        panic!("expected approval_required")
+    };
+    reg.call(&hub, &human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" }))
+        .await
+        .unwrap();
+    let done = reg.call(&hub, &me, "oauth_device_manage", args).await.unwrap();
+    assert_eq!(done["revoked_sessions"], 1);
+    assert_eq!(count("SELECT COUNT(*) FROM oauth_codes WHERE family_id = 'fam1'"), 0);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM oauth_tokens WHERE family_id = 'fam1' AND status != 'revoked'"),
+        0
+    );
 }
 
 /// Hub #2864: `oauth_codes(family_id)` is a released part of its own, and the

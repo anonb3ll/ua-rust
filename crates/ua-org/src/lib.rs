@@ -33,6 +33,6 @@ pub use registry::{
     ISSUE_SERVICE_IN_OFFICE, ISSUE_SERVICE_NOT_IN_ROSTER, NEUTRAL_ORIGINATOR, Office, OrgSettings, Outcome,
     RegisterOffice, RegisterRole, RegisterSeat, RegisterService, Registry, RoleGrant, SETTINGS_CHANNEL, Seat,
     UpdateOrgSettings, find_office, health, load, office_for_identity, offices_for_identity, register_office,
-    register_role, register_seat, register_service, update_settings,
+    register_role, register_role_by, register_seat, register_service, update_settings,
 };
 pub use schema::{SCHEMA, schema_parts};

@@ -51,6 +51,8 @@ fn caller(label: &str, kind: ActorKind, org: &str) -> Caller {
         session_key: Some(format!("{label}-s")),
         transport: Transport::Mcp,
         org_id: org.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 

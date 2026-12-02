@@ -619,6 +619,8 @@ fn caller(label: &str) -> Caller {
         session_key: None,
         transport: Transport::Cli,
         org_id: ua_core::DEFAULT_ORG.to_string(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 

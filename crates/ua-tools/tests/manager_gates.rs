@@ -46,6 +46,38 @@ fn env(policy: Option<&str>, tweak: impl FnOnce(&mut Config)) -> Env {
     Env { _dir: dir, hub, reg: builtin_registry() }
 }
 
+/// The schema is the expensive half of [`env`]: `Hub::in_memory` applies the
+/// whole part set (generated DDL for every tenant table) for every hub, and
+/// the parity test builds three per manager action — which is why that test ran
+/// ~390s while the rest of this file ran in seconds. Build the schema once and
+/// copy it with `VACUUM INTO`, which SQLite performs from a quiesced database
+/// in milliseconds, so the test still gets one blank hub per door.
+fn template_db() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("template.db");
+    let mut cfg = Config::for_home(dir.path());
+    cfg.human_identities = vec!["operator".into()];
+    cfg.db_path = Some(path.clone());
+    drop(Hub::open(cfg).unwrap());
+    (dir, path)
+}
+
+/// [`env`] (no policy file), from a copy of [`template_db`]: a full database
+/// with the same blank schema, in its own directory.
+fn env_from(template: &std::path::Path) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ua.db");
+    {
+        let c = rusqlite::Connection::open(template).unwrap();
+        c.execute("VACUUM INTO ?1", [path.to_str().unwrap()]).unwrap();
+    }
+    let mut cfg = Config::for_home(dir.path());
+    cfg.human_identities = vec!["operator".into()];
+    cfg.db_path = Some(path);
+    let hub = Hub::open(cfg).unwrap();
+    Env { _dir: dir, hub, reg: builtin_registry() }
+}
+
 fn agent(label: &str, profile: Profile) -> Caller {
     Caller {
         label: label.into(),
@@ -55,6 +87,8 @@ fn agent(label: &str, profile: Profile) -> Caller {
         session_key: Some("s1".into()),
         transport: Transport::Mcp,
         org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 
@@ -807,13 +841,16 @@ fn shape(out: &Result<Value, UaError>, s: &Seed) -> String {
 
 #[tokio::test]
 async fn every_mapped_action_is_the_same_operation_as_its_standalone_tool() {
+    // One blank schema, copied per hub: see `template_db`. The assertions below
+    // are unchanged; only the cost of building the schema is.
+    let (_tpl_dir, tpl) = template_db();
     let me = agent("coord-1", Profile::Coordinator);
     for m in ua_tools::routes::MANAGERS {
         for (action, target) in m.actions {
             let ua_tools::routes::Target::Standalone(standalone) = target else { continue };
             // The same argument struct: an unknown field is refused with the
             // struct's whole field list.
-            let e = env(None, |_| {});
+            let e = env_from(&tpl);
             let probe = json!({ "__probe": true });
             let direct = e.call(&me, standalone, probe.clone()).await.unwrap_err().to_string();
             let routed = e.manage(&me, m.tool, action, probe).await.unwrap_err().to_string();
@@ -823,7 +860,7 @@ async fn every_mapped_action_is_the_same_operation_as_its_standalone_tool() {
 
             // The same effect: each door on the same arguments in an
             // identically seeded hub answers with the same shape.
-            let (a, b) = (env(None, |_| {}), env(None, |_| {}));
+            let (a, b) = (env_from(&tpl), env_from(&tpl));
             let (sa, sb) = (seed(&a, &me).await, seed(&b, &me).await);
             let one = a.call(&me, standalone, fixture(standalone, &sa, &me.label)).await;
             let two = b.manage(&me, m.tool, action, fixture(standalone, &sb, &me.label)).await;

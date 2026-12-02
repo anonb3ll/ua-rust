@@ -1118,6 +1118,8 @@ mod tests {
             session_key: None,
             transport: Transport::Http,
             org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
         };
         let c = scoped(&state, "agent.", local_auth(), &viewer, 0);
         append(&state, "agent.message.sent");

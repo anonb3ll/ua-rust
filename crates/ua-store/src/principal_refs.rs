@@ -124,6 +124,14 @@ pub const CREDENTIALS_REFS: &[&str] = &[
     "session_wake.node>node_id@node",
     "session_wake_offers.node>node_id@node",
     "agent_lifecycle.agent>agent_id@agent",
+    // Dual-write, never `:passed` (slice I7a, architecture read on #213).
+    // `sessions::bind`'s INSERT names no pair: the AFTER INSERT fill trigger
+    // writes it from `identity`, and `resolve_profile_for` and
+    // `profile_reset` find a bound caller's row by that pair. A
+    // "consistency" edit to `:passed` would leave every new binding's pair
+    // `NULL`, so `profile_activate` would stop resolving and `profile_reset`
+    // would stop clearing for a caller with a principal id: both fail open
+    // to the default profile.
     "session_profiles.identity>principal_id@principal",
     "oauth_grants.subject>subject_id@agent",
     "oauth_codes.subject>subject_id@grant_agent",

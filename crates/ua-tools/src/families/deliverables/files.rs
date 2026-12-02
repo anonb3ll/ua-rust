@@ -271,6 +271,17 @@ fn authorize(tx: &mut WriteTx<'_>, ctx: &ToolCtx, a: &ReleaseArgs) -> UaResult<A
             let row = approvals::get(tx, org, approval_id)?;
             let approver = row.resolved_by.ok_or_else(|| UaError::internal("approval has no resolver"))?;
             require_independent(&payload, &ctx.caller.label, &approver)?;
+            // Slice I7a: the requester's pair from this caller's credential,
+            // the approver's copied from the approval it resolved (both
+            // verified where written); both halves or neither.
+            let approver_pair = match (row.resolved_by_kind.as_deref(), row.resolved_by_id.as_deref()) {
+                (Some(k), Some(i)) => (Some(k), Some(i)),
+                _ => (None, None),
+            };
+            let pairs = files::ReleasePairs {
+                requester: ctx.caller.actor_pair(&ctx.caller.label),
+                approver: approver_pair,
+            };
             files::authorize(
                 tx,
                 &file,
@@ -288,6 +299,7 @@ fn authorize(tx: &mut WriteTx<'_>, ctx: &ToolCtx, a: &ReleaseArgs) -> UaResult<A
                     released_at: None,
                     cancelled_at: None,
                 },
+                pairs,
             )?;
             Ok(Admission::Authorized(approval_id))
         }

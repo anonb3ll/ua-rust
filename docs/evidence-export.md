@@ -3,9 +3,11 @@
 Status: S2 (checkpoint signing and key store), S3 (`ua evidence export`,
 `hash_v = 2`, and offline `sign --bundle`), S4 (standalone offline
 `ua evidence verify --bundle` and checked-in fixtures) and S6 (the signed git
-anchor, see S6 below) are implemented. S5 (persisted receipts at decision
-time) and the `/api/evidence/*` HTTP endpoint remain later slices (HTTP routes
-still return `501`). Scope: track G2 (#2716).
+anchor, see S6 below) are implemented. S5 (the verified `(kind, id)` pair,
+recorded in the approval events at decision time) is specified in "The approval
+receipt" and "S5: the verified pair lives in the ledger" below; its code lands
+with #2852. The `/api/evidence/*` HTTP endpoint remains a later slice (HTTP
+routes still return `501`). Scope: track G2 (#2716).
 
 ## What this decides
 
@@ -451,15 +453,104 @@ Binding rules the verifier enforces:
   leave a claim hub-asserted, never verified.
 - A one-time approval names the revisions it covers. A release at a different
   revision is refused even if the approval is still live.
-- `resolver` must be a human (the hub's word: the ledger records no kind), and an approved receipt whose resolver
-  is its requester is refused whatever the policy says: that is the hub's own
-  invariant (`approval_resolve` refuses self-approval). A policy rule that
-  names the tool is reported as an extra, never required.
+- `resolver` must be a human. The receipt reports the resolver as the hub's
+  word: the resolved event records the label and the transport, no kind. The
+  verified `(kind, id)` that sits beside it from slice I7a on is in that
+  event's payload, and the separation-of-duties claim reads it there rather
+  than from the receipt; an approval decided before that slice carries no
+  pair. An approved receipt whose resolver is its requester is refused
+  whatever the policy says: that is the hub's own invariant
+  (`approval_resolve` refuses self-approval). A policy rule that names the
+  tool is reported as an extra, never required.
 - In a `hub` bundle another organization's requester and resolver labels are
   the fixed placeholder `[redacted-label]` (the ledger records `null` for
-  them) with `resolver_is_requester` carrying the separation-of-duties fact,
-  and that organization's free-text `reason` is omitted. Those resolvers are
-  reported as hub-asserted.
+  them), their verified pairs are `null` in the events and read as
+  `not-recorded`, with `resolver_is_requester` carrying the
+  separation-of-duties fact, and that organization's free-text `reason` is
+  omitted. Those resolvers are reported as hub-asserted.
+
+## S5: the verified pair lives in the ledger, not in a receipt field
+
+Decision (2026-12-01): no receipt table and no new schema part. The verified
+`(kind, id)` of each side of an approval goes into the ledger event that
+already records that fact, and the receipt is read exactly as it is today.
+
+**Where the pairs go.**
+
+| Event | Fields | Source |
+| --- | --- | --- |
+| `agent.approval.requested` | `requested_by_kind`, `requested_by_id` | the requester's `Caller.principal_kind` / `principal_id` at request time |
+| `agent.approval.resolved` | `resolved_by_kind`, `resolved_by_id` | the same pair from the resolver's credential |
+
+Both come from the credential's own pair (slice I7a, condition D1) and never
+from a tool argument. A caller whose credential names no principal writes
+neither field: the pair is **absent**, never `null` and never a "not recorded"
+sentinel, and an absent pair means only that it was not recorded — never that
+a different principal acted.
+
+**What lands now, and what waits for people.** The requester's pair is recorded
+today, because an agent credential names an agent id. The resolver's is
+recorded for a deny or revoke made by the requester (an agent). For a *human*
+resolver it stays absent: people have no principal id until memberships (M1),
+so `AuthIdentity::principal` is `None` and the resolved event carries no pair.
+The wiring lands now and the resolver pair begins to appear with M1; until then
+every approved receipt reports it not-recorded, which is the truthful answer
+and not a fabricated one. This is stated here because it changes what "the
+approver's kind and id" can mean for #2852 today.
+
+**Other organizations.** Both events sit in the default organization's ledger,
+and `approvals::ledger_label` already writes another organization's requester
+or resolver label as `null` there. The pairs follow the same rule: when the
+approval's organization is not the default, `requested_by_kind` / `_id` and
+`resolved_by_kind` / `_id` are emitted as **`null`**, exactly as the label is.
+That `null` says "this ledger does not carry it", which is deliberately
+different from an absent field's "not recorded". A `hub` bundle therefore holds
+no other organization's pair, and the verifier reports `not-recorded` for it
+rather than a comparison it did not make.
+
+**Why the receipt does not change, and no format bump is needed.** Every
+receipt struct (`ApprovalReceipt`, `ReceiptActor`, `ReceiptResolver`, …) is
+`deny_unknown_fields` (`crates/ua-store/src/evidence_bundle/mod.rs`), so a new
+receipt field is refused by every verifier already deployed; bumping the bundle
+format to carry it would be a second, avoidable cost. The pair does not need to
+be in the receipt: the receipt is bound to the resolved event, and the pair is
+in that event's hash-verified payload. The verifier reads it there. So an
+export produces the same receipt bytes as today for the same checkpoint — a
+pre-upgrade checkpoint re-exports byte-identical, and a post-upgrade one differs
+only because its events differ.
+
+**Separation of duties.** Check 7 compares `(kind, id)` when both pairs are
+recorded and reports `not-recorded` otherwise. It never compares an id alone:
+an id is only meaningful with its kind, and the kinds are separate namespaces
+(an agent id and a node id cannot be the same principal). When either pair is
+absent or `null` — a pre-upgrade approval, a hub bundle, or a human resolver
+before M1 — the check falls back to the labels it compares today, cannot be
+`verified`, and its basis names the approvals whose pair is not recorded.
+Where a `hub` bundle omits the pairs, the claim is `not-recorded`, never
+`pass`.
+
+**The relay's cancel path.** `relay::cancel` (the withdrawn-draft path) moves a
+pending approval to `denied`, an approved one to `revoked`, rewrites
+`resolved_by`, and emits `relay.cancelled` — not `agent.approval.resolved`.
+That is now stated rather than left implicit: a relay cancel withdraws a draft,
+it is not an approval decision about the action, and it is excluded from
+receipts. A cancelled draft's approval keeps the receipt of its last real
+decision, or has none if it never had one. This is also the case that made a
+frozen row look necessary in the earlier design; with the pair in the event the
+row rewrite cannot damage the evidence, because the evidence was never the row.
+
+**The pre-strip digest needs nothing new.** The requested event already carries
+`payload_sha256`, computed at request time from the payload as the requester
+submitted it (`approvals.rs`, `canonical_sha256_of`), so the pre-strip digest is
+a ledger fact today and the relay's later strip cannot change it. The verifier
+may bind the receipt's `request_digest` to that event when the bundle carries
+it, and reports it hub-asserted when it does not.
+
+**Ordering.** The write path belongs to I7a's slice: today I7a writes the pair
+onto the `approvals` row, not into the event, so this change starts after #213
+lands. The code edits the two event payloads, the nulling rule beside
+`ledger_label`, and the verifier's separation-of-duties comparison. Red tier, so
+it needs an exact-head go and one read.
 
 ## What `ua evidence verify` checks
 
@@ -806,7 +897,7 @@ The format is testable without a hub:
 | S2 | Checkpoint signing and the key store | Red tier — ledger semantics |
 | S3 | `ua evidence export` and the bundle writer | Red tier — data egress |
 | S4 | `ua evidence verify` CLI and fixtures | Ships with S3 |
-| S5 | A receipt for every approval, resolved at decision time | Red tier — approval semantics |
+| S5 | A receipt for every approval; the verified `(kind, id)` recorded in the approval events at decision time | Red tier — approval semantics |
 | S6 | Anchor: the signed commit is recorded in the manifest and its signature verified (implemented, see S6 below) | Red tier |
 
 S3 without S2 is not shippable: an unsigned bundle proves integrity only, and

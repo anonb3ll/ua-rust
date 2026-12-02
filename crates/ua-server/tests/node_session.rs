@@ -30,6 +30,8 @@ fn human() -> Caller {
         session_key: None,
         transport: Transport::Http,
         org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 
@@ -199,4 +201,79 @@ async fn the_acceptance_listing_reads_every_node_or_one() {
     assert_eq!(json_body(resp).await["state"], "not_run");
     let resp = hub.send(get("/api/nodes/acceptance?node=bad%20name", None, Some(OTHER))).await;
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+/// Slice I7a, condition D1 and rename by SQL: a session credential is bound
+/// to its row's agent id (`session_credentials.agent_id`), so the caller it
+/// becomes carries `('agent', id)`, or `('node', id)` while the row names
+/// only its node. After the agent's label is changed
+/// directly in the database the credential keeps resolving to the same
+/// agent, under the label it holds now; the node, item and task checks stay
+/// on the labels those rows recorded (slice I7c). Once the agent row is
+/// gone (forgotten) the credential lapses.
+#[tokio::test]
+async fn a_credential_is_bound_to_its_agent_id_and_survives_a_rename() {
+    use ua_core::PrincipalKind;
+    use ua_tools::families::node_queue::credentials;
+    let hub = TestHub::new(config(true));
+    let item = running_item(&hub).await;
+    let mint = json!({ "node": "node-a", "item_id": item, "attempt": 1 });
+    let (status, v, _) = post(&hub, "/api/node/session_credential", BUILDER, mint).await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+    let cred = v["credential"].as_str().unwrap().to_string();
+    let text = |sql: &str| -> Option<String> {
+        let sql = sql.to_string();
+        hub.state.hub.db().read(move |c| Ok(c.query_row(&sql, [], |r| r.get(0))?)).unwrap()
+    };
+    // The static token's agent has no agents row yet (registering a node
+    // makes none), so the row names only its node: the caller is the node.
+    let node_id = text("SELECT node_id FROM nodes WHERE node = 'node-a'").unwrap();
+    assert_eq!(text("SELECT node_id FROM session_credentials").as_deref(), Some(node_id.as_str()));
+    assert_eq!(text("SELECT agent_id FROM session_credentials"), None);
+    let verified = credentials::verify(&hub.state.hub, &cred).unwrap();
+    assert_eq!(verified.principal, Some((PrincipalKind::Node, node_id)));
+    // Once the agent is born (a heartbeat), I6's propagation binds the row
+    // to its id, and the caller is the agent.
+    let (status, v, _) = post(&hub, "/api/tools/agent_heartbeat", BUILDER, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let id = text("SELECT agent_id FROM agents WHERE label = 'builder-1'").unwrap();
+    assert_eq!(text("SELECT agent_id FROM session_credentials").as_deref(), Some(id.as_str()));
+    let verified = credentials::verify(&hub.state.hub, &cred).unwrap();
+    assert_eq!(verified.principal, Some((PrincipalKind::Agent, id.clone())));
+    assert_eq!(verified.subject, "builder-1");
+
+    hub.state
+        .hub
+        .db()
+        .write({
+            let id = id.clone();
+            move |tx| {
+                tx.execute("UPDATE agents SET label = 'builder-1-renamed' WHERE agent_id = ?1", [&id])?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let verified = credentials::verify(&hub.state.hub, &cred).unwrap();
+    assert_eq!(verified.principal, Some((PrincipalKind::Agent, id.clone())), "the same principal");
+    assert_eq!(verified.subject, "builder-1-renamed", "under the label it holds now");
+    let resp = hub.send(get("/api/whoami", None, Some(&cred))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let me = json_body(resp).await;
+    assert_eq!(me["identity"], "builder-1-renamed");
+    assert_eq!(me["profile"], "acp-session");
+    let (status, v, _) = post(&hub, "/api/tools/task_list", &cred, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    // Its agent row gone: the credential lapses and is revoked.
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            tx.execute("DELETE FROM agents WHERE agent_id = ?1", [&id])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(credentials::verify(&hub.state.hub, &cred).unwrap_err().check, "agent_forgotten");
+    assert_eq!(text("SELECT revoke_reason FROM session_credentials").as_deref(), Some("agent_forgotten"));
+    assert_eq!(hub.send(get("/api/whoami", None, Some(&cred))).await.status(), StatusCode::UNAUTHORIZED);
 }

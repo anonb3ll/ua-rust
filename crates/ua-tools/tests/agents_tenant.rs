@@ -137,6 +137,8 @@ fn agent(label: &str, org: &str) -> Caller {
         session_key: Some(format!("{label}-s")),
         transport: Transport::Mcp,
         org_id: org.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 
@@ -580,10 +582,16 @@ async fn a_managed_token_resolves_to_its_agents_organization() {
         let reserved = Reserved::of(h.hub.cfg());
         h.hub.db().read(move |c| resolve_managed_token(c, &reserved, &v)).unwrap()
     };
-    assert_eq!(resolve(b_value), Some((B_AGENT.to_string(), ORG_B.to_string())));
-    assert_eq!(resolve(a_value), Some((A_AGENT.to_string(), DEFAULT_ORG.to_string())));
-    assert_eq!(resolve(odd_value), None, "a token whose organization is not its agent's is refused");
-    assert_eq!(resolve("never-issued-token-value-0123456789"), None);
+    let b_id = h.text(&format!("SELECT agent_id FROM agents WHERE label = '{B_AGENT}'"));
+    let got = |v: &str| resolve(v).map(|s| (s.label, s.org_id, s.agent_id));
+    assert_eq!(got(b_value), Some((B_AGENT.to_string(), ORG_B.to_string(), Some(b_id.clone()))));
+    assert_eq!(
+        got(a_value),
+        Some((A_AGENT.to_string(), DEFAULT_ORG.to_string(), None)),
+        "a token whose agent has no row yet resolves by its label and carries no id"
+    );
+    assert_eq!(got(odd_value), None, "a token whose organization is not its agent's is refused");
+    assert_eq!(got("never-issued-token-value-0123456789"), None);
     // A credential that always resolves to the default organization (a
     // static token, an OAuth grant) is refused for B's agent.
     let held = |l: &str| {
@@ -600,6 +608,51 @@ async fn a_managed_token_resolves_to_its_agents_organization() {
         ))
         .unwrap_err();
     assert!(e.contains("another organization"), "{e}");
+}
+
+/// Slice I7a, rename by SQL: a managed token bound to its agent's id keeps
+/// resolving to that agent, under the label it holds now, after the label
+/// is changed directly in the database; the token row still records the
+/// old label. A token whose agent row is gone (forgotten) no longer
+/// resolves, whatever label it recorded.
+#[tokio::test]
+async fn a_managed_token_follows_its_agent_id_through_a_rename() {
+    use ua_tools::families::agents::Reserved;
+    use ua_tools::families::tokens::{digest, resolve_managed_token};
+    let h = H::new();
+    let b = agent(B_AGENT, ORG_B);
+    h.ok(&b, "agent_heartbeat", json!({})).await;
+    let value = "b-token-value-not-real-0123456789abcdef";
+    h.sql(&format!(
+        "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) VALUES ('{ORG_B}', '{B_AGENT}', '{}', 't0');",
+        digest(value)
+    ))
+    .unwrap();
+    let id = h.text(&format!("SELECT agent_id FROM agents WHERE label = '{B_AGENT}'"));
+    assert_eq!(h.text("SELECT agent_id FROM agent_tokens"), id, "the token is bound to its agent's id");
+    let resolve = || {
+        let reserved = Reserved::of(h.hub.cfg());
+        h.hub.db().read(move |c| resolve_managed_token(c, &reserved, value)).unwrap()
+    };
+    let renamed = "osprey-renamed-not-real";
+    h.sql(&format!("UPDATE agents SET label = '{renamed}' WHERE agent_id = '{id}'")).unwrap();
+    let s = resolve().expect("the binding holds through the rename");
+    assert_eq!(
+        (s.label.as_str(), s.org_id.as_str(), s.agent_id.as_deref()),
+        (renamed, ORG_B, Some(id.as_str()))
+    );
+    assert_eq!(s.recorded, B_AGENT, "the row keeps the label it was issued for");
+    assert_eq!(h.text("SELECT agent_label FROM agent_tokens"), B_AGENT);
+    // The renamed agent acts under its new label with the same token.
+    let renamed_caller = agent(renamed, ORG_B);
+    h.ok(&renamed_caller, "agent_heartbeat", json!({})).await;
+    assert_eq!(
+        h.count(&format!("SELECT COUNT(*) FROM agents WHERE agent_id = '{id}' AND label = '{renamed}'")),
+        1
+    );
+    // A token whose agent row is gone resolves to nothing.
+    h.sql(&format!("DELETE FROM agents WHERE agent_id = '{id}'")).unwrap();
+    assert_eq!(resolve(), None, "a token naming a forgotten agent's id is refused");
 }
 
 // --- the label namespace and hub recovery --------------------------------------------------------

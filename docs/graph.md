@@ -1069,11 +1069,29 @@ retrofitted.
   `graph_nodes` write) removes it from `neighbors`, `k_hop` and `seed_expand`
   in the same transaction, and widening it in `graph_nodes` does not make a
   private note visible.
-- One guard test pins the shape, and it names its own mechanism: it scans the
-  query strings the family registers and fails on any `memory_note` read that
-  lacks the `memory` join, rather than asserting a behavioural outcome that a
-  differently-shaped query could also satisfy. A later "optimisation" that
-  trusts the mirror then fails CI rather than review.
+- One guard test pins the shape, and it names its own mechanism: it reads
+  `crates/ua-store/src/graph.rs` and fails on any node read of either shape
+  (`FROM graph_nodes` or `JOIN graph_nodes`) that lacks `push_visibility_sql`,
+  rather than asserting a behavioural outcome that a differently-shaped query
+  could also satisfy. A later "optimisation" that trusts the mirror then fails
+  CI rather than review.
+
+**`memory.v1` is a dependency of a graph database.** The join is
+unconditional: a database without the memory schema cannot read nodes at all —
+the read fails naming the missing table rather than returning `memory_note`
+rows unfiltered. Skipping the predicate when the table is absent was
+considered and refused, because it reopens the disclosure the join exists to
+close. The store-level tests in `ua-graph` build a documented shape stub of
+`memory` (a dev-dependency on `ua-memory` would still be a direct call path
+that skips the registry, `crates/ua-memory/tests/boundary.rs`) and the
+governed-path tests in `ua-tools` run against the real memory schema; both pin
+that refusal.
+
+**One choke point.** `push_visibility_sql` in `crates/ua-store/src/graph.rs`
+builds this predicate for every node read, so a new node query inherits it
+without repeating it. A source-scan test fails if a `FROM graph_nodes` reader
+skips it; the only exempt sites are the `find_node_by_*_internal_sql` writer
+lookups, which must see a row regardless of the caller's visibility.
 
 **What the join enforces until `#2799` lands.** `memory` today carries
 `org_id` (`organization.v1.memory`; `memory.v2.org_scope` only recreates the
@@ -1095,12 +1113,12 @@ C2c join enforces exactly four things and nothing more:
    history; a traversal may not. There is therefore no
    `include_superseded` input on any graph read, and adding one would reverse
    this decision rather than extend it.
-4. **Expiry and temporal validity.** `expires_at` is not in the past,
-   unconditionally, for the same reason. `valid_from` / `valid_to` bracket the
-   read's `as_of` where the read carries one — the traversal and edge queries
-   do; a node-only read has no `as_of` and therefore no validity bracket, which
-   is stated here rather than implied, so a later slice that adds `as_of` to
-   the node path has to decide the bracket deliberately.
+4. **Expiry.** `expires_at` is not in the past, unconditionally, for the same
+   reason as supersession. `valid_from` / `valid_to` are **not** applied: the
+   predicate has no `as_of` to bracket, and the `as_of` a traversal carries
+   filters edges, not the note's validity. Adding a note-validity bracket is a
+   later, deliberate slice, and it has to decide what a node-only read (which
+   carries no `as_of` today) does at the same time.
 
 It does **not** enforce private / team / org visibility, because there is no
 column to enforce it from. In that window the `graph_nodes` visibility

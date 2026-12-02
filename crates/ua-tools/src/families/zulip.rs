@@ -709,10 +709,13 @@ fn begin_send(
         }
     };
     let now = ua_core::time::now();
+    // The verified pair of the agent the send is made as (slice I7a): only
+    // when that is the caller itself; `NULL` (not recorded) otherwise.
+    let (kind, id) = caller.actor_pair(&p.agent);
     tx.execute(
         "INSERT INTO zulip_sends (org_id, agent_label, channel, stream, topic, content_sha256, chars, bytes, \
-         approval_id, status, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'sending', ?10, ?10)",
+         approval_id, status, created_at, updated_at, agent_kind, agent_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'sending', ?10, ?10, ?11, ?12)",
         params![
             caller.org_id,
             p.agent,
@@ -723,7 +726,9 @@ fn begin_send(
             p.chars as i64,
             p.bytes as i64,
             approval_id,
-            now
+            now,
+            kind,
+            id
         ],
     )?;
     let send_id = tx.last_insert_rowid();
@@ -1088,18 +1093,32 @@ async fn zulip_fetch_messages(ctx: ToolCtx, a: FetchArgs) -> UaResult<Value> {
     // Always the default organization's (refused above for any other), named
     // because the table carries `org_id` since slice I5c.
     let cursor_org = ctx.caller.org_id.clone();
+    // Provenance only (slice I5c): the fetching agent's verified pair when it
+    // fetches as itself, written on the cursor's first insert. The conflict
+    // branch leaves the label, and so the pair, as they were.
+    let (pair_kind, pair_id) = ctx.caller.actor_pair(&agent);
+    let pair_id = pair_id.map(str::to_string);
     let cursor = ctx
         .hub
         .db()
         .write_async(move |tx| {
             if let Some(next) = candidate {
                 tx.execute(
-                    "INSERT INTO zulip_fetch_cursors (agent_label, channel, topic, next_anchor, updated_at, org_id) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                    "INSERT INTO zulip_fetch_cursors (agent_label, channel, topic, next_anchor, updated_at, org_id, \
+                     agent_kind, agent_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
                      ON CONFLICT(agent_label, channel, topic) DO UPDATE SET \
                        next_anchor = excluded.next_anchor, updated_at = excluded.updated_at \
                      WHERE excluded.next_anchor > zulip_fetch_cursors.next_anchor",
-                    params![by, logical_owned, topic_key, next, ua_core::time::now(), cursor_org],
+                    params![
+                        by,
+                        logical_owned,
+                        topic_key,
+                        next,
+                        ua_core::time::now(),
+                        cursor_org,
+                        pair_kind,
+                        pair_id
+                    ],
                 )?;
             }
             let cursor = load_cursor(tx, &by, &logical_owned, &topic_key)?;

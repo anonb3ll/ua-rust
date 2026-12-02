@@ -578,10 +578,13 @@ fn park(
     via: Option<&str>,
 ) -> UaResult<i64> {
     let org = caller.org_id.as_str();
+    // The requester's verified pair (condition D1): the caller's own, or a
+    // `NULL` pair (not recorded) for a caller with none.
+    let (kind, id) = caller.actor_pair(&caller.label);
     tx.execute(
-        "INSERT INTO approvals (org_id, tool, payload, requested_by, status, created_at, updated_at) \
-         VALUES (?5, ?1, ?2, ?3, 'pending', ?4, ?4)",
-        params![tool, canon, caller.label, now, org],
+        "INSERT INTO approvals (org_id, tool, payload, requested_by, status, created_at, updated_at, \
+         requested_by_kind, requested_by_id) VALUES (?5, ?1, ?2, ?3, 'pending', ?4, ?4, ?6, ?7)",
+        params![tool, canon, caller.label, now, org, kind, id],
     )?;
     let approval_id = tx.last_insert_rowid();
     let mut event = json!({
@@ -716,6 +719,13 @@ pub struct ApprovalRow {
     pub status: String,
     pub reason: Option<String>,
     pub resolved_by: Option<String>,
+    /// The verified `(kind, id)` pair of [`Self::resolved_by`] (slice I7a,
+    /// condition D1), `None` when not recorded. Not serialized: the client
+    /// shape stays as it was; a release copies it as its approver's pair.
+    #[serde(skip_serializing)]
+    pub resolved_by_kind: Option<String>,
+    #[serde(skip_serializing)]
+    pub resolved_by_id: Option<String>,
     /// The adapter the latest decision came through (`ui`, `http`, `mcp`,
     /// `cli`, `stdio`, `internal`, `slack`); `None` for a row resolved before
     /// this was recorded. See [`SCHEMA_V2`] for the latest-decision rule.
@@ -757,6 +767,8 @@ fn row_to_approval(r: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRow> {
         status: r.get("status")?,
         reason: r.get("reason")?,
         resolved_by: r.get("resolved_by")?,
+        resolved_by_kind: r.get("resolved_by_kind")?,
+        resolved_by_id: r.get("resolved_by_id")?,
         resolved_transport: r.get("resolved_transport")?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
@@ -944,10 +956,15 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             ua_org::authz::require_same_org(&caller, &row.org_id)?;
         }
         let transport = transport_name(&caller);
+        // The resolver's own verified pair (condition D1: the credential that
+        // resolved it, not the requester's), written with the label in the
+        // same statement, so a re-resolution never leaves an earlier
+        // resolver's pair beside a new label; `NULL` when not recorded.
+        let (kind, id) = caller.actor_pair(&resolver);
         tx.execute(
             "UPDATE approvals SET status = ?2, reason = ?3, resolved_by = ?4, resolved_at = ?5, updated_at = ?5, \
-             resolved_transport = ?6 WHERE org_id = ?7 AND id = ?1",
-            params![row.id, new_status, args.reason, resolver, now, transport, row.org_id],
+             resolved_transport = ?6, resolved_by_kind = ?8, resolved_by_id = ?9 WHERE org_id = ?7 AND id = ?1",
+            params![row.id, new_status, args.reason, resolver, now, transport, row.org_id, kind, id],
         )?;
         if row.tool == crate::families::relay::TOOL {
             // The relay keeps a message's text in its approval only while

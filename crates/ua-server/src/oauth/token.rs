@@ -216,11 +216,16 @@ async fn authorization_code(state: &AppState, client: Client, form: &HashMap<Str
         .hub
         .db()
         .write_async(move |tx| {
-            type Row = (String, String, String, String, String, String, String, String, Option<String>);
+            type Row = (String, String, String, String, String, String, String, String, Option<String>, bool);
+            // A code is live only while its grant is: revocation removes a
+            // grant's codes (`revoke_family`), and a code whose grant is
+            // revoked or gone (`oauth_codes` has no foreign key) is refused
+            // as unknown, before anything is written (slice I7a, hub #2850).
             let row: Option<Row> = tx
                 .query_row(
                     "SELECT family_id, client_id, redirect_uri, code_challenge, scope, resource, subject, expires_at, \
-                     used_at FROM oauth_codes WHERE code_hash = ?1",
+                     used_at, EXISTS (SELECT 1 FROM oauth_grants g WHERE g.family_id = oauth_codes.family_id \
+                     AND g.revoked_at IS NULL) FROM oauth_codes WHERE code_hash = ?1",
                     [&code_hash],
                     |r| {
                         Ok((
@@ -233,11 +238,13 @@ async fn authorization_code(state: &AppState, client: Client, form: &HashMap<Str
                             r.get(6)?,
                             r.get(7)?,
                             r.get(8)?,
+                            r.get(9)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((family, code_client, code_redirect, challenge, scope, resource, subject, expires, used)) = row
+            let Some((family, code_client, code_redirect, challenge, scope, resource, subject, expires, used, _live)) =
+                row.filter(|r| r.9)
             else {
                 return Ok(Outcome::Refused("invalid_grant", "authorization code is not valid".into()));
             };

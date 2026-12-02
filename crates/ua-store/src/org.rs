@@ -839,6 +839,10 @@ pub struct NewSeat {
     pub created_at: String,
 }
 
+/// A writer-passed `(kind, id)` pair: both halves or neither (`NULL`, not
+/// recorded). See `docs/identity-migration.md`, open question 14.
+pub type ActorPair<'a> = (Option<&'a str>, Option<&'a str>);
+
 /// Reads of the registry. Implemented for a borrowed connection and for a
 /// write transaction.
 pub trait OrgRead {
@@ -853,8 +857,14 @@ pub trait OrgRead {
 /// Writes of the registry, on the caller's transaction.
 pub trait OrgWrite: OrgRead {
     fn insert_office(&mut self, row: &OfficeRow) -> UaResult<()>;
-    fn insert_role(&mut self, row: &RoleRow) -> UaResult<()>;
-    fn update_role(&mut self, row: &RoleRow) -> UaResult<()>;
+    /// Insert a role grant. `by` is the verified `(kind, id)` pair of
+    /// `row.added_by` (`org_role_grants.added_by_kind` / `added_by_id`,
+    /// writer-passed): both halves or neither.
+    fn insert_role(&mut self, row: &RoleRow, by: ActorPair<'_>) -> UaResult<()>;
+    /// Re-grant a role. `added_by` is rewritten, so its pair is rewritten in
+    /// the same statement: `by`, or `NULL` when not recorded, never the
+    /// previous actor's pair beside the new label (slice I7a).
+    fn update_role(&mut self, row: &RoleRow, by: ActorPair<'_>) -> UaResult<()>;
     fn insert_seat(&mut self, row: &NewSeat) -> UaResult<()>;
     fn update_seat(&mut self, row: &NewSeat) -> UaResult<()>;
     fn insert_service(&mut self, org_id: &str, label: &str) -> UaResult<()>;
@@ -1020,20 +1030,20 @@ impl OrgWrite for WriteTx<'_> {
         Ok(())
     }
 
-    fn insert_role(&mut self, row: &RoleRow) -> UaResult<()> {
+    fn insert_role(&mut self, row: &RoleRow, by: ActorPair<'_>) -> UaResult<()> {
         self.execute(
-            "INSERT INTO org_role_grants (org_id, label, role, added_by, added_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![row.org_id, row.label, row.role, row.added_by, row.added_at],
+            "INSERT INTO org_role_grants (org_id, label, role, added_by, added_at, added_by_kind, added_by_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![row.org_id, row.label, row.role, row.added_by, row.added_at, by.0, by.1],
         )?;
         Ok(())
     }
 
-    fn update_role(&mut self, row: &RoleRow) -> UaResult<()> {
+    fn update_role(&mut self, row: &RoleRow, by: ActorPair<'_>) -> UaResult<()> {
         let n = self.execute(
-            "UPDATE org_role_grants SET role = ?1, added_by = ?2, added_at = ?3 \
-             WHERE org_id = ?4 AND label = ?5 COLLATE NOCASE",
-            params![row.role, row.added_by, row.added_at, row.org_id, row.label],
+            "UPDATE org_role_grants SET role = ?1, added_by = ?2, added_at = ?3, added_by_kind = ?6, \
+             added_by_id = ?7 WHERE org_id = ?4 AND label = ?5 COLLATE NOCASE",
+            params![row.role, row.added_by, row.added_at, row.org_id, row.label, by.0, by.1],
         )?;
         if n == 0 {
             return Err(UaError::not_found(format!("no role grant for {}", row.label)));

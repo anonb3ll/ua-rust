@@ -20,6 +20,26 @@ from its commit history.
   organization of its own (its grant does), so no organization part adds an
   organization column to it, no no-move guard covers it, and the part does not
   interact with the guard sweep registered last.
+- Credentials and sessions resolve by principal id (slice I7a of
+  `docs/identity-migration.md`; no schema). `Caller` carries the verified
+  `principal_kind` and `principal_id`, set only by the HTTP resolver from the
+  credential row's own type (a managed token's agent id, a static token's
+  default-organization agent row, an OAuth grant's subject id, a session
+  credential's agent id or else its node id), never deserialized and never
+  from a tool argument; a person's credential carries none until
+  memberships exist. A credential bound to an id resolves through it, under
+  the label its agent holds now, so a renamed agent keeps its tokens,
+  sign-ins, session credentials and profile bindings; a credential whose
+  agent row is gone is refused. Every writer-passed pair (approvals,
+  releases, note authors, delegation senders, message senders, relay
+  requesters, notifications, Zulip sends and cursors, the vault ingest
+  ledger, role grants' `added_by`) is written from the caller's own pair,
+  `NULL` for a claimed label. The vault re-mark and `update_role` write the
+  pair with the label in the same statement. Revoking an OAuth grant
+  removes its authorization codes, a code whose grant is revoked or gone is
+  refused, `oauth_device_manage` reads and revokes only the caller's
+  organization's grants, and an organization evidence bundle counts OAuth
+  codes and tokens through their grant.
 
 - The identity backfill and principal-birth propagation (slice I6 of
   `docs/identity-migration.md`). The standalone schema part

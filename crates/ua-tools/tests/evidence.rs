@@ -17,6 +17,8 @@ fn agent(label: &str) -> Caller {
         session_key: Some(format!("{label}-key")),
         transport: Transport::Mcp,
         org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
     }
 }
 
@@ -843,6 +845,8 @@ mod bundle_corpus {
             session_key: Some(format!("{label}-s")),
             transport: Transport::Mcp,
             org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
         }
     }
 
@@ -894,6 +898,15 @@ mod bundle_corpus {
     fn seed_graph_node(hub: &Hub, org: &str, ext: &str) -> String {
         hub.db()
             .write(|tx| {
+                // C2c: a `memory_note` node is only as visible as the note it
+                // names, so a fixture that ensures one also creates its note.
+                // Without this the corpus would export an edge whose endpoint
+                // no read can see, which is precisely what the rule refuses.
+                tx.execute(
+                    "INSERT INTO memory (id, content, tags, created_at, updated_at, org_id) \
+                     VALUES (?1, 'corpus note', '[]', ?2, ?2, ?3)",
+                    rusqlite::params![ext, ua_core::time::now(), org],
+                )?;
                 let (row, _) = graph_node_ensure(
                     tx,
                     EnsureNodeRequest {
