@@ -143,8 +143,9 @@ const HUB_FEATURES: [&str; 4] = [
 ];
 
 /// Lists the ids of queued or claimed work items assigned to a node of an
-/// organization (`(conn, org, node)`).
-pub(crate) type OpenWork = fn(&Connection, &str, &str) -> UaResult<Vec<String>>;
+/// organization (`(conn, org, node, node_id)`): the items bound to the node's
+/// id whatever name they recorded, and items of the name whose id is `NULL`.
+pub(crate) type OpenWork = fn(&Connection, &str, &str, Option<&str>) -> UaResult<Vec<String>>;
 
 /// Every source of node work that must be settled before a node is retired.
 /// Retiring is refused (conflict) while any of them reports an item, so no
@@ -1224,10 +1225,16 @@ fn retire_reason(raw: Option<&str>) -> UaResult<String> {
 /// A conflict while any [`RETIRE_BLOCKERS`] probe reports queued or claimed
 /// work for `name`, so no work is stranded by `doing` (retiring, reassigning
 /// or forgetting the node).
-fn refuse_open_work(tx: &mut WriteTx<'_>, org: &str, name: &str, doing: &str) -> UaResult<()> {
+fn refuse_open_work(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    name: &str,
+    node_id: Option<&str>,
+    doing: &str,
+) -> UaResult<()> {
     let mut open: Vec<String> = Vec::new();
     for probe in RETIRE_BLOCKERS {
-        open.extend(probe(tx, org, name)?);
+        open.extend(probe(tx, org, name, node_id)?);
     }
     if open.is_empty() {
         return Ok(());
@@ -1239,20 +1246,39 @@ fn refuse_open_work(tx: &mut WriteTx<'_>, org: &str, name: &str, doing: &str) ->
     )))
 }
 
-/// `agent, last_heartbeat, retired_at, retired_by, retired_reason`.
-type RetireRow = (String, Option<String>, Option<String>, Option<String>, Option<String>);
+/// `agent, last_heartbeat, retired_at, retired_by, retired_reason, node_id`.
+type RetireRow = (String, Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
 
 /// The node `name` of organization `org` for an operator action; another
-/// organization's node answers as unregistered.
+/// organization's node answers as unregistered. The name is the lookup key:
+/// retire, un-retire and forget then act on the row's `node_id` (slice I7b),
+/// and reach the node's work and side rows by it, whatever name a rename
+/// left them under.
 fn retire_row(tx: &WriteTx<'_>, org: &str, name: &str) -> UaResult<Option<RetireRow>> {
     Ok(tx
         .query_row(
-            "SELECT agent, last_heartbeat, retired_at, retired_by, retired_reason FROM nodes \
+            "SELECT agent, last_heartbeat, retired_at, retired_by, retired_reason, node_id FROM nodes \
              WHERE node = ?1 AND org_id = ?2",
             params![name, org],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
         .optional()?)
+}
+
+/// `name` and every other name node `node_id`'s acceptance row and pending
+/// harness configuration proposals were recorded under (a rename leaves
+/// them under the old one), so retiring or forgetting the node ends them
+/// too. Without an id, `name` only.
+fn side_names(tx: &WriteTx<'_>, org: &str, name: &str, node_id: Option<&str>) -> UaResult<Vec<String>> {
+    let mut out = vec![name.to_string()];
+    if let Some(id) = node_id {
+        for recorded in ua_store::principal_ids::node_recorded_names(tx, org, id)? {
+            if !out.contains(&recorded) {
+                out.push(recorded);
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn set_retired(
@@ -1265,7 +1291,7 @@ fn set_retired(
 ) -> UaResult<Value> {
     super::node_queue::require_org(tx, org)?;
     let row = retire_row(tx, org, name)?;
-    let Some((agent, last_heartbeat, retired_at, retired_by, retired_reason)) = row else {
+    let Some((agent, last_heartbeat, retired_at, retired_by, retired_reason, node_id)) = row else {
         return Err(UaError::not_found(format!("node {name:?} is not registered")));
     };
     if retired_at.is_some() == retire {
@@ -1279,7 +1305,7 @@ fn set_retired(
         }));
     }
     if retire {
-        refuse_open_work(tx, org, name, "retiring")?;
+        refuse_open_work(tx, org, name, node_id.as_deref(), "retiring")?;
     }
     let now = ua_core::time::now();
     // Either way the stored beat becomes the fence: it predates the refusal,
@@ -1287,19 +1313,23 @@ fn set_retired(
     if retire {
         tx.execute(
             "UPDATE nodes SET retired_at = ?2, retired_by = ?3, retired_reason = ?4, \
-             heartbeat_floor = last_heartbeat, updated_at = ?2 WHERE node = ?1 AND org_id = ?5",
-            params![name, now, who, reason, org],
+             heartbeat_floor = last_heartbeat, updated_at = ?2 \
+             WHERE org_id = ?5 AND (node_id = ?6 OR (node_id IS NULL AND node = ?1))",
+            params![name, now, who, reason, org, node_id],
         )?;
     } else {
         tx.execute(
             "UPDATE nodes SET retired_at = NULL, retired_by = NULL, retired_reason = NULL, \
-             heartbeat_floor = last_heartbeat, updated_at = ?2 WHERE node = ?1 AND org_id = ?3",
-            params![name, now, org],
+             heartbeat_floor = last_heartbeat, updated_at = ?2 \
+             WHERE org_id = ?3 AND (node_id = ?4 OR (node_id IS NULL AND node = ?1))",
+            params![name, now, org, node_id],
         )?;
     }
     let kind = if retire { "retire" } else { "unretire" };
     if retire {
-        super::node_queue::acceptance::void_tx(tx, org, name, "node_retired", false)?;
+        for side in side_names(tx, org, name, node_id.as_deref())? {
+            super::node_queue::acceptance::void_tx(tx, org, &side, "node_retired", false)?;
+        }
     }
     let event = super::node_queue::emit(
         tx,
@@ -1432,7 +1462,7 @@ fn reassign(
 ) -> UaResult<Value> {
     super::node_queue::require_org(tx, org)?;
     let row = retire_row(tx, org, name)?;
-    let Some((from, last_heartbeat, retired_at, _, _)) = row else {
+    let Some((from, last_heartbeat, retired_at, _, _, node_id)) = row else {
         return Err(UaError::not_found(format!("node {name:?} is not registered")));
     };
     if from == to {
@@ -1447,7 +1477,7 @@ fn reassign(
             format!("agent {to:?} works in another organization; a node is reassigned only within its own"),
         ));
     }
-    refuse_open_work(tx, org, name, "reassigning")?;
+    refuse_open_work(tx, org, name, node_id.as_deref(), "reassigning")?;
     let now = ua_core::time::now();
     // The stored beat was the previous owner's: the new owner's node is not
     // live until it registers or beats itself. The node stays in its
@@ -1504,7 +1534,7 @@ fn agent_orgs(c: &Connection, agent: &str) -> UaResult<BTreeSet<String>> {
 fn forget(tx: &mut WriteTx<'_>, org: &str, name: &str, who: &str, reason: &str) -> UaResult<Value> {
     super::node_queue::require_org(tx, org)?;
     let row = retire_row(tx, org, name)?;
-    let Some((agent, last_heartbeat, retired_at, retired_by, retired_reason)) = row else {
+    let Some((agent, last_heartbeat, retired_at, retired_by, retired_reason, node_id)) = row else {
         return Err(UaError::not_found(format!("node {name:?} is not registered")));
     };
     if retired_at.is_none() {
@@ -1512,11 +1542,18 @@ fn forget(tx: &mut WriteTx<'_>, org: &str, name: &str, who: &str, reason: &str) 
             "node {name:?} is in service; retire it (coordination_manage node_retire) before forgetting it"
         )));
     }
-    refuse_open_work(tx, org, name, "forgetting")?;
-    super::node_queue::acceptance::void_tx(tx, org, name, "node_forgotten", true)?;
-    super::harness_config::close_for_node(tx, org, name, "node_forgotten", who)?;
-    tx.execute("DELETE FROM nodes WHERE node = ?1 AND org_id = ?2", [name, org])
-        .map_err(|e| super::agents::case_variant(e, "node name", name))?;
+    refuse_open_work(tx, org, name, node_id.as_deref(), "forgetting")?;
+    for side in side_names(tx, org, name, node_id.as_deref())? {
+        super::node_queue::acceptance::void_tx(tx, org, &side, "node_forgotten", true)?;
+        super::harness_config::close_for_node(tx, org, &side, "node_forgotten", who)?;
+    }
+    // The row holding the id, which closes its name interval (slice I4's
+    // `nodes_name_close`); by its name only when it has no id.
+    tx.execute(
+        "DELETE FROM nodes WHERE org_id = ?2 AND (node_id = ?3 OR (node_id IS NULL AND node = ?1))",
+        params![name, org, node_id],
+    )
+    .map_err(|e| super::agents::case_variant(e, "node name", name))?;
     let now = ua_core::time::now();
     let event = super::node_queue::emit(
         tx,

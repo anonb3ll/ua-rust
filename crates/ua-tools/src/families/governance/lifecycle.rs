@@ -57,6 +57,17 @@
 //! forever, which is what forget exists to undo, and it would need a second
 //! store that every credential path must remember to read.
 //!
+//! Ids (slice I7b of `docs/identity-migration.md`): an action names its agent
+//! by label, the lookup key, and resolves the agent's id once; every row it
+//! reads or writes after that is found by the id (the lifecycle row, tokens,
+//! OAuth sign-ins, session credentials, claims, node items, runs, owned
+//! nodes, profile bindings), so a rename does not hide the agent's rows from
+//! it and a row bound to another agent's id is never touched, even under the
+//! same label. The label reaches only rows whose id is `NULL`. A lifecycle
+//! row a rename left under an earlier name is moved to the current one
+//! before the write ([`ua_store::principal_ids::lifecycle_follow_rename`]).
+//! Forget deletes the agent row by its id, which closes its name interval.
+//!
 //! Organizations: a lifecycle row is in its agent's organization, and every
 //! action works in the caller's organization. The stops an action requests
 //! (doing claims, node items, dispatch runs) and the doing-claim refusal of
@@ -152,9 +163,12 @@ struct Row {
     imposed_by: Option<String>,
     owner: Option<String>,
     since: String,
+    /// The agent's id (`agent_lifecycle.agent_id`, slice I5a's dual-write),
+    /// `NULL` on a legacy row, or one written for a label no agent held.
+    agent_id: Option<String>,
 }
 
-const COLUMNS: &str = "agent, state, previous, reason, actor, imposed_by, owner, since";
+const COLUMNS: &str = "agent, state, previous, reason, actor, imposed_by, owner, since, agent_id";
 
 fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     Ok(Row {
@@ -166,6 +180,7 @@ fn row_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
         imposed_by: r.get(5)?,
         owner: r.get(6)?,
         since: r.get(7)?,
+        agent_id: r.get(8)?,
     })
 }
 
@@ -177,14 +192,31 @@ fn load(c: &Connection, agent: &str) -> UaResult<Option<Row>> {
         .optional()?)
 }
 
-/// `agent`'s lifecycle row in organization `org` only.
-fn load_in(c: &Connection, org: &str, agent: &str) -> UaResult<Option<Row>> {
+/// The lifecycle row in organization `org` of the agent `agent` names, `id`
+/// being that agent's id when it has one ([`target_id`]): the row bound to
+/// the id, whatever label it was written under, else a row of the label
+/// whose id is `NULL` (a legacy row, or one written before the label had an
+/// agent). A row bound to another id is never this agent's, even under its
+/// label: it is a renamed agent's, and no id is ever read from a label
+/// (`docs/identity-migration.md`, open question 15).
+fn load_in(c: &Connection, org: &str, agent: &str, id: Option<&str>) -> UaResult<Option<Row>> {
     Ok(c.query_row(
-        &format!("SELECT {COLUMNS} FROM agent_lifecycle WHERE org_id = ?1 AND agent = ?2"),
-        [org, agent],
+        &format!(
+            "SELECT {COLUMNS} FROM agent_lifecycle WHERE org_id = ?1 \
+             AND (agent_id = ?3 OR (agent_id IS NULL AND agent = ?2)) ORDER BY agent_id IS NULL LIMIT 1"
+        ),
+        params![org, agent, id],
         row_from,
     )
     .optional()?)
+}
+
+/// The id of the agent `label` names in organization `org` (the agent row
+/// holding it there), or `None` when no agent row of `org` holds it or the
+/// row has no id. The label is the lookup key; every lifecycle read and
+/// write after it keys on the id (slice I7b).
+fn target_id(c: &Connection, org: &str, label: &str) -> UaResult<Option<String>> {
+    Ok(agents::label_holder(c, label)?.filter(|(held, _)| held == org).and_then(|(_, id)| id))
 }
 
 fn state_json(agent: &str, row: Option<&Row>) -> Value {
@@ -314,7 +346,26 @@ pub struct ForgetArgs {
 pub(crate) async fn agent_state(ctx: ToolCtx, a: StateArgs) -> UaResult<Value> {
     let label = names::legacy_name_ok(NameKind::Agent, "agent", &a.agent)?;
     let org = ctx.caller.org_id.clone();
-    ctx.hub.db().read_async(move |c| Ok(state_json(&label, load_in(c, &org, &label)?.as_ref()))).await
+    ctx.hub
+        .db()
+        .read_async(move |c| {
+            let id = target_id(c, &org, &label)?;
+            let row = load_in(c, &org, &label, id.as_deref())?.map(|r| current_name(c, r)).transpose()?;
+            Ok(state_json(&label, row.as_ref()))
+        })
+        .await
+}
+
+/// `row` under the label its agent holds now, when it is bound to an agent
+/// id and a rename left it under an earlier one (a read does not move it;
+/// the next lifecycle write does, [`ua_store::principal_ids::lifecycle_follow_rename`]).
+fn current_name(c: &Connection, mut row: Row) -> UaResult<Row> {
+    if let Some(id) = &row.agent_id
+        && let Some(agent) = ua_store::principal_ids::agent_by_id(c, id)?
+    {
+        row.agent = agent.label;
+    }
+    Ok(row)
 }
 
 /// `coordination_manage(action="agent_states")`: the caller's organization's
@@ -329,10 +380,23 @@ pub(crate) async fn agent_states(ctx: ToolCtx, _a: StatesArgs) -> UaResult<Value
                 "SELECT {COLUMNS} FROM agent_lifecycle WHERE org_id = ?1 ORDER BY agent"
             ))?;
             let changed: Vec<Row> = stmt.query_map([&org], row_from)?.collect::<Result<_, _>>()?;
-            let mut labels: Vec<String> = c
-                .prepare("SELECT label FROM agents WHERE org_id = ?1")?
-                .query_map([&org], |r| r.get(0))?
+            let held: Vec<(String, Option<String>)> = c
+                .prepare("SELECT label, agent_id FROM agents WHERE org_id = ?1")?
+                .query_map([&org], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<_, _>>()?;
+            // A row bound to an agent id reads under the name that agent
+            // holds now (a rename by SQL leaves the row's own label behind
+            // until the next lifecycle write moves it).
+            let mut changed = changed;
+            for r in &mut changed {
+                if let Some(id) = &r.agent_id
+                    && let Some((label, _)) = held.iter().find(|(_, held_id)| held_id.as_ref() == Some(id))
+                {
+                    r.agent = label.clone();
+                }
+            }
+            changed.sort_by_key(|r| r.agent.to_ascii_lowercase());
+            let mut labels: Vec<String> = held.into_iter().map(|(label, _)| label).collect();
             labels.extend(changed.iter().map(|r| r.agent.clone()));
             labels.sort_by_key(|l| l.to_ascii_lowercase());
             labels.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
@@ -416,57 +480,71 @@ fn check_transition(label: &str, verb: Verb, state: &str) -> UaResult<()> {
 /// organization beside each. A task of another organization whose claimant
 /// text matches the label is never the agent's: the claim gate reads the
 /// claimant's own organization, so it is left alone.
-fn doing_claims(c: &Connection, org: &str, agent: &str) -> UaResult<Vec<(i64, String)>> {
+///
+/// Every lifecycle query below keys on the agent's id `id` when it has one
+/// (slice I7b): a row bound to the id is the agent's whatever label it
+/// recorded (a rename leaves the old one), a row bound to another id is not,
+/// even under the agent's label, and the label reaches only rows whose id is
+/// `NULL` (legacy rows, rows written before the label had an agent). No id
+/// is read from a label (`docs/identity-migration.md`, open question 15).
+fn doing_claims(c: &Connection, org: &str, agent: &str, id: Option<&str>) -> UaResult<Vec<(i64, String)>> {
     let mut stmt = c.prepare(
-        "SELECT id, org_id FROM tasks WHERE org_id = ?2 AND claimed_by = ?1 COLLATE NOCASE \
+        "SELECT id, org_id FROM tasks WHERE org_id = ?2 \
+         AND (claimed_by_id = ?3 OR (claimed_by_id IS NULL AND claimed_by = ?1 COLLATE NOCASE)) \
          AND status = 'doing' ORDER BY id",
     )?;
-    let ids = stmt.query_map([agent, org], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    let ids =
+        stmt.query_map(params![agent, org, id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
     Ok(ids)
 }
 
-/// Revoke `agent`'s managed tokens and session credentials (in its
-/// organization `org`) and, for a default-organization agent only, its
-/// OAuth sign-ins. Returns what was revoked.
+/// Revoke `agent`'s managed tokens, OAuth sign-ins and session credentials
+/// in its organization `org`, by its id `id` (see [`doing_claims`]). Returns
+/// what was revoked.
+///
+/// A credential bound to another agent's id is never revoked here, even when
+/// it recorded this agent's label (a renamed agent's token keeps the label it
+/// was issued for). OAuth grants are selected in `org` by
+/// `oauth_grants.org_id` (slice I5a gave grants an organization): hub
+/// recovery (`any_org`) of another organization's row with the same label
+/// text never reaches the default organization's sign-ins.
 fn revoke_credentials(
     tx: &mut WriteTx<'_>,
     org: &str,
     agent: &str,
+    id: Option<&str>,
     who: &str,
     at: &str,
     why: &str,
 ) -> UaResult<Value> {
     let token_ids: Vec<i64> = tx
         .prepare(
-            "SELECT id FROM agent_tokens WHERE org_id = ?2 AND agent_label = ?1 COLLATE NOCASE \
+            "SELECT id FROM agent_tokens WHERE org_id = ?2 \
+             AND (agent_id = ?3 OR (agent_id IS NULL AND agent_label = ?1 COLLATE NOCASE)) \
              AND status = 'active' ORDER BY id",
         )?
-        .query_map([agent, org], |r| r.get(0))?
+        .query_map(params![agent, org, id], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    tx.execute(
-        "UPDATE agent_tokens SET status = 'revoked', revoked_at = ?2 \
-         WHERE org_id = ?3 AND agent_label = ?1 COLLATE NOCASE AND status = 'active'",
-        params![agent, at, org],
-    )?;
-    // `oauth_grants` carries no organization: every grant is the default
-    // organization's (an OAuth subject is a configuration-reserved label).
-    // So only a default-organization row's grants are revoked; hub recovery
-    // (`any_org`) of another organization's row with the same label text
-    // never touches them. Revisit when `oauth_grants` gains an `org_id`.
-    let families: Vec<String> = if org == ua_core::DEFAULT_ORG {
-        tx.prepare(
-            "SELECT family_id FROM oauth_grants WHERE subject = ?1 COLLATE NOCASE AND revoked_at IS NULL",
+    for token in &token_ids {
+        tx.execute(
+            "UPDATE agent_tokens SET status = 'revoked', revoked_at = ?2 \
+             WHERE id = ?1 AND org_id = ?3 AND status = 'active'",
+            params![token, at, org],
+        )?;
+    }
+    let families: Vec<String> = tx
+        .prepare(
+            "SELECT family_id FROM oauth_grants WHERE org_id = ?2 \
+             AND (subject_id = ?3 OR (subject_id IS NULL AND subject = ?1 COLLATE NOCASE)) \
+             AND revoked_at IS NULL ORDER BY family_id",
         )?
-        .query_map([agent], |r| r.get(0))?
-        .collect::<Result<_, _>>()?
-    } else {
-        Vec::new()
-    };
+        .query_map(params![agent, org, id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
     let mut oauth_tokens = 0;
     for f in &families {
         oauth_tokens += tokens::revoke_family(tx, f, why)?;
     }
-    let session_credentials = crate::families::node_queue::revoke_for_agent(tx, org, agent, why, who)?;
+    let session_credentials = crate::families::node_queue::revoke_for_agent(tx, org, agent, id, why, who)?;
     if !token_ids.is_empty() {
         agents::emit(
             tx,
@@ -505,11 +583,12 @@ fn release_claims(
     tx: &mut WriteTx<'_>,
     org: &str,
     agent: &str,
+    agent_id: Option<&str>,
     who: &str,
     reason: &str,
 ) -> UaResult<Vec<Value>> {
     let mut out = Vec::new();
-    for (id, org) in doing_claims(tx, org, agent)? {
+    for (id, org) in doing_claims(tx, org, agent, agent_id)? {
         let prev: Option<String> = tx.query_row(
             "SELECT updated_at FROM tasks WHERE org_id = ?1 AND id = ?2",
             params![org, id],
@@ -518,8 +597,10 @@ fn release_claims(
         let n = tx.execute(
             "UPDATE tasks SET status = 'open', claimed_by = NULL, claimed_at = NULL, lock_expires_at = NULL, \
              next_owner = NULL, ownership_generation = ownership_generation + 1, updated_at = ?3 \
-             WHERE id = ?1 AND org_id = ?4 AND claimed_by = ?2 COLLATE NOCASE AND status = 'doing'",
-            params![id, agent, crate::families::tasks::next_revision(prev.as_deref()), org],
+             WHERE id = ?1 AND org_id = ?4 \
+             AND (claimed_by_id = ?5 OR (claimed_by_id IS NULL AND claimed_by = ?2 COLLATE NOCASE)) \
+             AND status = 'doing'",
+            params![id, agent, crate::families::tasks::next_revision(prev.as_deref()), org, agent_id],
         )?;
         if n == 1 {
             use crate::families::tasks::{emit, ledger_text};
@@ -563,17 +644,19 @@ fn stop_node_items(
     tx: &mut WriteTx<'_>,
     org: &str,
     agent: &str,
+    agent_id: Option<&str>,
     who: &str,
     queued: bool,
 ) -> UaResult<Vec<Value>> {
     let filter = if queued {
-        "org_id = ?2 AND agent = ?1 COLLATE NOCASE AND status IN ('queued','claimed') AND run_id IS NULL \
-         ORDER BY created_at"
+        "org_id = ?2 AND (agent_id = ?3 OR (agent_id IS NULL AND agent = ?1 COLLATE NOCASE)) \
+         AND status IN ('queued','claimed') AND run_id IS NULL ORDER BY created_at"
     } else {
-        "org_id = ?2 AND agent = ?1 COLLATE NOCASE AND status = 'claimed' AND run_id IS NULL ORDER BY created_at"
+        "org_id = ?2 AND (agent_id = ?3 OR (agent_id IS NULL AND agent = ?1 COLLATE NOCASE)) \
+         AND status = 'claimed' AND run_id IS NULL ORDER BY created_at"
     };
     let mut out = Vec::new();
-    for item in node_queue::items_where(tx, filter, [agent, org])? {
+    for item in node_queue::items_where(tx, filter, params![agent, org, agent_id])? {
         let res = node_queue::cancel_item(tx, &item.org_id, &item.id, who, "agent lifecycle stop")?;
         out.push(json!({
             "path": "node",
@@ -588,13 +671,20 @@ fn stop_node_items(
 
 /// `agent`'s live runs in organization `org` (the agent's), each with that
 /// organization, like the task claims above.
-fn live_runs(c: &Connection, org: &str, agent: &str) -> UaResult<Vec<(String, i64, String)>> {
+fn live_runs(
+    c: &Connection,
+    org: &str,
+    agent: &str,
+    id: Option<&str>,
+) -> UaResult<Vec<(String, i64, String)>> {
     let mut stmt = c.prepare(
-        "SELECT run_id, task_id, org_id FROM dispatch_runs WHERE org_id = ?2 AND agent_label = ?1 COLLATE NOCASE \
+        "SELECT run_id, task_id, org_id FROM dispatch_runs WHERE org_id = ?2 \
+         AND (agent_id = ?3 OR (agent_id IS NULL AND agent_label = ?1 COLLATE NOCASE)) \
          AND state IN ('claimed','launched','running') AND termination_outcome IS NULL ORDER BY created_at",
     )?;
-    let rows =
-        stmt.query_map([agent, org], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+    let rows = stmt
+        .query_map(params![agent, org, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
     Ok(rows)
 }
 
@@ -733,11 +823,20 @@ async fn change(
             let (label, who, reason) = (l2, w2, r2);
             let org = action_org(tx, &reserved, &co, &label, hub)?;
             agents::require_org(tx, &org)?;
-            let current = load_in(tx, &org, &label)?;
+            // The label finds the agent; everything after keys on its id.
+            let id = target_id(tx, &org, &label)?;
+            let mut current = load_in(tx, &org, &label, id.as_deref())?;
             let state = current.as_ref().map_or("active", |r| r.state.as_str()).to_string();
             authorize(&who, maintainer, &label, verb, current.as_ref())?;
+            // A rename left the agent's row under an earlier name: bring it
+            // to the current one before anything is keyed by it.
+            if let Some(id) = id.as_deref()
+                && ua_store::principal_ids::lifecycle_follow_rename(tx, &org, id)? > 0
+            {
+                current = load_in(tx, &org, &label, Some(id))?;
+            }
             if verb == Verb::Forget {
-                return forget(tx, &reserved, &org, &label, &who, &reason, current.as_ref());
+                return forget(tx, &reserved, &org, &label, id.as_deref(), &who, &reason, current.as_ref());
             }
             // A lifecycle row for a label held nowhere (a pause or retire
             // before it ever registered) holds a new name.
@@ -757,7 +856,7 @@ async fn change(
             let at = now();
             let mut revoked = None;
             if verb == Verb::Retire {
-                let doing = doing_claims(tx, &org, &label)?;
+                let doing = doing_claims(tx, &org, &label, id.as_deref())?;
                 if !doing.is_empty() {
                     let shown: Vec<String> = doing.iter().take(20).map(|(t, _)| format!("#{t}")).collect();
                     return Err(UaError::conflict_code(
@@ -771,7 +870,7 @@ async fn change(
                         ),
                     ));
                 }
-                revoked = Some(revoke_credentials(tx, &org, &label, &who, &at, "agent_retired")?);
+                revoked = Some(revoke_credentials(tx, &org, &label, id.as_deref(), &who, &at, "agent_retired")?);
             }
             let stored = current.as_ref().map_or(label.clone(), |r| r.agent.clone());
             // Who imposed the stop in force: an operator's stop is recorded
@@ -790,7 +889,11 @@ async fn change(
             // upsert's insert before its conflict branch can no-op, and a
             // trigger cannot tell `INSERT OR REPLACE` from `ON CONFLICT DO
             // UPDATE`. The abort means the same as the no-op (`n == 0` below),
-            // so it answers the same way.
+            // so it answers the same way. Nor is a row bound to another agent's
+            // id (a renamed agent's, still under this label): only this
+            // agent's row, or a row of the label with no id, is updated. A new
+            // row gets its id from the label in the insert (the dual-write);
+            // an existing row's `NULL` id is left alone (open question 15).
             let n = match tx.execute(
                 "INSERT INTO agent_lifecycle (org_id, agent, state, previous, action, reason, actor, imposed_by, \
                  owner, since) VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
@@ -798,7 +901,8 @@ async fn change(
                  action = excluded.action, reason = excluded.reason, actor = excluded.actor, \
                  imposed_by = excluded.imposed_by, \
                  owner = COALESCE(excluded.owner, agent_lifecycle.owner), since = excluded.since \
-                 WHERE agent_lifecycle.org_id = excluded.org_id",
+                 WHERE agent_lifecycle.org_id = excluded.org_id \
+                 AND (agent_lifecycle.agent_id IS ?11 OR agent_lifecycle.agent_id IS NULL)",
                 params![
                     stored,
                     target,
@@ -809,7 +913,8 @@ async fn change(
                     imposed_by,
                     owner,
                     at,
-                    org
+                    org,
+                    id
                 ],
             ) {
                 Ok(n) => n,
@@ -842,17 +947,17 @@ async fn change(
             let mut stops = Vec::new();
             let mut runs = Vec::new();
             if target != "active" {
-                runs = live_runs(tx, &org, &stored)?;
-                stops.extend(stop_node_items(tx, &org, &stored, &who, verb != Verb::Pause)?);
+                runs = live_runs(tx, &org, &stored, id.as_deref())?;
+                stops.extend(stop_node_items(tx, &org, &stored, id.as_deref(), &who, verb != Verb::Pause)?);
                 let run_tasks: Vec<i64> = runs.iter().map(|(_, t, _)| *t).collect();
                 if verb == Verb::Terminate {
-                    stops.extend(release_claims(tx, &org, &stored, &who, &reason)?);
+                    stops.extend(release_claims(tx, &org, &stored, id.as_deref(), &who, &reason)?);
                 } else {
-                    for (id, _) in doing_claims(tx, &org, &stored)? {
-                        if !run_tasks.contains(&id) {
+                    for (task, _) in doing_claims(tx, &org, &stored, id.as_deref())? {
+                        if !run_tasks.contains(&task) {
                             stops.push(json!({
                                 "path": "self-pickup",
-                                "ref": format!("task:{id}"),
+                                "ref": format!("task:{task}"),
                                 "control": "unsupported",
                                 "detail": "no hub-controllable process; new claims and renewals are refused",
                             }));
@@ -860,7 +965,7 @@ async fn change(
                     }
                 }
             }
-            let row = load_in(tx, &org, &stored)?;
+            let row = load_in(tx, &org, &stored, id.as_deref())?;
             Ok(Changed { state: state_json(&stored, row.as_ref()), changed: true, stops, runs, revoked, org })
         })
         .await?;
@@ -920,12 +1025,21 @@ async fn change(
 /// the module docs), and when two agent rows spell the label in different
 /// letter cases (`agents.label` is case-sensitive; forget never deletes a
 /// row it was not asked about).
+///
+/// Forget acts on the agent's id `id` (slice I7b): it revokes the
+/// credentials bound to the id ([`revoke_credentials`]), deletes the agent
+/// row holding the id, which closes its `principal_names` interval (the
+/// `agents_name_close` trigger, slice I4), and deletes the lifecycle row
+/// and the profile bindings bound to it; rows of the label whose id is
+/// `NULL` go with them, as before. A later registration of the same label
+/// mints a new id, which no row of the forgotten one names.
 #[allow(clippy::too_many_arguments)]
 fn forget(
     tx: &mut WriteTx<'_>,
     reserved: &agents::Reserved,
     org: &str,
     label: &str,
+    id: Option<&str>,
     who: &str,
     reason: &str,
     current: Option<&Row>,
@@ -962,10 +1076,11 @@ fn forget(
     // retired first, deliberately, by an operator.
     let nodes: Vec<String> = tx
         .prepare(
-            "SELECT node FROM nodes WHERE org_id = ?1 AND agent = ?2 COLLATE NOCASE AND retired_at IS NULL \
+            "SELECT node FROM nodes WHERE org_id = ?1 \
+             AND (agent_id = ?3 OR (agent_id IS NULL AND agent = ?2 COLLATE NOCASE)) AND retired_at IS NULL \
              ORDER BY node LIMIT 21",
         )?
-        .query_map(params![org, stored], |r| r.get(0))?
+        .query_map(params![org, stored, id], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     if !nodes.is_empty() {
         let more = if nodes.len() > 20 { " and more" } else { "" };
@@ -1000,17 +1115,26 @@ fn forget(
         ));
     }
     let at = now();
-    let revoked = revoke_credentials(tx, org, &stored, who, &at, "agent_forgotten")?;
+    let revoked = revoke_credentials(tx, org, &stored, id, who, &at, "agent_forgotten")?;
+    // The agent row holding the id; by its exact label only when it has none.
     let agents_deleted = match spellings.first() {
         Some(exact) => tx
-            .execute("DELETE FROM agents WHERE org_id = ?1 AND label = ?2", params![org, exact])
+            .execute(
+                "DELETE FROM agents WHERE org_id = ?1 AND (agent_id = ?3 OR (?3 IS NULL AND label = ?2))",
+                params![org, exact, id],
+            )
             .map_err(|e| agents::case_variant(e, "agent label", exact))?,
         None => 0,
     };
-    tx.execute("DELETE FROM agent_lifecycle WHERE org_id = ?1 AND agent = ?2", params![org, stored])?;
+    tx.execute(
+        "DELETE FROM agent_lifecycle WHERE org_id = ?1 AND (agent_id = ?3 OR (agent_id IS NULL AND agent = ?2))",
+        params![org, stored, id],
+    )?;
     let profiles = tx.execute(
-        "DELETE FROM session_profiles WHERE org_id = ?1 AND identity = ?2 COLLATE NOCASE",
-        params![org, stored],
+        "DELETE FROM session_profiles WHERE org_id = ?1 \
+         AND ((principal_kind = 'agent' AND principal_id = ?3) \
+              OR (principal_id IS NULL AND identity = ?2 COLLATE NOCASE))",
+        params![org, stored, id],
     )?;
     agents::emit(
         tx,
@@ -1093,6 +1217,7 @@ mod tests {
             imposed_by: imposed_by.map(str::to_string),
             owner: None,
             since: String::new(),
+            agent_id: None,
         };
         assert!(authorize("a", false, "a", Verb::Resume, Some(&row("a", None))).is_ok());
         assert!(authorize("a", false, "a", Verb::Resume, Some(&row("operator", None))).is_err());
