@@ -2,7 +2,10 @@
 //! `docs/identity-migration.md`; open question 5).
 //!
 //! An event is read one of two ways, chosen by its `seq` against the
-//! [`ledger::ACTOR_FROM_KEY`] marker, never by what its payload claims:
+//! stamping boundary, never by what its payload claims. The boundary is the
+//! hash-chained [`ledger::ACTOR_MARKER_CHANNEL`] event, so editing or deleting
+//! the [`ledger::ACTOR_FROM_KEY`] meta row (a cache only) moves nothing, and
+//! removing the event breaks `ledger::verify`:
 //!
 //! - **Stamped** (at or after the marker): the build that wrote it stamps
 //!   `actor: {org_id, kind, id}` from the caller's verified principal

@@ -322,3 +322,118 @@ fn an_unknown_kind_reads_unknown_and_never_falls_back_to_the_label() {
     );
     assert_eq!(who(&db, foreign), unknown("other_organization"));
 }
+
+/// Fix round: the boundary between legacy and stamped events is the
+/// hash-chained `identity.actor.stamped_from` event. The `ledger_meta` row
+/// is a cache: moving or deleting it changes no attribution, and deleting
+/// the event breaks verification.
+#[tokio::test]
+async fn moving_the_meta_row_does_not_change_attribution() {
+    let db = db();
+    let a = agent(&db, "default", "builder-1", "2026-01-01T00:00:00+00:00");
+    let bound = caller("default", "builder-1", Some(&a));
+    let stamped = append_as(&db, &bound, "agent.task.completed", "builder-1", json!({})).await.unwrap();
+    // Seq `stamped + 1` is the boundary, written in the same transaction.
+    let (channel, originator, marker): (String, String, String) = db
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT channel, originator, payload FROM event_log WHERE seq = ?1",
+                [stamped + 1],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(channel, ledger::ACTOR_MARKER_CHANNEL);
+    assert_eq!(originator, "system");
+    assert_eq!(serde_json::from_str::<Value>(&marker).unwrap(), json!({ "from_seq": stamped }));
+    // An unverified write under the same live label after the boundary.
+    let anonymous = caller("default", "builder-1", None);
+    let claimed = append_as(&db, &anonymous, "agent.task.completed", "builder-1", json!({})).await.unwrap();
+    assert_eq!(who(&db, claimed), unknown("not_recorded"));
+
+    // Push the cached boundary past every row: were it read, the claimed row
+    // would turn legacy and resolve to the live label's holder.
+    let set_meta = |v: i64| {
+        sql(&db, "UPDATE ledger_meta SET value = ?1 WHERE key = ?2", &[&v, &ledger::ACTOR_FROM_KEY]);
+    };
+    set_meta(i64::MAX);
+    assert_eq!(who(&db, claimed), unknown("not_recorded"), "the meta row is not read");
+    assert_eq!(who(&db, stamped), principal(&a, Via::Actor));
+    set_meta(1);
+    assert_eq!(db.read(ledger::actor_from_seq).unwrap(), Some(stamped));
+    sql(&db, "DELETE FROM ledger_meta WHERE key = ?1", &[&ledger::ACTOR_FROM_KEY]);
+    assert_eq!(db.read(ledger::actor_from_seq).unwrap(), Some(stamped));
+    assert_eq!(who(&db, claimed), unknown("not_recorded"));
+    // Later writes never add a second boundary.
+    append_as(&db, &bound, "agent.task.completed", "builder-1", json!({})).await.unwrap();
+    let markers: i64 = db
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE channel = ?1",
+                [ledger::ACTOR_MARKER_CHANNEL],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(markers, 1);
+    assert!(db.read(ledger::verify).unwrap().ok);
+
+    // Removing the boundary itself is tampering the chain shows.
+    db.write(|tx| {
+        tx.execute_batch("DROP TRIGGER event_log_no_delete")?;
+        tx.execute("DELETE FROM event_log WHERE seq = ?1", [stamped + 1])?;
+        Ok(())
+    })
+    .unwrap();
+    let report = db.read(ledger::verify).unwrap();
+    assert!(!report.ok, "{report:?}");
+}
+
+/// Fix round: on a stamped event, a writer-supplied `actor` **string** is
+/// never attribution. Only the ledger's own `{org_id, kind, id}` object is
+/// read, so naming a principal in the payload attributes nothing.
+#[tokio::test]
+async fn a_writer_supplied_actor_string_is_never_read_as_attribution() {
+    let db = db();
+    let a = agent(&db, "default", "builder-1", "2026-01-01T00:00:00+00:00");
+    let _b = agent(&db, "default", "builder-2", "2026-01-01T00:00:00+00:00");
+    let bound = caller("default", "builder-1", Some(&a));
+    let anonymous = caller("default", "builder-1", None);
+    // Set the boundary first, so every row below is read as stamped.
+    let first = append_as(&db, &bound, "agent.task.completed", "builder-1", json!({})).await.unwrap();
+    assert!(db.read(ledger::actor_from_seq).unwrap().is_some_and(|f| f <= first));
+
+    let rows = [
+        // Unverified, naming a live agent as its actor and originator.
+        append_as(&db, &anonymous, "agent.task.completed", "builder-1", json!({ "actor": "builder-1" }))
+            .await,
+        // Unverified, naming its own id as a string.
+        append_as(&db, &anonymous, "agent.task.completed", "builder-1", json!({ "actor": a })).await,
+        // Verified, naming someone else: the key is kept, never replaced.
+        append_as(&db, &bound, "agent.task.completed", "builder-1", json!({ "actor": "builder-2" })).await,
+        // A client channel, verified or not.
+        append_as(&db, &bound, "sdk.note", "builder-1", json!({ "actor": "builder-1" })).await,
+    ];
+    for seq in rows {
+        let seq = seq.unwrap();
+        assert!(payload(&db, seq)["actor"].is_string(), "the writer's string is kept as written");
+        assert_eq!(who(&db, seq), unknown("not_recorded"), "seq {seq}: a string names nobody");
+    }
+    // Outside any call, too.
+    let bare = db
+        .write(|tx| {
+            Ok(ledger::append(
+                tx,
+                EventInput::new(
+                    ua_core::DEFAULT_ORG,
+                    "agent.task.completed",
+                    json!({ "actor": "builder-2" }),
+                )
+                .by("builder-2"),
+            )?
+            .unwrap()
+            .seq)
+        })
+        .unwrap();
+    assert_eq!(who(&db, bare), unknown("not_recorded"));
+}

@@ -1956,9 +1956,10 @@ mod tests {
         let report = backup_database(&src_path, &bak_path, false).unwrap();
         assert_eq!(report.quick_check, "ok");
         assert!(report.ledger.ok);
-        assert_eq!(report.ledger.checked, 25);
-        assert_eq!(report.ledger_head_seq, Some(25));
-        assert_eq!(report.table_counts.get("event_log"), Some(&25));
+        // 25 events plus the stamping-boundary marker the first append writes.
+        assert_eq!(report.ledger.checked, 26);
+        assert_eq!(report.ledger_head_seq, Some(26));
+        assert_eq!(report.table_counts.get("event_log"), Some(&26));
         assert!(!wal_sidecar_path(&bak_path).exists(), "snapshot must be self-contained");
         #[cfg(unix)]
         {
@@ -1973,7 +1974,7 @@ mod tests {
         assert!(health.exists);
         assert_eq!(health.quick_check.as_deref(), Some("ok"));
         assert!(health.ledger.as_ref().unwrap().ok);
-        assert_eq!(health.ledger.as_ref().unwrap().checked, 25);
+        assert_eq!(health.ledger.as_ref().unwrap().checked, 26);
 
         let err = backup_database(&src_path, &bak_path, false).unwrap_err().to_string();
         assert!(err.contains("already exists"), "{err}");
@@ -2014,14 +2015,24 @@ mod tests {
             // Assert transactional consistency between `items` and `event_log` inside the snapshot.
             let sc = open_read_only(&snap).unwrap();
             let item_count: i64 = sc.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0)).unwrap();
-            let ev_count: i64 = sc.query_row("SELECT COUNT(*) FROM event_log", [], |r| r.get(0)).unwrap();
+            // The writer's events only: the first append also writes the
+            // stamping-boundary marker.
+            let ev_count: i64 = sc
+                .query_row("SELECT COUNT(*) FROM event_log WHERE channel = 'concurrent.write'", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
             assert_eq!(
                 item_count, ev_count,
                 "snapshot {n} saw torn transaction: items={item_count} ev={ev_count}"
             );
             if item_count > 0 {
                 let last_payload: String = sc
-                    .query_row("SELECT payload FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))
+                    .query_row(
+                        "SELECT payload FROM event_log WHERE channel = 'concurrent.write' ORDER BY seq DESC LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
                     .unwrap();
                 let expected = format!("{{\"i\":{}}}", item_count - 1);
                 assert_eq!(last_payload, expected);
@@ -2268,9 +2279,11 @@ mod tests {
         .unwrap();
         assert!(dry.dry_run);
         assert!(dry.schema.as_ref().unwrap().ok);
-        assert_eq!(check_database(&live_path).unwrap().ledger.unwrap().checked, 8);
+        // Eight events plus the stamping-boundary marker the first append wrote.
+        assert_eq!(check_database(&live_path).unwrap().ledger.unwrap().checked, 9);
 
-        // Real restore appends `ops.restored` event (so ledger count becomes 5 + 1 = 6) and sets 0600.
+        // Real restore appends `ops.restored` event (so ledger count becomes 5 + marker + 1 = 7)
+        // and sets 0600.
         let restored = restore_database(
             &bak_path,
             &live_path,
@@ -2283,7 +2296,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(restored.restored_event_seq, Some(6));
+        assert_eq!(restored.restored_event_seq, Some(7));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -2292,7 +2305,7 @@ mod tests {
         let after = check_database(&live_path).unwrap();
         assert_eq!(after.journal_mode.as_deref(), Some("wal"));
         assert!(after.ledger.as_ref().unwrap().ok);
-        assert_eq!(after.ledger.as_ref().unwrap().checked, 6);
+        assert_eq!(after.ledger.as_ref().unwrap().checked, 7);
     }
 
     #[test]
@@ -2562,10 +2575,11 @@ mod tests {
         assert!(err.contains("rolled back original database"), "{err}");
         assert!(err.contains(".pre-restore-"), "{err}");
 
-        // Original DB + WAL must be intact (4 entries, extra-before-swap present, NO ops.restored)
+        // Original DB + WAL must be intact (4 entries plus the stamping-boundary
+        // marker, extra-before-swap present, NO ops.restored)
         // and no leftover `.restore.` staging dir remains.
         let restored = check_database(&live_path).unwrap();
-        assert_eq!(restored.ledger.unwrap().checked, 4);
+        assert_eq!(restored.ledger.unwrap().checked, 5);
         let c = open_read_only(&live_path).unwrap();
         let extra_cnt: i64 = c
             .query_row("SELECT COUNT(*) FROM items WHERE val = 'extra-before-swap'", [], |r| r.get(0))
@@ -2617,7 +2631,7 @@ mod tests {
         let rb_main = preserved[0].join("rollback/main");
         assert!(rb_main.is_file(), "rollback/main missing in {}", preserved[0].display());
         let rb_health = check_database(&rb_main).unwrap();
-        assert_eq!(rb_health.ledger.unwrap().checked, 4);
+        assert_eq!(rb_health.ledger.unwrap().checked, 5);
     }
 
     #[test]
@@ -3298,7 +3312,8 @@ mod tests {
             restore_database(&bak, &dir.path().join("dest-clean.db"), restore_opts(tokens_parts(), false))
                 .unwrap();
         assert!(ok.schema.as_ref().unwrap().ok, "{:?}", ok.schema);
-        assert_eq!(ok.restored_event_seq, Some(2));
+        // The seed event and its stamping-boundary marker, then `ops.restored`.
+        assert_eq!(ok.restored_event_seq, Some(3));
     }
 
     #[test]
@@ -3345,7 +3360,8 @@ mod tests {
         let honest =
             restore_database(&bak, &dir.path().join("dest-honest.db"), restore_opts(parts.clone(), false))
                 .unwrap();
-        assert_eq!(honest.restored_event_seq, Some(3));
+        // Events a, the stamping-boundary marker and b, then `ops.restored`.
+        assert_eq!(honest.restored_event_seq, Some(4));
 
         // event_log's counter pushed toward 2^63 would make every later append fail.
         let near_max = tamper_copy(
@@ -3380,7 +3396,7 @@ mod tests {
         let low = problems_for("seq-low.db", "UPDATE sqlite_sequence SET seq = 1 WHERE name = 'event_log';");
         assert!(low.iter().any(|p| p.contains("event_log")), "{low:?}");
         let high =
-            problems_for("seq-high.db", "UPDATE sqlite_sequence SET seq = 3 WHERE name = 'event_log';");
+            problems_for("seq-high.db", "UPDATE sqlite_sequence SET seq = 4 WHERE name = 'event_log';");
         assert!(high.iter().any(|p| p.contains("event_log")), "{high:?}");
         // A missing event_log row is harmless: SQLite continues from MAX(seq).
         let gone = problems_for("seq-gone.db", "DELETE FROM sqlite_sequence WHERE name = 'event_log';");

@@ -368,9 +368,11 @@ impl Registry {
 
     /// The governed call path. See the crate docs for the order of checks.
     ///
-    /// The caller's verified principal is scoped over the whole call
-    /// (`ua_store::ledger::scope_actor`, slice I7e): every ledger event the
-    /// call appends under the caller's own label carries it as `actor`.
+    /// The caller's verified principal is scoped over the call's own task
+    /// (`ua_store::ledger::scope_actor`, slice I7e): every ledger event
+    /// written in the same task under the caller's own label carries it as
+    /// `actor`. A task the call spawns does not inherit the scope, and its
+    /// events carry none.
     pub async fn call(&self, hub: &Hub, caller: &Caller, name: &str, args: Value) -> UaResult<Value> {
         let actor = ua_store::ledger::LedgerActor::of(caller);
         ua_store::ledger::scope_actor(actor, self.call_scoped(hub, caller, name, args)).await

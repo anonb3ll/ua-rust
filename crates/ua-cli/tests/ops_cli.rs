@@ -341,7 +341,7 @@ fn backup_manifest_and_lock_protected_restore_roundtrip() {
     assert!(!unpinned.status.success());
     assert!(String::from_utf8_lossy(&unpinned.stderr).contains("--expected-sha256"));
 
-    // Issue a second token so live DB diverges (2 ledger rows vs 1 in backup).
+    // Issue a second token so live DB diverges (one more ledger row than the backup).
     let tok2 = ua_cmd(&home).args(["token", "issue", "builder-2"]).output().unwrap();
     assert!(tok2.status.success(), "stderr={}", String::from_utf8_lossy(&tok2.stderr));
 
@@ -355,7 +355,8 @@ fn backup_manifest_and_lock_protected_restore_roundtrip() {
     assert!(String::from_utf8_lossy(&mismatch.stderr).contains("SHA-256 mismatch"));
 
     // Real restore succeeds with `--revoke-sessions`, writes `ops.restored` (ledger
-    // count = 1 + 1 = 2), creates 0600 safety backup, and revokes `sess1`.
+    // count = 1 + the stamping-boundary marker + 1 = 3), creates 0600 safety
+    // backup, and revokes `sess1`.
     let restored = ua_cmd(&home)
         .args([
             "restore",
@@ -375,7 +376,7 @@ fn backup_manifest_and_lock_protected_restore_roundtrip() {
     );
     let rest_rep = parse_stdout_json(&restored);
     assert_eq!(rest_rep["dry_run"], false);
-    assert_eq!(rest_rep["restored_event_seq"], 2);
+    assert_eq!(rest_rep["restored_event_seq"], 3);
     assert_eq!(rest_rep["revoked_sessions"]["ui_sessions"], 1);
     let safety = Path::new(rest_rep["safety_backup"].as_str().unwrap());
     assert!(safety.is_file());

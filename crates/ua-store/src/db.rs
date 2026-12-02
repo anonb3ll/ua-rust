@@ -500,6 +500,10 @@ pub struct WriteTx<'c> {
     /// stamped by [`crate::ledger::append`] on the events it attributes to
     /// that caller (slice I7e).
     pub(crate) actor: Option<crate::ledger::LedgerActor>,
+    /// The stamping boundary once this transaction has looked it up or
+    /// written it (`crate::ledger`, `ACTOR_MARKER_CHANNEL`), so later
+    /// appends in the same transaction skip the lookup.
+    pub(crate) actor_marker: Option<i64>,
 }
 
 impl WriteTx<'_> {
@@ -538,6 +542,7 @@ fn run_write<T>(
             pending: Vec::new(),
             surviving: Vec::new(),
             actor: actor.clone(),
+            actor_marker: None,
         };
         let out = f(&mut wtx);
         let WriteTx { tx, pending, surviving, .. } = wtx;
@@ -569,7 +574,14 @@ fn record_surviving(
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // The same actor as the transaction that first appended them, so a
         // surviving event is stamped as it was the first time.
-        let mut wtx = WriteTx { tx, deadline: None, pending: Vec::new(), surviving: Vec::new(), actor };
+        let mut wtx = WriteTx {
+            tx,
+            deadline: None,
+            pending: Vec::new(),
+            surviving: Vec::new(),
+            actor,
+            actor_marker: None,
+        };
         for ev in events {
             crate::ledger::append(&mut wtx, ev)?;
         }

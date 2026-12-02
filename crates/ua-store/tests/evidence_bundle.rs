@@ -9544,3 +9544,38 @@ async fn stamped_actors_export_in_clear_and_verify() {
     let all = std::fs::read_to_string(dir.join("ledger/events.jsonl")).unwrap();
     assert!(!all.contains(OTHER_ID), "another organization's id never reaches the default ledger");
 }
+
+/// Slice I7e fix round: the stamping boundary is a hash-chained ledger row
+/// (`identity.actor.stamped_from`), so a hub bundle carries it in clear and
+/// its chain verifies. The `ledger_meta` copy is not in the bundle at all.
+#[tokio::test]
+async fn the_stamping_boundary_marker_survives_export_and_verify() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    db.write(|tx| key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)).unwrap();
+    db.write(|tx| {
+        ledger::append(
+            tx,
+            EventInput::new("default", "agent.task.completed", json!({ "task_id": 1 })).by("builder-1"),
+        )
+    })
+    .unwrap();
+    let from = db.read(ledger::actor_from_seq).unwrap().expect("the first append marked the boundary");
+    let cp = db.write(|tx| write_hub_cp_at_head(tx, "cp-marker", &sk, FIXTURE_KEY_ID)).unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("marker");
+    export_signed(&db, &cp, &dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    let markers: Vec<BundleLedgerEvent> =
+        read_events(&dir).into_iter().filter(|e| e.channel == ledger::ACTOR_MARKER_CHANNEL).collect();
+    assert_eq!(markers.len(), 1, "exactly one boundary, exported in clear");
+    let m = &markers[0];
+    assert!(!m.redacted, "the boundary is not withheld: {m:?}");
+    assert_eq!(m.originator.as_deref(), Some("system"));
+    assert!(m.entry_hash.is_some() && m.seq.is_some_and(|s| s > from));
+    let p: Value = serde_json::from_str(&m.payload).unwrap();
+    assert_eq!(p, json!({ "from_seq": from }), "the boundary itself is never stamped");
+}

@@ -406,6 +406,7 @@ pub fn neutral_originator_family(channel: &str) -> bool {
 /// a row of any other channel is of unknown owner.
 pub fn has_ownership_arm(channel: &str) -> bool {
     channel == CONFIG_REVISION_CHANNEL
+        || channel == crate::ledger::ACTOR_MARKER_CHANNEL
         || channel == "agent.mcp_server"
         || channel.starts_with("agent.oauth.")
         || channel.starts_with("evidence.key.")
@@ -443,7 +444,8 @@ fn owner_of_all(facts: &dyn OwnerFacts, kind: OwnedEntity, ids: Option<&Value>) 
 ///
 /// 1. A payload `org_id` decides.
 /// 2. Hub-level configuration (policy revisions, the MCP registry, OAuth,
-///    evidence keys) is the default organization's; an evidence checkpoint's
+///    evidence keys, the ledger's stamping boundary) is the default
+///    organization's; an evidence checkpoint's
 ///    rows are its checkpoint's organization's (a `hub` checkpoint is the
 ///    default organization's).
 /// 3. In a family whose writers neutralize other organizations' rows, a
@@ -470,6 +472,7 @@ pub fn row_owner(
         };
     }
     if channel == CONFIG_REVISION_CHANNEL
+        || channel == crate::ledger::ACTOR_MARKER_CHANNEL
         || channel == "agent.mcp_server"
         || channel.starts_with("agent.oauth.")
         || channel.starts_with("evidence.key.")

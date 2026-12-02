@@ -1553,8 +1553,10 @@ the schema is unchanged and dual-write continues.
     `Caller::actor_pair`'s, so it exists only for a credential the resolver
     bound to an agent id: an anonymous caller naming a live label, an agent
     writing an event attributed to another label, a person, the CLI and a
-    system job stamp nothing. A task spawned from inside a call does not
-    inherit the scope. An event written to another organization's ledger
+    system job stamp nothing. Attribution covers the writes made **in the
+    same task** as the call, not every write the call causes: a task
+    spawned from inside it (`tokio::spawn`, a background job) does not
+    inherit the task-local, and its events carry no actor. An event written to another organization's ledger
     than the caller's carries `actor: null` (key present, as the approval
     pairs are written by `put_pair`, `ORG-EVENT-DEFAULT`), so the default
     ledger never holds another organization's id. A surviving event
@@ -1562,14 +1564,38 @@ the schema is unchanged and dual-write continues.
     re-appended after a rollback.
   - **What is never stamped.** Client channels (`sdk.*`, `agent.log`): their
     payload is the client's, and an `actor` there is never read as one. A
-    payload that already has an `actor` key keeps it: the channels that
-    record their actor by label (`agent.config.revision`,
-    `hub.session_credential.revoked`, memory lifecycle, node, hold and
-    queue events) carry no id yet. A hub writer may not pass an `actor`
-    object of its own; `append` refuses it (`actor_reserved`).
-  - **Legacy versus stamped.** The first event a stamping build appends
-    records its `seq` in `ledger_meta` (`actor_from_seq`, a row, not a
-    schema change, beside `unhashed_legacy_prefix`). The reader
+    payload that already has an `actor` key keeps it, and a stamped event
+    whose `actor` is a string reads `not_recorded`: a writer cannot
+    attribute an event by naming someone in its payload. A hub writer may
+    not pass an `actor` object of its own; `append` refuses it
+    (`actor_reserved`). The channels whose payload already types `actor` as
+    a string label, and so carry no id yet:
+
+    | Channel | Writer | Evidence export (`export_schema.rs`) |
+    |---|---|---|
+    | `agent.config.revision` | `ua-tools/src/config_revisions.rs` | in clear, `actor` declared `Label` |
+    | `hub.session_credential.revoked` | `node_queue/credentials.rs` | in clear, `actor` declared `Label` |
+    | `agent.memory.deleted`, `.restored`, `.superseded` | `ua-memory` `lifecycle.rs`, `save.rs` | stub (`agent.memory` family) |
+    | `agent.node` (`cancel_requested`, `cancelled`, `command_adopted`), `agent.node.retire` / `.unretire` / `.reassign` / `.forget` | `node_queue/{claim,receipt,command}.rs`, `nodes.rs` | stub (`agent.node` family) |
+    | `agent.queue.parked`, `.folded`, `.unparked` (continuity queue park, fold, unpark) | `continuity/queue.rs` | stub (`agent.queue` family) |
+    | `agent.dispatch.transition` | `dispatch/mod.rs` | stub (`agent.dispatch` family) |
+    | `claim.operator_released` (claims) | `governance/claim_release.rs` | not listed (withheld) |
+    | `task.hold` | `governance/holds.rs` | not listed (withheld) |
+    | `lifecycle.changed`, `lifecycle.stops_requested`, `lifecycle.forgotten` | `governance/lifecycle.rs` | not listed (withheld) |
+
+    Moving each label to a key of its own (so the ledger can stamp the id)
+    is a payload change for that channel's readers, filed as its own
+    writer-migration task.
+  - **Legacy versus stamped.** The first event a stamping build appends is
+    followed, in the same transaction, by one boundary event on the default
+    ledger: channel `identity.actor.stamped_from`, originator `system`,
+    payload `{"from_seq": <seq>}`, never stamped, deduplicated so a ledger
+    holds only one. It is in the hash chain, so deleting it breaks
+    `ledger::verify`, and it travels in an evidence bundle. `ledger_meta`
+    keeps a copy (`actor_from_seq`, a row, not a schema change) for
+    operators; nothing reads it for attribution, so moving or deleting it
+    changes nothing. `WriteTx` caches the boundary, so a transaction looks
+    it up at most once. The reader
     (`ua_store::attribution::attribute`) chooses by `seq`, never by what a
     payload claims. A stamped event is attributed to its `actor` id, whatever
     its label is now; with no `actor` object it is **not recorded** and
@@ -1587,7 +1613,9 @@ the schema is unchanged and dual-write continues.
     declares `actor` with a new field type (`FieldType::Actor`: exactly
     `{org_id, kind, id}` or `null`), except the two that already record a
     label `actor`; without it a stamped row would be withheld as
-    `unlisted_payload`. Existing bundles verify unchanged.
+    `unlisted_payload`. The boundary event is allow-listed in clear
+    (`from_seq`) with a hub-level ownership arm (the default
+    organization's). Existing bundles verify unchanged.
   - **The graph fence takes ids.** Outside `'default'`, `graph_edge_assert`
     and `graph_edge_retract` record the caller's verified principal id
     (agent, or node for a session credential naming no agent), never its
@@ -1601,16 +1629,12 @@ the schema is unchanged and dual-write continues.
   - **No tool shows the attribution yet.** `attribute` is the one reader;
     `event_log_query` and the activity view still show the originator.
     Adding a field to their output is a contract change for their own slice.
-  - **Channels with a label `actor`** carry no id until their writers move
-    the label to a key of its own, a payload change for their readers.
-  - **The marker is not hash-covered.** `ledger_meta` sits beside the chain;
-    raising `actor_from_seq` by SQL would make stamped events read as legacy
-    (resolved by label). Changing it needs write access to the database,
-    which can do worse.
+  - **Channels with a label `actor`** (the table above) carry no id until
+    their writers move the label to a key of its own.
   - **Default-organization graph rows** keep the provisional label until the
     I8 backfill; `task_dependencies` and `task_goal_links` outside
     `'default'` stay on their tables until their own slice moves them.
-  - **The ratchet is unchanged**: 185 label predicates in 41 files, 19
+  - **The ratchet is unchanged**: 184 label predicates in 41 files, 19
     attribution predicates, 18 `caller.label` binds.
 
   Tests: `crates/ua-store/tests/principal_names.rs` (new: a rename by SQL
@@ -1620,11 +1644,15 @@ the schema is unchanged and dual-write continues.
   event attributed to another label and an unscoped write yield no id; a
   forged `actor` object is refused on a hub channel and ignored on a client
   one; another organization's caller writes `actor: null`; an unknown kind
-  reads `unknown`; the chain verifies under `hash_v = 2`);
+  reads `unknown`; the chain verifies under `hash_v = 2`; moving or
+  deleting the `ledger_meta` copy changes no attribution, and deleting the
+  boundary event fails verification; a payload `actor` string never
+  attributes a stamped event);
   `crates/ua-tools/tests/ledger_actor.rs` (new: the same through
   `Registry::call`); `crates/ua-store/tests/evidence_bundle.rs` (a stamped
   row and a redacted one export in clear and verify, and the other
-  organization's id is absent); `export_schema` unit tests (every exported
+  organization's id is absent; the boundary event exports in clear and
+  verifies); `export_schema` unit tests (every exported
   channel declares `actor`); `crates/ua-tools/tests/graph_store.rs` (an
   org-b agent asserts and retracts by id; no principal and a person are
   refused; the store refuses an id that is no live principal of org-b and

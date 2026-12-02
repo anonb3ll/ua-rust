@@ -293,6 +293,11 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     ),
     export("hub.session_credential.revoked", &[("credential_id", Id), ("reason", Label), ("actor", Label)]),
     export("hub.session_credential.refused", &[("check", Label), ("credential_id", Id), ("actor", Actor)]),
+    // The ledger's stamping boundary (`ledger::ACTOR_MARKER_CHANNEL`, slice
+    // I7e): written once by the hub, originator `system`, never stamped. A
+    // bundle carries it so a reader splits legacy from stamped rows by the
+    // hash chain, not by an unhashed meta row.
+    export("identity.actor.stamped_from", &[("from_seq", Int), ("actor", Actor)]),
     // MCP server registry (`ua-tools/src/families/mcp/mod.rs`): secret names
     // only, never values.
     export(
