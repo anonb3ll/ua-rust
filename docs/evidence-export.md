@@ -381,12 +381,18 @@ without replaying the whole hub.
 | `covers` | Artifact revisions (`id`, `sha256`) released under the approval | `agent.deliverable.released` events |
 
 A receipt carries no free-text reason: reasons are not in the ledger and change
-with a later resolution. Every receipt field comes from hash-verified ledger
-rows or from the approval's immutable columns (tool, payload, requester, run),
-never from columns a later resolution rewrites, so a revoke after the
-checkpoint never changes a re-export. The resolver kind is not recorded in the
-ledger: an approval's resolver is reported as `human` because the hub admits
-only a verified human to approve, and that is the hub's word.
+with a later resolution. Its fields come from the hash-verified resolved event or
+from the approval's columns as they stood at the checkpoint. The resolver's
+*label* is one of the latter, and a relay cancel rewrites `resolved_by` after the
+fact, so the snapshot freezes the self-resolved list it computes at the
+checkpoint instead of trusting the row on every export. #2880 tracks the case
+where that freeze still reads the row and can flag a legitimate approve.
+
+The receipt's own `kind` fields are hub-asserted and speak their own vocabulary
+(`human`, `agent`, `service`); nothing in the bundle checks them. The *verified*
+pair — agent / node / user / system — is a different fact, recorded in the
+`agent.approval.requested` and `agent.approval.resolved` events, and check 7 is
+what reports it (S5 below).
 
 A receipt carries no signature of its own. Its digest is listed in the manifest,
 which the operator's checkpoint signature covers, so a receipt's authorship is
@@ -453,15 +459,15 @@ Binding rules the verifier enforces:
   leave a claim hub-asserted, never verified.
 - A one-time approval names the revisions it covers. A release at a different
   revision is refused even if the approval is still live.
-- `resolver` must be a human. The receipt reports the resolver as the hub's
-  word: the resolved event records the label and the transport, no kind. The
-  verified `(kind, id)` that sits beside it from slice I7a on is in that
-  event's payload, and the separation-of-duties claim reads it there rather
-  than from the receipt; an approval decided before that slice carries no
-  pair. An approved receipt whose resolver is its requester is refused
-  whatever the policy says: that is the hub's own invariant
-  (`approval_resolve` refuses self-approval). A policy rule that names the
-  tool is reported as an extra, never required.
+- `resolver` must be a human. The *receipt's* resolver kind is the hub's word:
+  the receipt's own `kind` vocabulary (`human`) is not something a bundle can
+  check. Beside it, the resolved event records the resolver's verified
+  `(kind, id)` from slice I7a on (a human carries none until memberships exist),
+  and the separation-of-duties claim reads that pair there rather than from the
+  receipt; an approval decided before that slice carries none. An approved
+  receipt whose resolver is its requester is refused whatever the policy says:
+  that is the hub's own invariant (`approval_resolve` refuses self-approval). A
+  policy rule that names the tool is reported as an extra, never required.
 - In a `hub` bundle another organization's requester and resolver labels are
   the fixed placeholder `[redacted-label]` (the ledger records `null` for
   them), their verified pairs are `null` in the events and check 7 reads them
