@@ -691,6 +691,24 @@ async fn a_note_hidden_through_the_memory_tools_leaves_its_node_unreadable() {
     let live_node = seed_memory_note_node(&hub, &live);
     assert!(note_node_is_readable(&reg, &hub, &dev, &live_node).await, "a live note's node is readable");
 
+    // A tag that only *contains* the delete token in the stored JSON text is
+    // not the delete tag, so the note stays readable. `foo\"meta:deleted`
+    // closes the quote in the text, which is what the old `instr` test keyed
+    // on; the decoded-tag test keeps it live (hub #2881).
+    let crafted = save_note(&reg, &hub, &dev, "crafted", json!({ "tags": ["foo\"meta:deleted"] })).await;
+    let crafted_node = seed_memory_note_node(&hub, &crafted);
+    assert!(
+        note_node_is_readable(&reg, &hub, &dev, &crafted_node).await,
+        "a tag that merely contains the delete token must not hide the note"
+    );
+    // A longer tag is a different tag, not a prefix match.
+    let longer = save_note(&reg, &hub, &dev, "longer", json!({ "tags": ["meta:deleted-by-human"] })).await;
+    let longer_node = seed_memory_note_node(&hub, &longer);
+    assert!(
+        note_node_is_readable(&reg, &hub, &dev, &longer_node).await,
+        "a longer tag that starts with the delete tag must not hide the note"
+    );
+
     // Soft delete (the real `meta:deleted` tag path) hides it.
     let deleted = save_note(&reg, &hub, &dev, "deleted", json!({})).await;
     let deleted_node = seed_memory_note_node(&hub, &deleted);
