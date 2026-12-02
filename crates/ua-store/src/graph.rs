@@ -890,8 +890,10 @@ fn push_memory_note_eligibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, 
     // holding that tag — a crafted tag such as `foo"meta:deleted` closes the
     // quote — so the token only decides when a decoded element equals the tag.
     // `CASE` keeps `json_each` off every row the pre-filter rejects, and the
-    // token test comes before `json_valid` so the common path does no JSON
-    // parse at all (`json_valid` would parse every row otherwise).
+    // token test comes first so the common path does no JSON parse at all
+    // (`json_valid` would parse every row otherwise). A row whose `tags` is not
+    // JSON at all cannot prove the tag absent, so it stays deleted: the check
+    // fails closed, as the old `instr` did.
     bind.push(SqlValue::Text(format!("\"{MEMORY_DELETED_TAG}\"")));
     let token_idx = bind.len();
     bind.push(SqlValue::Text(MEMORY_DELETED_TAG.to_string()));
@@ -903,9 +905,10 @@ fn push_memory_note_eligibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, 
          SELECT 1 FROM memory m \
          WHERE m.org_id = {outer}.org_id AND m.id = {outer}.external_id \
          AND m.superseded_by IS NULL \
-         AND (CASE WHEN instr(m.tags, ?{token_idx}) > 0 AND json_valid(m.tags) \
+         AND (CASE WHEN instr(m.tags, ?{token_idx}) = 0 THEN 0 \
+              WHEN json_valid(m.tags) \
               THEN (SELECT COUNT(*) FROM json_each(m.tags) WHERE json_each.value = ?{tag_idx}) \
-              ELSE 0 END) = 0 \
+              ELSE 1 END) = 0 \
          AND (m.expires_at IS NULL OR m.expires_at > ?{now_idx})))"
     ));
 }

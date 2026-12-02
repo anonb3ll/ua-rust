@@ -3828,6 +3828,42 @@ fn deleted_and_expired_notes_are_not_returned_by_graph_reads() {
     assert!(read(&expired.id).is_none(), "an expired note must not be readable");
 }
 
+/// `tags` that is not JSON cannot prove the delete tag absent, so a row whose
+/// text carries the token stays hidden - the check fails closed, exactly as
+/// `instr` did before hub #2881 made the decision on decoded elements. A row
+/// with no token in its text is still live, because the pre-filter rejects it
+/// before any parse.
+#[test]
+fn an_undecodable_tags_value_is_hidden_only_when_its_text_carries_the_token() {
+    let db = open_graph_db();
+    let scope = note_scope();
+    let marked = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, "note-broken-marked");
+    let plain = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, "note-broken-plain");
+
+    db.write(|tx| {
+        tx.execute(
+            "UPDATE memory SET tags = ?1 WHERE id = 'note-broken-marked'",
+            ["not json \"meta:deleted\""],
+        )?;
+        tx.execute("UPDATE memory SET tags = ?1 WHERE id = 'note-broken-plain'", ["not json"])?;
+        Ok(())
+    })
+    .expect("write undecodable tags");
+
+    let read = |id: &str| {
+        db.read_mut(
+            |c| Ok(node_get(&mut SqliteGraph::new(c), DEFAULT_ORG, Some(id), None, None, &scope).ok()),
+        )
+        .expect("node_get")
+    };
+    assert!(read(&marked.id).is_none(), "undecodable tags carrying the token must stay hidden (fail closed)");
+    assert_eq!(
+        read(&plain.id).map(|n| n.id),
+        Some(plain.id.clone()),
+        "undecodable tags without the token are not a delete marker"
+    );
+}
+
 #[test]
 fn graph_reads_require_the_memory_schema() {
     // The dependency is asserted, not assumed: a graph database holds the memory
