@@ -98,18 +98,15 @@ pub fn lifecycle_follow_rename(c: &Connection, org: &str, agent_id: &str) -> UaR
     }
 }
 
-/// The names under which node `node_id`'s acceptance row and pending
-/// harness configuration proposals in organization `org` were recorded
-/// (`node_acceptance.node_id`, `harness_config_proposals.node_id`), so a
-/// node's retirement and forget end them after a rename left them under an
-/// earlier name (slice I7b). Both tables are keyed by the name, so the caller
-/// acts on each name returned, as it does on the node's current one.
-pub fn node_recorded_names(c: &Connection, org: &str, node_id: &str) -> UaResult<Vec<String>> {
-    let mut stmt = c.prepare(
-        "SELECT node FROM node_acceptance WHERE org_id = ?1 AND node_id = ?2 \
-         UNION SELECT node FROM harness_config_proposals WHERE org_id = ?1 AND node_id = ?2 \
-         AND status = 'pending' ORDER BY 1",
-    )?;
+/// The names of the acceptance runs bound to node `node_id` in organization
+/// `org`, under whatever name the node had when each run started (slice
+/// I7b). A run bound to another node's id is never one of them, even under a
+/// name this node once had; a run with no id is the caller's to find under
+/// the node's current name. `node_acceptance` is keyed by the name, so the
+/// caller acts on each run by the name returned.
+pub fn node_acceptance_runs(c: &Connection, org: &str, node_id: &str) -> UaResult<Vec<String>> {
+    let mut stmt =
+        c.prepare("SELECT node FROM node_acceptance WHERE org_id = ?1 AND node_id = ?2 ORDER BY node")?;
     let names = stmt.query_map(params![org, node_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
     Ok(names)
 }
@@ -206,22 +203,18 @@ mod tests {
     }
 
     #[test]
-    fn a_nodes_recorded_names_are_found_by_its_id() {
+    fn a_nodes_acceptance_runs_are_found_by_its_id_and_never_another_nodes() {
         let c = Connection::open_in_memory().unwrap();
         c.execute_batch(
             "CREATE TABLE node_acceptance (node TEXT PRIMARY KEY, org_id TEXT NOT NULL, node_id TEXT);
-             CREATE TABLE harness_config_proposals (id TEXT PRIMARY KEY, node TEXT, org_id TEXT NOT NULL,
-                                                    node_id TEXT, status TEXT NOT NULL);
-             INSERT INTO node_acceptance VALUES ('node-1', 'default', 'n-1'), ('node-2', 'default', 'n-2'),
-                                                ('node-9', 'org-b', 'n-1');
-             INSERT INTO harness_config_proposals VALUES ('p1', 'node-0', 'default', 'n-1', 'pending'),
-                                                         ('p2', 'node-1', 'default', 'n-1', 'pending'),
-                                                         ('p3', 'node-x', 'default', 'n-1', 'closed');",
+             INSERT INTO node_acceptance VALUES ('node-1', 'default', 'n-1'), ('node-0', 'default', 'n-2'),
+                                                ('node-2', 'default', 'n-1'), ('node-3', 'default', NULL),
+                                                ('node-9', 'org-b', 'n-1');",
         )
         .unwrap();
-        assert_eq!(node_recorded_names(&c, "default", "n-1").unwrap(), ["node-0", "node-1"]);
-        assert_eq!(node_recorded_names(&c, "org-b", "n-1").unwrap(), ["node-9"]);
-        assert!(node_recorded_names(&c, "default", "n-7").unwrap().is_empty());
+        assert_eq!(node_acceptance_runs(&c, "default", "n-1").unwrap(), ["node-1", "node-2"]);
+        assert_eq!(node_acceptance_runs(&c, "org-b", "n-1").unwrap(), ["node-9"]);
+        assert!(node_acceptance_runs(&c, "default", "n-7").unwrap().is_empty());
     }
 
     #[test]

@@ -1459,6 +1459,14 @@ the schema is unchanged and dual-write continues.
     is not that agent's: the new agent's lifecycle change is refused
     `agent_label_taken` until the renamed agent's next action moves the row
     away. The reads show an id-bound row under its agent's current label.
+    A row of a label with no id that I6's birth propagation left unbound (it
+    predates the backfill, or the label's earlier holder was forgotten before
+    it was written) is bound to the agent's id by the upsert's `DO UPDATE`
+    (`agent_id = COALESCE(agent_lifecycle.agent_id, ?id)`, the writer-passed
+    id the insert would carry); no other trigger binds it (the fill is on
+    insert, the follow on a rename). Until the agent's next lifecycle write,
+    the row stays unbound: it reads under the label and does not follow a
+    rename.
     The lifecycle path writes no writer-passed pair (`agent_lifecycle` is
     dual-write; `actor`, `imposed_by` and `owner` are attribution labels with
     no pair), so it strands none and has none to re-pass; the stale-pair
@@ -1467,11 +1475,15 @@ the schema is unchanged and dual-write continues.
     lookup key). Retire, un-retire and forget update and delete the row by
     `node_id`; the open-work refusal (`node_queue::open_work`, every
     `RETIRE_BLOCKERS` probe) finds items by `node_dispatch.node_id`; the
-    acceptance void and the harness configuration close run under the node's
-    name and every name its id recorded them under
-    (`principal_ids::node_recorded_names`); the forget's delete closes the
-    node's interval. `node_reassign` keeps its name-keyed update but its
-    open-work probe is the same.
+    acceptance void (`acceptance::void_tx`, runs found by
+    `principal_ids::node_acceptance_runs`) and the harness configuration
+    close (`harness_config::close_for_node`) act on rows bound to the node's
+    id, under whatever name each was recorded, and on a row with no id only
+    under the node's current name, so a row another node's id holds is never
+    voided or closed, even under a name this node once had. The same holds
+    for the voids of `node_register`, `node_heartbeat` and `node_reassign`.
+    The forget's delete closes the node's interval. `node_reassign` keeps its
+    name-keyed update but its open-work probe is the same.
 
   *Deferred, and why.*
 
@@ -1498,10 +1510,15 @@ the schema is unchanged and dual-write continues.
   the old label is the new holder's; retire, un-retire and forget by the new
   label reach the renamed agent's lifecycle row, tokens, sign-in, session
   credential and binding recorded under the old label, by id, and none of
-  the new holder's; a stale row is never another agent's);
+  the new holder's; a stale row is never another agent's; a stop written
+  while no agent held the label, after its earlier holder was forgotten, is
+  bound by the next lifecycle write and then follows a rename, and stays
+  under the label without one);
   `nodes_tenant.rs` (rename by SQL: work queued under the old name blocks the
   retire, the acceptance recorded under it is voided and then deleted with
-  the row, and the old name registers afresh with a new id);
+  the row, and the old name registers afresh with a new id; a node now
+  holding the renamed node's old name keeps its acceptance, items and
+  pending harness proposal through the renamed node's retire and forget);
   `identity_two_org.rs` (new: §10 row 8 in A and in B); the
   `principal_ids` unit tests.
 - **I7c. Work.** Claims, node queue and dispatch, delegation targets

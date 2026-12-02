@@ -66,6 +66,9 @@
 //! same label. The label reaches only rows whose id is `NULL`. A lifecycle
 //! row a rename left under an earlier name is moved to the current one
 //! before the write ([`ua_store::principal_ids::lifecycle_follow_rename`]).
+//! A row of the label with no id (one I6's birth propagation left unbound)
+//! is bound to the agent's id by the next lifecycle write; until then it
+//! reads under the label only and does not follow a rename.
 //! Forget deletes the agent row by its id, which closes its name interval.
 //!
 //! Organizations: a lifecycle row is in its agent's organization, and every
@@ -892,15 +895,23 @@ async fn change(
             // so it answers the same way. Nor is a row bound to another agent's
             // id (a renamed agent's, still under this label): only this
             // agent's row, or a row of the label with no id, is updated. A new
-            // row gets its id from the label in the insert (the dual-write);
-            // an existing row's `NULL` id is left alone (open question 15).
+            // row gets its id from the label in the insert (the dual-write).
+            // A row of the label with no id is bound to this agent's id on
+            // the update. I6's birth propagation leaves such a row unbound
+            // when it predates the backfill or the label's earlier holder was
+            // forgotten before it was written; no other trigger binds it (the
+            // fill is on insert, the follow on a rename), and an unbound row
+            // would not follow a later rename. The id is the writer-passed one
+            // the insert would carry, never read from the stored row's label
+            // (open question 15).
             let n = match tx.execute(
                 "INSERT INTO agent_lifecycle (org_id, agent, state, previous, action, reason, actor, imposed_by, \
                  owner, since) VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
                  ON CONFLICT(agent) DO UPDATE SET state = excluded.state, previous = excluded.previous, \
                  action = excluded.action, reason = excluded.reason, actor = excluded.actor, \
                  imposed_by = excluded.imposed_by, \
-                 owner = COALESCE(excluded.owner, agent_lifecycle.owner), since = excluded.since \
+                 owner = COALESCE(excluded.owner, agent_lifecycle.owner), since = excluded.since, \
+                 agent_id = COALESCE(agent_lifecycle.agent_id, ?11) \
                  WHERE agent_lifecycle.org_id = excluded.org_id \
                  AND (agent_lifecycle.agent_id IS ?11 OR agent_lifecycle.agent_id IS NULL)",
                 params![

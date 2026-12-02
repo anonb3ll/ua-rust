@@ -595,18 +595,26 @@ fn settle(tx: &mut WriteTx<'_>, hub: &Hub, org: &str, node: &str, agent: &str, b
 /// organization that registered it, and its proposals were made by its
 /// agent's calls in that organization, so only that organization's are
 /// closed. (Before nodes carried `org_id` this spanned every organization.)
+///
+/// The proposals are the node's by its id `node_id`, under whatever name
+/// each was made (a rename leaves them under the earlier name), and one
+/// with no id only under `node`, its current name (slice I7b): a proposal
+/// another node's id holds is never closed, even under a name this node
+/// once had.
 pub(crate) fn close_for_node(
     tx: &mut WriteTx<'_>,
     org: &str,
     node: &str,
+    node_id: Option<&str>,
     reason: &str,
     by: &str,
 ) -> UaResult<()> {
     let now = ua_core::time::now();
     let n = tx.execute(
         "UPDATE harness_config_proposals SET status = 'closed', updated_at = ?2, resolved_at = ?2, \
-         resolved_by = ?3 WHERE org_id = ?4 AND node = ?1 AND status = 'pending'",
-        params![node, now, by, org],
+         resolved_by = ?3 WHERE org_id = ?4 AND status = 'pending' \
+         AND (node_id = ?5 OR (node_id IS NULL AND node = ?1))",
+        params![node, now, by, org, node_id],
     )?;
     if n > 0 {
         // ORG-EVENT-DEFAULT: another organization's node name stays out of

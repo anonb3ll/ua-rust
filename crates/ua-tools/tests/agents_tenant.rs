@@ -805,6 +805,55 @@ async fn a_lifecycle_row_stranded_by_a_rename_is_never_another_agents() {
     assert_eq!(h.text(&format!("SELECT agent_id FROM agent_lifecycle WHERE agent = '{old}'")), y);
 }
 
+/// Slice I7b: a stop written for a label no agent holds has no id. When the
+/// label is then registered, I6's birth propagation binds the row, except
+/// where the label's earlier holder was forgotten before the stop was
+/// written (open question 15: the row might be the earlier holder's). Such
+/// a row is bound to the new agent's id by its next lifecycle write, so the
+/// stop then follows a rename; without one it stays unbound and reads under
+/// the old label only.
+#[tokio::test]
+async fn a_stop_written_before_registration_is_bound_by_the_next_lifecycle_write() {
+    let h = H::new();
+    let op = operator();
+    let bound =
+        |h: &H, label: &str| h.opt(&format!("SELECT agent_id FROM agent_lifecycle WHERE agent = '{label}'"));
+    // The label is registered, retired and forgotten, paused while no agent
+    // holds it, then registered again (a new id) with the row still unbound.
+    let reregistered_while_paused = async |label: &str| {
+        let who = agent(label, DEFAULT_ORG);
+        h.ok(&who, "agent_heartbeat", json!({})).await;
+        let first = h.agent_id(label);
+        h.manage(&op, "agent_retire", json!({ "agent": label, "reason": "decommissioned" })).await.unwrap();
+        h.manage(&op, "agent_forget", json!({ "agent": label, "reason": "decommissioned" })).await.unwrap();
+        h.manage(&op, "agent_pause", json!({ "agent": label, "reason": "maintenance" })).await.unwrap();
+        assert_eq!(bound(&h, label), None, "no agent held the label");
+        h.ok(&who, "agent_heartbeat", json!({})).await;
+        let id = h.agent_id(label);
+        assert_ne!(id, first);
+        assert_eq!(bound(&h, label), None, "registering binds nothing");
+        id
+    };
+
+    // Bound by the next lifecycle write (a retire), then renamed.
+    let (old, renamed) = ("egret-old-name", "egret-new-name");
+    let x = reregistered_while_paused(old).await;
+    let out =
+        h.manage(&op, "agent_retire", json!({ "agent": old, "reason": "decommissioned" })).await.unwrap();
+    assert_eq!(out["changed"], true, "{out}");
+    assert_eq!(bound(&h, old).as_deref(), Some(x.as_str()), "the write binds the row");
+    h.sql(&format!("UPDATE agents SET label = '{renamed}' WHERE agent_id = '{x}'")).unwrap();
+    assert_eq!(state_of(&h, renamed).await["state"], "retired");
+
+    // Renamed with no lifecycle write between: the row stays unbound.
+    let (old, renamed) = ("ibis-old-name", "ibis-new-name");
+    let y = reregistered_while_paused(old).await;
+    h.sql(&format!("UPDATE agents SET label = '{renamed}' WHERE agent_id = '{y}'")).unwrap();
+    assert_eq!(bound(&h, old), None);
+    assert_eq!(state_of(&h, old).await["state"], "paused", "the stop stays under the old label");
+    assert_eq!(state_of(&h, renamed).await["state"], "active", "and does not follow the rename");
+}
+
 // --- the label namespace and hub recovery --------------------------------------------------------
 
 #[tokio::test]

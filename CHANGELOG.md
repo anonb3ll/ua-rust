@@ -58,7 +58,11 @@ from its commit history.
   (`agent_lifecycle_conflict` when that name is taken). Node retire,
   un-retire and forget act on `node_id`, including the open-work refusal and
   the acceptance and harness configuration rows recorded under an earlier
-  name. Delegations, approvals and node ownership (slice I7c) and role
+  name; a row another node's id holds is never voided or closed, even under
+  a name the node once had. A lifecycle row written for a label before it was
+  registered, and left unbound by the birth propagation, is bound to the
+  agent's id by its next lifecycle write.
+  Delegations, approvals and node ownership (slice I7c) and role
   grants and seats (slice I7d) are still read by label and carry over to a
   label's next holder.
 

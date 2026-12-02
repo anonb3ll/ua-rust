@@ -1553,3 +1553,72 @@ async fn node_retire_unretire_and_forget_act_on_the_node_id_through_a_rename() {
     assert_ne!(h.text(&format!("SELECT node_id FROM nodes WHERE node = '{NODE_A}'")), n);
     assert_eq!(h.count(&format!("SELECT COUNT(*) FROM node_acceptance WHERE node = '{NODE_A}'")), 0);
 }
+
+/// A node now holding a renamed node's old name keeps its own acceptance,
+/// items and pending harness proposal through the renamed node's retire and
+/// forget: those act on the renamed node's id, never on a name it once had
+/// (slice I7b). The renamed node's own rows, under either name, end.
+#[tokio::test]
+async fn a_renamed_nodes_retire_and_forget_never_touch_the_node_now_holding_its_old_name() {
+    let h = H::new();
+    let renamed = "node-a-renamed";
+    let proposal = |id: &str, node: &str| {
+        format!(
+            "INSERT INTO harness_config_proposals (id, node, agent, surface, path, bundle_version, desired_hash, \
+             status, created_at, updated_at, org_id) \
+             VALUES ('{id}', '{node}', 'builder-1', 'claude', 'settings.json', 'v1', 'h1', 'pending', 't0', 't0', \
+             'default');"
+        )
+    };
+    let acceptance = |node: &str, run: &str, agent: &str, item: &str| {
+        format!(
+            "INSERT INTO node_acceptance (org_id, node, run_id, agent, state, complete_item_id, started_by, \
+             started_at, updated_at) VALUES ('default', '{node}', '{run}', '{agent}', 'accepted', '{item}', \
+             'operator', 't0', 't0');"
+        )
+    };
+
+    // Node A, as node-a, has a pending proposal; then it is renamed.
+    h.register(&device_a(), NODE_A, ROOT_A).await;
+    let a = h.text(&format!("SELECT node_id FROM nodes WHERE node = '{NODE_A}'"));
+    h.sql(&proposal("hc-a-old-name", NODE_A)).unwrap();
+    assert_eq!(h.text("SELECT node_id FROM harness_config_proposals WHERE id = 'hc-a-old-name'"), a);
+    h.sql(&format!("UPDATE nodes SET node = '{renamed}' WHERE node_id = '{a}'")).unwrap();
+    // A's acceptance run under its new name.
+    let a_item = h.queue(&lead_a(), renamed, "fake prompt", json!({})).await;
+    h.sql(&acceptance(renamed, "acc-000000000000000a", "builder-1", &a_item)).unwrap();
+    h.sql(&format!("UPDATE node_dispatch SET status = 'cancelled' WHERE id = '{a_item}'")).unwrap();
+
+    // Node B registers the old name, with its own run, item and proposal.
+    let device_2 = caller("builder-2", ActorKind::Agent, DEFAULT_ORG);
+    h.register(&device_2, NODE_A, ROOT_A).await;
+    let b = h.text(&format!("SELECT node_id FROM nodes WHERE node = '{NODE_A}'"));
+    assert_ne!(a, b);
+    let b_item = h.queue(&lead_a(), NODE_A, "fake prompt", json!({})).await;
+    h.sql(&acceptance(NODE_A, "acc-000000000000000b", "builder-2", &b_item)).unwrap();
+    h.sql(&proposal("hc-b", NODE_A)).unwrap();
+    assert_eq!(h.text(&format!("SELECT node_id FROM node_acceptance WHERE node = '{NODE_A}'")), b);
+    assert_eq!(h.text("SELECT node_id FROM harness_config_proposals WHERE id = 'hc-b'"), b);
+    let b_whole = |h: &H| {
+        assert_eq!(h.text(&format!("SELECT state FROM node_acceptance WHERE node = '{NODE_A}'")), "accepted");
+        assert_eq!(h.text(&format!("SELECT status FROM node_dispatch WHERE id = '{b_item}'")), "queued");
+        assert_eq!(h.text("SELECT status FROM harness_config_proposals WHERE id = 'hc-b'"), "pending");
+    };
+
+    // Retire A: its own run is voided; B's run and item are untouched.
+    let args = json!({ "node": renamed, "reason": "decommissioned" });
+    h.manage(&human(), "node_retire", args.clone()).await.unwrap();
+    assert_eq!(h.text(&format!("SELECT state FROM node_acceptance WHERE node = '{renamed}'")), "failed");
+    b_whole(&h);
+
+    // Forget A: its run is deleted and its proposal under the old name
+    // closed; B's run, item and proposal are untouched.
+    h.manage(&human(), "node_forget", args).await.unwrap();
+    assert_eq!(h.count(&format!("SELECT COUNT(*) FROM node_acceptance WHERE node_id = '{a}'")), 0);
+    assert_eq!(h.text("SELECT status FROM harness_config_proposals WHERE id = 'hc-a-old-name'"), "closed");
+    b_whole(&h);
+    assert_eq!(
+        h.count(&format!("SELECT COUNT(*) FROM nodes WHERE node_id = '{b}' AND retired_at IS NULL")),
+        1
+    );
+}
