@@ -26,7 +26,11 @@ Options:
 - `--home <PATH>`: target `$UA_HOME` directory (defaults to `$UA_HOME`, else
   `~/.ua-rust`).
 - `--workspace <PATH>`: confined workspace root for `fs_*`, `run_cmd`, and
-  `git_*` (defaults to `<home>/workspace`).
+  `git_*` (defaults to `<home>-workspace`, a sibling of the home directory:
+  `/var/lib/ua-rust` gives `/var/lib/ua-rust-workspace`). It is never placed
+  inside `$UA_HOME`. **Changed:** it used to default to `<home>/workspace`.
+  A hub whose `config.toml` still says so fails `ua doctor`'s
+  `workspace_location` check: move the directory and update `workspace`.
 - `--operator <LABEL>`: initial human identity recorded in `human_identities`
   and `[profiles]` (`operator` by default).
 - `--agent <LABEL>`: issue an initial bearer token in the same setup step
@@ -48,7 +52,7 @@ migrations, or taking a write lock on the SQLite writer:
 ```sh
 ua doctor
 ua doctor --json
-ua doctor --strict                     # also fail on warnings
+ua doctor --strict                     # also fail on warnings (except the standing exec_posture one)
 ua doctor --strict --allow-non-loopback # allow 0.0.0.0 bind when enforce_auth=true (e.g. Docker)
 ```
 
@@ -62,12 +66,15 @@ Checks performed:
 6. `trusted_proxies`: warns when `trusted_proxies` admits a loopback address (then any local process can set `X-Forwarded-*` and choose its forwarded identity; see [auth.md](auth.md#forwarded-headers)).
 7. `cargo_config`: runs `cargo_config_warning` across configured workspace roots.
 8. `policy_file`: validates the fail-closed YAML policy via `policy::load`.
-9. `database`: opens the DB strictly read-only (`query_only = ON`) and checks `PRAGMA quick_check`, `PRAGMA foreign_key_check`, `journal_mode=wal`, and WAL size (`> 64 MiB` warns).
-10. `schema`: shares `check_schema_compatibility` with `system_doctor`—compares `schema_parts` checksums and all `sqlite_master` tables, views, indexes, and triggers against the running build (`drifted`, missing/altered objects, unexpected triggers on known tables, objects using the reserved `sqlite_` name prefix, unexpected tables with foreign keys into known tables, or unowned objects without an `extra` part fail; `extra` parts, which mean a newer build wrote the database and the serving and writing commands refuse it (see [Older builds and a newer database](#older-builds-and-a-newer-database)), fail and are reported first, before any object findings a newer part may explain; `missing` parts warn). **Exit-code change:** `extra` parts used to warn, so a plain `ua doctor` (without `--strict`) now exits non-zero on a database a newer build wrote. Only SQLite's own `sqlite_sequence`, `sqlite_stat1`, `sqlite_stat4`, and automatic indexes are exempt from the comparison.
-11. `ledger`: verifies the tamper-evident `event_log` hash chain cleanly (`ledger::verify`).
-12. `pre_restore_backups`: warns when leftover `*.pre-restore-*.bak*` recovery files remain in `$UA_HOME` so they can be pruned once verified.
-13. `restore_staging`: warns when leftover `.ua.db.restore.*.d` rollback directories remain (indicating a failed rollback requiring inspection).
-14. `registry`: confirms built-in tool registration count.
+9. `workspace_location`: fails when the workspace (or an `agent_workspaces` root) is inside `$UA_HOME` or contains it, comparing resolved paths where they exist and lexical paths otherwise; warns when a non-empty old default `<home>/workspace` remains while the workspace is elsewhere. `ua serve` logs the same finding at startup.
+10. `tailscale_exposure`: when `tailscale` is on `PATH`, runs `tailscale serve status --json` and `tailscale debug prefs` (read-only, 3-second timeout, no stdin, only `PATH` and `HOME` in the environment). Fails when Funnel is on for a serve entry (web proxy or TCP forward) that targets the hub's bind port; warns when the Tailscale `OperatorUser` is the user doctor runs as (any child of the hub could run `tailscale funnel`). Passes when tailscale is absent or not running; warns, never fails, when its state cannot be read.
+11. `exec_posture`: always warns: children run as the hub's uid with the host's network and filesystem and no OS sandbox. Says whether `ua serve` and `ua mcp` make themselves non-dumpable on this platform (Linux: yes; macOS and others: no). This is a standing warning about the build, the same on every hub, so `--strict` does not count it.
+12. `database`: opens the DB strictly read-only (`query_only = ON`) and checks `PRAGMA quick_check`, `PRAGMA foreign_key_check`, `journal_mode=wal`, and WAL size (`> 64 MiB` warns).
+13. `schema`: shares `check_schema_compatibility` with `system_doctor`—compares `schema_parts` checksums and all `sqlite_master` tables, views, indexes, and triggers against the running build (`drifted`, missing/altered objects, unexpected triggers on known tables, objects using the reserved `sqlite_` name prefix, unexpected tables with foreign keys into known tables, or unowned objects without an `extra` part fail; `extra` parts, which mean a newer build wrote the database and the serving and writing commands refuse it (see [Older builds and a newer database](#older-builds-and-a-newer-database)), fail and are reported first, before any object findings a newer part may explain; `missing` parts warn). **Exit-code change:** `extra` parts used to warn, so a plain `ua doctor` (without `--strict`) now exits non-zero on a database a newer build wrote. Only SQLite's own `sqlite_sequence`, `sqlite_stat1`, `sqlite_stat4`, and automatic indexes are exempt from the comparison.
+14. `ledger`: verifies the tamper-evident `event_log` hash chain cleanly (`ledger::verify`).
+15. `pre_restore_backups`: warns when leftover `*.pre-restore-*.bak*` recovery files remain in `$UA_HOME` so they can be pruned once verified.
+16. `restore_staging`: warns when leftover `.ua.db.restore.*.d` rollback directories remain (indicating a failed rollback requiring inspection).
+17. `registry`: confirms built-in tool registration count.
 
 ## 3. Online backups (`ua backup`)
 
@@ -385,15 +392,33 @@ Templates are provided in `deploy/`:
   [`deploy/docker/compose.yaml`](../deploy/docker/compose.yaml), and root
   [`.dockerignore`](../.dockerignore) (non-root user with `0700` home, `tini` PID 1
   reaping, `embeddings` build feature with cache under `$UA_HOME/models`,
-  `read_only: true`, `cap_drop: [ALL]`, loopback port bind).
+  the workspace in its own volume at `/var/lib/ua-rust-workspace`,
+  `read_only: true`, `cap_drop: [ALL]`, loopback port bind). **Control plane
+  only:** the image has no git, no harnesses and no language toolchains, so
+  dispatch, `run_cmd` of development tools, git worktrees and stdio MCP
+  servers are not expected to work in the container. Run executors on other
+  hosts, as nodes. The image binds `0.0.0.0:8765` inside the container, so
+  publish the port on loopback only (`docker run -p 127.0.0.1:8765:8765`,
+  as `compose.yaml` does); a plain `-p 8765:8765` exposes the hub on every
+  host interface.
 - Linux systemd: [`deploy/systemd/ua-hub.service`](../deploy/systemd/ua-hub.service)
   (dedicated OS user `ua-hub`, `KillMode=mixed` so `#38` graceful drains run,
   `ProtectSystem=strict`, `ProtectHome=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`,
-  kernel/capability hardening, `UMask=0077`).
+  kernel/capability hardening, `UMask=0077`,
+  `ReadWritePaths` for `/var/lib/ua-rust` and the workspace
+  `/var/lib/ua-rust-workspace`, both created `0700` first (the workspace
+  entry is `-`-prefixed, so a missing one does not stop the unit), and the secrets
+  file `/etc/ua-rust/env` in a root-only `0700` directory: systemd reads it
+  as root before dropping to `ua-hub`, so neither the hub user nor its
+  children can read it). `RestrictNamespaces` is omitted so dispatched
+  harness CLIs can build their own namespace sandboxes (bubblewrap, user
+  namespaces), the only containment their children get today; the Phase 1
+  executor will run harnesses in a separate unit and restore it.
 - macOS launchd: [`deploy/launchd/com.example.ua-hub.plist`](../deploy/launchd/com.example.ua-hub.plist)
   (dedicated `_ua-hub` user/group, `Umask` `63` / `0077`, standard `/Library/`
   paths, `KeepAlive`, `ExitTimeOut` `20`). Create the `_ua-hub` user/group (via `dscl`,
   documented in the plist header), `/Library/Application Support/ua-rust` (`0700`),
+  `/Library/Application Support/ua-rust-workspace` (`0700`)
   and `/Library/Logs/ua-rust` (`0750`) first.
 - Continuous WAL replication: [`deploy/litestream/litestream.yml`](../deploy/litestream/litestream.yml)
   (unencrypted replica warning; stop alongside `ua serve` before `ua restore`).
@@ -403,6 +428,11 @@ Templates are provided in `deploy/`:
 As documented in [SECURITY.md](../SECURITY.md), always run coding agents under
 a different OS account than `ua serve`. Any process running as the hub's OS
 user can read and modify `ua.db`, `config.toml`, and token files directly.
+That includes everything the hub itself starts: there is no OS sandbox yet,
+so `run_cmd`, dispatched harnesses and stdio MCP servers run as the hub user
+(`ua doctor`'s `exec_posture` says so). On Linux `ua serve` and `ua mcp` are
+non-dumpable, which keeps those children out of the hub's own environment
+and memory, but not out of `$UA_HOME`.
 
 ## 7. Identity-migration rehearsal (`ua org`)
 

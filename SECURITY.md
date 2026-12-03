@@ -16,6 +16,34 @@ reproduce. You will get an acknowledgement within a week.
   - acting as a human needs an explicit `--label`;
   - it is refused when `UA_AGENT_LABEL` is set;
   - the label must be typed back on an interactive terminal.
+- **There is no OS sandbox.** Everything the hub starts (`run_cmd`,
+  dispatched harnesses, stdio MCP servers, skill fetches) runs as the hub's
+  OS user, with the host's network and filesystem. Such a child can read
+  `UA_HOME` and anything else that user can. What limits the damage today:
+  - On Linux, `ua serve` and `ua mcp` mark themselves non-dumpable
+    (`PR_SET_DUMPABLE` 0) at startup, so a same-user child cannot read
+    their `/proc/<pid>/environ` (the managed-secret key, bearer tokens) or
+    `/proc/<pid>/mem`, or attach a debugger. A failure is logged as a
+    warning. Children are dumpable again after `execve`, which is expected:
+    the switch protects the hub's own memory. macOS and other platforms are
+    not covered.
+  - Dispatched harness CLIs may build their own namespace sandbox
+    (bubblewrap, user namespaces) for each tool call; the systemd
+    template leaves `RestrictNamespaces` off so they can.
+  - The systemd template keeps the secrets file `/etc/ua-rust/env`
+    root-only: systemd reads it before dropping privileges, so the hub
+    user and its children cannot read it from disk.
+  - The workspace defaults to a sibling of `UA_HOME`
+    (`<home>-workspace`, e.g. `~/.ua-rust-workspace`), never inside it, so
+    the confined tools are not one `..` away from the database, config and
+    keys. Hubs set up with an older `ua init` have `workspace =
+    "<home>/workspace"` written in `config.toml`; move it.
+  - `ua doctor` reports this posture (`exec_posture`, always a warning
+    until a sandbox exists), fails a workspace inside `UA_HOME`
+    (`workspace_location`), and fails when Tailscale Funnel publishes the
+    hub's port to the internet or warns when the hub's OS user is the
+    Tailscale operator, since any child could then run `tailscale funnel`
+    (`tailscale_exposure`).
 - **Approvals need a verified human.** Use a human bearer token or browser
   session over HTTP, or the confirmed CLI path on the hub host. A
   client-supplied `resolved_by` is never trusted.
@@ -106,7 +134,7 @@ reproduce. You will get an acknowledgement within a week.
 - **Cargo config above the workspace.** Cargo reads `.cargo/config` and
   `.cargo/config.toml` in every ancestor of its working directory, and
   `CARGO_HOME` does not stop that walk; cargo has no supported switch to
-  turn it off. With the default workspace `~/.ua-rust/workspace`, the hub
+  turn it off. With the default workspace `~/.ua-rust-workspace`, the hub
   user's `~/.cargo/config.toml` is such an ancestor, and its aliases,
   `[env]`, `build.rustc-wrapper`, source replacement and credential
   providers would apply inside `run_cmd`. So `run_cmd` (and

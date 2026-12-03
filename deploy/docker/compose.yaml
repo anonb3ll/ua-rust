@@ -1,3 +1,6 @@
+# Control-plane-only deployment of ua-rust (see the Dockerfile header): no
+# git and no harnesses in the image, so dispatch, run_cmd of development tools
+# and stdio MCP servers are not expected to work here. Executors run elsewhere.
 services:
   ua-hub:
     build:
@@ -21,6 +24,8 @@ services:
     #   - ../../.env
     volumes:
       - ua_data:/var/lib/ua-rust
+      # The workspace: a sibling of UA_HOME, never inside it.
+      - ua_workspace:/var/lib/ua-rust-workspace
       # - ./config.toml:/var/lib/ua-rust/config.toml:ro
     read_only: true
     tmpfs:
@@ -34,3 +39,4 @@ services:
 
 volumes:
   ua_data:
+  ua_workspace:

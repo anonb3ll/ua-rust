@@ -3,8 +3,19 @@
 # Recommended setup:
 #   sudo useradd --system --user-group --home-dir /var/lib/ua-rust --shell /usr/sbin/nologin ua-hub
 #   sudo install -d -m 0700 -o ua-hub -g ua-hub /var/lib/ua-rust
-#   sudo install -d -m 0750 -o root -g ua-hub /etc/ua-rust
+#   sudo install -d -m 0700 -o ua-hub -g ua-hub /var/lib/ua-rust-workspace
+#   sudo install -d -m 0700 -o root -g root /etc/ua-rust
 #   sudo -u ua-hub UA_HOME=/var/lib/ua-rust /usr/local/bin/ua init --with-policy --agent builder-1
+#
+# /etc/ua-rust/env (EnvironmentFile below) is read by systemd as root before it
+# drops to ua-hub, so neither the hub user nor its children need read access to
+# that secrets file: keep it root-owned, 0600, in a root-only directory.
+#
+# The workspace (where agents write files and run commands) defaults to the
+# sibling /var/lib/ua-rust-workspace, outside UA_HOME; both are writable below.
+# The workspace entry has a `-` prefix, so a missing workspace does not stop the
+# unit from starting (226/NAMESPACE); create it first, or file and command
+# tools fail until it exists.
 
 [Unit]
 Description=ua-rust agent operations hub
@@ -28,7 +39,12 @@ KillSignal=SIGTERM
 TimeoutStopSec=20
 
 # Security hardening (see SECURITY.md: keep agents in a separate OS user).
-# RestrictNamespaces is intentionally omitted so bubblewrap harness sandboxes work.
+# RestrictNamespaces is omitted so dispatched harness CLIs can build their own
+# namespace sandboxes (bubblewrap, user namespaces) per tool call, the only
+# containment their children get today; the Phase 1 executor will run
+# harnesses in a separate unit and restore it here.
+# MemoryDenyWriteExecute is left out on purpose: dispatched harnesses inherit
+# it, and JIT runtimes (Node, the JVM) crash under it.
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
@@ -44,7 +60,7 @@ LockPersonality=yes
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 SystemCallArchitectures=native
-ReadWritePaths=/var/lib/ua-rust
+ReadWritePaths=/var/lib/ua-rust -/var/lib/ua-rust-workspace
 
 [Install]
 WantedBy=multi-user.target
