@@ -13,6 +13,10 @@ its literal wording, and says why: Linux runs start as instances of
 root-owned **template** units rather than transient units, because a polkit
 grant over transient unit names is root-equivalent (section 6.5).
 
+Revision 3 (2026-12-03) applies a third review, which accepted that
+deviation: unit-design and port-hold fixes, and Q7-Q11 adopted from the
+review as defaults the owner may override (appendix A, "Third review").
+
 Measured against `origin/main` at `72bc0999`. Line numbers are that commit's.
 Open pull requests it builds on: #228 (non-dumpable hub, workspace out of
 `UA_HOME`, doctor posture checks), #231 (`fs_*` opened beneath the root),
@@ -33,6 +37,11 @@ Appendix A lists what still needs a test on a real host.
 | Q2 | Runs may survive a hub restart **only once the hub port is held** across restarts (finding A). | 11.1 |
 | Q5 | No mapping from an OS uid to an agent label. | 7.2 |
 | Q6 | No `CAP_KILL`. | 11.3 |
+| Q7 | Adopted from review; owner may override. The fresh-assertion step-up covers **every human-only change**, not only approvals: human token issue, node enrollment, policy edits, passkey changes. Passkey registration is mandatory. Adding a passkey needs an assertion with an existing one, or the console bootstrap path. | 8.2, 8.3 |
+| Q8 | Adopted from review; owner may override. HTTPS by default for the Control Center, in the slice after the passkey slice (S15). The local CA's private key is deleted once the leaf is issued; renewal is a new CA and a repeated trust prompt. | 8.4 |
+| Q9 | Adopted from review; owner may override. Non-rotating environment tokens by default; writing back a rotated credential file is opt-in per harness, with its account-swap risk documented. | 10 |
+| Q10 | Adopted from review; owner may override. The assertion is bound to the approval server-side; no hand-rolled `webauthn-rs-core`. The approval record keeps `authenticatorData`, the signature and the `clientDataJSON` hash. | 8.1 |
+| Q11 | Adopted from review; owner may override. Host floor Linux 6.5 and systemd 257, no Yama fallback. Debian 13 meets it (kernel 6.12, systemd 257 [21]). | 5.2 |
 
 ## 1. Why: what the hub cannot defend today
 
@@ -80,7 +89,7 @@ peer is not a trust signal (`docs/auth.md`, "Forwarded headers"), and with
 a child may reach the port and must authenticate. It does **not** accept
 that a child may **bind** the port: a process that listens on the hub's
 address while the hub is down, or on the loopback family the hub does not
-hold, owns the Control Center's origin (finding A, section 8.3). Phase 1
+hold, owns the Control Center's origin (finding A, section 8.4). Phase 1
 holds the port in every loopback family and denies binding it to agent
 units. General network fencing (no loopback, no private ranges, egress only
 through a proxy) is Phase 2.
@@ -103,7 +112,7 @@ Phase 1 relies on each of them.
 | R4 | The node's credential and every run's credential stay out of the agent domain. | A4: a run cannot read the node credential (`EACCES`), cannot `ptrace` the node (`EPERM`), cannot traverse the hub's node-socket directory (`EACCES`); a node credential presented from any uid but the node's, over TCP, or on the run-traffic listener is refused (`401`, check named). A child's `/proc/self/environ` contains no `uas_` value in socket mode. |
 | R5 | Hub-side code never executes, or follows links in, content the agent domain controls. | A5: with `executor = "node"`, a repository whose hooks write a marker and whose config sets `core.fsmonitor` is driven through `git_worktree_add`, `git_commit_staged` and `git_merge_task`; no marker appears with the hub's uid, and the hub has no open file under the workspace (`/proc/<hub>/fd`). No hub or node code sets `safe.directory`. |
 | R6 | Fail closed on every boundary error. | A6: wrong socket owner or mode, missing node, wrong peer uid or cgroup, version mismatch, missing polkit rule: the hub refuses to route work and says why; nothing falls back to an in-hub spawn. |
-| R7 | A run's hub access is enforced per run by the kernel, not by path secrecy. | A7: a process of run B (Linux) connecting to run A's socket is refused `peer_not_in_run`, decided from the peer's cgroup obtained through `SO_PEERPIDFD`; the per-run socket path is not secret. |
+| R7 | A run's hub access is enforced per run by the kernel, not by path secrecy. **In Phase 1 this holds only between runs that do not share a repository's `.git`** (residual risk RR1). | A7: a process of run B (Linux) connecting to run A's socket is refused `peer_not_in_run`, decided from the peer's cgroup obtained through `SO_PEERPIDFD`; the per-run socket path is not secret. |
 | R8 | No agent-domain process can bind the hub's port in any loopback family, including while the hub restarts. | A8: with the hub stopped and `ua-hub.socket` active, a run unit's `bind` to `127.0.0.1:8765` and `[::1]:8765` fails (`EADDRINUSE` from the held socket, `EPERM` from `SocketBindDeny=`). |
 | R9 | `ua-node` never holds a downstream MCP secret. | A9: with a secret-injecting stdio server called, the node's memory and its traffic contain no secret value (a canary secret is grepped from a core of the node taken in the test, and from the node socket capture). |
 
@@ -118,11 +127,32 @@ Phase 1 relies on each of them.
 - **No file isolation between runs of one organization.** All runs share one
   agent uid and one workspace; a run can read and write another run's
   worktree and the shared `.git` (section 5.6). Runs **are** separated for
-  hub access (R7), for `HOME` (section 10) and for process visibility
+  hub access (R7, except between runs that share a `.git`: RR1), for `HOME` (section 10) and for process visibility
   (`PrivatePIDs=`). A hub that serves more than one organization must not
   run their work on one agent uid (section 6.2).
 - **No remote-node identity changes.** Remote nodes keep their agent-token
   auth over HTTP until Phase 3.
+
+### Residual risks accepted in Phase 1
+
+- **RR1. Shared `.git` voids R7 between runs of one repository.** Run A can
+  write a hook, `core.fsmonitor`, a filter or diff driver, or any other
+  program that git runs from configuration, into the repository's shared
+  `.git`. When run B next runs git, that program executes **inside B's own
+  unit cgroup**, so it passes the cgroup check and can use B's hub socket
+  and B's provider values. The `GIT_CONFIG_*` overrides of section 5.6
+  neutralise hooks and `core.fsmonitor` but not drivers, and a run can unset
+  its own environment overrides anyway. R7 therefore holds only between runs
+  that do not share a `.git`. Phase 2's per-task clone closes the gap
+  (section 5.6).
+- **RR2. macOS runs share a uid** and R7 is not kernel-enforced there at all
+  (section 5.3).
+- **RR3. Credential write-back** (opt-in per harness, section 10) lets a run
+  swap in its own account for later runs.
+- **RR4. A compromised node** acts as every served agent for its live items
+  (section 6.2).
+- **RR5. A git client exploit** in the hub's hardened `skill_sources` fetch
+  (section 4).
 
 ## 3. Threat model
 
@@ -222,7 +252,7 @@ Units, created by slice S10 from templates in `deploy/systemd/` with a
 
 ```
 ua-hub.socket          ListenStream=127.0.0.1:8765, ListenStream=[::1]:8765 (BindIPv6Only=ipv6-only)
-ua-hub.service         User=ua-hub    ExecStart=ua serve          (Sockets=ua-hub.socket)
+ua-hub.service         User=ua-hub    ExecStart=ua serve          (Sockets=ua-hub.socket, StartLimitIntervalSec=0)
 ua-node.service        User=ua-node   ExecStart=ua node
 ua-run@.service        User=ua-agent  ExecStart=/usr/bin/ua shim run %i
 ua-mcp@.service        DynamicUser=yes SupplementaryGroups=ua-mcp  ExecStart=/usr/bin/ua shim mcp %i
@@ -233,9 +263,26 @@ ua-mcp@.service        DynamicUser=yes SupplementaryGroups=ua-mcp  ExecStart=/us
 for as long as the system runs, so no other process can bind it while the
 hub restarts, and a browser that resolves `localhost` to `::1` first reaches
 the hub, not whatever else listens there [12]. `ua serve` takes the
-listeners from `LISTEN_FDS` (`sd_listen_fds`), reports `port_held = true` in
-`hub_features`, and refuses to bind a loopback TCP port itself in a non-dev
-profile. This is slice S13, in flight as `harden/p1-hold-hub-port`.
+listeners from `LISTEN_FDS` (`sd_listen_fds`) and reports `port_held = true`
+in `hub_features`. This is slice S13, PR #235.
+
+- **A missing family is refused.** Under activation, `ua serve` refuses to
+  start when it receives a loopback listener without the same port on the
+  other loopback family. The only exception is a host with no IPv6 (no
+  `::1` configured, or IPv6 disabled), where the IPv4 listener alone is
+  accepted and logged.
+- **No restart loop frees the port.** `ua-hub.service` sets
+  `StartLimitIntervalSec=0` in `[Unit]`, so a crash loop never trips the
+  start limit, which would otherwise fail the socket unit too and release
+  the port. Doctor `hub_port_hold` (the check #235 adds) reports **FAIL**
+  when `ua-hub.socket` is not active.
+- **Stopping the hub changes.** With socket activation, `systemctl stop
+  ua-hub.service` no longer stops the hub: the next local connection starts
+  it again. The kill switch is `systemctl stop ua-hub.socket
+  ua-hub.service` (both units, which also releases the port), and
+  `docs/operations.md` says so (section 11.6).
+- Refusing to bind a loopback port itself outside a dev profile, when no
+  socket was passed, belongs to the posture slice (S10), not to S13.
 
 **`ua-run@.service`** (one instance per run, and per workspace tool call
 that executes something):
@@ -263,6 +310,7 @@ ProtectControlGroups=yes
 RuntimeDirectory=ua-run/%i
 RuntimeDirectoryMode=0700
 ReadWritePaths=/var/lib/ua-rust-workspace
+ReadOnlyPaths=/var/lib/ua-harness-template
 InaccessiblePaths=-/var/lib/ua-rust -/etc/ua-rust -/var/lib/ua-node
 SocketBindDeny=ipv4:tcp:8765
 SocketBindDeny=ipv6:tcp:8765
@@ -278,16 +326,30 @@ UMask=0077
   descriptors, its hub socket) reaches the shim from the node over
   `/run/ua-node/spawn.sock`, after the node has checked that the peer's
   cgroup is that instance's (section 6.5). The shim builds the run's `HOME`
-  in its `RuntimeDirectory` from the harness template (section 10), then
-  execs.
+  in its `RuntimeDirectory` from the harness template (section 10).
+- **The shim stays as the run's init; it does not exec the harness.** Under
+  `PrivatePIDs=yes` the unit's main process is PID 1 of its namespace. A
+  harness exec'd into that slot would not reap orphaned descendants, and
+  the kernel would drop `SIGTERM` to it unless it had installed a handler,
+  so `systemctl stop` would wait out `TimeoutStopSec=` and end in
+  `SIGKILL`. The shim therefore forks the harness into its own process
+  group, then loops: it reaps every child (`waitpid(-1)`), forwards
+  `SIGTERM`, `SIGINT` and `SIGHUP` to the harness's process group, reports
+  the harness's wait status to the node over its `spawn.sock` connection,
+  and exits with the harness's exit status (`128 + signal` when the harness
+  was killed). It holds no credential and parses nothing after the
+  handshake. The MCP shim does the same for the server.
 - systemd owns the cgroup; there is no `Delegate=`, so nothing in the run
   can create sub-cgroups or move processes out. A process that double-forks
   or calls `setsid()` is still in the unit's cgroup, and stopping the unit
   stops it (D2).
 - `PrivatePIDs=yes` gives each run its own PID namespace, so a run cannot
-  see or `ptrace` another run's processes even though they share a uid. It
-  needs systemd 257 [9]; on older systemd doctor requires Yama
-  `ptrace_scope >= 1` and reports `run_pid_isolation = yama`.
+  see, signal, `ptrace` or read the environment (provider values) of
+  another run's processes even though they share a uid. It needs systemd
+  257 [9], which is part of the host floor; there is no fallback. Yama's
+  `ptrace_scope` was rejected as one: it blocks attaching only, so a
+  same-uid run could still read another run's `/proc` environment file and
+  signal it.
 - `SocketBindDeny=` uses cgroup BPF hooks on `bind(2)` (systemd 249) [11];
   with `ua-hub.socket` holding the port as well, a run cannot bind the hub
   port in either family (R8). **Assumption** to test on a host: a denied
@@ -342,12 +404,14 @@ polkit sees only the `unit` and `verb` details for this action [10][13];
 the rule names instances of the two templates, and the instance part is a
 128-bit random id in base32 so it cannot carry a path or an escape. The
 verbs exclude `set-property` (runtime property changes) and `enable`.
-**Assumption** to test on a host, and an acceptance test of slice S6: a
-`StartTransientUnit` call by `ua-node` that names `ua-run@<id>.service` is
+**Assumption** to test on a host, and acceptance **A10** of slice S6, on
+which the whole polkit grant depends: a `StartTransientUnit` call by
+`ua-node` that names `ua-run@<id>.service` (or `ua-mcp@<id>.service`) is
 refused because a unit backed by a template file is not "pristine" (systemd
 refuses to create a transient unit over a loaded fragment); polkit cannot
 tell `StartUnit` from `StartTransientUnit`, both checked with verb `start`
-[10].
+[10]. If A10 fails on any supported systemd, S6 does not ship: the rule
+would then be as root-equivalent as option T of section 6.5.
 
 **Services.**
 
@@ -357,9 +421,9 @@ tell `StartUnit` from `StartTransientUnit`, both checked with verb `start`
   its `ReadWritePaths` keeps the workspace through the shared group; after
   S8b the workspace becomes `InaccessiblePaths=`.
 - `ua-node.service`: empty `CapabilityBoundingSet=`, `NoNewPrivileges=yes`,
-  `StateDirectory=ua-node` (0700), `SupplementaryGroups=ua-agent` only so it
-  can create per-run socket directories with that group. No `CAP_KILL`
-  (Q6), no `CAP_SETUID`.
+  `StateDirectory=ua-node` (0700), `ReadWritePaths=/var/lib/ua-harness-template`,
+  `SupplementaryGroups=ua-agent` only so it can create per-run socket
+  directories with that group. No `CAP_KILL` (Q6), no `CAP_SETUID`.
 
 Directory and socket modes (`tmpfiles.d`, created by root at boot so that no
 service account can pre-create a path another one trusts):
@@ -374,7 +438,7 @@ service account can pre-create a path another one trusts):
 | `/var/lib/ua-rust` (`UA_HOME`) | ua-hub:ua-hub | 0700 | hub |
 | `/var/lib/ua-rust-workspace` (#228 default) | ua-agent:ua-agent (end state); ua-agent:ua-work 2770 until S8b | 0700 | runs (and the hub's file tools until S8b) |
 | `/var/lib/ua-node` | ua-node:ua-node | 0700 | node |
-| `/var/lib/ua-node/harness-template/<harness>/` | ua-node:ua-agent | 0750, files 0640 | node writes; runs read (section 10) |
+| `/var/lib/ua-harness-template/<harness>/` | ua-node:ua-agent | 0750, files 0640 | node writes; runs read (section 10) |
 | `/run/ua-hub/` | ua-hub:ua-hub | 0711 | traverse only |
 | `/run/ua-hub/node/node.sock` | ua-hub:ua-node | dir 2750, socket 0660 | node control channel (`uan_` only) |
 | `/run/ua-hub/runs/runs.sock` | ua-hub:ua-node | dir 2750, socket 0660 | node per-run proxy (`uas_` only) |
@@ -395,9 +459,11 @@ then repeated per connection with the peer's credentials (sections 6.1, 6.5,
 
 Requirements: Linux 6.5 for `SO_PEERPIDFD` [2]; Linux 6.13 for
 `PIDFD_GET_INFO` with the cgroup id [14], with a fallback for 6.5-6.12
-(section 6.5); systemd 249 for `SocketBindDeny=`, 257 for `PrivatePIDs=`;
-polkit. On a host that lacks any of them `ua node` refuses to start
+(section 6.5); systemd 257 (for `PrivatePIDs=`; `SocketBindDeny=` needs
+249); polkit. On a host that lacks any of them `ua node` refuses to start
 (`host_unsupported`, naming what is missing) and doctor reports **FAIL**.
+There is no Yama fallback (Q11). Debian 13 meets the floor: it ships Linux
+6.12 and systemd 257 [21], and takes the 6.5-6.12 path for the cgroup id.
 
 ### 5.3 macOS (launchd and `ua-spawner`)
 
@@ -496,12 +562,13 @@ processes of the node (no systemd, no polkit) and there is no boundary.
   separation without root; documented, not required.
 
 Tests run in one uid with the expected peer uids configured to the test's
-own. A CI job (`executor-split`, GitHub Actions Linux, which has
-passwordless `sudo` and a systemd 255 image) creates the accounts, installs
-the units and the polkit rule and runs the acceptance tests of section 14;
-`PrivatePIDs=` and `PIDFD_GET_INFO` tests are skipped there with a named
-reason until the runner image has systemd 257 and Linux 6.13. The macOS job
-gains a `dscl` variant.
+own. A CI job (`executor-split`) boots a Debian 13 VM on a GitHub Actions
+Linux runner (KVM), creates the accounts, installs the units and the polkit
+rule and runs the acceptance tests of section 14; the stock runner image's
+systemd is below the floor. **Assumption:** KVM is available on the
+runners used; otherwise a self-hosted runner. `PIDFD_GET_INFO` tests are
+skipped with a named reason until the VM's kernel is 6.13 or later. The
+macOS job gains a `dscl` variant.
 
 ### 5.6 Per-run uids now or later (DynamicUser vs worktree hand-over)
 
@@ -663,8 +730,9 @@ and passes the write ends to the run shim over `spawn.sock` (`SCM_RIGHTS`
 [2]). It writes the log to `/var/lib/ua-node/runs/<run_id>.log` (0600), so a
 run cannot rewrite its log. The receipt carries the log's SHA-256, size and
 path, the last 8 KiB of stderr (and of stdout for `quota_json_errors`
-harnesses), the exit status and the signal, taken from systemd's
-`ExecMainStatus`/`ExecMainCode` for the unit. The hub classifies quota
+harnesses), the exit status and the signal, as the shim reported them for
+the harness (section 5.2), cross-checked with systemd's `ExecMainStatus`
+for the unit. The hub classifies quota
 failures from those tails with today's code (`executor.rs:899-1100`); the
 model's text is still never matched. `dispatch_report_self` keeps its #232
 semantics for in-process runs only; a node run's outcome comes from the
@@ -713,8 +781,10 @@ process in that cgroup.
 `NoNewPrivs: 1` and `CapPrm`, `CapEff`, `CapAmb` all zero (checked in
 `/proc/self/status` by `ua node selftest`), `umask 0077`, a cleared
 environment (today's `child_env` rules, `executor.rs:154-195`) plus the
-binding, stdin from a pipe or `/dev/null`, and no descriptor but 0-2 at
-exec.
+binding, stdin from a pipe or `/dev/null`, and no descriptor but 0-2 in
+the harness at exec. It stays as PID 1 of the run's namespace, reaps every
+child, forwards `SIGTERM`, `SIGINT` and `SIGHUP` to the harness's process
+group and exits with the harness's status (section 5.2).
 
 ## 7. Thin clients: the child, `ua mcp` and `ua call`
 
@@ -802,17 +872,17 @@ Both become **thin clients**: no `Hub::open`, no `ua_store`, no registry.
    is the exact Control Center origin, port included [16]; checks that the
    credential belongs to the signed-in human, the approval is still
    `pending`, and its payload hash is unchanged; then records the decision.
-4. `approval.resolved` records `human_proof = "passkey_assertion"`, the
-   credential id, the authenticator's signature counter and the SHA-256 of
-   `clientDataJSON`, so the assertion can be checked offline later.
+4. `approval.resolved` records `human_proof = "passkey_assertion"` and the
+   credential id, and the approval record keeps the assertion's
+   `authenticatorData`, its signature and the SHA-256 of `clientDataJSON`,
+   so the assertion can be re-verified later against the stored public key.
 
-**Assumption:** webauthn-rs 0.6's `start_passkey_authentication` generates
-its own random challenge and offers no caller-chosen one. The binding is
-then the server-side state above, which gives the same guarantee to the
-hub; if the owner wants the challenge bytes themselves to equal
-`H(approval_id ‖ payload_sha256 ‖ nonce)` (so that a third party can check
-the binding from the ledger alone), the lower-level `webauthn-rs-core` API
-is needed. To be settled in slice S14.
+The binding is **server-side** (Q10): webauthn-rs 0.6's
+`start_passkey_authentication` generates its own random challenge
+(**Assumption**: no caller-chosen challenge in the high-level API), and the
+hub ties that challenge to `{approval_id, payload_sha256}` in the stored,
+single-use state above. The design does not hand-roll ceremonies on
+`webauthn-rs-core` to encode the approval in the challenge bytes.
 
 **Deny** needs a signed-in session and the CSRF token, but no assertion: a
 denial only fails safe. `human_proof = "ui_session"`.
@@ -826,7 +896,7 @@ denial only fails safe. `human_proof = "ui_session"`.
 - **Human bearer tokens** (`auth.rs:222-223`): they can no longer approve,
   whatever the transport.
 - **A Control Center session without an assertion**: `passkey_required`.
-  This matters because a session cookie is not port-isolated (section 8.3).
+  This matters because a session cookie is not port-isolated (section 8.4).
 - **Slack `/approve`** (`slack_api.rs:209`, `can_approve`): Slack cannot
   carry a WebAuthn assertion. The command replies with a link to the
   approval's Control Center page; `can_approve` is ignored with a startup
@@ -834,11 +904,26 @@ denial only fails safe. `human_proof = "ui_session"`.
 - **`policy_authorization_record`** (`governance/proposals.rs:579`), which
   records a human authorization: it uses the same assertion flow.
 
-The refusal text at `approvals.rs:1001` names the Control Center. A
-recommendation beyond D1, for the owner: the same step-up assertion for
-every other human-only **mutation** reachable from a session (issuing a
-token for a human, adding or removing passkeys, approving node enrollment,
-policy edits), so that a stolen session can read but not change authority.
+The refusal text at `approvals.rs:1001` names the Control Center.
+
+**Step-up for every human-only change (Q7).** The same fresh assertion,
+bound server-side to the action and its payload hash, is required for every
+human-only mutation reachable from a session: approvals, issuing a token for
+a human, approving node enrollment, policy edits and policy authorization
+records, and adding or removing passkeys. A stolen session can read; it
+cannot change authority.
+
+**Passkeys are mandatory.** A human without a passkey has no session-only
+fallback after bootstrap. Otherwise a stolen session would register its own
+passkey and approve with it. Adding a passkey therefore needs either:
+
+- an assertion with one of that human's existing passkeys, or
+- the console bootstrap path: a single-use registration link minted over the
+  operator socket at the hub's console (`ua passkey enroll-link <human>`).
+  While the organization has no passkey at all, this is bootstrap
+  (section 8.3). Once it has one, minting the link is itself a human-only
+  change and needs another human's assertion. A single human who lost every
+  passkey reopens bootstrap offline (section 8.3).
 
 ### 8.3 Bootstrap
 
@@ -857,7 +942,8 @@ intent check. `human_proof = "bootstrap_operator_socket"` with the peer uid.
   operator socket is disabled (hub and agent uids equal, section 5.5).
 - After bootstrap the operator socket still serves operator commands that
   either grant no authority or park an approval for the Control Center:
-  node enrollment requests, `ua node harness-login`, status.
+  node enrollment requests, passkey enrollment links, `ua node
+  harness-login`, status.
 
 ### 8.4 The Control Center origin and its cookie (finding A)
 
@@ -881,11 +967,16 @@ paper over:
   `Secure` cookies on `http://localhost` [20]. Today's `ui_cookie_secure`
   default already makes the `Secure` cookie fail in Safari over plain http.
   Without HTTPS, a Safari user cannot sign in, and a Chromium version that
-  rejects the prefix cannot either. **Recommendation:** serve the Control
-  Center over HTTPS (a local CA installed by `ua init --system` into the
-  operator's trust store, or a TLS-terminating proxy in `trusted_proxies`).
-  Over plain http the hub falls back to `ua_session` with `Secure` and
-  doctor reports `ui_plain_http` (WARN).
+  rejects the prefix cannot either.
+- **HTTPS by default (Q8)**, in slice S15, right after the passkey slice.
+  `ua init --system` creates a local CA, installs its certificate in the
+  operator's trust store (one trust prompt), issues the hub a leaf
+  certificate for `localhost`, `127.0.0.1` and `::1`, and then **deletes the
+  CA's private key**, so nothing on the host can mint another certificate
+  the browser trusts. Renewal is a new CA and a repeated trust prompt. A
+  TLS-terminating proxy in `trusted_proxies` is the alternative. Over plain
+  http the hub falls back to `ua_session` with `Secure` and doctor reports
+  `ui_plain_http` (WARN).
 - **The real defences are origin checks and the held port.** A WebAuthn
   assertion names the origin, port included, in `clientDataJSON`, and the
   hub rejects any other origin [16], so a page on `localhost:3000` cannot
@@ -919,7 +1010,7 @@ on the operator socket: approved, `human_proof = bootstrap_operator_socket`.
 | Node credential (`uan_`) | `/etc/ua-rust/node/credential` | ua-node only |
 | Run credentials (`uas_`) | node memory | ua-node only (socket mode) |
 | Harness provider values | `/etc/ua-rust/node/provider.env` | ua-node; one run gets only its harness's allowlisted names |
-| Harness logins | `/var/lib/ua-node/harness-template/<harness>/` | ua-node writes; runs read a per-run copy (section 10) |
+| Harness logins | `/var/lib/ua-harness-template/<harness>/` | ua-node writes; runs read a per-run copy (section 10) |
 | Downstream MCP secrets (consumer `mcp:<server>`) | `ua.db`, decrypted per call | ua-hub; the one server instance for that call |
 
 **Stdio downstream MCP servers (D4).** Today the hub spawns the server per
@@ -939,7 +1030,8 @@ piped, stderr discarded (`gateway.rs:650-687`). After S9:
 4. The hub sends the command, arguments, `cwd` and environment, secrets
    included, over that connection. The shim checks that the command is an
    absolute path to a root-owned file no service account can write, makes
-   the connection its stdin and stdout, and execs the server.
+   the connection the server's stdin and stdout, and forks the server,
+   staying as its init as the run shim does (section 5.2).
 5. The hub speaks MCP stdio over the socket as it does over pipes today,
    keeps redaction and result capping (step 9), and asks the node to stop
    the unit afterwards, as today's `ChildGuard` kills the group.
@@ -970,7 +1062,7 @@ the operator's real home or, under the shipped unit, `UA_HOME` itself.
 A shared harness `HOME` lets run A plant hooks, settings, MCP entries or
 shell init files that run B then executes. So:
 
-- The template is `/var/lib/ua-node/harness-template/<harness>/`
+- The template is `/var/lib/ua-harness-template/<harness>/`
   (ua-node:ua-agent, directories 0750, files 0640). Runs can read it, not
   write it.
 - The run shim copies it into the run's `RuntimeDirectory`
@@ -984,17 +1076,20 @@ shell init files that run B then executes. So:
   `HOME`, its terminal relayed to the operator over the operator socket.
   When it exits successfully the node copies **only the credential file**
   (for example `.credentials.json`, `auth.json`) into the template.
-- **Rotating refresh tokens.** A per-run copy breaks harnesses whose refresh
-  token rotates on use: run A refreshes, the template still holds the old
-  token, and the next run's refresh is rejected. Preferred: non-rotating
-  tokens delivered as provider values (`claude setup-token` printing a
-  value for `CLAUDE_CODE_OAUTH_TOKEN` [4], API keys), which need no file at
-  all. Otherwise the harness table sets `credential_writeback = "<file>"`:
+- **Rotating refresh tokens (Q9).** A per-run copy breaks harnesses whose
+  refresh token rotates on use: run A refreshes, the template still holds
+  the old token, and the next run's refresh is rejected. **The default is
+  non-rotating tokens** delivered as provider values (`claude setup-token`
+  printing a value for `CLAUDE_CODE_OAUTH_TOKEN` [4], API keys), which need
+  no file at all. Write-back is **opt-in per harness**: the harness table
+  sets `credential_writeback = "<file>"`:
   when a run ends, the node compares that one file with the template and,
   under a per-harness lock, writes it back if it parses as the harness's
-  credential format and is newer. Nothing else is written back. A run can
-  thereby replace the credential with another valid one (for example its
-  own account); it cannot plant anything that executes.
+  credential format and is newer. Nothing else is written back. It cannot
+  plant anything that executes, but **a run can swap in a credential for
+  its own account**, and every later run of that harness then sends its
+  prompts and the code it reads to that account (residual risk RR3). Doctor
+  lists harnesses with write-back enabled.
 - **Migration from the operator's home: re-login, do not copy.** A copied
   credential shared by the operator's own sessions and the agent domain logs
   one of them out at the next rotation, and leaves a live operator
@@ -1079,6 +1174,23 @@ after each restart. It is not what keeps the modes right. At runtime:
   schema parts (`node_credentials.v1`) make an older binary refuse the
   database (`docs/operations.md`).
 
+### 11.6 Stopping the hub (kill switch)
+
+With socket activation (S13), `systemctl stop ua-hub.service` is not a stop:
+`ua-hub.socket` still listens, and the next local connection, from a browser
+tab, a node or an agent, starts the hub again. The kill switch is:
+
+```
+systemctl stop ua-hub.socket ua-hub.service
+```
+
+Stopping the socket also releases the port, so for as long as the hub is
+meant to stay down, the agent units' `SocketBindDeny=` is what keeps the
+port from being squatted; doctor `hub_port_hold` reports FAIL until the
+socket is started again. On macOS the equivalent is `launchctl bootout` of
+the hub daemon, which also closes its `Sockets`. `docs/operations.md` and
+the runbooks that today say `systemctl stop ua-hub` are updated in S13.
+
 ## 12. Observability
 
 New `ua doctor` checks (in #228's `ops/posture.rs`). `deployment_profile`
@@ -1088,8 +1200,8 @@ decides WARN versus FAIL where noted.
 |---|---|---|---|
 | `uid_separation` | hub, node, agent and operator uids pairwise distinct, none 0 | equal uids in the dev profile | equal uids in any other profile; any `ua` service as root |
 | `executor_posture` | `node`, no hub-side spawn site enabled | dev profile with `in-process` or `allow_hub_stdio_mcp` | non-dev: `executor = "in-process"`, `allow_hub_stdio_mcp = true`, or (after S10) any hub-side spawn site enabled |
-| `port_held` | hub listeners from `LISTEN_FDS` in both loopback families | | non-dev profile and a self-bound or single-family listener |
-| `host_support` | kernel, systemd, polkit as section 5.2 requires | `PrivatePIDs=` missing with Yama `ptrace_scope >= 1` | anything else missing (`ua node` refuses to start) |
+| `hub_port_hold` (#235) | hub listeners from `LISTEN_FDS` in both loopback families, `ua-hub.socket` active | | `ua-hub.socket` not active; a single-family listener on a host with IPv6; (S10) a self-bound listener outside the dev profile |
+| `host_support` | kernel, systemd, polkit as section 5.2 requires | | anything missing (`ua node` refuses to start) |
 | `polkit_rule` | rule file root-owned, content matches the shipped hash | | missing, writable, or different |
 | `socket_dirs` | owners, groups and modes as section 5.2 | | any directory writable by others or owned by another account |
 | `node_connected` | executor node live, protocol current | protocol N-1 | `executor = "node"` and no live node |
@@ -1139,8 +1251,8 @@ before S14 so approvals and bootstrap map to user ids.
 
 | Step | Slices | Gate |
 |---|---|---|
-| 0 | S13 hold the hub port | PR `harden/p1-hold-hub-port`, in flight |
-| 1 | S14 `__Host-` cookie, per-approval passkey assertion, `cli_approvals = false` | stacked after #233 |
+| 0 | S13 hold the hub port | PR #235 (`harden/p1-hold-hub-port`), in flight |
+| 1 | S14 `__Host-` cookie, per-approval passkey assertion and step-up for every human-only change, mandatory passkeys, `cli_approvals = false`; then S15 HTTPS by default | S14 stacked after #233; S15 after S14 |
 | 2 | S1, S4, S5 | |
 | 3 | S6 spawner | |
 | 4 | S7, S8a, S9 **together behind one flag** | No release enables dispatch on the node while git or MCP servers still run in the hub. The `executor-node` build feature stays off in release builds until all three are merged. |
@@ -1151,18 +1263,19 @@ before S14 so approvals and bootstrap map to user ids.
 | Slice | Scope | Files | Acceptance | Red |
 |---|---|---|---|---|
 | S0 | This document | `docs/executor.md` | Review | no |
-| S13 | Hold the hub port: `ua-hub.socket` (both loopback families), launchd `Sockets`, `LISTEN_FDS` in `ua serve`, `port_held` in `hub_features`, doctor `port_held` | `ua-server/src/lib.rs`, `deploy/*`, `ops/posture.rs` | A8 hub half: with the hub stopped, `bind` to both addresses fails; the hub restarts on the held sockets | yes (public endpoint) |
-| S14 | `__Host-ua_session`; challenge and resolve endpoints with assertion bound to approval id and payload hash; `cli_approvals = false`; bootstrap rule; human bearers, Slack `/approve` and `policy_authorization_record` stop approving; `human_proof` | `ua-server/src/login.rs`, `auth.rs`, `slack_api.rs`, `ua-tools/src/approvals.rs`, `governance/proposals.rs`, Control Center UI | A1 (section 8.5) | yes |
+| S13 | PR #235. Hold the hub port: `ua-hub.socket` (both loopback families), launchd `Sockets`, `LISTEN_FDS` in `ua serve`, a missing companion family refused under activation (except a host with no IPv6), `StartLimitIntervalSec=0` on `ua-hub.service`, `port_held` in `hub_features` (to be confirmed in #235), doctor `hub_port_hold` FAIL when `ua-hub.socket` is not active, kill-switch text in `docs/operations.md` | `ua-server/src/listen.rs`, `deploy/*`, `ops/doctor.rs`, `docs/operations.md` | A8 hub half: with the hub stopped, `bind` to both addresses fails; the hub restarts on the held sockets; a crash loop leaves the socket active | yes (public endpoint) |
+| S14 | `__Host-ua_session`; challenge and resolve endpoints with assertion bound server-side to the action and payload hash; step-up for every human-only change; mandatory passkeys and passkey enrollment by existing passkey or console link; `cli_approvals = false`; bootstrap rule; human bearers, Slack `/approve` and `policy_authorization_record` stop approving; `human_proof` and stored `authenticatorData`, signature, `clientDataJSON` hash | `ua-server/src/login.rs`, `auth.rs`, `slack_api.rs`, `ua-tools/src/approvals.rs`, `governance/proposals.rs`, Control Center UI | A1 (section 8.5); a session without an assertion cannot add a passkey | yes |
+| S15 | HTTPS by default: local CA created by `ua init --system`, trust-store install, leaf for the loopback names, CA private key deleted after issue; renewal by new CA; doctor `ui_plain_http` | `ua-cli/src/ops/init.rs`, `ua-server/src/lib.rs`, `docs/operations.md` | the CA key is absent after init; the hub serves the leaf on both families; a second leaf cannot be issued without a new CA | yes (public endpoint) |
 | S1 | Unix-socket listeners (node, runs, mcp, operator, client) with accept policies; `PeerCred`, `transport`, `listener` on `AuthIdentity`; directory checks and runtime re-checks; doctor `socket_dirs` | `ua-server/src/lib.rs`, `auth.rs`, `ua-core/src/config.rs`, `ops/posture.rs` | `ua-server/tests/uds.rs`: peer recorded on UDS, absent on TCP; each listener refuses what its policy refuses; a 0777 directory is refused at start and on re-check | yes (new ingress) |
 | S4 | `uan_` credential, `node_credentials.v1`, `bound_peer`, `role = "executor"`, explicit `serves` in one organization, addressed items, digest-only enrollment approved by passkey | `families/nodes.rs`, `node_queue/credentials.rs`, `ua-store`, `auth.rs` | Wrong uid, TCP, wrong listener, revoked, unapproved: 401 with the check; item for another node or agent refused; second organization on one agent uid refused | yes |
 | S5 | `ua node`: Rust node client (register, heartbeat, claim ops, receipts, events, session credentials, config), journal, lease watchdog, port-held rule | new `ua-node` crate, `ua-cli` | device acceptance (`docs/nodes.md`) against an in-process hub; watchdog with a stopped hub, with and without `port_held` | **yes** |
-| S6 | Spawner: `ua-run@`/`ua-mcp@` templates, polkit rule, `ua shim`, `SO_PEERPIDFD` cgroup check with the pre-6.13 fallback, stop through systemd; macOS `ua-spawner` | `ua-node`, `deploy/systemd/*`, `deploy/launchd/*`, new `ua-spawner` binary | A4b; A7; stop leaves the cgroup empty; `StartTransientUnit` over a template instance name is refused (on a host); `ua-spawner` frame fuzzing and the uid-drop verification | **yes** |
+| S6 | Spawner: `ua-run@`/`ua-mcp@` templates, polkit rule, `ua shim` as the run's minimal init (forks the harness, reaps every child, forwards `SIGTERM`/`SIGINT`/`SIGHUP` to the harness's process group, exits with the harness's status), `SO_PEERPIDFD` cgroup check with the pre-6.13 fallback, stop through systemd; macOS `ua-spawner` | `ua-node`, `deploy/systemd/*`, `deploy/launchd/*`, new `ua-spawner` binary | A4b; A7; **A10 (on a host): `StartTransientUnit` named `ua-run@<id>.service` is refused**; `systemctl stop` of a run whose harness installs no `SIGTERM` handler ends within `TimeoutStopSec=` by `SIGTERM`, not `SIGKILL`; an orphaned grandchild is reaped; stop leaves the cgroup empty; `ua-spawner` frame fuzzing and the uid-drop verification | **yes** |
 | S7 | `harness:<name>` items; `executor = "node"` routing; program bound from node facts; per-run socket and proxy (header stripping, one upstream per run); node-kind credentials; allowlisted provider values; per-run `HOME` | `dispatch/tools.rs`, `dispatch/executor.rs`, `node_queue/*`, `ua-node` | `dispatch_*` tests under both executors; A4 env check; proxy smuggling and header tests; R6 refusals | yes |
 | S8a | Executing workspace tools through an `ExecutorOps` trait (in-process and node impls): `run_cmd`, `git_*`, `python_lint_and_format`, `project_build`, cycles git, worktree cleanup from the unit list; `GIT_CONFIG_*` overrides; no `safe.directory` | `workspace/*`, `cycles.rs`, `governance/worktrees.rs`, `procscan.rs` | A5; workspace tests under both impls | yes |
 | S9 | `ua-mcp@` instances fed by the hub over `mcp.sock`; per-call secret delivery bypassing the node | `mcp/gateway.rs`, `ua-node` | A9; secret fingerprint binding unchanged; the server runs on its own uid | yes (secrets) |
 | S3 | `ua mcp` thin client, identity from credential, `--label` must match; `ua init` snippets | `ua-server/src/mcp.rs`, `ua-cli/src/main.rs`, `ops/init.rs` | A3; old snippet without a credential fails with the fix named | yes |
 | S2 | Operator socket (bootstrap authority only, disabled when uids are equal); `ua call`, `ua token issue`, `ua login-link` as thin clients; in-process human path removed | `ua-cli/src/main.rs`, `ua-server/src/auth.rs` | A1 bootstrap half; `ua call` with an unreadable `UA_HOME` works | yes |
-| S10 | Deploy: units, `sysusers.d`, `tmpfiles.d`, polkit rule, launchd plists, control-plane-only compose; `ua node init`, `harness-login`, `selftest`; `deployment_profile`; doctor FAIL items of section 12; `executor-split` CI job | `deploy/*`, `ua-cli/src/ops/*`, `.github/workflows/ci.yml` | A2, A1, A8 on real accounts on Linux and macOS runners | **yes** |
+| S10 | Deploy: units, `sysusers.d`, `tmpfiles.d`, polkit rule, launchd plists, control-plane-only compose; `ua node init`, `harness-login`, `selftest`; `deployment_profile`; `ua serve` refuses to self-bind a loopback port outside the dev profile; doctor FAIL items of section 12; `executor-split` CI job (Debian 13 VM) | `deploy/*`, `ua-cli/src/ops/*`, `.github/workflows/ci.yml` | A2, A1, A8 on real accounts on Linux and macOS runners | **yes** |
 | S8b | File tools and workspace reads through `ExecutorOps`; workspace back to 0700 ua-agent; hub unit makes it `InaccessiblePaths=` | `workspace/fs.rs`, `code/media.rs`, `skill_registry.rs`, `audit/mod.rs`, `capability.rs` | A5's open-file check; #231's symlink tests under the node impl | **yes** |
 | S11 | Default `executor = "node"` when a node is enrolled | config default, docs | Both executors green in CI for one release | yes (default change) |
 | S12 | Remove the in-process executor: `LIVE`, `SUPERVISORS`, hub-side orphan proof, dispatch-kind credentials for new runs, `ua mcp --in-process` | `dispatch/executor.rs`, `reaper.rs`, `credential.rs`, `main.rs` | The ratchet: no `Command::new` in `ua-tools` outside the allowlist (`skill_sources` fetch) | yes |
@@ -1187,6 +1300,8 @@ Acceptance tests referenced above:
   protocol, missing polkit rule each refuse routing with a named reason.
 - **A7** per-run access by cgroup, R7. **A8** the held port, R8.
   **A9** no MCP secret in the node, R9.
+- **A10** a transient unit over a template instance name is refused
+  (section 5.2); the polkit grant depends on it.
 
 ## 15. Alternatives considered
 
@@ -1210,24 +1325,9 @@ Acceptance tests referenced above:
 
 ## 16. Open questions for the owner
 
-- **Q7. Step-up beyond approvals.** Require a fresh assertion for every
-  human-only mutation from a session (token issue for a human, passkey
-  changes, node-enrollment approval, policy edits), as recommended in 8.2,
-  or for approvals only as D1 states?
-- **Q8. HTTPS for the Control Center.** Ship a local CA with `ua init
-  --system` and make HTTPS the default (recommended, section 8.4), or keep
-  plain http on loopback and accept that Safari, and possibly some Chromium
-  versions, cannot sign in with the `__Host-` cookie?
-- **Q9. Rotating harness logins.** Require non-rotating tokens for
-  dispatched harnesses, or support `credential_writeback` of the credential
-  file (section 10)?
-- **Q10. Assertion binding.** Is server-side binding of the challenge state
-  to the approval id and payload hash enough, or must the challenge bytes
-  themselves encode them (needs `webauthn-rs-core`, section 8.1)?
-- **Q11. Host floor.** Linux 6.5 and systemd 257 rule out current Debian
-  stable kernels and older systemd. Accept that floor for node mode, or
-  allow Yama-only process isolation on systemd 249-256 as section 5.2
-  proposes?
+None open. Q7-Q11 of revision 2 were resolved with the third review's
+answers and are recorded in the decisions table as "adopted from review;
+owner may override".
 
 ## Appendix A. Adversarial review: findings and handling
 
@@ -1245,12 +1345,29 @@ Acceptance tests referenced above:
 | J. Selftest is a point-in-time check | Selftest is a configuration check; socket and directory modes are re-checked at runtime by hub, node and shim (11.4). |
 | K. macOS TCC under `/Users` | Workspace under `/Library/Application Support/ua-rust/workspace`; `ua node init` refuses `/Users` (5.3). |
 
+### Third review
+
+| Item | Handling |
+|---|---|
+| 1. Harness template unreadable to runs (`InaccessiblePaths=` covers `/var/lib/ua-node`) | Template moved to `/var/lib/ua-harness-template/<harness>/` (ua-node:ua-agent 0750, files 0640), `ReadOnlyPaths=` in the run unit, writable by the node (sections 5.2, 9, 10). |
+| 2. Harness as PID 1 under `PrivatePIDs=yes` | The shim stays as the run's init: forks the harness, reaps every child, forwards `SIGTERM`/`SIGINT`/`SIGHUP` to the harness's process group, exits with its status; same for the MCP shim (5.2, 6.5, S6 row). |
+| 3. Shared `.git` voids R7 | R7 holds only between runs that do not share a `.git`; residual risk RR1; Phase 2 per-task clone closes it (section 2, 5.6). |
+| 4. Transient-unit refusal is load-bearing | Acceptance A10 in S6, on a host; S6 does not ship if it fails (5.2, 14). |
+| 5. Stop semantics under socket activation | Kill switch `systemctl stop ua-hub.socket ua-hub.service` (5.2, 11.6). |
+| 6. A restart loop could free the port | `StartLimitIntervalSec=0` on `ua-hub.service`; doctor `hub_port_hold` FAIL when `ua-hub.socket` is inactive (5.2, 12). |
+| 7. Missing companion family under activation | Refused, except on a host with no IPv6 (5.2, S13 row). |
+| 8. Align with #235 | S13 is #235; `port_held` in `hub_features` there, pending confirmation; refusing to self-bind outside the dev profile moved to S10 (5.2, 12, 14). |
+| Q7-Q11 | Adopted from the review as resolved defaults (decisions table): step-up for every human-only change with mandatory passkeys (8.2); HTTPS by default in S15 with the CA key deleted (8.4); non-rotating tokens by default, write-back opt-in with its account-swap risk (10, RR3); server-side binding storing `authenticatorData`, signature and `clientDataJSON` hash (8.1); Linux 6.5 / systemd 257 floor without a Yama fallback, Debian 13 meets it [21] (5.2). |
+
 **Not verified on a host** (each is an acceptance test of the slice named):
 
 - Browser behaviour of `Secure` and `__Host-` cookies on `http://localhost`
   per browser and version, and `localhost` resolution order (S13, S14).
 - polkit scoping: that `StartTransientUnit` over a template instance name is
-  refused, and that the rule above denies every other verb and name (S6).
+  refused (A10), and that the rule above denies every other verb and name
+  (S6).
+- The shim as PID 1: signal forwarding and reaping inside `PrivatePIDs=`
+  (S6).
 - `SocketBindDeny=` semantics: errno, both families, ephemeral ports, and
   interaction with a held socket (S13, S10).
 - `SO_PEERPIDFD` availability on target kernels, the `PIDFD_GET_INFO`
@@ -1316,6 +1433,9 @@ Acceptance tests referenced above:
     https://bugzilla.mozilla.org/show_bug.cgi?id=1648993
 20. WebKit bug 232088: `Secure` cookies on `http://localhost`.
     https://bugs.webkit.org/show_bug.cgi?id=232088
+21. Debian 13 "trixie" release notes, "What's new": Linux kernel 6.12
+    series and systemd 257.
+    https://www.debian.org/releases/trixie/release-notes/whats-new.en.html
 
 The TypeScript `sdk/typescript/examples/node-worker.mjs` is an MCP
 task-claim worker, not a client of `/api/node/*`; this repository has no
