@@ -185,6 +185,10 @@ const TENANT: &[&str] = &[
     // (`identity.v1.backfill`): org_id and both triggers from birth, through
     // `tenant_sql`
     "principal_names_start_unknown",
+    // a person's membership of one organization (`organization.v2.people`,
+    // slice M1): org_id from birth, the generated triggers from
+    // `organization.v2.people.tenant`
+    "org_memberships",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -239,6 +243,11 @@ const GLOBAL_IDENTITY: &[&str] = &[
     "oauth_tokens",
     "ui_keys",
     "ui_sessions",
+    // people (`organization.v2.people`, slice M1): a user is global, one row
+    // per human across organizations, and the bootstrap tombstone is hub
+    // configuration; the membership carries the organization
+    "users",
+    "org_bootstrap",
 ];
 
 const HUB: &[&str] = &[
@@ -367,8 +376,9 @@ const GRANT_TENANT_COLUMN: &[&str] = &["oauth_grants", "ui_sessions"];
 /// Grant tables that do not have their `org_id` yet: the same temporary
 /// relaxation as [`TENANT_MISSING_ORG_ID`]. May only shrink. `oauth_grants`
 /// left it with `identity.v1.tools.credentials` (slice I5a of
-/// `docs/identity-migration.md`); `ui_sessions` leaves it with M1.
-const GRANT_MISSING_ORG_ID: &[&str] = &["ui_sessions"];
+/// `docs/identity-migration.md`) and `ui_sessions` with
+/// `organization.v1.tools.ui_sessions` (slice M1), so it is empty.
+const GRANT_MISSING_ORG_ID: &[&str] = &[];
 
 /// SQLite's own tables.
 const SQLITE_INTERNAL: &[&str] = &["sqlite_sequence", "sqlite_stat1", "sqlite_stat4"];
@@ -890,32 +900,47 @@ fn a_new_tenant_table_cannot_be_parked_on_the_missing_list() {
 
 #[test]
 fn grant_tables_are_tracked_until_they_carry_org_id() {
+    // Both grant tables carry their organization now (I5a, M1).
     let conn = schema();
-    // With the relaxation removed, the grant table without its column fails.
-    let l = Lists { grants_missing: &[], ..lists() };
+    assert_eq!(problems(&conn, &lists()), Vec::<String>::new());
+    // A converted grant table may not be parked on the list again.
+    for parked in [["oauth_grants"], ["ui_sessions"]] {
+        assert_eq!(
+            problems(&conn, &Lists { grants_missing: &parked, ..lists() }),
+            [format!("{}: now has a NOT NULL org_id; remove it from GRANT_MISSING_ORG_ID", parked[0])]
+        );
+    }
+    // A converted grant table keeps its generated triggers.
+    conn.execute_batch("DROP TRIGGER oauth_grants_org_immutable; DROP TRIGGER ui_sessions_org_exists;")
+        .unwrap();
     assert_eq!(
-        problems(&conn, &l),
+        problems(&conn, &lists()),
+        [
+            "oauth_grants: grant table with no oauth_grants_org_immutable trigger",
+            "ui_sessions: grant table with no ui_sessions_org_exists trigger",
+        ]
+    );
+    // A store from before M1: `ui_sessions` has no organization, so with the
+    // relaxation removed it fails, and listed it passes.
+    let before_m1: Vec<ua_store::Part> = ua_tools::schema_parts()
+        .into_iter()
+        .take_while(|p| p.name != ua_org::PEOPLE_PART_NAME)
+        .chain(ua_tools::optional_schema_parts())
+        .collect();
+    let mut conn = Connection::open_in_memory().unwrap();
+    ua_store::schema::apply(&mut conn, &before_m1).unwrap();
+    let pre: &[&str] = &["users", "org_bootstrap", "org_memberships"];
+    let without_people = |l: Lists<'static>| -> Vec<String> {
+        problems(&conn, &l)
+            .into_iter()
+            .filter(|p| !pre.iter().any(|t| p.starts_with(&format!("{t}: "))))
+            .collect()
+    };
+    assert_eq!(
+        without_people(lists()),
         ["ui_sessions: a grant table needs a NOT NULL org_id (the grant carries the organization)"]
     );
-    // A converted grant table may not be parked on the list again.
-    let parked = ["oauth_grants", "ui_sessions"];
-    assert_eq!(
-        problems(&conn, &Lists { grants_missing: &parked, ..lists() }),
-        ["oauth_grants: now has a NOT NULL org_id; remove it from GRANT_MISSING_ORG_ID"]
-    );
-    // A converted grant table keeps its generated triggers.
-    conn.execute_batch("DROP TRIGGER oauth_grants_org_immutable;").unwrap();
-    assert_eq!(
-        problems(&conn, &lists()),
-        ["oauth_grants: grant table with no oauth_grants_org_immutable trigger"]
-    );
-    let conn = schema();
-    // Once one has its column, it must leave the list.
-    conn.execute_batch("ALTER TABLE ui_sessions ADD COLUMN org_id TEXT NOT NULL DEFAULT 'default';").unwrap();
-    assert_eq!(
-        problems(&conn, &lists()),
-        ["ui_sessions: now has a NOT NULL org_id; remove it from GRANT_MISSING_ORG_ID"]
-    );
+    assert_eq!(without_people(Lists { grants_missing: &["ui_sessions"], ..lists() }), Vec::<String>::new());
 }
 
 // ---------------------------------------------------------------------------
@@ -1212,8 +1237,9 @@ fn the_backfill_covers_every_registered_label_resolved_reference() {
 
 /// The derivation finds every identity reference part: each registered
 /// `identity.v1.*` part after I4's own two is one, except I6's backfill,
-/// which reads the reference parts rather than being one, and its arguments
-/// are in [`reference_args`].
+/// which reads the reference parts rather than being one, and M1's
+/// `identity.v1.people`, which rewrites their pair checks and adds no
+/// reference; and its arguments are in [`reference_args`].
 #[test]
 fn every_registered_identity_reference_part_is_derived() {
     let found: Vec<&str> =
@@ -1227,6 +1253,7 @@ fn every_registered_identity_reference_part_is_derived() {
                 ua_store::principals::STORE_PART_NAME,
                 ua_store::principals::PRINCIPALS_PART_NAME,
                 ua_store::principal_backfill::BACKFILL_PART_NAME,
+                ua_store::principal_refs::PEOPLE_PART_NAME,
             ]
             .contains(n)
         })

@@ -315,7 +315,8 @@ No refusal carries another organization's id, name, slug, count or status.
 
 ### People and sessions (`#2791`)
 
-- `users (id, display_name, status, bootstrap, created_at)`: global, no name.
+- `users (id, status, bootstrap, created_at)`: global, no name (not even a
+  display name).
 - `org_memberships (org_id, user_id, name, role, profile, added_by, added_at)`,
   `PRIMARY KEY (org_id, user_id)`, `UNIQUE (org_id, name COLLATE NOCASE)`, the
   `role` `CHECK` holding the contract's five values (open question 7).
@@ -670,7 +671,8 @@ both refusals.
 `user`) and `principal_id`: a binding whose identity has an `agents` row
 names `('agent', id)`, and one whose identity has none stays `(NULL, NULL)`
 until M1, which replaces the parent trigger so a `user` id can name a
-membership. The resolver goes by label alone: a verified person who
+membership (done: `identity.v1.people`, *As built for M1*; the fill still
+writes only `('agent', id)`). The resolver goes by label alone: a verified person who
 heartbeats gets an `agents` row, so that person's binding also records
 `('agent', id)`. That is harmless for profile bindings (nothing reads the
 pair before I7a), but it means **I5d must not reuse the `principal`
@@ -982,7 +984,9 @@ refused. It lives in `ua-store` beside the other I5 parts rather than in
   service identity must be an agent label, a role is a person's or an
   agent's). The pair keeps its shape, and its kind column still admits
   `node` and `user`, so I8d rekeys these tables as it rekeys every pair; M1
-  replaces the check with one that also reads `org_memberships`. Every other
+  replaces the check with one that also reads `org_memberships` (done for
+  `org_role_grants`' `label` and `added_by`, *As built for M1*; seats and
+  service identities stay agent-only). Every other
   `principal` reference keeps accepting `node`.
 - **Where the kind comes from.** For `added_by` it is the caller's verified
   kind (D1: `Caller.principal_kind`). The `label` pairs name the **subject**
@@ -1157,11 +1161,15 @@ finds its tables and changes nothing.
   both.
 - **Propagation (open question 15, as ruled).** The procedure records
   `identity_backfill_watermarks (table_name, max_rowid)`, the largest rowid
-  of each referencing table at the backfill, fixed once written. (A table
-  without an `INTEGER PRIMARY KEY` can reuse a rowid after a `VACUUM`, so
-  rowids there do not strictly grow; a new row that takes a rowid at or
-  below the watermark is simply never propagated and stays unbound, which
-  fails safe.) It then
+  of each referencing table at the backfill, fixed once written. (Rowids do
+  not strictly grow: without `AUTOINCREMENT`, SQLite gives a new row the
+  largest rowid plus one, so deleting the highest row lets the next insert
+  reuse its rowid, even in a table with an `INTEGER PRIMARY KEY`; a table
+  without one can also renumber on a `VACUUM`. A new row that takes a rowid
+  at or below the watermark is simply never propagated and stays unbound,
+  which fails safe; M1 added the audit test,
+  `a_rowid_reused_after_a_delete_stays_at_the_watermark_and_unbound` in
+  `principal_backfill.rs`.) It then
   adds one trigger per reference, `<table>_<id>_propagate`, `AFTER INSERT ON
   principal_names`, when the interval is a principal's first (an `agents` or
   `nodes` row inserted with its id; a rename opens a later interval and
@@ -1832,6 +1840,94 @@ checks.
 `crates/ua-org/tests/people.rs` (upgrade, keys, two names in two
 organizations for one user). Rollback: restore + previous build.
 
+*As built for M1.* Schema only: no path writes a user, membership or
+tombstone yet, no `authz` site reads a membership, login chooses none, and
+enrolment and token issuance stay closed (`#2800`). Five parts, registered
+after the no-move guard sweep (`organization.v1.tenant.no_move*`), in this
+order:
+
+- `organization.v2.people` (`ua-org`, static SQL): `users (id, status,
+  bootstrap, created_at)`, carrying no name (open question 3, as
+  recommended), not even a display name: a person's name is org-local and
+  lives on the membership, so nothing global carries it across an
+  organization boundary. A
+  user's id and rowid never change, a user is never deleted (suspended
+  instead), and an insert colliding with an existing id is refused rather
+  than replacing it. `org_memberships (org_id, user_id, name, role, profile,
+  consolidate_private, added_by, added_at)`, `PRIMARY KEY (org_id,
+  user_id)`, the name unique per organization case-insensitively; the role
+  `CHECK` holds the contract's five values. Its user never changes, and an
+  `INSERT OR REPLACE` or a rename onto another membership's name is refused
+  (REPLACE would delete that row without its delete trigger). Every insert,
+  rename and delete writes `principal_names` with kind `user` in the same
+  statement, as I4's triggers do for agents and nodes; a close stamps
+  SQLite's `now` clamped to the interval's `from_at` (never before it
+  opened), and a rename's new interval opens at that close. An `UPDATE OR
+  REPLACE` that changes `user_id` needs no guard of its own: the
+  `_user_immutable` trigger aborts first. `org_bootstrap (label,
+  user_id, synced_at)`: the M2 tombstone, written once, never changed or
+  deleted. The tables are plain `CREATE TABLE` (a store from before M1 has
+  none of them).
+- `organization.v2.people.tenant` (`ua-org`, `tenant_part`):
+  `org_memberships`' `_org_exists`, `_org_immutable` and no-move triggers.
+  `users` and `org_bootstrap` are global identity (`org_classification.rs`).
+- `organization.v1.tools.ui_sessions` (`ua-tools` tokens family,
+  `tenant_part`): `ui_sessions` gains `org_id`, backfilled to `'default'`
+  (every session so far is a default-organization Control Center login),
+  with the tenant and no-move triggers. `GRANT_MISSING_ORG_ID` is now empty
+  and the classification test refuses parking a table there again. The
+  login insert names `org_id` explicitly.
+- `organization.v2.tools.ui_auth` (`ua-tools`, static SQL): a nullable
+  `user_id REFERENCES users(id)` on `ui_sessions`, `login_links`,
+  `passkeys` and `webauthn_states`, an index on each, and an immutability
+  trigger on each. A session's `user_id` must name a member of the
+  session's organization (`ui_sessions_user_id_member`, on insert and
+  update). Every existing row keeps `NULL`; nothing writes the column until
+  M2. It is writer-passed with no fill trigger: login goes by credential,
+  never by name. Invariant: no code path may read `ui_sessions.user_id`
+  before M2's `user_id`-to-label check lands.
+- `identity.v1.people` (`ua-store` `principal_refs::PEOPLE_PART`, a
+  procedure): replaces the I5 parent triggers (`<t>_<id>_org_parent` and
+  `_update`) of the 14 pairs a person can hold, so a `('user', id)` pair is
+  accepted when `id` is the `user_id` of the membership whose name is the
+  row's label in the row's organization. The pairs: `session_profiles`,
+  `approvals` (`requested_by`, `resolved_by`), `message_index.sender`,
+  `relay_messages.requested_by`, `notify_outbox.agent`,
+  `pending_notifications.agent`, `zulip_sends.agent_label`,
+  `zulip_fetch_cursors.agent_label`, `vault_ingest_ledger.agent`,
+  `org_role_grants` (`label`, `added_by`; the registry's
+  `principal_agent` check now also accepts a member, open question 14) and
+  `deliverable_releases` (`requester`, `approver`). Seats and service
+  identities stay agent-only (a seat is an agent's; a service identity must
+  be an agent label). The part checks every table, column and trigger it
+  replaces before dropping any, and refuses a store without
+  `org_memberships`. Its name keeps the `identity.v1.` prefix so the
+  old-store filters treat it as an identity part; its arguments carry a
+  `user:` prefix, so the reference-part derivation does not take it for an
+  I5 part. The trigger text for every other pair is unchanged (the I5
+  builder emits the same text with `users` off).
+
+The label-key ratchet is unchanged (the membership check compares column to
+column). Tests: `crates/ua-org/tests/people.rs` (checksum pins, the upgrade
+of a pre-M1 store and its reopen, user and membership keys, no replace, one
+user with two names in two organizations through rename and delete, a name
+interval that never closes before it opens, the tombstone written once);
+`crates/ua-tools/tests/people_schema.rs` (order and checksums; the old-store
+skip list equal to the registered parts after the guard sweep; the legacy fixture through I6 then M1: census and implied
+distributions unchanged except `ui_sessions` gaining `org_id`, every
+`user_id` `NULL`, a reopen applies nothing; a Control Center credential
+names only a member; every person pair names a member of its row's
+organization and refuses another organization's member, another name and
+nobody alike); `principal_refs.rs` and `principal_backfill.rs` unit tests;
+`org_classification.rs`, `identity_principals.rs` (the I6 tests scoped to
+the parts before M1), `schema_part_names.txt` and `org_rehearsal.rs` (the
+fences name the M1 parts). The tests' old-store part filters leave the M1
+parts out with the identity parts (`common/old_store.rs`, `is_identity`):
+a store holding `org_memberships`' timeline triggers without
+`principal_names` fails the next table rebuild, as SQLite re-checks every
+trigger then. Left for M2: the bootstrap, a session's
+`user_id` agreeing with its label, and every reader.
+
 **M2. Bootstrap and verified humans** (no schema). The once-only bootstrap
 with tombstone; hub owner by id; `authz` reads memberships instead of
 `Config::is_human` (the 45 sites, ratcheted to zero outside `ua-org`); login
@@ -1910,7 +2006,7 @@ test file is `crates/ua-tools/tests/identity_two_org.rs` unless named.
 | 10 | Suspend B, act as B and A | partial: refusal built as `organization_suspended` (`agents_tenant.rs:930`, `nodes_tenant.rs:772`); **owner/auditor reads and the suspend action not-built** | M7 |
 | 11 | Rename `agent-1` in A | **not-built**: no rename | I10 |
 | 12 | Restore the pre-migration backup | partial: backup and restore exist (`backup.rs:1007`, `:1437`); the drill is **not-built** | I3, I12 |
-| 13 | Person `builder-1` in B; agent and person `builder-1` in A | **not-built**: no `users` | M1, M2 |
+| 13 | Person `builder-1` in B; agent and person `builder-1` in A | partial: schema built by M1 (`users`, `org_memberships` with a name unique per organization apart from agent labels, `principal_names` kind `user`; `people.rs`, `people_schema.rs`); **authentication not-built**: nothing creates a user or chooses a membership | M2 |
 | 14 | Delegate to `agent-1` registered only in B | built for distinct labels (`delegation_tenant.rs`, owner decision (c)); same-label case after I9 | I9 (re-run) |
 | 15 | A's agent token acting as `agent-1` in B | partial: a token whose organization is not its agent's is refused (`org_tokens.rs:110`); same label impossible | I7a, I9 |
 | 16 | GitHub webhook to B's path with A's secret | built (`github_webhook.rs:107`, `github/org_automation_tests.rs:1055`) | — |
@@ -2090,7 +2186,9 @@ serialization rule behind #171 stands.
     references only. Its pairs use `principal_agent`, which refuses
     `('node', id)` and `('user', id)`; the pair shape is kept for I8d's
     `(org_id, principal_kind, principal_id)` keys. Other `principal`
-    references are unchanged.
+    references are unchanged. M1 (`identity.v1.people`) lets the role
+    grants' pairs also name a member; seats and service identities stay
+    agent-only.
 15. **References written before their principal (I6, I7a, I8).** A token or
     grant issued before its agent's row exists keeps a `NULL` id (I5a, *As
     built*). *Recommended:* I6 adds a propagation trigger on principal-id

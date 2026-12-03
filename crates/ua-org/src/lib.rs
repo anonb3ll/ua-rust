@@ -2,8 +2,11 @@
 //!
 //! Two slices live here: [`authz`], the one module authority checks go
 //! through, and [`registry`], the organization registry of offices, roles and
-//! seats. Users, memberships, teams and the rest of the design land here with
-//! `organization.v2` and later.
+//! seats. The people schema (`users`, `org_memberships`, `org_bootstrap`;
+//! [`schema::PEOPLE_PART`], slice M1 of `docs/identity-migration.md`) is
+//! here too, with no reader or writer yet: the bootstrap and membership
+//! reads are M2, membership administration M3. Teams and the rest of the
+//! design land here later.
 //!
 //! The registry reaches SQLite through [`ua_store::org::OrgRead`] and
 //! [`ua_store::org::OrgWrite`]; it does not know about the tool registry. Its
@@ -36,4 +39,7 @@ pub use registry::{
     office_for_identity, offices_for_identity, register_office, register_role, register_role_by,
     register_seat, register_seat_by, register_service, role_for_identity, update_settings,
 };
-pub use schema::{SCHEMA, schema_parts};
+pub use schema::{
+    PEOPLE_PART, PEOPLE_PART_NAME, PEOPLE_TENANT_PART, PEOPLE_TENANT_PART_NAME, SCHEMA, people_parts,
+    schema_parts,
+};

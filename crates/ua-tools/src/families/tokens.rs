@@ -168,6 +168,77 @@ pub fn schema_parts() -> Vec<SchemaPart> {
     vec![OAUTH_SCHEMA, CODES_FAMILY_INDEX, UI_AUTH_SCHEMA]
 }
 
+/// `organization.v1.tools.ui_sessions` (slice M1 of
+/// `docs/identity-migration.md`): a Control Center session is a grant, and
+/// the grant carries the organization (`docs/organization.md`, Scoping per
+/// subsystem), so `ui_sessions` gets `org_id NOT NULL DEFAULT 'default'`
+/// with the generated `_org_exists`, `_org_immutable` and no-move triggers.
+/// Every existing session is the default organization's (no other
+/// organization can sign in to the Control Center today), and the login
+/// writer names `'default'`. Reads do not change until M2 chooses a
+/// membership at login. Registered by `ua-tools` after the people parts.
+pub const UI_SESSIONS_TENANT_PART: ua_store::Procedure =
+    ua_store::org::tenant_part("organization.v1.tools.ui_sessions", &["ui_sessions"]);
+
+/// `organization.v2.tools.ui_auth` (slice M1): `user_id` on the four
+/// Control Center credential tables, the person (`users.id`) a session,
+/// login link, passkey or WebAuthn ceremony is for. Nullable, and written by
+/// no writer yet: login binds by the configured label until M2 chooses a
+/// membership, and no path creates a user (enrolment stays closed, hub
+/// `#2800`). There is no fill trigger and no backfill, by design: a person
+/// is never resolved from a name (`docs/organization.md`, *People*: login
+/// goes by credential, never by name).
+///
+/// - A set `user_id` names a `users` row (the foreign key), and on a session
+///   a membership of that user in the session's organization
+///   (`ui_sessions_user_id_member`, on insert and on any change of the id).
+/// - Once set it never changes (`<table>_user_id_immutable`): a credential
+///   issued to one person never moves to another. A `NULL` may be set once.
+/// - An index per table for M2's revocations (a removed membership revokes
+///   that organization's sessions and the user's links).
+///
+/// **Invariant until M2:** no code path may read `ui_sessions.user_id`
+/// before M2's check that a session's `user_id` is the member its `label`
+/// names in the session's organization lands. Nothing reads the column
+/// today; the first M2 change that logs a person in must add that check in
+/// the same change, before any read.
+///
+/// Needs `organization.v2.people` and [`UI_SESSIONS_TENANT_PART`] first.
+/// It is a released part once merged: never edit it. A change is a new part.
+pub const UI_AUTH_USERS_PART: SchemaPart = SchemaPart {
+    name: "organization.v2.tools.ui_auth",
+    sql: "
+ALTER TABLE ui_sessions ADD COLUMN user_id TEXT REFERENCES users(id);
+ALTER TABLE login_links ADD COLUMN user_id TEXT REFERENCES users(id);
+ALTER TABLE passkeys ADD COLUMN user_id TEXT REFERENCES users(id);
+ALTER TABLE webauthn_states ADD COLUMN user_id TEXT REFERENCES users(id);
+CREATE INDEX idx_ui_sessions_org_user ON ui_sessions (org_id, user_id);
+CREATE INDEX idx_login_links_user ON login_links (user_id);
+CREATE INDEX idx_passkeys_user ON passkeys (user_id);
+CREATE INDEX idx_webauthn_states_user ON webauthn_states (user_id);
+CREATE TRIGGER ui_sessions_user_id_member BEFORE INSERT ON ui_sessions
+WHEN NEW.user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM org_memberships m
+    WHERE m.org_id = NEW.org_id AND m.user_id = NEW.user_id)
+BEGIN SELECT RAISE(ABORT, 'ui_sessions.user_id has no membership in the session''s organization'); END;
+CREATE TRIGGER ui_sessions_user_id_member_update BEFORE UPDATE OF user_id, org_id ON ui_sessions
+WHEN NEW.user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM org_memberships m
+    WHERE m.org_id = NEW.org_id AND m.user_id = NEW.user_id)
+BEGIN SELECT RAISE(ABORT, 'ui_sessions.user_id has no membership in the session''s organization'); END;
+CREATE TRIGGER ui_sessions_user_id_immutable BEFORE UPDATE OF user_id ON ui_sessions
+WHEN OLD.user_id IS NOT NULL AND NEW.user_id IS NOT OLD.user_id
+BEGIN SELECT RAISE(ABORT, 'a credential''s user_id cannot change'); END;
+CREATE TRIGGER login_links_user_id_immutable BEFORE UPDATE OF user_id ON login_links
+WHEN OLD.user_id IS NOT NULL AND NEW.user_id IS NOT OLD.user_id
+BEGIN SELECT RAISE(ABORT, 'a credential''s user_id cannot change'); END;
+CREATE TRIGGER passkeys_user_id_immutable BEFORE UPDATE OF user_id ON passkeys
+WHEN OLD.user_id IS NOT NULL AND NEW.user_id IS NOT OLD.user_id
+BEGIN SELECT RAISE(ABORT, 'a credential''s user_id cannot change'); END;
+CREATE TRIGGER webauthn_states_user_id_immutable BEFORE UPDATE OF user_id ON webauthn_states
+WHEN OLD.user_id IS NOT NULL AND NEW.user_id IS NOT OLD.user_id
+BEGIN SELECT RAISE(ABORT, 'a credential''s user_id cannot change'); END;
+",
+};
+
 /// SHA-256 hex digest: how every credential in this family is stored.
 pub fn digest(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))

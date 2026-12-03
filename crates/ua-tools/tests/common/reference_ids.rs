@@ -57,7 +57,8 @@ pub fn all() -> Vec<Ref> {
         .collect()
 }
 
-fn parse(arg: &str) -> Ref {
+/// One reference argument, as its part lists it.
+pub fn parse(arg: &str) -> Ref {
     let (cols, resolver) = arg.split_once('@').unwrap();
     let (table, cols) = cols.split_once('.').unwrap();
     let (label, id) = cols.split_once('>').unwrap();
@@ -402,6 +403,7 @@ fn template(conn: &Connection, table: &str, org: &Org) -> Vec<(&'static str, Val
     let spare_agent = || t(&uniq("spare-agent"));
     let spare_node = || t(&uniq("spare-node"));
     match table {
+        "session_profiles" => vec![("session_key", t(&uniq("session-key")))],
         "nodes" => vec![("node", spare_node()), ("registered_at", t(AT)), ("updated_at", t(AT))],
         "node_dispatch" => vec![
             ("id", t(&uniq("nd"))),
@@ -593,6 +595,31 @@ fn write(conn: &Connection, r: &Ref, org: &Org, label: &str, id: Option<&str>) -
             cols.push((kind.clone(), t(if r.node { "node" } else { "agent" })));
         }
     }
+    let borrowed: Vec<(&str, Value)> = cols.iter().map(|(c, v)| (c.as_str(), v.clone())).collect();
+    fx::insert(conn, &r.table, &borrowed).map_err(|e| e.to_string())
+}
+
+/// Insert a row of `r.table` in `org` whose label is `label` and whose
+/// `(kind, id)` pair `r` is passed as `(kind, id)` (slice M1: a `user`
+/// pair). Returns the rowid or the refusal.
+pub fn write_pair(
+    conn: &Connection,
+    r: &Ref,
+    org: &Org,
+    label: &str,
+    kind: &str,
+    id: &str,
+) -> Result<i64, String> {
+    let kind_column = r.kind.clone().expect("a (kind, id) pair");
+    let mut cols: Vec<(String, Value)> = template(conn, &r.table, org)
+        .into_iter()
+        .filter(|(c, _)| *c != r.label)
+        .map(|(c, v)| (c.to_string(), v))
+        .collect();
+    cols.push((r.label.clone(), t(label)));
+    cols.push(("org_id".into(), t(org.id)));
+    cols.push((kind_column, t(kind)));
+    cols.push((r.id.clone(), t(id)));
     let borrowed: Vec<(&str, Value)> = cols.iter().map(|(c, v)| (c.as_str(), v.clone())).collect();
     fx::insert(conn, &r.table, &borrowed).map_err(|e| e.to_string())
 }

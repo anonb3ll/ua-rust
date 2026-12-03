@@ -6,8 +6,9 @@
 //! refuse a table whose `org_id` is not yet immutable. So a store built
 //! without some family part must be built without the identity parts too,
 //! or opening it fails before the test starts (`… org_id is not
-//! immutable`). [`without`] always leaves them out; the upgrade under test
-//! applies them with everything else. `schema_part_names.rs` requires every
+//! immutable`). [`without`] always leaves them out, and slice M1's parts
+//! too, which follow them; the upgrade under test applies them with
+//! everything else. `schema_part_names.rs` requires every
 //! hand-written part filter in `tests/` to do the same.
 #![allow(dead_code)]
 
@@ -19,7 +20,25 @@ pub fn without(leave_out: impl Fn(&str) -> bool) -> Vec<Part> {
     ua_tools::schema_parts().into_iter().filter(|p| !leave_out(p.name) && !is_identity(p.name)).collect()
 }
 
-/// An identity part (I4, I5 and later), registered after every family part.
+/// An identity part (I4, I5 and later), registered after every family part,
+/// or a part of slice M1 (people), registered after the identity parts and
+/// the no-move guard sweep: `organization.v1.tools.ui_sessions` refuses a
+/// store whose other tables do not yet carry their guards, and the rest need
+/// it or the identity store.
 pub fn is_identity(name: &str) -> bool {
-    name.starts_with("identity.v1.")
+    name.starts_with("identity.v1.") || people_parts().contains(&name)
+}
+
+/// The parts of slice M1 that do not carry the `identity.v1.` prefix, read
+/// from the constants `ua_tools::schema_parts` registers rather than written
+/// out, so the skip list cannot drift from the registration.
+/// `people_schema.rs` asserts that the parts [`is_identity`] skips are
+/// exactly the `identity.v1.` parts and every part registered after the
+/// guard sweep.
+pub fn people_parts() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> =
+        ua_tools::families::org::people_parts().iter().map(|p| p.name).collect();
+    names.push(ua_tools::families::tokens::UI_SESSIONS_TENANT_PART.name);
+    names.push(ua_tools::families::tokens::UI_AUTH_USERS_PART.name);
+    names
 }

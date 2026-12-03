@@ -12,6 +12,26 @@ from its commit history.
 
 ### Added
 
+- People, schema only (slice M1 of `docs/identity-migration.md`). Five
+  parts, registered after the no-move guard sweep:
+  `organization.v2.people` (`users`, global and nameless, never deleted;
+  `org_memberships`, one per user and organization with an org-local name
+  unique per organization, writing the name timeline with kind `user`;
+  `org_bootstrap`, the once-only tombstone),
+  `organization.v2.people.tenant` (the membership's organization
+  triggers), `organization.v1.tools.ui_sessions` (`ui_sessions` gains
+  `org_id`, `'default'` for every existing session, so no grant table lacks
+  one), `organization.v2.tools.ui_auth` (a nullable, immutable `user_id` on
+  `ui_sessions`, `login_links`, `passkeys` and `webauthn_states`; a
+  session's user must be a member of its organization) and
+  `identity.v1.people` (the parent checks of the 14 pairs a person can hold
+  also accept a `('user', id)` pair naming the row's label's membership in
+  the row's organization; seats and service identities stay agent-only).
+  Nothing writes a user, membership or tombstone yet, no read changes, and
+  enrolment and token issuance stay closed; the bootstrap and membership
+  reads are M2. Adds an audit test that a rowid reused after a delete stays
+  at the I6 watermark and unbound. Rollback: restore the backup and run the
+  previous build.
 - `oauth_codes(family_id)`, an additive schema part of its own
   (`oauth.v2.codes_family_index`, gate 1 follow-up, hub #2864). The grant's
   code lookups scan `oauth_codes` by `family_id` — the rehome check in

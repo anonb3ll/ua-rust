@@ -11,6 +11,8 @@
 //! the upgrade test, the defence-in-depth rows, a verified check (no CI runs
 //! here) and organization B's binding are seeded by SQL.
 
+#[path = "common/old_store.rs"]
+mod old_store;
 use axum::Router;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -49,7 +51,7 @@ fn old_parts() -> Vec<ua_store::Part> {
     // leaves them out too: they would meet this family before its org part.
     ua_tools::schema_parts()
         .into_iter()
-        .filter(|p| !PARTS.contains(&p.name) && !p.name.starts_with("identity.v1."))
+        .filter(|p| !PARTS.contains(&p.name) && !old_store::is_identity(p.name))
         .collect()
 }
 
