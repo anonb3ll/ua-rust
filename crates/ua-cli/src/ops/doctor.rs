@@ -278,6 +278,33 @@ fn check_origin_security(cfg: &Config, allow_non_loopback: bool) -> CheckResult 
     )
 }
 
+/// `trusted_proxies`: warn when it admits a loopback peer, since every local
+/// process connects from loopback and could then choose the forwarded client
+/// address, host and scheme it is judged by.
+fn check_trusted_proxies(cfg: &Config) -> CheckResult {
+    let loopback = ua_server::proxy::loopback_entries(cfg);
+    if !loopback.is_empty() {
+        return check(
+            "trusted_proxies",
+            Status::Warn,
+            format!(
+                "trusted_proxies admits loopback ({}): any local process can then set X-Forwarded-For, \
+                 -Host and -Proto and choose its forwarded identity; acceptable only when nothing untrusted \
+                 runs as a local user",
+                loopback.join(", ")
+            ),
+        );
+    }
+    if cfg.trusted_proxies.is_empty() {
+        return check("trusted_proxies", Status::Pass, "none: forwarded headers are ignored");
+    }
+    check(
+        "trusted_proxies",
+        Status::Pass,
+        format!("forwarded headers trusted from {}", cfg.trusted_proxies.join(", ")),
+    )
+}
+
 fn check_policy(cfg: &Config) -> CheckResult {
     let Some(path) = &cfg.policy_file else {
         return check("policy_file", Status::Pass, "no policy_file configured (default allow policy)");
@@ -487,6 +514,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
             checks.push(check_permissions(&cfg, explicit_config));
             checks.push(check_auth_lockout(&cfg));
             checks.push(check_origin_security(&cfg, args.allow_non_loopback));
+            checks.push(check_trusted_proxies(&cfg));
             checks.push(match ua_tools::families::workspace::cargo_config_warning(&cfg) {
                 Some(w) => check("cargo_config", Status::Warn, w),
                 None => check("cargo_config", Status::Pass, "no untrusted ancestor cargo config found"),

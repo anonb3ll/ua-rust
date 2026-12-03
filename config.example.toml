@@ -20,6 +20,11 @@ allowed_hosts = ["localhost", "127.0.0.1", "::1"]
 # Public base URL. Use https:// for anything but loopback: browsers drop the
 # Secure session cookie and refuse passkeys on plain http to other hosts.
 # public_url = "https://hub.example.com"
+# Reverse proxies whose X-Forwarded-For/-Host/-Proto headers are believed
+# (IP addresses or CIDR networks). Empty ignores them all. tailscale serve
+# keeps the inbound Host and needs no entry. Listing loopback lets any local
+# process pick its forwarded identity; `ua doctor` warns.
+# trusted_proxies = ["10.0.0.5"]
 
 # Who counts as a human operator. Only humans resolve approvals.
 human_identities = ["operator"]

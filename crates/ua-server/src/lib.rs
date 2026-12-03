@@ -15,6 +15,7 @@ pub mod mcp;
 pub mod node_api;
 pub mod oauth;
 pub mod platform_api;
+pub mod proxy;
 pub mod slack_api;
 #[cfg(feature = "slack-socket")]
 pub mod slack_socket;
@@ -94,7 +95,7 @@ pub fn router(state: AppState, ct: CancellationToken) -> Router {
         .merge(node_api::routes())
         .merge(platform_api::routes())
         .merge(slack_api::routes(state.hub.cfg()))
-        .merge(ui::routes())
+        .merge(ui::routes(state.clone()))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth::authenticate))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard::protect))
         .layer(tower_http::trace::TraceLayer::new_for_http())

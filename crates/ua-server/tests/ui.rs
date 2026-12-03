@@ -423,6 +423,13 @@ async fn state_changes_without_a_valid_csrf_token_are_refused() {
     req.headers_mut().insert(header::HOST, "hub.example.com".parse().unwrap());
     req.headers_mut().insert(header::ORIGIN, "https://evil.example.net".parse().unwrap());
     assert_eq!(send(&app, req).await.status(), StatusCode::FORBIDDEN);
+    // ... that forges `X-Forwarded-Host` to match its own origin. No proxy is
+    // trusted (and no peer is known here), so the header counts for nothing.
+    let mut req = form(&uri, Some(OPERATOR_TOKEN), Some(&csrf), Some(&csrf), "decision=approve");
+    req.headers_mut().insert(header::HOST, "hub.example.com".parse().unwrap());
+    req.headers_mut().insert(header::ORIGIN, "https://evil.example.net".parse().unwrap());
+    req.headers_mut().insert("x-forwarded-host", "evil.example.net".parse().unwrap());
+    assert_eq!(send(&app, req).await.status(), StatusCode::FORBIDDEN);
 
     assert_eq!(approval_status(&state, id), "pending");
 }

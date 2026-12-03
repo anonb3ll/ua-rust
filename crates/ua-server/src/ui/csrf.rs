@@ -6,19 +6,31 @@
 //! `X-CSRF-Token` header; plain forms carry it in a hidden `_csrf` field for
 //! clients without JavaScript. A non-safe request is refused unless the
 //! presented token equals the cookie (constant-time compare). A cross-site
-//! `Sec-Fetch-Site` or an `Origin` that does not match the host is refused
-//! before the token is checked.
+//! `Sec-Fetch-Site` or an `Origin` that matches neither the host the request
+//! names nor the origin of `public_url` is refused before the token is
+//! checked.
+//!
+//! `X-Forwarded-Host` and `X-Forwarded-Proto` count only from a peer in
+//! `trusted_proxies` ([`crate::proxy`]); anyone else can set them. The
+//! cookie is `Secure` when the request came over HTTPS: an `https` request
+//! URI, `X-Forwarded-Proto: https` from a trusted proxy, or a request for
+//! the authority of an `https` `public_url` (a TLS terminator such as
+//! `tailscale serve` keeps the inbound `Host`).
 //!
 //! The same middleware sets the UI's security headers (CSP without inline
 //! script or style, no framing, no MIME sniffing).
 
 use axum::body::Body;
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use rand::Rng;
 use subtle::ConstantTimeEq;
+use url::Url;
+
+use crate::AppState;
+use crate::proxy;
 
 pub const COOKIE: &str = "ua_csrf";
 pub const HEADER: &str = "x-csrf-token";
@@ -69,16 +81,41 @@ fn header_str<'a>(h: &'a HeaderMap, name: &str) -> Option<&'a str> {
     h.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// Refuse cross-site requests by `Sec-Fetch-Site` and `Origin`. The host is
-/// the `Host` header, else the HTTP/2 `:authority`.
-fn check_origin(h: &HeaderMap, uri: &axum::http::Uri) -> Result<(), &'static str> {
+/// What the origin and scheme checks know about the request's path to the hub.
+#[derive(Debug, Clone, Copy, Default)]
+struct Trust<'a> {
+    /// The TCP peer is in `trusted_proxies`, so its forwarded headers count.
+    proxy: bool,
+    /// The configured `public_url`, when it is set and parses.
+    public: Option<&'a Url>,
+}
+
+/// Whether `authority` (`host[:port]` from `Host` or `:authority`) names the
+/// host and port of `url`, the port defaulting by scheme.
+fn same_authority(authority: &str, url: &Url) -> bool {
+    if authority.is_empty() || authority.contains(['@', '/', '?', '#', '\\']) {
+        return false;
+    }
+    Url::parse(&format!("{}://{authority}/", url.scheme()))
+        .is_ok_and(|a| a.host() == url.host() && a.port_or_known_default() == url.port_or_known_default())
+}
+
+/// Refuse cross-site requests by `Sec-Fetch-Site` and `Origin`. `Origin`
+/// must name the host the request was sent to (the `Host` header, else the
+/// HTTP/2 `:authority`), the `X-Forwarded-Host` of a trusted proxy, or the
+/// origin of `public_url`.
+fn check_origin(h: &HeaderMap, uri: &axum::http::Uri, trust: Trust<'_>) -> Result<(), &'static str> {
     if header_str(h, "sec-fetch-site") == Some("cross-site") {
         return Err("cross-site request");
     }
     let Some(origin) = header_str(h, header::ORIGIN.as_str()) else { return Ok(()) };
-    let host = header_str(h, "x-forwarded-host").or_else(|| crate::guard::request_authority(h, uri));
-    let ok =
-        host.is_some_and(|host| origin == format!("http://{host}") || origin == format!("https://{host}"));
+    let names = |host: &str| origin == format!("http://{host}") || origin == format!("https://{host}");
+    let ok = crate::guard::request_authority(h, uri).is_some_and(names)
+        || (trust.proxy && proxy::forwarded_last(h, "x-forwarded-host").is_some_and(names))
+        || trust.public.is_some_and(|public| {
+            let public = public.origin();
+            public.is_tuple() && Url::parse(origin).is_ok_and(|o| o.origin() == public)
+        });
     if ok { Ok(()) } else { Err("origin does not match this host") }
 }
 
@@ -87,18 +124,30 @@ fn is_form(h: &HeaderMap) -> bool {
         .is_some_and(|c| c.to_ascii_lowercase().starts_with("application/x-www-form-urlencoded"))
 }
 
-fn is_https(req: &Request) -> bool {
-    req.uri().scheme_str() == Some("https") || header_str(req.headers(), "x-forwarded-proto") == Some("https")
+/// Whether the browser reached the hub over HTTPS, so the cookie may be
+/// `Secure`.
+fn is_https(h: &HeaderMap, uri: &axum::http::Uri, trust: Trust<'_>) -> bool {
+    uri.scheme_str() == Some("https")
+        || (trust.proxy
+            && proxy::forwarded_last(h, "x-forwarded-proto").is_some_and(|p| p.eq_ignore_ascii_case("https")))
+        || trust.public.is_some_and(|public| {
+            public.scheme() == "https"
+                && crate::guard::request_authority(h, uri).is_some_and(|a| same_authority(a, public))
+        })
 }
 
 /// The middleware. Layer it on the `/ui` router only.
-pub async fn protect(req: Request, next: Next) -> Response {
+pub async fn protect(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let cfg = state.hub.cfg();
+    let public = cfg.public_url.as_deref().and_then(|u| Url::parse(u).ok());
+    let trust =
+        Trust { proxy: proxy::is_trusted(cfg, proxy::peer_ip(req.extensions())), public: public.as_ref() };
     let existing = cookie_token(req.headers());
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
-    let secure = is_https(&req);
+    let secure = is_https(req.headers(), req.uri(), trust);
     let mut req = req;
     if !safe {
-        if let Err(why) = check_origin(req.headers(), req.uri()) {
+        if let Err(why) = check_origin(req.headers(), req.uri(), trust) {
             return refuse(why);
         }
         let Some(expected) = existing.clone() else { return refuse("missing CSRF cookie") };
@@ -158,17 +207,96 @@ mod tests {
         assert_eq!(cookie_token(&h), None);
     }
 
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for &(k, v) in pairs {
+            h.append(k, HeaderValue::from_static(v));
+        }
+        h
+    }
+
+    const URI: &str = "/ui/tasks";
+
     #[test]
     fn origin_must_match_host() {
-        let uri = axum::http::Uri::from_static("/ui/tasks");
-        let mut h = HeaderMap::new();
-        h.insert(header::HOST, HeaderValue::from_static("hub.example.com"));
-        h.insert(header::ORIGIN, HeaderValue::from_static("https://hub.example.com"));
-        assert!(check_origin(&h, &uri).is_ok());
+        let uri = axum::http::Uri::from_static(URI);
+        let none = Trust::default();
+        let mut h = headers(&[("host", "hub.example.com"), ("origin", "https://hub.example.com")]);
+        assert!(check_origin(&h, &uri, none).is_ok());
         h.insert(header::ORIGIN, HeaderValue::from_static("https://evil.example.net"));
-        assert!(check_origin(&h, &uri).is_err());
+        assert!(check_origin(&h, &uri, none).is_err());
         h.remove(header::ORIGIN);
         h.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
-        assert!(check_origin(&h, &uri).is_err());
+        assert!(check_origin(&h, &uri, none).is_err());
+    }
+
+    #[test]
+    fn forwarded_host_counts_only_from_a_trusted_proxy() {
+        let uri = axum::http::Uri::from_static(URI);
+        // A local page (or any process) forges the header to match its own origin.
+        let h = headers(&[
+            ("host", "127.0.0.1:8765"),
+            ("origin", "https://evil.example.net"),
+            ("x-forwarded-host", "evil.example.net"),
+        ]);
+        assert_eq!(check_origin(&h, &uri, Trust::default()), Err("origin does not match this host"));
+        assert!(check_origin(&h, &uri, Trust { proxy: true, public: None }).is_ok());
+        // From a trusted proxy the entry it wrote (the last) counts, not an earlier one.
+        let h = headers(&[
+            ("host", "127.0.0.1:8765"),
+            ("origin", "https://evil.example.net"),
+            ("x-forwarded-host", "evil.example.net, hub.example.com"),
+        ]);
+        assert!(check_origin(&h, &uri, Trust { proxy: true, public: None }).is_err());
+    }
+
+    #[test]
+    fn the_public_url_origin_is_accepted() {
+        let uri = axum::http::Uri::from_static(URI);
+        let public = Url::parse("https://hub.example.com").unwrap();
+        let trust = Trust { proxy: false, public: Some(&public) };
+        for origin in ["https://hub.example.com", "https://HUB.example.com:443"] {
+            let mut h = headers(&[("host", "127.0.0.1:8765")]);
+            h.insert(header::ORIGIN, HeaderValue::from_static(origin));
+            assert!(check_origin(&h, &uri, trust).is_ok(), "{origin}");
+        }
+        for origin in
+            ["http://hub.example.com", "https://hub.example.com:8443", "https://evil.example.net", "null"]
+        {
+            let mut h = headers(&[("host", "127.0.0.1:8765")]);
+            h.insert(header::ORIGIN, HeaderValue::from_static(origin));
+            assert!(check_origin(&h, &uri, trust).is_err(), "{origin}");
+        }
+    }
+
+    #[test]
+    fn secure_needs_https_the_public_authority_or_a_trusted_proxy() {
+        let plain = axum::http::Uri::from_static(URI);
+        let public = Url::parse("https://hub.example.com").unwrap();
+        let with_public = Trust { proxy: false, public: Some(&public) };
+        let forged = headers(&[("host", "127.0.0.1:8765"), ("x-forwarded-proto", "https")]);
+        assert!(!is_https(&forged, &plain, Trust::default()), "forwarded proto from anyone is ignored");
+        assert!(!is_https(&forged, &plain, with_public), "a loopback host is not the public authority");
+        assert!(is_https(&forged, &plain, Trust { proxy: true, public: None }));
+        assert!(is_https(
+            &HeaderMap::new(),
+            &axum::http::Uri::from_static("https://hub.example.com/ui"),
+            Trust::default()
+        ));
+        // Behind a TLS terminator that keeps the inbound Host (tailscale serve).
+        for host in ["hub.example.com", "Hub.Example.com:443"] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_static(host));
+            assert!(is_https(&h, &plain, with_public), "{host}");
+            assert!(!is_https(&h, &plain, Trust::default()), "{host} without public_url");
+        }
+        for host in ["hub.example.com:8765", "other.example.com", "x@hub.example.com", ""] {
+            let mut h = HeaderMap::new();
+            h.insert(header::HOST, HeaderValue::from_static(host));
+            assert!(!is_https(&h, &plain, with_public), "{host}");
+        }
+        let http_public = Url::parse("http://hub.example.com").unwrap();
+        let h = headers(&[("host", "hub.example.com")]);
+        assert!(!is_https(&h, &plain, Trust { proxy: false, public: Some(&http_public) }));
     }
 }

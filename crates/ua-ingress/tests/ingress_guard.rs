@@ -52,10 +52,10 @@ use support::{close_brace, find_all, sources, without_tests, without_tests_raw};
 const BASELINE: &[(&str, &str, usize)] = &[
     // `oauth/cimd.rs` (the client ID metadata document fetch).
     ("ua-server", "client_builder", 1),
-    // `oauth/register.rs`: a loopback redirect host (2) and the
-    // registration rate limit's loopback peer (1); `login.rs`: a loopback
-    // link host (2).
-    ("ua-server", "inline_address_check", 5),
+    // `oauth/register.rs`: a loopback redirect host (2); `login.rs`: a
+    // loopback link host (2). (The registration rate limit's loopback peer
+    // check is gone: `proxy::is_trusted` asks `addr::in_network`.)
+    ("ua-server", "inline_address_check", 4),
     // `slack_socket.rs::connect`: `TcpStream::connect`, the rustls
     // `TlsConnector`, the `tokio-tungstenite` client handshake.
     ("ua-server", "direct_dial", 3),
