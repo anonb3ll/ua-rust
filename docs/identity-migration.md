@@ -1595,12 +1595,18 @@ the schema is unchanged and dual-write continues.
     keeps a copy (`actor_from_seq`, a row, not a schema change) for
     operators; nothing reads it for attribution, so moving or deleting it
     changes nothing. `WriteTx` caches the boundary, so a transaction looks
-    it up at most once. The boundary is hub-scoped: an organization's
-    evidence bundle carries no marker, so its reader treats every event as
-    legacy and its attribution is label-derived (through `principal_names`),
-    the weaker answer a rename can get wrong. Copying the marker into
-    organization checkpoints is deferred until an organization bundle's
-    attribution is read as evidence. The reader
+    it up at most once. The boundary is hub-scoped, and an organization
+    bundle does not establish it on its own. A default-organization bundle
+    whose window spans the marker carries it in clear, but that export
+    emits `org_seq`, not the global `seq` the marker's `from_seq` counts,
+    so the bundle alone cannot apply it. Any other organization's bundle
+    omits the marker, which lives on the default ledger. A bundle also
+    carries no `principal_names` timeline, so it cannot resolve a legacy
+    event's originator either. Without a usable boundary, an organization
+    bundle's attribution is insufficient evidence; that does not mean every
+    bundled event is legacy. Attribution is answered from the live store
+    (`event_log` and `principal_names`); proving it from an organization
+    bundle alone is deferred. The reader
     (`ua_store::attribution::attribute`) chooses by `seq`, never by what a
     payload claims. A stamped event is attributed to its `actor` id, whatever
     its label is now; with no `actor` object it is **not recorded** and
