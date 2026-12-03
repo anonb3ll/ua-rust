@@ -46,6 +46,40 @@
     <string>info</string>
   </dict>
 
+  <!--
+    launchd binds the hub port on both loopback families and passes the
+    sockets to `ua serve` (launch_activate_socket "Listeners"), so the port
+    stays held while the hub restarts and no other local process can take
+    127.0.0.1:8765 or [::1]:8765 in between (docs/operations.md, "Holding the
+    hub port"). Keep `bind` in the hub config on one of these addresses.
+  -->
+  <key>Sockets</key>
+  <dict>
+    <key>Listeners</key>
+    <array>
+      <dict>
+        <key>SockNodeName</key>
+        <string>127.0.0.1</string>
+        <key>SockServiceName</key>
+        <string>8765</string>
+        <key>SockFamily</key>
+        <string>IPv4</string>
+        <key>SockType</key>
+        <string>stream</string>
+      </dict>
+      <dict>
+        <key>SockNodeName</key>
+        <string>::1</string>
+        <key>SockServiceName</key>
+        <string>8765</string>
+        <key>SockFamily</key>
+        <string>IPv6</string>
+        <key>SockType</key>
+        <string>stream</string>
+      </dict>
+    </array>
+  </dict>
+
   <key>WorkingDirectory</key>
   <string>/Library/Application Support/ua-rust</string>
 

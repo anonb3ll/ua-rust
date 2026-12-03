@@ -6,9 +6,17 @@
 #   sudo install -d -m 0750 -o root -g ua-hub /etc/ua-rust
 #   sudo -u ua-hub UA_HOME=/var/lib/ua-rust /usr/local/bin/ua init --with-policy --agent builder-1
 
+#
+# Install ua-hub.socket beside it (socket activation): systemd then holds the
+# hub port on 127.0.0.1 and [::1] across restarts and passes the sockets to
+# `ua serve` (docs/operations.md, "Holding the hub port"). Without the socket
+# unit, delete the two ua-hub.socket lines below; `ua serve` then binds the
+# port itself on start, and it is free while the hub is down.
+
 [Unit]
 Description=ua-rust agent operations hub
-After=network-online.target
+Requires=ua-hub.socket
+After=ua-hub.socket network-online.target
 Wants=network-online.target
 
 [Service]

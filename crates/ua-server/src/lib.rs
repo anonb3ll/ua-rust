@@ -9,6 +9,7 @@ pub mod compat_api;
 pub mod events;
 pub mod github_api;
 pub mod guard;
+pub mod listen;
 pub mod login;
 #[cfg(feature = "mcp-server")]
 pub mod mcp;
@@ -139,8 +140,22 @@ pub fn start_slack_socket(state: &AppState, ct: &CancellationToken) {
     }
 }
 
-/// Serve HTTP until `ct` is cancelled.
+/// Serve HTTP until `ct` is cancelled, binding `bind` (and, for a loopback
+/// `bind`, the other loopback family of its port: [`listen::bind_hub`]).
 pub async fn serve_http(state: AppState, ct: CancellationToken) -> anyhow::Result<()> {
+    serve_http_on(state, ct, listen::Inherited::None).await
+}
+
+/// Serve HTTP until `ct` is cancelled on the sockets a service manager passed
+/// (`inherited`, taken with [`listen::Inherited::take`] before the runtime
+/// started), or, when none were passed, on the addresses [`serve_http`]
+/// binds. Every listener serves the same router with the peer address as
+/// `ConnectInfo<SocketAddr>`.
+pub async fn serve_http_on(
+    state: AppState,
+    ct: CancellationToken,
+    inherited: listen::Inherited,
+) -> anyhow::Result<()> {
     // Refuse before sweeping Slack commands or binding a port if unauthenticated
     // mode is configured on a multi-organization database.
     auth::check_auth_policy(&state.hub)?;
@@ -155,8 +170,21 @@ pub async fn serve_http(state: AppState, ct: CancellationToken) -> anyhow::Resul
         ),
         Err(e) => tracing::warn!(code = e.code(), "could not sweep abandoned Slack commands"),
     }
-    let listener = tokio::net::TcpListener::bind(bind).await?;
-    tracing::info!(%bind, tools = state.registry.len(), mcp = MCP_SERVER, "hub listening");
+    let socket_activated = !inherited.is_none();
+    let mut listeners = Vec::new();
+    for l in listen::acquire(bind, state.hub.cfg().bind_all_loopback, inherited)? {
+        listeners.push(tokio::net::TcpListener::from_std(l)?);
+    }
+    let addrs: Vec<String> =
+        listeners.iter().filter_map(|l| l.local_addr().ok()).map(|a| a.to_string()).collect();
+    tracing::info!(
+        %bind,
+        listen = %addrs.join(", "),
+        socket_activated,
+        tools = state.registry.len(),
+        mcp = MCP_SERVER,
+        "hub listening"
+    );
     if !MCP_SERVER {
         tracing::warn!("{NO_MCP_SERVER_WARNING}");
     }
@@ -170,6 +198,13 @@ pub async fn serve_http(state: AppState, ct: CancellationToken) -> anyhow::Resul
     }
     start_slack_socket(&state, &ct);
     let app = router(state, ct.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
-    axum::serve(listener, app).with_graceful_shutdown(async move { ct.cancelled_owned().await }).await?;
+    // One router (one MCP session manager) behind every listener; each drains on the same token.
+    let servers = listeners.into_iter().map(|listener| {
+        let ct = ct.clone();
+        axum::serve(listener, app.clone())
+            .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+            .into_future()
+    });
+    futures::future::try_join_all(servers).await?;
     Ok(())
 }

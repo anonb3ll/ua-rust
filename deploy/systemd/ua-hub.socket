@@ -1,0 +1,38 @@
+# Socket unit for ua-hub.service (copy and adapt beside it before installing).
+#
+# systemd binds the hub port on both loopback families and passes the
+# listening sockets to `ua serve` (socket activation), so the port stays held
+# while the hub stops, restarts or crashes: no other local process can bind
+# 127.0.0.1:8765 or [::1]:8765 in between and receive the browser traffic for
+# http://localhost:8765 (the session cookie, the CSRF token) or a client's
+# bearer token. `ua serve` serves exactly the sockets it is given and binds
+# nothing itself; keep `bind` in the hub config on one of these addresses
+# (public_url defaults to http://<bind>). See docs/operations.md, "Holding
+# the hub port".
+#
+#   sudo install -m 0644 ua-hub.socket ua-hub.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now ua-hub.socket ua-hub.service
+#
+# A host without IPv6 cannot bind [::1] and the whole unit fails to start:
+# drop that ListenStream line there (nobody else can bind it either).
+
+[Unit]
+Description=ua-rust agent operations hub (listening sockets)
+# No PartOf=ua-hub.service: restarting or stopping the hub must not close
+# the sockets, or the port is free again in between.
+
+[Socket]
+ListenStream=127.0.0.1:8765
+ListenStream=[::1]:8765
+# The [::1] socket never accepts IPv4-mapped connections.
+BindIPv6Only=ipv6-only
+NoDelay=true
+# One `ua serve` for every connection (the default); ua serve refuses
+# per-connection sockets.
+Accept=no
+FileDescriptorName=ua-hub
+Service=ua-hub.service
+
+[Install]
+WantedBy=sockets.target

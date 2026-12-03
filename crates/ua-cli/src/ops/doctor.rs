@@ -4,6 +4,7 @@
 //! write lock on the hub database.
 
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -305,6 +306,192 @@ fn check_trusted_proxies(cfg: &Config) -> CheckResult {
     )
 }
 
+/// What one connect to an address found ([`check_hub_port_hold`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// Something accepted the connection.
+    Answers,
+    /// Nothing listens there.
+    Refused,
+    /// This host has no such address or family (no IPv6 stack).
+    Unavailable,
+    /// Anything else (a timeout, a filter).
+    Unknown,
+}
+
+/// How long one probe waits: loopback answers or refuses at once.
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300);
+
+fn probe(addr: SocketAddr) -> Probe {
+    use std::io::ErrorKind;
+    match std::net::TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) {
+        Ok(_) => Probe::Answers,
+        Err(e) => match e.kind() {
+            ErrorKind::ConnectionRefused => Probe::Refused,
+            ErrorKind::AddrNotAvailable | ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => {
+                Probe::Unavailable
+            }
+            _ if ua_server::listen::classify_bind_error(&e)
+                == ua_server::listen::BindFailure::Unavailable =>
+            {
+                Probe::Unavailable
+            }
+            _ => Probe::Unknown,
+        },
+    }
+}
+
+/// Which systemd units for the hub are installed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HubUnits {
+    /// No `ua-hub.service` found (not run by systemd, or under another name).
+    NoService,
+    /// `ua-hub.service` without `ua-hub.socket`: the port is free across restarts.
+    ServiceWithoutSocket,
+    /// Both: the socket unit holds the port across restarts.
+    ServiceWithSocket,
+}
+
+fn hub_units_in(dirs: &[PathBuf]) -> HubUnits {
+    let has = |name: &str| dirs.iter().any(|d| d.join(name).exists());
+    match (has("ua-hub.service"), has("ua-hub.socket")) {
+        (false, _) => HubUnits::NoService,
+        (true, false) => HubUnits::ServiceWithoutSocket,
+        (true, true) => HubUnits::ServiceWithSocket,
+    }
+}
+
+/// The directories systemd loads system and user units from (Linux only).
+fn systemd_unit_dirs() -> Vec<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    let mut dirs: Vec<PathBuf> = [
+        "/etc/systemd/system",
+        "/run/systemd/system",
+        "/usr/lib/systemd/system",
+        "/lib/systemd/system",
+        "/etc/systemd/user",
+        "/usr/lib/systemd/user",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .collect();
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
+    if let Some(c) = config {
+        dirs.push(c.join("systemd/user"));
+    }
+    dirs
+}
+
+/// What [`port_hold_verdict`] judges: the configured address, its loopback
+/// companions, what a connect to each found, and the installed units.
+struct PortHold {
+    bind: SocketAddr,
+    all_loopback: bool,
+    configured: Probe,
+    companions: Vec<(SocketAddr, Probe)>,
+    units: HubUnits,
+}
+
+fn addr_list(addrs: &[SocketAddr]) -> String {
+    addrs.iter().map(SocketAddr::to_string).collect::<Vec<_>>().join(", ")
+}
+
+fn port_hold_verdict(p: &PortHold) -> (Status, String) {
+    let (bind, port) = (p.bind, p.bind.port());
+    if p.companions.is_empty() {
+        return (Status::Pass, format!("bind {bind} is not loopback: no other loopback address to hold"));
+    }
+    let with = |want: Probe| -> Vec<SocketAddr> {
+        p.companions.iter().filter(|(_, pr)| *pr == want).map(|(a, _)| *a).collect()
+    };
+    let (answering, free, unknown) = (with(Probe::Answers), with(Probe::Refused), with(Probe::Unknown));
+    if p.configured != Probe::Answers && !answering.is_empty() {
+        return (
+            Status::Fail,
+            format!(
+                "nothing answers on {bind} (the hub is not running), but {} answers: another process holds an \
+                 address `localhost` resolves to. A browser opening http://localhost:{port} reaches it and hands \
+                 it the session cookie and CSRF token, and a client configured with localhost its bearer. \
+                 ua serve refuses to start until it is stopped; find it with `ss -ltnp 'sport = :{port}'` or \
+                 `lsof -nP -iTCP:{port} -sTCP:LISTEN`",
+                addr_list(&answering)
+            ),
+        );
+    }
+    let mut warns = Vec::new();
+    let all: Vec<SocketAddr> = p.companions.iter().map(|(a, _)| *a).collect();
+    if !p.all_loopback {
+        warns.push(format!(
+            "bind_all_loopback = false: ua serve holds {bind} only, and any local user can bind {} and receive \
+             the browser traffic for localhost:{port}",
+            addr_list(&all)
+        ));
+    } else if p.configured == Probe::Answers && !free.is_empty() {
+        warns.push(format!(
+            "{bind} answers but {} does not: the running hub (an older build, or bind_all_loopback = false) \
+             leaves it for any local user to bind; restart it with this build",
+            addr_list(&free)
+        ));
+    }
+    if !unknown.is_empty() {
+        warns.push(format!("could not tell whether anything listens on {}", addr_list(&unknown)));
+    }
+    if p.units == HubUnits::ServiceWithoutSocket {
+        warns.push(format!(
+            "ua-hub.service is installed without ua-hub.socket: port {port} is free while the hub stops or \
+             restarts, and any local user can bind it then; install deploy/systemd/ua-hub.socket (socket \
+             activation keeps the port held)"
+        ));
+    }
+    if !warns.is_empty() {
+        return (Status::Warn, warns.join("; "));
+    }
+    let state = if p.configured == Probe::Answers {
+        format!("{bind} and {} answer (the hub holds every loopback family it can)", addr_list(&answering))
+    } else {
+        format!("the hub is not running and nothing answers on {}", addr_list(&free))
+    };
+    let unavailable = with(Probe::Unavailable);
+    let state = if unavailable.is_empty() {
+        state
+    } else {
+        format!("{state}; {} is not available on this host", addr_list(&unavailable))
+    };
+    let restarts = match p.units {
+        HubUnits::ServiceWithSocket => {
+            "ua-hub.socket is installed: socket activation keeps the port held across restarts"
+        }
+        _ => {
+            "socket activation not detected: the port is free while the hub is stopped or restarting (deploy/systemd/ua-hub.socket)"
+        }
+    };
+    (Status::Pass, format!("{state}; {restarts}"))
+}
+
+/// `hub_port_hold`: with a loopback `bind`, is the address `localhost`
+/// resolves to held by the hub, or could another local process take it?
+/// Read-only: a connect (no data) to each loopback address of the port, and
+/// a look for installed systemd units.
+fn check_hub_port_hold(cfg: &Config) -> CheckResult {
+    if cfg.bind.port() == 0 {
+        return check("hub_port_hold", Status::Pass, "bind port 0: the system picks a port at start");
+    }
+    let companions = ua_server::listen::loopback_companions(cfg.bind);
+    let hold = PortHold {
+        bind: cfg.bind,
+        all_loopback: cfg.bind_all_loopback,
+        configured: if companions.is_empty() { Probe::Unknown } else { probe(cfg.bind) },
+        companions: companions.iter().map(|a| (*a, probe(*a))).collect(),
+        units: hub_units_in(&systemd_unit_dirs()),
+    };
+    let (status, detail) = port_hold_verdict(&hold);
+    check("hub_port_hold", status, detail)
+}
+
 fn check_policy(cfg: &Config) -> CheckResult {
     let Some(path) = &cfg.policy_file else {
         return check("policy_file", Status::Pass, "no policy_file configured (default allow policy)");
@@ -515,6 +702,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
             checks.push(check_auth_lockout(&cfg));
             checks.push(check_origin_security(&cfg, args.allow_non_loopback));
             checks.push(check_trusted_proxies(&cfg));
+            checks.push(check_hub_port_hold(&cfg));
             checks.push(match ua_tools::families::workspace::cargo_config_warning(&cfg) {
                 Some(w) => check("cargo_config", Status::Warn, w),
                 None => check("cargo_config", Status::Pass, "no untrusted ancestor cargo config found"),
@@ -616,4 +804,110 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
     }
 
     Ok(if report.ok { ExitCode::SUCCESS } else { ExitCode::from(1) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sa(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    fn hold(configured: Probe, companion: Probe) -> PortHold {
+        PortHold {
+            bind: sa("127.0.0.1:8765"),
+            all_loopback: true,
+            configured,
+            companions: vec![(sa("[::1]:8765"), companion)],
+            units: HubUnits::NoService,
+        }
+    }
+
+    #[test]
+    fn a_foreign_listener_on_the_companion_fails_while_the_hub_is_down() {
+        for configured in [Probe::Refused, Probe::Unknown] {
+            let (status, detail) = port_hold_verdict(&hold(configured, Probe::Answers));
+            assert_eq!(status, Status::Fail, "{detail}");
+            assert!(detail.contains("[::1]:8765") && detail.contains("localhost:8765"), "{detail}");
+        }
+        // Even with the opt-out: the squatter still gets localhost's browser traffic.
+        let mut h = hold(Probe::Refused, Probe::Answers);
+        h.all_loopback = false;
+        assert_eq!(port_hold_verdict(&h).0, Status::Fail);
+    }
+
+    #[test]
+    fn a_running_hub_holding_both_families_passes() {
+        let (status, detail) = port_hold_verdict(&hold(Probe::Answers, Probe::Answers));
+        assert_eq!(status, Status::Pass, "{detail}");
+        assert!(detail.contains("socket activation not detected"), "{detail}");
+        let mut h = hold(Probe::Answers, Probe::Answers);
+        h.units = HubUnits::ServiceWithSocket;
+        let (status, detail) = port_hold_verdict(&h);
+        assert_eq!(status, Status::Pass);
+        assert!(detail.contains("ua-hub.socket is installed"), "{detail}");
+    }
+
+    #[test]
+    fn a_stopped_hub_with_nothing_on_the_companion_passes() {
+        assert_eq!(port_hold_verdict(&hold(Probe::Refused, Probe::Refused)).0, Status::Pass);
+        // No IPv6 on this host: nothing to hold, nobody can take it.
+        let (status, detail) = port_hold_verdict(&hold(Probe::Answers, Probe::Unavailable));
+        assert_eq!(status, Status::Pass, "{detail}");
+        assert!(detail.contains("not available"), "{detail}");
+    }
+
+    #[test]
+    fn a_hub_holding_one_family_the_opt_out_and_a_service_without_socket_warn() {
+        let (status, detail) = port_hold_verdict(&hold(Probe::Answers, Probe::Refused));
+        assert_eq!(status, Status::Warn);
+        assert!(detail.contains("[::1]:8765 does not"), "{detail}");
+        let mut h = hold(Probe::Refused, Probe::Refused);
+        h.all_loopback = false;
+        let (status, detail) = port_hold_verdict(&h);
+        assert_eq!(status, Status::Warn);
+        assert!(detail.contains("bind_all_loopback = false"), "{detail}");
+        let mut h = hold(Probe::Refused, Probe::Refused);
+        h.units = HubUnits::ServiceWithoutSocket;
+        let (status, detail) = port_hold_verdict(&h);
+        assert_eq!(status, Status::Warn);
+        assert!(detail.contains("ua-hub.socket"), "{detail}");
+        assert_eq!(port_hold_verdict(&hold(Probe::Refused, Probe::Unknown)).0, Status::Warn);
+    }
+
+    #[test]
+    fn non_loopback_binds_have_nothing_to_hold() {
+        let h = PortHold {
+            bind: sa("0.0.0.0:8765"),
+            all_loopback: true,
+            configured: Probe::Unknown,
+            companions: Vec::new(),
+            units: HubUnits::ServiceWithoutSocket,
+        };
+        assert_eq!(port_hold_verdict(&h).0, Status::Pass);
+    }
+
+    #[test]
+    fn installed_units_are_found_in_any_unit_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let (sys, user) = (root.path().join("system"), root.path().join("user"));
+        fs::create_dir_all(&sys).unwrap();
+        fs::create_dir_all(&user).unwrap();
+        let dirs = [sys.clone(), user.clone()];
+        assert_eq!(hub_units_in(&dirs), HubUnits::NoService);
+        fs::write(sys.join("ua-hub.service"), "").unwrap();
+        assert_eq!(hub_units_in(&dirs), HubUnits::ServiceWithoutSocket);
+        fs::write(user.join("ua-hub.socket"), "").unwrap();
+        assert_eq!(hub_units_in(&dirs), HubUnits::ServiceWithSocket);
+    }
+
+    #[test]
+    fn probes_tell_a_listener_from_a_free_port() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        assert_eq!(probe(addr), Probe::Answers);
+        drop(l);
+        assert_eq!(probe(addr), Probe::Refused);
+    }
 }
