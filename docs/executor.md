@@ -37,7 +37,7 @@ Appendix A lists what still needs a test on a real host.
 | Q2 | Runs may survive a hub restart **only once the hub port is held** across restarts (finding A). | 11.1 |
 | Q5 | No mapping from an OS uid to an agent label. | 7.2 |
 | Q6 | No `CAP_KILL`. | 11.3 |
-| Q7 | Adopted from review; owner may override. The fresh-assertion step-up covers **every human-only change**, not only approvals: human token issue, node enrollment, policy edits, passkey changes. Passkey registration is mandatory. Adding a passkey needs an assertion with an existing one, or the console bootstrap path. | 8.2, 8.3 |
+| Q7 | Adopted from review; owner may override. The fresh-assertion step-up covers **every human-only change**, not only approvals: human token issue, node enrollment, policy edits, passkey changes. Passkey registration is mandatory. Adding a passkey needs an assertion with an existing one, or a console link; once any passkey exists, minting that link needs an assertion from any existing passkey or root recovery on the hub host (ledgered, revokes all sessions). | 8.2, 8.3 |
 | Q8 | Adopted from review; owner may override. HTTPS by default for the Control Center, in the slice after the passkey slice (S15). The local CA's private key is deleted once the leaf is issued; renewal is a new CA and a repeated trust prompt. | 8.4 |
 | Q9 | Adopted from review; owner may override. Non-rotating environment tokens by default; writing back a rotated credential file is opt-in per harness, with its account-swap risk documented. | 10 |
 | Q10 | Adopted from review; owner may override. The assertion is bound to the approval server-side; no hand-rolled `webauthn-rs-core`. The approval record keeps `authenticatorData`, the signature and the `clientDataJSON` hash. | 8.1 |
@@ -263,8 +263,10 @@ ua-mcp@.service        DynamicUser=yes SupplementaryGroups=ua-mcp  ExecStart=/us
 for as long as the system runs, so no other process can bind it while the
 hub restarts, and a browser that resolves `localhost` to `::1` first reaches
 the hub, not whatever else listens there [12]. `ua serve` takes the
-listeners from `LISTEN_FDS` (`sd_listen_fds`) and reports `port_held = true`
-in `hub_features`. This is slice S13, PR #235.
+listeners from `LISTEN_FDS` (`sd_listen_fds`). `hub_features` then includes
+the feature string `port_held`, only when the port is held through socket
+activation in both loopback families; a family the host lacks counts as
+covered. This is slice S13, PR #235.
 
 - **A missing family is refused.** Under activation, `ua serve` refuses to
   start when it receives a loopback listener without the same port on the
@@ -921,9 +923,22 @@ passkey and approve with it. Adding a passkey therefore needs either:
 - the console bootstrap path: a single-use registration link minted over the
   operator socket at the hub's console (`ua passkey enroll-link <human>`).
   While the organization has no passkey at all, this is bootstrap
-  (section 8.3). Once it has one, minting the link is itself a human-only
-  change and needs another human's assertion. A single human who lost every
-  passkey reopens bootstrap offline (section 8.3).
+  (section 8.3). Once it has one, minting the link needs either:
+  - an assertion from **any** existing passkey, including one of the same
+    human's, or
+  - **root recovery** on the hub host: `ua admin recover-passkey <human>`,
+    a documented command that only root can run. It connects to the
+    operator socket, where the hub accepts it only from peer uid 0, mints
+    the single-use link, **revokes every existing Control Center session**,
+    and writes `hub.passkey_recovery` (target human, peer uid, link
+    expiry) to the ledger.
+
+  A hub with a single human who loses every passkey therefore recovers
+  without reopening bootstrap. **Threat accepted:** root on the hub host
+  can mint a passkey for any human and so approve anything. That adds
+  nothing: root is already trusted (section 3) and can read the database
+  and the managed-secret key directly. Revoking every session means a
+  stolen session cannot ride along with a recovery.
 
 ### 8.3 Bootstrap
 
@@ -934,7 +949,8 @@ user id): `ua call approval_resolve`, `ua login-link` and human
 intent check. `human_proof = "bootstrap_operator_socket"` with the peer uid.
 
 - Bootstrap ends when the first passkey is registered and does **not**
-  reopen when passkeys are later removed. Reopening it is `ua admin
+  reopen when passkeys are later removed. A human who lost their passkeys
+  uses root recovery (section 8.2). Reopening bootstrap itself is `ua admin
   reopen-bootstrap`, run as `ua-hub` with the hub stopped (it opens the
   database directly), and is ledgered at the next start.
 - With `cli_approvals = true` (opt-in, doctor WARN) the operator-socket
@@ -1104,8 +1120,9 @@ shell init files that run B then executes. So:
 ### 11.1 Hub restart with live node runs (Q2)
 
 Node runs may continue across a hub restart **only when the port is held**:
-the hub reported `port_held = true` (socket activation, section 5.2) at the
-node's last registration. The reason is finding A: while the hub is down, a
+the hub listed the `port_held` feature in `hub_features` (socket
+activation in both loopback families, section 5.2) at the node's last
+registration. The reason is finding A: while the hub is down, a
 process that binds its port owns the Control Center origin and can relay the
 operator's passkey assertions. With the port held:
 
@@ -1263,8 +1280,8 @@ before S14 so approvals and bootstrap map to user ids.
 | Slice | Scope | Files | Acceptance | Red |
 |---|---|---|---|---|
 | S0 | This document | `docs/executor.md` | Review | no |
-| S13 | PR #235. Hold the hub port: `ua-hub.socket` (both loopback families), launchd `Sockets`, `LISTEN_FDS` in `ua serve`, a missing companion family refused under activation (except a host with no IPv6), `StartLimitIntervalSec=0` on `ua-hub.service`, `port_held` in `hub_features` (to be confirmed in #235), doctor `hub_port_hold` FAIL when `ua-hub.socket` is not active, kill-switch text in `docs/operations.md` | `ua-server/src/listen.rs`, `deploy/*`, `ops/doctor.rs`, `docs/operations.md` | A8 hub half: with the hub stopped, `bind` to both addresses fails; the hub restarts on the held sockets; a crash loop leaves the socket active | yes (public endpoint) |
-| S14 | `__Host-ua_session`; challenge and resolve endpoints with assertion bound server-side to the action and payload hash; step-up for every human-only change; mandatory passkeys and passkey enrollment by existing passkey or console link; `cli_approvals = false`; bootstrap rule; human bearers, Slack `/approve` and `policy_authorization_record` stop approving; `human_proof` and stored `authenticatorData`, signature, `clientDataJSON` hash | `ua-server/src/login.rs`, `auth.rs`, `slack_api.rs`, `ua-tools/src/approvals.rs`, `governance/proposals.rs`, Control Center UI | A1 (section 8.5); a session without an assertion cannot add a passkey | yes |
+| S13 | PR #235. Hold the hub port: `ua-hub.socket` (both loopback families), launchd `Sockets`, `LISTEN_FDS` in `ua serve`, a missing companion family refused under activation (except a host with no IPv6), `StartLimitIntervalSec=0` on `ua-hub.service`, the `port_held` feature string in `hub_features` (only when both families are held through socket activation; a family the host lacks counts as covered), doctor `hub_port_hold` FAIL when `ua-hub.socket` is not active, kill-switch text in `docs/operations.md` | `ua-server/src/listen.rs`, `deploy/*`, `ops/doctor.rs`, `docs/operations.md` | A8 hub half: with the hub stopped, `bind` to both addresses fails; the hub restarts on the held sockets; a crash loop leaves the socket active | yes (public endpoint) |
+| S14 | `__Host-ua_session`; challenge and resolve endpoints with assertion bound server-side to the action and payload hash; step-up for every human-only change; mandatory passkeys and passkey enrollment by existing passkey or console link; root recovery (`ua admin recover-passkey`, ledgered, revokes all sessions); `cli_approvals = false`; bootstrap rule; human bearers, Slack `/approve` and `policy_authorization_record` stop approving; `human_proof` and stored `authenticatorData`, signature, `clientDataJSON` hash | `ua-server/src/login.rs`, `auth.rs`, `slack_api.rs`, `ua-tools/src/approvals.rs`, `governance/proposals.rs`, Control Center UI | A1 (section 8.5); a session without an assertion cannot add a passkey; root recovery from a non-root uid is refused, and from root revokes every session | yes |
 | S15 | HTTPS by default: local CA created by `ua init --system`, trust-store install, leaf for the loopback names, CA private key deleted after issue; renewal by new CA; doctor `ui_plain_http` | `ua-cli/src/ops/init.rs`, `ua-server/src/lib.rs`, `docs/operations.md` | the CA key is absent after init; the hub serves the leaf on both families; a second leaf cannot be issued without a new CA | yes (public endpoint) |
 | S1 | Unix-socket listeners (node, runs, mcp, operator, client) with accept policies; `PeerCred`, `transport`, `listener` on `AuthIdentity`; directory checks and runtime re-checks; doctor `socket_dirs` | `ua-server/src/lib.rs`, `auth.rs`, `ua-core/src/config.rs`, `ops/posture.rs` | `ua-server/tests/uds.rs`: peer recorded on UDS, absent on TCP; each listener refuses what its policy refuses; a 0777 directory is refused at start and on re-check | yes (new ingress) |
 | S4 | `uan_` credential, `node_credentials.v1`, `bound_peer`, `role = "executor"`, explicit `serves` in one organization, addressed items, digest-only enrollment approved by passkey | `families/nodes.rs`, `node_queue/credentials.rs`, `ua-store`, `auth.rs` | Wrong uid, TCP, wrong listener, revoked, unapproved: 401 with the check; item for another node or agent refused; second organization on one agent uid refused | yes |
@@ -1356,8 +1373,8 @@ owner may override".
 | 5. Stop semantics under socket activation | Kill switch `systemctl stop ua-hub.socket ua-hub.service` (5.2, 11.6). |
 | 6. A restart loop could free the port | `StartLimitIntervalSec=0` on `ua-hub.service`; doctor `hub_port_hold` FAIL when `ua-hub.socket` is inactive (5.2, 12). |
 | 7. Missing companion family under activation | Refused, except on a host with no IPv6 (5.2, S13 row). |
-| 8. Align with #235 | S13 is #235; `port_held` in `hub_features` there, pending confirmation; refusing to self-bind outside the dev profile moved to S10 (5.2, 12, 14). |
-| Q7-Q11 | Adopted from the review as resolved defaults (decisions table): step-up for every human-only change with mandatory passkeys (8.2); HTTPS by default in S15 with the CA key deleted (8.4); non-rotating tokens by default, write-back opt-in with its account-swap risk (10, RR3); server-side binding storing `authenticatorData`, signature and `clientDataJSON` hash (8.1); Linux 6.5 / systemd 257 floor without a Yama fallback, Debian 13 meets it [21] (5.2). |
+| 8. Align with #235 | S13 is #235, which adds the `port_held` feature string to `hub_features` (both families held through activation; a family the host lacks counts as covered); refusing to self-bind outside the dev profile moved to S10 (5.2, 12, 14). |
+| Q7-Q11 | Adopted from the review as resolved defaults (decisions table): step-up for every human-only change with mandatory passkeys, and passkey recovery by any existing passkey or root on the hub host (8.2); HTTPS by default in S15 with the CA key deleted (8.4); non-rotating tokens by default, write-back opt-in with its account-swap risk (10, RR3); server-side binding storing `authenticatorData`, signature and `clientDataJSON` hash (8.1); Linux 6.5 / systemd 257 floor without a Yama fallback, Debian 13 meets it [21] (5.2). |
 
 **Not verified on a host** (each is an acceptance test of the slice named):
 
