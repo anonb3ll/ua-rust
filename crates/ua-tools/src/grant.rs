@@ -15,6 +15,12 @@
 //! or `list` the credential's own task; `session_packet`, `evidence_report`
 //! and `task_list` read that task only. A caller under the `acp-session` profile
 //! with no grant bound is refused every tool.
+//!
+//! One exception to the profile list: a dispatch-run grant may also hold
+//! [`DISPATCH_RUN_TOOLS`] (`dispatch_report_self`), confined to its own run
+//! at its own fence. The registry admits that one tool past the
+//! `acp-session` profile only through [`SessionGrant::admits_beyond_profile`];
+//! a node grant never holds it.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -75,10 +81,27 @@ pub fn current() -> Option<Arc<SessionGrant>> {
     GRANT.try_with(Arc::clone).ok()
 }
 
+/// Tools a dispatch-run grant may hold beyond the `acp-session` list: the
+/// run's own outcome report. Held only while the agent's effective profile
+/// (`sessions::effective_profile`: a policy overlay that names the agent,
+/// else its configured profile) allows it, and only by a dispatch-run
+/// credential; a node grant never admits it.
+pub const DISPATCH_RUN_TOOLS: [&str; 1] = ["dispatch_report_self"];
+
 impl SessionGrant {
     /// Whether the grant exposes `tool` at all.
     pub fn allows_tool(&self, tool: &str) -> bool {
         self.tools.contains(tool)
+    }
+
+    /// Whether the grant itself admits `tool` though the `acp-session`
+    /// profile does not list it: only a dispatch-run grant, only one of
+    /// [`DISPATCH_RUN_TOOLS`], and only when the grant holds it. The call is
+    /// still confined by [`SessionGrant::narrow`] to the grant's own run.
+    pub fn admits_beyond_profile(&self, tool: &str) -> bool {
+        matches!(self.binding, GrantBinding::DispatchRun { .. })
+            && DISPATCH_RUN_TOOLS.contains(&tool)
+            && self.allows_tool(tool)
     }
 
     /// Refuse a call outside the grant and pin the task-reading tools to the
@@ -93,6 +116,10 @@ impl SessionGrant {
     /// - `task_list` is confined to the grant's task by the tool itself
     ///   (see [`pinned_task`]).
     /// - `profile_status` passes unchanged.
+    /// - `dispatch_report_self` (a dispatch-run grant only): `run_id` must be
+    ///   the grant's run, and `fence` the grant's fence (filled in when
+    ///   omitted). The report itself then refuses a run that is already
+    ///   terminal, or whose fence moved on, in its own transaction.
     /// - Any other tool is refused (`session_tool_unscoped`), even when the
     ///   grant lists it: each tool needs its own rule here.
     ///
@@ -147,6 +174,35 @@ impl SessionGrant {
             "task_list" => {}
             // Reports only the caller's own identity and profile.
             "profile_status" => {}
+            // The run's own outcome, at the fence the credential was minted
+            // for. A node grant has no run to report on.
+            "dispatch_report_self" => {
+                let GrantBinding::DispatchRun { run_id, fence } = &self.binding else {
+                    return Err(UaError::denied(
+                        "session_tool_unscoped",
+                        "dispatch_report_self is only available to a dispatch-run credential",
+                    ));
+                };
+                let Some(obj) = args.as_object_mut() else {
+                    return Err(UaError::invalid("dispatch_report_self arguments must be an object"));
+                };
+                if obj.get("run_id").and_then(Value::as_str).map(str::trim) != Some(run_id.as_str()) {
+                    return Err(run_denied(format!(
+                        "dispatch_report_self: a run credential may only report on its own run ({run_id})"
+                    )));
+                }
+                match obj.get("fence") {
+                    None | Some(Value::Null) => {
+                        obj.insert("fence".into(), Value::from(*fence));
+                    }
+                    Some(v) if v.as_i64() == Some(*fence) => {}
+                    Some(_) => {
+                        return Err(run_denied(format!(
+                            "dispatch_report_self: a run credential may only report at its own fence ({fence})"
+                        )));
+                    }
+                }
+            }
             // Every tool needs an arm here saying how the grant confines it.
             // A tool without one is refused, so adding a name to the
             // `acp-session` list cannot by itself widen a credential.
@@ -163,6 +219,10 @@ impl SessionGrant {
 
 fn scope_denied(msg: impl Into<String>) -> UaError {
     UaError::denied("session_task_scope", msg)
+}
+
+fn run_denied(msg: impl Into<String>) -> UaError {
+    UaError::denied("session_run_scope", msg)
 }
 
 /// The task a running session-credential request is confined to: `None`
@@ -271,6 +331,52 @@ mod tests {
             let b = run.narrow(tool, args).map_err(|e| e.reason_code().map(str::to_string));
             assert_eq!(a, b, "{tool}");
         }
+    }
+
+    fn run_grant() -> SessionGrant {
+        let mut g = SessionGrant {
+            binding: GrantBinding::DispatchRun { run_id: "run-7-ab".into(), fence: 2 },
+            ..grant(Some(7))
+        };
+        g.tools.insert("dispatch_report_self".into());
+        g
+    }
+
+    /// A run credential reports on its own run at its own fence, and on
+    /// nothing else; a node grant cannot report at all, even holding the tool.
+    #[test]
+    fn a_run_grant_reports_only_on_its_own_run_and_fence() {
+        let g = run_grant();
+        assert!(g.admits_beyond_profile("dispatch_report_self"));
+        assert!(!g.admits_beyond_profile("task_add"));
+        let own = json!({ "state": "blocked", "run_id": "run-7-ab" });
+        assert_eq!(
+            g.narrow("dispatch_report_self", own).unwrap(),
+            json!({ "state": "blocked", "run_id": "run-7-ab", "fence": 2 })
+        );
+        let at_fence = json!({ "state": "blocked", "run_id": " run-7-ab ", "fence": 2 });
+        assert!(g.narrow("dispatch_report_self", at_fence).is_ok());
+        for bad in [
+            json!({ "state": "blocked", "run_id": "run-8-cd" }),
+            json!({ "state": "blocked", "run_id": "run-7-ab", "fence": 1 }),
+            json!({ "state": "blocked", "run_id": "run-7-ab", "fence": "2" }),
+            json!({ "state": "blocked" }),
+        ] {
+            let e = g.narrow("dispatch_report_self", bad.clone()).unwrap_err();
+            assert_eq!(e.reason_code(), Some("session_run_scope"), "{bad}");
+        }
+        // Without the tool in the grant (the agent's profile lacks it).
+        let mut lacking = run_grant();
+        lacking.tools.remove("dispatch_report_self");
+        assert!(!lacking.admits_beyond_profile("dispatch_report_self"));
+        let e = lacking.narrow("dispatch_report_self", json!({ "run_id": "run-7-ab" })).unwrap_err();
+        assert_eq!(e.reason_code(), Some("profile_denied"));
+        // A node grant never reports, even if its tool list named it.
+        let mut node = grant(Some(7));
+        node.tools.insert("dispatch_report_self".into());
+        assert!(!node.admits_beyond_profile("dispatch_report_self"));
+        let e = node.narrow("dispatch_report_self", json!({ "run_id": "run-7-ab" })).unwrap_err();
+        assert_eq!(e.reason_code(), Some("session_tool_unscoped"));
     }
 
     #[test]

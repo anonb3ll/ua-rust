@@ -605,8 +605,9 @@ pub struct HarnessConfig {
     pub workdir: Option<PathBuf>,
     /// Give the child a session credential (`uas_…`) the hub mints for this
     /// run as `UA_AGENT_BEARER_TOKEN`. It runs as the dispatched agent under
-    /// the `acp-session` tool ceiling, confined to the run's task, and stops
-    /// working when the run ends, is cancelled or resumed, or its wall-clock
+    /// the `acp-session` tool ceiling, confined to the run's task, and may
+    /// report its own run's outcome (`dispatch_report_self`, that run and
+    /// fence only). It stops working when the run ends, is cancelled or resumed, or its wall-clock
     /// limit passes. Needs `session_credentials_enabled`; without it the run
     /// launches with no credential. The agent's own bearer is never passed.
     /// Off by default. (The name is kept for configuration compatibility.)
