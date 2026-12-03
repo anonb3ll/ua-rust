@@ -21,7 +21,8 @@ pub struct DoctorArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
-    /// Treat warnings (`warn`) as failures for CI/ops scripts.
+    /// Treat warnings (`warn`) as failures for CI/ops scripts. The standing
+    /// `exec_posture` warning (no OS sandbox yet) is not counted.
     #[arg(long)]
     pub strict: bool,
     /// Allow a non-loopback `bind` (for example `0.0.0.0:8765` in Docker) as long
@@ -70,7 +71,7 @@ pub struct DoctorSummary {
     pub fail: usize,
 }
 
-fn check(name: &str, status: Status, detail: impl Into<String>) -> CheckResult {
+pub(crate) fn check(name: &str, status: Status, detail: impl Into<String>) -> CheckResult {
     CheckResult { name: name.to_string(), status, detail: detail.into() }
 }
 
@@ -492,6 +493,9 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
                 None => check("cargo_config", Status::Pass, "no untrusted ancestor cargo config found"),
             });
             checks.push(check_policy(&cfg));
+            checks.push(super::posture::check_workspace_location(&cfg));
+            checks.push(super::posture::check_tailscale_exposure(&cfg));
+            checks.push(super::posture::check_exec_posture());
 
             match ua_store::backup::check_database(&db_path) {
                 Ok(h) if !h.exists => {
@@ -571,7 +575,13 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
     let pass = checks.iter().filter(|c| c.status == Status::Pass).count();
     let warn = checks.iter().filter(|c| c.status == Status::Warn).count();
     let fail = checks.iter().filter(|c| c.status == Status::Fail).count();
-    let ok = fail == 0 && (!args.strict || warn == 0);
+    // A standing warning describes the build, not this hub's setup, so
+    // `--strict` does not count it: it would fail every hub alike.
+    let strict_warn = checks
+        .iter()
+        .filter(|c| c.status == Status::Warn && !super::posture::STANDING_WARNINGS.contains(&c.name.as_str()))
+        .count();
+    let ok = fail == 0 && (!args.strict || strict_warn == 0);
     let report =
         DoctorReport { ok, strict: args.strict, summary: DoctorSummary { pass, warn, fail }, checks };
 

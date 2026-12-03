@@ -6,6 +6,7 @@ pub mod evidence;
 pub mod init;
 pub mod memory_models;
 pub mod org;
+pub mod posture;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};

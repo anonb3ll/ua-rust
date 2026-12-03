@@ -1,0 +1,690 @@
+//! `ua doctor` checks of the hub's process and exposure posture:
+//! `workspace_location`, `tailscale_exposure` and `exec_posture`.
+//!
+//! Each check is a pure verdict over parsed inputs, so it is unit-tested
+//! without the filesystem or a Tailscale daemon; the functions that gather
+//! the inputs are thin.
+
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use ua_core::Config;
+
+use super::doctor::{CheckResult, Status, check};
+use super::expand_tilde;
+
+// ---------------------------------------------------------------------------
+// workspace_location
+// ---------------------------------------------------------------------------
+
+/// Drop `.` and apply `..` without touching the filesystem.
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `p` made absolute, symlinks resolved for the part that exists, lexical
+/// for the rest.
+fn resolve(p: &Path) -> PathBuf {
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    ua_core::safety::canonicalize_lenient(&abs).unwrap_or_else(|_| lexical(&abs))
+}
+
+/// The verdict over resolved paths. `roots` are the workspace roots with
+/// the setting each came from; `legacy` is a non-empty `<home>/workspace`
+/// that is not an effective root.
+pub(crate) fn workspace_verdict(
+    home: &Path,
+    roots: &[(String, PathBuf)],
+    legacy: Option<&Path>,
+) -> CheckResult {
+    let mut bad = Vec::new();
+    for (what, root) in roots {
+        if root.starts_with(home) {
+            bad.push(format!("{what} {} is inside UA_HOME {}", root.display(), home.display()));
+        } else if home.starts_with(root) {
+            bad.push(format!("UA_HOME {} is inside {what} {}", home.display(), root.display()));
+        }
+    }
+    if !bad.is_empty() {
+        return check(
+            "workspace_location",
+            Status::Fail,
+            format!(
+                "{}: agents write files and run commands in the workspace, one `..` from the database, \
+                 config and keys; move it out and set `workspace` (the default is a sibling, `<home>-workspace`)",
+                bad.join("; ")
+            ),
+        );
+    }
+    let ws = roots.first().map(|(_, p)| p.display().to_string()).unwrap_or_default();
+    if let Some(legacy) = legacy {
+        return check(
+            "workspace_location",
+            Status::Warn,
+            format!(
+                "the workspace is {ws}, but the old default {} still holds files inside UA_HOME; \
+                 move them to the workspace, or set `workspace` to a directory outside UA_HOME",
+                legacy.display()
+            ),
+        );
+    }
+    check("workspace_location", Status::Pass, format!("workspace {ws} is outside UA_HOME {}", home.display()))
+}
+
+fn non_empty_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir())
+        && std::fs::read_dir(p).is_ok_and(|mut it| it.next().is_some())
+}
+
+/// The hub workspace and every per-agent workspace root against UA_HOME.
+pub(crate) fn check_workspace_location(cfg: &Config) -> CheckResult {
+    let home = resolve(&cfg.home);
+    let mut roots = vec![("workspace".to_string(), resolve(&cfg.workspace_root()))];
+    for (label, root) in &cfg.agent_workspaces {
+        let root = root.trim();
+        if root.is_empty() || root == "deny" {
+            continue;
+        }
+        roots.push((format!("agent_workspaces.{label}"), resolve(&expand_tilde(Path::new(root)))));
+    }
+    let legacy = resolve(&cfg.home.join("workspace"));
+    let legacy_in_use = roots.iter().any(|(_, r)| *r == legacy);
+    let legacy = (!legacy_in_use && non_empty_dir(&legacy)).then_some(legacy);
+    workspace_verdict(&home, &roots, legacy.as_deref())
+}
+
+// ---------------------------------------------------------------------------
+// tailscale_exposure
+// ---------------------------------------------------------------------------
+
+/// Serve entries whose target is the hub's port.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ServeExposure {
+    /// Published to the internet through Funnel.
+    pub funnel: Vec<String>,
+    /// Served to the tailnet only.
+    pub tailnet: Vec<String>,
+}
+
+/// The port a serve target (`http://127.0.0.1:8765`, `127.0.0.1:8765`,
+/// `8765`, `[::1]:8765/path`) points at.
+pub(crate) fn target_port(target: &str) -> Option<u16> {
+    let t = target.trim();
+    let (scheme, rest) = match t.split_once("://") {
+        Some((s, r)) => (Some(s.to_ascii_lowercase()), r),
+        None => (None, t),
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if let Ok(port) = authority.parse::<u16>() {
+        return Some(port);
+    }
+    let port = match authority.rfind(']') {
+        Some(end) => authority[end + 1..].strip_prefix(':'),
+        None => authority.rsplit_once(':').map(|(_, p)| p),
+    };
+    match port {
+        Some(p) => p.parse().ok(),
+        None => match scheme.as_deref() {
+            Some("http") => Some(80),
+            Some("https") | Some("https+insecure") => Some(443),
+            _ => None,
+        },
+    }
+}
+
+fn collect_serve(cfg: &Value, hub_port: u16, out: &mut ServeExposure) {
+    let funnel: BTreeSet<&str> = cfg
+        .get("AllowFunnel")
+        .and_then(Value::as_object)
+        .map(|m| m.iter().filter(|(_, on)| on.as_bool() == Some(true)).map(|(hp, _)| hp.as_str()).collect())
+        .unwrap_or_default();
+    if let Some(web) = cfg.get("Web").and_then(Value::as_object) {
+        for (host_port, site) in web {
+            let Some(handlers) = site.get("Handlers").and_then(Value::as_object) else { continue };
+            for (path, handler) in handlers {
+                let Some(proxy) = handler.get("Proxy").and_then(Value::as_str) else { continue };
+                if target_port(proxy) != Some(hub_port) {
+                    continue;
+                }
+                let entry = format!("https://{host_port}{path} -> {proxy}");
+                if funnel.contains(host_port.as_str()) {
+                    out.funnel.push(entry);
+                } else {
+                    out.tailnet.push(entry);
+                }
+            }
+        }
+    }
+    if let Some(tcp) = cfg.get("TCP").and_then(Value::as_object) {
+        for (port, handler) in tcp {
+            let Some(forward) = handler.get("TCPForward").and_then(Value::as_str) else { continue };
+            if target_port(forward) != Some(hub_port) {
+                continue;
+            }
+            let entry = format!("tcp :{port} -> {forward}");
+            let suffix = format!(":{port}");
+            if funnel.iter().any(|hp| hp.ends_with(&suffix)) {
+                out.funnel.push(entry);
+            } else {
+                out.tailnet.push(entry);
+            }
+        }
+    }
+    // `tailscale serve`/`funnel` run in the foreground keep their config
+    // per session.
+    if let Some(sessions) = cfg.get("Foreground").and_then(Value::as_object) {
+        for session in sessions.values() {
+            collect_serve(session, hub_port, out);
+        }
+    }
+}
+
+/// Parse `tailscale serve status --json` for entries that reach `hub_port`.
+pub(crate) fn parse_serve_status(json: &str, hub_port: u16) -> Result<ServeExposure, String> {
+    let trimmed = json.trim();
+    let mut out = ServeExposure::default();
+    // No serve config at all prints nothing (or `{}`).
+    if trimmed.is_empty() {
+        return Ok(out);
+    }
+    let v: Value = serde_json::from_str(trimmed).map_err(|e| format!("serve status is not JSON: {e}"))?;
+    if !v.is_object() {
+        return Err("serve status is not a JSON object".into());
+    }
+    collect_serve(&v, hub_port, &mut out);
+    Ok(out)
+}
+
+/// The `OperatorUser` of `tailscale debug prefs`; `None` when unset.
+pub(crate) fn parse_operator(json: &str) -> Result<Option<String>, String> {
+    let v: Value = serde_json::from_str(json.trim()).map_err(|e| format!("prefs are not JSON: {e}"))?;
+    match v.get("OperatorUser") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.trim().to_string())),
+        Some(_) => Err("prefs OperatorUser is not a string".into()),
+    }
+}
+
+/// Whether a failed tailscale command says the daemon is not running.
+pub(crate) fn says_not_running(stderr: &str) -> bool {
+    let s = stderr.to_ascii_lowercase();
+    [
+        "failed to connect to local tailscale",
+        "is tailscale running",
+        "tailscaled not running",
+        "doesn't appear to be running",
+    ]
+    .iter()
+    .any(|m| s.contains(m))
+}
+
+/// What one tailscale query gave.
+#[derive(Debug)]
+pub(crate) enum Probe<T> {
+    Read(T),
+    NotRunning,
+    Unreadable(String),
+}
+
+/// The user the check runs as: doctor runs as the hub user.
+pub(crate) struct Me {
+    pub uid: u32,
+    pub name: Option<String>,
+}
+
+pub(crate) fn tailscale_verdict(
+    serve: Probe<ServeExposure>,
+    operator: Probe<Option<String>>,
+    me: &Me,
+    hub_port: u16,
+) -> CheckResult {
+    if matches!(serve, Probe::NotRunning) {
+        return check(
+            "tailscale_exposure",
+            Status::Pass,
+            "tailscale is installed but tailscaled is not running; nothing is served through it",
+        );
+    }
+    let mut status = Status::Pass;
+    let mut parts = Vec::new();
+    match &serve {
+        Probe::Read(e) if !e.funnel.is_empty() => {
+            status = Status::Fail;
+            parts.push(format!(
+                "Tailscale Funnel publishes the hub's port {hub_port} to the internet: {}; \
+                 turn it off (`tailscale funnel reset`, or `tailscale serve` for tailnet-only access)",
+                e.funnel.join(", ")
+            ));
+        }
+        Probe::Read(e) if !e.tailnet.is_empty() => {
+            parts.push(format!("served to the tailnet only: {}", e.tailnet.join(", ")))
+        }
+        Probe::Read(_) => parts.push(format!("no serve or funnel entry targets port {hub_port}")),
+        Probe::NotRunning => {}
+        Probe::Unreadable(why) => {
+            status = Status::Warn;
+            parts.push(format!("could not read `tailscale serve status`: {why}"));
+        }
+    }
+    match &operator {
+        Probe::Read(Some(op)) if me.name.as_deref() == Some(op.as_str()) || *op == me.uid.to_string() => {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            parts.push(format!(
+                "the tailscale operator is `{op}`, the user this hub runs as: any process of that user, \
+                 including every agent command and harness the hub starts, can run `tailscale funnel` \
+                 and publish a local port to the internet; clear it (`tailscale set --operator=`) or \
+                 run the hub as another user"
+            ));
+        }
+        Probe::Read(_) => {}
+        Probe::NotRunning => {}
+        Probe::Unreadable(why) => {
+            if status == Status::Pass {
+                status = Status::Warn;
+            }
+            parts.push(format!("could not read `tailscale debug prefs`: {why}"));
+        }
+    }
+    check("tailscale_exposure", status, parts.join("; "))
+}
+
+/// `name` on `PATH`, as an executable file.
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            p.is_file()
+        }
+    })
+}
+
+const TAILSCALE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Run `bin args` with no stdin and only `PATH` and `HOME` in its
+/// environment, killed after `timeout`. `(success, stdout, stderr)`.
+fn run_bounded(bin: &Path, args: &[&str], timeout: Duration) -> std::io::Result<(bool, String, String)> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args).env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for key in ["PATH", "HOME"] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    let mut child = cmd.spawn()?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>, cap: u64| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(p) = pipe {
+                let _ = p.take(cap).read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), 1 << 20);
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>), 64 << 10);
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break Some(s);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stdout = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
+    match status {
+        Some(s) => Ok((s.success(), stdout, stderr)),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("timed out after {}s", timeout.as_secs()),
+        )),
+    }
+}
+
+/// One read-only tailscale query, parsed.
+fn probe<T>(bin: &Path, args: &[&str], parse: impl Fn(&str) -> Result<T, String>) -> Probe<T> {
+    match run_bounded(bin, args, TAILSCALE_TIMEOUT) {
+        Ok((true, stdout, _)) => match parse(&stdout) {
+            Ok(v) => Probe::Read(v),
+            Err(e) => Probe::Unreadable(e),
+        },
+        Ok((false, _, stderr)) if says_not_running(&stderr) => Probe::NotRunning,
+        Ok((false, _, stderr)) => {
+            let first = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("no output").trim();
+            Probe::Unreadable(format!(
+                "exited with an error: {}",
+                first.chars().take(200).collect::<String>()
+            ))
+        }
+        Err(e) => Probe::Unreadable(e.to_string()),
+    }
+}
+
+#[cfg(unix)]
+fn me() -> Me {
+    use std::ffi::CStr;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::zeroed();
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `pwd` and `buf` are valid for writes of their sizes, and
+    // `result` is either null or points into `pwd` afterwards.
+    let rc = unsafe { libc::getpwuid_r(uid, pwd.as_mut_ptr(), buf.as_mut_ptr(), buf.len(), &mut result) };
+    let name = if rc == 0 && !result.is_null() {
+        // SAFETY: on success `result` points to `pwd`, whose `pw_name` is a
+        // NUL-terminated string inside `buf`, alive here.
+        unsafe { CStr::from_ptr((*result).pw_name) }.to_str().ok().map(str::to_string)
+    } else {
+        None
+    };
+    Me { uid, name }
+}
+
+#[cfg(not(unix))]
+fn me() -> Me {
+    Me { uid: 0, name: None }
+}
+
+/// Funnel to the hub's port, and an operator user equal to the hub user.
+pub(crate) fn check_tailscale_exposure(cfg: &Config) -> CheckResult {
+    let Some(bin) = find_on_path("tailscale") else {
+        return check("tailscale_exposure", Status::Pass, "no `tailscale` on PATH; skipped");
+    };
+    let port = cfg.bind.port();
+    let serve = probe(&bin, &["serve", "status", "--json"], |s| parse_serve_status(s, port));
+    let operator = match serve {
+        Probe::NotRunning => Probe::NotRunning,
+        _ => probe(&bin, &["debug", "prefs"], parse_operator),
+    };
+    tailscale_verdict(serve, operator, &me(), port)
+}
+
+// ---------------------------------------------------------------------------
+// exec_posture
+// ---------------------------------------------------------------------------
+
+/// Checks that warn on every hub of this build, whatever its setup:
+/// reported, but not counted by `ua doctor --strict`.
+pub(crate) const STANDING_WARNINGS: &[&str] = &["exec_posture"];
+
+/// What the hub's child processes run with. There is no OS sandbox yet, so
+/// this always warns; it says whether the serving process hides its memory.
+pub(crate) fn exec_posture_verdict(uid: Option<u32>, undumpable_supported: bool) -> CheckResult {
+    let who = uid.map_or_else(|| "the hub's OS user".to_string(), |u| format!("uid {u}"));
+    let memory = if undumpable_supported {
+        "`ua serve` and `ua mcp` mark themselves non-dumpable at startup (PR_SET_DUMPABLE 0), so those \
+         children cannot read the hub's /proc environ or memory"
+    } else {
+        "this platform has no non-dumpable switch here, so those children can inspect the hub process \
+         (its environment and memory) with the usual same-user debugging interfaces"
+    };
+    check(
+        "exec_posture",
+        Status::Warn,
+        format!(
+            "plain launcher: run_cmd, dispatched harnesses, stdio MCP servers and skill fetches run as {who} \
+             with the host's network and filesystem; there is no OS sandbox, so any of them can read \
+             UA_HOME. {memory}. Run agents under a separate OS user (SECURITY.md)"
+        ),
+    )
+}
+
+pub(crate) fn check_exec_posture() -> CheckResult {
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let uid = Some(unsafe { libc::geteuid() });
+    #[cfg(not(unix))]
+    let uid = None;
+    exec_posture_verdict(uid, crate::harden::UNDUMPABLE_SUPPORTED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn a_workspace_inside_home_or_around_it_fails() {
+        let home = p("/srv/hub");
+        let inside = workspace_verdict(&home, &[("workspace".into(), p("/srv/hub/workspace"))], None);
+        assert_eq!(inside.status, Status::Fail);
+        assert!(inside.detail.contains("inside UA_HOME"), "{}", inside.detail);
+        let around = workspace_verdict(&home, &[("workspace".into(), p("/srv"))], None);
+        assert_eq!(around.status, Status::Fail);
+        assert!(around.detail.contains("UA_HOME /srv/hub is inside workspace /srv"), "{}", around.detail);
+        let same = workspace_verdict(&home, &[("workspace".into(), p("/srv/hub"))], None);
+        assert_eq!(same.status, Status::Fail);
+        let agent = workspace_verdict(
+            &home,
+            &[
+                ("workspace".into(), p("/srv/hub-workspace")),
+                ("agent_workspaces.builder-1".into(), p("/srv/hub/b1")),
+            ],
+            None,
+        );
+        assert_eq!(agent.status, Status::Fail);
+        assert!(agent.detail.contains("agent_workspaces.builder-1"), "{}", agent.detail);
+    }
+
+    #[test]
+    fn a_sibling_passes_and_a_leftover_old_default_warns() {
+        let home = p("/srv/hub");
+        let roots = [("workspace".to_string(), p("/srv/hub-workspace"))];
+        // A name that merely starts with the home's name is not inside it.
+        assert_eq!(workspace_verdict(&home, &roots, None).status, Status::Pass);
+        let legacy = p("/srv/hub/workspace");
+        let warn = workspace_verdict(&home, &roots, Some(&legacy));
+        assert_eq!(warn.status, Status::Warn);
+        assert!(warn.detail.contains("/srv/hub/workspace"), "{}", warn.detail);
+    }
+
+    #[test]
+    fn the_filesystem_check_resolves_paths_and_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("hub");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut cfg = Config::for_home(&home);
+        assert_eq!(check_workspace_location(&cfg).status, Status::Pass);
+        // An empty old default is ignored; a non-empty one warns.
+        std::fs::create_dir_all(home.join("workspace")).unwrap();
+        assert_eq!(check_workspace_location(&cfg).status, Status::Pass);
+        std::fs::write(home.join("workspace/notes.txt"), b"x").unwrap();
+        assert_eq!(check_workspace_location(&cfg).status, Status::Warn);
+        // Explicitly configured there: inside UA_HOME, through `..` too.
+        cfg.workspace = Some(dir.path().join("other/../hub/workspace"));
+        assert_eq!(check_workspace_location(&cfg).status, Status::Fail);
+        // A symlink outside that points inside is caught once resolved.
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(home.join("workspace"), &link).unwrap();
+            cfg.workspace = Some(link);
+            assert_eq!(check_workspace_location(&cfg).status, Status::Fail);
+        }
+    }
+
+    #[test]
+    fn serve_targets_resolve_to_ports() {
+        assert_eq!(target_port("http://127.0.0.1:8765"), Some(8765));
+        assert_eq!(target_port("http://localhost:8765/api"), Some(8765));
+        assert_eq!(target_port("127.0.0.1:8765"), Some(8765));
+        assert_eq!(target_port("8765"), Some(8765));
+        assert_eq!(target_port("http://[::1]:8765/"), Some(8765));
+        assert_eq!(target_port("https+insecure://localhost"), Some(443));
+        assert_eq!(target_port("http://localhost"), Some(80));
+        assert_eq!(target_port("/var/www"), None);
+    }
+
+    // Hand-built in the shape `tailscale serve status --json` prints.
+    const FUNNELED: &str = r#"{
+        "TCP": {"443": {"HTTPS": true}, "10000": {"TCPForward": "127.0.0.1:8765"}},
+        "Web": {
+            "hub.example.com:443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:8765"}}},
+            "hub.example.com:8443": {"Handlers": {"/": {"Proxy": "http://127.0.0.1:3000"}}}
+        },
+        "AllowFunnel": {"hub.example.com:443": true}
+    }"#;
+
+    #[test]
+    fn funnel_to_the_hub_port_is_found() {
+        let e = parse_serve_status(FUNNELED, 8765).unwrap();
+        assert_eq!(e.funnel, vec!["https://hub.example.com:443/ -> http://127.0.0.1:8765".to_string()]);
+        assert_eq!(e.tailnet, vec!["tcp :10000 -> 127.0.0.1:8765".to_string()]);
+        // Another port: nothing reaches it.
+        assert_eq!(parse_serve_status(FUNNELED, 9999).unwrap(), ServeExposure::default());
+        // Funnel off, same handlers: tailnet only.
+        let tailnet = FUNNELED.replace("\"hub.example.com:443\": true", "\"hub.example.com:443\": false");
+        let e = parse_serve_status(&tailnet, 8765).unwrap();
+        assert!(e.funnel.is_empty());
+        assert_eq!(e.tailnet.len(), 2);
+        // A TCP forward on a funneled port is published too.
+        let tcp = r#"{"TCP": {"443": {"TCPForward": "localhost:8765"}}, "AllowFunnel": {"hub.example.com:443": true}}"#;
+        assert_eq!(
+            parse_serve_status(tcp, 8765).unwrap().funnel,
+            vec!["tcp :443 -> localhost:8765".to_string()]
+        );
+        // Foreground sessions carry their own config.
+        let fg = format!(r#"{{"Foreground": {{"session-1": {FUNNELED}}}}}"#);
+        assert_eq!(parse_serve_status(&fg, 8765).unwrap().funnel.len(), 1);
+        // No config at all, and junk.
+        assert_eq!(parse_serve_status("", 8765).unwrap(), ServeExposure::default());
+        assert_eq!(parse_serve_status("{}", 8765).unwrap(), ServeExposure::default());
+        assert!(parse_serve_status("not json", 8765).is_err());
+        assert!(parse_serve_status("[]", 8765).is_err());
+    }
+
+    #[test]
+    fn operator_user_is_read_from_prefs() {
+        assert_eq!(
+            parse_operator(r#"{"OperatorUser": "hubuser", "WantRunning": true}"#).unwrap(),
+            Some("hubuser".into())
+        );
+        assert_eq!(parse_operator(r#"{"OperatorUser": ""}"#).unwrap(), None);
+        assert_eq!(parse_operator(r#"{"WantRunning": true}"#).unwrap(), None);
+        assert!(parse_operator(r#"{"OperatorUser": 5}"#).is_err());
+        assert!(parse_operator("nope").is_err());
+    }
+
+    #[test]
+    fn not_running_is_recognised() {
+        assert!(says_not_running(
+            "failed to connect to local tailscaled; it doesn't appear to be running (sudo systemctl start tailscaled ?)"
+        ));
+        assert!(says_not_running(
+            "Failed to connect to local Tailscale daemon for /localapi/v0/status; not running?"
+        ));
+        assert!(!says_not_running("Access denied: serve config denied"));
+    }
+
+    #[test]
+    fn the_tailscale_verdict() {
+        let me = Me { uid: 1000, name: Some("hubuser".into()) };
+        let funnel = || ServeExposure {
+            funnel: vec!["https://h:443/ -> http://127.0.0.1:8765".into()],
+            tailnet: vec![],
+        };
+
+        let v = tailscale_verdict(Probe::Read(funnel()), Probe::Read(None), &me, 8765);
+        assert_eq!(v.status, Status::Fail);
+        assert!(v.detail.contains("Funnel"), "{}", v.detail);
+
+        // Operator equal to the hub user: warn, by name or by uid.
+        let v = tailscale_verdict(
+            Probe::Read(ServeExposure::default()),
+            Probe::Read(Some("hubuser".into())),
+            &me,
+            8765,
+        );
+        assert_eq!(v.status, Status::Warn);
+        assert!(v.detail.contains("operator"), "{}", v.detail);
+        let v = tailscale_verdict(
+            Probe::Read(ServeExposure::default()),
+            Probe::Read(Some("1000".into())),
+            &me,
+            8765,
+        );
+        assert_eq!(v.status, Status::Warn);
+        // Both: the failure stands and both are named.
+        let v = tailscale_verdict(Probe::Read(funnel()), Probe::Read(Some("hubuser".into())), &me, 8765);
+        assert_eq!(v.status, Status::Fail);
+        assert!(v.detail.contains("Funnel") && v.detail.contains("operator"), "{}", v.detail);
+
+        // Another operator, nothing served: pass.
+        let v = tailscale_verdict(
+            Probe::Read(ServeExposure::default()),
+            Probe::Read(Some("admin".into())),
+            &me,
+            8765,
+        );
+        assert_eq!(v.status, Status::Pass);
+        // Tailnet-only serve of the hub: pass, and said.
+        let tailnet = ServeExposure { funnel: vec![], tailnet: vec!["tcp :1 -> 127.0.0.1:8765".into()] };
+        let v = tailscale_verdict(Probe::Read(tailnet), Probe::Read(None), &me, 8765);
+        assert_eq!(v.status, Status::Pass);
+        assert!(v.detail.contains("tailnet only"), "{}", v.detail);
+
+        // Not running: pass. Unreadable: warn, never fail.
+        let v = tailscale_verdict(Probe::NotRunning, Probe::NotRunning, &me, 8765);
+        assert_eq!(v.status, Status::Pass);
+        let v = tailscale_verdict(
+            Probe::Unreadable("denied".into()),
+            Probe::Unreadable("denied".into()),
+            &me,
+            8765,
+        );
+        assert_eq!(v.status, Status::Warn);
+        let v = tailscale_verdict(
+            Probe::Read(ServeExposure::default()),
+            Probe::Unreadable("denied".into()),
+            &me,
+            8765,
+        );
+        assert_eq!(v.status, Status::Warn);
+    }
+
+    #[test]
+    fn the_exec_posture_always_warns_and_says_what_protects_the_hub() {
+        let linux = exec_posture_verdict(Some(1000), true);
+        assert_eq!(linux.status, Status::Warn);
+        assert!(
+            linux.detail.contains("uid 1000") && linux.detail.contains("no OS sandbox"),
+            "{}",
+            linux.detail
+        );
+        assert!(linux.detail.contains("non-dumpable"), "{}", linux.detail);
+        let other = exec_posture_verdict(None, false);
+        assert_eq!(other.status, Status::Warn);
+        assert!(other.detail.contains("no non-dumpable switch"), "{}", other.detail);
+    }
+}
