@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use ua_core::UaError;
 use ua_core::identity::Transport;
 use ua_tools::families::events::{EventScope, labelled};
-use ua_tools::grant;
+use ua_tools::grant::{self, GrantBinding};
 
 use crate::AppState;
 use crate::auth::{AuthIdentity, caller_for, session_key};
@@ -52,12 +52,20 @@ async fn whoami(
         "profile": caller.profile.as_str(),
     });
     if let Some(g) = &id.grant {
-        body["session_credential"] = json!({
+        let mut cred = json!({
             "credential_id": g.credential_id,
-            "item_id": g.item_id,
+            "kind": g.binding.kind(),
             "task_id": g.task_id,
             "tools": g.tools,
         });
+        match &g.binding {
+            GrantBinding::NodeItem { item_id } => cred["item_id"] = json!(item_id),
+            GrantBinding::DispatchRun { run_id, fence } => {
+                cred["run_id"] = json!(run_id);
+                cred["fence"] = json!(fence);
+            }
+        }
+        body["session_credential"] = cred;
     }
     Json(body)
 }

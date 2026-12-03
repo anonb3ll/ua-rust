@@ -18,7 +18,7 @@ env_allowlist = ["PROVIDER_API_KEY"]
 timeout_s = 3600
 output_cap_bytes = 1048576
 workdir = "~/projects/scratch"   # used when the task records no worktree
-pass_agent_token = false
+pass_agent_token = false         # true: give the child a run credential (below)
 ```
 
 `argv` runs without a shell. The placeholders `{run_id}`, `{task_id}`,
@@ -51,7 +51,7 @@ store is merged; until then the hub's environment is the only source.
 | Tool | Caller |
 |---|---|
 | `dispatch_task` | A verified caller that is the target `agent`, or an operator (a verified human). A profile grants nothing. |
-| `dispatch_report_self`, `dispatch_resume` | The run's agent only. |
+| `dispatch_report_self`, `dispatch_resume` | The run's agent only, with its own credential. A [run credential](#the-run-credential) reaches neither. |
 | `dispatch_cancel` | The run's agent, or an operator. The run records `cancelled_by`, and the cancel event says whether it acted for another agent. |
 | `dispatch_retry_cancellation`, `dispatch_confirm_cancellation` | An operator (a verified human), under a profile that lists the tools. |
 
@@ -83,7 +83,7 @@ call's arguments. The approval payload holds:
 | `program` | The absolute path `argv[0]` resolves to (on the child's `PATH`, or joined to `workdir`); the launch runs exactly that file. `null` when nothing was found, which fails the launch with `failure_class = config`. |
 | `prompt_source`, `prompt_sha256` | Where the prompt came from (`args` or `task`) and the SHA-256 of the exact prompt text. |
 | `prompt_preview`, `prompt_bytes` | For a prompt the hub built from the task: its first 2,000 characters and its full length in bytes, so the approver sees what will run. |
-| `passes_token_of` | Present when the harness passes the agent's own hub bearer token to the child. |
+| `passes_session_credential_of` | Present when the harness sets `pass_agent_token`: the agent whose [run credential](#the-run-credential) the child gets. |
 | `env_sha256` | Present when the harness sets `env`: each name with the SHA-256 of its value. Values are never shown raw. |
 | `env_denylist`, `path_prepend`, `stdin`, `provider_account` | Present when the harness sets them. |
 | `rerouted_from` | Present when `provider_fallback` replaced the requested harness: `{harness, provider_account, billing, reason, to_provider_account, to_billing}`, both accounts' billing included. `harness` is then the harness that runs. |
@@ -103,6 +103,64 @@ requester's 50 latest approved `dispatch_task` passes.
 Because the tool gates itself, adding `dispatch_task` to `approval_tools` or
 to a policy `require_approval` rule adds a second approval of the raw
 arguments.
+
+## The run credential
+
+A harness with `pass_agent_token = true` gets a hub credential in
+`UA_AGENT_BEARER_TOKEN`, so the child can reach the hub. It is a session
+credential (`uas_…`) the hub mints for that one run when it launches it,
+not the agent's own bearer: the agent's static or managed token is never
+passed to a child. The setting and the variable keep their names so
+existing harness configs keep working.
+
+**Behavior change.** Before the run credential, the child got the agent's
+full, long-lived static bearer. It now gets a narrower credential that is
+confined to the run's task and stops working with the run:
+
+- **Authority.** The child runs as the run's agent under the `acp-session`
+  ceiling, the same grant as a node session credential
+  ([auth.md](auth.md#session-credentials)): `evidence_report`,
+  `profile_status`, `session_packet`, `task_comment` and `task_list`,
+  narrowed by the agent's own profile, with `task_comment` (append and
+  list) and the task reads confined to the run's task. Paths other than
+  `/mcp`, `/api/tools` and `/api/whoami` answer 403. In particular the
+  child can no longer call `dispatch_report_self`: the supervisor records
+  the run's outcome from the child's exit (`finished` on exit 0 with the run
+  log as evidence, else `failed`), and a harness that must report `blocked`
+  or richer evidence needs another way to do it.
+- **Binding.** From rows the hub owns: the run's organization, agent (its
+  label and agent id), task, run id and the fence it was launched at.
+- **Expiry.** The harness's `timeout_s` from launch plus 60 seconds. There
+  is no idle window.
+- **Checked on every request**, nothing cached: not revoked or expired; the
+  run still exists, is live (`claimed`, `launched` or `running`) at the
+  bound fence, has no cancellation recorded and an unexpired lease, and the
+  hub process recorded as its supervisor is still running; its task is
+  open; its agent is not retired, revoked or a person; and
+  `session_credentials_enabled` is still on. A failed run check is written
+  as a revocation (`run_not_live`, `fence_changed`, `cancel_requested`,
+  `run_lease_lapsed`, `supervisor_gone`).
+- **Revoked** in the same transaction as the run's outcome, whatever it is
+  (`run_finished`, `run_failed`, `run_blocked`, `run_retryable`,
+  `hub_shutdown`, `lease_expired` from the reaper), when a cancel is
+  requested (`cancelled`, before any stop is attempted), and when a newer
+  launch of the run mints its own (`superseded`). A run left behind by a
+  crashed hub is refused as soon as its supervisor is found gone or its
+  lease lapses, and the startup sweep then ends the run. Retiring the agent
+  and an operator revoke by `credential_id` reach it as they reach a node
+  credential.
+- **Not minted** when `session_credentials_enabled` is off, or when the
+  run's agent is retired, revoked, a person, held by another organization
+  or renamed since the dispatch, or the task is closed. The run then
+  launches with no `UA_AGENT_BEARER_TOKEN` at all, never with the static
+  bearer; the run log, the `launched` transition
+  (`session_credential.refused`) and a `hub.session_credential.refused`
+  event (`check = mint:<reason>`) say why.
+
+The value is stored only as its SHA-256 and never written to the run log or
+the ledger. The run log and the `launched` transition name the public
+`credential_id`; the `hub.session_credential.minted` and `.revoked` events
+carry it with `kind = dispatch`.
 
 ## Provider accounts
 
@@ -296,7 +354,9 @@ mark is ledgered as `agent.routine.fire_reconciled`.
   its fixed `env` values and `path_prepend`, minus its `env_denylist`, and
   the `UA_DISPATCH_*` binding. The program is the absolute path the
   approval bound. Hub secrets and anything in the `UA_`
-  namespace are never passed.
+  namespace are never passed. With `pass_agent_token`, the only hub
+  credential the child gets is the run's own
+  [run credential](#the-run-credential); the agent's bearer never is.
 - The child leads its own process group. A timeout or a cancel kills the
   whole group.
 - The working directory must be an existing absolute directory. It may not

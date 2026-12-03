@@ -31,7 +31,23 @@
 //! refuses every outstanding credential at once.
 //!
 //! Events: `hub.session_credential.minted`, `.revoked` (one per credential)
-//! and `.refused` (the failed check, rate-limited per check).
+//! and `.refused` (the failed check, rate-limited per check). `.minted` and
+//! `.revoked` carry the credential's `kind`.
+//!
+//! # Dispatch-run credentials
+//!
+//! The same table, namespace, verification and grant serve a second kind
+//! (`session_credentials.kind = 'dispatch'`, part [`KIND_PART`]): the
+//! credential the hub mints itself when it launches a local dispatch harness
+//! that sets `pass_agent_token` (`families::dispatch::credential`). It is
+//! bound to the run's organization, agent, task, run and fence, expires at
+//! the harness's wall-clock deadline plus a short grace, and is verified
+//! against the live run on every request ([`verify`]): the run must still be
+//! live at the bound fence with no cancellation recorded and an unexpired
+//! lease, as well as every check both kinds share (the task open, the agent
+//! not retired, revoked or a person, the switch on). A row's kind decides
+//! which checks it gets; the shape triggers of [`KIND_PART`] keep a node row
+//! from ever carrying a run binding, and a dispatch row a node binding.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex};
@@ -55,7 +71,7 @@ use super::{
 };
 use crate::families::plans::{ledger_label, ledger_text};
 use crate::families::{governance, nodes};
-use crate::grant::SessionGrant;
+use crate::grant::{GrantBinding, SessionGrant};
 use crate::hub::Hub;
 use crate::registry::{Registry, ToolCtx, tool};
 use ua_org::authz::{Authority, Authz};
@@ -87,6 +103,48 @@ CREATE INDEX IF NOT EXISTS idx_session_credentials_agent ON session_credentials(
 ",
 };
 
+/// `session_credentials.v2.kind`: the credential's kind, `node` (every
+/// existing row) or `dispatch`, and the run fence a dispatch credential is
+/// bound to (it reuses `task_id` and `run_id`). A dispatch row carries the
+/// empty node binding (`node = ''`, `item_id = ''`, `attempt = 0`); the
+/// triggers refuse a row of either kind with the other's binding, a dispatch
+/// row whose run is not its organization's run of its task, and any update
+/// that changes a row's kind or a dispatch row's binding.
+pub const KIND_PART: SchemaPart = SchemaPart {
+    name: "session_credentials.v2.kind",
+    sql: "
+ALTER TABLE session_credentials ADD COLUMN kind TEXT NOT NULL DEFAULT 'node'
+    CHECK (kind IN ('node', 'dispatch'));
+ALTER TABLE session_credentials ADD COLUMN fence INTEGER;
+CREATE INDEX IF NOT EXISTS idx_session_credentials_org_run ON session_credentials(org_id, run_id)
+    WHERE kind = 'dispatch';
+
+CREATE TRIGGER IF NOT EXISTS session_credentials_kind_shape BEFORE INSERT ON session_credentials
+WHEN NOT (
+    (NEW.kind = 'node' AND NEW.node <> '' AND NEW.item_id <> '' AND NEW.attempt >= 1 AND NEW.fence IS NULL)
+    OR (NEW.kind = 'dispatch' AND NEW.node = '' AND NEW.item_id = '' AND NEW.attempt = 0
+        AND NEW.task_id IS NOT NULL AND NEW.run_id IS NOT NULL AND NEW.fence IS NOT NULL)
+)
+BEGIN SELECT RAISE(ABORT, 'a session credential is bound to a node item or to a dispatch run'); END;
+
+CREATE TRIGGER IF NOT EXISTS session_credentials_dispatch_run BEFORE INSERT ON session_credentials
+WHEN NEW.kind = 'dispatch' AND NOT EXISTS (
+    SELECT 1 FROM dispatch_runs r
+    WHERE r.run_id = NEW.run_id AND r.org_id = NEW.org_id AND r.task_id = NEW.task_id
+)
+BEGIN SELECT RAISE(ABORT, 'a dispatch credential names a run of its own organization and task'); END;
+
+CREATE TRIGGER IF NOT EXISTS session_credentials_kind_fixed
+BEFORE UPDATE OF kind, node, item_id, attempt, task_id, run_id, fence ON session_credentials
+WHEN NEW.kind IS NOT OLD.kind
+    OR (OLD.kind = 'dispatch' AND (NEW.node IS NOT OLD.node OR NEW.item_id IS NOT OLD.item_id
+        OR NEW.attempt IS NOT OLD.attempt OR NEW.task_id IS NOT OLD.task_id OR NEW.run_id IS NOT OLD.run_id
+        OR NEW.fence IS NOT OLD.fence))
+    OR (OLD.kind = 'node' AND (NEW.node = '' OR NEW.item_id = '' OR NEW.fence IS NOT NULL))
+BEGIN SELECT RAISE(ABORT, 'a session credential keeps its kind and its binding'); END;
+",
+};
+
 /// Every session credential starts with this.
 pub const PREFIX: &str = "uas_";
 /// The node feature a node advertises when it can use a session credential;
@@ -108,9 +166,10 @@ const LAST_USED_RESOLUTION_S: i64 = 30;
 const VALUE_TAIL: usize = 43;
 
 const PUBLIC_COLUMNS: &str = "credential_id, agent_label, node, item_id, attempt, task_id, run_id, tools_json, \
-    issued_by, issued_at, idle_expires_at, expires_at, last_used_at, revoked_at, revoke_reason";
+    issued_by, issued_at, idle_expires_at, expires_at, last_used_at, revoked_at, revoke_reason, kind, fence";
 
-fn digest(value: &str) -> String {
+/// The SHA-256 (hex) a credential value is stored as.
+pub(crate) fn digest(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
 
@@ -120,7 +179,7 @@ pub fn is_session_token(token: &str) -> bool {
     token.starts_with(PREFIX)
 }
 
-fn well_formed(token: &str) -> bool {
+pub(crate) fn well_formed(token: &str) -> bool {
     token.strip_prefix(PREFIX).is_some_and(|t| {
         t.len() == VALUE_TAIL && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     })
@@ -130,21 +189,21 @@ fn valid_credential_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn plus(t: Timestamp, secs: i64) -> Timestamp {
+pub(crate) fn plus(t: Timestamp, secs: i64) -> Timestamp {
     t.checked_add(SignedDuration::from_secs(secs)).unwrap_or(Timestamp::MAX)
 }
 
 /// A label the configuration refuses a session credential: revoked, or a
 /// person's (configured human identities never hold an agent credential).
 /// One definition for the issue-time and present-time checks.
-fn label_refused(hub: &Hub, label: &str) -> bool {
+pub(crate) fn label_refused(hub: &Hub, label: &str) -> bool {
     hub.cfg().revoked_agents.iter().any(|r| r.eq_ignore_ascii_case(label)) || hub.cfg().is_human(label)
 }
 
 /// The `acp-session` list, narrowed by `label`'s own default profile in its
 /// organization `org`: a credential never reaches a tool its subject could
 /// not.
-fn ceiling(hub: &Hub, org: &str, label: &str) -> BTreeSet<String> {
+pub(crate) fn ceiling(hub: &Hub, org: &str, label: &str) -> BTreeSet<String> {
     let own = crate::sessions::default_profile(hub, org, label);
     crate::builtin_registry_shared()
         .all()
@@ -169,16 +228,16 @@ fn revoke_where(
     reason: &str,
     actor: Option<&str>,
 ) -> UaResult<Vec<String>> {
-    let rows: Vec<(String, String)> = {
+    let rows: Vec<(String, String, String)> = {
         let mut stmt = tx.prepare(&format!(
-            "SELECT credential_id, org_id FROM session_credentials WHERE revoked_at IS NULL AND ({clause}) \
+            "SELECT credential_id, org_id, kind FROM session_credentials WHERE revoked_at IS NULL AND ({clause}) \
              ORDER BY issued_at"
         ))?;
-        stmt.query_map(p, |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?
+        stmt.query_map(p, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?
     };
     let ts = ua_core::time::now();
     let mut ids = Vec::new();
-    for (id, row_org) in rows {
+    for (id, row_org, kind) in rows {
         if org.is_some_and(|o| o != row_org) {
             continue;
         }
@@ -191,7 +250,7 @@ fn revoke_where(
             tx,
             &row_org,
             CHANNEL_REVOKED,
-            json!({ "credential_id": id, "reason": reason, "actor": ledger_label(&row_org, actor) }),
+            json!({ "credential_id": id, "kind": kind, "reason": reason, "actor": ledger_label(&row_org, actor) }),
             actor.unwrap_or("system"),
             None,
         )?;
@@ -209,7 +268,7 @@ pub(crate) fn revoke_for_item(
     reason: &str,
     actor: &str,
 ) -> UaResult<Vec<String>> {
-    revoke_where(tx, Some(org), "item_id = ?1", &[&item_id], reason, Some(actor))
+    revoke_where(tx, Some(org), "kind = 'node' AND item_id = ?1", &[&item_id], reason, Some(actor))
 }
 
 /// Revoke the credentials running as `agent`, an agent of organization
@@ -455,7 +514,7 @@ fn mint_tx(
     let superseded = revoke_where(
         tx,
         Some(org),
-        "item_id = ?1 AND attempt = ?2",
+        "kind = 'node' AND item_id = ?1 AND attempt = ?2",
         &[&item_id, &attempt],
         "superseded",
         Some(agent),
@@ -488,6 +547,7 @@ fn mint_tx(
         CHANNEL_MINTED,
         json!({
             "credential_id": credential_id,
+            "kind": "node",
             "item_id": item_id,
             "attempt": attempt,
             "node": ledger_text(org, &node),
@@ -547,7 +607,7 @@ async fn node_session_credential(ctx: ToolCtx, a: MintArgs) -> UaResult<Value> {
 // --- per-request verification ---------------------------------------------------
 
 /// A credential the hub let in: who it runs as, in which organization (the
-/// credential's, so its item's and node's), and its grant.
+/// credential's, so its item's and node's, or its run's), and its grant.
 #[derive(Debug, Clone)]
 pub struct Verified {
     /// The label the request runs as: for a credential bound to an agent
@@ -580,19 +640,21 @@ struct CredRow {
     org: String,
     agent_label: String,
     principal: Option<(PrincipalKind, String)>,
-    item_id: String,
+    binding: GrantBinding,
     task_id: Option<i64>,
     tools: Vec<String>,
 }
+
+/// The kind-specific columns of a credential row: a node row's item binding
+/// or a dispatch row's run binding (`kind`, `node`, `item_id`, `attempt`,
+/// `run_id`, `fence`).
+type KindCols = (String, String, String, i64, Option<String>, Option<i64>);
 
 fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<Decision> {
     type Raw = (
         String,
         String,
         String,
-        String,
-        String,
-        i64,
         Option<i64>,
         String,
         String,
@@ -600,21 +662,19 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
         Option<String>,
         Option<String>,
         (Option<String>, Option<String>),
+        KindCols,
     );
     let raw: Option<Raw> = c
         .query_row(
             "SELECT credential_id, agent_label, node, item_id, attempt, task_id, tools_json, idle_expires_at, \
-             expires_at, last_used_at, revoked_at, org_id, agent_id, node_id FROM session_credentials \
-             WHERE token_sha256 = ?1",
+             expires_at, last_used_at, revoked_at, org_id, agent_id, node_id, kind, run_id, fence \
+             FROM session_credentials WHERE token_sha256 = ?1",
             [digest(token)],
             |r| {
                 Ok((
                     r.get(11)?,
                     r.get(0)?,
                     r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
@@ -622,25 +682,12 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
                     r.get(9)?,
                     r.get(10)?,
                     (r.get(12)?, r.get(13)?),
+                    (r.get(14)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(15)?, r.get(16)?),
                 ))
             },
         )
         .optional()?;
-    let Some((
-        org,
-        id,
-        agent,
-        node,
-        item_id,
-        attempt,
-        task_id,
-        tools,
-        idle,
-        expires,
-        last_used,
-        revoked,
-        ids,
-    )) = raw
+    let Some((org, id, agent, task_id, tools, idle, expires, last_used, revoked, ids, kind_cols)) = raw
     else {
         return Ok(Decision::Refuse("unknown_or_revoked", None));
     };
@@ -653,16 +700,40 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
     if parse_ts(&idle).is_none_or(|i| now >= i) {
         return Ok(Decision::Lapse("idle_expired", id));
     }
-    // Everything is read in the credential's own organization: its item,
-    // task and node are that organization's (`session_credentials_org_parent`).
+    // Everything is read in the credential's own organization: its item or
+    // run, its task and its node are that organization's
+    // (`session_credentials_org_parent`, `session_credentials_dispatch_run`).
     let org = org.as_str();
-    let item = load_item(c, org, &item_id)?;
-    let Some(item) = item.filter(|i| i.status == "claimed" && i.node == node && i.attempts == attempt) else {
-        return Ok(Decision::Refuse("item_not_live", Some(id)));
+    // The row's kind decides which binding it is checked against; a row of
+    // one kind never takes the other's path (`KIND_PART`'s triggers keep the
+    // binding columns to the kind).
+    let (kind, node, item_id, attempt, run_id, fence) = kind_cols;
+    let binding = match (kind.as_str(), run_id, fence) {
+        ("node", _, None) => {
+            let item = load_item(c, org, &item_id)?;
+            let Some(item) =
+                item.filter(|i| i.status == "claimed" && i.node == node && i.attempts == attempt)
+            else {
+                return Ok(Decision::Refuse("item_not_live", Some(id)));
+            };
+            if item.cancel_requested || run_gate(c, &item)?.is_some() {
+                return Ok(Decision::Refuse("cancel_requested", Some(id)));
+            }
+            GrantBinding::NodeItem { item_id }
+        }
+        ("dispatch", Some(run_id), Some(fence)) => {
+            if let Some(check) =
+                dispatch_run_refusal(c, org, &run_id, fence, task_id, &agent, ids.0.as_deref(), now)?
+            {
+                return Ok(match check {
+                    RunCheck::Lapse(reason) => Decision::Lapse(reason, id),
+                    RunCheck::Refuse(check) => Decision::Refuse(check, Some(id)),
+                });
+            }
+            GrantBinding::DispatchRun { run_id, fence }
+        }
+        _ => return Ok(Decision::Refuse("unknown_or_revoked", Some(id))),
     };
-    if item.cancel_requested || run_gate(c, &item)?.is_some() {
-        return Ok(Decision::Refuse("cancel_requested", Some(id)));
-    }
     // The bound task, read live: closed by any path, it ends access.
     if let Some(t) = task_id {
         let status: Option<String> = c
@@ -678,21 +749,28 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
             _ => {}
         }
     }
-    // The node must still be the credential's agent's: by the node's owner
-    // id when it records one, against the credential's own agent id (or, for
-    // a row with none, the id of the label's holder), so a rename by SQL
-    // keeps the node and another agent's node never passes (slice I7c).
-    let node_row = load_node(c, org, &node)?;
-    let agent_id = match &ids.0 {
-        Some(agent_id) => Some(agent_id.clone()),
-        None => crate::families::agents::holder_id(c, org, &agent)?,
-    };
-    if node_row.as_ref().is_none_or(|n| {
-        !crate::families::agents::names_agent(&n.agent, n.agent_id.as_deref(), &agent, agent_id.as_deref())
-            || n.retired
-            || !n.liveness().live
-    }) {
-        return Ok(Decision::Refuse("node_stale", Some(id)));
+    // A node credential's node must still be the credential's agent's: by
+    // the node's owner id when it records one, against the credential's own
+    // agent id (or, for a row with none, the id of the label's holder), so a
+    // rename by SQL keeps the node and another agent's node never passes
+    // (slice I7c). A dispatch credential names no node.
+    if matches!(binding, GrantBinding::NodeItem { .. }) {
+        let node_row = load_node(c, org, &node)?;
+        let agent_id = match &ids.0 {
+            Some(agent_id) => Some(agent_id.clone()),
+            None => crate::families::agents::holder_id(c, org, &agent)?,
+        };
+        if node_row.as_ref().is_none_or(|n| {
+            !crate::families::agents::names_agent(
+                &n.agent,
+                n.agent_id.as_deref(),
+                &agent,
+                agent_id.as_deref(),
+            ) || n.retired
+                || !n.liveness().live
+        }) {
+            return Ok(Decision::Refuse("node_stale", Some(id)));
+        }
     }
     if governance::is_retired(c, &agent)? {
         return Ok(Decision::Lapse("agent_retired", id));
@@ -711,9 +789,10 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
     }
     // Slice I7a: a row bound to an agent id runs as the agent that id names,
     // under the label it holds now. The node check above is by id (slice
-    // I7c); the item and task checks are keyed by the item and task the
-    // credential names, not a label. A renamed agent keeps its credential,
-    // and every label refusal also applies to the name it holds now.
+    // I7c); the item, run and task checks are keyed by the item, run and task
+    // the credential names, not a label. A renamed agent keeps its
+    // credential, and every label refusal also applies to the name it holds
+    // now.
     let (agent_id, node_id) = ids;
     let (agent, principal) = match (agent_id, node_id) {
         (Some(agent_id), _) => {
@@ -749,12 +828,76 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
             org: org.to_string(),
             agent_label: agent,
             principal,
-            item_id,
+            binding,
             task_id,
             tools,
         },
         touch,
     })
+}
+
+/// A failed dispatch-run check: written as a revocation (`Lapse`) when the
+/// run has moved on for good, else only refused.
+enum RunCheck {
+    Lapse(&'static str),
+    Refuse(&'static str),
+}
+
+/// The run checks of a dispatch credential bound to run `run_id` at `fence`
+/// (task `task_id`, agent `agent` / `agent_id`) in organization `org`, read
+/// live: `None` when the run still admits it.
+///
+/// - the run is gone (its task deleted), ended, handed back, or not live:
+///   `run_not_live`;
+/// - a resume moved it to another fence: `fence_changed`;
+/// - a cancellation is recorded on it: `cancel_requested`;
+/// - its lease lapsed (no supervisor renewed it, as after a hub crash):
+///   `run_lease_lapsed`;
+/// - the hub process recorded as its supervisor is proven gone (a crash; the
+///   startup sweep only reaches a run once its lease lapses):
+///   `supervisor_gone`;
+/// - it names another task or agent than the credential: `run_binding`
+///   (refused; a run's task and agent never change).
+#[allow(clippy::too_many_arguments)]
+fn dispatch_run_refusal(
+    c: &Connection,
+    org: &str,
+    run_id: &str,
+    fence: i64,
+    task_id: Option<i64>,
+    agent: &str,
+    agent_id: Option<&str>,
+    now: Timestamp,
+) -> UaResult<Option<RunCheck>> {
+    use crate::families::dispatch::{load_run, states};
+    let Some(run) = load_run(c, org, run_id)? else {
+        return Ok(Some(RunCheck::Lapse("run_not_live")));
+    };
+    if Some(run.task_id) != task_id
+        || !crate::families::agents::names_agent(&run.agent_label, run.agent_id.as_deref(), agent, agent_id)
+    {
+        return Ok(Some(RunCheck::Refuse("run_binding")));
+    }
+    if run.fence != fence {
+        return Ok(Some(RunCheck::Lapse("fence_changed")));
+    }
+    if !states::is_live(&run.state) {
+        return Ok(Some(RunCheck::Lapse("run_not_live")));
+    }
+    if run.termination_outcome.is_some() {
+        return Ok(Some(RunCheck::Lapse("cancel_requested")));
+    }
+    if run.lease_expires_at.as_deref().and_then(parse_ts).is_none_or(|l| l <= now) {
+        return Ok(Some(RunCheck::Lapse("run_lease_lapsed")));
+    }
+    // A run whose recorded supervisor is proven gone (a crashed hub) is not
+    // live, whatever its row says until the reaper reaches it.
+    if let (Some(pid), Some(start)) = (run.supervisor_pid, run.supervisor_start_time)
+        && crate::families::dispatch::executor::supervisor_gone(pid, start)
+    {
+        return Ok(Some(RunCheck::Lapse("supervisor_gone")));
+    }
+    Ok(None)
 }
 
 /// Run every per-request check on a presented `uas_` value and return its
@@ -813,7 +956,7 @@ pub fn verify(hub: &Hub, token: &str) -> Result<Verified, Refused> {
                 grant: SessionGrant {
                     tools,
                     credential_id: row.credential_id,
-                    item_id: row.item_id,
+                    binding: row.binding,
                     task_id: row.task_id,
                 },
             })
@@ -857,9 +1000,9 @@ pub(crate) async fn session_credential_revoke(ctx: ToolCtx, a: RevokeArgs) -> Ua
         }
         ("credential_id = ?1", id)
     } else if let Some(item) = a.item_id {
-        ("item_id = ?1", check_item_id(&item)?)
+        ("kind = 'node' AND item_id = ?1", check_item_id(&item)?)
     } else {
-        ("node = ?1", nodes::validate_node_name(a.node.as_deref().unwrap_or(""))?)
+        ("kind = 'node' AND node = ?1", nodes::validate_node_name(a.node.as_deref().unwrap_or(""))?)
     };
     let org = ctx.caller.org_id.clone();
     ctx.hub
@@ -913,6 +1056,8 @@ fn metadata(c: &Connection, ids: &[String]) -> UaResult<Vec<Value>> {
                         "last_used_at": r.get::<_, Option<String>>(12)?,
                         "revoked_at": revoked,
                         "revoke_reason": r.get::<_, Option<String>>(14)?,
+                        "kind": r.get::<_, String>(15)?,
+                        "fence": r.get::<_, Option<i64>>(16)?,
                         "state": state,
                     }))
                 },

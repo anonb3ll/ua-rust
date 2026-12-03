@@ -207,7 +207,7 @@ async fn a_credential_is_minted_once_and_runs_under_its_grant() {
 
     let v = h.verify(&value).unwrap();
     assert_eq!(v.subject, "builder-1");
-    assert_eq!(v.grant.item_id, item);
+    assert_eq!(v.grant.binding, grant::GrantBinding::NodeItem { item_id: item.clone() });
     assert_eq!(v.grant.task_id, Some(task));
 
     // The grant: its tools only, and comments on its own task only.

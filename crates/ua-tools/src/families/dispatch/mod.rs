@@ -19,6 +19,7 @@
 //! cessation is not confirmed keeps its task's live slot and cannot be
 //! resumed until an operator retries or confirms the cancellation.
 
+pub mod credential;
 pub mod executor;
 mod procinfo;
 pub mod reaper;
@@ -572,6 +573,14 @@ pub(crate) fn record_outcome(tx: &mut WriteTx<'_>, o: Outcome<'_>) -> UaResult<V
     let ulid = record_transition(tx, o.org, o.run_id, o.state, o.actor, json!({ "source": o.source }))?;
     insert_receipt(tx, o.org, o.run_id, o.source, o.actor, ulid.as_deref())?;
     settle_task(tx, &run, o.state, o.evidence.as_deref())?;
+    // Whatever the outcome, the run's credential ends with it.
+    credential::revoke_for_run(
+        tx,
+        o.org,
+        o.run_id,
+        credential::outcome_reason(o.state, o.source),
+        Some(o.actor),
+    )?;
     super::provider_accounts::observe_outcome(
         tx,
         o.org,
@@ -662,6 +671,7 @@ pub(crate) fn finalize_cancellation(
     )?;
     insert_receipt(tx, org, run_id, source, actor, ulid.as_deref())?;
     settle_task(tx, &run, "cancelled", None)?;
+    credential::revoke_for_run(tx, org, run_id, "cancelled", Some(actor))?;
     Ok(json!({
         "ok": true, "run_id": run_id, "state": "cancelled", "termination": termination, "cessation": cessation,
     }))

@@ -89,6 +89,39 @@ pub fn is_loopback(ip: IpAddr) -> bool {
     }
 }
 
+/// Whether `ip` is inside the network `net`/`prefix` (a prefix longer than
+/// the address family allows is clamped). IPv4-mapped IPv6 addresses
+/// (`::ffff:a.b.c.d`) are compared as the IPv4 address they carry, on both
+/// sides, so a dual-stack listener's `::ffff:127.0.0.1` peer is inside
+/// `127.0.0.0/8`. An IPv4 address is never inside an IPv6 network or the
+/// other way round.
+pub fn in_network(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    };
+    let (net, prefix) = match net {
+        IpAddr::V6(v6) if prefix >= 96 => match v6.to_ipv4_mapped() {
+            Some(v4) => (IpAddr::V4(v4), prefix - 96),
+            None => (net, prefix),
+        },
+        other => (other, prefix),
+    };
+    match (ip, net) {
+        (IpAddr::V4(a), IpAddr::V4(n)) => {
+            let shift = 32 - u32::from(prefix.min(32));
+            let mask = u32::MAX.checked_shl(shift).unwrap_or(0);
+            u32::from(a) & mask == u32::from(n) & mask
+        }
+        (IpAddr::V6(a), IpAddr::V6(n)) => {
+            let shift = 128 - u32::from(prefix.min(128));
+            let mask = u128::MAX.checked_shl(shift).unwrap_or(0);
+            u128::from(a) & mask == u128::from(n) & mask
+        }
+        _ => false,
+    }
+}
+
 /// A private-network address: RFC 1918 (`10.0.0.0/8`, `172.16.0.0/12`,
 /// `192.168.0.0/16`), the shared address space `100.64.0.0/10` (where
 /// carrier-grade NAT and mesh VPNs number hosts), IPv6 unique local
@@ -440,6 +473,33 @@ mod tests {
         for ip in ["10.0.0.1", "::", "::127.0.0.1", "64:ff9b::7f00:1", "2002:7f00:1::"] {
             assert!(!is_loopback(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    #[test]
+    fn network_membership() {
+        let inside =
+            |ip: &str, net: &str, prefix: u8| in_network(ip.parse().unwrap(), net.parse().unwrap(), prefix);
+        assert!(inside("127.0.0.1", "127.0.0.1", 32));
+        assert!(!inside("127.0.0.2", "127.0.0.1", 32));
+        assert!(inside("10.200.3.4", "10.0.0.0", 8));
+        assert!(inside("10.200.3.4", "10.1.2.3", 8), "host bits in the network are ignored");
+        assert!(!inside("11.0.0.1", "10.0.0.0", 8));
+        assert!(inside("203.0.113.9", "0.0.0.0", 0));
+        assert!(inside("::1", "::1", 128));
+        assert!(!inside("::2", "::1", 128));
+        assert!(inside("fd7a:115c:a1e0::5", "fd7a:115c:a1e0::", 48));
+        assert!(!inside("fd7a:115c:a1e1::5", "fd7a:115c:a1e0::", 48));
+        assert!(inside("2001:db8::1", "::", 0));
+        // Mapped forms compare as IPv4, on either side.
+        assert!(inside("::ffff:127.0.0.1", "127.0.0.0", 8));
+        assert!(inside("127.0.0.1", "::ffff:127.0.0.1", 128));
+        assert!(inside("127.0.0.9", "::ffff:127.0.0.0", 104));
+        // Families never match each other otherwise.
+        assert!(!inside("127.0.0.1", "::1", 128));
+        assert!(!inside("::1", "0.0.0.0", 0));
+        assert!(!inside("::7f00:1", "127.0.0.0", 8), "the compatible form is not mapped");
+        // An out-of-range prefix is clamped.
+        assert!(inside("10.0.0.1", "10.0.0.1", 200));
     }
 
     // --- the two classifiers this one replaced -----------------------------------
