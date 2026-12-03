@@ -324,8 +324,8 @@ const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(300)
 
 fn probe(addr: SocketAddr) -> Probe {
     use std::io::ErrorKind;
-    match std::net::TcpStream::connect_timeout(&addr, PROBE_TIMEOUT) {
-        Ok(_) => Probe::Answers,
+    match ua_server::listen::probe_loopback(addr, PROBE_TIMEOUT) {
+        Ok(()) => Probe::Answers,
         Err(e) => match e.kind() {
             ErrorKind::ConnectionRefused => Probe::Refused,
             ErrorKind::AddrNotAvailable | ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => {

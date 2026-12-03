@@ -30,7 +30,7 @@ use anyhow::bail;
 /// whichever of `127.0.0.1` and `::1` it is not. Empty for any other `bind`.
 pub fn loopback_companions(bind: SocketAddr) -> Vec<SocketAddr> {
     let ip = bind.ip().to_canonical();
-    if !ip.is_loopback() {
+    if !ua_ingress::addr::is_loopback(ip) {
         return Vec::new();
     }
     [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)]
@@ -38,6 +38,13 @@ pub fn loopback_companions(bind: SocketAddr) -> Vec<SocketAddr> {
         .filter(|c| *c != ip)
         .map(|c| SocketAddr::new(c, bind.port()))
         .collect()
+}
+
+/// Whether something listens on the loopback address `addr`: a connect that
+/// sends nothing ([`ua_ingress::probe::loopback_listener`]; any other address
+/// is refused with `InvalidInput`).
+pub fn probe_loopback(addr: SocketAddr, timeout: std::time::Duration) -> io::Result<()> {
+    ua_ingress::probe::loopback_listener(addr, timeout)
 }
 
 /// Why binding (or reaching) an address failed, as far as holding the port
