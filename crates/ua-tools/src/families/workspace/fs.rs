@@ -1,4 +1,9 @@
 //! `fs_read`, `fs_write`, `fs_list`, `fs_search`.
+//!
+//! Paths pass the policy gate in `ua_core::safety` first; every open, stat
+//! and directory read then goes through [`super::beneath`], which opens
+//! beneath the canonical root and refuses a symlink that appeared after the
+//! check.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -9,11 +14,12 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::safety::{
-    DEPENDENCY_DIRS, HOOK_DIRS, canonicalize_lenient, guard_secret_filename, readable_entry,
+    DEPENDENCY_DIRS, HOOK_DIRS, canonicalize_lenient, containing_root, guard_secret_filename, readable_entry,
     resolve_for_read, resolve_in_root,
 };
 use ua_core::{UaError, UaResult};
 
+use super::beneath::{self, Kind};
 use super::{Sandbox, git_env, record, run_program, sandbox, sha256_hex};
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
@@ -101,18 +107,61 @@ fn default_search_max() -> usize {
     100
 }
 
-fn fs_read(sb: &Sandbox, a: ReadArgs) -> UaResult<Value> {
-    let p = resolve_for_read(&a.path, &sb.root, &sb.read_roots)?;
-    let meta = std::fs::metadata(&p).map_err(|_| UaError::not_found(format!("no such file: {}", a.path)))?;
+/// Resolve a read path through the policy gate and name the root that holds
+/// it, for [`beneath`] to open under.
+fn resolve_read(sb: &Sandbox, path: &str) -> UaResult<(PathBuf, PathBuf)> {
+    let p = resolve_for_read(path, &sb.root, &sb.read_roots)?;
+    let root = containing_root(&p, &sb.all_read_roots())
+        .ok_or_else(|| UaError::denied("outside_sandbox", format!("{path:?} is outside the sandbox")))?;
+    Ok((p, root))
+}
+
+/// What reading one regular file can refuse, so each tool words it its own way.
+pub(crate) enum ReadRefusal {
+    Directory,
+    NotRegular,
+    /// The size seen, which is over the limit.
+    TooLarge(u64),
+    Io(std::io::Error),
+}
+
+/// Read the regular file `target` beneath `root`, at most `max` bytes. The
+/// type and size are taken from the opened descriptor, not the path.
+pub(crate) fn read_regular(root: &Path, target: &Path, max: u64) -> Result<Vec<u8>, ReadRefusal> {
+    let file = beneath::open_file(root, target).map_err(ReadRefusal::Io)?;
+    read_opened(file, max)
+}
+
+fn read_opened(file: std::fs::File, max: u64) -> Result<Vec<u8>, ReadRefusal> {
+    use std::io::Read;
+    let meta = file.metadata().map_err(ReadRefusal::Io)?;
     if meta.is_dir() {
-        return Err(UaError::invalid(format!("{} is a directory; use fs_list", a.path)));
+        return Err(ReadRefusal::Directory);
     }
-    if meta.len() > READ_MAX_BYTES {
-        return Err(UaError::invalid(format!(
+    if !meta.is_file() {
+        return Err(ReadRefusal::NotRegular);
+    }
+    if meta.len() > max {
+        return Err(ReadRefusal::TooLarge(meta.len()));
+    }
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes).map_err(ReadRefusal::Io)?;
+    if bytes.len() as u64 > max {
+        return Err(ReadRefusal::TooLarge(bytes.len() as u64));
+    }
+    Ok(bytes)
+}
+
+fn fs_read(sb: &Sandbox, a: ReadArgs) -> UaResult<Value> {
+    let (p, root) = resolve_read(sb, &a.path)?;
+    let bytes = read_regular(&root, &p, READ_MAX_BYTES).map_err(|e| match e {
+        ReadRefusal::Directory => UaError::invalid(format!("{} is a directory; use fs_list", a.path)),
+        ReadRefusal::NotRegular => UaError::invalid(format!("{} is not a regular file", a.path)),
+        ReadRefusal::TooLarge(_) => UaError::invalid(format!(
             "file is larger than {READ_MAX_BYTES} bytes; use fs_search to inspect parts of it"
-        )));
-    }
-    let bytes = std::fs::read(&p).map_err(|e| UaError::invalid(format!("cannot read {}: {e}", a.path)))?;
+        )),
+        ReadRefusal::Io(e) => beneath::to_ua(e, &a.path),
+    })?;
     let text = String::from_utf8_lossy(&bytes);
     let lines: Vec<&str> = text.lines().collect();
     let limit = a.limit.clamp(1, 5000);
@@ -189,40 +238,61 @@ pub(crate) async fn guard_configured_hooks_dir(dir: &Path, root: &Path, shown: &
     }
 }
 
-fn write_file(p: &Path, a: &WriteArgs) -> UaResult<()> {
+/// Write `a.content` to `p` beneath `root`. The parent directory is opened
+/// (and created) beneath the root and the leaf is opened relative to it
+/// without following a symlink, so a link swapped in after the policy check
+/// cannot carry the write outside the root. Replacement is in place
+/// (truncate, then write), as before: the file keeps its inode and mode.
+fn write_file(root: &Path, p: &Path, a: &WriteArgs) -> UaResult<()> {
     let _guard = WRITE_LOCK.lock().map_err(|_| UaError::internal("write lock poisoned"))?;
+    let shown = a.path.as_str();
+    let parent = match beneath::Parent::open(root, p, false) {
+        Ok(parent) => Some(parent),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(beneath::to_ua(e, shown)),
+    };
     if let Some(expected) = &a.expected_content_hash {
-        let observed = match std::fs::symlink_metadata(p) {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(UaError::invalid("conditional writes refuse symlink destinations"));
-            }
-            Ok(m) if !m.is_file() || m.len() as usize > WRITE_MAX_BYTES => {
-                return Err(UaError::invalid("existing file cannot be compared within the write limit"));
-            }
-            Ok(_) => {
-                sha256_hex(&std::fs::read(p).map_err(|e| UaError::invalid(format!("cannot read: {e}")))?)
-            }
-            Err(_) => String::new(),
+        let existing = match &parent {
+            Some(parent) => parent.open_existing().map_err(|e| {
+                if beneath::is_symlink_refusal(&e) {
+                    UaError::invalid("conditional writes refuse symlink destinations")
+                } else {
+                    beneath::to_ua(e, shown)
+                }
+            })?,
+            None => None,
+        };
+        let observed = match existing {
+            None => String::new(),
+            Some(file) => match read_opened(file, WRITE_MAX_BYTES as u64) {
+                Ok(bytes) => sha256_hex(&bytes),
+                Err(ReadRefusal::Io(e)) => return Err(UaError::invalid(format!("cannot read: {e}"))),
+                Err(_) => {
+                    return Err(UaError::invalid("existing file cannot be compared within the write limit"));
+                }
+            },
         };
         if &observed != expected {
             return Err(UaError::conflict("existing file changed; expected_content_hash does not match"));
         }
     }
-    if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| UaError::invalid(format!("cannot create {}: {e}", parent.display())))?;
-    }
-    let res = if a.append {
-        use std::io::Write;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-            .and_then(|mut f| f.write_all(a.content.as_bytes()))
-    } else {
-        std::fs::write(p, a.content.as_bytes())
+    let parent = match parent {
+        Some(parent) => parent,
+        None => beneath::Parent::open(root, p, true).map_err(|e| {
+            if beneath::is_symlink_refusal(&e) {
+                beneath::to_ua(e, shown)
+            } else {
+                UaError::invalid(format!("cannot create the parent directories of {shown}: {e}"))
+            }
+        })?,
     };
-    res.map_err(|e| UaError::invalid(format!("cannot write {}: {e}", a.path)))
+    parent.write(a.content.as_bytes(), a.append).map_err(|e| {
+        if beneath::is_symlink_refusal(&e) {
+            beneath::to_ua(e, shown)
+        } else {
+            UaError::invalid(format!("cannot write {shown}: {e}"))
+        }
+    })
 }
 
 async fn fs_write(ctx: ToolCtx, a: WriteArgs) -> UaResult<Value> {
@@ -249,9 +319,9 @@ async fn fs_write(ctx: ToolCtx, a: WriteArgs) -> UaResult<Value> {
     guard_configured_hooks(&p, &sb.root, &a.path).await?;
     let sha = sha256_hex(a.content.as_bytes());
     let append = a.append;
-    let target = p.clone();
+    let (root, target) = (sb.root.clone(), p.clone());
     let path = a.path.clone();
-    blocking(move || write_file(&target, &a)).await?;
+    blocking(move || write_file(&root, &target, &a)).await?;
     record(
         &ctx,
         "agent.fs.written",
@@ -259,6 +329,15 @@ async fn fs_write(ctx: ToolCtx, a: WriteArgs) -> UaResult<Value> {
     )
     .await?;
     Ok(json!({ "path": path, "bytes_written": bytes }))
+}
+
+/// Refuse a listing or search root that is not a directory beneath `root`.
+fn require_dir(root: &Path, dir: &Path, shown: &str) -> UaResult<()> {
+    match beneath::stat(root, dir) {
+        Ok(e) if e.kind == Kind::Dir => Ok(()),
+        Err(e) if beneath::is_symlink_refusal(&e) => Err(beneath::to_ua(e, shown)),
+        _ => Err(UaError::invalid(format!("not a directory: {shown}"))),
+    }
 }
 
 fn glob_matcher(glob: &str) -> UaResult<GlobMatcher> {
@@ -286,10 +365,8 @@ fn walk_allowed(entry: &ignore::DirEntry) -> bool {
 
 fn fs_list(sb: &Sandbox, a: ListArgs) -> UaResult<Value> {
     let matcher = a.glob.as_deref().map(glob_matcher).transpose()?;
-    let dir = resolve_for_read(&a.path, &sb.root, &sb.read_roots)?;
-    if !dir.is_dir() {
-        return Err(UaError::invalid(format!("not a directory: {}", a.path)));
-    }
+    let (dir, dir_root) = resolve_read(sb, &a.path)?;
+    require_dir(&dir_root, &dir, &a.path)?;
     let cap = a.max_entries.clamp(1, 2000);
     let recursive = a.glob.as_deref().is_some_and(|g| g.contains('/') || g.contains("**"));
 
@@ -311,12 +388,16 @@ fn fs_list(sb: &Sandbox, a: ListArgs) -> UaResult<Value> {
             }
         }
     } else {
-        let rd =
-            std::fs::read_dir(&dir).map_err(|e| UaError::invalid(format!("cannot list {}: {e}", a.path)))?;
-        for entry in rd.flatten() {
-            let name = entry.file_name();
+        let names = beneath::read_dir(&dir_root, &dir).map_err(|e| {
+            if beneath::is_symlink_refusal(&e) {
+                beneath::to_ua(e, &a.path)
+            } else {
+                UaError::invalid(format!("cannot list {}: {e}", a.path))
+            }
+        })?;
+        for name in names {
             if matcher.as_ref().is_none_or(|m| m.is_match(Path::new(&name))) {
-                items.push(entry.path());
+                items.push(dir.join(name));
             }
         }
     }
@@ -325,12 +406,16 @@ fn fs_list(sb: &Sandbox, a: ListArgs) -> UaResult<Value> {
     let roots = sb.all_read_roots();
     let mut entries = Vec::new();
     for item in items {
-        let Some((real, _)) = readable_entry(&item, &roots) else { continue };
-        let Ok(meta) = std::fs::metadata(&real) else { continue };
+        let Some((real, root)) = readable_entry(&item, &roots) else { continue };
+        // The real path holds no symlink; one found now was swapped in since.
+        let Ok(meta) = beneath::stat(&root, &real) else { continue };
+        if meta.kind == Kind::Symlink {
+            continue;
+        }
         entries.push(json!({
             "name": item.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            "type": if meta.is_dir() { "dir" } else { "file" },
-            "size": if meta.is_file() { json!(meta.len()) } else { Value::Null },
+            "type": if meta.kind == Kind::Dir { "dir" } else { "file" },
+            "size": if meta.kind == Kind::File { json!(meta.len) } else { Value::Null },
         }));
         if entries.len() > cap {
             break;
@@ -348,10 +433,8 @@ fn fs_search(sb: &Sandbox, a: SearchArgs) -> UaResult<Value> {
         .map_err(|e| UaError::invalid(format!("invalid regex: {e}")))?;
     let matcher = a.glob.as_deref().map(glob_matcher).transpose()?;
     let by_path = a.glob.as_deref().is_some_and(|g| g.contains('/'));
-    let dir = resolve_for_read(&a.path, &sb.root, &sb.read_roots)?;
-    if !dir.is_dir() {
-        return Err(UaError::invalid(format!("not a directory: {}", a.path)));
-    }
+    let (dir, dir_root) = resolve_read(sb, &a.path)?;
+    require_dir(&dir_root, &dir, &a.path)?;
     let cap = a.max_results.clamp(1, 1000);
     let roots = sb.all_read_roots();
 
@@ -383,13 +466,9 @@ fn fs_search(sb: &Sandbox, a: SearchArgs) -> UaResult<Value> {
             truncated = true;
             break;
         }
-        // Read the guarded real path, never re-follow the link.
+        // Read the guarded real path beneath its root, never re-follow a link.
         let Some((real, root)) = readable_entry(entry.path(), &roots) else { continue };
-        let Ok(meta) = std::fs::metadata(&real) else { continue };
-        if !meta.is_file() || meta.len() > SEARCH_FILE_MAX_BYTES {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&real) else { continue };
+        let Ok(bytes) = read_regular(&root, &real, SEARCH_FILE_MAX_BYTES) else { continue };
         if bytes[..bytes.len().min(8192)].contains(&0) {
             continue;
         }
@@ -427,7 +506,9 @@ pub fn register(r: &mut Registry) {
         tool(
             "fs_write",
             "Write or append a text file inside the workspace root (max 2 MB), creating parent \
-             directories. Hook directories and credential stores are refused. Returns {path, bytes_written}.",
+             directories. Hook directories and credential stores are refused, as are a symlink found \
+             at open time, a non-regular file and a file with another hard link. \
+             Returns {path, bytes_written}.",
             fs_write,
         )
         .family("workspace"),

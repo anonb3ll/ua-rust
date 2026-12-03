@@ -3,7 +3,10 @@
 //!
 //! Every path goes through `ua_core::safety`. Reads resolve inside the
 //! workspace root or, for absolute paths, one of `cfg.read_roots`; writes,
-//! commands and git stay inside the workspace root. `cfg.agent_workspaces`
+//! commands and git stay inside the workspace root. The `fs_*` tools (and
+//! `read_image`) then open through `beneath`, relative to a descriptor of the
+//! canonical root and without following symlinks, so a directory swapped for
+//! a link between the check and the open cannot carry the access outside. `cfg.agent_workspaces`
 //! can give an agent its own root, or `deny` to refuse it every tool here.
 //!
 //! Programs run with `tokio::process`, never a shell, in their own process
@@ -12,11 +15,12 @@
 //! keep the output pipes open. This needs only `libc` (already in the
 //! dependency graph through tokio) and keeps output capping in our code.
 
+pub(crate) mod beneath;
 mod fs;
 mod git;
 mod shell;
 
-pub(crate) use fs::{guard_configured_hooks, guard_configured_hooks_dir};
+pub(crate) use fs::{ReadRefusal, guard_configured_hooks, guard_configured_hooks_dir, read_regular};
 pub(crate) use shell::ScratchHome;
 pub use shell::{
     RUN_CACHE_MAX_AGE, ancestor_cargo_configs, cargo_config_warning, prune_run_caches, sweep_run_homes,
@@ -211,6 +215,11 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 /// environment is not inherited), no stdin, a timeout and a per-stream
 /// output cap. Output past the cap is read and discarded so the program never
 /// blocks on a full pipe. `Err` only when the program could not be started.
+///
+/// The process group is killed on timeout, and when something left in it
+/// still holds the output pipes after the program exits. A detached child
+/// that closed its pipes survives a normal exit; [`run_program_contained`]
+/// kills the group after every exit.
 pub(crate) async fn run_program(
     program: &str,
     args: &[String],
@@ -218,6 +227,53 @@ pub(crate) async fn run_program(
     env: &[(String, String)],
     timeout: Duration,
     cap: usize,
+) -> std::io::Result<RunOutput> {
+    run(program, args, cwd, env, timeout, cap, false).await
+}
+
+/// [`run_program`], and the program's process group is also killed when the
+/// program exits on its own, so nothing it started (even a detached child
+/// with its pipes closed) outlives the call. The leader is not reaped until
+/// after the kill, so its pid still names the group and cannot have been
+/// reused. For programs whose children have no business outliving them.
+pub(crate) async fn run_program_contained(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+    cap: usize,
+) -> std::io::Result<RunOutput> {
+    run(program, args, cwd, env, timeout, cap, true).await
+}
+
+/// Block until the child `pid` has exited, without reaping it
+/// (`waitid(WEXITED | WNOWAIT)`), so its pid keeps naming its group.
+#[cfg(unix)]
+async fn exited_unreaped(pid: u32) {
+    use rustix::process::{Pid, WaitId, WaitIdOptions};
+    let Some(pid) = libc::pid_t::try_from(pid).ok().and_then(Pid::from_raw) else { return };
+    let _ = tokio::task::spawn_blocking(move || {
+        loop {
+            match rustix::process::waitid(WaitId::Pid(pid), WaitIdOptions::EXITED | WaitIdOptions::NOWAIT) {
+                Err(rustix::io::Errno::INTR) => continue,
+                // Exited (left unreaped), or no longer our child: done either way.
+                _ => return,
+            }
+        }
+    })
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    timeout: Duration,
+    cap: usize,
+    contained: bool,
 ) -> std::io::Result<RunOutput> {
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
@@ -243,6 +299,21 @@ pub(crate) async fn run_program(
         readers.push(tokio::spawn(drain(e, cap, err_sink.clone())));
     }
 
+    // Contained: wait for the exit without reaping, kill the group while the
+    // leader's pid still names it, then reap below.
+    #[cfg(unix)]
+    let timeout = match (contained, pid) {
+        (true, Some(p)) => {
+            let started = tokio::time::Instant::now();
+            if tokio::time::timeout(timeout, exited_unreaped(p)).await.is_ok() {
+                kill_group(pid);
+            }
+            timeout.saturating_sub(started.elapsed())
+        }
+        _ => timeout,
+    };
+    #[cfg(not(unix))]
+    let _ = contained;
     let (code, timed_out) = match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => (exit_code(status), false),
         Ok(Err(e)) => {
@@ -257,19 +328,22 @@ pub(crate) async fn run_program(
         }
     };
 
-    // A grandchild may still hold the pipes open. Give the readers a moment,
-    // then kill what is left of the group and stop reading.
+    // A grandchild may still hold the pipes open. Give the readers one shared
+    // moment (not one per stream), then kill what is left of the group and
+    // give them one more before they stop reading.
+    let grace = || tokio::time::Instant::now() + Duration::from_secs(2);
+    let deadline = grace();
     let mut pending = Vec::new();
-    for h in readers {
-        let mut h = h;
-        if tokio::time::timeout(Duration::from_secs(2), &mut h).await.is_err() {
+    for mut h in readers {
+        if tokio::time::timeout_at(deadline, &mut h).await.is_err() {
             pending.push(h);
         }
     }
     if !pending.is_empty() {
         kill_group(pid);
+        let deadline = grace();
         for mut h in pending {
-            if tokio::time::timeout(Duration::from_secs(2), &mut h).await.is_err() {
+            if tokio::time::timeout_at(deadline, &mut h).await.is_err() {
                 h.abort();
             }
         }
@@ -306,4 +380,55 @@ pub(crate) fn git_env() -> Vec<(String, String)> {
         env.push((k.into(), v.into()));
     }
     env
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A shell that starts a detached child (pipes closed) and exits: the
+    /// child's process group, which is the shell's, is still alive.
+    async fn detached(contained: bool) -> rustix::process::Pid {
+        let args: Vec<String> =
+            ["-c", "sleep 30 >/dev/null 2>&1 </dev/null & echo $!"].iter().map(|s| s.to_string()).collect();
+        let dir = std::env::temp_dir();
+        let timeout = Duration::from_secs(20);
+        let out = if contained {
+            run_program_contained("sh", &args, &dir, &base_env(), timeout, 4096).await
+        } else {
+            run_program("sh", &args, &dir, &base_env(), timeout, 4096).await
+        }
+        .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(!out.timed_out);
+        let child: i32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        rustix::process::Pid::from_raw(child).unwrap()
+    }
+
+    /// Whether `pid` is gone within a few seconds (an orphan is reaped by
+    /// init after the kill, so allow it a moment).
+    async fn gone(pid: rustix::process::Pid) -> bool {
+        for _ in 0..50 {
+            if rustix::process::test_kill_process(pid).is_err() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn contained_runs_kill_a_detached_child_after_a_normal_exit() {
+        let pid = detached(true).await;
+        assert!(gone(pid).await, "the detached child outlived a contained run");
+    }
+
+    #[tokio::test]
+    async fn plain_runs_leave_a_detached_child_that_closed_its_pipes() {
+        let pid = detached(false).await;
+        let alive = rustix::process::test_kill_process(pid).is_ok();
+        // Clean up whatever the plain run left behind.
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        assert!(alive, "run_program's documented behaviour changed; update its doc comment");
+    }
 }
