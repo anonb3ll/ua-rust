@@ -1,18 +1,45 @@
 //! Integration tests for `ua init`, `ua doctor`, `ua backup`, and `ua restore`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::Value;
 
+/// `PATH` with a stand-in `tailscale` first, one that reports the daemon as
+/// not running: `ua doctor`'s `tailscale_exposure` check then never reads the
+/// host's Tailscale state, which would make `--strict` depend on the machine
+/// (it warns when the test user is the Tailscale operator). The stand-in
+/// lives next to the test's home, in its temporary directory.
+fn test_path(home: &Path) -> std::ffi::OsString {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = home.parent().expect("test homes live in a temporary directory").join("stub-bin");
+        let stub = bin.join("tailscale");
+        if !stub.exists() {
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(
+                &stub,
+                "#!/bin/sh\necho \"failed to connect to local tailscaled; it doesn't appear to be running\" >&2\nexit 1\n",
+            )
+            .unwrap();
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let dirs: Vec<PathBuf> = std::iter::once(bin).chain(std::env::split_paths(&inherited)).collect();
+        std::env::join_paths(dirs).unwrap()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home;
+        inherited
+    }
+}
+
 fn ua_cmd(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ua"));
-    cmd.env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", home)
-        .env("UA_HOME", home)
-        .env("NO_COLOR", "1");
+    cmd.env_clear().env("PATH", test_path(home)).env("HOME", home).env("UA_HOME", home).env("NO_COLOR", "1");
     cmd
 }
 

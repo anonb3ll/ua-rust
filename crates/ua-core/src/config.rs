@@ -933,9 +933,15 @@ pub fn default_workspace(home: &Path) -> PathBuf {
         let mut out = PathBuf::new();
         for c in p.components() {
             match c {
-                std::path::Component::ParentDir => {
-                    out.pop();
-                }
+                // `..` cancels a name; above a root it stays at the root;
+                // a leading `..` of a relative path is kept.
+                std::path::Component::ParentDir => match out.components().next_back() {
+                    Some(std::path::Component::Normal(_)) => {
+                        out.pop();
+                    }
+                    Some(std::path::Component::RootDir | std::path::Component::Prefix(_)) => {}
+                    _ => out.push(".."),
+                },
                 std::path::Component::CurDir => {}
                 other => out.push(other.as_os_str()),
             }
@@ -1450,6 +1456,9 @@ mod tests {
         assert_eq!(w("/var/lib/ua-rust/"), PathBuf::from("/var/lib/ua-rust-workspace"));
         assert_eq!(w("/var/lib/./ua-rust/x/.."), PathBuf::from("/var/lib/ua-rust-workspace"));
         assert_eq!(w("data"), PathBuf::from("data-workspace"));
+        assert_eq!(w("../data"), PathBuf::from("../data-workspace"));
+        assert_eq!(w("../../x/../data/"), PathBuf::from("../../data-workspace"));
+        assert_eq!(w("/../srv/hub"), PathBuf::from("/srv/hub-workspace"));
         // No final name: made absolute first, so it is still a sibling.
         let cwd = std::env::current_dir().unwrap();
         if let (Some(parent), Some(name)) = (cwd.parent(), cwd.file_name()) {

@@ -27,6 +27,12 @@ reproduce. You will get an acknowledgement within a week.
     warning. Children are dumpable again after `execve`, which is expected:
     the switch protects the hub's own memory. macOS and other platforms are
     not covered.
+  - Dispatched harness CLIs may build their own namespace sandbox
+    (bubblewrap, user namespaces) for each tool call; the systemd
+    template leaves `RestrictNamespaces` off so they can.
+  - The systemd template keeps the secrets file `/etc/ua-rust/env`
+    root-only: systemd reads it before dropping privileges, so the hub
+    user and its children cannot read it from disk.
   - The workspace defaults to a sibling of `UA_HOME`
     (`<home>-workspace`, e.g. `~/.ua-rust-workspace`), never inside it, so
     the confined tools are not one `..` away from the database, config and

@@ -96,7 +96,7 @@ pub(crate) fn check_workspace_location(cfg: &Config) -> CheckResult {
     let mut roots = vec![("workspace".to_string(), resolve(&cfg.workspace_root()))];
     for (label, root) in &cfg.agent_workspaces {
         let root = root.trim();
-        if root.is_empty() || root == "deny" {
+        if root.is_empty() || root.eq_ignore_ascii_case("deny") {
             continue;
         }
         roots.push((format!("agent_workspaces.{label}"), resolve(&expand_tilde(Path::new(root)))));
@@ -334,14 +334,19 @@ fn run_bounded(bin: &Path, args: &[&str], timeout: Duration) -> std::io::Result<
         }
     }
     let mut child = cmd.spawn()?;
+    // Each pipe is read on its own thread and handed back over a channel,
+    // so a grandchild that keeps a pipe open cannot hold doctor past the
+    // deadline: what was read by then is used.
     let drain = |pipe: Option<Box<dyn Read + Send>>, cap: u64| {
+        let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             if let Some(p) = pipe {
                 let _ = p.take(cap).read_to_end(&mut buf);
             }
-            buf
-        })
+            let _ = tx.send(buf);
+        });
+        rx
     };
     let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), 1 << 20);
     let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>), 64 << 10);
@@ -357,8 +362,12 @@ fn run_bounded(bin: &Path, args: &[&str], timeout: Duration) -> std::io::Result<
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let stdout = String::from_utf8_lossy(&out.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&err.join().unwrap_or_default()).into_owned();
+    let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
+        let wait = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(200));
+        String::from_utf8_lossy(&rx.recv_timeout(wait).unwrap_or_default()).into_owned()
+    };
+    let stdout = collect(out);
+    let stderr = collect(err);
     match status {
         Some(s) => Ok((s.success(), stdout, stderr)),
         None => Err(std::io::Error::new(
@@ -515,6 +524,9 @@ mod tests {
         let home = dir.path().join("hub");
         std::fs::create_dir_all(&home).unwrap();
         let mut cfg = Config::for_home(&home);
+        assert_eq!(check_workspace_location(&cfg).status, Status::Pass);
+        // A denied agent has no workspace, whatever the case of `deny`.
+        cfg.agent_workspaces.insert("builder-1".into(), " DENY ".into());
         assert_eq!(check_workspace_location(&cfg).status, Status::Pass);
         // An empty old default is ignored; a non-empty one warns.
         std::fs::create_dir_all(home.join("workspace")).unwrap();

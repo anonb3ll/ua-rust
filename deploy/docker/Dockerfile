@@ -7,6 +7,12 @@
 # work. Run the hub here for its API, MCP endpoint, UI, tasks, memory and
 # approvals, and run executors (harnesses, builds) on other hosts, as nodes.
 #
+# The image sets UA_BIND=0.0.0.0:8765 so the port is reachable from outside
+# the container. A plain `docker run -p 8765:8765` therefore publishes the hub
+# on every host interface. Publish it on loopback only,
+# `-p 127.0.0.1:8765:8765` (compose.yaml does), and put a TLS reverse proxy
+# in front for remote access.
+#
 # UA_HOME is /var/lib/ua-rust; the workspace defaults to its sibling
 # /var/lib/ua-rust-workspace, outside UA_HOME, and is a volume of its own.
 

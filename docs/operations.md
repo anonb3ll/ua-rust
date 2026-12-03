@@ -396,15 +396,22 @@ Templates are provided in `deploy/`:
   only:** the image has no git, no harnesses and no language toolchains, so
   dispatch, `run_cmd` of development tools, git worktrees and stdio MCP
   servers are not expected to work in the container. Run executors on other
-  hosts, as nodes.
+  hosts, as nodes. The image binds `0.0.0.0:8765` inside the container, so
+  publish the port on loopback only (`docker run -p 127.0.0.1:8765:8765`,
+  as `compose.yaml` does); a plain `-p 8765:8765` exposes the hub on every
+  host interface.
 - Linux systemd: [`deploy/systemd/ua-hub.service`](../deploy/systemd/ua-hub.service)
   (dedicated OS user `ua-hub`, `KillMode=mixed` so `#38` graceful drains run,
   `ProtectSystem=strict`, `ProtectHome=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`,
-  `RestrictNamespaces=yes`, kernel/capability hardening, `UMask=0077`,
+  kernel/capability hardening, `UMask=0077`,
   `ReadWritePaths` for `/var/lib/ua-rust` and the workspace
-  `/var/lib/ua-rust-workspace`, both created `0700` first). A harness that
-  builds its own namespace sandbox (bubblewrap) cannot start it under
-  `RestrictNamespaces=yes`.
+  `/var/lib/ua-rust-workspace`, both created `0700` first, and the secrets
+  file `/etc/ua-rust/env` in a root-only `0700` directory: systemd reads it
+  as root before dropping to `ua-hub`, so neither the hub user nor its
+  children can read it). `RestrictNamespaces` is omitted so dispatched
+  harness CLIs can build their own namespace sandboxes (bubblewrap, user
+  namespaces), the only containment their children get today; the Phase 1
+  executor will run harnesses in a separate unit and restore it.
 - macOS launchd: [`deploy/launchd/com.example.ua-hub.plist`](../deploy/launchd/com.example.ua-hub.plist)
   (dedicated `_ua-hub` user/group, `Umask` `63` / `0077`, standard `/Library/`
   paths, `KeepAlive`, `ExitTimeOut` `20`). Create the `_ua-hub` user/group (via `dscl`,
