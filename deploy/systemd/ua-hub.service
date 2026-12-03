@@ -3,8 +3,12 @@
 # Recommended setup:
 #   sudo useradd --system --user-group --home-dir /var/lib/ua-rust --shell /usr/sbin/nologin ua-hub
 #   sudo install -d -m 0700 -o ua-hub -g ua-hub /var/lib/ua-rust
+#   sudo install -d -m 0700 -o ua-hub -g ua-hub /var/lib/ua-rust-workspace
 #   sudo install -d -m 0750 -o root -g ua-hub /etc/ua-rust
 #   sudo -u ua-hub UA_HOME=/var/lib/ua-rust /usr/local/bin/ua init --with-policy --agent builder-1
+#
+# The workspace (where agents write files and run commands) defaults to the
+# sibling /var/lib/ua-rust-workspace, outside UA_HOME; both are writable below.
 
 [Unit]
 Description=ua-rust agent operations hub
@@ -28,7 +32,12 @@ KillSignal=SIGTERM
 TimeoutStopSec=20
 
 # Security hardening (see SECURITY.md: keep agents in a separate OS user).
-# RestrictNamespaces is intentionally omitted so bubblewrap harness sandboxes work.
+# RestrictNamespaces=yes: the hub has no OS sandbox of its own yet and creates
+# no namespaces. A dispatched harness that builds its own namespace sandbox
+# (bubblewrap) cannot start it under this setting; remove the line only for
+# such a harness. The Phase 1 sandbox launcher will revisit this setting.
+# MemoryDenyWriteExecute is left out on purpose: dispatched harnesses inherit
+# it, and JIT runtimes (Node, the JVM) crash under it.
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
@@ -41,10 +50,11 @@ ProtectKernelLogs=yes
 ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
+RestrictNamespaces=yes
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 SystemCallArchitectures=native
-ReadWritePaths=/var/lib/ua-rust
+ReadWritePaths=/var/lib/ua-rust /var/lib/ua-rust-workspace
 
 [Install]
 WantedBy=multi-user.target

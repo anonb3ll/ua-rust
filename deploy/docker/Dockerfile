@@ -1,3 +1,15 @@
+# Control-plane-only image for ua-rust.
+#
+# The runtime image holds the `ua` binary, CA certificates, curl (health
+# check) and tini, and nothing else: no git, no coding-agent harnesses, no
+# language toolchains. Inside this container dispatch, `run_cmd` of
+# development tools, git worktrees and stdio MCP servers are not expected to
+# work. Run the hub here for its API, MCP endpoint, UI, tasks, memory and
+# approvals, and run executors (harnesses, builds) on other hosts, as nodes.
+#
+# UA_HOME is /var/lib/ua-rust; the workspace defaults to its sibling
+# /var/lib/ua-rust-workspace, outside UA_HOME, and is a volume of its own.
+
 FROM rust:1.88-bookworm AS builder
 
 ARG UA_FEATURES=embeddings
@@ -14,7 +26,8 @@ RUN apt-get update \
     && groupadd --system --gid 10001 ua \
     && useradd --system --uid 10001 --gid ua --home-dir /var/lib/ua-rust --create-home ua \
     && chmod 0700 /var/lib/ua-rust \
-    && install -d -m 0700 -o ua -g ua /var/lib/ua-rust/models
+    && install -d -m 0700 -o ua -g ua /var/lib/ua-rust/models \
+    && install -d -m 0700 -o ua -g ua /var/lib/ua-rust-workspace
 
 COPY --from=builder /src/target/release/ua /usr/local/bin/ua
 
@@ -23,7 +36,7 @@ ENV UA_HOME=/var/lib/ua-rust \
     FASTEMBED_CACHE_DIR=/var/lib/ua-rust/models \
     HF_HOME=/var/lib/ua-rust/models
 
-VOLUME ["/var/lib/ua-rust"]
+VOLUME ["/var/lib/ua-rust", "/var/lib/ua-rust-workspace"]
 EXPOSE 8765
 
 USER ua
