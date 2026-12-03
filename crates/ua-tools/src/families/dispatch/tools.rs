@@ -403,13 +403,14 @@ const BOUND_KEYS: [&str; 19] = [
     "prompt_sha256",
     "prompt_bytes",
     "prompt_text",
-    "passes_token_of",
+    "passes_session_credential_of",
 ];
 
 /// What a harness launch is bound to, as approval payload fields: the
 /// harness, resolved workdir, argv template, the absolute program `argv[0]`
-/// resolves to, env allowlist, wall-clock limit, output cap and, when it is
-/// passed, whose token the child gets. Fixed `env` values are bound by their
+/// resolves to, env allowlist, wall-clock limit, output cap and, when the
+/// harness sets `pass_agent_token`, whose run-scoped session credential the
+/// child gets (never the agent's own bearer). Fixed `env` values are bound by their
 /// SHA-256, never shown raw.
 fn harness_binding(
     harness: Option<&(String, ua_core::config::HarnessConfig)>,
@@ -430,7 +431,7 @@ fn harness_binding(
     m.insert("timeout_s".into(), json!(harness.map(|(_, h)| h.timeout_s)));
     m.insert("output_cap_bytes".into(), json!(harness.map(|(_, h)| h.output_cap_bytes)));
     if harness.is_some_and(|(_, h)| h.pass_agent_token) {
-        m.insert("passes_token_of".into(), json!(agent));
+        m.insert("passes_session_credential_of".into(), json!(agent));
     }
     // Launch settings an approver must see, bound only when a harness sets them.
     if let Some((_, h)) = harness {
@@ -1126,6 +1127,9 @@ pub(crate) async fn cancel_run(
                 &actor2,
                 json!({ "reason": reason2, "cancelled_by": actor2, "on_behalf": actor2 != run.agent_label }),
             )?;
+            // The intent alone ends the run credential's access, before any
+            // stop is attempted.
+            super::credential::revoke_for_run(tx, &org2, &rid2, "cancelled", Some(&actor2))?;
             Ok(Ok(()))
         })
         .await?;
@@ -1292,7 +1296,7 @@ const RESUME_BOUND_KEYS: [&str; 14] = [
     "env_allowlist",
     "timeout_s",
     "output_cap_bytes",
-    "passes_token_of",
+    "passes_session_credential_of",
     "prompt_sha256",
 ];
 

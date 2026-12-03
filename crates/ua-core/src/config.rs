@@ -597,9 +597,13 @@ pub struct HarnessConfig {
     pub output_cap_bytes: u64,
     /// Working directory when the task records no worktree.
     pub workdir: Option<PathBuf>,
-    /// Pass the dispatched agent's own hub bearer (from `agent_tokens`) as
-    /// `UA_AGENT_BEARER_TOKEN`, so the child can call `dispatch_report_self`.
-    /// Off by default; no other agent's token is ever passed.
+    /// Give the child a session credential (`uas_…`) the hub mints for this
+    /// run as `UA_AGENT_BEARER_TOKEN`. It runs as the dispatched agent under
+    /// the `acp-session` tool ceiling, confined to the run's task, and stops
+    /// working when the run ends, is cancelled or resumed, or its wall-clock
+    /// limit passes. Needs `session_credentials_enabled`; without it the run
+    /// launches with no credential. The agent's own bearer is never passed.
+    /// Off by default. (The name is kept for configuration compatibility.)
     pub pass_agent_token: bool,
     /// Fixed, non-secret environment values for the child, e.g. `{
     /// PI_SKIP_VERSION_CHECK = "1" }`. Values take the argv placeholders. A
