@@ -78,6 +78,14 @@ askama = "0.16.1"
 askama_web = { version = "0.16.0", features = ["axum-0.8"] }
 memory-serve = "2.4.0"
 serde_urlencoded = "0.7"
+# Hub listeners: both loopback families of the port (IPV6_V6ONLY), and
+# adopting sockets a service manager passed (close-on-exec). Already in the
+# tree through tokio.
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(unix)'.dependencies]
+# Socket activation: descriptor checks (fcntl, SO_ACCEPTCONN), launchd FFI.
+libc = "0.2"
 
 [build-dependencies]
 memory-serve = "2.4.0"

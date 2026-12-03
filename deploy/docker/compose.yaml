@@ -9,6 +9,10 @@ services:
     ports:
       # Bind loopback on the host and front with a TLS reverse proxy if remote.
       - "127.0.0.1:8765:8765"
+      # Publish on the host's [::1] too, so no other local user can bind the address
+      # `localhost` resolves to and receive the hub's browser traffic
+      # (docs/operations.md, "Holding the hub port"). Remove on a host without IPv6.
+      - "[::1]:8765:8765"
     environment:
       UA_HOME: /var/lib/ua-rust
       UA_BIND: 0.0.0.0:8765
