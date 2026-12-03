@@ -25,6 +25,11 @@ reproduce. You will get an acknowledgement within a week.
   are checked. They also refuse state-changing requests that are
   cross-site or have non-JSON bodies, except the Slack slash-command route,
   which takes Slack's form body and no credential.
+- **Forwarded headers are ignored by default.** `X-Forwarded-For`,
+  `X-Forwarded-Host` and `X-Forwarded-Proto` count only from a TCP peer
+  listed in `trusted_proxies` (empty by default). A loopback peer is not
+  trusted for being local, since every local process connects from there
+  ([auth.md](docs/auth.md#forwarded-headers)).
 - **Slack ingress is off by default.** `/api/slack/commands` and
   `/api/slack/events` exist only with `slack_enabled` and
   `UA_SLACK_SIGNING_SECRET`. The signature is checked over the raw body
@@ -72,7 +77,8 @@ reproduce. You will get an acknowledgement within a week.
 - **Dynamic client registration is bounded.** Clients that never receive a
   grant are pruned after `oauth_dcr_unused_ttl_hours`, unused clients are
   capped (the oldest is evicted), and each address may register
-  `oauth_dcr_rate_per_hour` clients per hour.
+  `oauth_dcr_rate_per_hour` clients per hour (the peer address, or its
+  `X-Forwarded-For` only behind a trusted proxy).
 - **`run_cmd`** runs without a shell, from an allowlist. Interpreters and
   build tools park for human approval. Each call gets a fresh, empty `HOME`
   (under `$XDG_RUNTIME_DIR/ua-run/`, else `<temp>/ua-run-<uid>/`, mode

@@ -779,12 +779,42 @@ async fn registration_is_rate_limited_per_address() {
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     // Another address is unaffected.
     assert_eq!(hub.send(register_from("192.0.2.11:5000", &body)).await.status(), StatusCode::CREATED);
-    // Behind a loopback proxy the forwarded address is charged.
+    // A loopback peer is any local process: without `trusted_proxies` its
+    // `X-Forwarded-For` is ignored and the peer itself is charged, so it
+    // cannot pick a fresh address per registration.
     for i in 0..3 {
-        let mut req = register_from("127.0.0.1:40000", &body);
+        let mut req = register_from("127.0.0.2:40000", &body);
         req.headers_mut().insert("x-forwarded-for", format!("198.51.100.{i}").parse().unwrap());
         assert_eq!(hub.send(req).await.status(), StatusCode::CREATED);
     }
+    let mut req = register_from("127.0.0.2:40001", &body);
+    req.headers_mut().insert("x-forwarded-for", "198.51.100.3".parse().unwrap());
+    assert_eq!(hub.send(req).await.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn registration_charges_the_forwarded_address_only_behind_a_trusted_proxy() {
+    let mut cfg = common::config();
+    cfg.oauth_dcr_rate_per_hour = 3;
+    cfg.trusted_proxies = vec!["127.0.0.3".into()];
+    let hub = TestHub::new(cfg);
+    let body: Value = serde_json::from_str(CLIENT).unwrap();
+    // Each forwarded client has its own allowance behind the trusted proxy.
+    for i in 0..5 {
+        let mut req = register_from("127.0.0.3:40000", &body);
+        req.headers_mut()
+            .insert("x-forwarded-for", format!("203.0.113.5, 198.51.100.{}", 20 + i).parse().unwrap());
+        assert_eq!(hub.send(req).await.status(), StatusCode::CREATED, "forwarded client {i}");
+    }
+    // Another loopback peer is not the trusted proxy: its header is ignored.
+    for i in 0..3 {
+        let mut req = register_from("127.0.0.4:40000", &body);
+        req.headers_mut().insert("x-forwarded-for", format!("198.51.100.{}", 30 + i).parse().unwrap());
+        assert_eq!(hub.send(req).await.status(), StatusCode::CREATED);
+    }
+    let mut req = register_from("127.0.0.4:40000", &body);
+    req.headers_mut().insert("x-forwarded-for", "198.51.100.33".parse().unwrap());
+    assert_eq!(hub.send(req).await.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[tokio::test]

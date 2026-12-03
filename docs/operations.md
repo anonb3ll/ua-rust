@@ -59,14 +59,15 @@ Checks performed:
 3. `permissions`: verifies `$UA_HOME`, active config file, and `ua.db` are owner-only (`mode & 0o077 == 0` on Unix; `0644` warns).
 4. `auth_lockout`: ensures `enforce_auth = true` has at least one static or active database token, and fails when `enforce_auth = false` while `orgs` holds any organization other than `default` (active or suspended) or is unreadable.
 5. `origin_security`: checks loopback bind (unless `--allow-non-loopback` with auth enforced), `insecure_origin_warning`, refuses non-loopback binds with `enforce_auth = false`, and fails even on loopback when `enforce_auth = false` and a second organization exists (active or suspended) or `orgs` is unreadable.
-6. `cargo_config`: runs `cargo_config_warning` across configured workspace roots.
-7. `policy_file`: validates the fail-closed YAML policy via `policy::load`.
-8. `database`: opens the DB strictly read-only (`query_only = ON`) and checks `PRAGMA quick_check`, `PRAGMA foreign_key_check`, `journal_mode=wal`, and WAL size (`> 64 MiB` warns).
-9. `schema`: shares `check_schema_compatibility` with `system_doctor`—compares `schema_parts` checksums and all `sqlite_master` tables, views, indexes, and triggers against the running build (`drifted`, missing/altered objects, unexpected triggers on known tables, objects using the reserved `sqlite_` name prefix, unexpected tables with foreign keys into known tables, or unowned objects without an `extra` part fail; `extra` parts, which mean a newer build wrote the database and the serving and writing commands refuse it (see [Older builds and a newer database](#older-builds-and-a-newer-database)), fail and are reported first, before any object findings a newer part may explain; `missing` parts warn). **Exit-code change:** `extra` parts used to warn, so a plain `ua doctor` (without `--strict`) now exits non-zero on a database a newer build wrote. Only SQLite's own `sqlite_sequence`, `sqlite_stat1`, `sqlite_stat4`, and automatic indexes are exempt from the comparison.
-10. `ledger`: verifies the tamper-evident `event_log` hash chain cleanly (`ledger::verify`).
-11. `pre_restore_backups`: warns when leftover `*.pre-restore-*.bak*` recovery files remain in `$UA_HOME` so they can be pruned once verified.
-12. `restore_staging`: warns when leftover `.ua.db.restore.*.d` rollback directories remain (indicating a failed rollback requiring inspection).
-13. `registry`: confirms built-in tool registration count.
+6. `trusted_proxies`: warns when `trusted_proxies` admits a loopback address (then any local process can set `X-Forwarded-*` and choose its forwarded identity; see [auth.md](auth.md#forwarded-headers)).
+7. `cargo_config`: runs `cargo_config_warning` across configured workspace roots.
+8. `policy_file`: validates the fail-closed YAML policy via `policy::load`.
+9. `database`: opens the DB strictly read-only (`query_only = ON`) and checks `PRAGMA quick_check`, `PRAGMA foreign_key_check`, `journal_mode=wal`, and WAL size (`> 64 MiB` warns).
+10. `schema`: shares `check_schema_compatibility` with `system_doctor`—compares `schema_parts` checksums and all `sqlite_master` tables, views, indexes, and triggers against the running build (`drifted`, missing/altered objects, unexpected triggers on known tables, objects using the reserved `sqlite_` name prefix, unexpected tables with foreign keys into known tables, or unowned objects without an `extra` part fail; `extra` parts, which mean a newer build wrote the database and the serving and writing commands refuse it (see [Older builds and a newer database](#older-builds-and-a-newer-database)), fail and are reported first, before any object findings a newer part may explain; `missing` parts warn). **Exit-code change:** `extra` parts used to warn, so a plain `ua doctor` (without `--strict`) now exits non-zero on a database a newer build wrote. Only SQLite's own `sqlite_sequence`, `sqlite_stat1`, `sqlite_stat4`, and automatic indexes are exempt from the comparison.
+11. `ledger`: verifies the tamper-evident `event_log` hash chain cleanly (`ledger::verify`).
+12. `pre_restore_backups`: warns when leftover `*.pre-restore-*.bak*` recovery files remain in `$UA_HOME` so they can be pruned once verified.
+13. `restore_staging`: warns when leftover `.ua.db.restore.*.d` rollback directories remain (indicating a failed rollback requiring inspection).
+14. `registry`: confirms built-in tool registration count.
 
 ## 3. Online backups (`ua backup`)
 

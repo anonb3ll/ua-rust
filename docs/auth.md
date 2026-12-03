@@ -99,7 +99,7 @@ defaults are safe: OAuth is off, cookies are `Secure`.
 | `oauth_enabled` | `false` | Serve the authorization server and accept OAuth access tokens. |
 | `oauth_dcr_enabled` | `true` | Accept RFC 7591 dynamic client registration (only while OAuth is on). |
 | `oauth_dcr_unused_ttl_hours` | `24` | A registered client that never received a grant is pruned after this many hours (checked on each registration and when `ua serve` starts). |
-| `oauth_dcr_rate_per_hour` | `20` | Registrations allowed per remote address per hour. Behind a loopback reverse proxy the last `X-Forwarded-For` address counts. |
+| `oauth_dcr_rate_per_hour` | `20` | Registrations allowed per remote address per hour. The address is the TCP peer; the last `X-Forwarded-For` entry counts only when the peer is in `trusted_proxies`. |
 | `oauth_cimd_enabled` | `false` | Accept URL client ids (Client ID Metadata Documents). The hub then fetches public HTTPS URLs on behalf of unauthenticated callers. |
 | `oauth_cimd_allow` | empty | Hosts whose metadata documents may be fetched; `.example.com` admits subdomains. Empty admits any public host. |
 | `oauth_identities` | `remote-agent` | Identities a human may bind a grant to on the consent page. Human identities are always refused. |
@@ -111,6 +111,7 @@ defaults are safe: OAuth is off, cookies are `Secure`.
 | `ui_session_ttl_hours` | `12` | Browser session lifetime. |
 | `login_link_ttl_secs` | `600` | Lifetime of a `ua login-link` URL. |
 | `webauthn_rp_id` | host of `public_url` | WebAuthn relying-party id. |
+| `trusted_proxies` | empty | IP addresses or CIDR networks (`127.0.0.1`, `10.0.0.0/8`, `::1`) whose `X-Forwarded-For`, `X-Forwarded-Host` and `X-Forwarded-Proto` headers are believed. From any other peer they are ignored. An entry that is not an address or network stops the hub from loading. See "Forwarded headers". |
 
 `allowed_hosts` (default `localhost`, `127.0.0.1`, `::1`) lists the `Host`
 headers `/mcp`, `/api` and `/ui` answer, as protection against DNS
@@ -129,6 +130,38 @@ allowed_hosts = ["localhost", "127.0.0.1", "::1", "hub.lan.example.com"]
 A refused host is logged once at warn level (`refused a request for a host
 outside allowed_hosts and public_url`), so a misconfigured name shows up in
 the log instead of only as a 403 in the browser.
+
+## Forwarded headers
+
+The hub binds loopback by default, and every local process connects from
+loopback too, so a loopback peer is not a trust signal. `X-Forwarded-For`,
+`X-Forwarded-Host` and `X-Forwarded-Proto` are honoured only when the TCP
+peer is listed in `trusted_proxies`; with the default (empty) they are
+ignored everywhere:
+
+- **UI CSRF origin check.** A state-changing `/ui` request's `Origin` must
+  name the host the request was sent to (`Host`, else the HTTP/2
+  `:authority`) or the origin of `public_url`. `X-Forwarded-Host` is a
+  third accepted name only from a trusted proxy.
+- **`Secure` on the UI's CSRF cookie.** Set when the request URI is
+  `https`, when a trusted proxy sends `X-Forwarded-Proto: https`, or when
+  `public_url` is `https` and the request names its host and port.
+- **Registration rate limit.** `oauth_dcr_rate_per_hour` is charged to the
+  peer address, or to the last `X-Forwarded-For` entry (the one the nearest
+  proxy wrote) when the peer is trusted.
+
+Listing a loopback address (or a network containing one, such as
+`0.0.0.0/0`) lets any local process choose the client address, host and
+scheme it is judged by; `ua doctor` warns about it. Do that only when
+nothing untrusted runs as a local user. Without connection info (the
+router used in-process) no peer is known and nothing is trusted.
+
+```toml
+# A reverse proxy on another machine of the private network.
+trusted_proxies = ["10.0.0.5"]
+```
+
+(`UA_TRUSTED_PROXIES="10.0.0.5, ::1"` sets it from the environment.)
 
 ## Remote access
 
@@ -154,9 +187,19 @@ For remote use, keep `bind` on loopback and put TLS in front:
   ```
 
   then set `public_url` to the https:// address it serves (the machine's
-  private-network name). Its host is allowed automatically.
+  private-network name). Its host is allowed automatically. `tailscale
+  serve` passes the inbound `Host` through to the hub, so the UI's origin
+  check and `Secure` cookie work from `Host` and `public_url` alone, and
+  `trusted_proxies` stays empty. The one difference without it:
+  `tailscale serve` connects from loopback, so dynamic client
+  registrations from every tailnet client share the loopback address's
+  `oauth_dcr_rate_per_hour` allowance. Raise the rate if that is too few,
+  rather than trusting loopback.
 - Any other TLS-terminating reverse proxy (Caddy, nginx, ...) with the same
-  `public_url` setting.
+  `public_url` setting. Have it pass the inbound `Host` through (Caddy does
+  by default; nginx needs `proxy_set_header Host $host;`). A proxy on
+  another machine whose forwarded headers you want believed goes in
+  `trusted_proxies`.
 
 ## OAuth 2.1 authorization server
 
@@ -188,7 +231,9 @@ Rules the server enforces:
   `oauth_dcr_unused_ttl_hours`, at most 1000 such clients are kept (a new
   registration evicts the oldest instead of failing), only clients holding a
   grant count against the 10 000-client cap, and each remote address may
-  register `oauth_dcr_rate_per_hour` clients per hour (HTTP 429 beyond).
+  register `oauth_dcr_rate_per_hour` clients per hour (HTTP 429 beyond). The
+  remote address is the peer, or its `X-Forwarded-For` only when the peer
+  is in `trusted_proxies` (see "Forwarded headers").
 - **Resource indicators** (RFC 8707). `resource` may be omitted (the token is
   for `/mcp`), `<public_url>/mcp`, or `<public_url>` (valid on `/mcp` and
   `/api`). Anything else is `invalid_target`. The bearer check enforces the

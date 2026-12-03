@@ -10,7 +10,7 @@
 //! Secret values are held in [`SecretString`] and never appear in `Debug`.
 
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -69,6 +69,12 @@ pub struct Config {
     /// Host headers the HTTP hub answers (DNS-rebinding guard).
     #[serde(deserialize_with = "string_or_list")]
     pub allowed_hosts: Vec<String>,
+    /// Reverse proxies whose `X-Forwarded-For`, `X-Forwarded-Host` and
+    /// `X-Forwarded-Proto` headers are believed: IP addresses or CIDR
+    /// networks (`127.0.0.1`, `10.0.0.0/8`, `::1`). Forwarded headers from
+    /// any other peer are ignored. Empty (the default) ignores them all.
+    #[serde(deserialize_with = "string_or_list")]
+    pub trusted_proxies: Vec<String>,
     /// Static agent tokens: `label:token,label:token` or a path to a file of such lines.
     #[serde(skip_serializing)]
     pub agent_tokens: Option<SecretString>,
@@ -773,6 +779,7 @@ impl Default for Config {
             bind: SocketAddr::from(([127, 0, 0, 1], 8765)),
             enforce_auth: true,
             allowed_hosts: vec!["localhost".into(), "127.0.0.1".into(), "::1".into()],
+            trusted_proxies: Vec::new(),
             agent_tokens: None,
             human_identities: Vec::new(),
             lifecycle_operators: None,
@@ -943,6 +950,7 @@ impl Config {
         cfg.check_profiles()?;
         cfg.check_memory()?;
         cfg.check_slack_identities()?;
+        cfg.check_trusted_proxies()?;
         for (name, h) in &cfg.harnesses {
             h.check(name)?;
         }
@@ -1013,6 +1021,24 @@ impl Config {
         let mut hits = self.slack_identities.iter().filter(|m| m.team_id == team_id && m.user_id == user_id);
         let first = hits.next()?;
         (hits.next().is_none() && self.is_human(&first.identity)).then_some(first)
+    }
+
+    /// Refuse a `trusted_proxies` entry that is not an IP address or a CIDR
+    /// network.
+    pub fn check_trusted_proxies(&self) -> anyhow::Result<()> {
+        for (i, entry) in self.trusted_proxies.iter().enumerate() {
+            if let Err(why) = parse_ip_net(entry) {
+                anyhow::bail!("trusted_proxies[{i}] = {entry:?}: {why}");
+            }
+        }
+        Ok(())
+    }
+
+    /// The `trusted_proxies` networks as `(address, prefix length)`. An entry
+    /// that does not parse is left out (it trusts nothing); `Config::load`
+    /// refuses one.
+    pub fn trusted_proxy_nets(&self) -> Vec<(IpAddr, u8)> {
+        self.trusted_proxies.iter().filter_map(|e| parse_ip_net(e).ok()).collect()
     }
 
     /// Validate `[memory]` settings.
@@ -1311,6 +1337,27 @@ impl Config {
     }
 }
 
+/// Parse an IP address or a CIDR network (`10.0.0.0/8`, `::1/128`) into
+/// `(address, prefix length)`. A bare address is a network of one. Host
+/// bits set below the prefix are allowed (`10.1.2.3/8` names `10.0.0.0/8`).
+pub fn parse_ip_net(raw: &str) -> Result<(IpAddr, u8), String> {
+    let raw = raw.trim();
+    let (addr, prefix) = match raw.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (raw, None),
+    };
+    let ip: IpAddr = addr.parse().map_err(|_| "not an IP address or CIDR network".to_string())?;
+    let max = if ip.is_ipv4() { 32 } else { 128 };
+    let prefix = match prefix {
+        None => max,
+        Some(p) => match p.parse::<u8>() {
+            Ok(n) if n <= max && !p.starts_with('+') => n,
+            _ => return Err(format!("prefix length must be a number from 0 to {max}")),
+        },
+    };
+    Ok((ip, prefix))
+}
+
 /// A secret handed in directly, else read from the environment variable `name`.
 fn secret_from(direct: &Option<SecretString>, name: Option<&str>) -> Option<SecretString> {
     if let Some(s) = direct.as_ref().filter(|s| !s.expose_secret().trim().is_empty()) {
@@ -1561,6 +1608,46 @@ provider_fallback = true
         assert!(h.provider_fallback);
         assert!(h.stdin.is_none());
         assert!(!h.path_prepend[0].to_string_lossy().starts_with('~'), "tilde expanded");
+    }
+
+    #[test]
+    fn trusted_proxies_parse_addresses_and_networks_and_refuse_anything_else() {
+        assert!(Config::default().trusted_proxies.is_empty(), "no proxy is trusted by default");
+        let ok = |s: &str| parse_ip_net(s).unwrap();
+        assert_eq!(ok("127.0.0.1"), ("127.0.0.1".parse().unwrap(), 32));
+        assert_eq!(ok(" ::1 "), ("::1".parse().unwrap(), 128));
+        assert_eq!(ok("10.0.0.0/8"), ("10.0.0.0".parse().unwrap(), 8));
+        assert_eq!(ok("fd7a:115c:a1e0::/48"), ("fd7a:115c:a1e0::".parse().unwrap(), 48));
+        assert_eq!(ok("0.0.0.0/0").1, 0);
+        for bad in [
+            "",
+            "localhost",
+            "10.0.0.0/33",
+            "::1/129",
+            "10.0.0.0/",
+            "10.0.0.0/+8",
+            "10.0.0.0/8/8",
+            "10.0.0/8",
+        ] {
+            assert!(parse_ip_net(bad).is_err(), "{bad:?} parsed");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let load = |name: &str, body: &str| {
+            let file = dir.path().join(name);
+            std::fs::write(&file, body).unwrap();
+            Config::load_inner(Some(&file), false)
+        };
+        let cfg = load("list.toml", "trusted_proxies = [\"127.0.0.1\", \"10.0.0.0/8\"]\n").unwrap();
+        assert_eq!(cfg.trusted_proxy_nets().len(), 2);
+        // The comma separated string form, as a `UA_TRUSTED_PROXIES` variable gives it.
+        let cfg = load("string.toml", "trusted_proxies = \"::1, 192.0.2.0/24\"\n").unwrap();
+        assert_eq!(cfg.trusted_proxies, vec!["::1".to_string(), "192.0.2.0/24".into()]);
+        let e =
+            load("bad.toml", "trusted_proxies = [\"::1\", \"proxy.example.com\"]\n").unwrap_err().to_string();
+        assert!(e.contains("trusted_proxies[1]") && e.contains("proxy.example.com"), "{e}");
+        let e = load("prefix.toml", "trusted_proxies = [\"10.0.0.0/40\"]\n").unwrap_err().to_string();
+        assert!(e.contains("prefix length"), "{e}");
     }
 
     /// Review findings: credential-looking `env` values were copied into
