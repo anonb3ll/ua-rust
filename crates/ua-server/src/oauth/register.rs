@@ -11,8 +11,8 @@
 //!   registration beyond it evicts the oldest of them instead of failing.
 //!   Only clients that hold a grant count against [`MAX_GRANTED_CLIENTS`].
 //! - Each remote address may register `oauth_dcr_rate_per_hour` clients per
-//!   hour. Behind a loopback reverse proxy the address is the last
-//!   `X-Forwarded-For` entry.
+//!   hour. The address is the TCP peer, or the last `X-Forwarded-For` entry
+//!   when the peer is in `trusted_proxies` ([`crate::proxy`]).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -142,16 +142,14 @@ pub async fn prune_unused_clients(hub: &Hub) -> UaResult<usize> {
 static RATE: LazyLock<Mutex<HashMap<IpAddr, (Instant, u32)>>> = LazyLock::new(Mutex::default);
 
 /// The remote address a registration is charged to: the peer, or the last
-/// `X-Forwarded-For` entry when the peer is a loopback proxy. `None` when
-/// the server runs without connection info (in-process tests).
-fn remote_addr(peer: Option<SocketAddr>, headers: &HeaderMap) -> Option<IpAddr> {
+/// `X-Forwarded-For` entry when the peer is a trusted proxy. A loopback peer
+/// is not trusted for that alone: every local process connects from there.
+/// `None` when the server runs without connection info (in-process tests).
+fn remote_addr(cfg: &ua_core::Config, peer: Option<SocketAddr>, headers: &HeaderMap) -> Option<IpAddr> {
     let peer = peer?.ip();
-    if peer.is_loopback()
-        && let Some(fwd) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.rsplit(',').next())
-            .and_then(|v| v.trim().parse::<IpAddr>().ok())
+    if crate::proxy::is_trusted(cfg, Some(peer))
+        && let Some(fwd) =
+            crate::proxy::forwarded_last(headers, "x-forwarded-for").and_then(|v| v.parse::<IpAddr>().ok())
     {
         return Some(fwd);
     }
@@ -186,7 +184,7 @@ pub async fn register(
     if !cfg.oauth_enabled || !cfg.oauth_dcr_enabled {
         return not_enabled();
     }
-    if let Some(addr) = remote_addr(peer.map(|Extension(ConnectInfo(a))| a), &headers)
+    if let Some(addr) = remote_addr(cfg, peer.map(|Extension(ConnectInfo(a))| a), &headers)
         && !rate_ok(addr, cfg.oauth_dcr_rate_per_hour)
     {
         return (
@@ -332,4 +330,33 @@ pub async fn register(
     }
     (StatusCode::CREATED, [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")], Json(out))
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xff(v: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert("x-forwarded-for", v.parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn the_rate_key_follows_forwarded_for_only_from_a_trusted_proxy() {
+        let loopback: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let forged = xff("203.0.113.5, 198.51.100.9");
+        let untrusted = ua_core::Config::default();
+        // Any local process can send the header: from an untrusted loopback
+        // peer it is ignored and the peer is charged.
+        assert_eq!(remote_addr(&untrusted, Some(loopback), &forged), Some(loopback.ip()));
+        let trusted = ua_core::Config { trusted_proxies: vec!["127.0.0.1".into()], ..Default::default() };
+        assert_eq!(remote_addr(&trusted, Some(loopback), &forged), Some("198.51.100.9".parse().unwrap()));
+        // A trusted proxy that sends no usable entry: the peer is charged.
+        assert_eq!(remote_addr(&trusted, Some(loopback), &xff("unknown")), Some(loopback.ip()));
+        // Another peer is not the trusted proxy.
+        let other: SocketAddr = "192.0.2.10:5000".parse().unwrap();
+        assert_eq!(remote_addr(&trusted, Some(other), &forged), Some(other.ip()));
+        assert_eq!(remote_addr(&trusted, None, &forged), None);
+    }
 }

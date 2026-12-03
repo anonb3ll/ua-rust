@@ -748,3 +748,95 @@ async fn a_note_hidden_through_the_memory_tools_leaves_its_node_unreadable() {
         "an expired note's node is unreadable"
     );
 }
+
+/// Slice I7e of `docs/identity-migration.md`: the non-default-organization
+/// fence takes ids. An org-b agent whose credential names its immutable id
+/// asserts and retracts an edge there, recorded by that id (never its
+/// label); a caller without one (no principal, a person) is still refused
+/// `principal_id_required`, and the store refuses an id-shaped value that is
+/// not a live principal of the organization.
+#[tokio::test]
+async fn non_default_org_graph_writes_take_the_verified_principal_id() {
+    let (hub, _dir) = hub_with_config(Config::default());
+    let reg = builtin_registry();
+    let id = ua_store::principals::mint_agent_id().to_string();
+    hub.db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                 VALUES ('org-b', 'builder-b', ?1, ?1, ?2)",
+                rusqlite::params![now, id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let n1 = seed_node(&hub, "org-b", NodeKind::MemoryNote, "id-b1", Visibility::Org, None);
+    let n2 = seed_node(&hub, "org-b", NodeKind::MemoryNote, "id-b2", Visibility::Org, None);
+    let edge = json!({ "src_id": n1, "dst_id": n2, "kind": "extends" });
+
+    let mut by_id = caller("builder-b", ActorKind::Agent, Profile::Developer, "org-b");
+    by_id.principal_kind = Some(ua_core::PrincipalKind::Agent);
+    by_id.principal_id = Some(id.clone());
+    let asserted = reg.call(&hub, &by_id, "graph_edge_assert", edge.clone()).await.unwrap();
+    assert_eq!(asserted["edge"]["asserted_by"], json!(id));
+    assert_eq!(asserted["edge"]["asserted_by_kind"], "agent");
+    let edge_id = asserted["edge"]["id"].as_str().unwrap().to_string();
+
+    // No principal, or a person: refused as before.
+    let label_only = caller("builder-b", ActorKind::Agent, Profile::Developer, "org-b");
+    let person = caller("operator-b", ActorKind::Human, Profile::Developer, "org-b");
+    for who in [&label_only, &person] {
+        let err = reg.call(&hub, who, "graph_edge_assert", edge.clone()).await.unwrap_err();
+        assert_eq!(err.reason_code(), Some("principal_id_required"), "{}: {err}", who.label);
+    }
+
+    // The original asserter retracts its own edge by id.
+    let closed = reg.call(&hub, &by_id, "graph_edge_retract", json!({ "edge_id": edge_id })).await.unwrap();
+    assert!(closed["edge"]["valid_to"].is_string());
+
+    // An id-shaped value that names no live principal of org-b is refused by
+    // the store, below the tool layer.
+    let stranger = ua_store::principals::mint_agent_id().to_string();
+    let err = hub
+        .db()
+        .write(|tx| {
+            assert_edge(
+                tx,
+                AssertEdgeRequest {
+                    org_id: "org-b".into(),
+                    src_id: n1.clone(),
+                    dst_id: n2.clone(),
+                    kind: EdgeKind::Extends,
+                    assertion_scope: String::new(),
+                    state: EdgeState::Active,
+                    weight: 1.0,
+                    provenance: Provenance {
+                        asserted_by: PrincipalId::new(stranger.clone()).unwrap(),
+                        asserted_by_kind: AssertedByKind::Agent,
+                        source_kind: SourceKind::Event,
+                        source_ref: "test:stranger".into(),
+                    },
+                    valid_from: None,
+                    valid_to: None,
+                    meta_json: None,
+                    scope: VisibilityScope::org_only(),
+                    generic: true,
+                    max_edges_per_org: 0,
+                    max_live_edges_per_node: 0,
+                    cycle_bounds: CycleCheckPolicy::default(),
+                },
+            )
+        })
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("principal_id_required"), "{err}");
+    // So is the agent's own id once its row is gone (forgotten).
+    hub.db()
+        .write(|tx| {
+            tx.execute("DELETE FROM agents WHERE agent_id = ?1", [&id])?;
+            Ok(())
+        })
+        .unwrap();
+    let err = reg.call(&hub, &by_id, "graph_edge_assert", edge).await.unwrap_err();
+    assert_eq!(err.reason_code(), Some("principal_id_required"), "{err}");
+}

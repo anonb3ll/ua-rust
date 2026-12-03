@@ -13,8 +13,9 @@
 //!
 //! 1. Every query binds `org_id` explicitly and runs the caller's visibility
 //!    predicate inside the innermost SQL query before degree counts or `LIMIT`.
-//! 2. Pre-#2790 non-default-org principal fence: non-`'system'` `asserted_by`
-//!    writes for `org_id != 'default'` are refused (`principal_id_required`).
+//! 2. Non-default-org principal fence: a non-`'system'` `asserted_by` for
+//!    `org_id != 'default'` must be the immutable id of a live agent or node
+//!    of that organization (slice I7e), else `principal_id_required`.
 //! 3. Temporal write invariants: `valid_to <= now` on insert and close,
 //!    `valid_to >= valid_from`, and `valid_from == asserted_at` except for
 //!    `source_kind == "import"` (which requires `valid_from <= asserted_at`).
@@ -691,10 +692,17 @@ fn normalize_ts(raw: &str, field: &str) -> UaResult<String> {
     normalize_ts_cow(raw, field).map(Cow::into_owned)
 }
 
-/// Enforce the pre-#2790 non-default-org provenance fence (`docs/graph.md`,
-/// Provenance and temporal validity, ruling 2) plus symmetric `'system'`
-/// consistency.
+/// Enforce the non-default-org provenance fence (`docs/graph.md`,
+/// Provenance and temporal validity, ruling 2, moved to ids by slice I7e of
+/// `docs/identity-migration.md`) plus symmetric `'system'` consistency.
+///
+/// Outside `'default'`, a non-system row must name its writer by the
+/// immutable id of a live agent or node of the row's organization: an open
+/// `principal_names` interval holding that id under that kind. A label, a
+/// forgotten principal's id, another organization's id and a person (no id
+/// until memberships exist) are refused (`principal_id_required`).
 fn check_provenance(
+    conn: &Connection,
     org_id: &str,
     asserted_by: &str,
     asserted_by_kind: &str,
@@ -709,16 +717,45 @@ fn check_provenance(
     }
     if org_id != DEFAULT_ORG
         && !(is_system_by && is_system_kind && matches!(source_kind, "mirror" | "import"))
+        && !holds_principal_id(conn, org_id, asserted_by_kind, asserted_by)?
     {
         return Err(UaError::denied(
             "principal_id_required",
             format!(
-                "non-system graph writes in non-default organization {org_id:?} are refused until \
-                 immutable principal IDs (#2790) land"
+                "non-system graph writes in non-default organization {org_id:?} must name the writer by the \
+                 immutable id of a live agent or node of that organization"
             ),
         ));
     }
     Ok(())
+}
+
+/// Whether `id` is the id of a live `kind` principal (`agent` or `node`) of
+/// `org_id`: an open `principal_names` interval holds it. `false` on a store
+/// without the timeline.
+fn holds_principal_id(conn: &Connection, org_id: &str, kind: &str, id: &str) -> UaResult<bool> {
+    if !matches!(kind, "agent" | "node") {
+        return Ok(false);
+    }
+    let has_timeline: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'principal_names'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_timeline {
+        return Ok(false);
+    }
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM principal_names WHERE org_id = ?1 AND kind = ?2 AND id = ?3 AND to_at IS NULL LIMIT 1",
+            params![org_id, kind, id],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false))
 }
 
 /// Enforce write-time temporal validity invariants (`docs/graph.md`, Validity
@@ -2115,7 +2152,7 @@ fn find_node_by_external_internal_sql(
 }
 
 fn ensure_node_sql(conn: &Connection, node: &NewGraphNode) -> UaResult<(GraphNodeRow, bool)> {
-    check_provenance(&node.org_id, &node.asserted_by, &node.asserted_by_kind, &node.source_kind)?;
+    check_provenance(conn, &node.org_id, &node.asserted_by, &node.asserted_by_kind, &node.source_kind)?;
     let existing: Option<GraphNodeRow> =
         find_node_by_external_internal_sql(conn, &node.org_id, &node.kind, &node.external_id)?;
     if let Some(row) = existing {
@@ -2167,7 +2204,7 @@ fn ensure_node_sql(conn: &Connection, node: &NewGraphNode) -> UaResult<(GraphNod
 }
 
 fn insert_edge_sql(conn: &Connection, edge: &NewGraphEdge) -> UaResult<GraphEdgeRow> {
-    check_provenance(&edge.org_id, &edge.asserted_by, &edge.asserted_by_kind, &edge.source_kind)?;
+    check_provenance(conn, &edge.org_id, &edge.asserted_by, &edge.asserted_by_kind, &edge.source_kind)?;
     let now_str = now();
     let (asserted_at, valid_from, valid_to) = check_edge_temporal(
         &edge.source_kind,
@@ -2219,7 +2256,7 @@ fn insert_edge_sql(conn: &Connection, edge: &NewGraphEdge) -> UaResult<GraphEdge
 
 fn insert_nodes_batch_sql(conn: &Connection, nodes: &[NewGraphNode]) -> UaResult<usize> {
     for n in nodes {
-        check_provenance(&n.org_id, &n.asserted_by, &n.asserted_by_kind, &n.source_kind)?;
+        check_provenance(conn, &n.org_id, &n.asserted_by, &n.asserted_by_kind, &n.source_kind)?;
     }
     let mut stmt = conn.prepare_cached(INSERT_NODE_SQL)?;
     let mut inserted = 0usize;
@@ -2253,7 +2290,7 @@ fn insert_edges_batch_sql(conn: &Connection, edges: &[NewGraphEdge]) -> UaResult
     let now_str = now();
     let mut normalized = Vec::with_capacity(edges.len());
     for e in edges {
-        check_provenance(&e.org_id, &e.asserted_by, &e.asserted_by_kind, &e.source_kind)?;
+        check_provenance(conn, &e.org_id, &e.asserted_by, &e.asserted_by_kind, &e.source_kind)?;
         normalized.push(check_edge_temporal_cow(
             &e.source_kind,
             &e.asserted_at,

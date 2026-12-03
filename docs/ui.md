@@ -95,8 +95,10 @@ machines.
   `HttpOnly`, path `/ui`, `Secure` over HTTPS). Pages render the same token
   into `hx-headers`, so htmx sends it as `X-CSRF-Token`; plain forms carry it
   in a hidden `_csrf` field. A POST without a matching token, with a
-  cross-site `Sec-Fetch-Site`, or with an `Origin` that does not match the
-  host is refused with `403`.
+  cross-site `Sec-Fetch-Site`, or with an `Origin` that matches neither the
+  host the request names nor the origin of `public_url` is refused with
+  `403`. `X-Forwarded-Host` and `X-Forwarded-Proto` count only from a peer
+  in `trusted_proxies` (see [auth.md](auth.md#forwarded-headers)).
 - **Headers.** UI responses carry a Content-Security-Policy with no inline
   script or style and no framing, plus `X-Content-Type-Options: nosniff`
   and `X-Frame-Options: DENY`. The sign-in, passkey and OAuth consent pages

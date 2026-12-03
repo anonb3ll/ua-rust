@@ -702,7 +702,7 @@ async fn dispatch_task_checks_the_caller_against_the_agent() {
     let routine = Caller { kind: ActorKind::Agent, ..human() };
     assert_eq!(reason(&h.err(&routine, "dispatch_task", args.clone()).await), "identity_mismatch");
 
-    // A harness that passes the agent's token says so on the approval.
+    // A harness that passes a run credential says so on the approval.
     let tid2 = h.task().await;
     let e = h
         .err(
@@ -712,7 +712,9 @@ async fn dispatch_task_checks_the_caller_against_the_agent() {
         )
         .await;
     let UaError::ApprovalRequired { approval_id, .. } = e else { panic!("{e}") };
-    assert_eq!(h.approval_payload(approval_id)["passes_token_of"], "agent-1");
+    let payload = h.approval_payload(approval_id);
+    assert_eq!(payload["passes_session_credential_of"], "agent-1");
+    assert!(payload.get("passes_token_of").is_none(), "{payload}");
 }
 
 #[tokio::test]

@@ -233,10 +233,40 @@ fn caller_scope(ctx: &ToolCtx) -> VisibilityScope {
     }
 }
 
+/// The writer recorded as `asserted_by` / the retractor.
+///
+/// In the default organization, the verified label (provisional, `docs/graph.md`
+/// ruling 2). In any other organization, the caller's verified principal id
+/// (`Caller::principal`, set only by the credential resolver; slice I7e of
+/// `docs/identity-migration.md`): a caller without one (a person until
+/// memberships exist, a legacy credential, an anonymous caller) is refused
+/// `principal_id_required`, and a label is never written there.
 fn verified_writer(ctx: &ToolCtx) -> UaResult<(PrincipalId, AssertedByKind)> {
     let label = verified_label(&ctx.caller).ok_or_else(|| {
         UaError::denied("unverified_identity", "graph edge writes require a verified human or agent identity")
     })?;
+    if ctx.caller.org_id != DEFAULT_ORG {
+        let by_id = match ctx.caller.principal() {
+            Some((ua_core::PrincipalKind::Agent, id)) if !human(&ctx.caller) => {
+                Some((id, AssertedByKind::Agent))
+            }
+            Some((ua_core::PrincipalKind::Node, id)) if !human(&ctx.caller) => {
+                Some((id, AssertedByKind::Node))
+            }
+            _ => None,
+        };
+        let Some((id, kind)) = by_id else {
+            return Err(UaError::denied(
+                "principal_id_required",
+                format!(
+                    "graph edge writes in non-default organization {:?} are recorded by the writer's immutable \
+                     principal id, and this caller's credential names none",
+                    ctx.caller.org_id
+                ),
+            ));
+        };
+        return Ok((PrincipalId::new(id)?, kind));
+    }
     let principal = PrincipalId::new(label)?;
     let kind = if human(&ctx.caller) { AssertedByKind::Person } else { AssertedByKind::Agent };
     Ok((principal, kind))
@@ -443,15 +473,6 @@ async fn handle_expand(ctx: ToolCtx, a: ExpandArgs) -> UaResult<Value> {
 async fn handle_edge_assert(ctx: ToolCtx, a: EdgeAssertArgs) -> UaResult<Value> {
     let (principal, asserted_by_kind) = verified_writer(&ctx)?;
     let org_id = ctx.caller.org_id.clone();
-    if org_id != DEFAULT_ORG {
-        return Err(UaError::denied(
-            "principal_id_required",
-            format!(
-                "non-system graph edge writes in non-default organization {org_id:?} are refused until \
-                 immutable principal IDs (#2790) land"
-            ),
-        ));
-    }
     let kind = EdgeKind::parse(&a.kind)?;
     if !kind.is_generic_assertable() {
         return Err(UaError::denied(
@@ -502,15 +523,6 @@ async fn handle_edge_assert(ctx: ToolCtx, a: EdgeAssertArgs) -> UaResult<Value> 
 async fn handle_edge_retract(ctx: ToolCtx, a: EdgeRetractArgs) -> UaResult<Value> {
     let (retractor, retractor_kind) = verified_writer(&ctx)?;
     let org_id = ctx.caller.org_id.clone();
-    if org_id != DEFAULT_ORG {
-        return Err(UaError::denied(
-            "principal_id_required",
-            format!(
-                "non-system graph edge retractions in non-default organization {org_id:?} are refused until \
-                 immutable principal IDs (#2790) land"
-            ),
-        ));
-    }
     let edge_id = a.edge_id.trim().to_string();
     if edge_id.is_empty() {
         return Err(UaError::invalid("edge_id must not be empty"));

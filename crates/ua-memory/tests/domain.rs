@@ -99,11 +99,12 @@ async fn save_search_get_delete_restore_without_a_registry() {
     assert_eq!(restored["restored"], json!(true));
     assert_eq!(restored["was_deleted"], json!(true));
 
-    // Each change appended its ledger event in the same transaction.
+    // Each change appended its ledger event in the same transaction (the
+    // ledger's own stamping-boundary marker aside).
     let channels: Vec<String> = db
         .read(|c| {
-            let mut stmt = c.prepare("SELECT channel FROM event_log ORDER BY seq")?;
-            let rows = stmt.query_map([], |r| r.get(0))?;
+            let mut stmt = c.prepare("SELECT channel FROM event_log WHERE channel <> ?1 ORDER BY seq")?;
+            let rows = stmt.query_map([ua_store::ledger::ACTOR_MARKER_CHANNEL], |r| r.get(0))?;
             Ok(rows.collect::<Result<_, _>>()?)
         })
         .unwrap();

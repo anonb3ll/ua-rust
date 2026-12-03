@@ -1,10 +1,13 @@
 //! HTTP authentication.
 //!
-//! A bearer starting `uas_` is a node session credential and is checked
-//! only as one ([`ua_tools::families::node_queue::credentials::verify`],
-//! every request, nothing cached). It is accepted on `/mcp`, `/api/tools`
-//! and `/api/whoami` only (any other path answers 403), and runs as the
-//! item's agent under the `acp-session` profile and the credential's grant.
+//! A bearer starting `uas_` is a session credential and is checked only as
+//! one ([`ua_tools::families::node_queue::credentials::verify`], every
+//! request, nothing cached). Either kind, a node session's (bound to a
+//! claimed ACP item) or a local dispatch run's (bound to the run and its
+//! fence), is accepted on `/mcp`, `/api/tools` and `/api/whoami` only (any
+//! other path answers 403), and runs as its agent under the `acp-session`
+//! profile and the credential's grant. The row's kind decides which binding
+//! it is checked against.
 //!
 //! Other bearer credentials, tried in order:
 //! 1. static tokens from configuration (`UA_AGENT_TOKENS`),
@@ -47,7 +50,8 @@ pub struct AuthIdentity {
     pub label: String,
     pub kind: ActorKind,
     pub verified: bool,
-    /// Set for a node session credential: the request runs under this grant.
+    /// Set for a session credential (either kind): the request runs under
+    /// this grant.
     pub grant: Option<Arc<SessionGrant>>,
     /// The organization the credential resolves to: a managed token's
     /// (`agent_tokens.org_id`, its agent's), a session credential's

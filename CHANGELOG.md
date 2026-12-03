@@ -12,6 +12,27 @@ from its commit history.
 
 ### Added
 
+- Ledger attribution by principal id (slice I7e of
+  `docs/identity-migration.md`; no schema, no new hash form). An event a
+  governed call writes under its caller's own label carries
+  `actor: {org_id, kind, id}` in its payload, from the credential's verified
+  principal (`Registry::call` scopes it over the writes in the call's own
+  task, not tasks it spawns; `ledger::append` stamps it). A claimed label, a person, the CLI and system jobs stamp
+  nothing; an event of another organization than the caller's carries
+  `actor: null`; client channels are never stamped, and a hub payload's own
+  `actor` object is refused (`actor_reserved`). `ua_store::attribution`
+  reads who an event is attributed to: a stamped event by its id, through
+  any later rename, and never by label or by a payload `actor` string when
+  it has none; a legacy event (before the boundary, a hash-chained
+  `identity.actor.stamped_from` event the first stamping append writes,
+  exported in clear) by resolving its originator through
+  `principal_names` at the event's own time, so a reused label never takes
+  the old holder's events. Evidence bundles declare `actor` on every
+  channel they export in clear. The graph's non-default-organization fence
+  takes ids: `graph_edge_assert` / `graph_edge_retract` outside `'default'`
+  record the caller's verified principal id, and the store accepts only an
+  id a live principal of that organization holds.
+
 - People, schema only (slice M1 of `docs/identity-migration.md`). Five
   parts, registered after the no-move guard sweep:
   `organization.v2.people` (`users`, global and nameless, never deleted;

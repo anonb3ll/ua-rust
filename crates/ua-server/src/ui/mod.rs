@@ -37,7 +37,7 @@ use crate::AppState;
 use crate::auth::{AuthIdentity, caller_for, session_key};
 
 /// Every `/ui` route, with the CSRF middleware and the embedded assets.
-pub fn routes() -> Router<AppState> {
+pub fn routes(state: AppState) -> Router<AppState> {
     let assets = memory_serve::load!().index_file(None).into_router();
     Router::new()
         .route("/ui", get(|| async { Redirect::to("/ui/inbox") }))
@@ -62,7 +62,7 @@ pub fn routes() -> Router<AppState> {
         .route("/ui/activity", get(activity::page))
         .route("/ui/activity/stream", get(activity::stream))
         .nest("/ui/static", assets)
-        .layer(axum::middleware::from_fn(csrf::protect))
+        .layer(axum::middleware::from_fn_with_state(state, csrf::protect))
 }
 
 /// What the shared layout needs on every page.

@@ -32,12 +32,14 @@ fn rev<'a>(deliverable_id: i64, commit: &'a str, summary: Option<&'a str>) -> Ne
     NewRevision { org_id: DEFAULT_ORG, deliverable_id, commit, repo: REPO, summary, producer: "builder-1" }
 }
 
-/// `(channel, payload)` of every ledger row, in order.
+/// `(channel, payload)` of every ledger row, in order, without the ledger's
+/// own stamping-boundary marker (`ua_store::ledger::ACTOR_MARKER_CHANNEL`).
 fn events(db: &Db) -> Vec<(String, serde_json::Value)> {
     db.read(|c| {
-        let mut stmt = c.prepare("SELECT channel, payload, org_id FROM event_log ORDER BY seq")?;
+        let mut stmt =
+            c.prepare("SELECT channel, payload, org_id FROM event_log WHERE channel <> ?1 ORDER BY seq")?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map([ua_store::ledger::ACTOR_MARKER_CHANNEL], |r| {
                 let org: String = r.get(2)?;
                 assert_eq!(org, DEFAULT_ORG);
                 Ok((r.get::<_, String>(0)?, serde_json::from_str(&r.get::<_, String>(1)?).unwrap()))

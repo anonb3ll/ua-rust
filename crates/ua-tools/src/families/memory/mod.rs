@@ -580,8 +580,11 @@ mod tests {
                 .db()
                 .write(|tx| {
                     tasks::emit(tx, org, "agent.task.updated", json!({ "id": 1 }), by)?;
+                    // The newest task event (the first append is followed by
+                    // the ledger's stamping-boundary marker).
                     Ok(tx.query_row(
-                        "SELECT originator FROM event_log ORDER BY seq DESC LIMIT 1",
+                        "SELECT originator FROM event_log WHERE channel = 'agent.task.updated' \
+                         ORDER BY seq DESC LIMIT 1",
                         [],
                         |r| r.get(0),
                     )?)
