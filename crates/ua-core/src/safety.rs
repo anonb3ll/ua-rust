@@ -2,7 +2,11 @@
 //! program goes through these functions first.
 //!
 //! - [`resolve_in_root`] confines a path to one or more roots, following
-//!   symlinks and `..`, so a link pointing outside is refused.
+//!   symlinks and `..`, so a link pointing outside is refused. It is a check
+//!   on the path, not the open: the workspace file tools then open the
+//!   canonical path beneath the root without following links
+//!   (`ua-tools` `families/workspace/beneath.rs`), so a link swapped in after
+//!   this check is refused too.
 //! - Hook-execution directories (`.git`, `.hg`, `.svn`, `.husky`) are refused:
 //!   a write there would run unattended on the next commit.
 //! - [`guard_secret_filename`] refuses reading credential-bearing files.

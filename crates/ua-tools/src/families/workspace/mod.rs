@@ -3,7 +3,10 @@
 //!
 //! Every path goes through `ua_core::safety`. Reads resolve inside the
 //! workspace root or, for absolute paths, one of `cfg.read_roots`; writes,
-//! commands and git stay inside the workspace root. `cfg.agent_workspaces`
+//! commands and git stay inside the workspace root. The `fs_*` tools (and
+//! `read_image`) then open through `beneath`, relative to a descriptor of the
+//! canonical root and without following symlinks, so a directory swapped for
+//! a link between the check and the open cannot carry the access outside. `cfg.agent_workspaces`
 //! can give an agent its own root, or `deny` to refuse it every tool here.
 //!
 //! Programs run with `tokio::process`, never a shell, in their own process
@@ -12,11 +15,12 @@
 //! keep the output pipes open. This needs only `libc` (already in the
 //! dependency graph through tokio) and keeps output capping in our code.
 
+pub(crate) mod beneath;
 mod fs;
 mod git;
 mod shell;
 
-pub(crate) use fs::{guard_configured_hooks, guard_configured_hooks_dir};
+pub(crate) use fs::{ReadRefusal, guard_configured_hooks, guard_configured_hooks_dir, read_regular};
 pub(crate) use shell::ScratchHome;
 pub use shell::{
     RUN_CACHE_MAX_AGE, ancestor_cargo_configs, cargo_config_warning, prune_run_caches, sweep_run_homes,
