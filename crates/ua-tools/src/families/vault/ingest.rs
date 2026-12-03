@@ -535,6 +535,44 @@ mod tests {
         hub.db().read(|c| Ok(c.query_row(sql, [], |r| r.get(0))?)).unwrap()
     }
 
+    /// #2870: the vault tools are fenced to the default organization, so a
+    /// tool-level test cannot tell the caller's organization from
+    /// `DEFAULT_ORG`. Past that fence (calling `record_mark` directly, as a
+    /// tool would once the fence is lifted), a fresh path marked by another
+    /// organization records its ledger row and its event in that
+    /// organization, not the default one.
+    #[test]
+    fn a_fresh_path_marked_by_another_organization_records_the_row_and_its_event_there() {
+        let hub = crate::Hub::in_memory(ua_core::Config::for_home(std::env::temp_dir())).unwrap();
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                     VALUES ('org-b', 'org-b', 'B', '[]', '2026-01-01T00:00:00+00:00')",
+                    [],
+                )?;
+                record_mark(tx, &mark("org-b", "h1", "curator-b"))
+            })
+            .unwrap();
+        let row: String =
+            one(&hub, "SELECT org_id || ':' || content_hash || ':' || agent FROM vault_ingest_ledger");
+        assert_eq!(row, "org-b:h1:curator-b");
+        let event: String = one(
+            &hub,
+            "SELECT org_id || ':' || json_extract(payload, '$.path') || ':' || \
+             json_extract(payload, '$.content_hash') \
+             FROM event_log WHERE channel = 'agent.vault.ingest_marked'",
+        );
+        assert_eq!(event, "org-b:Inbox/idea.md:h1", "the event is the marking organization's");
+        assert_eq!(
+            one::<i64>(
+                &hub,
+                "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' AND channel LIKE 'agent.vault.%'"
+            ),
+            0
+        );
+    }
+
     /// S2 of the I5d review, at the store level (the vault tools refuse every
     /// organization but the default one before they reach the ledger): a
     /// mark from another organization of a path the default organization

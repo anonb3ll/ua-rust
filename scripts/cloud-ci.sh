@@ -165,11 +165,15 @@ build_url() { url="https://console.cloud.google.com/cloud-build/builds;region=$r
 #
 # `*.md` is not enough on its own: a crate README becomes a doctest through
 # `#[doc = include_str!("../README.md")]`, so a documentation-only head could
-# still fail the suite. While any tracked .rs includes a .md, no head is
-# documentation-only.
+# still fail the suite. While any .rs in the head's own tree has an
+# `include_str!` or `include!` line that mentions `.md` (in any form, such as
+# `concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")`), no head is
+# documentation-only. The grep reads the tree of $sha, not this checkout's
+# working tree, so it judges exactly the commit that is built.
+# Tested by scripts/cloud-ci-selftest.sh.
 docs_only_head() { # sha -> 0 only when every changed path is documentation
     local sha="$1" list base
-    if git -C "$root" grep -qE 'include_str!?[[:space:]]*\([[:space:]]*"[^"]*\.md"' -- '*.rs' 2>/dev/null; then
+    if git -C "$root" grep -qE 'include(_str)?!.*\.md' "$sha" -- '*.rs' 2>/dev/null; then
         return 1
     fi
     base="$(git -C "$root" merge-base origin/main "$sha" 2>/dev/null)" || return 1

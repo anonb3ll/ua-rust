@@ -143,6 +143,15 @@ fn has(conn: &rusqlite::Connection, kind: &str, name: &str) -> bool {
         == 1
 }
 
+/// The parts of slice M1 (people), registered after the tenant guards.
+const M1_PARTS: [&str; 5] = [
+    "organization.v2.people",
+    "organization.v2.people.tenant",
+    "organization.v1.tools.ui_sessions",
+    "organization.v2.tools.ui_auth",
+    "identity.v1.people",
+];
+
 #[test]
 fn a_fresh_store_gets_the_parts_and_reopening_applies_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -152,8 +161,10 @@ fn a_fresh_store_gets_the_parts_and_reopening_applies_nothing() {
     assert_eq!(names[at..at + 2], [STORE_PART_NAME, PRINCIPALS_PART_NAME], "store part first");
     // The two guard parts sweep the tenant tables the earlier parts converted,
     // so they run after all of them; everything between the store part and
-    // them is an identity part.
+    // them is an identity part. The M1 parts (people) follow the guards.
     let tail = &names[at + 2..];
+    let (tail, m1) = tail.split_at(tail.len().saturating_sub(M1_PARTS.len()));
+    assert_eq!(m1, M1_PARTS, "the M1 parts follow the guards");
     let (identity, guard) = tail.split_at(tail.len().saturating_sub(2));
     assert!(
         identity.iter().all(|n| n.starts_with("identity.v1.")),
@@ -603,9 +614,12 @@ fn the_backfill_resolves_the_legacy_fixture_and_counts_what_it_cannot() {
     let path = dir.path().join("ua.db");
     legacy_through_i5(&path);
     let before = ua_store::identity::census_at(&path).unwrap();
+    // Up to M1 (people), which `people_schema.rs` upgrades from this store.
+    let through_i6: Vec<ua_store::Part> =
+        ua_tools::schema_parts().into_iter().take_while(|p| p.name != M1_PARTS[0]).collect();
     let applied = {
         let mut conn = rusqlite::Connection::open(&path).unwrap();
-        ua_store::schema::apply(&mut conn, &ua_tools::schema_parts()).unwrap()
+        ua_store::schema::apply(&mut conn, &through_i6).unwrap()
     };
     // The tenant guards (`organization.v1.tenant_no_move` and
     // `organization.v1.tenant_no_move_update`) follow the backfill, so they
@@ -756,7 +770,7 @@ fn the_backfill_resolves_the_legacy_fixture_and_counts_what_it_cannot() {
     drop(conn);
     // Re-open: nothing pending, nothing changes.
     let again = ua_store::identity::census_at(&path).unwrap();
-    drop(ua_store::Db::open(&path, &ua_tools::schema_parts()).unwrap());
+    drop(ua_store::Db::open(&path, &through_i6).unwrap());
     assert_eq!(ua_store::identity::census_at(&path).unwrap(), again);
 
     // Scope 1: the early ghost token is below the watermark, so a principal

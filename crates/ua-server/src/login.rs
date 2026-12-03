@@ -282,9 +282,12 @@ async fn create_session(
         .write_async(move |tx| {
             let now = ua_core::time::now();
             tx.execute(
-                "INSERT INTO ui_sessions (id_hash, label, csrf, method, created_at, expires_at, last_seen_at, user_agent) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5, ?7)",
-                params![hash, label, csrf, method, now, ts_in(ttl), ua],
+                // The session's organization is named, as the OAuth server
+                // names a grant's: `'default'` until M2 chooses a membership
+                // at login (`organization.v1.tools.ui_sessions`).
+                "INSERT INTO ui_sessions (org_id, id_hash, label, csrf, method, created_at, expires_at, last_seen_at, \
+                 user_agent) VALUES (?8, ?1, ?2, ?3, ?4, ?5, ?6, ?5, ?7)",
+                params![hash, label, csrf, method, now, ts_in(ttl), ua, ua_core::DEFAULT_ORG],
             )?;
             ledger::append(
                 tx,

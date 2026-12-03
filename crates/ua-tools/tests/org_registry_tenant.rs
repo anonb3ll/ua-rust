@@ -10,9 +10,12 @@
 //!
 //! - The upgrade and dual-write checks shared with the other I5 families
 //!   (`common/reference_ids.rs`).
-//! - The registry tools leave every pair `NULL`, even for a label whose
-//!   holder has an `agents` row with an id, and their replies keep their
-//!   shape.
+//! - The registry tools bind a role grant and a seat to the agent of the
+//!   caller's organization that holds the label (slice I7d), never a
+//!   configured person's label even when it has an `agents` row, nor a label
+//!   no agent holds; service identities stay unbound; the replies keep their
+//!   shape. After a forget and a new registration of the label, the bound
+//!   rows are not the new holder's until an operator grants them again.
 //! - The attack set the I5a-I5c reviews ran, one test each: an organization
 //!   move by `UPDATE`, `UPDATE OR REPLACE` and `INSERT OR REPLACE`, a REPLACE
 //!   into another organization that keeps the id, a rowid change, a relabel
@@ -519,12 +522,13 @@ fn human(label: &str) -> Caller {
     }
 }
 
-/// The registry tools are label-only writers: a role grant, a seat and a
-/// service identity for a label whose holder has an `agents` row with an id
-/// (as a person who heartbeats has) keep every pair `NULL`, and the read
-/// reply carries no id.
+/// Slice I7d: the registry tools bind a seat to the agent that holds its
+/// label in the caller's organization, and leave a configured person's role
+/// grant unbound although the person has an `agents` row (as a person who
+/// heartbeats has), a seat for a label no agent holds unbound, and a service
+/// identity unbound. The read reply carries no id.
 #[tokio::test]
-async fn the_registry_tools_write_no_pair_and_reply_without_ids() {
+async fn the_registry_tools_bind_an_agents_seat_never_a_persons_grant_and_reply_without_ids() {
     let mut cfg = Config::for_home(std::env::temp_dir());
     cfg.human_identities = vec!["operator".into(), "lead".into()];
     let hub = Hub::in_memory(cfg).unwrap();
@@ -572,22 +576,41 @@ async fn the_registry_tools_write_no_pair_and_reply_without_ids() {
     )
     .await
     .unwrap();
+    reg.call(
+        &hub,
+        &who,
+        "org_seat_register",
+        json!({ "label": "future-1", "office": "platform", "profile": "developer" }),
+    )
+    .await
+    .unwrap();
     reg.call(&hub, &who, "org_service_register", json!({ "label": "bridge-1" })).await.unwrap();
 
-    let set: i64 = hub
+    let pairs: Vec<String> = hub
         .db()
         .read(|c| {
-            Ok(c.query_row(
-                "SELECT (SELECT COUNT(*) FROM org_role_grants WHERE principal_kind IS NOT NULL OR principal_id IS NOT NULL
-                         OR added_by_kind IS NOT NULL OR added_by_id IS NOT NULL)
-                      + (SELECT COUNT(*) FROM org_seats WHERE principal_kind IS NOT NULL OR principal_id IS NOT NULL)
-                      + (SELECT COUNT(*) FROM org_service_identities WHERE principal_kind IS NOT NULL OR principal_id IS NOT NULL)",
-                [],
-                |r| r.get(0),
-            )?)
+            let mut stmt = c.prepare(
+                "SELECT 'role ' || label || ' ' || COALESCE(principal_kind || ':' || principal_id, 'unbound')
+                        || ' by ' || COALESCE(added_by_kind || ':' || added_by_id, 'unbound') FROM org_role_grants
+                 UNION ALL SELECT 'seat ' || label || ' ' || COALESCE(principal_kind || ':' || principal_id, 'unbound')
+                 FROM org_seats
+                 UNION ALL SELECT 'service ' || label || ' ' || COALESCE(principal_kind || ':' || principal_id, 'unbound')
+                 FROM org_service_identities ORDER BY 1",
+            )?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
         })
         .unwrap();
-    assert_eq!(set, 0, "no registry writer passes a pair before I7a");
+    assert_eq!(
+        pairs,
+        [
+            "role operator unbound by unbound",
+            "seat builder-1 agent:0190a5b2-0000-7000-8000-00000000d002",
+            "seat future-1 unbound",
+            "service bridge-1 unbound",
+        ],
+        "a person's grant, a label no agent holds and a service identity stay unbound"
+    );
     let rows: i64 = hub
         .db()
         .read(|c| {
@@ -599,7 +622,7 @@ async fn the_registry_tools_write_no_pair_and_reply_without_ids() {
             )?)
         })
         .unwrap();
-    assert_eq!(rows, 3);
+    assert_eq!(rows, 4);
 
     let view = reg.call(&hub, &who, "org_registry_read", json!({})).await.unwrap();
     let keys = |v: &serde_json::Value| -> Vec<String> {

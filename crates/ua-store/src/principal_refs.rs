@@ -55,8 +55,8 @@
 //! | `agent` | `agents.agent_id` | the row's `org_id` |
 //! | `node` | `nodes.node_id` | the row's `org_id` |
 //! | `grant_agent` | `agents.agent_id` | its OAuth grant's (`oauth_grants.org_id` by `family_id`), for a table with no `org_id` of its own |
-//! | `principal` | a `(<x>_kind, <x>_id)` pair (`principal_kind` / `principal_id`, `requested_by_kind` / `requested_by_id`): an agent today; `node` is accepted; `user` is refused until people exist (`#2791`, M1) | the row's `org_id` |
-//! | `principal_agent` | the same `(<x>_kind, <x>_id)` pair, but only `agent` is accepted: `node` and `user` are refused (see below) | the row's `org_id` |
+//! | `principal` | a `(<x>_kind, <x>_id)` pair (`principal_kind` / `principal_id`, `requested_by_kind` / `requested_by_id`): an agent or a node; a `user` only on the pairs [`PEOPLE_PART`] lists, once it has applied (M1) | the row's `org_id` |
+//! | `principal_agent` | the same `(<x>_kind, <x>_id)` pair, but `node` is never accepted, and `user` only where [`PEOPLE_PART`] lists the pair (see below) | the row's `org_id` |
 //! | `org_agent` | `agents.agent_id` | the row's own `id`, for `orgs` itself, which the part makes fixed (see below) |
 //!
 //! Two modifiers:
@@ -92,8 +92,10 @@
 //! principal_id)` (I8d) that node would hold the agent's role. The pair keeps
 //! its shape and its kind column still admits `node` and `user`, so I8d keys
 //! every pair the same way; only the check is narrower. Until M1 the pair
-//! names an agent only (`docs/identity-migration.md`, open question 14); M1
-//! replaces this check, as it does `principal`'s, when people exist.
+//! names an agent only (`docs/identity-migration.md`, open question 14);
+//! [`PEOPLE_PART`] (M1) replaces the checks of a role grant's two pairs, as it
+//! does `principal`'s, so they also accept a member of the row's
+//! organization. A seat and a service identity stay an agent's.
 //!
 //! An argument `"org:<table>"` first gives a table its `org_id` and the
 //! generated `<table>_org_exists` / `<table>_org_immutable` triggers, exactly
@@ -261,6 +263,108 @@ pub const REGISTRY_REFS: &[&str] = &[
 /// `identity.v1.org.registry`. Registered by `ua-tools` after
 /// [`MESSAGING_PART`].
 pub const REGISTRY_PART: Procedure = ref_part(REGISTRY_PART_NAME, REGISTRY_REFS);
+
+/// The name of [`PEOPLE_PART`].
+pub const PEOPLE_PART_NAME: &str = "identity.v1.people";
+
+/// The `(kind, id)` pairs a person can be named by once people exist (slice
+/// M1 of `docs/identity-migration.md`): every `principal` pair of the I5
+/// parts, and the two `principal_agent` pairs of a role grant (a role is a
+/// person's or an agent's). Each is `user:` followed by the reference exactly
+/// as its I5 part listed it. A seat and a service identity are an agent's
+/// only, so `org_seats` and `org_service_identities` keep their agent-only
+/// check and are not listed. `deliverable_releases` is `ua-deliverables`'
+/// table, listed here as `org_role_grants` (`ua-org`'s) is in
+/// [`REGISTRY_REFS`]: this part is registered by `ua-tools` alone, after
+/// every part that created these checks.
+pub const PEOPLE_REFS: &[&str] = &[
+    "user:session_profiles.identity>principal_id@principal",
+    "user:approvals.requested_by>requested_by_id@principal:passed",
+    "user:approvals.resolved_by>resolved_by_id@principal:passed",
+    "user:message_index.sender>sender_id@principal:passed",
+    "user:relay_messages.requested_by>requested_by_id@principal:passed",
+    "user:notify_outbox.agent>agent_id@principal:passed",
+    "user:pending_notifications.agent>agent_id@principal:passed",
+    "user:zulip_sends.agent_label>agent_id@principal:passed",
+    "user:zulip_fetch_cursors.agent_label>agent_id@principal:passed",
+    "user:vault_ingest_ledger.agent>agent_id@principal:passed",
+    "user:org_role_grants.label>principal_id@principal_agent:passed",
+    "user:org_role_grants.added_by>added_by_id@principal_agent:passed",
+    "user:deliverable_releases.requester>requester_id@principal:passed",
+    "user:deliverable_releases.approver>approver_id@principal:passed",
+];
+
+/// `identity.v1.people` (slice M1): replaces the two agreement checks
+/// (`<table>_<id>_org_parent`, `_org_parent_update`) of each pair in
+/// [`PEOPLE_REFS`] with checks that also accept `('user', <users.id>)` when
+/// that user's membership in the row's organization is named by the row's
+/// label. Everything else the I5 checks refuse is still refused, alike and
+/// with the same message: a half pair, another organization's id, an id
+/// nothing holds, and (for `principal_agent`) any node. No fill or follow
+/// trigger changes: a label-resolved pair (`session_profiles`) is still
+/// filled as `('agent', id)` from its label, and a `user` pair is only ever
+/// one a writer passes (none does before M2). Nothing is backfilled.
+///
+/// The arguments carry the `user:` prefix so they do not parse as reference
+/// arguments: this is not a reference part ([`reference_parts`] skips it),
+/// and it adds no column. Needs `organization.v2.people` (`org_memberships`)
+/// and every listed reference's part applied first.
+pub const PEOPLE_PART: Procedure =
+    Procedure { name: PEOPLE_PART_NAME, version: 1, standalone: false, run: people_run, args: PEOPLE_REFS };
+
+/// The reference a [`PEOPLE_REFS`] argument names, refused unless it is a
+/// `(kind, id)` pair.
+pub(crate) fn people_ref(arg: &str) -> anyhow::Result<Ref> {
+    let Some(reference) = arg.strip_prefix("user:") else {
+        bail!("{arg:?} is not user:<reference>");
+    };
+    match parse(reference)? {
+        Spec::Ref(r) if r.resolver.is_pair() => Ok(r),
+        _ => bail!("{arg:?}: only a (<x>_kind, <x>_id) pair can name a user"),
+    }
+}
+
+fn people_run(conn: &Connection, args: &'static [&'static str]) -> anyhow::Result<String> {
+    if args.is_empty() {
+        bail!("the people part must list at least one pair");
+    }
+    if !table_exists(conn, "org_memberships")? {
+        bail!("org_memberships does not exist; apply organization.v2.people first");
+    }
+    let refs = args.iter().map(|a| people_ref(a)).collect::<anyhow::Result<Vec<_>>>()?;
+    // Everything is checked before anything is dropped.
+    for r in &refs {
+        let t = &r.table;
+        if !table_exists(conn, t)? {
+            bail!("{t} does not exist; apply its family's parts first");
+        }
+        for column in [&r.label, &r.kind(), &r.id] {
+            if !has_column(conn, t, column)? {
+                bail!("{t}.{column} does not exist; apply its reference part (I5) first");
+            }
+        }
+        for suffix in ["org_parent", "org_parent_update"] {
+            let name = format!("{t}_{}_{suffix}", r.id);
+            if !trigger_exists(conn, &name)? {
+                bail!("{name} does not exist; apply {t}'s reference part (I5) first");
+            }
+        }
+    }
+    let mut all = Vec::new();
+    for r in &refs {
+        let [insert, update] = parent_triggers(r, true);
+        for stmt in [
+            format!("DROP TRIGGER {}_{}_org_parent;", r.table, r.id),
+            insert,
+            format!("DROP TRIGGER {}_{}_org_parent_update;", r.table, r.id),
+            update,
+        ] {
+            conn.execute_batch(&stmt).with_context(|| format!("{}.{}: {stmt}", r.table, r.id))?;
+            all.push(stmt);
+        }
+    }
+    Ok(all.join("\n"))
+}
 
 /// A reference-id part named `name` over `refs` (see the module comment for
 /// the argument form). Version 1. Needs `identity.v1.principals` applied
@@ -512,16 +616,20 @@ pub(crate) fn resolve_on(r: &Ref, row: &str) -> String {
 /// says another). Every legitimate id writer agrees by construction: the
 /// fill and follow triggers, I6, which resolves by label, and a writer that
 /// passes a verified kind.
-fn mismatch(r: &Ref) -> String {
+///
+/// With `users` (a pair [`PEOPLE_PART`] rewrites), a `('user', id)` pair is
+/// also accepted when `id` is the user whose membership in the row's
+/// organization carries the label as its name (`org_memberships`, M1).
+fn mismatch(r: &Ref, users: bool) -> String {
     let (id, label, org) = (&r.id, &r.label, r.org());
     match r.resolver {
         Resolver::Agent | Resolver::Node | Resolver::GrantAgent | Resolver::OrgAgent => {
             format!("NEW.{id} IS NOT NULL AND NEW.{id} IS NOT {}", resolve(r))
         }
         // A kind without an id, or an id without a kind, is refused too. A
-        // `user` id names nothing until people exist (M1 replaces this
-        // trigger with one that reads `org_memberships`). `principal_agent`
-        // accepts no `node` either.
+        // `user` id names nothing until people exist: [`PEOPLE_PART`] (M1)
+        // replaces this trigger with one that also reads `org_memberships`,
+        // on the pairs it lists. `principal_agent` accepts no `node` either.
         Resolver::Principal | Resolver::PrincipalAgent => {
             let kind = r.kind();
             let agent = format!(
@@ -536,6 +644,15 @@ fn mismatch(r: &Ref) -> String {
                 )
             } else {
                 agent
+            };
+            let accepted = if users {
+                format!(
+                    "{accepted} \
+              OR (NEW.{kind} = 'user' AND NEW.{id} IS (SELECT m.user_id FROM org_memberships m \
+                     WHERE m.org_id = {org} AND m.name = NEW.{label} COLLATE NOCASE))"
+                )
+            } else {
+                accepted
             };
             format!(
                 "(NEW.{kind} IS NULL) IS NOT (NEW.{id} IS NULL) \
@@ -665,33 +782,7 @@ fn ref_sql(conn: &Connection, r: &Ref) -> anyhow::Result<Vec<String>> {
         ));
     }
 
-    let what = match resolver {
-        Resolver::Node => "node",
-        Resolver::Principal | Resolver::PrincipalAgent => "principal",
-        _ => "agent",
-    };
-    let refused = mismatch(r);
-    // Every column the check reads from the row: the id, and whatever names
-    // its organization (the row's `org_id`, or a code's or token's grant).
-    let watched = match resolver {
-        Resolver::Principal | Resolver::PrincipalAgent => format!("{kind}, {id}, org_id"),
-        Resolver::GrantAgent => format!("{id}, family_id"),
-        // `orgs.id` cannot change (`orgs_id_immutable`, below).
-        Resolver::OrgAgent => id.clone(),
-        _ => format!("{id}, org_id"),
-    };
-    // A writer-passed id has no follow trigger, so a relabel would leave it
-    // naming the old principal: the check watches the label as well.
-    let watched = if *passed { format!("{watched}, {label}") } else { watched };
-    let message = format!("{table}.{id} is not the {what} its {label} names in this organization");
-    out.push(format!(
-        "CREATE TRIGGER {table}_{id}_org_parent BEFORE INSERT ON {table} WHEN {refused} \
-         BEGIN SELECT RAISE(ABORT, '{message}'); END;"
-    ));
-    out.push(format!(
-        "CREATE TRIGGER {table}_{id}_org_parent_update BEFORE UPDATE OF {watched} ON {table} WHEN {refused} \
-         BEGIN SELECT RAISE(ABORT, '{message}'); END;"
-    ));
+    out.extend(parent_triggers(r, false));
     if by_grant {
         // The grant side of the same rule. A grant written over an existing
         // one (`INSERT OR REPLACE`, or a delete and a new insert of its
@@ -753,6 +844,42 @@ fn ref_sql(conn: &Connection, r: &Ref) -> anyhow::Result<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+/// The two agreement checks of one reference, `<table>_<id>_org_parent` and
+/// `<table>_<id>_org_parent_update` (see [`mismatch`] for `users`).
+fn parent_triggers(r: &Ref, users: bool) -> [String; 2] {
+    let Ref { table, label, id, resolver, passed, .. } = r;
+    let kind = r.kind();
+    let what = match resolver {
+        Resolver::Node => "node",
+        Resolver::Principal | Resolver::PrincipalAgent => "principal",
+        _ => "agent",
+    };
+    let refused = mismatch(r, users);
+    // Every column the check reads from the row: the id, and whatever names
+    // its organization (the row's `org_id`, or a code's or token's grant).
+    let watched = match resolver {
+        Resolver::Principal | Resolver::PrincipalAgent => format!("{kind}, {id}, org_id"),
+        Resolver::GrantAgent => format!("{id}, family_id"),
+        // `orgs.id` cannot change (`orgs_id_immutable`, in `ref_sql`).
+        Resolver::OrgAgent => id.clone(),
+        _ => format!("{id}, org_id"),
+    };
+    // A writer-passed id has no follow trigger, so a relabel would leave it
+    // naming the old principal: the check watches the label as well.
+    let watched = if *passed { format!("{watched}, {label}") } else { watched };
+    let message = format!("{table}.{id} is not the {what} its {label} names in this organization");
+    [
+        format!(
+            "CREATE TRIGGER {table}_{id}_org_parent BEFORE INSERT ON {table} WHEN {refused} \
+             BEGIN SELECT RAISE(ABORT, '{message}'); END;"
+        ),
+        format!(
+            "CREATE TRIGGER {table}_{id}_org_parent_update BEFORE UPDATE OF {watched} ON {table} WHEN {refused} \
+             BEGIN SELECT RAISE(ABORT, '{message}'); END;"
+        ),
+    ]
 }
 
 fn refs_run(conn: &Connection, refs: &'static [&'static str]) -> anyhow::Result<String> {
@@ -1577,6 +1704,159 @@ mod tests {
             }
             conn.execute(&row(table, "'agent'", &agent, ("'agent'", agent.as_str())), []).unwrap();
         }
+    }
+
+    /// Slice M1: every argument of [`PEOPLE_PART`] is `user:` and a pair one
+    /// of this crate's I5 parts listed, word for word (the two
+    /// `deliverable_releases` pairs are `ua-deliverables`' and are checked
+    /// in `ua-tools`, `people_schema.rs`); no seat or service identity.
+    #[test]
+    fn the_people_arguments_are_released_pairs_a_person_can_hold() {
+        let released: Vec<&str> = CREDENTIALS_REFS
+            .iter()
+            .chain(WORK_REFS)
+            .chain(MESSAGING_REFS)
+            .chain(REGISTRY_REFS)
+            .copied()
+            .collect();
+        for arg in PEOPLE_REFS {
+            let r = people_ref(arg).unwrap();
+            let plain = arg.strip_prefix("user:").unwrap();
+            assert!(parse(arg).is_err(), "{arg}: not a reference argument, so not a reference part");
+            if r.table != "deliverable_releases" {
+                assert!(released.contains(&plain), "{arg} is not a released I5 reference");
+            }
+            assert!(!["org_seats", "org_service_identities"].contains(&r.table.as_str()), "{arg}");
+        }
+        for bad in [
+            "session_profiles.identity>principal_id@principal",
+            "user:tokens.agent_label>agent_id@agent",
+            "user:wakes.node>node_id@node",
+            "user:nobody",
+        ] {
+            assert!(people_ref(bad).is_err(), "{bad}");
+        }
+        let part = crate::Part::from(PEOPLE_PART);
+        assert!(reference_parts(&[part]).is_empty(), "the people part adds no reference");
+    }
+
+    /// Slice M1: a listed pair also accepts `('user', id)` when `id` is the
+    /// user whose membership in the row's organization carries the label;
+    /// nothing else the I5 check refused is accepted, and a pair the part
+    /// does not list still refuses every `user`.
+    #[test]
+    fn the_people_part_lets_a_listed_pair_name_a_member_of_the_rows_organization() {
+        const TWIN: &str = "eeeeeeee-0000-7000-8000-000000000005";
+        const PAIRS: Procedure = ref_part(
+            "test.twin",
+            &[
+                "twins.wide>wide_id@principal:passed",
+                "twins.narrow>narrow_id@principal_agent:passed",
+                "twins.seat>seat_id@principal_agent:passed",
+            ],
+        );
+        const PEOPLE: Procedure = Procedure {
+            name: "test.people",
+            version: 1,
+            standalone: false,
+            run: people_run,
+            args: &[
+                "user:twins.wide>wide_id@principal:passed",
+                "user:twins.narrow>narrow_id@principal_agent:passed",
+            ],
+        };
+        let mut conn = db();
+        conn.execute_batch(&format!(
+            "INSERT INTO nodes (node, registered_at, node_id) VALUES ('alpha-1', '2026-01-01T00:00:00+00:00', '{TWIN}');
+             CREATE TABLE twins (id INTEGER PRIMARY KEY, org_id TEXT NOT NULL DEFAULT 'default',
+                                 wide TEXT, narrow TEXT, seat TEXT);
+             CREATE TRIGGER twins_org_immutable BEFORE UPDATE OF org_id ON twins
+                 BEGIN SELECT RAISE(ABORT, 'immutable'); END;"
+        ))
+        .unwrap();
+        crate::schema::apply(&mut conn, &[PAIRS]).unwrap();
+        let e = crate::schema::apply(&mut conn, &[PEOPLE]).unwrap_err().to_string();
+        assert!(e.contains("org_memberships does not exist"), "{e}");
+        conn.execute_batch(
+            "CREATE TABLE org_memberships (org_id TEXT NOT NULL, user_id TEXT NOT NULL, name TEXT NOT NULL,
+                                           PRIMARY KEY (org_id, user_id));
+             INSERT INTO org_memberships VALUES ('default', 'u-1', 'alpha-1'), ('org-b', 'u-2', 'alpha-1'),
+                                                ('default', 'u-3', 'gamma-1');",
+        )
+        .unwrap();
+        crate::schema::apply(&mut conn, &[PEOPLE]).unwrap();
+        let insert = |column: &str, label: &str, kind: &str, id: &str| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO twins ({column}, {column}_kind, {column}_id) VALUES ('{label}', {kind}, {id})"
+                ),
+                [],
+            )
+        };
+        for column in ["wide", "narrow"] {
+            let why =
+                format!("twins.{column}_id is not the principal its {column} names in this organization");
+            // The member of the row's organization, matched case-insensitively.
+            insert(column, "ALPHA-1", "'user'", "'u-1'").unwrap();
+            // The agent is still accepted.
+            insert(column, "alpha-1", "'agent'", &format!("'{A}'")).unwrap();
+            // Another organization's member of the same name, a member whose
+            // name is another label, nobody, and a half pair: refused alike.
+            for (label, kind, id) in [
+                ("alpha-1", "'user'", "'u-2'"),
+                ("alpha-1", "'user'", "'u-3'"),
+                ("alpha-1", "'user'", "'u-9'"),
+                ("alpha-1", "'user'", "NULL"),
+                ("alpha-1", "NULL", "'u-1'"),
+            ] {
+                let e = insert(column, label, kind, id).unwrap_err().to_string();
+                assert!(e.contains(&why), "{column} {label} {kind} {id}: {e}");
+            }
+            // The update check is replaced too, and still watches the label.
+            let e = conn
+                .execute(&format!("UPDATE twins SET {column}_id = 'u-2' WHERE {column}_kind = 'user'"), [])
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&why), "{e}");
+            let e = conn
+                .execute(&format!("UPDATE twins SET {column} = 'gamma-1' WHERE {column}_kind = 'user'"), [])
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(&why), "a relabel without the id: {e}");
+        }
+        // `principal` still accepts the node; `principal_agent` still refuses it.
+        insert("wide", "alpha-1", "'node'", &format!("'{TWIN}'")).unwrap();
+        assert!(insert("narrow", "alpha-1", "'node'", &format!("'{TWIN}'")).is_err());
+        // A pair the part does not list keeps its agent-only check.
+        let e = insert("seat", "alpha-1", "'user'", "'u-1'").unwrap_err().to_string();
+        assert!(e.contains("twins.seat_id is not the principal"), "{e}");
+        insert("seat", "alpha-1", "'agent'", &format!("'{A}'")).unwrap();
+        // Re-applying the recorded part changes nothing.
+        assert!(crate::schema::apply(&mut conn, &[PAIRS, PEOPLE]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_people_part_needs_each_pairs_reference_part_first() {
+        const PEOPLE: Procedure = Procedure {
+            name: "test.people",
+            version: 1,
+            standalone: false,
+            run: people_run,
+            args: &["user:twins.wide>wide_id@principal:passed"],
+        };
+        let mut conn = db();
+        conn.execute_batch(
+            "CREATE TABLE org_memberships (org_id TEXT, user_id TEXT, name TEXT);
+             CREATE TABLE twins (id INTEGER PRIMARY KEY, org_id TEXT NOT NULL DEFAULT 'default', wide TEXT,
+                                 wide_kind TEXT, wide_id TEXT);",
+        )
+        .unwrap();
+        let e = crate::schema::apply(&mut conn, &[PEOPLE]).unwrap_err().to_string();
+        assert!(e.contains("twins_wide_id_org_parent does not exist"), "{e}");
+        assert_eq!(
+            one(&conn, "SELECT group_concat(name) FROM schema_parts WHERE name = 'test.people'"),
+            None
+        );
     }
 
     #[test]

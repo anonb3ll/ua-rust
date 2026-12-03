@@ -726,6 +726,16 @@ pub(crate) fn tenant_no_move_sql(conn: &Connection, table: &str) -> anyhow::Resu
 /// A plain `UPDATE` that collides across organizations now fails here with
 /// the guard's message rather than with SQLite's `UNIQUE constraint failed`;
 /// it failed before too, only the wording changed.
+///
+/// The guard is correct only beside `<table>_org_immutable`, and the two are
+/// not independent: `org_id IS NOT NEW.org_id` finds a victim in another
+/// organization, so it cannot see an update that also moves the row *into*
+/// the victim's organization (`SET org_id = <victim org>, id = <victim
+/// key>`), where the victim's `org_id` equals `NEW.org_id`. That path is
+/// refused only because `_org_immutable` refuses every `org_id` change.
+/// Dropping or relaxing `_org_immutable` reopens it; the classification
+/// test (`org_classification.rs`) requires both triggers on every tenant
+/// table.
 pub(crate) fn tenant_no_move_update_sql(conn: &Connection, table: &str) -> anyhow::Result<Option<String>> {
     let id = Identity::read(conn, table)?;
     if id.is_empty() {
@@ -814,6 +824,10 @@ pub struct RoleRow {
     pub role: String,
     pub added_by: String,
     pub added_at: String,
+    /// The agent the grant is bound to (`principal_id`, its kind `'agent'`),
+    /// or `None` when not recorded: a person's grant, a label no agent of the
+    /// organization held when it was written, or a legacy row (slice I7d).
+    pub principal_id: Option<String>,
 }
 
 /// An agent seat. `office_slug` is the office's addressable id.
@@ -826,6 +840,8 @@ pub struct SeatRow {
     pub profile: String,
     pub agent_kind: String,
     pub created_at: String,
+    /// The agent the seat is bound to, as [`RoleRow::principal_id`].
+    pub principal_id: Option<String>,
 }
 
 /// A seat to insert or move. The office slug is resolved by the caller.
@@ -837,6 +853,8 @@ pub struct NewSeat {
     pub profile: String,
     pub agent_kind: String,
     pub created_at: String,
+    /// The agent the seat is bound to, as [`RoleRow::principal_id`].
+    pub principal_id: Option<String>,
 }
 
 /// A writer-passed `(kind, id)` pair: both halves or neither (`NULL`, not
@@ -859,13 +877,18 @@ pub trait OrgWrite: OrgRead {
     fn insert_office(&mut self, row: &OfficeRow) -> UaResult<()>;
     /// Insert a role grant. `by` is the verified `(kind, id)` pair of
     /// `row.added_by` (`org_role_grants.added_by_kind` / `added_by_id`,
-    /// writer-passed): both halves or neither.
+    /// writer-passed): both halves or neither. `row.principal_id` is written
+    /// as the subject pair (`'agent'` and the id, or both `NULL`).
     fn insert_role(&mut self, row: &RoleRow, by: ActorPair<'_>) -> UaResult<()>;
     /// Re-grant a role. `added_by` is rewritten, so its pair is rewritten in
     /// the same statement: `by`, or `NULL` when not recorded, never the
-    /// previous actor's pair beside the new label (slice I7a).
+    /// previous actor's pair beside the new label (slice I7a). The subject
+    /// pair is rewritten from `row.principal_id` in the same statement, so a
+    /// re-grant binds the row to the agent it names now (slice I7d).
     fn update_role(&mut self, row: &RoleRow, by: ActorPair<'_>) -> UaResult<()>;
+    /// Insert a seat with its subject pair from `row.principal_id`.
     fn insert_seat(&mut self, row: &NewSeat) -> UaResult<()>;
+    /// Move a seat, rewriting its subject pair from `row.principal_id`.
     fn update_seat(&mut self, row: &NewSeat) -> UaResult<()>;
     fn insert_service(&mut self, org_id: &str, label: &str) -> UaResult<()>;
     fn set_allow_remote_embedder(&mut self, org_id: &str, allow: bool) -> UaResult<()>;
@@ -932,7 +955,7 @@ fn offices_sql(c: &Connection, org_id: &str) -> UaResult<Vec<OfficeRow>> {
 
 fn roles_sql(c: &Connection, org_id: &str) -> UaResult<Vec<RoleRow>> {
     let mut stmt = c.prepare(
-        "SELECT org_id, label, role, added_by, added_at FROM org_role_grants \
+        "SELECT org_id, label, role, added_by, added_at, principal_id FROM org_role_grants \
          WHERE org_id = ?1 ORDER BY label COLLATE NOCASE",
     )?;
     let rows = stmt.query_map([org_id], |r| {
@@ -942,6 +965,7 @@ fn roles_sql(c: &Connection, org_id: &str) -> UaResult<Vec<RoleRow>> {
             role: r.get(2)?,
             added_by: r.get(3)?,
             added_at: r.get(4)?,
+            principal_id: r.get(5)?,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(UaError::from)
@@ -949,8 +973,8 @@ fn roles_sql(c: &Connection, org_id: &str) -> UaResult<Vec<RoleRow>> {
 
 fn seats_sql(c: &Connection, org_id: &str) -> UaResult<Vec<SeatRow>> {
     let mut stmt = c.prepare(
-        "SELECT s.org_id, s.label, s.office_id, o.slug, s.profile, s.agent_kind, s.created_at \
-         FROM org_seats s \
+        "SELECT s.org_id, s.label, s.office_id, o.slug, s.profile, s.agent_kind, s.created_at, \
+         s.principal_id FROM org_seats s \
          JOIN offices o ON o.org_id = s.org_id AND o.id = s.office_id \
          WHERE s.org_id = ?1 \
          ORDER BY o.created_at, o.id, s.created_at, s.label COLLATE NOCASE",
@@ -964,9 +988,16 @@ fn seats_sql(c: &Connection, org_id: &str) -> UaResult<Vec<SeatRow>> {
             profile: r.get(4)?,
             agent_kind: r.get(5)?,
             created_at: r.get(6)?,
+            principal_id: r.get(7)?,
         })
     })?;
     rows.collect::<Result<Vec<_>, _>>().map_err(UaError::from)
+}
+
+/// The kind half of a registry subject pair: `'agent'` beside an id, else
+/// `NULL` (until M1 a registry pair names an agent only, `principal_agent`).
+fn subject_kind(id: &Option<String>) -> Option<&'static str> {
+    id.as_ref().map(|_| "agent")
 }
 
 fn services_sql(c: &Connection, org_id: &str) -> UaResult<Vec<String>> {
@@ -1032,9 +1063,19 @@ impl OrgWrite for WriteTx<'_> {
 
     fn insert_role(&mut self, row: &RoleRow, by: ActorPair<'_>) -> UaResult<()> {
         self.execute(
-            "INSERT INTO org_role_grants (org_id, label, role, added_by, added_at, added_by_kind, added_by_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![row.org_id, row.label, row.role, row.added_by, row.added_at, by.0, by.1],
+            "INSERT INTO org_role_grants (org_id, label, role, added_by, added_at, added_by_kind, added_by_id, \
+             principal_kind, principal_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                row.org_id,
+                row.label,
+                row.role,
+                row.added_by,
+                row.added_at,
+                by.0,
+                by.1,
+                subject_kind(&row.principal_id),
+                row.principal_id
+            ],
         )?;
         Ok(())
     }
@@ -1042,8 +1083,19 @@ impl OrgWrite for WriteTx<'_> {
     fn update_role(&mut self, row: &RoleRow, by: ActorPair<'_>) -> UaResult<()> {
         let n = self.execute(
             "UPDATE org_role_grants SET role = ?1, added_by = ?2, added_at = ?3, added_by_kind = ?6, \
-             added_by_id = ?7 WHERE org_id = ?4 AND label = ?5 COLLATE NOCASE",
-            params![row.role, row.added_by, row.added_at, row.org_id, row.label, by.0, by.1],
+             added_by_id = ?7, principal_kind = ?8, principal_id = ?9 \
+             WHERE org_id = ?4 AND label = ?5 COLLATE NOCASE",
+            params![
+                row.role,
+                row.added_by,
+                row.added_at,
+                row.org_id,
+                row.label,
+                by.0,
+                by.1,
+                subject_kind(&row.principal_id),
+                row.principal_id
+            ],
         )?;
         if n == 0 {
             return Err(UaError::not_found(format!("no role grant for {}", row.label)));
@@ -1053,18 +1105,35 @@ impl OrgWrite for WriteTx<'_> {
 
     fn insert_seat(&mut self, row: &NewSeat) -> UaResult<()> {
         self.execute(
-            "INSERT INTO org_seats (org_id, label, office_id, profile, agent_kind, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![row.org_id, row.label, row.office_id, row.profile, row.agent_kind, row.created_at],
+            "INSERT INTO org_seats (org_id, label, office_id, profile, agent_kind, created_at, principal_kind, \
+             principal_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                row.org_id,
+                row.label,
+                row.office_id,
+                row.profile,
+                row.agent_kind,
+                row.created_at,
+                subject_kind(&row.principal_id),
+                row.principal_id
+            ],
         )?;
         Ok(())
     }
 
     fn update_seat(&mut self, row: &NewSeat) -> UaResult<()> {
         let n = self.execute(
-            "UPDATE org_seats SET office_id = ?1, profile = ?2, agent_kind = ?3 \
-             WHERE org_id = ?4 AND label = ?5 COLLATE NOCASE",
-            params![row.office_id, row.profile, row.agent_kind, row.org_id, row.label],
+            "UPDATE org_seats SET office_id = ?1, profile = ?2, agent_kind = ?3, principal_kind = ?6, \
+             principal_id = ?7 WHERE org_id = ?4 AND label = ?5 COLLATE NOCASE",
+            params![
+                row.office_id,
+                row.profile,
+                row.agent_kind,
+                row.org_id,
+                row.label,
+                subject_kind(&row.principal_id),
+                row.principal_id
+            ],
         )?;
         if n == 0 {
             return Err(UaError::not_found(format!("no seat for {}", row.label)));

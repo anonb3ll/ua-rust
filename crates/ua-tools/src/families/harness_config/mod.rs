@@ -542,8 +542,11 @@ fn apply_grants(
         let Some(r) = current.get(&surface).filter(|r| r.hash == hash && r.path == path) else { continue };
         let last = last_applied(c, org, node, agent, &surface)?;
         let payload = canonical(org, node, &surface, &path, version, &r.content, &last);
+        // Matched by label: this read-only listing only shows a pass, and
+        // the gate that spends it matches its requester by agent id
+        // (`approvals::gate_via`, slice I7c).
         if let Some(RequestState::Approved { approval_id }) =
-            approvals::peek(c, hub.cfg(), org, agent, APPLY_TOOL, &payload)?
+            approvals::peek(c, hub.cfg(), org, agent, None, APPLY_TOOL, &payload)?
         {
             grants.push(json!({
                 "proposal_id": id,

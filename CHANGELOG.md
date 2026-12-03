@@ -33,6 +33,26 @@ from its commit history.
   record the caller's verified principal id, and the store accepts only an
   id a live principal of that organization holds.
 
+- People, schema only (slice M1 of `docs/identity-migration.md`). Five
+  parts, registered after the no-move guard sweep:
+  `organization.v2.people` (`users`, global and nameless, never deleted;
+  `org_memberships`, one per user and organization with an org-local name
+  unique per organization, writing the name timeline with kind `user`;
+  `org_bootstrap`, the once-only tombstone),
+  `organization.v2.people.tenant` (the membership's organization
+  triggers), `organization.v1.tools.ui_sessions` (`ui_sessions` gains
+  `org_id`, `'default'` for every existing session, so no grant table lacks
+  one), `organization.v2.tools.ui_auth` (a nullable, immutable `user_id` on
+  `ui_sessions`, `login_links`, `passkeys` and `webauthn_states`; a
+  session's user must be a member of its organization) and
+  `identity.v1.people` (the parent checks of the 14 pairs a person can hold
+  also accept a `('user', id)` pair naming the row's label's membership in
+  the row's organization; seats and service identities stay agent-only).
+  Nothing writes a user, membership or tombstone yet, no read changes, and
+  enrolment and token issuance stay closed; the bootstrap and membership
+  reads are M2. Adds an audit test that a rowid reused after a delete stays
+  at the I6 watermark and unbound. Rollback: restore the backup and run the
+  previous build.
 - `oauth_codes(family_id)`, an additive schema part of its own
   (`oauth.v2.codes_family_index`, gate 1 follow-up, hub #2864). The grant's
   code lookups scan `oauth_codes` by `family_id` — the rehome check in
@@ -41,6 +61,22 @@ from its commit history.
   organization of its own (its grant does), so no organization part adds an
   organization column to it, no no-move guard covers it, and the part does not
   interact with the guard sweep registered last.
+- Role grants, seats and relay drafts are held by principal id (slice I7d
+  of `docs/identity-migration.md`; no schema). `org_role_register` and
+  `org_seat_register` bind the row to the agent that holds its label in the
+  caller's organization when it is written (its `('agent', id)` subject
+  pair), never a configured person's label and never from an argument. The
+  registry's reads (`ua_org::offices_for_identity`, the new
+  `role_for_identity`, and the "active identity without office" finding)
+  match a bound row by its id only and an unbound row by its label, so a
+  forgotten agent's grant or seat is not its label's next holder's.
+  Granting or seating the label again rebinds the row to its holder now and
+  reports a change; the `role.updated` and `seat.updated` events name the
+  `previous_principal_id` and the new `principal_id`. `relay_manage` status,
+  list and cancel match a draft by the requester `(kind, id)` pair it
+  recorded, and by label only when it recorded none.
+  Mailbox reads (condition D3), Zulip fetch cursors (I8c) and service
+  identities stay by label.
 - Credentials and sessions resolve by principal id (slice I7a of
   `docs/identity-migration.md`; no schema). `Caller` carries the verified
   `principal_kind` and `principal_id`, set only by the HTTP resolver from the
@@ -83,9 +119,34 @@ from its commit history.
   a name the node once had. A lifecycle row written for a label before it was
   registered, and left unbound by the birth propagation, is bound to the
   agent's id by its next lifecycle write.
-  Delegations, approvals and node ownership (slice I7c) and role
-  grants and seats (slice I7d) are still read by label and carry over to a
-  label's next holder.
+  Role grants and seats (slice I7d) are still read by label and carry over
+  to a label's next holder.
+
+- Work is matched by principal id (slice I7c of
+  `docs/identity-migration.md`; no schema). The claim gate and `is_retired`
+  read the lifecycle row bound to the agent's id (the label's holder's, or
+  the id the row naming the agent records), so a stop written before a
+  rename by SQL holds under the new name; a label no agent holds still reads
+  every row under it. A task claim, a node's owner, a delegation's
+  destination and sender, and the operator claim release compare the id the
+  row records, and the label only when it records none
+  (`<id> = ? OR (<id> IS NULL AND <label> = ?)`): a renamed agent keeps its
+  claims, nodes and delegations, and the label's next holder after a forget
+  takes none of them (`node_owned_elsewhere` for the forgotten agent's
+  node). The node count per agent and the session credential's node check
+  are by id; `node_reassign` updates the row by `node_id`. Whether an
+  approval's resolver is its requester compares the verified
+  `(kind, id)` pairs when both sides have one, and the labels otherwise;
+  people have no principal until memberships exist, so a person's approval
+  is still compared by label; an agent's own deny or revoke also needs the
+  label its request recorded, so a renamed agent's withdrawal, which the
+  receipt would read as a human's, waits for a human. The approval gate matches a call to its
+  requester's denial, pass or pending request the same way, so the label's
+  next holder after a forget never spends the forgotten agent's approved
+  pass. The delegation run fence and the dispatch
+  run checks still compare recorded labels but are refuse-only: a recorded
+  agent id that differs from the caller's refuses. `delegations.to_agent_id`
+  stays label-resolved (condition D3).
 
 - The identity backfill and principal-birth propagation (slice I6 of
   `docs/identity-migration.md`). The standalone schema part

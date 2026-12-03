@@ -315,7 +315,8 @@ No refusal carries another organization's id, name, slug, count or status.
 
 ### People and sessions (`#2791`)
 
-- `users (id, display_name, status, bootstrap, created_at)`: global, no name.
+- `users (id, status, bootstrap, created_at)`: global, no name (not even a
+  display name).
 - `org_memberships (org_id, user_id, name, role, profile, added_by, added_at)`,
   `PRIMARY KEY (org_id, user_id)`, `UNIQUE (org_id, name COLLATE NOCASE)`, the
   `role` `CHECK` holding the contract's five values (open question 7).
@@ -670,7 +671,8 @@ both refusals.
 `user`) and `principal_id`: a binding whose identity has an `agents` row
 names `('agent', id)`, and one whose identity has none stays `(NULL, NULL)`
 until M1, which replaces the parent trigger so a `user` id can name a
-membership. The resolver goes by label alone: a verified person who
+membership (done: `identity.v1.people`, *As built for M1*; the fill still
+writes only `('agent', id)`). The resolver goes by label alone: a verified person who
 heartbeats gets an `agents` row, so that person's binding also records
 `('agent', id)`. That is harmless for profile bindings (nothing reads the
 pair before I7a), but it means **I5d must not reuse the `principal`
@@ -982,7 +984,9 @@ refused. It lives in `ua-store` beside the other I5 parts rather than in
   service identity must be an agent label, a role is a person's or an
   agent's). The pair keeps its shape, and its kind column still admits
   `node` and `user`, so I8d rekeys these tables as it rekeys every pair; M1
-  replaces the check with one that also reads `org_memberships`. Every other
+  replaces the check with one that also reads `org_memberships` (done for
+  `org_role_grants`' `label` and `added_by`, *As built for M1*; seats and
+  service identities stay agent-only). Every other
   `principal` reference keeps accepting `node`.
 - **Where the kind comes from.** For `added_by` it is the caller's verified
   kind (D1: `Caller.principal_kind`). The `label` pairs name the **subject**
@@ -1157,11 +1161,15 @@ finds its tables and changes nothing.
   both.
 - **Propagation (open question 15, as ruled).** The procedure records
   `identity_backfill_watermarks (table_name, max_rowid)`, the largest rowid
-  of each referencing table at the backfill, fixed once written. (A table
-  without an `INTEGER PRIMARY KEY` can reuse a rowid after a `VACUUM`, so
-  rowids there do not strictly grow; a new row that takes a rowid at or
-  below the watermark is simply never propagated and stays unbound, which
-  fails safe.) It then
+  of each referencing table at the backfill, fixed once written. (Rowids do
+  not strictly grow: without `AUTOINCREMENT`, SQLite gives a new row the
+  largest rowid plus one, so deleting the highest row lets the next insert
+  reuse its rowid, even in a table with an `INTEGER PRIMARY KEY`; a table
+  without one can also renumber on a `VACUUM`. A new row that takes a rowid
+  at or below the watermark is simply never propagated and stays unbound,
+  which fails safe; M1 added the audit test,
+  `a_rowid_reused_after_a_delete_stays_at_the_watermark_and_unbound` in
+  `principal_backfill.rs`.) It then
   adds one trigger per reference, `<table>_<id>_propagate`, `AFTER INSERT ON
   principal_names`, when the interval is a principal's first (an `agents` or
   `nodes` row inserted with its id; a rename opens a later interval and
@@ -1215,16 +1223,22 @@ what makes it safe.**
 | `orgs` | `memory_consolidator_id` | none: updated |
 
 Later backfill families (`#2876`). A table family converted after I6 ships
-its own backfill part, `backfill_part(<name>, <refs>)`, over tables no
-earlier backfill part lists: each referencing table belongs to one backfill
-part, and a part that lists a table another part already recorded is
-refused with its name, instead of reading as committed. The objects every
-family shares are created once, by the first backfill part on a database,
-and a later part finds them and leaves them: the tenant scoping of
+its own backfill part, `backfill_part(<name>, <refs>, false)`, over tables
+no earlier backfill part lists: each referencing table belongs to one
+backfill part, and a part that lists a table another part already recorded
+is refused with its name, instead of reading as committed (the same refusal
+covers a propagation trigger dropped by hand after a part committed, and its
+message names both causes). The objects every family shares are created
+once, by the released part (`identity.v1.backfill`, built with `released:
+true`), and a later part finds them and leaves them: the tenant scoping of
 `principal_names_start_unknown`, its three guards and
 `principal_names_start_known` (all four whole-table, so one set covers every
-family), and the `forget_reuse_dangling` counter, which stays the first
-part's snapshot. The watermark guards are per family: the first part keeps
+family), and the `forget_reuse_dangling` counter, which stays the released
+part's snapshot. This is keyed on the flag, not on which part runs first
+(`#2877`): a later part registered ahead of the released one is refused
+before it writes anything, and the released part refuses to run where the
+shared objects already exist, so its DDL cannot depend on registration
+order. The watermark guards are per family: the released part keeps
 `identity_backfill_watermarks_{fixed,no_delete,no_insert}`, scoped by
 `WHEN table_name IN (<its tables>)`; a later part adds
 `identity_backfill_watermarks_{fixed,no_delete,no_insert}_<table>` for each
@@ -1368,7 +1382,8 @@ the schema is unchanged and dual-write continues.
     `oauth_tokens` under `auth_tokens` through their grant's organization
     (`evidence_bundle::snapshot`); a hub bundle counts them all.
 
-  *Deferred, and why.*
+  *Still on labels (deferred), and why.* None of these grants an authority
+  today, so leaving them label-keyed is a scope decision.
 
   - **The registry's subject pairs** (`principal_kind` / `principal_id` on
     `org_role_grants`, `org_seats`, `org_service_identities`) stay `NULL`.
@@ -1487,14 +1502,14 @@ the schema is unchanged and dual-write continues.
 
   *Deferred, and why.*
 
-  - **Reads still by label, owned by I7c:** the claim gate
-    (`governance::stopped`) and the HTTP adapter's `is_retired` read the
-    lifecycle row by label (the I7a resolver also checks by id); delegation
-    acceptance reads `delegations.to_agent`; the requester-never-approves
-    check reads approvals by label; `node_register` / `node_heartbeat`
-    check a node's owner by label. So after a forget, the label's next holder
-    still claims a delegation made to the forgotten agent (pinned in
-    `identity_two_org.rs`).
+  - **Reads still by label, owned by I7c** (built there, *As built for
+    I7c*): the claim gate (`governance::stopped`) and the HTTP adapter's
+    `is_retired` read the lifecycle row by label (the I7a resolver also
+    checks by id); delegation acceptance reads `delegations.to_agent`; the
+    requester-never-approves check reads approvals by label;
+    `node_register` / `node_heartbeat` check a node's owner by label. So
+    after a forget, the label's next holder still claims a delegation made
+    to the forgotten agent (pinned in `identity_two_org.rs` until I7c).
   - **Registry authority, owned by I7d:** role grants and seats are read by
     label (`ua_org::authz`) and their subject pairs are `NULL` (open question
     14), so a forget leaves them with the label (pinned in
@@ -1529,11 +1544,230 @@ the schema is unchanged and dual-write continues.
   (D3).
   Tests: `tasks_tenant.rs`, `nodes_tenant.rs`, `delegation_tenant.rs`,
   `approvals_tenant.rs`.
+
+  *As built for I7c.* No schema part; every column and index it reads came
+  with I4–I6. The one new statement is in `ua_store::principal_ids`
+  (`task_claimant_id`, raw-SQL ratchet).
+
+  - **One lookup, then the id.** A work check names its agent by label, the
+    lookup key, and resolves the id once (`agents::holder_id`, through
+    `label_holder`: no new label predicate). It then compares the id the row
+    records, and the label only when the row's id is `NULL`, in the same
+    literal (`<id> = ? OR (<id> IS NULL AND <label> = ?)`, or
+    `agents::names_agent` where the check is in Rust). No id is read from a
+    label (open question 15). Sites: the task claim (`task_claim`'s
+    held-by-another test and its `UPDATE` guard, `task_update`'s claimant
+    checks, `claim_release`'s expected claimant, by `tasks.claimed_by_id`);
+    node ownership (`nodes::check_owner` for `node_register`,
+    `node_heartbeat` and every `owned_node` caller, by `nodes.agent_id`; the
+    per-agent node count; the session credential's node check, against the
+    credential's own agent id); `node_reassign`'s update, by `node_id`; and
+    delegations (claim, release, retry, fail, complete and cancel, by
+    `to_agent_id`, and `from_agent_id` where the sender may act). A
+    transition binds the actor's id through a one-row `WITH actor(id)`
+    prefix, resolved in its own transaction.
+  - **The claim gate and `is_retired`.** Both read the lifecycle row bound
+    to the agent's id: the id the caller read from the row naming the agent
+    (a claim's `claimed_by_id`, a node's `agent_id`) or else the label's
+    holder's. A stop written before a rename by SQL holds under the new name
+    until the agent's next lifecycle write moves the row (the window I7b
+    left), and a row a rename left under a name is never the state of that
+    name's next holder. **Deviation, fail-closed:** when no agent row holds
+    the label (or it has no id), every row under the label is read, not only
+    `NULL`-id ones: a configuration token's label, or a row naming an agent
+    by a name a rename left behind, still meets a stop recorded under it.
+    No id is read from the label either way.
+  - **Delegation targets (D3).** `delegations.to_agent_id` stays
+    label-resolved: the caller chooses the destination by label, the fill
+    resolves it, and the agreement check holds the id to the label written.
+    Acceptance reads it as a narrowing input: a row whose id is set is the
+    agent's that id names, whatever label either holds now.
+  - **Approvals (D1).** Whether the resolver is the requester (the
+    `self_approval` refusal, and the requester's own deny or revoke)
+    compares `(requested_by_kind, requested_by_id)` with the caller's
+    verified principal when both are set, and the labels otherwise. A
+    `NULL` pair is *not recorded*, never "a different principal". People
+    have no principal until M1, and only a person approves, so the approve
+    path stays label-compared today. An agent's deny or revoke of its own
+    request needs the pair *and* the recorded label: the receipt decides
+    "the requester withdrew it" by comparing labels (`resolver_is_requester`
+    in export and verify), so a renamed agent's withdrawal under its new
+    name would export as a human decision. It is refused and waits for a
+    human until receipts carry the pairs (refuse-only).
+  - **Approval passes (ruling 2 of the I7c read).** The gate's match of a
+    call to its requester's denial, pass or pending request (`gate_via`,
+    `peek`, `stale_pass` and dispatch's stale-pass check) applies the same
+    rule in SQL: `(requested_by_kind = 'agent' AND requested_by_id = ?)`
+    when the row records a pair and the caller acts as a verified agent
+    (`Caller::actor_agent_id`), else `requested_by = ?`. A pass follows its
+    agent through a rename, and after a forget the label's next holder
+    parks a request of its own instead of spending the forgotten agent's
+    pass. A caller with no verified principal (the CLI, MCP stdio), a
+    person, and a row written before I7a keep the label match; so does the
+    harness-configuration grant listing, which only shows a pass the gate
+    then matches by id.
+  - **Case.** With no id to key on, the lifecycle read's label half (and
+    `label_holder`'s lifecycle lookup) already matches without regard to
+    case: `agent_lifecycle.agent` is declared `COLLATE NOCASE` as its key,
+    and SQLite compares `agent = ?` under the column's collation. A case
+    variant of a stopped label is refused, never read as `active`; a test
+    pins it.
+  - **Refuse-only label comparisons (ruling 3 of the I7c read).** The
+    delegation run fence (`tasks.claimed_by`, `current_run_agent`) and the
+    dispatch run checks (a run's owner for `dispatch_report_self` and
+    `dispatch_resume`, a non-operator `dispatch_cancel`, and whether a task
+    is free for a dispatch or resume) compare the labels the claim and the
+    run recorded. Each is now refuse-only and says so where it is made: the
+    fence is AND-ed onto the id match; a dispatch check also requires the
+    recorded id (`dispatch_runs.agent_id`, `tasks.claimed_by_id`) to equal
+    the caller's or target's when both are known (`dispatch::same_agent`).
+    After a rename the renamed agent is refused under its new label and the
+    label's next holder by its id; neither is admitted.
+
+  *Deferred, and why.*
+
+  - **Dispatch runs stay keyed by label** (`dispatch_runs.agent_label`):
+    the id only narrows the match above. Keying a run by id, so a renamed
+    agent keeps reporting on its run under its new name, waits for I8.
+  - **The label-key ratchet is unchanged: 184 label predicates in 41 files,
+    19 attribution predicates, 18 `caller.label` binds.** Every moved read
+    keeps its label branch for `NULL`-id rows in the same literal, as I7a's
+    and I7b's did; those go when I8 makes the ids `NOT NULL`.
+
+  Tests: `crates/ua-tools/tests/tasks_tenant.rs` (rename by SQL: the renamed
+  agent renews its claim and the label's next holder gets `safe_wait`; a
+  pause or retirement written before the rename refuses the claim under the
+  new name and `is_retired` reads it, and the old name's next holder is not
+  stopped); `nodes_tenant.rs` (the renamed owner heartbeats, claims from
+  and counts its node, `node_limit`; the label's next holder is refused
+  `node_owned_elsewhere`); `delegation_tenant.rs` (the renamed target
+  claims and completes; the label's next holder can neither claim, complete
+  nor cancel); `approvals_tenant.rs` (the renamed requester denies its own
+  request; the label's next holder is not the requester, `not_human`;
+  after a forget and a new registration, the forgotten agent's approved
+  pass is not the new holder's to spend); `identity_two_org.rs` (§10 row 8
+  flipped for delegations, approvals and nodes). Each fails on the I7b
+  head. Pinned without failing there (base read every row under the label,
+  under the column's case-insensitive collation): `tasks_tenant.rs` (a stop
+  bound to another id still refuses under a label no agent holds, and a
+  case variant of a stopped label with no holder is refused); and, failing
+  there, `delegation_tenant.rs` (a run fence refuses the renamed agent
+  and the label's next holder) and `dispatch.rs` (the label's next holder
+  can neither report on, cancel nor take over the renamed agent's run or
+  claim).
 - **I7d. Messaging, Zulip, registry.** The registry's authority reads
   (`ua_org::authz`, seats and roles) move to the `(principal_kind,
   principal_id)` pairs once I7a's writers fill them. Tests:
   `messaging_tenant.rs`, `notify_tenant.rs`, `org_registry_tenant.rs`, `ua-org`
   registry tests.
+
+  *As built for I7d.* No schema part; every column and index it reads came
+  with I4–I6 (the I5d and I5c pairs).
+
+  - **What decides who holds a grant or a seat.** `ua_org::authz` reads no
+    grant or seat: until memberships exist (M1) every authority it decides
+    comes from configuration (`human_identities`, `lifecycle_operators`).
+    The registry reads that decide who holds a role or a seat are
+    `ua_org::offices_for_identity` / `office_for_identity`, the new
+    `role_for_identity` (the read M1's `OrgRole` takes), and the findings
+    (`validate`, reported by `org_registry_read` and `system_doctor`'s
+    registry health: an active agent with no office). These moved.
+  - **The subject source (open question 14, the item I7a left open).**
+    `org_role_register` and `org_seat_register` bind the row to the agent
+    that holds its label in the caller's organization when the row is
+    written: one lookup (`agents::label_holder`, as a lifecycle action
+    resolves its agent in I7b), recorded as the row's `('agent', id)`
+    subject pair (`principal_agent`). Never from a request argument, and
+    never for a configured person's label (`ua_org::authz::person_labels`,
+    compared case-insensitively as registry labels are), even when the
+    person has an `agents` row; `NULL` for a label no agent of the
+    organization holds and for an agent row with no id. It is not the
+    caller's `Caller::actor_pair`: the subject is not the caller, and the
+    write tools require a person, who has no principal until M1. The D1
+    principal is the other side of the comparison: the id a read is made
+    for is a caller's verified `Caller::principal()`, or an agent row's id.
+  - **Reads by id.** A bound row is held by its id only, whatever label
+    either side holds now, and an unbound row (a person's, a label no agent
+    held, a legacy row) by its label: `ua_org::holds`, the in-memory form of
+    `<id> = ? OR (<id> IS NULL AND <label> = ?)` over the organization's
+    whole-table read. An identity with no id holds no bound row. The
+    findings read each agent row's `(label, agent_id)`. No id is read from
+    a label (open question 15), so an unbound legacy grant or seat is
+    label-matched and passes to the label's next holder after a forget,
+    until it is granted again (which binds it) or I8d rekeys the tables.
+  - **When `ua_org::authz` consults the registry.** `authz` decides from
+    configuration only today, so the ids bound here change no authority
+    decision yet. When it starts consulting grants or seats, it must call
+    `ua_org::holds(label, id, …)` with the caller's verified id
+    (`Caller::principal()`), never compare labels; a label comparison there
+    would bring back the path this slice removes.
+  - **Granting again rebinds.** Granting the same role, or seating with the
+    same office, profile and kind, on a row bound to another id (a forgotten
+    agent's) rewrites its subject pair to the label's holder now and is a
+    change (`role.updated`, `seat.updated`, each naming the row's
+    `previous_principal_id` and new `principal_id`, `null` for an unbound
+    side and outside the default organization as `ledger_text` redacts a
+    label, so a grant or seat moving between principals leaves its trace).
+    `update_role` and `update_seat`
+    write the pair in the same statement as the rest of the row, so a stale
+    pair never survives a write. Replies keep their width (`principal_id`
+    is not serialized).
+  - **Relay drafts.** The requester checks of `relay_manage` (`status`,
+    `list`, `cancel`, who sees the text) compare the draft's
+    `(requested_by_kind, requested_by_id)` pair (writer-passed, written
+    since I7a) with the caller's verified principal pair, kind and id
+    together as `approvals::is_requester` does, and the label only for a
+    draft that recorded none (the list in one literal, `(requested_by_kind
+    = ? AND requested_by_id = ?) OR (requested_by_id IS NULL AND
+    requested_by = ?)`). The label's next holder after a forget neither
+    sees, lists nor cancels the forgotten requester's drafts, nor does a
+    caller whose id matches under another kind.
+
+  *Deferred, and why.*
+
+  - **Mailbox reads** (`message_index.recipient`: the inbox, conversation
+    membership, read and ack marks, unread counts) stay by label.
+    `recipient_id` is label-resolved, and condition D3 forbids an
+    authorization or routing read of it until the column is converted to
+    writer-passed, which is a schema part. The sender branches of the same
+    reads stay with them, so one rule decides a conversation's membership.
+    After a forget, the label's next holder still reads mail sent to the
+    label before.
+  - **Zulip fetch cursors** stay keyed by `(agent_label, channel, topic)`
+    until I8c. The key holds one cursor per label, and the upsert's
+    conflict branch keeps the first writer's pair, so a read by id would
+    leave the label's next holder with no cursor at all, not its own. Zulip
+    sends have no label-keyed read.
+  - **Service identities** stay unbound and read by label: a service
+    identity holds no office, seat or role and decides nothing.
+  - **Unbound rows.** A grant or seat with no pair (a legacy row, or one
+    written while no agent held the label) stays matched by its label until
+    it is granted again or I8d rekeys the tables; the forget leaves a bound
+    row in place, held by its id only. Deleting a forgotten agent's rows is
+    an authority write, left to I8d or a later lifecycle change.
+  - **The approval binding of a relay send** compares the approval's
+    `requested_by` label (approvals are I7c's).
+  - **The label-key ratchet is unchanged: 184 label predicates in 41
+    files, 19 attribution predicates, 18 `caller.label` binds.** The relay
+    list keeps its label branch for `NULL`-id drafts in the same literal,
+    the registry matches in Rust over a read keyed by organization, and
+    `update_role` / `update_seat` still key on `(org_id, label)`, the
+    tables' key until I8d.
+
+  Tests: `crates/ua-tools/tests/identity_two_org.rs` (§10 row 8: an agent
+  holding a role grant and one holding a seat are forgotten and their labels
+  registered again; both rows still name the forgotten ids, the new seat
+  holder is an active identity without an office, and granting and seating
+  again rebinds both to the new ids as a change; a legacy grant with no pair
+  stays matched by its label); `org_registry_tenant.rs` (the tools bind an
+  agent's seat, and leave a person's grant, a label no agent holds and a
+  service identity unbound; replies carry no id); `messaging_tenant.rs` (a
+  relay draft bound to its requester's id is not the label's next holder's,
+  nor a principal-less caller's, nor one whose id matches under another
+  kind; a legacy draft stays matched by its label); the `ua-org` unit and
+  registry tests (`holds`, `role_for_identity`, `offices_for_identity`, the
+  findings by id, rebinding as a change, the event kinds, and the rebind
+  events naming the previous and new principal ids).
 - **I7e. Attribution and the ledger.** New events carry `actor: {org_id,
   kind, id}`; readers resolve legacy labels through `principal_names` at the
   event's `at`; the graph's `principal_id_required` fence takes ids. Tests:
@@ -1738,6 +1972,94 @@ checks.
 `crates/ua-org/tests/people.rs` (upgrade, keys, two names in two
 organizations for one user). Rollback: restore + previous build.
 
+*As built for M1.* Schema only: no path writes a user, membership or
+tombstone yet, no `authz` site reads a membership, login chooses none, and
+enrolment and token issuance stay closed (`#2800`). Five parts, registered
+after the no-move guard sweep (`organization.v1.tenant.no_move*`), in this
+order:
+
+- `organization.v2.people` (`ua-org`, static SQL): `users (id, status,
+  bootstrap, created_at)`, carrying no name (open question 3, as
+  recommended), not even a display name: a person's name is org-local and
+  lives on the membership, so nothing global carries it across an
+  organization boundary. A
+  user's id and rowid never change, a user is never deleted (suspended
+  instead), and an insert colliding with an existing id is refused rather
+  than replacing it. `org_memberships (org_id, user_id, name, role, profile,
+  consolidate_private, added_by, added_at)`, `PRIMARY KEY (org_id,
+  user_id)`, the name unique per organization case-insensitively; the role
+  `CHECK` holds the contract's five values. Its user never changes, and an
+  `INSERT OR REPLACE` or a rename onto another membership's name is refused
+  (REPLACE would delete that row without its delete trigger). Every insert,
+  rename and delete writes `principal_names` with kind `user` in the same
+  statement, as I4's triggers do for agents and nodes; a close stamps
+  SQLite's `now` clamped to the interval's `from_at` (never before it
+  opened), and a rename's new interval opens at that close. An `UPDATE OR
+  REPLACE` that changes `user_id` needs no guard of its own: the
+  `_user_immutable` trigger aborts first. `org_bootstrap (label,
+  user_id, synced_at)`: the M2 tombstone, written once, never changed or
+  deleted. The tables are plain `CREATE TABLE` (a store from before M1 has
+  none of them).
+- `organization.v2.people.tenant` (`ua-org`, `tenant_part`):
+  `org_memberships`' `_org_exists`, `_org_immutable` and no-move triggers.
+  `users` and `org_bootstrap` are global identity (`org_classification.rs`).
+- `organization.v1.tools.ui_sessions` (`ua-tools` tokens family,
+  `tenant_part`): `ui_sessions` gains `org_id`, backfilled to `'default'`
+  (every session so far is a default-organization Control Center login),
+  with the tenant and no-move triggers. `GRANT_MISSING_ORG_ID` is now empty
+  and the classification test refuses parking a table there again. The
+  login insert names `org_id` explicitly.
+- `organization.v2.tools.ui_auth` (`ua-tools`, static SQL): a nullable
+  `user_id REFERENCES users(id)` on `ui_sessions`, `login_links`,
+  `passkeys` and `webauthn_states`, an index on each, and an immutability
+  trigger on each. A session's `user_id` must name a member of the
+  session's organization (`ui_sessions_user_id_member`, on insert and
+  update). Every existing row keeps `NULL`; nothing writes the column until
+  M2. It is writer-passed with no fill trigger: login goes by credential,
+  never by name. Invariant: no code path may read `ui_sessions.user_id`
+  before M2's `user_id`-to-label check lands.
+- `identity.v1.people` (`ua-store` `principal_refs::PEOPLE_PART`, a
+  procedure): replaces the I5 parent triggers (`<t>_<id>_org_parent` and
+  `_update`) of the 14 pairs a person can hold, so a `('user', id)` pair is
+  accepted when `id` is the `user_id` of the membership whose name is the
+  row's label in the row's organization. The pairs: `session_profiles`,
+  `approvals` (`requested_by`, `resolved_by`), `message_index.sender`,
+  `relay_messages.requested_by`, `notify_outbox.agent`,
+  `pending_notifications.agent`, `zulip_sends.agent_label`,
+  `zulip_fetch_cursors.agent_label`, `vault_ingest_ledger.agent`,
+  `org_role_grants` (`label`, `added_by`; the registry's
+  `principal_agent` check now also accepts a member, open question 14) and
+  `deliverable_releases` (`requester`, `approver`). Seats and service
+  identities stay agent-only (a seat is an agent's; a service identity must
+  be an agent label). The part checks every table, column and trigger it
+  replaces before dropping any, and refuses a store without
+  `org_memberships`. Its name keeps the `identity.v1.` prefix so the
+  old-store filters treat it as an identity part; its arguments carry a
+  `user:` prefix, so the reference-part derivation does not take it for an
+  I5 part. The trigger text for every other pair is unchanged (the I5
+  builder emits the same text with `users` off).
+
+The label-key ratchet is unchanged (the membership check compares column to
+column). Tests: `crates/ua-org/tests/people.rs` (checksum pins, the upgrade
+of a pre-M1 store and its reopen, user and membership keys, no replace, one
+user with two names in two organizations through rename and delete, a name
+interval that never closes before it opens, the tombstone written once);
+`crates/ua-tools/tests/people_schema.rs` (order and checksums; the old-store
+skip list equal to the registered parts after the guard sweep; the legacy fixture through I6 then M1: census and implied
+distributions unchanged except `ui_sessions` gaining `org_id`, every
+`user_id` `NULL`, a reopen applies nothing; a Control Center credential
+names only a member; every person pair names a member of its row's
+organization and refuses another organization's member, another name and
+nobody alike); `principal_refs.rs` and `principal_backfill.rs` unit tests;
+`org_classification.rs`, `identity_principals.rs` (the I6 tests scoped to
+the parts before M1), `schema_part_names.txt` and `org_rehearsal.rs` (the
+fences name the M1 parts). The tests' old-store part filters leave the M1
+parts out with the identity parts (`common/old_store.rs`, `is_identity`):
+a store holding `org_memberships`' timeline triggers without
+`principal_names` fails the next table rebuild, as SQLite re-checks every
+trigger then. Left for M2: the bootstrap, a session's
+`user_id` agreeing with its label, and every reader.
+
 **M2. Bootstrap and verified humans** (no schema). The once-only bootstrap
 with tombstone; hub owner by id; `authz` reads memberships instead of
 `Config::is_human` (the 45 sites, ratcheted to zero outside `ua-org`); login
@@ -1811,12 +2133,12 @@ test file is `crates/ua-tools/tests/identity_two_org.rs` unless named.
 | 5 | Read B's id as A | partial: `not_found` parity built for hub ids (`same_as_missing` in `agents_tenant.rs:165`, `nodes_tenant.rs:141`, `delegation_tenant.rs:238`); no `agent_id` / `node_id` exists | I4, I7a |
 | 6 | Secret, skill, project, team, office with B's name in A | partial: secret, skill and project built (`managed_secrets_tenant`, `skill_tenant`, `project_bindings_tenant`); **team not-built**; **office not-built** (the registry admits only `'default'`) | M4, M3 |
 | 7 | Approve A's request from B as one human with both memberships | **not-built**: no memberships | M5 |
-| 8 | Forget `agent-1` in A, re-register | partial: built by I7b for what the forget owns (`identity_two_org.rs`, `row_8_*`): the forget acts on the id, revokes every token, OAuth sign-in (by `oauth_grants.org_id`, in B too) and session credential bound to it, including one issued under an earlier name, deletes the agent row (closing its interval), lifecycle row and profile bindings by id; the label registered again gets a new id that no credential, binding or lifecycle row names. **Not-built, pinned as carry-over in the same test:** a delegation to the label is claimed by the new holder and approvals and retired nodes stay matched by label (I7c); role grants and seats stay held by the label, their subject pairs `NULL` (I7d) | I7c, I7d |
+| 8 | Forget `agent-1` in A, re-register | partial: built by I7b for what the forget owns (`identity_two_org.rs`, `row_8_*`): the forget acts on the id, revokes every token, OAuth sign-in (by `oauth_grants.org_id`, in B too) and session credential bound to it, including one issued under an earlier name, deletes the agent row (closing its interval), lifecycle row and profile bindings by id; the label registered again gets a new id that no credential, binding or lifecycle row names. Built by I7c in the same test: a delegation to the forgotten id is neither claimed nor completed by the new holder, an approval it requested with its pair is not the new holder's to deny, its approved pass is not the new holder's to spend (`approvals_tenant.rs`), and its retired node is refused to the new holder as `node_owned_elsewhere`. Built by I7d for the registry (`row_8_a_forgotten_agents_grant_and_seat_are_not_its_labels_next_holders`): a role grant and a seat the tools wrote are bound to the forgotten id, so the new holder holds neither until an operator grants them again, which rebinds them. **Not-built, pinned as carry-over:** a legacy grant with no pair stays matched by label until I8d (open question 15) | I8d |
 | 9 | `enforce_auth` off while B active | built (`auth_multi_org.rs:99`, `:271`) | — |
 | 10 | Suspend B, act as B and A | partial: refusal built as `organization_suspended` (`agents_tenant.rs:930`, `nodes_tenant.rs:772`); **owner/auditor reads and the suspend action not-built** | M7 |
 | 11 | Rename `agent-1` in A | **not-built**: no rename | I10 |
 | 12 | Restore the pre-migration backup | partial: backup and restore exist (`backup.rs:1007`, `:1437`); the drill is **not-built** | I3, I12 |
-| 13 | Person `builder-1` in B; agent and person `builder-1` in A | **not-built**: no `users` | M1, M2 |
+| 13 | Person `builder-1` in B; agent and person `builder-1` in A | partial: schema built by M1 (`users`, `org_memberships` with a name unique per organization apart from agent labels, `principal_names` kind `user`; `people.rs`, `people_schema.rs`); **authentication not-built**: nothing creates a user or chooses a membership | M2 |
 | 14 | Delegate to `agent-1` registered only in B | built for distinct labels (`delegation_tenant.rs`, owner decision (c)); same-label case after I9 | I9 (re-run) |
 | 15 | A's agent token acting as `agent-1` in B | partial: a token whose organization is not its agent's is refused (`org_tokens.rs:110`); same label impossible | I7a, I9 |
 | 16 | GitHub webhook to B's path with A's secret | built (`github_webhook.rs:107`, `github/org_automation_tests.rs:1055`) | — |
@@ -1996,7 +2318,9 @@ serialization rule behind #171 stands.
     references only. Its pairs use `principal_agent`, which refuses
     `('node', id)` and `('user', id)`; the pair shape is kept for I8d's
     `(org_id, principal_kind, principal_id)` keys. Other `principal`
-    references are unchanged.
+    references are unchanged. M1 (`identity.v1.people`) lets the role
+    grants' pairs also name a member; seats and service identities stay
+    agent-only.
 15. **References written before their principal (I6, I7a, I8).** A token or
     grant issued before its agent's row exists keeps a `NULL` id (I5a, *As
     built*). *Recommended:* I6 adds a propagation trigger on principal-id

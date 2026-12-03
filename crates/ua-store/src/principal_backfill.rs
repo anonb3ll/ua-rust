@@ -60,13 +60,19 @@
 //! own part, [`backfill_part`]`(<name>, <refs>)`, over tables no earlier
 //! backfill part lists: each referencing table belongs to one part, and a
 //! part that finds another part's watermark on one of its tables is refused
-//! by name. What every part shares is created by the first part on a
-//! database and found by a later one: the tenant scoping of
-//! `principal_names_start_unknown`, [`GUARDS_DDL`] (whole-table guards, so
-//! one set covers every family) and the `forget_reuse_dangling` snapshot.
-//! The first part's watermark guards keep their unsuffixed names, scoped by
+//! by name. What every part shares is created by the **released** part
+//! ([`BACKFILL_PART`], built with `released: true`) and found by a later
+//! one: the tenant scoping of `principal_names_start_unknown`,
+//! [`GUARDS_DDL`] (whole-table guards, so one set covers every family) and
+//! the `forget_reuse_dangling` snapshot. The released part's watermark
+//! guards keep their unsuffixed names, scoped by
 //! `WHEN table_name IN (<its tables>)`; a later part guards each of its own
 //! tables with `identity_backfill_watermarks_{fixed,no_delete,no_insert}_<table>`.
+//! Which part creates the shared objects is keyed on that flag, never on
+//! which part happens to run first (#2877): a later part that runs before
+//! the released one is refused (it needs the shared objects), and the
+//! released part refuses to run where they already exist, so its DDL never
+//! depends on the order the parts are registered in.
 //! Propagation triggers are one per reference already. A procedure's
 //! checksum covers its name, version and arguments, never its SQL, so this
 //! changed no released checksum, and `identity.v1.backfill`'s own DDL stays
@@ -139,12 +145,17 @@ pub const BACKFILL_REFS: &[&str] = &[
 
 /// `identity.v1.backfill`. Registered by `ua-tools` after
 /// `identity.v1.org.registry` (I5d), the last reference part.
-pub const BACKFILL_PART: Procedure = backfill_part(BACKFILL_PART_NAME, BACKFILL_REFS);
+pub const BACKFILL_PART: Procedure = backfill_part(BACKFILL_PART_NAME, BACKFILL_REFS, true);
 
 /// A backfill part named `name` over `refs` (see the module comment).
-/// Version 1, standalone.
-pub const fn backfill_part(name: &'static str, refs: &'static [&'static str]) -> Procedure {
-    Procedure { name, version: 1, standalone: true, run: backfill_run, args: refs }
+/// Version 1, standalone. `released` is `true` for [`BACKFILL_PART`] alone:
+/// that part creates the objects every backfill part shares and takes the
+/// unsuffixed watermark guard names; every later table family passes
+/// `false` and applies after it. The flag selects the procedure, not its
+/// checksum (which covers the name, version and arguments only).
+pub const fn backfill_part(name: &'static str, refs: &'static [&'static str], released: bool) -> Procedure {
+    let run: crate::schema::ProcedureFn = if released { released_run } else { later_run };
+    Procedure { name, version: 1, standalone: true, run, args: refs }
 }
 
 /// Per-reference counters, one per class.
@@ -195,8 +206,8 @@ WHEN NEW.from_at IS NULL
 BEGIN SELECT RAISE(ABORT, 'a principal_names interval needs its start; only identity.v1.backfill recorded unknown starts, each with its forget event'); END;";
 
 /// The triggers [`GUARDS_DDL`] creates. They guard whole tables, not one
-/// family's rows, so the first backfill part on a database creates them and
-/// a later part finds them (#2876).
+/// family's rows, so the released backfill part creates them and a later
+/// part finds them (#2876).
 const GUARDS: [&str; 4] = [
     "principal_names_start_unknown_fixed",
     "principal_names_start_unknown_no_delete",
@@ -210,8 +221,8 @@ const GUARDS: [&str; 4] = [
 const MARKER_TENANT: [&str; 2] =
     ["principal_names_start_unknown_org_exists", "principal_names_start_unknown_org_immutable"];
 
-/// The watermark guards [`watermark_guards_sql`] creates for the first
-/// backfill part on a database.
+/// The watermark guards [`watermark_guards_sql`] creates for the released
+/// backfill part.
 const WATERMARK_GUARDS: [&str; 3] = [
     "identity_backfill_watermarks_fixed",
     "identity_backfill_watermarks_no_delete",
@@ -450,7 +461,15 @@ fn check(conn: &Connection, e: &Entry) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn backfill_run(conn: &Connection, args: &'static [&'static str]) -> anyhow::Result<String> {
+fn released_run(conn: &Connection, args: &'static [&'static str]) -> anyhow::Result<String> {
+    backfill_run(conn, args, true)
+}
+
+fn later_run(conn: &Connection, args: &'static [&'static str]) -> anyhow::Result<String> {
+    backfill_run(conn, args, false)
+}
+
+fn backfill_run(conn: &Connection, args: &'static [&'static str], released: bool) -> anyhow::Result<String> {
     if args.is_empty() {
         bail!("a backfill part must list at least one reference");
     }
@@ -460,9 +479,11 @@ fn backfill_run(conn: &Connection, args: &'static [&'static str]) -> anyhow::Res
     // its tables and a propagation trigger for each of its references, so
     // finding all of them means it finished (CTO read, should-fix B: the
     // rows, not the table's existence). Finding only some means another
-    // backfill part recorded one of these tables: each referencing table
-    // belongs to one backfill part (#2876), so that is refused rather than
-    // read as committed or run over the other part's watermark.
+    // backfill part recorded one of these tables (each referencing table
+    // belongs to one backfill part, #2876), or that one of this part's
+    // propagation triggers was dropped by hand after it committed. Either
+    // way it is refused rather than read as committed or run over a
+    // recorded watermark.
     if principal_refs::table_exists(conn, "identity_backfill_watermarks")? {
         let tables = tables_of(&entries);
         let list = tables.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(", ");
@@ -485,20 +506,22 @@ fn backfill_run(conn: &Connection, args: &'static [&'static str]) -> anyhow::Res
                 return Ok("-- identity.v1.backfill had committed; the re-run changed nothing".to_string());
             }
             bail!(
-                "another backfill part already recorded the watermark of {}, but {} of this part are not \
-                 backfilled; each referencing table belongs to one backfill part",
+                "the backfill watermark of {} is already recorded, but {} of this part have no watermark or \
+                 no propagation trigger: either another backfill part recorded that watermark (each \
+                 referencing table belongs to one backfill part), or a propagation trigger was dropped by \
+                 hand after this part committed; nothing was changed",
                 recorded.join(", "),
                 missing.join(", ")
             );
         }
     }
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-    let sql = run(&tx, &entries)?;
+    let sql = run(&tx, &entries, released)?;
     tx.commit()?;
     Ok(sql)
 }
 
-fn run(conn: &Connection, entries: &[Entry]) -> anyhow::Result<String> {
+fn run(conn: &Connection, entries: &[Entry], released: bool) -> anyhow::Result<String> {
     for (table, column) in [("agents", "agent_id"), ("nodes", "node_id")] {
         if !principal_refs::has_column(conn, table, column)? {
             bail!("{table}.{column} does not exist; apply {} first", crate::principals::PRINCIPALS_PART_NAME);
@@ -510,6 +533,29 @@ fn run(conn: &Connection, entries: &[Entry]) -> anyhow::Result<String> {
     for e in entries {
         check(conn, e)?;
     }
+    // The objects every backfill part shares are the released part's to
+    // create, whatever order the parts run in (#2877): a later part (another
+    // table family) needs them and finds them, and the released part refuses
+    // to run over them, so its DDL is the one it was released with.
+    let shared = [&MARKER_TENANT[..], &GUARDS[..], &WATERMARK_GUARDS[..]]
+        .into_iter()
+        .map(|names| absent(conn, names))
+        .collect::<anyhow::Result<Vec<bool>>>()?;
+    match (released, shared.as_slice()) {
+        (true, [true, true, true]) | (false, [false, false, false]) => {}
+        (true, [false, false, false]) => bail!(
+            "the objects every backfill part shares already exist; only {BACKFILL_PART_NAME} creates them, \
+             and it has already run here"
+        ),
+        (false, [true, true, true]) => bail!(
+            "a later backfill part applies after {BACKFILL_PART_NAME}, which creates the objects every \
+             backfill part shares; register it after that part"
+        ),
+        _ => bail!(
+            "only some of the objects every backfill part shares exist (absent: {shared:?}, for the marker's \
+             tenant triggers, the guards and the watermark guards); restore or drop them all"
+        ),
+    }
     // The generated DDL, for the audit record; the data statements are not
     // recorded (they carry nothing a later start compares).
     let mut ddl: Vec<String> = Vec::new();
@@ -519,14 +565,11 @@ fn run(conn: &Connection, entries: &[Entry]) -> anyhow::Result<String> {
         Ok(())
     };
     exec(TABLES_DDL.to_string())?;
-    // The objects every backfill part shares are created by the first one on
-    // this database; a later part (another table family) finds them (#2876).
-    if absent(conn, &MARKER_TENANT)? {
+    if released {
         for stmt in crate::org::tenant_sql(conn, "principal_names_start_unknown")? {
             exec(stmt)?;
         }
     }
-    let first = absent(conn, &GUARDS)?;
 
     // 1. Mint an id for every principal row without one.
     for (table, column, mint) in [
@@ -622,10 +665,10 @@ fn run(conn: &Connection, entries: &[Entry]) -> anyhow::Result<String> {
         }
     }
     // The dangling count is a snapshot of the whole `agents` table, not of
-    // this part's references: the first backfill part takes it, and a later
-    // one leaves it (recording it again would collide on its key).
+    // this part's references: the released backfill part takes it, and a
+    // later one leaves it (recording it again would collide on its key).
     let dangling = candidates.iter().filter(|c| c.forget_event.is_none()).count() as i64;
-    if first && dangling > 0 {
+    if released && dangling > 0 {
         conn.execute(
             "INSERT INTO identity_backfill_unresolved (table_name, column_name, class, count) \
              VALUES ('agents', 'label', ?1, ?2)",
@@ -646,14 +689,12 @@ fn run(conn: &Connection, entries: &[Entry]) -> anyhow::Result<String> {
         )?;
     }
 
-    // 5. Guards, then propagation. The first part on this database creates
-    // the shared guards and keeps the watermark guards' unsuffixed names
-    // (the DDL `identity.v1.backfill` was released with); a later part adds
-    // a set per table of its own.
-    if first {
+    // 5. Guards, then propagation. The released part creates the shared
+    // guards and keeps the watermark guards' unsuffixed names (the DDL
+    // `identity.v1.backfill` was released with); a later part adds a set per
+    // table of its own.
+    if released {
         exec(GUARDS_DDL.to_string())?;
-    }
-    if absent(conn, &WATERMARK_GUARDS)? {
         exec(watermark_guards_sql(&tables))?;
     } else {
         for t in &tables {
@@ -666,11 +707,11 @@ fn run(conn: &Connection, entries: &[Entry]) -> anyhow::Result<String> {
     Ok(ddl.join("\n"))
 }
 
-/// The watermark guards of the first backfill part on a database, scoped to
+/// The watermark guards of the released backfill part, scoped to
 /// the tables it recorded (CTO read, should-fix A): those rows can never be
 /// changed, deleted or written again (an `INSERT OR REPLACE` of one is
 /// refused before its delete), while another table's watermark is admitted.
-/// The trigger names are fixed, so only one part can create these: a later
+/// The trigger names are fixed, so only that part creates these: a later
 /// part (another table family, over tables no earlier part lists) records
 /// its own watermarks and guards them with [`table_watermark_guards_sql`],
 /// one set per table (#2876). This text is what `identity.v1.backfill` was
@@ -692,7 +733,7 @@ fn watermark_guards_sql(tables: &[&str]) -> String {
 }
 
 /// The watermark guards of a later backfill part, for one of its tables:
-/// named after the table, so they never collide with the first part's or
+/// named after the table, so they never collide with the released part's or
 /// another family's, and scoped to that table's row alone.
 fn table_watermark_guards_sql(t: &str) -> String {
     let msg = "the identity backfill watermark of this table is recorded once and never changed";
@@ -922,7 +963,7 @@ mod tests {
         "wakes.node>node_id@node~at",
         "profiles.identity>principal_id@principal",
     ];
-    const PART: Procedure = backfill_part("test.backfill", BACKFILL);
+    const PART: Procedure = backfill_part("test.backfill", BACKFILL, true);
 
     const OLD: &str = "2025-01-01T00:00:00+00:00";
     const T1: &str = "2026-01-01T00:00:00+00:00";
@@ -1339,6 +1380,41 @@ mod tests {
         assert!(token_id(&conn, after).is_some());
     }
 
+    /// Scope 1 when a rowid is reused (gate 4 acceptance, audit finding):
+    /// `tokens.id` is an `INTEGER PRIMARY KEY` without `AUTOINCREMENT`, so
+    /// after an ordinary delete of the highest-rowid row SQLite gives that
+    /// rowid to the next insert. A row written after the backfill can then
+    /// sit at or below the watermark, and propagation never binds it: it
+    /// stays `NULL`, which fails safe (it authenticates by label as before
+    /// and carries no principal). A row above the watermark still binds.
+    #[test]
+    fn a_rowid_reused_after_a_delete_stays_at_the_watermark_and_unbound() {
+        let mut conn = base();
+        let kept = token(&conn, "default", "late-3", Some(T1));
+        let top = token(&conn, "default", "late-3", Some(T1));
+        backfill(&mut conn);
+        let watermark: i64 =
+            one(&conn, "SELECT max_rowid FROM identity_backfill_watermarks WHERE table_name = 'tokens'");
+        assert_eq!(watermark, top, "the watermark is the highest rowid at the backfill");
+        conn.execute("DELETE FROM tokens WHERE id = ?1", [top]).unwrap();
+        let reused = token(&conn, "default", "late-3", Some(T2));
+        assert_eq!(reused, top, "SQLite reissued the deleted highest rowid");
+        let above = token(&conn, "default", "late-3", Some(T2));
+        assert!(above > watermark);
+        let id = born(&conn, "default", "late-3", T3);
+        assert_eq!(
+            token_id(&conn, reused),
+            None,
+            "written after the backfill, at the watermark: never propagated"
+        );
+        assert_eq!(token_id(&conn, kept), None, "below the watermark: the backfill's");
+        assert_eq!(
+            token_id(&conn, above).as_deref(),
+            Some(id.as_str()),
+            "above the watermark: bound at birth"
+        );
+    }
+
     /// Scope 2: after a forget and a reuse following the backfill, a row the old
     /// holder's era left `NULL` does not bind to the new holder.
     #[test]
@@ -1438,12 +1514,28 @@ mod tests {
         assert_eq!(snapshot(&conn), before);
     }
 
+    /// #2877 nit 2: a propagation trigger dropped by hand after the commit
+    /// leaves the watermarks recorded and one trigger missing, which is what
+    /// another part's watermark looks like too. A re-run is refused and its
+    /// message names both causes, not only the other part.
+    #[test]
+    fn a_rerun_after_a_propagation_trigger_was_dropped_is_refused_naming_both_causes() {
+        let mut conn = base();
+        backfill(&mut conn);
+        conn.execute_batch("DROP TRIGGER tokens_agent_id_propagate").unwrap();
+        let err = (PART.run)(&conn, PART.args).unwrap_err().to_string();
+        assert!(err.contains("tokens.agent_id"), "{err}");
+        assert!(err.contains("dropped by hand"), "{err}");
+        assert!(err.contains("another backfill part recorded that watermark"), "{err}");
+        assert!(!crate::org::trigger_exists(&conn, "tokens_agent_id_propagate").unwrap());
+    }
+
     /// A second table family, converted after the first backfill: its I5-like
     /// part and its own backfill part (#2876).
     const NOTES_REFS: &[&str] = &["notes.author>author_id@agent"];
     const NOTES_REF_PART: Procedure = ref_part("test.refs.notes", NOTES_REFS);
     const NOTES_BACKFILL: &[&str] = &["notes.author>author_id@agent~at"];
-    const NOTES_PART: Procedure = backfill_part("test.backfill.notes", NOTES_BACKFILL);
+    const NOTES_PART: Procedure = backfill_part("test.backfill.notes", NOTES_BACKFILL, false);
 
     fn note(conn: &Connection, author: &str, at: &str) -> i64 {
         conn.execute("INSERT INTO notes (author, at) VALUES (?1, ?2)", [author, at]).unwrap();
@@ -1452,6 +1544,64 @@ mod tests {
 
     fn note_id(conn: &Connection, rowid: i64) -> Option<String> {
         one(conn, &format!("SELECT author_id FROM notes WHERE id = {rowid}"))
+    }
+
+    /// The second family's table and its reference part.
+    fn notes_family(conn: &mut Connection) {
+        conn.execute_batch(
+            "CREATE TABLE notes (id INTEGER PRIMARY KEY, org_id TEXT NOT NULL DEFAULT 'default',
+                                 author TEXT, at TEXT);
+             CREATE TRIGGER notes_org_immutable BEFORE UPDATE OF org_id ON notes
+             WHEN NEW.org_id IS NOT OLD.org_id BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;",
+        )
+        .unwrap();
+        crate::schema::apply(conn, &[NOTES_REF_PART]).unwrap();
+    }
+
+    /// The DDL a store recorded for procedure `name`.
+    fn recorded_ddl(conn: &Connection, name: &str) -> String {
+        conn.query_row("SELECT generated_sql FROM schema_procedures WHERE name = ?1", [name], |r| r.get(0))
+            .unwrap()
+    }
+
+    /// #2877 nit 1 (CTO read of #205): which part creates the shared objects
+    /// is keyed on `released`, not on which part runs first. Registered in a
+    /// non-default order (the later family ahead of the released part), the
+    /// later part is refused before it writes anything, so it cannot take the
+    /// shared guards or the unsuffixed watermark guard names; the released
+    /// part then records exactly the DDL it records in the default order. A
+    /// second part marked released finds the shared objects and is refused.
+    #[test]
+    fn the_released_part_keeps_its_ddl_whatever_order_the_families_are_registered_in() {
+        let mut default_order = base();
+        notes_family(&mut default_order);
+        crate::schema::apply(&mut default_order, &[PART, NOTES_PART]).unwrap();
+        let expected = recorded_ddl(&default_order, PART.name);
+        assert!(expected.contains("CREATE TRIGGER identity_backfill_watermarks_fixed BEFORE"), "{expected}");
+        assert!(expected.contains("CREATE TRIGGER principal_names_start_known"), "{expected}");
+
+        let mut reordered = base();
+        notes_family(&mut reordered);
+        let err = crate::schema::apply(&mut reordered, &[NOTES_PART, PART]).unwrap_err().to_string();
+        assert!(err.contains(&format!("applies after {BACKFILL_PART_NAME}")), "{err}");
+        for trigger in MARKER_TENANT.iter().chain(&GUARDS).chain(&WATERMARK_GUARDS) {
+            assert!(!crate::org::trigger_exists(&reordered, trigger).unwrap(), "{trigger}");
+        }
+        assert!(!principal_refs::table_exists(&reordered, "identity_backfill_watermarks").unwrap());
+        assert_eq!(note_id(&reordered, note(&reordered, "nobody-1", T1)), None);
+
+        // Registered in the default order, the same store records the
+        // released part's DDL byte for byte.
+        crate::schema::apply(&mut reordered, &[PART]).unwrap();
+        assert_eq!(recorded_ddl(&reordered, PART.name), expected);
+
+        // Another part marked released finds the shared objects and is refused.
+        let again = backfill_part("test.backfill.again", NOTES_BACKFILL, true);
+        let err = (again.run)(&reordered, again.args).unwrap_err().to_string();
+        assert!(err.contains("shares already exist"), "{err}");
+
+        crate::schema::apply(&mut reordered, &[NOTES_PART]).unwrap();
+        assert_eq!(recorded_ddl(&reordered, NOTES_PART.name), recorded_ddl(&default_order, NOTES_PART.name));
     }
 
     /// #2876 (CTO read of #205): a second backfill part, for another table
@@ -1482,14 +1632,7 @@ mod tests {
 
         // The second family: its table, rows written before its backfill, and
         // its reference part.
-        conn.execute_batch(
-            "CREATE TABLE notes (id INTEGER PRIMARY KEY, org_id TEXT NOT NULL DEFAULT 'default',
-                                 author TEXT, at TEXT);
-             CREATE TRIGGER notes_org_immutable BEFORE UPDATE OF org_id ON notes
-             WHEN NEW.org_id IS NOT OLD.org_id BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;",
-        )
-        .unwrap();
-        crate::schema::apply(&mut conn, &[NOTES_REF_PART]).unwrap();
+        notes_family(&mut conn);
         let by_alpha = note(&conn, "alpha-1", T1);
         conn.execute("UPDATE notes SET author_id = NULL WHERE id = ?1", [by_alpha]).unwrap();
         let early = note(&conn, "late-n", T1);
@@ -1497,7 +1640,7 @@ mod tests {
         // A part over one table the first part recorded and one it did not is
         // refused by name, and changes nothing.
         const OVERLAP: &[&str] = &["claims.agent>agent_id@agent", "notes.author>author_id@agent~at"];
-        let err = crate::schema::apply(&mut conn, &[backfill_part("test.backfill.overlap", OVERLAP)])
+        let err = crate::schema::apply(&mut conn, &[backfill_part("test.backfill.overlap", OVERLAP, false)])
             .unwrap_err()
             .to_string();
         assert!(err.contains("each referencing table belongs to one backfill part"), "{err}");
@@ -1606,7 +1749,8 @@ mod tests {
         )
         .unwrap();
         const ONE: &[&str] = &["tokens.agent_label>agent_id@agent~issued_at"];
-        let err = crate::schema::apply(&mut conn, &[backfill_part("test.one", ONE)]).unwrap_err().to_string();
+        let err =
+            crate::schema::apply(&mut conn, &[backfill_part("test.one", ONE, true)]).unwrap_err().to_string();
         assert!(err.contains("apply the reference-id parts (I5) first"), "{err}");
         assert!(!principal_refs::table_exists(&conn, "identity_backfill_watermarks").unwrap());
     }

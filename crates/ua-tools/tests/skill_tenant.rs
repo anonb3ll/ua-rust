@@ -4,6 +4,8 @@
 
 #[path = "common/legacy_identity.rs"]
 mod legacy_identity;
+#[path = "common/old_store.rs"]
+mod old_store;
 #[path = "common/reference_ids.rs"]
 mod reference_ids;
 
@@ -21,7 +23,7 @@ fn old_parts() -> Vec<ua_store::Part> {
     // leaves them out too: they would meet this family before its org part.
     ua_tools::schema_parts()
         .into_iter()
-        .filter(|p| !PARTS.contains(&p.name) && !p.name.starts_with("identity.v1."))
+        .filter(|p| !PARTS.contains(&p.name) && !old_store::is_identity(p.name))
         .collect()
 }
 
