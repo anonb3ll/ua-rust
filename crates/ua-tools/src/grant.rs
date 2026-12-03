@@ -1,7 +1,9 @@
 //! The authority of one request made with a session credential (`uas_…`).
 //!
-//! A session credential is minted for one claimed ACP node item (see
-//! `families::node_queue::credentials`). The HTTP adapter verifies it on
+//! A session credential is minted for one claimed ACP node item, or for one
+//! local dispatch run whose harness opts in (see
+//! `families::node_queue::credentials` and `families::dispatch::credential`).
+//! Both kinds get the same grant rules. The HTTP adapter verifies it on
 //! every request and runs the request's registry calls inside
 //! [`scope`], so [`Registry::call`](crate::Registry::call) and
 //! [`Registry::visible_to`](crate::Registry::visible_to) see the grant
@@ -29,10 +31,31 @@ pub struct SessionGrant {
     pub tools: BTreeSet<String>,
     /// The public handle of the credential (16 hex characters).
     pub credential_id: String,
-    /// The node work item the credential is bound to.
-    pub item_id: String,
-    /// The item's task, when it has one.
+    /// What the credential is bound to: a node work item or a dispatch run.
+    pub binding: GrantBinding,
+    /// The item's or the run's task, when it has one (a dispatch run always
+    /// has one).
     pub task_id: Option<i64>,
+}
+
+/// What a session credential is bound to. Read from the credential row's
+/// `kind`; a row of one kind is never verified as the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantBinding {
+    /// A claimed ACP node item (`kind = 'node'`).
+    NodeItem { item_id: String },
+    /// A local dispatch run at one fence (`kind = 'dispatch'`).
+    DispatchRun { run_id: String, fence: i64 },
+}
+
+impl GrantBinding {
+    /// The credential kind, as `session_credentials.kind` stores it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            GrantBinding::NodeItem { .. } => "node",
+            GrantBinding::DispatchRun { .. } => "dispatch",
+        }
+    }
 }
 
 tokio::task_local! {
@@ -162,7 +185,7 @@ mod tests {
                 .map(|s| s.to_string())
                 .collect(),
             credential_id: "0123456789abcdef".into(),
-            item_id: "nd-0123456789abcdef".into(),
+            binding: GrantBinding::NodeItem { item_id: "nd-0123456789abcdef".into() },
             task_id,
         }
     }
@@ -222,6 +245,31 @@ mod tests {
             if let Err(e) = g.narrow(tool, args) {
                 assert_ne!(e.reason_code(), Some("session_tool_unscoped"), "{tool} has no narrowing rule");
             }
+        }
+    }
+
+    /// A dispatch-run grant is narrowed by the same rules as a node grant:
+    /// the binding changes nothing about which tools or which task.
+    #[test]
+    fn a_dispatch_grant_narrows_like_a_node_grant() {
+        let node = grant(Some(7));
+        let run = SessionGrant {
+            binding: GrantBinding::DispatchRun { run_id: "run-7-ab".into(), fence: 2 },
+            ..grant(Some(7))
+        };
+        assert_eq!(run.binding.kind(), "dispatch");
+        assert_eq!(node.binding.kind(), "node");
+        for (tool, args) in [
+            ("task_comment", json!({ "action": "append", "params": { "task_id": 7, "body": "x" } })),
+            ("task_comment", json!({ "action": "append", "params": { "task_id": 8, "body": "x" } })),
+            ("session_packet", json!({})),
+            ("evidence_report", json!({ "task_id": 8 })),
+            ("task_add", json!({})),
+            ("dispatch_report_self", json!({})),
+        ] {
+            let a = node.narrow(tool, args.clone()).map_err(|e| e.reason_code().map(str::to_string));
+            let b = run.narrow(tool, args).map_err(|e| e.reason_code().map(str::to_string));
+            assert_eq!(a, b, "{tool}");
         }
     }
 

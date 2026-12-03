@@ -9,7 +9,7 @@ stored only as a SHA-256 digest, and every comparison is constant time.
 | Managed bearer token | agents | `/mcp`, `/api` | `agent_tokens` (digest) |
 | OAuth access token (`uao_…`) | remote MCP clients | `/mcp`; also `/api` when issued for the whole hub | `oauth_tokens` (digest) |
 | Browser session cookie (`ua_session`) | humans in the Control Center | `/ui`, `/api` only, **never `/mcp`** | `ui_sessions` (digest) |
-| Session credential (`uas_…`) | the ACP session a node runs for one claimed item | `/mcp`, `/api/tools`, `/api/whoami` only | `session_credentials` (digest) |
+| Session credential (`uas_…`) | the ACP session a node runs for one claimed item (kind `node`), or the harness of one local dispatch run (kind `dispatch`) | `/mcp`, `/api/tools`, `/api/whoami` only | `session_credentials` (digest) |
 
 Two routes take no credential and authenticate each request by an HMAC
 signature over its body instead: `POST /api/github/webhook`
@@ -486,6 +486,43 @@ value's SHA-256; at most 32 a minute per check in all).
 
 A managed token may not start with `uas_` (nor `uao_`, `uar_`), and a static
 token that does is never matched.
+
+### Dispatch-run credentials
+
+The hub mints the second kind of session credential itself, when it
+launches a local dispatch harness that sets `pass_agent_token`, and gives
+it to the child as `UA_AGENT_BEARER_TOKEN` in place of the agent's own
+bearer ([dispatch.md](dispatch.md#the-run-credential)). Both kinds share
+the `uas_` namespace, the table (`session_credentials`, with `kind` set to
+`node` or `dispatch`), the digest-only storage, the
+`session_credentials_enabled` switch, the accepted paths, the `acp-session`
+grant and the events (`.minted` and `.revoked` carry `kind`). The switch is
+shared on purpose: it is the one kill switch for every `uas_` value, and
+the per-harness opt-in is `pass_agent_token`, which the dispatch approval
+shows (`passes_session_credential_of`).
+
+A dispatch credential is bound to the run's organization, agent (label and
+agent id), task, run and fence; its node columns are empty. It expires at
+the harness's `timeout_s` from launch plus 60 seconds and has no idle
+window. Each request checks, besides the checks both kinds share (revoked,
+expired, task open, agent not retired, revoked or a person, organization),
+that the run is live at the bound fence with no cancellation recorded, an
+unexpired lease and a running supervisor process. A failed run check
+(`run_not_live`, `fence_changed`, `cancel_requested`, `run_lease_lapsed`,
+`supervisor_gone`) is written as a revocation, and a run that names another
+task or agent than the credential is refused (`run_binding`). It is revoked
+with every outcome the run records, when a cancel is requested, and when a
+newer launch of the run mints one (`superseded`). `/api/whoami` reports
+`session_credential.kind` and, for this kind, `run_id` and `fence` in place
+of `item_id`.
+
+The two kinds cannot stand in for each other. The row's `kind` decides
+which binding a request is checked against, and the triggers of the
+`session_credentials.v2.kind` schema part refuse a row with the other
+kind's binding, a dispatch row whose run is not its organization's run of
+its task, and any update that changes a row's kind or a dispatch row's
+binding. The node tools never mint, slide, or revoke by item or node, a
+dispatch row.
 
 ## Tools
 

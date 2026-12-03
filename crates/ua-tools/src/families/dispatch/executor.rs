@@ -4,7 +4,9 @@
 //! - No shell: `argv[0]` is executed directly, placeholders are substituted
 //!   literally into single arguments.
 //! - The child environment is built from an allowlist ([`child_env`]); the
-//!   hub's own secrets are never passed.
+//!   hub's own secrets are never passed. A harness with `pass_agent_token`
+//!   gets the run's own session credential as `UA_AGENT_BEARER_TOKEN`
+//!   ([`super::credential`]), never the agent's static bearer.
 //! - The child leads its own process group. Timeout and cancel kill the whole
 //!   group.
 //! - Combined stdout/stderr go to `$UA_HOME/runs/<run_id>.log`, capped at the
@@ -39,13 +41,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 use ua_core::config::HarnessConfig;
 use ua_core::{Config, UaError, UaResult};
 
+use super::credential::MintOutcome;
 pub use super::procinfo::{ProcIdentity, proc_identity};
 use super::procinfo::{group_alive, kill_group, pid_alive, term_group};
 use super::{
@@ -120,14 +123,28 @@ pub fn harness_may_pass(name: &str) -> bool {
 }
 
 /// What identifies the child to the hub.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Binding {
     pub run_id: String,
     pub task_id: i64,
     pub agent: String,
     pub fence: i64,
-    /// The agent's own hub bearer, when the harness opts in.
-    pub agent_token: Option<String>,
+    /// The run's own session credential (`uas_…`), when the harness opts in
+    /// (`pass_agent_token`) and the hub minted one. Never the agent's static
+    /// bearer.
+    pub session_credential: Option<SecretString>,
+}
+
+impl std::fmt::Debug for Binding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Binding")
+            .field("run_id", &self.run_id)
+            .field("task_id", &self.task_id)
+            .field("agent", &self.agent)
+            .field("fence", &self.fence)
+            .field("session_credential", &self.session_credential.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 /// The child environment: [`SAFE_ENV`] names from `parent` (unless they look
@@ -170,8 +187,8 @@ pub fn child_env(
     env.insert("UA_DISPATCH_AGENT".into(), binding.agent.clone());
     env.insert("UA_DISPATCH_FENCE".into(), binding.fence.to_string());
     env.insert("UA_AGENT_LABEL".into(), binding.agent.clone());
-    if let Some(t) = &binding.agent_token {
-        env.insert("UA_AGENT_BEARER_TOKEN".into(), t.clone());
+    if let Some(t) = &binding.session_credential {
+        env.insert("UA_AGENT_BEARER_TOKEN".into(), t.expose_secret().to_string());
     }
     env
 }
@@ -219,11 +236,6 @@ pub(crate) fn launch_vars(spec: &LaunchSpec) -> Vec<(&'static str, String)> {
         ("prompt_json", serde_json::to_string(&spec.prompt).unwrap_or_default()),
         ("prompt", spec.prompt.clone()),
     ]
-}
-
-/// The configured hub bearer of `agent`, if any.
-fn agent_token(cfg: &Config, agent: &str) -> Option<String> {
-    cfg.static_tokens().into_iter().find(|(l, _)| l == agent).map(|(_, t)| t.expose_secret().to_string())
 }
 
 /// Where a run's log lives.
@@ -385,6 +397,19 @@ fn look(pid: i64) -> Seen {
     }
 }
 
+/// Whether the hub process recorded as a run's supervisor (`pid`, started at
+/// `start_time`) is proven gone: no such process, another process under that
+/// pid, or one that has exited. `false` when this platform cannot tell. A
+/// run whose supervisor is gone was left behind by a crashed hub: its child,
+/// if it still runs, is an orphan nothing supervises.
+pub(crate) fn supervisor_gone(pid: i64, start_time: i64) -> bool {
+    match look(pid) {
+        Seen::Gone => true,
+        Seen::Is(p) => p.start_time != start_time || p.exited(),
+        Seen::Unknown => false,
+    }
+}
+
 /// Decide whether a run's recorded child (and its process group) is this
 /// hub's orphan. The child led its own group, so the recorded group id is
 /// its pid; the OS does not hand that number to a new process while the
@@ -510,8 +535,13 @@ pub fn resolve_program(h: &HarnessConfig, workdir: Option<&Path>) -> Option<Path
         let p = Path::new(argv0);
         return if p.is_absolute() { Some(p.to_path_buf()) } else { workdir.map(|w| w.join(p)) };
     }
-    let probe =
-        Binding { run_id: String::new(), task_id: 0, agent: String::new(), fence: 0, agent_token: None };
+    let probe = Binding {
+        run_id: String::new(),
+        task_id: 0,
+        agent: String::new(),
+        fence: 0,
+        session_credential: None,
+    };
     let path = child_env(std::env::vars(), h, &probe, &[]).remove("PATH")?;
     path.split(':')
         .filter(|d| !d.is_empty() && Path::new(d).is_absolute())
@@ -555,10 +585,13 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
     if spec.harness.argv.is_empty() {
         return Err(UaError::invalid(format!("harness {:?} has an empty argv", spec.harness_name)));
     }
-    // claimed -> launched, under the fence.
+    // claimed -> launched, under the fence, and the run credential minted
+    // in the same transaction when the harness opts in.
     let (rid, fence, actor, name) =
         (spec.run_id.clone(), spec.fence, spec.actor.clone(), spec.harness_name.clone());
     let org = spec.org.clone();
+    let (wants_credential, timeout_s, hub2) =
+        (spec.harness.pass_agent_token, spec.harness.timeout_s, hub.clone());
     let started = hub
         .db()
         .write_async(move |tx| {
@@ -571,13 +604,42 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
             if let Err(why) = transition(tx, &run, Edge::to("launched"))? {
                 return Ok(Err(refusal(why, &rid, json!({ "state": run.state }))));
             }
-            record_transition(tx, &org, &rid, "launched", &actor, json!({ "harness": name }))?;
-            Ok(Ok(()))
+            let minted = if wants_credential {
+                Some(super::credential::mint_for_run(tx, &hub2, &org, &rid, fence, timeout_s, &actor)?)
+            } else {
+                None
+            };
+            let mut extra = json!({ "harness": name });
+            match &minted {
+                Some(MintOutcome::Minted(m)) => {
+                    extra["session_credential"] =
+                        json!({ "credential_id": m.credential_id, "expires_at": m.expires_at });
+                }
+                Some(MintOutcome::Refused(code)) => {
+                    extra["session_credential"] = json!({ "refused": code });
+                }
+                None => {}
+            }
+            record_transition(tx, &org, &rid, "launched", &actor, extra)?;
+            Ok(Ok(minted))
         })
         .await?;
-    if let Err(r) = started {
-        return Ok(r);
-    }
+    let minted = match started {
+        Ok(m) => m,
+        Err(r) => return Ok(r),
+    };
+    // What the run log says about the credential: its public id, or why the
+    // run has none. Never the value.
+    let (session_credential, credential_note) = match minted {
+        Some(MintOutcome::Minted(m)) => (
+            Some(m.value),
+            Some(format!("session credential {} issued, expires {}", m.credential_id, m.expires_at)),
+        ),
+        Some(MintOutcome::Refused(code)) => {
+            (None, Some(format!("session credential not issued ({code}); the harness runs without one")))
+        }
+        None => (None, None),
+    };
 
     let cfg = hub.cfg();
     let log = log_path(cfg, &spec.run_id);
@@ -586,14 +648,15 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
         task_id: spec.task_id,
         agent: spec.agent.clone(),
         fence: spec.fence,
-        agent_token: if spec.harness.pass_agent_token { agent_token(cfg, &spec.agent) } else { None },
+        session_credential,
     };
     let vars = launch_vars(&spec);
     let env = child_env(std::env::vars(), &spec.harness, &binding, &vars);
+    drop(binding);
     let argv = render_argv(&spec.harness.argv, &vars);
     let stdin_text = spec.harness.stdin.as_deref().map(|t| render_one(t, &vars));
 
-    let spawned = open_log(&log, &spec).await.and_then(|file| {
+    let spawned = open_log(&log, &spec, credential_note.as_deref()).await.and_then(|file| {
         // Run the bound program; a name found nowhere fails as missing.
         let program =
             spec.program.clone().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
@@ -759,7 +822,7 @@ fn spawn_error_is_config(e: &std::io::Error) -> bool {
 
 /// Open (append) a run log: the directory 0700, the file 0600, both
 /// tightened if they already existed.
-async fn open_log(path: &Path, spec: &LaunchSpec) -> std::io::Result<tokio::fs::File> {
+async fn open_log(path: &Path, spec: &LaunchSpec, note: Option<&str>) -> std::io::Result<tokio::fs::File> {
     if let Some(dir) = path.parent() {
         let mut b = tokio::fs::DirBuilder::new();
         b.recursive(true);
@@ -790,6 +853,9 @@ async fn open_log(path: &Path, spec: &LaunchSpec) -> std::io::Result<tokio::fs::
         now()
     );
     f.write_all(header.as_bytes()).await?;
+    if let Some(note) = note {
+        f.write_all(format!("== {note} ==\n").as_bytes()).await?;
+    }
     Ok(f)
 }
 
@@ -1056,7 +1122,7 @@ mod tests {
             task_id: 1,
             agent: "agent-1".into(),
             fence: 2,
-            agent_token: None,
+            session_credential: None,
         }
     }
 
@@ -1132,6 +1198,31 @@ mod tests {
         assert!(!env.contains_key("UA_HOME"), "no fixed value in the hub's namespace");
         assert_eq!(env["UA_DISPATCH_FENCE"], "2", "the binding wins");
         assert_eq!(env["PATH"], "/opt/pi/bin:/usr/bin");
+    }
+
+    /// The child's bearer is the run credential the launch minted, or
+    /// nothing: never the agent's static bearer, never a parent value, and
+    /// never in a `Debug` rendering.
+    #[test]
+    fn the_bearer_is_only_ever_the_run_credential() {
+        let fake = format!("uas_{}", "A".repeat(43));
+        let parent = vec![
+            ("UA_AGENT_TOKENS".to_string(), "agent-1:static-bearer-value".to_string()),
+            ("UA_AGENT_BEARER_TOKEN".to_string(), "parent-value".to_string()),
+        ];
+        let mut h = HarnessConfig { pass_agent_token: true, ..HarnessConfig::default() };
+        h.env_allowlist = vec!["UA_AGENT_BEARER_TOKEN".into(), "UA_AGENT_TOKENS".into()];
+        h.env = [("UA_AGENT_BEARER_TOKEN".to_string(), "fixed".to_string())].into_iter().collect();
+        let env = child_env(parent.clone(), &h, &binding(), &[]);
+        assert!(!env.contains_key("UA_AGENT_BEARER_TOKEN"), "no credential minted: no bearer at all");
+        assert!(env.values().all(|v| !v.contains("static-bearer-value")));
+
+        let b = Binding { session_credential: Some(SecretString::from(fake.clone())), ..binding() };
+        let env = child_env(parent, &h, &b, &[]);
+        assert_eq!(env["UA_AGENT_BEARER_TOKEN"], fake);
+        assert!(env.values().all(|v| !v.contains("static-bearer-value")));
+        let shown = format!("{b:?}");
+        assert!(!shown.contains(&fake) && shown.contains("[redacted]"), "{shown}");
     }
 
     #[test]

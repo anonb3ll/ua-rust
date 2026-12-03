@@ -224,6 +224,12 @@ pub fn schema_parts() -> Vec<Part> {
     // After the node parts: the triggers read `nodes` and `node_dispatch`.
     parts.push(families::agents::TENANT_PART.into());
     parts.push(families::agents::ORG_SCOPE.into());
+    // The kind of a session credential (`node`, or `dispatch` for the run
+    // credential a local dispatch launch mints) and a dispatch credential's
+    // run fence, with the shape triggers that keep each kind to its own
+    // binding. After the agents parts: its index leads with
+    // `session_credentials.org_id`, and a trigger reads `dispatch_runs.org_id`.
+    parts.push(families::node_queue::credentials::KIND_PART.into());
     // The evidence key store and checkpoint table. Public keys only; the hub
     // never holds a private key (docs/evidence-export.md, S2). Self-contained
     // beyond its own `evidence_key` foreign key.

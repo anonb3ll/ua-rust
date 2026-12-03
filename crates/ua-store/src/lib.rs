@@ -25,6 +25,7 @@ pub mod principal_ids;
 pub mod principal_refs;
 pub mod principals;
 pub mod schema;
+pub mod session_credentials;
 pub mod task_comments;
 
 pub use db::{Db, Fence, WriteTx};
