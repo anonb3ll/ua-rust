@@ -3,8 +3,9 @@
 //! bearer; only its digest is stored; it verifies while the run is live and
 //! is refused once the run ends, is cancelled, changes fence, expires, loses
 //! its lease, its task closes, its agent is retired or the switch is off; it
-//! has the node session credential's tool ceiling and task confinement; and
-//! a node row and a dispatch row can never stand in for each other.
+//! has the node session credential's tool ceiling and task confinement, plus
+//! `dispatch_report_self` on its own run at its own fence only; and a node
+//! row and a dispatch row can never stand in for each other.
 //!
 //! Spawns real harnesses, so unix only. Every value here is fake.
 #![cfg(unix)]
@@ -172,6 +173,35 @@ impl H {
             "SELECT revoke_reason FROM session_credentials WHERE kind = 'dispatch' AND run_id = '{}'",
             live.run_id
         ))
+    }
+}
+
+/// The caller a verified credential's request runs as (what the HTTP
+/// adapter builds).
+fn session_caller(v: &credentials::Verified) -> Caller {
+    Caller {
+        label: v.subject.clone(),
+        kind: ActorKind::Agent,
+        profile: Profile::AcpSession,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: v.org.clone(),
+        principal_kind: v.principal.as_ref().map(|p| p.0),
+        principal_id: v.principal.as_ref().map(|p| p.1.clone()),
+    }
+}
+
+impl H {
+    /// Call `tool` as the holder of `g`, inside its grant.
+    async fn as_grant(
+        &self,
+        v: &credentials::Verified,
+        g: grant::SessionGrant,
+        tool: &str,
+        args: Value,
+    ) -> Result<Value, UaError> {
+        grant::scope(Some(Arc::new(g)), self.reg.call(&self.hub, &session_caller(v), tool, args)).await
     }
 }
 
@@ -408,9 +438,10 @@ async fn a_retired_agent_is_refused() {
     std::fs::write(live.wt.join("go"), "").unwrap();
 }
 
-/// The grant is the node session credential's: the `acp-session` list
+/// The grant is the node session credential's (the `acp-session` list
 /// narrowed by the agent's own profile, `task_comment` confined to the run's
-/// task, and nothing else (no dispatch tool, no task writes).
+/// task), plus the run's own report when the agent's profile allows it, and
+/// nothing else (no other dispatch tool, no task writes).
 #[tokio::test]
 async fn it_has_the_node_session_ceiling_and_task_confinement() {
     let h = H::new(true);
@@ -424,24 +455,25 @@ async fn it_has_the_node_session_ceiling_and_task_confinement() {
         .reg
         .all()
         .map(|t| t.name)
-        .filter(|t| Profile::AcpSession.allows_tool(t) && own.allows_tool(t))
+        .filter(|t| {
+            (Profile::AcpSession.allows_tool(t) || grant::DISPATCH_RUN_TOOLS.contains(t))
+                && own.allows_tool(t)
+        })
         .map(str::to_string)
         .collect();
     assert_eq!(v.grant.tools, expected);
     assert!(v.grant.tools.contains("task_comment"));
-    assert!(!v.grant.tools.contains("dispatch_report_self") && !v.grant.tools.contains("task_add"));
+    assert!(own.allows_tool("dispatch_report_self"), "the test agent's profile allows the report");
+    assert!(v.grant.tools.contains("dispatch_report_self") && !v.grant.tools.contains("task_add"));
+    assert!(!Profile::AcpSession.allows_tool("dispatch_report_self"), "the profile itself is not widened");
 
-    let caller = Caller {
-        label: v.subject.clone(),
-        kind: ActorKind::Agent,
-        profile: Profile::AcpSession,
-        enforce_profile: true,
-        session_key: None,
-        transport: Transport::Http,
-        org_id: v.org.clone(),
-        principal_kind: v.principal.as_ref().map(|p| p.0),
-        principal_id: v.principal.as_ref().map(|p| p.1.clone()),
-    };
+    // The tool list a run credential sees is its grant, the report included.
+    let caller = session_caller(&v);
+    let seen: std::collections::BTreeSet<String> = grant::scope(Some(Arc::new(v.grant.clone())), async {
+        h.reg.visible_to(&caller).map(|t| t.name.to_string()).collect()
+    })
+    .await;
+    assert_eq!(seen, v.grant.tools);
     let g = Some(Arc::new(v.grant.clone()));
     let call = |tool: &'static str, args: Value| {
         let (g, caller) = (g.clone(), caller.clone());
@@ -453,11 +485,78 @@ async fn it_has_the_node_session_ceiling_and_task_confinement() {
     call("task_comment", comment(live.task_id)).await.expect("its own task");
     let e = call("task_comment", comment(other)).await.unwrap_err();
     assert_eq!(e.reason_code(), Some("session_task_scope"), "{e}");
-    for tool in ["task_add", "dispatch_report_self", "dispatch_task"] {
+    for tool in ["task_add", "dispatch_task", "dispatch_cancel", "dispatch_resume"] {
         let e = call(tool, json!({})).await.unwrap_err();
         assert_eq!(e.reason_code(), Some("profile_denied"), "{tool}: {e}");
     }
     h.finish(&live).await;
+}
+
+/// A run credential reports its own run's outcome, and only that: never
+/// another run, never at another fence, never once the run is terminal; and
+/// a node grant cannot report at all.
+#[tokio::test]
+async fn the_run_credential_reports_only_on_its_own_run() {
+    let h = H::new(true);
+    let live = h.launch("cred").await;
+    let other = h.launch("cred").await;
+    let v = h.verify(&live.value).unwrap();
+    let g = v.grant.clone();
+    let report = |run: &str, fence: Option<i64>| {
+        let mut a = json!({ "state": "blocked", "run_id": run, "failure_reason": "needs a decision" });
+        if let Some(f) = fence {
+            a["fence"] = json!(f);
+        }
+        a
+    };
+    let state = |run: &str| h.text(&format!("SELECT state FROM dispatch_runs WHERE run_id = '{run}'"));
+
+    // Another run, even the same agent's: refused before it is read.
+    let e = h.as_grant(&v, g.clone(), "dispatch_report_self", report(&other.run_id, None)).await.unwrap_err();
+    assert_eq!(e.reason_code(), Some("session_run_scope"), "{e}");
+    // Its own run at an older (or any other) fence.
+    for fence in [0, 2] {
+        let e = h.as_grant(&v, g.clone(), "dispatch_report_self", report(&live.run_id, Some(fence))).await;
+        assert_eq!(e.unwrap_err().reason_code(), Some("session_run_scope"), "fence {fence}");
+    }
+    assert_eq!(state(&live.run_id).as_deref(), Some("running"));
+    assert_eq!(state(&other.run_id).as_deref(), Some("running"));
+
+    // A node grant holding the tool by name still cannot report.
+    let node = grant::SessionGrant {
+        binding: GrantBinding::NodeItem { item_id: "nd-0000000000000001".into() },
+        ..g.clone()
+    };
+    let e = h.as_grant(&v, node, "dispatch_report_self", report(&live.run_id, None)).await.unwrap_err();
+    assert_eq!(e.reason_code(), Some("session_tool_unscoped"), "{e}");
+
+    // Its own run, at its own fence (filled in when omitted): recorded.
+    let out = h.as_grant(&v, g.clone(), "dispatch_report_self", report(&live.run_id, None)).await.unwrap();
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(state(&live.run_id).as_deref(), Some("blocked"));
+    assert_eq!(h.revoke_reason(&live).as_deref(), Some("run_blocked"), "the outcome revokes it");
+
+    // After the run is terminal: the credential no longer verifies, and a
+    // grant verified before the end is refused by the report itself.
+    assert_eq!(h.verify(&live.value).unwrap_err(), "unknown_or_revoked");
+    let late = h.as_grant(&v, g, "dispatch_report_self", report(&live.run_id, Some(1))).await.unwrap();
+    assert_eq!(late["ok"], false, "{late}");
+    assert_eq!(late["outcome"]["reason"], "already_terminal", "{late}");
+    assert_eq!(state(&live.run_id).as_deref(), Some("blocked"));
+
+    // A run whose fence moves on (a resume): the old credential is refused at
+    // verify, and a grant verified before the move is refused by the report.
+    let ov = h.verify(&other.value).unwrap();
+    h.sql(&format!("UPDATE dispatch_runs SET fence = fence + 1 WHERE run_id = '{}'", other.run_id)).unwrap();
+    let stale =
+        h.as_grant(&ov, ov.grant.clone(), "dispatch_report_self", report(&other.run_id, None)).await.unwrap();
+    assert_eq!(stale["ok"], false, "{stale}");
+    assert_eq!(stale["outcome"]["reason"], "stale_fence", "{stale}");
+    assert_eq!(state(&other.run_id).as_deref(), Some("running"));
+    assert_eq!(h.verify(&other.value).unwrap_err(), "fence_changed");
+
+    std::fs::write(live.wt.join("go"), "").unwrap();
+    std::fs::write(other.wt.join("go"), "").unwrap();
 }
 
 /// A node row and a dispatch row can never stand in for each other: the
@@ -516,4 +615,52 @@ async fn node_and_dispatch_credentials_are_not_interchangeable() {
     .await;
     assert!(h.verify(&live.value).is_ok(), "the run credential survives a node item revoke");
     h.finish(&live).await;
+}
+
+/// A hub that crashed mid-run: its run's credential fails closed at the next
+/// request (`supervisor_gone`, or `run_lease_lapsed` where processes cannot
+/// be inspected), and the refusal leaves the run itself alone. Dispatch
+/// never adopts a run across a restart; the startup sweep and the reaper
+/// judge it by its lease, as they would without a credential. A real
+/// restart cannot happen inside one test process, so the crash is written
+/// the way a later hub sees it: the recorded supervisor is not this process.
+#[tokio::test]
+async fn a_crashed_hub_fails_the_credential_closed_and_leaves_the_run_alone() {
+    let h = H::new(true);
+    let live = h.launch("cred").await;
+    assert!(h.verify(&live.value).is_ok());
+    let row = |col: &str| {
+        h.text(&format!("SELECT CAST({col} AS TEXT) FROM dispatch_runs WHERE run_id = '{}'", live.run_id))
+    };
+    let before =
+        (row("state"), row("fence"), row("lease_expires_at"), row("termination_outcome"), row("pid"));
+
+    let inspects = cfg!(any(target_os = "linux", target_os = "macos"));
+    let (crash, check) = if inspects {
+        ("supervisor_start_time = supervisor_start_time + 1", "supervisor_gone")
+    } else {
+        ("lease_expires_at = '2000-01-01T00:00:00Z'", "run_lease_lapsed")
+    };
+    h.sql(&format!("UPDATE dispatch_runs SET {crash} WHERE run_id = '{}'", live.run_id)).unwrap();
+    assert_eq!(h.verify(&live.value).unwrap_err(), check);
+    assert_eq!(h.revoke_reason(&live).as_deref(), Some(check));
+    assert_eq!(h.verify(&live.value).unwrap_err(), "unknown_or_revoked");
+
+    if inspects {
+        // The run is untouched: same state, fence and lease, no outcome or
+        // cancellation, and its child still running.
+        let after =
+            (row("state"), row("fence"), row("lease_expires_at"), row("termination_outcome"), row("pid"));
+        assert_eq!(after, before);
+        assert_eq!(before.0.as_deref(), Some("running"));
+        let pid = before.4.as_deref().and_then(|p| p.parse::<i64>().ok());
+        assert!(ua_tools::families::dispatch::executor::pid_is_alive(pid), "the child was not signalled");
+        // A sweep with the lease still current leaves the run alone too.
+        let sweep = ua_tools::families::dispatch::reaper::reap_expired_leases(&h.hub).unwrap();
+        for k in ["reconciled", "renewed", "reclaimed", "failed"] {
+            assert_eq!(sweep[k], json!([]), "{k}: {sweep}");
+        }
+        assert_eq!(row("state").as_deref(), Some("running"));
+    }
+    std::fs::write(live.wt.join("go"), "").unwrap();
 }
