@@ -20,6 +20,22 @@ from its commit history.
   organization of its own (its grant does), so no organization part adds an
   organization column to it, no no-move guard covers it, and the part does not
   interact with the guard sweep registered last.
+- Role grants, seats and relay drafts are held by principal id (slice I7d
+  of `docs/identity-migration.md`; no schema). `org_role_register` and
+  `org_seat_register` bind the row to the agent that holds its label in the
+  caller's organization when it is written (its `('agent', id)` subject
+  pair), never a configured person's label and never from an argument. The
+  registry's reads (`ua_org::offices_for_identity`, the new
+  `role_for_identity`, and the "active identity without office" finding)
+  match a bound row by its id only and an unbound row by its label, so a
+  forgotten agent's grant or seat is not its label's next holder's.
+  Granting or seating the label again rebinds the row to its holder now and
+  reports a change; the `role.updated` and `seat.updated` events name the
+  `previous_principal_id` and the new `principal_id`. `relay_manage` status,
+  list and cancel match a draft by the requester `(kind, id)` pair it
+  recorded, and by label only when it recorded none.
+  Mailbox reads (condition D3), Zulip fetch cursors (I8c) and service
+  identities stay by label.
 - Credentials and sessions resolve by principal id (slice I7a of
   `docs/identity-migration.md`; no schema). `Caller` carries the verified
   `principal_kind` and `principal_id`, set only by the HTTP resolver from the

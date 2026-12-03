@@ -9,15 +9,20 @@ use ua_org::{
 };
 use ua_store::Db;
 
-/// The role grant's writer-passed `added_by` pair. In the hub it comes from
-/// `identity.v1.org.registry` (slice I5d), which needs the principal tables
-/// of `ua-tools`; here the two columns alone stand in for it, since the
-/// role writers name them (slice I7a). The pair's checks are tested where
-/// the part is (`ua-store`, `org_registry_tenant.rs`).
+/// The role grant's writer-passed `added_by` pair and the subject pairs of
+/// grants and seats. In the hub they come from `identity.v1.org.registry`
+/// (slice I5d), which needs the principal tables of `ua-tools`; here the
+/// columns alone stand in for it, since the writers name them (slices I7a,
+/// I7d). The pairs' checks are tested where the part is (`ua-store`,
+/// `org_registry_tenant.rs`).
 const PAIR_COLUMNS: ua_store::SchemaPart = ua_store::SchemaPart {
     name: "test.registry.added_by_pair",
     sql: "ALTER TABLE org_role_grants ADD COLUMN added_by_kind TEXT;
-          ALTER TABLE org_role_grants ADD COLUMN added_by_id TEXT;",
+          ALTER TABLE org_role_grants ADD COLUMN added_by_id TEXT;
+          ALTER TABLE org_role_grants ADD COLUMN principal_kind TEXT;
+          ALTER TABLE org_role_grants ADD COLUMN principal_id TEXT;
+          ALTER TABLE org_seats ADD COLUMN principal_kind TEXT;
+          ALTER TABLE org_seats ADD COLUMN principal_id TEXT;",
 };
 
 fn db() -> Db {
@@ -110,7 +115,12 @@ fn register_office_role_seat_and_service() {
         let service_again = register_service(tx, DEFAULT_ORG_ID, service("Bridge-Sender"), "operator")?;
         assert!(!service_again.changed);
 
-        let registry = ua_org::load(tx, DEFAULT_ORG_ID, None, &["builder-1".into(), "stray-agent".into()])?;
+        let registry = ua_org::load(
+            tx,
+            DEFAULT_ORG_ID,
+            None,
+            &[("builder-1".into(), None), ("stray-agent".into(), None)],
+        )?;
         assert_eq!(registry.offices.len(), 1);
         assert_eq!(registry.roles.len(), 1);
         assert_eq!(registry.seats.len(), 1);
@@ -289,4 +299,101 @@ fn update_settings_scopes_changes_and_ledger_events_to_the_target_org() {
         })
         .unwrap();
     assert_eq!((def_after, b_after), (0, 0));
+}
+
+/// Slice I7d: a grant and a seat are bound to the holder the writer passes.
+/// Registering the same role or seat again for the same holder changes
+/// nothing; for another holder (the label's next agent, after a forget) it
+/// rebinds the row and is a change. The reads then give the row to its
+/// holder's id only, and an unbound row to its label.
+#[test]
+fn a_grant_or_seat_is_bound_to_its_holder_and_rebinding_it_is_a_change() {
+    use ua_org::{office_for_identity, register_role_by, register_seat_by, role_for_identity};
+
+    let db = db();
+    let bound = |db: &Db, table: &str| -> Option<String> {
+        let sql =
+            format!("SELECT principal_kind || ':' || principal_id FROM {table} WHERE label = 'agent-1'");
+        db.read(move |c| Ok(c.query_row(&sql, [], |r| r.get::<_, Option<String>>(0))?)).unwrap()
+    };
+    let (x, y) = (Some("id-x"), Some("id-y"));
+    db.write(|tx| {
+        register_office(tx, DEFAULT_ORG_ID, office("platform", &["developer"]), "operator")?;
+        assert!(
+            register_role_by(tx, DEFAULT_ORG_ID, role("agent-1", "member"), x, "operator", (None, None))?
+                .changed
+        );
+        assert!(
+            register_seat_by(
+                tx,
+                DEFAULT_ORG_ID,
+                seat("agent-2", "platform", "developer", None),
+                x,
+                "operator"
+            )?
+            .changed
+        );
+        // A person's grant is written unbound.
+        register_role(tx, DEFAULT_ORG_ID, role("operator", "org_owner"), "operator")?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(bound(&db, "org_role_grants").as_deref(), Some("agent:id-x"));
+
+    db.write(|tx| {
+        let same =
+            register_role_by(tx, DEFAULT_ORG_ID, role("Agent-1", "member"), x, "operator", (None, None))?;
+        assert!(!same.changed, "the same role for the same holder");
+        let registry = ua_org::load(tx, DEFAULT_ORG_ID, None, &[])?;
+        assert_eq!(role_for_identity(&registry, "agent-1", x), Some("member"));
+        assert_eq!(role_for_identity(&registry, "agent-1", y), None, "not the label's next holder's");
+        assert_eq!(role_for_identity(&registry, "agent-1", None), None, "not an identity without an id");
+        assert_eq!(role_for_identity(&registry, "operator", None), Some("org_owner"), "unbound, by label");
+        assert_eq!(office_for_identity(&registry, "agent-2", x).as_deref(), Some("platform"));
+        assert_eq!(office_for_identity(&registry, "agent-2", y), None);
+
+        // Granted again to the label's next holder: rebound, a change.
+        let rebound =
+            register_role_by(tx, DEFAULT_ORG_ID, role("agent-1", "member"), y, "operator", (None, None))?;
+        assert!(rebound.changed);
+        let reseated = register_seat_by(
+            tx,
+            DEFAULT_ORG_ID,
+            seat("agent-2", "platform", "developer", None),
+            y,
+            "operator",
+        )?;
+        assert!(reseated.changed);
+        let registry = ua_org::load(tx, DEFAULT_ORG_ID, None, &[("agent-2".into(), y.map(str::to_string))])?;
+        assert_eq!(role_for_identity(&registry, "agent-1", y), Some("member"));
+        assert_eq!(role_for_identity(&registry, "agent-1", x), None);
+        assert_eq!(office_for_identity(&registry, "agent-2", y).as_deref(), Some("platform"));
+        assert!(registry.findings.is_empty(), "{:?}", registry.findings);
+        // The reply keeps its width: no id.
+        let reply = serde_json::to_value(&registry).unwrap();
+        assert!(reply["roles"][0].get("principal_id").is_none(), "{reply}");
+        assert!(reply["seats"][0].get("principal_id").is_none(), "{reply}");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(bound(&db, "org_role_grants").as_deref(), Some("agent:id-y"));
+    let events = events(&db);
+    let kinds: Vec<&str> = events.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        [
+            "office.registered",
+            "role.registered",
+            "seat.registered",
+            "role.registered",
+            "role.updated",
+            "seat.updated"
+        ]
+    );
+    // A rebind names the principal the row moved from and the one it moved
+    // to, so a grant or seat changing hands leaves its trace in the ledger.
+    for e in &events[4..] {
+        assert_eq!(e["previous_principal_id"], "id-x", "{e}");
+        assert_eq!(e["principal_id"], "id-y", "{e}");
+    }
 }

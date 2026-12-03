@@ -12,12 +12,22 @@
 //! `org_settings_update` are always gated, so changing roles or remote-embedder
 //! egress policy needs a one-time human approval. Registering grants no profile
 //! and no approval.
+//!
+//! A role grant and a seat are bound to the agent their label names when they
+//! are written (slice I7d of `docs/identity-migration.md`): [`holder`] reads
+//! the id of the agent of the caller's organization that holds the label now,
+//! once, the lookup a lifecycle action makes (slice I7b), and the row records
+//! it as its `('agent', id)` subject pair. A configured person's label is never
+//! bound (a person who heartbeats has an `agents` row; `user` pairs arrive with
+//! M1). The reads then match a bound row by its id only (`ua_org::holds`), so a
+//! forgotten agent's grant or seat is not its label's next holder's until an
+//! operator grants it again.
 
 use rusqlite::Connection;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use ua_core::UaResult;
+use ua_core::{Config, UaResult};
 use ua_org::authz::{Authority, Authz, require_same_org};
 use ua_org::{RegisterOffice, RegisterRole, RegisterSeat, RegisterService, UpdateOrgSettings};
 use ua_store::SchemaPart;
@@ -95,15 +105,38 @@ struct SettingsUpdateArgs {
     allow_remote_embedder: bool,
 }
 
-fn agent_labels(c: &Connection, org: &str) -> UaResult<Vec<String>> {
-    let mut stmt = c.prepare("SELECT label FROM agents WHERE org_id = ?1")?;
-    let rows = stmt.query_map([org], |r| r.get(0))?;
+/// The organization's agents, with their ids, for the registry findings.
+fn active_agents(c: &Connection, org: &str) -> UaResult<Vec<ua_org::Active>> {
+    let mut stmt = c.prepare("SELECT label, agent_id FROM agents WHERE org_id = ?1")?;
+    let rows = stmt.query_map([org], |r| Ok((r.get(0)?, r.get(1)?)))?;
     rows.collect::<Result<Vec<_>, _>>().map_err(ua_core::UaError::from)
+}
+
+/// Whether the configuration names `label` as a person (case-insensitively,
+/// as registry labels compare).
+fn is_person(cfg: &Config, label: &str) -> bool {
+    ua_org::authz::person_labels(cfg).any(|p| p.eq_ignore_ascii_case(label.trim()))
+}
+
+/// The agent a grant or seat for `label` is bound to: the id of the agent row
+/// of `org` that holds the label now (`agents::label_holder`, one lookup), or
+/// `None` for a configured person's label (`person`, from [`is_person`]), a
+/// label no agent of `org` holds, and an agent row without an id. The
+/// registry's verified subject source (open question 14): an agent row in the
+/// caller's organization, never a request argument and never a person.
+fn holder(c: &Connection, person: bool, org: &str, label: &str) -> UaResult<Option<String>> {
+    if person {
+        return Ok(None);
+    }
+    Ok(match super::agents::label_holder(c, label.trim())? {
+        Some((held_in, Some(id))) if held_in == org => Some(id),
+        _ => None,
+    })
 }
 
 pub(crate) fn registry_health(c: &Connection, org: &str) -> UaResult<ua_org::Health> {
     let mut repo = SqliteOrg::new(c);
-    let active = agent_labels(c, org)?;
+    let active = active_agents(c, org)?;
     let registry = ua_org::load(&mut repo, org, None, &active)?;
     Ok(ua_org::health(&registry))
 }
@@ -116,7 +149,7 @@ async fn read(ctx: ToolCtx, args: ReadArgs) -> UaResult<Value> {
         .db()
         .read_async(move |c| {
             let mut repo = SqliteOrg::new(c);
-            let active = agent_labels(c, &org)?;
+            let active = active_agents(c, &org)?;
             let registry = ua_org::load(&mut repo, &org, roster.as_deref(), &active)?;
             Ok(serde_json::to_value(&registry)?)
         })
@@ -151,11 +184,15 @@ async fn role(ctx: ToolCtx, args: RoleArgs) -> UaResult<Value> {
     // `added_by` in the same statement on insert and on re-grant.
     let (kind, id) = ctx.caller.actor_pair(&actor);
     let id = id.map(str::to_string);
+    let person = is_person(ctx.hub.cfg(), &args.label);
     let input = RegisterRole { label: args.label, role: args.role };
     let outcome = ctx
         .hub
         .db()
-        .write_async(move |tx| ua_org::register_role_by(tx, &org, input, &actor, (kind, id.as_deref())))
+        .write_async(move |tx| {
+            let held = holder(tx, person, &org, &input.label)?;
+            ua_org::register_role_by(tx, &org, input, held.as_deref(), &actor, (kind, id.as_deref()))
+        })
         .await?;
     Ok(json!({ "changed": outcome.changed, "role": outcome.value }))
 }
@@ -170,7 +207,15 @@ async fn seat(ctx: ToolCtx, args: SeatArgs) -> UaResult<Value> {
         profile: args.profile,
         agent_kind: args.agent_kind,
     };
-    let outcome = ctx.hub.db().write_async(move |tx| ua_org::register_seat(tx, &org, input, &actor)).await?;
+    let person = is_person(ctx.hub.cfg(), &input.label);
+    let outcome = ctx
+        .hub
+        .db()
+        .write_async(move |tx| {
+            let held = holder(tx, person, &org, &input.label)?;
+            ua_org::register_seat_by(tx, &org, input, held.as_deref(), &actor)
+        })
+        .await?;
     Ok(json!({ "changed": outcome.changed, "seat": outcome.value }))
 }
 
