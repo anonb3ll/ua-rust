@@ -394,6 +394,102 @@ struct PortHold {
     configured: Probe,
     companions: Vec<(SocketAddr, Probe)>,
     units: HubUnits,
+    /// `ua-hub.socket` as `systemctl` reports it, per scope where it is installed.
+    socket_units: Vec<SocketUnitState>,
+}
+
+/// `ua-hub.socket` in one systemd scope, from `systemctl is-enabled` and
+/// `is-active`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SocketUnitState {
+    /// `system` or `user`.
+    scope: &'static str,
+    /// What `is-enabled` printed (`enabled`, `disabled`, `static`, ...).
+    enabled: String,
+    /// What `is-active` printed (`active`, `inactive`, `failed`, ...).
+    active: String,
+}
+
+/// `name` on `PATH`, as an executable file.
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join(name)).find(|p| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            p.is_file()
+        }
+    })
+}
+
+/// How long one `systemctl` query may take before it is killed.
+const SYSTEMCTL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The first line `bin args` prints on stdout, killed after
+/// [`SYSTEMCTL_TIMEOUT`]; empty when it cannot run or prints nothing.
+fn first_line(bin: &Path, args: &[&str]) -> String {
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return String::new();
+    };
+    let deadline = std::time::Instant::now() + SYSTEMCTL_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return String::new();
+            }
+        }
+    }
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        use std::io::Read;
+        let _ = stdout.by_ref().take(4096).read_to_string(&mut out);
+    }
+    out.lines().next().unwrap_or("").trim().to_string()
+}
+
+/// `ua-hub.socket` in the system and user scopes, as `systemctl` reports it.
+/// A scope where the unit is not installed, or that `systemctl` cannot reach
+/// (no user bus), is left out; no `systemctl` on `PATH` gives nothing.
+fn socket_unit_states(systemctl: Option<&Path>) -> Vec<SocketUnitState> {
+    let Some(bin) = systemctl else {
+        return Vec::new();
+    };
+    let mut states = Vec::new();
+    for (scope, prefix) in [("system", &[][..]), ("user", &["--user"][..])] {
+        let query = |verb: &str| {
+            let mut args: Vec<&str> = prefix.to_vec();
+            args.extend([verb, "ua-hub.socket"]);
+            first_line(bin, &args)
+        };
+        let enabled = query("is-enabled");
+        if enabled.is_empty() || enabled == "not-found" {
+            continue;
+        }
+        let active = query("is-active");
+        states.push(SocketUnitState {
+            scope,
+            enabled,
+            active: if active.is_empty() { "unknown".into() } else { active },
+        });
+    }
+    states
 }
 
 fn addr_list(addrs: &[SocketAddr]) -> String {
@@ -402,7 +498,26 @@ fn addr_list(addrs: &[SocketAddr]) -> String {
 
 fn port_hold_verdict(p: &PortHold) -> (Status, String) {
     let (bind, port) = (p.bind, p.bind.port());
+    // An installed socket unit that is not listening: the port it should
+    // hold is free for anyone (after a failure, or once someone stopped it).
+    let mut fails: Vec<String> = p
+        .socket_units
+        .iter()
+        .filter(|u| u.active != "active")
+        .map(|u| {
+            let flag = if u.scope == "user" { " --user" } else { "" };
+            format!(
+                "ua-hub.socket ({} unit) is {} but {}: systemd does not hold port {port}, so any local user can \
+                 bind it until the socket is started again; see `systemctl{flag} status ua-hub.socket`, then \
+                 `systemctl{flag} start ua-hub.socket`",
+                u.scope, u.enabled, u.active
+            )
+        })
+        .collect();
     if p.companions.is_empty() {
+        if !fails.is_empty() {
+            return (Status::Fail, fails.join("; "));
+        }
         return (Status::Pass, format!("bind {bind} is not loopback: no other loopback address to hold"));
     }
     let with = |want: Probe| -> Vec<SocketAddr> {
@@ -410,17 +525,17 @@ fn port_hold_verdict(p: &PortHold) -> (Status, String) {
     };
     let (answering, free, unknown) = (with(Probe::Answers), with(Probe::Refused), with(Probe::Unknown));
     if p.configured != Probe::Answers && !answering.is_empty() {
-        return (
-            Status::Fail,
-            format!(
-                "nothing answers on {bind} (the hub is not running), but {} answers: another process holds an \
-                 address `localhost` resolves to. A browser opening http://localhost:{port} reaches it and hands \
-                 it the session cookie and CSRF token, and a client configured with localhost its bearer. \
-                 ua serve refuses to start until it is stopped; find it with `ss -ltnp 'sport = :{port}'` or \
-                 `lsof -nP -iTCP:{port} -sTCP:LISTEN`",
-                addr_list(&answering)
-            ),
-        );
+        fails.push(format!(
+            "nothing answers on {bind} (the hub is not running), but {} answers: another process holds an \
+             address `localhost` resolves to. A browser opening http://localhost:{port} reaches it and hands \
+             it the session cookie and CSRF token, and a client configured with localhost its bearer. \
+             ua serve refuses to start until it is stopped; find it with `ss -ltnp 'sport = :{port}'` or \
+             `lsof -nP -iTCP:{port} -sTCP:LISTEN`",
+            addr_list(&answering)
+        ));
+    }
+    if !fails.is_empty() {
+        return (Status::Fail, fails.join("; "));
     }
     let mut warns = Vec::new();
     let all: Vec<SocketAddr> = p.companions.iter().map(|(a, _)| *a).collect();
@@ -440,7 +555,7 @@ fn port_hold_verdict(p: &PortHold) -> (Status, String) {
     if !unknown.is_empty() {
         warns.push(format!("could not tell whether anything listens on {}", addr_list(&unknown)));
     }
-    if p.units == HubUnits::ServiceWithoutSocket {
+    if p.units == HubUnits::ServiceWithoutSocket && p.socket_units.is_empty() {
         warns.push(format!(
             "ua-hub.service is installed without ua-hub.socket: port {port} is free while the hub stops or \
              restarts, and any local user can bind it then; install deploy/systemd/ua-hub.socket (socket \
@@ -461,7 +576,12 @@ fn port_hold_verdict(p: &PortHold) -> (Status, String) {
     } else {
         format!("{state}; {} is not available on this host", addr_list(&unavailable))
     };
+    let active: Vec<&str> = p.socket_units.iter().map(|u| u.scope).collect();
     let restarts = match p.units {
+        _ if !active.is_empty() => {
+            "ua-hub.socket is active: systemd holds the port across hub restarts (stop it with the service, \
+             socket first, to stop the hub)"
+        }
         HubUnits::ServiceWithSocket => {
             "ua-hub.socket is installed: socket activation keeps the port held across restarts"
         }
@@ -487,6 +607,7 @@ fn check_hub_port_hold(cfg: &Config) -> CheckResult {
         configured: if companions.is_empty() { Probe::Unknown } else { probe(cfg.bind) },
         companions: companions.iter().map(|a| (*a, probe(*a))).collect(),
         units: hub_units_in(&systemd_unit_dirs()),
+        socket_units: socket_unit_states(find_on_path("systemctl").as_deref()),
     };
     let (status, detail) = port_hold_verdict(&hold);
     check("hub_port_hold", status, detail)
@@ -821,6 +942,7 @@ mod tests {
             configured,
             companions: vec![(sa("[::1]:8765"), companion)],
             units: HubUnits::NoService,
+            socket_units: Vec::new(),
         }
     }
 
@@ -884,8 +1006,39 @@ mod tests {
             configured: Probe::Unknown,
             companions: Vec::new(),
             units: HubUnits::ServiceWithoutSocket,
+            socket_units: Vec::new(),
         };
         assert_eq!(port_hold_verdict(&h).0, Status::Pass);
+    }
+
+    fn unit(scope: &'static str, enabled: &str, active: &str) -> SocketUnitState {
+        SocketUnitState { scope, enabled: enabled.into(), active: active.into() }
+    }
+
+    #[test]
+    fn an_installed_socket_unit_that_is_not_listening_fails() {
+        for (enabled, active) in [("enabled", "failed"), ("enabled", "inactive"), ("disabled", "inactive")] {
+            let mut h = hold(Probe::Refused, Probe::Refused);
+            h.socket_units = vec![unit("system", enabled, active)];
+            let (status, detail) = port_hold_verdict(&h);
+            assert_eq!(status, Status::Fail, "{enabled}/{active}: {detail}");
+            assert!(detail.contains(&format!("is {enabled} but {active}")), "{detail}");
+            assert!(detail.contains("systemctl start ua-hub.socket"), "{detail}");
+        }
+        // The user scope names --user; a non-loopback bind fails the same way.
+        let mut h = hold(Probe::Refused, Probe::Refused);
+        h.bind = sa("0.0.0.0:8765");
+        h.companions = Vec::new();
+        h.socket_units = vec![unit("user", "enabled", "failed")];
+        let (status, detail) = port_hold_verdict(&h);
+        assert_eq!(status, Status::Fail);
+        assert!(detail.contains("systemctl --user status"), "{detail}");
+        // Active: passes and says so, even without the unit files in the scanned directories.
+        let mut h = hold(Probe::Answers, Probe::Answers);
+        h.socket_units = vec![unit("system", "enabled", "active")];
+        let (status, detail) = port_hold_verdict(&h);
+        assert_eq!(status, Status::Pass, "{detail}");
+        assert!(detail.contains("ua-hub.socket is active"), "{detail}");
     }
 
     #[test]

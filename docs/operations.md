@@ -60,7 +60,7 @@ Checks performed:
 4. `auth_lockout`: ensures `enforce_auth = true` has at least one static or active database token, and fails when `enforce_auth = false` while `orgs` holds any organization other than `default` (active or suspended) or is unreadable.
 5. `origin_security`: checks loopback bind (unless `--allow-non-loopback` with auth enforced), `insecure_origin_warning`, refuses non-loopback binds with `enforce_auth = false`, and fails even on loopback when `enforce_auth = false` and a second organization exists (active or suspended) or `orgs` is unreadable.
 6. `trusted_proxies`: warns when `trusted_proxies` admits a loopback address (then any local process can set `X-Forwarded-*` and choose its forwarded identity; see [auth.md](auth.md#forwarded-headers)).
-7. `hub_port_hold`: with a loopback `bind`, connects (no data sent) to the configured address and to the other loopback family of its port. Fails when nothing answers on the configured address (the hub is not running) but something answers on the other one: another process holds an address `localhost` resolves to (see [Holding the hub port](#holding-the-hub-port)). Warns when the hub answers on one family only, when `bind_all_loopback = false`, and when `ua-hub.service` is installed without `ua-hub.socket` (the port is then free across restarts). On Linux it looks for the units in the system and user unit directories; it cannot see a launchd job's `Sockets`.
+7. `hub_port_hold`: with a loopback `bind`, connects (no data sent) to the configured address and to the other loopback family of its port. Fails when nothing answers on the configured address (the hub is not running) but something answers on the other one: another process holds an address `localhost` resolves to (see [Holding the hub port](#holding-the-hub-port)). Also fails when `systemctl` reports `ua-hub.socket` installed or enabled but not active (skipped without `systemctl`). Warns when the hub answers on one family only, when `bind_all_loopback = false`, and when `ua-hub.service` is installed without `ua-hub.socket` (the port is then free across restarts). On Linux it looks for the units in the system and user unit directories; it cannot see a launchd job's `Sockets`.
 8. `cargo_config`: runs `cargo_config_warning` across configured workspace roots.
 9. `policy_file`: validates the fail-closed YAML policy via `policy::load`.
 10. `database`: opens the DB strictly read-only (`query_only = ON`) and checks `PRAGMA quick_check`, `PRAGMA foreign_key_check`, `journal_mode=wal`, and WAL size (`> 64 MiB` warns).
@@ -451,10 +451,11 @@ listen queue instead of reaching another process.
   child process inherits them, makes each descriptor close-on-exec, and
   serves exactly those sockets without binding `bind`. A passed socket that
   is not a listening TCP socket (a Unix or UDP socket, or a per-connection
-  socket from `Accept=yes`) refuses the start. Keep `bind` on one of the
+  socket from `Accept=yes`) refuses the start, as does a loopback socket
+  passed without its other family (below). Keep `bind` on one of the
   socket unit's addresses (`public_url` defaults to `http://<bind>`);
-  `ua serve` warns when it is not, and when a loopback socket is passed
-  without its other family. On a host without IPv6, drop the `[::1]` line.
+  `ua serve` warns when it is not. On a host without IPv6, drop the `[::1]`
+  line.
 - **launchd (macOS):** the template
   [`deploy/launchd/com.example.ua-hub.plist`](../deploy/launchd/com.example.ua-hub.plist)
   has a `Sockets` entry named `Listeners` with both addresses; `ua serve`
@@ -467,9 +468,37 @@ listen queue instead of reaching another process.
   entry on a host without IPv6. Those listeners exist only while the
   container runs.
 
+**Stopping a socket-activated hub.** `systemctl stop ua-hub.service` alone
+no longer keeps the hub stopped: the socket stays active, and the next local
+connection to the port starts the hub again. Any local process can make that
+connection, an agent's child included. The kill switch is to stop both units,
+socket first:
+
+```sh
+sudo systemctl stop ua-hub.socket ua-hub.service
+```
+
+Stopping the socket frees the port: until it is started again
+(`systemctl start ua-hub.socket ua-hub.service`), any local user can bind
+`127.0.0.1:8765` or `[::1]:8765`, so do not leave a browser or client
+pointed at the hub then. On launchd, `launchctl bootout` the job (it holds
+the sockets only while it is loaded).
+
+A socket unit that fails also frees the port. `ua-hub.service` sets
+`StartLimitIntervalSec=0`, so a hub that keeps exiting is restarted forever
+instead of reaching the start limit and failing its socket.
+
+A socket-activated set must cover both families like a self-bind: `ua serve`
+refuses to start when a loopback socket is passed without the other family
+on the same port (unless the host has no such family, decided by the same
+bind probe, which only warns), and with both passed it reports `port_held`
+in the node registration's `hub_features` ([nodes.md](nodes.md)).
+
 `ua doctor`'s `hub_port_hold` check reports a foreign listener on the other
-family while the hub is down, a hub holding one family only, and a systemd
-service without the socket unit.
+family while the hub is down, a hub holding one family only, a systemd
+service without the socket unit, and **fails** when `systemctl` reports
+`ua-hub.socket` installed (system or user scope) but not active. It skips
+the `systemctl` query when there is no `systemctl` on `PATH`.
 
 ## 6. OS-user isolation reminder
 

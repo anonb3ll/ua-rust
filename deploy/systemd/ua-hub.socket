@@ -14,6 +14,14 @@
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now ua-hub.socket ua-hub.service
 #
+# Stopping the hub (the kill switch): stop BOTH units, socket first:
+#   sudo systemctl stop ua-hub.socket ua-hub.service
+# With the socket still active, stopping only ua-hub.service does not keep
+# the hub stopped: the next local connection to the port, from any process
+# (an agent's child included), starts it again. Stopping the socket frees the
+# port for anyone to bind until it is started again; `ua doctor` fails
+# `hub_port_hold` while this unit is installed but not active.
+#
 # A host without IPv6 cannot bind [::1] and the whole unit fails to start:
 # drop that ListenStream line there (nobody else can bind it either).
 

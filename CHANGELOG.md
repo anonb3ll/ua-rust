@@ -1269,7 +1269,13 @@ from its commit history.
   `deploy/systemd/ua-hub.service` template now `Requires=ua-hub.socket`;
   install the socket unit beside it or delete those lines. Started with
   `LISTEN_FDS` (or by launchd with a `Listeners` socket), `ua serve` serves
-  the passed sockets and does not bind `bind`.
+  the passed sockets and does not bind `bind`, and refuses to start when a
+  loopback socket is passed without the other family the host has.
+- With `ua-hub.socket` active, `systemctl stop ua-hub.service` no longer
+  keeps the hub stopped: the next local connection to the port, from any
+  process including an agent's child, starts it again. Stop both units,
+  socket first: `systemctl stop ua-hub.socket ua-hub.service`. Stopping the
+  socket frees the port for anyone to bind until it is started again.
 - `orgs` refuses an insert that collides with an existing organization's
   `id`, `slug` or rowid (slice I5b, `orgs_replace_refused`), so an
   `INSERT OR IGNORE INTO orgs` of an organization that already exists, and an
@@ -1694,12 +1700,20 @@ from its commit history.
   start) with the new `deploy/systemd/ua-hub.socket` (both families,
   `BindIPv6Only=ipv6-only`, `NoDelay=true`), which `ua-hub.service` now
   requires, and launchd (`launch_activate_socket("Listeners")`, a
-  `Sockets` entry in the plist template). The compose file publishes the
-  port on the host's `[::1]` too. `ua doctor` gains `hub_port_hold`: it
-  fails when the hub is down and something answers on the other loopback
-  family, and warns when only one family answers, when `bind_all_loopback`
-  is off, or when `ua-hub.service` is installed without `ua-hub.socket`
-  (docs/operations.md, "Holding the hub port").
+  `Sockets` entry in the plist template). A passed set must cover both
+  loopback families as a self-bind does (refused otherwise, unless the host
+  lacks the family), and then the node registration's `hub_features`
+  carry `port_held`. `ua-hub.service` sets `StartLimitIntervalSec=0`, so a
+  hub in a restart loop never fails its socket and frees the port. The
+  compose file publishes the port on the host's `[::1]` too. `ua doctor`
+  gains `hub_port_hold`: it fails when the hub is down and something
+  answers on the other loopback family, or when `systemctl` reports
+  `ua-hub.socket` installed but not active, and warns when only one family
+  answers, when `bind_all_loopback` is off, or when `ua-hub.service` is
+  installed without `ua-hub.socket` (docs/operations.md, "Holding the hub
+  port"). The kill switch for a socket-activated hub is
+  `systemctl stop ua-hub.socket ua-hub.service` (both, socket first);
+  stopping the socket frees the port for anyone until it is started again.
 - The unauthenticated GitHub webhook costs one secret check per delivery:
   it loads and decrypts only the routed organization's secret and computes
   one MAC (over a fixed dummy key when there is no secret), instead of one

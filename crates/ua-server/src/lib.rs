@@ -171,8 +171,11 @@ pub async fn serve_http_on(
         Err(e) => tracing::warn!(code = e.code(), "could not sweep abandoned Slack commands"),
     }
     let socket_activated = !inherited.is_none();
+    let acquired = listen::acquire(bind, state.hub.cfg().bind_all_loopback, inherited)?;
+    // Nodes learn from `hub_features` whether runs may outlive a hub restart.
+    ua_tools::families::nodes::set_port_held(acquired.port_held);
     let mut listeners = Vec::new();
-    for l in listen::acquire(bind, state.hub.cfg().bind_all_loopback, inherited)? {
+    for l in acquired.listeners {
         listeners.push(tokio::net::TcpListener::from_std(l)?);
     }
     let addrs: Vec<String> =
@@ -181,6 +184,7 @@ pub async fn serve_http_on(
         %bind,
         listen = %addrs.join(", "),
         socket_activated,
+        port_held = acquired.port_held,
         tools = state.registry.len(),
         mcp = MCP_SERVER,
         "hub listening"

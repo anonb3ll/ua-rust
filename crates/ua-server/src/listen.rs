@@ -427,13 +427,42 @@ mod launchd {
     }
 }
 
-/// Warnings for a socket-activated set: the configured `bind` is not among
-/// them (`public_url` defaults to `http://<bind>`), or, with `all_loopback`,
-/// a loopback listener whose other family on the same port is missing.
-pub fn activation_gaps(bind: SocketAddr, all_loopback: bool, addrs: &[SocketAddr]) -> Vec<String> {
-    let mut gaps = Vec::new();
+/// Whether this host has `ip` at all, decided as [`bind_hub`] decides it:
+/// a bind of `ip` on an ephemeral port that fails with `EADDRNOTAVAIL` or
+/// `EAFNOSUPPORT` ([`BindFailure::Unavailable`]) means it does not. Any
+/// other failure counts as available (fail closed: the caller refuses).
+pub fn family_available(ip: IpAddr) -> bool {
+    match bind_one(SocketAddr::new(ip, 0), ip.is_ipv6()) {
+        Ok(_) => true,
+        Err(e) => classify_bind_error(&e) != BindFailure::Unavailable,
+    }
+}
+
+/// What a socket-activated set leaves open ([`activation_gaps`]).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ActivationGaps {
+    /// Each refuses the start: a loopback listener passed without its other
+    /// family, which this host has, so any local user could bind it.
+    pub refusals: Vec<String>,
+    /// Logged: the other family missing on a host that does not have it, or
+    /// the configured `bind` not among the passed sockets.
+    pub warnings: Vec<String>,
+}
+
+/// Check a socket-activated set as [`bind_hub`] checks its own binds: with
+/// `all_loopback`, a loopback listener whose other family on the same port
+/// is not passed refuses the start, unless `available` says the host lacks
+/// that family (then a warning). The configured `bind` missing from the set
+/// is a warning (`public_url` defaults to `http://<bind>`).
+pub fn activation_gaps(
+    bind: SocketAddr,
+    all_loopback: bool,
+    addrs: &[SocketAddr],
+    available: &dyn Fn(IpAddr) -> bool,
+) -> ActivationGaps {
+    let mut gaps = ActivationGaps::default();
     if !addrs.contains(&bind) {
-        gaps.push(format!(
+        gaps.warnings.push(format!(
             "the configured bind {bind} is not among the passed sockets; public_url defaults to http://{bind}, so \
              set bind (or public_url) to an address the socket unit listens on"
         ));
@@ -441,19 +470,46 @@ pub fn activation_gaps(bind: SocketAddr, all_loopback: bool, addrs: &[SocketAddr
     if all_loopback {
         for addr in addrs {
             for c in loopback_companions(*addr) {
-                if !addrs.iter().any(|a| a.ip().to_canonical() == c.ip() && a.port() == c.port()) {
-                    gaps.push(format!(
-                        "{addr} is passed without {c}: any local user can bind {c} and receive the browser traffic \
-                         for localhost; add ListenStream={} to the socket unit",
-                        listen_stream(c)
+                if passed(addrs, c) {
+                    continue;
+                }
+                if available(c.ip()) {
+                    gaps.refusals.push(format!(
+                        "refusing to start: the service manager passed {addr} without {c}, so any local user can \
+                         bind {c} and receive the browser traffic for localhost:{port} (the session cookie, the \
+                         CSRF token, a client's bearer). Add ListenStream={} to ua-hub.socket (or the other \
+                         address to the launchd Sockets entry), or set bind_all_loopback = false to accept it \
+                         (not recommended)",
+                        listen_stream(c),
+                        port = c.port()
                     ));
+                } else {
+                    gaps.warnings.push(format!("this host has no {c}; serving {addr} without it"));
                 }
             }
         }
     }
-    gaps.sort();
-    gaps.dedup();
+    for list in [&mut gaps.refusals, &mut gaps.warnings] {
+        list.sort();
+        list.dedup();
+    }
     gaps
+}
+
+fn passed(addrs: &[SocketAddr], want: SocketAddr) -> bool {
+    addrs.iter().any(|a| a.ip().to_canonical() == want.ip() && a.port() == want.port())
+}
+
+/// Whether a socket-activated set holds `bind`'s port on every loopback
+/// family the host has: `127.0.0.1` and `[::1]` on that port are both
+/// passed, or one is missing only because `available` says the host lacks
+/// it. A wildcard listener does not count. Reported as `port_held` in the
+/// node registration's `hub_features`.
+pub fn port_held(bind: SocketAddr, addrs: &[SocketAddr], available: &dyn Fn(IpAddr) -> bool) -> bool {
+    let port = bind.port();
+    let families = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
+    let held: Vec<bool> = families.iter().map(|ip| passed(addrs, SocketAddr::new(*ip, port))).collect();
+    held.iter().any(|h| *h) && families.iter().zip(&held).all(|(ip, h)| *h || !available(*ip))
 }
 
 fn listen_stream(a: SocketAddr) -> String {
@@ -463,15 +519,22 @@ fn listen_stream(a: SocketAddr) -> String {
     }
 }
 
+/// The listeners `ua serve` serves ([`acquire`]).
+#[derive(Debug)]
+pub struct Acquired {
+    pub listeners: Vec<std::net::TcpListener>,
+    /// A service manager holds the port on every loopback family the host
+    /// has ([`port_held`]), so it stays held while the hub restarts. Always
+    /// `false` when `ua serve` bound the port itself.
+    pub port_held: bool,
+}
+
 /// The listeners `ua serve` serves: the passed ones when a service manager
-/// handed some over (never binding `bind` then), else [`bind_hub`].
-pub fn acquire(
-    bind: SocketAddr,
-    all_loopback: bool,
-    inherited: Inherited,
-) -> anyhow::Result<Vec<std::net::TcpListener>> {
+/// handed some over (never binding `bind` then; a set that leaves a loopback
+/// family open is refused, [`activation_gaps`]), else [`bind_hub`].
+pub fn acquire(bind: SocketAddr, all_loopback: bool, inherited: Inherited) -> anyhow::Result<Acquired> {
     match inherited {
-        Inherited::None => bind_hub(bind, all_loopback),
+        Inherited::None => Ok(Acquired { listeners: bind_hub(bind, all_loopback)?, port_held: false }),
         Inherited::Invalid { manager, reason } => bail!(
             "{manager} passed listening sockets this hub cannot serve: {reason}. ua serve serves TCP listening \
              sockets only (ListenStream=<address>:<port> with Accept=no; docs/operations.md)"
@@ -485,10 +548,14 @@ pub fn acquire(
                 addrs.push(addr);
                 out.push(l);
             }
-            for gap in activation_gaps(bind, all_loopback, &addrs) {
+            let gaps = activation_gaps(bind, all_loopback, &addrs, &family_available);
+            if !gaps.refusals.is_empty() {
+                bail!("{}", gaps.refusals.join("; "));
+            }
+            for gap in gaps.warnings {
                 tracing::warn!(manager, "{gap}");
             }
-            Ok(out)
+            Ok(Acquired { listeners: out, port_held: port_held(bind, &addrs, &family_available) })
         }
     }
 }
@@ -612,16 +679,50 @@ mod tests {
     }
 
     #[test]
-    fn activation_gaps_flag_a_missing_bind_or_companion() {
+    fn a_passed_set_missing_a_loopback_family_refuses_unless_the_host_lacks_it() {
+        let has_both = |_: IpAddr| true;
+        let no_v6 = |ip: IpAddr| ip.is_ipv4();
         let both = [sa("127.0.0.1:8765"), sa("[::1]:8765")];
-        assert!(activation_gaps(sa("127.0.0.1:8765"), true, &both).is_empty());
+        assert_eq!(activation_gaps(sa("127.0.0.1:8765"), true, &both, &has_both), ActivationGaps::default());
+        // Only 127.0.0.1 passed on a host with IPv6: refused, naming the open address.
         let v4 = [sa("127.0.0.1:8765")];
-        let gaps = activation_gaps(sa("127.0.0.1:8765"), true, &v4);
-        assert_eq!(gaps.len(), 1);
-        assert!(gaps[0].contains("ListenStream=[::1]:8765"), "{gaps:?}");
-        assert!(activation_gaps(sa("127.0.0.1:8765"), false, &v4).is_empty());
-        let gaps = activation_gaps(sa("127.0.0.1:9000"), true, &both);
-        assert!(gaps.iter().any(|g| g.contains("127.0.0.1:9000")), "{gaps:?}");
+        let gaps = activation_gaps(sa("127.0.0.1:8765"), true, &v4, &has_both);
+        assert_eq!(gaps.refusals.len(), 1, "{gaps:?}");
+        assert!(gaps.refusals[0].contains("refusing to start"), "{gaps:?}");
+        assert!(gaps.refusals[0].contains("without [::1]:8765"), "{gaps:?}");
+        assert!(gaps.refusals[0].contains("ListenStream=[::1]:8765"), "{gaps:?}");
+        // The same set on a host without IPv6: a warning, as for a self-bind.
+        let gaps = activation_gaps(sa("127.0.0.1:8765"), true, &v4, &no_v6);
+        assert!(gaps.refusals.is_empty(), "{gaps:?}");
+        assert!(gaps.warnings.iter().any(|w| w.contains("no [::1]:8765")), "{gaps:?}");
+        // The opt-out accepts it.
+        assert_eq!(activation_gaps(sa("127.0.0.1:8765"), false, &v4, &has_both), ActivationGaps::default());
+        // A bind outside the set only warns.
+        let gaps = activation_gaps(sa("127.0.0.1:9000"), true, &both, &has_both);
+        assert!(gaps.refusals.is_empty());
+        assert!(gaps.warnings.iter().any(|g| g.contains("127.0.0.1:9000")), "{gaps:?}");
+    }
+
+    #[test]
+    fn the_port_is_held_only_when_every_family_the_host_has_is_passed() {
+        let has_both = |_: IpAddr| true;
+        let no_v6 = |ip: IpAddr| ip.is_ipv4();
+        let bind = sa("127.0.0.1:8765");
+        assert!(port_held(bind, &[sa("127.0.0.1:8765"), sa("[::1]:8765")], &has_both));
+        assert!(!port_held(bind, &[sa("127.0.0.1:8765")], &has_both));
+        assert!(port_held(bind, &[sa("127.0.0.1:8765")], &no_v6));
+        assert!(!port_held(bind, &[sa("127.0.0.1:9000"), sa("[::1]:9000")], &has_both), "another port");
+        assert!(
+            !port_held(bind, &[sa("0.0.0.0:8765"), sa("[::]:8765")], &has_both),
+            "wildcards do not count"
+        );
+        assert!(!port_held(bind, &[], &no_v6));
+    }
+
+    #[test]
+    fn this_host_reports_its_ipv4_loopback_available() {
+        assert!(family_available(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert_eq!(family_available(IpAddr::V6(Ipv6Addr::LOCALHOST)), has_ipv6_loopback());
     }
 
     #[cfg(unix)]
@@ -685,7 +786,28 @@ mod tests {
             // The adopted listeners serve.
             let served =
                 acquire(a.local_addr().unwrap(), false, Inherited::Sockets { manager, listeners }).unwrap();
-            assert_eq!(served.len(), 2);
+            assert_eq!(served.listeners.len(), 2);
+            assert!(!served.port_held, "two IPv4 sockets on different ports do not hold one port");
+        }
+
+        #[test]
+        fn a_passed_ipv4_socket_alone_refuses_the_start_where_ipv6_exists() {
+            let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let bind = a.local_addr().unwrap();
+            dup_at(a.as_raw_fd(), 780);
+            let me = std::process::id();
+            let got = take_systemd(&mut env(me, 1, Some("ua-hub.socket")), me, 780);
+            let res = acquire(bind, true, got);
+            if super::has_ipv6_loopback() {
+                let e = res.unwrap_err().to_string();
+                assert!(
+                    e.contains("refusing to start") && e.contains(&format!("[::1]:{}", bind.port())),
+                    "{e}"
+                );
+            } else {
+                let acq = res.expect("no IPv6 here: a warning, not a refusal");
+                assert!(acq.port_held, "every family this host has is passed");
+            }
         }
 
         #[test]

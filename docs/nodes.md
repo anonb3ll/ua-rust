@@ -276,6 +276,12 @@ write lock only when an offer is due or a breaker reset or pause must be
 recorded. The registration's `hub_features` carry `node_wake_v3` and
 `node_wake_live_sessions`.
 
+They also carry `port_held` when `ua serve` runs on sockets a service
+manager passed (systemd `ua-hub.socket`, launchd `Sockets`) covering the
+hub port on every loopback family the host has, so the port stays held
+while the hub restarts. A hub that bound the port itself never reports it
+([operations](operations.md#holding-the-hub-port)).
+
 `live_sessions` lists the native session ids that have a pane on the node's
 host (at most 64). It keeps idle granted sessions whose wake node is this
 node open, since nothing else heartbeats them, and reopens one the reaper
