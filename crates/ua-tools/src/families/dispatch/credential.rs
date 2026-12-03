@@ -9,7 +9,8 @@
 //! ([`credentials::verify`]), events and grant: the `acp-session` tool list
 //! narrowed by the agent's own profile, with `task_comment` and the task
 //! reads confined to the run's task ([`crate::grant`]). It also holds
-//! `dispatch_report_self` when the agent's profile allows it, confined to
+//! `dispatch_report_self` while the agent's effective profile (a policy
+//! overlay that names it, else its configured profile) allows it, confined to
 //! the run's own id and fence; a node credential never does.
 //!
 //! - **Binding**, from hub-owned rows only: the run's organization, agent

@@ -630,22 +630,26 @@ impl Registry {
         let loaded = hub.cfg().policy_file.as_deref().map(policy::load);
 
         // A policy overlay may lower an agent's profile below its default.
-        let (caller, lowered) = match &loaded {
+        let caller = match &loaded {
             Some(Ok(p)) if caller.enforce_profile && caller.kind != ActorKind::Human => {
                 let code_default = crate::sessions::default_profile(hub, &caller.org_id, &caller.label);
                 match policy::overlay_profile(p, &caller.label, code_default, self.tools.keys().copied()) {
                     Some(overlay) if caller.profile.rank() > overlay.rank() => {
-                        (Caller { profile: overlay, ..caller.clone() }, true)
+                        Caller { profile: overlay, ..caller.clone() }
                     }
-                    _ => (caller.clone(), false),
+                    _ => caller.clone(),
                 }
             }
-            _ => (caller.clone(), false),
+            _ => caller.clone(),
         };
 
         if caller.enforce_profile {
-            // A policy overlay that lowered the profile wins over the grant.
-            let granted = !lowered && grant_admits(crate::grant::current().as_deref(), name);
+            // A run credential's tool beyond `acp-session` passes only while
+            // the agent's effective profile (any policy overlay that names
+            // it, whatever its rank) still allows that tool.
+            let granted = grant_admits(crate::grant::current().as_deref(), name)
+                && crate::sessions::effective_profile(hub, &caller.org_id, &caller.label)
+                    .is_some_and(|p| p.allows_tool(name));
             if !caller.profile.allows_tool(name) && !granted {
                 let err = UaError::denied(
                     "profile_denied",
@@ -1003,7 +1007,10 @@ struct Recorded<'a> {
 /// (`acp-session`) profile: only for a tool the grant itself confines to its
 /// dispatch run ([`crate::grant::SessionGrant::admits_beyond_profile`]). A
 /// grant is bound only for a verified session credential, so no other
-/// caller reaches this.
+/// caller reaches this. The grant holds such a tool only while the agent's
+/// effective profile allows it (`run_ceiling`, at every verify), which is
+/// what [`Registry::visible_to`] relies on; [`Registry::call`] checks the
+/// effective profile again.
 fn grant_admits(grant: Option<&crate::grant::SessionGrant>, tool: &str) -> bool {
     grant.is_some_and(|g| g.admits_beyond_profile(tool))
 }

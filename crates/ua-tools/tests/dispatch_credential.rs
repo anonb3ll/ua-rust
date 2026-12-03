@@ -664,3 +664,81 @@ async fn a_crashed_hub_fails_the_credential_closed_and_leaves_the_run_alone() {
     }
     std::fs::write(live.wt.join("go"), "").unwrap();
 }
+
+/// A policy overlay that demotes the agent (`profile_defaults`) withholds
+/// the report from its run credential too, whatever the overlay's rank
+/// against `acp-session`: `research` ranks the same, `public` lower. A fresh
+/// verify drops the tool from the grant and the tool list, and a grant
+/// verified before the demotion is refused by the registry's own check.
+#[tokio::test]
+async fn a_policy_overlay_that_demotes_the_agent_withholds_the_report() {
+    for overlay in ["research", "public"] {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = dir.path().join("policy.yaml");
+        std::fs::write(&policy, "rules: []\n").unwrap();
+        let mut cfg = config(&dir, true);
+        cfg.policy_file = Some(policy.clone());
+        let h = H { hub: Hub::in_memory(cfg).unwrap(), reg: builtin_registry(), dir };
+        let live = h.launch("cred").await;
+        let report = json!({ "state": "blocked", "run_id": live.run_id, "failure_reason": "x" });
+        let before = h.verify(&live.value).unwrap();
+        assert!(before.grant.tools.contains("dispatch_report_self"), "{overlay}: held before the demotion");
+
+        // The policy cache is keyed by the file's mtime: let it move.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        std::fs::write(&policy, format!("profile_defaults:\n  agent-1: {overlay}\nrules: []\n")).unwrap();
+        assert!(!overlay.parse::<Profile>().unwrap().allows_tool("dispatch_report_self"));
+
+        // The agent's own bearer is refused...
+        let e = h.call(&agent("agent-1"), "dispatch_report_self", report.clone()).await.unwrap_err();
+        assert_eq!(e.reason_code(), Some("profile_denied"), "{overlay}: own bearer: {e}");
+        // ...and so is its run credential: the grant no longer holds the
+        // tool, the tool list hides it, and the call is refused.
+        let v = h.verify(&live.value).unwrap();
+        assert!(!v.grant.tools.contains("dispatch_report_self"), "{overlay}: {:?}", v.grant.tools);
+        let caller = session_caller(&v);
+        let listed: Vec<String> = grant::scope(Some(Arc::new(v.grant.clone())), async {
+            h.reg.visible_to(&caller).map(|t| t.name.to_string()).collect()
+        })
+        .await;
+        assert!(!listed.iter().any(|t| t == "dispatch_report_self"), "{overlay}: listed {listed:?}");
+        let e = h.as_grant(&v, v.grant.clone(), "dispatch_report_self", report.clone()).await.unwrap_err();
+        assert_eq!(e.reason_code(), Some("profile_denied"), "{overlay}: fresh grant: {e}");
+        // A grant verified before the demotion: the registry checks the
+        // effective profile again (the equal-rank and the lowering branch).
+        let e = h.as_grant(&before, before.grant.clone(), "dispatch_report_self", report).await.unwrap_err();
+        assert_eq!(e.reason_code(), Some("profile_denied"), "{overlay}: stale grant: {e}");
+        assert_eq!(
+            h.text(&format!("SELECT state FROM dispatch_runs WHERE run_id = '{}'", live.run_id)).as_deref(),
+            Some("running"),
+            "{overlay}"
+        );
+
+        // Lifting the overlay gives the report back at the next request.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        std::fs::write(&policy, "rules: []\n").unwrap();
+        assert!(h.verify(&live.value).unwrap().grant.tools.contains("dispatch_report_self"), "{overlay}");
+        h.finish(&live).await;
+    }
+}
+
+/// A policy file that cannot be loaded withholds the report (fails closed);
+/// the rest of the grant is the configured ceiling as before.
+#[tokio::test]
+async fn an_unloadable_policy_withholds_the_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy = dir.path().join("policy.yaml");
+    std::fs::write(&policy, "rules: []\n").unwrap();
+    let mut cfg = config(&dir, true);
+    cfg.policy_file = Some(policy.clone());
+    let h = H { hub: Hub::in_memory(cfg).unwrap(), reg: builtin_registry(), dir };
+    let live = h.launch("cred").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    std::fs::write(&policy, "profile_defaults: [not, a, map\n").unwrap();
+    let v = h.verify(&live.value).unwrap();
+    assert!(!v.grant.tools.contains("dispatch_report_self"), "{:?}", v.grant.tools);
+    assert!(v.grant.tools.contains("task_comment"));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    std::fs::write(&policy, "rules: []\n").unwrap();
+    h.finish(&live).await;
+}

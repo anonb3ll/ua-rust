@@ -125,8 +125,13 @@ confined to the run's task and stops working with the run:
   narrowed by the agent's own profile, with `task_comment` (append and
   list) and the task reads confined to the run's task. Progress notes go
   to the task as comments. On top of that ceiling, and only for this kind,
-  the grant holds `dispatch_report_self` when the agent's own profile
-  allows it. The grant confines it to the bound run: `run_id` must be the
+  the grant holds `dispatch_report_self` while the agent's effective
+  profile allows it: the policy file's `profile_defaults` entry for the
+  agent when there is one, whatever its rank, else its configured profile.
+  That is checked at every request, so demoting the agent in the policy
+  file also stops its run credential from reporting and hides the tool
+  from its tool list, and a policy file that cannot be loaded withholds
+  the tool. The grant confines it to the bound run: `run_id` must be the
   run's, and `fence` must be the bound fence (it is filled in when
   omitted). Any other run or fence is refused (`session_run_scope`) before
   the run is read. The report's own transaction then refuses a run that

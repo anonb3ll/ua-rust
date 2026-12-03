@@ -514,7 +514,9 @@ task or agent than the credential is refused (`run_binding`). It is revoked
 with every outcome the run records, when a cancel is requested, and when a
 newer launch of the run mints one (`superseded`). Beyond the shared
 `acp-session` grant, a dispatch credential may also hold
-`dispatch_report_self`, if the agent's own profile allows it. The grant
+`dispatch_report_self`, while the agent's effective profile (a policy
+`profile_defaults` entry for it, whatever its rank, else its configured
+profile) allows it, checked at every request. The grant
 confines it to the bound run and fence (`session_run_scope`). The
 `acp-session` profile does not list the tool, and a node credential never
 holds it. `/api/whoami` reports

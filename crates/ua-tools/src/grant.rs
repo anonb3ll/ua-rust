@@ -82,8 +82,10 @@ pub fn current() -> Option<Arc<SessionGrant>> {
 }
 
 /// Tools a dispatch-run grant may hold beyond the `acp-session` list: the
-/// run's own outcome report. Minted only when the agent's own profile allows
-/// it, and only into a dispatch-run credential; a node grant never admits it.
+/// run's own outcome report. Held only while the agent's effective profile
+/// (`sessions::effective_profile`: a policy overlay that names the agent,
+/// else its configured profile) allows it, and only by a dispatch-run
+/// credential; a node grant never admits it.
 pub const DISPATCH_RUN_TOOLS: [&str; 1] = ["dispatch_report_self"];
 
 impl SessionGrant {

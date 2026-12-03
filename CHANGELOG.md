@@ -1262,7 +1262,9 @@ from its commit history.
 - A harness that sets `pass_agent_token` gets a run-scoped session
   credential in `UA_AGENT_BEARER_TOKEN`, never the agent's static bearer
   (#230). It carries the `acp-session` ceiling: `task_comment` on the run's
-  task and `dispatch_report_self` on its own run and fence only. The
+  task and `dispatch_report_self` on its own run and fence only, while the
+  agent's effective profile (a policy `profile_defaults` entry for it, else
+  its configured profile) allows the report. The
   dispatch approval key `passes_token_of` is renamed
   `passes_session_credential_of`, so an approval still pending under the old
   key no longer matches and has to be requested again (fails closed).
