@@ -1050,17 +1050,17 @@ const GIT_OUTPUT_MAX: usize = 1024 * 1024;
 /// Run git in an agent-controlled worktree with a cleared environment that
 /// keeps repository config from starting a filesystem monitor or prompting.
 ///
-/// It runs through the workspace family's runner: its own process group
-/// (killed as a whole on the 30 s timeout, so a hook or helper git starts
-/// cannot outlive the call) and a capped read of its output. `None` when git
-/// fails, times out, or prints more than [`GIT_OUTPUT_MAX`] bytes: a
-/// truncated answer (a cut file list) would be read as a complete one, so it
-/// fails closed.
+/// It runs through the workspace family's contained runner: in its own
+/// process group, which is killed when git exits and on the 30 s timeout, so
+/// a hook or helper git starts does not outlive the call, and with a capped
+/// read of its output. `None` when git fails, times out, or prints more than
+/// [`GIT_OUTPUT_MAX`] bytes: a truncated answer (a cut file list) would be
+/// read as a complete one, so it fails closed.
 async fn git(dir: &str, args: &[&str]) -> Option<String> {
     let env = crate::families::workspace::git_env();
     // The worktree is the working directory (what `git -C dir` did before).
     let argv: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-    let out = crate::families::workspace::run_program(
+    let out = crate::families::workspace::run_program_contained(
         "git",
         &argv,
         std::path::Path::new(dir),

@@ -1677,8 +1677,10 @@ from its commit history.
 
 ### Security
 
-- `fs_read`, `fs_write`, `fs_list`, `fs_search` and `read_image` open
-  beneath the workspace (or read) root instead of by path. The policy check
+- `fs_read`, `fs_write`, `fs_list`, `fs_search`, `read_image` and the
+  symbol tools' file reads (`fs_index_symbols`, `fs_repo_map`,
+  `fs_list_symbols`) open beneath the workspace (or read) root instead of by
+  path. The policy check
   (`resolve_in_root`) still runs first; the open is then relative to a
   descriptor of the canonical root and refuses a symlink in any component:
   `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` on Linux, and a
@@ -1687,10 +1689,14 @@ from its commit history.
   unavailable (`ENOSYS`, or `EPERM` from a seccomp filter). A directory a
   concurrent process (an approved `run_cmd`, a dispatched harness) swaps for
   a link between the check and the open can no longer carry a read or write
-  outside the root. The green-path check's `git` calls (`cycles`) run
-  through the workspace runner: own process group, killed as a group on the
-  30 s timeout, stdout capped at 1 MiB (a longer answer counts as a failure,
-  so a cut file list is never read as complete).
+  outside the root, and a FIFO swapped in no longer hangs a symbol read
+  that holds a database connection. The green-path check's `git` calls
+  (`cycles`) run through the workspace runner's contained mode: own process
+  group, killed as a group when git exits (before the leader is reaped, so
+  its pid still names the group) and on the 30 s timeout; stdout capped at
+  1 MiB (a longer answer counts as a failure, so a cut file list is never
+  read as complete). The runner's post-exit pipe drain now has one shared
+  2 s deadline instead of 2 s per stream.
 - The unauthenticated GitHub webhook costs one secret check per delivery:
   it loads and decrypts only the routed organization's secret and computes
   one MAC (over a fixed dummy key when there is no secret), instead of one
