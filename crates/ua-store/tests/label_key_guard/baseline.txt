@@ -27,7 +27,6 @@ label_predicate ua-deliverables/src/lib.rs 2
 label_predicate ua-import/src/lib.rs 2
 label_predicate ua-memory/src/note.rs 1
 label_predicate ua-server/src/compat_api.rs 1
-label_predicate ua-server/src/login.rs 2
 label_predicate ua-store/src/org.rs 2
 label_predicate ua-tools/src/approvals.rs 7
 label_predicate ua-tools/src/families/agents.rs 13

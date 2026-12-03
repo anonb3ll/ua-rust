@@ -12,6 +12,21 @@ from its commit history.
 
 ### Added
 
+- People and Control Center memberships (slice M2a of
+  `docs/identity-migration.md`; no schema). On the hub host, `ua serve` and
+  `ua login-link` run a once-only bootstrap for each configured
+  `human_identities` label: a user, an `org_owner` membership in the
+  default organization and the `org_bootstrap` tombstone, so a removed
+  membership is never recreated and a membership the bootstrap did not
+  create is never adopted. A hub owner is decided by user id. Login chooses
+  a membership by credential (login link or passkey, never by the typed
+  name), every request re-validates it (a removed or renamed membership
+  ends the session), and `POST /login/switch` moves a session to the same
+  person's membership in another organization with a new session id and
+  CSRF token. `GET /api/session` lists the person's memberships. The
+  `is_human` checks outside `ua-org` are pinned at 37 (from 42) by
+  `authz_guard`; M2b takes them to zero.
+
 - Ledger attribution by principal id (slice I7e of
   `docs/identity-migration.md`; no schema, no new hash form). An event a
   governed call writes under its caller's own label carries
@@ -1070,6 +1085,13 @@ from its commit history.
 
 ### Fixed
 
+- Approval requests that record their requester's principal pair are matched
+  only by that pair (hub `#2888`): a person, CLI or stdio caller sharing an
+  agent's label can no longer spend, be denied by, or join that agent's
+  approved pass, denial or pending request, and a person never approves a
+  request its own label recorded. Rows with no pair are matched by label,
+  as before.
+
 - A second identity backfill part, for a table family converted after I6,
   now applies beside `identity.v1.backfill` instead of aborting on a trigger
   or counter the first part already created. The shared objects (the marker
@@ -1258,6 +1280,14 @@ from its commit history.
   `proc_pidinfo`.
 
 ### Behaviour changes
+
+- Control Center sessions, login links, passkeys and passkey ceremonies
+  without a `user_id` (made before slice M2a) are refused, not adopted by
+  name: sign in again with `ua login-link` and register the passkey again.
+  Only `org_owner` and `org_admin` memberships sign in until M2b reads
+  roles; a person session outside the default organization runs under the
+  `reviewer` profile until M3; OAuth consent needs a default-organization
+  session.
 
 - `orgs` refuses an insert that collides with an existing organization's
   `id`, `slug` or rowid (slice I5b, `orgs_replace_refused`), so an

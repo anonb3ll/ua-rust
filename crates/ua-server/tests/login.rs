@@ -330,3 +330,266 @@ async fn the_cached_cookie_key_lapses_and_sign_in_uses_the_stored_key() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(json_body(send(get("/api/session", Some(&fresh), None)).await).await["auth"], "cookie");
 }
+
+// ---------------------------------------------------------------- memberships (slice M2)
+
+const ORG_B: &str = "org-login-b";
+const PERSON_A: &str = "0190a5b2-0000-7000-8000-0000000f0001";
+/// A membership added before any session these tests open.
+const AT: &str = "2026-01-01T00:00:00+00:00";
+
+fn exec(hub: &TestHub, sql: &str) {
+    let sql = sql.to_string();
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            tx.execute_batch(&sql)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn one<T: rusqlite::types::FromSql + Send + 'static>(hub: &TestHub, sql: &str) -> T {
+    let sql = sql.to_string();
+    hub.state.hub.db().read(move |c| Ok(c.query_row(&sql, [], |r| r.get(0))?)).unwrap()
+}
+
+/// The user the bootstrap created for the configured `operator`.
+fn operator_id(hub: &TestHub) -> String {
+    one(hub, "SELECT user_id FROM org_bootstrap")
+}
+
+fn add_org(hub: &TestHub, id: &str) {
+    exec(
+        hub,
+        &format!(
+            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+             VALUES ('{id}', '{id}', 'Org', '[\"reviewer\"]', '{AT}')"
+        ),
+    );
+}
+
+/// A membership written by SQL: administering memberships is M3.
+fn add_member(hub: &TestHub, org: &str, user: &str, name: &str, role: &str) {
+    exec(
+        hub,
+        &format!(
+            "INSERT INTO users (id, created_at) SELECT '{user}', '{AT}' \
+             WHERE NOT EXISTS (SELECT 1 FROM users WHERE id = '{user}'); \
+             INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+             VALUES ('{org}', '{user}', '{name}', '{role}', 'operator', '{AT}')"
+        ),
+    );
+}
+
+async fn session_json(hub: &TestHub, cookie: &str) -> (u16, Option<serde_json::Value>) {
+    let resp = hub.send(get("/api/session", Some(cookie), None)).await;
+    let status = resp.status().as_u16();
+    (status, (status == 200).then_some(json_body(resp).await))
+}
+
+async fn switch(
+    hub: &TestHub,
+    cookie: &str,
+    csrf: &str,
+    org: &str,
+) -> axum::http::Response<axum::body::Body> {
+    hub.send(form("/login/switch", &[("org", org), ("csrf", csrf)], Some(cookie))).await
+}
+
+/// A login link names the hub owner's user; consuming it opens a session
+/// bound to that user and its default-organization membership.
+#[tokio::test]
+async fn a_login_link_signs_in_the_hub_owners_membership_by_its_user_id() {
+    let hub = TestHub::new(config());
+    let cookie = hub.sign_in("operator").await;
+    let id = operator_id(&hub);
+    assert_eq!(one::<String>(&hub, "SELECT user_id FROM login_links"), id);
+    assert_eq!(
+        one::<i64>(
+            &hub,
+            &format!(
+                "SELECT COUNT(*) FROM ui_sessions WHERE org_id = 'default' AND user_id = '{id}' \
+                 AND label = 'operator' AND revoked_at IS NULL"
+            )
+        ),
+        1
+    );
+    let (status, v) = session_json(&hub, &cookie).await;
+    assert_eq!(status, 200);
+    let v = v.unwrap();
+    assert_eq!(
+        (v["identity"].as_str(), v["kind"].as_str(), v["org_id"].as_str()),
+        (Some("operator"), Some("human"), Some("default"))
+    );
+    assert_eq!(
+        v["memberships"],
+        json!([{ "org_id": "default", "identity": "operator", "role": "org_owner" }])
+    );
+
+    // A configured label that is not a hub owner's membership gets no link,
+    // and a link minted before M2 (no user) is consumed and refused.
+    assert!(ua_server::login::create_login_link(&hub.state.hub, "nobody", "test").is_err());
+    let legacy = "ual_minted-before-m2";
+    exec(
+        &hub,
+        &format!(
+            "INSERT INTO login_links (token_hash, label, created_by, created_at, expires_at) \
+             VALUES ('{}', 'operator', 'cli', '{AT}', '2999-01-01T00:00:00+00:00')",
+            ua_tools::families::tokens::digest(legacy)
+        ),
+    );
+    let resp = hub.send(form("/login/link", &[("token", legacy)], None)).await;
+    assert_eq!(resp.status(), 400);
+    assert!(set_cookie_header(&resp).is_none());
+}
+
+/// Every request re-validates the membership: removing or renaming it ends
+/// the session at once, with the answer a missing session gets, and adding
+/// the same name back later does not revive it.
+#[tokio::test]
+async fn a_removed_or_renamed_membership_ends_the_session() {
+    let hub = TestHub::new(config());
+    let renamed = hub.sign_in("operator").await;
+    assert_eq!(hub.send(get("/api/whoami", Some(&renamed), None)).await.status(), 200);
+    let id = operator_id(&hub);
+    exec(&hub, &format!("UPDATE org_memberships SET name = 'chief' WHERE user_id = '{id}'"));
+    assert_eq!(hub.send(get("/api/whoami", Some(&renamed), None)).await.status(), 401);
+    let page = hub.send(get("/ui/work", Some(&renamed), None)).await;
+    assert!(page.status().is_redirection());
+    assert!(location(&page).starts_with("/login?next="));
+
+    // The hub owner signs in again under the new name; then the membership
+    // is removed, and added back under the same name after the session
+    // opened.
+    let removed = hub.sign_in("chief").await;
+    assert_eq!(hub.send(get("/api/whoami", Some(&removed), None)).await.status(), 200);
+    exec(&hub, &format!("DELETE FROM org_memberships WHERE user_id = '{id}'"));
+    assert_eq!(hub.send(get("/api/whoami", Some(&removed), None)).await.status(), 401);
+    exec(
+        &hub,
+        &format!(
+            "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+             VALUES ('default', '{id}', 'chief', 'org_owner', 'operator', '2999-01-01T00:00:00+00:00')"
+        ),
+    );
+    assert_eq!(hub.send(get("/api/whoami", Some(&removed), None)).await.status(), 401);
+}
+
+/// Switching organization chooses the person's membership there by user
+/// id and replaces the session: the old cookie stops working, and the new
+/// session has its own id and CSRF token.
+#[tokio::test]
+async fn switching_organization_rotates_the_session_id_and_the_csrf_token() {
+    let hub = TestHub::new(config());
+    let first = hub.sign_in("operator").await;
+    let id = operator_id(&hub);
+    add_org(&hub, ORG_B);
+    add_member(&hub, ORG_B, &id, "builder-1", "org_owner");
+    let csrf = hub.csrf(&first).await;
+
+    assert_eq!(hub.send(form("/login/switch", &[("org", ORG_B)], Some(&first))).await.status(), 403);
+    let resp = switch(&hub, &first, &csrf, ORG_B).await;
+    assert_eq!(resp.status(), 200);
+    let second = session_cookie(&resp).expect("a new session cookie");
+    assert_ne!(second, first);
+    let v = json_body(resp).await;
+    assert_eq!((v["org_id"].as_str(), v["identity"].as_str()), (Some(ORG_B), Some("builder-1")));
+
+    assert_eq!(session_json(&hub, &first).await.0, 401, "the old session is revoked");
+    let (status, v) = session_json(&hub, &second).await;
+    assert_eq!(status, 200);
+    let v = v.unwrap();
+    assert_eq!((v["org_id"].as_str(), v["identity"].as_str()), (Some(ORG_B), Some("builder-1")));
+    let csrf_b = v["csrf_token"].as_str().unwrap().to_string();
+    assert_ne!(csrf_b, csrf);
+    assert_eq!(
+        one::<i64>(
+            &hub,
+            &format!("SELECT COUNT(*) FROM ui_sessions WHERE org_id = '{ORG_B}' AND user_id = '{id}'")
+        ),
+        1
+    );
+    // And back: the default membership, under its own name, again rotated.
+    let resp = switch(&hub, &second, &csrf_b, "default").await;
+    assert_eq!(resp.status(), 200);
+    let third = session_cookie(&resp).unwrap();
+    assert_eq!(session_json(&hub, &second).await.0, 401);
+    assert_eq!(session_json(&hub, &third).await.1.unwrap()["identity"], "operator");
+}
+
+/// A switch to an organization the person holds no signing-in membership in
+/// answers exactly as one that does not exist, and leaves the session as it
+/// was.
+#[tokio::test]
+async fn a_refused_switch_never_says_whether_the_organization_exists() {
+    let hub = TestHub::new(config());
+    let cookie = hub.sign_in("operator").await;
+    let id = operator_id(&hub);
+    add_org(&hub, ORG_B);
+    add_org(&hub, "org-login-c");
+    add_member(&hub, "org-login-c", &id, "member-1", "member");
+    let csrf = hub.csrf(&cookie).await;
+    let mut answers = Vec::new();
+    for org in [ORG_B, "org-login-c", "org-login-nowhere"] {
+        let resp = switch(&hub, &cookie, &csrf, org).await;
+        assert!(set_cookie_header(&resp).is_none(), "{org}");
+        answers.push((resp.status(), json_body(resp).await));
+    }
+    assert_eq!(answers[0].0, 404);
+    assert!(answers.windows(2).all(|w| w[0] == w[1]), "{answers:?}");
+    assert_eq!(session_json(&hub, &cookie).await.0, 200, "the session is unchanged");
+}
+
+/// §10 row 13: a person `builder-1` in B, an agent `builder-1` and a person
+/// `builder-1` in A (the default organization). B's person signs in as
+/// itself only: a human of B under its own user id, never A's agent (a
+/// bearer of A's token) nor A's person; A's person is no hub owner and gets
+/// no link; and a passkey sign-in for the name answers as for a name held
+/// nowhere.
+#[tokio::test]
+async fn a_person_builder_1_in_b_never_authenticates_as_as_agent_or_person() {
+    use secrecy::SecretString;
+    let mut cfg = config();
+    cfg.agent_tokens = Some(SecretString::from("builder-1:builder-a-token-0001".to_string()));
+    let hub = TestHub::new(cfg);
+    let cookie = hub.sign_in("operator").await;
+    let id = operator_id(&hub);
+    add_member(&hub, "default", PERSON_A, "builder-1", "org_admin");
+    add_org(&hub, ORG_B);
+    add_member(&hub, ORG_B, &id, "builder-1", "org_owner");
+    let csrf = hub.csrf(&cookie).await;
+    let resp = switch(&hub, &cookie, &csrf, ORG_B).await;
+    let b = session_cookie(&resp).unwrap();
+
+    let who = json_body(hub.send(get("/api/whoami", Some(&b), None)).await).await;
+    assert_eq!((who["identity"].as_str(), who["kind"].as_str()), (Some("builder-1"), Some("human")));
+    assert_eq!(who["profile"], "reviewer", "never a profile configured for A's name");
+    let agent = json_body(hub.send(get("/api/whoami", None, Some("builder-a-token-0001"))).await).await;
+    assert_eq!(agent["kind"], "agent");
+    let (_, s) = session_json(&hub, &b).await;
+    let s = s.unwrap();
+    assert_eq!(s["org_id"], ORG_B);
+    assert_eq!(
+        one::<String>(
+            &hub,
+            &format!("SELECT user_id FROM ui_sessions WHERE org_id = '{ORG_B}' AND revoked_at IS NULL")
+        ),
+        id,
+        "B's session is the operator's own user, not A's person"
+    );
+    assert!(!s.to_string().contains(PERSON_A));
+
+    // A's person `builder-1` is no hub owner: no link. A passkey start for
+    // the name gives the answer a name held nowhere gets.
+    assert!(ua_server::login::create_login_link(&hub.state.hub, "builder-1", "test").is_err());
+    let named = hub.send(post_json("/login/passkey/start", &json!({ "label": "builder-1" }), &[])).await;
+    let nowhere =
+        hub.send(post_json("/login/passkey/start", &json!({ "label": "nobody-anywhere" }), &[])).await;
+    assert_eq!(
+        (named.status(), nowhere.status()),
+        (axum::http::StatusCode::BAD_REQUEST, axum::http::StatusCode::BAD_REQUEST)
+    );
+    assert_eq!(json_body(named).await, json_body(nowhere).await);
+}

@@ -20,6 +20,7 @@ pub mod identity;
 pub mod ledger;
 pub mod lock;
 pub mod org;
+pub mod people;
 pub mod principal_backfill;
 pub mod principal_ids;
 pub mod principal_refs;

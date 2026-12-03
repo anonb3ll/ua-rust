@@ -12,11 +12,25 @@
 //! and `/api` only, never on `/mcp`, and requires the `X-CSRF-Token` header
 //! on every state-changing cookie request. See `docs/auth.md`.
 //!
+//! A session holds one **membership** (slice M2 of
+//! `docs/identity-migration.md`): a person (`users.id`) in one organization,
+//! under the name that membership has there. Login goes by credential, never
+//! by name: a login link names its user, a passkey row names its user, and
+//! the session is bound to that user and the membership the login chose.
+//! Every request re-validates the membership
+//! (`ua_tools::people::session_member`): a removed or renamed membership, a
+//! suspended user or organization, or a session opened before M2 (no user)
+//! does not resolve, exactly like a missing session. Switching organization
+//! (`POST /login/switch`) replaces the session: a new id and a new CSRF
+//! token. A configured label no longer decides who signs in; the bootstrap
+//! turned each one into a hub owner's membership once.
+//!
 //! Routes:
 //! - `GET  /login`                          sign-in page
 //! - `POST /login/passkey/start|finish`     passkey assertion ceremony
 //! - `GET|POST /login/link`                 one-time login link (POST consumes)
 //! - `POST /logout`
+//! - `POST /login/switch`                   switch organization (new session id and CSRF token)
 //! - `GET  /login/passkeys`                 manage passkeys (signed in)
 //! - `POST /login/passkeys/register/start|finish`
 //! - `GET  /api/session`                    who is signed in, plus the CSRF token
@@ -46,6 +60,7 @@ use webauthn_rs::prelude::{
 use crate::AppState;
 use crate::auth::AuthIdentity;
 use crate::oauth::{html_escape, html_page, random_token, ts_in};
+use ua_tools::people::Membership;
 
 /// Name of the browser session cookie.
 pub const SESSION_COOKIE: &str = "ua_session";
@@ -60,9 +75,14 @@ const CEREMONY_TTL_SECS: i64 = 300;
 /// `hx-headers` attribute.
 #[derive(Debug, Clone)]
 pub struct UiSession {
+    /// The membership's name in [`Self::org_id`].
     pub label: String,
     pub csrf_token: String,
     pub expires_at: String,
+    /// The person (`users.id`) the session is bound to.
+    pub user_id: String,
+    /// The organization of the membership the login chose.
+    pub org_id: String,
     pub(crate) id_hash: String,
 }
 
@@ -79,6 +99,7 @@ pub fn routes() -> Router<AppState> {
         .route("/login/passkey/finish", post(passkey_login_finish))
         .route("/login/link", get(link_page).post(link_consume))
         .route("/logout", post(logout))
+        .route("/login/switch", post(switch_org))
         .route("/login/passkeys", get(passkeys_page))
         .route("/login/passkeys/register/start", post(passkey_register_start))
         .route("/login/passkeys/register/finish", post(passkey_register_finish))
@@ -206,36 +227,43 @@ fn session_id_hash(headers: &HeaderMap, key: Key) -> Option<String> {
     Some(digest(&raw))
 }
 
-type SessionRow = (String, String, String);
-
-fn session_row(c: &rusqlite::Connection, id_hash: &str) -> UaResult<Option<SessionRow>> {
-    Ok(c.query_row(
-        "SELECT label, csrf, expires_at FROM ui_sessions WHERE id_hash = ?1 AND revoked_at IS NULL \
-         AND expires_at > ?2",
-        params![id_hash, ua_core::time::now()],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
-    )
-    .optional()?)
+/// The live session `id_hash` names, re-validated: its user must be the
+/// member its organization and label name (the check M1 left for M2, made
+/// before anything reads the session's `user_id`), and that membership must
+/// still sign in. Anything else is no session.
+fn live_session(c: &rusqlite::Connection, id_hash: &str) -> UaResult<Option<UiSession>> {
+    let Some(row) = ua_store::people::ui_session(c, id_hash)? else { return Ok(None) };
+    let Some(m) = ua_tools::people::session_member(
+        c,
+        &row.org_id,
+        &row.label,
+        row.user_id.as_deref(),
+        &row.created_at,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(UiSession {
+        label: m.name,
+        csrf_token: row.csrf,
+        expires_at: row.expires_at,
+        user_id: m.user_id,
+        org_id: m.org_id,
+        id_hash: id_hash.to_string(),
+    }))
 }
 
-fn live_session(state: &AppState, row: SessionRow, id_hash: String) -> Option<UiSession> {
-    let (label, csrf_token, expires_at) = row;
-    state.hub.cfg().is_human(&label).then_some(UiSession { label, csrf_token, expires_at, id_hash })
-}
-
-/// The live session named by the request's cookie. Only configured human
-/// identities hold sessions; a label removed from `human_identities` loses
-/// its sessions at once. The cookie key comes from the in-memory cache and
-/// the session row is read off the async runtime.
+/// The live session named by the request's cookie. It holds a membership,
+/// re-validated on every request ([`live_session`]): a removed or renamed
+/// membership loses its sessions at once. The cookie key comes from the
+/// in-memory cache and the session row is read off the async runtime.
 pub async fn session_from_headers(state: &AppState, headers: &HeaderMap) -> Option<UiSession> {
     if !headers.contains_key(header::COOKIE) {
         return None;
     }
     let key = cookie_key(state).await.ok()?;
     let id_hash = session_id_hash(headers, key)?;
-    let h = id_hash.clone();
-    let row = state.hub.db().read_async(move |c| session_row(c, &h)).await.ok().flatten()?;
-    live_session(state, row, id_hash)
+    state.hub.db().read_async(move |c| live_session(c, &id_hash)).await.ok().flatten()
 }
 
 /// [`session_from_headers`] for code already off the async runtime (the
@@ -246,8 +274,7 @@ pub fn session_from_headers_blocking(state: &AppState, headers: &HeaderMap) -> O
     }
     let key = cookie_key_blocking(state).ok()?;
     let id_hash = session_id_hash(headers, key)?;
-    let row = state.hub.db().read(|c| session_row(c, &id_hash)).ok().flatten()?;
-    live_session(state, row, id_hash)
+    state.hub.db().read(|c| live_session(c, &id_hash)).ok().flatten()
 }
 
 /// Constant-time CSRF check.
@@ -264,40 +291,68 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
 
-/// Open a session for `label`. Returns the raw cookie value.
+/// Open a session for membership `m` (the one the login chose). Returns
+/// the raw cookie value.
 async fn create_session(
     state: &AppState,
-    label: &str,
+    m: &Membership,
     method: &str,
     headers: &HeaderMap,
 ) -> UaResult<String> {
-    let raw = random_token(SESSION_PREFIX);
-    let csrf = random_token("");
-    let ttl = state.hub.cfg().ui_session_ttl_hours.clamp(1, 24 * 30) as i64 * 3600;
     let ua: Option<String> = header_str(headers, "user-agent").map(|s| s.chars().take(300).collect());
-    let (hash, label, method) = (digest(&raw), label.to_string(), method.to_string());
+    let (m, method) = (m.clone(), method.to_string());
+    let ttl = session_ttl(state);
     state
         .hub
         .db()
         .write_async(move |tx| {
-            let now = ua_core::time::now();
-            tx.execute(
-                // The session's organization is named, as the OAuth server
-                // names a grant's: `'default'` until M2 chooses a membership
-                // at login (`organization.v1.tools.ui_sessions`).
-                "INSERT INTO ui_sessions (org_id, id_hash, label, csrf, method, created_at, expires_at, last_seen_at, \
-                 user_agent) VALUES (?8, ?1, ?2, ?3, ?4, ?5, ?6, ?5, ?7)",
-                params![hash, label, csrf, method, now, ts_in(ttl), ua, ua_core::DEFAULT_ORG],
-            )?;
-            ledger::append(
-                tx,
-                EventInput::new(ua_core::DEFAULT_ORG, "agent.ui.login", json!({ "identity": label, "method": method }))
-                    .by(label.clone()),
-            )?;
-            Ok(())
+            let raw = open_session(tx, &m, &method, ua.as_deref(), ttl)?;
+            ledger::append(tx, login_event(&m, &method))?;
+            Ok(raw)
         })
-        .await?;
+        .await
+}
+
+fn session_ttl(state: &AppState) -> i64 {
+    state.hub.cfg().ui_session_ttl_hours.clamp(1, 24 * 30) as i64 * 3600
+}
+
+/// Insert a fresh session (new id, new CSRF token) for `m` inside `tx`.
+/// Returns the raw cookie value.
+fn open_session(
+    tx: &mut ua_store::WriteTx<'_>,
+    m: &Membership,
+    method: &str,
+    user_agent: Option<&str>,
+    ttl: i64,
+) -> UaResult<String> {
+    let raw = random_token(SESSION_PREFIX);
+    let (hash, csrf, expires_at) = (digest(&raw), random_token(""), ts_in(ttl));
+    ua_store::people::open_ui_session(
+        tx,
+        &ua_store::people::NewUiSession {
+            id_hash: &hash,
+            org_id: &m.org_id,
+            user_id: &m.user_id,
+            label: &m.name,
+            csrf: &csrf,
+            method,
+            expires_at: &expires_at,
+            user_agent,
+        },
+    )?;
     Ok(raw)
+}
+
+/// The login's ledger event. ORG-EVENT-DEFAULT: the default organization's
+/// event names the person; another organization's carries ids only.
+fn login_event(m: &Membership, method: &str) -> EventInput {
+    let mut payload = json!({ "method": method, "user_id": m.user_id, "org_id": m.org_id });
+    if m.org_id == ua_core::DEFAULT_ORG {
+        payload["identity"] = json!(m.name);
+        return EventInput::new(ua_core::DEFAULT_ORG, "agent.ui.login", payload).by(m.name.clone());
+    }
+    EventInput::new(ua_core::DEFAULT_ORG, "agent.ui.login", payload)
 }
 
 /// A browser-session cookie (no `Max-Age`): the server-side row bounds its
@@ -324,21 +379,36 @@ fn clear_cookie(state: &AppState) -> String {
     format!("{SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}")
 }
 
-/// Mint a single-use login link for a human identity. Prints nothing; the
-/// caller (the `ua login-link` CLI) shows the URL to the operator.
+/// Mint a single-use login link for a hub owner, named by its membership's
+/// name in the default organization. Prints nothing; the caller (the
+/// `ua login-link` CLI, on the hub host) shows the URL to the operator.
+///
+/// The bootstrap runs first, so a fresh install's configured hub owner has
+/// its user and membership. The link names the user by id; consuming it
+/// signs in that user's default-organization membership under the name it
+/// holds then. Any other person's credential needs the two-person rule
+/// (`docs/organization.md`, *Credentials for people*; M3), so it is refused
+/// here.
 pub fn create_login_link(hub: &Hub, label: &str, created_by: &str) -> UaResult<String> {
-    if !hub.cfg().is_human(label) {
-        return Err(UaError::invalid(format!("{label} is not listed in human_identities")));
-    }
+    ua_tools::people::bootstrap(hub)?;
+    let cfg = hub.cfg().clone();
+    let member = hub.db().read(|c| ua_tools::people::hub_owner_member(c, &cfg, label))?.ok_or_else(|| {
+        UaError::invalid(format!("{label} is not a hub owner's name in the default organization"))
+    })?;
     let raw = random_token(LINK_PREFIX);
     let ttl = hub.cfg().login_link_ttl_secs.clamp(30, 24 * 3600) as i64;
-    let (hash, label, by) = (digest(&raw), label.to_string(), created_by.to_string());
+    let (hash, by) = (digest(&raw), created_by.to_string());
     hub.db().write(|tx| {
-        tx.execute(
-            "INSERT INTO login_links (token_hash, label, created_by, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![hash, label, by, ua_core::time::now(), ts_in(ttl)],
+        ua_store::people::insert_login_link(tx, &hash, &member.user_id, &member.name, &by, &ts_in(ttl))?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                ua_core::DEFAULT_ORG,
+                "agent.ui.login_link_created",
+                json!({ "identity": member.name, "user_id": member.user_id }),
+            )
+            .by(by.clone()),
         )?;
-        ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, "agent.ui.login_link_created", json!({ "identity": label })).by(by.clone()))?;
         Ok(())
     })?;
     Ok(format!("{}/login/link?token={raw}", hub.cfg().public_base_url()))
@@ -440,44 +510,46 @@ fn user_uuid(label: &str) -> Uuid {
     Uuid::from_bytes(b)
 }
 
-async fn load_passkeys(hub: &Hub, label: &str) -> UaResult<Vec<(String, Passkey)>> {
-    let label = label.to_string();
-    hub.db()
-        .read_async(move |c| {
-            let mut stmt =
-                c.prepare("SELECT cred_id, passkey FROM passkeys WHERE label = ?1 ORDER BY created_at")?;
-            let rows: Vec<(String, String)> =
-                stmt.query_map([&label], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
-            Ok(rows
-                .into_iter()
-                .filter_map(|(id, pk)| serde_json::from_str::<Passkey>(&pk).ok().map(|p| (id, p)))
-                .collect())
-        })
-        .await
+/// The passkeys bound to user `user_id`. A passkey registered before M2
+/// names no user and is not offered (it is never adopted by name).
+async fn load_passkeys(hub: &Hub, user_id: &str) -> UaResult<Vec<(String, Passkey)>> {
+    let user_id = user_id.to_string();
+    let rows = hub.db().read_async(move |c| ua_store::people::passkeys_of(c, &user_id)).await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|r| serde_json::from_str::<Passkey>(&r.passkey).ok().map(|p| (r.cred_id, p)))
+        .collect())
 }
 
 fn cred_key(p: &Passkey) -> String {
     serde_json::to_value(p.cred_id()).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
+/// Save a ceremony state for user `user_id` (the person whose passkeys it
+/// offers, or the signed-in person registering one).
 async fn save_state(
     hub: &Hub,
     kind: &str,
-    label: &str,
+    (label, user_id): (&str, &str),
     session_hash: Option<&str>,
     state: &impl serde::Serialize,
 ) -> UaResult<String> {
     let id = random_token("uaw_");
     let state_json = serde_json::to_string(state).map_err(|e| UaError::internal(e.to_string()))?;
-    let (hash, kind, label, session_hash) =
-        (digest(&id), kind.to_string(), label.to_string(), session_hash.map(str::to_string));
+    let (hash, kind, label, user_id, session_hash) = (
+        digest(&id),
+        kind.to_string(),
+        label.to_string(),
+        user_id.to_string(),
+        session_hash.map(str::to_string),
+    );
     hub.db()
         .write_async(move |tx| {
             tx.execute("DELETE FROM webauthn_states WHERE expires_at <= ?1", [ua_core::time::now()])?;
             tx.execute(
-                "INSERT INTO webauthn_states (id_hash, kind, label, session_hash, state, expires_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![hash, kind, label, session_hash, state_json, ts_in(CEREMONY_TTL_SECS)],
+                "INSERT INTO webauthn_states (id_hash, kind, label, session_hash, state, expires_at, user_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![hash, kind, label, session_hash, state_json, ts_in(CEREMONY_TTL_SECS), user_id],
             )?;
             Ok(())
         })
@@ -485,26 +557,42 @@ async fn save_state(
     Ok(id)
 }
 
-/// Consume a ceremony state (single use). Returns `(label, state_json)`.
+/// A consumed ceremony state: the name it was started under, its user and
+/// the serialized `webauthn-rs` state.
+struct Ceremony {
+    label: String,
+    user_id: String,
+    state: String,
+}
+
+/// Consume a ceremony state (single use). A state with no user (started
+/// before M2) is consumed and refused.
 async fn take_state(
     hub: &Hub,
     id: &str,
     kind: &str,
     session_hash: Option<&str>,
-) -> UaResult<Option<(String, String)>> {
+) -> UaResult<Option<Ceremony>> {
     let (hash, kind, session_hash) = (digest(id), kind.to_string(), session_hash.map(str::to_string));
     hub.db()
         .write_async(move |tx| {
-            let row: Option<(String, String, Option<String>, String)> = tx
+            type Row = (String, String, Option<String>, String, Option<String>);
+            let row: Option<Row> = tx
                 .query_row(
-                    "SELECT label, state, session_hash, expires_at FROM webauthn_states WHERE id_hash = ?1 AND kind = ?2",
+                    "SELECT label, state, session_hash, expires_at, user_id FROM webauthn_states \
+                     WHERE id_hash = ?1 AND kind = ?2",
                     params![hash, kind],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
             tx.execute("DELETE FROM webauthn_states WHERE id_hash = ?1", [&hash])?;
-            Ok(row.and_then(|(label, state, sess, expires)| {
-                (expires > ua_core::time::now() && sess == session_hash).then_some((label, state))
+            Ok(row.and_then(|(label, state, sess, expires, user_id)| {
+                let user_id = user_id?;
+                (expires > ua_core::time::now() && sess == session_hash).then_some(Ceremony {
+                    label,
+                    user_id,
+                    state,
+                })
             }))
         })
         .await
@@ -515,18 +603,30 @@ struct LoginStart {
     label: String,
 }
 
+/// Start a passkey sign-in. The name is only a hint to find the person's
+/// passkeys: a membership of the default organization that signs in (M2
+/// signs in to the default organization first; `POST /login/switch` moves
+/// to another). Who signs in is decided by the credential at the finish.
 async fn passkey_login_start(State(state): State<AppState>, Json(body): Json<LoginStart>) -> Response {
     let label = body.label.trim().to_string();
     let generic =
         || json_error(StatusCode::BAD_REQUEST, "no_passkey", "no passkey is registered for that identity");
-    if !state.hub.cfg().is_human(&label) {
-        return generic();
-    }
+    let hint = label.clone();
+    let member = match state
+        .hub
+        .db()
+        .read_async(move |c| ua_tools::people::named_member(c, ua_core::DEFAULT_ORG, &hint))
+        .await
+    {
+        Ok(Some(m)) => m,
+        Ok(None) => return generic(),
+        Err(e) => return server_error(e),
+    };
     let wa = match webauthn(&state) {
         Ok(w) => w,
         Err(e) => return json_error(StatusCode::SERVICE_UNAVAILABLE, "passkeys_unavailable", &e),
     };
-    let keys = match load_passkeys(&state.hub, &label).await {
+    let keys = match load_passkeys(&state.hub, &member.user_id).await {
         Ok(k) if !k.is_empty() => k,
         Ok(_) => return generic(),
         Err(e) => return server_error(e),
@@ -536,7 +636,7 @@ async fn passkey_login_start(State(state): State<AppState>, Json(body): Json<Log
         Ok(v) => v,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, "passkey_error", &e.to_string()),
     };
-    match save_state(&state.hub, "login", &label, None, &auth_state).await {
+    match save_state(&state.hub, "login", (&member.name, &member.user_id), None, &auth_state).await {
         Ok(id) => Json(json!({ "ok": true, "state_id": id, "options": options })).into_response(),
         Err(e) => server_error(e),
     }
@@ -560,24 +660,44 @@ async fn passkey_login_finish(
         Ok(w) => w,
         Err(e) => return json_error(StatusCode::SERVICE_UNAVAILABLE, "passkeys_unavailable", &e),
     };
-    let (label, st) = match take_state(&state.hub, &body.state_id, "login", None).await {
+    let ceremony = match take_state(&state.hub, &body.state_id, "login", None).await {
         Ok(Some(v)) => v,
         Ok(None) => return refused(),
         Err(e) => return server_error(e),
     };
-    let Ok(auth_state) = serde_json::from_str::<PasskeyAuthentication>(&st) else { return refused() };
+    let Ok(auth_state) = serde_json::from_str::<PasskeyAuthentication>(&ceremony.state) else {
+        return refused();
+    };
     let result = match wa.finish_passkey_authentication(&body.credential, &auth_state) {
         Ok(r) => r,
         Err(e) => {
-            tracing::info!(identity = %label, error = %e, "passkey assertion refused");
+            tracing::info!(identity = %ceremony.label, error = %e, "passkey assertion refused");
             return refused();
         }
     };
-    if !state.hub.cfg().is_human(&label) {
+    // The ceremony offered only this user's passkeys; the credential must
+    // still be one of them, and the user must still hold a default
+    // membership that signs in (it is chosen by the user's id).
+    let keys = match load_passkeys(&state.hub, &ceremony.user_id).await {
+        Ok(k) => k,
+        Err(e) => return server_error(e),
+    };
+    if !keys.iter().any(|(_, pk)| pk.cred_id() == result.cred_id()) {
         return refused();
     }
+    let user_id = ceremony.user_id.clone();
+    let member = match state
+        .hub
+        .db()
+        .read_async(move |c| ua_tools::people::login_member(c, ua_core::DEFAULT_ORG, &user_id))
+        .await
+    {
+        Ok(Some(m)) => m,
+        Ok(None) => return refused(),
+        Err(e) => return server_error(e),
+    };
     // Store the new counter / backup state on the matching credential.
-    if let Ok(keys) = load_passkeys(&state.hub, &label).await {
+    {
         let updated: Vec<(String, String)> = keys
             .into_iter()
             .filter_map(|(id, mut pk)| {
@@ -601,13 +721,13 @@ async fn passkey_login_finish(
                 .await;
         }
     }
-    match create_session(&state, &label, "passkey", &headers).await {
+    match create_session(&state, &member, "passkey", &headers).await {
         Ok(raw) => {
             let next = safe_next(body.next.as_deref());
             with_session(
                 &state,
                 raw,
-                Json(json!({ "ok": true, "identity": label, "next": next })).into_response(),
+                Json(json!({ "ok": true, "identity": member.name, "next": next })).into_response(),
             )
             .await
         }
@@ -626,12 +746,12 @@ async fn passkey_register_start(State(state): State<AppState>, headers: HeaderMa
         Ok(w) => w,
         Err(e) => return json_error(StatusCode::SERVICE_UNAVAILABLE, "passkeys_unavailable", &e),
     };
-    let exclude = load_passkeys(&state.hub, &sess.label)
+    let exclude = load_passkeys(&state.hub, &sess.user_id)
         .await
         .map(|k| k.into_iter().map(|(_, p)| p.cred_id().clone()).collect::<Vec<_>>())
         .unwrap_or_default();
     let (options, reg_state) = match wa.start_passkey_registration(
-        user_uuid(&sess.label),
+        user_uuid(&sess.user_id),
         &sess.label,
         &sess.label,
         Some(exclude),
@@ -639,7 +759,9 @@ async fn passkey_register_start(State(state): State<AppState>, headers: HeaderMa
         Ok(v) => v,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, "passkey_error", &e.to_string()),
     };
-    match save_state(&state.hub, "register", &sess.label, Some(&sess.id_hash), &reg_state).await {
+    match save_state(&state.hub, "register", (&sess.label, &sess.user_id), Some(&sess.id_hash), &reg_state)
+        .await
+    {
         Ok(id) => Json(json!({ "ok": true, "state_id": id, "options": options })).into_response(),
         Err(e) => server_error(e),
     }
@@ -668,7 +790,7 @@ async fn passkey_register_finish(
         Err(e) => return json_error(StatusCode::SERVICE_UNAVAILABLE, "passkeys_unavailable", &e),
     };
     let st = match take_state(&state.hub, &body.state_id, "register", Some(&sess.id_hash)).await {
-        Ok(Some((label, st))) if label == sess.label => st,
+        Ok(Some(c)) if c.user_id == sess.user_id => c.state,
         Ok(_) => return json_error(StatusCode::BAD_REQUEST, "expired", "registration expired; start again"),
         Err(e) => return server_error(e),
     };
@@ -680,21 +802,34 @@ async fn passkey_register_finish(
         Err(e) => return json_error(StatusCode::BAD_REQUEST, "passkey_refused", &e.to_string()),
     };
     let name: String = body.name.unwrap_or_default().chars().filter(|c| !c.is_control()).take(60).collect();
-    let (id, json, label) =
-        (cred_key(&passkey), serde_json::to_string(&passkey).unwrap_or_default(), sess.label);
+    let (id, json, label, user_id, org) = (
+        cred_key(&passkey),
+        serde_json::to_string(&passkey).unwrap_or_default(),
+        sess.label,
+        sess.user_id,
+        sess.org_id,
+    );
     let res = state
         .hub
         .db()
         .write_async(move |tx| {
+            // The passkey is the person's (`user_id`), not a name's.
             tx.execute(
-                "INSERT INTO passkeys (cred_id, label, name, passkey, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![id, label, (!name.trim().is_empty()).then_some(name.trim()), json, ua_core::time::now()],
+                "INSERT INTO passkeys (cred_id, label, name, passkey, created_at, user_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, label, (!name.trim().is_empty()).then_some(name.trim()), json, ua_core::time::now(), user_id],
             )?;
-            ledger::append(
-                tx,
-                EventInput::new(ua_core::DEFAULT_ORG, "agent.ui.passkey_registered", json!({ "identity": label }))
-                    .by(label.clone()),
-            )?;
+            // ORG-EVENT-DEFAULT: another organization's name stays out.
+            let event = if org == ua_core::DEFAULT_ORG {
+                EventInput::new(
+                    ua_core::DEFAULT_ORG,
+                    "agent.ui.passkey_registered",
+                    json!({ "identity": label, "user_id": user_id }),
+                )
+                .by(label.clone())
+            } else {
+                EventInput::new(ua_core::DEFAULT_ORG, "agent.ui.passkey_registered", json!({ "user_id": user_id }))
+            };
+            ledger::append(tx, event)?;
             Ok(())
         })
         .await;
@@ -738,27 +873,33 @@ async fn link_consume(
     Form(f): Form<LinkForm>,
 ) -> Response {
     let hash = digest(f.token.trim());
+    // The link names its user; it signs in that user's default-organization
+    // membership under the name it holds now. A link minted before M2 names
+    // no user and is consumed and refused.
     let consumed = state
         .hub
         .db()
         .write_async(move |tx| {
             let now = ua_core::time::now();
-            let label: Option<String> = tx
+            let user: Option<Option<String>> = tx
                 .query_row(
-                    "SELECT label FROM login_links WHERE token_hash = ?1 AND used_at IS NULL AND expires_at > ?2",
+                    "SELECT user_id FROM login_links WHERE token_hash = ?1 AND used_at IS NULL AND expires_at > ?2",
                     params![hash, now],
                     |r| r.get(0),
                 )
                 .optional()?;
-            if label.is_some() {
+            if user.is_some() {
                 tx.execute("UPDATE login_links SET used_at = ?2 WHERE token_hash = ?1", params![hash, now])?;
             }
-            Ok(label)
+            match user.flatten() {
+                Some(user_id) => ua_tools::people::login_member(tx, ua_core::DEFAULT_ORG, &user_id),
+                None => Ok(None),
+            }
         })
         .await;
-    let label = match consumed {
-        Ok(Some(l)) if state.hub.cfg().is_human(&l) => l,
-        Ok(_) => {
+    let member = match consumed {
+        Ok(Some(m)) => m,
+        Ok(None) => {
             return html_page(
                 StatusCode::BAD_REQUEST,
                 "Link expired",
@@ -768,7 +909,7 @@ async fn link_consume(
         }
         Err(e) => return server_error(e),
     };
-    match create_session(&state, &label, "login_link", &headers).await {
+    match create_session(&state, &member, "login_link", &headers).await {
         Ok(raw) => with_session(&state, raw, Redirect::to("/login/passkeys").into_response()).await,
         Err(e) => server_error(e),
     }
@@ -787,20 +928,31 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap, Form(f): Form
         if !csrf_matches(&sess, provided) {
             return json_error(StatusCode::FORBIDDEN, "csrf", "missing or wrong CSRF token");
         }
-        let (hash, label) = (sess.id_hash.clone(), sess.label.clone());
+        let sess = sess.clone();
         let res = state
             .hub
             .db()
             .write_async(move |tx| {
                 tx.execute(
                     "UPDATE ui_sessions SET revoked_at = ?2 WHERE id_hash = ?1 AND revoked_at IS NULL",
-                    params![hash, ua_core::time::now()],
+                    params![sess.id_hash, ua_core::time::now()],
                 )?;
-                ledger::append(
-                    tx,
-                    EventInput::new(ua_core::DEFAULT_ORG, "agent.ui.logout", json!({ "identity": label }))
-                        .by(label.clone()),
-                )?;
+                // ORG-EVENT-DEFAULT: another organization's name stays out.
+                let event = if sess.org_id == ua_core::DEFAULT_ORG {
+                    EventInput::new(
+                        ua_core::DEFAULT_ORG,
+                        "agent.ui.logout",
+                        json!({ "identity": sess.label, "user_id": sess.user_id }),
+                    )
+                    .by(sess.label.clone())
+                } else {
+                    EventInput::new(
+                        ua_core::DEFAULT_ORG,
+                        "agent.ui.logout",
+                        json!({ "user_id": sess.user_id, "org_id": sess.org_id }),
+                    )
+                };
+                ledger::append(tx, event)?;
                 Ok(())
             })
             .await;
@@ -811,9 +963,69 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap, Form(f): Form
     ([(header::SET_COOKIE, clear_cookie(&state))], Redirect::to("/login")).into_response()
 }
 
+#[derive(Deserialize)]
+struct SwitchForm {
+    org: String,
+    csrf: Option<String>,
+}
+
+/// `POST /login/switch`: move a signed-in person to their membership in
+/// another organization. The membership is chosen by the session's user id,
+/// never by a name; the old session is revoked and a new one opened, so the
+/// session id and the CSRF token both change. An organization the person
+/// holds no signing-in membership in, and one that does not exist, get the
+/// same answer, so a refusal never says whether an organization exists.
+async fn switch_org(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(f): Form<SwitchForm>,
+) -> Response {
+    let Some(sess) = session_from_headers(&state, &headers).await else {
+        return json_error(StatusCode::UNAUTHORIZED, "unauthenticated", "sign in first");
+    };
+    let provided = header_str(&headers, CSRF_HEADER).or(f.csrf.as_deref());
+    if !csrf_matches(&sess, provided) {
+        return json_error(StatusCode::FORBIDDEN, "csrf", "missing or wrong CSRF token");
+    }
+    let ua: Option<String> = header_str(&headers, "user-agent").map(|s| s.chars().take(300).collect());
+    let (target, ttl) = (f.org.trim().to_string(), session_ttl(&state));
+    let switched = state
+        .hub
+        .db()
+        .write_async(move |tx| {
+            let Some(m) = ua_tools::people::login_member(tx, &target, &sess.user_id)? else {
+                return Ok(None);
+            };
+            ua_store::people::revoke_ui_session(tx, &sess.id_hash)?;
+            let raw = open_session(tx, &m, "switch", ua.as_deref(), ttl)?;
+            // Ids only: the event is the default organization's, and either
+            // side may be another organization.
+            ledger::append(
+                tx,
+                EventInput::new(
+                    ua_core::DEFAULT_ORG,
+                    "agent.ui.org_switched",
+                    json!({ "user_id": m.user_id, "from_org_id": sess.org_id, "to_org_id": m.org_id }),
+                ),
+            )?;
+            Ok(Some((raw, m)))
+        })
+        .await;
+    match switched {
+        Ok(Some((raw, m))) => {
+            let body = Json(json!({ "ok": true, "org_id": m.org_id, "identity": m.name })).into_response();
+            with_session(&state, raw, body).await
+        }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "not_found", "no such organization membership"),
+        Err(e) => server_error(e),
+    }
+}
+
 /// `GET /api/session`: the caller's identity and, for a cookie session, its
-/// CSRF token and the header to send it in.
+/// organization, its CSRF token and the header to send it in, and the
+/// organizations the person may switch to (their own memberships only).
 async fn api_session(
+    State(state): State<AppState>,
     Extension(id): Extension<AuthIdentity>,
     session: Option<Extension<UiSession>>,
 ) -> Json<Value> {
@@ -827,6 +1039,18 @@ async fn api_session(
     if let Some(Extension(s)) = session {
         v["csrf_token"] = json!(s.csrf_token);
         v["expires_at"] = json!(s.expires_at);
+        v["org_id"] = json!(s.org_id);
+        let user_id = s.user_id.clone();
+        let orgs: Vec<Value> = state
+            .hub
+            .db()
+            .read_async(move |c| ua_tools::people::sign_in_memberships(c, &user_id))
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| json!({ "org_id": m.org_id, "identity": m.name, "role": m.role }))
+            .collect();
+        v["memberships"] = json!(orgs);
     }
     Json(v)
 }
@@ -891,29 +1115,23 @@ async fn passkeys_page(State(state): State<AppState>, headers: HeaderMap) -> Res
     let Some(sess) = session_from_headers(&state, &headers).await else {
         return Redirect::to("/login?next=/login/passkeys").into_response();
     };
-    let label = sess.label.clone();
-    let keys: Vec<(String, Option<String>, String, Option<String>)> = state
+    let user_id = sess.user_id.clone();
+    let keys = state
         .hub
         .db()
-        .read_async(move |c| {
-            let mut stmt =
-                c.prepare("SELECT cred_id, name, created_at, last_used_at FROM passkeys WHERE label = ?1 ORDER BY created_at")?;
-            Ok(stmt
-                .query_map([&label], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect::<Result<_, _>>()?)
-        })
+        .read_async(move |c| ua_store::people::passkeys_of(c, &user_id))
         .await
         .unwrap_or_default();
     let list: String = if keys.is_empty() {
         "<p class=\"hint\">No passkey yet. Register one so you can sign in without a login link.</p>".into()
     } else {
         keys.iter()
-            .map(|(_, name, created, used)| {
+            .map(|k| {
                 format!(
                     "<li>{} <span class=\"hint\">added {}, last used {}</span></li>",
-                    html_escape(name.as_deref().unwrap_or("passkey")),
-                    html_escape(created),
-                    html_escape(used.as_deref().unwrap_or("never"))
+                    html_escape(k.name.as_deref().unwrap_or("passkey")),
+                    html_escape(&k.created_at),
+                    html_escape(k.last_used_at.as_deref().unwrap_or("never"))
                 )
             })
             .collect::<Vec<_>>()
