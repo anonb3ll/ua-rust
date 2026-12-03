@@ -1183,3 +1183,70 @@ async fn another_organizations_approval_is_missing_over_http_and_the_ui() {
         .unwrap();
     assert_eq!(status, "pending", "nothing resolved organization B's approval");
 }
+
+/// Slice M2: a Control Center session holds one membership. The hub owner
+/// signed in to the default organization sees its pending approval in the
+/// inbox; switched to its membership in organization B, the same person
+/// does not, and once that membership is removed the browser is sent back
+/// to sign in.
+#[tokio::test]
+async fn a_switched_session_sees_only_its_organizations_inbox() {
+    let mut cfg = common::config();
+    cfg.approval_tools = vec!["task_add".into()];
+    cfg.profiles.insert("operator".into(), "operator".into());
+    let hub = common::TestHub::new(cfg);
+    park(&hub.state, "Default-only request").await;
+    let cookie = hub.sign_in("operator").await;
+    let inbox = |cookie: String| {
+        let hub = &hub;
+        async move { hub.send(common::get("/ui/inbox", Some(&cookie), None)).await }
+    };
+    let page = inbox(cookie.clone()).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(common::text_body(page).await.contains("Default-only request"));
+
+    let user: String = hub
+        .state
+        .hub
+        .db()
+        .read(|c| Ok(c.query_row("SELECT user_id FROM org_bootstrap", [], |r| r.get(0))?))
+        .unwrap();
+    let u = user.clone();
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org-b', 'org-b', 'Org B', '[\"reviewer\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                 VALUES ('org-b', ?1, 'operator', 'org_owner', 'operator', '2026-01-01T00:00:00+00:00')",
+                [u],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let csrf = hub.csrf(&cookie).await;
+    let resp =
+        hub.send(common::form("/login/switch", &[("org", "org-b"), ("csrf", &csrf)], Some(&cookie))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let b = common::session_cookie(&resp).unwrap();
+    let page = inbox(b.clone()).await;
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(!common::text_body(page).await.contains("Default-only request"));
+
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            tx.execute("DELETE FROM org_memberships WHERE org_id = 'org-b' AND user_id = ?1", [user])?;
+            Ok(())
+        })
+        .unwrap();
+    let page = inbox(b).await;
+    assert!(page.status().is_redirection(), "{}", page.status());
+    assert!(common::location(&page).starts_with("/login?next="));
+}

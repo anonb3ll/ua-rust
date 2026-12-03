@@ -144,6 +144,12 @@ pub async fn serve_http(state: AppState, ct: CancellationToken) -> anyhow::Resul
     // Refuse before sweeping Slack commands or binding a port if unauthenticated
     // mode is configured on a multi-organization database.
     auth::check_auth_policy(&state.hub)?;
+    // The once-only bootstrap of the configured hub owners (slice M2 of
+    // docs/identity-migration.md), before any sign-in can be served: each
+    // `human_identities` label without a tombstone gets its user and its
+    // default-organization owner membership.
+    let hub = state.hub.clone();
+    tokio::task::spawn_blocking(move || ua_tools::people::bootstrap(&hub)).await??;
     let bind = state.hub.cfg().bind;
     // Before anything is served: Slack commands admitted before the hub last
     // stopped, with no recorded outcome, are ledgered (outcome unknown).

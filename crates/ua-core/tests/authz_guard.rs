@@ -55,7 +55,7 @@ const BASELINE: &[(&str, &str, usize)] = &[
     ("ua-memory", "config_identity_read", 1),
     ("ua-server", "actor_kind_check", 4),
     ("ua-server", "config_identity_read", 2),
-    ("ua-server", "is_human_call", 13),
+    ("ua-server", "is_human_call", 8),
     ("ua-server", "is_human_def", 1),
     ("ua-tools", "actor_kind_check", 43),
     ("ua-tools", "config_identity_read", 4),
@@ -252,6 +252,13 @@ fn tally(files: &[(PathBuf, String)]) -> BTreeMap<(String, &'static str), usize>
     out
 }
 
+/// The `is_human` checks left outside `ua-org` (definitions and calls, every
+/// crate): slice M2 of `docs/identity-migration.md` ratchets this to zero.
+/// M2a moved the Control Center sign-in onto memberships (`ua-server`'s
+/// `login.rs`, 42 -> 37); M2b sweeps the rest onto `ua_org::authz` and sets
+/// this to 0. Like [`BASELINE`], it only goes down.
+const IS_HUMAN_OUTSIDE_ORG: usize = 37;
+
 fn baseline() -> BTreeMap<(String, &'static str), usize> {
     BASELINE.iter().map(|(k, c, n)| ((k.to_string(), *c), *n)).collect()
 }
@@ -289,6 +296,23 @@ fn ad_hoc_authority_checks_only_go_down() {
     let table: Vec<String> =
         actual.iter().map(|((k, c), n)| format!("    (\"{k}\", \"{c}\", {n}),")).collect();
     assert!(found.is_empty(), "{}\n\ncurrent counts:\n{}", found.join("\n"), table.join("\n"));
+}
+
+#[test]
+fn is_human_outside_ua_org_ratchets_to_zero() {
+    let total: usize = tally(&sources())
+        .iter()
+        .filter(|((_, cat), _)| matches!(*cat, "is_human_def" | "is_human_call"))
+        .map(|(_, n)| n)
+        .sum();
+    assert!(
+        total <= IS_HUMAN_OUTSIDE_ORG,
+        "{total} is_human checks outside ua-org, above {IS_HUMAN_OUTSIDE_ORG}: read a membership through ua_org"
+    );
+    assert!(
+        total >= IS_HUMAN_OUTSIDE_ORG,
+        "{total} is_human checks outside ua-org, below {IS_HUMAN_OUTSIDE_ORG}: lower IS_HUMAN_OUTSIDE_ORG to {total}"
+    );
 }
 
 fn one(src: &str) -> BTreeMap<&'static str, usize> {

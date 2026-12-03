@@ -524,7 +524,7 @@ fn apply_grants(
     c: &Connection,
     hub: &Hub,
     org: &str,
-    agent: &str,
+    (agent, agent_id): (&str, Option<&str>),
     node: &str,
     version: &str,
     current: &BTreeMap<String, Rendered>,
@@ -542,11 +542,11 @@ fn apply_grants(
         let Some(r) = current.get(&surface).filter(|r| r.hash == hash && r.path == path) else { continue };
         let last = last_applied(c, org, node, agent, &surface)?;
         let payload = canonical(org, node, &surface, &path, version, &r.content, &last);
-        // Matched by label: this read-only listing only shows a pass, and
-        // the gate that spends it matches its requester by agent id
-        // (`approvals::gate_via`, slice I7c).
+        // Matched as the gate that spends it matches its requester
+        // (`approvals::gate_via`; slice I7c, hub #2888): by the caller's
+        // agent id where the pass records one, by label where it does not.
         if let Some(RequestState::Approved { approval_id }) =
-            approvals::peek(c, hub.cfg(), org, agent, None, APPLY_TOOL, &payload)?
+            approvals::peek(c, hub.cfg(), org, agent, agent_id, APPLY_TOOL, &payload)?
         {
             grants.push(json!({
                 "proposal_id": id,
@@ -690,12 +690,18 @@ fn no_bundle() -> Value {
     json!({ "bundle": null, "version": null, "rendered": {}, "apply_grants": [], "proposal_mode": true })
 }
 
-fn get_payload(c: &Connection, hub: &Hub, org: &str, agent: &str, node: &str) -> UaResult<Value> {
+fn get_payload(
+    c: &Connection,
+    hub: &Hub,
+    org: &str,
+    (agent, agent_id): (&str, Option<&str>),
+    node: &str,
+) -> UaResult<Value> {
     let row = owned_node(c, org, node, agent)?;
     let Some(active) = active(c, org)? else { return Ok(no_bundle()) };
     let (bundle, assigned) = effective(c, hub, org, agent, &active.bundle)?;
     let rendered = render_all(&bundle)?;
-    let grants = apply_grants(c, hub, org, agent, &row.node, &active.version, &rendered)?;
+    let grants = apply_grants(c, hub, org, (agent, agent_id), &row.node, &active.version, &rendered)?;
     let mut full = Map::new();
     let mut surfaces = Map::new();
     for (s, r) in &rendered {
@@ -999,10 +1005,16 @@ fn commit_report(tx: &mut WriteTx<'_>, hub: &Hub, caller: &Caller, plan: ReportP
 }
 
 /// The grants a node holds now, for a report's answer.
-fn grants_now(c: &Connection, hub: &Hub, org: &str, agent: &str, node: &str) -> UaResult<Vec<Value>> {
+fn grants_now(
+    c: &Connection,
+    hub: &Hub,
+    org: &str,
+    (agent, agent_id): (&str, Option<&str>),
+    node: &str,
+) -> UaResult<Vec<Value>> {
     let Some(active) = active(c, org)? else { return Ok(Vec::new()) };
     let (bundle, _) = effective(c, hub, org, agent, &active.bundle)?;
-    apply_grants(c, hub, org, agent, node, &active.version, &render_all(&bundle)?)
+    apply_grants(c, hub, org, (agent, agent_id), node, &active.version, &render_all(&bundle)?)
 }
 
 /// An `applied` call, validated and with its approval payload computed.
@@ -1171,20 +1183,25 @@ async fn node_config(ctx: ToolCtx, a: NodeConfigArgs) -> UaResult<Value> {
     let action = crate::routes::action_of("node_config", a.action.as_deref())?;
     let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
     let agent = caller.label.clone();
+    let agent_id = caller.actor_agent_id(&caller.label).map(str::to_string);
     // The bundle, the registry skills and the proposals of a node are its
     // caller's organization's.
     let org = caller.org_id.clone();
     let db = ctx.hub.db();
     match action {
-        "get" => db.read_async(move |c| get_payload(c, &hub, &org, &agent, &a.node)).await,
+        "get" => {
+            db.read_async(move |c| get_payload(c, &hub, &org, (&agent, agent_id.as_deref()), &a.node)).await
+        }
         "report" => {
             let (h, o, ag) = (hub.clone(), org.clone(), agent.clone());
             let plan = db.read_async(move |c| plan_report(c, &h, &o, &ag, &a)).await?;
             let node = plan.node.clone();
             let h = hub.clone();
             let mut out = db.write_async(move |tx| commit_report(tx, &h, &caller, plan)).await?;
-            out["apply_grants"] =
-                json!(db.read_async(move |c| grants_now(c, &hub, &org, &agent, &node)).await?);
+            out["apply_grants"] = json!(
+                db.read_async(move |c| grants_now(c, &hub, &org, (&agent, agent_id.as_deref()), &node))
+                    .await?
+            );
             Ok(out)
         }
         "applied" => {

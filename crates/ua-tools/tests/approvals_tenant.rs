@@ -986,8 +986,9 @@ async fn the_requester_is_matched_by_its_principal_through_a_rename() {
 /// principal that requested it. After `agent_forget` and a new registration
 /// of the same label, the forgotten agent's unexpired pass for the identical
 /// call is not the new holder's: its call parks a request of its own and
-/// the pass stays unspent. A principal-less caller (CLI, MCP stdio) still
-/// matches by label, as before.
+/// the pass stays unspent. A principal-less caller (CLI, MCP stdio) sharing
+/// the label does not spend it either (hub #2888): a pass that records its
+/// requester's pair is that principal's only.
 #[tokio::test]
 async fn an_approved_pass_is_never_spent_by_the_labels_next_holder_after_a_forget() {
     use ua_core::PrincipalKind;
@@ -1045,8 +1046,141 @@ async fn an_approved_pass_is_never_spent_by_the_labels_next_holder_after_a_forge
         1
     );
 
-    // A caller with no verified principal keeps the label match.
+    // A caller with no verified principal does not match a pair by label
+    // (hub #2888): it parks a request of its own.
+    match h.gate(&agent(DEFAULT_ORG), title).unwrap() {
+        GateOutcome::Pending { approval_id } => assert_ne!(approval_id, pass),
+        other => panic!("a principal-less caller spent a recorded principal's pass: {other:?}"),
+    }
+    assert_eq!(h.status(pass), "approved", "the old pass is unspent");
+}
+
+/// Hub #2888: the gate's match of a call to its requester's denial, pass,
+/// pending request and stale pass compares the recorded `(kind, id)` pair
+/// with the caller's, and falls back to the label only for a row that
+/// records no pair. A person, an MCP stdio or a CLI caller holding the
+/// agent's label carries no agent pair, so it never spends the agent's
+/// approved pass, never inherits its denial or pending request, never sees
+/// its stale pass, and never withdraws its request as the requester. The
+/// agent itself, and a legacy row with no pair, are unchanged.
+#[tokio::test]
+async fn a_person_or_stdio_caller_sharing_an_agents_label_cannot_spend_its_pass() {
+    use ua_core::PrincipalKind;
+    let h = H::new();
+    let id = seed_agent(&h, DEFAULT_ORG, AGENT);
+    let verified = Caller {
+        principal_kind: Some(PrincipalKind::Agent),
+        principal_id: Some(id.clone()),
+        ..agent(DEFAULT_ORG)
+    };
+    let sharers = [
+        caller(AGENT, ActorKind::Human, DEFAULT_ORG),
+        Caller::local(AGENT, Transport::Stdio),
+        Caller::local(AGENT, Transport::Cli),
+        agent(DEFAULT_ORG),
+    ];
+    let op = human(DEFAULT_ORG);
+    let approve = |id: i64| json!({ "id": id, "decision": "approve" });
+
+    // The agent's approved pass, its denial and its pending request.
+    let pass = h.pending(&verified, "the agent's pass");
+    h.call(&op, "approval_resolve", approve(pass)).await.unwrap();
+    let denied = h.pending(&verified, "the agent's denial");
+    h.call(&op, "approval_resolve", json!({ "id": denied, "decision": "deny" })).await.unwrap();
+    let pending = h.pending(&verified, "the agent's pending call");
+
+    let cfg = h.hub.cfg().clone();
+    for who in &sharers {
+        let what = format!("{:?} {:?}", who.kind, who.transport);
+        // Not the agent's pass: a request of its own, and the pass unspent.
+        match h.gate(who, "the agent's pass").unwrap() {
+            GateOutcome::Pending { approval_id } => assert_ne!(approval_id, pass, "{what}"),
+            other => panic!("{what} spent the agent's pass: {other:?}"),
+        }
+        assert_eq!(h.status(pass), "approved", "{what}");
+        // Not the agent's denial, and not its pending request.
+        match h.gate(who, "the agent's denial").unwrap() {
+            GateOutcome::Pending { approval_id } => assert_ne!(approval_id, denied, "{what}"),
+            other => panic!("{what} matched the agent's denial: {other:?}"),
+        }
+        match h.gate(who, "the agent's pending call").unwrap() {
+            GateOutcome::Pending { approval_id } => assert_ne!(approval_id, pending, "{what}"),
+            other => panic!("{what} matched the agent's pending request: {other:?}"),
+        }
+    }
+    // The read-only peek with no agent id sees none of the agent's rows.
+    for title in ["the agent's denial", "the agent's pending call"] {
+        let (cfg, args) = (cfg.clone(), json!({ "title": title }));
+        let seen = h
+            .hub
+            .db()
+            .read(move |c| approvals::peek(c, &cfg, DEFAULT_ORG, AGENT, None, TOOL, &args))
+            .unwrap();
+        assert!(
+            !matches!(seen, Some(RequestState::Denied { approval_id, .. }) if approval_id == denied),
+            "{title}: {seen:?}"
+        );
+        assert!(
+            !matches!(seen, Some(RequestState::Pending { approval_id }) if approval_id == pending),
+            "{title}"
+        );
+    }
+
+    // A stale pass (same subject, other values) is the agent's only.
+    let bound = approvals::canonical_payload(&json!({ "task_id": 7, "head": "aaa" }));
+    let (fresh, pair_id) = (now(), id.clone());
+    h.hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, requested_by, status, resolved_by, created_at,                  updated_at, resolved_at, requested_by_kind, requested_by_id)                  VALUES ('default', 'merge', ?1, ?2, 'approved', 'operator', ?3, ?3, ?3, 'agent', ?4)",
+                rusqlite::params![bound, AGENT, fresh, pair_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let presented = json!({ "task_id": 7, "head": "bbb" });
+    let stale = |requester_id: Option<String>| {
+        let (cfg, presented) = (cfg.clone(), presented.clone());
+        h.hub
+            .db()
+            .read(move |c| {
+                approvals::stale_pass(
+                    c,
+                    &cfg,
+                    DEFAULT_ORG,
+                    (AGENT, requester_id.as_deref()),
+                    "merge",
+                    &presented,
+                    &["task_id"],
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(stale(None), None, "a caller with no pair sees no stale pass of the agent's");
+    assert_eq!(stale(Some(id.clone())).map(|s| s.changed), Some(vec!["head".to_string()]));
+
+    // A label-sharing agent caller with no pair is not the requester: it
+    // cannot withdraw the agent's request.
+    let e = h
+        .call(&agent(DEFAULT_ORG), "approval_resolve", json!({ "id": pending, "decision": "deny" }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "not_human", "{e:?}");
+    assert_eq!(h.status(pending), "pending");
+    // A person holding the agent's label still cannot approve the agent's
+    // request: the self-approval refusal also compares the recorded label.
+    let person = caller(AGENT, ActorKind::Human, DEFAULT_ORG);
+    let e = h.call(&person, "approval_resolve", approve(pending)).await.unwrap_err();
+    assert_eq!(reason(&e), "self_approval", "{e:?}");
+
+    // The agent itself still spends its own pass.
     assert!(
-        matches!(h.gate(&agent(DEFAULT_ORG), title).unwrap(), GateOutcome::Pass { approval_id } if approval_id == pass)
+        matches!(h.gate(&verified, "the agent's pass").unwrap(), GateOutcome::Pass { approval_id } if approval_id == pass)
+    );
+    // A legacy pass with no pair is still matched by label.
+    let legacy = h.seed_pass(DEFAULT_ORG, AGENT, "a legacy pass", &now());
+    assert!(
+        matches!(h.gate(&Caller::local(AGENT, Transport::Stdio), "a legacy pass").unwrap(), GateOutcome::Pass { approval_id } if approval_id == legacy)
     );
 }
