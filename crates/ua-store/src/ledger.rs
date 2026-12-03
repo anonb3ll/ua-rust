@@ -16,6 +16,36 @@
 //! Pre-migration and imported rows keep `hash_v = 1` (the nine-field Python-
 //! compatible form). [`verify`] checks both forms per row, refuses any other
 //! `hash_v`, and refuses any `hash_v = 1` row after the first `hash_v = 2` row.
+//!
+//! # The actor (slice I7e of `docs/identity-migration.md`)
+//!
+//! An event written inside a tool call whose caller has a verified principal
+//! (`Caller::principal`, set only by the credential resolver) carries
+//! `actor: {org_id, kind, id}` in its payload, which `entry_hash` already
+//! covers, so the hash form is unchanged (open question 5). The registry
+//! scopes the caller's [`LedgerActor`] over the call ([`scope_actor`]); every
+//! write transaction opened inside it carries the actor, and [`append`]
+//! stamps it on an event only when the event's `originator` is exactly the
+//! caller's label (`Caller::actor_pair`): a label the caller only claims, or
+//! an event attributed to someone else, is never given the caller's id. An
+//! event written to another organization's ledger than the caller's carries
+//! `actor: null`, as the approval pairs do (`ORG-EVENT-DEFAULT`). Client
+//! channels ([`is_client_channel`]) are never stamped, and a payload that
+//! already has an `actor` key (a label, on the channels that record one) is
+//! left as it is. A hub payload may not carry an `actor` object of its own:
+//! only the ledger writes one. Attribution covers the writes made **in the
+//! same task** as the call: a task spawned from inside it does not inherit
+//! the scope, and its events carry no actor.
+//!
+//! The first event a stamping build appends is followed, in the same
+//! transaction, by one hash-chained marker event ([`ACTOR_MARKER_CHANNEL`],
+//! originator `system`, default ledger, payload `{"from_seq": <seq>}`,
+//! deduplicated so there is only ever one). Events before `from_seq` are
+//! legacy, and their readers resolve the originator's label through
+//! `principal_names` at the event's own time (`crate::attribution`). The
+//! boundary is therefore covered by the chain and travels in an evidence
+//! bundle; the `ledger_meta` row [`ACTOR_FROM_KEY`] is an operator-facing
+//! copy that nothing reads for attribution.
 
 use std::fmt::Write as _;
 
@@ -148,6 +178,172 @@ CREATE TABLE IF NOT EXISTS ledger_meta (
 
 /// The `ledger_meta` key recording the imported unhashed prefix.
 pub const LEGACY_PREFIX_KEY: &str = "unhashed_legacy_prefix";
+
+/// The `ledger_meta` key holding a copy of the stamping boundary (slice
+/// I7e). Only a cache for operators: the boundary itself is the
+/// [`ACTOR_MARKER_CHANNEL`] event, which [`actor_from_seq`] reads.
+pub const ACTOR_FROM_KEY: &str = "actor_from_seq";
+
+/// The channel of the one hash-chained event that records the stamping
+/// boundary: payload `{"from_seq": <seq>}`, the `seq` of the first event a
+/// stamping build appended. An event at or after it carries its actor or
+/// none; an event before it is legacy (`crate::attribution`).
+pub const ACTOR_MARKER_CHANNEL: &str = "identity.actor.stamped_from";
+
+/// The payload key [`append`] writes the actor under.
+pub const ACTOR_KEY: &str = "actor";
+
+/// Channels whose payload the client writes (`sdk.*` through
+/// `evidence_append`, `agent.log`): never stamped with an actor, and an
+/// `actor` there is never read as one.
+pub fn is_client_channel(channel: &str) -> bool {
+    channel.starts_with("sdk.") || channel == "agent.log" || channel.starts_with("agent.log.")
+}
+
+/// The verified principal of the tool call an event is written in (slice
+/// I7e). Built only from a [`ua_core::Caller`], so its pair is the one the
+/// credential resolver set (`Caller::actor_pair`): an agent's id beside the
+/// caller's own label, never a claimed one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerActor {
+    org_id: String,
+    kind: &'static str,
+    id: String,
+    label: String,
+}
+
+impl LedgerActor {
+    /// The caller's actor, or `None` when its credential names no verified
+    /// principal (anonymous, stdio, the CLI, a person, a legacy credential).
+    pub fn of(caller: &ua_core::Caller) -> Option<Self> {
+        let (Some(kind), Some(id)) = caller.actor_pair(&caller.label) else {
+            return None;
+        };
+        Some(Self { org_id: caller.org_id.clone(), kind, id: id.to_string(), label: caller.label.clone() })
+    }
+
+    /// The payload value for an event of organization `event_org`: the pair
+    /// with its organization, or `null` when the event is another
+    /// organization's ledger row than the caller's (`ORG-EVENT-DEFAULT`), so
+    /// no ledger carries another organization's id.
+    fn payload_for(&self, event_org: &str) -> Value {
+        if event_org == self.org_id {
+            serde_json::json!({ "org_id": self.org_id, "kind": self.kind, "id": self.id })
+        } else {
+            Value::Null
+        }
+    }
+}
+
+tokio::task_local! {
+    /// The actor of the tool call running on this task, set by
+    /// [`scope_actor`].
+    static CALL_ACTOR: Option<LedgerActor>;
+}
+
+/// Run `fut` with `actor` as the actor of every write transaction opened in
+/// the same task through [`crate::Db::write`] or [`crate::Db::write_async`]. The registry
+/// wraps each governed call in it; a task spawned from inside does not
+/// inherit it, and its events carry no actor.
+pub async fn scope_actor<F: std::future::Future>(actor: Option<LedgerActor>, fut: F) -> F::Output {
+    CALL_ACTOR.scope(actor, fut).await
+}
+
+/// The actor scoped over the current task, if any.
+pub(crate) fn current_actor() -> Option<LedgerActor> {
+    CALL_ACTOR.try_with(Clone::clone).ok().flatten()
+}
+
+/// Stamp the transaction's actor on `input` (see the module docs).
+fn stamp_actor(actor: Option<&LedgerActor>, input: &mut EventInput) -> UaResult<()> {
+    let client = is_client_channel(&input.channel);
+    let Some(obj) = input.payload.as_object_mut() else {
+        return Ok(());
+    };
+    if !client && obj.get(ACTOR_KEY).is_some_and(Value::is_object) {
+        return Err(UaError::invalid_code(
+            "actor_reserved",
+            "an event payload's `actor` object is written by the ledger from the caller's verified \
+             principal, never by the event's writer; the event was not recorded",
+        ));
+    }
+    let Some(actor) = actor else {
+        return Ok(());
+    };
+    if client || obj.contains_key(ACTOR_KEY) || input.originator.as_deref() != Some(actor.label.as_str()) {
+        return Ok(());
+    }
+    obj.insert(ACTOR_KEY.to_string(), actor.payload_for(&input.org_id));
+    Ok(())
+}
+
+/// The marker event's `(seq, from_seq)`, if the ledger has one. `from_seq`
+/// is clamped to the marker's own `seq`, and a marker whose payload names
+/// none reads as starting at its own `seq`, so a malformed marker never
+/// moves the boundary later than the marker itself.
+fn marker(conn: &Connection) -> UaResult<Option<(i64, i64)>> {
+    let row: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT seq, payload FROM event_log WHERE channel = ?1 ORDER BY seq ASC LIMIT 1",
+            [ACTOR_MARKER_CHANNEL],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(row.map(|(seq, payload)| {
+        let from = serde_json::from_str::<Value>(&payload)
+            .ok()
+            .and_then(|p| p.get("from_seq").and_then(Value::as_i64))
+            .map_or(seq, |f| f.min(seq));
+        (seq, from)
+    }))
+}
+
+/// After the first event a stamping build appends (`seq`), append the
+/// boundary marker in the same transaction (see [`ACTOR_MARKER_CHANNEL`])
+/// and copy it into `ledger_meta` when that table exists. Once per
+/// transaction at most one index lookup: the result is cached on the
+/// [`WriteTx`].
+fn mark_actor_from(tx: &mut WriteTx<'_>, seq: i64) -> UaResult<()> {
+    if tx.actor_marker.is_some() {
+        return Ok(());
+    }
+    if let Some((_, from)) = marker(tx)? {
+        tx.actor_marker = Some(from);
+        return Ok(());
+    }
+    // Set before appending, so the marker's own append does not recurse.
+    tx.actor_marker = Some(seq);
+    let has_meta: bool = tx
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ledger_meta'", [], |_| {
+            Ok(true)
+        })
+        .optional()?
+        .unwrap_or(false);
+    if has_meta {
+        tx.execute(
+            "INSERT OR IGNORE INTO ledger_meta (key, value) VALUES (?1, ?2)",
+            params![ACTOR_FROM_KEY, seq],
+        )?;
+    }
+    // The marker is the hub's own fact: never stamped with the caller.
+    let actor = tx.actor.take();
+    let out = append(
+        tx,
+        EventInput::new(ua_core::DEFAULT_ORG, ACTOR_MARKER_CHANNEL, serde_json::json!({ "from_seq": seq }))
+            .by("system")
+            .dedupe(ACTOR_MARKER_CHANNEL),
+    );
+    tx.actor = actor;
+    out.map(|_| ())
+}
+
+/// The stamping boundary: the `from_seq` of the ledger's
+/// [`ACTOR_MARKER_CHANNEL`] event, or `None` when no stamping build has
+/// appended to this ledger. Read from the hash-chained event only, never
+/// from the `ledger_meta` copy.
+pub fn actor_from_seq(conn: &Connection) -> UaResult<Option<i64>> {
+    Ok(marker(conn)?.map(|(_, from)| from))
+}
 
 /// Add `n` unhashed rows to the recorded legacy prefix, inside the write
 /// transaction that copies them.
@@ -425,7 +621,7 @@ fn mint_ulid(conn: &Connection) -> UaResult<String> {
 
 /// Append an event inside the caller's transaction. Returns `None` when the
 /// dedupe key was already used.
-pub fn append(tx: &mut WriteTx<'_>, input: EventInput) -> UaResult<Option<Event>> {
+pub fn append(tx: &mut WriteTx<'_>, mut input: EventInput) -> UaResult<Option<Event>> {
     if input.channel.trim().is_empty() {
         return Err(UaError::invalid("event channel must not be empty"));
     }
@@ -463,6 +659,7 @@ pub fn append(tx: &mut WriteTx<'_>, input: EventInput) -> UaResult<Option<Event>
             return Ok(None);
         }
     }
+    stamp_actor(tx.actor.as_ref(), &mut input)?;
     let payload_str = serde_json::to_string(&input.payload)?;
     let created_at = ua_core::time::now();
     let ulid = mint_ulid(tx)?;
@@ -538,8 +735,9 @@ pub fn append(tx: &mut WriteTx<'_>, input: EventInput) -> UaResult<Option<Event>
             ],
         )?;
     }
+    let seq = tx.last_insert_rowid();
     let event = Event {
-        seq: tx.last_insert_rowid(),
+        seq,
         ulid,
         channel: input.channel,
         payload: input.payload,
@@ -552,6 +750,7 @@ pub fn append(tx: &mut WriteTx<'_>, input: EventInput) -> UaResult<Option<Event>
         entry_hash: Some(entry_hash),
     };
     tx.pending.push(event.clone());
+    mark_actor_from(tx, seq)?;
     Ok(Some(event))
 }
 
@@ -837,8 +1036,15 @@ mod tests {
         assert_ne!(h, h_other);
     }
 
+    /// The ledger's channels, without the one stamping-boundary marker the
+    /// first append of a ledger adds (slice I7e, [`ACTOR_MARKER_CHANNEL`]).
     fn channels(db: &Db) -> Vec<String> {
-        db.read(|c| query(c, &EventQuery::default())).unwrap().into_iter().map(|e| e.channel).collect()
+        db.read(|c| query(c, &EventQuery::default()))
+            .unwrap()
+            .into_iter()
+            .map(|e| e.channel)
+            .filter(|c| c != ACTOR_MARKER_CHANNEL)
+            .collect()
     }
 
     #[test]
@@ -859,6 +1065,9 @@ mod tests {
         // The rest of the transaction rolled back; the refusal did not.
         assert_eq!(channels(&db), ["test.refused"]);
         assert_eq!(rx.try_recv().unwrap().channel, "test.refused", "the replayed event is broadcast");
+        // The replay is this ledger's first committed append, so its boundary
+        // marker follows it.
+        assert_eq!(rx.try_recv().unwrap().channel, ACTOR_MARKER_CHANNEL);
         assert!(rx.try_recv().is_err(), "nothing rolled back is broadcast");
         // The chain still verifies with the replayed event in it.
         let report = db.read(verify).unwrap();
@@ -903,10 +1112,11 @@ mod tests {
             })
             .unwrap()
         };
-        let first = page(0);
-        assert_eq!(first.iter().map(|e| e.payload["i"].as_i64().unwrap()).collect::<Vec<_>>(), [0, 1, 2]);
+        // Seq 1 is the first event, seq 2 the stamping-boundary marker.
+        let first = page(2);
+        assert_eq!(first.iter().map(|e| e.payload["i"].as_i64().unwrap()).collect::<Vec<_>>(), [1, 2, 3]);
         let next = page(first.last().unwrap().seq);
-        assert_eq!(next.iter().map(|e| e.payload["i"].as_i64().unwrap()).collect::<Vec<_>>(), [3, 4, 5]);
+        assert_eq!(next.iter().map(|e| e.payload["i"].as_i64().unwrap()).collect::<Vec<_>>(), [4, 5, 6]);
         // Without a cursor: the newest rows, oldest first.
         let newest = db.read(|c| query(c, &EventQuery { limit: Some(2), ..Default::default() })).unwrap();
         assert_eq!(newest.iter().map(|e| e.payload["i"].as_i64().unwrap()).collect::<Vec<_>>(), [8, 9]);
@@ -936,7 +1146,8 @@ mod tests {
 
         let report = db.read(verify).unwrap();
         assert!(report.ok, "{report:?}");
-        assert_eq!(report.checked, 6);
+        // Five events, the stamping-boundary marker, one deduped event.
+        assert_eq!(report.checked, 7);
 
         let evs = db
             .read(|c| query(c, &EventQuery { channel_prefix: Some("test.ev".into()), ..Default::default() }))
@@ -1115,11 +1326,13 @@ mod tests {
                 Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
             })
             .unwrap();
-        assert_eq!(versions, vec![(1, 1), (2, 1), (3, 1), (4, 2)]);
+        // Seq 5 is the stamping-boundary marker the first append on this build
+        // writes (slice I7e); it chains on as hash_v = 2.
+        assert_eq!(versions, vec![(1, 1), (2, 1), (3, 1), (4, 2), (5, 2)]);
 
         let report = db.read(verify).unwrap();
         assert!(report.ok, "{report:?}");
-        assert_eq!(report.checked, 4);
+        assert_eq!(report.checked, 5);
     }
 
     /// Downgrade refusal: a `hash_v = 1` row appearing after the first
@@ -1137,7 +1350,16 @@ mod tests {
             .write(|tx| append(tx, EventInput::new(ua_core::DEFAULT_ORG, "first.v2", json!({ "i": 1 }))))
             .unwrap()
             .unwrap();
-        let prev = v2_ev.entry_hash.unwrap();
+        assert!(v2_ev.entry_hash.is_some());
+        // The chain's head is the stamping-boundary marker that follows the
+        // first event (seq 2), so the downgraded row is seq 3.
+        let prev: String = db
+            .read(|c| {
+                Ok(c.query_row("SELECT entry_hash FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| {
+                    r.get(0)
+                })?)
+            })
+            .unwrap();
         let ulid = "01J99999999999999999999999";
         let ts = "2026-01-02T00:00:00+00:00";
         let v1_hash =
@@ -1153,7 +1375,7 @@ mod tests {
         .unwrap();
         let report = db.read(verify).unwrap();
         assert!(!report.ok, "{report:?}");
-        assert_eq!(report.first_bad_seq, Some(2));
+        assert_eq!(report.first_bad_seq, Some(3));
         assert!(report.reason.as_deref().unwrap_or("").contains("downgrade"), "{report:?}");
     }
 
@@ -1181,7 +1403,8 @@ mod tests {
         .unwrap();
         let report = db.read(verify).unwrap();
         assert!(!report.ok, "{report:?}");
-        assert_eq!(report.first_bad_seq, Some(2));
+        // After the first event and its stamping-boundary marker.
+        assert_eq!(report.first_bad_seq, Some(3));
         assert_eq!(report.reason.as_deref(), Some("unhashed row after the hash chain started"));
         assert_eq!(report.unhashed_legacy_prefix, 0);
     }
@@ -1281,7 +1504,7 @@ mod tests {
         assert!(err.contains("unknown organization \"nope\""), "{err}");
         let n: i64 =
             db.read(|c| Ok(c.query_row("SELECT COUNT(*) FROM event_log", [], |r| r.get(0))?)).unwrap();
-        assert_eq!(n, 1);
+        assert_eq!(n, 2, "the first event and its stamping-boundary marker");
 
         let legacy = Db::open_in_memory(&[SCHEMA]).unwrap();
         legacy
@@ -1328,7 +1551,8 @@ mod tests {
             .unwrap();
         let report = db.read(verify).unwrap();
         assert!(!report.ok, "{report:?}");
-        assert_eq!(report.first_bad_seq, Some(3));
+        // Seq 2 is the stamping-boundary marker after the first event.
+        assert_eq!(report.first_bad_seq, Some(4));
         assert_eq!(report.reason.as_deref(), Some("unhashed row after the hash chain started"));
     }
 
@@ -1347,7 +1571,8 @@ mod tests {
         }
         let report = db.read(verify).unwrap();
         assert!(report.ok, "{report:?}");
-        assert_eq!(report.checked, 3);
+        // Three events and the stamping-boundary marker.
+        assert_eq!(report.checked, 4);
         assert_eq!(report.unhashed_legacy_prefix, 2);
 
         // Only unhashed rows: nothing is verified, and the prefix is named.

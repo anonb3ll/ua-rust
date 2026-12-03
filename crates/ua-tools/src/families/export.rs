@@ -2327,10 +2327,24 @@ mod tests {
         let before = store.read(event_log_summary).unwrap();
         assert_eq!(before["chain_ok"], true, "{before:?}");
         assert_eq!(before["entry_hash_mismatches"], 0, "{before:?}");
-        assert_eq!(before["count"], 2);
+        // The two events and the stamping-boundary marker after the first.
+        assert_eq!(before["count"], 3);
+        let marker: String = store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT entry_hash FROM event_log WHERE channel = ?1",
+                    [ledger::ACTOR_MARKER_CHANNEL],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
         let expected_rolling = hex::encode(Sha256::digest(
-            format!("{}\n{}\n", ev1.entry_hash.as_deref().unwrap(), ev2.entry_hash.as_deref().unwrap())
-                .as_bytes(),
+            format!(
+                "{}\n{marker}\n{}\n",
+                ev1.entry_hash.as_deref().unwrap(),
+                ev2.entry_hash.as_deref().unwrap()
+            )
+            .as_bytes(),
         ));
         assert_eq!(before["rolling_hash"], expected_rolling);
 

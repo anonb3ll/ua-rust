@@ -10,6 +10,7 @@
 //! registration order, and recorded by name, so independent modules can add
 //! tables without coordinating version numbers.
 
+pub mod attribution;
 pub mod backup;
 pub mod db;
 pub mod evidence;

@@ -717,7 +717,8 @@ async fn import_copies_mapped_tables_and_the_chain_verifies() {
     })
     .unwrap();
     let after = db.read(ledger::verify).unwrap();
-    assert!(after.ok && after.checked == 4, "{after:?}");
+    // The native event and the stamping-boundary marker it is followed by.
+    assert!(after.ok && after.checked == 5, "{after:?}");
 
     // Unmapped columns are reported, with how many values they held.
     assert_eq!(r.unmapped_columns["tasks"]["org_id"], 1);
@@ -1160,7 +1161,9 @@ fn catch_up_import_refuses_target_with_hash_v_2_rows() {
         )
     })
     .unwrap();
-    assert_eq!(n(&db, "SELECT COUNT(*) FROM event_log WHERE hash_v = 2"), 1);
+    // The appended row and the stamping-boundary marker that follows the first
+    // event a stamping build appends (slice I7e).
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM event_log WHERE hash_v = 2"), 2);
     let report = db.read(ua_store::ledger::verify).unwrap();
     assert!(report.ok, "mixed imported v1 + hub v2 chain must verify: {report:?}");
 
@@ -1193,7 +1196,7 @@ fn catch_up_import_refuses_target_with_hash_v_2_rows() {
     let err = ua_import::import(&db, &f.path, &opts()).unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("hash_v >= 2") && msg.contains("downgrade"), "{msg}");
-    assert_eq!(n(&db, "SELECT COUNT(*) FROM event_log"), imported_count + 1);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM event_log"), imported_count + 2);
     assert!(db.read(ua_store::ledger::verify).unwrap().ok);
 
     // Even when `import_runs.last_key` equals `MAX(seq)`, the `hash_v >= 2`
@@ -1208,7 +1211,7 @@ fn catch_up_import_refuses_target_with_hash_v_2_rows() {
     let err2 = ua_import::import(&db, &f.path, &opts()).unwrap_err();
     let msg2 = format!("{err2:#}");
     assert!(msg2.contains("hash_v >= 2") && msg2.contains("downgrade"), "{msg2}");
-    assert_eq!(n(&db, "SELECT COUNT(*) FROM event_log"), imported_count + 1);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM event_log"), imported_count + 2);
     assert!(db.read(ua_store::ledger::verify).unwrap().ok);
 }
 
