@@ -8,7 +8,9 @@
 //! credential's namespace, storage (SHA-256 only), per-request verification
 //! ([`credentials::verify`]), events and grant: the `acp-session` tool list
 //! narrowed by the agent's own profile, with `task_comment` and the task
-//! reads confined to the run's task ([`crate::grant`]).
+//! reads confined to the run's task ([`crate::grant`]). It also holds
+//! `dispatch_report_self` when the agent's profile allows it, confined to
+//! the run's own id and fence; a node credential never does.
 //!
 //! - **Binding**, from hub-owned rows only: the run's organization, agent
 //!   (label and agent id), task, run id and the fence it is launched at.
@@ -45,7 +47,7 @@ use ua_store::session_credentials::{
 
 use super::{load_run, states};
 use crate::families::node_queue::credentials::{
-    self, CHANNEL_MINTED, CHANNEL_REFUSED, CHANNEL_REVOKED, PREFIX, ceiling, digest, label_refused, plus,
+    self, CHANNEL_MINTED, CHANNEL_REFUSED, CHANNEL_REVOKED, PREFIX, digest, label_refused, plus, run_ceiling,
 };
 use crate::families::plans::{ledger_label, ledger_text};
 use crate::families::{agents, governance};
@@ -145,7 +147,7 @@ fn mint_tx(
             return Ok(Refused("agent_retired"));
         }
     }
-    let tools: Vec<String> = ceiling(hub, org, &subject).into_iter().collect();
+    let tools: Vec<String> = run_ceiling(hub, org, &subject).into_iter().collect();
 
     let mut raw = [0u8; 32];
     rand::rng().fill_bytes(&mut raw);
