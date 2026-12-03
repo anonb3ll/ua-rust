@@ -521,9 +521,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
                 None => check("cargo_config", Status::Pass, "no untrusted ancestor cargo config found"),
             });
             checks.push(check_policy(&cfg));
-            checks.push(super::posture::check_workspace_location(&cfg));
-            checks.push(super::posture::check_tailscale_exposure(&cfg));
-            checks.push(super::posture::check_exec_posture());
+            checks.extend(super::posture::checks(&cfg));
 
             match ua_store::backup::check_database(&db_path) {
                 Ok(h) if !h.exists => {
@@ -603,13 +601,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
     let pass = checks.iter().filter(|c| c.status == Status::Pass).count();
     let warn = checks.iter().filter(|c| c.status == Status::Warn).count();
     let fail = checks.iter().filter(|c| c.status == Status::Fail).count();
-    // A standing warning describes the build, not this hub's setup, so
-    // `--strict` does not count it: it would fail every hub alike.
-    let strict_warn = checks
-        .iter()
-        .filter(|c| c.status == Status::Warn && !super::posture::STANDING_WARNINGS.contains(&c.name.as_str()))
-        .count();
-    let ok = fail == 0 && (!args.strict || strict_warn == 0);
+    let ok = fail == 0 && (!args.strict || super::posture::strict_warnings(&checks) == 0);
     let report =
         DoctorReport { ok, strict: args.strict, summary: DoctorSummary { pass, warn, fail }, checks };
 

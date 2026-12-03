@@ -406,7 +406,8 @@ Templates are provided in `deploy/`:
   `ProtectSystem=strict`, `ProtectHome=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`,
   kernel/capability hardening, `UMask=0077`,
   `ReadWritePaths` for `/var/lib/ua-rust` and the workspace
-  `/var/lib/ua-rust-workspace`, both created `0700` first, and the secrets
+  `/var/lib/ua-rust-workspace`, both created `0700` first (the workspace
+  entry is `-`-prefixed, so a missing one does not stop the unit), and the secrets
   file `/etc/ua-rust/env` in a root-only `0700` directory: systemd reads it
   as root before dropping to `ua-hub`, so neither the hub user nor its
   children can read it). `RestrictNamespaces` is omitted so dispatched

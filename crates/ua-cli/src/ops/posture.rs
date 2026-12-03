@@ -444,6 +444,21 @@ pub(crate) fn check_tailscale_exposure(cfg: &Config) -> CheckResult {
 /// reported, but not counted by `ua doctor --strict`.
 pub(crate) const STANDING_WARNINGS: &[&str] = &["exec_posture"];
 
+/// This module's doctor checks, in report order.
+pub(crate) fn checks(cfg: &Config) -> Vec<CheckResult> {
+    vec![check_workspace_location(cfg), check_tailscale_exposure(cfg), check_exec_posture()]
+}
+
+/// The warnings `ua doctor --strict` counts: every warning except a
+/// standing one, which describes the build rather than this hub's setup
+/// and would fail every hub alike.
+pub(crate) fn strict_warnings(checks: &[CheckResult]) -> usize {
+    checks
+        .iter()
+        .filter(|c| c.status == Status::Warn && !STANDING_WARNINGS.contains(&c.name.as_str()))
+        .count()
+}
+
 /// What the hub's child processes run with. There is no OS sandbox yet, so
 /// this always warns; it says whether the serving process hides its memory.
 pub(crate) fn exec_posture_verdict(uid: Option<u32>, undumpable_supported: bool) -> CheckResult {
@@ -683,6 +698,18 @@ mod tests {
             8765,
         );
         assert_eq!(v.status, Status::Warn);
+    }
+
+    #[test]
+    fn strict_counts_every_warning_but_the_standing_one() {
+        let checks = [
+            exec_posture_verdict(Some(1000), true),
+            check("permissions", Status::Pass, ""),
+            check("other", Status::Fail, ""),
+        ];
+        assert_eq!(strict_warnings(&checks), 0);
+        let checks = [exec_posture_verdict(None, false), check("permissions", Status::Warn, "")];
+        assert_eq!(strict_warnings(&checks), 1);
     }
 
     #[test]
