@@ -28,6 +28,11 @@
 //! with `O_NOFOLLOW`. A write refuses a destination that is not a regular file
 //! or that has more than one hard link (a hard link can name a file outside
 //! the root, and writing in place would change it).
+//!
+//! Containment is checked when each descriptor is opened, not afterwards: a
+//! parent directory renamed out of the root between [`Parent::open`] and the
+//! write takes the write with it. Doing that needs write access outside the
+//! root, which the write would not add to, so it is out of scope.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -76,17 +81,22 @@ pub(crate) fn is_symlink_refusal(e: &io::Error) -> bool {
     }
 }
 
+/// The refusal of a symbolic link found on `shown` at open time.
+pub(crate) fn symlink_refused(shown: &str) -> ua_core::UaError {
+    ua_core::UaError::denied(
+        "symlink_refused",
+        format!(
+            "{shown:?}: a symbolic link on the path was refused at open time; file tools do not \
+             follow links that appear after the path is checked"
+        ),
+    )
+}
+
 /// Map an error from this module to a tool error naming `shown`.
 pub(crate) fn to_ua(e: io::Error, shown: &str) -> ua_core::UaError {
     use ua_core::UaError;
     if is_symlink_refusal(&e) {
-        return UaError::denied(
-            "symlink_refused",
-            format!(
-                "{shown:?}: a symbolic link on the path was refused at open time; file tools do not \
-                 follow links that appear after the path is checked"
-            ),
-        );
+        return symlink_refused(shown);
     }
     match e.kind() {
         io::ErrorKind::NotFound => UaError::not_found(format!("no such file: {shown}")),
