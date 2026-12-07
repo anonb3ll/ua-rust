@@ -142,6 +142,27 @@ const HUB_FEATURES: [&str; 4] = [
     super::wake::LIVE_SESSIONS_FEATURE,
 ];
 
+/// `port_held`: a service manager holds the hub port on every loopback
+/// family the host has (socket activation), so it stays held while the hub
+/// restarts. Set by `ua serve` once its listeners are up; off otherwise.
+pub const PORT_HELD_FEATURE: &str = "port_held";
+
+static PORT_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record whether this process serves on held sockets ([`PORT_HELD_FEATURE`]).
+pub fn set_port_held(held: bool) {
+    PORT_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`HUB_FEATURES`], plus [`PORT_HELD_FEATURE`] when the port is held.
+fn hub_features() -> Vec<&'static str> {
+    let mut features = HUB_FEATURES.to_vec();
+    if PORT_HELD.load(std::sync::atomic::Ordering::Relaxed) {
+        features.push(PORT_HELD_FEATURE);
+    }
+    features
+}
+
 /// Lists the ids of queued or claimed work items assigned to a node of an
 /// organization (`(conn, org, node, node_id)`): the items bound to the node's
 /// id whatever name they recorded, and items of the name whose id is `NULL`.
@@ -1099,7 +1120,7 @@ async fn node_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
                 "changed": changed,
                 "ledgered": ledgered,
                 "as_of": now,
-                "hub_features": HUB_FEATURES,
+                "hub_features": hub_features(),
                 "dropped_fact_keys": dropped,
             }))
         })

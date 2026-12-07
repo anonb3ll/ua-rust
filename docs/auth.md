@@ -127,6 +127,15 @@ public_url = "https://hub.example.com"
 allowed_hosts = ["localhost", "127.0.0.1", "::1", "hub.lan.example.com"]
 ```
 
+`localhost` is in the default list because the hub holds both loopback
+families of its port: a loopback `bind` makes `ua serve` bind `127.0.0.1`
+and `[::1]` on the same port and refuse to start when either is taken by
+another process, so `http://localhost:<port>` reaches the hub whichever
+address the browser picks ([operations.md](operations.md#holding-the-hub-port)).
+With `bind_all_loopback = false`, or a reverse proxy or tunnel that listens
+on one loopback family only, the other one is open to any local user;
+browse to the address the hub (or proxy) actually holds, or hold both.
+
 A refused host is logged once at warn level (`refused a request for a host
 outside allowed_hosts and public_url`), so a misconfigured name shows up in
 the log instead of only as a 403 in the browser.
@@ -175,7 +184,10 @@ cookie is `Secure` or human identities are configured. It warns rather than
 refuses, because bearer-token clients on `/mcp` and `/api` keep working over
 plain HTTP on a trusted network.
 
-For remote use, keep `bind` on loopback and put TLS in front:
+For remote use, keep `bind` on loopback and put TLS in front (the browser
+then holds the session cookie for the proxy's name rather than `localhost`,
+so the loopback squat in [operations.md](operations.md#holding-the-hub-port)
+concerns browsers on the hub host itself):
 
 - **A private-network TLS terminator** such as `tailscale serve`: HTTPS
   with a certificate for the machine's private-network name, reachable only

@@ -64,6 +64,12 @@ pub struct Config {
     pub obsidian_api_key: Option<SecretString>,
     /// HTTP listen address. Keep it on loopback and put a proxy in front.
     pub bind: SocketAddr,
+    /// With a loopback `bind`, also hold the other loopback family on the
+    /// same port (`127.0.0.1` and `[::1]`), so no other local process can
+    /// take the address `localhost` resolves to; `ua serve` refuses to start
+    /// when it is already in use. `false` serves `bind` alone (`ua doctor`
+    /// warns). Ignored for other binds and under socket activation.
+    pub bind_all_loopback: bool,
     /// Require a verified credential on every HTTP request.
     pub enforce_auth: bool,
     /// Host headers the HTTP hub answers (DNS-rebinding guard).
@@ -782,6 +788,7 @@ impl Default for Config {
             obsidian_api_url: None,
             obsidian_api_key: None,
             bind: SocketAddr::from(([127, 0, 0, 1], 8765)),
+            bind_all_loopback: true,
             enforce_auth: true,
             allowed_hosts: vec!["localhost".into(), "127.0.0.1".into(), "::1".into()],
             trusted_proxies: Vec::new(),
