@@ -277,26 +277,32 @@ pub(crate) fn row_label_org(c: &Connection, label: &str) -> UaResult<Option<Stri
 /// configuration token names its agent by label (slice I7a), so the
 /// resolver reads the id here, once.
 pub(crate) fn label_holder(c: &Connection, label: &str) -> UaResult<Option<(String, Option<String>)>> {
-    for sql in [
-        "SELECT org_id, agent_id FROM agents WHERE label = ?1 COLLATE NOCASE ORDER BY (label = ?1) DESC LIMIT 1",
-        // `agent_lifecycle.agent` is `COLLATE NOCASE`: this matches any case.
-        "SELECT org_id, NULL FROM agent_lifecycle WHERE agent = ?1",
+    let now = ua_core::time::now();
+    let one: &[&dyn rusqlite::ToSql] = &[&label];
+    let two: &[&dyn rusqlite::ToSql] = &[&label, &now];
+    for (sql, params) in [
+        (
+            "SELECT org_id, agent_id FROM agents WHERE label = ?1 COLLATE NOCASE ORDER BY (label = ?1) DESC LIMIT 1",
+            one,
+        ),
+        (
+            // `agent_lifecycle.agent` is `COLLATE NOCASE`: this matches any case.
+            "SELECT org_id, NULL FROM agent_lifecycle WHERE agent = ?1",
+            one,
+        ),
+        (
+            "SELECT org_id, NULL FROM agent_tokens WHERE agent_label = ?1 COLLATE NOCASE AND status = 'active' \
+             AND (expires_at IS NULL OR expires_at > ?2) ORDER BY (agent_label = ?1) DESC, id LIMIT 1",
+            two,
+        ),
     ] {
         let held: Option<(String, Option<String>)> =
-            c.query_row(sql, [label], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            c.query_row(sql, params, |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         if held.is_some() {
             return Ok(held);
         }
     }
-    let now = ua_core::time::now();
-    c.query_row(
-        "SELECT org_id, NULL FROM agent_tokens WHERE agent_label = ?1 COLLATE NOCASE AND status = 'active' \
-         AND (expires_at IS NULL OR expires_at > ?2) ORDER BY (agent_label = ?1) DESC, id LIMIT 1",
-        params![label, now],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()
-    .map_err(Into::into)
+    Ok(None)
 }
 
 /// The id of the agent `label` names in organization `org`: the agent row
