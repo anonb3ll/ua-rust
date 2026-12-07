@@ -5123,7 +5123,6 @@ dependencies = [
  "jiff 1.0.1",
  "memory-serve",
  "rand 0.9.5",
- "reqwest",
  "rmcp",
  "rusqlite",
  "rustls",
