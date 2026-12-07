@@ -17,10 +17,29 @@
 # unit from starting (226/NAMESPACE); create it first, or file and command
 # tools fail until it exists.
 
+#
+# Install ua-hub.socket beside it (socket activation): systemd then holds the
+# hub port on 127.0.0.1 and [::1] across restarts and passes the sockets to
+# `ua serve` (docs/operations.md, "Holding the hub port"). Without the socket
+# unit, delete the two ua-hub.socket lines below; `ua serve` then binds the
+# port itself on start, and it is free while the hub is down.
+#
+# Stopping the hub (the kill switch): stop BOTH units, socket first:
+#   sudo systemctl stop ua-hub.socket ua-hub.service
+# `systemctl stop ua-hub.service` alone does not keep the hub stopped: the
+# socket stays active and the next local connection to the port (from any
+# process, including an agent's child) starts the hub again. Stopping the
+# socket frees the port for anyone to bind until it is started again.
+
 [Unit]
 Description=ua-rust agent operations hub
-After=network-online.target
+Requires=ua-hub.socket
+After=ua-hub.socket network-online.target
 Wants=network-online.target
+# Never give up restarting: a service that hits the start limit fails, and a
+# failed service it was activated from can take its socket down with it,
+# which frees the port.
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

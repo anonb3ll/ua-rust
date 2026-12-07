@@ -64,6 +64,12 @@ pub struct Config {
     pub obsidian_api_key: Option<SecretString>,
     /// HTTP listen address. Keep it on loopback and put a proxy in front.
     pub bind: SocketAddr,
+    /// With a loopback `bind`, also hold the other loopback family on the
+    /// same port (`127.0.0.1` and `[::1]`), so no other local process can
+    /// take the address `localhost` resolves to; `ua serve` refuses to start
+    /// when it is already in use. `false` serves `bind` alone (`ua doctor`
+    /// warns). Ignored for other binds and under socket activation.
+    pub bind_all_loopback: bool,
     /// Require a verified credential on every HTTP request.
     pub enforce_auth: bool,
     /// Host headers the HTTP hub answers (DNS-rebinding guard).
@@ -605,8 +611,9 @@ pub struct HarnessConfig {
     pub workdir: Option<PathBuf>,
     /// Give the child a session credential (`uas_…`) the hub mints for this
     /// run as `UA_AGENT_BEARER_TOKEN`. It runs as the dispatched agent under
-    /// the `acp-session` tool ceiling, confined to the run's task, and stops
-    /// working when the run ends, is cancelled or resumed, or its wall-clock
+    /// the `acp-session` tool ceiling, confined to the run's task, and may
+    /// report its own run's outcome (`dispatch_report_self`, that run and
+    /// fence only). It stops working when the run ends, is cancelled or resumed, or its wall-clock
     /// limit passes. Needs `session_credentials_enabled`; without it the run
     /// launches with no credential. The agent's own bearer is never passed.
     /// Off by default. (The name is kept for configuration compatibility.)
@@ -781,6 +788,7 @@ impl Default for Config {
             obsidian_api_url: None,
             obsidian_api_key: None,
             bind: SocketAddr::from(([127, 0, 0, 1], 8765)),
+            bind_all_loopback: true,
             enforce_auth: true,
             allowed_hosts: vec!["localhost".into(), "127.0.0.1".into(), "::1".into()],
             trusted_proxies: Vec::new(),

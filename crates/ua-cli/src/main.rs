@@ -319,9 +319,10 @@ async fn serve_until_shutdown(
     state: AppState,
     ct: CancellationToken,
     background: Vec<tokio::task::JoinHandle<()>>,
+    inherited: ua_server::listen::Inherited,
 ) -> anyhow::Result<()> {
     let (hub, calls) = (state.hub.clone(), state.calls.clone());
-    let server = ua_server::serve_http(state, ct.clone());
+    let server = ua_server::serve_http_on(state, ct.clone(), inherited);
     tokio::pin!(server);
     let ended = tokio::select! {
         r = &mut server => Some(r),
@@ -409,6 +410,11 @@ struct Held {
 /// only after that, so an import (or a second `ua serve`) cannot start while
 /// this process's tasks may still write.
 fn main() -> ExitCode {
+    // First, while this is the only thread: take the listening sockets a
+    // service manager passed (systemd socket activation, launchd Sockets) and
+    // clear LISTEN_* from the environment so no child inherits them. Only
+    // `ua serve` uses them; any other command closes them.
+    let inherited = ua_server::listen::Inherited::take();
     let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(rt) => rt,
         Err(e) => {
@@ -417,7 +423,7 @@ fn main() -> ExitCode {
         }
     };
     let mut held = Held::default();
-    let result = rt.block_on(run(&mut held));
+    let result = rt.block_on(run(&mut held, inherited));
     rt.shutdown_timeout(RUNTIME_SHUTDOWN);
     drop(held);
     match result {
@@ -434,7 +440,7 @@ fn main() -> ExitCode {
 const NO_MCP_SERVER: &str = "ua mcp: this ua was built without the mcp-server feature, so it serves no MCP. \
 Rebuild with default features (or `--features mcp-server`), or call tools with `ua call` or the JSON API.";
 
-async fn run(held: &mut Held) -> anyhow::Result<ExitCode> {
+async fn run(held: &mut Held, inherited: ua_server::listen::Inherited) -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
     let filter = tracing_subscriber::EnvFilter::try_from_env("UA_LOG").unwrap_or_else(|_| "info".into());
     {
@@ -453,7 +459,7 @@ async fn run(held: &mut Held) -> anyhow::Result<ExitCode> {
         &cli.cmd,
         Cmd::Evidence(ops::evidence::EvidenceArgs { cmd: ops::evidence::EvidenceCmd::Verify { .. } })
     );
-    match run_cmd(cli, held).await {
+    match run_cmd(cli, held, inherited).await {
         Ok(code) => Ok(code),
         Err(e) if is_evidence_verify => {
             // `ua evidence verify` reserves exit 1 for cryptographic or ledger
@@ -466,7 +472,11 @@ async fn run(held: &mut Held) -> anyhow::Result<ExitCode> {
     }
 }
 
-async fn run_cmd(cli: Cli, held: &mut Held) -> anyhow::Result<ExitCode> {
+async fn run_cmd(
+    cli: Cli,
+    held: &mut Held,
+    inherited: ua_server::listen::Inherited,
+) -> anyhow::Result<ExitCode> {
     let explicit_config = cli.config.clone();
     // Read before any `.env` file is loaded (`load_config`): the override comes
     // only from the command line or the real process environment.
@@ -696,7 +706,7 @@ async fn run_cmd(cli: Cli, held: &mut Held) -> anyhow::Result<ExitCode> {
                                 );
                                 std::process::exit(if again == "SIGTERM" { 143 } else { 130 });
                             });
-                            serve_until_shutdown(state, ct, background).await?;
+                            serve_until_shutdown(state, ct, background, inherited).await?;
                         }
                         #[cfg(feature = "mcp-server")]
                         Cmd::Mcp { label } => ua_server::mcp::serve_stdio(state, label).await?,

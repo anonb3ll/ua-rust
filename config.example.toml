@@ -11,6 +11,11 @@ read_roots = []
 vault_write_dirs = ["Inbox", "Logs", "Wiki"]
 
 bind = "127.0.0.1:8765"
+# A loopback bind also holds the other loopback family on the same port
+# ([::1]:8765 here), so no other local user can take the address `localhost`
+# resolves to; ua serve refuses to start when it is in use. Turning this off
+# leaves it to whoever binds it (`ua doctor` warns). See docs/operations.md.
+# bind_all_loopback = true
 enforce_auth = true
 # Host headers /api and /ui answer (DNS-rebinding guard). The host of
 # public_url is always allowed too. List any other name the hub is reached

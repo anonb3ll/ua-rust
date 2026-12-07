@@ -53,6 +53,20 @@ reproduce. You will get an acknowledgement within a week.
   are checked. They also refuse state-changing requests that are
   cross-site or have non-JSON bodies, except the Slack slash-command route,
   which takes Slack's form body and no credential.
+- **The hub holds every loopback family of its port.** `localhost` often
+  resolves to `::1` first, and any local account can bind a free loopback
+  port. A hub holding only `127.0.0.1:8765` let another local user bind
+  `[::1]:8765` and receive `http://localhost:8765`: the browser's session
+  cookie (cookies are not scoped by port or address), the CSRF token, and
+  the bearer of any client configured with `localhost`. With a loopback
+  `bind`, `ua serve` binds the same port on both `127.0.0.1` and `[::1]`
+  and refuses to start when the other one is already taken
+  (`bind_all_loopback`, default on; a host without IPv6 is served on the
+  configured address alone). The port is still free while the hub is
+  down; run it socket-activated (`deploy/systemd/ua-hub.socket`, or the
+  launchd template's `Sockets`) to keep it held across restarts.
+  `ua doctor` (`hub_port_hold`) reports a foreign listener on the other
+  family ([docs/operations.md](docs/operations.md#holding-the-hub-port)).
 - **Forwarded headers are ignored by default.** `X-Forwarded-For`,
   `X-Forwarded-Host` and `X-Forwarded-Proto` count only from a TCP peer
   listed in `trusted_proxies` (empty by default). A loopback peer is not

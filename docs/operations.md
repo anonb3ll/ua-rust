@@ -64,17 +64,18 @@ Checks performed:
 4. `auth_lockout`: ensures `enforce_auth = true` has at least one static or active database token, and fails when `enforce_auth = false` while `orgs` holds any organization other than `default` (active or suspended) or is unreadable.
 5. `origin_security`: checks loopback bind (unless `--allow-non-loopback` with auth enforced), `insecure_origin_warning`, refuses non-loopback binds with `enforce_auth = false`, and fails even on loopback when `enforce_auth = false` and a second organization exists (active or suspended) or `orgs` is unreadable.
 6. `trusted_proxies`: warns when `trusted_proxies` admits a loopback address (then any local process can set `X-Forwarded-*` and choose its forwarded identity; see [auth.md](auth.md#forwarded-headers)).
-7. `cargo_config`: runs `cargo_config_warning` across configured workspace roots.
-8. `policy_file`: validates the fail-closed YAML policy via `policy::load`.
-9. `workspace_location`: fails when the workspace (or an `agent_workspaces` root) is inside `$UA_HOME` or contains it, comparing resolved paths where they exist and lexical paths otherwise; warns when a non-empty old default `<home>/workspace` remains while the workspace is elsewhere. `ua serve` logs the same finding at startup.
-10. `tailscale_exposure`: when `tailscale` is on `PATH`, runs `tailscale serve status --json` and `tailscale debug prefs` (read-only, 3-second timeout, no stdin, only `PATH` and `HOME` in the environment). Fails when Funnel is on for a serve entry (web proxy or TCP forward) that targets the hub's bind port; warns when the Tailscale `OperatorUser` is the user doctor runs as (any child of the hub could run `tailscale funnel`). Passes when tailscale is absent or not running; warns, never fails, when its state cannot be read.
-11. `exec_posture`: always warns: children run as the hub's uid with the host's network and filesystem and no OS sandbox. Says whether `ua serve` and `ua mcp` make themselves non-dumpable on this platform (Linux: yes; macOS and others: no). This is a standing warning about the build, the same on every hub, so `--strict` does not count it.
-12. `database`: opens the DB strictly read-only (`query_only = ON`) and checks `PRAGMA quick_check`, `PRAGMA foreign_key_check`, `journal_mode=wal`, and WAL size (`> 64 MiB` warns).
-13. `schema`: shares `check_schema_compatibility` with `system_doctor`—compares `schema_parts` checksums and all `sqlite_master` tables, views, indexes, and triggers against the running build (`drifted`, missing/altered objects, unexpected triggers on known tables, objects using the reserved `sqlite_` name prefix, unexpected tables with foreign keys into known tables, or unowned objects without an `extra` part fail; `extra` parts, which mean a newer build wrote the database and the serving and writing commands refuse it (see [Older builds and a newer database](#older-builds-and-a-newer-database)), fail and are reported first, before any object findings a newer part may explain; `missing` parts warn). **Exit-code change:** `extra` parts used to warn, so a plain `ua doctor` (without `--strict`) now exits non-zero on a database a newer build wrote. Only SQLite's own `sqlite_sequence`, `sqlite_stat1`, `sqlite_stat4`, and automatic indexes are exempt from the comparison.
-14. `ledger`: verifies the tamper-evident `event_log` hash chain cleanly (`ledger::verify`).
-15. `pre_restore_backups`: warns when leftover `*.pre-restore-*.bak*` recovery files remain in `$UA_HOME` so they can be pruned once verified.
-16. `restore_staging`: warns when leftover `.ua.db.restore.*.d` rollback directories remain (indicating a failed rollback requiring inspection).
-17. `registry`: confirms built-in tool registration count.
+7. `hub_port_hold`: with a loopback `bind`, connects (no data sent) to the configured address and to the other loopback family of its port. Fails when nothing answers on the configured address (the hub is not running) but something answers on the other one: another process holds an address `localhost` resolves to (see [Holding the hub port](#holding-the-hub-port)). Also fails when `systemctl` reports `ua-hub.socket` installed or enabled but not active (skipped without `systemctl`). Warns when the hub answers on one family only, when `bind_all_loopback = false`, and when `ua-hub.service` is installed without `ua-hub.socket` (the port is then free across restarts). On Linux it looks for the units in the system and user unit directories; it cannot see a launchd job's `Sockets`.
+8. `cargo_config`: runs `cargo_config_warning` across configured workspace roots.
+9. `policy_file`: validates the fail-closed YAML policy via `policy::load`.
+10. `workspace_location`: fails when the workspace (or an `agent_workspaces` root) is inside `$UA_HOME` or contains it, comparing resolved paths where they exist and lexical paths otherwise; warns when a non-empty old default `<home>/workspace` remains while the workspace is elsewhere. `ua serve` logs the same finding at startup.
+11. `tailscale_exposure`: when `tailscale` is on `PATH`, runs `tailscale serve status --json` and `tailscale debug prefs` (read-only, 3-second timeout, no stdin, only `PATH` and `HOME` in the environment). Fails when Funnel is on for a serve entry (web proxy or TCP forward) that targets the hub's bind port; warns when the Tailscale `OperatorUser` is the user doctor runs as (any child of the hub could run `tailscale funnel`). Passes when tailscale is absent or not running; warns, never fails, when its state cannot be read.
+12. `exec_posture`: always warns: children run as the hub's uid with the host's network and filesystem and no OS sandbox. Says whether `ua serve` and `ua mcp` make themselves non-dumpable on this platform (Linux: yes; macOS and others: no). This is a standing warning about the build, the same on every hub, so `--strict` does not count it.
+13. `database`: opens the DB strictly read-only (`query_only = ON`) and checks `PRAGMA quick_check`, `PRAGMA foreign_key_check`, `journal_mode=wal`, and WAL size (`> 64 MiB` warns).
+14. `schema`: shares `check_schema_compatibility` with `system_doctor`—compares `schema_parts` checksums and all `sqlite_master` tables, views, indexes, and triggers against the running build (`drifted`, missing/altered objects, unexpected triggers on known tables, objects using the reserved `sqlite_` name prefix, unexpected tables with foreign keys into known tables, or unowned objects without an `extra` part fail; `extra` parts, which mean a newer build wrote the database and the serving and writing commands refuse it (see [Older builds and a newer database](#older-builds-and-a-newer-database)), fail and are reported first, before any object findings a newer part may explain; `missing` parts warn). **Exit-code change:** `extra` parts used to warn, so a plain `ua doctor` (without `--strict`) now exits non-zero on a database a newer build wrote. Only SQLite's own `sqlite_sequence`, `sqlite_stat1`, `sqlite_stat4`, and automatic indexes are exempt from the comparison.
+15. `ledger`: verifies the tamper-evident `event_log` hash chain cleanly (`ledger::verify`).
+16. `pre_restore_backups`: warns when leftover `*.pre-restore-*.bak*` recovery files remain in `$UA_HOME` so they can be pruned once verified.
+17. `restore_staging`: warns when leftover `.ua.db.restore.*.d` rollback directories remain (indicating a failed rollback requiring inspection).
+18. `registry`: confirms built-in tool registration count.
 
 ## 3. Online backups (`ua backup`)
 
@@ -402,7 +403,9 @@ Templates are provided in `deploy/`:
   as `compose.yaml` does); a plain `-p 8765:8765` exposes the hub on every
   host interface.
 - Linux systemd: [`deploy/systemd/ua-hub.service`](../deploy/systemd/ua-hub.service)
-  (dedicated OS user `ua-hub`, `KillMode=mixed` so `#38` graceful drains run,
+  and [`deploy/systemd/ua-hub.socket`](../deploy/systemd/ua-hub.socket)
+  (socket activation: the port stays held across restarts, see
+  [Holding the hub port](#holding-the-hub-port); dedicated OS user `ua-hub`, `KillMode=mixed` so `#38` graceful drains run,
   `ProtectSystem=strict`, `ProtectHome=yes`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK`,
   kernel/capability hardening, `UMask=0077`,
   `ReadWritePaths` for `/var/lib/ua-rust` and the workspace
@@ -416,12 +419,111 @@ Templates are provided in `deploy/`:
   executor will run harnesses in a separate unit and restore it.
 - macOS launchd: [`deploy/launchd/com.example.ua-hub.plist`](../deploy/launchd/com.example.ua-hub.plist)
   (dedicated `_ua-hub` user/group, `Umask` `63` / `0077`, standard `/Library/`
-  paths, `KeepAlive`, `ExitTimeOut` `20`). Create the `_ua-hub` user/group (via `dscl`,
+  paths, `KeepAlive`, `ExitTimeOut` `20`, `Sockets` holding the port on both
+  loopback families). Create the `_ua-hub` user/group (via `dscl`,
   documented in the plist header), `/Library/Application Support/ua-rust` (`0700`),
   `/Library/Application Support/ua-rust-workspace` (`0700`)
   and `/Library/Logs/ua-rust` (`0750`) first.
 - Continuous WAL replication: [`deploy/litestream/litestream.yml`](../deploy/litestream/litestream.yml)
   (unencrypted replica warning; stop alongside `ua serve` before `ua restore`).
+
+### Holding the hub port
+
+`allowed_hosts` admits `localhost`, and on many hosts `localhost` resolves to
+`::1` before `127.0.0.1`. A listening socket belongs to whoever binds it
+first, and any local account can bind a loopback port above 1024. So a hub
+that held only `127.0.0.1:8765` left `[::1]:8765` free: another local user
+(an agent's OS account, say) could bind it, and a browser opening
+`http://localhost:8765` would talk to that process instead of the hub. The
+browser hands it the `ua_session` cookie (cookies are scoped by host name,
+not by port or address) and the page's CSRF token, and an MCP client or node
+configured with `localhost` its bearer token. The same squat works on
+`127.0.0.1` itself while the hub is stopped or restarting.
+
+`ua serve` therefore holds every loopback family of its port:
+
+- With a loopback `bind` (`127.0.0.0/8` or `::1`), it binds the configured
+  address and the same port on the other loopback family (`[::1]` with
+  `IPV6_V6ONLY`, or `127.0.0.1`), and serves the same router on both, each
+  with its own peer address. **It refuses to start when the other address is
+  already in use**, naming it:
+
+  ```text
+  Error: refusing to start: [::1]:8765 is already in use by another process. ua serve binds 127.0.0.1:8765 and must hold [::1]:8765 too: ...
+  ```
+
+  Find the process with `ss -ltnp 'sport = :8765'` (or
+  `lsof -nP -iTCP:8765 -sTCP:LISTEN`) and stop it. On a host without the
+  other family (no IPv6 stack, or `::1` disabled) it logs a warning and
+  serves the configured address alone: nobody can bind an address the host
+  does not have.
+- `bind_all_loopback = false` (`UA_BIND_ALL_LOOPBACK=false`) serves the
+  configured address alone, as before this change; `ua doctor` warns. Other
+  binds (`0.0.0.0`, `[::]`, a private address) are unchanged.
+
+Binding at start-up still leaves the port free while the hub is down. Socket
+activation closes that window: the service manager binds the port once and
+keeps it across restarts, so connections made during a restart wait in the
+listen queue instead of reaching another process.
+
+- **systemd:** install [`deploy/systemd/ua-hub.socket`](../deploy/systemd/ua-hub.socket)
+  beside `ua-hub.service` (which `Requires=` it) and enable both:
+  `systemctl enable --now ua-hub.socket ua-hub.service`. The socket unit
+  listens on `127.0.0.1:8765` and `[::1]:8765` (`BindIPv6Only=ipv6-only`,
+  `NoDelay=true`, `Accept=no`). `ua serve` takes the sockets from
+  `LISTEN_FDS` (only when `LISTEN_PID` is its own process id), removes
+  `LISTEN_PID`, `LISTEN_FDS` and `LISTEN_FDNAMES` from its environment so no
+  child process inherits them, makes each descriptor close-on-exec, and
+  serves exactly those sockets without binding `bind`. A passed socket that
+  is not a listening TCP socket (a Unix or UDP socket, or a per-connection
+  socket from `Accept=yes`) refuses the start, as does a loopback socket
+  passed without its other family (below). Keep `bind` on one of the
+  socket unit's addresses (`public_url` defaults to `http://<bind>`);
+  `ua serve` warns when it is not. On a host without IPv6, drop the `[::1]`
+  line.
+- **launchd (macOS):** the template
+  [`deploy/launchd/com.example.ua-hub.plist`](../deploy/launchd/com.example.ua-hub.plist)
+  has a `Sockets` entry named `Listeners` with both addresses; `ua serve`
+  takes them with `launch_activate_socket("Listeners")`. Without the entry
+  (or outside launchd) it binds as usual.
+- **Docker:** the container binds `0.0.0.0` inside its own network
+  namespace (not loopback, so `ua serve` adds nothing there); on the host,
+  the port belongs to Docker's published listeners. The compose file
+  publishes it on both `127.0.0.1:8765` and `[::1]:8765`; drop the `[::1]`
+  entry on a host without IPv6. Those listeners exist only while the
+  container runs.
+
+**Stopping a socket-activated hub.** `systemctl stop ua-hub.service` alone
+no longer keeps the hub stopped: the socket stays active, and the next local
+connection to the port starts the hub again. Any local process can make that
+connection, an agent's child included. The kill switch is to stop both units,
+socket first:
+
+```sh
+sudo systemctl stop ua-hub.socket ua-hub.service
+```
+
+Stopping the socket frees the port: until it is started again
+(`systemctl start ua-hub.socket ua-hub.service`), any local user can bind
+`127.0.0.1:8765` or `[::1]:8765`, so do not leave a browser or client
+pointed at the hub then. On launchd, `launchctl bootout` the job (it holds
+the sockets only while it is loaded).
+
+A socket unit that fails also frees the port. `ua-hub.service` sets
+`StartLimitIntervalSec=0`, so a hub that keeps exiting is restarted forever
+instead of reaching the start limit and failing its socket.
+
+A socket-activated set must cover both families like a self-bind: `ua serve`
+refuses to start when a loopback socket is passed without the other family
+on the same port (unless the host has no such family, decided by the same
+bind probe, which only warns), and with both passed it reports `port_held`
+in the node registration's `hub_features` ([nodes.md](nodes.md)).
+
+`ua doctor`'s `hub_port_hold` check reports a foreign listener on the other
+family while the hub is down, a hub holding one family only, a systemd
+service without the socket unit, and **fails** when `systemctl` reports
+`ua-hub.socket` installed (system or user scope) but not active. It skips
+the `systemctl` query when there is no `systemctl` on `PATH`.
 
 ## 6. OS-user isolation reminder
 
