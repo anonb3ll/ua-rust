@@ -63,6 +63,29 @@ pub fn default_profile(hub: &Hub, org: &str, label: &str) -> Profile {
     }
 }
 
+/// The profile that governs agent `label` of organization `org` now: the
+/// policy file's `profile_defaults` overlay when it names the label and may
+/// apply (never wider than the code default), else [`default_profile`],
+/// whatever the overlay's rank. `None` when the policy file cannot be
+/// loaded; callers then fail closed.
+///
+/// The one lookup behind a run credential's tools beyond `acp-session`
+/// ([`crate::grant::DISPATCH_RUN_TOOLS`]): the mint and every verify
+/// (`node_queue::credentials::run_ceiling`, which also decides what the
+/// tool list shows) and the registry's admission all read it, so a demoted
+/// agent's run credential loses what the agent itself lost.
+pub fn effective_profile(hub: &Hub, org: &str, label: &str) -> Option<Profile> {
+    let code_default = default_profile(hub, org, label);
+    match hub.cfg().policy_file.as_deref().map(crate::policy::load) {
+        None => Some(code_default),
+        Some(Ok(p)) => {
+            let names = crate::builtin_registry_shared().all().map(|t| t.name);
+            Some(crate::policy::overlay_profile(&p, label, code_default, names).unwrap_or(code_default))
+        }
+        Some(Err(_)) => None,
+    }
+}
+
 /// The profile currently bound to (identity, session) in organization
 /// `org`, else the default. Another organization's binding of the same
 /// label and session key is never read.

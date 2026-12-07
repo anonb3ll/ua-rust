@@ -362,7 +362,8 @@ impl Registry {
             !orphan
                 && grant.as_ref().is_none_or(|g| g.allows_tool(t.name))
                 && (!caller.enforce_profile
-                    || (caller.profile.allows_tool(t.name) && !ua_core::Profile::is_legacy_alias(t.name)))
+                    || (caller.profile.allows_tool(t.name) && !ua_core::Profile::is_legacy_alias(t.name))
+                    || grant_admits(grant.as_deref(), t.name))
         })
     }
 
@@ -643,7 +644,13 @@ impl Registry {
         };
 
         if caller.enforce_profile {
-            if !caller.profile.allows_tool(name) {
+            // A run credential's tool beyond `acp-session` passes only while
+            // the agent's effective profile (any policy overlay that names
+            // it, whatever its rank) still allows that tool.
+            let granted = grant_admits(crate::grant::current().as_deref(), name)
+                && crate::sessions::effective_profile(hub, &caller.org_id, &caller.label)
+                    .is_some_and(|p| p.allows_tool(name));
+            if !caller.profile.allows_tool(name) && !granted {
                 let err = UaError::denied(
                     "profile_denied",
                     format!("tool {name} is not available to profile {}", caller.profile),
@@ -994,6 +1001,18 @@ async fn record_call(
 struct Recorded<'a> {
     tool: &'a str,
     action_tool: Option<&'a str>,
+}
+
+/// Whether a session credential's grant admits `tool` past the caller's
+/// (`acp-session`) profile: only for a tool the grant itself confines to its
+/// dispatch run ([`crate::grant::SessionGrant::admits_beyond_profile`]). A
+/// grant is bound only for a verified session credential, so no other
+/// caller reaches this. The grant holds such a tool only while the agent's
+/// effective profile allows it (`run_ceiling`, at every verify), which is
+/// what [`Registry::visible_to`] relies on; [`Registry::call`] checks the
+/// effective profile again.
+fn grant_admits(grant: Option<&crate::grant::SessionGrant>, tool: &str) -> bool {
+    grant.is_some_and(|g| g.admits_beyond_profile(tool))
 }
 
 async fn record_decision(hub: &Hub, caller: &Caller, tool: &str, err: &UaError) {

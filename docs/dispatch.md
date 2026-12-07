@@ -51,7 +51,8 @@ store is merged; until then the hub's environment is the only source.
 | Tool | Caller |
 |---|---|
 | `dispatch_task` | A verified caller that is the target `agent`, or an operator (a verified human). A profile grants nothing. |
-| `dispatch_report_self`, `dispatch_resume` | The run's agent only, with its own credential. A [run credential](#the-run-credential) reaches neither. |
+| `dispatch_report_self` | The run's agent only. A [run credential](#the-run-credential) may report on its own run, at its own fence, and on no other. |
+| `dispatch_resume` | The run's agent only, with its own credential. A run credential cannot reach it. |
 | `dispatch_cancel` | The run's agent, or an operator. The run records `cancelled_by`, and the cancel event says whether it acted for another agent. |
 | `dispatch_retry_cancellation`, `dispatch_confirm_cancellation` | An operator (a verified human), under a profile that lists the tools. |
 
@@ -122,12 +123,23 @@ confined to the run's task and stops working with the run:
   ([auth.md](auth.md#session-credentials)): `evidence_report`,
   `profile_status`, `session_packet`, `task_comment` and `task_list`,
   narrowed by the agent's own profile, with `task_comment` (append and
-  list) and the task reads confined to the run's task. Paths other than
-  `/mcp`, `/api/tools` and `/api/whoami` answer 403. In particular the
-  child can no longer call `dispatch_report_self`: the supervisor records
-  the run's outcome from the child's exit (`finished` on exit 0 with the run
-  log as evidence, else `failed`), and a harness that must report `blocked`
-  or richer evidence needs another way to do it.
+  list) and the task reads confined to the run's task. Progress notes go
+  to the task as comments. On top of that ceiling, and only for this kind,
+  the grant holds `dispatch_report_self` while the agent's effective
+  profile allows it: the policy file's `profile_defaults` entry for the
+  agent when there is one, whatever its rank, else its configured profile.
+  That is checked at every request, so demoting the agent in the policy
+  file also stops its run credential from reporting and hides the tool
+  from its tool list, and a policy file that cannot be loaded withholds
+  the tool. The grant confines it to the bound run: `run_id` must be the
+  run's, and `fence` must be the bound fence (it is filled in when
+  omitted). Any other run or fence is refused (`session_run_scope`) before
+  the run is read. The report's own transaction then refuses a run that
+  is already terminal (`already_terminal`) or that moved to a newer fence
+  (`stale_fence`). A report ends the run, so it also revokes the
+  credential. The `acp-session` profile itself does not list the tool, and
+  a node session credential never holds it. Paths other than `/mcp`,
+  `/api/tools` and `/api/whoami` answer 403.
 - **Binding.** From rows the hub owns: the run's organization, agent (its
   label and agent id), task, run id and the fence it was launched at.
 - **Expiry.** The harness's `timeout_s` from launch plus 60 seconds. There
@@ -146,9 +158,9 @@ confined to the run's task and stops working with the run:
   requested (`cancelled`, before any stop is attempted), and when a newer
   launch of the run mints its own (`superseded`). A run left behind by a
   crashed hub is refused as soon as its supervisor is found gone or its
-  lease lapses, and the startup sweep then ends the run. Retiring the agent
-  and an operator revoke by `credential_id` reach it as they reach a node
-  credential.
+  lease lapses (see [across a hub restart](#across-a-hub-restart)).
+  Retiring the agent and an operator revoke by `credential_id` reach it as
+  they reach a node credential.
 - **Not minted** when `session_credentials_enabled` is off, or when the
   run's agent is retired, revoked, a person, held by another organization
   or renamed since the dispatch, or the task is closed. The run then
@@ -161,6 +173,39 @@ The value is stored only as its SHA-256 and never written to the run log or
 the ledger. The run log and the `launched` transition name the public
 `credential_id`; the `hub.session_credential.minted` and `.revoked` events
 carry it with `kind = dispatch`.
+
+### Across a hub restart
+
+Dispatch never adopts a live run across a hub restart. A run's supervisor
+is a task inside the process that launched it. A later hub process
+supervises none of the earlier process's runs. It only reconciles them,
+once at startup and then on each reaper sweep, and only after their lease
+has passed. An orphan proven to be the dead hub's is killed and the run is
+handed back as `retryable`. Otherwise the run fails with
+`lease_expired_outcome_unknown` (see
+[leases, restarts and orphans](#leases-restarts-and-orphans)). Until then
+the run row stays live, but nothing renews its lease.
+
+The run credential fails closed in that window:
+
+- **Graceful shutdown.** The run's `hub_shutdown` outcome revokes the
+  credential (`hub_shutdown`) in the same transaction.
+- **Crash.** The first request after the crash is refused with
+  `supervisor_gone`, and the credential is written as revoked. The
+  supervisor pid recorded on the run then names no process, or a process
+  with another start time. Where the hub cannot inspect processes (not
+  Linux or macOS), the refusal comes at the latest when the lease lapses
+  (`run_lease_lapsed`).
+
+The refusal only revokes the credential. It never changes the run's state,
+signals the child or records an outcome, so the startup sweep and the
+reaper decide the run's fate exactly as they would without a credential.
+`dispatch_resume` of a `retryable` run launches at a new fence and mints a
+new credential.
+
+A run launched by a `ua call` or a stdio MCP session is supervised by that
+process, not by `ua serve`. Restarting `ua serve` leaves that run's
+supervisor, lease and credential alone.
 
 ## Provider accounts
 

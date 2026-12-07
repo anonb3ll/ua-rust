@@ -55,6 +55,15 @@ web classifier refused plus only the IPv4-compatible form of a public
 address; `GlobalUnicastOnly` refuses exactly what either old classifier
 refused.
 
+## Loopback probes
+
+`ua_ingress::probe::loopback_listener(addr, timeout)` connects to a
+loopback address and closes the connection at once, sending nothing: it
+tells whether something listens there (`ua doctor`'s `hub_port_hold`,
+through `ua_server::listen::probe_loopback`). Any address that is not
+loopback (`addr::is_loopback`) is refused with `InvalidInput` without
+dialling.
+
 ## Outbound: the guarded client
 
 `ua_ingress::Outbound` is built from a `Policy`, one per destination class.
