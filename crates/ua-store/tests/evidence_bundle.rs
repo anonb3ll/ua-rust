@@ -9999,6 +9999,321 @@ fn a_self_resolved_decision_in_another_organization_is_still_refused() {
     assert_eq!(v.reason.as_deref(), Some("receipt_sod_violation"), "{v:?}");
 }
 
+/// A post-checkpoint relay cancel rewrites `approvals.resolved_at` to a time
+/// after the checkpoint and writes no `agent.approval.resolved` event (#2884).
+///
+/// That rewrite must not cause `snapshot.rs` (`self_resolved_approvals` and
+/// `approval_facts`) to drop a checkpointed self-approval from a cross-org hub
+/// bundle and launder a real `receipt_sod_violation`.
+#[test]
+fn post_checkpoint_relay_cancel_cannot_launder_self_approval() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let payload = json!({ "action": "acme-deploy" });
+    let canon = ua_core::canonical::to_string(&payload);
+    let digest = sha256_hex(canon.as_bytes());
+
+    let cp = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (57, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-requester', \
+                 'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                [&canon],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.approval.resolved",
+                    json!({
+                        "approval_id": 57,
+                        "tool": "deploy_prod",
+                        "decision": "approve",
+                        "resolved_by": Value::Null,
+                        "resolver_is_requester": true,
+                        "transport": "ui",
+                        "payload_sha256": digest
+                    }),
+                )
+                .by("system"),
+            )?;
+            let cp = write_hub_cp_at_head(tx, "cp-acme-launder", &sk, FIXTURE_KEY_ID)?;
+            // Post-checkpoint relay cancel: rewrites `resolved_at` past the
+            // checkpoint cutoff (and rewrites `resolved_by`) without emitting
+            // `agent.approval.resolved`.
+            tx.execute(
+                "UPDATE approvals SET status = 'revoked', resolved_by = 'acme-operator', \
+                 resolved_at = '2099-01-01T00:00:00Z', updated_at = '2099-01-01T00:00:00Z' \
+                 WHERE id = 57",
+                [],
+            )?;
+            Ok(cp)
+        })
+        .unwrap();
+
+    db.write(|tx| snapshot_checkpoint(tx, &cp, "2099-01-01T00:01:00Z")).unwrap();
+    let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &cp)).unwrap().unwrap();
+    assert!(
+        snap.approval_facts.contains_key(&57),
+        "approval_facts must keep checkpointed approval after post-checkpoint relay cancel"
+    );
+    assert!(
+        snap.self_resolved(57),
+        "self_resolved_approval_ids must keep checkpointed self-approval after post-checkpoint relay cancel"
+    );
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
+    sign_bundle_offline(&dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert_eq!(v.exit_code, 1, "post-checkpoint relay cancel must not launder self-approval: {v:?}");
+    assert_eq!(v.reason.as_deref(), Some("receipt_sod_violation"), "{v:?}");
+}
+
+/// Historical pre-#2880 self-approval (no `resolver_is_requester` in the
+/// resolved event) must also survive a post-checkpoint relay cancel that
+/// advances `approvals.resolved_at` past the checkpoint cutoff (#2884).
+#[test]
+fn post_checkpoint_relay_cancel_cannot_launder_legacy_self_approval() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let payload = json!({ "action": "acme-deploy-legacy" });
+    let canon = ua_core::canonical::to_string(&payload);
+    let digest = sha256_hex(canon.as_bytes());
+
+    let cp = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (58, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-requester', \
+                 'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                [&canon],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.approval.resolved",
+                    json!({
+                        "approval_id": 58,
+                        "tool": "deploy_prod",
+                        "decision": "approve",
+                        "resolved_by": Value::Null,
+                        "transport": "ui",
+                        "payload_sha256": digest
+                    }),
+                )
+                .by("system"),
+            )?;
+            let cp = write_hub_cp_at_head(tx, "cp-acme-launder-legacy", &sk, FIXTURE_KEY_ID)?;
+            tx.execute(
+                "UPDATE approvals SET status = 'revoked', resolved_by = 'acme-requester', \
+                 resolved_at = '2099-01-01T00:00:00Z', updated_at = '2099-01-01T00:00:00Z' \
+                 WHERE id = 58",
+                [],
+            )?;
+            Ok(cp)
+        })
+        .unwrap();
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
+    sign_bundle_offline(&dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert_eq!(v.exit_code, 1, "post-checkpoint relay cancel must not launder legacy self-approval: {v:?}");
+    assert_eq!(v.reason.as_deref(), Some("receipt_sod_violation"), "{v:?}");
+}
+
+/// Cutting the `agent.approval.resolved` event scan by `seq` (not timestamp)
+/// prevents a post-checkpoint resolved event that shares the checkpoint's
+/// `created_at` from overwriting the checkpoint-time `resolver_is_requester`
+/// fact (#2884).
+#[test]
+fn post_checkpoint_same_timestamp_resolved_event_cannot_overwrite_sod_fact() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let payload = json!({ "action": "acme-deploy-seq" });
+    let canon = ua_core::canonical::to_string(&payload);
+    let digest = sha256_hex(canon.as_bytes());
+
+    let cp = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (59, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-requester', \
+                 'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                [&canon],
+            )?;
+            let ev1 = ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.approval.resolved",
+                    json!({
+                        "approval_id": 59,
+                        "tool": "deploy_prod",
+                        "decision": "approve",
+                        "resolved_by": Value::Null,
+                        "resolver_is_requester": true,
+                        "transport": "ui",
+                        "payload_sha256": digest
+                    }),
+                )
+                .by("system"),
+            )?
+            .expect("ev1 appended");
+            let cp = write_hub_cp_at_head(tx, "cp-acme-seq-cut", &sk, FIXTURE_KEY_ID)?;
+            // A post-checkpoint resolved event at `seq > cp.seq` carrying the
+            // exact same `created_at` as `ev1` (which is `cutoff_ts`): cutting
+            // by timestamp would wrongly let this post-checkpoint event clear
+            // `resolver_is_requester`, while cutting by `seq` excludes it.
+            let payload2 = json!({
+                "approval_id": 59,
+                "tool": "deploy_prod",
+                "decision": "revoke",
+                "resolved_by": Value::Null,
+                "resolver_is_requester": false,
+                "transport": "ui",
+                "payload_sha256": digest
+            })
+            .to_string();
+            let ulid2 = "01JZZZZZZZZZZZZZZZZZZZZZ99";
+            let eh2 = ledger::compute_entry_hash_v2(
+                ev1.entry_hash.as_deref(),
+                ulid2,
+                "agent.approval.resolved",
+                &payload2,
+                Some("system"),
+                None,
+                None,
+                &ev1.created_at,
+                None,
+                "default",
+            );
+            tx.execute(
+                "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash, org_id, hash_v) \
+                 VALUES (?1, 'agent.approval.resolved', ?2, 'system', ?3, ?4, ?5, 'default', 2)",
+                rusqlite::params![ulid2, payload2, ev1.created_at, ev1.entry_hash, eh2],
+            )?;
+            Ok(cp)
+        })
+        .unwrap();
+
+    db.write(|tx| snapshot_checkpoint(tx, &cp, "2099-01-01T00:01:00Z")).unwrap();
+    let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &cp)).unwrap().unwrap();
+    assert!(snap.self_resolved(59), "event after cp.seq must not overwrite checkpointed self-resolution");
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
+    sign_bundle_offline(&dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert_eq!(v.exit_code, 1, "post-checkpoint event must not clear checkpointed SoD violation: {v:?}");
+    assert_eq!(v.reason.as_deref(), Some("receipt_sod_violation"), "{v:?}");
+}
+
+/// Control for #2884: a legitimate (non-self) cross-org approval followed by a
+/// post-checkpoint relay cancel stays in `approval_facts`, stays out of
+/// `self_resolved_approval_ids`, and passes verification.
+#[test]
+fn post_checkpoint_relay_cancel_preserves_legitimate_approval_facts() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_d, db) = open_test_db();
+    let payload = json!({ "action": "acme-deploy-ok" });
+    let canon = ua_core::canonical::to_string(&payload);
+    let digest = sha256_hex(canon.as_bytes());
+
+    let cp = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (60, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-approver', \
+                 'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                [&canon],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.approval.resolved",
+                    json!({
+                        "approval_id": 60,
+                        "tool": "deploy_prod",
+                        "decision": "approve",
+                        "resolved_by": Value::Null,
+                        "resolver_is_requester": false,
+                        "transport": "ui",
+                        "payload_sha256": digest
+                    }),
+                )
+                .by("system"),
+            )?;
+            let cp = write_hub_cp_at_head(tx, "cp-acme-ok-cancel", &sk, FIXTURE_KEY_ID)?;
+            tx.execute(
+                "UPDATE approvals SET status = 'revoked', resolved_by = 'acme-requester', \
+                 resolved_at = '2099-01-01T00:00:00Z', updated_at = '2099-01-01T00:00:00Z' \
+                 WHERE id = 60",
+                [],
+            )?;
+            Ok(cp)
+        })
+        .unwrap();
+
+    db.write(|tx| snapshot_checkpoint(tx, &cp, "2099-01-01T00:01:00Z")).unwrap();
+    let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &cp)).unwrap().unwrap();
+    assert!(
+        snap.approval_facts.contains_key(&60),
+        "approval_facts must retain legitimate checkpointed approval after post-checkpoint relay cancel"
+    );
+    assert!(!snap.self_resolved(60), "legitimate approval must not become self-resolved");
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("hub");
+    db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
+    sign_bundle_offline(&dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "legitimate approval must still verify: {v:?}");
+}
+
 /// Slice I7e: an event the ledger stamps with its caller's `actor` exports in
 /// clear and verifies; an event another organization's caller wrote to the
 /// default ledger carries `actor: null` (never that organization's id) and

@@ -584,7 +584,11 @@ records `resolver_is_requester` in the `agent.approval.resolved` payload — a
 fact, not a label, so the cross-organization redaction that nulls `resolved_by`
 leaves it in place — and the snapshot's self-resolved list prefers it, falling
 back to `approvals.resolved_by` only for a decision recorded before the field
-existed. A withdrawal still rewrites the row, and the row is still what the UI
+existed. The snapshot also cuts the resolved-event scan by the checkpoint's
+ledger `seq` and keeps every approval whose `agent.approval.resolved` event is
+at or before that `seq`, even if a post-checkpoint withdrawal later moved
+`approvals.resolved_at` past the cutoff (#2884). A withdrawal still rewrites
+the row, and the row is still what the UI
 shows; what the row can no longer do is change what a later checkpoint records.
 Re-exporting an older checkpoint is unaffected: it serves the list it froze.
 
