@@ -408,3 +408,192 @@ async fn acceptance_does_not_survive_node_lifecycle_changes() {
     );
     assert_eq!(voided, json!(6), "one ledgered void per change");
 }
+
+impl H {
+    /// A view of the same database with `node_require_acceptance` off, used
+    /// to seed pre-existing real work as in `required_acceptance_holds_real_work_until_attested`.
+    fn open(&self) -> Self {
+        let mut cfg = self.hub.cfg().clone();
+        cfg.node_require_acceptance = false;
+        Self { hub: Hub::new(cfg, self.hub.db().clone()), reg: builtin_registry() }
+    }
+
+    async fn queue_real(&self, prompt: &str) -> String {
+        let ask = json!({ "node": NODE, "backend": "codex", "prompt": prompt, "cwd": "/srv/work/repo" });
+        let parked = self.call(&lead(), "node_dispatch", ask.clone()).await.unwrap_err();
+        let UaError::ApprovalRequired { approval_id, .. } = parked else { panic!("{parked:?}") };
+        self.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+        self.ok(&lead(), "node_dispatch", ask).await["item_id"].as_str().unwrap().to_string()
+    }
+
+    /// Finish a started acceptance run whose `complete` item was already
+    /// claimed.
+    async fn finish_diagnostics(&self, run_id: &str, complete: &str, cancel: &str) {
+        let mut evs = vec![json!({ "kind": "acceptance_launch", "data": { "run": run_id } })];
+        for step in 1..=3 {
+            evs.push(
+                json!({ "kind": "acceptance_progress", "data": { "run": run_id, "step": step, "of": 3 } }),
+            );
+        }
+        self.events(complete, json!(evs)).await;
+        self.receipt(
+            complete,
+            json!({ "status": "finished", "attempt": 1, "backend_status": "success", "text": receipt_text(run_id) }),
+        )
+        .await;
+
+        let item = self.claim().await;
+        assert_eq!(item["item_id"], cancel);
+        self.events(
+            cancel,
+            json!([
+                { "kind": "acceptance_launch", "data": { "run": run_id } },
+                { "kind": "acceptance_progress", "data": { "run": run_id, "step": 1, "of": 2 } },
+            ]),
+        )
+        .await;
+        let beat = self.ok(&device(), "node_heartbeat", json!({ "node": NODE, "running": cancel })).await;
+        assert_eq!(beat["cancel"], json!([cancel]));
+        self.events(
+            cancel,
+            json!([{ "kind": "acceptance_stopped", "data": { "run": run_id, "confirmed": true, "at_step": 1 } }]),
+        )
+        .await;
+        self.receipt(cancel, json!({ "status": "killed", "attempt": 1, "reason": "cancelled_by_hub" })).await;
+    }
+}
+
+/// A waiting claim does not take the writer once a poll while the node is
+/// waiting for device acceptance: a lapsed lease is swept only by a claim
+/// attempt, so it stays unswept until the wait's last attempt. Starting an
+/// acceptance run, or attesting one while waiting, is still picked up before
+/// the deadline, and an accepted (or acceptance-optional) node still claims
+/// queued work normally.
+#[tokio::test]
+async fn a_waiting_claim_does_not_poll_the_writer_while_acceptance_is_pending() {
+    let h = std::sync::Arc::new(H::new(true));
+    h.register().await;
+    let open = h.open();
+    let probe = open.queue_real("probe-1").await;
+    let real = open.queue_real("real-work").await;
+    assert_eq!(open.claim().await["item_id"], probe.as_str());
+    let status = |id: &str| h.scalar(&format!("SELECT status FROM node_dispatch WHERE id = '{id}'"));
+
+    // 1. Before any acceptance run: real work is queued, yet the waiter must
+    // not take the writer on intermediate ticks.
+    let h2 = h.clone();
+    let waiter =
+        tokio::spawn(
+            async move { h2.ok(&device(), "node_claim", json!({ "node": NODE, "wait_s": 4 })).await },
+        );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    h.sql(&format!(
+        "UPDATE node_dispatch SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = '{probe}'"
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(2700)).await;
+    assert_eq!(status(&probe), "claimed", "no claim attempt ran during the wait before acceptance");
+    let got = waiter.await.unwrap();
+    assert_eq!(got["item"], Value::Null);
+    assert_eq!(status(&probe), "failed", "the last attempt ran and swept the lapsed lease");
+    assert_eq!(status(&real), "queued");
+
+    // 2. Acceptance-start control: starting an acceptance run during a wait
+    // wakes the waiter before its deadline to claim the acceptance job (not
+    // the blocked real item).
+    let h2 = h.clone();
+    let started = std::time::Instant::now();
+    let waiter =
+        tokio::spawn(
+            async move { h2.ok(&device(), "node_claim", json!({ "node": NODE, "wait_s": 10 })).await },
+        );
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let run = h.manage(&device(), "node_acceptance_start", json!({ "node": NODE })).await.unwrap();
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+    let complete = run["complete_item_id"].as_str().unwrap().to_string();
+    let cancel = run["cancel_item_id"].as_str().unwrap().to_string();
+    let got = waiter.await.unwrap();
+    assert_eq!(got["item"]["item_id"], complete.as_str());
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+
+    // Finish diagnostics: the run is now pending operator attestation.
+    h.finish_diagnostics(&run_id, &complete, &cancel).await;
+
+    // 3. Acceptance pending operator attestation: still no writer polls on
+    // intermediate ticks despite queued real work.
+    let probe2 = open.queue_real("probe-2").await;
+    // Backdate probe2 ahead of `real` so `open.claim()` takes probe2 and
+    // leaves `real` queued.
+    h.sql(&format!(
+        "UPDATE node_dispatch SET created_at = '2000-01-01T00:00:00+00:00' WHERE id = '{probe2}'"
+    ));
+    assert_eq!(open.claim().await["item_id"], probe2.as_str());
+    let h2 = h.clone();
+    let waiter =
+        tokio::spawn(
+            async move { h2.ok(&device(), "node_claim", json!({ "node": NODE, "wait_s": 4 })).await },
+        );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    h.sql(&format!(
+        "UPDATE node_dispatch SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = '{probe2}'"
+    ));
+    tokio::time::sleep(std::time::Duration::from_millis(2700)).await;
+    assert_eq!(
+        status(&probe2),
+        "claimed",
+        "no claim attempt ran during the wait while acceptance is pending"
+    );
+    let got = waiter.await.unwrap();
+    assert_eq!(got["item"], Value::Null);
+    assert_eq!(status(&probe2), "failed", "the last attempt ran and swept the lapsed lease");
+    assert_eq!(status(&real), "queued");
+
+    // 4. Attestation control: attesting during a wait wakes the waiter before
+    // its deadline to claim the queued real work.
+    let h2 = h.clone();
+    let started = std::time::Instant::now();
+    let waiter =
+        tokio::spawn(
+            async move { h2.ok(&device(), "node_claim", json!({ "node": NODE, "wait_s": 10 })).await },
+        );
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    h.manage(
+        &human(),
+        "node_acceptance_attest",
+        json!({ "node": NODE, "run_id": run_id, "evidence_ref": "operator verified the output file" }),
+    )
+    .await
+    .unwrap();
+    let got = waiter.await.unwrap();
+    assert_eq!(got["item"]["item_id"], real.as_str());
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+
+    // 5. Accepted node control: newly queued work during a wait is still
+    // claimed before the deadline.
+    let h2 = h.clone();
+    let started = std::time::Instant::now();
+    let waiter =
+        tokio::spawn(
+            async move { h2.ok(&device(), "node_claim", json!({ "node": NODE, "wait_s": 10 })).await },
+        );
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let next = h.queue_real("after-accept").await;
+    let got = waiter.await.unwrap();
+    assert_eq!(got["item"]["item_id"], next.as_str());
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+
+    // 6. Acceptance-not-required control: an unaccepted node with
+    // node_require_acceptance off still wakes up and claims queued work.
+    let opt = std::sync::Arc::new(H::new(false));
+    opt.register().await;
+    let opt2 = opt.clone();
+    let started = std::time::Instant::now();
+    let waiter =
+        tokio::spawn(
+            async move { opt2.ok(&device(), "node_claim", json!({ "node": NODE, "wait_s": 10 })).await },
+        );
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let item = opt.queue_real("optional-acceptance").await;
+    let got = waiter.await.unwrap();
+    assert_eq!(got["item"]["item_id"], item.as_str());
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+}
