@@ -218,6 +218,14 @@ async fn a_credential_is_minted_once_and_runs_under_its_grant() {
         .as_session(&v, "node_session_credential", json!({ "node": NODE, "item_id": item, "attempt": 1 }))
         .await;
     assert_eq!(reason(&e.unwrap_err()), "profile_denied");
+    // A node credential never reports a dispatch outcome (only a run
+    // credential holds `dispatch_report_self`, for its own run).
+    assert!(!tools.contains(&"dispatch_report_self"), "{tools:?}");
+    let e = h
+        .as_session(&v, "dispatch_report_self", json!({ "state": "blocked", "run_id": "run-1-aa" }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "profile_denied");
     h.as_session(
         &v,
         "task_comment",
