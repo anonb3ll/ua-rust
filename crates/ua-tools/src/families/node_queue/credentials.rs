@@ -213,6 +213,24 @@ pub(crate) fn ceiling(hub: &Hub, org: &str, label: &str) -> BTreeSet<String> {
         .collect()
 }
 
+/// The ceiling of a dispatch-run credential: [`ceiling`], plus the run's own
+/// report ([`crate::grant::DISPATCH_RUN_TOOLS`]) when the agent's effective
+/// profile ([`crate::sessions::effective_profile`]: a policy overlay that
+/// names the agent, whatever its rank, else its configured profile) allows
+/// it. None of them when the policy file cannot be loaded. Read at the mint
+/// and at every verify, so the grant, and the tool list built from it,
+/// follow a policy change at the next request. Never used for a node
+/// credential.
+pub(crate) fn run_ceiling(hub: &Hub, org: &str, label: &str) -> BTreeSet<String> {
+    let mut tools = ceiling(hub, org, label);
+    if let Some(own) = crate::sessions::effective_profile(hub, org, label) {
+        tools.extend(
+            crate::grant::DISPATCH_RUN_TOOLS.iter().filter(|t| own.allows_tool(t)).map(|t| t.to_string()),
+        );
+    }
+    tools
+}
+
 // --- revocation -----------------------------------------------------------------
 
 /// Revoke every active credential matching `clause` (one of this module's
@@ -947,7 +965,10 @@ pub fn verify(hub: &Hub, token: &str) -> Result<Verified, Refused> {
                     Ok(())
                 });
             }
-            let ceiling = ceiling(hub, &row.org, &row.agent_label);
+            let ceiling = match row.binding {
+                GrantBinding::NodeItem { .. } => ceiling(hub, &row.org, &row.agent_label),
+                GrantBinding::DispatchRun { .. } => run_ceiling(hub, &row.org, &row.agent_label),
+            };
             let tools = row.tools.into_iter().filter(|t| ceiling.contains(t)).collect();
             Ok(Verified {
                 subject: row.agent_label,

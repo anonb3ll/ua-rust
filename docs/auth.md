@@ -512,7 +512,14 @@ unexpired lease and a running supervisor process. A failed run check
 `supervisor_gone`) is written as a revocation, and a run that names another
 task or agent than the credential is refused (`run_binding`). It is revoked
 with every outcome the run records, when a cancel is requested, and when a
-newer launch of the run mints one (`superseded`). `/api/whoami` reports
+newer launch of the run mints one (`superseded`). Beyond the shared
+`acp-session` grant, a dispatch credential may also hold
+`dispatch_report_self`, while the agent's effective profile (a policy
+`profile_defaults` entry for it, whatever its rank, else its configured
+profile) allows it, checked at every request. The grant
+confines it to the bound run and fence (`session_run_scope`). The
+`acp-session` profile does not list the tool, and a node credential never
+holds it. `/api/whoami` reports
 `session_credential.kind` and, for this kind, `run_id` and `fence` in place
 of `item_id`.
 
