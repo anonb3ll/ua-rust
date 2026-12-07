@@ -254,8 +254,8 @@ impl Reserved {
 /// organization for a label hub configuration names ([`Reserved`]), else
 /// the organization of an agent row with that label (an exact match wins
 /// over a case variant), else of a lifecycle row for it (a label paused or
-/// retired before it ever registered), else of an active managed token for
-/// it (a token issued before its agent first connected), else none.
+/// retired before it ever registered), else of an active, unexpired managed
+/// token for it (a token issued before its agent first connected), else none.
 pub(crate) fn label_org(c: &Connection, reserved: &Reserved, label: &str) -> UaResult<Option<String>> {
     if reserved.contains(label) {
         return Ok(Some(ua_core::DEFAULT_ORG.to_string()));
@@ -281,8 +281,6 @@ pub(crate) fn label_holder(c: &Connection, label: &str) -> UaResult<Option<(Stri
         "SELECT org_id, agent_id FROM agents WHERE label = ?1 COLLATE NOCASE ORDER BY (label = ?1) DESC LIMIT 1",
         // `agent_lifecycle.agent` is `COLLATE NOCASE`: this matches any case.
         "SELECT org_id, NULL FROM agent_lifecycle WHERE agent = ?1",
-        "SELECT org_id, NULL FROM agent_tokens WHERE agent_label = ?1 COLLATE NOCASE AND status = 'active' \
-         ORDER BY (agent_label = ?1) DESC, id LIMIT 1",
     ] {
         let held: Option<(String, Option<String>)> =
             c.query_row(sql, [label], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
@@ -290,7 +288,15 @@ pub(crate) fn label_holder(c: &Connection, label: &str) -> UaResult<Option<(Stri
             return Ok(held);
         }
     }
-    Ok(None)
+    let now = ua_core::time::now();
+    c.query_row(
+        "SELECT org_id, NULL FROM agent_tokens WHERE agent_label = ?1 COLLATE NOCASE AND status = 'active' \
+         AND (expires_at IS NULL OR expires_at > ?2) ORDER BY (agent_label = ?1) DESC, id LIMIT 1",
+        params![label, now],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(Into::into)
 }
 
 /// The id of the agent `label` names in organization `org`: the agent row
@@ -374,8 +380,8 @@ pub(crate) fn require_label_free(
 
 /// Refuse `label` as a **new** agent label unless it meets the §3 charset
 /// (`invalid_label`, `ua_core::names::clean_name`). Only a label held
-/// nowhere is new: a label an agent row, a lifecycle row or an active
-/// managed token holds in any organization, or that hub configuration
+/// nowhere is new: a label an agent row, a lifecycle row or an active,
+/// unexpired managed token holds in any organization, or that hub configuration
 /// names, is stored already and keeps its shape (`docs/identity-migration.md`,
 /// open question 1). Every path that creates an agent label reaches this
 /// through [`require_label_free`] or [`require_new_label_clean`]; the

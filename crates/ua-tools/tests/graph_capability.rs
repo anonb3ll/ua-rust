@@ -577,3 +577,55 @@ async fn the_catalog_reports_this_builds_features() {
         assert_eq!(c["mcp_client_matrix"]["clients"], json!([]));
     }
 }
+
+#[tokio::test]
+async fn expired_active_token_does_not_make_label_known_for_capability() {
+    let (hub, reg) = setup();
+    let t = ok(
+        &reg,
+        &hub,
+        &dev(),
+        "task_add",
+        json!({ "title": "Check expiry", "notes": "[requires: fs_read]" }),
+    )
+    .await;
+    let id = t["id"].as_i64().unwrap();
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, expires_at, status) \
+                 VALUES ('default', 'expired-tok-bot', 'exp-hash', '2020-01-01T00:00:00+00:00', \
+                 '2000-01-01T00:00:00+00:00', 'active')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, expires_at, status) \
+                 VALUES ('default', 'live-tok-bot', 'live-hash', '2020-01-01T00:00:00+00:00', \
+                 '2099-01-01T00:00:00+00:00', 'active')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let e = reg
+        .call(
+            &hub,
+            &dev(),
+            "check_agent_capability",
+            json!({ "task_id": id, "agent_label": "expired-tok-bot" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, UaError::InvalidArgument(_)), "{e:?}");
+
+    let live = ok(
+        &reg,
+        &hub,
+        &dev(),
+        "check_agent_capability",
+        json!({ "task_id": id, "agent_label": "live-tok-bot" }),
+    )
+    .await;
+    assert_eq!(live["agent"], "live-tok-bot");
+}

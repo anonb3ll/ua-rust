@@ -136,11 +136,11 @@ already stored in that shape is never rewritten: it keeps resolving wherever a
 name looks up an existing principal (`ua_core::names::legacy_name_ok`), and it
 can be renamed once renames exist. A new label in that shape is refused
 `invalid_label` on every creation path. A label is held only while an agent row, a
-lifecycle row or a managed token with status `active` holds it, or hub
-configuration names it: a label held only by managed tokens whose status is
-`revoked` or `expired` counts as free, so registering it again is a new name and
-takes the rule above. A token past its `expires_at` but still `active`
-still holds its label.
+lifecycle row or an active, unexpired managed token (`status = 'active'` and
+`expires_at IS NULL OR expires_at > now`) holds it, or hub configuration names
+it: a label held only by revoked, rotated, or expired managed tokens — including
+a row still marked `active` whose `expires_at` has passed (`expires_at <= now`) —
+counts as free, so registering it again is a new name and takes the rule above.
 
 **What is org-local.** Every tenant-scoped name is unique within
 `(org_id, resource type)`. That covers an agent label, a node name, a workspace
