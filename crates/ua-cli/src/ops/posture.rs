@@ -21,26 +21,33 @@ use super::expand_tilde;
 // workspace_location
 // ---------------------------------------------------------------------------
 
-/// Drop `.` and apply `..` without touching the filesystem.
-fn lexical(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// `p` made absolute, symlinks resolved for the part that exists, lexical
-/// for the rest.
+/// `p` made absolute, resolving symlinks before collapsing `..` so a path
+/// like `/tmp/link/..` or `/tmp/link/../newdir` (where `/tmp/link` points
+/// into `UA_HOME`) follows the symlink instead of lexically cancelling it.
 fn resolve(p: &Path) -> PathBuf {
     let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-    ua_core::safety::canonicalize_lenient(&abs).unwrap_or_else(|_| lexical(&abs))
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+    let mut cur = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+            }
+            other => {
+                cur.push(other.as_os_str());
+                if let Ok(canon) = std::fs::canonicalize(&cur) {
+                    cur = canon;
+                }
+            }
+        }
+    }
+    cur
 }
 
 /// The verdict over resolved paths. `roots` are the workspace roots with
@@ -551,12 +558,23 @@ mod tests {
         // Explicitly configured there: inside UA_HOME, through `..` too.
         cfg.workspace = Some(dir.path().join("other/../hub/workspace"));
         assert_eq!(check_workspace_location(&cfg).status, Status::Fail);
-        // A symlink outside that points inside is caught once resolved.
+        // A symlink outside that points inside is caught once resolved,
+        // including when `..` follows the symlink (both existing and
+        // not-yet-existing targets).
         #[cfg(unix)]
         {
-            let link = dir.path().join("link");
+            let outside = dir.path().join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let link = outside.join("link");
             std::os::unix::fs::symlink(home.join("workspace"), &link).unwrap();
-            cfg.workspace = Some(link);
+            cfg.workspace = Some(link.clone());
+            assert_eq!(check_workspace_location(&cfg).status, Status::Fail);
+            // `outside/link/..` resolves through `link` to `UA_HOME` itself,
+            // not lexically to `outside`.
+            cfg.workspace = Some(link.join(".."));
+            assert_eq!(check_workspace_location(&cfg).status, Status::Fail);
+            // Same when a non-existent leaf follows `..`.
+            cfg.workspace = Some(link.join("../new-workspace"));
             assert_eq!(check_workspace_location(&cfg).status, Status::Fail);
         }
     }
