@@ -3828,6 +3828,196 @@ fn deleted_and_expired_notes_are_not_returned_by_graph_reads() {
     assert!(read(&expired.id).is_none(), "an expired note must not be readable");
 }
 
+#[test]
+fn equivalent_stored_delete_tag_encodings_match_memory_eligibility_across_all_graph_reads() {
+    let db = open_graph_db();
+    let scope = note_scope();
+    let seed = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, "note-enc-seed");
+
+    // (external_id, raw_tags_json, expected_eligible)
+    let cases: &[(&str, &str, bool)] = &[
+        ("note-enc-canon", r#"["meta:deleted"]"#, false),
+        ("note-enc-unicode-colon", r#"["meta\u003adeleted"]"#, false),
+        ("note-enc-unicode-m", r#"["\u006deta:deleted"]"#, false),
+        (
+            "note-enc-unicode-all",
+            r#"["\u006d\u0065\u0074\u0061\u003a\u0064\u0065\u006c\u0065\u0074\u0065\u0064"]"#,
+            false,
+        ),
+        ("note-enc-spaced", r#"[ "meta:deleted" ]"#, false),
+        ("note-enc-json5-single", "['meta:deleted']", false),
+        ("note-enc-live-backslash", r#"["path\\item"]"#, true),
+        ("note-enc-live-quote", r#"["foo\"meta:deleted"]"#, true),
+        ("note-enc-live-longer", r#"["meta:deleted-by-human"]"#, true),
+        ("note-enc-live-plain", r#"["ops","arch"]"#, true),
+    ];
+
+    let mut nodes = Vec::with_capacity(cases.len());
+    for &(ext_id, raw_tags, expected_eligible) in cases {
+        let node = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, ext_id);
+        db.write(|tx| {
+            assert_edge(
+                tx,
+                AssertEdgeRequest {
+                    org_id: DEFAULT_ORG.into(),
+                    src_id: seed.id.clone(),
+                    dst_id: node.id.clone(),
+                    kind: EdgeKind::Extends,
+                    assertion_scope: String::new(),
+                    state: EdgeState::Active,
+                    weight: 1.0,
+                    provenance: prov_agent("builder-1"),
+                    valid_from: None,
+                    valid_to: None,
+                    meta_json: None,
+                    scope: scope.clone(),
+                    generic: true,
+                    max_edges_per_org: 0,
+                    max_live_edges_per_node: 0,
+                    cycle_bounds: CycleCheckPolicy::default(),
+                },
+            )?;
+            tx.execute("UPDATE memory SET tags = ?1 WHERE id = ?2", [raw_tags, ext_id])?;
+            Ok(())
+        })
+        .expect("seed encoding case and edge");
+        nodes.push((ext_id, raw_tags, expected_eligible, node));
+    }
+
+    // Memory-domain SQL eligibility predicate (`ua_memory::note::Eligibility::filter`):
+    // `NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = 'meta:deleted')`.
+    let memory_eligible_ids: std::collections::HashSet<String> = db
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT m.id FROM memory m \
+                 WHERE m.org_id = ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = 'meta:deleted')",
+            )?;
+            let ids = stmt
+                .query_map([DEFAULT_ORG], |r| r.get::<_, String>(0))?
+                .collect::<Result<std::collections::HashSet<_>, _>>()?;
+            Ok(ids)
+        })
+        .expect("query memory eligibility");
+
+    let (nbr_ids, kh_ids, ppr_ids) = db
+        .read_mut(|c| {
+            let mut repo = SqliteGraph::new(c);
+            let nbrs = neighbors(
+                &mut repo,
+                NeighborsRequest {
+                    org_id: DEFAULT_ORG.into(),
+                    node_id: Some(seed.id.clone()),
+                    kind: None,
+                    external_id: None,
+                    direction: EdgeDirection::Out,
+                    edge_kinds: vec![],
+                    node_kinds: vec![NodeKind::MemoryNote],
+                    as_of: None,
+                    include_proposed: false,
+                    limit: Some(50),
+                    cursor: None,
+                    deadline_ms: None,
+                    scope: scope.clone(),
+                },
+            )?;
+            let kh = k_hop(
+                &mut repo,
+                KHopRequest {
+                    org_id: DEFAULT_ORG.into(),
+                    seed_ids: vec![seed.id.clone()],
+                    max_hops: Some(2),
+                    direction: EdgeDirection::Out,
+                    edge_kinds: vec![],
+                    node_kinds: vec![NodeKind::MemoryNote],
+                    as_of: None,
+                    include_proposed: false,
+                    max_nodes: Some(50),
+                    max_edges: Some(50),
+                    max_degree_per_node: Some(50),
+                    max_visited_edges: Some(100),
+                    skip_hubs_over: None,
+                    deadline_ms: None,
+                    scope: scope.clone(),
+                },
+            )?;
+            let ppr = seed_expand(
+                &mut repo,
+                SeedExpandRequest {
+                    org_id: DEFAULT_ORG.into(),
+                    seeds: vec![SeedInput { node_id: seed.id.clone(), weight: 1.0 }],
+                    edge_kinds: vec![],
+                    node_kinds: vec![NodeKind::MemoryNote],
+                    as_of: None,
+                    include_proposed: false,
+                    walk_direction: WalkDirection::Out,
+                    damping: None,
+                    max_iters: None,
+                    eps: None,
+                    max_results: Some(50),
+                    skip_hubs_over: None,
+                    deadline_ms: None,
+                    scope: scope.clone(),
+                },
+            )?;
+            Ok((
+                nbrs.neighbors.into_iter().map(|e| e.node.id).collect::<std::collections::HashSet<_>>(),
+                kh.nodes.into_iter().map(|n| n.id).collect::<std::collections::HashSet<_>>(),
+                ppr.results.into_iter().map(|r| r.node_id).collect::<std::collections::HashSet<_>>(),
+            ))
+        })
+        .expect("graph traversal and PPR reads");
+
+    for (ext_id, raw_tags, expected_eligible, node) in &nodes {
+        let mem_ok = memory_eligible_ids.contains(*ext_id);
+        assert_eq!(mem_ok, *expected_eligible, "memory eligibility mismatch for {ext_id} (tags={raw_tags})");
+
+        let get_by_id_ok = db
+            .read_mut(|c| {
+                Ok(node_get(&mut SqliteGraph::new(c), DEFAULT_ORG, Some(&node.id), None, None, &scope)
+                    .is_ok())
+            })
+            .expect("node_get by id");
+        let get_by_ext_ok = db
+            .read_mut(|c| {
+                Ok(node_get(
+                    &mut SqliteGraph::new(c),
+                    DEFAULT_ORG,
+                    None,
+                    Some(NodeKind::MemoryNote),
+                    Some(*ext_id),
+                    &scope,
+                )
+                .is_ok())
+            })
+            .expect("node_get by external_id");
+
+        assert_eq!(
+            get_by_id_ok, mem_ok,
+            "graph node_get(id) disagreed with memory for {ext_id} (tags={raw_tags})"
+        );
+        assert_eq!(
+            get_by_ext_ok, mem_ok,
+            "graph node_get(external_id) disagreed with memory for {ext_id} (tags={raw_tags})"
+        );
+        assert_eq!(
+            nbr_ids.contains(&node.id),
+            mem_ok,
+            "graph neighbors disagreed with memory for {ext_id} (tags={raw_tags})"
+        );
+        assert_eq!(
+            kh_ids.contains(&node.id),
+            mem_ok,
+            "graph k_hop disagreed with memory for {ext_id} (tags={raw_tags})"
+        );
+        assert_eq!(
+            ppr_ids.contains(&node.id),
+            mem_ok,
+            "graph seed_expand (PPR) disagreed with memory for {ext_id} (tags={raw_tags})"
+        );
+    }
+}
+
 /// `tags` that is not JSON cannot prove the delete tag absent, so a row whose
 /// text carries the token stays hidden - the check fails closed, exactly as
 /// `instr` did before hub #2881 made the decision on decoded elements. A row
