@@ -10000,101 +10000,316 @@ fn a_self_resolved_decision_in_another_organization_is_still_refused() {
 }
 
 /// A post-checkpoint relay cancel rewrites `approvals.resolved_at` to a time
-/// after the checkpoint and writes no `agent.approval.resolved` event (#2884).
+/// after the checkpoint and overwrites `approvals.resolved_by` without writing
+/// an `agent.approval.resolved` event (#2884).
 ///
 /// That rewrite must not cause `snapshot.rs` (`self_resolved_approvals` and
 /// `approval_facts`) to drop a checkpointed self-approval from a cross-org hub
-/// bundle and launder a real `receipt_sod_violation`.
+/// bundle and launder a real `receipt_sod_violation`, and a signed bundle
+/// reconstructed after the withdrawal must agree with one frozen before it.
 #[test]
 fn post_checkpoint_relay_cancel_cannot_launder_self_approval() {
     let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
     let trust =
         BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
-    let (_d, db) = open_test_db();
     let payload = json!({ "action": "acme-deploy" });
     let canon = ua_core::canonical::to_string(&payload);
     let digest = sha256_hex(canon.as_bytes());
 
-    let cp = db
-        .write(|tx| {
-            tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, created_at) \
-                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
-                [],
-            )?;
-            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
-            tx.execute(
-                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
-                 resolved_transport, created_at, updated_at, resolved_at) \
-                 VALUES (57, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-requester', \
-                 'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
-                [&canon],
-            )?;
-            ledger::append(
-                tx,
-                EventInput::new(
-                    "default",
-                    "agent.approval.resolved",
-                    json!({
-                        "approval_id": 57,
-                        "tool": "deploy_prod",
-                        "decision": "approve",
-                        "resolved_by": Value::Null,
-                        "resolver_is_requester": true,
-                        "transport": "ui",
-                        "payload_sha256": digest
-                    }),
-                )
-                .by("system"),
-            )?;
-            let cp = write_hub_cp_at_head(tx, "cp-acme-launder", &sk, FIXTURE_KEY_ID)?;
-            // Post-checkpoint relay cancel: rewrites `resolved_at` past the
-            // checkpoint cutoff (and rewrites `resolved_by`) without emitting
-            // `agent.approval.resolved`.
-            tx.execute(
-                "UPDATE approvals SET status = 'revoked', resolved_by = 'acme-operator', \
-                 resolved_at = '2099-01-01T00:00:00Z', updated_at = '2099-01-01T00:00:00Z' \
-                 WHERE id = 57",
-                [],
-            )?;
-            Ok(cp)
-        })
-        .unwrap();
+    let seed_and_cancel = |freeze_before_cancel: bool| {
+        let (_d, db) = open_test_db();
+        let cp = db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, created_at) \
+                     VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                    [],
+                )?;
+                key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+                tx.execute(
+                    "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                     resolved_transport, created_at, updated_at, resolved_at) \
+                     VALUES (57, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-requester', \
+                     'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                    [&canon],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        "default",
+                        "agent.approval.resolved",
+                        json!({
+                            "approval_id": 57,
+                            "tool": "deploy_prod",
+                            "decision": "approve",
+                            "resolved_by": Value::Null,
+                            "resolver_is_requester": true,
+                            "transport": "ui",
+                            "payload_sha256": digest
+                        }),
+                    )
+                    .by("system"),
+                )?;
+                let cp = write_hub_cp_at_head(tx, "cp-acme-launder", &sk, FIXTURE_KEY_ID)?;
+                if freeze_before_cancel {
+                    snapshot_checkpoint(tx, &cp, "2026-11-20T00:06:00Z")?;
+                }
+                // Post-checkpoint relay cancel by a different actor: rewrites
+                // `status`, `resolved_by`, and `resolved_at` past cutoff and
+                // emits `relay.cancelled` (no `agent.approval.resolved`).
+                tx.execute(
+                    "UPDATE approvals SET status = 'revoked', resolved_by = 'acme-operator', \
+                     resolved_at = '2099-01-01T00:00:00Z', updated_at = '2099-01-01T00:00:00Z' \
+                     WHERE id = 57",
+                    [],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        "acme",
+                        "relay.cancelled",
+                        json!({
+                            "draft_id": 1,
+                            "approval_id": 57,
+                            "approval_status": "revoked",
+                            "target": "example/repo#1",
+                            "previous_status": "pending_approval",
+                            "transport": "ui"
+                        }),
+                    )
+                    .by("acme-operator"),
+                )?;
+                Ok(cp)
+            })
+            .unwrap();
 
-    db.write(|tx| snapshot_checkpoint(tx, &cp, "2099-01-01T00:01:00Z")).unwrap();
-    let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &cp)).unwrap().unwrap();
-    assert!(
-        snap.approval_facts.contains_key(&57),
-        "approval_facts must keep checkpointed approval after post-checkpoint relay cancel"
-    );
-    assert!(
-        snap.self_resolved(57),
-        "self_resolved_approval_ids must keep checkpointed self-approval after post-checkpoint relay cancel"
-    );
+        if !freeze_before_cancel {
+            db.write(|tx| snapshot_checkpoint(tx, &cp, "2099-01-01T00:01:00Z")).unwrap();
+        }
+        let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &cp)).unwrap().unwrap();
+        assert!(
+            snap.approval_facts.contains_key(&57),
+            "approval_facts must keep checkpointed approval after post-checkpoint relay cancel"
+        );
+        assert!(
+            snap.self_resolved(57),
+            "self_resolved_approval_ids must keep checkpointed self-approval after post-checkpoint relay cancel"
+        );
 
-    let out = tempdir().unwrap();
-    let dir = out.path().join("hub");
-    db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
-    sign_bundle_offline(&dir, &sk);
-    let v = verify_bundle_dir(&dir, &trust).unwrap();
-    assert_eq!(v.exit_code, 1, "post-checkpoint relay cancel must not launder self-approval: {v:?}");
-    assert_eq!(v.reason.as_deref(), Some("receipt_sod_violation"), "{v:?}");
+        let out = tempdir().unwrap();
+        let dir = out.path().join("hub");
+        db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
+        sign_bundle_offline(&dir, &sk);
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        let receipt: ApprovalReceipt = read_json(&dir.join("approvals/57.json"));
+        (v, receipt)
+    };
+
+    let (v_frozen, r_frozen) = seed_and_cancel(true);
+    let (v_reconstructed, r_reconstructed) = seed_and_cancel(false);
+
+    for (label, v, r) in
+        [("frozen", &v_frozen, &r_frozen), ("reconstructed", &v_reconstructed, &r_reconstructed)]
+    {
+        assert!(r.resolver_is_requester, "{label}: receipt must preserve resolver_is_requester=true");
+        assert_eq!(
+            v.exit_code, 1,
+            "{label}: post-checkpoint relay cancel must not launder self-approval: {v:?}"
+        );
+        assert_eq!(v.reason.as_deref(), Some("receipt_sod_violation"), "{label}: {v:?}");
+    }
+    assert_eq!(
+        r_frozen.resolver_is_requester, r_reconstructed.resolver_is_requester,
+        "frozen and reconstructed bundles must agree on resolver_is_requester"
+    );
+    assert_eq!(
+        r_frozen.request_digest, r_reconstructed.request_digest,
+        "frozen and reconstructed bundles must agree on request_digest"
+    );
 }
 
-/// Historical pre-#2880 self-approval (no `resolver_is_requester` in the
-/// resolved event) must also survive a post-checkpoint relay cancel that
-/// advances `approvals.resolved_at` past the checkpoint cutoff (#2884).
+/// Historical pre-#2880 redacted approval (no `resolver_is_requester` and
+/// `resolved_by: null` in the ledger) followed by a post-checkpoint withdrawal
+/// by a different actor (#2884):
+/// - Without a pre-withdrawal frozen snapshot, the historic resolver cannot be
+///   proven from mutable `approvals.resolved_by`, so snapshot capture and
+///   export fail closed (`UaError::Conflict`) for both self-approved and
+///   legitimate approvals instead of laundering a violation or fabricating a
+///   verdict.
+/// - With a pre-withdrawal frozen snapshot, re-export after withdrawal stays
+///   verifiable and preserves the exact checkpoint-time verdict.
 #[test]
-fn post_checkpoint_relay_cancel_cannot_launder_legacy_self_approval() {
+fn legacy_redacted_approval_fails_closed_after_withdrawal_and_keeps_frozen_truth() {
     let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
     let trust =
         BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
-    let (_d, db) = open_test_db();
     let payload = json!({ "action": "acme-deploy-legacy" });
     let canon = ua_core::canonical::to_string(&payload);
     let digest = sha256_hex(canon.as_bytes());
 
-    let cp = db
+    for (orig_resolver, expect_sod_violation, aid, cp_name) in [
+        ("acme-requester", true, 58_i64, "cp-acme-legacy-self"),
+        ("acme-approver", false, 61_i64, "cp-acme-legacy-ok"),
+    ] {
+        // 1. Reconstructed after withdrawal by a DIFFERENT actor (no prior
+        //    frozen snapshot): must fail closed (`Conflict`), never trust
+        //    mutable `approvals.resolved_by`.
+        let (_d, db) = open_test_db();
+        let cp = db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, created_at) \
+                     VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                    [],
+                )?;
+                key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+                tx.execute(
+                    "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                     resolved_transport, created_at, updated_at, resolved_at) \
+                     VALUES (?1, 'acme', 'deploy_prod', ?2, 'acme-requester', 'approved', NULL, ?3, \
+                     'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                    rusqlite::params![aid, &canon, orig_resolver],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        "default",
+                        "agent.approval.resolved",
+                        json!({
+                            "approval_id": aid,
+                            "tool": "deploy_prod",
+                            "decision": "approve",
+                            "resolved_by": Value::Null,
+                            "transport": "ui",
+                            "payload_sha256": digest
+                        }),
+                    )
+                    .by("system"),
+                )?;
+                let cp = write_hub_cp_at_head(tx, cp_name, &sk, FIXTURE_KEY_ID)?;
+                // Different withdrawal actor rewrites the row and emits
+                // `relay.cancelled`.
+                tx.execute(
+                    "UPDATE approvals SET status = 'revoked', resolved_by = 'acme-operator', \
+                     resolved_at = '2099-01-01T00:00:00Z', updated_at = '2099-01-01T00:00:00Z' \
+                     WHERE id = ?1",
+                    [aid],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        "acme",
+                        "relay.cancelled",
+                        json!({
+                            "draft_id": 2,
+                            "approval_id": aid,
+                            "approval_status": "revoked",
+                            "target": "example/repo#2",
+                            "previous_status": "pending_approval",
+                            "transport": "ui"
+                        }),
+                    )
+                    .by("acme-operator"),
+                )?;
+                Ok(cp)
+            })
+            .unwrap();
+
+        let out = tempdir().unwrap();
+        let export_err = db
+            .read(|c| export_bundle(c, &out.path().join("reconstructed"), &export_opts(&cp)))
+            .expect_err("reconstructing a withdrawn legacy redacted approval must fail closed");
+        assert!(
+            matches!(export_err, ua_core::UaError::Conflict { .. }),
+            "expected Conflict when historic legacy resolver is unverifiable, got: {export_err:?}"
+        );
+        let snap_err = db
+            .write(|tx| snapshot_checkpoint(tx, &cp, "2099-01-01T00:01:00Z"))
+            .expect_err("snapshotting a withdrawn legacy redacted approval must fail closed");
+        assert!(
+            matches!(snap_err, ua_core::UaError::Conflict { .. }),
+            "expected Conflict from snapshot_checkpoint, got: {snap_err:?}"
+        );
+
+        // 2. Frozen BEFORE the withdrawal: re-exporting after the different
+        //    actor's withdrawal serves the frozen snapshot and preserves the
+        //    exact pre-withdrawal verdict.
+        let (_d2, db_frozen) = open_test_db();
+        let cp_frozen = db_frozen
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, created_at) \
+                     VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                    [],
+                )?;
+                key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+                tx.execute(
+                    "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                     resolved_transport, created_at, updated_at, resolved_at) \
+                     VALUES (?1, 'acme', 'deploy_prod', ?2, 'acme-requester', 'approved', NULL, ?3, \
+                     'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                    rusqlite::params![aid, &canon, orig_resolver],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        "default",
+                        "agent.approval.resolved",
+                        json!({
+                            "approval_id": aid,
+                            "tool": "deploy_prod",
+                            "decision": "approve",
+                            "resolved_by": Value::Null,
+                            "transport": "ui",
+                            "payload_sha256": digest
+                        }),
+                    )
+                    .by("system"),
+                )?;
+                let cp = write_hub_cp_at_head(tx, cp_name, &sk, FIXTURE_KEY_ID)?;
+                snapshot_checkpoint(tx, &cp, "2026-11-20T00:06:00Z")?;
+                tx.execute(
+                    "UPDATE approvals SET status = 'revoked', resolved_by = 'acme-operator', \
+                     resolved_at = '2099-01-01T00:00:00Z', updated_at = '2099-01-01T00:00:00Z' \
+                     WHERE id = ?1",
+                    [aid],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        "acme",
+                        "relay.cancelled",
+                        json!({
+                            "draft_id": 2,
+                            "approval_id": aid,
+                            "approval_status": "revoked",
+                            "target": "example/repo#2",
+                            "previous_status": "pending_approval",
+                            "transport": "ui"
+                        }),
+                    )
+                    .by("acme-operator"),
+                )?;
+                Ok(cp)
+            })
+            .unwrap();
+
+        let dir = out.path().join(format!("frozen-{aid}"));
+        db_frozen.read(|c| export_bundle(c, &dir, &export_opts(&cp_frozen))).unwrap();
+        sign_bundle_offline(&dir, &sk);
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        if expect_sod_violation {
+            assert_eq!(v.exit_code, 1, "frozen legacy self-approval must stay refused: {v:?}");
+            assert_eq!(v.reason.as_deref(), Some("receipt_sod_violation"), "{v:?}");
+        } else {
+            assert!(v.ok, "frozen legacy legitimate approval must still verify: {v:?}");
+        }
+    }
+    // 3. A post-checkpoint `agent.approval.resolved` event on a legacy redacted
+    //    approval also invalidates the live row's `resolved_by` and must fail
+    //    closed when reconstructing without a pre-existing frozen snapshot.
+    let (_d3, db_later) = open_test_db();
+    let cp_later = db_later
         .write(|tx| {
             tx.execute(
                 "INSERT INTO orgs (id, slug, display_name, created_at) \
@@ -10105,7 +10320,7 @@ fn post_checkpoint_relay_cancel_cannot_launder_legacy_self_approval() {
             tx.execute(
                 "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
                  resolved_transport, created_at, updated_at, resolved_at) \
-                 VALUES (58, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-requester', \
+                 VALUES (66, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-operator', \
                  'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
                 [&canon],
             )?;
@@ -10115,7 +10330,7 @@ fn post_checkpoint_relay_cancel_cannot_launder_legacy_self_approval() {
                     "default",
                     "agent.approval.resolved",
                     json!({
-                        "approval_id": 58,
+                        "approval_id": 66,
                         "tool": "deploy_prod",
                         "decision": "approve",
                         "resolved_by": Value::Null,
@@ -10125,24 +10340,223 @@ fn post_checkpoint_relay_cancel_cannot_launder_legacy_self_approval() {
                 )
                 .by("system"),
             )?;
-            let cp = write_hub_cp_at_head(tx, "cp-acme-launder-legacy", &sk, FIXTURE_KEY_ID)?;
-            tx.execute(
-                "UPDATE approvals SET status = 'revoked', resolved_by = 'acme-requester', \
-                 resolved_at = '2099-01-01T00:00:00Z', updated_at = '2099-01-01T00:00:00Z' \
-                 WHERE id = 58",
-                [],
+            let cp = write_hub_cp_at_head(tx, "cp-acme-legacy-later-ev", &sk, FIXTURE_KEY_ID)?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.approval.resolved",
+                    json!({
+                        "approval_id": 66,
+                        "tool": "deploy_prod",
+                        "decision": "revoke",
+                        "resolved_by": Value::Null,
+                        "transport": "ui",
+                        "payload_sha256": digest
+                    }),
+                )
+                .by("system"),
             )?;
             Ok(cp)
         })
         .unwrap();
-
     let out = tempdir().unwrap();
-    let dir = out.path().join("hub");
-    db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
-    sign_bundle_offline(&dir, &sk);
-    let v = verify_bundle_dir(&dir, &trust).unwrap();
-    assert_eq!(v.exit_code, 1, "post-checkpoint relay cancel must not launder legacy self-approval: {v:?}");
-    assert_eq!(v.reason.as_deref(), Some("receipt_sod_violation"), "{v:?}");
+    let later_err = db_later
+        .read(|c| export_bundle(c, &out.path().join("later-ev"), &export_opts(&cp_later)))
+        .expect_err("legacy redacted approval with post-checkpoint resolved event must fail closed");
+    assert!(
+        matches!(later_err, ua_core::UaError::Conflict { .. }),
+        "expected Conflict when post-checkpoint resolved event supersedes live row, got: {later_err:?}"
+    );
+}
+
+/// Legacy controls for #2884:
+/// 1. An unmutated legacy redacted cross-org approval (legitimate and
+///    self-approved) still exports and verifies cleanly with signed
+///    frozen/reconstructed agreement.
+/// 2. A legacy in-clear default-org approval (no `resolver_is_requester`,
+///    clear `resolved_by` in the ledger event) followed by a post-checkpoint
+///    withdrawal by a different actor uses the immutable ledger label rather
+///    than mutable `approvals.resolved_by`, so signed frozen and reconstructed
+///    bundles agree for both legitimate and self-approved cases.
+#[test]
+fn legacy_controls_preserve_valid_and_in_clear_decisions_across_frozen_and_reconstructed() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let payload = json!({ "action": "legacy-control" });
+    let canon = ua_core::canonical::to_string(&payload);
+    let digest = sha256_hex(canon.as_bytes());
+
+    // Control 1: valid unmutated legacy redacted cross-org approvals (both
+    // legitimate and self-approved), comparing frozen vs reconstructed export.
+    for (aid, orig_resolver, expect_sod) in
+        [(62_i64, "acme-approver", false), (63_i64, "acme-requester", true)]
+    {
+        let (_d, db) = open_test_db();
+        let cp = db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, created_at) \
+                     VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                    [],
+                )?;
+                key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+                tx.execute(
+                    "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                     resolved_transport, created_at, updated_at, resolved_at) \
+                     VALUES (?1, 'acme', 'deploy_prod', ?2, 'acme-requester', 'approved', NULL, ?3, \
+                     'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                    rusqlite::params![aid, &canon, orig_resolver],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        "default",
+                        "agent.approval.resolved",
+                        json!({
+                            "approval_id": aid,
+                            "tool": "deploy_prod",
+                            "decision": "approve",
+                            "resolved_by": Value::Null,
+                            "transport": "ui",
+                            "payload_sha256": digest
+                        }),
+                    )
+                    .by("system"),
+                )?;
+                write_hub_cp_at_head(tx, &format!("cp-legacy-valid-{aid}"), &sk, FIXTURE_KEY_ID)
+            })
+            .unwrap();
+
+        let out = tempdir().unwrap();
+        // Reconstructed (no stored snapshot yet)
+        let dir_rec = out.path().join("reconstructed");
+        let res_rec = db.read(|c| export_bundle(c, &dir_rec, &export_opts(&cp))).unwrap();
+        sign_bundle_offline(&dir_rec, &sk);
+        let v_rec = verify_bundle_dir(&dir_rec, &trust).unwrap();
+
+        // Frozen (snapshot persisted, then exported)
+        db.write(|tx| snapshot_checkpoint(tx, &cp, "2026-11-20T00:06:00Z")).unwrap();
+        let dir_frz = out.path().join("frozen");
+        let res_frz = db.read(|c| export_bundle(c, &dir_frz, &export_opts(&cp))).unwrap();
+        sign_bundle_offline(&dir_frz, &sk);
+        let v_frz = verify_bundle_dir(&dir_frz, &trust).unwrap();
+
+        assert_eq!(
+            res_rec.manifest, res_frz.manifest,
+            "valid legacy control {aid}: frozen/reconstructed drift"
+        );
+        assert_eq!(
+            std::fs::read(dir_rec.join(format!("approvals/{aid}.json"))).unwrap(),
+            std::fs::read(dir_frz.join(format!("approvals/{aid}.json"))).unwrap(),
+            "valid legacy control {aid}: receipt must match byte-for-byte"
+        );
+        for (mode, v) in [("reconstructed", &v_rec), ("frozen", &v_frz)] {
+            if expect_sod {
+                assert_eq!(v.exit_code, 1, "{mode} legacy self-approval must refuse: {v:?}");
+                assert_eq!(v.reason.as_deref(), Some("receipt_sod_violation"), "{mode}: {v:?}");
+            } else {
+                assert!(v.ok, "{mode} valid legacy control must pass: {v:?}");
+            }
+        }
+    }
+
+    // Control 2: legacy in-clear default-org approvals (no
+    // `resolver_is_requester`, clear `resolved_by` in the ledger) withdrawn
+    // after the checkpoint by a DIFFERENT actor. Both frozen and reconstructed
+    // exports use the immutable ledger label and agree.
+    for (aid, orig_resolver, cancel_actor, expect_sod) in
+        [(64_i64, "operator", "builder-1", false), (65_i64, "builder-1", "operator", true)]
+    {
+        let run_case = |freeze_before_cancel: bool| {
+            let (_d, db) = open_test_db();
+            let cp = db
+                .write(|tx| {
+                    key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+                    tx.execute(
+                        "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, \
+                         resolved_by, resolved_transport, created_at, updated_at, resolved_at) \
+                         VALUES (?1, 'default', 'deploy_prod', ?2, 'builder-1', 'approved', NULL, ?3, \
+                         'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                        rusqlite::params![aid, &canon, orig_resolver],
+                    )?;
+                    ledger::append(
+                        tx,
+                        EventInput::new(
+                            "default",
+                            "agent.approval.resolved",
+                            json!({
+                                "approval_id": aid,
+                                "tool": "deploy_prod",
+                                "decision": "approve",
+                                "resolved_by": orig_resolver,
+                                "transport": "ui",
+                                "payload_sha256": digest
+                            }),
+                        )
+                        .by(orig_resolver),
+                    )?;
+                    let cp =
+                        write_hub_cp_at_head(tx, &format!("cp-legacy-clear-{aid}"), &sk, FIXTURE_KEY_ID)?;
+                    if freeze_before_cancel {
+                        snapshot_checkpoint(tx, &cp, "2026-11-20T00:06:00Z")?;
+                    }
+                    tx.execute(
+                        "UPDATE approvals SET status = 'revoked', resolved_by = ?2, \
+                         resolved_at = '2099-01-01T00:00:00Z', updated_at = '2099-01-01T00:00:00Z' \
+                         WHERE id = ?1",
+                        rusqlite::params![aid, cancel_actor],
+                    )?;
+                    ledger::append(
+                        tx,
+                        EventInput::new(
+                            "default",
+                            "relay.cancelled",
+                            json!({
+                                "draft_id": 3,
+                                "approval_id": aid,
+                                "approval_status": "revoked",
+                                "target": "example/repo#3",
+                                "previous_status": "pending_approval",
+                                "transport": "ui"
+                            }),
+                        )
+                        .by(cancel_actor),
+                    )?;
+                    Ok(cp)
+                })
+                .unwrap();
+
+            if !freeze_before_cancel {
+                db.write(|tx| snapshot_checkpoint(tx, &cp, "2099-01-01T00:01:00Z")).unwrap();
+            }
+            let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &cp)).unwrap().unwrap();
+            assert_eq!(snap.self_resolved(aid), expect_sod, "snapshot self_resolved mismatch for {aid}");
+
+            let out = tempdir().unwrap();
+            let dir = out.path().join("hub");
+            db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
+            sign_bundle_offline(&dir, &sk);
+            let v = verify_bundle_dir(&dir, &trust).unwrap();
+            let receipt: ApprovalReceipt = read_json(&dir.join(format!("approvals/{aid}.json")));
+            (v, receipt)
+        };
+
+        let (v_frz, r_frz) = run_case(true);
+        let (v_rec, r_rec) = run_case(false);
+        assert_eq!(r_frz.resolver_is_requester, expect_sod);
+        assert_eq!(r_frz.resolver_is_requester, r_rec.resolver_is_requester);
+        assert_eq!(r_frz.resolver.label, r_rec.resolver.label);
+        for (mode, v) in [("frozen", &v_frz), ("reconstructed", &v_rec)] {
+            if expect_sod {
+                assert_eq!(v.exit_code, 1, "{mode} legacy in-clear self-approval must refuse: {v:?}");
+                assert_eq!(v.reason.as_deref(), Some("receipt_sod_violation"), "{mode}: {v:?}");
+            } else {
+                assert!(v.ok, "{mode} legacy in-clear legitimate approval must verify: {v:?}");
+            }
+        }
+    }
 }
 
 /// Cutting the `agent.approval.resolved` event scan by `seq` (not timestamp)
@@ -10244,74 +10658,107 @@ fn post_checkpoint_same_timestamp_resolved_event_cannot_overwrite_sod_fact() {
 
 /// Control for #2884: a legitimate (non-self) cross-org approval followed by a
 /// post-checkpoint relay cancel stays in `approval_facts`, stays out of
-/// `self_resolved_approval_ids`, and passes verification.
+/// `self_resolved_approval_ids`, passes verification, and agrees across signed
+/// frozen and reconstructed exports.
 #[test]
 fn post_checkpoint_relay_cancel_preserves_legitimate_approval_facts() {
     let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
     let trust =
         BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
-    let (_d, db) = open_test_db();
     let payload = json!({ "action": "acme-deploy-ok" });
     let canon = ua_core::canonical::to_string(&payload);
     let digest = sha256_hex(canon.as_bytes());
 
-    let cp = db
-        .write(|tx| {
-            tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, created_at) \
-                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
-                [],
-            )?;
-            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
-            tx.execute(
-                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
-                 resolved_transport, created_at, updated_at, resolved_at) \
-                 VALUES (60, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-approver', \
-                 'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
-                [&canon],
-            )?;
-            ledger::append(
-                tx,
-                EventInput::new(
-                    "default",
-                    "agent.approval.resolved",
-                    json!({
-                        "approval_id": 60,
-                        "tool": "deploy_prod",
-                        "decision": "approve",
-                        "resolved_by": Value::Null,
-                        "resolver_is_requester": false,
-                        "transport": "ui",
-                        "payload_sha256": digest
-                    }),
-                )
-                .by("system"),
-            )?;
-            let cp = write_hub_cp_at_head(tx, "cp-acme-ok-cancel", &sk, FIXTURE_KEY_ID)?;
-            tx.execute(
-                "UPDATE approvals SET status = 'revoked', resolved_by = 'acme-requester', \
-                 resolved_at = '2099-01-01T00:00:00Z', updated_at = '2099-01-01T00:00:00Z' \
-                 WHERE id = 60",
-                [],
-            )?;
-            Ok(cp)
-        })
-        .unwrap();
+    let run_case = |freeze_before_cancel: bool| {
+        let (_d, db) = open_test_db();
+        let cp = db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, created_at) \
+                     VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                    [],
+                )?;
+                key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+                tx.execute(
+                    "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                     resolved_transport, created_at, updated_at, resolved_at) \
+                     VALUES (60, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-approver', \
+                     'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                    [&canon],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        "default",
+                        "agent.approval.resolved",
+                        json!({
+                            "approval_id": 60,
+                            "tool": "deploy_prod",
+                            "decision": "approve",
+                            "resolved_by": Value::Null,
+                            "resolver_is_requester": false,
+                            "transport": "ui",
+                            "payload_sha256": digest
+                        }),
+                    )
+                    .by("system"),
+                )?;
+                let cp = write_hub_cp_at_head(tx, "cp-acme-ok-cancel", &sk, FIXTURE_KEY_ID)?;
+                if freeze_before_cancel {
+                    snapshot_checkpoint(tx, &cp, "2026-11-20T00:06:00Z")?;
+                }
+                tx.execute(
+                    "UPDATE approvals SET status = 'revoked', resolved_by = 'acme-requester', \
+                     resolved_at = '2099-01-01T00:00:00Z', updated_at = '2099-01-01T00:00:00Z' \
+                     WHERE id = 60",
+                    [],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new(
+                        "acme",
+                        "relay.cancelled",
+                        json!({
+                            "draft_id": 4,
+                            "approval_id": 60,
+                            "approval_status": "revoked",
+                            "target": "example/repo#4",
+                            "previous_status": "pending_approval",
+                            "transport": "ui"
+                        }),
+                    )
+                    .by("acme-requester"),
+                )?;
+                Ok(cp)
+            })
+            .unwrap();
 
-    db.write(|tx| snapshot_checkpoint(tx, &cp, "2099-01-01T00:01:00Z")).unwrap();
-    let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &cp)).unwrap().unwrap();
-    assert!(
-        snap.approval_facts.contains_key(&60),
-        "approval_facts must retain legitimate checkpointed approval after post-checkpoint relay cancel"
-    );
-    assert!(!snap.self_resolved(60), "legitimate approval must not become self-resolved");
+        if !freeze_before_cancel {
+            db.write(|tx| snapshot_checkpoint(tx, &cp, "2099-01-01T00:01:00Z")).unwrap();
+        }
+        let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &cp)).unwrap().unwrap();
+        assert!(
+            snap.approval_facts.contains_key(&60),
+            "approval_facts must retain legitimate checkpointed approval after post-checkpoint relay cancel"
+        );
+        assert!(!snap.self_resolved(60), "legitimate approval must not become self-resolved");
 
-    let out = tempdir().unwrap();
-    let dir = out.path().join("hub");
-    db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
-    sign_bundle_offline(&dir, &sk);
-    let v = verify_bundle_dir(&dir, &trust).unwrap();
-    assert!(v.ok, "legitimate approval must still verify: {v:?}");
+        let out = tempdir().unwrap();
+        let dir = out.path().join("hub");
+        db.read(|c| export_bundle(c, &dir, &export_opts(&cp))).unwrap();
+        sign_bundle_offline(&dir, &sk);
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        let receipt: ApprovalReceipt = read_json(&dir.join("approvals/60.json"));
+        (v, receipt)
+    };
+
+    let (v_frz, r_frz) = run_case(true);
+    let (v_rec, r_rec) = run_case(false);
+    assert!(v_frz.ok, "frozen legitimate approval must still verify: {v_frz:?}");
+    assert!(v_rec.ok, "reconstructed legitimate approval must still verify: {v_rec:?}");
+    assert!(!r_frz.resolver_is_requester);
+    assert_eq!(r_frz.resolver_is_requester, r_rec.resolver_is_requester);
+    assert_eq!(r_frz.request_digest, r_rec.request_digest);
 }
 
 /// Slice I7e: an event the ledger stamps with its caller's `actor` exports in
