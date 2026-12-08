@@ -383,3 +383,150 @@ async fn a_node_long_polls_checks_and_reports_a_wake_over_http() {
     assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
     assert_eq!(v["code"], "node_owned_elsewhere");
 }
+
+#[tokio::test]
+async fn action_node_session_drives_start_cancel_restart_and_fails_closed() {
+    let mut cfg = config();
+    let stranger_tok = "stranger-node-session-tok-0001";
+    cfg.agent_tokens = Some(SecretString::from(format!(
+        "builder-1:{BUILDER},builder-2:{OTHER},operator:{OPERATOR},viewer-1:{PUBLIC},stranger-1:{stranger_tok}"
+    )));
+    cfg.profiles.insert("operator".into(), "operator".into());
+    let hub = TestHub::new(cfg);
+
+    let facts = json!({ "backends": ["codex"], "worktree_roots": [{ "path": "/srv/work", "realpath": "/srv/work" }] });
+    let (status, v) =
+        post(&hub, "/api/node/register", Some(BUILDER), json!({ "node": "node-a", "facts": facts })).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+
+    // Unauthenticated fails closed (401).
+    let (status, _) = post(&hub, "/api/action/node-session", None, json!({ "action": "start" })).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Unknown / missing / non-string actions fail closed (400).
+    for bad in [
+        json!({}),
+        json!({ "action": 42 }),
+        json!({ "action": "unknown" }),
+        json!({ "action": "followup", "item_id": "nd-0123456789abcdef" }),
+    ] {
+        let (status, v) = post(&hub, "/api/action/node-session", Some(OTHER), bad.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+
+    // Unknown fields and caller-supplied non-null run_id fail closed (400).
+    let (status, v) = post(
+        &hub,
+        "/api/action/node-session",
+        Some(OTHER),
+        json!({
+            "action": "start",
+            "node": "node-a",
+            "backend": "codex",
+            "prompt": "run tests",
+            "cwd": "/srv/work/repo",
+            "bogus": true,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+
+    let (status, v) = post(
+        &hub,
+        "/api/action/node-session",
+        Some(OTHER),
+        json!({
+            "action": "start",
+            "node": "node-a",
+            "backend": "codex",
+            "prompt": "run tests",
+            "cwd": "/srv/work/repo",
+            "run_id": "run-spoof",
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+
+    // Profile gating goes through Registry::call (`public` profile is refused).
+    let start_req = json!({
+        "action": "start",
+        "node": "node-a",
+        "backend": "codex",
+        "prompt": "run tests",
+        "cwd": "/srv/work/repo",
+        "model": null,
+        "timeout_s": 600,
+        "task_id": null,
+        "run_id": null,
+    });
+    let (status, v) = post(&hub, "/api/action/node-session", Some(PUBLIC), start_req.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+
+    // Start: approval-gated (202 pending) -> human approves -> retry queues (201).
+    let (status, pending) = post(&hub, "/api/action/node-session", Some(OTHER), start_req.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{pending}");
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["tool"], "node_dispatch");
+    let aid = pending["approval_id"].as_i64().unwrap();
+
+    let (status, resolved) = post(
+        &hub,
+        "/api/action/approval",
+        Some(OPERATOR),
+        json!({ "id": aid, "decision": "approve", "reason": "ok" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+
+    let (status, queued) = post(&hub, "/api/action/node-session", Some(OTHER), start_req).await;
+    assert_eq!(status, StatusCode::CREATED, "{queued}");
+    let item_id = queued["item_id"].as_str().unwrap().to_string();
+    assert_eq!(queued["node"], "node-a");
+    assert_eq!(queued["status"], "queued");
+    assert!(queued["created_at"].is_string());
+
+    // Cancel: unrelated agent is denied (403); requester cancels cleanly (200).
+    let (status, v) = post(
+        &hub,
+        "/api/action/node-session",
+        Some(stranger_tok),
+        json!({ "action": "cancel", "item_id": item_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+
+    let (status, cancelled) = post(
+        &hub,
+        "/api/action/node-session",
+        Some(OTHER),
+        json!({ "action": "cancel", "item_id": item_id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{cancelled}");
+    assert_eq!(cancelled["item_id"], item_id);
+    assert_eq!(cancelled["cancel_requested"], true);
+    assert_eq!(cancelled["status"], "cancelled");
+
+    // Restart: terminal item queues behind a fresh approval (202 -> approve -> 201).
+    let restart_req = json!({ "action": "restart", "item_id": item_id });
+    let (status, r_pending) = post(&hub, "/api/action/node-session", Some(OTHER), restart_req.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{r_pending}");
+    assert_eq!(r_pending["status"], "pending");
+    assert_eq!(r_pending["tool"], "node_dispatch");
+    let r_aid = r_pending["approval_id"].as_i64().unwrap();
+
+    let (status, r_resolved) = post(
+        &hub,
+        "/api/action/approval",
+        Some(OPERATOR),
+        json!({ "id": r_aid, "decision": "approve", "reason": "restart ok" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{r_resolved}");
+
+    let (status, restarted) = post(&hub, "/api/action/node-session", Some(OTHER), restart_req).await;
+    assert_eq!(status, StatusCode::CREATED, "{restarted}");
+    assert_ne!(restarted["item_id"], item_id);
+    assert_eq!(restarted["restarted_from"], item_id);
+    assert_eq!(restarted["status"], "queued");
+}

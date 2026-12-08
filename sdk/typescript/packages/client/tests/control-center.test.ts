@@ -420,6 +420,14 @@ describe("ControlCenterClient", () => {
           if (body.action === "cancel") {
             return jsonResponse(200, { item_id: body.item_id, cancel_requested: true });
           }
+          if (body.action === "restart") {
+            return jsonResponse(202, {
+              approval_id: 91,
+              code: "approval_required",
+              status: "pending",
+              tool: "node_dispatch",
+            });
+          }
           return jsonResponse(201, { item_id: "nd-abc12345", node: "node-1", status: "queued" });
         }
         if (String(url).includes("/api/sessions")) {
@@ -440,6 +448,9 @@ describe("ControlCenterClient", () => {
     assert.equal(started.item_id, "nd-abc12345");
     const cancelled = await client.cancelNodeSession("nd-abc12345");
     assert.equal(cancelled.cancel_requested, true);
+    const restarted = await client.restartNodeSession("nd-abc12345");
+    assert.equal(restarted.approval_id, 91);
+    assert.equal(restarted.status, "pending");
     const sessions = await client.listSessions({ status: "open" });
     assert.deepEqual(sessions.sessions, []);
     assert.deepEqual(
@@ -459,6 +470,11 @@ describe("ControlCenterClient", () => {
           url: "http://hub/api/action/node-session",
           method: "POST",
           body: { action: "cancel", item_id: "nd-abc12345" },
+        },
+        {
+          url: "http://hub/api/action/node-session",
+          method: "POST",
+          body: { action: "restart", item_id: "nd-abc12345" },
         },
         { url: "http://hub/api/sessions?status=open", method: "GET", body: undefined },
       ],

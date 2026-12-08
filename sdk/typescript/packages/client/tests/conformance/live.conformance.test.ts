@@ -213,4 +213,67 @@ describe("SDK conformance — live HTTP writes (explicit disposable hub only)", 
     assert.equal(first.inserted, true);
     assert.equal(repeated.inserted, false);
   });
+
+  it("drives node-session start, cancel, and restart behind the approval gate", async () => {
+    const nonce = `${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+    const nodeName = `sdk-node-${nonce}`;
+    const regResp = await fetch(`${WRITE_HUB_URL!.replace(/\/+$/, "")}/api/node/register`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        Authorization: `Bearer ${WRITE_HUB_TOKEN!}`,
+      },
+      body: JSON.stringify({
+        node: nodeName,
+        facts: {
+          backends: ["codex"],
+          worktree_roots: [{ path: "/tmp/sdk-conformance", realpath: "/tmp/sdk-conformance" }],
+        },
+      }),
+    });
+    assert.equal(regResp.status, 200, `node register failed with HTTP ${regResp.status}`);
+
+    const startArgs = {
+      node: nodeName,
+      backend: "codex",
+      prompt: `SDK node-session conformance ${nonce}`,
+      cwd: "/tmp/sdk-conformance",
+      timeout_s: 300,
+    };
+
+    const pending = await client.startNodeSession(startArgs);
+    assert.equal(pending.status, "pending");
+    assert.ok(typeof pending.approval_id === "number" && pending.approval_id > 0);
+    assert.equal(pending.tool, "node_dispatch");
+
+    if (humanClient) {
+      const approved = await humanClient.resolveApproval({
+        id: pending.approval_id,
+        decision: "approve",
+        reason: "SDK conformance node-session start",
+      });
+      assert.equal(approved.status, "approved");
+
+      const queued = await client.startNodeSession(startArgs);
+      assert.ok(queued.item_id && queued.item_id.startsWith("nd-"));
+      assert.equal(queued.node, nodeName);
+      assert.equal(queued.status, "queued");
+
+      const cancelled = await client.cancelNodeSession(queued.item_id);
+      assert.equal(cancelled.item_id, queued.item_id);
+      assert.equal(cancelled.cancel_requested, true);
+
+      const restartPending = await client.restartNodeSession(queued.item_id);
+      assert.equal(restartPending.status, "pending");
+      assert.ok(typeof restartPending.approval_id === "number" && restartPending.approval_id > 0);
+      assert.equal(restartPending.tool, "node_dispatch");
+
+      await humanClient.resolveApproval({
+        id: restartPending.approval_id,
+        decision: "deny",
+        reason: "SDK conformance cleanup",
+      });
+    }
+  });
 });
