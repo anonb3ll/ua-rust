@@ -936,6 +936,54 @@ fn default_home() -> PathBuf {
     std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(".")).join(".ua-rust")
 }
 
+/// The default workspace root for the data directory `home`: the sibling
+/// `<parent>/<name>-workspace` (`~/.ua-rust` gives `~/.ua-rust-workspace`,
+/// `/var/lib/ua-rust` gives `/var/lib/ua-rust-workspace`).
+///
+/// The workspace is where agents write and run commands, so it is never
+/// placed inside `home`, next to the database, the config and the keys.
+/// `home` is normalized lexically first (`.` dropped, `..` applied); a
+/// relative `home` with no final name (`.`) is made absolute against the
+/// current directory. A filesystem root has no sibling: it gets
+/// `<root>/ua-workspace`, which is inside `home`, and `ua doctor` fails
+/// that layout until `workspace` is set.
+pub fn default_workspace(home: &Path) -> PathBuf {
+    fn normalize(p: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                // `..` cancels a name; above a root it stays at the root;
+                // a leading `..` of a relative path is kept.
+                std::path::Component::ParentDir => match out.components().next_back() {
+                    Some(std::path::Component::Normal(_)) => {
+                        out.pop();
+                    }
+                    Some(std::path::Component::RootDir | std::path::Component::Prefix(_)) => {}
+                    _ => out.push(".."),
+                },
+                std::path::Component::CurDir => {}
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+    let mut norm = normalize(home);
+    if norm.file_name().is_none()
+        && norm.is_relative()
+        && let Ok(abs) = std::path::absolute(home)
+    {
+        norm = normalize(&abs);
+    }
+    match (norm.parent(), norm.file_name()) {
+        (Some(parent), Some(name)) => {
+            let mut sibling = name.to_os_string();
+            sibling.push("-workspace");
+            parent.join(sibling)
+        }
+        _ => norm.join("ua-workspace"),
+    }
+}
+
 fn expand_tilde(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(rest) = s.strip_prefix("~/")
@@ -1260,8 +1308,11 @@ impl Config {
         self.db_path.clone().unwrap_or_else(|| self.home.join("ua.db"))
     }
 
+    /// Root that file and command tools are confined to: `workspace` when
+    /// set, else [`default_workspace`] of `home`, a sibling of the data
+    /// directory, never inside it.
     pub fn workspace_root(&self) -> PathBuf {
-        self.workspace.clone().unwrap_or_else(|| self.home.join("workspace"))
+        self.workspace.clone().unwrap_or_else(|| default_workspace(&self.home))
     }
 
     /// Where reviewed workflow definitions live.
@@ -1456,6 +1507,33 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_workspace_is_a_sibling_of_home_never_inside_it() {
+        let w = |h: &str| default_workspace(Path::new(h));
+        assert_eq!(w("/srv/op/.ua-rust"), PathBuf::from("/srv/op/.ua-rust-workspace"));
+        assert_eq!(w("/var/lib/ua-rust/"), PathBuf::from("/var/lib/ua-rust-workspace"));
+        assert_eq!(w("/var/lib/./ua-rust/x/.."), PathBuf::from("/var/lib/ua-rust-workspace"));
+        assert_eq!(w("data"), PathBuf::from("data-workspace"));
+        assert_eq!(w("../data"), PathBuf::from("../data-workspace"));
+        assert_eq!(w("../../x/../data/"), PathBuf::from("../../data-workspace"));
+        assert_eq!(w("/../srv/hub"), PathBuf::from("/srv/hub-workspace"));
+        // No final name: made absolute first, so it is still a sibling.
+        let cwd = std::env::current_dir().unwrap();
+        if let (Some(parent), Some(name)) = (cwd.parent(), cwd.file_name()) {
+            let mut sibling = name.to_os_string();
+            sibling.push("-workspace");
+            assert_eq!(w("."), parent.join(sibling));
+        }
+        // A root has no sibling; doctor fails this layout.
+        assert_eq!(w("/"), PathBuf::from("/ua-workspace"));
+
+        let mut cfg = Config::for_home("/srv/hub");
+        assert_eq!(cfg.workspace_root(), PathBuf::from("/srv/hub-workspace"));
+        assert!(!cfg.workspace_root().starts_with(&cfg.home));
+        cfg.workspace = Some("/srv/work".into());
+        assert_eq!(cfg.workspace_root(), PathBuf::from("/srv/work"));
+    }
 
     #[test]
     fn the_python_lint_test_hooks_cannot_be_set_from_toml() {
