@@ -376,14 +376,21 @@ impl Registry {
     /// events carry none.
     pub async fn call(&self, hub: &Hub, caller: &Caller, name: &str, args: Value) -> UaResult<Value> {
         let actor = ua_store::ledger::LedgerActor::of(caller);
-        ua_store::ledger::scope_actor(actor, self.call_scoped(hub, caller, name, args)).await
+        ua_store::ledger::scope_actor(actor.clone(), self.call_scoped(hub, caller, actor, name, args)).await
     }
 
-    async fn call_scoped(&self, hub: &Hub, caller: &Caller, name: &str, args: Value) -> UaResult<Value> {
+    async fn call_scoped(
+        &self,
+        hub: &Hub,
+        caller: &Caller,
+        actor: Option<ua_store::ledger::LedgerActor>,
+        name: &str,
+        args: Value,
+    ) -> UaResult<Value> {
         let Some(def) = self.tools.get(name) else {
             return Err(UaError::not_found(format!("unknown tool {name:?}")));
         };
-        let Admitted { caller, args, policy_gated, reservation, route, route_policy_gated } =
+        let Admitted { caller, args, policy_gated, mut reservation, route, route_policy_gated } =
             self.admit(hub, caller, name, args, true).await?;
         let caller = &caller;
         let routed = route.as_ref().and_then(Route::recorded);
@@ -394,8 +401,17 @@ impl Registry {
             let result = Err(e);
             let rec = Recorded { tool: name, action_tool: routed.as_deref() };
             let started_at = ua_core::time::now();
-            record_call(hub, caller, rec, started_at, std::time::Duration::ZERO, &result, reservation, false)
-                .await;
+            record_call(
+                hub,
+                caller,
+                rec,
+                started_at,
+                std::time::Duration::ZERO,
+                &result,
+                &mut reservation,
+                false,
+            )
+            .await;
             return result;
         }
 
@@ -405,7 +421,7 @@ impl Registry {
             let gate_args = match bind.payload(hub.cfg()) {
                 Ok(p) => p,
                 Err(e) => {
-                    release_reservation(hub, caller, reservation).await;
+                    release_reservation(&mut reservation).await;
                     return Err(e);
                 }
             };
@@ -419,7 +435,7 @@ impl Registry {
             {
                 Ok(o) => o,
                 Err(e) => {
-                    release_reservation(hub, caller, reservation).await;
+                    release_reservation(&mut reservation).await;
                     return Err(e);
                 }
             };
@@ -427,7 +443,7 @@ impl Registry {
                 GateOutcome::Pass { .. } => {}
                 GateOutcome::Pending { approval_id } => {
                     // A parked call has not run; it does not count against limits.
-                    release_reservation(hub, caller, reservation).await;
+                    release_reservation(&mut reservation).await;
                     return Err(UaError::ApprovalRequired { tool: gate_tool, approval_id });
                 }
                 GateOutcome::Denied { approval_id, reason } => {
@@ -436,16 +452,64 @@ impl Registry {
                         format!("approval {approval_id} was denied: {}", reason.unwrap_or_default()),
                     );
                     record_decision_routed(hub, caller, name, routed.as_deref(), &err, "").await;
-                    release_reservation(hub, caller, reservation).await;
+                    release_reservation(&mut reservation).await;
                     return Err(err);
                 }
             }
         }
 
-        let page = skip_eligible(def, &args, plan.gated, reservation);
+        let page = skip_eligible(def, &args, plan.gated, reservation.id());
         let ctx = ToolCtx { hub: hub.clone(), caller: caller.clone() };
         let started_at = ua_core::time::now();
         let clock = std::time::Instant::now();
+        if reservation.id().is_some() {
+            // Ownership transfer: once all pre-execution gates pass and the
+            // handler starts, the task running the work owns the reservation
+            // until completion and `record_call`. If the caller (e.g. an HTTP
+            // connection) disconnects while work is in flight, dropping the
+            // JoinHandle detaches the task without releasing the reservation,
+            // so already-started work that can still commit continues to count
+            // against cooldowns and rate limits until it finishes.
+            let grant = crate::grant::current();
+            let crew = crate::families::messaging::current_crew_delivery();
+            let hub_owned = hub.clone();
+            let caller_owned = caller.clone();
+            let tool_name = name.to_string();
+            let action_tool = routed.clone();
+            reservation.transfer_to_work();
+            let handler_fut = (def.handler)(ctx, args);
+            let work = async move {
+                let result = handler_fut.await;
+                let rec = Recorded { tool: &tool_name, action_tool: action_tool.as_deref() };
+                record_call(
+                    &hub_owned,
+                    &caller_owned,
+                    rec,
+                    started_at,
+                    clock.elapsed(),
+                    &result,
+                    &mut reservation,
+                    false,
+                )
+                .await;
+                result
+            };
+            let scoped = async move {
+                let work = async move {
+                    match crew {
+                        Some(session_id) => {
+                            crate::families::messaging::as_crew_delivery(session_id, work).await
+                        }
+                        None => work.await,
+                    }
+                };
+                crate::grant::scope(grant, ua_store::ledger::scope_actor(actor, work)).await
+            };
+            return tokio::spawn(scoped)
+                .await
+                .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))));
+        }
+
         let result = (def.handler)(ctx, args).await;
         let rec = Recorded { tool: name, action_tool: routed.as_deref() };
         match (&result, page) {
@@ -457,10 +521,12 @@ impl Registry {
                         .unwrap_or_else(|p| p.into_inner())
                         .get_or_insert(e.code().to_string());
                 });
-                record_call(hub, caller, rec, started_at, clock.elapsed(), &result, reservation, true).await;
+                record_call(hub, caller, rec, started_at, clock.elapsed(), &result, &mut reservation, true)
+                    .await;
             }
             _ => {
-                record_call(hub, caller, rec, started_at, clock.elapsed(), &result, reservation, false).await
+                record_call(hub, caller, rec, started_at, clock.elapsed(), &result, &mut reservation, false)
+                    .await
             }
         }
         result
@@ -691,7 +757,7 @@ impl Registry {
 
         let mut policy_gated = false;
         let mut route_policy_gated = false;
-        let mut reservation: Option<i64> = None;
+        let mut reservation = ReservationGuard::new(hub.clone(), caller.org_id.clone(), None);
         match loaded {
             None => {}
             Some(Err(reason)) => {
@@ -742,7 +808,7 @@ impl Registry {
                 });
                 match verdict {
                     Ok(((door, own), id)) => {
-                        reservation = id;
+                        reservation = ReservationGuard::new(hub.clone(), caller.org_id.clone(), id);
                         policy_gated = matches!(door, Verdict::RequireApproval(_));
                         route_policy_gated = matches!(own, Verdict::RequireApproval(_));
                     }
@@ -766,7 +832,7 @@ impl Registry {
         for prod in def.always_gated.then_some(name).into_iter().chain(standalone_always) {
             if let Err(refusal) = policy::check_prod_action(hub.cfg(), &caller, prod) {
                 record_decision_routed(hub, &caller, name, routed, &refusal.error, &refusal.rule).await;
-                release_reservation(hub, &caller, reservation).await;
+                release_reservation(&mut reservation).await;
                 return Err(refusal.error);
             }
         }
@@ -869,8 +935,9 @@ struct Admitted {
     args: Value,
     /// A policy `require_approval` rule matched.
     policy_gated: bool,
-    /// The reserved `tool_calls` row, when a policy was evaluated.
-    reservation: Option<i64>,
+    /// The reserved `tool_calls` row, when a policy was evaluated. Dropped on
+    /// cancel so an in-flight `'running'` row is not stranded.
+    reservation: ReservationGuard,
     /// The action of a consolidated tool, resolved.
     route: Option<Route>,
     /// A policy `require_approval` rule matched the action's own name.
@@ -971,7 +1038,7 @@ async fn record_call(
     started_at: String,
     elapsed: std::time::Duration,
     result: &UaResult<Value>,
-    reservation: Option<i64>,
+    reservation: &mut ReservationGuard,
     page: bool,
 ) {
     let outcome = match result {
@@ -979,7 +1046,7 @@ async fn record_call(
         Err(e) => e.code().to_string(),
     };
     let row = Row::new(caller, tool, started_at, elapsed, outcome, page);
-    let Some(id) = reservation else { return insert_row(hub, row).await };
+    let Some(id) = reservation.id() else { return insert_row(hub, row).await };
     let res = hub
         .db()
         .write_async(move |tx| {
@@ -990,6 +1057,7 @@ async fn record_call(
             Ok(())
         })
         .await;
+    reservation.disarm();
     if let Err(e) = res {
         tracing::warn!(error = %e, "could not record tool call");
     }
@@ -1100,8 +1168,6 @@ fn reserve_call(
     Ok(tx.last_insert_rowid())
 }
 
-/// Drop `caller`'s reservation for a call that never ran (parked or refused
-/// later).
 /// The pre-gate of the tool called and, for a routed action, of the
 /// standalone tool it runs (on the action's arguments).
 fn pre_gate_check(
@@ -1123,19 +1189,96 @@ fn pre_gate_check(
     Ok(())
 }
 
-async fn release_reservation(hub: &Hub, caller: &Caller, reservation: Option<i64>) {
-    let Some(id) = reservation else { return };
-    let org = caller.org_id.clone();
-    let res = hub
+/// RAII guard for an in-flight `tool_calls` reservation (`outcome = 'running'`).
+///
+/// Before ownership transfers to the work task (`work_started == false`), no
+/// tool handler has run yet, so dropping the guard deletes the `'running'` row
+/// and frees the policy slot. Once ownership transfers to the task running the
+/// handler (`work_started == true`), a normal caller disconnect cannot drop
+/// the guard; if the work task itself unwinds abnormally (panic) before
+/// [`record_call`] finishes, [`Drop`] transitions the row to `'internal'` so it
+/// is neither stranded as `'running'` nor deleted after side effects may have
+/// committed.
+struct ReservationGuard {
+    hub: Hub,
+    org_id: String,
+    id: Option<i64>,
+    work_started: bool,
+}
+
+impl ReservationGuard {
+    fn new(hub: Hub, org_id: String, id: Option<i64>) -> Self {
+        Self { hub, org_id, id, work_started: false }
+    }
+
+    fn id(&self) -> Option<i64> {
+        self.id
+    }
+
+    fn transfer_to_work(&mut self) {
+        self.work_started = true;
+    }
+
+    fn disarm(&mut self) -> Option<i64> {
+        self.id.take()
+    }
+}
+
+fn delete_reservation(tx: &rusqlite::Transaction<'_>, org: &str, id: i64) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM tool_calls WHERE org_id = ?2 AND id = ?1 AND outcome = 'running'",
+        rusqlite::params![id, org],
+    )?;
+    Ok(())
+}
+
+fn fail_reservation(tx: &rusqlite::Transaction<'_>, org: &str, id: i64) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE tool_calls SET outcome = 'internal' WHERE org_id = ?2 AND id = ?1 AND outcome = 'running'",
+        rusqlite::params![id, org],
+    )?;
+    Ok(())
+}
+
+impl Drop for ReservationGuard {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else { return };
+        let hub = self.hub.clone();
+        let org = self.org_id.clone();
+        let work_started = self.work_started;
+        let finish = move |tx: &mut ua_store::WriteTx<'_>| {
+            if work_started {
+                fail_reservation(tx, &org, id)?;
+            } else {
+                delete_reservation(tx, &org, id)?;
+            }
+            Ok(())
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(e) = hub.db().write_async(finish).await {
+                    tracing::warn!(error = %e, "could not finalize a dropped tool_calls reservation");
+                }
+            });
+        } else if let Err(e) = hub.db().write(finish) {
+            tracing::warn!(error = %e, "could not finalize a dropped tool_calls reservation");
+        }
+    }
+}
+
+/// Drop the reservation for a call that never ran (parked or refused later).
+async fn release_reservation(reservation: &mut ReservationGuard) {
+    let Some(id) = reservation.id() else { return };
+    let org = reservation.org_id.clone();
+    let res = reservation
+        .hub
         .db()
         .write_async(move |tx| {
-            tx.execute(
-                "DELETE FROM tool_calls WHERE org_id = ?2 AND id = ?1 AND outcome = 'running'",
-                rusqlite::params![id, org],
-            )?;
+            delete_reservation(tx, &org, id)?;
             Ok(())
         })
         .await;
+    reservation.disarm();
     if let Err(e) = res {
         tracing::warn!(error = %e, "could not release a tool_calls reservation");
     }
@@ -1174,6 +1317,95 @@ mod tests {
             assert!(!filter(Profile::Research, tool, json!({})), "{tool}");
             assert!(filter(Profile::Coordinator, tool, json!({})), "{tool}");
         }
+    }
+
+    #[test]
+    fn reservation_guard_cleans_up_synchronously_outside_tokio() {
+        let hub = crate::Hub::in_memory(ua_core::Config::for_home(std::env::temp_dir())).unwrap();
+        let caller = ua_core::Caller::local("builder-1", ua_core::identity::Transport::Stdio);
+        let id = hub.db().write(|tx| Ok(super::reserve_call(tx, &caller, "task_list", None)?)).unwrap();
+        let count_running = || -> i64 {
+            hub.db()
+                .read(|c| {
+                    Ok(c.query_row("SELECT COUNT(*) FROM tool_calls WHERE outcome = 'running'", [], |r| {
+                        r.get(0)
+                    })?)
+                })
+                .unwrap()
+        };
+        assert_eq!(count_running(), 1);
+        {
+            let _guard = super::ReservationGuard::new(hub.clone(), caller.org_id.clone(), Some(id));
+        }
+        assert_eq!(count_running(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_ownership_transfer_releases_reservation_and_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        std::fs::write(
+            &policy_path,
+            "rules:\n  - name: one_slot\n    type: rate_limit\n    tool: pre_transfer_tool\n    max_calls: 1\n    window_seconds: 60\n",
+        )
+        .unwrap();
+        let mut cfg = ua_core::Config::for_home(dir.path());
+        cfg.policy_file = Some(policy_path);
+        let hub = crate::Hub::in_memory(cfg).unwrap();
+        let mut reg = crate::Registry::default();
+        reg.add(crate::tool(
+            "pre_transfer_tool",
+            "test tool for pre-transfer cancel",
+            |_ctx, _: serde_json::Value| async move { Ok(json!({ "ok": true })) },
+        ));
+        let caller = ua_core::Caller {
+            enforce_profile: false,
+            ..ua_core::Caller::local("builder-1", ua_core::identity::Transport::Http)
+        };
+
+        let count_running = || -> i64 {
+            hub.db()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM tool_calls WHERE tool = 'pre_transfer_tool' AND outcome = 'running'",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap()
+        };
+
+        // Admit reserves the `'running'` row before ownership transfers to any handler.
+        let admitted = reg.admit(&hub, &caller, "pre_transfer_tool", json!({}), true).await.unwrap();
+        assert_eq!(count_running(), 1);
+
+        // Dropping `Admitted` (cancelling before handler launch) deletes the reservation.
+        drop(admitted);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while count_running() > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(count_running(), 0, "pre-transfer cancellation must release the running reservation");
+
+        // The rate-limit slot is free again because no work ever started.
+        let out = reg.call(&hub, &caller, "pre_transfer_tool", json!({})).await.unwrap();
+        assert_eq!(out["ok"], true);
+    }
+
+    #[test]
+    fn dropped_guard_after_work_started_marks_internal_instead_of_deleting() {
+        let hub = crate::Hub::in_memory(ua_core::Config::for_home(std::env::temp_dir())).unwrap();
+        let caller = ua_core::Caller::local("builder-1", ua_core::identity::Transport::Http);
+        let id = hub.db().write(|tx| Ok(super::reserve_call(tx, &caller, "task_list", None)?)).unwrap();
+        {
+            let mut guard = super::ReservationGuard::new(hub.clone(), caller.org_id.clone(), Some(id));
+            guard.transfer_to_work();
+        }
+        let outcome: String = hub
+            .db()
+            .read(|c| Ok(c.query_row("SELECT outcome FROM tool_calls WHERE id = ?1", [id], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(outcome, "internal");
     }
 }
 
