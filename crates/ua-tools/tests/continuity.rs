@@ -977,8 +977,12 @@ async fn the_sweep_proposes_and_health_counts_without_writing() {
     assert_eq!(health["stale"], 4);
     assert_eq!(health["stale_actionable"], 2, "{health}");
     assert_eq!(health["open"], 6);
-    let e = h.act_err(&builder(), "queue_health", json!({ "stale_days": 0 })).await;
-    assert_eq!(e.code(), "invalid_argument");
+    for bad_days in [0_i64, -1, 36_501, i64::MAX] {
+        let e = h.act_err(&builder(), "queue_health", json!({ "stale_days": bad_days })).await;
+        assert_eq!(e.code(), "invalid_argument", "stale_days={bad_days}: {e:?}");
+    }
+    let max_ok = h.act_ok(&builder(), "queue_health", json!({ "stale_days": 36_500 })).await;
+    assert_eq!(max_ok["stale_days"], 36_500);
 }
 
 #[tokio::test]

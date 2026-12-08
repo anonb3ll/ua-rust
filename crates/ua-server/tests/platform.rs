@@ -485,6 +485,8 @@ async fn queue_health_serves_counts_validates_query_and_gates_by_profile() {
         "/api/queue-health?stale_days=7&stale_days=14",
         "/api/queue-health?stale_days=0",
         "/api/queue-health?stale_days=-5",
+        "/api/queue-health?stale_days=36501",
+        "/api/queue-health?stale_days=9223372036854775807",
     ] {
         let (status, v) = read(&hub, bad, BUILDER).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {v}");

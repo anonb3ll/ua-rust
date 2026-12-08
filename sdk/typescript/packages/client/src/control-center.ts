@@ -29,8 +29,22 @@ import {
   type WorkProductSubmitRequest,
 } from "@unified-agent/protocol";
 
-import { HubAuthError, HubTransportError, HubValidationError } from "./errors.js";
+import {
+  HubApprovalRequiredError,
+  HubAuthError,
+  HubTransportError,
+  HubValidationError,
+} from "./errors.js";
 import type { FetchLike } from "./hub.js";
+
+const PendingApprovalEnvelope = z
+  .object({
+    approval_id: z.number().int().positive(),
+    status: z.literal("pending"),
+    tool: z.string().min(1),
+    payload: z.record(z.string(), z.unknown()).optional().default({}),
+  })
+  .passthrough();
 
 const PlatformObjectRef = z.object({
   kind: z.string().min(1),
@@ -627,6 +641,20 @@ export class ControlCenterClient {
           );
         }
         throw new HubTransportError("control center returned invalid JSON", { cause });
+      }
+      if (response.status === 202) {
+        const pending = PendingApprovalEnvelope.safeParse(payload);
+        if (pending.success) {
+          throw new HubApprovalRequiredError(
+            pending.data.approval_id,
+            pending.data.tool,
+            pending.data.payload,
+          );
+        }
+        throw new HubValidationError(
+          `control center returned HTTP 202 with invalid pending approval for ${label}`,
+          { cause: pending.error },
+        );
       }
       const parsed = schema.safeParse(payload);
       if (!parsed.success) throw new HubValidationError(`control center returned invalid ${label}`, { cause: parsed.error });

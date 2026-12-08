@@ -4,7 +4,12 @@ import { z } from "zod";
 
 import { ControlCenterClient } from "../src/control-center.ts";
 import type { FetchLike } from "../src/hub.ts";
-import { HubAuthError, HubTransportError, HubValidationError } from "../src/errors.ts";
+import {
+  HubApprovalRequiredError,
+  HubAuthError,
+  HubTransportError,
+  HubValidationError,
+} from "../src/errors.ts";
 
 function jsonResponse(status: number, payload: unknown) {
   return {
@@ -761,6 +766,45 @@ describe("ControlCenterClient", () => {
       await assert.rejects(() => tc.run(client), tc.errorType, tc.name);
       assert.equal(cancelled, 1, `expected body.cancel() once for ${tc.name}`);
     }
+  });
+
+  it("surfaces HTTP 202 pending approvals on GET routes as HubApprovalRequiredError", async () => {
+    const pendingBody = {
+      approval_id: 42,
+      code: "approval_required",
+      status: "pending",
+      tool: "coordination_manage",
+      payload: { action: "queue_health", params: {} },
+    };
+    const gatedClient = new ControlCenterClient({
+      baseUrl: "http://hub",
+      bearerToken: "tok",
+      fetch: async () => jsonResponse(202, pendingBody),
+    });
+
+    for (const run of [
+      () => gatedClient.queueHealth(),
+      () => gatedClient.listRuns(),
+      () => gatedClient.listNodes(),
+      () => gatedClient.listSessions(),
+    ]) {
+      await assert.rejects(run, (err: unknown) => {
+        assert.ok(err instanceof HubApprovalRequiredError);
+        assert.equal(err.code, "approval_required");
+        assert.equal(err.status, 202);
+        assert.equal(err.approvalId, 42);
+        assert.equal(err.tool, "coordination_manage");
+        assert.deepEqual(err.payload, { action: "queue_health", params: {} });
+        return true;
+      });
+    }
+
+    const malformed202 = new ControlCenterClient({
+      baseUrl: "http://hub",
+      bearerToken: "tok",
+      fetch: async () => jsonResponse(202, { status: "weird" }),
+    });
+    await assert.rejects(() => malformed202.queueHealth(), HubValidationError);
   });
 });
 
