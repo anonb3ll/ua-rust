@@ -142,6 +142,14 @@ pub struct ExportSnapshot {
     /// `null` labels for other organizations, so a `hub` bundle's
     /// `resolver_is_requester` for them comes from here (hub-asserted).
     pub self_resolved_approval_ids: Vec<i64>,
+    /// Approval ids, in scope and resolved at or before the cutoff, whose
+    /// legacy redacted decision could not prove `resolver_is_requester`
+    /// because the live `approvals` row no longer reflects that decision;
+    /// ascending. Kept per-approval so fresh checkpoints and export windows
+    /// that do not emit a receipt for these approvals still succeed, while any
+    /// export that needs the fact fails closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indeterminate_self_resolved_approval_ids: Vec<i64>,
     /// Per approval resolved at or before the cutoff, in scope: the receipt
     /// fields the hub can rewrite after the resolution (`approvals.payload`
     /// loses relay text; `approvals.run_id` is linked by dispatch), frozen.
@@ -197,6 +205,10 @@ impl ExportSnapshot {
 
     pub fn self_resolved(&self, approval_id: i64) -> bool {
         self.self_resolved_approval_ids.binary_search(&approval_id).is_ok()
+    }
+
+    pub fn self_resolved_indeterminate(&self, approval_id: i64) -> bool {
+        self.indeterminate_self_resolved_approval_ids.binary_search(&approval_id).is_ok()
     }
 
     pub fn task_ordinal(&self, raw: i64) -> Option<i64> {
@@ -530,6 +542,8 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
     for stamps in withheld_rows.values_mut() {
         stamps.sort_by(|a, b| cmp_ts(a, b).then(a.cmp(b)));
     }
+    let (self_resolved_approval_ids, indeterminate_self_resolved_approval_ids) =
+        self_resolved_approvals(conn, org, &cutoff_ts, &resolved_events)?;
     Ok(ExportSnapshot {
         format: SNAPSHOT_FORMAT.to_string(),
         class: cp.class.as_str().to_string(),
@@ -537,7 +551,8 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
         checkpoint_digest: cp.digest(),
         message_rows: message_rows(conn, org, &cutoff_ts)?,
         release_revision_ids: live_release_revisions(conn, org)?,
-        self_resolved_approval_ids: self_resolved_approvals(conn, org, &cutoff_ts, &resolved_events)?,
+        self_resolved_approval_ids,
+        indeterminate_self_resolved_approval_ids,
         approval_facts: approval_facts(conn, cp.class, org, &cutoff_ts, &resolved_events)?,
         artifact_runs: artifact_runs(conn, org, &cutoff_ts)?,
         owned_ids,
@@ -877,12 +892,12 @@ fn self_resolved_approvals(
     org: Option<&str>,
     cutoff_ts: &str,
     events: &ApprovalEventHistory,
-) -> UaResult<Vec<i64>> {
+) -> UaResult<(Vec<i64>, Vec<i64>)> {
     if !table_exists(conn, "approvals")?
         || !column_exists(conn, "approvals", "resolved_by")?
         || !column_exists(conn, "approvals", "resolved_at")?
     {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let has_org = column_exists(conn, "approvals", "org_id")?;
     let status_col = if column_exists(conn, "approvals", "status")? { "status" } else { "NULL" };
@@ -910,8 +925,11 @@ fn self_resolved_approvals(
     //    to `approvals.resolved_by` ONLY when the live row still reflects that
     //    checkpointed decision (matching status, `resolved_at <= cutoff_ts`,
     //    no post-decision `relay.cancelled`, no post-checkpoint resolution);
-    //    otherwise fail closed rather than trust mutable row state.
+    //    otherwise record the approval as indeterminate so fresh checkpoints
+    //    and unaffected windows still succeed while any export that emits a
+    //    receipt needing this fact fails closed.
     let mut ids = Vec::new();
+    let mut indeterminate = Vec::new();
     for (id, status, req, res, at) in rows {
         let ev = events.decided.get(&id);
         let resolved_by_cutoff =
@@ -924,28 +942,15 @@ fn self_resolved_approvals(
         } else if let Some(ledger_resolver) = ev.and_then(|e| e.resolved_by.as_deref()) {
             req.as_deref().is_some_and(|a| super::labels_equal(a, ledger_resolver))
         } else if let Some(e) = ev {
-            let unverifiable: Option<&'static str> = if events.resolved_after_cutoff.contains(&id) {
-                Some("a post-checkpoint agent.approval.resolved event superseded the live row")
-            } else if events.latest_relay_cancel_seq.get(&id).is_some_and(|&cseq| cseq > e.seq) {
-                Some("a relay.cancelled event withdrew the approval after the decision")
-            } else if !legacy_decision_matches_status(e.decision.as_deref(), status.as_deref()) {
-                Some("approvals.status disagrees with the checkpointed decision")
-            } else if at.as_deref().is_none_or(|ts| cmp_ts(ts, cutoff_ts) == Ordering::Greater) {
-                Some("approvals.resolved_at is absent or past the checkpoint cutoff")
-            } else if req.as_deref().is_some_and(|s| !s.trim().is_empty())
-                && res.as_deref().is_none_or(|s| s.trim().is_empty())
-            {
-                Some("approvals.resolved_by is absent")
-            } else {
-                None
-            };
-            if let Some(reason) = unverifiable {
-                return Err(UaError::conflict(format!(
-                    "approval {id} was resolved before the checkpoint without a ledger \
-                     resolver_is_requester fact or resolved_by label, and its live approvals row \
-                     cannot prove the historic resolver ({reason}); refusing to infer separation of \
-                     duties from mutable row state without a pre-existing frozen snapshot"
-                )));
+            let unverifiable = events.resolved_after_cutoff.contains(&id)
+                || events.latest_relay_cancel_seq.get(&id).is_some_and(|&cseq| cseq > e.seq)
+                || !legacy_decision_matches_status(e.decision.as_deref(), status.as_deref())
+                || at.as_deref().is_none_or(|ts| cmp_ts(ts, cutoff_ts) == Ordering::Greater)
+                || (req.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    && res.as_deref().is_none_or(|s| s.trim().is_empty()));
+            if unverifiable {
+                indeterminate.push(id);
+                continue;
             }
             matches!((req.as_deref(), res.as_deref()), (Some(a), Some(b)) if super::labels_equal(a, b))
         } else {
@@ -956,7 +961,8 @@ fn self_resolved_approvals(
         }
     }
     ids.sort_unstable();
-    Ok(ids)
+    indeterminate.sort_unstable();
+    Ok((ids, indeterminate))
 }
 
 /// The stored snapshot for `checkpoint_id`, if the table and row exist.

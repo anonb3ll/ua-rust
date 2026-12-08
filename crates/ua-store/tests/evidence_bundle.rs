@@ -10223,12 +10223,25 @@ fn legacy_redacted_approval_fails_closed_after_withdrawal_and_keeps_frozen_truth
             matches!(export_err, ua_core::UaError::Conflict { .. }),
             "expected Conflict when historic legacy resolver is unverifiable, got: {export_err:?}"
         );
-        let snap_err = db
-            .write(|tx| snapshot_checkpoint(tx, &cp, "2099-01-01T00:01:00Z"))
-            .expect_err("snapshotting a withdrawn legacy redacted approval must fail closed");
+        // Taking a snapshot still succeeds and records the approval as
+        // indeterminate rather than blocking unrelated checkpoints/windows,
+        // while exporting the affected window from that snapshot still fails closed.
+        db.write(|tx| snapshot_checkpoint(tx, &cp, "2099-01-01T00:01:00Z")).unwrap();
+        let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &cp)).unwrap().unwrap();
         assert!(
-            matches!(snap_err, ua_core::UaError::Conflict { .. }),
-            "expected Conflict from snapshot_checkpoint, got: {snap_err:?}"
+            snap.self_resolved_indeterminate(aid),
+            "post-withdrawal snapshot must record legacy approval {aid} as indeterminate"
+        );
+        assert!(
+            !snap.self_resolved(aid),
+            "indeterminate legacy approval {aid} must not fabricate self_resolved"
+        );
+        let frozen_affected_err = db
+            .read(|c| export_bundle(c, &out.path().join("frozen-post-cancel"), &export_opts(&cp)))
+            .expect_err("exporting an affected window from a post-withdrawal snapshot must fail closed");
+        assert!(
+            matches!(frozen_affected_err, ua_core::UaError::Conflict { .. }),
+            "expected Conflict from affected window export, got: {frozen_affected_err:?}"
         );
 
         // 2. Frozen BEFORE the withdrawal: re-exporting after the different
@@ -10367,6 +10380,165 @@ fn legacy_redacted_approval_fails_closed_after_withdrawal_and_keeps_frozen_truth
     assert!(
         matches!(later_err, ua_core::UaError::Conflict { .. }),
         "expected Conflict when post-checkpoint resolved event supersedes live row, got: {later_err:?}"
+    );
+}
+
+/// Positive control for #2884 (scope of indeterminate legacy decisions):
+/// an older unprovable legacy redacted approval that was withdrawn before a
+/// fresh checkpoint must NOT block creating/snapshotting that fresh checkpoint
+/// or exporting a later incremental window that excludes the old decision,
+/// while an export whose window includes the old decision still fails closed.
+#[test]
+fn indeterminate_legacy_approval_does_not_block_fresh_checkpoints_or_later_windows() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let old_canon = ua_core::canonical::to_string(&json!({ "action": "acme-legacy-old" }));
+    let old_digest = sha256_hex(old_canon.as_bytes());
+    let new_canon = ua_core::canonical::to_string(&json!({ "action": "acme-modern-new" }));
+    let new_digest = sha256_hex(new_canon.as_bytes());
+
+    let (_d, db) = open_test_db();
+    let (cp_old, cp_fresh, old_head_seq) = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            // 1. Old legacy redacted approval (no `resolver_is_requester`,
+            //    `resolved_by: null`), later withdrawn by a different actor.
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (67, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-requester', \
+                 'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                [&old_canon],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.approval.resolved",
+                    json!({
+                        "approval_id": 67,
+                        "tool": "deploy_prod",
+                        "decision": "approve",
+                        "resolved_by": Value::Null,
+                        "transport": "ui",
+                        "payload_sha256": old_digest
+                    }),
+                )
+                .by("system"),
+            )?;
+            // Withdraw approval 67 with a different actor so its historic
+            // resolver is now unprovable.
+            tx.execute(
+                "UPDATE approvals SET status = 'revoked', resolved_by = 'acme-operator', \
+                 resolved_at = '2026-11-21T00:00:00Z', updated_at = '2026-11-21T00:00:00Z' \
+                 WHERE id = 67",
+                [],
+            )?;
+            let cancel_ev = ledger::append(
+                tx,
+                EventInput::new(
+                    "acme",
+                    "relay.cancelled",
+                    json!({
+                        "draft_id": 7,
+                        "approval_id": 67,
+                        "approval_status": "revoked",
+                        "target": "example/repo#7",
+                        "previous_status": "pending_approval",
+                        "transport": "ui"
+                    }),
+                )
+                .by("acme-operator"),
+            )?
+            .expect("relay.cancelled appended");
+            let cp_old = write_hub_cp_at_head(tx, "cp-old-boundary", &sk, FIXTURE_KEY_ID)?;
+
+            // 2. Later modern legitimate approval in a subsequent window.
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, reason, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (68, 'acme', 'deploy_prod', ?1, 'acme-requester', 'approved', NULL, 'acme-approver', \
+                 'ui', '2026-11-22T00:04:00Z', '2026-11-22T00:05:00Z', '2026-11-22T00:05:00Z')",
+                [&new_canon],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.approval.resolved",
+                    json!({
+                        "approval_id": 68,
+                        "tool": "deploy_prod",
+                        "decision": "approve",
+                        "resolved_by": Value::Null,
+                        "resolver_is_requester": false,
+                        "transport": "ui",
+                        "payload_sha256": new_digest
+                    }),
+                )
+                .by("system"),
+            )?;
+            let cp_fresh = write_hub_cp_at_head(tx, "cp-fresh-later", &sk, FIXTURE_KEY_ID)?;
+            Ok((cp_old, cp_fresh, cancel_ev.seq))
+        })
+        .unwrap();
+
+    // Pinned earlier checkpoint so the verifier can verify the incremental window.
+    let cp_old_rec = db.read(|c| ua_store::evidence::checkpoint_get(c, &cp_old)).unwrap().unwrap();
+    let mut later_opts = export_opts(&cp_fresh);
+    later_opts.from_seq = Some(old_head_seq);
+    let mut later_trust = trust.clone();
+    later_trust.pinned_hub =
+        Some(PinnedHubHead { seq: cp_old_rec.seq.unwrap(), hash: cp_old_rec.hash.unwrap() });
+
+    let out = tempdir().unwrap();
+
+    // 1. Reconstructed export of the UNAFFECTED later window (excludes #67,
+    //    includes only #68) succeeds, signs, and verifies cleanly.
+    let dir_rec = out.path().join("later-reconstructed");
+    let res_rec = db.read(|c| export_bundle(c, &dir_rec, &later_opts)).unwrap();
+    sign_bundle_offline(&dir_rec, &sk);
+    let v_rec = verify_bundle_dir(&dir_rec, &later_trust).unwrap();
+    assert!(v_rec.ok, "unaffected later window (reconstructed) must verify: {v_rec:?}");
+    assert!(!dir_rec.join("approvals/67.json").exists());
+    assert!(dir_rec.join("approvals/68.json").exists());
+
+    // 2. Taking a fresh snapshot for `cp_fresh` succeeds (recording #67 as
+    //    indeterminate), and exporting the unaffected later window from the
+    //    frozen snapshot matches the reconstructed export byte-for-byte.
+    db.write(|tx| snapshot_checkpoint(tx, &cp_fresh, "2026-11-22T00:06:00Z")).unwrap();
+    let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &cp_fresh)).unwrap().unwrap();
+    assert!(snap.self_resolved_indeterminate(67), "old withdrawn legacy approval 67 must be indeterminate");
+    assert!(!snap.self_resolved(67));
+    assert!(!snap.self_resolved_indeterminate(68));
+    assert!(!snap.self_resolved(68));
+
+    let dir_frz = out.path().join("later-frozen");
+    let res_frz = db.read(|c| export_bundle(c, &dir_frz, &later_opts)).unwrap();
+    sign_bundle_offline(&dir_frz, &sk);
+    let v_frz = verify_bundle_dir(&dir_frz, &later_trust).unwrap();
+    assert!(v_frz.ok, "unaffected later window (frozen) must verify: {v_frz:?}");
+    assert_eq!(res_rec.manifest, res_frz.manifest, "unaffected later window frozen/reconstructed drift");
+    assert_eq!(
+        std::fs::read(dir_rec.join("approvals/68.json")).unwrap(),
+        std::fs::read(dir_frz.join("approvals/68.json")).unwrap(),
+        "unaffected later window receipt must match byte-for-byte"
+    );
+
+    // 3. Exporting the AFFECTED full window (includes #67) from `cp_fresh`
+    //    still fails closed with Conflict.
+    let affected_err = db
+        .read(|c| export_bundle(c, &out.path().join("affected-full"), &export_opts(&cp_fresh)))
+        .expect_err("export window that includes indeterminate approval 67 must fail closed");
+    assert!(
+        matches!(affected_err, ua_core::UaError::Conflict { .. }),
+        "expected Conflict for affected window including #67, got: {affected_err:?}"
     );
 }
 

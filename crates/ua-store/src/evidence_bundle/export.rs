@@ -1506,13 +1506,24 @@ fn collect_approval_receipts(
         let raw_req_label =
             ledger_requester.or(requested_by.clone()).unwrap_or_else(|| "unknown".to_string());
         let ledger_resolver = ev_payload.get("resolved_by").and_then(Value::as_str).map(str::to_string);
+        let snapshot_self_resolved = || -> UaResult<bool> {
+            if snapshot.self_resolved_indeterminate(raw_aid) {
+                return Err(UaError::conflict(format!(
+                    "approval {raw_aid} was resolved before the checkpoint without a ledger \
+                     resolver_is_requester fact or resolved_by label, and its live approvals row \
+                     cannot prove the historic resolver; refusing to export a receipt from mutable \
+                     row state without a pre-existing frozen snapshot"
+                )));
+            }
+            Ok(snapshot.self_resolved(raw_aid))
+        };
         let (req_label, resolver_label, resolver_is_requester) = if redact_for_hub {
-            (LABEL_PLACEHOLDER.to_string(), LABEL_PLACEHOLDER.to_string(), snapshot.self_resolved(raw_aid))
+            (LABEL_PLACEHOLDER.to_string(), LABEL_PLACEHOLDER.to_string(), snapshot_self_resolved()?)
         } else {
             let req = receipt_label(&raw_req_label);
             let res = receipt_label(ledger_resolver.as_deref().unwrap_or(LABEL_PLACEHOLDER));
             let same = if req == LABEL_PLACEHOLDER || res == LABEL_PLACEHOLDER {
-                snapshot.self_resolved(raw_aid)
+                snapshot_self_resolved()?
             } else {
                 labels_equal(&req, &res)
             };

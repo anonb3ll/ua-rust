@@ -587,10 +587,12 @@ clear `resolved_by` label from the ledger event itself, falling back to
 `approvals.resolved_by` only for a legacy redacted decision whose live row
 still matches the checkpointed decision (matching status, `resolved_at` at or
 before the cutoff, no post-decision `relay.cancelled` and no post-checkpoint
-`agent.approval.resolved`). If a legacy redacted decision has no pre-existing
-frozen snapshot and its live row was rewritten after the decision, snapshot
-capture fails closed (`conflict`) rather than trusting mutable row state. The
-snapshot also cuts the resolved-event scan by the checkpoint's ledger `seq` and
+`agent.approval.resolved`). If a legacy redacted decision has no pre-existing frozen snapshot and its live
+row was rewritten after the decision, the snapshot records that approval as
+indeterminate rather than failing snapshot capture globally: fresh checkpoints
+and export windows that do not emit a receipt for that approval still succeed,
+while any export that needs its `resolver_is_requester` fact fails closed
+(`conflict`) rather than trusting mutable row state. The snapshot also cuts the resolved-event scan by the checkpoint's ledger `seq` and
 keeps every approval whose `agent.approval.resolved` event is at or before that
 `seq`, even if a post-checkpoint withdrawal later moved `approvals.resolved_at`
 past the cutoff (#2884). A withdrawal still rewrites the row, and the row is
