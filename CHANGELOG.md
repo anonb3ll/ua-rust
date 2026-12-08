@@ -21,11 +21,20 @@ from its commit history.
   create is never adopted. A hub owner is decided by user id. Login chooses
   a membership by credential (login link or passkey, never by the typed
   name), every request re-validates it (a removed or renamed membership
-  ends the session), and `POST /login/switch` moves a session to the same
-  person's membership in another organization with a new session id and
-  CSRF token. `GET /api/session` lists the person's memberships. The
-  `is_human` checks outside `ua-org` are pinned at 37 (from 42) by
-  `authz_guard`; M2b takes them to zero.
+  ends the session, even when undone within the same second: the session
+  id carries the membership's generation, a counter, not a timestamp), and
+  `POST /login/switch` moves a session to the same person's membership in
+  another organization with a new session id and CSRF token. Hub authority
+  is the user's, by id, on every request: only a hub owner's session acts as
+  a human; any other person, such as a hub owner removed from
+  `human_identities` whose membership stays, acts as a `member` (verified
+  as itself, `reviewer` profile, no human authority, no OAuth consent).
+  `GET /api/session` lists the person's memberships and says whether they
+  are a hub owner. `ua login-revoke <name|user-id> [--passkeys]` revokes a
+  person's sessions, login links, ceremonies and optionally passkeys by user
+  id on the hub host (`docs/operations.md`, section 8). The `is_human`
+  checks outside `ua-org` are pinned at 37 (from 42) by `authz_guard`; M2b
+  takes them to zero.
 
 - Ledger attribution by principal id (slice I7e of
   `docs/identity-migration.md`; no schema, no new hash form). An event a
@@ -1287,7 +1296,11 @@ from its commit history.
   Only `org_owner` and `org_admin` memberships sign in until M2b reads
   roles; a person session outside the default organization runs under the
   `reviewer` profile until M3; OAuth consent needs a default-organization
-  session.
+  session of a hub owner. Removing a label from `human_identities` no longer
+  ends that person's sessions: it removes their hub authority on the next
+  start, and the membership signs in as a `member` until `ua login-revoke`
+  ends its sessions. A session cookie from an earlier build of this slice
+  (no generation in its id) is refused: sign in again.
 
 - `ua serve` with a loopback `bind` refuses to start when the same port on
   the other loopback family is in use (`refusing to start: [::1]:8765 is
