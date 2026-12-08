@@ -5124,7 +5124,6 @@ dependencies = [
  "libc",
  "memory-serve",
  "rand 0.9.5",
- "reqwest",
  "rmcp",
  "rusqlite",
  "rustls",

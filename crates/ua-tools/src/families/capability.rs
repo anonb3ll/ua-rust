@@ -76,8 +76,9 @@ fn known_label(c: &Connection, cfg: &Config, org: &str, label: &str) -> UaResult
     }
     let token: Option<i64> = c
         .query_row(
-            "SELECT 1 FROM agent_tokens WHERE org_id = ?1 AND agent_label = ?2 AND status = 'active' LIMIT 1",
-            [org, label],
+            "SELECT 1 FROM agent_tokens WHERE org_id = ?1 AND agent_label = ?2 AND status = 'active' \
+             AND (expires_at IS NULL OR expires_at > ?3) LIMIT 1",
+            rusqlite::params![org, label, ua_core::time::now()],
             |r| r.get(0),
         )
         .optional()?;

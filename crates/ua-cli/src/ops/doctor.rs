@@ -22,7 +22,8 @@ pub struct DoctorArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
-    /// Treat warnings (`warn`) as failures for CI/ops scripts.
+    /// Treat warnings (`warn`) as failures for CI/ops scripts. The standing
+    /// `exec_posture` warning (no OS sandbox yet) is not counted.
     #[arg(long)]
     pub strict: bool,
     /// Allow a non-loopback `bind` (for example `0.0.0.0:8765` in Docker) as long
@@ -71,7 +72,7 @@ pub struct DoctorSummary {
     pub fail: usize,
 }
 
-fn check(name: &str, status: Status, detail: impl Into<String>) -> CheckResult {
+pub(crate) fn check(name: &str, status: Status, detail: impl Into<String>) -> CheckResult {
     CheckResult { name: name.to_string(), status, detail: detail.into() }
 }
 
@@ -829,6 +830,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
                 None => check("cargo_config", Status::Pass, "no untrusted ancestor cargo config found"),
             });
             checks.push(check_policy(&cfg));
+            checks.extend(super::posture::checks(&cfg));
 
             match ua_store::backup::check_database(&db_path) {
                 Ok(h) if !h.exists => {
@@ -908,7 +910,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
     let pass = checks.iter().filter(|c| c.status == Status::Pass).count();
     let warn = checks.iter().filter(|c| c.status == Status::Warn).count();
     let fail = checks.iter().filter(|c| c.status == Status::Fail).count();
-    let ok = fail == 0 && (!args.strict || warn == 0);
+    let ok = fail == 0 && (!args.strict || super::posture::strict_warnings(&checks) == 0);
     let report =
         DoctorReport { ok, strict: args.strict, summary: DoctorSummary { pass, warn, fail }, checks };
 

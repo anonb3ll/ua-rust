@@ -1,5 +1,6 @@
 //! The `ua` command.
 
+mod harden;
 mod ops;
 
 use std::io::Read;
@@ -447,6 +448,12 @@ async fn run(held: &mut Held, inherited: ua_server::listen::Inherited) -> anyhow
         use tracing_subscriber::util::SubscriberInitExt;
         tracing_subscriber::registry().with(log_layer(filter, std::io::stderr)).init();
     }
+    // The long-lived processes that hold the managed-secret key and bearer
+    // tokens: hide their memory and environment from same-user children
+    // before any configuration or `.env` file is read.
+    if matches!(cli.cmd, Cmd::Serve | Cmd::Mcp { .. }) {
+        harden::harden_process();
+    }
 
     let is_evidence_verify = matches!(
         &cli.cmd,
@@ -631,6 +638,11 @@ async fn run_cmd(
                             ua_tools::families::workspace::sweep_run_homes();
                             if let Some(w) = ua_tools::families::workspace::cargo_config_warning(&cfg) {
                                 tracing::warn!("{w}");
+                            }
+                            // A workspace inside UA_HOME (or a leftover old default there).
+                            let ws = ops::posture::check_workspace_location(&cfg);
+                            if ws.status != ops::doctor::Status::Pass {
+                                tracing::warn!("{}", ws.detail);
                             }
                             // One toolchain lookup in the background, so cargo started by a
                             // build tool or script finds the toolchain on a fresh hub.

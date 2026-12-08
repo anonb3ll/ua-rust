@@ -1113,3 +1113,56 @@ async fn plain_http_without_secret_to_operator_configured_peer_is_allowed() {
     assert_eq!(resp.body().await.unwrap().bytes, b"plain-ok");
     assert_eq!(server.seen().len(), 1);
 }
+
+#[tokio::test]
+async fn oauth_cimd_policy_enforces_global_unicast_and_bounds() {
+    assert!(Outbound::named("oauth.cimd").is_ok());
+
+    // A DNS answer carrying a NAT64 address of a public IPv4 is refused by
+    // GlobalUnicastOnly before any connection is attempted.
+    let nat64: SocketAddr = "[64:ff9b::808:808]:443".parse().unwrap();
+    let out = Outbound::with_lookup(crate::policy::OAUTH_CIMD, fake_lookup("app.example.com", vec![nat64]))
+        .unwrap();
+    let url = Url::parse("https://app.example.com/oauth/client.json").unwrap();
+    let err = out.send(Request::get(url.clone())).await.err().unwrap();
+    assert!(
+        matches!(err, OutboundError::AddressRefused { ref host, reason: "NAT64", .. } if host == "app.example.com"),
+        "{err:?}"
+    );
+
+    // One private address in a mixed answer poisons the whole lookup.
+    let public: SocketAddr = "93.184.216.34:443".parse().unwrap();
+    let private: SocketAddr = "10.0.0.5:443".parse().unwrap();
+    let out = Outbound::with_lookup(
+        crate::policy::OAUTH_CIMD,
+        fake_lookup("app.example.com", vec![public, private]),
+    )
+    .unwrap();
+    let err = out.send(Request::get(url)).await.err().unwrap();
+    assert!(
+        matches!(err, OutboundError::AddressRefused { ip, reason: "private", .. } if ip == private.ip()),
+        "{err:?}"
+    );
+
+    // Under the loopback test hook, redirects stay disabled and the 5 KiB cap applies.
+    let server = Server::start(|req| {
+        if req.starts_with("GET /redirect ") {
+            redirect(302, "/next")
+        } else if req.starts_with("GET /big ") {
+            ok(&"x".repeat(5 * 1024 + 1))
+        } else {
+            ok(&"x".repeat(5 * 1024))
+        }
+    })
+    .await;
+    let out = Outbound::new(crate::policy::OAUTH_CIMD.loopback_test_hook()).unwrap();
+    let resp = out.send(Request::get(server.url("/redirect"))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(server.seen().len(), 1);
+
+    let resp = out.send(Request::get(server.url("/big"))).await.unwrap();
+    assert!(matches!(resp.bytes().await, Err(OutboundError::TooLarge { limit: 5120 })));
+
+    let resp = out.send(Request::get(server.url("/exact"))).await.unwrap();
+    assert_eq!(resp.bytes().await.unwrap().len(), 5 * 1024);
+}

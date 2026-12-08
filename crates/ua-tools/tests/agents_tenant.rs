@@ -1947,24 +1947,149 @@ async fn a_legacy_label_stored_before_gate_1_still_resolves() {
     h.sql("INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) VALUES ('default', 'tok.agent', 'tok-hash', 't0');")
         .unwrap();
     h.ok(&agent("tok.agent", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
-    // A label held only by a revoked token is free, so registering it again
-    // is a new name; a token past its `expires_at` but still `active` still
-    // holds its label (docs/organization.md §3).
+    // A label held only by a revoked token or an active token past its
+    // `expires_at` is free, so registering it again is a new name; an
+    // unexpired active token still holds its label (docs/organization.md §3).
     h.sql(
         "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, status) \
              VALUES ('default', 'gone.agent', 'gone-hash', 't0', 'revoked');
          INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, expires_at) \
-             VALUES ('default', 'stale.agent', 'stale-hash', 't0', '2000-01-01T00:00:00Z');",
+             VALUES ('default', 'stale.agent', 'stale-hash', 't0', '2000-01-01T00:00:00+00:00');
+         INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, expires_at) \
+             VALUES ('default', 'live.agent', 'live-hash', 't0', '2099-01-01T00:00:00+00:00');",
     )
     .unwrap();
     let e = refusal(h.call(&agent("gone.agent", DEFAULT_ORG), "agent_heartbeat", json!({})).await);
     assert!(e.contains("invalid_label"), "{e}");
-    h.ok(&agent("stale.agent", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+    let e = refusal(h.call(&agent("stale.agent", DEFAULT_ORG), "agent_heartbeat", json!({})).await);
+    assert!(e.contains("invalid_label"), "{e}");
+    h.ok(&agent("live.agent", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
     // A label hub configuration names is stored hub configuration, not a new name.
     let h = H::with(|cfg, _| {
         cfg.agent_scopes.insert("deploy.bot".into(), "prod".into());
     });
     h.ok(&agent("deploy.bot", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+}
+
+/// An active managed token whose `expires_at` is in the past no longer holds
+/// its label in `label_org` (no cross-org refusal, re-registration succeeds)
+/// and is not usable to authenticate.
+#[tokio::test]
+async fn expired_active_token_releases_its_label_and_is_not_usable() {
+    use ua_tools::families::agents::Reserved;
+    use ua_tools::families::tokens::{digest, held_outside_default, resolve_managed_token};
+    let h = H::new();
+    let expired_a = "expired-token-a-not-real-0123456789abcdef";
+    let expired_b = "expired-token-b-not-real-0123456789abcdef";
+    let fresh_a = "fresh-token-a-not-real-0123456789abcdef";
+    let fresh_b = "fresh-token-b-not-real-0123456789abcdef";
+    h.sql(&format!(
+        "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, expires_at, status) VALUES
+             ('{ORG_B}', 'ephemeral-bot', '{}', 't0', '2000-01-01T00:00:00+00:00', 'active'),
+             ('{ORG_B}', 'reissued-bot', '{}', 't0', '2000-01-01T00:00:00+00:00', 'active');",
+        digest(expired_a),
+        digest(expired_b),
+    ))
+    .unwrap();
+
+    let resolve = |v: &str| {
+        let v = v.to_string();
+        let reserved = Reserved::of(h.hub.cfg());
+        h.hub.db().read(move |c| resolve_managed_token(c, &reserved, &v)).unwrap()
+    };
+    let held = |l: &str| {
+        let l = l.to_string();
+        let reserved = Reserved::of(h.hub.cfg());
+        h.hub.db().read(move |c| held_outside_default(c, &reserved, &l)).unwrap()
+    };
+
+    // Expired tokens are unusable and no longer hold their labels for ORG_B.
+    assert_eq!(resolve(expired_a), None);
+    assert_eq!(resolve(expired_b), None);
+    assert!(!held("ephemeral-bot") && !held("EPHEMERAL-BOT"));
+    assert!(!held("reissued-bot") && !held("REISSUED-BOT"));
+
+    // The default organization can re-register the label and issue a new token.
+    h.ok(&agent("ephemeral-bot", DEFAULT_ORG), "agent_heartbeat", json!({})).await;
+    h.ok(
+        &operator(),
+        "agent_token_issue",
+        json!({ "agent_label": "ephemeral-bot", "value": fresh_a, "ttl_days": 7 }),
+    )
+    .await;
+    let subject = resolve(fresh_a).expect("newly issued token resolves in default org");
+    assert_eq!(subject.org_id, DEFAULT_ORG);
+    assert_eq!(subject.label, "ephemeral-bot");
+
+    // Issuing a token directly (without an agents row yet) also succeeds, and
+    // the new token resolves even while the expired ORG_B row still exists.
+    h.ok(
+        &operator(),
+        "agent_token_issue",
+        json!({ "agent_label": "reissued-bot", "value": fresh_b, "ttl_days": 7 }),
+    )
+    .await;
+    let subject = resolve(fresh_b).expect("new token resolves despite older expired row");
+    assert_eq!(subject.org_id, DEFAULT_ORG);
+    assert_eq!(subject.label, "reissued-bot");
+    assert_eq!(resolve(expired_a), None, "expired token remains unusable");
+    assert_eq!(resolve(expired_b), None, "expired token remains unusable");
+}
+
+/// Control test: an active managed token whose `expires_at` is in the future
+/// (or `NULL`) still holds its label, resolves, and triggers cross-org refusal.
+#[tokio::test]
+async fn unexpired_active_token_still_holds_its_label_and_triggers_cross_org_refusal() {
+    use ua_tools::families::agents::Reserved;
+    use ua_tools::families::tokens::{digest, held_outside_default, resolve_managed_token};
+    let h = H::new();
+    let future_val = "future-token-value-not-real-0123456789abc";
+    let timeless_val = "timeless-token-value-not-real-0123456789a";
+    h.sql(&format!(
+        "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, expires_at, status) VALUES
+             ('{ORG_B}', 'future-bot', '{}', 't0', '2099-01-01T00:00:00+00:00', 'active'),
+             ('{ORG_B}', 'timeless-bot', '{}', 't0', NULL, 'active');",
+        digest(future_val),
+        digest(timeless_val),
+    ))
+    .unwrap();
+
+    let resolve = |v: &str| {
+        let v = v.to_string();
+        let reserved = Reserved::of(h.hub.cfg());
+        h.hub.db().read(move |c| resolve_managed_token(c, &reserved, &v)).unwrap()
+    };
+    let held = |l: &str| {
+        let l = l.to_string();
+        let reserved = Reserved::of(h.hub.cfg());
+        h.hub.db().read(move |c| held_outside_default(c, &reserved, &l)).unwrap()
+    };
+
+    for (label, val) in [("future-bot", future_val), ("timeless-bot", timeless_val)] {
+        let subject = resolve(val).expect("unexpired active token resolves");
+        assert_eq!(subject.org_id, ORG_B, "{label}");
+        assert_eq!(subject.label, label);
+        assert!(held(label) && held(&label.to_uppercase()), "{label}");
+
+        for variant in [label.to_string(), label.to_uppercase()] {
+            let caller = agent(&variant, DEFAULT_ORG);
+            for (tool, args) in
+                [("agent_heartbeat", json!({})), ("session_start", json!({ "kind": "interactive" }))]
+            {
+                let e = h.call(&caller, tool, args).await.unwrap_err();
+                assert_eq!(reason(&e), "agent_label_taken", "{variant}: {tool}: {e:?}");
+            }
+            let e = h
+                .call(
+                    &operator(),
+                    "agent_token_issue",
+                    json!({ "agent_label": variant, "value": "z".repeat(40) }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(reason(&e), "agent_label_taken", "{variant}: agent_token_issue: {e:?}");
+        }
+    }
 }
 
 #[tokio::test]

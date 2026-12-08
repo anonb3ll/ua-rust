@@ -42,7 +42,7 @@ were considered and are not used are under [Planned or not adopted](#planned-or-
 | YAML | serde-saphyr 2.2 | yaml_serde 0.10 | serde_yaml is deprecated; serde_yml is unsound. |
 | Durable workflows | Hand-written state machine with SQLite checkpoints | graph-flow, apalis | No mature LangGraph equivalent. |
 | Process execution | `tokio::process`, argv allowlist, timeout, output cap | process-wrap 10 | No shell, kill the whole process group on timeout. |
-| Sandboxing | Path resolvers in `ua-core` confine file and command tools to a workspace root | landlock 0.4, nono | No kernel sandbox is used. |
+| Sandboxing | Path resolvers in `ua-core` confine file and command tools to a workspace root (default `<home>-workspace`, outside `UA_HOME`) | landlock 0.4, nono | No kernel sandbox is used: children run as the hub user. On Linux `ua serve` and `ua mcp` set `PR_SET_DUMPABLE` 0 so those children cannot read the hub's `/proc` environment or memory; macOS is not covered. |
 | Cron | croner 4.0 | cron 0.17 | |
 | GitHub, Slack, Zulip | Own REST client on reqwest for GitHub and Zulip; own Slack code (signature check, parser, Socket Mode on tokio-tungstenite) | octocrab 0.54, slack-morphism 2.34 | The GitHub client is bound to configured repositories. No Slack SDK: the hub needs only request signing, `apps.connections.open` and the Socket Mode envelope protocol. Zulip has no maintained crate. |
 | IDs | ulid 3 and uuid 1.29 (v4) | — | ULIDs are time-ordered; the code generates only v4 UUIDs, though the `v7` feature is enabled. Existing integer task ids stay integers. |

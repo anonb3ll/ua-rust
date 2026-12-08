@@ -66,7 +66,6 @@ url = "2.5"
 axum-extra = { version = "0.12", features = ["cookie-private"] }
 webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"] }
 # Same TLS setup as ua-tools: rustls with the ring provider (no C toolchain).
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Slack Socket Mode (feature `slack-socket`): the WebSocket protocol only. No
 # TLS feature of its own: the connection is wrapped in tokio-rustls with the
