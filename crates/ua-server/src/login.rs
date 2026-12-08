@@ -747,33 +747,19 @@ async fn peek_login_state(hub: &Hub, id: &str) -> UaResult<Option<PendingLogin>>
     let hash = digest(id);
     hub.db()
         .read_async(move |c| {
-            Ok(c.query_row(
-                "SELECT label, user_id, state FROM webauthn_states WHERE id_hash = ?1 AND kind = 'login' \
-                 AND session_hash IS NULL AND user_id IS NOT NULL AND expires_at > ?2",
-                params![hash, ua_core::time::now()],
-                |r| {
-                    Ok(PendingLogin {
-                        id_hash: hash.clone(),
-                        label: r.get(0)?,
-                        user_id: r.get(1)?,
-                        state: r.get(2)?,
-                    })
-                },
-            )
-            .optional()?)
+            Ok(ua_store::people::login_ceremony(c, &hash, &ua_core::time::now())?.map(|r| PendingLogin {
+                id_hash: hash.clone(),
+                label: r.label,
+                user_id: r.user_id,
+                state: r.state,
+            }))
         })
         .await
 }
 
 /// Delete the ceremony `id_hash` (a refused sign-in still uses it up).
 async fn discard_state(hub: &Hub, id_hash: String) {
-    let _ = hub
-        .db()
-        .write_async(move |tx| {
-            tx.execute("DELETE FROM webauthn_states WHERE id_hash = ?1", [&id_hash])?;
-            Ok(())
-        })
-        .await;
+    let _ = hub.db().write_async(move |tx| ua_store::people::delete_ceremony(tx, &id_hash)).await;
 }
 
 /// A verified passkey assertion, ready to open a session.
@@ -804,20 +790,10 @@ pub fn commit_passkey_login(
     p: &PasskeyLogin<'_>,
 ) -> UaResult<Fenced<(String, Membership)>> {
     let now = ua_core::time::now();
-    let consumed = tx.execute(
-        "DELETE FROM webauthn_states WHERE id_hash = ?1 AND kind = 'login' AND user_id = ?2 \
-         AND session_hash IS NULL AND expires_at > ?3",
-        params![p.ceremony_hash, p.user_id, now],
-    )?;
-    if consumed != 1 {
+    if !ua_store::people::consume_login_ceremony(tx, p.ceremony_hash, p.user_id, &now)? {
         return Ok(Fenced::SourceGone);
     }
-    let held: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM passkeys WHERE cred_id = ?1 AND user_id = ?2)",
-        params![p.cred_id, p.user_id],
-        |r| r.get(0),
-    )?;
-    if !held {
+    if !ua_store::people::passkey_held(tx, p.cred_id, p.user_id)? {
         return Ok(Fenced::SourceGone);
     }
     let Some(m) = ua_tools::people::login_member(tx, ua_core::DEFAULT_ORG, p.user_id)? else {

@@ -355,3 +355,57 @@ pub fn passkeys_of(c: &Connection, user_id: &str) -> UaResult<Vec<PasskeyRow>> {
         .collect::<Result<_, _>>()?;
     Ok(rows)
 }
+
+/// A pending passkey sign-in ceremony: one with a user, started by no
+/// session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginCeremonyRow {
+    pub label: String,
+    pub user_id: String,
+    /// The serialized `webauthn-rs` authentication state.
+    pub state: String,
+}
+
+/// Read the sign-in ceremony `id_hash`, unexpired at `now`, without
+/// consuming it.
+pub fn login_ceremony(c: &Connection, id_hash: &str, now: &str) -> UaResult<Option<LoginCeremonyRow>> {
+    Ok(c.query_row(
+        "SELECT label, user_id, state FROM webauthn_states WHERE id_hash = ?1 AND kind = 'login' \
+         AND session_hash IS NULL AND user_id IS NOT NULL AND expires_at > ?2",
+        params![id_hash, now],
+        |r| Ok(LoginCeremonyRow { label: r.get(0)?, user_id: r.get(1)?, state: r.get(2)? }),
+    )
+    .optional()?)
+}
+
+/// Consume the sign-in ceremony `id_hash` of user `user_id`, unexpired at
+/// `now`. False when no such ceremony is left (expired, used, or deleted by
+/// a revocation).
+pub fn consume_login_ceremony(
+    tx: &mut WriteTx<'_>,
+    id_hash: &str,
+    user_id: &str,
+    now: &str,
+) -> UaResult<bool> {
+    let n = tx.execute(
+        "DELETE FROM webauthn_states WHERE id_hash = ?1 AND kind = 'login' AND user_id = ?2 \
+         AND session_hash IS NULL AND expires_at > ?3",
+        params![id_hash, user_id, now],
+    )?;
+    Ok(n == 1)
+}
+
+/// Delete the ceremony `id_hash`, whatever its kind or state.
+pub fn delete_ceremony(tx: &mut WriteTx<'_>, id_hash: &str) -> UaResult<()> {
+    tx.execute("DELETE FROM webauthn_states WHERE id_hash = ?1", [id_hash])?;
+    Ok(())
+}
+
+/// Whether passkey `cred_id` is still registered to user `user_id`.
+pub fn passkey_held(c: &Connection, cred_id: &str, user_id: &str) -> UaResult<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM passkeys WHERE cred_id = ?1 AND user_id = ?2)",
+        params![cred_id, user_id],
+        |r| r.get(0),
+    )?)
+}
