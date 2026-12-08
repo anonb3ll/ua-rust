@@ -46,7 +46,7 @@ pub(crate) use holds::{task_hold, task_hold_get, task_holds};
 pub use lifecycle::is_retired;
 pub(crate) use lifecycle::{
     agent_forget, agent_pause, agent_resume, agent_retire, agent_state, agent_states, agent_terminate,
-    agent_unretire, stopped,
+    agent_unretire, state_in, stopped,
 };
 pub use proposals::{PROPOSALS_ORG_SCOPE, PROPOSALS_TENANT_PART};
 pub(crate) use proposals::{
