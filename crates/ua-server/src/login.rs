@@ -325,7 +325,7 @@ pub fn session_in_tx(
     sess: &UiSession,
 ) -> UaResult<Option<UiSession>> {
     Ok(match live_session(c, cfg, &sess.id_hash, sess.generation)? {
-        Resolved::Live(now) if now.user_id == sess.user_id && now.org_id == sess.org_id => Some(now),
+        Resolved::Live(now) => (now.user_id == sess.user_id && now.org_id == sess.org_id).then_some(now),
         _ => None,
     })
 }
