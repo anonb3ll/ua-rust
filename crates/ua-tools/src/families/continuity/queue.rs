@@ -62,6 +62,7 @@ use crate::registry::ToolCtx;
 use ua_org::authz::{Authority, Authz};
 
 const DEFAULT_STALE_DAYS: i64 = 30;
+const MAX_STALE_DAYS: i64 = 36_500;
 const ACTIVE_STATUSES: [&str; 4] = ["open", "doing", "waiting_review", "blocked"];
 const HUMAN_ONLY_LANES: [&str; 2] = ["operator-only", "interactive-only"];
 /// Lanes that name no agent: a task in one of them has nobody to move it.
@@ -206,8 +207,8 @@ fn require_holder(w: &Writer, row: &Row, verb: &str) -> UaResult<()> {
 fn stale_days(raw: Option<i64>) -> UaResult<i64> {
     match raw {
         None => Ok(DEFAULT_STALE_DAYS),
-        Some(d) if d >= 1 => Ok(d),
-        Some(_) => Err(UaError::invalid("stale_days must be at least 1")),
+        Some(d) if (1..=MAX_STALE_DAYS).contains(&d) => Ok(d),
+        Some(_) => Err(UaError::invalid(format!("stale_days must be between 1 and {MAX_STALE_DAYS}"))),
     }
 }
 
@@ -393,7 +394,10 @@ struct Stale {
 /// Active tasks with no touch for `days` days and no live work. Inclusive:
 /// exactly `days` days is stale.
 fn stale_tasks(conn: &Connection, org: &str, now: jiff::Timestamp, days: i64) -> UaResult<Vec<Stale>> {
-    let cutoff = now.as_second() - days * 86_400;
+    let cutoff = days
+        .checked_mul(86_400)
+        .and_then(|s| now.as_second().checked_sub(s))
+        .ok_or_else(|| UaError::invalid(format!("stale_days must be between 1 and {MAX_STALE_DAYS}")))?;
     let mut out = Vec::new();
     for row in active_rows(conn, org)? {
         let Some(touched) = last_touch(&row) else { continue };
