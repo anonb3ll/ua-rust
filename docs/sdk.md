@@ -42,6 +42,7 @@ A human credential for `resolveApproval` is a token whose label is in
 | `requestApproval`, `resolveApproval` | `POST /api/approvals/request`, `POST /api/action/approval` | the approval gate, `approval_resolve` |
 | `capabilityCatalog` | `GET /api/capability-catalog` | the registry |
 | `listSessions`, `listNodes` | `GET /api/sessions`, `GET /api/nodes` | `session_list`, `node_list` |
+| `queueHealth` | `GET /api/queue-health` | `coordination_manage` (`queue_health`) |
 | `startNodeSession`, `cancelNodeSession`, `restartNodeSession` | `POST /api/action/node-session` | `node_dispatch`, `coordination_manage` (`node_item_cancel`, `node_item_restart`) |
 | `listRuns` | `GET /api/runs` | `run_list` |
 | `getRun` | `GET /api/runs/{run_id}` | `run_get` (SDK kinds unless `kind` is given) |
@@ -163,7 +164,6 @@ events the same way.
 
 | SDK method or route | Status |
 |---|---|
-| `queueHealth` (`GET /api/queue-health`) | not served (404); legacy hub only, not carried into this repository's SDK |
 | `submitWorkProduct`, `releaseWorkProduct` (`/api/work-products*`) | `501`: not ported (see below) |
 | `GET /api/evidence?format=csv\|markdown\|text\|pdf`, `cursor` | `400`: JSON only, no keyset paging |
 | `GET /api/evidence/export`, `GET /api/platform/provenance-graph` | `501` |
@@ -174,6 +174,15 @@ they were. The redesign is decided: they become generic deliverables reviewed
 through task stages ([parity.md](parity.md), [deliverables.md](deliverables.md)).
 `/api/work-products*` answers `501` and the manifest lists `work_product` with
 `served: false`; the SDK's work-product calls get that answer.
+
+`GET /api/queue-health` runs `coordination_manage(action="queue_health")`
+through the governed registry, accepting an optional `?stale_days=<n>` query
+parameter (unknown, duplicate, non-integer, or out-of-range parameters fail
+closed with `400`). It returns the neutral queue-health counts (`as_of`,
+`stale_days`, `open`, `active`, `by_status`, `parked`, `parked_folded`,
+`stale`, `stale_actionable`, `milestones_review_ready_unjudged`, `milestones`,
+`ready_unowned`) scoped to the caller's organization, rather than the legacy
+hub's deployment-specific machine-layout buckets.
 
 `POST /api/action/node-session` maps `action: "start"` to `node_dispatch`,
 `action: "cancel"` to `coordination_manage(action="node_item_cancel")`, and

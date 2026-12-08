@@ -464,3 +464,128 @@ async fn the_evidence_budget_refuses_appends_past_it() {
     let (status, _) = post(&hub, "/api/evidence", Some(OTHER), body).await;
     assert_eq!(status, StatusCode::CREATED, "another identity has its own budget");
 }
+
+#[tokio::test]
+async fn queue_health_serves_counts_validates_query_and_gates_by_profile() {
+    let hub = TestHub::new(config());
+
+    // Unauthenticated request is rejected with 401.
+    let resp = hub.send(get("/api/queue-health", None, None)).await;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Profile gating flows through Registry::call: the narrow public profile
+    // cannot invoke coordination_manage.
+    let (status, v) = read(&hub, "/api/queue-health", PUBLIC).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+
+    // Unknown, duplicate, non-integer, and out-of-range query params fail closed.
+    for bad in [
+        "/api/queue-health?foo=1",
+        "/api/queue-health?stale_days=abc",
+        "/api/queue-health?stale_days=7&stale_days=14",
+        "/api/queue-health?stale_days=0",
+        "/api/queue-health?stale_days=-5",
+    ] {
+        let (status, v) = read(&hub, bad, BUILDER).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {v}");
+    }
+
+    // Empty queue returns neutral zeroed counts.
+    let (status, empty) = read(&hub, "/api/queue-health", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{empty}");
+    assert_eq!(empty["stale_days"], 30);
+    assert_eq!(empty["open"], 0);
+    assert_eq!(empty["active"], 0);
+    assert_eq!(empty["parked"], 0);
+    assert_eq!(empty["parked_folded"], 0);
+    assert_eq!(empty["stale"], 0);
+    assert_eq!(empty["stale_actionable"], 0);
+    assert_eq!(empty["milestones_review_ready_unjudged"], 0);
+    assert_eq!(empty["ready_unowned"], 0);
+    assert!(empty["as_of"].as_str().is_some_and(|s| !s.is_empty()), "{empty}");
+
+    // Seed two active tasks (one stale) and one parked task.
+    let (s1, t1) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "fresh task" })).await;
+    assert_eq!(s1, StatusCode::CREATED, "{t1}");
+    let (s2, t2) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "old task" })).await;
+    assert_eq!(s2, StatusCode::CREATED, "{t2}");
+    let (s3, t3) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "parked task" })).await;
+    assert_eq!(s3, StatusCode::CREATED, "{t3}");
+    let old_id = t2["id"].as_i64().unwrap();
+    let parked_id = t3["id"].as_i64().unwrap();
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE tasks SET created_at = '2020-01-01T00:00:00+00:00', \
+                 updated_at = '2020-01-01T00:00:00+00:00' WHERE id = ?1",
+                [old_id],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET parked_at = '2026-11-01T00:00:00+00:00', \
+                 parked_by = 'operator', parked_reason = 'test' WHERE id = ?1",
+                [parked_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let (status, health) = read(&hub, "/api/queue-health", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{health}");
+    assert_eq!(health["stale_days"], 30);
+    assert_eq!(health["open"], 2);
+    assert_eq!(health["active"], 2);
+    assert_eq!(health["by_status"]["open"], 2);
+    assert_eq!(health["parked"], 1);
+    assert_eq!(health["stale"], 1);
+    assert_eq!(health["stale_actionable"], 1);
+
+    let (status, wide) = read(&hub, "/api/queue-health?stale_days=3650", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{wide}");
+    assert_eq!(wide["stale_days"], 3650);
+    assert_eq!(wide["stale"], 0);
+}
+
+#[tokio::test]
+async fn queue_health_is_scoped_to_caller_organization() {
+    const ORG_B: &str = "org-b";
+    const B_TOKEN: &str = "org-b-queue-health-token-0123456789abcdef";
+
+    let hub = TestHub::new(config());
+    let b_hash = ua_tools::families::tokens::digest(B_TOKEN);
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES (?1, ?1, 'Org B', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                [ORG_B],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) \
+                 VALUES (?1, 'org-b-builder', ?2, '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![ORG_B, b_hash],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    for title in ["default-1", "default-2"] {
+        let (st, v) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": title })).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+    }
+    let (st, v) = post(&hub, "/api/tasks", Some(B_TOKEN), json!({ "title": "org-b-1" })).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+
+    let (st_def, def_health) = read(&hub, "/api/queue-health", BUILDER).await;
+    assert_eq!(st_def, StatusCode::OK, "{def_health}");
+    assert_eq!(def_health["open"], 2, "{def_health}");
+    assert_eq!(def_health["active"], 2, "{def_health}");
+
+    let (st_b, b_health) = read(&hub, "/api/queue-health", B_TOKEN).await;
+    assert_eq!(st_b, StatusCode::OK, "{b_health}");
+    assert_eq!(b_health["open"], 1, "{b_health}");
+    assert_eq!(b_health["active"], 1, "{b_health}");
+}

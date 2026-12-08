@@ -561,6 +561,58 @@ describe("ControlCenterClient", () => {
       },
     );
   });
+
+  it("reads queue health with optional stale_days and validates query and response", async () => {
+    const calls: string[] = [];
+    const payload = {
+      as_of: "2026-12-08T10:30:00+00:00",
+      stale_days: 7,
+      open: 3,
+      active: 5,
+      by_status: { open: 3, doing: 1, waiting_review: 1, blocked: 0 },
+      parked: 2,
+      parked_folded: 1,
+      stale: 1,
+      stale_actionable: 1,
+      milestones_review_ready_unjudged: 0,
+      milestones: {
+        review_ready: 0,
+        review_ready_unjudged: 0,
+        unjudged_ids: [],
+        milestones: [],
+      },
+      ready_unowned: 1,
+    };
+    const client = new ControlCenterClient({
+      baseUrl: "http://hub",
+      bearerToken: "tok",
+      fetch: async (url) => {
+        calls.push(url);
+        return jsonResponse(200, payload);
+      },
+    });
+
+    const health = await client.queueHealth({ stale_days: 7 });
+    assert.deepEqual(health, payload);
+    assert.equal(calls[0], "http://hub/api/queue-health?stale_days=7");
+
+    await client.queueHealth();
+    assert.equal(calls[1], "http://hub/api/queue-health");
+
+    await assert.rejects(() => client.queueHealth({ stale_days: 0 }), HubValidationError);
+    await assert.rejects(
+      () => client.queueHealth({ extra: 1 } as never),
+      HubValidationError,
+    );
+    assert.equal(calls.length, 2);
+
+    const badClient = new ControlCenterClient({
+      baseUrl: "http://hub",
+      bearerToken: "tok",
+      fetch: async () => jsonResponse(200, { open: "not-a-number" }),
+    });
+    await assert.rejects(() => badClient.queueHealth(), HubValidationError);
+  });
 });
 
 function runRow(overrides: Record<string, unknown> = {}) {

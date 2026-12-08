@@ -84,11 +84,10 @@ with agent and human tokens, against a `ua serve` built from the commit).
 
 ## Not carried into this repository
 
-`ControlCenterClient.queueHealth` (`GET /api/queue-health`) and its
-`QueueHealth` schemas are legacy hub only: `ua serve` does not serve the route,
-and its bucket names described one deployment's machine layout. They were
-removed from the SDK here, together with a `Task` field that described the
-same layout.
+The legacy hub's machine-layout buckets on `GET /api/queue-health` (and the
+matching `Task` field) were not carried into this repository.
+`ControlCenterClient.queueHealth` (`GET /api/queue-health`) now returns the
+neutral queue-health counts from `coordination_manage(action="queue_health")`.
 
 The old repository's `@unified-agent/approval-client` (a Telegram bot that
 resolved approvals with a human bearer token) is not part of this import: it

@@ -65,6 +65,10 @@ describe("SDK conformance — live hub (gated)", { skip: !LIVE }, () => {
     url: HUB_URL!,
     bearerToken: HUB_TOKEN!,
   });
+  const controlCenter = new ControlCenterClient({
+    baseUrl: new URL(HUB_URL!).origin,
+    bearerToken: HUB_TOKEN!,
+  });
 
   it("session open/close: real handshake succeeds and tears down cleanly", async () => {
     await client.ping();
@@ -144,6 +148,20 @@ describe("SDK conformance — live hub (gated)", { skip: !LIVE }, () => {
       () => client.dispatchDeliveryReceipt({ run_id: "conformance-no-such-run" }),
       /unknown dispatch run/,
     );
+  });
+
+  it("queue_health: GET /api/queue-health validates against the neutral schema", async () => {
+    const health = await controlCenter.queueHealth();
+    assert.ok(health.as_of.length > 0);
+    assert.ok(health.stale_days > 0);
+    assert.ok(health.open >= 0);
+    assert.ok(health.active >= 0);
+    assert.ok(health.parked >= 0);
+    assert.ok(health.stale >= 0);
+    assert.ok(Array.isArray(health.milestones.milestones));
+
+    const custom = await controlCenter.queueHealth({ stale_days: 7 });
+    assert.equal(custom.stale_days, 7);
   });
 
   it(`agent label is configured for identification (${AGENT_LABEL})`, () => {
