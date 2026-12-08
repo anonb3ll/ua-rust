@@ -55,6 +55,15 @@ web classifier refused plus only the IPv4-compatible form of a public
 address; `GlobalUnicastOnly` refuses exactly what either old classifier
 refused.
 
+## Loopback probes
+
+`ua_ingress::probe::loopback_listener(addr, timeout)` connects to a
+loopback address and closes the connection at once, sending nothing: it
+tells whether something listens there (`ua doctor`'s `hub_port_hold`,
+through `ua_server::listen::probe_loopback`). Any address that is not
+loopback (`addr::is_loopback`) is refused with `InvalidInput` without
+dialling.
+
 ## Outbound: the guarded client
 
 `ua_ingress::Outbound` is built from a `Policy`, one per destination class.
@@ -503,7 +512,6 @@ category is caught, and that the lookalikes above are not. Baselines:
 
 | Crate | Category | Count | Sites |
 |---|---|---|---|
-| `ua-server` | `client_builder` | 1 | `oauth/cimd.rs` |
 | `ua-server` | `direct_dial` | 3 | `slack_socket.rs::connect`: `TcpStream::connect`, the rustls `TlsConnector`, the WebSocket client handshake |
 | `ua-server` | `inline_address_check` | 5 | loopback checks in `oauth/register.rs` (3) and `login.rs` (2) |
 | `ua-cli` | `inline_address_check` | 1 | `ops/doctor.rs`, the bind address |
@@ -529,6 +537,7 @@ calls `ua_ingress::addr`, so it no longer counts.
 | GitHub REST against a GHES root in `github_api_url` | `github.enterprise`: as `github.rest` for any host, with `OperatorConfigured` addresses |
 | The Obsidian Local REST API (`vault/obsidian.rs`: `obsidian_status`, `_open`, `_active_note`, `_search`, `_append`) | `obsidian.local_rest`: http or https to `obsidian_api_url` (which must name `localhost` or a loopback address), `LoopbackOnly` addresses, certificates not verified, no redirects, 16 MiB cap (refused past it), 20 s for everything |
 | Notification webhook (`notify.rs`: `notify`, `batch_notify`, `flush_digest`, hub events such as `review_ready`) | `notify.webhook`: http or https to `notify_webhook_url`, any host and port, `OperatorConfigured` addresses, no redirects, the body never read (64 KiB cap), 120 s, with each attempt bounded by the caller's timeout (1 to 120 s, default 60; 20 for hub events); credentials (`notify_webhook_secret` or URL credentials) require `https` for any non-loopback address (plain `http` with credentials is loopback-only; plain `http` without credentials stays allowed) |
+| OAuth Client ID Metadata Documents (`oauth/cimd.rs`) | `oauth.cimd`: https on the default port, any host (canonical DNS-only URLs and optional `oauth_cimd_allow` enforced by caller), `GlobalUnicastOnly` addresses, no redirects, 5 KiB cap (refused past it), 5 s for everything |
 
 The loopback test hooks (`fetch_allow_loopback`, `slack_socket_test_api`,
 neither settable from TOML or the environment) apply
@@ -542,8 +551,8 @@ reach a public address.
 ## Planned slices
 
 1. Move the remaining HTTP client consumers onto policies (the MCP
-   gateway and the client ID metadata fetch; the web, Zulip, relay, Slack
-   Web API, GitHub REST, Obsidian and notify consumers have moved).
+   gateway; the web, Zulip, relay, Slack Web API, GitHub REST, Obsidian,
+   notify and OAuth CIMD consumers have moved).
 2. One inbound-delivery table, with a cut-over for GitHub deliveries
    (done: [Inbound deliveries](#inbound-deliveries)).
 3. Slack's signed HTTP routes and Socket Mode onto it (the replay keys and

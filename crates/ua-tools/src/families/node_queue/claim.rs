@@ -17,8 +17,8 @@ use ua_store::WriteTx;
 
 use super::{
     CHANNEL, Dedupe, Item, LEASE_GRACE_S, acceptance, after, before, cancel_item, check_item_id, clip,
-    command, credentials, device_agent, emit, evidence_ref, items_where, load_item, now, owned_node, record,
-    renew_run, require_org, run_gate, run_running, sweep_tx,
+    command, credentials, device_agent, emit, evidence_ref, items_where, load_item, load_node, now,
+    owned_node, record, renew_run, require_org, run_gate, run_running, sweep_tx,
 };
 use crate::families::{governance, nodes};
 use crate::hub::Hub;
@@ -592,22 +592,34 @@ async fn node_claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
     loop {
         let last = op.as_ref().is_some_and(|o| o.reconcile) || Instant::now() >= deadline;
         // Between the first and last attempt, take the write lock only when
-        // something queued for this node is not held: work that is only held
-        // waits for the last attempt (or a release) instead of taking the
-        // writer once a poll.
+        // something queued for this node is not held and passes the
+        // acceptance gate: work that is only held or waiting on device
+        // acceptance waits for the last attempt (or a release / acceptance
+        // change) instead of taking the writer once a poll.
         if !first && !last {
-            let (node, org) = (a.node.trim().to_string(), ctx.caller.org_id.clone());
+            let (hub, node, org) = (ctx.hub.clone(), a.node.trim().to_string(), ctx.caller.org_id.clone());
             let queued: bool = ctx
                 .hub
                 .db()
                 .read_async(move |c| {
+                    let Some(row) = load_node(c, &org, &node)? else {
+                        return Ok(false);
+                    };
+                    let gate = acceptance::claim_gate(c, hub.cfg(), &row)?;
+                    if !gate.real && gate.acceptance_ids.is_empty() {
+                        return Ok(false);
+                    }
+                    debug_assert!(gate.acceptance_ids.len() <= 2);
+                    let acc0 = gate.acceptance_ids.first().map(String::as_str);
+                    let acc1 = gate.acceptance_ids.get(1).map(String::as_str);
                     Ok(c.query_row(
                         &format!(
                             "SELECT EXISTS(SELECT 1 FROM node_dispatch WHERE org_id = ?1 AND node = ?2 \
-                             AND status = 'queued' AND {})",
+                             AND status = 'queued' AND cancel_requested = 0 AND {} \
+                             AND ((backend != ?3 AND ?4) OR (backend = ?3 AND id IN (?5, ?6))))",
                             not_held_sql(HoldScope::Any)
                         ),
-                        params![org, node],
+                        params![org, node, acceptance::BACKEND, gate.real, acc0, acc1],
                         |r| r.get(0),
                     )?)
                 })

@@ -921,18 +921,18 @@ fn push_memory_note_eligibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, 
     // the node row, because the empty alias leaves `graph_nodes` unqualified.
     // Name the outer table explicitly in that case.
     let outer = if alias.is_empty() { "graph_nodes" } else { alias };
-    // The quoted JSON token is a cheap pre-filter, not the decision: `json_each`
+    // Fast pre-filter before touching `json_valid` / `json_each`: parsing JSON
     // on every candidate row cost ~2us/row and blew the exact-PPR floor (graph
-    // bench 5b). But text can contain the quoted token without the array
-    // holding that tag — a crafted tag such as `foo"meta:deleted` closes the
-    // quote — so the token only decides when a decoded element equals the tag.
-    // `CASE` keeps `json_each` off every row the pre-filter rejects, and the
-    // token test comes first so the common path does no JSON parse at all
-    // (`json_valid` would parse every row otherwise). A row whose `tags` is not
-    // JSON at all cannot prove the tag absent, so it stays deleted: the check
-    // fails closed, as the old `instr` did.
-    bind.push(SqlValue::Text(format!("\"{MEMORY_DELETED_TAG}\"")));
-    let token_idx = bind.len();
+    // bench 5b). In RFC 8259 JSON (and SQLite's JSON5 extension), any valid
+    // string element that decodes to `meta:deleted` either contains the literal
+    // bytes `meta:deleted` or uses a backslash escape (such as `\u003a` or
+    // `\u006d`). Skipping JSON parsing only when `m.tags` contains neither the
+    // literal delete tag nor `\` keeps zero JSON parsing on normal rows while
+    // routing every equivalent JSON encoding (Unicode escapes, extra
+    // whitespace, or JSON5 single quotes) through `json_valid` + `json_each`,
+    // matching `ua_memory::note::Eligibility::filter`. A row that trips the
+    // pre-filter with undecodable text cannot prove the tag absent and fails
+    // closed (`ELSE 1`).
     bind.push(SqlValue::Text(MEMORY_DELETED_TAG.to_string()));
     let tag_idx = bind.len();
     bind.push(SqlValue::Text(now()));
@@ -942,9 +942,9 @@ fn push_memory_note_eligibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, 
          SELECT 1 FROM memory m \
          WHERE m.org_id = {outer}.org_id AND m.id = {outer}.external_id \
          AND m.superseded_by IS NULL \
-         AND (CASE WHEN instr(m.tags, ?{token_idx}) = 0 THEN 0 \
+         AND (CASE WHEN instr(m.tags, ?{tag_idx}) = 0 AND instr(m.tags, '\\') = 0 THEN 0 \
               WHEN json_valid(m.tags) \
-              THEN (SELECT COUNT(*) FROM json_each(m.tags) WHERE json_each.value = ?{tag_idx}) \
+              THEN EXISTS (SELECT 1 FROM json_each(m.tags) WHERE json_each.value = ?{tag_idx}) \
               ELSE 1 END) = 0 \
          AND (m.expires_at IS NULL OR m.expires_at > ?{now_idx})))"
     ));

@@ -749,6 +749,131 @@ async fn a_note_hidden_through_the_memory_tools_leaves_its_node_unreadable() {
     );
 }
 
+/// Regression for hub #2885: semantically equivalent JSON encodings of
+/// `meta:deleted` (Unicode escapes, extra whitespace) must produce identical
+/// eligibility in `ua-memory` (`memory_list`) and every graph read surface
+/// (`graph_node_get`, `graph_neighbors`, `graph_traverse`, `graph_expand`),
+/// while harmless backslash-containing tags remain live.
+#[tokio::test]
+async fn equivalent_stored_delete_tag_encodings_match_memory_and_graph_tools() {
+    let (hub, _dir) = hub_with_config(Config::default());
+    let reg = builtin_registry();
+    let dev = caller("builder-1", ActorKind::Agent, Profile::Developer, DEFAULT_ORG);
+
+    let seed_note = save_note(&reg, &hub, &dev, "seed note", json!({})).await;
+    let seed_node = seed_memory_note_node(&hub, &seed_note);
+
+    let cases: &[(&str, &str, bool)] = &[
+        ("canon", r#"["meta:deleted"]"#, false),
+        ("unicode-colon", r#"["meta\u003adeleted"]"#, false),
+        ("unicode-m", r#"["\u006deta:deleted"]"#, false),
+        ("spaced", r#"[ "meta:deleted" ]"#, false),
+        ("live-backslash", r#"["path\\item"]"#, true),
+        ("live-quote", r#"["foo\"meta:deleted"]"#, true),
+        ("live-longer", r#"["meta:deleted-by-human"]"#, true),
+    ];
+
+    let mut seeded = Vec::with_capacity(cases.len());
+    for &(label, raw_tags, expected_eligible) in cases {
+        let note_id = save_note(&reg, &hub, &dev, &format!("body {label}"), json!({})).await;
+        let node_id = seed_memory_note_node(&hub, &note_id);
+        reg.call(
+            &hub,
+            &dev,
+            "graph_edge_assert",
+            json!({ "src_id": seed_node, "dst_id": node_id, "kind": "extends" }),
+        )
+        .await
+        .expect("assert edge");
+
+        let id_copy = note_id.clone();
+        hub.db()
+            .write(move |tx| {
+                tx.execute("UPDATE memory SET tags = ?1 WHERE id = ?2", [raw_tags, id_copy.as_str()])?;
+                Ok(())
+            })
+            .expect("rewrite tags encoding");
+
+        seeded.push((label, raw_tags, expected_eligible, note_id, node_id));
+    }
+
+    let mem_list = reg.call(&hub, &dev, "memory_list", json!({ "limit": 50 })).await.expect("memory_list");
+    let mem_ids: std::collections::HashSet<String> = mem_list["items"]
+        .as_array()
+        .expect("items array")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id").to_string())
+        .collect();
+
+    let nbrs = reg
+        .call(&hub, &dev, "graph_neighbors", json!({ "node_id": seed_node, "direction": "out", "limit": 50 }))
+        .await
+        .expect("graph_neighbors");
+    let nbr_ids: std::collections::HashSet<String> = nbrs["neighbors"]
+        .as_array()
+        .expect("neighbors array")
+        .iter()
+        .map(|item| item["node"]["id"].as_str().expect("node.id").to_string())
+        .collect();
+
+    let trav = reg
+        .call(
+            &hub,
+            &dev,
+            "graph_traverse",
+            json!({ "seed_ids": [seed_node], "direction": "out", "max_hops": 2 }),
+        )
+        .await
+        .expect("graph_traverse");
+    let trav_ids: std::collections::HashSet<String> = trav["nodes"]
+        .as_array()
+        .expect("nodes array")
+        .iter()
+        .map(|item| item["id"].as_str().expect("id").to_string())
+        .collect();
+
+    let exp = reg
+        .call(
+            &hub,
+            &dev,
+            "graph_expand",
+            json!({ "seeds": [{ "node_id": seed_node, "weight": 1.0 }], "walk_direction": "out", "max_results": 50 }),
+        )
+        .await
+        .expect("graph_expand");
+    let exp_ids: std::collections::HashSet<String> = exp["results"]
+        .as_array()
+        .expect("results array")
+        .iter()
+        .map(|item| item["node_id"].as_str().expect("node_id").to_string())
+        .collect();
+
+    for (label, raw_tags, expected_eligible, note_id, node_id) in &seeded {
+        let mem_ok = mem_ids.contains(note_id);
+        assert_eq!(mem_ok, *expected_eligible, "memory_list mismatch for {label} ({raw_tags})");
+        assert_eq!(
+            note_node_is_readable(&reg, &hub, &dev, node_id).await,
+            mem_ok,
+            "graph_node_get disagreed with memory_list for {label} ({raw_tags})"
+        );
+        assert_eq!(
+            nbr_ids.contains(node_id),
+            mem_ok,
+            "graph_neighbors disagreed with memory_list for {label} ({raw_tags})"
+        );
+        assert_eq!(
+            trav_ids.contains(node_id),
+            mem_ok,
+            "graph_traverse disagreed with memory_list for {label} ({raw_tags})"
+        );
+        assert_eq!(
+            exp_ids.contains(node_id),
+            mem_ok,
+            "graph_expand (PPR) disagreed with memory_list for {label} ({raw_tags})"
+        );
+    }
+}
+
 /// Slice I7e of `docs/identity-migration.md`: the non-default-organization
 /// fence takes ids. An org-b agent whose credential names its immutable id
 /// asserts and retracts an edge there, recorded by that id (never its

@@ -66,7 +66,6 @@ url = "2.5"
 axum-extra = { version = "0.12", features = ["cookie-private"] }
 webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"] }
 # Same TLS setup as ua-tools: rustls with the ring provider (no C toolchain).
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Slack Socket Mode (feature `slack-socket`): the WebSocket protocol only. No
 # TLS feature of its own: the connection is wrapped in tokio-rustls with the
@@ -78,6 +77,14 @@ askama = "0.16.1"
 askama_web = { version = "0.16.0", features = ["axum-0.8"] }
 memory-serve = "2.4.0"
 serde_urlencoded = "0.7"
+# Hub listeners: both loopback families of the port (IPV6_V6ONLY), and
+# adopting sockets a service manager passed (close-on-exec). Already in the
+# tree through tokio.
+socket2 = { version = "0.6", features = ["all"] }
+
+[target.'cfg(unix)'.dependencies]
+# Socket activation: descriptor checks (fcntl, SO_ACCEPTCONN), launchd FFI.
+libc = "0.2"
 
 [build-dependencies]
 memory-serve = "2.4.0"

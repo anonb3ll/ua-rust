@@ -1289,6 +1289,32 @@ from its commit history.
   `reviewer` profile until M3; OAuth consent needs a default-organization
   session.
 
+- `ua serve` with a loopback `bind` refuses to start when the same port on
+  the other loopback family is in use (`refusing to start: [::1]:8765 is
+  already in use by another process ...`), since that process would receive
+  the browser traffic for `localhost`. Stop it, or set
+  `bind_all_loopback = false` to serve the configured address alone (not
+  recommended; `ua doctor` warns). It also now listens on that address, so
+  `ss` and firewall rules see a second listener. The installed
+  `deploy/systemd/ua-hub.service` template now `Requires=ua-hub.socket`;
+  install the socket unit beside it or delete those lines. Started with
+  `LISTEN_FDS` (or by launchd with a `Listeners` socket), `ua serve` serves
+  the passed sockets and does not bind `bind`, and refuses to start when a
+  loopback socket is passed without the other family the host has.
+- With `ua-hub.socket` active, `systemctl stop ua-hub.service` no longer
+  keeps the hub stopped: the next local connection to the port, from any
+  process including an agent's child, starts it again. Stop both units,
+  socket first: `systemctl stop ua-hub.socket ua-hub.service`. Stopping the
+  socket frees the port for anyone to bind until it is started again.
+- A harness that sets `pass_agent_token` gets a run-scoped session
+  credential in `UA_AGENT_BEARER_TOKEN`, never the agent's static bearer
+  (#230). It carries the `acp-session` ceiling: `task_comment` on the run's
+  task and `dispatch_report_self` on its own run and fence only, while the
+  agent's effective profile (a policy `profile_defaults` entry for it, else
+  its configured profile) allows the report. The
+  dispatch approval key `passes_token_of` is renamed
+  `passes_session_credential_of`, so an approval still pending under the old
+  key no longer matches and has to be requested again (fails closed).
 - `orgs` refuses an insert that collides with an existing organization's
   `id`, `slug` or rowid (slice I5b, `orgs_replace_refused`), so an
   `INSERT OR IGNORE INTO orgs` of an organization that already exists, and an
@@ -1696,6 +1722,37 @@ from its commit history.
 
 ### Security
 
+- The hub holds every loopback family of its port. `localhost` (in the
+  default `allowed_hosts`) often resolves to `::1` first, and the hub bound
+  only `127.0.0.1:8765`, so any local user could bind `[::1]:8765` and
+  receive `http://localhost:8765`: the browser's `ua_session` cookie
+  (cookies are not scoped by port or address), the CSRF token from
+  `/api/session`, and the bearer of an MCP client or node configured with
+  `localhost`. With a loopback `bind`, `ua serve` now binds the same port on
+  both `127.0.0.1` and `[::1]` (`IPV6_V6ONLY`) and serves the same router on
+  both; a host without the other family is served on the configured address
+  alone, with a warning. `bind_all_loopback` (default `true`) turns it off.
+  To keep the port held while the hub restarts, `ua serve` now supports
+  socket activation: systemd (`LISTEN_FDS`, checked against `LISTEN_PID`,
+  the variables removed so children never inherit them, descriptors made
+  close-on-exec; TCP listening sockets only, anything else refuses the
+  start) with the new `deploy/systemd/ua-hub.socket` (both families,
+  `BindIPv6Only=ipv6-only`, `NoDelay=true`), which `ua-hub.service` now
+  requires, and launchd (`launch_activate_socket("Listeners")`, a
+  `Sockets` entry in the plist template). A passed set must cover both
+  loopback families as a self-bind does (refused otherwise, unless the host
+  lacks the family), and then the node registration's `hub_features`
+  carry `port_held`. `ua-hub.service` sets `StartLimitIntervalSec=0`, so a
+  hub in a restart loop never fails its socket and frees the port. The
+  compose file publishes the port on the host's `[::1]` too. `ua doctor`
+  gains `hub_port_hold`: it fails when the hub is down and something
+  answers on the other loopback family, or when `systemctl` reports
+  `ua-hub.socket` installed but not active, and warns when only one family
+  answers, when `bind_all_loopback` is off, or when `ua-hub.service` is
+  installed without `ua-hub.socket` (docs/operations.md, "Holding the hub
+  port"). The kill switch for a socket-activated hub is
+  `systemctl stop ua-hub.socket ua-hub.service` (both, socket first);
+  stopping the socket frees the port for anyone until it is started again.
 - The unauthenticated GitHub webhook costs one secret check per delivery:
   it loads and decrypts only the routed organization's secret and computes
   one MAC (over a fixed dummy key when there is no secret), instead of one
