@@ -15,7 +15,8 @@ use axum::response::{IntoResponse, Redirect, Response};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use ua_store::{EventInput, ledger};
+use ua_core::UaResult;
+use ua_store::{EventInput, WriteTx, ledger};
 use ua_tools::families::tokens::digest;
 
 use super::store::{ClientKind, ClientLookup, GrantInfo, insert_grant, load_client, new_family_id};
@@ -24,7 +25,7 @@ use super::{
     not_enabled, random_token, ts_in,
 };
 use crate::AppState;
-use crate::login::{csrf_matches, session_from_headers};
+use crate::login::{Fenced, UiSession, csrf_matches, session_from_headers, session_in_tx};
 
 #[derive(Debug, Deserialize)]
 pub struct AuthorizeQuery {
@@ -347,54 +348,105 @@ pub async fn decide(
     }
 
     let code = random_token(CODE_PREFIX);
-    let family = new_family_id();
-    let (code_hash, human) = (digest(&code), session.label.clone());
+    let (family, code_hash, hub) = (new_family_id(), digest(&code), state.hub.clone());
     let p2 = (p.client_id.clone(), p.client_name.clone(), p.redirect_uri.clone(), p.code_challenge.clone());
     let (scope, resource) = (p.scope.clone(), p.resource.clone());
     let res = state
         .hub
         .db()
         .write_async(move |tx| {
-            let g = GrantInfo {
+            let consent = Consent {
                 family_id: &family,
+                code_hash: &code_hash,
                 client_id: &p2.0,
-                subject: &identity,
+                client_name: &p2.1,
+                redirect_uri: &p2.2,
+                code_challenge: &p2.3,
                 scope: &scope,
                 resource: &resource,
+                identity: &identity,
             };
-            insert_grant(tx, &g, &p2.1, &human, "authorization_code")?;
-            tx.execute(
-                "INSERT INTO oauth_codes (code_hash, family_id, client_id, redirect_uri, code_challenge, scope, \
-                 resource, subject, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    code_hash,
-                    family,
-                    p2.0,
-                    p2.2,
-                    p2.3,
-                    scope,
-                    resource,
-                    identity,
-                    ua_core::time::now(),
-                    ts_in(CODE_TTL_SECS)
-                ],
-            )?;
-            ledger::append(
-                tx,
-                EventInput::new(ua_core::DEFAULT_ORG,
-                    "agent.oauth.consent",
-                    json!({ "client_id": p2.0, "identity": identity, "approved_by": human, "session_id": family }),
-                )
-                .by(human.clone()),
-            )?;
-            Ok(())
+            record_consent(tx, hub.cfg(), &session, &consent)
         })
         .await;
-    if let Err(e) = res {
-        tracing::warn!(error = %e, "could not record consent");
-        return redirect_error(&p, &iss, "server_error", "could not record the approval");
+    match res {
+        Ok(Fenced::Issued(())) => {}
+        Ok(Fenced::SourceGone) => {
+            return error_page(StatusCode::UNAUTHORIZED, "your session has ended; sign in and start again");
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "could not record consent");
+            return redirect_error(&p, &iss, "server_error", "could not record the approval");
+        }
     }
     redirect_with(&p.redirect_uri, &iss, &[("code", &code)], p.state.as_deref())
+}
+
+/// An approved authorization request, ready to become a grant and a code.
+#[derive(Debug, Clone)]
+pub struct Consent<'a> {
+    pub family_id: &'a str,
+    /// The digest of the authorization code.
+    pub code_hash: &'a str,
+    pub client_id: &'a str,
+    pub client_name: &'a str,
+    pub redirect_uri: &'a str,
+    pub code_challenge: &'a str,
+    pub scope: &'a str,
+    pub resource: &'a str,
+    /// The configured OAuth identity the grant acts as.
+    pub identity: &'a str,
+}
+
+/// The consent's issuing transaction: the approving session `sess` is
+/// re-read in `tx` (`crate::login::session_in_tx`) and must still be a live
+/// default-organization session of a hub owner; only then are the grant,
+/// its authorization code and the consent's ledger event written, all in
+/// `tx`. A session revoked since it was validated is
+/// [`Fenced::SourceGone`] and nothing is written.
+pub fn record_consent(
+    tx: &mut WriteTx<'_>,
+    cfg: &ua_core::Config,
+    sess: &UiSession,
+    c: &Consent<'_>,
+) -> UaResult<Fenced<()>> {
+    let approver = session_in_tx(tx, cfg, sess)?.filter(|s| s.org_id == ua_core::DEFAULT_ORG && s.hub_owner);
+    let Some(approver) = approver else { return Ok(Fenced::SourceGone) };
+    let human = approver.label;
+    let g = GrantInfo {
+        family_id: c.family_id,
+        client_id: c.client_id,
+        subject: c.identity,
+        scope: c.scope,
+        resource: c.resource,
+    };
+    insert_grant(tx, &g, c.client_name, &human, "authorization_code")?;
+    tx.execute(
+        "INSERT INTO oauth_codes (code_hash, family_id, client_id, redirect_uri, code_challenge, scope, \
+         resource, subject, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            c.code_hash,
+            c.family_id,
+            c.client_id,
+            c.redirect_uri,
+            c.code_challenge,
+            c.scope,
+            c.resource,
+            c.identity,
+            ua_core::time::now(),
+            ts_in(CODE_TTL_SECS)
+        ],
+    )?;
+    ledger::append(
+        tx,
+        EventInput::new(
+            ua_core::DEFAULT_ORG,
+            "agent.oauth.consent",
+            json!({ "client_id": c.client_id, "identity": c.identity, "approved_by": human, "session_id": c.family_id }),
+        )
+        .by(human.clone()),
+    )?;
+    Ok(Fenced::Issued(()))
 }
 
 #[cfg(test)]

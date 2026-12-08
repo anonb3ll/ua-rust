@@ -899,3 +899,245 @@ async fn revoking_a_persons_credentials_ends_every_session_by_user_id() {
     let back = hub.sign_in("operator").await;
     assert_eq!(session_json(&hub, &back).await.1.unwrap()["kind"], "human");
 }
+
+// ------------------------------------------- revocation against issuance (CTO hold)
+//
+// Every credential-issuing path validates its source, then writes the
+// credential in a write transaction that re-checks that source. These tests
+// run the two steps apart with a revocation committed between them (the
+// interleaving a concurrent `ua login-revoke` can produce), with no threads
+// and no sleeps: the commit must be refused and nothing live may remain. The
+// converse runs the same steps without the revocation and must issue.
+
+use ua_server::login::{Fenced, UiSession};
+
+/// The validate step of a session-sourced path: the request's session, as
+/// the handler reads it before its write transaction.
+async fn validated(hub: &TestHub, cookie: &str) -> UiSession {
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(header::COOKIE, cookie.parse().unwrap());
+    ua_server::login::session_from_headers(&hub.state, &headers).await.expect("a live session")
+}
+
+/// `ua login-revoke operator [--passkeys]`, committed between the steps.
+fn revoke(hub: &TestHub, passkeys: bool) {
+    ua_server::login::revoke_person(&hub.state.hub, "operator", passkeys, "test").unwrap();
+}
+
+fn live_sessions(hub: &TestHub, user: &str) -> i64 {
+    one(
+        hub,
+        &format!(
+            "SELECT COUNT(*) FROM ui_sessions WHERE user_id = '{user}' AND revoked_at IS NULL \
+             AND expires_at > '2026-01-01'"
+        ),
+    )
+}
+
+fn count(hub: &TestHub, table: &str) -> i64 {
+    one(hub, &format!("SELECT COUNT(*) FROM {table}"))
+}
+
+#[tokio::test]
+async fn a_switch_validated_before_a_revocation_is_refused_at_commit() {
+    let hub = TestHub::new(config());
+    ua_tools::people::bootstrap(&hub.state.hub).unwrap();
+    let id = operator_id(&hub);
+    add_org(&hub, ORG_B);
+    add_member(&hub, ORG_B, &id, "builder-1", "org_owner");
+    let cfg = hub.state.hub.cfg();
+    let db = hub.state.hub.db();
+
+    let cookie = hub.sign_in("operator").await;
+    let sess = validated(&hub, &cookie).await;
+    revoke(&hub, false);
+    let r = db.write(|tx| ua_server::login::commit_switch(tx, cfg, &sess, ORG_B, None)).unwrap();
+    assert!(matches!(r, Fenced::SourceGone), "{r:?}");
+    assert_eq!(live_sessions(&hub, &id), 0, "no session survives the revocation");
+
+    // Converse: no revocation between the steps, and the switch goes ahead.
+    let cookie = hub.sign_in("operator").await;
+    let sess = validated(&hub, &cookie).await;
+    let r = db.write(|tx| ua_server::login::commit_switch(tx, cfg, &sess, ORG_B, None)).unwrap();
+    let Fenced::Issued(Some((_, m))) = r else { panic!("the switch was refused: {r:?}") };
+    assert_eq!(m.org_id, ORG_B);
+    assert_eq!(live_sessions(&hub, &id), 1, "the old session is revoked and the new one is live");
+    assert_eq!(session_json(&hub, &cookie).await.0, 401);
+}
+
+#[tokio::test]
+async fn a_passkey_registration_validated_before_a_revocation_is_refused_at_commit() {
+    let hub = TestHub::new(config());
+    ua_tools::people::bootstrap(&hub.state.hub).unwrap();
+    let id = operator_id(&hub);
+    let cfg = hub.state.hub.cfg();
+    let db = hub.state.hub.db();
+    let key = |cred: &'static str| ua_server::login::NewPasskey {
+        cred_id: cred,
+        passkey: "{}",
+        name: Some("laptop"),
+    };
+
+    let cookie = hub.sign_in("operator").await;
+    let sess = validated(&hub, &cookie).await;
+    revoke(&hub, true);
+    let r = db
+        .write(|tx| ua_server::login::commit_passkey_registration(tx, cfg, &sess, &key("cred-race")))
+        .unwrap();
+    assert_eq!(r, Fenced::SourceGone);
+    assert_eq!(count(&hub, "passkeys"), 0, "no passkey survives `--passkeys`");
+    assert_eq!(live_sessions(&hub, &id), 0);
+
+    // Converse: the passkey is registered to the session's user, and a
+    // revocation that commits after it removes it.
+    let cookie = hub.sign_in("operator").await;
+    let sess = validated(&hub, &cookie).await;
+    let r = db
+        .write(|tx| ua_server::login::commit_passkey_registration(tx, cfg, &sess, &key("cred-ok")))
+        .unwrap();
+    assert_eq!(r, Fenced::Issued(()));
+    assert_eq!(one::<String>(&hub, "SELECT user_id FROM passkeys WHERE cred_id = 'cred-ok'"), id);
+    revoke(&hub, true);
+    assert_eq!(count(&hub, "passkeys"), 0);
+}
+
+/// A sign-in ceremony and a passkey of the operator, as
+/// `/login/passkey/start` and a registration leave them. The test stands in
+/// for the verified assertion (no authenticator signs here): the commit step
+/// is what a revocation must be serialized against.
+fn ceremony_and_passkey(hub: &TestHub, id: &str, ceremony: &str, cred: &str) {
+    exec(
+        hub,
+        &format!(
+            "INSERT INTO webauthn_states (id_hash, kind, label, session_hash, state, expires_at, user_id) \
+             VALUES ('{ceremony}', 'login', 'operator', NULL, '{{}}', '2999-01-01T00:00:00+00:00', '{id}'); \
+             INSERT OR IGNORE INTO passkeys (cred_id, label, name, passkey, created_at, user_id) \
+             VALUES ('{cred}', 'operator', 'key', '{{}}', '{AT}', '{id}');"
+        ),
+    );
+}
+
+fn passkey_login(
+    hub: &TestHub,
+    id: &str,
+    ceremony: &str,
+    cred: &str,
+) -> Fenced<(String, ua_tools::people::Membership)> {
+    let login = ua_server::login::PasskeyLogin {
+        ceremony_hash: ceremony,
+        user_id: id,
+        cred_id: cred,
+        passkey: None,
+        user_agent: None,
+    };
+    let cfg = hub.state.hub.cfg();
+    hub.state.hub.db().write(|tx| ua_server::login::commit_passkey_login(tx, cfg, &login)).unwrap()
+}
+
+#[tokio::test]
+async fn a_passkey_login_verified_before_a_revocation_is_refused_at_commit() {
+    let hub = TestHub::new(config());
+    ua_tools::people::bootstrap(&hub.state.hub).unwrap();
+    let id = operator_id(&hub);
+
+    // The revocation deletes the ceremony between the assertion and the commit.
+    ceremony_and_passkey(&hub, &id, "cer-revoked", "cred-1");
+    revoke(&hub, false);
+    assert!(matches!(passkey_login(&hub, &id, "cer-revoked", "cred-1"), Fenced::SourceGone));
+    assert_eq!(live_sessions(&hub, &id), 0);
+
+    // `--passkeys` (or any removal) deletes the passkey: the commit re-checks
+    // it, and the ceremony is used up all the same.
+    ceremony_and_passkey(&hub, &id, "cer-no-key", "cred-1");
+    exec(&hub, "DELETE FROM passkeys");
+    assert!(matches!(passkey_login(&hub, &id, "cer-no-key", "cred-1"), Fenced::SourceGone));
+    assert_eq!(live_sessions(&hub, &id), 0);
+    assert_eq!(count(&hub, "webauthn_states"), 0);
+
+    // Converse: the ceremony is consumed and the session opened together,
+    // once.
+    ceremony_and_passkey(&hub, &id, "cer-ok", "cred-2");
+    let Fenced::Issued((_, m)) = passkey_login(&hub, &id, "cer-ok", "cred-2") else {
+        panic!("the passkey sign-in was refused")
+    };
+    assert_eq!((m.org_id.as_str(), m.name.as_str()), ("default", "operator"));
+    assert_eq!(live_sessions(&hub, &id), 1);
+    assert_eq!(count(&hub, "webauthn_states"), 0);
+    assert!(
+        one::<Option<String>>(&hub, "SELECT last_used_at FROM passkeys WHERE cred_id = 'cred-2'").is_some()
+    );
+    assert!(matches!(passkey_login(&hub, &id, "cer-ok", "cred-2"), Fenced::SourceGone), "single use");
+    assert_eq!(live_sessions(&hub, &id), 1);
+}
+
+#[tokio::test]
+async fn a_login_link_is_consumed_and_its_session_opened_in_one_transaction() {
+    let hub = TestHub::new(config());
+    let cfg = hub.state.hub.cfg();
+    let db = hub.state.hub.db();
+    let link = || {
+        let url = ua_server::login::create_login_link(&hub.state.hub, "operator", "test").unwrap();
+        query_param(&url, "token").unwrap()
+    };
+    let token = link();
+    let id = operator_id(&hub);
+
+    // A revocation that commits before the consuming transaction expires the
+    // link: nothing is issued.
+    revoke(&hub, false);
+    let r = db.write(|tx| ua_server::login::consume_login_link(tx, cfg, &token, None)).unwrap();
+    assert!(matches!(r, Fenced::SourceGone));
+    assert_eq!(live_sessions(&hub, &id), 0);
+
+    // Converse: the link opens a session, and there is no point between the
+    // consume and the session at which a revocation can commit, so one that
+    // commits after the transaction ends that session.
+    let token = link();
+    let r = db.write(|tx| ua_server::login::consume_login_link(tx, cfg, &token, None)).unwrap();
+    assert!(matches!(r, Fenced::Issued(_)), "{r:?}");
+    assert_eq!(live_sessions(&hub, &id), 1);
+    assert_eq!(
+        one::<i64>(&hub, "SELECT COUNT(*) FROM login_links WHERE used_at IS NOT NULL"),
+        1,
+        "the second link"
+    );
+    revoke(&hub, false);
+    assert_eq!(live_sessions(&hub, &id), 0);
+}
+
+#[tokio::test]
+async fn an_oauth_consent_validated_before_a_revocation_is_refused_at_commit() {
+    let hub = TestHub::new(config());
+    let cfg = hub.state.hub.cfg();
+    let db = hub.state.hub.db();
+    let consent = |family: &'static str, code: &'static str| ua_server::oauth::Consent {
+        family_id: family,
+        code_hash: code,
+        client_id: "client-race",
+        client_name: "Race client",
+        redirect_uri: "http://127.0.0.1/cb",
+        code_challenge: "challenge",
+        scope: "mcp",
+        resource: "https://hub.example.com/mcp",
+        identity: "remote-agent",
+    };
+
+    let cookie = hub.sign_in("operator").await;
+    let id = operator_id(&hub);
+    let sess = validated(&hub, &cookie).await;
+    revoke(&hub, false);
+    let r =
+        db.write(|tx| ua_server::oauth::record_consent(tx, cfg, &sess, &consent("fam-1", "code-1"))).unwrap();
+    assert_eq!(r, Fenced::SourceGone);
+    assert_eq!((count(&hub, "oauth_grants"), count(&hub, "oauth_codes")), (0, 0), "no grant was issued");
+    assert_eq!(live_sessions(&hub, &id), 0);
+
+    // Converse: the grant and its code are written by the live session.
+    let cookie = hub.sign_in("operator").await;
+    let sess = validated(&hub, &cookie).await;
+    let r =
+        db.write(|tx| ua_server::oauth::record_consent(tx, cfg, &sess, &consent("fam-2", "code-2"))).unwrap();
+    assert_eq!(r, Fenced::Issued(()));
+    assert_eq!((count(&hub, "oauth_grants"), count(&hub, "oauth_codes")), (1, 1));
+    assert_eq!(one::<String>(&hub, "SELECT approved_by FROM oauth_grants"), "operator");
+}

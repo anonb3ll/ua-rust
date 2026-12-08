@@ -25,6 +25,7 @@ pub mod store;
 
 mod authorize;
 mod metadata;
+pub use authorize::{Consent, record_consent};
 pub mod register;
 mod token;
 

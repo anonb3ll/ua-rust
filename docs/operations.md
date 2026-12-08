@@ -729,7 +729,11 @@ ua login-revoke <name> --passkeys       # or: ua login-revoke <user-id>
 `ua login-revoke` prints the user id and what it ended, and records one
 `agent.ui.credentials_revoked` ledger event naming the user id and the
 counts. It works while `ua serve` runs; each revoked session ends on its next
-request and never becomes valid again. Without `--passkeys` a person who is
+request and never becomes valid again. Revocation is atomic with respect to
+in-flight sign-ins: a login link, passkey sign-in, organization switch,
+passkey registration or OAuth consent re-checks its link, ceremony, passkey
+or session in the transaction that writes the new credential, so one that
+was checked before the revocation and writes after it is refused. Without `--passkeys` a person who is
 no longer a hub owner can still sign in with a passkey, as a member. Keep the
 printed user id: it is how you restore the person later.
 

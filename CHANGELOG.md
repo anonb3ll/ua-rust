@@ -35,6 +35,12 @@ from its commit history.
   id on the hub host (`docs/operations.md`, section 8). The `is_human`
   checks outside `ua-org` are pinned at 37 (from 42) by `authz_guard`; M2b
   takes them to zero.
+  - Revocation is now atomic with respect to in-flight sign-ins: every
+    credential-issuing write (login link, passkey sign-in, organization
+    switch, passkey registration, OAuth consent) re-checks its source in the
+    same transaction that writes the credential, so a `ua login-revoke` that
+    commits between a request's check and its write refuses the write
+    instead of leaving a live session, passkey or grant.
 
 - Ledger attribution by principal id (slice I7e of
   `docs/identity-migration.md`; no schema, no new hash form). An event a
