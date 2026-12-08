@@ -21,33 +21,65 @@ use super::expand_tilde;
 // workspace_location
 // ---------------------------------------------------------------------------
 
-/// `p` made absolute, resolving symlinks before collapsing `..` so a path
-/// like `/tmp/link/..` or `/tmp/link/../newdir` (where `/tmp/link` points
-/// into `UA_HOME`) follows the symlink instead of lexically cancelling it.
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+/// `p` made absolute, resolving symlinks (including dangling symlinks, up to
+/// `MAX_SYMLINK_DEPTH`) before collapsing `..` so a path like `/tmp/link/..`,
+/// `/tmp/link/../newdir`, or a dangling link `/tmp/dangling -> <UA_HOME>/new`
+/// follows the symlink instead of lexically cancelling or leaving it outside.
 fn resolve(p: &Path) -> PathBuf {
-    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-    if let Ok(canon) = std::fs::canonicalize(&abs) {
-        return canon;
-    }
-    let mut cur = PathBuf::new();
-    for c in abs.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                cur.pop();
-                if let Ok(canon) = std::fs::canonicalize(&cur) {
-                    cur = canon;
+    let mut pending = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    for _ in 0..MAX_SYMLINK_DEPTH {
+        if let Ok(canon) = std::fs::canonicalize(&pending) {
+            return canon;
+        }
+        let mut cur = PathBuf::new();
+        let mut comps = pending.components();
+        let mut expanded = None;
+        while let Some(c) = comps.next() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    cur.pop();
+                    if let Ok(canon) = std::fs::canonicalize(&cur) {
+                        cur = canon;
+                    }
                 }
-            }
-            other => {
-                cur.push(other.as_os_str());
-                if let Ok(canon) = std::fs::canonicalize(&cur) {
-                    cur = canon;
+                other => {
+                    cur.push(other.as_os_str());
+                    if let Ok(canon) = std::fs::canonicalize(&cur) {
+                        cur = canon;
+                    } else if let Ok(target) = std::fs::read_link(&cur) {
+                        // Dangling symlink (or link through a non-existent
+                        // intermediate): expand it against its parent and
+                        // continue resolving with the remaining components.
+                        let mut next = if target.is_absolute() {
+                            target
+                        } else {
+                            cur.parent().map_or(target.clone(), |parent| parent.join(&target))
+                        };
+                        for rem in comps {
+                            next.push(rem.as_os_str());
+                        }
+                        expanded = Some(next);
+                        break;
+                    }
                 }
             }
         }
+        match expanded {
+            Some(next) => pending = next,
+            None => return cur,
+        }
     }
-    cur
+    pending
+}
+
+/// Resolve a configured workspace path the way the hub service does
+/// (`WorkingDirectory` = `UA_HOME`): relative values resolve under `home`,
+/// never against `ua doctor`'s current working directory.
+fn resolve_from(home: &Path, p: &Path) -> PathBuf {
+    if p.is_absolute() { resolve(p) } else { resolve(&home.join(p)) }
 }
 
 /// The verdict over resolved paths. `roots` are the workspace roots with
@@ -100,13 +132,18 @@ fn non_empty_dir(p: &Path) -> bool {
 /// The hub workspace and every per-agent workspace root against UA_HOME.
 pub(crate) fn check_workspace_location(cfg: &Config) -> CheckResult {
     let home = resolve(&cfg.home);
-    let mut roots = vec![("workspace".to_string(), resolve(&cfg.workspace_root()))];
+    let ws = match &cfg.workspace {
+        Some(p) => resolve_from(&home, p),
+        None => resolve(&cfg.workspace_root()),
+    };
+    let mut roots = vec![("workspace".to_string(), ws)];
     for (label, root) in &cfg.agent_workspaces {
         let root = root.trim();
         if root.is_empty() || root.eq_ignore_ascii_case("deny") {
             continue;
         }
-        roots.push((format!("agent_workspaces.{label}"), resolve(&expand_tilde(Path::new(root)))));
+        roots
+            .push((format!("agent_workspaces.{label}"), resolve_from(&home, &expand_tilde(Path::new(root)))));
     }
     let legacy = resolve(&cfg.home.join("workspace"));
     let legacy_in_use = roots.iter().any(|(_, r)| *r == legacy);
@@ -343,7 +380,9 @@ fn run_bounded(bin: &Path, args: &[&str], timeout: Duration) -> std::io::Result<
     let mut child = cmd.spawn()?;
     // Each pipe is read on its own thread and handed back over a channel,
     // so a grandchild that keeps a pipe open cannot hold doctor past the
-    // deadline: what was read by then is used.
+    // deadline. If a pipe does not reach EOF by the deadline, fail closed
+    // with TimedOut (reported as Unreadable -> Warn) rather than treating
+    // missing output as an empty serve config.
     let drain = |pipe: Option<Box<dyn Read + Send>>, cap: u64| {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -369,14 +408,22 @@ fn run_bounded(bin: &Path, args: &[&str], timeout: Duration) -> std::io::Result<
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>| {
+    let collect = |rx: std::sync::mpsc::Receiver<Vec<u8>>, name: &str| -> std::io::Result<String> {
         let wait = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(200));
-        String::from_utf8_lossy(&rx.recv_timeout(wait).unwrap_or_default()).into_owned()
+        match rx.recv_timeout(wait) {
+            Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("reading {name} timed out after {}s", timeout.as_secs()),
+            )),
+        }
     };
-    let stdout = collect(out);
-    let stderr = collect(err);
     match status {
-        Some(s) => Ok((s.success(), stdout, stderr)),
+        Some(s) => {
+            let stdout = collect(out, "stdout")?;
+            let stderr = collect(err, "stderr")?;
+            Ok((s.success(), stdout, stderr))
+        }
         None => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             format!("timed out after {}s", timeout.as_secs()),
@@ -386,7 +433,16 @@ fn run_bounded(bin: &Path, args: &[&str], timeout: Duration) -> std::io::Result<
 
 /// One read-only tailscale query, parsed.
 fn probe<T>(bin: &Path, args: &[&str], parse: impl Fn(&str) -> Result<T, String>) -> Probe<T> {
-    match run_bounded(bin, args, TAILSCALE_TIMEOUT) {
+    probe_with_timeout(bin, args, TAILSCALE_TIMEOUT, parse)
+}
+
+fn probe_with_timeout<T>(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+    parse: impl Fn(&str) -> Result<T, String>,
+) -> Probe<T> {
+    match run_bounded(bin, args, timeout) {
         Ok((true, stdout, _)) => match parse(&stdout) {
             Ok(v) => Probe::Read(v),
             Err(e) => Probe::Unreadable(e),
@@ -576,7 +632,76 @@ mod tests {
             // Same when a non-existent leaf follows `..`.
             cfg.workspace = Some(link.join("../new-workspace"));
             assert_eq!(check_workspace_location(&cfg).status, Status::Fail);
+            // A dangling symlink into UA_HOME (target does not exist yet),
+            // both absolute and relative, is still caught.
+            let dangling_abs = outside.join("dangling-abs");
+            std::os::unix::fs::symlink(home.join("future-ws"), &dangling_abs).unwrap();
+            cfg.workspace = Some(dangling_abs);
+            assert_eq!(check_workspace_location(&cfg).status, Status::Fail);
+            let dangling_rel = outside.join("dangling-rel");
+            std::os::unix::fs::symlink(Path::new("../hub/future-rel/sub"), &dangling_rel).unwrap();
+            cfg.workspace = Some(dangling_rel);
+            assert_eq!(check_workspace_location(&cfg).status, Status::Fail);
+            // A symlink loop terminates cleanly without hanging.
+            let loop_a = outside.join("loop-a");
+            let loop_b = outside.join("loop-b");
+            std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+            std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+            let _ = resolve(&loop_a);
         }
+    }
+
+    #[test]
+    fn relative_workspace_paths_resolve_against_ua_home() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("hub");
+        std::fs::create_dir_all(&home).unwrap();
+        // Relative `workspace` resolves inside `UA_HOME` regardless of doctor's cwd.
+        let mut cfg = Config::for_home(&home);
+        cfg.workspace = Some(PathBuf::from("ws"));
+        let res = check_workspace_location(&cfg);
+        assert_eq!(res.status, Status::Fail, "{}", res.detail);
+        assert!(res.detail.contains("inside UA_HOME"), "{}", res.detail);
+
+        // Relative `agent_workspaces.<label>` resolves inside `UA_HOME` too.
+        let mut cfg = Config::for_home(&home);
+        cfg.agent_workspaces.insert("builder-1".into(), "ws".into());
+        let res = check_workspace_location(&cfg);
+        assert_eq!(res.status, Status::Fail, "{}", res.detail);
+        assert!(res.detail.contains("agent_workspaces.builder-1"), "{}", res.detail);
+
+        // Relative sibling (`../hub-ws`) resolves outside `UA_HOME` -> Pass.
+        let mut cfg = Config::for_home(&home);
+        cfg.workspace = Some(PathBuf::from("../hub-ws"));
+        cfg.agent_workspaces.insert("builder-1".into(), "../agent-ws".into());
+        assert_eq!(check_workspace_location(&cfg).status, Status::Pass);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_tailscale_stdout_read_warns_instead_of_passing() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("tailscale");
+        // Stand-in tailscale that exits 0 immediately while a background
+        // grandchild keeps stdout open past the deadline.
+        std::fs::write(&bin, "#!/bin/sh\nsleep 2 &\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+
+        let timeout = Duration::from_millis(250);
+        let serve = probe_with_timeout(&bin, &["serve", "status", "--json"], timeout, |s| {
+            parse_serve_status(s, 8765)
+        });
+        assert!(
+            matches!(serve, Probe::Unreadable(_)),
+            "timed-out stdout pipe must be Unreadable, not empty Pass: {serve:?}"
+        );
+        let verdict = tailscale_verdict(serve, Probe::Read(None), &Me { uid: 1000, name: None }, 8765);
+        assert_eq!(verdict.status, Status::Warn, "{}", verdict.detail);
+        assert!(verdict.detail.contains("timed out"), "{}", verdict.detail);
     }
 
     #[test]
