@@ -113,6 +113,17 @@ pub struct SnapshotMessageRow {
     pub created_at: Option<String>,
 }
 
+/// One resolved approval withheld in the default ledger
+/// (`approvals_in_default_ledger`), carrying the resolved event's ledger `seq`
+/// when known (`None` for legacy rows without a resolved event) so incremental
+/// bundles can bound it by `(start_seq, end_seq]` instead of timestamp alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotApprovalStamp {
+    pub seq: Option<i64>,
+    pub created_at: String,
+}
+
 /// The frozen export inputs for one checkpoint.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,6 +138,11 @@ pub struct ExportSnapshot {
     /// Withheld class -> normalized timestamps of its rows at or before
     /// `cutoff_ts`, ascending.
     pub withheld_rows: BTreeMap<String, Vec<String>>,
+    /// Per-approval stamps for `approvals_in_default_ledger` with optional
+    /// ledger `seq` (present on new `v3` snapshots when non-empty; older `v3`
+    /// snapshots without this field fall back to `withheld_rows`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld_approval_stamps: Vec<SnapshotApprovalStamp>,
     pub message_rows: Vec<SnapshotMessageRow>,
     /// `org` checkpoints: the organization's ids, ascending. An id's ordinal
     /// is its 1-based position.
@@ -227,9 +243,10 @@ impl ExportSnapshot {
     }
 
     /// Withheld counts strictly inside `(start_excl_ts, cutoff_ts]` (and
-    /// `(start_seq_excl, end_seq]` for `message_index` rows that carry a seq),
-    /// skipping message rows whose ledger events this bundle already counts
-    /// as redacted stubs.
+    /// `(start_seq_excl, end_seq]` for `message_index` rows and withheld
+    /// default-ledger approval stamps that carry a ledger `seq`), skipping
+    /// message rows whose ledger events this bundle already counts as redacted
+    /// stubs.
     pub fn withheld_in_window(
         &self,
         start_excl_ts: Option<&str>,
@@ -238,9 +255,27 @@ impl ExportSnapshot {
         already_redacted_ulids: &BTreeSet<String>,
     ) -> Vec<(String, u64)> {
         let mut out = Vec::new();
+        let has_seq_approval_stamps = !self.withheld_approval_stamps.is_empty();
         for (class, stamps) in &self.withheld_rows {
+            if class == CLASS_APPROVALS_IN_DEFAULT_LEDGER && has_seq_approval_stamps {
+                continue;
+            }
             let n = stamps.iter().filter(|ts| in_time_window(ts, start_excl_ts, cutoff_ts)).count() as u64;
             out.push((class.clone(), n));
+        }
+        if has_seq_approval_stamps {
+            let approvals = self
+                .withheld_approval_stamps
+                .iter()
+                .filter(|row| {
+                    if let (Some((min_excl, max_incl)), Some(s)) = (seq_bounds, row.seq) {
+                        s > min_excl && s <= max_incl
+                    } else {
+                        in_time_window(&row.created_at, start_excl_ts, cutoff_ts)
+                    }
+                })
+                .count() as u64;
+            out.push((CLASS_APPROVALS_IN_DEFAULT_LEDGER.to_string(), approvals));
         }
         let mut msgs = 0u64;
         for row in &self.message_rows {
@@ -490,7 +525,7 @@ fn resolved_approval_stamps(
     org: &str,
     cutoff_ts: &str,
     events: &ApprovalEventHistory,
-) -> UaResult<Vec<String>> {
+) -> UaResult<Vec<SnapshotApprovalStamp>> {
     if !table_exists(conn, "approvals")?
         || !column_exists(conn, "approvals", "org_id")?
         || !column_exists(conn, "approvals", "resolved_at")?
@@ -503,14 +538,20 @@ fn resolved_approval_stamps(
     let mut stamps = Vec::new();
     for (id, resolved_at) in rows {
         if let Some(ev) = events.decided.get(&id) {
-            stamps.push(ev.created_at.clone());
+            stamps.push(SnapshotApprovalStamp { seq: Some(ev.seq), created_at: ev.created_at.clone() });
         } else if !events.resolved_after_cutoff.contains(&id)
             && let Some(ts) = resolved_at
             && cmp_ts(&ts, cutoff_ts) != Ordering::Greater
         {
-            stamps.push(normalize_ts_utc(&ts));
+            stamps.push(SnapshotApprovalStamp { seq: None, created_at: normalize_ts_utc(&ts) });
         }
     }
+    stamps.sort_by(|a, b| {
+        a.seq
+            .cmp(&b.seq)
+            .then_with(|| cmp_ts(&a.created_at, &b.created_at))
+            .then_with(|| a.created_at.cmp(&b.created_at))
+    });
     Ok(stamps)
 }
 
@@ -530,13 +571,11 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
             withheld_rows.entry(class.to_string()).or_default().extend(stamps);
         }
     }
+    let mut withheld_approval_stamps = Vec::new();
     let (task_ids, approval_ids, deliverable_ids) = match org {
         Some(o) => {
             if o != DEFAULT_ORG {
-                let stamps = resolved_approval_stamps(conn, o, &cutoff_ts, &resolved_events)?;
-                if !stamps.is_empty() {
-                    withheld_rows.insert(CLASS_APPROVALS_IN_DEFAULT_LEDGER.to_string(), stamps);
-                }
+                withheld_approval_stamps = resolved_approval_stamps(conn, o, &cutoff_ts, &resolved_events)?;
             }
             (org_ids(conn, "tasks", o)?, org_ids(conn, "approvals", o)?, org_ids(conn, "deliverables", o)?)
         }
@@ -570,6 +609,7 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
         owned_ids,
         cutoff_ts,
         withheld_rows,
+        withheld_approval_stamps,
         task_ids,
         approval_ids,
         deliverable_ids,

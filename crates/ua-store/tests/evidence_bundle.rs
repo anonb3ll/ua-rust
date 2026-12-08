@@ -11039,9 +11039,10 @@ async fn the_stamping_boundary_marker_survives_export_and_verify() {
 /// `agent.approval.resolved` event is the checkpoint head (`seq == cutoff_seq`);
 /// a post-checkpoint `relay::cancel` rewrites `approvals.resolved_at` to 2099
 /// without writing a resolved event. Both frozen and reconstructed org bundles
-/// must retain approval 70's ledger timestamp in `withheld_rows` and count 1 in
-/// `withheld.json`. Restoring pre-#2903 row-only filtering or changing
-/// `seq <= max_seq` to `seq < max_seq` both fail this test (count drops to 0).
+/// must retain approval 70's ledger seq + timestamp in
+/// `withheld_approval_stamps` and count 1 in `withheld.json`. Restoring
+/// pre-#2903 row-only filtering or changing `seq <= max_seq` to `seq < max_seq`
+/// both fail this test (count drops to 0).
 #[test]
 fn post_checkpoint_relay_cancel_preserves_org_withheld_approval_stamps() {
     let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
@@ -11166,11 +11167,19 @@ fn post_checkpoint_relay_cancel_preserves_org_withheld_approval_stamps() {
             db.write(|tx| snapshot_checkpoint(tx, &org_cp, "2099-01-01T00:01:00Z")).unwrap();
         }
         let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &org_cp)).unwrap().unwrap();
-        let expected_stamp = ua_store::evidence_bundle::normalize_ts_utc(&head_ev.created_at);
+        let expected_stamp = ua_store::evidence_bundle::snapshot::SnapshotApprovalStamp {
+            seq: Some(head_ev.seq),
+            created_at: ua_store::evidence_bundle::normalize_ts_utc(&head_ev.created_at),
+        };
+        assert_eq!(
+            snap.withheld_approval_stamps,
+            vec![expected_stamp],
+            "snapshot stamps (freeze_before_cancel={freeze_before_cancel}) must carry approval 70's immutable event seq and timestamp"
+        );
         assert_eq!(
             snap.withheld_rows.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
-            Some(&vec![expected_stamp]),
-            "snapshot stamps (freeze_before_cancel={freeze_before_cancel}) must carry approval 70's immutable event timestamp"
+            None,
+            "new v3 snapshots store approval stamps in withheld_approval_stamps, not duplicated in withheld_rows"
         );
         (report, raw)
     };
@@ -11308,10 +11317,15 @@ fn post_checkpoint_same_timestamp_approval_is_excluded_from_org_withheld_stamps(
 
     db.write(|tx| snapshot_checkpoint(tx, &org_cp, "2099-01-01T00:01:00Z")).unwrap();
     let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &org_cp)).unwrap().unwrap();
+    assert!(
+        snap.withheld_approval_stamps.is_empty(),
+        "post-checkpoint same-timestamp approval 72 must not appear in snapshot stamps: {:?}",
+        snap.withheld_approval_stamps
+    );
     assert_eq!(
         snap.withheld_rows.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
         None,
-        "post-checkpoint same-timestamp approval 72 must not appear in snapshot stamps: {:?}",
+        "post-checkpoint same-timestamp approval 72 must not appear in withheld_rows: {:?}",
         snap.withheld_rows
     );
 }
@@ -11401,8 +11415,357 @@ fn legacy_resolved_approval_without_event_falls_back_to_resolved_at_for_org_with
     db.write(|tx| snapshot_checkpoint(tx, &org_cp, "2026-11-25T12:01:00Z")).unwrap();
     let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &org_cp)).unwrap().unwrap();
     assert_eq!(
-        snap.withheld_rows.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
-        Some(&vec![ua_store::evidence_bundle::normalize_ts_utc("2026-11-20T00:05:00Z")]),
-        "legacy fallback must preserve normalized resolved_at timestamp"
+        snap.withheld_approval_stamps,
+        vec![ua_store::evidence_bundle::snapshot::SnapshotApprovalStamp {
+            seq: None,
+            created_at: ua_store::evidence_bundle::normalize_ts_utc("2026-11-20T00:05:00Z"),
+        }],
+        "legacy fallback must preserve normalized resolved_at timestamp with seq=None"
+    );
+}
+
+/// Regression for #2913: in an incremental org export chained from `cp1` to
+/// `cp2`, an approval resolved strictly after `cp1`'s head seq (`seq > start_seq`)
+/// that shares `cp1`'s head timestamp must be counted in `cp2` (not dropped from
+/// both bundles), while an approval at `seq == start_seq` with the same
+/// timestamp must stay counted only in `cp1` (not double-counted in `cp2`).
+#[test]
+fn incremental_org_bundle_uses_seq_lower_bound_for_withheld_approval_stamps_on_timestamp_tie() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let canon = ua_core::canonical::to_string(&json!({ "action": "acme-deploy-tie" }));
+    let digest = sha256_hex(canon.as_bytes());
+    let shared_ts = "2026-11-20T00:05:00Z";
+    let later_ts = "2026-11-20T00:06:00Z";
+
+    let run_case = |freeze_snapshots: bool| {
+        let (_d, db) = open_test_db();
+        let (cp1_id, cp2_id, cp1_pin, seq_80, seq_81) = db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, created_at) \
+                     VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                    [],
+                )?;
+                key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+                tx.execute(
+                    "INSERT INTO tasks (id, org_id, title, created_at) \
+                     VALUES (180, 'acme', 't1', '2026-11-20T00:02:00Z'), \
+                            (181, 'acme', 't2', '2026-11-20T00:02:00Z')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+                     resolved_transport, created_at, updated_at, resolved_at) \
+                     VALUES (80, 'acme', 'deploy_prod', ?1, 'acme-bot', 'approved', 'acme-human', 'ui', \
+                             '2026-11-20T00:04:00Z', ?2, ?2), \
+                            (81, 'acme', 'deploy_prod', ?1, 'acme-bot', 'pending', NULL, NULL, \
+                             '2026-11-20T00:04:00Z', '2026-11-20T00:04:00Z', NULL)",
+                    rusqlite::params![&canon, shared_ts],
+                )?;
+
+                // Append a first acme event, then approval 80 resolved at `shared_ts`
+                // (this row becomes `cp1`'s global head).
+                let ev_t1 = ledger::append(
+                    tx,
+                    EventInput::new("acme", "agent.task.completed", json!({ "task_id": 180 })).by("acme-bot"),
+                )?
+                .expect("t1 event appended");
+                let payload80 = json!({
+                    "approval_id": 80,
+                    "tool": "deploy_prod",
+                    "decision": "approve",
+                    "resolved_by": Value::Null,
+                    "resolver_is_requester": false,
+                    "transport": "ui",
+                    "payload_sha256": digest
+                })
+                .to_string();
+                let ulid80 = "01JZZZZZZZZZZZZZZZZZZZZZ80";
+                let eh80 = ledger::compute_entry_hash_v2(
+                    ev_t1.entry_hash.as_deref(),
+                    ulid80,
+                    "agent.approval.resolved",
+                    &payload80,
+                    Some("system"),
+                    None,
+                    None,
+                    shared_ts,
+                    None,
+                    "default",
+                );
+                tx.execute(
+                    "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash, org_id, hash_v) \
+                     VALUES (?1, 'agent.approval.resolved', ?2, 'system', ?3, ?4, ?5, 'default', 2)",
+                    rusqlite::params![ulid80, payload80, shared_ts, ev_t1.entry_hash, eh80],
+                )?;
+                let seq_80 = tx.last_insert_rowid();
+
+                let sum1 = compute_org_window_checkpoint(
+                    tx,
+                    "acme",
+                    "2026-11-01T00:00:00Z",
+                    "2099-12-31T23:59:59Z",
+                    None,
+                )?;
+                let cp1_pin = PinnedOrgHead {
+                    org_id: "acme".into(),
+                    global_head_hash: sum1.global_head_hash.clone(),
+                    org_row_count: sum1.org_row_count,
+                    org_chain_hash: sum1.org_chain_hash.clone(),
+                };
+                let cp1 = Checkpoint {
+                    checkpoint_id: "cp-acme-inc-1".into(),
+                    class: CheckpointClass::Org,
+                    org_id: Some("acme".into()),
+                    seq: None,
+                    hash: None,
+                    window: Some(sum1.window),
+                    global_from_hash: Some(sum1.global_from_hash),
+                    global_head_hash: Some(sum1.global_head_hash.clone()),
+                    org_row_count: Some(sum1.org_row_count),
+                    org_chain_hash: Some(sum1.org_chain_hash),
+                    key_id: FIXTURE_KEY_ID.into(),
+                    signed_at: "2026-11-25T12:00:00Z".into(),
+                };
+                let d1 = checkpoint_write(tx, &cp1, "2026-11-25T12:00:00Z")?;
+                checkpoint_attach(tx, &cp1.checkpoint_id, &sign_hex_digest(&sk, &d1))?;
+                if freeze_snapshots {
+                    snapshot_checkpoint(tx, &cp1.checkpoint_id, "2026-11-25T12:01:00Z")?;
+                }
+
+                // Immediately after `cp1`'s head (`seq_81 == seq_80 + 1`), resolve
+                // approval 81 at the EXACT SAME timestamp `shared_ts`.
+                tx.execute(
+                    "UPDATE approvals SET status = 'approved', resolved_by = 'acme-human', \
+                     resolved_transport = 'ui', updated_at = ?1, resolved_at = ?1 WHERE id = 81",
+                    [shared_ts],
+                )?;
+                let payload81 = json!({
+                    "approval_id": 81,
+                    "tool": "deploy_prod",
+                    "decision": "approve",
+                    "resolved_by": Value::Null,
+                    "resolver_is_requester": false,
+                    "transport": "ui",
+                    "payload_sha256": digest
+                })
+                .to_string();
+                let ulid81 = "01JZZZZZZZZZZZZZZZZZZZZZ81";
+                let eh81 = ledger::compute_entry_hash_v2(
+                    Some(&eh80),
+                    ulid81,
+                    "agent.approval.resolved",
+                    &payload81,
+                    Some("system"),
+                    None,
+                    None,
+                    shared_ts,
+                    None,
+                    "default",
+                );
+                tx.execute(
+                    "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash, org_id, hash_v) \
+                     VALUES (?1, 'agent.approval.resolved', ?2, 'system', ?3, ?4, ?5, 'default', 2)",
+                    rusqlite::params![ulid81, payload81, shared_ts, eh80, eh81],
+                )?;
+                let seq_81 = tx.last_insert_rowid();
+
+                // Append a later acme event to close `cp2`.
+                let payload_t2 = json!({ "task_id": 181 }).to_string();
+                let ulid_t2 = "01JZZZZZZZZZZZZZZZZZZZZZ82";
+                let eh_t2 = ledger::compute_entry_hash_v2(
+                    Some(&eh81),
+                    ulid_t2,
+                    "agent.task.completed",
+                    &payload_t2,
+                    Some("acme-bot"),
+                    None,
+                    None,
+                    later_ts,
+                    None,
+                    "acme",
+                );
+                tx.execute(
+                    "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash, org_id, hash_v) \
+                     VALUES (?1, 'agent.task.completed', ?2, 'acme-bot', ?3, ?4, ?5, 'acme', 2)",
+                    rusqlite::params![ulid_t2, payload_t2, later_ts, eh81, eh_t2],
+                )?;
+
+                let sum2 = compute_org_window_checkpoint(
+                    tx,
+                    "acme",
+                    shared_ts,
+                    "2099-12-31T23:59:59Z",
+                    Some(sum1.global_head_hash.as_str()),
+                )?;
+                let cp2 = Checkpoint {
+                    checkpoint_id: "cp-acme-inc-2".into(),
+                    class: CheckpointClass::Org,
+                    org_id: Some("acme".into()),
+                    seq: None,
+                    hash: None,
+                    window: Some(sum2.window),
+                    global_from_hash: Some(sum2.global_from_hash),
+                    global_head_hash: Some(sum2.global_head_hash),
+                    org_row_count: Some(sum2.org_row_count),
+                    org_chain_hash: Some(sum2.org_chain_hash),
+                    key_id: FIXTURE_KEY_ID.into(),
+                    signed_at: "2026-11-25T12:05:00Z".into(),
+                };
+                let d2 = checkpoint_write(tx, &cp2, "2026-11-25T12:05:00Z")?;
+                checkpoint_attach(tx, &cp2.checkpoint_id, &sign_hex_digest(&sk, &d2))?;
+                if freeze_snapshots {
+                    snapshot_checkpoint(tx, &cp2.checkpoint_id, "2026-11-25T12:06:00Z")?;
+                }
+
+                Ok((cp1.checkpoint_id, cp2.checkpoint_id, cp1_pin, seq_80, seq_81))
+            })
+            .unwrap();
+
+        let out = tempdir().unwrap();
+        let dir1 = out.path().join("org1");
+        let dir2 = out.path().join("org2");
+        export_signed(&db, &cp1_id, &dir1, &sk);
+        export_signed(&db, &cp2_id, &dir2, &sk);
+        let v1 = verify_bundle_dir(&dir1, &trust).unwrap();
+        let mut cp2_trust = trust.clone();
+        cp2_trust.pinned_org = Some(cp1_pin);
+        let v2 = verify_bundle_dir(&dir2, &cp2_trust).unwrap();
+        assert!(v1.ok, "cp1 (freeze={freeze_snapshots}) must verify: {v1:?}");
+        assert!(v2.ok, "cp2 (freeze={freeze_snapshots}) must verify: {v2:?}");
+
+        let raw1 = std::fs::read(dir1.join("withheld.json")).unwrap();
+        let raw2 = std::fs::read(dir2.join("withheld.json")).unwrap();
+        let w1: WithheldReport = serde_json::from_slice(&raw1).unwrap();
+        let w2: WithheldReport = serde_json::from_slice(&raw2).unwrap();
+
+        if !freeze_snapshots {
+            db.write(|tx| snapshot_checkpoint(tx, &cp2_id, "2026-11-25T12:07:00Z")).unwrap();
+        }
+        let snap2 = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &cp2_id)).unwrap().unwrap();
+        assert_eq!(
+            snap2.withheld_approval_stamps,
+            vec![
+                ua_store::evidence_bundle::snapshot::SnapshotApprovalStamp {
+                    seq: Some(seq_80),
+                    created_at: ua_store::evidence_bundle::normalize_ts_utc(shared_ts),
+                },
+                ua_store::evidence_bundle::snapshot::SnapshotApprovalStamp {
+                    seq: Some(seq_81),
+                    created_at: ua_store::evidence_bundle::normalize_ts_utc(shared_ts),
+                },
+            ],
+            "cp2 snapshot must record both approvals with their distinct event seqs"
+        );
+        (w1, w2, raw1, raw2)
+    };
+
+    let (w1_frozen, w2_frozen, raw1_frozen, raw2_frozen) = run_case(true);
+    let (w1_live, w2_live, raw1_live, raw2_live) = run_case(false);
+
+    // cp1 counts only approval 80 (seq_80 == cp1 head); approval 81 is past cp1's head.
+    assert_eq!(
+        w1_frozen.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
+        Some(&1),
+        "cp1 frozen must count only approval 80: {w1_frozen:?}"
+    );
+    assert_eq!(
+        w1_live.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
+        Some(&1),
+        "cp1 live must count only approval 80: {w1_live:?}"
+    );
+    assert_eq!(raw1_frozen, raw1_live, "cp1 frozen and live withheld.json must match byte-for-byte");
+
+    // cp2 counts only approval 81 (seq_81 > start_seq == seq_80 despite identical timestamp);
+    // approval 80 at seq_80 == start_seq must NOT be double-counted.
+    assert_eq!(
+        w2_frozen.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
+        Some(&1),
+        "cp2 frozen must count approval 81 despite timestamp tie at lower bound: {w2_frozen:?}"
+    );
+    assert_eq!(
+        w2_live.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
+        Some(&1),
+        "cp2 live must count approval 81 despite timestamp tie at lower bound: {w2_live:?}"
+    );
+    assert_eq!(raw2_frozen, raw2_live, "cp2 frozen and live withheld.json must match byte-for-byte");
+}
+
+/// Regression for #2913 backwards compatibility: a pre-#2913 `v3` snapshot
+/// stored in `evidence_export_snapshot` without `withheld_approval_stamps`
+/// (timestamps only in `withheld_rows["approvals_in_default_ledger"]`) still
+/// loads cleanly and counts via the timestamp fallback.
+#[test]
+fn pre_2913_v3_snapshot_without_withheld_approval_stamps_loads_and_counts() {
+    let ts_in = "2026-11-20T00:05:30Z";
+    let ts_before = "2026-11-20T00:05:00Z";
+    let raw = json!({
+        "format": ua_store::evidence_bundle::snapshot::SNAPSHOT_FORMAT,
+        "class": "org",
+        "org_id": "acme",
+        "checkpoint_digest": "abc",
+        "cutoff_ts": "2026-11-20T00:06:00Z",
+        "withheld_rows": {
+            CLASS_APPROVALS_IN_DEFAULT_LEDGER: [ts_before, ts_in]
+        },
+        "message_rows": [],
+        "task_ids": [],
+        "approval_ids": [],
+        "deliverable_ids": [],
+        "release_revision_ids": [],
+        "self_resolved_approval_ids": [],
+        "approval_facts": {},
+        "owned_ids": {},
+        "artifact_runs": {}
+    })
+    .to_string();
+
+    let snap: ua_store::evidence_bundle::ExportSnapshot = serde_json::from_str(&raw).unwrap();
+    assert!(snap.withheld_approval_stamps.is_empty());
+    let counts = snap.withheld_in_window(
+        Some(ts_before),
+        "2026-11-20T00:06:00Z",
+        Some((10, 20)),
+        &std::collections::BTreeSet::new(),
+    );
+    let approval_count = counts.iter().find(|(c, _)| c == CLASS_APPROVALS_IN_DEFAULT_LEDGER).map(|(_, n)| *n);
+    assert_eq!(approval_count, Some(1), "legacy v3 snapshot must fall back to withheld_rows: {counts:?}");
+
+    // When `withheld_approval_stamps` is populated alongside a legacy
+    // `withheld_rows` entry, `withheld_in_window` uses the seq-aware stamps
+    // without double-counting, while `seq: None` stamps still use timestamps.
+    let mut mixed = snap;
+    mixed.withheld_approval_stamps = vec![
+        ua_store::evidence_bundle::snapshot::SnapshotApprovalStamp {
+            seq: Some(10),
+            created_at: ts_before.into(),
+        },
+        ua_store::evidence_bundle::snapshot::SnapshotApprovalStamp {
+            seq: Some(11),
+            created_at: ts_before.into(),
+        },
+        ua_store::evidence_bundle::snapshot::SnapshotApprovalStamp { seq: None, created_at: ts_in.into() },
+        ua_store::evidence_bundle::snapshot::SnapshotApprovalStamp {
+            seq: None,
+            created_at: ts_before.into(),
+        },
+    ];
+    let mixed_counts = mixed.withheld_in_window(
+        Some(ts_before),
+        "2026-11-20T00:06:00Z",
+        Some((10, 20)),
+        &std::collections::BTreeSet::new(),
+    );
+    let entries: Vec<u64> = mixed_counts
+        .iter()
+        .filter(|(c, _)| c == CLASS_APPROVALS_IN_DEFAULT_LEDGER)
+        .map(|(_, n)| *n)
+        .collect();
+    assert_eq!(
+        entries,
+        vec![2],
+        "expected single entry counting seq=11 (despite ts tie) + seq=None at ts_in, got {mixed_counts:?}"
     );
 }
