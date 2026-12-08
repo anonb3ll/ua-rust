@@ -1044,26 +1044,36 @@ fn no(mut reasons: Vec<String>, why: impl Into<String>) -> Verdict {
     Verdict { eligible: false, reasons }
 }
 
+/// Largest stdout `git` accepts; a longer answer is treated as a failure.
+const GIT_OUTPUT_MAX: usize = 1024 * 1024;
+
 /// Run git in an agent-controlled worktree with a cleared environment that
 /// keeps repository config from starting a filesystem monitor or prompting.
+///
+/// It runs through the workspace family's contained runner: in its own
+/// process group, which is killed when git exits and on the 30 s timeout, so
+/// a hook or helper git starts does not outlive the call, and with a capped
+/// read of its output. `None` when git fails, times out, or prints more than
+/// [`GIT_OUTPUT_MAX`] bytes: a truncated answer (a cut file list) would be
+/// read as a complete one, so it fails closed.
 async fn git(dir: &str, args: &[&str]) -> Option<String> {
     let env = crate::families::workspace::git_env();
-    let out = tokio::time::timeout(
+    // The worktree is the working directory (what `git -C dir` did before).
+    let argv: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let out = crate::families::workspace::run_program_contained(
+        "git",
+        &argv,
+        std::path::Path::new(dir),
+        &env,
         Duration::from_secs(30),
-        tokio::process::Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .env_clear()
-            .envs(env)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
+        GIT_OUTPUT_MAX,
     )
     .await
-    .ok()?
     .ok()?;
-    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    if out.exit_code != 0 || out.timed_out || out.stdout_total > out.stdout.len() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 fn sha_prefix_matches(a: &str, b: &str) -> bool {

@@ -22,7 +22,8 @@ pub struct DoctorArgs {
     /// Emit machine-readable JSON.
     #[arg(long)]
     pub json: bool,
-    /// Treat warnings (`warn`) as failures for CI/ops scripts.
+    /// Treat warnings (`warn`) as failures for CI/ops scripts. The standing
+    /// `exec_posture` warning (no OS sandbox yet) is not counted.
     #[arg(long)]
     pub strict: bool,
     /// Allow a non-loopback `bind` (for example `0.0.0.0:8765` in Docker) as long
@@ -71,7 +72,7 @@ pub struct DoctorSummary {
     pub fail: usize,
 }
 
-fn check(name: &str, status: Status, detail: impl Into<String>) -> CheckResult {
+pub(crate) fn check(name: &str, status: Status, detail: impl Into<String>) -> CheckResult {
     CheckResult { name: name.to_string(), status, detail: detail.into() }
 }
 
@@ -158,8 +159,12 @@ fn count_active_tokens_ro(db_path: &Path) -> anyhow::Result<Option<i64>> {
     if !exists {
         return Ok(None);
     }
-    let count: i64 =
-        conn.query_row("SELECT COUNT(*) FROM agent_tokens WHERE status = 'active'", [], |r| r.get(0))?;
+    let now = ua_core::time::now();
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM agent_tokens WHERE status = 'active' AND (expires_at IS NULL OR expires_at > ?1)",
+        [&now],
+        |r| r.get(0),
+    )?;
     Ok(Some(count))
 }
 
@@ -829,6 +834,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
                 None => check("cargo_config", Status::Pass, "no untrusted ancestor cargo config found"),
             });
             checks.push(check_policy(&cfg));
+            checks.extend(super::posture::checks(&cfg));
 
             match ua_store::backup::check_database(&db_path) {
                 Ok(h) if !h.exists => {
@@ -908,7 +914,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
     let pass = checks.iter().filter(|c| c.status == Status::Pass).count();
     let warn = checks.iter().filter(|c| c.status == Status::Warn).count();
     let fail = checks.iter().filter(|c| c.status == Status::Fail).count();
-    let ok = fail == 0 && (!args.strict || warn == 0);
+    let ok = fail == 0 && (!args.strict || super::posture::strict_warnings(&checks) == 0);
     let report =
         DoctorReport { ok, strict: args.strict, summary: DoctorSummary { pass, warn, fail }, checks };
 
@@ -1062,5 +1068,56 @@ mod tests {
         assert_eq!(probe(addr), Probe::Answers);
         drop(l);
         assert_eq!(probe(addr), Probe::Refused);
+    }
+
+    #[test]
+    fn auth_lockout_ignores_expired_active_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("ua.db");
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE agent_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_label TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL DEFAULT 'active',
+                issued_at TEXT NOT NULL,
+                expires_at TEXT
+            );",
+        )
+        .unwrap();
+        let cfg = Config { home: dir.path().to_path_buf(), enforce_auth: true, ..Config::default() };
+
+        // Only an expired active token: no usable managed token, so doctor must warn (not pass).
+        conn.execute(
+            "INSERT INTO agent_tokens (agent_label, token_hash, status, issued_at, expires_at) \
+             VALUES ('builder-1', 'hash-expired', 'active', '2020-01-01T00:00:00+00:00', '2020-01-02T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(count_active_tokens_ro(&db_path).unwrap(), Some(0));
+        let res = check_auth_lockout(&cfg);
+        assert_eq!(res.status, Status::Warn, "expired-only active token must warn: {}", res.detail);
+
+        // A future-dated active token makes managed auth usable again -> Pass.
+        conn.execute(
+            "INSERT INTO agent_tokens (agent_label, token_hash, status, issued_at, expires_at) \
+             VALUES ('builder-2', 'hash-future', 'active', '2026-01-01T00:00:00+00:00', '2099-01-01T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(count_active_tokens_ro(&db_path).unwrap(), Some(1));
+        assert_eq!(check_auth_lockout(&cfg).status, Status::Pass);
+
+        // Non-expiring (NULL expires_at) active tokens still count as usable -> Pass.
+        conn.execute("DELETE FROM agent_tokens WHERE token_hash = 'hash-future'", []).unwrap();
+        conn.execute(
+            "INSERT INTO agent_tokens (agent_label, token_hash, status, issued_at, expires_at) \
+             VALUES ('builder-3', 'hash-no-exp', 'active', '2026-01-01T00:00:00+00:00', NULL)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(count_active_tokens_ro(&db_path).unwrap(), Some(1));
+        assert_eq!(check_auth_lockout(&cfg).status, Status::Pass);
     }
 }

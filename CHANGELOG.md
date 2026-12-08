@@ -1301,7 +1301,45 @@ from its commit history.
   start, and the membership signs in as a `member` until `ua login-revoke`
   ends its sessions. A session cookie from an earlier build of this slice
   (no generation in its id) is refused: sign in again.
-
+- Workspace file tools refuse a symlink found at open time
+  (`symlink_refused`). A path written through an in-root symlink still
+  works: the policy check resolves it and the canonical path, which has no
+  link in it, is what is opened. What is now refused: a dangling leaf link
+  (`fs_write` used to follow it, possibly out of the root, and create its
+  target), and any link swapped in after the check. `fs_write` also refuses
+  a destination that is not a regular file (FIFO, device) or has more than
+  one hard link (a hard link can name a file outside the root); replacement
+  stays in place (truncate, then write), so a file keeps its inode and
+  mode. `fs_read`, `fs_search` and `read_image` skip or refuse non-regular
+  files instead of reading them, so a FIFO no longer hangs a read.
+- The default workspace moved out of `UA_HOME` (Phase 0 hardening). It is
+  now the sibling `<home>-workspace` (`~/.ua-rust` gives
+  `~/.ua-rust-workspace`, `/var/lib/ua-rust` gives
+  `/var/lib/ua-rust-workspace`), never inside the data directory, and
+  `ua init` writes that default. There is no fallback to `<home>/workspace`.
+  A hub that relied on the implicit default switches to the sibling: move
+  the files. A hub whose `config.toml` sets `workspace = "<home>/workspace"`
+  (as older `ua init` wrote) keeps it, and doctor fails it until it moves.
+- `ua doctor` has three new checks.
+  - `workspace_location` fails when the workspace or an `agent_workspaces`
+    root is inside `UA_HOME` or contains it. It warns when a non-empty old
+    `<home>/workspace` remains, and `ua serve` logs the same at startup.
+  - `tailscale_exposure` fails when Tailscale Funnel publishes a serve entry
+    that targets the hub's bind port. It warns when the hub's OS user is the
+    Tailscale operator, or when the Tailscale state cannot be read.
+  - `exec_posture` always warns that children run as the hub's uid with no
+    OS sandbox.
+- `ua doctor --strict` does not count the standing `exec_posture` warning;
+  every other warning still fails it. A host where the hub user is the
+  Tailscale operator now fails `--strict`.
+- systemd template: `/etc/ua-rust` is created `0700 root:root` (was `0750
+  root:ua-hub`). systemd reads `EnvironmentFile=/etc/ua-rust/env` as root
+  before dropping to `ua-hub`, so the hub user and its children cannot read
+  the secrets file. A CLI run as `ua-hub` no longer sees those variables
+  from the file. The unit's `ReadWritePaths` adds
+  `-/var/lib/ua-rust-workspace`; create it `0700` for the hub user.
+  `RestrictNamespaces` stays off, so harness CLIs can build their own
+  namespace sandboxes.
 - `ua serve` with a loopback `bind` refuses to start when the same port on
   the other loopback family is in use (`refusing to start: [::1]:8765 is
   already in use by another process ...`), since that process would receive
@@ -1735,6 +1773,34 @@ from its commit history.
 
 ### Security
 
+- `fs_read`, `fs_write`, `fs_list`, `fs_search`, `read_image` and the
+  symbol tools' file reads (`fs_index_symbols`, `fs_repo_map`,
+  `fs_list_symbols`) open beneath the workspace (or read) root instead of by
+  path. The policy check
+  (`resolve_in_root`) still runs first; the open is then relative to a
+  descriptor of the canonical root and refuses a symlink in any component:
+  `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` on Linux, and a
+  component walk (`O_DIRECTORY | O_NOFOLLOW` per directory, `mkdirat` for
+  missing ones, `O_NOFOLLOW` on the leaf) on macOS and when `openat2` is
+  unavailable (`ENOSYS`, or `EPERM` from a seccomp filter). A directory a
+  concurrent process (an approved `run_cmd`, a dispatched harness) swaps for
+  a link between the check and the open can no longer carry a read or write
+  outside the root, and a FIFO swapped in no longer hangs a symbol read
+  that holds a database connection. The green-path check's `git` calls
+  (`cycles`) run through the workspace runner's contained mode: own process
+  group, killed as a group when git exits (before the leader is reaped, so
+  its pid still names the group) and on the 30 s timeout; stdout capped at
+  1 MiB (a longer answer counts as a failure, so a cut file list is never
+  read as complete). The runner's post-exit pipe drain now has one shared
+  2 s deadline instead of 2 s per stream.
+- `ua serve` and `ua mcp` mark themselves non-dumpable on Linux
+  (`PR_SET_DUMPABLE` 0) before reading any configuration. A same-uid child
+  (`run_cmd`, a dispatched harness, a stdio MCP server) can no longer read
+  their `/proc/<pid>/environ` or memory, or attach a debugger. A failure is
+  logged, not fatal; macOS is not covered.
+- The Docker image is documented as control plane only (no git, no
+  harnesses). Its `0.0.0.0` bind inside the container must be published on
+  loopback (`-p 127.0.0.1:8765:8765`).
 - The hub holds every loopback family of its port. `localhost` (in the
   default `allowed_hosts`) often resolves to `::1` first, and the hub bound
   only `127.0.0.1:8765`, so any local user could bind `[::1]:8765` and

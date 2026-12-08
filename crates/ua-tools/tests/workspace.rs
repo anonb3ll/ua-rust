@@ -214,6 +214,74 @@ async fn sandbox_escapes_are_refused() {
     }
 }
 
+/// fs_* open beneath the workspace root without following links: a link the
+/// policy gate cannot see through (dangling) or that would carry the access
+/// out is refused at open time, while a path written through an in-root link
+/// still works because the gate resolves it to the canonical path first.
+#[cfg(unix)]
+#[tokio::test]
+async fn fs_tools_open_beneath_the_root() {
+    use std::os::unix::fs::symlink;
+    let env = setup();
+    let outside = tempfile::tempdir().unwrap();
+    let outside = outside.path().canonicalize().unwrap();
+    std::fs::write(outside.join("f.txt"), "outside").unwrap();
+
+    // Normal nested create, append, conditional replace and read.
+    env.ok("fs_write", json!({ "path": "a/b/c/n.txt", "content": "one", "expected_content_hash": "" })).await;
+    env.ok("fs_write", json!({ "path": "a/b/c/n.txt", "content": "+two", "append": true })).await;
+    let hash = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(b"one+two"))
+    };
+    env.ok("fs_write", json!({ "path": "a/b/c/n.txt", "content": "three", "expected_content_hash": hash }))
+        .await;
+    assert_eq!(env.ok("fs_read", json!({ "path": "a/b/c/n.txt" })).await["content"], "three");
+
+    // An in-root link is followed by the gate and opened at its real path.
+    symlink(env.ws.join("a/b"), env.ws.join("alias")).unwrap();
+    assert_eq!(env.ok("fs_read", json!({ "path": "alias/c/n.txt" })).await["content"], "three");
+    env.ok("fs_write", json!({ "path": "alias/c/m.txt", "content": "via alias" })).await;
+    assert_eq!(std::fs::read_to_string(env.ws.join("a/b/c/m.txt")).unwrap(), "via alias");
+
+    // A dangling leaf link out of the root: the gate cannot resolve it, the open refuses it.
+    symlink(outside.join("created.txt"), env.ws.join("dangling")).unwrap();
+    for append in [false, true] {
+        let args = json!({ "path": "dangling", "content": "x", "append": append });
+        assert_eq!(reason(&env.call("fs_write", args).await.unwrap_err()), "symlink_refused");
+    }
+    let args = json!({ "path": "dangling", "content": "x", "expected_content_hash": "" });
+    let e = env.call("fs_write", args).await.unwrap_err();
+    assert!(e.to_string().contains("refuse symlink destinations"), "{e}");
+    let e = env.call("fs_read", json!({ "path": "dangling" })).await.unwrap_err();
+    assert_eq!(reason(&e), "symlink_refused");
+    assert!(!outside.join("created.txt").exists(), "nothing was written outside the root");
+
+    // A leaf or middle link to an existing outside target is refused by the gate.
+    symlink(outside.join("f.txt"), env.ws.join("leaf")).unwrap();
+    symlink(&outside, env.ws.join("mid")).unwrap();
+    for path in ["leaf", "mid/f.txt", "mid/new.txt"] {
+        assert_eq!(
+            env.call("fs_read", json!({ "path": path })).await.unwrap_err().code(),
+            "denied",
+            "{path}"
+        );
+        for append in [false, true] {
+            let args = json!({ "path": path, "content": "pwned", "append": append });
+            assert_eq!(env.call("fs_write", args).await.unwrap_err().code(), "denied", "{path}");
+        }
+    }
+
+    // A hard link can name a file outside the root: writes in place refuse it.
+    std::fs::hard_link(outside.join("f.txt"), env.ws.join("hard.txt")).unwrap();
+    for append in [false, true] {
+        let args = json!({ "path": "hard.txt", "content": "pwned", "append": append });
+        assert!(env.call("fs_write", args).await.is_err());
+    }
+    assert_eq!(std::fs::read_to_string(outside.join("f.txt")).unwrap(), "outside");
+    assert!(!outside.join("new.txt").exists());
+}
+
 #[tokio::test]
 async fn denied_agent_workspace() {
     let env = setup_with(|c| {

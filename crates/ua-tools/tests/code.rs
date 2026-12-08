@@ -219,6 +219,88 @@ fn reason(e: &UaError) -> String {
     }
 }
 
+/// The symbol tools read beneath the workspace root from the opened
+/// descriptor. A leaf that is a FIFO or a symlink when the read happens is
+/// refused: a FIFO swapped in after the check does not block the read (which
+/// holds a database read connection), and a link swapped in is not followed
+/// out of the root. Without a hook between check and read, the swap is
+/// raced: a thread keeps replacing `src/swap.rs` (by atomic rename) with a
+/// regular file, a FIFO and a link to an outside file, while the tools run.
+/// Every call must return in time and none may surface the outside symbol.
+#[cfg(all(feature = "code-intel", unix))]
+#[tokio::test]
+async fn symbol_reads_refuse_a_fifo_or_link_swapped_in() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let env = setup();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().canonicalize().unwrap().join("secret.rs");
+    std::fs::write(&secret, "pub fn outside_secret_fn() {}\n").unwrap();
+    let src = env.ws.join("src");
+    std::fs::write(src.join("swap.rs"), "pub fn inside_fn() {}\n").unwrap();
+
+    // Direct, without a race: a FIFO or a dangling link at the leaf is refused, not read.
+    let fifo = src.join("pipe.rs");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success());
+    if made {
+        let r = tokio::time::timeout(
+            Duration::from_secs(10),
+            env.call("fs_list_symbols", json!({ "file_path": "src/pipe.rs" })),
+        )
+        .await
+        .expect("fs_list_symbols must not block on a FIFO");
+        assert!(r.is_err(), "{r:?}");
+    }
+    std::os::unix::fs::symlink(outside.path().join("missing.rs"), src.join("dangling.rs")).unwrap();
+    let e = env.call("fs_list_symbols", json!({ "file_path": "src/dangling.rs" })).await.unwrap_err();
+    assert_eq!(reason(&e), "symlink_refused", "{e}");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let swapper = {
+        let (stop, src, secret) = (stop.clone(), src.clone(), secret.clone());
+        std::thread::spawn(move || {
+            let (target, tmp) = (src.join("swap.rs"), src.join(".swap.tmp"));
+            let mut i = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let _ = std::fs::remove_file(&tmp);
+                let ok = match i % 3 {
+                    0 => std::fs::write(&tmp, "pub fn inside_fn() {}\n").is_ok(),
+                    1 => std::process::Command::new("mkfifo").arg(&tmp).status().is_ok_and(|s| s.success()),
+                    _ => std::os::unix::fs::symlink(&secret, &tmp).is_ok(),
+                };
+                if ok {
+                    let _ = std::fs::rename(&tmp, &target);
+                }
+                i += 1;
+            }
+        })
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut calls = 0;
+    while Instant::now() < deadline {
+        for (tool, args) in [
+            ("fs_list_symbols", json!({ "file_path": "src/swap.rs" })),
+            ("fs_index_symbols", json!({ "path": "src" })),
+        ] {
+            let r = tokio::time::timeout(Duration::from_secs(10), env.call(tool, args))
+                .await
+                .unwrap_or_else(|_| panic!("{tool} blocked on a swapped-in FIFO"));
+            if let Ok(v) = r {
+                assert!(!v.to_string().contains("outside_secret_fn"), "{tool} read through a link: {v}");
+            }
+            calls += 1;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    swapper.join().unwrap();
+    assert!(calls > 0);
+    let found = env.ok("fs_search_symbols", json!({ "query": "outside_secret" })).await;
+    assert!(!found.to_string().contains("outside_secret_fn"), "the index holds an outside symbol: {found}");
+}
+
 #[cfg(feature = "code-intel")]
 #[tokio::test]
 async fn indexes_fixture_sources() {

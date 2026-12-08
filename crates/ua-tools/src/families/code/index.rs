@@ -12,7 +12,8 @@ use ua_core::{UaError, UaResult};
 use ua_store::{EventInput, ledger};
 
 use super::lang::{Lang, ParseFailure, SUPPORTED_LANGUAGES, Symbol, function_keyword, parse_symbols};
-use crate::families::workspace::{Sandbox, sandbox};
+use crate::families::workspace::beneath::{self, Kind};
+use crate::families::workspace::{ReadRefusal, Sandbox, read_regular, sandbox};
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
 /// Directories never indexed, besides hook and dependency trees.
@@ -132,9 +133,8 @@ fn source_files(dir: &Path) -> impl Iterator<Item = ignore::DirEntry> {
 fn scan(sb: &Sandbox, path: &str) -> UaResult<Scan> {
     let roots = std::slice::from_ref(&sb.root);
     let target = resolve_in_root(path, roots, false)?;
-    if !target.exists() {
-        return Err(UaError::not_found(format!("target path {path:?} does not exist")));
-    }
+    // Checked beneath the root, without following a link swapped in since.
+    let kind = target_kind(sb, &target, path)?;
     let prefix = rel_slash(&sb.root, &target);
     let mut scan = Scan {
         prefix,
@@ -144,7 +144,7 @@ fn scan(sb: &Sandbox, path: &str) -> UaResult<Scan> {
         skipped_large: 0,
         truncated: false,
     };
-    let candidates: Box<dyn Iterator<Item = PathBuf>> = if target.is_file() {
+    let candidates: Box<dyn Iterator<Item = PathBuf>> = if kind == Kind::File {
         Box::new(std::iter::once(target.clone()))
     } else {
         Box::new(source_files(&target).map(ignore::DirEntry::into_path))
@@ -152,9 +152,14 @@ fn scan(sb: &Sandbox, path: &str) -> UaResult<Scan> {
     let mut parsed = 0usize;
     for p in candidates {
         let Some(lang) = Lang::from_path(&p) else { continue };
-        let Some((real, _)) = readable_entry(&p, roots) else { continue };
-        let Ok(meta) = std::fs::metadata(&real) else { continue };
-        if meta.len() > INDEX_FILE_MAX_BYTES {
+        let Some((real, root)) = readable_entry(&p, roots) else { continue };
+        // Stat and read beneath the root: a link or FIFO swapped in after
+        // the check is refused, never followed or blocked on.
+        let Ok(meta) = beneath::stat(&root, &real) else { continue };
+        if meta.kind != Kind::File {
+            continue;
+        }
+        if meta.len > INDEX_FILE_MAX_BYTES {
             scan.skipped_large += 1;
             continue;
         }
@@ -162,7 +167,14 @@ fn scan(sb: &Sandbox, path: &str) -> UaResult<Scan> {
             scan.truncated = true;
             break;
         }
-        let Ok(bytes) = std::fs::read(&real) else { continue };
+        let bytes = match read_regular(&root, &real, INDEX_FILE_MAX_BYTES) {
+            Ok(bytes) => bytes,
+            Err(ReadRefusal::TooLarge(_)) => {
+                scan.skipped_large += 1;
+                continue;
+            }
+            Err(_) => continue,
+        };
         parsed += 1;
         let text = String::from_utf8_lossy(&bytes);
         let rel = rel_slash(&sb.root, &p);
@@ -329,9 +341,21 @@ fn row_json(r: &rusqlite::Row<'_>, with_file: bool) -> rusqlite::Result<Value> {
     Ok(v)
 }
 
+/// The kind of a resolved target, stat-ed beneath the workspace root
+/// without following a symlink: a link found there (swapped in after the
+/// check, or dangling) is refused, a missing path is `not_found`.
+fn target_kind(sb: &Sandbox, target: &Path, shown: &str) -> UaResult<Kind> {
+    match beneath::stat(&sb.root, target) {
+        Ok(e) if e.kind == Kind::Symlink => Err(beneath::symlink_refused(shown)),
+        Ok(e) => Ok(e.kind),
+        Err(e) if beneath::is_symlink_refusal(&e) => Err(beneath::to_ua(e, shown)),
+        Err(_) => Err(UaError::not_found(format!("target path {shown:?} does not exist"))),
+    }
+}
+
 fn list_symbols(conn: &Connection, org: &str, sb: &Sandbox, file_path: &str) -> UaResult<Value> {
     let p = resolve_in_root(file_path, std::slice::from_ref(&sb.root), false)?;
-    if !p.is_file() {
+    if target_kind(sb, &p, file_path)? != Kind::File {
         return Err(UaError::not_found(format!("file {file_path:?} does not exist")));
     }
     let rel = rel_slash(&sb.root, &p);
@@ -354,12 +378,19 @@ fn list_symbols(conn: &Connection, org: &str, sb: &Sandbox, file_path: &str) -> 
             "note": format!("no grammar for this file type; supported: {}", SUPPORTED_LANGUAGES.join(", ")),
         }));
     };
-    let meta =
-        std::fs::metadata(&p).map_err(|e| UaError::invalid(format!("cannot read {file_path}: {e}")))?;
-    if meta.len() > INDEX_FILE_MAX_BYTES {
-        return Err(UaError::invalid(format!("file is larger than {INDEX_FILE_MAX_BYTES} bytes")));
-    }
-    let bytes = std::fs::read(&p).map_err(|e| UaError::invalid(format!("cannot read {file_path}: {e}")))?;
+    // Read beneath the root from the opened descriptor: a link swapped in is
+    // refused and a FIFO swapped in is not blocked on (this runs while a
+    // database read connection is held).
+    let bytes = read_regular(&sb.root, &p, INDEX_FILE_MAX_BYTES).map_err(|e| match e {
+        ReadRefusal::TooLarge(_) => {
+            UaError::invalid(format!("file is larger than {INDEX_FILE_MAX_BYTES} bytes"))
+        }
+        ReadRefusal::Directory | ReadRefusal::NotRegular => {
+            UaError::invalid(format!("{file_path} is not a regular file"))
+        }
+        ReadRefusal::Io(e) if beneath::is_symlink_refusal(&e) => beneath::to_ua(e, file_path),
+        ReadRefusal::Io(e) => UaError::invalid(format!("cannot read {file_path}: {e}")),
+    })?;
     match parse_symbols(lang, &String::from_utf8_lossy(&bytes)) {
         Ok(symbols) => Ok(json!({ "symbols": symbols, "degraded": false, "source": "parse" })),
         Err(f) => {
@@ -600,9 +631,7 @@ fn render_map(path: &str, prefix: &str, all: Vec<MapSym>, budget: i64) -> String
 async fn repo_map(ctx: ToolCtx, a: RepoMapArgs) -> UaResult<Value> {
     let sb = sandbox(&ctx)?;
     let target = resolve_in_root(&a.path, std::slice::from_ref(&sb.root), false)?;
-    if !target.exists() {
-        return Err(UaError::not_found(format!("target path {:?} does not exist", a.path)));
-    }
+    target_kind(&sb, &target, &a.path)?;
     let prefix = rel_slash(&sb.root, &target);
     let ws = workspace_key(&sb);
     let budget = a.token_budget.clamp(1, 100_000);

@@ -1,18 +1,45 @@
 //! Integration tests for `ua init`, `ua doctor`, `ua backup`, and `ua restore`.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::Value;
 
+/// `PATH` with a stand-in `tailscale` first, one that reports the daemon as
+/// not running: `ua doctor`'s `tailscale_exposure` check then never reads the
+/// host's Tailscale state, which would make `--strict` depend on the machine
+/// (it warns when the test user is the Tailscale operator). The stand-in
+/// lives next to the test's home, in its temporary directory.
+fn test_path(home: &Path) -> std::ffi::OsString {
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = home.parent().expect("test homes live in a temporary directory").join("stub-bin");
+        let stub = bin.join("tailscale");
+        if !stub.exists() {
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(
+                &stub,
+                "#!/bin/sh\necho \"failed to connect to local tailscaled; it doesn't appear to be running\" >&2\nexit 1\n",
+            )
+            .unwrap();
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let dirs: Vec<PathBuf> = std::iter::once(bin).chain(std::env::split_paths(&inherited)).collect();
+        std::env::join_paths(dirs).unwrap()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = home;
+        inherited
+    }
+}
+
 fn ua_cmd(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ua"));
-    cmd.env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", home)
-        .env("UA_HOME", home)
-        .env("NO_COLOR", "1");
+    cmd.env_clear().env("PATH", test_path(home)).env("HOME", home).env("UA_HOME", home).env("NO_COLOR", "1");
     cmd
 }
 
@@ -589,4 +616,47 @@ fn stray_ua_memory_env_vars_do_not_break_config_load() {
     let cfg: Value = serde_json::from_str(&stdout).unwrap_or_else(|e| panic!("invalid JSON ({e}): {stdout}"));
     assert_eq!(cfg["memory"]["embedder"], "off");
     assert_eq!(cfg["memory"]["ollama_model"], "custom-ollama-model");
+}
+
+/// Regression for #2901: with `enforce_auth = true`, no static tokens, and
+/// only an expired active managed token in `agent_tokens`, `ua doctor` must
+/// warn on `auth_lockout` (and fail `--strict`) rather than report PASS.
+#[test]
+fn doctor_auth_lockout_warns_when_only_active_token_is_expired() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("hub");
+    let find_check = |rep: &Value, name: &str| -> Value {
+        rep["checks"].as_array().unwrap().iter().find(|c| c["name"] == name).cloned().unwrap()
+    };
+
+    let init = ua_cmd(&home).args(["init", "--agent", "builder-1"]).output().unwrap();
+    assert!(init.status.success(), "ua init failed: {}", String::from_utf8_lossy(&init.stderr));
+
+    // Before expiry: active managed token makes `auth_lockout` pass.
+    let before = ua_cmd(&home).args(["doctor", "--json"]).output().unwrap();
+    assert!(before.status.success(), "doctor before expiry failed");
+    let before_rep = parse_stdout_json(&before);
+    assert_eq!(find_check(&before_rep, "auth_lockout")["status"], "pass");
+
+    // Expire the only active token while leaving `status = 'active'`.
+    {
+        let conn = rusqlite::Connection::open(home.join("ua.db")).unwrap();
+        let n = conn
+            .execute(
+                "UPDATE agent_tokens SET expires_at = '2020-01-01T00:00:00+00:00' WHERE status = 'active'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(n, 1, "expected exactly one active managed token from ua init");
+    }
+
+    let after = ua_cmd(&home).args(["doctor", "--json"]).output().unwrap();
+    let after_rep = parse_stdout_json(&after);
+    assert_eq!(
+        find_check(&after_rep, "auth_lockout")["status"],
+        "warn",
+        "expired-only active token must warn on auth_lockout: {after_rep}"
+    );
+    let strict = ua_cmd(&home).args(["doctor", "--json", "--strict"]).output().unwrap();
+    assert!(!strict.status.success(), "doctor --strict must fail when every managed token is expired");
 }

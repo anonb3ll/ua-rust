@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use ua_core::safety::resolve_in_root;
 use ua_core::{UaError, UaResult};
 
-use crate::families::workspace::{Sandbox, sandbox};
+use crate::families::workspace::{ReadRefusal, Sandbox, beneath, read_regular, sandbox};
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
 /// Largest image `read_image` returns.
@@ -131,18 +131,21 @@ pub fn describe_image(mime: &str, w: Option<u32>, h: Option<u32>, nbytes: usize)
 
 fn read_image(sb: &Sandbox, path: &str) -> UaResult<Value> {
     let p = resolve_in_root(path, std::slice::from_ref(&sb.root), false)?;
-    let meta = std::fs::metadata(&p).map_err(|_| UaError::not_found(format!("no file at {path:?}")))?;
-    if !meta.is_file() {
-        return Err(UaError::not_found(format!("no file at {path:?}")));
-    }
-    if meta.len() > IMAGE_MAX_BYTES {
-        return Err(UaError::invalid(format!(
+    // Opened beneath the root without following a link swapped in after the check.
+    let data = read_regular(&sb.root, &p, IMAGE_MAX_BYTES).map_err(|e| match e {
+        ReadRefusal::Directory | ReadRefusal::NotRegular => {
+            UaError::not_found(format!("no file at {path:?}"))
+        }
+        ReadRefusal::TooLarge(len) => UaError::invalid(format!(
             "image is {}, over the {} cap",
-            human_bytes(meta.len() as usize),
+            human_bytes(len as usize),
             human_bytes(IMAGE_MAX_BYTES as usize)
-        )));
-    }
-    let data = std::fs::read(&p).map_err(|e| UaError::invalid(format!("cannot read {path}: {e}")))?;
+        )),
+        ReadRefusal::Io(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            UaError::not_found(format!("no file at {path:?}"))
+        }
+        ReadRefusal::Io(e) => beneath::to_ua(e, path),
+    })?;
     let Some(mime) = sniff_image_mime(&data) else {
         return Err(UaError::invalid(format!(
             "{path:?} is not a recognized image (PNG/JPEG/GIF/WebP/BMP); read it with fs_read if it is text"

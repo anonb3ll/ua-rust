@@ -114,6 +114,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo test -p ua-tools --test dispatch
       - run: cargo test -p ua-tools --lib governance::procscan
+      # Workspace file tools open beneath the root; on macOS the component
+      # walk (O_DIRECTORY | O_NOFOLLOW) is the only enforcement, so run its
+      # tests here, with the contained runner's process-group kill.
+      - run: cargo test -p ua-tools --lib -- workspace::beneath workspace::tests
+      - run: cargo test -p ua-tools --test workspace fs_tools_open_beneath_the_root
+      - run: cargo test -p ua-tools --test code symbol_reads_refuse_a_fifo_or_link_swapped_in
       # The database locks (flock, path resolution, and the case-insensitive
       # file system macOS uses by default, which Linux CI never sees) and the
       # schema fence from the command line.

@@ -32,7 +32,8 @@ pub struct InitArgs {
     /// Hub data directory (default: $UA_HOME or ~/.ua-rust).
     #[arg(long)]
     pub home: Option<PathBuf>,
-    /// Workspace root confined for file/command tools (default: <home>/workspace).
+    /// Workspace root confined for file/command tools (default: <home>-workspace,
+    /// a sibling of the home directory; never inside it).
     #[arg(long)]
     pub workspace: Option<PathBuf>,
     /// Initial human operator identity label.
@@ -310,7 +311,11 @@ fn run_inner(
         Some(p) if args.home.is_none() => expand_tilde(p),
         _ => home.join("config.toml"),
     };
-    let workspace = args.workspace.as_deref().map(expand_tilde).unwrap_or_else(|| home.join("workspace"));
+    let workspace = args
+        .workspace
+        .as_deref()
+        .map(expand_tilde)
+        .unwrap_or_else(|| ua_core::config::default_workspace(&home));
     let policy_path = args.with_policy.then(|| home.join("policy.yaml"));
 
     reject_if_symlink(&config_path, "config")?;
@@ -499,7 +504,7 @@ mod tests {
     fn test_args(home: &Path, agent: Option<&str>, with_policy: bool, force: bool) -> InitArgs {
         InitArgs {
             home: Some(home.to_path_buf()),
-            workspace: Some(home.join("workspace")),
+            workspace: Some(ua_core::config::default_workspace(home)),
             operator: "operator".into(),
             agent: agent.map(str::to_string),
             with_policy,
