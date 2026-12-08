@@ -93,6 +93,43 @@ pub fn resolve_profile(hub: &Hub, org: &str, label: &str, session_key: Option<&s
     resolve_profile_for(hub, org, label, None, session_key)
 }
 
+const SELECT_BY_AGENT_ID: &str = "SELECT profile FROM session_profiles \
+    WHERE org_id = ?1 AND principal_kind = 'agent' AND principal_id = ?2 AND session_key = ?3 \
+    ORDER BY updated_at DESC LIMIT 1";
+
+const SELECT_BY_IDENTITY: &str = "SELECT profile FROM session_profiles \
+    WHERE identity = ?1 AND session_key = ?2 AND org_id = ?3";
+
+const DELETE_BY_AGENT_ID: &str = "DELETE FROM session_profiles \
+    WHERE org_id = ?1 AND principal_kind = 'agent' AND principal_id = ?2 AND session_key = ?3";
+
+const DELETE_BY_IDENTITY: &str = "DELETE FROM session_profiles \
+    WHERE identity = ?1 AND session_key = ?2 AND org_id = ?3";
+
+fn read_bound_profile(
+    c: &rusqlite::Connection,
+    org: &str,
+    label: &str,
+    agent_id: Option<&str>,
+    key: &str,
+) -> UaResult<Option<String>> {
+    match agent_id {
+        Some(aid) => Ok(c
+            .query_row(SELECT_BY_AGENT_ID, params![org, aid, key], |r| r.get::<_, String>(0))
+            .optional()?),
+        None => Ok(c
+            .query_row(SELECT_BY_IDENTITY, params![label, key, org], |r| r.get::<_, String>(0))
+            .optional()?),
+    }
+}
+
+fn parse_bound_profile(hub: &Hub, org: &str, label: &str, bound: Option<String>) -> Profile {
+    bound
+        .and_then(|p| p.parse::<Profile>().ok())
+        .filter(|p| p.assignable())
+        .unwrap_or_else(|| default_profile(hub, org, label))
+}
+
 /// [`resolve_profile`] for a caller whose credential is bound to agent id
 /// `agent_id` (slice I7a): its binding is read **by that id**
 /// (`session_profiles.principal_kind` / `principal_id`), so a renamed agent
@@ -107,25 +144,35 @@ pub fn resolve_profile_for(
     agent_id: Option<&str>,
     session_key: Option<&str>,
 ) -> Profile {
-    let bound = session_key.and_then(|key| {
-        hub.db()
-            .read(|c| {
-                Ok(c.query_row(
-                    "SELECT profile FROM session_profiles WHERE org_id = ?3 AND session_key = ?2 AND CASE \
-                     WHEN ?4 IS NULL THEN identity = ?1 ELSE principal_kind = 'agent' AND principal_id = ?4 END \
-                     ORDER BY updated_at DESC LIMIT 1",
-                    params![label, key, org, agent_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?)
-            })
-            .ok()
-            .flatten()
-    });
-    bound
-        .and_then(|p| p.parse::<Profile>().ok())
-        .filter(|p| p.assignable())
-        .unwrap_or_else(|| default_profile(hub, org, label))
+    let bound = session_key
+        .and_then(|key| hub.db().read(|c| read_bound_profile(c, org, label, agent_id, key)).ok().flatten());
+    parse_bound_profile(hub, org, label, bound)
+}
+
+/// Async counterpart of [`resolve_profile_for`] so async request paths run the
+/// SQLite lookup on the blocking pool instead of a Tokio worker thread.
+pub async fn resolve_profile_for_async(
+    hub: &Hub,
+    org: &str,
+    label: &str,
+    agent_id: Option<&str>,
+    session_key: Option<&str>,
+) -> Profile {
+    let bound = match session_key {
+        Some(key) => {
+            let org = org.to_string();
+            let label = label.to_string();
+            let agent_id = agent_id.map(str::to_string);
+            let key = key.to_string();
+            hub.db()
+                .read_async(move |c| read_bound_profile(c, &org, &label, agent_id.as_deref(), &key))
+                .await
+                .ok()
+                .flatten()
+        }
+        None => None,
+    };
+    parse_bound_profile(hub, org, label, bound)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -203,11 +250,10 @@ async fn bind(ctx: ToolCtx, profile: Option<Profile>) -> UaResult<Value> {
                     }
                     Err(e) => return Err(e.into()),
                 },
-                None => tx.execute(
-                    "DELETE FROM session_profiles WHERE org_id = ?3 AND session_key = ?2 AND CASE \
-                     WHEN ?4 IS NULL THEN identity = ?1 ELSE principal_kind = 'agent' AND principal_id = ?4 END",
-                    params![label2, key, org, agent_id],
-                )?,
+                None => match agent_id.as_deref() {
+                    Some(aid) => tx.execute(DELETE_BY_AGENT_ID, params![org, aid, key])?,
+                    None => tx.execute(DELETE_BY_IDENTITY, params![label2, key, org])?,
+                },
             };
             // Another organization's binding of this label and key (a label
             // that organization registered after the binding was made) is
@@ -270,4 +316,159 @@ pub fn register(r: &mut Registry) {
         )
         .family("profiles"),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ua_core::{Config, PrincipalKind, identity::Transport};
+
+    fn explain(hub: &Hub, sql: &str, args: &[&dyn rusqlite::ToSql]) -> String {
+        hub.db()
+            .read(|c| {
+                let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                let rows = stmt.query_map(args, |r| r.get::<_, String>(3))?.collect::<Result<Vec<_>, _>>()?;
+                Ok(rows.join(" | "))
+            })
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn resolve_and_delete_split_branches_use_expected_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_home(dir.path());
+        cfg.human_identities = vec!["operator".into()];
+        let hub = Hub::in_memory(cfg).unwrap();
+        let reg = crate::builtin_registry();
+        let org = ua_core::DEFAULT_ORG;
+
+        // Verify EXPLAIN QUERY PLAN (without ANALYZE) for both SELECT and DELETE branches.
+        let sel_none = explain(&hub, SELECT_BY_IDENTITY, &[&"operator", &"s1", &org]);
+        assert!(
+            sel_none.contains("sqlite_autoindex_session_profiles_1")
+                && sel_none.contains("identity=?")
+                && sel_none.contains("session_key=?"),
+            "None SELECT branch must seek PRIMARY KEY (identity, session_key): {sel_none}"
+        );
+        assert!(
+            !sel_none.contains("TEMP B-TREE"),
+            "None SELECT branch must not sort with a temp B-tree: {sel_none}"
+        );
+
+        let sel_some = explain(&hub, SELECT_BY_AGENT_ID, &[&org, &"agent-id-1", &"s1"]);
+        assert!(
+            sel_some.contains("idx_session_profiles_org_principal_id")
+                && sel_some.contains("org_id=?")
+                && sel_some.contains("principal_kind=?")
+                && sel_some.contains("principal_id=?"),
+            "Some SELECT branch must bind idx_session_profiles_org_principal_id: {sel_some}"
+        );
+
+        let del_none = explain(&hub, DELETE_BY_IDENTITY, &[&"operator", &"s1", &org]);
+        assert!(
+            del_none.contains("sqlite_autoindex_session_profiles_1")
+                && del_none.contains("identity=?")
+                && del_none.contains("session_key=?"),
+            "None DELETE branch must seek PRIMARY KEY (identity, session_key): {del_none}"
+        );
+
+        let del_some = explain(&hub, DELETE_BY_AGENT_ID, &[&org, &"agent-id-1", &"s1"]);
+        assert!(
+            del_some.contains("idx_session_profiles_org_principal_id")
+                && del_some.contains("org_id=?")
+                && del_some.contains("principal_kind=?")
+                && del_some.contains("principal_id=?"),
+            "Some DELETE branch must bind idx_session_profiles_org_principal_id: {del_some}"
+        );
+
+        // Functional verification of the None branch (human caller without agent_id).
+        let human = Caller {
+            label: "operator".into(),
+            kind: ActorKind::Human,
+            profile: Profile::Coordinator,
+            enforce_profile: true,
+            session_key: Some("s-human".into()),
+            transport: Transport::Mcp,
+            org_id: org.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        reg.call(&hub, &human, "profile_activate", json!({ "profile": "research" })).await.unwrap();
+        assert_eq!(resolve_profile_for(&hub, org, "operator", None, Some("s-human")), Profile::Research);
+        assert_eq!(
+            resolve_profile_for_async(&hub, org, "operator", None, Some("s-human")).await,
+            Profile::Research
+        );
+        assert_eq!(resolve_profile_for_async(&hub, org, "operator", None, None).await, Profile::Developer);
+        reg.call(&hub, &human, "profile_reset", json!({})).await.unwrap();
+        assert_eq!(
+            resolve_profile_for_async(&hub, org, "operator", None, Some("s-human")).await,
+            Profile::Developer
+        );
+
+        // Functional verification of the Some(agent_id) branch, including rename and reset.
+        let agent_id = hub
+            .db()
+            .write(|tx| {
+                let now = ua_core::time::now();
+                let id = "ag-test-1";
+                tx.execute(
+                    "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+                     VALUES (?1, 'builder-1', ?3, ?3, ?2)",
+                    params![org, id, now],
+                )?;
+                Ok(id.to_string())
+            })
+            .unwrap();
+        let agent = Caller {
+            label: "builder-1".into(),
+            kind: ActorKind::Agent,
+            profile: Profile::Coordinator,
+            enforce_profile: true,
+            session_key: Some("s-agent".into()),
+            transport: Transport::Mcp,
+            org_id: org.into(),
+            principal_kind: Some(PrincipalKind::Agent),
+            principal_id: Some(agent_id.clone()),
+        };
+        reg.call(&hub, &agent, "profile_activate", json!({ "profile": "research" })).await.unwrap();
+        assert_eq!(
+            resolve_profile_for(&hub, org, "builder-1", Some(&agent_id), Some("s-agent")),
+            Profile::Research
+        );
+        assert_eq!(
+            resolve_profile_for_async(&hub, org, "builder-1", Some(&agent_id), Some("s-agent")).await,
+            Profile::Research
+        );
+        // After a rename, agent_id still resolves the binding while the new label alone does not.
+        hub.db()
+            .write({
+                let aid = agent_id.clone();
+                move |tx| {
+                    tx.execute("UPDATE agents SET label = 'builder-1-new' WHERE agent_id = ?1", [&aid])?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        assert_eq!(
+            resolve_profile_for_async(&hub, org, "builder-1-new", Some(&agent_id), Some("s-agent")).await,
+            Profile::Research
+        );
+        assert_eq!(
+            resolve_profile_for_async(&hub, org, "builder-1-new", None, Some("s-agent")).await,
+            Profile::Developer
+        );
+        // Reset by agent_id removes the row written under the old label.
+        let renamed_agent = Caller { label: "builder-1-new".into(), ..agent };
+        reg.call(&hub, &renamed_agent, "profile_reset", json!({})).await.unwrap();
+        assert_eq!(
+            resolve_profile_for_async(&hub, org, "builder-1-new", Some(&agent_id), Some("s-agent")).await,
+            Profile::Developer
+        );
+        let remaining: i64 = hub
+            .db()
+            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM session_profiles", [], |r| r.get(0))?))
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
 }

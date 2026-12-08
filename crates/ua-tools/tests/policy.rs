@@ -554,3 +554,65 @@ async fn platform_object_reads_evaluate_the_policy_of_the_kinds_tool() {
         "approval_required"
     );
 }
+
+#[tokio::test]
+async fn cooldown_query_is_time_bounded_and_enforces_window() {
+    let env =
+        setup("rules:\n  - {name: breathe, type: cooldown, tool: profile_status, cooldown_seconds: 60}\n");
+
+    // EXPLAIN QUERY PLAN (without ANALYZE) must seek idx_tool_calls_org_caller
+    // with org_id, caller, and the lower-bound started_at predicate.
+    let plan: Vec<String> = env
+        .hub
+        .db()
+        .read(|c| {
+            let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {}", ua_tools::policy::COOLDOWN_SQL))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params![
+                        "profile_status",
+                        "builder-1",
+                        ua_core::DEFAULT_ORG,
+                        "2026-01-01T00:00:00+00:00"
+                    ],
+                    |r| r.get::<_, String>(3),
+                )?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    let plan_text = plan.join(" | ");
+    assert!(
+        plan_text.contains("idx_tool_calls_org_caller")
+            && plan_text.contains("org_id=?")
+            && plan_text.contains("caller=?")
+            && plan_text.contains("started_at>?"),
+        "expected time-bounded seek on idx_tool_calls_org_caller, got: {plan_text}"
+    );
+
+    // Seed historical unrelated calls and an expired call to profile_status
+    // outside the 60s cooldown window.
+    let old_ts = "2020-01-01T00:00:00+00:00";
+    env.hub
+        .db()
+        .write(|tx| {
+            let mut stmt = tx.prepare(
+                "INSERT INTO tool_calls (org_id, tool, caller, profile, transport, started_at, duration_ms, outcome) \
+                 VALUES (?1, ?2, ?3, 'developer', 'mcp', ?4, 1, 'ok')",
+            )?;
+            for _ in 0..200 {
+                stmt.execute(rusqlite::params![ua_core::DEFAULT_ORG, "approval_pending", "builder-1", old_ts])?;
+            }
+            stmt.execute(rusqlite::params![ua_core::DEFAULT_ORG, "profile_status", "builder-1", old_ts])?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Expired history and unrelated calls do not trigger cooldown.
+    let one = dev("builder-1");
+    env.call(&one, "profile_status", json!({})).await.unwrap();
+    // Immediate repeat is refused by cooldown.
+    assert_eq!(env.denied(&one, "profile_status", json!({})).await, "episode_limited");
+    // A caller that has never called profile_status is unaffected.
+    env.call(&dev("builder-2"), "profile_status", json!({})).await.unwrap();
+}
