@@ -2,7 +2,9 @@
 //! child gets a run-scoped session credential, never the agent's static
 //! bearer; only its digest is stored; it verifies while the run is live and
 //! is refused once the run ends, is cancelled, changes fence, expires, loses
-//! its lease, its task closes, its agent is retired or the switch is off; it
+//! its lease, its task closes, its agent is retired, its label becomes
+//! another organization's or the switch is off; it is never minted for a run
+//! whose label another organization holds or names another agent id; it
 //! has the node session credential's tool ceiling and task confinement, plus
 //! `dispatch_report_self` on its own run at its own fence only; and a node
 //! row and a dispatch row can never stand in for each other.
@@ -435,6 +437,156 @@ async fn a_retired_agent_is_refused() {
     assert_eq!(h.verify(&live.value).unwrap_err(), "agent_retired");
     assert_eq!(h.revoke_reason(&live).as_deref(), Some("agent_retired"));
     assert_eq!(h.verify(&live.value).unwrap_err(), "unknown_or_revoked");
+    std::fs::write(live.wt.join("go"), "").unwrap();
+}
+
+impl H {
+    /// A hub with organization `org-b` (which may register developer
+    /// agents) and no static token: a label a static token names is the
+    /// default organization's by configuration, whichever row holds it, so
+    /// only an unreserved label can be another organization's.
+    fn with_org_b() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(&dir, true);
+        cfg.agent_tokens = None;
+        let h = Self { hub: Hub::in_memory(cfg).unwrap(), reg: builtin_registry(), dir };
+        h.sql(
+            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) VALUES \
+             ('org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+        )
+        .unwrap();
+        h
+    }
+
+    /// Run `change` inside the launch's own transaction, right after the
+    /// run's `claimed -> launched` write and before the mint reads the rows:
+    /// the run already exists, bound to its agent's label and id, when the
+    /// change lands.
+    fn at_launch(&self, change: &str) {
+        self.sql(&format!(
+            "CREATE TRIGGER test_change_at_launch AFTER UPDATE OF state ON dispatch_runs \
+             WHEN NEW.state = 'launched' BEGIN {change} END;"
+        ))
+        .unwrap();
+    }
+
+    /// The launch was refused a credential for `code`: the child got none,
+    /// no credential row exists for the run, and the ledger, the `launched`
+    /// transition and the run log say why.
+    fn assert_mint_refused(&self, live: &Live, code: &str) {
+        assert_eq!(live.value, "", "{code}: the child got a credential");
+        let env = std::fs::read_to_string(live.wt.join("env.txt")).unwrap();
+        assert!(!env.contains(STATIC_VALUE) && !env.contains("uas_"), "{code}: never a fallback");
+        assert_eq!(
+            self.count("SELECT COUNT(*) FROM session_credentials WHERE run_id = ?1", &live.run_id),
+            0,
+            "{code}: a credential row was written"
+        );
+        let refused = self.text(&format!(
+            "SELECT group_concat(json_extract(payload, '$.check'), ',') FROM event_log \
+             WHERE channel = 'hub.session_credential.refused' AND json_extract(payload, '$.run_id') = '{}'",
+            live.run_id
+        ));
+        assert_eq!(refused, Some(format!("mint:{code}")), "the .refused event");
+        let launched = self.count(
+            &format!(
+                "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.dispatch.transition' \
+                 AND json_extract(payload, '$.state') = 'launched' \
+                 AND json_extract(payload, '$.session_credential.refused') = '{code}' \
+                 AND json_extract(payload, '$.run_id') = ?1"
+            ),
+            &live.run_id,
+        );
+        assert_eq!(launched, 1, "{code}: the launched transition");
+        let minted = self.count(
+            "SELECT COUNT(*) FROM event_log WHERE channel = 'hub.session_credential.minted' \
+             AND json_extract(payload, '$.run_id') = ?1",
+            &live.run_id,
+        );
+        assert_eq!(minted, 0, "{code}: a .minted event");
+        let log =
+            std::fs::read_to_string(self.hub.cfg().home.join("runs").join(format!("{}.log", live.run_id)))
+                .unwrap();
+        assert!(log.contains(&format!("session credential not issued ({code})")), "{log}");
+    }
+}
+
+/// A run of the default organization whose agent's label another
+/// organization holds by the time the run launches (the agent was renamed
+/// away and org-b's agent took the label) is refused a credential
+/// (`org_mismatch`): the label no longer names an agent of the run's
+/// organization.
+#[tokio::test]
+async fn a_mint_for_a_label_another_organization_holds_is_refused() {
+    let h = H::with_org_b();
+    let b = Caller { org_id: "org-b".into(), ..agent("agent-b") };
+    h.ok(&b, "agent_heartbeat", json!({})).await;
+    h.at_launch(
+        "UPDATE agents SET label = 'agent-9' WHERE label = 'agent-1'; \
+         UPDATE agents SET label = 'agent-1' WHERE label = 'agent-b';",
+    );
+    let live = h.launch("cred").await;
+    assert_eq!(
+        h.text("SELECT org_id FROM agents WHERE label = 'agent-1'").as_deref(),
+        Some("org-b"),
+        "the label moved"
+    );
+    assert_eq!(
+        h.text(&format!("SELECT org_id FROM dispatch_runs WHERE run_id = '{}'", live.run_id)).as_deref(),
+        Some(ua_core::DEFAULT_ORG)
+    );
+    h.assert_mint_refused(&live, "org_mismatch");
+    std::fs::write(live.wt.join("go"), "").unwrap();
+}
+
+/// A run whose recorded agent id is no longer the one its label names by
+/// the time the run launches is refused a credential (`agent_rebound`):
+/// the agent renamed away with no holder left (relabelled), or renamed away
+/// and another agent of the same organization taking the label (rebound).
+#[tokio::test]
+async fn a_mint_for_a_relabelled_or_rebound_agent_is_refused() {
+    let cases = [
+        ("relabelled", "UPDATE agents SET label = 'agent-9' WHERE label = 'agent-1';"),
+        (
+            "rebound",
+            "UPDATE agents SET label = 'agent-9' WHERE label = 'agent-1'; \
+             UPDATE agents SET label = 'agent-1' WHERE label = 'agent-2';",
+        ),
+    ];
+    for (case, change) in cases {
+        let h = H::new(true);
+        h.ok(&agent("agent-2"), "agent_heartbeat", json!({})).await;
+        h.at_launch(change);
+        let live = h.launch("cred").await;
+        let recorded =
+            h.text(&format!("SELECT agent_id FROM dispatch_runs WHERE run_id = '{}'", live.run_id)).unwrap();
+        let now = h.text("SELECT (SELECT agent_id FROM agents WHERE label = 'agent-1')");
+        assert_ne!(now.as_deref(), Some(recorded.as_str()), "{case}: the label names another id");
+        assert_eq!(now.is_some(), case == "rebound", "{case}");
+        h.assert_mint_refused(&live, "agent_rebound");
+        std::fs::write(live.wt.join("go"), "").unwrap();
+    }
+}
+
+/// A credential minted for a run of the default organization is refused
+/// once its agent's label is another organization's (`org_mismatch`): the
+/// agent renamed away and org-b's agent took the label. The credential never
+/// admits a caller once the label it was minted for names org-b's agent.
+#[tokio::test]
+async fn a_credential_whose_label_another_organization_now_holds_is_refused() {
+    let h = H::with_org_b();
+    let b = Caller { org_id: "org-b".into(), ..agent("agent-b") };
+    h.ok(&b, "agent_heartbeat", json!({})).await;
+    let live = h.launch("cred").await;
+    assert_eq!(h.verify(&live.value).expect("verifies before the move").org, ua_core::DEFAULT_ORG);
+    h.sql(
+        "UPDATE agents SET label = 'agent-9' WHERE label = 'agent-1'; \
+         UPDATE agents SET label = 'agent-1' WHERE label = 'agent-b';",
+    )
+    .unwrap();
+    assert_eq!(h.text("SELECT org_id FROM agents WHERE label = 'agent-1'").as_deref(), Some("org-b"));
+    assert_eq!(h.verify(&live.value).unwrap_err(), "org_mismatch");
+    assert_eq!(h.verify(&live.value).unwrap_err(), "org_mismatch", "refused at every request");
     std::fs::write(live.wt.join("go"), "").unwrap();
 }
 
