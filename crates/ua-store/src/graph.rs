@@ -929,10 +929,11 @@ fn push_memory_note_eligibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, 
     // `\u006d`). Skipping JSON parsing only when `m.tags` contains neither the
     // literal delete tag nor `\` keeps zero JSON parsing on normal rows while
     // routing every equivalent JSON encoding (Unicode escapes, extra
-    // whitespace, or JSON5 single quotes) through `json_valid` + `json_each`,
-    // matching `ua_memory::note::Eligibility::filter`. A row that trips the
-    // pre-filter with undecodable text cannot prove the tag absent and fails
-    // closed (`ELSE 1`).
+    // whitespace, or JSON5 single quotes) through `json_valid(..., 3)` (RFC
+    // 8259 JSON + JSON5, matching `json_each`) + `json_each`, matching
+    // `ua_memory::note::Eligibility::filter`. A row that trips the pre-filter
+    // with undecodable text cannot prove the tag absent and fails closed
+    // (`ELSE 1`).
     bind.push(SqlValue::Text(MEMORY_DELETED_TAG.to_string()));
     let tag_idx = bind.len();
     bind.push(SqlValue::Text(now()));
@@ -943,7 +944,7 @@ fn push_memory_note_eligibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, 
          WHERE m.org_id = {outer}.org_id AND m.id = {outer}.external_id \
          AND m.superseded_by IS NULL \
          AND (CASE WHEN instr(m.tags, ?{tag_idx}) = 0 AND instr(m.tags, '\\') = 0 THEN 0 \
-              WHEN json_valid(m.tags) \
+              WHEN json_valid(m.tags, 3) \
               THEN EXISTS (SELECT 1 FROM json_each(m.tags) WHERE json_each.value = ?{tag_idx}) \
               ELSE 1 END) = 0 \
          AND (m.expires_at IS NULL OR m.expires_at > ?{now_idx})))"
