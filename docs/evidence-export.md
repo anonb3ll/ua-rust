@@ -582,9 +582,21 @@ approval, and check 7's last-approve read falls back to the receipt's flag.
 #2880 fixed that at the decision rather than at the rewrite: `approval_resolve`
 records `resolver_is_requester` in the `agent.approval.resolved` payload — a
 fact, not a label, so the cross-organization redaction that nulls `resolved_by`
-leaves it in place — and the snapshot's self-resolved list prefers it, falling
-back to `approvals.resolved_by` only for a decision recorded before the field
-existed. A withdrawal still rewrites the row, and the row is still what the UI
+leaves it in place — and the snapshot's self-resolved list prefers it, then a
+clear `resolved_by` label from the ledger event itself, falling back to
+`approvals.resolved_by` only for a legacy redacted decision whose live row
+still matches the checkpointed decision (matching status, `resolved_at` at or
+before the cutoff, no post-decision `relay.cancelled` and no post-checkpoint
+`agent.approval.resolved`). If a legacy redacted decision has no pre-existing frozen snapshot and its live
+row was rewritten after the decision, the snapshot records that approval as
+indeterminate rather than failing snapshot capture globally: fresh checkpoints
+and export windows that do not emit a receipt for that approval still succeed,
+while any export that needs its `resolver_is_requester` fact fails closed
+(`conflict`) rather than trusting mutable row state. The snapshot also cuts the resolved-event scan by the checkpoint's ledger `seq` and
+keeps every approval whose `agent.approval.resolved` event is at or before that
+`seq`, even if a post-checkpoint withdrawal later moved `approvals.resolved_at`
+past the cutoff (#2884). A withdrawal still rewrites the row, and the row is
+still what the UI
 shows; what the row can no longer do is change what a later checkpoint records.
 Re-exporting an older checkpoint is unaffected: it serves the list it froze.
 

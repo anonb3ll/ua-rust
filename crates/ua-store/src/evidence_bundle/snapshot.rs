@@ -142,6 +142,14 @@ pub struct ExportSnapshot {
     /// `null` labels for other organizations, so a `hub` bundle's
     /// `resolver_is_requester` for them comes from here (hub-asserted).
     pub self_resolved_approval_ids: Vec<i64>,
+    /// Approval ids, in scope and resolved at or before the cutoff, whose
+    /// legacy redacted decision could not prove `resolver_is_requester`
+    /// because the live `approvals` row no longer reflects that decision;
+    /// ascending. Kept per-approval so fresh checkpoints and export windows
+    /// that do not emit a receipt for these approvals still succeed, while any
+    /// export that needs the fact fails closed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub indeterminate_self_resolved_approval_ids: Vec<i64>,
     /// Per approval resolved at or before the cutoff, in scope: the receipt
     /// fields the hub can rewrite after the resolution (`approvals.payload`
     /// loses relay text; `approvals.run_id` is linked by dispatch), frozen.
@@ -197,6 +205,10 @@ impl ExportSnapshot {
 
     pub fn self_resolved(&self, approval_id: i64) -> bool {
         self.self_resolved_approval_ids.binary_search(&approval_id).is_ok()
+    }
+
+    pub fn self_resolved_indeterminate(&self, approval_id: i64) -> bool {
+        self.indeterminate_self_resolved_approval_ids.binary_search(&approval_id).is_ok()
     }
 
     pub fn task_ordinal(&self, raw: i64) -> Option<i64> {
@@ -309,6 +321,36 @@ pub fn checkpoint_cutoff_ts(conn: &Connection, cp: &Checkpoint) -> UaResult<Stri
                 )
                 .optional()?;
             Ok(ts.map(|t| normalize_ts_utc(&t)).unwrap_or(window_end))
+        }
+    }
+}
+
+/// The ledger `seq` a checkpoint's export window closes at: the hub
+/// checkpoint's `seq`, or the `seq` of an `org` checkpoint's
+/// `global_head_hash` row (`0` for genesis, `None` if the head row is absent).
+fn checkpoint_cutoff_seq(conn: &Connection, cp: &Checkpoint) -> UaResult<Option<i64>> {
+    match cp.class {
+        CheckpointClass::Hub => {
+            let seq = cp.seq.ok_or_else(|| UaError::invalid("hub checkpoint has no seq"))?;
+            Ok(Some(seq))
+        }
+        CheckpointClass::Org => {
+            let head = cp
+                .global_head_hash
+                .as_deref()
+                .ok_or_else(|| UaError::invalid("org checkpoint has no head"))?;
+            if head == GENESIS_HASH {
+                return Ok(Some(0));
+            }
+            if !table_exists(conn, "event_log")? {
+                return Ok(None);
+            }
+            let seq: Option<i64> = conn
+                .query_row("SELECT seq FROM event_log WHERE entry_hash = ?1 COLLATE NOCASE", [head], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            Ok(seq)
         }
     }
 }
@@ -463,6 +505,8 @@ fn resolved_approval_stamps(conn: &Connection, org: &str, cutoff_ts: &str) -> Ua
 /// Capture a checkpoint's export inputs from the live tables.
 pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSnapshot> {
     let cutoff_ts = checkpoint_cutoff_ts(conn, cp)?;
+    let cutoff_seq = checkpoint_cutoff_seq(conn, cp)?;
+    let resolved_events = resolved_events_at_cutoff(conn, cutoff_seq, &cutoff_ts)?;
     let org = match cp.class {
         CheckpointClass::Org => cp.org_id.as_deref(),
         CheckpointClass::Hub => None,
@@ -498,6 +542,8 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
     for stamps in withheld_rows.values_mut() {
         stamps.sort_by(|a, b| cmp_ts(a, b).then(a.cmp(b)));
     }
+    let (self_resolved_approval_ids, indeterminate_self_resolved_approval_ids) =
+        self_resolved_approvals(conn, org, &cutoff_ts, &resolved_events)?;
     Ok(ExportSnapshot {
         format: SNAPSHOT_FORMAT.to_string(),
         class: cp.class.as_str().to_string(),
@@ -505,8 +551,9 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
         checkpoint_digest: cp.digest(),
         message_rows: message_rows(conn, org, &cutoff_ts)?,
         release_revision_ids: live_release_revisions(conn, org)?,
-        self_resolved_approval_ids: self_resolved_approvals(conn, org, &cutoff_ts)?,
-        approval_facts: approval_facts(conn, cp.class, org, &cutoff_ts)?,
+        self_resolved_approval_ids,
+        indeterminate_self_resolved_approval_ids,
+        approval_facts: approval_facts(conn, cp.class, org, &cutoff_ts, &resolved_events)?,
         artifact_runs: artifact_runs(conn, org, &cutoff_ts)?,
         owned_ids,
         cutoff_ts,
@@ -662,13 +709,14 @@ pub(crate) fn request_digest(
     Ok(super::canonical::sha256_hex(super::canonical::to_canonical_string(&v)?.as_bytes()))
 }
 
-type ApprovalFactRow = (i64, String, String, String, Option<String>, Option<String>, String);
+type ApprovalFactRow = (i64, String, String, String, Option<String>, Option<String>, Option<String>);
 
 fn approval_facts(
     conn: &Connection,
     class: CheckpointClass,
     org: Option<&str>,
     cutoff_ts: &str,
+    events: &ApprovalEventHistory,
 ) -> UaResult<BTreeMap<i64, SnapshotApprovalFacts>> {
     let mut out = BTreeMap::new();
     if !table_exists(conn, "approvals")? || !column_exists(conn, "approvals", "resolved_at")? {
@@ -676,17 +724,20 @@ fn approval_facts(
     }
     let org_col = if column_exists(conn, "approvals", "org_id")? { "org_id" } else { "'default'" };
     let run_col = if column_exists(conn, "approvals", "run_id")? { "run_id" } else { "NULL" };
-    let sql = format!(
-        "SELECT id, {org_col}, tool, payload, requested_by, {run_col}, resolved_at FROM approvals \
-         WHERE resolved_at IS NOT NULL"
-    );
+    let sql =
+        format!("SELECT id, {org_col}, tool, payload, requested_by, {run_col}, resolved_at FROM approvals");
     let mut stmt = conn.prepare(&sql)?;
     let rows: Vec<ApprovalFactRow> = stmt
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)))?
         .collect::<Result<_, _>>()?;
     let has_runs = table_exists(conn, "dispatch_runs")?;
     for (id, row_org, tool, payload, requested_by, run_id, resolved_at) in rows {
-        if org.is_some_and(|o| o != row_org) || cmp_ts(&resolved_at, cutoff_ts) == Ordering::Greater {
+        if org.is_some_and(|o| o != row_org) {
+            continue;
+        }
+        let resolved_by_cutoff = events.decided.contains_key(&id)
+            || resolved_at.as_deref().is_some_and(|at| cmp_ts(at, cutoff_ts) != Ordering::Greater);
+        if !resolved_by_cutoff {
             continue;
         }
         let attempt = match (run_id.as_deref(), has_runs) {
@@ -736,93 +787,182 @@ fn live_release_revisions(conn: &Connection, org: Option<&str>) -> UaResult<Vec<
     Ok(ids)
 }
 
-/// The decision-time `resolver_is_requester` fact each
-/// `agent.approval.resolved` event carries, per approval, taking the last such
-/// event at or before the cutoff.
+/// The latest `agent.approval.resolved` event for one approval at or before
+/// the checkpoint cutoff.
+struct ResolvedDecisionAtCutoff {
+    seq: i64,
+    decision: Option<String>,
+    resolved_by: Option<String>,
+    resolver_is_requester: Option<bool>,
+}
+
+/// Ledger-derived approval decision history relative to a checkpoint cutoff.
+#[derive(Default)]
+struct ApprovalEventHistory {
+    /// Latest `agent.approval.resolved` event at or before the cutoff, per
+    /// `approval_id`.
+    decided: BTreeMap<i64, ResolvedDecisionAtCutoff>,
+    /// Approvals that received another `agent.approval.resolved` event
+    /// strictly after the cutoff (which rewrote the live `approvals` row).
+    resolved_after_cutoff: BTreeSet<i64>,
+    /// Latest `seq` of any `relay.cancelled` event that modified an approval
+    /// row (`approval_status` non-null or omitted).
+    latest_relay_cancel_seq: BTreeMap<i64, i64>,
+}
+
+/// Scan `agent.approval.resolved` and `relay.cancelled` events ordered by
+/// `seq`, cutting resolved decisions by `seq` when the checkpoint names one
+/// (falling back to `created_at <= cutoff_ts` otherwise).
 ///
-/// A checkpoint cannot take this from [`self_resolved_approvals`]' row alone.
-/// A relay withdrawal records no resolved event but does rewrite the row's
-/// `resolved_by` (and `resolved_at`) to the canceller, so a requester who
-/// cancels their own draft after someone else approved it makes the row read
-/// as self-resolved. The fact is a boolean, not a label, so the
-/// cross-organization redaction that nulls `resolved_by` leaves it intact.
-/// An event written before the field existed is absent from the map, which
-/// keeps the row rule for it.
-fn decision_self_resolution(conn: &Connection, cutoff_ts: &str) -> UaResult<BTreeMap<i64, bool>> {
-    let mut facts = BTreeMap::new();
+/// Presence in `decided` also proves the approval was resolved by the
+/// checkpoint even when a post-checkpoint `relay::cancel` overwrote
+/// `approvals.resolved_at` to a time past `cutoff_ts` without writing a
+/// resolved event.
+fn resolved_events_at_cutoff(
+    conn: &Connection,
+    cutoff_seq: Option<i64>,
+    cutoff_ts: &str,
+) -> UaResult<ApprovalEventHistory> {
+    let mut history = ApprovalEventHistory::default();
     if !table_exists(conn, "event_log")? {
-        return Ok(facts);
+        return Ok(history);
     }
     let mut stmt = conn.prepare(
-        "SELECT payload, created_at FROM event_log WHERE channel = 'agent.approval.resolved' ORDER BY seq",
+        "SELECT seq, channel, payload, created_at FROM event_log \
+         WHERE channel IN ('agent.approval.resolved', 'relay.cancelled') ORDER BY seq",
     )?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
+    })?;
     for row in rows {
-        let (payload, created_at) = row?;
-        if cmp_ts(&created_at, cutoff_ts) == Ordering::Greater {
-            continue;
-        }
-        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload) else { continue };
+        let (seq, channel, payload_raw, created_at) = row?;
+        let Ok(payload) = serde_json::from_str::<serde_json::Value>(&payload_raw) else { continue };
         let Some(approval_id) = payload.get("approval_id").and_then(serde_json::Value::as_i64) else {
             continue;
         };
-        match payload.get("resolver_is_requester").and_then(serde_json::Value::as_bool) {
-            Some(flag) => {
-                facts.insert(approval_id, flag);
+        match channel.as_str() {
+            "agent.approval.resolved" => {
+                let at_or_before = match cutoff_seq {
+                    Some(max_seq) => seq <= max_seq,
+                    None => cmp_ts(&created_at, cutoff_ts) != Ordering::Greater,
+                };
+                if at_or_before {
+                    let decision = payload
+                        .get("decision")
+                        .and_then(serde_json::Value::as_str)
+                        .map(super::normalize_decision);
+                    let resolved_by = payload
+                        .get("resolved_by")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    let resolver_is_requester =
+                        payload.get("resolver_is_requester").and_then(serde_json::Value::as_bool);
+                    history.decided.insert(
+                        approval_id,
+                        ResolvedDecisionAtCutoff { seq, decision, resolved_by, resolver_is_requester },
+                    );
+                } else {
+                    history.resolved_after_cutoff.insert(approval_id);
+                }
             }
-            // The latest decision at this cutoff predates the fact: the row
-            // answers for this approval, never an older event's answer.
-            None => {
-                facts.remove(&approval_id);
+            "relay.cancelled" if !matches!(payload.get("approval_status"), Some(serde_json::Value::Null)) => {
+                history.latest_relay_cancel_seq.insert(approval_id, seq);
             }
+            _ => {}
         }
     }
-    Ok(facts)
+    Ok(history)
 }
 
-fn self_resolved_approvals(conn: &Connection, org: Option<&str>, cutoff_ts: &str) -> UaResult<Vec<i64>> {
+fn legacy_decision_matches_status(decision: Option<&str>, status: Option<&str>) -> bool {
+    matches!(
+        (decision, status.map(str::trim)),
+        (Some("approved"), Some("approved" | "consumed" | "expired"))
+            | (Some("denied"), Some("denied"))
+            | (Some("revoked"), Some("revoked"))
+    )
+}
+
+type SelfResolvedRow = (i64, Option<String>, Option<String>, Option<String>, Option<String>);
+
+fn self_resolved_approvals(
+    conn: &Connection,
+    org: Option<&str>,
+    cutoff_ts: &str,
+    events: &ApprovalEventHistory,
+) -> UaResult<(Vec<i64>, Vec<i64>)> {
     if !table_exists(conn, "approvals")?
         || !column_exists(conn, "approvals", "resolved_by")?
         || !column_exists(conn, "approvals", "resolved_at")?
     {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let has_org = column_exists(conn, "approvals", "org_id")?;
-    let base =
-        "SELECT id, requested_by, resolved_by, resolved_at FROM approvals WHERE resolved_at IS NOT NULL";
-    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(i64, Option<String>, Option<String>, String)> {
-        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    let status_col = if column_exists(conn, "approvals", "status")? { "status" } else { "NULL" };
+    let base = format!("SELECT id, {status_col}, requested_by, resolved_by, resolved_at FROM approvals");
+    let map = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SelfResolvedRow> {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
     };
-    let rows: Vec<(i64, Option<String>, Option<String>, String)> = match org {
+    let rows: Vec<SelfResolvedRow> = match org {
         Some(o) if has_org => {
-            let mut stmt = conn.prepare(&format!("{base} AND org_id = ?1"))?;
+            let mut stmt = conn.prepare(&format!("{base} WHERE org_id = ?1"))?;
             stmt.query_map([o], map)?.collect::<Result<_, _>>()?
         }
         Some(_) => Vec::new(),
         None => {
-            let mut stmt = conn.prepare(base)?;
+            let mut stmt = conn.prepare(&base)?;
             stmt.query_map([], map)?.collect::<Result<_, _>>()?
         }
     };
-    // The decision's own fact wins where the hub recorded one: a relay
-    // withdrawal overwrites the row after the decision, so the row cannot be
-    // the last word on who resolved it.
-    let decided = decision_self_resolution(conn, cutoff_ts)?;
-    let mut ids: Vec<i64> = rows
-        .into_iter()
-        .filter(|(id, req, res, at)| {
-            cmp_ts(at, cutoff_ts) != Ordering::Greater
-                && match decided.get(id) {
-                    Some(flag) => *flag,
-                    None => {
-                        matches!((req, res), (Some(a), Some(b)) if a.trim().eq_ignore_ascii_case(b.trim()))
-                    }
-                }
-        })
-        .map(|(id, ..)| id)
-        .collect();
+    // Decision precedence for checkpoint-time `resolver_is_requester`:
+    // 1. The ledger event's own `resolver_is_requester` fact (immutable,
+    //    survives cross-org label redaction and any later row rewrite).
+    // 2. The ledger event's clear `resolved_by` label against immutable
+    //    `approvals.requested_by` (for legacy in-clear events).
+    // 3. For a legacy redacted event (neither field in the ledger), fall back
+    //    to `approvals.resolved_by` ONLY when the live row still reflects that
+    //    checkpointed decision (matching status, `resolved_at <= cutoff_ts`,
+    //    no post-decision `relay.cancelled`, no post-checkpoint resolution);
+    //    otherwise record the approval as indeterminate so fresh checkpoints
+    //    and unaffected windows still succeed while any export that emits a
+    //    receipt needing this fact fails closed.
+    let mut ids = Vec::new();
+    let mut indeterminate = Vec::new();
+    for (id, status, req, res, at) in rows {
+        let ev = events.decided.get(&id);
+        let resolved_by_cutoff =
+            ev.is_some() || at.as_deref().is_some_and(|ts| cmp_ts(ts, cutoff_ts) != Ordering::Greater);
+        if !resolved_by_cutoff {
+            continue;
+        }
+        let is_self = if let Some(flag) = ev.and_then(|e| e.resolver_is_requester) {
+            flag
+        } else if let Some(ledger_resolver) = ev.and_then(|e| e.resolved_by.as_deref()) {
+            req.as_deref().is_some_and(|a| super::labels_equal(a, ledger_resolver))
+        } else if let Some(e) = ev {
+            let unverifiable = events.resolved_after_cutoff.contains(&id)
+                || events.latest_relay_cancel_seq.get(&id).is_some_and(|&cseq| cseq > e.seq)
+                || !legacy_decision_matches_status(e.decision.as_deref(), status.as_deref())
+                || at.as_deref().is_none_or(|ts| cmp_ts(ts, cutoff_ts) == Ordering::Greater)
+                || (req.as_deref().is_some_and(|s| !s.trim().is_empty())
+                    && res.as_deref().is_none_or(|s| s.trim().is_empty()));
+            if unverifiable {
+                indeterminate.push(id);
+                continue;
+            }
+            matches!((req.as_deref(), res.as_deref()), (Some(a), Some(b)) if super::labels_equal(a, b))
+        } else {
+            matches!((req.as_deref(), res.as_deref()), (Some(a), Some(b)) if super::labels_equal(a, b))
+        };
+        if is_self {
+            ids.push(id);
+        }
+    }
     ids.sort_unstable();
-    Ok(ids)
+    indeterminate.sort_unstable();
+    Ok((ids, indeterminate))
 }
 
 /// The stored snapshot for `checkpoint_id`, if the table and row exist.
