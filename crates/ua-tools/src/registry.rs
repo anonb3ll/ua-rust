@@ -566,6 +566,83 @@ impl Registry {
         Ok(ApprovalRequest::Payload { tool: bind.name.clone(), payload: bind.payload(hub.cfg())? })
     }
 
+    /// Run a read-only repository query `run` under `name`'s full registry
+    /// governance: org status, hub-internal grant, session-credential grant,
+    /// policy profile overlay, profile allow-list, policy rules (including
+    /// rate limits and cooldowns), approval-gate refusal (`approval_required`
+    /// if policy or `approval_tools` gates `name`), and `tool_calls` recording
+    /// (honoring `page_reads`/`page_view` skip rules when no policy file is
+    /// loaded).
+    pub async fn run_read<T, F, Fut>(
+        &self,
+        hub: &Hub,
+        caller: &Caller,
+        name: &'static str,
+        run: F,
+    ) -> UaResult<T>
+    where
+        F: FnOnce(Caller) -> Fut,
+        Fut: std::future::Future<Output = UaResult<T>>,
+    {
+        let Some(def) = self.tools.get(name) else {
+            return Err(UaError::not_found(format!("unknown tool {name:?}")));
+        };
+        if !def.read_only {
+            return Err(UaError::internal(format!("run_read only admits read-only tools, not {name:?}")));
+        }
+        let Admitted { caller, args, policy_gated, reservation, route, route_policy_gated } =
+            self.admit(hub, caller, name, Value::Object(serde_json::Map::new()), true).await?;
+        let routed = route.as_ref().and_then(Route::recorded);
+        if let Err(e) = pre_gate_check(self, def, route.as_ref(), &caller, &args) {
+            let result: UaResult<T> = Err(e);
+            let rec = Recorded { tool: name, action_tool: routed.as_deref() };
+            record_call(
+                hub,
+                &caller,
+                rec,
+                ua_core::time::now(),
+                std::time::Duration::ZERO,
+                &result,
+                reservation,
+                false,
+            )
+            .await;
+            return result;
+        }
+        let plan =
+            self.gate_plan(hub.cfg(), def, name, &args, policy_gated, route.as_ref(), route_policy_gated);
+        if plan.gated {
+            let err = UaError::denied(
+                "approval_required",
+                format!("tool {name} requires approval; call {name} directly"),
+            );
+            record_decision_routed(hub, &caller, name, routed.as_deref(), &err, "").await;
+            release_reservation(hub, &caller, reservation).await;
+            return Err(err);
+        }
+        let page = skip_eligible(def, &args, plan.gated, reservation);
+        let started_at = ua_core::time::now();
+        let clock = std::time::Instant::now();
+        let result = run(caller.clone()).await;
+        let rec = Recorded { tool: name, action_tool: routed.as_deref() };
+        match (&result, page) {
+            (Ok(_), true) => {}
+            (Err(e), true) => {
+                let _ = PAGE_READS.try_with(|s| {
+                    s.first_failure
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_or_insert(e.code().to_string());
+                });
+                record_call(hub, &caller, rec, started_at, clock.elapsed(), &result, reservation, true).await;
+            }
+            _ => {
+                record_call(hub, &caller, rec, started_at, clock.elapsed(), &result, reservation, false).await
+            }
+        }
+        result
+    }
+
     /// Every check before the approval gate: the session grant, the profile
     /// (after a policy overlay), the policy rules and, for an always-gated
     /// tool, the prod-action identity check. With `reserve`, the policy
@@ -964,13 +1041,13 @@ async fn insert_row(hub: &Hub, row: Row) {
 /// the reservation's row finished, or a new row (`page` marks a page-scope
 /// read, see [`page_reads`]).
 #[allow(clippy::too_many_arguments)]
-async fn record_call(
+async fn record_call<T>(
     hub: &Hub,
     caller: &Caller,
     tool: Recorded<'_>,
     started_at: String,
     elapsed: std::time::Duration,
-    result: &UaResult<Value>,
+    result: &UaResult<T>,
     reservation: Option<i64>,
     page: bool,
 ) {

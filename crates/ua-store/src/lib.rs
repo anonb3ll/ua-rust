@@ -27,6 +27,7 @@ pub mod principals;
 pub mod schema;
 pub mod session_credentials;
 pub mod task_comments;
+pub mod task_dependencies;
 
 pub use db::{Db, Fence, WriteTx};
 pub use ledger::{Event, EventInput};

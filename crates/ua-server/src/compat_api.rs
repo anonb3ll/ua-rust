@@ -192,6 +192,24 @@ const ACTIVE: [&str; 4] = ["open", "doing", "waiting_review", "blocked"];
 // ---------------------------------------------------------------------------
 // Tasks
 
+/// Run a composed view (`GET /api/tasks`, `GET /api/board`) under `page_reads`
+/// for a verified human's browser session (0 `tool_calls` rows) or `page_view`
+/// (1 summary row under `tool`) for every other caller.
+async fn run_page_view<F: std::future::Future<Output = Response>>(
+    state: &AppState,
+    id: &AuthIdentity,
+    session: Option<&Extension<crate::login::UiSession>>,
+    who: &Caller,
+    tool: &'static str,
+    view: F,
+) -> Response {
+    if session.is_some() && id.verified && id.kind == ActorKind::Human {
+        ua_tools::registry::page_reads(view).await
+    } else {
+        ua_tools::registry::page_view(&state.hub, who, tool, view).await
+    }
+}
+
 /// The `tool_calls` name of a `/api/tasks` view by a caller other than a
 /// human's browser session.
 pub const TASKS_VIEW_TOOL: &str = "api_tasks";
@@ -219,13 +237,8 @@ async fn tasks(
         None => None,
     };
     let who = caller(&state, &id, &headers);
-    let human_session = session.is_some() && id.verified && id.kind == ActorKind::Human;
     let view = tasks_view(state.clone(), who.clone(), q, completed_after);
-    if human_session {
-        ua_tools::registry::page_reads(view).await
-    } else {
-        ua_tools::registry::page_view(&state.hub, &who, TASKS_VIEW_TOOL, view).await
-    }
+    run_page_view(&state, &id, session.as_ref(), &who, TASKS_VIEW_TOOL, view).await
 }
 
 async fn tasks_view(
@@ -1181,91 +1194,38 @@ async fn board(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let who = caller(&state, &id, &headers);
-    let human_session = session.is_some() && id.verified && id.kind == ActorKind::Human;
     let view = board_view(state.clone(), who.clone(), q);
-    if human_session {
-        ua_tools::registry::page_reads(view).await
-    } else {
-        ua_tools::registry::page_view(&state.hub, &who, BOARD_VIEW_TOOL, view).await
-    }
+    run_page_view(&state, &id, session.as_ref(), &who, BOARD_VIEW_TOOL, view).await
 }
 
 /// The `tool_calls` name of a board view by a caller other than a human's
 /// browser session.
 pub const BOARD_VIEW_TOOL: &str = "api_board";
 
-const DEP_COUNT_CHUNK: usize = 400;
-
-/// Exact outgoing dependency counts for the board's task IDs, gated on
-/// `dependency_list`. Queries `graph_edges` for the default organization and
-/// `task_dependencies` for non-default organizations in bounded chunks so
-/// `dep_count` never silently drops past 2,000 org-wide edges.
+/// Exact outgoing dependency counts for the board's task IDs, governed through
+/// [`ua_tools::Registry::run_read`] for `dependency_list` (org status, grants,
+/// profile, policy, approval refusal) and queried in bounded chunks via
+/// `ua_store::task_dependencies` so `dep_count` never silently drops past
+/// 2,000 org-wide edges.
 async fn load_board_dep_counts(
     state: &AppState,
     caller: &Caller,
     task_ids: Vec<i64>,
 ) -> ua_core::UaResult<HashMap<i64, i64>> {
-    if !may(caller, "dependency_list") {
-        return Err(UaError::denied(
-            "profile_denied",
-            format!("dependency_list is not available to profile {}", caller.profile),
-        ));
-    }
-    if task_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let org = caller.org_id.clone();
+    let hub = state.hub.clone();
     state
-        .hub
-        .db()
-        .read_async(move |c| {
-            let mut counts: HashMap<i64, i64> = HashMap::new();
-            for chunk in task_ids.chunks(DEP_COUNT_CHUNK) {
-                let placeholders = vec!["?"; chunk.len()].join(", ");
-                if org == ua_core::DEFAULT_ORG {
-                    let sql = format!(
-                        "SELECT CAST(src.external_id AS INTEGER) AS task_id, COUNT(*) AS cnt \
-                         FROM graph_nodes src \
-                         JOIN graph_edges e ON e.org_id = src.org_id AND e.src_id = src.id \
-                         JOIN graph_nodes dst ON dst.org_id = e.org_id AND dst.id = e.dst_id AND dst.kind = 'task' \
-                         WHERE src.org_id = ? \
-                           AND src.kind = 'task' \
-                           AND src.external_id IN ({placeholders}) \
-                           AND e.kind = 'depends_on' \
-                           AND e.state = 'active' \
-                           AND e.valid_to IS NULL \
-                         GROUP BY src.external_id"
-                    );
-                    let mut stmt = c.prepare(&sql)?;
-                    let args = std::iter::once(rusqlite::types::Value::Text(org.clone()))
-                        .chain(chunk.iter().map(|id| rusqlite::types::Value::Text(id.to_string())));
-                    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                    })?;
-                    for row in rows {
-                        let (task_id, cnt) = row?;
-                        *counts.entry(task_id).or_default() += cnt;
-                    }
-                } else {
-                    let sql = format!(
-                        "SELECT task_id, COUNT(*) AS cnt \
-                         FROM task_dependencies \
-                         WHERE org_id = ? AND task_id IN ({placeholders}) \
-                         GROUP BY task_id"
-                    );
-                    let mut stmt = c.prepare(&sql)?;
-                    let args = std::iter::once(rusqlite::types::Value::Text(org.clone()))
-                        .chain(chunk.iter().map(|&id| rusqlite::types::Value::Integer(id)));
-                    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
-                    })?;
-                    for row in rows {
-                        let (task_id, cnt) = row?;
-                        *counts.entry(task_id).or_default() += cnt;
-                    }
-                }
+        .registry
+        .run_read(&state.hub, caller, "dependency_list", move |admitted| async move {
+            if task_ids.is_empty() {
+                return Ok(HashMap::new());
             }
-            Ok(counts)
+            let org = admitted.org_id;
+            hub.db()
+                .read_async(move |c| {
+                    use ua_store::task_dependencies::{SqliteTaskDependencies, TaskDependenciesRead};
+                    SqliteTaskDependencies::new(c).count_outgoing_task_dependencies(&org, &task_ids)
+                })
+                .await
         })
         .await
 }

@@ -799,3 +799,105 @@ async fn api_board_dep_counts_are_exact_past_2000_edges_and_report_truncation() 
         "denied task_list should report the policy error: {trunc_board}"
     );
 }
+
+#[tokio::test]
+async fn board_and_task_detail_enforce_registry_admission_for_dependency_list() {
+    let policy_path = std::env::temp_dir().join(format!(
+        "ua-deps-admit-policy-{}-{}.yaml",
+        std::process::id(),
+        ua_core::time::now_ms()
+    ));
+    std::fs::write(
+        &policy_path,
+        "rules:\n  - name: deny_deps\n    type: tool\n    tool: dependency_list\n    action: deny\n",
+    )
+    .unwrap();
+    let mut cfg = config();
+    cfg.policy_file = Some(policy_path.clone());
+    let hub = TestHub::new(cfg);
+
+    let (_, p) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "prereq" })).await;
+    let (_, m) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "main" })).await;
+    let p_id = p["id"].as_i64().unwrap();
+    let m_id = m["id"].as_i64().unwrap();
+    let local = ua_core::Caller::local("local", ua_core::identity::Transport::Cli);
+    hub.state
+        .registry
+        .call(
+            &hub.state.hub,
+            &local,
+            "dependency_add",
+            json!({ "task_id": m_id, "depends_on_task_id": p_id }),
+        )
+        .await
+        .unwrap();
+
+    // BUILDER has developer profile (passes `may("dependency_list")`), but policy denies it.
+    let (status, board) = read(&hub, "/api/board", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    assert!(
+        board["error"].as_str().is_some_and(|e| e.contains("deny_deps")),
+        "policy denial on dependency_list must be enforced on /api/board: {board}"
+    );
+    let open_cards =
+        board["columns"].as_array().unwrap().iter().find(|c| c["status"] == "open").unwrap()["cards"]
+            .as_array()
+            .unwrap();
+    let main_card = open_cards.iter().find(|c| c["id"] == m_id).unwrap();
+    assert_eq!(main_card["dep_count"], 0, "denied dependency_list must not leak dep_count: {main_card}");
+
+    // Same policy denial must also apply on /ui/tasks/:id.
+    let resp = hub.send(get(&format!("/ui/tasks/{m_id}"), None, Some(BUILDER))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = common::text_body(resp).await;
+    assert!(
+        !html.contains(&format!("/ui/tasks/{p_id}")),
+        "denied dependency_list must not render dependency link on task detail: {html}"
+    );
+
+    // Policy require_approval on dependency_list must also refuse instead of bypassing approval.
+    let approval_policy = std::env::temp_dir().join(format!(
+        "ua-deps-approve-policy-{}-{}.yaml",
+        std::process::id(),
+        ua_core::time::now_ms()
+    ));
+    std::fs::write(
+        &approval_policy,
+        "rules:\n  - name: gate_deps\n    type: tool\n    tool: dependency_list\n    action: require_approval\n",
+    )
+    .unwrap();
+    let mut cfg2 = config();
+    cfg2.policy_file = Some(approval_policy.clone());
+    let hub2 = TestHub::new(cfg2);
+    let (_, p2) = post(&hub2, "/api/tasks", Some(BUILDER), json!({ "title": "prereq2" })).await;
+    let (_, m2) = post(&hub2, "/api/tasks", Some(BUILDER), json!({ "title": "main2" })).await;
+    let p2_id = p2["id"].as_i64().unwrap();
+    let m2_id = m2["id"].as_i64().unwrap();
+    hub2.state
+        .registry
+        .call(
+            &hub2.state.hub,
+            &local,
+            "dependency_add",
+            json!({ "task_id": m2_id, "depends_on_task_id": p2_id }),
+        )
+        .await
+        .unwrap();
+    let (status, board2) = read(&hub2, "/api/board", BUILDER).await;
+    let _ = std::fs::remove_file(&policy_path);
+    let _ = std::fs::remove_file(&approval_policy);
+    assert_eq!(status, StatusCode::OK, "{board2}");
+    assert!(
+        board2["error"].as_str().is_some_and(|e| e.contains("approval")),
+        "require_approval on dependency_list must refuse on /api/board: {board2}"
+    );
+    let open_cards2 =
+        board2["columns"].as_array().unwrap().iter().find(|c| c["status"] == "open").unwrap()["cards"]
+            .as_array()
+            .unwrap();
+    let main_card2 = open_cards2.iter().find(|c| c["id"] == m2_id).unwrap();
+    assert_eq!(
+        main_card2["dep_count"], 0,
+        "approval-gated dependency_list must not leak dep_count: {main_card2}"
+    );
+}
