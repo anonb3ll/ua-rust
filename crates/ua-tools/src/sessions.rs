@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{ActorKind, Caller, Profile, UaError, UaResult};
 use ua_store::SchemaPart;
+use ua_store::session_profiles::{SessionProfilesRead, SessionProfilesWrite, SqliteSessionProfiles};
 
 use crate::hub::Hub;
 use crate::registry::{Registry, ToolCtx, tool};
@@ -93,15 +94,8 @@ pub fn resolve_profile(hub: &Hub, org: &str, label: &str, session_key: Option<&s
     resolve_profile_for(hub, org, label, None, session_key)
 }
 
-const SELECT_BY_AGENT_ID: &str = "SELECT profile FROM session_profiles \
-    WHERE org_id = ?1 AND principal_kind = 'agent' AND principal_id = ?2 AND session_key = ?3 \
-    ORDER BY updated_at DESC LIMIT 1";
-
 const SELECT_BY_IDENTITY: &str = "SELECT profile FROM session_profiles \
     WHERE identity = ?1 AND session_key = ?2 AND org_id = ?3";
-
-const DELETE_BY_AGENT_ID: &str = "DELETE FROM session_profiles \
-    WHERE org_id = ?1 AND principal_kind = 'agent' AND principal_id = ?2 AND session_key = ?3";
 
 const DELETE_BY_IDENTITY: &str = "DELETE FROM session_profiles \
     WHERE identity = ?1 AND session_key = ?2 AND org_id = ?3";
@@ -114,9 +108,7 @@ fn read_bound_profile(
     key: &str,
 ) -> UaResult<Option<String>> {
     match agent_id {
-        Some(aid) => Ok(c
-            .query_row(SELECT_BY_AGENT_ID, params![org, aid, key], |r| r.get::<_, String>(0))
-            .optional()?),
+        Some(aid) => SqliteSessionProfiles::new(c).find_session_profile_by_agent_id(org, aid, key),
         None => Ok(c
             .query_row(SELECT_BY_IDENTITY, params![label, key, org], |r| r.get::<_, String>(0))
             .optional()?),
@@ -251,7 +243,7 @@ async fn bind(ctx: ToolCtx, profile: Option<Profile>) -> UaResult<Value> {
                     Err(e) => return Err(e.into()),
                 },
                 None => match agent_id.as_deref() {
-                    Some(aid) => tx.execute(DELETE_BY_AGENT_ID, params![org, aid, key])?,
+                    Some(aid) => tx.delete_session_profile_by_agent_id(&org, aid, &key)?,
                     None => tx.execute(DELETE_BY_IDENTITY, params![label2, key, org])?,
                 },
             };
@@ -355,7 +347,8 @@ mod tests {
             "None SELECT branch must not sort with a temp B-tree: {sel_none}"
         );
 
-        let sel_some = explain(&hub, SELECT_BY_AGENT_ID, &[&org, &"agent-id-1", &"s1"]);
+        let sel_some =
+            explain(&hub, ua_store::session_profiles::SELECT_BY_AGENT_ID, &[&org, &"agent-id-1", &"s1"]);
         assert!(
             sel_some.contains("idx_session_profiles_org_principal_id")
                 && sel_some.contains("org_id=?")
@@ -372,7 +365,8 @@ mod tests {
             "None DELETE branch must seek PRIMARY KEY (identity, session_key): {del_none}"
         );
 
-        let del_some = explain(&hub, DELETE_BY_AGENT_ID, &[&org, &"agent-id-1", &"s1"]);
+        let del_some =
+            explain(&hub, ua_store::session_profiles::DELETE_BY_AGENT_ID, &[&org, &"agent-id-1", &"s1"]);
         assert!(
             del_some.contains("idx_session_profiles_org_principal_id")
                 && del_some.contains("org_id=?")
