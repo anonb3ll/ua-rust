@@ -11,8 +11,9 @@
 //!   (`ua_ingress::addr`: no loopback, private, link-local, CGNAT,
 //!   documentation, multicast or reserved ranges, no NAT64, 6to4 or
 //!   IPv4-compatible form, and no IPv6 form that embeds a non-public IPv4
-//!   address), and the connection is pinned to the vetted
-//!   address, so DNS rebinding cannot swap it afterwards;
+//!   address), enforced at connect time and re-checked on the peer address
+//!   by `ua_ingress::Outbound` under `oauth.cimd`, so DNS rebinding cannot
+//!   swap it afterwards;
 //! - no redirects, no proxy, a 5 s timeout and a 5 KiB body cap;
 //! - at most four fetches run at once;
 //! - results are cached for an hour, failures for a minute.
@@ -26,9 +27,10 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use ua_ingress::{Outbound, OutboundError, Request, StatusCode, Url, policy};
 
 pub const MAX_DOCUMENT_BYTES: usize = 5 * 1024;
-const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
+const _: () = assert!(policy::OAUTH_CIMD.max_body_bytes == MAX_DOCUMENT_BYTES);
 const CACHE_TTL: Duration = Duration::from_secs(3600);
 const NEGATIVE_TTL: Duration = Duration::from_secs(60);
 const MAX_CACHE: usize = 512;
@@ -246,7 +248,7 @@ pub async fn resolve(client_id: &str, allow: &[String]) -> Result<CimdClient, Ci
         // Not negatively cached: the client did nothing wrong.
         return err("too many client metadata fetches in flight; retry shortly");
     };
-    let result = match fetch(client_id, &host).await {
+    let result = match fetch(client_id).await {
         Ok(body) => parse_document(client_id, &host, &body),
         Err(e) => Err(e),
     };
@@ -254,47 +256,52 @@ pub async fn resolve(client_id: &str, allow: &[String]) -> Result<CimdClient, Ci
     result
 }
 
-async fn fetch(client_id: &str, host: &str) -> Result<Vec<u8>, CimdError> {
-    let lookup = tokio::time::timeout(FETCH_TIMEOUT, tokio::net::lookup_host((host, 443)))
-        .await
-        .map_err(|_| CimdError("client_id host lookup timed out".into()))?
-        .map_err(|_| CimdError("client_id host does not resolve".into()))?;
-    let addrs: Vec<SocketAddr> = lookup.collect();
-    let pinned = vet_addresses(&addrs)?;
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .timeout(FETCH_TIMEOUT)
-        .connect_timeout(FETCH_TIMEOUT)
-        .resolve(host, pinned)
-        .build()
+fn outbound_error(e: OutboundError) -> CimdError {
+    match e {
+        OutboundError::Lookup { why, .. } if why == "timed out" => {
+            CimdError("client_id host lookup timed out".into())
+        }
+        OutboundError::Lookup { .. } => CimdError("client_id host does not resolve".into()),
+        OutboundError::AddressRefused { ip, .. } | OutboundError::PeerRefused { ip, .. } => {
+            CimdError(format!("client_id host resolves to a non-public address ({ip})"))
+        }
+        OutboundError::TooLarge { .. } => CimdError("client metadata document is too large".into()),
+        OutboundError::Redirect(_) => {
+            CimdError("client metadata document redirected; redirects are refused".into())
+        }
+        OutboundError::UnknownPolicy(_) | OutboundError::InvalidPolicy { .. } => {
+            CimdError("client metadata fetch could not start".into())
+        }
+        OutboundError::UrlRefused { .. }
+        | OutboundError::NotSent { .. }
+        | OutboundError::Unverified
+        | OutboundError::HeaderRefused(_)
+        | OutboundError::CleartextSecret { .. }
+        | OutboundError::Timeout
+        | OutboundError::Body(_)
+        | OutboundError::Transport(_) => CimdError("client metadata document fetch failed".into()),
+    }
+}
+
+async fn fetch(client_id: &str) -> Result<Vec<u8>, CimdError> {
+    let url = Url::parse(client_id).map_err(|_| CimdError("client metadata fetch could not start".into()))?;
+    let client = Outbound::new(policy::OAUTH_CIMD)
         .map_err(|_| CimdError("client metadata fetch could not start".into()))?;
-    let mut resp = client
-        .get(client_id)
-        .header(reqwest::header::ACCEPT, "application/json")
-        .send()
-        .await
-        .map_err(|_| CimdError("client metadata document fetch failed".into()))?;
+    fetch_with(&client, url).await
+}
+
+async fn fetch_with(client: &Outbound, url: Url) -> Result<Vec<u8>, CimdError> {
+    let req = Request::get(url)
+        .header(ua_ingress::header::ACCEPT.as_str(), "application/json")
+        .map_err(|_| CimdError("client metadata fetch could not start".into()))?;
+    let resp = client.send(req).await.map_err(outbound_error)?;
     if resp.status().is_redirection() {
         return err("client metadata document redirected; redirects are refused");
     }
-    if resp.status() != reqwest::StatusCode::OK {
+    if resp.status() != StatusCode::OK {
         return err(format!("client metadata document returned HTTP {}", resp.status().as_u16()));
     }
-    if resp.content_length().is_some_and(|n| n as usize > MAX_DOCUMENT_BYTES) {
-        return err("client metadata document is too large");
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) =
-        resp.chunk().await.map_err(|_| CimdError("client metadata document fetch failed".into()))?
-    {
-        body.extend_from_slice(&chunk);
-        if body.len() > MAX_DOCUMENT_BYTES {
-            return err("client metadata document is too large");
-        }
-    }
-    Ok(body)
+    resp.bytes().await.map_err(outbound_error)
 }
 
 #[cfg(test)]
@@ -407,5 +414,160 @@ mod tests {
         assert!(parse_document(ID, "app.example.com", no_redirects.as_bytes()).is_err());
         let big = vec![b' '; MAX_DOCUMENT_BYTES + 1];
         assert!(parse_document(ID, "app.example.com", &big).is_err());
+    }
+
+    #[test]
+    fn outbound_error_messages_match_cimd_contract() {
+        assert_eq!(
+            outbound_error(OutboundError::Lookup { host: "app.example.com".into(), why: "timed out".into() })
+                .0,
+            "client_id host lookup timed out"
+        );
+        assert_eq!(
+            outbound_error(OutboundError::Lookup {
+                host: "app.example.com".into(),
+                why: "no address".into(),
+            })
+            .0,
+            "client_id host does not resolve"
+        );
+        assert_eq!(
+            outbound_error(OutboundError::AddressRefused {
+                host: "app.example.com".into(),
+                ip: "10.0.0.5".parse().unwrap(),
+                reason: "private",
+            })
+            .0,
+            "client_id host resolves to a non-public address (10.0.0.5)"
+        );
+        assert_eq!(
+            outbound_error(OutboundError::PeerRefused {
+                host: "app.example.com".into(),
+                ip: "127.0.0.1".parse().unwrap(),
+                reason: "loopback",
+            })
+            .0,
+            "client_id host resolves to a non-public address (127.0.0.1)"
+        );
+        assert_eq!(
+            outbound_error(OutboundError::TooLarge { limit: MAX_DOCUMENT_BYTES }).0,
+            "client metadata document is too large"
+        );
+        assert_eq!(
+            outbound_error(OutboundError::Redirect("too many".into())).0,
+            "client metadata document redirected; redirects are refused"
+        );
+        assert_eq!(outbound_error(OutboundError::Timeout).0, "client metadata document fetch failed");
+        assert_eq!(
+            outbound_error(OutboundError::Transport("reset".into())).0,
+            "client metadata document fetch failed"
+        );
+        assert_eq!(outbound_error(OutboundError::Unverified).0, "client metadata document fetch failed");
+    }
+
+    #[tokio::test]
+    async fn fetch_with_enforces_status_redirects_headers_and_size_cap() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_srv = seen.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen_srv = seen_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        let Ok(n) = sock.read(&mut tmp).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&buf).to_string();
+                    seen_srv.lock().unwrap().push(req.clone());
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let resp = match path {
+                        "/ok" => {
+                            let body = r#"{"ok":true}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/redirect" => {
+                            "HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                        "/missing" => {
+                            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        }
+                        "/too-big-cl" => {
+                            let body = "a".repeat(MAX_DOCUMENT_BYTES + 1);
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        "/too-big-stream" => {
+                            let body = "b".repeat(MAX_DOCUMENT_BYTES + 1);
+                            format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}")
+                        }
+                        "/exact" => {
+                            let body = "c".repeat(MAX_DOCUMENT_BYTES);
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                        }
+                        _ => "HTTP/1.1 500 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string(),
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let client = Outbound::new(policy::OAUTH_CIMD.loopback_test_hook()).unwrap();
+        let url = |p: &str| Url::parse(&format!("http://{addr}{p}")).unwrap();
+
+        let body = fetch_with(&client, url("/ok")).await.unwrap();
+        assert_eq!(body, br#"{"ok":true}"#);
+        let first_req = seen.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(first_req.contains("accept: application/json\r\n"), "{first_req}");
+
+        let before = seen.lock().unwrap().len();
+        let err = fetch_with(&client, url("/redirect")).await.unwrap_err();
+        assert_eq!(err.0, "client metadata document redirected; redirects are refused");
+        assert_eq!(seen.lock().unwrap().len(), before + 1, "redirect target must not be fetched");
+
+        let err = fetch_with(&client, url("/missing")).await.unwrap_err();
+        assert_eq!(err.0, "client metadata document returned HTTP 404");
+
+        let err = fetch_with(&client, url("/too-big-cl")).await.unwrap_err();
+        assert_eq!(err.0, "client metadata document is too large");
+
+        let err = fetch_with(&client, url("/too-big-stream")).await.unwrap_err();
+        assert_eq!(err.0, "client metadata document is too large");
+
+        let exact = fetch_with(&client, url("/exact")).await.unwrap();
+        assert_eq!(exact.len(), MAX_DOCUMENT_BYTES);
+
+        // The production policy (without loopback hook) refuses loopback before connecting.
+        let strict = Outbound::new(policy::OAUTH_CIMD).unwrap();
+        let before = seen.lock().unwrap().len();
+        let err = fetch_with(&strict, Url::parse("https://127.0.0.1/ok").unwrap()).await.unwrap_err();
+        assert_eq!(err.0, "client_id host resolves to a non-public address (127.0.0.1)");
+        assert_eq!(seen.lock().unwrap().len(), before);
     }
 }

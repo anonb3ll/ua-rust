@@ -336,6 +336,26 @@ pub const MODEL_DOWNLOAD: Policy = Policy {
     total_timeout: Duration::from_secs(300),
 };
 
+/// OAuth Client ID Metadata Documents (`ua_server::oauth::cimd`): https on
+/// the default port, any host (the caller enforces canonical DNS-only URLs
+/// and the optional `oauth_cimd_allow` host list), globally routable unicast
+/// addresses only (NAT64 and 6to4 refused), no redirects, a 5 KiB body cap
+/// (refused past it), 5 seconds for everything.
+pub const OAUTH_CIMD: Policy = Policy {
+    name: "oauth.cimd",
+    schemes: Schemes::HttpsOnly,
+    hosts: Hosts::Any,
+    default_port_only: true,
+    addresses: Addresses::GlobalUnicastOnly,
+    max_redirects: 0,
+    allow_scheme_downgrade: false,
+    accept_invalid_certs: false,
+    max_body_bytes: 5 * 1024,
+    connect_timeout: Duration::from_secs(5),
+    request_timeout: Duration::from_secs(5),
+    total_timeout: Duration::from_secs(5),
+};
+
 /// Every named policy.
 ///
 /// These are the policies obtainable by name ([`lookup`],
@@ -352,6 +372,7 @@ pub const POLICIES: &[&Policy] = &[
     &GITHUB_REST,
     &EMBEDDER_LOCAL,
     &MODEL_DOWNLOAD,
+    &OAUTH_CIMD,
 ];
 
 /// The relaxed policies: an operator-configured address class or
@@ -739,5 +760,46 @@ mod tests {
         let hooked = GITHUB_ENTERPRISE.loopback_test_hook();
         assert_eq!(hooked.addresses, Addresses::OperatorConfigured);
         assert!(hooked.check_url(&url("http://127.0.0.1:9/")).is_ok());
+    }
+
+    #[test]
+    fn the_oauth_cimd_policy() {
+        let p = lookup("oauth.cimd").unwrap();
+        assert_eq!(p, &OAUTH_CIMD);
+        assert!(!p.is_relaxed());
+        assert_eq!(p.addresses, Addresses::GlobalUnicastOnly);
+        assert_eq!(p.max_redirects, 0);
+        assert!(!p.allow_scheme_downgrade);
+        assert!(!p.accept_invalid_certs);
+        assert_eq!(p.max_body_bytes, 5 * 1024);
+        assert_eq!(p.connect_timeout, Duration::from_secs(5));
+        assert_eq!(p.request_timeout, Duration::from_secs(5));
+        assert_eq!(p.total_timeout, Duration::from_secs(5));
+
+        assert!(p.check_url(&url("https://app.example.com/oauth/client.json")).is_ok());
+        assert!(p.check_url(&url("https://app.example.com:443/c.json")).is_ok());
+        for bad in [
+            "http://app.example.com/c.json",
+            "https://app.example.com:8443/c.json",
+            "https://user:pw@app.example.com/c.json",
+            "ftp://app.example.com/c.json",
+        ] {
+            assert!(matches!(p.check_url(&url(bad)), Err(OutboundError::UrlRefused { .. })), "{bad}");
+        }
+        for bad_ip in [
+            "https://127.0.0.1/c.json",
+            "https://10.0.0.1/c.json",
+            "https://169.254.169.254/c.json",
+            "https://[::1]/c.json",
+            "https://[fd00::1]/c.json",
+            "https://[fd00:ec2::254]/c.json",
+            "https://[64:ff9b::808:808]/c.json",
+            "https://[2002:5db8:d822::]/c.json",
+        ] {
+            assert!(
+                matches!(p.check_url(&url(bad_ip)), Err(OutboundError::AddressRefused { .. })),
+                "{bad_ip}"
+            );
+        }
     }
 }
