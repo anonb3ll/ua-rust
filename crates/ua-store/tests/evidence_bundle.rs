@@ -11033,3 +11033,376 @@ async fn the_stamping_boundary_marker_survives_export_and_verify() {
     let p: Value = serde_json::from_str(&m.payload).unwrap();
     assert_eq!(p, json!({ "from_seq": from }), "the boundary itself is never stamped");
 }
+
+/// Regression for #2903 (case 1: inclusive `seq == cutoff_seq` pre-cutoff
+/// approval survives post-checkpoint relay cancel). Approval 70's
+/// `agent.approval.resolved` event is the checkpoint head (`seq == cutoff_seq`);
+/// a post-checkpoint `relay::cancel` rewrites `approvals.resolved_at` to 2099
+/// without writing a resolved event. Both frozen and reconstructed org bundles
+/// must retain approval 70's ledger timestamp in `withheld_rows` and count 1 in
+/// `withheld.json`. Restoring pre-#2903 row-only filtering or changing
+/// `seq <= max_seq` to `seq < max_seq` both fail this test (count drops to 0).
+#[test]
+fn post_checkpoint_relay_cancel_preserves_org_withheld_approval_stamps() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let canon = ua_core::canonical::to_string(&json!({ "action": "acme-deploy-stamps" }));
+    let digest = sha256_hex(canon.as_bytes());
+
+    let run_case = |freeze_before_cancel: bool| {
+        let (_d, db) = open_test_db();
+        let (org_cp, head_ev) = db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, created_at) \
+                     VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                    [],
+                )?;
+                key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+                tx.execute(
+                    "INSERT INTO tasks (id, org_id, title, created_at) \
+                     VALUES (170, 'acme', 't', '2026-11-20T00:02:00Z')",
+                    [],
+                )?;
+                // Approval 70 alone: resolved via `agent.approval.resolved` at
+                // the inclusive checkpoint head (`seq == cutoff_seq`).
+                tx.execute(
+                    "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+                     resolved_transport, created_at, updated_at, resolved_at) \
+                     VALUES (70, 'acme', 'deploy_prod', ?1, 'acme-bot', 'approved', 'acme-human', 'ui', \
+                     '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                    [&canon],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new("acme", "agent.task.completed", json!({ "task_id": 170 })).by("acme-bot"),
+                )?;
+                let ev_resolved = ledger::append(
+                    tx,
+                    EventInput::new(
+                        "default",
+                        "agent.approval.resolved",
+                        json!({
+                            "approval_id": 70,
+                            "tool": "deploy_prod",
+                            "decision": "approve",
+                            "resolved_by": Value::Null,
+                            "resolver_is_requester": false,
+                            "transport": "ui",
+                            "payload_sha256": digest
+                        }),
+                    )
+                    .by("system"),
+                )?
+                .expect("resolved event appended");
+                let sum = compute_org_window_checkpoint(
+                    tx,
+                    "acme",
+                    "2026-11-01T00:00:00Z",
+                    "2099-12-31T23:59:59Z",
+                    None,
+                )?;
+                let cp = Checkpoint {
+                    checkpoint_id: "cp-acme-stamps-70".into(),
+                    class: CheckpointClass::Org,
+                    org_id: Some("acme".into()),
+                    seq: None,
+                    hash: None,
+                    window: Some(sum.window),
+                    global_from_hash: Some(sum.global_from_hash),
+                    global_head_hash: Some(sum.global_head_hash),
+                    org_row_count: Some(sum.org_row_count),
+                    org_chain_hash: Some(sum.org_chain_hash),
+                    key_id: FIXTURE_KEY_ID.into(),
+                    signed_at: "2026-11-25T12:00:00Z".into(),
+                };
+                let d = checkpoint_write(tx, &cp, "2026-11-25T12:00:00Z")?;
+                checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest(&sk, &d))?;
+                if freeze_before_cancel {
+                    snapshot_checkpoint(tx, &cp.checkpoint_id, "2026-11-25T12:01:00Z")?;
+                }
+                Ok((cp.checkpoint_id, ev_resolved))
+            })
+            .unwrap();
+
+        // Post-checkpoint relay cancel rewrites approval 70's `resolved_at` past `cutoff_ts`.
+        db.write(|tx| {
+            tx.execute(
+                "UPDATE approvals SET status = 'revoked', resolved_by = 'acme-bot', \
+                 resolved_at = '2099-01-01T00:00:00Z', updated_at = '2099-01-01T00:00:00Z' \
+                 WHERE id = 70",
+                [],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "acme",
+                    "relay.cancelled",
+                    json!({
+                        "draft_id": 7,
+                        "approval_id": 70,
+                        "approval_status": "revoked",
+                        "target": "example/repo#7",
+                        "previous_status": "pending_approval",
+                        "transport": "ui"
+                    }),
+                )
+                .by("acme-bot"),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let out = tempdir().unwrap();
+        let dir = out.path().join("org");
+        export_signed(&db, &org_cp, &dir, &sk);
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        assert!(v.ok, "org bundle (freeze_before_cancel={freeze_before_cancel}) must verify: {v:?}");
+        let raw = std::fs::read(dir.join("withheld.json")).unwrap();
+        let report: WithheldReport = serde_json::from_slice(&raw).unwrap();
+
+        if !freeze_before_cancel {
+            db.write(|tx| snapshot_checkpoint(tx, &org_cp, "2099-01-01T00:01:00Z")).unwrap();
+        }
+        let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &org_cp)).unwrap().unwrap();
+        let expected_stamp = ua_store::evidence_bundle::normalize_ts_utc(&head_ev.created_at);
+        assert_eq!(
+            snap.withheld_rows.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
+            Some(&vec![expected_stamp]),
+            "snapshot stamps (freeze_before_cancel={freeze_before_cancel}) must carry approval 70's immutable event timestamp"
+        );
+        (report, raw)
+    };
+
+    let (w_frozen, raw_frozen) = run_case(true);
+    let (w_reconstructed, raw_reconstructed) = run_case(false);
+    assert_eq!(
+        w_frozen.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
+        Some(&1),
+        "frozen org bundle must count approval 70: {w_frozen:?}"
+    );
+    assert_eq!(
+        w_reconstructed.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
+        Some(&1),
+        "reconstructed org bundle must retain approval 70 after post-checkpoint relay cancel: {w_reconstructed:?}"
+    );
+    assert_eq!(
+        raw_frozen, raw_reconstructed,
+        "frozen and reconstructed withheld.json must match byte-for-byte"
+    );
+}
+
+/// Regression for #2903 (case 2: post-checkpoint approval sharing `cutoff_ts`
+/// is excluded). Approval 72 is resolved strictly after `cutoff_seq` with the
+/// exact same `created_at` and `approvals.resolved_at` as the checkpoint head.
+/// Pre-#2903 row-timestamp filtering wrongly counted it; seq-bounded filtering
+/// excludes it from both `snapshot.withheld_rows` and `withheld.json`.
+#[test]
+fn post_checkpoint_same_timestamp_approval_is_excluded_from_org_withheld_stamps() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let canon = ua_core::canonical::to_string(&json!({ "action": "acme-deploy-post-seq" }));
+    let digest = sha256_hex(canon.as_bytes());
+    let (_d, db) = open_test_db();
+
+    let (org_cp, head_ev) = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute(
+                "INSERT INTO tasks (id, org_id, title, created_at) \
+                 VALUES (172, 'acme', 't', '2026-11-20T00:02:00Z')",
+                [],
+            )?;
+            let ev_head = ledger::append(
+                tx,
+                EventInput::new("acme", "agent.task.completed", json!({ "task_id": 172 })).by("acme-bot"),
+            )?
+            .expect("head event appended");
+            let sum = compute_org_window_checkpoint(
+                tx,
+                "acme",
+                "2026-11-01T00:00:00Z",
+                "2099-12-31T23:59:59Z",
+                None,
+            )?;
+            let cp = Checkpoint {
+                checkpoint_id: "cp-acme-stamps-72".into(),
+                class: CheckpointClass::Org,
+                org_id: Some("acme".into()),
+                seq: None,
+                hash: None,
+                window: Some(sum.window),
+                global_from_hash: Some(sum.global_from_hash),
+                global_head_hash: Some(sum.global_head_hash),
+                org_row_count: Some(sum.org_row_count),
+                org_chain_hash: Some(sum.org_chain_hash),
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+            let d = checkpoint_write(tx, &cp, "2026-11-25T12:00:00Z")?;
+            checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest(&sk, &d))?;
+            Ok((cp.checkpoint_id, ev_head))
+        })
+        .unwrap();
+
+    // Post-checkpoint approval 72 shares `head_ev.created_at` (`cutoff_ts`),
+    // but its `agent.approval.resolved` event has `seq > cutoff_seq`.
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+             resolved_transport, created_at, updated_at, resolved_at) \
+             VALUES (72, 'acme', 'deploy_prod', ?1, 'acme-bot', 'approved', 'acme-human', 'ui', \
+             '2026-11-20T00:04:00Z', ?2, ?2)",
+            rusqlite::params![&canon, &head_ev.created_at],
+        )?;
+        let payload72 = json!({
+            "approval_id": 72,
+            "tool": "deploy_prod",
+            "decision": "approve",
+            "resolved_by": Value::Null,
+            "resolver_is_requester": false,
+            "transport": "ui",
+            "payload_sha256": digest
+        })
+        .to_string();
+        let ulid72 = "01JZZZZZZZZZZZZZZZZZZZZZ72";
+        let eh72 = ledger::compute_entry_hash_v2(
+            head_ev.entry_hash.as_deref(),
+            ulid72,
+            "agent.approval.resolved",
+            &payload72,
+            Some("system"),
+            None,
+            None,
+            &head_ev.created_at,
+            None,
+            "default",
+        );
+        tx.execute(
+            "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash, org_id, hash_v) \
+             VALUES (?1, 'agent.approval.resolved', ?2, 'system', ?3, ?4, ?5, 'default', 2)",
+            rusqlite::params![ulid72, payload72, head_ev.created_at, head_ev.entry_hash, eh72],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("org");
+    export_signed(&db, &org_cp, &dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "org bundle must verify: {v:?}");
+    let report: WithheldReport = read_json(&dir.join("withheld.json"));
+    assert_eq!(
+        report.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
+        None,
+        "post-checkpoint same-timestamp approval 72 must not appear in withheld.json: {report:?}"
+    );
+
+    db.write(|tx| snapshot_checkpoint(tx, &org_cp, "2099-01-01T00:01:00Z")).unwrap();
+    let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &org_cp)).unwrap().unwrap();
+    assert_eq!(
+        snap.withheld_rows.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
+        None,
+        "post-checkpoint same-timestamp approval 72 must not appear in snapshot stamps: {:?}",
+        snap.withheld_rows
+    );
+}
+
+/// Regression for #2903 (case 3: legacy rows without an `agent.approval.resolved`
+/// event still fall back to `approvals.resolved_at <= cutoff_ts`).
+#[test]
+fn legacy_resolved_approval_without_event_falls_back_to_resolved_at_for_org_withheld_stamps() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let canon = ua_core::canonical::to_string(&json!({ "action": "acme-deploy-legacy" }));
+    let (_d, db) = open_test_db();
+
+    let org_cp = db
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, created_at) \
+                 VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                [],
+            )?;
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute(
+                "INSERT INTO tasks (id, org_id, title, created_at) \
+                 VALUES (171, 'acme', 't', '2026-11-20T00:02:00Z')",
+                [],
+            )?;
+            // Approval 71: legacy row with resolved_at <= cutoff_ts and no event (included).
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (71, 'acme', 'deploy_prod', ?1, 'acme-bot', 'approved', 'acme-human', 'ui', \
+                 '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                [&canon],
+            )?;
+            // Approval 73: legacy row with resolved_at > cutoff_ts and no event (excluded).
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (73, 'acme', 'deploy_prod', ?1, 'acme-bot', 'approved', 'acme-human', 'ui', \
+                 '2026-11-20T00:04:00Z', '2099-01-01T00:00:00Z', '2099-01-01T00:00:00Z')",
+                [&canon],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new("acme", "agent.task.completed", json!({ "task_id": 171 })).by("acme-bot"),
+            )?;
+            let sum = compute_org_window_checkpoint(
+                tx,
+                "acme",
+                "2026-11-01T00:00:00Z",
+                "2099-12-31T23:59:59Z",
+                None,
+            )?;
+            let cp = Checkpoint {
+                checkpoint_id: "cp-acme-stamps-71".into(),
+                class: CheckpointClass::Org,
+                org_id: Some("acme".into()),
+                seq: None,
+                hash: None,
+                window: Some(sum.window),
+                global_from_hash: Some(sum.global_from_hash),
+                global_head_hash: Some(sum.global_head_hash),
+                org_row_count: Some(sum.org_row_count),
+                org_chain_hash: Some(sum.org_chain_hash),
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+            let d = checkpoint_write(tx, &cp, "2026-11-25T12:00:00Z")?;
+            checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest(&sk, &d))?;
+            Ok(cp.checkpoint_id)
+        })
+        .unwrap();
+
+    let out = tempdir().unwrap();
+    let dir = out.path().join("org");
+    export_signed(&db, &org_cp, &dir, &sk);
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "org bundle must verify: {v:?}");
+    let report: WithheldReport = read_json(&dir.join("withheld.json"));
+    assert_eq!(
+        report.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
+        Some(&1),
+        "legacy approval 71 (and not future approval 73) must be counted: {report:?}"
+    );
+
+    db.write(|tx| snapshot_checkpoint(tx, &org_cp, "2026-11-25T12:01:00Z")).unwrap();
+    let snap = db.read(|c| ua_store::evidence_bundle::snapshot_load(c, &org_cp)).unwrap().unwrap();
+    assert_eq!(
+        snap.withheld_rows.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
+        Some(&vec![ua_store::evidence_bundle::normalize_ts_utc("2026-11-20T00:05:00Z")]),
+        "legacy fallback must preserve normalized resolved_at timestamp"
+    );
+}
