@@ -33,9 +33,12 @@ Options:
   `workspace_location` check: move the directory and update `workspace`.
 - `--operator <LABEL>`: initial human identity recorded in `human_identities`
   and `[profiles]` (`operator` by default). The allow-list `operator` profile
-  permits governed human-only token management (`agent_token_issue`,
+  permits governed human-only agent token management (`agent_token_issue`,
   `agent_token_rotate`, `agent_token_list`), approvals, and secrets without
-  granting agent execution tools (`fs_*`, `run_cmd`, `git_*`).
+  directly granting agent execution tools (`fs_*`, `run_cmd`, `git_*`). Note
+  that minting a bearer token for an agent identity can still authenticate as
+  that agent and reach its configured profile's tools; `agent_token_issue` and
+  `agent_token_rotate` refuse configured human labels.
 - `--agent <LABEL>`: issue an initial bearer token in the same setup step
   (minted and committed **before** writing `config.toml`/`policy.yaml` so a
   refused human TTY check or lock leaves existing config untouched; raw token

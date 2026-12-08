@@ -356,12 +356,28 @@ pub fn held_outside_default(
 const MIN_TOKEN_LEN: usize = 32;
 const STATUSES: &[&str] = &["active", "rotated", "revoked", "expired"];
 
-fn require_human(ctx: &ToolCtx, tool: &str) -> UaResult<()> {
-    if ctx.caller.is_human() {
+fn require_human_caller(caller: &ua_core::Caller, tool: &str) -> UaResult<()> {
+    if caller.is_human() {
         Ok(())
     } else {
         Err(UaError::denied("human_only", format!("{tool} may only be called by a verified human")))
     }
+}
+
+fn require_human(ctx: &ToolCtx, tool: &str) -> UaResult<()> {
+    require_human_caller(&ctx.caller, tool)
+}
+
+fn require_human_issue(caller: &ua_core::Caller, _args: &Value) -> UaResult<()> {
+    require_human_caller(caller, "agent_token_issue")
+}
+
+fn require_human_rotate(caller: &ua_core::Caller, _args: &Value) -> UaResult<()> {
+    require_human_caller(caller, "agent_token_rotate")
+}
+
+fn is_human_label(cfg: &ua_core::Config, label: &str) -> bool {
+    ua_org::authz::person_labels(cfg).any(|h| h.eq_ignore_ascii_case(label))
 }
 
 fn check_value(value: &str) -> UaResult<()> {
@@ -485,11 +501,14 @@ fn default_action() -> String {
 
 /// Insert a managed token for `label`, an agent of organization `org`. A
 /// label another organization's agent holds is refused (the token would
-/// authenticate into the wrong organization), before anything is written.
+/// authenticate into the wrong organization), and a configured human identity
+/// label is refused (managed agent tokens never mint human credentials),
+/// before anything is written.
 #[allow(clippy::too_many_arguments)]
 fn insert_token(
     tx: &rusqlite::Transaction<'_>,
     reserved: &crate::families::agents::Reserved,
+    human_label: bool,
     org: &str,
     label: &str,
     hash: &str,
@@ -500,6 +519,14 @@ fn insert_token(
 ) -> UaResult<(i64, String)> {
     crate::families::agents::require_org(tx, org)?;
     crate::families::agents::require_label_free(tx, reserved, org, label)?;
+    if human_label {
+        return Err(UaError::denied(
+            "human_label_refused",
+            format!(
+                "agent tokens cannot be issued for human identity {label:?}; use `ua token issue` on the hub host instead"
+            ),
+        ));
+    }
     let now = ua_core::time::now();
     let dup: bool = tx
         .query_row("SELECT 1 FROM agent_tokens WHERE token_hash = ?1", [hash], |_| Ok(true))
@@ -528,12 +555,14 @@ async fn issue(ctx: ToolCtx, a: IssueArgs) -> UaResult<Value> {
     let by = ctx.caller.label.clone();
     let org = ctx.caller.org_id.clone();
     let reserved = crate::families::agents::Reserved::of(ctx.hub.cfg());
+    let human_label = is_human_label(ctx.hub.cfg(), &label);
     ctx.hub
         .db()
         .write_async(move |tx| {
             let (id, issued_at) = insert_token(
                 tx,
                 &reserved,
+                human_label,
                 &org,
                 &label,
                 &hash,
@@ -574,6 +603,7 @@ async fn rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Value> {
     let by = ctx.caller.label.clone();
     let org = ctx.caller.org_id.clone();
     let reserved = crate::families::agents::Reserved::of(ctx.hub.cfg());
+    let human_label = is_human_label(ctx.hub.cfg(), &label);
     ctx.hub
         .db()
         .write_async(move |tx| {
@@ -585,8 +615,18 @@ async fn rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Value> {
                     |r| r.get(0),
                 )
                 .optional()?;
-            let (id, issued_at) =
-                insert_token(tx, &reserved, &org, &label, &hash, expires.as_deref(), &by, a.note.as_deref(), previous)?;
+            let (id, issued_at) = insert_token(
+                tx,
+                &reserved,
+                human_label,
+                &org,
+                &label,
+                &hash,
+                expires.as_deref(),
+                &by,
+                a.note.as_deref(),
+                previous,
+            )?;
             if let Some(prev) = previous {
                 tx.execute(
                     "UPDATE agent_tokens SET status = 'rotated', rotated_at = ?2 WHERE id = ?1 AND org_id = ?3",
@@ -776,6 +816,7 @@ pub fn register(r: &mut Registry) {
              stores its SHA-256 digest and returns metadata, never the value. It authenticates from the next request.",
             |ctx: ToolCtx, a: IssueArgs| issue(ctx, a),
         )
+        .pre_gate(require_human_issue)
         .gate_payload(issue_gate_payload)
         .secret_args()
         .family("tokens"),
@@ -787,6 +828,7 @@ pub fn register(r: &mut Registry) {
              authenticating at once; the new row links to it. Returns metadata, never the value.",
             |ctx: ToolCtx, a: RotateArgs| rotate(ctx, a),
         )
+        .pre_gate(require_human_rotate)
         .gate_payload(rotate_gate_payload)
         .secret_args()
         .family("tokens"),
