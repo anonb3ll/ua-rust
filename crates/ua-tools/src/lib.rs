@@ -39,6 +39,7 @@ pub mod config_revisions;
 pub mod families;
 pub mod grant;
 pub mod hub;
+pub mod people;
 pub mod policy;
 pub mod registry;
 pub mod routes;

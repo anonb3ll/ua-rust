@@ -55,15 +55,18 @@ pub struct AuthIdentity {
     pub grant: Option<Arc<SessionGrant>>,
     /// The organization the credential resolves to: a managed token's
     /// (`agent_tokens.org_id`, its agent's), a session credential's
-    /// (`session_credentials.org_id`), else the default organization (static
-    /// tokens, OAuth grants, Control Center sessions and anonymous callers).
+    /// (`session_credentials.org_id`), a Control Center session's (the
+    /// membership its login chose, slice M2), else the default organization
+    /// (static tokens, OAuth grants and anonymous callers).
     pub org_id: String,
     /// The principal the credential row is bound to, by its own type
     /// (condition D1 of `docs/identity-migration.md`, slice I7a): a managed
     /// token's `agent_id`, a static token's `'default'` agent row, an OAuth
     /// grant's `subject_id`, a session credential's agent id (else its node
-    /// id). `None` for a person (until memberships exist, slice M1), an
-    /// anonymous caller, and a legacy row whose id is still `NULL`. It
+    /// id), a Control Center session's user (`('user', users.id)`, slice
+    /// M2). `None` for a person signed in any other way (a bearer token on a
+    /// configured human label, Slack, the CLI), an anonymous caller, and a
+    /// legacy row whose id is still `NULL`. It
     /// becomes [`ua_core::Caller::principal_kind`] / `principal_id` in
     /// [`caller_for`], and nowhere else.
     pub principal: Option<(PrincipalKind, String)>,
@@ -471,17 +474,20 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
                 return (StatusCode::FORBIDDEN, axum::Json(body)).into_response();
             }
         }
-        // A Control Center session is a configured human, the default
-        // organization's: refused, like a static token, while a row of
-        // another organization holds its label. Defence in depth: it cannot
-        // fire today, because a human identity is a configuration-reserved
-        // label (`agents::Reserved`), which `held_outside_default` always
-        // answers as the default organization's. It stays so a later change
-        // to the reservation cannot quietly let such a session in.
-        if held_outside_default(&state, &session.label).await {
+        // A Control Center session holds one membership (slice M2), re-
+        // validated as the session was read: a verified person, in the
+        // membership's organization, under its name there, bound to the
+        // user's id. In the default organization it is still refused, like
+        // a static token, while a row of another organization holds its
+        // name. Defence in depth: it cannot fire today, because a hub
+        // owner's name is a configuration-reserved label (`agents::Reserved`),
+        // which `held_outside_default` always answers as the default
+        // organization's. Names are org-local, so a session of another
+        // organization is not compared with other organizations' rows.
+        if session.org_id == ua_core::DEFAULT_ORG && held_outside_default(&state, &session.label).await {
             return unauthorized(&state, Some("invalid_token"), "session refused");
         }
-        let id = AuthIdentity::in_default(session.label.clone(), ActorKind::Human, true);
+        let id = session_identity(&session);
         req.extensions_mut().insert(session);
         id
     } else if state.hub.cfg().enforce_auth && !public {
@@ -501,6 +507,26 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
     };
     req.extensions_mut().insert(identity);
     next.run(req).await
+}
+
+/// The identity a Control Center session acts as: the person (`('user',
+/// users.id)`) in the membership's organization, under its name there. Its
+/// kind is decided by the user's id, re-read on every request
+/// ([`login::UiSession::hub_owner`]): a hub owner acts as a human (the
+/// transitional operator authority every `is_human` check reads until M2b);
+/// any other person, such as a hub owner removed from `human_identities`
+/// whose membership stays, acts as a member, which no human, agent or
+/// local-trust check admits. The one place a session becomes an identity
+/// (the request middleware and the event stream's re-check both use it).
+pub fn session_identity(session: &login::UiSession) -> AuthIdentity {
+    AuthIdentity {
+        label: session.label.clone(),
+        kind: ua_tools::people::session_actor_kind(session.hub_owner),
+        verified: true,
+        grant: None,
+        org_id: session.org_id.clone(),
+        principal: Some((PrincipalKind::User, session.user_id.clone())),
+    }
 }
 
 fn anonymous() -> AuthIdentity {
@@ -541,13 +567,26 @@ pub fn caller_for(
         Some((PrincipalKind::Agent, agent_id)) => Some(agent_id.as_str()),
         _ => None,
     };
-    let profile = ua_tools::sessions::resolve_profile_for(
-        &state.hub,
-        &id.org_id,
-        &id.label,
-        agent_id,
-        session_key.as_deref(),
-    );
+    let profile = match &id.principal {
+        // A person outside the default organization, or one who is not a hub
+        // owner: the membership's profile is M3's (`org_memberships.profile`,
+        // checked against the organization's `allowed_profiles`); until then
+        // the narrow default the design names for people, never a profile
+        // configured for the same name (a hub owner removed from
+        // `human_identities` does not keep its `profiles` entry).
+        Some((PrincipalKind::User, _))
+            if !ua_tools::people::person_keeps_configured_profile(id.kind, &id.org_id) =>
+        {
+            Profile::Reviewer
+        }
+        _ => ua_tools::sessions::resolve_profile_for(
+            &state.hub,
+            &id.org_id,
+            &id.label,
+            agent_id,
+            session_key.as_deref(),
+        ),
+    };
     ua_core::Caller {
         label: id.label.clone(),
         kind: id.kind,

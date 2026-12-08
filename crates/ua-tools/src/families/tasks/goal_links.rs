@@ -69,7 +69,7 @@ pub(crate) type Actor = UaResult<(PrincipalId, AssertedByKind)>;
 /// is only checked on the default organization's path.
 pub(crate) fn graph_actor(caller: &Caller, who: &str) -> Actor {
     let principal = PrincipalId::new(who)?;
-    let kind = if ua_org::authz::human(caller) { AssertedByKind::Person } else { AssertedByKind::Agent };
+    let kind = if ua_org::authz::person(caller) { AssertedByKind::Person } else { AssertedByKind::Agent };
     Ok((principal, kind))
 }
 

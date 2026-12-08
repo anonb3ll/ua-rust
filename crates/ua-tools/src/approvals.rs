@@ -428,8 +428,8 @@ pub fn stale_pass(
     }
     let mut stmt = c.prepare(
         "SELECT id, payload, resolved_at FROM approvals WHERE org_id = ?4 AND tool = ?1 \
-         AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
-             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?2)) \
+         AND ((requested_by_id IS NOT NULL AND requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR (requested_by_id IS NULL AND requested_by = ?2)) \
          AND status = 'approved' ORDER BY id DESC LIMIT ?3",
     )?;
     let rows: Vec<(i64, String, Option<String>)> = stmt
@@ -477,12 +477,12 @@ fn jiff_now_s() -> i64 {
 /// request is parked in it.
 ///
 /// A call is matched to its requester's denial, pass or pending request as
-/// [`is_requester`] matches it (slice I7c, ruling 2 of the I7c read): by the
-/// recorded agent id when the row records a pair and the caller is a
-/// verified agent, so a pass follows its agent through a rename and is
-/// never spent by the label's next holder after a forget; otherwise by
-/// label, as before. CLI and stdio callers, people, and rows written before
-/// slice I7a carry no pair and keep the label match.
+/// [`is_requester`] matches it (slice I7c, ruling 2 of the I7c read; hub
+/// #2888): a row that records a pair matches only the caller with that same
+/// pair, so a pass follows its agent through a rename and is never spent by
+/// the label's next holder after a forget, nor by a person, CLI or stdio
+/// caller sharing the label; a row with no pair (written before slice I7a,
+/// or parked by a caller with none) is matched by label.
 pub fn gate(
     tx: &mut WriteTx<'_>,
     cfg: &Config,
@@ -517,8 +517,8 @@ pub fn gate_via(
     let denied: Option<(i64, Option<String>)> = tx
         .query_row(
             "SELECT id, reason FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-             AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
-             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?3)) \
+             AND ((requested_by_id IS NOT NULL AND requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR (requested_by_id IS NULL AND requested_by = ?3)) \
              AND status = 'denied' ORDER BY id DESC LIMIT 1",
             params![tool, canon, caller.label, org, requester_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -538,8 +538,8 @@ pub fn gate_via(
     let passes: Vec<(i64, Option<String>)> = {
         let mut stmt = tx.prepare(
             "SELECT id, resolved_at FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-             AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
-             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?3)) \
+             AND ((requested_by_id IS NOT NULL AND requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR (requested_by_id IS NULL AND requested_by = ?3)) \
              AND status = 'approved' ORDER BY id ASC",
         )?;
         stmt.query_map(params![tool, canon, caller.label, org, requester_id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -589,8 +589,8 @@ pub fn gate_via(
     let pending: Option<i64> = tx
         .query_row(
             "SELECT id FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-             AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
-             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?3)) \
+             AND ((requested_by_id IS NOT NULL AND requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR (requested_by_id IS NULL AND requested_by = ?3)) \
              AND status = 'pending' ORDER BY id ASC LIMIT 1",
             params![tool, canon, caller.label, org, requester_id],
             |r| r.get(0),
@@ -701,8 +701,8 @@ pub fn peek(
     let denied: Option<(i64, Option<String>)> = c
         .query_row(
             "SELECT id, reason FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-             AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
-             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?3)) \
+             AND ((requested_by_id IS NOT NULL AND requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR (requested_by_id IS NULL AND requested_by = ?3)) \
              AND status = 'denied' ORDER BY id DESC LIMIT 1",
             params![tool, canon, requester, org, requester_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
@@ -713,8 +713,8 @@ pub fn peek(
     }
     let mut stmt = c.prepare(
         "SELECT id, resolved_at FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-         AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
-             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?3)) \
+         AND ((requested_by_id IS NOT NULL AND requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR (requested_by_id IS NULL AND requested_by = ?3)) \
              AND status = 'approved' ORDER BY id ASC",
     )?;
     let passes: Vec<(i64, Option<String>)> = stmt
@@ -726,8 +726,8 @@ pub fn peek(
     let pending: Option<i64> = c
         .query_row(
             "SELECT id FROM approvals WHERE org_id = ?4 AND tool = ?1 AND payload = ?2 \
-             AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
-             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?3)) \
+             AND ((requested_by_id IS NOT NULL AND requested_by_kind = 'agent' AND requested_by_id = ?5) \
+             OR (requested_by_id IS NULL AND requested_by = ?3)) \
              AND status = 'pending' ORDER BY id ASC LIMIT 1",
             params![tool, canon, requester, org, requester_id],
             |r| r.get(0),
@@ -949,25 +949,31 @@ fn list_pending(ctx: &ToolCtx, args: PendingArgs) -> UaResult<Value> {
 }
 
 /// Whether `caller` is the principal that requested approval `row` (slice
-/// I7c; condition D1 of `docs/identity-migration.md`). When the approval
-/// records its requester's verified `(kind, id)` pair and the caller acts
-/// as a verified agent ([`Caller::actor_agent_id`], the pair [`park`]
-/// records), the pairs are compared, whatever labels either holds now: a
-/// renamed agent is still its own requester, and the label's next holder
-/// after a forget is not. Otherwise the labels are compared, as before: a
-/// `NULL` pair means *not recorded*, never "a different principal", so it
-/// can never let a requester through. People have no principal until
-/// memberships exist (slice M1), so a person's request and a person's
-/// resolution are compared by label. The gate's match of a call to its
-/// denial, pass or pending request ([`gate_via`], [`peek`],
+/// I7c; condition D1 of `docs/identity-migration.md`; hub #2888). An
+/// approval that records its requester's verified `(kind, id)` pair is that
+/// principal's only: it matches a caller whose own pair
+/// ([`Caller::actor_pair`], the pair [`park`] records) is the same pair,
+/// whatever labels either holds now, and **no other caller**, so a renamed
+/// agent is still its own requester while the label's next holder after a
+/// forget, and a person, stdio or CLI caller that merely shares the label,
+/// are not. Only an approval with no pair (a legacy row, or one a
+/// principal-less caller parked) is matched by label. The gate's match of a
+/// call to its denial, pass or pending request ([`gate_via`], [`peek`],
 /// [`stale_pass`]) applies the same rule in SQL.
+///
+/// This grants requester rights (withdrawing one's own request). The
+/// self-approval refusal in [`resolve`] is the stricter check: it also
+/// refuses an approver whose label is the one the request recorded.
 fn is_requester(row: &ApprovalRow, caller: &Caller) -> bool {
     match (
         row.requested_by_kind.as_deref().zip(row.requested_by_id.as_deref()),
-        caller.actor_agent_id(&caller.label),
+        caller.actor_pair(&caller.label),
     ) {
-        (Some((kind, id)), Some(caller_id)) => kind == PrincipalKind::Agent.as_str() && id == caller_id,
-        _ => row.requested_by.as_deref() == Some(caller.label.as_str()),
+        (Some((kind, id)), (Some(caller_kind), Some(caller_id))) => {
+            kind == PrincipalKind::Agent.as_str() && kind == caller_kind && id == caller_id
+        }
+        (Some(_), _) => false,
+        (None, _) => row.requested_by.as_deref() == Some(caller.label.as_str()),
     }
 }
 
@@ -1001,7 +1007,9 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
                         "only a verified human operator can approve (a human bearer token, or `ua call --label <human>` on the hub host)",
                     ));
                 }
-                if is_requester(&row, &caller) {
+                // By pair or by the recorded label: a person who shares the
+                // requesting agent's label never approves its request.
+                if is_requester(&row, &caller) || row.requested_by.as_deref() == Some(caller.label.as_str()) {
                     return Err(UaError::denied("self_approval", "the approver must differ from the requester"));
                 }
                 if row.tool == crate::families::deliverables::RELEASE_TOOL {

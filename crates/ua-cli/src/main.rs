@@ -84,6 +84,18 @@ enum Cmd {
         /// A label listed in `human_identities`.
         label: String,
     },
+    /// Revoke a person's Control Center sign-ins on the hub host: every live
+    /// session in every organization, unused login links and pending passkey
+    /// ceremonies (and, with --passkeys, registered passkeys), by user id.
+    /// Hub authority is `human_identities`; see docs/operations.md.
+    LoginRevoke {
+        /// A user id, or the person's name in the default organization.
+        who: String,
+        /// Also delete the person's registered passkeys, so they cannot
+        /// sign in again until a hub owner's `ua login-link`.
+        #[arg(long)]
+        passkeys: bool,
+    },
     /// Print the effective configuration (secrets redacted).
     Config,
     /// Import data from another hub into this hub's database.
@@ -786,6 +798,14 @@ async fn run_cmd(
                                 cfg.login_link_ttl_secs
                             );
                             println!("{url}");
+                        }
+                        Cmd::LoginRevoke { who, passkeys } => {
+                            let (user_id, r) = ua_server::login::revoke_person(&hub, &who, passkeys, "cli")?;
+                            println!(
+                                "revoked for user {user_id}: {} session(s), {} login link(s), {} passkey \
+                                 ceremony(ies), {} passkey(s)",
+                                r.sessions, r.login_links, r.ceremonies, r.passkeys
+                            );
                         }
                         Cmd::Init(_)
                         | Cmd::Doctor(_)

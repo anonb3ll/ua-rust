@@ -187,7 +187,7 @@ pub(crate) fn validate_node_name(raw: &str) -> UaResult<String> {
 fn node_agent(caller: &Caller) -> UaResult<String> {
     match caller.kind {
         ActorKind::Agent => Ok(caller.label.clone()),
-        ActorKind::Human => Err(UaError::denied(
+        ActorKind::Human | ActorKind::Member => Err(UaError::denied(
             "agent_identity_required",
             "nodes register and heartbeat under an authenticated agent identity, not a human one",
         )),
