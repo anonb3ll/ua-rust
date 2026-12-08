@@ -1232,14 +1232,6 @@ fn delete_reservation(tx: &rusqlite::Transaction<'_>, org: &str, id: i64) -> rus
     Ok(())
 }
 
-fn fail_reservation(tx: &rusqlite::Transaction<'_>, org: &str, id: i64) -> rusqlite::Result<()> {
-    tx.execute(
-        "UPDATE tool_calls SET outcome = 'internal' WHERE org_id = ?2 AND id = ?1 AND outcome = 'running'",
-        rusqlite::params![id, org],
-    )?;
-    Ok(())
-}
-
 impl Drop for ReservationGuard {
     fn drop(&mut self) {
         let Some(id) = self.id.take() else { return };
@@ -1247,8 +1239,9 @@ impl Drop for ReservationGuard {
         let org = self.org_id.clone();
         let work_started = self.work_started;
         let finish = move |tx: &mut ua_store::WriteTx<'_>| {
+            use ua_store::tool_calls::ToolCallsWrite;
             if work_started {
-                fail_reservation(tx, &org, id)?;
+                tx.mark_running_tool_call_internal(&org, id)?;
             } else {
                 delete_reservation(tx, &org, id)?;
             }

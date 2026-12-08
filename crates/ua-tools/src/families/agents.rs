@@ -1586,18 +1586,6 @@ async fn session_end(ctx: ToolCtx, a: SessionEndArgs) -> UaResult<Value> {
         .await
 }
 
-/// Whether any open session in any organization is past
-/// [`SESSION_ABANDON_MINUTES`] without a heartbeat and needs [`reap`].
-fn has_reapable(conn: &Connection) -> UaResult<bool> {
-    let cutoff = ago(SESSION_ABANDON_MINUTES * 60);
-    let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM agent_sessions WHERE status IN ({}) AND last_heartbeat_at < ?1)",
-        open_marks()
-    );
-    let found: i64 = conn.query_row(&sql, [&cutoff], |r| r.get(0))?;
-    Ok(found != 0)
-}
-
 fn format_session_list(sessions: Vec<Value>) -> Value {
     let open = sessions.iter().filter(|s| s["status"].as_str().is_some_and(is_open)).count();
     let live = sessions.iter().filter(|s| s["live"] == json!(true)).count();
@@ -1627,7 +1615,9 @@ async fn session_list(ctx: ToolCtx, a: SessionListArgs) -> UaResult<Value> {
         .hub
         .db()
         .read_async(move |c| {
-            if has_reapable(c)? {
+            use ua_store::agent_sessions::{AgentSessionsRead, SqliteAgentSessions};
+            let cutoff = ago(SESSION_ABANDON_MINUTES * 60);
+            if SqliteAgentSessions::new(c).has_reapable_agent_sessions(&OPEN_STATUSES, &cutoff)? {
                 return Ok(None);
             }
             let sessions =
