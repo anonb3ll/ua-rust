@@ -11033,3 +11033,199 @@ async fn the_stamping_boundary_marker_survives_export_and_verify() {
     let p: Value = serde_json::from_str(&m.payload).unwrap();
     assert_eq!(p, json!({ "from_seq": from }), "the boundary itself is never stamped");
 }
+
+/// Regression for #2903: `resolved_approval_stamps` uses checkpoint-bounded
+/// `agent.approval.resolved` event history rather than mutable
+/// `approvals.resolved_at`. A post-checkpoint `relay::cancel` rewriting
+/// `approvals.resolved_at` past `cutoff_ts` must not drop the approval from a
+/// non-default org bundle's `approvals_in_default_ledger` withheld count,
+/// legacy rows without a resolved event still fall back to `resolved_at`, and
+/// a same-timestamp post-checkpoint resolved event (`seq > cutoff_seq`) is
+/// excluded.
+#[test]
+fn post_checkpoint_relay_cancel_preserves_org_withheld_approval_stamps() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let canon = ua_core::canonical::to_string(&json!({ "action": "acme-deploy-stamps" }));
+    let digest = sha256_hex(canon.as_bytes());
+
+    let run_case = |freeze_before_cancel: bool| {
+        let (_d, db) = open_test_db();
+        let (org_cp, head_ev) = db
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, created_at) \
+                     VALUES ('acme', 'acme', 'Acme', '2026-11-20T00:00:00Z')",
+                    [],
+                )?;
+                key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+                tx.execute(
+                    "INSERT INTO tasks (id, org_id, title, created_at) \
+                     VALUES (170, 'acme', 't', '2026-11-20T00:02:00Z')",
+                    [],
+                )?;
+                // Approval 70: resolved via `agent.approval.resolved` before checkpoint;
+                // will be rewritten by a post-checkpoint `relay::cancel`.
+                tx.execute(
+                    "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+                     resolved_transport, created_at, updated_at, resolved_at) \
+                     VALUES (70, 'acme', 'deploy_prod', ?1, 'acme-bot', 'approved', 'acme-human', 'ui', \
+                     '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                    [&canon],
+                )?;
+                // Approval 71: legacy row with no `agent.approval.resolved` event;
+                // falls back to `approvals.resolved_at <= cutoff_ts`.
+                tx.execute(
+                    "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+                     resolved_transport, created_at, updated_at, resolved_at) \
+                     VALUES (71, 'acme', 'deploy_prod', ?1, 'acme-bot', 'approved', 'acme-human', 'ui', \
+                     '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                    [&canon],
+                )?;
+                ledger::append(
+                    tx,
+                    EventInput::new("acme", "agent.task.completed", json!({ "task_id": 170 })).by("acme-bot"),
+                )?;
+                let ev_resolved = ledger::append(
+                    tx,
+                    EventInput::new(
+                        "default",
+                        "agent.approval.resolved",
+                        json!({
+                            "approval_id": 70,
+                            "tool": "deploy_prod",
+                            "decision": "approve",
+                            "resolved_by": Value::Null,
+                            "resolver_is_requester": false,
+                            "transport": "ui",
+                            "payload_sha256": digest
+                        }),
+                    )
+                    .by("system"),
+                )?
+                .expect("resolved event appended");
+                let sum = compute_org_window_checkpoint(
+                    tx,
+                    "acme",
+                    "2026-11-01T00:00:00Z",
+                    "2099-12-31T23:59:59Z",
+                    None,
+                )?;
+                let cp = Checkpoint {
+                    checkpoint_id: "cp-acme-stamps".into(),
+                    class: CheckpointClass::Org,
+                    org_id: Some("acme".into()),
+                    seq: None,
+                    hash: None,
+                    window: Some(sum.window),
+                    global_from_hash: Some(sum.global_from_hash),
+                    global_head_hash: Some(sum.global_head_hash),
+                    org_row_count: Some(sum.org_row_count),
+                    org_chain_hash: Some(sum.org_chain_hash),
+                    key_id: FIXTURE_KEY_ID.into(),
+                    signed_at: "2026-11-25T12:00:00Z".into(),
+                };
+                let d = checkpoint_write(tx, &cp, "2026-11-25T12:00:00Z")?;
+                checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest(&sk, &d))?;
+                if freeze_before_cancel {
+                    snapshot_checkpoint(tx, &cp.checkpoint_id, "2026-11-25T12:01:00Z")?;
+                }
+                Ok((cp.checkpoint_id, ev_resolved))
+            })
+            .unwrap();
+
+        // Post-checkpoint mutations:
+        // 1. Relay cancel rewrites approval 70's `resolved_at` past `cutoff_ts`.
+        // 2. Approval 72 is resolved strictly after `cutoff_seq` with the exact
+        //    same `created_at` as the checkpoint head row (`cutoff_ts`).
+        db.write(|tx| {
+            tx.execute(
+                "UPDATE approvals SET status = 'revoked', resolved_by = 'acme-bot', \
+                 resolved_at = '2099-01-01T00:00:00Z', updated_at = '2099-01-01T00:00:00Z' \
+                 WHERE id = 70",
+                [],
+            )?;
+            let ev_cancel = ledger::append(
+                tx,
+                EventInput::new(
+                    "acme",
+                    "relay.cancelled",
+                    json!({
+                        "draft_id": 7,
+                        "approval_id": 70,
+                        "approval_status": "revoked",
+                        "target": "example/repo#7",
+                        "previous_status": "pending_approval",
+                        "transport": "ui"
+                    }),
+                )
+                .by("acme-bot"),
+            )?
+            .expect("cancel event appended");
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) \
+                 VALUES (72, 'acme', 'deploy_prod', ?1, 'acme-bot', 'approved', 'acme-human', 'ui', \
+                 '2026-11-20T00:04:00Z', ?2, ?2)",
+                rusqlite::params![&canon, &head_ev.created_at],
+            )?;
+            let payload72 = json!({
+                "approval_id": 72,
+                "tool": "deploy_prod",
+                "decision": "approve",
+                "resolved_by": Value::Null,
+                "resolver_is_requester": false,
+                "transport": "ui",
+                "payload_sha256": digest
+            })
+            .to_string();
+            let ulid72 = "01JZZZZZZZZZZZZZZZZZZZZZ72";
+            let eh72 = ledger::compute_entry_hash_v2(
+                ev_cancel.entry_hash.as_deref(),
+                ulid72,
+                "agent.approval.resolved",
+                &payload72,
+                Some("system"),
+                None,
+                None,
+                &head_ev.created_at,
+                None,
+                "default",
+            );
+            tx.execute(
+                "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash, org_id, hash_v) \
+                 VALUES (?1, 'agent.approval.resolved', ?2, 'system', ?3, ?4, ?5, 'default', 2)",
+                rusqlite::params![ulid72, payload72, head_ev.created_at, ev_cancel.entry_hash, eh72],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let out = tempdir().unwrap();
+        let dir = out.path().join("org");
+        export_signed(&db, &org_cp, &dir, &sk);
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        assert!(v.ok, "org bundle (freeze_before_cancel={freeze_before_cancel}) must verify: {v:?}");
+        let raw = std::fs::read(dir.join("withheld.json")).unwrap();
+        let report: WithheldReport = serde_json::from_slice(&raw).unwrap();
+        (report, raw)
+    };
+
+    let (w_frozen, raw_frozen) = run_case(true);
+    let (w_reconstructed, raw_reconstructed) = run_case(false);
+    assert_eq!(
+        w_frozen.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
+        Some(&2),
+        "frozen org bundle must count approval 70 + legacy approval 71: {w_frozen:?}"
+    );
+    assert_eq!(
+        w_reconstructed.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER),
+        Some(&2),
+        "reconstructed org bundle must retain approval 70 after post-checkpoint relay cancel and exclude post-checkpoint approval 72: {w_reconstructed:?}"
+    );
+    assert_eq!(
+        raw_frozen, raw_reconstructed,
+        "frozen and reconstructed withheld.json must match byte-for-byte"
+    );
+}
