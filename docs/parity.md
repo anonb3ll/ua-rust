@@ -184,6 +184,28 @@ decided to keep them until each has had its own review:
 They are not candidates for Drop. Until one is reviewed as a family, its
 disposition is Keep or Defer, never Drop.
 
+## Messaging availability and delivery
+
+Differences from the Python hub in `message_send`, `message_list`, and
+`message_inbox`:
+
+- **Split availability signals.** `availability` separates `registry_state`
+  (`active`, `paused`, `terminated`, `retired`, `unknown`) from heartbeat /
+  session `liveness` (`live_session`, `online`, `idle`, `stale`, `offline`,
+  `no_heartbeat`, `unknown`), plus `live_session` and `last_seen`.
+- **Availability vocabulary.** Active agents with no heartbeat history or of
+  kind `cloud` report `availability: "reachable_by_mailbox"` with no
+  `delivery_warning`. Stopped agents (`paused`, `terminated`, `retired`) report
+  `availability: "unavailable"` with a `delivery_warning`, while durable
+  label mail is still accepted (`accepted: true`, unlike the Python hub's
+  addressing refusal).
+- **Self-explaining delivery object.** `message_send`, `message_list`, and
+  `message_inbox` return `delivery` with `mode: "mailbox_pull"`,
+  `visible_to_recipient: true` as soon as `state` is `"admitted"`, and a
+  state-specific `summary` across `admitted -> read -> acked/answered`.
+  `delivery.appended` remains `"no"` (keeping the Python hub's `"yes"`/`"no"`
+  wire contract) because this hub does not push-append messages into sessions.
+
 ## Open question for the maintainer
 
 Should a dropped tool keep answering for one release with a clear refusal that

@@ -880,11 +880,19 @@ async fn availability_splits_registry_state_from_heartbeat_liveness() {
                      VALUES ('default', 'offline-cli-1', 'cli', 1, ?1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
                     [offline_ts],
                 )?;
-                // Recently-heartbeating agent that we will pause via governance.
+                // Recently-heartbeating agents that we will pause, terminate, and retire via governance.
+                for label in ["paused-worker-1", "terminated-worker-1", "retired-worker-1"] {
+                    tx.execute(
+                        "INSERT INTO agents (org_id, label, kind, known, last_seen, created_at, updated_at) \
+                         VALUES ('default', ?1, 'cli', 1, ?2, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                        rusqlite::params![label, &now_ts],
+                    )?;
+                }
+                // Paused lifecycle-only agent (no agents row at all).
                 tx.execute(
-                    "INSERT INTO agents (org_id, label, kind, known, last_seen, created_at, updated_at) \
-                     VALUES ('default', 'paused-worker-1', 'cli', 1, ?1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
-                    [&now_ts],
+                    "INSERT INTO agent_lifecycle (org_id, agent, state, action, reason, actor, since) \
+                     VALUES ('default', 'paused-lifecycle-only-1', 'paused', 'pause', 'maintenance', 'operator', '2026-01-01T00:00:00+00:00')",
+                    [],
                 )?;
                 // Another org's agent must remain invisible (`unknown`) from default org.
                 tx.execute(
@@ -897,13 +905,29 @@ async fn availability_splits_registry_state_from_heartbeat_liveness() {
         })
         .unwrap();
 
-    // Pause `paused-worker-1` through the real governance tool.
+    // Pause, terminate, and retire through the real governance tools.
     call(
         &reg,
         &hub,
         &human,
         "coordination_manage",
         json!({ "action": "agent_pause", "params": { "agent": "paused-worker-1", "reason": "maintenance" } }),
+    )
+    .await;
+    call(
+        &reg,
+        &hub,
+        &human,
+        "coordination_manage",
+        json!({ "action": "agent_terminate", "params": { "agent": "terminated-worker-1", "reason": "stopped" } }),
+    )
+    .await;
+    call(
+        &reg,
+        &hub,
+        &human,
+        "coordination_manage",
+        json!({ "action": "agent_retire", "params": { "agent": "retired-worker-1", "reason": "decommissioned" } }),
     )
     .await;
 
@@ -963,16 +987,27 @@ async fn availability_splits_registry_state_from_heartbeat_liveness() {
     assert_eq!(offline["availability"]["liveness"], "offline", "{offline}");
     assert!(offline["delivery_warning"].as_str().is_some_and(|w| w.contains("offline")), "{offline}");
 
-    // 5. Paused agent with a fresh heartbeat: registry_state=paused overrides
-    //    liveness=online -> unavailable + pause warning.
-    let paused =
-        send(&reg, &hub, &sender, json!({ "act": "inform", "to_agent": "paused-worker-1", "body": "hi" }))
-            .await;
-    assert_eq!(paused["availability"]["availability"], "unavailable", "{paused}");
-    assert_eq!(paused["availability"]["reason"], "agent_paused", "{paused}");
-    assert_eq!(paused["availability"]["registry_state"], "paused", "{paused}");
-    assert_eq!(paused["availability"]["liveness"], "online", "{paused}");
-    assert!(paused["delivery_warning"].as_str().is_some_and(|w| w.contains("paused")), "{paused}");
+    // 5. Stopped agents (paused, terminated, retired) with fresh heartbeats and
+    //    a paused lifecycle-only agent: registry_state overrides liveness ->
+    //    unavailable + warning while durable mailbox send is still accepted.
+    for (label, want_state, want_reason, want_liveness, warn_word) in [
+        ("paused-worker-1", "paused", "agent_paused", "online", "paused"),
+        ("terminated-worker-1", "terminated", "agent_terminated", "online", "terminated"),
+        ("retired-worker-1", "retired", "agent_retired", "online", "retired"),
+        ("paused-lifecycle-only-1", "paused", "agent_paused", "no_heartbeat", "paused"),
+    ] {
+        let stopped =
+            send(&reg, &hub, &sender, json!({ "act": "inform", "to_agent": label, "body": "hi" })).await;
+        assert_eq!(stopped["accepted"], true, "{label}: durable mailbox mail is still accepted: {stopped}");
+        assert_eq!(stopped["availability"]["availability"], "unavailable", "{label}: {stopped}");
+        assert_eq!(stopped["availability"]["reason"], want_reason, "{label}: {stopped}");
+        assert_eq!(stopped["availability"]["registry_state"], want_state, "{label}: {stopped}");
+        assert_eq!(stopped["availability"]["liveness"], want_liveness, "{label}: {stopped}");
+        assert!(
+            stopped["delivery_warning"].as_str().is_some_and(|w| w.contains(warn_word)),
+            "{label}: {stopped}"
+        );
+    }
 
     // 6. Foreign org's agent reads identically to an unknown label.
     let foreign =
@@ -1004,7 +1039,7 @@ async fn delivery_state_machine_is_self_explaining_across_lifecycle() {
     assert_eq!(sent["delivery"]["state"], "admitted", "{sent}");
     assert_eq!(sent["delivery"]["mode"], "mailbox_pull", "{sent}");
     assert_eq!(sent["delivery"]["visible_to_recipient"], true, "{sent}");
-    assert_eq!(sent["delivery"]["appended"], "not_applicable", "{sent}");
+    assert_eq!(sent["delivery"]["appended"], "no", "{sent}");
     assert!(sent["delivery"]["appended_at"].is_null(), "{sent}");
     assert!(
         sent["delivery"]["summary"].as_str().is_some_and(|s| s.contains("visible") && s.contains("mailbox")),
@@ -1016,7 +1051,7 @@ async fn delivery_state_machine_is_self_explaining_across_lifecycle() {
     assert_eq!(listed["messages"][0]["delivery"]["state"], "admitted");
     assert_eq!(listed["messages"][0]["delivery"]["mode"], "mailbox_pull");
     assert_eq!(listed["messages"][0]["delivery"]["visible_to_recipient"], true);
-    assert_eq!(listed["messages"][0]["delivery"]["appended"], "not_applicable");
+    assert_eq!(listed["messages"][0]["delivery"]["appended"], "no");
 
     // 3. message_inbox advances state and summary to `read`.
     let inbox =
