@@ -91,6 +91,50 @@ export const SessionsListPayload = z.object({
 
 export type SessionsListPayload = z.infer<typeof SessionsListPayload>;
 
+const QueueHealthMilestone = z
+  .object({
+    task_id: z.number().int().positive(),
+    title: z.string().nullable().optional(),
+    judged: z.boolean(),
+  })
+  .passthrough();
+
+const QueueHealthMilestones = z
+  .object({
+    review_ready: z.number().int().nonnegative(),
+    review_ready_unjudged: z.number().int().nonnegative(),
+    unjudged_ids: z.array(z.number().int().positive()),
+    milestones: z.array(QueueHealthMilestone),
+  })
+  .passthrough();
+
+export const QueueHealth = z
+  .object({
+    as_of: z.string().min(1),
+    stale_days: z.number().int().positive(),
+    open: z.number().int().nonnegative(),
+    active: z.number().int().nonnegative(),
+    by_status: z.record(z.string(), z.number().int().nonnegative()),
+    parked: z.number().int().nonnegative(),
+    parked_folded: z.number().int().nonnegative(),
+    stale: z.number().int().nonnegative(),
+    stale_actionable: z.number().int().nonnegative(),
+    milestones_review_ready_unjudged: z.number().int().nonnegative(),
+    milestones: QueueHealthMilestones,
+    ready_unowned: z.number().int().nonnegative(),
+  })
+  .passthrough();
+
+export type QueueHealth = z.infer<typeof QueueHealth>;
+
+const QueueHealthQuery = z
+  .object({
+    stale_days: z.number().int().positive().optional(),
+  })
+  .strict();
+
+export type QueueHealthQuery = z.infer<typeof QueueHealthQuery>;
+
 const RunLink = z
   .object({
     kind: z.string().min(1),
@@ -393,6 +437,22 @@ export class ControlCenterClient {
       WorkProductWriteOutcome,
       "work product release",
     );
+  }
+
+  /** Read queue health (open, parked, stale, and review-ready milestone counts). */
+  async queueHealth(query: QueueHealthQuery = {}): Promise<QueueHealth> {
+    const parsed = QueueHealthQuery.safeParse(query);
+    if (!parsed.success) {
+      throw new HubValidationError("control center queue health request is invalid", {
+        cause: parsed.error,
+      });
+    }
+    const qs = new URLSearchParams();
+    if (parsed.data.stale_days !== undefined) {
+      qs.set("stale_days", String(parsed.data.stale_days));
+    }
+    const suffix = qs.toString() ? `?${qs}` : "";
+    return this.getJson(`/api/queue-health${suffix}`, QueueHealth, "queue health");
   }
 
   /** List registered ua-node devices and recent dispatches (Sessions launcher). */

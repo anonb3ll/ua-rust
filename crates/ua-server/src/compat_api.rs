@@ -15,6 +15,7 @@
 //! | `GET  /api/sessions` | `session_list` |
 //! | `GET  /api/capability-catalog` | the registry, grouped by family |
 //! | `GET  /api/board` | `task_list`, `dependency_list`, `delegate_list` |
+//! | `GET  /api/queue-health` | `coordination_manage` (`queue_health`) |
 //!
 //! `/api/nodes/*` paths other than the ones [`crate::node_api`] serves
 //! (discovered native sessions) are not built yet and answer `501` with
@@ -60,6 +61,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/sessions", get(sessions))
         .route("/api/capability-catalog", get(capability_catalog))
         .route("/api/board", get(board))
+        .route("/api/queue-health", get(queue_health))
         .route("/api/nodes/{*rest}", any(|| async { not_built("nodes", "discovered native sessions") }))
 }
 
@@ -899,6 +901,53 @@ async fn approval_request(
         out["reason"] = json!(r);
     }
     (status, Json(out)).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Queue health
+
+async fn queue_health(
+    State(state): State<AppState>,
+    Extension(id): Extension<AuthIdentity>,
+    headers: HeaderMap,
+    Query(q): Query<Vec<(String, String)>>,
+) -> Response {
+    let mut unknown: Vec<&str> = Vec::new();
+    let mut stale_days: Option<i64> = None;
+    for (k, v) in &q {
+        if k != "stale_days" {
+            unknown.push(k.as_str());
+            continue;
+        }
+        if stale_days.is_some() {
+            return err(StatusCode::BAD_REQUEST, "duplicate stale_days query parameter");
+        }
+        let Ok(days) = v.trim().parse::<i64>() else {
+            return err(StatusCode::BAD_REQUEST, "stale_days must be an integer");
+        };
+        stale_days = Some(days);
+    }
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        unknown.dedup();
+        return err(
+            StatusCode::BAD_REQUEST,
+            format!("unknown queue_health query parameter(s): {}", unknown.join(", ")),
+        );
+    }
+    let mut params = Map::new();
+    if let Some(days) = stale_days {
+        params.insert("stale_days".into(), json!(days));
+    }
+    let caller = caller(&state, &id, &headers);
+    let args = json!({ "action": "queue_health", "params": Value::Object(params) });
+    match state.registry.call(&state.hub, &caller, "coordination_manage", args.clone()).await {
+        Ok(v) => Json(v).into_response(),
+        Err(UaError::ApprovalRequired { approval_id, .. }) => {
+            pending(approval_id, "coordination_manage", args)
+        }
+        Err(e) => tool_err(&e),
+    }
 }
 
 // ---------------------------------------------------------------------------

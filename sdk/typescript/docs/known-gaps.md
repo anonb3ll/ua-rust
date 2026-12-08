@@ -11,9 +11,9 @@ runs on the same hub, plus one run without the human token, all identical:
 
 | Suite | Cases | Pass | Fail |
 |---|---|---|---|
-| Live hub, read-only | 10 | 10 | 0 |
+| Live hub, read-only | 11 | 11 | 0 |
 | Live HTTP writes | 4 | 4 | 0 |
-| Total | 14 | 14 | 0 |
+| Total | 15 | 15 | 0 |
 
 The approval case requests approval for `crew_intervene` (always gated),
 checks that the agent token is refused when it tries to resolve the request
@@ -30,6 +30,3 @@ The live suite does not call these, and `ua serve` does not serve them (see
 | SDK method | `ua serve` answer |
 |---|---|
 | `submitWorkProduct`, `releaseWorkProduct` (`/api/work-products*`) | `501` |
-
-`queueHealth` (`GET /api/queue-health`, `404` on `ua serve`) was removed from
-this SDK; see the [README](../README.md#not-carried-into-this-repository).
