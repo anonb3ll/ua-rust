@@ -175,6 +175,9 @@
   "web_search"
  ],
  "OPERATOR_ALLOWED_TOOLS": [
+  "agent_token_issue",
+  "agent_token_list",
+  "agent_token_rotate",
   "approval_pending",
   "approval_resolve",
   "check_agent_capability",
