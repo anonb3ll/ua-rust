@@ -312,6 +312,12 @@ mod tests {
         assert!(!Profile::Reviewer.allows_tool("fs_write"));
         assert!(Profile::Reviewer.allows_tool("fs_read"));
         assert!(Profile::Operator.allows_tool("approval_resolve"));
+        assert!(Profile::Operator.allows_tool("agent_token_issue"));
+        assert!(Profile::Operator.allows_tool("agent_token_rotate"));
+        assert!(Profile::Operator.allows_tool("agent_token_list"));
+        assert!(!Profile::Operator.allows_tool("fs_write"));
+        assert!(!Profile::Operator.allows_tool("run_cmd"));
+        assert!(!Profile::Operator.allows_tool("git_commit_staged"));
         assert!(!Profile::Operator.allows_tool("some_tool_added_later"));
         assert!(Profile::Public.allows_tool("task_add"));
         assert!(!Profile::Public.allows_tool("memory_search"));

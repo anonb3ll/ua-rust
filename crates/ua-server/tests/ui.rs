@@ -799,8 +799,6 @@ async fn an_approval_request_never_parks_a_secret_value() {
     let mut cfg = config();
     cfg.approval_tools = vec!["agent_token_issue".into(), "managed_secret_set".into()];
     cfg.managed_secret_key = Some(SECRET_KEY.to_string().into());
-    // agent_token_issue is outside the operator allow list.
-    cfg.profiles.insert("operator".into(), "coordinator".into());
     let (app, state) = app(cfg);
     let value = "plain-token-value-0001-0123456789abcdef";
     let req = json!({

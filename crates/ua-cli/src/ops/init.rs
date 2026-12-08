@@ -601,4 +601,90 @@ mod tests {
         assert_eq!(active, 0);
         assert!(ua_store::ledger::verify(&conn).unwrap().ok);
     }
+
+    #[tokio::test]
+    async fn init_operator_can_issue_rotate_and_list_agent_tokens_under_operator_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("hub-home");
+        let mut args = test_args(&home, None, false, false);
+        args.operator = "ops-owner".into();
+
+        run_inner(args, None, None, false).unwrap();
+
+        let cfg = Config::load_from(&home.join("config.toml")).unwrap();
+        assert!(cfg.is_human("ops-owner"), "init operator must be recorded in human_identities");
+        assert_eq!(
+            cfg.explicit_profile("ops-owner"),
+            Some(ua_core::Profile::Operator),
+            "init operator stays on the allow-list operator profile"
+        );
+
+        let hub = Hub::open(cfg.clone()).unwrap();
+        let reg = ua_tools::builtin_registry();
+        let caller = ua_core::Caller {
+            label: "ops-owner".into(),
+            kind: ua_core::ActorKind::Human,
+            profile: cfg.explicit_profile("ops-owner").unwrap(),
+            enforce_profile: true,
+            session_key: Some("init-rehearsal".into()),
+            transport: ua_core::identity::Transport::Http,
+            org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+
+        let tok_a = "operator-issued-token-value-aaaaaaaaaaaaaaaaaaaa";
+        let tok_b = "operator-rotated-token-value-bbbbbbbbbbbbbbbbbbb";
+        let issued = reg
+            .call(
+                &hub,
+                &caller,
+                "agent_token_issue",
+                serde_json::json!({ "agent_label": "builder-1", "value": tok_a }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(issued["ok"], true, "{issued}");
+        assert_eq!(issued["agent_label"], "builder-1");
+
+        let rotated = reg
+            .call(
+                &hub,
+                &caller,
+                "agent_token_rotate",
+                serde_json::json!({ "agent_label": "builder-1", "new_value": tok_b }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rotated["ok"], true, "{rotated}");
+
+        let listed = reg
+            .call(&hub, &caller, "agent_token_list", serde_json::json!({ "agent_label": "builder-1" }))
+            .await
+            .unwrap();
+        assert_eq!(listed["count"], 2, "{listed}");
+
+        // The audit trail attributes issuance and rotation to the named human operator.
+        let (issued_by, ledger_originators): (Vec<String>, Vec<String>) = hub
+            .db()
+            .read(|c| {
+                let mut tstmt = c.prepare("SELECT issued_by FROM agent_tokens WHERE agent_label = 'builder-1'")?;
+                let by = tstmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+                let mut estmt = c.prepare(
+                    "SELECT originator FROM event_log WHERE channel IN ('agent.token.issued', 'agent.token.rotated') ORDER BY seq",
+                )?;
+                let origs =
+                    estmt.query_map([], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+                Ok((by, origs))
+            })
+            .unwrap();
+        assert_eq!(issued_by, vec!["ops-owner", "ops-owner"]);
+        assert_eq!(ledger_originators, vec!["ops-owner", "ops-owner"]);
+
+        // Allow-list boundary holds: agent execution tools remain denied to operator.
+        for denied in ["fs_write", "run_cmd"] {
+            let err = reg.call(&hub, &caller, denied, serde_json::json!({})).await.unwrap_err();
+            assert_eq!(err.code(), "denied", "{denied} must stay denied to operator: {err:?}");
+        }
+    }
 }

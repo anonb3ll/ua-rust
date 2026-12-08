@@ -125,6 +125,40 @@ async fn rotate_links_rows_and_list_shows_metadata() {
     assert_eq!(bad.code(), "invalid_argument");
 }
 
+#[tokio::test]
+async fn operator_profile_allows_human_token_management_but_still_refuses_non_human() {
+    let (hub, reg) = (hub(), builtin_registry());
+    let human_op = Caller { profile: Profile::Operator, ..human() };
+    let agent_op = Caller { profile: Profile::Operator, ..agent("bot-op") };
+
+    // A non-human identity bound to the operator profile still fails `require_human`.
+    let denied = reg
+        .call(&hub, &agent_op, "agent_token_issue", json!({ "agent_label": "builder-1", "value": VALUE_A }))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), "denied", "{denied:?}");
+
+    // A verified human on the operator profile can issue, rotate, and list tokens.
+    let issued = reg
+        .call(&hub, &human_op, "agent_token_issue", json!({ "agent_label": "builder-1", "value": VALUE_A }))
+        .await
+        .unwrap();
+    assert_eq!(issued["ok"], true, "{issued}");
+    let rotated = reg
+        .call(
+            &hub,
+            &human_op,
+            "agent_token_rotate",
+            json!({ "agent_label": "builder-1", "new_value": VALUE_B }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated["ok"], true, "{rotated}");
+    let listed =
+        reg.call(&hub, &human_op, "agent_token_list", json!({ "agent_label": "builder-1" })).await.unwrap();
+    assert_eq!(listed["count"], 2, "{listed}");
+}
+
 fn seed_grant(hub: &Hub, family: &str, subject: &str) {
     hub.db()
         .write(|tx| {
