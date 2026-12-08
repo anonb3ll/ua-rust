@@ -613,6 +613,155 @@ describe("ControlCenterClient", () => {
     });
     await assert.rejects(() => badClient.queueHealth(), HubValidationError);
   });
+
+  it("aborts hanging GET and POST requests after timeoutMs with HubTransportError", async () => {
+    const hangingFetch: FetchLike = (_url, init) =>
+      new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(init.signal!.reason);
+        });
+      });
+
+    const client = new ControlCenterClient({
+      baseUrl: "http://hub",
+      bearerToken: "tok",
+      timeoutMs: 25,
+      fetch: hangingFetch,
+    });
+
+    await assert.rejects(
+      () => client.platformManifest(),
+      (err: unknown) => {
+        assert.ok(err instanceof HubTransportError);
+        assert.match(err.message, /timed out after 25ms/);
+        assert.equal(err.status, undefined);
+        return true;
+      },
+    );
+
+    await assert.rejects(
+      () => client.createTask({ title: "slow post" }),
+      (err: unknown) => {
+        assert.ok(err instanceof HubTransportError);
+        assert.match(err.message, /timed out after 25ms/);
+        assert.equal(err.status, undefined);
+        return true;
+      },
+    );
+
+    // A fetch implementation that throws a generic AbortError on timeout is
+    // still mapped to a timeout HubTransportError.
+    const genericAbortClient = new ControlCenterClient({
+      baseUrl: "http://hub",
+      bearerToken: "tok",
+      timeoutMs: 20,
+      fetch: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            reject(new DOMException("aborted", "AbortError"));
+          });
+        }),
+    });
+    await assert.rejects(
+      () => genericAbortClient.listNodes(),
+      (err: unknown) => {
+        assert.ok(err instanceof HubTransportError);
+        assert.match(err.message, /timed out after 20ms/);
+        assert.equal(err.status, undefined);
+        return true;
+      },
+    );
+  });
+
+  it("disables timeout when timeoutMs is <= 0 or Infinity and rejects NaN", async () => {
+    for (const disabled of [0, -1, Infinity]) {
+      let seenSignal: AbortSignal | undefined = new AbortController().signal;
+      const client = new ControlCenterClient({
+        baseUrl: "http://hub",
+        bearerToken: "tok",
+        timeoutMs: disabled,
+        fetch: async (_url, init) => {
+          seenSignal = init?.signal;
+          return jsonResponse(200, manifest);
+        },
+      });
+      await client.platformManifest();
+      assert.equal(seenSignal, undefined, `expected no signal for timeoutMs=${disabled}`);
+    }
+
+    assert.throws(
+      () =>
+        new ControlCenterClient({
+          baseUrl: "http://hub",
+          bearerToken: "tok",
+          timeoutMs: Number.NaN,
+        }),
+      HubValidationError,
+    );
+  });
+
+  it("cancels unread response bodies on auth and non-OK errors in GET and POST", async () => {
+    const cases: Array<{
+      name: string;
+      status: number;
+      run: (client: ControlCenterClient) => Promise<unknown>;
+      errorType: typeof HubAuthError | typeof HubTransportError;
+      cancelRejects?: boolean;
+    }> = [
+      {
+        name: "GET 401",
+        status: 401,
+        run: (c) => c.platformManifest(),
+        errorType: HubAuthError,
+      },
+      {
+        name: "GET 403",
+        status: 403,
+        run: (c) => c.platformManifest(),
+        errorType: HubAuthError,
+      },
+      {
+        name: "GET 503",
+        status: 503,
+        run: (c) => c.platformManifest(),
+        errorType: HubTransportError,
+      },
+      {
+        name: "POST 401",
+        status: 401,
+        run: (c) => c.createTask({ title: "denied" }),
+        errorType: HubAuthError,
+      },
+      {
+        name: "POST 403 with rejecting cancel",
+        status: 403,
+        run: (c) => c.createTask({ title: "forbidden" }),
+        errorType: HubAuthError,
+        cancelRejects: true,
+      },
+    ];
+
+    for (const tc of cases) {
+      let cancelled = 0;
+      const client = new ControlCenterClient({
+        baseUrl: "http://hub",
+        bearerToken: "tok",
+        fetch: async () => ({
+          ...jsonResponse(tc.status, { error: "nope" }),
+          body: {
+            cancel: async () => {
+              cancelled += 1;
+              if (tc.cancelRejects) {
+                throw new Error("stream already closed");
+              }
+            },
+          },
+        }),
+      });
+      await assert.rejects(() => tc.run(client), tc.errorType, tc.name);
+      assert.equal(cancelled, 1, `expected body.cancel() once for ${tc.name}`);
+    }
+  });
 });
 
 function runRow(overrides: Record<string, unknown> = {}) {

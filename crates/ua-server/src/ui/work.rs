@@ -308,6 +308,82 @@ async fn load_task(ui: &Ui, id: i64) -> UaResult<Option<Value>> {
         .await
 }
 
+/// Outgoing (`waits_on`) and incoming (`blocks`) dependency edges for one task.
+/// `dependency_list` only filters outgoing edges and caps org-wide scans at
+/// 2,000 rows, so this read-only query is gated on `dependency_list` access
+/// and scoped directly to the task.
+async fn load_task_deps(ui: &Ui, id: i64) -> UaResult<Deps> {
+    if !ui.may("dependency_list") {
+        return Err(UaError::denied(
+            "profile_denied",
+            format!("dependency_list is not available to profile {}", ui.caller.profile),
+        ));
+    }
+    let org = ui.caller.org_id.clone();
+    ui.state
+        .hub
+        .db()
+        .read_async(move |c| {
+            let sql = if org == ua_core::DEFAULT_ORG {
+                "SELECT id, task_id, depends_on_task_id, created_by FROM ( \
+                     SELECT COALESCE(json_extract(e.meta_json, '$.dependency_id'), e.rowid) AS id, \
+                            CAST(src.external_id AS INTEGER) AS task_id, \
+                            CAST(dst.external_id AS INTEGER) AS depends_on_task_id, \
+                            COALESCE(json_extract(e.meta_json, '$.legacy_created_by'), e.asserted_by) AS created_by \
+                     FROM graph_nodes src \
+                     JOIN graph_edges e ON e.org_id = src.org_id AND e.src_id = src.id \
+                     JOIN graph_nodes dst ON dst.org_id = e.org_id AND dst.id = e.dst_id AND dst.kind = 'task' \
+                     WHERE src.org_id = ?1 \
+                       AND src.kind = 'task' \
+                       AND src.external_id = CAST(?2 AS TEXT) \
+                       AND e.kind = 'depends_on' \
+                       AND e.state = 'active' \
+                       AND e.valid_to IS NULL \
+                     UNION ALL \
+                     SELECT COALESCE(json_extract(e.meta_json, '$.dependency_id'), e.rowid) AS id, \
+                            CAST(src.external_id AS INTEGER) AS task_id, \
+                            CAST(dst.external_id AS INTEGER) AS depends_on_task_id, \
+                            COALESCE(json_extract(e.meta_json, '$.legacy_created_by'), e.asserted_by) AS created_by \
+                     FROM graph_nodes dst \
+                     JOIN graph_edges e ON e.org_id = dst.org_id AND e.dst_id = dst.id \
+                     JOIN graph_nodes src ON src.org_id = e.org_id AND src.id = e.src_id AND src.kind = 'task' \
+                     WHERE dst.org_id = ?1 \
+                       AND dst.kind = 'task' \
+                       AND dst.external_id = CAST(?2 AS TEXT) \
+                       AND e.kind = 'depends_on' \
+                       AND e.state = 'active' \
+                       AND e.valid_to IS NULL \
+                 ) ORDER BY id ASC"
+            } else {
+                "SELECT id, task_id, depends_on_task_id, created_by \
+                 FROM task_dependencies \
+                 WHERE org_id = ?1 AND (task_id = ?2 OR depends_on_task_id = ?2) \
+                 ORDER BY id ASC"
+            };
+            let mut stmt = c.prepare(sql)?;
+            let rows = stmt.query_map(rusqlite::params![org, id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                ))
+            })?;
+            let mut waits_on = Vec::new();
+            let mut blocks = Vec::new();
+            for row in rows {
+                let (dep_id, task_id, depends_on_task_id, created_by) = row?;
+                if task_id == id {
+                    waits_on.push(DepView { id: dep_id, other: depends_on_task_id, created_by });
+                } else if depends_on_task_id == id {
+                    blocks.push(DepView { id: dep_id, other: task_id, created_by });
+                }
+            }
+            Ok(Deps { waits_on, blocks })
+        })
+        .await
+}
+
 fn detail_of(v: &Value) -> TaskDetail {
     TaskDetail {
         id: int(v, "id"),
@@ -367,29 +443,7 @@ async fn build_detail(ui: &Ui, id: i64, error: Option<String>) -> Response {
                 })
                 .collect()
         });
-    let deps = ui.read("dependency_list", json!({ "limit": 2000 })).await.map(|v| {
-        let edges = list(&v, "dependencies");
-        Deps {
-            waits_on: edges
-                .iter()
-                .filter(|e| int(e, "task_id") == id)
-                .map(|e| DepView {
-                    id: int(e, "id"),
-                    other: int(e, "depends_on_task_id"),
-                    created_by: text(e, "created_by"),
-                })
-                .collect(),
-            blocks: edges
-                .iter()
-                .filter(|e| int(e, "depends_on_task_id") == id)
-                .map(|e| DepView {
-                    id: int(e, "id"),
-                    other: int(e, "task_id"),
-                    created_by: text(e, "created_by"),
-                })
-                .collect(),
-        }
-    });
+    let deps = load_task_deps(ui, id).await.map_err(|e| super::describe("dependency_list", &e));
     let task = detail_of(&row);
     let title = format!("#{} {}", task.id, clip(&task.title, 60));
     let page = TaskPage {

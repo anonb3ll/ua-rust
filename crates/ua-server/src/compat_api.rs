@@ -192,13 +192,23 @@ const ACTIVE: [&str; 4] = ["open", "doing", "waiting_review", "blocked"];
 // ---------------------------------------------------------------------------
 // Tasks
 
+/// The `tool_calls` name of a `/api/tasks` view by a caller other than a
+/// human's browser session.
+pub const TASKS_VIEW_TOOL: &str = "api_tasks";
+
+/// `GET /api/tasks` composes its answer by paging `task_list` across active
+/// statuses (plus optional `done`). For a verified human's browser session
+/// those reads run inside [`ua_tools::registry::page_reads`] and write no
+/// `tool_calls` rows; any other caller runs inside
+/// [`ua_tools::registry::page_view`] with tool `api_tasks`, writing one
+/// summary row per request.
 async fn tasks(
     State(state): State<AppState>,
     Extension(id): Extension<AuthIdentity>,
+    session: Option<Extension<crate::login::UiSession>>,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let caller = caller(&state, &id, &headers);
     let completed_after = match q.get("completed_after") {
         Some(raw) => match normalize_ts(raw) {
             Some(ts) => Some(ts),
@@ -208,6 +218,22 @@ async fn tasks(
         },
         None => None,
     };
+    let who = caller(&state, &id, &headers);
+    let human_session = session.is_some() && id.verified && id.kind == ActorKind::Human;
+    let view = tasks_view(state.clone(), who.clone(), q, completed_after);
+    if human_session {
+        ua_tools::registry::page_reads(view).await
+    } else {
+        ua_tools::registry::page_view(&state.hub, &who, TASKS_VIEW_TOOL, view).await
+    }
+}
+
+async fn tasks_view(
+    state: AppState,
+    caller: Caller,
+    q: HashMap<String, String>,
+    completed_after: Option<String>,
+) -> Response {
     let project = q.get("project").filter(|p| !p.is_empty()).cloned();
     let mut all = Vec::new();
     let mut errors = Vec::new();
@@ -1168,6 +1194,82 @@ async fn board(
 /// browser session.
 pub const BOARD_VIEW_TOOL: &str = "api_board";
 
+const DEP_COUNT_CHUNK: usize = 400;
+
+/// Exact outgoing dependency counts for the board's task IDs, gated on
+/// `dependency_list`. Queries `graph_edges` for the default organization and
+/// `task_dependencies` for non-default organizations in bounded chunks so
+/// `dep_count` never silently drops past 2,000 org-wide edges.
+async fn load_board_dep_counts(
+    state: &AppState,
+    caller: &Caller,
+    task_ids: Vec<i64>,
+) -> ua_core::UaResult<HashMap<i64, i64>> {
+    if !may(caller, "dependency_list") {
+        return Err(UaError::denied(
+            "profile_denied",
+            format!("dependency_list is not available to profile {}", caller.profile),
+        ));
+    }
+    if task_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let org = caller.org_id.clone();
+    state
+        .hub
+        .db()
+        .read_async(move |c| {
+            let mut counts: HashMap<i64, i64> = HashMap::new();
+            for chunk in task_ids.chunks(DEP_COUNT_CHUNK) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                if org == ua_core::DEFAULT_ORG {
+                    let sql = format!(
+                        "SELECT CAST(src.external_id AS INTEGER) AS task_id, COUNT(*) AS cnt \
+                         FROM graph_nodes src \
+                         JOIN graph_edges e ON e.org_id = src.org_id AND e.src_id = src.id \
+                         JOIN graph_nodes dst ON dst.org_id = e.org_id AND dst.id = e.dst_id AND dst.kind = 'task' \
+                         WHERE src.org_id = ? \
+                           AND src.kind = 'task' \
+                           AND src.external_id IN ({placeholders}) \
+                           AND e.kind = 'depends_on' \
+                           AND e.state = 'active' \
+                           AND e.valid_to IS NULL \
+                         GROUP BY src.external_id"
+                    );
+                    let mut stmt = c.prepare(&sql)?;
+                    let args = std::iter::once(rusqlite::types::Value::Text(org.clone()))
+                        .chain(chunk.iter().map(|id| rusqlite::types::Value::Text(id.to_string())));
+                    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                    })?;
+                    for row in rows {
+                        let (task_id, cnt) = row?;
+                        *counts.entry(task_id).or_default() += cnt;
+                    }
+                } else {
+                    let sql = format!(
+                        "SELECT task_id, COUNT(*) AS cnt \
+                         FROM task_dependencies \
+                         WHERE org_id = ? AND task_id IN ({placeholders}) \
+                         GROUP BY task_id"
+                    );
+                    let mut stmt = c.prepare(&sql)?;
+                    let args = std::iter::once(rusqlite::types::Value::Text(org.clone()))
+                        .chain(chunk.iter().map(|&id| rusqlite::types::Value::Integer(id)));
+                    let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                    })?;
+                    for row in rows {
+                        let (task_id, cnt) = row?;
+                        *counts.entry(task_id).or_default() += cnt;
+                    }
+                }
+            }
+            Ok(counts)
+        })
+        .await
+}
+
 async fn board_view(state: AppState, caller: Caller, q: HashMap<String, String>) -> Response {
     let now = now_s();
     let get = |k: &str| q.get(k).filter(|v| !v.is_empty()).cloned();
@@ -1185,32 +1287,35 @@ async fn board_view(state: AppState, caller: Caller, q: HashMap<String, String>)
     };
     let mut errors: Vec<String> = Vec::new();
     let mut tasks: Vec<Value> = Vec::new();
+    let mut truncated = false;
     for status in ACTIVE {
-        let (rows, e, _) = all_tasks(&state, &caller, status, &Map::new()).await;
+        let (rows, e, t) = all_tasks(&state, &caller, status, &Map::new()).await;
         tasks.extend(rows);
         errors.extend(e);
+        truncated |= t;
     }
     let mut done_extra = Map::new();
     done_extra.insert("completed_after".into(), json!(ts_from_s(now - DONE_WINDOW_DAYS * 86400)));
-    let (rows, e, _) = all_tasks(&state, &caller, "done", &done_extra).await;
+    let (rows, e, t) = all_tasks(&state, &caller, "done", &done_extra).await;
     tasks.extend(rows);
     errors.extend(e);
+    truncated |= t;
     if include_cancelled {
-        let (rows, e, _) = all_tasks(&state, &caller, "cancelled", &Map::new()).await;
+        let (rows, e, t) = all_tasks(&state, &caller, "cancelled", &Map::new()).await;
         tasks.extend(rows);
         errors.extend(e);
+        truncated |= t;
     }
-    let mut dep_counts: HashMap<i64, i64> = HashMap::new();
-    match state.registry.call(&state.hub, &caller, "dependency_list", json!({ "limit": 2000 })).await {
-        Ok(v) => {
-            for edge in v["dependencies"].as_array().into_iter().flatten() {
-                if let Some(t) = edge["task_id"].as_i64() {
-                    *dep_counts.entry(t).or_default() += 1;
-                }
-            }
+    let mut task_ids: Vec<i64> = tasks.iter().filter_map(|t| t["id"].as_i64()).collect();
+    task_ids.sort_unstable();
+    task_ids.dedup();
+    let dep_counts = match load_board_dep_counts(&state, &caller, task_ids).await {
+        Ok(counts) => counts,
+        Err(e) => {
+            errors.push(e.to_string());
+            HashMap::new()
         }
-        Err(e) => errors.push(e.to_string()),
-    }
+    };
     let mut columns: BTreeMap<&str, Vec<Value>> =
         BOARD_LABELS.iter().map(|(s, _)| (*s, Vec::new())).collect();
     let by_id: HashMap<i64, &Value> = tasks.iter().filter_map(|t| t["id"].as_i64().map(|i| (i, t))).collect();
@@ -1326,6 +1431,9 @@ async fn board_view(state: AppState, caller: Caller, q: HashMap<String, String>)
     if !errors.is_empty() {
         out["error"] = json!(errors.join("; "));
         out["errors"] = json!(errors);
+    }
+    if truncated {
+        out["truncated"] = json!(true);
     }
     Json(out).into_response()
 }
