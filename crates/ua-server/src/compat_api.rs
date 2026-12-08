@@ -8,6 +8,7 @@
 //! | `POST /api/tasks` | `task_add` |
 //! | `POST /api/action/task` | `task_update` |
 //! | `POST /api/action/approval` | `approval_resolve` (verified human only) |
+//! | `POST /api/action/node-session` | `node_dispatch`, `coordination_manage` (`node_item_cancel`, `node_item_restart`) |
 //! | `GET  /api/approvals` | `approval_pending` |
 //! | `GET  /api/approvals/{id}` | one approval row (read-only, gated on `approval_pending`) |
 //! | `POST /api/approvals/request` | the approval gate, request-only |
@@ -52,6 +53,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/tasks", get(tasks).post(task_create))
         .route("/api/action/task", post(action_task))
         .route("/api/action/approval", post(action_approval))
+        .route("/api/action/node-session", post(action_node_session))
         .route("/api/approvals", get(approvals_list))
         .route("/api/approvals/request", post(approval_request))
         .route("/api/approvals/{id}", get(approval_detail))
@@ -437,6 +439,135 @@ async fn action_approval(
             Json(Value::Object(out)).into_response()
         }
         Err(e) => tool_err(&e),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node sessions
+
+const NODE_SESSION_START_FIELDS: [&str; 11] = [
+    "node",
+    "backend",
+    "prompt",
+    "cwd",
+    "cwd_realpath",
+    "model",
+    "permission_mode",
+    "timeout_s",
+    "task_id",
+    "launch_key",
+    "run_id",
+];
+
+const NODE_SESSION_ITEM_FIELDS: [&str; 2] = ["item_id", "reason"];
+
+fn node_session_pending(approval_id: i64, tool: &str) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "approval_id": approval_id,
+            "code": "approval_required",
+            "status": "pending",
+            "tool": tool,
+        })),
+    )
+        .into_response()
+}
+
+async fn action_node_session(
+    State(state): State<AppState>,
+    Extension(id): Extension<AuthIdentity>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let mut body = match object_body(&body) {
+        Ok(b) => b,
+        Err(r) => return *r,
+    };
+    let action = match body.remove("action") {
+        Some(Value::String(s)) => s,
+        None | Some(Value::Null) => {
+            return err(StatusCode::BAD_REQUEST, "action is required (start, cancel, or restart)");
+        }
+        Some(_) => return err(StatusCode::BAD_REQUEST, "action must be a string"),
+    };
+    let caller = caller(&state, &id, &headers);
+    match action.as_str() {
+        "start" => {
+            let mut unknown: Vec<&str> =
+                body.keys().map(String::as_str).filter(|k| !NODE_SESSION_START_FIELDS.contains(k)).collect();
+            if !unknown.is_empty() {
+                unknown.sort();
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown node-session start field(s): {}", unknown.join(", ")),
+                );
+            }
+            // `node_dispatch` binds `run_id` only through `dispatch_task`.
+            // Accept an explicit `null` from the SDK schema, but fail closed
+            // on a caller-supplied non-null `run_id`.
+            if let Some(v) = body.remove("run_id")
+                && !v.is_null()
+            {
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    "run_id is bound by dispatch_task, not /api/action/node-session",
+                );
+            }
+            match state.registry.call(&state.hub, &caller, "node_dispatch", Value::Object(body)).await {
+                Ok(v) => {
+                    let status = if v.get("replayed") == Some(&json!(true)) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::CREATED
+                    };
+                    (status, Json(v)).into_response()
+                }
+                Err(UaError::ApprovalRequired { approval_id, tool }) => {
+                    node_session_pending(approval_id, &tool)
+                }
+                Err(e) => tool_err(&e),
+            }
+        }
+        "cancel" => {
+            let mut unknown: Vec<&str> =
+                body.keys().map(String::as_str).filter(|k| !NODE_SESSION_ITEM_FIELDS.contains(k)).collect();
+            if !unknown.is_empty() {
+                unknown.sort();
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown node-session cancel field(s): {}", unknown.join(", ")),
+                );
+            }
+            let args = json!({ "action": "node_item_cancel", "params": Value::Object(body) });
+            match state.registry.call(&state.hub, &caller, "coordination_manage", args).await {
+                Ok(v) => Json(v).into_response(),
+                Err(e) => tool_err(&e),
+            }
+        }
+        "restart" => {
+            let mut unknown: Vec<&str> =
+                body.keys().map(String::as_str).filter(|k| !NODE_SESSION_ITEM_FIELDS.contains(k)).collect();
+            if !unknown.is_empty() {
+                unknown.sort();
+                return err(
+                    StatusCode::BAD_REQUEST,
+                    format!("unknown node-session restart field(s): {}", unknown.join(", ")),
+                );
+            }
+            let args = json!({ "action": "node_item_restart", "params": Value::Object(body) });
+            match state.registry.call(&state.hub, &caller, "coordination_manage", args).await {
+                Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+                Err(UaError::ApprovalRequired { approval_id, tool }) => {
+                    node_session_pending(approval_id, &tool)
+                }
+                Err(e) => tool_err(&e),
+            }
+        }
+        other => err(
+            StatusCode::BAD_REQUEST,
+            format!("invalid action {other:?}; expected start, cancel, or restart"),
+        ),
     }
 }
 

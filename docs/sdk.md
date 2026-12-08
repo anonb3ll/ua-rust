@@ -42,6 +42,7 @@ A human credential for `resolveApproval` is a token whose label is in
 | `requestApproval`, `resolveApproval` | `POST /api/approvals/request`, `POST /api/action/approval` | the approval gate, `approval_resolve` |
 | `capabilityCatalog` | `GET /api/capability-catalog` | the registry |
 | `listSessions`, `listNodes` | `GET /api/sessions`, `GET /api/nodes` | `session_list`, `node_list` |
+| `startNodeSession`, `cancelNodeSession`, `restartNodeSession` | `POST /api/action/node-session` | `node_dispatch`, `coordination_manage` (`node_item_cancel`, `node_item_restart`) |
 | `listRuns` | `GET /api/runs` | `run_list` |
 | `getRun` | `GET /api/runs/{run_id}` | `run_get` (SDK kinds unless `kind` is given) |
 | `platformManifest` | `GET /api/platform/manifest` | `platform_manifest` |
@@ -163,7 +164,6 @@ events the same way.
 | SDK method or route | Status |
 |---|---|
 | `queueHealth` (`GET /api/queue-health`) | not served (404); legacy hub only, not carried into this repository's SDK |
-| `startNodeSession`, `cancelNodeSession`, `restartNodeSession` (`POST /api/action/node-session`) | not served; queue node work with the `node_dispatch` tool |
 | `submitWorkProduct`, `releaseWorkProduct` (`/api/work-products*`) | `501`: not ported (see below) |
 | `GET /api/evidence?format=csv\|markdown\|text\|pdf`, `cursor` | `400`: JSON only, no keyset paging |
 | `GET /api/evidence/export`, `GET /api/platform/provenance-graph` | `501` |
@@ -174,6 +174,16 @@ they were. The redesign is decided: they become generic deliverables reviewed
 through task stages ([parity.md](parity.md), [deliverables.md](deliverables.md)).
 `/api/work-products*` answers `501` and the manifest lists `work_product` with
 `served: false`; the SDK's work-product calls get that answer.
+
+`POST /api/action/node-session` maps `action: "start"` to `node_dispatch`,
+`action: "cancel"` to `coordination_manage(action="node_item_cancel")`, and
+`action: "restart"` to `coordination_manage(action="node_item_restart")`.
+Unknown or missing actions, unknown fields, and a caller-supplied non-null
+`run_id` fail closed with `400` (`run_id` is bound only by `dispatch_task`;
+an explicit `run_id: null` is accepted). `start` and `restart` answer `202`
+with `{approval_id, code: "approval_required", status: "pending", tool}` while
+the one-time human approval is pending and `201` once queued (`200` for a
+`launch_key` replay).
 
 `requestApproval` (`POST /api/approvals/request`, body `{tool, payload}`)
 queues a human approval ahead of a call and never runs anything. This is the

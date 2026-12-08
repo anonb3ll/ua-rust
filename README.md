@@ -202,8 +202,9 @@ Native-session resume and adopt, cloud executors, Slack interactions,
 bot-token posting and live chat (slash commands and events are in),
 role workflows, GitHub writes other than the relay's approved comments
 (labels, held PRs, the GitHub App installation flow), session-handoff
-failover, the SDK's queue-health and node-session routes
-(`/api/queue-health`, `/api/action/node-session`, which no route serves), the
+failover, the SDK's queue-health route
+(`/api/queue-health`, which no route serves yet; `/api/action/node-session` is
+in), the
 provenance graph and evidence export (`/api/platform/*` paths other than the
 manifest and objects, and `/api/evidence/export`, answer 501), discovered
 native sessions (`/api/nodes/*` other than `/api/nodes/acceptance`, 501),
