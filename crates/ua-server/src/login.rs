@@ -797,6 +797,7 @@ pub struct PasskeyLogin<'a> {
 /// a default-organization membership that signs in; only then is the
 /// session opened and the login recorded, all in `tx`. Any miss is
 /// [`Fenced::SourceGone`], answered with the generic refusal.
+#[doc(hidden)]
 pub fn commit_passkey_login(
     tx: &mut ua_store::WriteTx<'_>,
     cfg: &ua_core::Config,
@@ -1063,6 +1064,7 @@ pub struct NewPasskey<'a> {
 /// ledger event. A session revoked since it was validated (a revocation
 /// with `--passkeys` included) is [`Fenced::SourceGone`] and nothing is
 /// written.
+#[doc(hidden)]
 pub fn commit_passkey_registration(
     tx: &mut ua_store::WriteTx<'_>,
     cfg: &ua_core::Config,
@@ -1128,6 +1130,7 @@ struct LinkForm {
 /// signs in that user's default-organization membership under the name it
 /// holds now. A link minted before M2 names no user and is consumed and
 /// refused.
+#[doc(hidden)]
 pub fn consume_login_link(
     tx: &mut ua_store::WriteTx<'_>,
     cfg: &ua_core::Config,
@@ -1277,6 +1280,7 @@ async fn switch_org(
 /// revoked since it was validated is [`Fenced::SourceGone`] and nothing is
 /// written; `Issued(None)` is an organization the person holds no
 /// signing-in membership in (or one that does not exist).
+#[doc(hidden)]
 pub fn commit_switch(
     tx: &mut ua_store::WriteTx<'_>,
     cfg: &ua_core::Config,

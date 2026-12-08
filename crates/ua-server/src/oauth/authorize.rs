@@ -404,6 +404,7 @@ pub struct Consent<'a> {
 /// its authorization code and the consent's ledger event written, all in
 /// `tx`. A session revoked since it was validated is
 /// [`Fenced::SourceGone`] and nothing is written.
+#[doc(hidden)]
 pub fn record_consent(
     tx: &mut WriteTx<'_>,
     cfg: &ua_core::Config,

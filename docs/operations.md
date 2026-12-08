@@ -733,8 +733,16 @@ request and never becomes valid again. Revocation is atomic with respect to
 in-flight sign-ins: a login link, passkey sign-in, organization switch,
 passkey registration or OAuth consent re-checks its link, ceremony, passkey
 or session in the transaction that writes the new credential, so one that
-was checked before the revocation and writes after it is refused. Without `--passkeys` a person who is
-no longer a hub owner can still sign in with a passkey, as a member. Keep the
+was checked before the revocation and writes after it is refused. Other
+requests a session already authorized (for example an agent-token issue from
+the Control Center) are not re-checked and can still complete; when that
+matters, remove the person's hub authority and restart first, as above.
+`ua login-revoke` does not end credentials that outlive the session: OAuth
+grants the person approved stay live until their client revokes them
+(`/oauth/revoke`); there is no hub-side command to end one person's grants
+yet. Agent tokens they issued stay live until `ua token revoke <label>`. Without
+`--passkeys` a person who is no longer a hub owner can still sign in with a
+passkey, as a member. Keep the
 printed user id: it is how you restore the person later.
 
 To check: the person's browser gets `401` from `GET /api/session` (or is sent
