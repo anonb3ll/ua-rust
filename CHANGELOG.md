@@ -1189,8 +1189,9 @@ from its commit history.
   charged to the peer address instead of the last `X-Forwarded-For` entry.
   An operator whose reverse proxy runs on the hub host (it connects from
   loopback) sets `public_url` to the proxy's `https://` origin and has the
-  proxy pass the inbound `Host` through (nginx: `proxy_set_header Host
-  $host;`); the `Origin` check and the `Secure` cookie then work from `Host`
+  proxy pass the inbound `Host` through, port included (nginx:
+  `proxy_set_header Host $http_host;`, since `$host` drops a non-443 port
+  and the `Secure` cookie then never matches `public_url`); the `Origin` check and the `Secure` cookie then work from `Host`
   and `public_url` with `trusted_proxies` left empty, and all clients share
   the loopback address's registration allowance (raise
   `oauth_dcr_rate_per_hour` if that is too few). Listing `127.0.0.1` or
