@@ -33,7 +33,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ua_core::names::{self, NameKind};
 use ua_core::time::{format_ts, parse_ts};
-use ua_core::{ActorKind, Caller, UaError, UaResult};
+use ua_core::{Caller, UaError, UaResult};
 use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
 
 use crate::families::plans::{ledger_label, ledger_text};
@@ -499,9 +499,12 @@ const RULES: [&str; 5] = [
 
 // --- shared helpers (also used by the messaging family) ---------------------------
 
-/// The caller's verified label, or `None` for an unverified or in-process caller.
+/// The caller's verified label, or `None` for an unverified or in-process
+/// caller. A member (a person who is not a hub owner, slice M2a) is
+/// verified as itself: it never names another label the way an unverified
+/// local caller may.
 pub(crate) fn verified(caller: &Caller) -> Option<&str> {
-    matches!(caller.kind, ActorKind::Agent | ActorKind::Human).then_some(caller.label.as_str())
+    ua_org::authz::verified_label(caller)
 }
 
 /// Trimmed, non-empty text, else `None`.

@@ -222,7 +222,7 @@ impl StreamAuth {
                 resolve_bearer_blocking(state, t.expose_secret(), self.path).ok_or("credential_invalid")?
             }
             Credential::Cookie(h) => match crate::login::session_from_headers_blocking(state, h) {
-                Some(s) => AuthIdentity::in_default(s.label, ActorKind::Human, true),
+                Some(s) => crate::auth::session_identity(&s),
                 None => return Err("credential_invalid"),
             },
         };

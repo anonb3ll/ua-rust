@@ -6,10 +6,12 @@
 //! (`ua serve` at start, `ua login-link`), and membership administration is
 //! M3.
 
+use rusqlite::Connection;
 use ua_core::UaResult;
 pub use ua_org::people::{
-    BootstrapReport, Membership, SIGN_IN_ROLES, hub_owner_member, is_hub_owner, login_member, named_member,
-    session_member, sign_in_memberships,
+    BootstrapReport, Membership, SIGN_IN_ROLES, hub_owner_member, is_hub_owner, login_member,
+    membership_generation, named_member, person_keeps_configured_profile, session_actor_kind, session_member,
+    sign_in_memberships,
 };
 
 use crate::Hub;
@@ -31,4 +33,15 @@ pub fn bootstrap(hub: &Hub) -> UaResult<BootstrapReport> {
         );
     }
     Ok(report)
+}
+
+/// Whether an agent holds `name` (agent labels are one hub-wide namespace):
+/// the agents family's label lookup over agent rows, lifecycle rows and
+/// active managed tokens. A person who is not a hub owner is refused a
+/// session under such a name: configuration no longer reserves it, so an
+/// agent may hold it, and the person, verified as that label, would read
+/// and act as the agent. (A hub owner's name is reserved, so no agent of the
+/// default organization holds it.)
+pub fn name_held_by_agent(c: &Connection, name: &str) -> UaResult<bool> {
+    Ok(crate::families::agents::label_holder(c, name)?.is_some())
 }

@@ -197,6 +197,11 @@ pub async fn show(
         let target = url::form_urlencoded::Serializer::new(String::new()).append_pair("next", &next).finish();
         return Redirect::to(&format!("/login?{target}")).into_response();
     };
+    // Issuing a credential for a configured identity is hub authority: a
+    // hub owner's, decided by the session's user id, never by its name.
+    if !session.hub_owner {
+        return error_page(StatusCode::FORBIDDEN, "only a hub owner may authorize an OAuth client");
+    }
     let identities: Vec<&String> = cfg.oauth_identities.iter().filter(|l| !cfg.is_human(l)).collect();
     if identities.is_empty() {
         return error_page(
@@ -295,6 +300,9 @@ pub async fn decide(
     else {
         return error_page(StatusCode::UNAUTHORIZED, "your session has ended; sign in and start again");
     };
+    if !session.hub_owner {
+        return error_page(StatusCode::FORBIDDEN, "only a hub owner may authorize an OAuth client");
+    }
     if !csrf_matches(&session, Some(&f.csrf)) {
         return error_page(StatusCode::FORBIDDEN, "the form is stale or was not sent by this hub");
     }

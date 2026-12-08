@@ -11,7 +11,11 @@
 //!   the authority, removing the label from the configuration drops it (not
 //!   the membership), and only a bootstrap-created user can hold it;
 //! - a session holds exactly the membership its organization and label name,
-//!   for its own user, since before it opened;
+//!   for its own user, at the generation it opened under: a rename (even back
+//!   to the same name) or a removal and re-add advances the generation, with
+//!   no timestamp involved, so it ends the session even within one second;
+//! - the session's actor kind is decided by the user's id: a hub owner acts as
+//!   a human, any other person as a member;
 //! - same-label negatives (§10 row 13): a person `builder-1` in B never
 //!   resolves as A's person `builder-1`, and the answer for a name held in
 //!   another organization is the answer for a name held nowhere.
@@ -98,11 +102,21 @@ fn owner_id(db: &Db, label: &str) -> String {
     })
 }
 
-fn session(db: &Db, org: &str, label: &str, user: Option<&str>) -> Option<Membership> {
+/// The generation of `user`'s membership of `org` now (`-1` for none).
+fn generation(db: &Db, org: &str, user: &str) -> i64 {
+    let (org, user) = (org.to_string(), user.to_string());
+    read(db, move |c| people::membership_generation(c, &org, &user)).unwrap_or(-1)
+}
+
+fn session_at(db: &Db, org: &str, label: &str, user: Option<&str>, generation: i64) -> Option<Membership> {
     let (org, label, user) = (org.to_string(), label.to_string(), user.map(str::to_string));
-    // A session opened now: after every membership these tests write.
-    let opened = ua_core::time::now();
-    read(db, move |c| people::session_member(c, &org, &label, user.as_deref(), &opened))
+    read(db, move |c| people::session_member(c, &org, &label, user.as_deref(), generation))
+}
+
+/// A session opened now, for `user`'s membership of `org` as it is now.
+fn session(db: &Db, org: &str, label: &str, user: Option<&str>) -> Option<Membership> {
+    let generation = user.map_or(-1, |u| generation(db, org, u));
+    session_at(db, org, label, user, generation)
 }
 
 #[test]
@@ -238,14 +252,11 @@ fn a_session_holds_exactly_the_membership_its_label_names() {
     assert_eq!(session(&db, DEFAULT_ORG, "Operator", Some(&id)), None);
     assert_eq!(session(&db, ORG_B, "operator", Some(&id)), None);
 
-    // A session opened before the membership took its current name does not
+    // A session opened at an earlier generation of the membership does not
     // resolve, even once the name is back.
-    let opened = ua_core::time::now();
-    let past = "2000-01-01T00:00:00+00:00";
-    let (i, o) = (id.clone(), opened.clone());
-    assert!(read(&db, move |c| people::session_member(c, DEFAULT_ORG, "operator", Some(&i), &o)).is_some());
-    let i = id.clone();
-    assert_eq!(read(&db, move |c| people::session_member(c, DEFAULT_ORG, "operator", Some(&i), past)), None);
+    let opened = generation(&db, DEFAULT_ORG, &id);
+    assert!(session_at(&db, DEFAULT_ORG, "operator", Some(&id), opened).is_some());
+    assert_eq!(session_at(&db, DEFAULT_ORG, "operator", Some(&id), opened - 1), None);
 
     // Roles that do not sign in yet, a suspended user and a suspended
     // organization answer like a missing membership.
@@ -262,6 +273,97 @@ fn a_session_holds_exactly_the_membership_its_label_names() {
     sql(&db, &format!("UPDATE orgs SET status = 'suspended' WHERE id = '{ORG_B}'"));
     assert_eq!(session(&db, ORG_B, "builder-1", Some(PERSON_B)), None);
     assert_eq!(read(&db, |c| people::login_member(c, ORG_B, PERSON_B)), None);
+}
+
+/// Deterministic invalidation (CTO hold on #233): a rename and a rename back,
+/// and a removal and a re-add, each in one transaction (so within the same
+/// second, the case a timestamp comparison misses), advance the membership's
+/// generation, and the session opened before them never resolves again,
+/// whatever else changes. A generation is never reused, even after the
+/// membership's row is deleted.
+#[test]
+fn a_rename_and_back_or_a_removal_and_re_add_in_the_same_second_ends_the_session() {
+    let db = db();
+    let cfg = cfg(&["operator"]);
+    bootstrap(&db, &cfg);
+    let id = owner_id(&db, "operator");
+    let first = generation(&db, DEFAULT_ORG, &id);
+    assert!(session_at(&db, DEFAULT_ORG, "operator", Some(&id), first).is_some());
+
+    // Rename and rename back, in one transaction.
+    sql(
+        &db,
+        &format!(
+            "UPDATE org_memberships SET name = 'chief' WHERE user_id = '{id}'; \
+             UPDATE org_memberships SET name = 'operator' WHERE user_id = '{id}';"
+        ),
+    );
+    let second = generation(&db, DEFAULT_ORG, &id);
+    assert!(second > first, "{second} after {first}");
+    assert_eq!(session_at(&db, DEFAULT_ORG, "operator", Some(&id), first), None, "rename and back");
+    assert!(session_at(&db, DEFAULT_ORG, "operator", Some(&id), second).is_some(), "a new session resolves");
+
+    // Remove and re-add under the same name, role and `added_at`, in one
+    // transaction.
+    sql(
+        &db,
+        &format!(
+            "DELETE FROM org_memberships WHERE user_id = '{id}'; \
+             INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+             VALUES ('default', '{id}', 'operator', 'org_owner', 'bootstrap', '{AT}');"
+        ),
+    );
+    let third = generation(&db, DEFAULT_ORG, &id);
+    assert!(third > second, "{third} after {second}");
+    for old in [first, second] {
+        assert_eq!(
+            session_at(&db, DEFAULT_ORG, "operator", Some(&id), old),
+            None,
+            "remove and re-add: {old}"
+        );
+    }
+
+    // No later change brings an old generation back: every generation the
+    // membership ever had is distinct, and the old ones stay refused.
+    let mut seen = vec![first, second, third];
+    for name in ["chief", "operator", "chief", "operator"] {
+        sql(&db, &format!("UPDATE org_memberships SET name = '{name}' WHERE user_id = '{id}'"));
+        let now = generation(&db, DEFAULT_ORG, &id);
+        assert!(!seen.contains(&now), "{now} reused");
+        seen.push(now);
+    }
+    for old in &seen[..seen.len() - 1] {
+        assert_eq!(session_at(&db, DEFAULT_ORG, "operator", Some(&id), *old), None, "{old}");
+    }
+    // A removed membership has no generation at all.
+    sql(&db, &format!("DELETE FROM org_memberships WHERE user_id = '{id}'"));
+    assert_eq!(read(&db, move |c| people::membership_generation(c, DEFAULT_ORG, &id)), None);
+}
+
+/// A session acts as a human only while its user is a hub owner, by id
+/// (CTO hold on #233): removing the label from the configuration makes the
+/// same membership a member, and listing the user's id restores it.
+#[test]
+fn the_session_kind_is_decided_by_the_users_id() {
+    use ua_core::ActorKind;
+    let db = db();
+    let cfg = cfg(&["operator"]);
+    bootstrap(&db, &cfg);
+    let id = owner_id(&db, "operator");
+    let kind = |cfg: &Config| {
+        let (cfg, id) = (cfg.clone(), id.clone());
+        people::session_actor_kind(read(&db, move |c| people::is_hub_owner(c, &cfg, &id)))
+    };
+    assert_eq!(kind(&cfg), ActorKind::Human);
+    let removed = self::cfg(&["someone-else"]);
+    assert_eq!(kind(&removed), ActorKind::Member);
+    assert!(session(&db, DEFAULT_ORG, "operator", Some(&id)).is_some(), "the membership stays and signs in");
+    assert_eq!(kind(&self::cfg(&[id.as_str()])), ActorKind::Human, "listed by id");
+    // A person who is not a hub owner never keeps a configured profile; a
+    // hub owner does only in the default organization.
+    assert!(people::person_keeps_configured_profile(ActorKind::Human, DEFAULT_ORG));
+    assert!(!people::person_keeps_configured_profile(ActorKind::Human, ORG_B));
+    assert!(!people::person_keeps_configured_profile(ActorKind::Member, DEFAULT_ORG));
 }
 
 /// §10 row 13: person `builder-1` in B and person `builder-1` in A (the

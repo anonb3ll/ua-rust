@@ -487,14 +487,7 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
         if session.org_id == ua_core::DEFAULT_ORG && held_outside_default(&state, &session.label).await {
             return unauthorized(&state, Some("invalid_token"), "session refused");
         }
-        let id = AuthIdentity {
-            label: session.label.clone(),
-            kind: ActorKind::Human,
-            verified: true,
-            grant: None,
-            org_id: session.org_id.clone(),
-            principal: Some((PrincipalKind::User, session.user_id.clone())),
-        };
+        let id = session_identity(&session);
         req.extensions_mut().insert(session);
         id
     } else if state.hub.cfg().enforce_auth && !public {
@@ -514,6 +507,26 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
     };
     req.extensions_mut().insert(identity);
     next.run(req).await
+}
+
+/// The identity a Control Center session acts as: the person (`('user',
+/// users.id)`) in the membership's organization, under its name there. Its
+/// kind is decided by the user's id, re-read on every request
+/// ([`login::UiSession::hub_owner`]): a hub owner acts as a human (the
+/// transitional operator authority every `is_human` check reads until M2b);
+/// any other person, such as a hub owner removed from `human_identities`
+/// whose membership stays, acts as a member, which no human, agent or
+/// local-trust check admits. The one place a session becomes an identity
+/// (the request middleware and the event stream's re-check both use it).
+pub fn session_identity(session: &login::UiSession) -> AuthIdentity {
+    AuthIdentity {
+        label: session.label.clone(),
+        kind: ua_tools::people::session_actor_kind(session.hub_owner),
+        verified: true,
+        grant: None,
+        org_id: session.org_id.clone(),
+        principal: Some((PrincipalKind::User, session.user_id.clone())),
+    }
 }
 
 fn anonymous() -> AuthIdentity {
@@ -555,12 +568,17 @@ pub fn caller_for(
         _ => None,
     };
     let profile = match &id.principal {
-        // A person outside the default organization: the membership's
-        // profile is M3's (`org_memberships.profile`, checked against the
-        // organization's `allowed_profiles`); until then the narrow default
-        // the design names for people, never a profile configured for the
-        // same name in the default organization.
-        Some((PrincipalKind::User, _)) if id.org_id != ua_core::DEFAULT_ORG => Profile::Reviewer,
+        // A person outside the default organization, or one who is not a hub
+        // owner: the membership's profile is M3's (`org_memberships.profile`,
+        // checked against the organization's `allowed_profiles`); until then
+        // the narrow default the design names for people, never a profile
+        // configured for the same name (a hub owner removed from
+        // `human_identities` does not keep its `profiles` entry).
+        Some((PrincipalKind::User, _))
+            if !ua_tools::people::person_keeps_configured_profile(id.kind, &id.org_id) =>
+        {
+            Profile::Reviewer
+        }
         _ => ua_tools::sessions::resolve_profile_for(
             &state.hub,
             &id.org_id,

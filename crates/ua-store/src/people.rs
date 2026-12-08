@@ -89,13 +89,18 @@ pub fn memberships_of(c: &Connection, user_id: &str) -> UaResult<Vec<Membership>
     Ok(rows)
 }
 
-/// When user `user_id`'s membership of `org_id` began holding the name it
-/// holds now: the open `principal_names` interval's `from_at` (written by the
-/// membership's insert and rename triggers). `None` when there is no open
-/// interval, and `Some(None)` when its start is unknown.
-pub fn member_name_since(c: &Connection, org_id: &str, user_id: &str) -> UaResult<Option<Option<String>>> {
+/// The generation of user `user_id`'s membership of `org_id`: the `seq` of
+/// its open `principal_names` interval, which the membership's insert and
+/// rename triggers write in the same statement. `seq` is `AUTOINCREMENT`, so
+/// it only grows and is never reused, even after a delete: every rename
+/// (including a rename back to the same name) and every removal and re-add
+/// opens an interval with a new, higher `seq`, however close together in
+/// time. A session records the generation it opened under and resolves only
+/// while it is still the membership's (`ua_org::people::session_member`).
+/// `None` when the membership holds no open interval (it was removed).
+pub fn member_generation(c: &Connection, org_id: &str, user_id: &str) -> UaResult<Option<i64>> {
     Ok(c.query_row(
-        "SELECT from_at FROM principal_names WHERE org_id = ?1 AND kind = 'user' AND id = ?2 AND to_at IS NULL",
+        "SELECT seq FROM principal_names WHERE org_id = ?1 AND kind = 'user' AND id = ?2 AND to_at IS NULL",
         params![org_id, user_id],
         |r| r.get(0),
     )
@@ -262,6 +267,42 @@ pub fn revoke_ui_session(tx: &mut WriteTx<'_>, id_hash: &str) -> UaResult<usize>
         "UPDATE ui_sessions SET revoked_at = ?2 WHERE id_hash = ?1 AND revoked_at IS NULL",
         params![id_hash, ua_core::time::now()],
     )?)
+}
+
+/// What [`revoke_user_credentials`] ended, by kind.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RevokedCredentials {
+    pub sessions: usize,
+    pub login_links: usize,
+    pub ceremonies: usize,
+    pub passkeys: usize,
+}
+
+/// End every Control Center credential of user `user_id`, in every
+/// organization, by the user's id: each live session is revoked (a revoked
+/// session is never revived: nothing clears `revoked_at`), each unused login
+/// link expires now, each pending passkey ceremony is deleted and, with
+/// `passkeys`, each registered passkey is deleted too, so the person cannot
+/// sign in again until a new login link (which only a hub owner can get).
+/// The membership rows are untouched. The caller records the ledger event.
+pub fn revoke_user_credentials(
+    tx: &mut WriteTx<'_>,
+    user_id: &str,
+    passkeys: bool,
+) -> UaResult<RevokedCredentials> {
+    let now = ua_core::time::now();
+    let sessions = tx.execute(
+        "UPDATE ui_sessions SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL",
+        params![user_id, now],
+    )?;
+    let login_links = tx.execute(
+        "UPDATE login_links SET expires_at = ?2 WHERE user_id = ?1 AND used_at IS NULL AND expires_at > ?2",
+        params![user_id, now],
+    )?;
+    let ceremonies = tx.execute("DELETE FROM webauthn_states WHERE user_id = ?1", [user_id])?;
+    let passkeys =
+        if passkeys { tx.execute("DELETE FROM passkeys WHERE user_id = ?1", [user_id])? } else { 0 };
+    Ok(RevokedCredentials { sessions, login_links, ceremonies, passkeys })
 }
 
 /// Insert a single-use login link for user `user_id`, recording the name it

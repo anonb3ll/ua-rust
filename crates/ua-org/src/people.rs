@@ -20,13 +20,23 @@
 //!   organization and label name (the M1 invariant: this check comes before
 //!   any read of `ui_sessions.user_id`), the user and the organization must
 //!   be active, and the role must be one that signs in ([`SIGN_IN_ROLES`]).
-//!   A removed or renamed membership ends the session on its next request.
+//!   The session also carries the membership's **generation** from when it
+//!   opened ([`membership_generation`]): a counter that every rename and
+//!   every removal and re-add advances, never a timestamp, so a removed or
+//!   renamed membership ends the session on its next request even when the
+//!   change is undone within the same second.
+//! - **Hub authority is the user's, by id** ([`session_actor_kind`]): a
+//!   session acts as a human (the transitional operator authority every
+//!   `is_human` check reads until M2b) only while its user is a hub owner.
+//!   A hub owner removed from the configuration keeps the membership and
+//!   signs in as a [`ActorKind::Member`], which no human, agent or
+//!   local-trust check admits.
 //!
 //! The SQL is `ua_store::people`'s; nothing here resolves a person from a
 //! name outside the one organization a caller already names.
 
 use rusqlite::Connection;
-use ua_core::{Config, DEFAULT_ORG, UaResult, UserId};
+use ua_core::{ActorKind, Config, DEFAULT_ORG, UaResult, UserId};
 use ua_store::WriteTx;
 use ua_store::people::{self as store, Bootstrapped};
 
@@ -96,29 +106,53 @@ fn signs_in(m: &Membership) -> bool {
 
 /// The membership a stored session holds, or `None` (the session does not
 /// resolve). `user_id` must be the member that `org_id` and `label` name,
-/// under exactly that name, and the membership must have held that name
-/// since no later than `opened_at` (the session's `created_at`): a session
-/// opened before M2 (no user), a membership removed or renamed since login
-/// (even if renamed back or added again under the same name), or a name
-/// another user holds now all answer `None`, the same as a missing session.
+/// under exactly that name, and the membership must still be at the
+/// `generation` the session opened under ([`membership_generation`]): a
+/// session opened before M2 (no user), a membership removed or renamed since
+/// login (even if renamed back or added again under the same name, in the
+/// same second or later), or a name another user holds now all answer
+/// `None`, the same as a missing session. The generation only grows, so a
+/// session that stops resolving this way never resolves again.
 pub fn session_member(
     c: &Connection,
     org_id: &str,
     label: &str,
     user_id: Option<&str>,
-    opened_at: &str,
+    generation: i64,
 ) -> UaResult<Option<Membership>> {
     let Some(user_id) = user_id else { return Ok(None) };
     let Some(m) = store::membership_by_name(c, org_id, label)? else { return Ok(None) };
     if m.user_id != user_id || m.name != label || !signs_in(&m) {
         return Ok(None);
     }
-    // Both stamps are the storage form (`ua_core::time`), so they compare as
-    // text. An unknown start is refused.
-    match store::member_name_since(c, org_id, user_id)? {
-        Some(Some(since)) if since.as_str() <= opened_at => Ok(Some(m)),
-        _ => Ok(None),
-    }
+    Ok((membership_generation(c, org_id, user_id)? == Some(generation)).then_some(m))
+}
+
+/// The generation of user `user_id`'s membership of `org_id`, or `None` when
+/// it has none: a counter (`principal_names.seq` of the membership's open
+/// name interval) that a rename, a removal and a re-add each advance and
+/// that is never reused. A session records it when it opens.
+pub fn membership_generation(c: &Connection, org_id: &str, user_id: &str) -> UaResult<Option<i64>> {
+    store::member_generation(c, org_id, user_id)
+}
+
+/// The actor kind a Control Center session acts as, decided by its user's
+/// id ([`is_hub_owner`]) on every request: [`ActorKind::Human`] for a hub
+/// owner, else [`ActorKind::Member`]. Until M2b reads roles, every `is_human`
+/// check is hub (operator) authority, so a person who is not a hub owner,
+/// such as a hub owner removed from the configuration whose membership
+/// stays, is refused at every one of them, by id, whatever its label.
+pub fn session_actor_kind(hub_owner: bool) -> ActorKind {
+    if hub_owner { ActorKind::Human } else { ActorKind::Member }
+}
+
+/// Whether a person's session runs under the profile the configuration
+/// gives its name: only a hub owner's session in the default organization.
+/// Any other person (another organization, or a default-organization
+/// membership that is no hub owner) runs under `reviewer` until M3 records a
+/// membership's profile, never a profile configured for the same name.
+pub fn person_keeps_configured_profile(kind: ActorKind, org_id: &str) -> bool {
+    kind == ActorKind::Human && org_id == DEFAULT_ORG
 }
 
 /// User `user_id`'s membership in `org_id`, if it signs in: what a login or

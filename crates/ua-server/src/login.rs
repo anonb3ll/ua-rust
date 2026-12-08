@@ -20,7 +20,14 @@
 //! Every request re-validates the membership
 //! (`ua_tools::people::session_member`): a removed or renamed membership, a
 //! suspended user or organization, or a session opened before M2 (no user)
-//! does not resolve, exactly like a missing session. Switching organization
+//! does not resolve, exactly like a missing session, and the row is revoked
+//! then. The cookie's session id ends in the membership's **generation** at
+//! login (`<id>.<generation>`, all of it under the stored digest), and a
+//! session resolves only while that is still the membership's generation: a
+//! rename, or a removal and re-add, ends it even within the same second.
+//! Whether the session acts as a human (hub authority) is decided by its
+//! user's id on every request (`ua_tools::people::is_hub_owner`), never by
+//! the name. Switching organization
 //! (`POST /login/switch`) replaces the session: a new id and a new CSRF
 //! token. A configured label no longer decides who signs in; the bootstrap
 //! turned each one into a hub owner's membership once.
@@ -83,6 +90,11 @@ pub struct UiSession {
     pub user_id: String,
     /// The organization of the membership the login chose.
     pub org_id: String,
+    /// Whether the session's user is a hub owner now, by id
+    /// (`ua_tools::people::is_hub_owner`), read on every request. Only a hub
+    /// owner's session acts as a human ([`crate::auth::session_identity`])
+    /// or consents for an OAuth client.
+    pub hub_owner: bool,
     pub(crate) id_hash: String,
 }
 
@@ -220,50 +232,81 @@ fn cookie_key_blocking(state: &AppState) -> UaResult<Key> {
     Ok(key)
 }
 
-/// The digest of the session id in the request's (decrypted) cookie.
-fn session_id_hash(headers: &HeaderMap, key: Key) -> Option<String> {
+/// The digest of the session id in the request's (decrypted) cookie, and
+/// the membership generation the id ends in (`<id>.<generation>`). An id
+/// without one (a cookie from before generations) names no session.
+fn session_id_hash(headers: &HeaderMap, key: Key) -> Option<(String, i64)> {
     let jar = PrivateCookieJar::from_headers(headers, key);
     let raw = jar.get(SESSION_COOKIE)?.value().to_string();
-    Some(digest(&raw))
+    let generation = raw.rsplit_once('.')?.1.parse().ok()?;
+    Some((digest(&raw), generation))
 }
 
-/// The live session `id_hash` names, re-validated: its user must be the
-/// member its organization and label name (the check M1 left for M2, made
-/// before anything reads the session's `user_id`), and that membership must
-/// still sign in. Anything else is no session.
-fn live_session(c: &rusqlite::Connection, id_hash: &str) -> UaResult<Option<UiSession>> {
-    let Some(row) = ua_store::people::ui_session(c, id_hash)? else { return Ok(None) };
-    let Some(m) = ua_tools::people::session_member(
-        c,
-        &row.org_id,
-        &row.label,
-        row.user_id.as_deref(),
-        &row.created_at,
-    )?
+/// What a stored session resolves to.
+enum Resolved {
+    /// No live row: missing, revoked or expired.
+    Missing,
+    /// A live row whose membership no longer holds it: removed, renamed (or
+    /// renamed back), re-added, at another generation, no longer signing
+    /// in, or, for a person who is not a hub owner, a name an agent holds.
+    /// The caller revokes the row, so it stays ended whatever happens next.
+    Ended,
+    Live(UiSession),
+}
+
+/// The session `id_hash` names, re-validated: its user must be the member
+/// its organization and label name (the check M1 left for M2, made before
+/// anything reads the session's `user_id`), at the `generation` the cookie
+/// carries, and that membership must still sign in. Whether its user is a
+/// hub owner is read here too, by id.
+fn live_session(
+    c: &rusqlite::Connection,
+    cfg: &ua_core::Config,
+    id_hash: &str,
+    generation: i64,
+) -> UaResult<Resolved> {
+    let Some(row) = ua_store::people::ui_session(c, id_hash)? else { return Ok(Resolved::Missing) };
+    let Some(m) =
+        ua_tools::people::session_member(c, &row.org_id, &row.label, row.user_id.as_deref(), generation)?
     else {
-        return Ok(None);
+        return Ok(Resolved::Ended);
     };
-    Ok(Some(UiSession {
+    let hub_owner = ua_tools::people::is_hub_owner(c, cfg, &m.user_id)?;
+    if !hub_owner && ua_tools::people::name_held_by_agent(c, &m.name)? {
+        return Ok(Resolved::Ended);
+    }
+    Ok(Resolved::Live(UiSession {
         label: m.name,
         csrf_token: row.csrf,
         expires_at: row.expires_at,
         user_id: m.user_id,
         org_id: m.org_id,
+        hub_owner,
         id_hash: id_hash.to_string(),
     }))
 }
 
 /// The live session named by the request's cookie. It holds a membership,
 /// re-validated on every request ([`live_session`]): a removed or renamed
-/// membership loses its sessions at once. The cookie key comes from the
-/// in-memory cache and the session row is read off the async runtime.
+/// membership loses its sessions at once, and the row is revoked then. The
+/// cookie key comes from the in-memory cache and the session row is read off
+/// the async runtime.
 pub async fn session_from_headers(state: &AppState, headers: &HeaderMap) -> Option<UiSession> {
     if !headers.contains_key(header::COOKIE) {
         return None;
     }
     let key = cookie_key(state).await.ok()?;
-    let id_hash = session_id_hash(headers, key)?;
-    state.hub.db().read_async(move |c| live_session(c, &id_hash)).await.ok().flatten()
+    let (id_hash, generation) = session_id_hash(headers, key)?;
+    let (hub, hash) = (state.hub.clone(), id_hash.clone());
+    match state.hub.db().read_async(move |c| live_session(c, hub.cfg(), &hash, generation)).await.ok()? {
+        Resolved::Live(s) => Some(s),
+        Resolved::Missing => None,
+        Resolved::Ended => {
+            let _ =
+                state.hub.db().write_async(move |tx| ua_store::people::revoke_ui_session(tx, &id_hash)).await;
+            None
+        }
+    }
 }
 
 /// [`session_from_headers`] for code already off the async runtime (the
@@ -273,8 +316,16 @@ pub fn session_from_headers_blocking(state: &AppState, headers: &HeaderMap) -> O
         return None;
     }
     let key = cookie_key_blocking(state).ok()?;
-    let id_hash = session_id_hash(headers, key)?;
-    state.hub.db().read(|c| live_session(c, &id_hash)).ok().flatten()
+    let (id_hash, generation) = session_id_hash(headers, key)?;
+    let cfg = state.hub.cfg();
+    match state.hub.db().read(|c| live_session(c, cfg, &id_hash, generation)).ok()? {
+        Resolved::Live(s) => Some(s),
+        Resolved::Missing => None,
+        Resolved::Ended => {
+            let _ = state.hub.db().write(|tx| ua_store::people::revoke_ui_session(tx, &id_hash));
+            None
+        }
+    }
 }
 
 /// Constant-time CSRF check.
@@ -326,7 +377,12 @@ fn open_session(
     user_agent: Option<&str>,
     ttl: i64,
 ) -> UaResult<String> {
-    let raw = random_token(SESSION_PREFIX);
+    // The membership's generation now, read in the transaction that opens
+    // the session, ends the id; the digest covers it, so it cannot be
+    // changed without naming another (no) row.
+    let generation = ua_tools::people::membership_generation(tx, &m.org_id, &m.user_id)?
+        .ok_or_else(|| UaError::invalid("the membership no longer exists"))?;
+    let raw = format!("{}.{generation}", random_token(SESSION_PREFIX));
     let (hash, csrf, expires_at) = (digest(&raw), random_token(""), ts_in(ttl));
     ua_store::people::open_ui_session(
         tx,
@@ -412,6 +468,58 @@ pub fn create_login_link(hub: &Hub, label: &str, created_by: &str) -> UaResult<S
         Ok(())
     })?;
     Ok(format!("{}/login/link?token={raw}", hub.cfg().public_base_url()))
+}
+
+/// Revoke a person's Control Center credentials on the hub host (`ua
+/// login-revoke`), by user id: every live session in every organization
+/// (each ends on its next request and is never revived), every unused login
+/// link and every pending passkey ceremony, and with `passkeys` every
+/// registered passkey, so the person cannot sign in again until a hub
+/// owner's login link. `who` is a user id, or the name of a membership of
+/// the default organization (resolved to its user once). The membership
+/// itself and the hub-owner configuration are left alone: removing hub
+/// authority is a `human_identities` change (see `docs/operations.md`,
+/// *Revoking and recovering a person's access*). One ledger event names the
+/// user id and the counts.
+pub fn revoke_person(
+    hub: &Hub,
+    who: &str,
+    passkeys: bool,
+    by: &str,
+) -> UaResult<(String, ua_store::people::RevokedCredentials)> {
+    let who = who.trim();
+    let user_id = match who.parse::<ua_core::UserId>() {
+        Ok(id) => id.as_str().to_string(),
+        Err(_) => hub
+            .db()
+            .read(|c| ua_store::people::membership_by_name(c, ua_core::DEFAULT_ORG, who))?
+            .map(|m| m.user_id)
+            .ok_or_else(|| {
+                UaError::invalid(format!("no membership of the default organization is named {who:?}"))
+            })?,
+    };
+    let by = by.to_string();
+    let uid = user_id.clone();
+    let revoked = hub.db().write(move |tx| {
+        let r = ua_store::people::revoke_user_credentials(tx, &uid, passkeys)?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                ua_core::DEFAULT_ORG,
+                "agent.ui.credentials_revoked",
+                json!({
+                    "user_id": uid,
+                    "sessions": r.sessions,
+                    "login_links": r.login_links,
+                    "ceremonies": r.ceremonies,
+                    "passkeys": r.passkeys,
+                }),
+            )
+            .by(by.clone()),
+        )?;
+        Ok(r)
+    })?;
+    Ok((user_id, revoked))
 }
 
 /// Keep post-login redirects on this site.
@@ -1040,6 +1148,7 @@ async fn api_session(
         v["csrf_token"] = json!(s.csrf_token);
         v["expires_at"] = json!(s.expires_at);
         v["org_id"] = json!(s.org_id);
+        v["hub_owner"] = json!(s.hub_owner);
         let user_id = s.user_id.clone();
         let orgs: Vec<Value> = state
             .hub
