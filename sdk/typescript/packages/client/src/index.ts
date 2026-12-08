@@ -88,6 +88,7 @@ export type {
 export type { CallToolOptions } from "./hub.js";
 
 export {
+  HubApprovalRequiredError,
   HubAuthError,
   HubNegotiationError,
   HubRpcError,
