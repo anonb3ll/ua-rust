@@ -590,3 +590,46 @@ fn stray_ua_memory_env_vars_do_not_break_config_load() {
     assert_eq!(cfg["memory"]["embedder"], "off");
     assert_eq!(cfg["memory"]["ollama_model"], "custom-ollama-model");
 }
+
+/// Regression for #2901: with `enforce_auth = true`, no static tokens, and
+/// only an expired active managed token in `agent_tokens`, `ua doctor` must
+/// warn on `auth_lockout` (and fail `--strict`) rather than report PASS.
+#[test]
+fn doctor_auth_lockout_warns_when_only_active_token_is_expired() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("hub");
+    let find_check = |rep: &Value, name: &str| -> Value {
+        rep["checks"].as_array().unwrap().iter().find(|c| c["name"] == name).cloned().unwrap()
+    };
+
+    let init = ua_cmd(&home).args(["init", "--agent", "builder-1"]).output().unwrap();
+    assert!(init.status.success(), "ua init failed: {}", String::from_utf8_lossy(&init.stderr));
+
+    // Before expiry: active managed token makes `auth_lockout` pass.
+    let before = ua_cmd(&home).args(["doctor", "--json"]).output().unwrap();
+    assert!(before.status.success(), "doctor before expiry failed");
+    let before_rep = parse_stdout_json(&before);
+    assert_eq!(find_check(&before_rep, "auth_lockout")["status"], "pass");
+
+    // Expire the only active token while leaving `status = 'active'`.
+    {
+        let conn = rusqlite::Connection::open(home.join("ua.db")).unwrap();
+        let n = conn
+            .execute(
+                "UPDATE agent_tokens SET expires_at = '2020-01-01T00:00:00+00:00' WHERE status = 'active'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(n, 1, "expected exactly one active managed token from ua init");
+    }
+
+    let after = ua_cmd(&home).args(["doctor", "--json"]).output().unwrap();
+    let after_rep = parse_stdout_json(&after);
+    assert_eq!(
+        find_check(&after_rep, "auth_lockout")["status"],
+        "warn",
+        "expired-only active token must warn on auth_lockout: {after_rep}"
+    );
+    let strict = ua_cmd(&home).args(["doctor", "--json", "--strict"]).output().unwrap();
+    assert!(!strict.status.success(), "doctor --strict must fail when every managed token is expired");
+}
