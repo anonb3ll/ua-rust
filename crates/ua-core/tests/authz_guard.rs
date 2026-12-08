@@ -55,9 +55,9 @@ const BASELINE: &[(&str, &str, usize)] = &[
     ("ua-memory", "config_identity_read", 1),
     ("ua-server", "actor_kind_check", 4),
     ("ua-server", "config_identity_read", 2),
-    ("ua-server", "is_human_call", 13),
+    ("ua-server", "is_human_call", 8),
     ("ua-server", "is_human_def", 1),
-    ("ua-tools", "actor_kind_check", 43),
+    ("ua-tools", "actor_kind_check", 35),
     ("ua-tools", "config_identity_read", 4),
     ("ua-tools", "is_human_call", 24),
     ("ua-tools", "operator_fn_def", 2),
@@ -252,6 +252,13 @@ fn tally(files: &[(PathBuf, String)]) -> BTreeMap<(String, &'static str), usize>
     out
 }
 
+/// The `is_human` checks left outside `ua-org` (definitions and calls, every
+/// crate): slice M2 of `docs/identity-migration.md` ratchets this to zero.
+/// M2a moved the Control Center sign-in onto memberships (`ua-server`'s
+/// `login.rs`, 42 -> 37); M2b sweeps the rest onto `ua_org::authz` and sets
+/// this to 0. Like [`BASELINE`], it only goes down.
+const IS_HUMAN_OUTSIDE_ORG: usize = 37;
+
 fn baseline() -> BTreeMap<(String, &'static str), usize> {
     BASELINE.iter().map(|(k, c, n)| ((k.to_string(), *c), *n)).collect()
 }
@@ -289,6 +296,49 @@ fn ad_hoc_authority_checks_only_go_down() {
     let table: Vec<String> =
         actual.iter().map(|((k, c), n)| format!("    (\"{k}\", \"{c}\", {n}),")).collect();
     assert!(found.is_empty(), "{}\n\ncurrent counts:\n{}", found.join("\n"), table.join("\n"));
+}
+
+#[test]
+fn is_human_outside_ua_org_ratchets_to_zero() {
+    let total: usize = tally(&sources())
+        .iter()
+        .filter(|((_, cat), _)| matches!(*cat, "is_human_def" | "is_human_call"))
+        .map(|(_, n)| n)
+        .sum();
+    assert!(
+        total <= IS_HUMAN_OUTSIDE_ORG,
+        "{total} is_human checks outside ua-org, above {IS_HUMAN_OUTSIDE_ORG}: read a membership through ua_org"
+    );
+    assert!(
+        total >= IS_HUMAN_OUTSIDE_ORG,
+        "{total} is_human checks outside ua-org, below {IS_HUMAN_OUTSIDE_ORG}: lower IS_HUMAN_OUTSIDE_ORG to {total}"
+    );
+}
+
+/// Uses of `ActorKind::Member` (slice M2a: a person signed in who is not a
+/// hub owner, verified as itself and holding no authority) outside `ua-org`
+/// and the kind's definition in `ua-core`. Each is an identity arm (refused
+/// as a node agent, or verified as its own label), never an authority grant:
+/// a `Member` check that admits anything belongs in `ua_org::authz`. M2b
+/// removes the kind with the `is_human` sweep; like [`IS_HUMAN_OUTSIDE_ORG`]
+/// it only goes down.
+const MEMBER_KIND_OUTSIDE_ORG: usize = 3;
+
+#[test]
+fn member_kind_outside_ua_org_only_goes_down() {
+    let total: usize = sources()
+        .iter()
+        .filter(|(path, _)| {
+            let p = path.to_string_lossy().replace('\\', "/");
+            crate_of(path) != "ua-org" && !p.ends_with("ua-core/src/identity.rs")
+        })
+        .map(|(_, src)| find_all(&without_tests(src), "ActorKind::Member").count())
+        .sum();
+    assert_eq!(
+        total, MEMBER_KIND_OUTSIDE_ORG,
+        "{total} uses of ActorKind::Member outside ua-org (pinned at {MEMBER_KIND_OUTSIDE_ORG}): a new one decides \
+         through ua_org::authz instead; a removed one lowers the pin"
+    );
 }
 
 fn one(src: &str) -> BTreeMap<&'static str, usize> {

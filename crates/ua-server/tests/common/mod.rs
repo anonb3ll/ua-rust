@@ -42,6 +42,15 @@ impl TestHub {
         Self { state, app }
     }
 
+    /// The same database under another configuration: the hub restarted
+    /// after the operator edited its configuration file.
+    pub fn restarted(&self, cfg: Config) -> Self {
+        let hub = Hub::new(cfg, self.state.hub.db().clone());
+        let state = AppState::new(hub, Arc::new(builtin_registry()));
+        let app = ua_server::router(state.clone(), CancellationToken::new());
+        Self { state, app }
+    }
+
     pub async fn send(&self, req: Request<Body>) -> Response<Body> {
         self.app.clone().oneshot(req).await.unwrap()
     }

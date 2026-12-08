@@ -1,0 +1,183 @@
+//! People (slice M2 of `docs/identity-migration.md`; `docs/organization.md`,
+//! *People*, *Hub owners*, *Bootstrap and single-operator parity*): the
+//! once-only bootstrap, hub owners by id, and the membership a Control
+//! Center session or login holds.
+//!
+//! - **The bootstrap** creates each configured `human_identities` label once:
+//!   a `users` row with `bootstrap = 1`, an `org_owner` membership in the
+//!   default organization under that name, and the `org_bootstrap`
+//!   tombstone, in one transaction with one ledger event. The tombstone is
+//!   never changed or deleted, so a later removal of the membership survives
+//!   a restart, and a second bootstrap of the label is refused. A
+//!   default-organization membership the bootstrap did not create is never
+//!   adopted (reported as a conflict). It runs on the hub host only, from
+//!   configuration; no tool runs it and it opens no enrolment.
+//! - **A hub owner** is a `users.id`: an active user the bootstrap created
+//!   whose tombstone label, or whose id, the configuration lists now.
+//!   Renaming its membership does not move the authority; removing the label
+//!   from the configuration removes it, not the membership.
+//! - **A session holds a membership.** Its `user_id` must be the member its
+//!   organization and label name (the M1 invariant: this check comes before
+//!   any read of `ui_sessions.user_id`), the user and the organization must
+//!   be active, and the role must be one that signs in ([`SIGN_IN_ROLES`]).
+//!   The session also carries the membership's **generation** from when it
+//!   opened ([`membership_generation`]): a counter that every rename and
+//!   every removal and re-add advances, never a timestamp, so a removed or
+//!   renamed membership ends the session on its next request even when the
+//!   change is undone within the same second.
+//! - **Hub authority is the user's, by id** ([`session_actor_kind`]): a
+//!   session acts as a human (the transitional operator authority every
+//!   `is_human` check reads until M2b) only while its user is a hub owner.
+//!   A hub owner removed from the configuration keeps the membership and
+//!   signs in as a [`ActorKind::Member`], which no human, agent or
+//!   local-trust check admits.
+//!
+//! The SQL is `ua_store::people`'s; nothing here resolves a person from a
+//! name outside the one organization a caller already names.
+
+use rusqlite::Connection;
+use ua_core::{ActorKind, Config, DEFAULT_ORG, UaResult, UserId};
+use ua_store::WriteTx;
+use ua_store::people::{self as store, Bootstrapped};
+
+pub use ua_store::people::Membership;
+
+/// The roles a Control Center session may hold until `authz` reads roles
+/// (the `is_human` sweep, M2b): a signed-in person is a verified human, and
+/// a verified human holds operator authority today, which the design maps to
+/// `OrgRole { min: OrgAdmin }`. A `team_lead`, `member` or `auditor`
+/// membership therefore does not sign in yet: refused exactly as a missing
+/// membership is.
+pub const SIGN_IN_ROLES: &[&str] = &["org_owner", "org_admin"];
+
+/// What one run of [`bootstrap`] did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BootstrapReport {
+    /// `(label, user_id)` for each label bootstrapped now.
+    pub created: Vec<(String, String)>,
+    /// Labels a default-organization membership already holds that the
+    /// bootstrap did not create: not adopted, so not hub owners.
+    pub conflicts: Vec<String>,
+}
+
+/// The configured names to bootstrap: `human_identities`, trimmed, without
+/// empty entries and without entries that are user ids (an id names an
+/// existing user; it creates nothing).
+fn configured(cfg: &Config) -> impl Iterator<Item = &str> {
+    cfg.human_identities.iter().map(|h| h.trim()).filter(|h| !h.is_empty() && h.parse::<UserId>().is_err())
+}
+
+/// Run the bootstrap for every configured label inside `tx` (see the module
+/// docs). Idempotent: a label with a tombstone is skipped.
+pub fn bootstrap(tx: &mut WriteTx<'_>, cfg: &Config) -> UaResult<BootstrapReport> {
+    let mut report = BootstrapReport::default();
+    for label in configured(cfg) {
+        match store::bootstrap(tx, label)? {
+            Bootstrapped::Created { user_id } => report.created.push((label.to_string(), user_id)),
+            Bootstrapped::Tombstoned => {}
+            Bootstrapped::Conflict => report.conflicts.push(label.to_string()),
+        }
+    }
+    Ok(report)
+}
+
+/// Whether `user_id` is a hub owner: an active user the bootstrap created
+/// (`users.bootstrap = 1`) whose tombstone label (case-insensitively, as the
+/// tombstone compares) or whose id the configuration lists. Decided by the
+/// id: a membership's name, and any row an organization created, play no
+/// part.
+pub fn is_hub_owner(c: &Connection, cfg: &Config, user_id: &str) -> UaResult<bool> {
+    if !store::is_active_bootstrap_user(c, user_id)? {
+        return Ok(false);
+    }
+    let Some(t) = store::tombstones(c)?.into_iter().find(|t| t.user_id == user_id) else {
+        return Ok(false);
+    };
+    Ok(cfg
+        .human_identities
+        .iter()
+        .map(|h| h.trim())
+        .any(|h| h == user_id || h.eq_ignore_ascii_case(&t.label)))
+}
+
+fn signs_in(m: &Membership) -> bool {
+    m.user_active && m.org_active && SIGN_IN_ROLES.contains(&m.role.as_str())
+}
+
+/// The membership a stored session holds, or `None` (the session does not
+/// resolve). `user_id` must be the member that `org_id` and `label` name,
+/// under exactly that name, and the membership must still be at the
+/// `generation` the session opened under ([`membership_generation`]): a
+/// session opened before M2 (no user), a membership removed or renamed since
+/// login (even if renamed back or added again under the same name, in the
+/// same second or later), or a name another user holds now all answer
+/// `None`, the same as a missing session. The generation only grows, so a
+/// session that stops resolving this way never resolves again.
+pub fn session_member(
+    c: &Connection,
+    org_id: &str,
+    label: &str,
+    user_id: Option<&str>,
+    generation: i64,
+) -> UaResult<Option<Membership>> {
+    let Some(user_id) = user_id else { return Ok(None) };
+    let Some(m) = store::membership_by_name(c, org_id, label)? else { return Ok(None) };
+    if m.user_id != user_id || m.name != label || !signs_in(&m) {
+        return Ok(None);
+    }
+    Ok((membership_generation(c, org_id, user_id)? == Some(generation)).then_some(m))
+}
+
+/// The generation of user `user_id`'s membership of `org_id`, or `None` when
+/// it has none: a counter (`principal_names.seq` of the membership's open
+/// name interval) that a rename, a removal and a re-add each advance and
+/// that is never reused. A session records it when it opens.
+pub fn membership_generation(c: &Connection, org_id: &str, user_id: &str) -> UaResult<Option<i64>> {
+    store::member_generation(c, org_id, user_id)
+}
+
+/// The actor kind a Control Center session acts as, decided by its user's
+/// id ([`is_hub_owner`]) on every request: [`ActorKind::Human`] for a hub
+/// owner, else [`ActorKind::Member`]. Until M2b reads roles, every `is_human`
+/// check is hub (operator) authority, so a person who is not a hub owner,
+/// such as a hub owner removed from the configuration whose membership
+/// stays, is refused at every one of them, by id, whatever its label.
+pub fn session_actor_kind(hub_owner: bool) -> ActorKind {
+    if hub_owner { ActorKind::Human } else { ActorKind::Member }
+}
+
+/// Whether a person's session runs under the profile the configuration
+/// gives its name: only a hub owner's session in the default organization.
+/// Any other person (another organization, or a default-organization
+/// membership that is no hub owner) runs under `reviewer` until M3 records a
+/// membership's profile, never a profile configured for the same name.
+pub fn person_keeps_configured_profile(kind: ActorKind, org_id: &str) -> bool {
+    kind == ActorKind::Human && org_id == DEFAULT_ORG
+}
+
+/// User `user_id`'s membership in `org_id`, if it signs in: what a login or
+/// an organization switch chooses. Chosen by the user's id, never by name.
+pub fn login_member(c: &Connection, org_id: &str, user_id: &str) -> UaResult<Option<Membership>> {
+    Ok(store::membership_of(c, org_id, user_id)?.filter(signs_in))
+}
+
+/// The membership named `name` in `org_id`, if it signs in. A sign-in form's
+/// name is only a hint to find the person's passkeys; the credential decides
+/// who signs in.
+pub fn named_member(c: &Connection, org_id: &str, name: &str) -> UaResult<Option<Membership>> {
+    Ok(store::membership_by_name(c, org_id, name)?.filter(signs_in))
+}
+
+/// The default-organization membership named `name` whose user is a hub
+/// owner: the only target of a login link minted on the hub host. A
+/// credential for any other person needs the two-person rule (M3).
+pub fn hub_owner_member(c: &Connection, cfg: &Config, name: &str) -> UaResult<Option<Membership>> {
+    let Some(m) = named_member(c, DEFAULT_ORG, name)? else { return Ok(None) };
+    Ok(is_hub_owner(c, cfg, &m.user_id)?.then_some(m))
+}
+
+/// Every membership of user `user_id` that signs in: the organizations a
+/// session may switch to, shown to that person only.
+pub fn sign_in_memberships(c: &Connection, user_id: &str) -> UaResult<Vec<Membership>> {
+    Ok(store::memberships_of(c, user_id)?.into_iter().filter(signs_in).collect())
+}
