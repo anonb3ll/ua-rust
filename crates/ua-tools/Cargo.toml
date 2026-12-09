@@ -132,6 +132,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+tracing-subscriber.workspace = true
 # Signs checkpoints and bundles in the evidence export corpus test.
 ed25519-dalek.workspace = true
 axum = "0.8.9"
