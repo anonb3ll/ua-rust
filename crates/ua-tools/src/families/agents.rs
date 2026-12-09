@@ -1855,19 +1855,31 @@ async fn lifecycle_record(ctx: ToolCtx, a: LifecycleArgs) -> UaResult<Value> {
 /// Ledger channel for turn-end session-owed reports (`POST /api/inbox/session/owed`).
 pub const SESSION_OWED_TURN_CHANNEL: &str = "agent.session.owed.turn";
 
-/// Whether `caller` may ask for a session-owed report: the same gate as
-/// `session_start` (the Python hub's rule), including a policy overlay that
-/// demotes a non-human caller below its session profile. Fails closed when
-/// the policy file cannot be loaded.
-pub fn may_check_session_owed(hub: &crate::Hub, caller: &Caller) -> bool {
-    const GATE: &str = "session_start";
-    if !caller.enforce_profile {
-        return true;
+/// `coordination_manage` `session_owed_check` arguments.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionOwedCheckArgs {
+    /// One of your own hub sessions.
+    pub session_id: String,
+}
+
+/// `coordination_manage` `session_owed_check`: the governed entry point for
+/// [`check_session_owed`] (`POST /api/inbox/session/owed` calls it through
+/// the registry, so profile, action and policy admission apply under the
+/// policy key `coordination_manage:session_owed_check`). A session that is
+/// missing or another agent's answers not_found.
+pub(crate) async fn session_owed_check(ctx: ToolCtx, a: SessionOwedCheckArgs) -> UaResult<Value> {
+    let session_id = a.session_id.trim();
+    if session_id.is_empty() {
+        return Err(UaError::invalid("session_id is required"));
     }
-    caller.profile.allows_tool(GATE)
-        && (ua_org::authz::human(caller)
-            || crate::sessions::effective_profile(hub, &caller.org_id, &caller.label)
-                .is_some_and(|p| p.allows_tool(GATE)))
+    match check_session_owed(&ctx.hub, &ctx.caller, session_id).await? {
+        Some(report) => serde_json::to_value(report).map_err(|e| UaError::internal(e.to_string())),
+        None => Err(UaError::not_found(format!(
+            "session '{session_id}' is not a session of '{}'",
+            ctx.caller.label
+        ))),
+    }
 }
 
 /// Compute what `caller`'s session `session_id` still owes at a turn end
@@ -1879,7 +1891,7 @@ pub fn may_check_session_owed(hub: &crate::Hub, caller: &Caller) -> bool {
 /// agents' sessions). Report-only: refuses nothing. When `count > 0`, records
 /// one deduplicated `agent.session.owed.turn` ledger event per distinct set of
 /// owed items.
-pub async fn check_session_owed(
+pub(crate) async fn check_session_owed(
     hub: &crate::Hub,
     caller: &Caller,
     session_id: &str,

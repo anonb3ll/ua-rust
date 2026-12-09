@@ -184,6 +184,109 @@ async fn inbox_routes_require_hub_bearer_and_enforce_profiles() {
     )
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
+    // - The owed check is `coordination_manage:session_owed_check`, which
+    //   `reviewer` does not have either: 403 (the hook fails open on it).
+    let (st, body) =
+        post_inbox(&hub, "/api/inbox/session/owed", Some(REVIEWER), json!({ "session_id": "rev-1" })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+}
+
+/// A private directory under the system temp dir, removed on drop.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let p = std::env::temp_dir().join(format!("ua-inbox-api-{}", ulid::Ulid::generate()));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn owed_events(hub: &TestHub) -> i64 {
+    hub.state
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.session.owed.turn'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap()
+}
+
+#[tokio::test]
+async fn session_owed_is_admitted_by_policy_before_it_reads_or_writes() {
+    let dir = TempDir::new();
+    let policy = dir.0.join("policy.yaml");
+    let deny = "version: 1\nrules:\n  - name: no-owed\n    type: tool\n    tool: coordination_manage:session_owed_check\n    action: deny\n    bind:\n      agent: builder-1\n";
+    std::fs::write(&policy, deny).unwrap();
+    let mut cfg = config();
+    cfg.policy_file = Some(policy.clone());
+    let hub = TestHub::new(cfg);
+
+    let (st, reg) =
+        post_inbox(&hub, "/api/inbox/session", Some(BUILDER), json!({ "external_session_id": "pol-1" }))
+            .await;
+    assert_eq!(st, StatusCode::OK, "{reg}");
+    let sid = reg["session_id"].as_str().unwrap().to_string();
+    // Something is owed: direct session mail that expects a reply.
+    let (st, sent) = tool(
+        &hub,
+        PEER,
+        "message_send",
+        json!({ "to_agent": "builder-1", "to_session": sid, "act": "query", "body": "q", "expects_reply": true }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent}");
+
+    // Denied by the policy rule: 403 policy_denied, and no owed event written.
+    let (st, body) =
+        post_inbox(&hub, "/api/inbox/session/owed", Some(BUILDER), json!({ "session_id": sid })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["reason_code"], "policy_deny", "{body}");
+    assert_eq!(owed_events(&hub), 0, "a refused check writes nothing");
+    // The refusal is a recorded gateway decision on the governed action.
+    let recorded: i64 = hub
+        .state
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.gateway.decision' \
+                 AND json_extract(payload, '$.action_tool') = 'coordination_manage:session_owed_check' \
+                 AND json_extract(payload, '$.reason_code') = 'policy_deny'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(recorded, 1, "the denial is recorded once");
+
+    // Permitted control: with the rule gone, the same check reports and ledgers.
+    std::fs::write(&policy, "version: 1\n").unwrap();
+    ua_tools::policy::invalidate(&policy);
+    let (st, report) =
+        post_inbox(&hub, "/api/inbox/session/owed", Some(BUILDER), json!({ "session_id": sid })).await;
+    assert_eq!(st, StatusCode::OK, "{report}");
+    assert_eq!(report["count"], 1, "{report}");
+    assert_eq!(owed_events(&hub), 1);
+
+    // A policy that cannot load fails closed, before anything is read.
+    std::fs::write(&policy, "version: [not yaml").unwrap();
+    ua_tools::policy::invalidate(&policy);
+    let (st, body) =
+        post_inbox(&hub, "/api/inbox/session/owed", Some(BUILDER), json!({ "session_id": sid })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["reason_code"], "policy_unavailable", "{body}");
+    assert_eq!(owed_events(&hub), 1);
 }
 
 #[tokio::test]

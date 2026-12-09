@@ -20,7 +20,10 @@ from its commit history.
   `POST /api/inbox/session/owed` reports what a session owes at a turn end
   (unanswered `expects_reply` mail, `next_owner` tasks, claims with no other
   action path) and ledgers each distinct owed set once on
-  `agent.session.owed.turn`. The shapes match the Python hub, so the shared
+  `agent.session.owed.turn`. The owed check runs through the registry as the
+  new `coordination_manage` action `session_owed_check`, so profile, action
+  and policy admission (policy key `coordination_manage:session_owed_check`)
+  apply before it reads or writes anything. The shapes match the Python hub, so the shared
   `hub-inbox` hook runs unchanged. All three take only a hub bearer token
   (static or managed): a Control Center cookie, an OAuth token or a `uas_`
   session credential answers 401. Another agent's or organization's session

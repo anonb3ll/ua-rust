@@ -5,7 +5,7 @@
 //! |---|---|
 //! | `POST /api/inbox/session` | `session_start` + `coordination_manage` (`session_wake_opt_in`) |
 //! | `GET  /api/inbox/summary` | `message_list` (`unread_only = true`, read-only digest, newest first) |
-//! | `POST /api/inbox/session/owed` | `agents::check_session_owed` (gated on `session_start`) |
+//! | `POST /api/inbox/session/owed` | `coordination_manage` (`session_owed_check`; policy key `coordination_manage:session_owed_check`) |
 //!
 //! All three routes require a hub bearer token (static or managed agent token):
 //! browser session cookies, OAuth tokens (`uao_`), `uas_` session credentials
@@ -305,7 +305,11 @@ async fn summary(
 }
 
 /// `POST /api/inbox/session/owed`: report-only turn-end debt check for the
-/// Stop hook. Another agent's (or another organization's) session answers 404.
+/// Stop hook, run through the registry as `coordination_manage`
+/// `session_owed_check` so profile, action and policy admission (policy key
+/// `coordination_manage:session_owed_check`) and call recording apply before
+/// anything is read or written. Another agent's (or another organization's)
+/// session answers 404.
 async fn session_owed(
     State(state): State<AppState>,
     Extension(id): Extension<AuthIdentity>,
@@ -316,9 +320,6 @@ async fn session_owed(
         return *r;
     }
     let caller = caller(&state, &id, &headers);
-    if !ua_tools::families::agents::may_check_session_owed(&state.hub, &caller) {
-        return err(StatusCode::FORBIDDEN, "session_start is not allowed for this profile");
-    }
     let body = match object_body(&body) {
         Ok(b) => b,
         Err(r) => return *r,
@@ -329,12 +330,12 @@ async fn session_owed(
         Err(r) => return *r,
     };
 
-    match ua_tools::families::agents::check_session_owed(&state.hub, &caller, &session_id).await {
-        Ok(Some(report)) => Json(report).into_response(),
-        Ok(None) => err(
-            StatusCode::NOT_FOUND,
-            format!("session '{session_id}' is not a session of '{}'", caller.label),
-        ),
+    let args = json!({ "action": "session_owed_check", "params": { "session_id": session_id } });
+    match state.registry.call(&state.hub, &caller, "coordination_manage", args.clone()).await {
+        Ok(report) => Json(report).into_response(),
+        Err(UaError::ApprovalRequired { approval_id, .. }) => {
+            pending(approval_id, "coordination_manage", args)
+        }
         Err(e) => tool_err(&e),
     }
 }
