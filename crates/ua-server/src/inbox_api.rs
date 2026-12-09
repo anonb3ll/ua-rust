@@ -21,7 +21,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde_json::{Map, Value, json};
 use ua_core::identity::Transport;
-use ua_core::{ActorKind, Caller, UaError};
+use ua_core::{Caller, UaError};
 
 use crate::AppState;
 use crate::auth::{AuthIdentity, caller_for, session_key};
@@ -316,13 +316,7 @@ async fn session_owed(
         return *r;
     }
     let caller = caller(&state, &id, &headers);
-    let overlay_allows = if caller.enforce_profile && caller.kind != ActorKind::Human {
-        ua_tools::sessions::effective_profile(&state.hub, &caller.org_id, &caller.label)
-            .is_none_or(|p| p.allows_tool("session_start"))
-    } else {
-        true
-    };
-    if !may(&caller, "session_start") || !overlay_allows {
+    if !ua_tools::families::agents::may_check_session_owed(&state.hub, &caller) {
         return err(StatusCode::FORBIDDEN, "session_start is not allowed for this profile");
     }
     let body = match object_body(&body) {

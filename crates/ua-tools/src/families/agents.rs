@@ -1855,6 +1855,21 @@ async fn lifecycle_record(ctx: ToolCtx, a: LifecycleArgs) -> UaResult<Value> {
 /// Ledger channel for turn-end session-owed reports (`POST /api/inbox/session/owed`).
 pub const SESSION_OWED_TURN_CHANNEL: &str = "agent.session.owed.turn";
 
+/// Whether `caller` may ask for a session-owed report: the same gate as
+/// `session_start` (the Python hub's rule), including a policy overlay that
+/// demotes a non-human caller below its session profile. Fails closed when
+/// the policy file cannot be loaded.
+pub fn may_check_session_owed(hub: &crate::Hub, caller: &Caller) -> bool {
+    const GATE: &str = "session_start";
+    if !caller.enforce_profile {
+        return true;
+    }
+    caller.profile.allows_tool(GATE)
+        && (ua_org::authz::human(caller)
+            || crate::sessions::effective_profile(hub, &caller.org_id, &caller.label)
+                .is_some_and(|p| p.allows_tool(GATE)))
+}
+
 /// Compute what `caller`'s session `session_id` still owes at a turn end
 /// (unanswered `expects_reply` mail, unheld `next_owner` tasks, and `doing`
 /// claims with no other action path once the lease expires).
@@ -1875,7 +1890,7 @@ pub async fn check_session_owed(
     let org = caller.org_id.clone();
     let owner = caller.label.clone();
     let sid = session_id.to_string();
-    let human_labels = hub.cfg().human_identities.clone();
+    let human_labels: Vec<String> = ua_org::authz::person_labels(hub.cfg()).map(String::from).collect();
     let now_iso = ua_core::time::now();
 
     let found = hub
