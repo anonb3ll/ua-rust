@@ -106,6 +106,66 @@ ua backup --to /var/backups/ua-rust/ua-20261120.db --manifest
 > from the backup directory**, because the sibling `<backup>.sha256.json` manifest
 > is unsigned.
 
+### Scheduled backups (`ua backup --dir`)
+
+`--dir` is the mode a timer runs. One run:
+
+1. refuses a backup directory that is a symbolic link, is not owned by the
+   current user, or is writable by group or others (it creates a missing one
+   `0700`);
+2. takes the snapshot as above, to `DIR/ua-<UTC YYYYMMDDTHHMMSSZ>.db`, under
+   the shared hub lock;
+3. re-reads the installed file as `ua restore --dry-run --expected-sha256`
+   would (integrity, schema against this build, `AUTOINCREMENT` counters, the
+   ledger chain, and the digest). A snapshot that fails is deleted and the run
+   fails, so retention never counts it as a good generation;
+4. writes `DIR/ua-<timestamp>.db.sha256.json`;
+5. applies retention: the newest snapshot of each of the last 7 distinct days
+   (`--keep-daily`), then the newest of each of 4 older ISO weeks
+   (`--keep-weekly`). It removes only `ua-<timestamp>.db` files, their
+   manifests and stray `-wal`/`-shm` sidecars; other files in `DIR` are left
+   alone;
+6. with `--gcs-uri gs://bucket/prefix` (or `UA_BACKUP_GCS_URI`), copies the
+   snapshot, then its manifest, to `gs://bucket/prefix/<name>` with `gsutil cp`
+   or else `gcloud storage cp` (found on `PATH` or in the usual Cloud SDK
+   directories, run with the caller's environment so `CLOUDSDK_CONFIG`
+   applies, each copy limited by `--offsite-timeout-secs`, default 600).
+
+It prints a JSON summary (`path`, `manifest`, `backup`, `verified`,
+`retention`, `offsite`). A configured offsite copy that fails makes the run
+exit non-zero after the summary, with the local snapshot kept, so the
+scheduler records the failure. The Python hub's runner treated an upload
+failure as success; this does not.
+
+```sh
+ua backup --dir /var/lib/ua-rust-backups --gcs-uri gs://replace-with-your-bucket/ua-rust
+```
+
+Templates: [`deploy/systemd/ua-backup.service`](../deploy/systemd/ua-backup.service)
+with [`ua-backup.timer`](../deploy/systemd/ua-backup.timer) (daily, 03:15 plus up
+to 15 minutes, `Persistent=true`), and
+[`deploy/launchd/com.example.ua-backup.plist`](../deploy/launchd/com.example.ua-backup.plist)
+(daily at 03:15). Both run as the hub user. For the offsite copy, give that
+user its own gcloud configuration signed in as a service account that can
+only create objects in the bucket (`roles/storage.objectCreator`; no read or
+delete, so a compromised host cannot erase the offsite history), and set
+object versioning or a retention policy on the bucket for its own lifecycle:
+
+```sh
+sudo install -d -m 0700 -o ua-hub -g ua-hub /var/lib/ua-rust-gcloud
+sudo -u ua-hub CLOUDSDK_CONFIG=/var/lib/ua-rust-gcloud \
+  gcloud auth activate-service-account --key-file=/path/to/key.json
+shred -u /path/to/key.json
+```
+
+Retention applies to the local directory only. The offsite manifest is a
+second copy of the digest, kept apart from the backup directory, but it is
+still unsigned: for a restore, take `--expected-sha256` from a record you
+trust (the summary in the timer's log, or the offsite manifest checked
+against it). Litestream ([`deploy/litestream/litestream.yml`](../deploy/litestream/litestream.yml))
+remains the option for continuous WAL replication to S3-compatible storage;
+the scheduled snapshot is the verified point-in-time copy a restore drill uses.
+
 ## 4. Verified restore (`ua restore`)
 
 Always stop both `ua serve` **and** any external replicator such as Litestream

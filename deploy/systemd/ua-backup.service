@@ -1,0 +1,64 @@
+# Systemd unit template for scheduled ua-rust backups (copy and adapt before
+# installing; ua-backup.timer starts it). It runs `ua backup --dir` as the
+# hub user: a verified snapshot with its SHA-256 manifest, re-checked by a
+# pinned dry-run restore, 7-daily / 4-weekly retention, and an optional copy
+# to Google Cloud Storage. See docs/operations.md, "Scheduled backups".
+#
+# Setup, after ua-hub.service:
+#   sudo install -d -m 0700 -o ua-hub -g ua-hub /var/lib/ua-rust-backups
+#   sudo systemctl enable --now ua-backup.timer
+#   sudo systemctl start ua-backup.service    # one run now, to check it
+#   journalctl -u ua-backup.service -n 50
+#
+# Offsite copy (optional). Put the bucket in /etc/ua-rust/backup.env
+# (root-owned, 0600; systemd reads it before dropping to ua-hub):
+#   UA_BACKUP_GCS_URI=gs://replace-with-your-bucket/ua-rust
+#   CLOUDSDK_CONFIG=/var/lib/ua-rust-gcloud
+# and give ua-hub its own gcloud configuration, with a service account that
+# can only create objects in that bucket (roles/storage.objectCreator):
+#   sudo install -d -m 0700 -o ua-hub -g ua-hub /var/lib/ua-rust-gcloud
+#   sudo -u ua-hub CLOUDSDK_CONFIG=/var/lib/ua-rust-gcloud \
+#     gcloud auth activate-service-account --key-file=/path/to/key.json
+# then delete the key file. gsutil is tried first, then `gcloud storage cp`,
+# from PATH or the usual Cloud SDK directories. With a bucket set, a failed
+# copy fails this unit (the local snapshot is kept), so `systemctl --failed`
+# and OnFailure= alerting see it. Without one, the copy is skipped.
+
+[Unit]
+Description=ua-rust scheduled verified backup
+After=ua-hub.service
+
+[Service]
+Type=oneshot
+User=ua-hub
+Group=ua-hub
+WorkingDirectory=/var/lib/ua-rust
+Environment=UA_HOME=/var/lib/ua-rust
+EnvironmentFile=-/etc/ua-rust/backup.env
+ExecStart=/usr/local/bin/ua backup --dir /var/lib/ua-rust-backups --keep-daily 7 --keep-weekly 4
+# A large hub over a slow uplink: raise --offsite-timeout-secs (default 600
+# per copy) and this together.
+TimeoutStartSec=45min
+Nice=10
+IOSchedulingClass=idle
+
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+# The hub directory is written for the shared hub lock and SQLite's WAL index
+# (snapshots are staged inside the backup directory); the gcloud directory
+# only exists with an offsite copy.
+ReadWritePaths=/var/lib/ua-rust /var/lib/ua-rust-backups -/var/lib/ua-rust-gcloud

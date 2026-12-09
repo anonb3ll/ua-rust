@@ -1,4 +1,4 @@
-//! Operational CLI commands: `ua init`, `ua doctor`, `ua backup`, `ua restore` and `ua org`.
+//! Operational CLI commands: `ua init`, `ua doctor`, `ua backup` (one-shot and scheduled), `ua restore` and `ua org`.
 
 pub mod backup;
 pub mod doctor;
@@ -7,6 +7,7 @@ pub mod init;
 pub mod memory_models;
 pub mod org;
 pub mod posture;
+pub mod scheduled_backup;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};

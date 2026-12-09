@@ -660,3 +660,234 @@ fn doctor_auth_lockout_warns_when_only_active_token_is_expired() {
     let strict = ua_cmd(&home).args(["doctor", "--json", "--strict"]).output().unwrap();
     assert!(!strict.status.success(), "doctor --strict must fail when every managed token is expired");
 }
+
+/// A `ua` command for `ua backup --dir` tests: `PATH` is `stubs` (stand-ins
+/// for gsutil and gcloud) and the system directories, so no real Cloud SDK on
+/// the machine is ever reached.
+#[cfg(unix)]
+fn ua_backup_cmd(home: &Path, stubs: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_ua"));
+    let path = std::env::join_paths([stubs, Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    cmd.env_clear().env("PATH", path).env("HOME", home).env("UA_HOME", home).env("NO_COLOR", "1");
+    cmd
+}
+
+/// Write executable `gsutil` and `gcloud` stand-ins into `dir`. With `ok`,
+/// gsutil copies `$2` to `$GS_ROOT/<object name>` and logs its arguments;
+/// otherwise both fail as a denied upload would.
+#[cfg(unix)]
+fn write_gcs_stubs(dir: &Path, ok: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(dir).unwrap();
+    let gsutil = if ok {
+        "#!/bin/sh\necho \"$*\" >> \"$GS_ROOT/log\"\ncp \"$2\" \"$GS_ROOT/${3##*/}\"\n"
+    } else {
+        "#!/bin/sh\necho 'AccessDeniedException: 403 gsutil denied' >&2\nexit 1\n"
+    };
+    let gcloud = "#!/bin/sh\necho 'ERROR: (gcloud.storage.cp) 403 denied' >&2\nexit 1\n";
+    for (name, body) in [("gsutil", gsutil), ("gcloud", gcloud)] {
+        let p = dir.join(name);
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn private_dir(p: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(p).unwrap();
+    fs::set_permissions(p, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+fn init_hub(home: &Path) {
+    let init = ua_cmd(home)
+        .args(["init", "--home", home.to_str().unwrap(), "--agent", "builder-1", "--json"])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "stderr={}", String::from_utf8_lossy(&init.stderr));
+}
+
+#[cfg(unix)]
+#[test]
+fn scheduled_backup_verifies_prunes_and_copies_offsite() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("hub-home");
+    init_hub(&home);
+    let dir = root.path().join("backups");
+    private_dir(&dir);
+    let gs_root = root.path().join("gcs");
+    fs::create_dir_all(&gs_root).unwrap();
+    let stubs = root.path().join("gcs-stubs");
+    write_gcs_stubs(&stubs, true);
+
+    // Older generations (only the name matters to retention), a manifest, a
+    // stray sidecar, and a file retention must never touch.
+    for name in [
+        "ua-20200108T031500Z.db",
+        "ua-20200107T031500Z.db",
+        "ua-20200101T031500Z.db",
+        "ua-20191225T031500Z.db",
+    ] {
+        fs::write(dir.join(name), b"old").unwrap();
+    }
+    fs::write(dir.join("ua-20200101T031500Z.db.sha256.json"), b"{}").unwrap();
+    fs::write(dir.join("ua-20200101T031500Z.db-wal"), b"").unwrap();
+    fs::write(dir.join("notes.txt"), b"keep me").unwrap();
+
+    let out = ua_backup_cmd(&home, &stubs)
+        .env("GS_ROOT", &gs_root)
+        .args([
+            "backup",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--keep-daily",
+            "2",
+            "--keep-weekly",
+            "1",
+            "--gcs-uri",
+            "gs://bucket/ua-rust/",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let rep = parse_stdout_json(&out);
+
+    let snap = PathBuf::from(rep["path"].as_str().unwrap());
+    let name = snap.file_name().unwrap().to_str().unwrap().to_string();
+    assert!(
+        name.starts_with("ua-") && name.ends_with("Z.db") && name.len() == "ua-20261209T031500Z.db".len()
+    );
+    assert_eq!(snap.parent().unwrap(), dir);
+    let sha = rep["backup"]["sha256"].as_str().unwrap();
+    assert_eq!(rep["verified"]["sha256"].as_str().unwrap(), sha);
+    assert_eq!(rep["verified"]["quick_check"], "ok");
+    assert_eq!(rep["verified"]["ledger_ok"], true);
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join(format!("{name}.sha256.json"))).unwrap()).unwrap();
+    assert_eq!(manifest["sha256"].as_str().unwrap(), sha);
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&snap).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // 2 days (today, Jan 8), then 1 older ISO week (Jan 7, 2020-W02).
+    let mut left: Vec<String> =
+        fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    let mut want = vec![
+        "notes.txt".to_string(),
+        "ua-20200107T031500Z.db".to_string(),
+        "ua-20200108T031500Z.db".to_string(),
+        name.clone(),
+        format!("{name}.sha256.json"),
+    ];
+    want.sort();
+    assert_eq!(left, want);
+    assert_eq!(rep["retention"]["kept"], 3);
+    assert_eq!(rep["retention"]["removed"].as_array().unwrap().len(), 4, "{}", rep["retention"]);
+
+    // Offsite: the snapshot, then its manifest, byte for byte.
+    assert_eq!(rep["offsite"]["status"], "ok");
+    assert_eq!(rep["offsite"]["tool"], "gsutil");
+    assert_eq!(rep["offsite"]["objects"][0], format!("gs://bucket/ua-rust/{name}"));
+    let log = fs::read_to_string(gs_root.join("log")).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 2, "{log}");
+    assert!(lines[0].ends_with(&format!("gs://bucket/ua-rust/{name}")), "{log}");
+    assert!(lines[1].ends_with(&format!("gs://bucket/ua-rust/{name}.sha256.json")), "{log}");
+    assert_eq!(fs::read(gs_root.join(&name)).unwrap(), fs::read(&snap).unwrap());
+
+    // The snapshot restores: a pinned dry run against it passes.
+    let dry = ua_cmd(&home)
+        .args(["restore", "--from", snap.to_str().unwrap(), "--dry-run", "--expected-sha256", sha])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "stderr={}", String::from_utf8_lossy(&dry.stderr));
+}
+
+#[cfg(unix)]
+#[test]
+fn scheduled_backup_offsite_failure_fails_the_run_and_keeps_the_snapshot() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("hub-home");
+    init_hub(&home);
+    let dir = root.path().join("backups");
+    private_dir(&dir);
+    let stubs = root.path().join("gcs-stubs");
+    write_gcs_stubs(&stubs, false);
+
+    // The bucket comes from the environment this time.
+    let out = ua_backup_cmd(&home, &stubs)
+        .env("UA_BACKUP_GCS_URI", "gs://bucket/ua-rust")
+        .args(["backup", "--dir", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("offsite copy failed"), "{stderr}");
+    let rep = parse_stdout_json(&out);
+    assert_eq!(rep["offsite"]["status"], "failed");
+    let err = rep["offsite"]["error"].as_str().unwrap();
+    assert!(err.contains("gsutil") && err.contains("gcloud") && err.contains("403"), "{err}");
+    let snap = PathBuf::from(rep["path"].as_str().unwrap());
+    assert!(snap.is_file(), "the local snapshot is kept");
+
+    // No bucket configured: the copy is skipped and the run succeeds.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let out = ua_backup_cmd(&home, &stubs).args(["backup", "--dir", dir.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(parse_stdout_json(&out)["offsite"]["status"], "skipped");
+}
+
+#[cfg(unix)]
+#[test]
+fn scheduled_backup_refuses_unsafe_dirs_and_mixed_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("hub-home");
+    init_hub(&home);
+    let stubs = root.path().join("gcs-stubs");
+    write_gcs_stubs(&stubs, true);
+
+    let shared = root.path().join("shared");
+    fs::create_dir_all(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o770)).unwrap();
+    let out =
+        ua_backup_cmd(&home, &stubs).args(["backup", "--dir", shared.to_str().unwrap()]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("writable by group or others"));
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 0, "nothing written to a refused directory");
+
+    let real = root.path().join("real");
+    private_dir(&real);
+    let link = root.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let out =
+        ua_backup_cmd(&home, &stubs).args(["backup", "--dir", link.to_str().unwrap()]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("symbolic link"));
+
+    let bad_uri = ua_backup_cmd(&home, &stubs)
+        .args(["backup", "--dir", real.to_str().unwrap(), "--gcs-uri", "s3://bucket"])
+        .output()
+        .unwrap();
+    assert!(!bad_uri.status.success());
+    assert_eq!(fs::read_dir(&real).unwrap().count(), 0, "a bad URI is refused before any snapshot");
+
+    for args in [
+        vec!["backup", "--to", "x.db", "--dir", "y"],
+        vec!["backup", "--to", "x.db", "--keep-daily", "3"],
+        vec!["backup", "--to", "x.db", "--gcs-uri", "gs://b"],
+        vec!["backup", "--dir", "y", "--force"],
+        vec!["backup"],
+    ] {
+        let out = ua_backup_cmd(&home, &stubs).args(&args).output().unwrap();
+        assert!(!out.status.success(), "{args:?} should be refused");
+    }
+    let out = ua_backup_cmd(&home, &stubs)
+        .args(["backup", "--dir", real.to_str().unwrap(), "--keep-daily", "0"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+}

@@ -28,6 +28,17 @@ from its commit history.
   (static or managed): a Control Center cookie, an OAuth token or a `uas_`
   session credential answers 401. Another agent's or organization's session
   reads as missing.
+- Scheduled verified backups: `ua backup --dir DIR` writes
+  `ua-<UTC timestamp>.db` and its SHA-256 manifest into a private directory,
+  re-verifies the snapshot with a dry-run restore pinned to its digest
+  (deleting it on failure), keeps the newest snapshot of 7 days and 4 older
+  ISO weeks (`--keep-daily`, `--keep-weekly`), and copies the snapshot and
+  manifest to Google Cloud Storage with gsutil or gcloud when `--gcs-uri` or
+  `UA_BACKUP_GCS_URI` is set; a failed offsite copy fails the run with the
+  local snapshot kept. New templates `deploy/systemd/ua-backup.service`,
+  `deploy/systemd/ua-backup.timer` and
+  `deploy/launchd/com.example.ua-backup.plist` run it daily
+  (docs/operations.md, "Scheduled backups").
 
 - People and Control Center memberships (slice M2a of
   `docs/identity-migration.md`; no schema). On the hub host, `ua serve` and
