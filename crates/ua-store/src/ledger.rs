@@ -789,6 +789,26 @@ pub struct EventQuery {
     /// Only events whose payload's top-level `item_id` equals this.
     pub item_id: Option<String>,
     pub limit: Option<usize>,
+    /// Also report [`Liveness`] for the channel filter.
+    #[serde(default)]
+    pub with_liveness: bool,
+}
+
+/// Whether a channel source has ever written: how many events pass the
+/// channel filter (and the caller's predicate), and the newest one's
+/// `created_at`. Cursors, time, originator and item filters are ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Liveness {
+    pub source_event_count: i64,
+    pub last_event_at: Option<String>,
+}
+
+/// One page of [`query_filtered`].
+#[derive(Debug, Clone)]
+pub struct EventPage {
+    pub events: Vec<Event>,
+    /// Set when the query asked for it (`with_liveness`).
+    pub liveness: Option<Liveness>,
 }
 
 impl EventQuery {
@@ -881,7 +901,7 @@ impl EventQuery {
 
 /// Read events in commit order.
 pub fn query(conn: &Connection, q: &EventQuery) -> UaResult<Vec<Event>> {
-    query_filtered(conn, q, "1=1", &[])
+    Ok(query_filtered(conn, q, "1=1", &[])?.events)
 }
 
 /// Read events with an additional SQL predicate applied before pagination.
@@ -892,7 +912,7 @@ pub fn query_filtered(
     q: &EventQuery,
     predicate: &'static str,
     values: &[&dyn rusqlite::ToSql],
-) -> UaResult<Vec<Event>> {
+) -> UaResult<EventPage> {
     let (filters, args) = q.filters(true);
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
     let sql = format!("SELECT {COLUMNS} FROM event_log WHERE {filters} AND ({predicate})");
@@ -906,25 +926,20 @@ pub fn query_filtered(
     };
     let mut stmt = conn.prepare(&sql)?;
     let bindings = args.iter().map(|b| b.as_ref()).chain(values.iter().copied());
-    let rows = stmt.query_map(rusqlite::params_from_iter(bindings), from_row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
-}
-
-/// How many events pass `q`'s channel filter and `predicate`, and the newest
-/// one's `created_at`. Cursors, time, originator and item filters are
-/// ignored: this says whether the source has ever written, not whether this
-/// page has rows.
-pub fn liveness_filtered(
-    conn: &Connection,
-    q: &EventQuery,
-    predicate: &'static str,
-    values: &[&dyn rusqlite::ToSql],
-) -> UaResult<(i64, Option<String>)> {
-    let (filters, args) = q.filters(false);
-    let sql = format!("SELECT COUNT(*), MAX(created_at) FROM event_log WHERE {filters} AND ({predicate})");
-    let mut stmt = conn.prepare(&sql)?;
-    let bindings = args.iter().map(|b| b.as_ref()).chain(values.iter().copied());
-    Ok(stmt.query_row(rusqlite::params_from_iter(bindings), |r| Ok((r.get(0)?, r.get(1)?)))?)
+    let events = stmt.query_map(rusqlite::params_from_iter(bindings), from_row)?.collect::<Result<_, _>>()?;
+    let liveness = if q.with_liveness {
+        let (filters, args) = q.filters(false);
+        let sql =
+            format!("SELECT COUNT(*), MAX(created_at) FROM event_log WHERE {filters} AND ({predicate})");
+        let mut stmt = conn.prepare(&sql)?;
+        let bindings = args.iter().map(|b| b.as_ref()).chain(values.iter().copied());
+        Some(stmt.query_row(rusqlite::params_from_iter(bindings), |r| {
+            Ok(Liveness { source_event_count: r.get(0)?, last_event_at: r.get(1)? })
+        })?)
+    } else {
+        None
+    };
+    Ok(EventPage { events, liveness })
 }
 
 /// Outcome of [`verify`].
@@ -1260,10 +1275,17 @@ mod tests {
         });
         assert_eq!(after, ["b.one", "c.one"]);
         // Liveness counts the channel filter only.
-        let q = EventQuery { channels: list(&["c.*"]), after_seq: Some(i64::MAX), ..Default::default() };
-        let (n, last) = db.read(|c| liveness_filtered(c, &q, "1=1", &[])).unwrap();
-        assert_eq!(n, 2);
-        assert!(last.is_some());
+        let q = EventQuery {
+            channels: list(&["c.*"]),
+            after_seq: Some(i64::MAX),
+            with_liveness: true,
+            ..Default::default()
+        };
+        let page = db.read(|c| query_filtered(c, &q, "1=1", &[])).unwrap();
+        assert!(page.events.is_empty());
+        let live = page.liveness.unwrap();
+        assert_eq!(live.source_event_count, 2);
+        assert!(live.last_event_at.is_some());
     }
 
     #[test]

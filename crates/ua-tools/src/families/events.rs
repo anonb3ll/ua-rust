@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{Caller, Config, DEFAULT_ORG, UaError, UaResult};
 use ua_org::authz::{Authority, Authz};
-use ua_store::ledger::{self, Event, EventQuery};
+use ua_store::ledger::{self, Event, EventPage, EventQuery};
 
 use super::agents::verified;
 use super::evidence::{CLIENT_EVIDENCE_SOURCE, is_client_channel};
@@ -169,14 +169,10 @@ impl EventReader {
         ]
     }
 
-    pub fn query(&self, conn: &Connection, query: &EventQuery) -> UaResult<Vec<Event>> {
+    /// One page this reader may see, with [`ledger::Liveness`] over its
+    /// visible events when the query asks for it.
+    pub fn query(&self, conn: &Connection, query: &EventQuery) -> UaResult<EventPage> {
         ledger::query_filtered(conn, query, VISIBLE_EVENT, &self.bindings())
-    }
-
-    /// Count and newest `created_at` of the events this reader sees on
-    /// `query`'s channels (see [`ledger::liveness_filtered`]).
-    pub fn liveness(&self, conn: &Connection, query: &EventQuery) -> UaResult<(i64, Option<String>)> {
-        ledger::liveness_filtered(conn, query, VISIBLE_EVENT, &self.bindings())
     }
 
     /// Rows on these channels need a persisted index to authorize a live row.
@@ -281,7 +277,7 @@ impl EventScope {
         after_seq: i64,
         limit: usize,
     ) -> UaResult<Vec<Event>> {
-        reader.query(conn, &self.query(Some(after_seq), None, Some(limit.clamp(1, MAX_LIMIT))))
+        Ok(reader.query(conn, &self.query(Some(after_seq), None, Some(limit.clamp(1, MAX_LIMIT))))?.events)
     }
 
     /// `event_log_query` arguments for this scope, for a governed admission
@@ -330,17 +326,15 @@ pub fn register(r: &mut Registry) {
                 let paged = after_ulid.is_some() || a.after_seq.is_some_and(|s| s > 0);
                 let with_liveness = !(a.item_id.is_some() && paged);
                 let scope = EventScope { channels: a.channels, channel_prefix: a.channel_prefix };
-                let q = EventQuery { after_ulid, item_id: a.item_id, ..scope.query(a.after_seq, since, a.limit) };
+                let q = EventQuery {
+                    after_ulid,
+                    item_id: a.item_id,
+                    with_liveness,
+                    ..scope.query(a.after_seq, since, a.limit)
+                };
                 let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
-                let (events, liveness) = ctx
-                    .hub
-                    .db()
-                    .read_async(move |c| {
-                        let events = reader.query(c, &q)?;
-                        let liveness = with_liveness.then(|| reader.liveness(c, &q)).transpose()?;
-                        Ok((events, liveness))
-                    })
-                    .await?;
+                let EventPage { events, liveness } =
+                    ctx.hub.db().read_async(move |c| reader.query(c, &q)).await?;
                 let seq_cursor = events.last().map(|e| e.seq);
                 let cursor = events.last().map(|e| e.ulid.clone());
                 let count = events.len();
@@ -352,9 +346,9 @@ pub fn register(r: &mut Registry) {
                     "seq_cursor": seq_cursor,
                     "next_after_seq": seq_cursor,
                 });
-                if let Some((n, last)) = liveness {
-                    out["source_event_count"] = json!(n);
-                    out["last_event_at"] = json!(last);
+                if let Some(live) = liveness {
+                    out["source_event_count"] = json!(live.source_event_count);
+                    out["last_event_at"] = json!(live.last_event_at);
                 }
                 Ok(out)
             },
