@@ -8,7 +8,9 @@ use std::sync::Arc;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tracing::Instrument;
 use ua_core::{ActorKind, Caller, UaError, UaResult};
+use ua_store::tool_calls::ToolCallsWrite;
 use ua_store::{EventInput, ledger};
 
 use crate::approvals::{self, GateOutcome};
@@ -505,7 +507,7 @@ impl Registry {
                 };
                 crate::grant::scope(grant, ua_store::ledger::scope_actor(actor, work)).await
             };
-            return tokio::spawn(scoped)
+            return tokio::spawn(scoped.instrument(tracing::Span::current()))
                 .await
                 .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))));
         }
@@ -886,18 +888,38 @@ impl Registry {
                     Ok((door, own))
                 };
                 let verdict = if reserve {
+                    // Construct `ReservationGuard` inside the blocking closure
+                    // immediately after `db.write` commits so that if the
+                    // caller cancels while the reserving write is in flight,
+                    // Tokio drops the detached task's return value on the
+                    // blocking thread and `ReservationGuard::drop` deletes the
+                    // committed `'running'` row instead of leaking it.
                     let (c, n) = (caller.clone(), name.to_string());
-                    hub.db()
-                        .write_async(move |tx| match eval(tx) {
+                    let hub_owned = hub.clone();
+                    let org_owned = caller.org_id.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let res = hub_owned.db().write(move |tx| match eval(tx) {
                             Ok(v) => {
                                 let id = reserve_call(tx, &c, &n, rec.as_deref())?;
-                                Ok(Ok((v, Some(id))))
+                                Ok(Ok((v, id)))
                             }
                             Err(r) => Ok(Err(r)),
+                        });
+                        res.map(|inner| {
+                            inner.map(|(v, id)| (v, ReservationGuard::new(hub_owned, org_owned, Some(id))))
+                        })
+                    })
+                    .await
+                    .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))
+                    .and_then(|r| r)
+                } else {
+                    let hub_empty = hub.clone();
+                    let org_empty = caller.org_id.clone();
+                    hub.db()
+                        .read_async(move |c2| {
+                            Ok(eval(c2).map(|v| (v, ReservationGuard::new(hub_empty, org_empty, None))))
                         })
                         .await
-                } else {
-                    hub.db().read_async(move |c2| Ok(eval(c2).map(|v| (v, None)))).await
                 }
                 .unwrap_or_else(|e| {
                     Err(policy::Refusal {
@@ -909,8 +931,8 @@ impl Registry {
                     })
                 });
                 match verdict {
-                    Ok(((door, own), id)) => {
-                        reservation = ReservationGuard::new(hub.clone(), caller.org_id.clone(), id);
+                    Ok(((door, own), guard)) => {
+                        reservation = guard;
                         policy_gated = matches!(door, Verdict::RequireApproval(_));
                         route_policy_gated = matches!(own, Verdict::RequireApproval(_));
                     }
@@ -1159,9 +1181,15 @@ async fn record_call<T>(
             Ok(())
         })
         .await;
-    reservation.disarm();
-    if let Err(e) = res {
-        tracing::warn!(error = %e, "could not record tool call");
+    match res {
+        Ok(()) => {
+            reservation.disarm();
+        }
+        Err(e) => {
+            // Keep the guard armed so `Drop` transitions the row to `'internal'`
+            // (or deletes it if work never started) instead of leaving it at `'running'`.
+            tracing::warn!(error = %e, "could not record tool call");
+        }
     }
 }
 
@@ -1326,14 +1354,6 @@ impl ReservationGuard {
     }
 }
 
-fn delete_reservation(tx: &rusqlite::Transaction<'_>, org: &str, id: i64) -> rusqlite::Result<()> {
-    tx.execute(
-        "DELETE FROM tool_calls WHERE org_id = ?2 AND id = ?1 AND outcome = 'running'",
-        rusqlite::params![id, org],
-    )?;
-    Ok(())
-}
-
 impl Drop for ReservationGuard {
     fn drop(&mut self) {
         let Some(id) = self.id.take() else { return };
@@ -1341,11 +1361,10 @@ impl Drop for ReservationGuard {
         let org = self.org_id.clone();
         let work_started = self.work_started;
         let finish = move |tx: &mut ua_store::WriteTx<'_>| {
-            use ua_store::tool_calls::ToolCallsWrite;
             if work_started {
                 tx.mark_running_tool_call_internal(&org, id)?;
             } else {
-                delete_reservation(tx, &org, id)?;
+                tx.delete_running_tool_call(&org, id)?;
             }
             Ok(())
         };
@@ -1369,13 +1388,17 @@ async fn release_reservation(reservation: &mut ReservationGuard) {
         .hub
         .db()
         .write_async(move |tx| {
-            delete_reservation(tx, &org, id)?;
+            tx.delete_running_tool_call(&org, id)?;
             Ok(())
         })
         .await;
-    reservation.disarm();
-    if let Err(e) = res {
-        tracing::warn!(error = %e, "could not release a tool_calls reservation");
+    match res {
+        Ok(()) => {
+            reservation.disarm();
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "could not release a tool_calls reservation");
+        }
     }
 }
 
@@ -1501,6 +1524,238 @@ mod tests {
             .read(|c| Ok(c.query_row("SELECT outcome FROM tool_calls WHERE id = ?1", [id], |r| r.get(0))?))
             .unwrap();
         assert_eq!(outcome, "internal");
+    }
+
+    #[tokio::test]
+    async fn handler_panic_inside_tokio_marks_reserved_row_internal() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        std::fs::write(&policy_path, "version: 1\nrules: []\n").unwrap();
+        let mut cfg = ua_core::Config::for_home(dir.path());
+        cfg.policy_file = Some(policy_path);
+        let hub = crate::Hub::in_memory(cfg).unwrap();
+        let mut reg = crate::Registry::default();
+        reg.add(crate::tool(
+            "panicking_tool",
+            "panics inside handler",
+            |_ctx, _: serde_json::Value| async move {
+                panic!("simulated handler panic");
+            },
+        ));
+        let caller = ua_core::Caller {
+            enforce_profile: false,
+            ..ua_core::Caller::local("builder-1", ua_core::identity::Transport::Http)
+        };
+
+        let err = reg.call(&hub, &caller, "panicking_tool", json!({})).await.unwrap_err();
+        assert_eq!(err.code(), "internal", "panicking handler should return internal error: {err:?}");
+
+        let outcome = || -> String {
+            hub.db()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT outcome FROM tool_calls WHERE tool = 'panicking_tool' ORDER BY id DESC LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while outcome() == "running" && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(outcome(), "internal", "Drop must transition panicked work row from running to internal");
+    }
+
+    #[tokio::test]
+    async fn record_call_update_error_keeps_guard_armed_so_drop_marks_internal() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        std::fs::write(&policy_path, "version: 1\nrules: []\n").unwrap();
+        let mut cfg = ua_core::Config::for_home(dir.path());
+        cfg.policy_file = Some(policy_path);
+        let hub = crate::Hub::in_memory(cfg).unwrap();
+        // Force `record_call`'s `'ok'` UPDATE to fail while allowing `Drop`'s
+        // `'internal'` transition to succeed.
+        hub.db()
+            .write(|tx| {
+                tx.execute_batch(
+                    "CREATE TRIGGER fail_ok_outcome_update BEFORE UPDATE OF outcome ON tool_calls \
+                     WHEN NEW.outcome = 'ok' \
+                     BEGIN SELECT RAISE(ABORT, 'simulated record_call update failure'); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut reg = crate::Registry::default();
+        reg.add(crate::tool("ok_tool", "returns ok", |_ctx, _: serde_json::Value| async move {
+            Ok(json!({ "ok": true }))
+        }));
+        let caller = ua_core::Caller {
+            enforce_profile: false,
+            ..ua_core::Caller::local("builder-1", ua_core::identity::Transport::Http)
+        };
+
+        let out = reg.call(&hub, &caller, "ok_tool", json!({})).await.unwrap();
+        assert_eq!(out["ok"], true);
+
+        let outcome = || -> String {
+            hub.db()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT outcome FROM tool_calls WHERE tool = 'ok_tool' ORDER BY id DESC LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while outcome() == "running" && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            outcome(),
+            "internal",
+            "failed record_call UPDATE must leave ReservationGuard armed so Drop marks it internal"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_admit_while_reserving_write_is_in_flight_does_not_leak_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        std::fs::write(
+            &policy_path,
+            "rules:\n  - name: one_slot\n    type: rate_limit\n    tool: cancel_admit_tool\n    max_calls: 1\n    window_seconds: 60\n",
+        )
+        .unwrap();
+        let mut cfg = ua_core::Config::for_home(dir.path());
+        cfg.policy_file = Some(policy_path);
+        // Use a file-backed store so `require_caller_org` runs on a reader
+        // connection and `admit` reaches the reserving write mutex before we abort it.
+        let hub = crate::Hub::open(cfg).unwrap();
+        hub.db()
+            .write(|tx| {
+                tx.execute_batch(
+                    "CREATE TABLE test_admit_inserts (n INTEGER NOT NULL); \
+                     CREATE TRIGGER count_cancel_admit_inserts AFTER INSERT ON tool_calls \
+                     WHEN NEW.tool = 'cancel_admit_tool' \
+                     BEGIN INSERT INTO test_admit_inserts (n) VALUES (1); END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut reg = crate::Registry::default();
+        reg.add(crate::tool("cancel_admit_tool", "test tool", |_ctx, _: serde_json::Value| async move {
+            Ok(json!({ "ok": true }))
+        }));
+        let caller = ua_core::Caller {
+            enforce_profile: false,
+            ..ua_core::Caller::local("builder-1", ua_core::identity::Transport::Http)
+        };
+
+        // Hold the writer lock on a background thread so `admit`'s reserving
+        // `spawn_blocking` write is definitely in flight when we cancel `admit`.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let hub_blocker = hub.clone();
+        let blocker = std::thread::spawn(move || {
+            hub_blocker
+                .db()
+                .write(|_tx| {
+                    locked_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+                .unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        let admit_task = {
+            let reg = reg.clone();
+            let hub = hub.clone();
+            let caller = caller.clone();
+            tokio::spawn(async move { reg.admit(&hub, &caller, "cancel_admit_tool", json!({}), true).await })
+        };
+        // Give `admit_task` time to finish its reader checks and block on the
+        // writer mutex inside `spawn_blocking`, then cancel it while in flight.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        admit_task.abort();
+        let _ = admit_task.await;
+
+        // Release the writer lock so the in-flight reserving write commits onto
+        // the now-detached blocking task; its `ReservationGuard` must drop and
+        // clean up the `'running'` row.
+        release_tx.send(()).unwrap();
+        blocker.join().unwrap();
+
+        let count_inserts = || -> i64 {
+            hub.db()
+                .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM test_admit_inserts", [], |r| r.get(0))?))
+                .unwrap()
+        };
+        let count_running = || -> i64 {
+            hub.db()
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT COUNT(*) FROM tool_calls WHERE tool = 'cancel_admit_tool' AND outcome = 'running'",
+                        [],
+                        |r| r.get(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (count_inserts() == 0 || count_running() > 0) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(count_inserts(), 1, "reserving write must have committed after admit was aborted");
+        assert_eq!(count_running(), 0, "cancelled in-flight admit must not leak a running row");
+
+        // The single rate-limit slot is free again.
+        let out = reg.call(&hub, &caller, "cancel_admit_tool", json!({})).await.unwrap();
+        assert_eq!(out["ok"], true);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn spawned_policy_work_task_inherits_current_tracing_span() {
+        use std::sync::Mutex;
+        use tracing::Instrument;
+
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        std::fs::write(&policy_path, "version: 1\nrules: []\n").unwrap();
+        let mut cfg = ua_core::Config::for_home(dir.path());
+        cfg.policy_file = Some(policy_path);
+        let hub = crate::Hub::in_memory(cfg).unwrap();
+        let seen = std::sync::Arc::new(Mutex::new(None::<tracing::span::Id>));
+        let seen_in_handler = seen.clone();
+        let mut reg = crate::Registry::default();
+        reg.add(crate::tool("span_tool", "records current span id", move |_ctx, _: serde_json::Value| {
+            let seen_in_handler = seen_in_handler.clone();
+            async move {
+                *seen_in_handler.lock().unwrap() = tracing::Span::current().id();
+                Ok(json!({ "ok": true }))
+            }
+        }));
+        let caller = ua_core::Caller {
+            enforce_profile: false,
+            ..ua_core::Caller::local("builder-1", ua_core::identity::Transport::Http)
+        };
+
+        let _sub = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let outer = tracing::info_span!("policy_work_span");
+        let expected_id = outer.id().expect("registry assigns span id");
+
+        let out = reg.call(&hub, &caller, "span_tool", json!({})).instrument(outer).await.unwrap();
+        assert_eq!(out["ok"], true);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(expected_id),
+            "spawned policy work task must inherit the caller's current tracing span"
+        );
     }
 }
 
