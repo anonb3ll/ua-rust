@@ -86,8 +86,9 @@ enum Cmd {
     },
     /// Revoke a person's Control Center sign-ins on the hub host: every live
     /// session in every organization, unused login links and pending passkey
-    /// ceremonies (and, with --passkeys, registered passkeys), by user id.
-    /// Hub authority is `human_identities`; see docs/operations.md.
+    /// ceremonies (with --passkeys, registered passkeys; with --oauth-grants,
+    /// live OAuth grants the person approved), by user id. Hub authority is
+    /// `human_identities`; see docs/operations.md.
     LoginRevoke {
         /// A user id, or the person's name in the default organization.
         who: String,
@@ -95,6 +96,10 @@ enum Cmd {
         /// sign in again until a hub owner's `ua login-link`.
         #[arg(long)]
         passkeys: bool,
+        /// Also revoke every live OAuth grant the person approved (its tokens
+        /// and authorization codes).
+        #[arg(long)]
+        oauth_grants: bool,
     },
     /// Print the effective configuration (secrets redacted).
     Config,
@@ -799,13 +804,25 @@ async fn run_cmd(
                             );
                             println!("{url}");
                         }
-                        Cmd::LoginRevoke { who, passkeys } => {
-                            let (user_id, r) = ua_server::login::revoke_person(&hub, &who, passkeys, "cli")?;
+                        Cmd::LoginRevoke { who, passkeys, oauth_grants } => {
+                            let (user_id, r) =
+                                ua_server::login::revoke_person(&hub, &who, passkeys, oauth_grants, "cli")?;
                             println!(
                                 "revoked for user {user_id}: {} session(s), {} login link(s), {} passkey \
-                                 ceremony(ies), {} passkey(s)",
-                                r.sessions, r.login_links, r.ceremonies, r.passkeys
+                                 ceremony(ies), {} passkey(s), {} OAuth grant(s) ({} token(s))",
+                                r.sessions,
+                                r.login_links,
+                                r.ceremonies,
+                                r.passkeys,
+                                r.oauth_grants,
+                                r.oauth_tokens
                             );
+                            if !r.ambiguous_oauth_grants.is_empty() {
+                                println!(
+                                    "ambiguous historical OAuth grant(s) left live for manual review: {}",
+                                    r.ambiguous_oauth_grants.join(", ")
+                                );
+                            }
                         }
                         Cmd::Init(_)
                         | Cmd::Doctor(_)

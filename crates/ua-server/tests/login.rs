@@ -873,8 +873,8 @@ async fn revoking_a_persons_credentials_ends_every_session_by_user_id() {
         ),
     );
 
-    assert!(ua_server::login::revoke_person(&hub.state.hub, "nobody-here", false, "test").is_err());
-    let (user, r) = ua_server::login::revoke_person(&hub.state.hub, "operator", true, "test").unwrap();
+    assert!(ua_server::login::revoke_person(&hub.state.hub, "nobody-here", false, false, "test").is_err());
+    let (user, r) = ua_server::login::revoke_person(&hub.state.hub, "operator", true, false, "test").unwrap();
     assert_eq!(user, id);
     assert_eq!((r.sessions, r.login_links, r.passkeys), (2, 1, 1), "{r:?}");
     for cookie in [&first, &in_b] {
@@ -892,7 +892,7 @@ async fn revoking_a_persons_credentials_ends_every_session_by_user_id() {
         one(&hub, "SELECT payload FROM event_log WHERE channel = 'agent.ui.credentials_revoked'");
     assert!(event.contains(&id), "{event}");
     // By id works the same, and a second run finds nothing left.
-    let (_, again) = ua_server::login::revoke_person(&hub.state.hub, &id, true, "test").unwrap();
+    let (_, again) = ua_server::login::revoke_person(&hub.state.hub, &id, true, false, "test").unwrap();
     assert_eq!(again, Default::default());
 
     // Recovery: the hub owner gets a new login link and signs in again.
@@ -921,7 +921,7 @@ async fn validated(hub: &TestHub, cookie: &str) -> UiSession {
 
 /// `ua login-revoke operator [--passkeys]`, committed between the steps.
 fn revoke(hub: &TestHub, passkeys: bool) {
-    ua_server::login::revoke_person(&hub.state.hub, "operator", passkeys, "test").unwrap();
+    ua_server::login::revoke_person(&hub.state.hub, "operator", passkeys, false, "test").unwrap();
 }
 
 fn live_sessions(hub: &TestHub, user: &str) -> i64 {
@@ -1140,4 +1140,480 @@ async fn an_oauth_consent_validated_before_a_revocation_is_refused_at_commit() {
     assert_eq!(r, Fenced::Issued(()));
     assert_eq!((count(&hub, "oauth_grants"), count(&hub, "oauth_codes")), (1, 1));
     assert_eq!(one::<String>(&hub, "SELECT approved_by FROM oauth_grants"), "operator");
+}
+
+/// Regression for #2909 (part 1): `ua login-revoke --oauth-grants` revokes
+/// every live OAuth grant the person approved (its tokens and authorization
+/// codes, via `revoke_family` in the same transaction), including grants
+/// approved before a membership rename, while leaving other approvers' grants
+/// untouched and leaving all grants live when `--oauth-grants` is false.
+#[tokio::test]
+async fn login_revoke_oauth_grants_ends_only_the_persons_grants_including_before_rename() {
+    let mut cfg = config();
+    cfg.human_identities = vec!["operator".into(), "other-owner".into()];
+    let hub = TestHub::new(cfg);
+    ua_tools::people::bootstrap(&hub.state.hub).unwrap();
+    let op_id = operator_id(&hub);
+
+    let seed_grant = |family: &str, approved_by: &str, created_at: &str| {
+        exec(
+            &hub,
+            &format!(
+                "INSERT INTO oauth_grants (org_id, family_id, client_id, client_name, subject, approved_by, \
+                 grant_type, scope, resource, created_at) VALUES ('default', '{family}', 'c1', 'Client', \
+                 'remote-agent', '{approved_by}', 'authorization_code', 'mcp', 'https://hub.example.com/mcp', \
+                 '{created_at}');
+                 INSERT INTO oauth_tokens (token_hash, kind, family_id, client_id, subject, scope, resource, \
+                 status, issued_at, expires_at) VALUES ('{family}-acc', 'access', '{family}', 'c1', \
+                 'remote-agent', 'mcp', 'https://hub.example.com/mcp', 'active', '{created_at}', \
+                 '2999-01-01T00:00:00+00:00');
+                 INSERT INTO oauth_tokens (token_hash, kind, family_id, client_id, subject, scope, resource, \
+                 status, issued_at, expires_at) VALUES ('{family}-ref', 'refresh', '{family}', 'c1', \
+                 'remote-agent', 'mcp', 'https://hub.example.com/mcp', 'active', '{created_at}', \
+                 '2999-01-01T00:00:00+00:00');
+                 INSERT INTO oauth_codes (code_hash, family_id, client_id, redirect_uri, code_challenge, \
+                 scope, resource, subject, created_at, expires_at) VALUES ('{family}-code', '{family}', \
+                 'c1', 'http://127.0.0.1/cb', 'ch', 'mcp', 'https://hub.example.com/mcp', 'remote-agent', \
+                 '{created_at}', '2999-01-01T00:00:00+00:00');"
+            ),
+        );
+    };
+
+    let now = ua_core::time::now();
+    // Grant approved by `operator` before rename, plus one by `other-owner`.
+    seed_grant("fam-op-before", "operator", &now);
+    seed_grant("fam-other", "other-owner", &now);
+
+    // Rename `operator`'s membership and record a second grant under the new name.
+    exec(
+        &hub,
+        &format!(
+            "UPDATE org_memberships SET name = 'operator-renamed' WHERE org_id = 'default' AND user_id = '{op_id}'"
+        ),
+    );
+    let after = "2099-01-01T00:00:00+00:00";
+    seed_grant("fam-op-after", "operator-renamed", after);
+
+    // Without `--oauth-grants`, all three grants stay live.
+    let (_, without) = ua_server::login::revoke_person(&hub.state.hub, &op_id, false, false, "test").unwrap();
+    assert_eq!((without.oauth_grants, without.oauth_tokens), (0, 0), "{without:?}");
+    assert_eq!(one::<i64>(&hub, "SELECT COUNT(*) FROM oauth_grants WHERE revoked_at IS NULL"), 3);
+
+    // With `--oauth-grants`, both of `operator`'s grants (before and after rename)
+    // are revoked along with their tokens and codes; `other-owner`'s stays live.
+    let (uid, with) = ua_server::login::revoke_person(&hub.state.hub, &op_id, false, true, "test").unwrap();
+    assert_eq!(uid, op_id);
+    assert_eq!((with.oauth_grants, with.oauth_tokens), (2, 4), "{with:?}");
+    assert_eq!(
+        one::<i64>(&hub, "SELECT COUNT(*) FROM oauth_grants WHERE revoked_at IS NULL"),
+        1,
+        "only other-owner's grant remains live"
+    );
+    assert_eq!(
+        one::<String>(&hub, "SELECT family_id FROM oauth_grants WHERE revoked_at IS NULL"),
+        "fam-other"
+    );
+    assert_eq!(
+        one::<i64>(&hub, "SELECT COUNT(*) FROM oauth_grants WHERE revoked_reason = 'login_revoke'"),
+        2
+    );
+    assert_eq!(
+        one::<i64>(
+            &hub,
+            "SELECT COUNT(*) FROM oauth_tokens WHERE family_id = 'fam-other' AND status = 'active'"
+        ),
+        2
+    );
+    assert_eq!(
+        one::<i64>(
+            &hub,
+            "SELECT COUNT(*) FROM oauth_tokens WHERE family_id != 'fam-other' AND status = 'revoked'"
+        ),
+        4
+    );
+    assert_eq!(
+        one::<String>(&hub, "SELECT family_id FROM oauth_codes"),
+        "fam-other",
+        "codes for revoked grants are dropped"
+    );
+    let event: String = one(
+        &hub,
+        "SELECT payload FROM event_log WHERE channel = 'agent.ui.credentials_revoked' ORDER BY seq DESC LIMIT 1",
+    );
+    let ev_json: serde_json::Value = serde_json::from_str(&event).unwrap();
+    assert_eq!(ev_json["oauth_grants"], 2, "{ev_json}");
+    assert_eq!(ev_json["oauth_tokens"], 4, "{ev_json}");
+
+    // Second run finds nothing left.
+    let (_, again) = ua_server::login::revoke_person(&hub.state.hub, &op_id, false, true, "test").unwrap();
+    assert_eq!((again.oauth_grants, again.oauth_tokens), (0, 0), "{again:?}");
+}
+
+/// Regression for #2909 (part 2): a cookie-authenticated `agent_token_issue`
+/// or `agent_token_rotate` whose session was validated before `ua login-revoke`
+/// committed is refused inside its committing write transaction, leaving zero
+/// new tokens or events behind.
+#[tokio::test]
+async fn cookie_agent_token_issue_and_rotate_validated_before_a_revocation_are_refused_at_commit() {
+    let hub = TestHub::new(config());
+    let tok_a = "cookie-fenced-token-aaaaaaaaaaaaaaaaaaaa";
+    let tok_b = "cookie-fenced-token-bbbbbbbbbbbbbbbbbbbb";
+    let tok_c = "cookie-fenced-token-cccccccccccccccccccc";
+
+    let fence_of = |s: &UiSession| s.fence();
+    let caller_of = |s: &UiSession| {
+        let id = ua_server::auth::AuthIdentity {
+            label: s.label.clone(),
+            kind: ua_core::ActorKind::Human,
+            verified: true,
+            grant: None,
+            org_id: s.org_id.clone(),
+            principal: Some((ua_core::PrincipalKind::User, s.user_id.clone())),
+        };
+        ua_server::auth::caller_for(&hub.state, &id, None, ua_core::identity::Transport::Http)
+    };
+
+    // 1. Issue race: validate cookie session, commit login-revoke, then attempt issue.
+    let cookie = hub.sign_in("operator").await;
+    let sess = validated(&hub, &cookie).await;
+    revoke(&hub, false);
+    let err = ua_tools::people::scope_ui_session(
+        Some(fence_of(&sess)),
+        hub.state.registry.call(
+            &hub.state.hub,
+            &caller_of(&sess),
+            "agent_token_issue",
+            serde_json::json!({ "agent_label": "builder-1", "value": tok_a }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), "unauthenticated", "revoked session must fail closed at commit: {err:?}");
+    assert_eq!(count(&hub, "agent_tokens"), 0, "no token may be minted after revocation");
+    assert_eq!(one::<i64>(&hub, "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.token.issued'"), 0);
+
+    // 2. Converse: live session succeeds.
+    let cookie = hub.sign_in("operator").await;
+    let sess = validated(&hub, &cookie).await;
+    let issued = ua_tools::people::scope_ui_session(
+        Some(fence_of(&sess)),
+        hub.state.registry.call(
+            &hub.state.hub,
+            &caller_of(&sess),
+            "agent_token_issue",
+            serde_json::json!({ "agent_label": "builder-1", "value": tok_a }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(issued["ok"], true, "{issued}");
+    assert_eq!(count(&hub, "agent_tokens"), 1);
+
+    // 3. Rotate race: revoke between validate and rotate -> refused, old token stays active.
+    revoke(&hub, false);
+    let err = ua_tools::people::scope_ui_session(
+        Some(fence_of(&sess)),
+        hub.state.registry.call(
+            &hub.state.hub,
+            &caller_of(&sess),
+            "agent_token_rotate",
+            serde_json::json!({ "agent_label": "builder-1", "new_value": tok_b }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), "unauthenticated", "revoked session must fail closed on rotate: {err:?}");
+    assert_eq!(count(&hub, "agent_tokens"), 1, "no replacement token may be written");
+    assert_eq!(
+        one::<String>(&hub, "SELECT status FROM agent_tokens WHERE agent_label = 'builder-1'"),
+        "active",
+        "existing token must not be marked rotated"
+    );
+    assert_eq!(one::<i64>(&hub, "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.token.rotated'"), 0);
+
+    // 4. End-to-end HTTP cookie + CSRF call through auth middleware succeeds while live.
+    let cookie = hub.sign_in("operator").await;
+    let csrf = hub.csrf(&cookie).await;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/tools/agent_token_rotate")
+        .header(header::HOST, "127.0.0.1:8765")
+        .header(header::COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({ "agent_label": "builder-1", "new_value": tok_c }).to_string(),
+        ))
+        .unwrap();
+    let resp = hub.send(req).await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    assert_eq!(count(&hub, "agent_tokens"), 2);
+}
+
+/// Regression for #2909 (CTO c521, part 2): `record_consent` binds new OAuth
+/// grants to the immutable `approved_by_user_id`, surviving renames and
+/// same-second display-name hand-offs, while legacy (`approved_by_user_id IS
+/// NULL`) grants at a hand-off second or before bootstrap are reported in
+/// `ambiguous_oauth_grants` and left live so another person's grant is never
+/// revoked.
+#[tokio::test]
+async fn oauth_grant_revocation_uses_immutable_approver_id_and_reports_ambiguous_legacy_grants() {
+    let mut cfg = config();
+    cfg.human_identities = vec!["operator".into(), "second-owner".into()];
+    let hub = TestHub::new(cfg);
+    ua_tools::people::bootstrap(&hub.state.hub).unwrap();
+    let op_id = operator_id(&hub);
+    let second_id: String =
+        one(&hub, "SELECT user_id FROM org_memberships WHERE org_id = 'default' AND name = 'second-owner'");
+
+    // 1. Real consent writes immutable `approved_by_user_id` = op_id.
+    let cookie = hub.sign_in("operator").await;
+    let sess = validated(&hub, &cookie).await;
+    let consent = ua_server::oauth::Consent {
+        family_id: "fam-stamped-op",
+        code_hash: "code-stamped-op",
+        client_id: "client-stamped",
+        client_name: "Stamped client",
+        redirect_uri: "http://127.0.0.1/cb",
+        code_challenge: "challenge",
+        scope: "mcp",
+        resource: "https://hub.example.com/mcp",
+        identity: "remote-agent",
+    };
+    let res = hub
+        .state
+        .hub
+        .db()
+        .write(|tx| ua_server::oauth::record_consent(tx, hub.state.hub.cfg(), &sess, &consent))
+        .unwrap();
+    assert_eq!(res, Fenced::Issued(()));
+    assert_eq!(
+        one::<String>(
+            &hub,
+            "SELECT approved_by_user_id FROM oauth_grants WHERE family_id = 'fam-stamped-op'"
+        ),
+        op_id
+    );
+
+    // 2. Rename `operator` -> `operator-old`, then hand the name `operator` to
+    // `second-owner` in the SAME second (simulating a same-second hand-off).
+    // Align away from the end of a wall-clock second so both triggers deterministically
+    // stamp the exact same `YYYY-MM-DDTHH:MM:SS` second.
+    if std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_millis() > 700 {
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    }
+    exec(
+        &hub,
+        &format!(
+            "UPDATE org_memberships SET name = 'operator-old' WHERE org_id = 'default' AND user_id = '{op_id}';
+             UPDATE org_memberships SET name = 'operator' WHERE org_id = 'default' AND user_id = '{second_id}';"
+        ),
+    );
+    let handoff_sec: String = one(
+        &hub,
+        &format!(
+            "SELECT to_at FROM principal_names WHERE org_id = 'default' AND kind = 'user' \
+             AND id = '{op_id}' AND label = 'operator'"
+        ),
+    );
+    // Pin the second holder's `from_at` to the exact hand-off second if the test
+    // straddled a second tick, and ensure the initial `from_at` is strictly earlier.
+    let t_before_boot = "2020-01-01T00:00:00+00:00";
+    let t_after_handoff = "2099-01-01T00:00:00+00:00";
+    let t_op_from: String = one(
+        &hub,
+        &format!(
+            "SELECT from_at FROM principal_names WHERE org_id = 'default' AND kind = 'user' \
+             AND id = '{op_id}' AND label = 'operator'"
+        ),
+    );
+    let t_second_from: String = one(
+        &hub,
+        &format!(
+            "SELECT from_at FROM principal_names WHERE org_id = 'default' AND kind = 'user' \
+             AND id = '{second_id}' AND label = 'operator'"
+        ),
+    );
+    assert_eq!(
+        &handoff_sec[..19],
+        &t_second_from[..19],
+        "handoff and reassignment should share a second (or test ran across a tick)"
+    );
+
+    let seed_legacy = |family: &str, approved_by: &str, grant_type: &str, created_at: &str| {
+        exec(
+            &hub,
+            &format!(
+                "INSERT INTO oauth_grants (org_id, family_id, client_id, client_name, subject, approved_by, \
+                 grant_type, scope, resource, created_at) VALUES ('default', '{family}', 'c1', 'Client', \
+                 'remote-agent', '{approved_by}', '{grant_type}', 'mcp', 'https://hub.example.com/mcp', \
+                 '{created_at}');
+                 INSERT INTO oauth_tokens (token_hash, kind, family_id, client_id, subject, scope, resource, \
+                 status, issued_at, expires_at) VALUES ('{family}-acc', 'access', '{family}', 'c1', \
+                 'remote-agent', 'mcp', 'https://hub.example.com/mcp', 'active', '{created_at}', \
+                 '2999-01-01T00:00:00+00:00');"
+            ),
+        );
+    };
+    // Legacy grant at the exact hand-off second (ambiguous between op_id and second_id).
+    seed_legacy("fam-boundary", "operator", "authorization_code", &handoff_sec);
+    // Legacy pre-bootstrap grant (no interval covers created_at -> ambiguous).
+    seed_legacy("fam-pre-boot", "operator", "authorization_code", t_before_boot);
+    // Legacy grant strictly after hand-off (unambiguously second_id's).
+    seed_legacy("fam-second-clear", "operator", "authorization_code", t_after_handoff);
+    // Non-human client_credentials grant (never touched or flagged ambiguous).
+    seed_legacy("fam-cc", "configuration", "client_credentials", &t_op_from);
+
+    // 3. Revoking `second-owner` must NOT touch `fam-stamped-op` (even though
+    // `second-owner` now holds the display name `operator` and the grant was
+    // created in the same second!), must revoke `fam-second-clear`, and must
+    // report `fam-boundary` and `fam-pre-boot` as ambiguous while leaving them live.
+    let (_, rev_second) =
+        ua_server::login::revoke_person(&hub.state.hub, &second_id, false, true, "test").unwrap();
+    assert_eq!(rev_second.oauth_grants, 1, "only fam-second-clear: {rev_second:?}");
+    assert_eq!(rev_second.oauth_tokens, 1, "{rev_second:?}");
+    assert_eq!(
+        rev_second.ambiguous_oauth_grants,
+        vec!["fam-pre-boot".to_string(), "fam-boundary".to_string()],
+        "ambiguous legacy grants reported explicitly without revoking"
+    );
+    for live_fam in ["fam-stamped-op", "fam-boundary", "fam-pre-boot", "fam-cc"] {
+        assert_eq!(
+            one::<i64>(
+                &hub,
+                &format!(
+                    "SELECT COUNT(*) FROM oauth_grants WHERE family_id = '{live_fam}' AND revoked_at IS NULL"
+                )
+            ),
+            1,
+            "{live_fam} must stay live when revoking second-owner"
+        );
+    }
+
+    // 4. Revoking the original approver (`op_id`) revokes `fam-stamped-op` by
+    // immutable `approved_by_user_id` and leaves both ambiguous legacy grants
+    // and the client_credentials grant live, reporting the ambiguous ones in
+    // both the return value and the ledger event.
+    let (_, rev_op) = ua_server::login::revoke_person(&hub.state.hub, &op_id, false, true, "test").unwrap();
+    assert_eq!(rev_op.oauth_grants, 1, "fam-stamped-op revoked by immutable user id: {rev_op:?}");
+    assert_eq!(rev_op.ambiguous_oauth_grants, vec!["fam-pre-boot".to_string(), "fam-boundary".to_string()]);
+    assert_eq!(
+        one::<i64>(
+            &hub,
+            "SELECT COUNT(*) FROM oauth_grants WHERE family_id = 'fam-stamped-op' AND revoked_at IS NOT NULL"
+        ),
+        1
+    );
+    for still_live in ["fam-boundary", "fam-pre-boot", "fam-cc"] {
+        assert_eq!(
+            one::<i64>(
+                &hub,
+                &format!(
+                    "SELECT COUNT(*) FROM oauth_grants WHERE family_id = '{still_live}' AND revoked_at IS NULL"
+                )
+            ),
+            1,
+            "{still_live} must remain live"
+        );
+    }
+    let event: String = one(
+        &hub,
+        "SELECT payload FROM event_log WHERE channel = 'agent.ui.credentials_revoked' ORDER BY seq DESC LIMIT 1",
+    );
+    let ev_json: serde_json::Value = serde_json::from_str(&event).unwrap();
+    assert_eq!(
+        ev_json["ambiguous_oauth_grants"],
+        serde_json::json!(["fam-pre-boot", "fam-boundary"]),
+        "{ev_json}"
+    );
+}
+
+/// Regression for #2909 + #251 (CTO c521, part 1): when a policy file is loaded,
+/// `Registry::call` spawns the handler into a dedicated work task so its
+/// rate-limit reservation survives caller cancellation. The `UI_SESSION` fence
+/// must propagate across that boundary, real cookie-authenticated HTTP calls
+/// must enforce it, and a `PrincipalKind::User` call missing its fence must
+/// fail closed with `unauthenticated`.
+#[tokio::test]
+async fn cookie_agent_token_fence_survives_policy_spawned_registry_call() {
+    let policy = std::env::temp_dir().join(format!("ua-login-fence-policy-{}.yaml", std::process::id()));
+    std::fs::write(&policy, "version: 1\nrules: []\n").unwrap();
+    let mut cfg = config();
+    cfg.policy_file = Some(policy.clone());
+    let hub = TestHub::new(cfg);
+
+    let tok_a = "cookie-policy-fenced-aaaaaaaaaaaaaaaaaaa";
+    let tok_b = "cookie-policy-fenced-bbbbbbbbbbbbbbbbbbb";
+    let tok_c = "cookie-policy-fenced-ccccccccccccccccccc";
+    let caller_of = |s: &UiSession| {
+        let id = ua_server::auth::AuthIdentity {
+            label: s.label.clone(),
+            kind: ua_core::ActorKind::Human,
+            verified: true,
+            grant: None,
+            org_id: s.org_id.clone(),
+            principal: Some((ua_core::PrincipalKind::User, s.user_id.clone())),
+        };
+        ua_server::auth::caller_for(&hub.state, &id, None, ua_core::identity::Transport::Http)
+    };
+
+    // 1. Real cookie-authenticated HTTP call with policy file active succeeds
+    // across `Registry::call`'s spawned policy-reserved worker.
+    let cookie = hub.sign_in("operator").await;
+    let csrf = hub.csrf(&cookie).await;
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/api/tools/agent_token_issue")
+        .header(header::HOST, "127.0.0.1:8765")
+        .header(header::COOKIE, &cookie)
+        .header("x-csrf-token", &csrf)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(axum::body::Body::from(
+            serde_json::json!({ "agent_label": "builder-1", "value": tok_a }).to_string(),
+        ))
+        .unwrap();
+    let resp = hub.send(req).await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    assert_eq!(count(&hub, "agent_tokens"), 1);
+
+    // 2. Validate cookie session, revoke via `login-revoke`, then invoke through
+    // `Registry::call` on the policy-reserved spawned worker -> fails closed.
+    let sess = validated(&hub, &cookie).await;
+    revoke(&hub, false);
+    let err = ua_tools::people::scope_ui_session(
+        Some(sess.fence()),
+        hub.state.registry.call(
+            &hub.state.hub,
+            &caller_of(&sess),
+            "agent_token_rotate",
+            serde_json::json!({ "agent_label": "builder-1", "new_value": tok_b }),
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), "unauthenticated", "policy-spawned task must preserve UI_SESSION fence: {err:?}");
+    assert_eq!(count(&hub, "agent_tokens"), 1, "revoked session must not write a rotated token");
+
+    // 3. Defense in depth: a `PrincipalKind::User` caller with NO `UI_SESSION`
+    // task-local fails closed instead of silently treating the call as non-cookie.
+    let live_cookie = hub.sign_in("operator").await;
+    let live_sess = validated(&hub, &live_cookie).await;
+    let missing_fence_err = hub
+        .state
+        .registry
+        .call(
+            &hub.state.hub,
+            &caller_of(&live_sess),
+            "agent_token_rotate",
+            serde_json::json!({ "agent_label": "builder-1", "new_value": tok_c }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        missing_fence_err.code(),
+        "unauthenticated",
+        "missing UI_SESSION fence on a cookie/user principal must fail closed: {missing_fence_err:?}"
+    );
+    assert_eq!(count(&hub, "agent_tokens"), 1, "missing fence must write zero tokens");
+    let _ = std::fs::remove_file(&policy);
 }

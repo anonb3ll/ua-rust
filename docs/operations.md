@@ -728,25 +728,33 @@ systemctl restart ua-hub.service        # or stop and start `ua serve`
 
 # 2. Credentials: end every session, unused login link and pending ceremony,
 #    by user id. --passkeys also deletes their passkeys, so they cannot sign
-#    in again (a new login link is for hub owners only).
-ua login-revoke <name> --passkeys       # or: ua login-revoke <user-id>
+#    in again (a new login link is for hub owners only). --oauth-grants also
+#    revokes every live OAuth grant they approved (its tokens and codes).
+ua login-revoke <name> --passkeys --oauth-grants   # or: ua login-revoke <user-id>
 ```
 
 `ua login-revoke` prints the user id and what it ended, and records one
 `agent.ui.credentials_revoked` ledger event naming the user id and the
 counts. It works while `ua serve` runs; each revoked session ends on its next
 request and never becomes valid again. Revocation is atomic with respect to
-in-flight sign-ins: a login link, passkey sign-in, organization switch,
-passkey registration or OAuth consent re-checks its link, ceremony, passkey
-or session in the transaction that writes the new credential, so one that
-was checked before the revocation and writes after it is refused. Other
-requests a session already authorized (for example an agent-token issue from
-the Control Center) are not re-checked and can still complete; when that
-matters, remove the person's hub authority and restart first, as above.
-`ua login-revoke` does not end credentials that outlive the session: OAuth
-grants the person approved stay live until their client revokes them
-(`/oauth/revoke`); there is no hub-side command to end one person's grants
-yet. Agent tokens they issued stay live until `ua token revoke <label>`. Without
+in-flight credential writes: a login link, passkey sign-in, organization
+switch, passkey registration, OAuth consent, or cookie-authenticated agent
+token issue/rotation (`agent_token_issue`, `agent_token_rotate`) re-checks its
+link, ceremony, passkey, or session inside the transaction that writes the new
+credential, so one that was checked before the revocation and writes after it
+is refused. Other non-credential tool calls a session already authorized can
+still complete; when that matters, remove the person's hub authority and
+restart first, as above. With `--oauth-grants`, `ua login-revoke` also revokes
+every live OAuth grant unambiguously attributed to the person (by immutable
+`approved_by_user_id` for grants created after `oauth.v3.grant_approver_user_id`,
+or by single-holder `principal_names` interval for legacy grants) using
+`revoke_family` in the same transaction; any legacy grant whose name-history
+attribution is ambiguous (for example at a same-second name hand-off or
+predating bootstrap) is left live and reported explicitly in CLI output and the
+`agent.ui.credentials_revoked` event for manual review so another person's
+grant is never revoked. Without `--oauth-grants`, approved OAuth
+grants stay live until revoked. Agent tokens already issued before revocation
+stay live until `ua token revoke <label>`. Without
 `--passkeys` a person who is no longer a hub owner can still sign in with a
 passkey, as a member. Keep the
 printed user id: it is how you restore the person later.

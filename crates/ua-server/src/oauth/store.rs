@@ -195,11 +195,13 @@ pub fn insert_grant(
     g: &GrantInfo<'_>,
     client_name: &str,
     approved_by: &str,
+    approved_by_user_id: Option<&str>,
     grant_type: &str,
 ) -> UaResult<()> {
     tx.execute(
-        "INSERT INTO oauth_grants (org_id, family_id, client_id, client_name, subject, approved_by, grant_type, \
-         scope, resource, created_at) VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO oauth_grants (org_id, family_id, client_id, client_name, subject, approved_by, \
+         approved_by_user_id, grant_type, scope, resource, created_at) \
+         VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?11, ?6, ?7, ?8, ?9)",
         params![
             g.family_id,
             g.client_id,
@@ -210,7 +212,8 @@ pub fn insert_grant(
             g.scope,
             g.resource,
             ua_core::time::now(),
-            ua_core::DEFAULT_ORG
+            ua_core::DEFAULT_ORG,
+            approved_by_user_id
         ],
     )?;
     Ok(())

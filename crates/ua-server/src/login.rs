@@ -108,6 +108,19 @@ pub struct UiSession {
     pub(crate) generation: i64,
 }
 
+impl UiSession {
+    /// The commit-time fence carried into credential-issuing tools for this
+    /// browser session.
+    pub fn fence(&self) -> ua_tools::people::UiSessionFence {
+        ua_tools::people::UiSessionFence {
+            id_hash: self.id_hash.clone(),
+            generation: self.generation,
+            user_id: self.user_id.clone(),
+            org_id: self.org_id.clone(),
+        }
+    }
+}
+
 /// The CSRF token of the request's browser session, if it has one. The UI
 /// calls this from a handler that received the request extensions.
 pub fn csrf_token(ext: &axum::http::Extensions) -> Option<&str> {
@@ -500,18 +513,20 @@ pub fn create_login_link(hub: &Hub, label: &str, created_by: &str) -> UaResult<S
 /// Revoke a person's Control Center credentials on the hub host (`ua
 /// login-revoke`), by user id: every live session in every organization
 /// (each ends on its next request and is never revived), every unused login
-/// link and every pending passkey ceremony, and with `passkeys` every
-/// registered passkey, so the person cannot sign in again until a hub
-/// owner's login link. `who` is a user id, or the name of a membership of
-/// the default organization (resolved to its user once). The membership
-/// itself and the hub-owner configuration are left alone: removing hub
-/// authority is a `human_identities` change (see `docs/operations.md`,
-/// *Revoking and recovering a person's access*). One ledger event names the
-/// user id and the counts.
+/// link and every pending passkey ceremony, with `passkeys` every registered
+/// passkey (so the person cannot sign in again until a hub owner's login
+/// link), and with `oauth_grants` every live OAuth grant the person approved
+/// (its tokens and authorization codes, via `revoke_family`). `who` is a user
+/// id, or the name of a membership of the default organization (resolved to
+/// its user once). The membership itself and the hub-owner configuration are
+/// left alone: removing hub authority is a `human_identities` change (see
+/// `docs/operations.md`, *Revoking and recovering a person's access*). One
+/// ledger event names the user id and the counts.
 pub fn revoke_person(
     hub: &Hub,
     who: &str,
     passkeys: bool,
+    oauth_grants: bool,
     by: &str,
 ) -> UaResult<(String, ua_store::people::RevokedCredentials)> {
     let who = who.trim();
@@ -528,7 +543,15 @@ pub fn revoke_person(
     let by = by.to_string();
     let uid = user_id.clone();
     let revoked = hub.db().write(move |tx| {
-        let r = ua_store::people::revoke_user_credentials(tx, &uid, passkeys)?;
+        let mut r = ua_store::people::revoke_user_credentials(tx, &uid, passkeys)?;
+        if oauth_grants {
+            let grants = ua_store::people::live_oauth_grant_families_approved_by(tx, &uid)?;
+            for family_id in &grants.revocable {
+                r.oauth_tokens += ua_tools::families::tokens::revoke_family(tx, family_id, "login_revoke")?;
+            }
+            r.oauth_grants = grants.revocable.len();
+            r.ambiguous_oauth_grants = grants.ambiguous;
+        }
         ledger::append(
             tx,
             EventInput::new(
@@ -540,6 +563,9 @@ pub fn revoke_person(
                     "login_links": r.login_links,
                     "ceremonies": r.ceremonies,
                     "passkeys": r.passkeys,
+                    "oauth_grants": r.oauth_grants,
+                    "oauth_tokens": r.oauth_tokens,
+                    "ambiguous_oauth_grants": r.ambiguous_oauth_grants,
                 }),
             )
             .by(by.clone()),

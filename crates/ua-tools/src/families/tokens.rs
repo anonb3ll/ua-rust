@@ -239,6 +239,38 @@ BEGIN SELECT RAISE(ABORT, 'a credential''s user_id cannot change'); END;
 ",
 };
 
+/// `oauth.v3.grant_approver_user_id` (hub #2909): records the immutable
+/// approving person (`users.id`) on `oauth_grants` beside the display-name
+/// `approved_by` column so `ua login-revoke --oauth-grants` revokes a person's
+/// grants unambiguously across renames and name reuse, even when a label
+/// changes hands within the same second.
+///
+/// Nullable for legacy rows created before this part and for non-human
+/// `client_credentials` grants (`approved_by = 'configuration'`). When set,
+/// the approver must hold a membership in the grant's organization and the id
+/// is immutable once written.
+///
+/// Needs `organization.v2.people` and `identity.v1.tools.credentials`
+/// (`oauth_grants.org_id`) first. Released once merged: never edit it.
+pub const OAUTH_GRANT_APPROVER_PART: SchemaPart = SchemaPart {
+    name: "oauth.v3.grant_approver_user_id",
+    sql: "
+ALTER TABLE oauth_grants ADD COLUMN approved_by_user_id TEXT REFERENCES users(id);
+CREATE INDEX idx_oauth_grants_approver_user ON oauth_grants (approved_by_user_id);
+CREATE TRIGGER oauth_grants_approved_by_user_id_member BEFORE INSERT ON oauth_grants
+WHEN NEW.approved_by_user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM org_memberships m
+    WHERE m.org_id = NEW.org_id AND m.user_id = NEW.approved_by_user_id)
+BEGIN SELECT RAISE(ABORT, 'oauth_grants.approved_by_user_id has no membership in the grant''s organization'); END;
+CREATE TRIGGER oauth_grants_approved_by_user_id_member_update BEFORE UPDATE OF approved_by_user_id, org_id ON oauth_grants
+WHEN NEW.approved_by_user_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM org_memberships m
+    WHERE m.org_id = NEW.org_id AND m.user_id = NEW.approved_by_user_id)
+BEGIN SELECT RAISE(ABORT, 'oauth_grants.approved_by_user_id has no membership in the grant''s organization'); END;
+CREATE TRIGGER oauth_grants_approved_by_user_id_immutable BEFORE UPDATE OF approved_by_user_id ON oauth_grants
+WHEN OLD.approved_by_user_id IS NOT NULL AND NEW.approved_by_user_id IS NOT OLD.approved_by_user_id
+BEGIN SELECT RAISE(ABORT, 'a grant''s approved_by_user_id cannot change'); END;
+",
+};
+
 /// SHA-256 hex digest: how every credential in this family is stored.
 pub fn digest(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
@@ -543,6 +575,28 @@ fn insert_token(
     Ok((tx.last_insert_rowid(), now))
 }
 
+/// Resolve the Control Center browser session fence for credential-issuing
+/// writes (`agent_token_issue`, `agent_token_rotate`). A verified user
+/// principal (`PrincipalKind::User`, set only by Control Center cookie
+/// sessions) must carry a matching `UiSessionFence`; if the task-local fence
+/// is missing or names a different user, fail closed with `Unauthenticated`
+/// rather than treating the call as non-cookie.
+fn cookie_session_fence(caller: &ua_core::Caller) -> UaResult<Option<crate::people::UiSessionFence>> {
+    match (crate::people::current_ui_session(), caller.principal()) {
+        (Some(fence), Some((ua_core::PrincipalKind::User, uid))) if uid != fence.user_id => {
+            Err(UaError::Unauthenticated("cookie session fence does not match caller principal".into()))
+        }
+        (Some(fence), _) => Ok(Some(fence)),
+        (None, Some((ua_core::PrincipalKind::User, _))) => {
+            Err(UaError::Unauthenticated("cookie session fence missing for user credential write".into()))
+        }
+        (None, _) if caller.principal_kind == Some(ua_core::PrincipalKind::User) => {
+            Err(UaError::Unauthenticated("cookie session fence missing for user credential write".into()))
+        }
+        (None, _) => Ok(None),
+    }
+}
+
 async fn issue(ctx: ToolCtx, a: IssueArgs) -> UaResult<Value> {
     require_human(&ctx, "agent_token_issue")?;
     let label = a.agent_label.trim().to_string();
@@ -556,9 +610,14 @@ async fn issue(ctx: ToolCtx, a: IssueArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
     let reserved = crate::families::agents::Reserved::of(ctx.hub.cfg());
     let human_label = is_human_label(ctx.hub.cfg(), &label);
+    let ui_fence = cookie_session_fence(&ctx.caller)?;
+    let hub = ctx.hub.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
+            if let Some(fence) = &ui_fence {
+                crate::people::require_live_hub_owner_session(tx, hub.cfg(), fence)?;
+            }
             let (id, issued_at) = insert_token(
                 tx,
                 &reserved,
@@ -604,9 +663,14 @@ async fn rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
     let reserved = crate::families::agents::Reserved::of(ctx.hub.cfg());
     let human_label = is_human_label(ctx.hub.cfg(), &label);
+    let ui_fence = cookie_session_fence(&ctx.caller)?;
+    let hub = ctx.hub.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
+            if let Some(fence) = &ui_fence {
+                crate::people::require_live_hub_owner_session(tx, hub.cfg(), fence)?;
+            }
             let previous: Option<i64> = tx
                 .query_row(
                     "SELECT id FROM agent_tokens WHERE org_id = ?2 AND agent_label = ?1 AND status = 'active' \

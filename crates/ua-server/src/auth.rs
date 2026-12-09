@@ -451,6 +451,7 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
     let path = req.uri().path().to_string();
     let public = is_public_path(&path);
     let cookie_scope = path_is(&path, "/ui") || path_is(&path, "/api");
+    let mut ui_fence: Option<ua_tools::people::UiSessionFence> = None;
     let identity = if let Some(tok) =
         bearer(req.headers()).filter(|t| !public && credentials::is_session_token(t))
     {
@@ -488,6 +489,7 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
             return unauthorized(&state, Some("invalid_token"), "session refused");
         }
         let id = session_identity(&session);
+        ui_fence = Some(session.fence());
         req.extensions_mut().insert(session);
         id
     } else if state.hub.cfg().enforce_auth && !public {
@@ -506,7 +508,7 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
         anonymous()
     };
     req.extensions_mut().insert(identity);
-    next.run(req).await
+    ua_tools::people::scope_ui_session(ui_fence, next.run(req)).await
 }
 
 /// The identity a Control Center session acts as: the person (`('user',
