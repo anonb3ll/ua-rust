@@ -191,7 +191,7 @@ type one) is listed apart, under `unaudited`.
 
 The rules:
 
-1. A task untouched for `stale_days` (default 30) may be parked, with a
+1. A task untouched for `stale_days` (1–36500, default 30) may be parked, with a
    stated reason. Parked is not closed: the task keeps its status.
 2. Parking a task folds its open descendants into it, so no open child sits
    under a parked root.
@@ -303,5 +303,5 @@ verification ever fails, the imported rows remain in place without rollback.
   rather than a bare list, and counts only ledger-recorded handoffs.
 - Delegation stats replace the Python ledger's review-outcome parsing and
   monthly vault page with state counts and latencies.
-- The stale threshold is the `stale_days` argument (default 30); there is no
+- The stale threshold is the `stale_days` argument (1–36500, default 30); there is no
   environment override.

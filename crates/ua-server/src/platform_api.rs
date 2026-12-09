@@ -180,9 +180,10 @@ async fn run_detail(
     };
     let caller = caller(&state, &id, &headers);
     let args = json!({ "run_id": run_id, "kinds": kinds });
-    match state.registry.call(&state.hub, &caller, "run_get", args).await {
+    match state.registry.call(&state.hub, &caller, "run_get", args.clone()).await {
         Ok(v) => Json(v).into_response(),
         Err(UaError::NotFound(_)) => err(StatusCode::NOT_FOUND, "unknown run"),
+        Err(UaError::ApprovalRequired { approval_id, tool }) => pending(approval_id, &tool, args),
         Err(e) => tool_err(&e),
     }
 }

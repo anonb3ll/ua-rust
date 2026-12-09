@@ -141,9 +141,11 @@ export const QueueHealth = z
 
 export type QueueHealth = z.infer<typeof QueueHealth>;
 
+const MAX_STALE_DAYS = 36_500;
+
 const QueueHealthQuery = z
   .object({
-    stale_days: z.number().int().positive().optional(),
+    stale_days: z.number().int().positive().max(MAX_STALE_DAYS).optional(),
   })
   .strict();
 
@@ -437,7 +439,14 @@ export class ControlCenterClient {
 
   /** Resolve an approval. The hub requires a verified human identity. */
   async resolveApproval(body: ApprovalResolveRequest): Promise<z.infer<typeof ApprovalResolveResult>> {
-    return this.postJson("/api/action/approval", ApprovalResolveRequestSchema, body, ApprovalResolveResult, "approval resolution");
+    return this.postJson(
+      "/api/action/approval",
+      ApprovalResolveRequestSchema,
+      body,
+      ApprovalResolveResult,
+      "approval resolution",
+      { throwOn202: true },
+    );
   }
 
   /** Append evidence through the canonical, identity-attributed evidence writer. */
@@ -560,6 +569,7 @@ export class ControlCenterClient {
       { action: "cancel", item_id: itemId },
       NodeSessionCancelOutcome,
       "node session cancel",
+      { throwOn202: true },
     );
   }
 
@@ -643,18 +653,7 @@ export class ControlCenterClient {
         throw new HubTransportError("control center returned invalid JSON", { cause });
       }
       if (response.status === 202) {
-        const pending = PendingApprovalEnvelope.safeParse(payload);
-        if (pending.success) {
-          throw new HubApprovalRequiredError(
-            pending.data.approval_id,
-            pending.data.tool,
-            pending.data.payload,
-          );
-        }
-        throw new HubValidationError(
-          `control center returned HTTP 202 with invalid pending approval for ${label}`,
-          { cause: pending.error },
-        );
+        throw this.pendingApprovalError(payload, label);
       }
       const parsed = schema.safeParse(payload);
       if (!parsed.success) throw new HubValidationError(`control center returned invalid ${label}`, { cause: parsed.error });
@@ -664,12 +663,28 @@ export class ControlCenterClient {
     }
   }
 
+  private pendingApprovalError(payload: unknown, label: string): Error {
+    const pending = PendingApprovalEnvelope.safeParse(payload);
+    if (pending.success) {
+      return new HubApprovalRequiredError(
+        pending.data.approval_id,
+        pending.data.tool,
+        pending.data.payload,
+      );
+    }
+    return new HubValidationError(
+      `control center returned HTTP 202 with invalid pending approval for ${label}`,
+      { cause: pending.error },
+    );
+  }
+
   private async postJson<TRequest, TResponse>(
     path: string,
     requestSchema: z.ZodType<TRequest>,
     body: unknown,
     responseSchema: z.ZodType<TResponse>,
     label: string,
+    options: { throwOn202?: boolean } = {},
   ): Promise<TResponse> {
     const request = requestSchema.safeParse(body);
     if (!request.success) {
@@ -729,6 +744,9 @@ export class ControlCenterClient {
           );
         }
         throw new HubTransportError("control center returned invalid JSON", { cause });
+      }
+      if (options.throwOn202 && response.status === 202) {
+        throw this.pendingApprovalError(payload, label);
       }
       const parsed = responseSchema.safeParse(payload);
       if (!parsed.success) {

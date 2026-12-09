@@ -22,6 +22,7 @@ writes are not reimplemented here.
   an idempotency key is never retried blindly.
 - `HubAuthError` and `HubRpcError` are never retried.
 - A malformed typed response raises `HubValidationError`.
+- An approval-gated Control Center read (or write without a pending-approval return variant) that answers HTTP `202` raises `HubApprovalRequiredError` with `approvalId`, `tool`, and `payload`.
 - An `AbortSignal` sends `notifications/cancelled` once.
 
 ## Publication

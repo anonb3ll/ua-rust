@@ -177,8 +177,9 @@ through task stages ([parity.md](parity.md), [deliverables.md](deliverables.md))
 
 `GET /api/queue-health` runs `coordination_manage(action="queue_health")`
 through the governed registry, accepting an optional `?stale_days=<n>` query
-parameter (unknown, duplicate, non-integer, or out-of-range parameters fail
-closed with `400`). It returns the neutral queue-health counts (`as_of`,
+parameter (`1`–`36500`, default `30`; unknown, duplicate, non-integer, or
+out-of-range parameters fail closed with `400`). It returns the neutral
+queue-health counts (`as_of`,
 `stale_days`, `open`, `active`, `by_status`, `parked`, `parked_folded`,
 `stale`, `stale_actionable`, `milestones_review_ready_unjudged`, `milestones`,
 `ready_unowned`) scoped to the caller's organization, rather than the legacy

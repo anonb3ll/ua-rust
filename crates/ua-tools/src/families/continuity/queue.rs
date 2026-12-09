@@ -2,8 +2,8 @@
 //!
 //! The rules:
 //!
-//! 1. A task untouched for `stale_days` (default 30) may be PARKED, with a
-//!    stated reason. Parked, not closed: it keeps its status.
+//! 1. A task untouched for `stale_days` (1–36500, default 30) may be PARKED,
+//!    with a stated reason. Parked, not closed: it keeps its status.
 //! 2. When a task is parked, its open descendants FOLD into it: no open
 //!    child is left under a parked root.
 //! 3. Nothing closes on a date alone. `queue_sweep` only proposes.
@@ -81,14 +81,14 @@ const QUEUE_WRITER_PROFILES: [Profile; 3] = [Profile::Coordinator, Profile::Lead
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HealthArgs {
-    /// Days without a touch before a task counts as stale (default 30).
+    /// Days without a touch before a task counts as stale (1–36500, default 30).
     pub stale_days: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StaleArgs {
-    /// Days without a touch before a task counts as stale (default 30).
+    /// Days without a touch before a task counts as stale (1–36500, default 30).
     pub stale_days: Option<i64>,
     /// At most this many rows (1-1000, default 200).
     pub limit: Option<i64>,

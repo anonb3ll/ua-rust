@@ -45,6 +45,7 @@ use crate::AppState;
 use crate::api::status_for;
 use crate::auth::{AuthIdentity, caller_for, session_key};
 use crate::compat_api::object_body;
+use crate::compat_api::pending;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -298,13 +299,15 @@ async fn list(
     headers: HeaderMap,
 ) -> Response {
     let caller = caller_for(&state, &id, session_key(&headers), Transport::Http);
-    match state.registry.call(&state.hub, &caller, "node_list", json!({})).await {
+    let args = json!({});
+    match state.registry.call(&state.hub, &caller, "node_list", args.clone()).await {
         Ok(mut v) => {
             // Recent work the caller may see; the listing stands without it.
             let items = state.registry.call(&state.hub, &caller, "node_items", json!({ "limit": 25 })).await;
             v["recent_items"] = items.map(|i| i["items"].clone()).unwrap_or_else(|_| json!([]));
             Json(v).into_response()
         }
+        Err(UaError::ApprovalRequired { approval_id, tool }) => pending(approval_id, &tool, args),
         Err(e) => {
             let mut body = node_err_body(&e);
             body["nodes"] = json!([]);

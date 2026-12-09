@@ -1019,3 +1019,59 @@ async fn board_and_task_detail_pass_truthful_limit_to_threshold_policy_rules() {
     );
     let _ = std::fs::remove_file(&missing_path);
 }
+
+#[tokio::test]
+async fn approval_gated_control_center_routes_return_pending_envelope() {
+    let mut cfg = config();
+    cfg.approval_tools = vec![
+        "session_list".into(),
+        "node_list".into(),
+        "run_get".into(),
+        "coordination_manage:queue_health".into(),
+        "coordination_manage:node_item_cancel".into(),
+        "approval_resolve".into(),
+    ];
+    let hub = TestHub::new(cfg);
+
+    for (path, expected_tool) in [
+        ("/api/sessions?status=open", "session_list"),
+        ("/api/nodes", "node_list"),
+        ("/api/runs/run-1", "run_get"),
+        ("/api/queue-health?stale_days=7", "coordination_manage:queue_health"),
+    ] {
+        let (status, body) = read(&hub, path, BUILDER).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{path}: {body}");
+        assert!(body["approval_id"].as_i64().is_some_and(|id| id > 0), "{path}: {body}");
+        assert_eq!(body["code"], "approval_required", "{path}: {body}");
+        assert_eq!(body["status"], "pending", "{path}: {body}");
+        assert_eq!(body["tool"], expected_tool, "{path}: {body}");
+        assert!(body["payload"].is_object(), "{path}: {body}");
+    }
+
+    let (status, cancel_body) = post(
+        &hub,
+        "/api/action/node-session",
+        Some(BUILDER),
+        json!({ "action": "cancel", "item_id": "nd-abc12345" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{cancel_body}");
+    assert!(cancel_body["approval_id"].as_i64().is_some_and(|id| id > 0), "{cancel_body}");
+    assert_eq!(cancel_body["code"], "approval_required", "{cancel_body}");
+    assert_eq!(cancel_body["status"], "pending", "{cancel_body}");
+    assert_eq!(cancel_body["tool"], "coordination_manage:node_item_cancel", "{cancel_body}");
+
+    let (status, resolve_body) = post(
+        &hub,
+        "/api/action/approval",
+        Some(OPERATOR),
+        json!({ "id": 1, "decision": "approve", "reason": "check" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{resolve_body}");
+    assert!(resolve_body["approval_id"].as_i64().is_some_and(|id| id > 0), "{resolve_body}");
+    assert_eq!(resolve_body["code"], "approval_required", "{resolve_body}");
+    assert_eq!(resolve_body["status"], "pending", "{resolve_body}");
+    assert_eq!(resolve_body["tool"], "approval_resolve", "{resolve_body}");
+    assert!(resolve_body["payload"].is_object(), "{resolve_body}");
+}
