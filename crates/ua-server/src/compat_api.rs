@@ -473,12 +473,13 @@ async fn action_approval(
     };
     let caller = caller(&state, &id, &headers);
     let args = json!({ "id": approval_id, "decision": decision, "reason": reason });
-    match state.registry.call(&state.hub, &caller, "approval_resolve", args).await {
+    match state.registry.call(&state.hub, &caller, "approval_resolve", args.clone()).await {
         Ok(v) => {
             let mut out = v.get("approval").and_then(Value::as_object).cloned().unwrap_or_default();
             out.insert("ok".into(), json!(true));
             Json(Value::Object(out)).into_response()
         }
+        Err(UaError::ApprovalRequired { approval_id, tool }) => pending(approval_id, &tool, args),
         Err(e) => tool_err(&e),
     }
 }
@@ -583,6 +584,9 @@ async fn action_node_session(
             let args = json!({ "action": "node_item_cancel", "params": Value::Object(body) });
             match state.registry.call(&state.hub, &caller, "coordination_manage", args).await {
                 Ok(v) => Json(v).into_response(),
+                Err(UaError::ApprovalRequired { approval_id, tool }) => {
+                    node_session_pending(approval_id, &tool)
+                }
                 Err(e) => tool_err(&e),
             }
         }
@@ -982,9 +986,7 @@ async fn queue_health(
     let args = json!({ "action": "queue_health", "params": Value::Object(params) });
     match state.registry.call(&state.hub, &caller, "coordination_manage", args.clone()).await {
         Ok(v) => Json(v).into_response(),
-        Err(UaError::ApprovalRequired { approval_id, .. }) => {
-            pending(approval_id, "coordination_manage", args)
-        }
+        Err(UaError::ApprovalRequired { approval_id, tool }) => pending(approval_id, &tool, args),
         Err(e) => tool_err(&e),
     }
 }
@@ -1007,11 +1009,12 @@ async fn sessions(
     if let Some(s) = q.get("status").filter(|s| !s.is_empty()) {
         args["status"] = json!(s);
     }
-    match state.registry.call(&state.hub, &caller, "session_list", args).await {
+    match state.registry.call(&state.hub, &caller, "session_list", args.clone()).await {
         Ok(mut v) => {
             v["can_grant_wake"] = json!(false);
             Json(v).into_response()
         }
+        Err(UaError::ApprovalRequired { approval_id, tool }) => pending(approval_id, &tool, args),
         Err(e) => (status_for(&e), Json(json!({ "sessions": [], "error": e.to_string() }))).into_response(),
     }
 }

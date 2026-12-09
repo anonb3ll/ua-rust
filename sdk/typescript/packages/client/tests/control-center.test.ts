@@ -604,12 +604,16 @@ describe("ControlCenterClient", () => {
     await client.queueHealth();
     assert.equal(calls[1], "http://hub/api/queue-health");
 
+    await client.queueHealth({ stale_days: 36_500 });
+    assert.equal(calls[2], "http://hub/api/queue-health?stale_days=36500");
+
     await assert.rejects(() => client.queueHealth({ stale_days: 0 }), HubValidationError);
+    await assert.rejects(() => client.queueHealth({ stale_days: 36_501 }), HubValidationError);
     await assert.rejects(
       () => client.queueHealth({ extra: 1 } as never),
       HubValidationError,
     );
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 3);
 
     const badClient = new ControlCenterClient({
       baseUrl: "http://hub",
@@ -785,6 +789,7 @@ describe("ControlCenterClient", () => {
     for (const run of [
       () => gatedClient.queueHealth(),
       () => gatedClient.listRuns(),
+      () => gatedClient.getRun("run-1"),
       () => gatedClient.listNodes(),
       () => gatedClient.listSessions(),
     ]) {
@@ -853,6 +858,120 @@ describe("ControlCenterClient", () => {
         origClearTimeout(handle as ReturnType<typeof setTimeout>);
       }
     }
+  });
+
+  it("handles HTTP 202 pending approvals per POST route", async () => {
+    const gatedCancel = new ControlCenterClient({
+      baseUrl: "http://hub",
+      bearerToken: "tok",
+      fetch: async () =>
+        jsonResponse(202, {
+          approval_id: 55,
+          code: "approval_required",
+          status: "pending",
+          tool: "node_item_cancel",
+        }),
+    });
+    await assert.rejects(() => gatedCancel.cancelNodeSession("nd-abc12345"), (err: unknown) => {
+      assert.ok(err instanceof HubApprovalRequiredError);
+      assert.equal(err.status, 202);
+      assert.equal(err.approvalId, 55);
+      assert.equal(err.tool, "node_item_cancel");
+      assert.deepEqual(err.payload, {});
+      return true;
+    });
+
+    const gatedResolve = new ControlCenterClient({
+      baseUrl: "http://hub",
+      bearerToken: "tok",
+      fetch: async () =>
+        jsonResponse(202, {
+          approval_id: 56,
+          code: "approval_required",
+          status: "pending",
+          tool: "approval_resolve",
+          payload: { id: 7, decision: "approve" },
+        }),
+    });
+    await assert.rejects(() => gatedResolve.resolveApproval({ id: 7, decision: "approve" }), (err: unknown) => {
+      assert.ok(err instanceof HubApprovalRequiredError);
+      assert.equal(err.status, 202);
+      assert.equal(err.approvalId, 56);
+      assert.equal(err.tool, "approval_resolve");
+      assert.deepEqual(err.payload, { id: 7, decision: "approve" });
+      return true;
+    });
+
+    const malformedPost202 = new ControlCenterClient({
+      baseUrl: "http://hub",
+      bearerToken: "tok",
+      fetch: async () => jsonResponse(202, { status: "weird" }),
+    });
+    await assert.rejects(() => malformedPost202.cancelNodeSession("nd-abc12345"), HubValidationError);
+
+    // POST routes whose schemas already model a pending approval return it as
+    // a typed value on HTTP 202 (even when the hub includes `code`).
+    const writePending = new ControlCenterClient({
+      baseUrl: "http://hub",
+      bearerToken: "tok",
+      fetch: async (url) => {
+        if (url.endsWith("/api/tasks")) {
+          return jsonResponse(202, {
+            approval_id: 61,
+            code: "approval_required",
+            status: "pending",
+            tool: "task_add",
+            payload: { title: "gated" },
+          });
+        }
+        if (url.endsWith("/api/action/task")) {
+          return jsonResponse(202, {
+            approval_id: 62,
+            code: "approval_required",
+            status: "pending",
+            tool: "task_update",
+            payload: { id: 1, status: "doing" },
+          });
+        }
+        if (url.endsWith("/api/action/node-session")) {
+          return jsonResponse(202, {
+            approval_id: 63,
+            code: "approval_required",
+            status: "pending",
+            tool: "node_dispatch",
+          });
+        }
+        return jsonResponse(202, {
+          approval_id: 64,
+          status: "pending",
+          tool: "task_update",
+          payload: { id: 1 },
+        });
+      },
+    });
+    assert.deepEqual(await writePending.createTask({ title: "gated" }), {
+      approval_id: 61,
+      status: "pending",
+      tool: "task_add",
+      payload: { title: "gated" },
+    });
+    assert.deepEqual(await writePending.updateTask({ id: 1, status: "doing" }), {
+      approval_id: 62,
+      status: "pending",
+      tool: "task_update",
+      payload: { id: 1, status: "doing" },
+    });
+    const started = await writePending.startNodeSession({
+      node: "node-1",
+      prompt: "hi",
+      cwd: "/tmp/repo",
+      backend: "codex",
+    });
+    assert.equal(started.approval_id, 63);
+    assert.equal(started.status, "pending");
+    const requested = await writePending.requestApproval({ tool: "task_update", payload: { id: 1 } });
+    assert.equal(requested.approval_id, 64);
+    assert.equal(requested.status, "pending");
   });
 });
 
