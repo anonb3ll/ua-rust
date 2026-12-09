@@ -9,6 +9,7 @@ pub mod compat_api;
 pub mod events;
 pub mod github_api;
 pub mod guard;
+pub mod inbox_api;
 pub mod listen;
 pub mod login;
 #[cfg(feature = "mcp-server")]
@@ -92,6 +93,7 @@ pub fn router(state: AppState, ct: CancellationToken) -> Router {
         .merge(oauth::routes())
         .merge(login::routes())
         .merge(compat_api::routes())
+        .merge(inbox_api::routes())
         .merge(github_api::routes(state.hub.cfg()))
         .merge(node_api::routes())
         .merge(platform_api::routes())
