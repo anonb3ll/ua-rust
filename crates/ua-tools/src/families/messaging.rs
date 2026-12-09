@@ -1917,10 +1917,15 @@ tokio::task_local! {
     static CREW_DELIVERY: String;
 }
 
+/// Current `crew_intervene` delivery target on this task, if any.
+pub(crate) fn current_crew_delivery() -> Option<String> {
+    CREW_DELIVERY.try_with(Clone::clone).ok()
+}
+
 /// Run `f` (a registry `message_send` call) as a `crew_intervene` delivery
 /// to `session_id`: the sender may name that session's `crew:<session>`
 /// thread without already being a party to it.
-pub(super) async fn as_crew_delivery<F: std::future::Future>(session_id: String, f: F) -> F::Output {
+pub(crate) async fn as_crew_delivery<F: std::future::Future>(session_id: String, f: F) -> F::Output {
     CREW_DELIVERY.scope(session_id, f).await
 }
 

@@ -10,6 +10,7 @@
 //! registration order, and recorded by name, so independent modules can add
 //! tables without coordinating version numbers.
 
+pub mod agent_sessions;
 pub mod attribution;
 pub mod backup;
 pub mod db;
@@ -28,6 +29,7 @@ pub mod principals;
 pub mod schema;
 pub mod session_credentials;
 pub mod task_comments;
+pub mod tool_calls;
 
 pub use db::{Db, Fence, WriteTx};
 pub use ledger::{Event, EventInput};

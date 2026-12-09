@@ -261,6 +261,77 @@ async fn session_list_liveness_and_reaping() {
 }
 
 #[tokio::test]
+async fn session_list_skips_write_lock_when_nothing_is_reapable() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("ua.db");
+    let mut cfg = Config::for_home(dir.path());
+    cfg.db_path = Some(db_path.clone());
+    let (hub, reg) = (Hub::open(cfg).unwrap(), builtin_registry());
+    let a = agent("builder-1");
+
+    let sid = call(&reg, &hub, &a, "session_start", json!({"kind": "interactive"})).await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Shorten the writer busy_timeout so any attempted write fails promptly
+    // while another connection holds SQLite's write lock.
+    hub.db()
+        .write(|tx| {
+            tx.busy_timeout(std::time::Duration::from_millis(50))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let locker = rusqlite::Connection::open(&db_path).unwrap();
+    locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    // Fast path: no stale sessions, so session_list reads from a pooled reader
+    // without acquiring the write lock.
+    let list = reg.call(&hub, &a, "session_list", json!({})).await.expect("read-only fast path must succeed");
+    assert_eq!(list["total"], 1);
+    assert_eq!(list["open"], 1);
+    assert_eq!(list["live"], 1);
+    assert_eq!(find(&list["sessions"], "id", &sid)["status"], "running");
+
+    // Confirm writes were genuinely blocked while the lock was held (the
+    // best-effort tool_calls row for session_list could not be written).
+    let recorded_lists: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM tool_calls WHERE tool = 'session_list'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(recorded_lists, 0);
+
+    locker.execute_batch("ROLLBACK;").unwrap();
+
+    // Age the session past the abandon threshold.
+    let old = ua_core::time::format_ts(jiff::Timestamp::now() - jiff::SignedDuration::from_mins(120));
+    hub.db()
+        .write(move |tx| {
+            tx.execute("UPDATE agent_sessions SET last_heartbeat_at = ?1 WHERE id = ?2", [old, sid.clone()])?;
+            Ok(())
+        })
+        .unwrap();
+
+    // With a stale session present, session_list must fall through to the write
+    // path (reap) and therefore fail while the external write lock is held.
+    locker.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    let err = reg.call(&hub, &a, "session_list", json!({})).await.unwrap_err();
+    assert_eq!(err.code(), "internal", "{err:?}");
+    locker.execute_batch("ROLLBACK;").unwrap();
+
+    // Once the write lock is released, session_list reaps the stale session and
+    // emits agent.session.reaped as usual.
+    let reaped = call(&reg, &hub, &a, "session_list", json!({})).await;
+    assert_eq!(reaped["total"], 1);
+    assert_eq!(reaped["open"], 0);
+    assert_eq!(reaped["sessions"][0]["status"], "abandoned");
+    assert_eq!(count_events(&hub, "agent.session.reaped"), 1);
+}
+
+#[tokio::test]
 async fn lifecycle_record_capture() {
     let (hub, reg) = (hub(), builtin_registry());
     let a = agent("builder-1");

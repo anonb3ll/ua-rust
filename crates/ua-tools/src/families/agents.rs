@@ -1669,6 +1669,13 @@ async fn session_end(ctx: ToolCtx, a: SessionEndArgs) -> UaResult<Value> {
         .await
 }
 
+fn format_session_list(sessions: Vec<Value>) -> Value {
+    let open = sessions.iter().filter(|s| s["status"].as_str().is_some_and(is_open)).count();
+    let live = sessions.iter().filter(|s| s["live"] == json!(true)).count();
+    let total = sessions.len();
+    json!({ "sessions": sessions, "open": open, "live": live, "total": total })
+}
+
 async fn session_list(ctx: ToolCtx, a: SessionListArgs) -> UaResult<Value> {
     let status = clean(a.status.as_deref());
     if let Some(s) = &status
@@ -1683,17 +1690,34 @@ async fn session_list(ctx: ToolCtx, a: SessionListArgs) -> UaResult<Value> {
     let agent = clean(a.agent.as_deref());
     let limit = a.limit.unwrap_or(50);
     let live_only = a.live_only;
+    let status = if live_only { Some("open".to_string()) } else { status };
     let org = ctx.caller.org_id.clone();
+
+    let (org_r, agent_r, status_r) = (org.clone(), agent.clone(), status.clone());
+    if let Some(result) = ctx
+        .hub
+        .db()
+        .read_async(move |c| {
+            use ua_store::agent_sessions::{AgentSessionsRead, SqliteAgentSessions};
+            let cutoff = ago(SESSION_ABANDON_MINUTES * 60);
+            if SqliteAgentSessions::new(c).has_reapable_agent_sessions(&OPEN_STATUSES, &cutoff)? {
+                return Ok(None);
+            }
+            let sessions =
+                list_sessions(c, &org_r, agent_r.as_deref(), status_r.as_deref(), limit, live_only)?;
+            Ok(Some(format_session_list(sessions)))
+        })
+        .await?
+    {
+        return Ok(result);
+    }
+
     ctx.hub
         .db()
         .write_async(move |tx| {
             reap(tx)?;
-            let status = if live_only { Some("open".to_string()) } else { status };
             let sessions = list_sessions(tx, &org, agent.as_deref(), status.as_deref(), limit, live_only)?;
-            let open = sessions.iter().filter(|s| s["status"].as_str().is_some_and(is_open)).count();
-            let live = sessions.iter().filter(|s| s["live"] == json!(true)).count();
-            let total = sessions.len();
-            Ok(json!({ "sessions": sessions, "open": open, "live": live, "total": total }))
+            Ok(format_session_list(sessions))
         })
         .await
 }
