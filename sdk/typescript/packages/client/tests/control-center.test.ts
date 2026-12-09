@@ -845,7 +845,11 @@ describe("ControlCenterClient", () => {
       await assert.rejects(() => errClient.createTask({ title: "err cleanup" }), HubTransportError);
 
       assert.equal(scheduled.length, 4, "expected one timeout timer per request");
-      assert.deepEqual(cleared, scheduled, "every scheduled timer must be cleared in finally");
+      // Compare by identity and report indices: deepEqual on live Timeout
+      // handles walks Node internals and exhausts memory when it fails.
+      const uncleared = scheduled.flatMap((handle, i) => (cleared.includes(handle) ? [] : [i]));
+      assert.deepEqual(uncleared, [], "every scheduled timer must be cleared in finally");
+      assert.equal(cleared.length, scheduled.length, "each timer is cleared exactly once");
     } finally {
       globalThis.setTimeout = origSetTimeout;
       globalThis.clearTimeout = origClearTimeout;
