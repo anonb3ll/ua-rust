@@ -275,3 +275,81 @@ async fn backfill_failure_cooldown_uses_injected_clock() {
     assert_eq!(rep16.batches, 1, "cooldown expired at +16m: {rep16:?}");
     assert_eq!(rep16.notes_embedded, 1);
 }
+
+/// Index notes (`meta:index`, carried over from the Python hub) stay out of
+/// every maintenance path: prune candidates, embedding freshness counts and
+/// the backfill scan (task #2929).
+#[tokio::test]
+async fn index_notes_stay_out_of_maintenance() {
+    use std::sync::Arc;
+    use ua_memory::{EmbedError, Embedder, register_embedder};
+
+    struct ConstantEmbedder;
+    impl Embedder for ConstantEmbedder {
+        fn model(&self) -> &str {
+            "index-maintenance-embedder-test"
+        }
+        fn backend(&self) -> &str {
+            "local"
+        }
+        fn revision(&self) -> &str {
+            "index-test"
+        }
+        fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            Ok(vec![vec![1.0, 0.0]; texts.len()])
+        }
+    }
+    register_embedder(Arc::new(ConstantEmbedder));
+
+    let db = db();
+    let org = ua_core::DEFAULT_ORG;
+    // Saved with no embedder, so neither note has a vector yet.
+    let real =
+        put(&db, &at(T1), SaveRequest { content: "An unused scratch note.".into(), ..Default::default() })
+            .await;
+    let index = put(
+        &db,
+        &at(T1),
+        SaveRequest {
+            content: "Memory Index: scratch".into(),
+            title: Some("tagindex_scratch".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let index_w = index.clone();
+    db.write(move |tx| {
+        tx.execute(
+            "UPDATE memory SET tags = '[\"meta:index\",\"meta:index:tag\"]' WHERE id = ?1",
+            rusqlite::params![index_w],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Prune: both notes are old, unused and unembedded; only the real one is a candidate.
+    let req = PruneRequest { max_age_days: Some(30.0), ..Default::default() };
+    let candidates =
+        maintenance::prune_candidates(&db, &at(T2), org, req).await.unwrap()["candidates"].clone();
+    let ids: Vec<&str> = candidates.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, vec![real.as_str()], "{candidates}");
+
+    // Freshness counts: the index note is not a live note.
+    let counts = db.read(|c| ua_memory::embedding_freshness_counts(c, org, None)).unwrap();
+    assert_eq!(counts.live_notes, 1, "{counts:?}");
+
+    // Backfill embeds the real note only.
+    let mut cfg = at(T2);
+    cfg.embed_model = "index-maintenance-embedder-test".into();
+    let rep = maintenance::backfill_embeddings(&db, &cfg, org).await.unwrap();
+    assert_eq!(rep.notes_embedded, 1, "{rep:?}");
+    let embedded: Vec<String> = db
+        .read(|c| {
+            let mut stmt = c.prepare("SELECT note_id FROM memory_embeddings ORDER BY note_id")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(embedded, vec![real.clone()]);
+    assert!(!embedded.contains(&index));
+}

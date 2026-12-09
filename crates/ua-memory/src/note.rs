@@ -17,6 +17,16 @@ pub(crate) const DELETED_TAG: &str = "meta:deleted";
 pub(crate) const DELETED_BY_HUMAN_TAG: &str = "meta:deleted-by-human";
 /// Pseudo-tag that selects notes without tags.
 pub(crate) const UNTAGGED: &str = "untagged";
+/// Tag on auto-maintained index notes (the Python hub's `tagindex_*` and
+/// `masterindex*`, carried over by the importer). Listing, search,
+/// contradiction counts, embedding and maintenance skip them unless a tag
+/// filter asks for a `meta:index` tag explicitly, as the Python hub did.
+pub(crate) const INDEX_TAG: &str = "meta:index";
+
+/// Does a tag filter ask for index notes explicitly?
+pub(crate) fn wants_index_notes(tags: &[String]) -> bool {
+    tags.iter().any(|t| t.starts_with(INDEX_TAG))
+}
 /// Salience above this, and the `broadcast` tag, are reserved for humans.
 pub(crate) const HUMAN_SALIENCE_CEILING: f64 = 0.8;
 /// Most evidence refs one note may carry.
@@ -408,6 +418,10 @@ impl Eligibility {
             "NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?)".to_string(),
         ];
         let mut p = vec![SqlValue::Text(self.org.clone()), SqlValue::Text(DELETED_TAG.into())];
+        if !wants_index_notes(&self.tags) {
+            sql.push("NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?)".into());
+            p.push(SqlValue::Text(INDEX_TAG.into()));
+        }
         match &self.as_of {
             None => sql.push("m.superseded_by IS NULL".into()),
             Some(at) => {

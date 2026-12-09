@@ -1038,6 +1038,13 @@ holds.
   mapping). Imported notes are written with `visibility = 'org'` and an
   explicit owner by the same rule as the backfill (human by `users` label, else
   agent, else organization), never left to the column default.
+- The Python hub's auto-maintained index notes (`tagindex_*`, `masterindex*`,
+  tagged `meta:index`) are imported as ordinary rows. As on the Python hub,
+  listing, search, contradiction counts, embedding backfill and maintenance
+  skip any note tagged `meta:index` unless the caller's tag filter names a
+  `meta:index` tag; `memory_get` still reads one by id. Without this, about
+  2,000 index notes crowded real notes out of `memory_list` and ranked at the
+  top of `memory_search` on a shadow import (#2929).
 - `export.rs::GRAPH_TABLES` and the memory manifest columns gain `org_id`,
   `visibility`, `team_id`, `owner_type`, `owner`, `asserted_by`, `proposed` and
   `retired_at`, and the manifest fingerprint is versioned, so a retired edge
