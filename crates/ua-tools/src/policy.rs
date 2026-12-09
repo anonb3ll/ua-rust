@@ -819,6 +819,23 @@ fn age_seconds(ts: &str) -> Option<f64> {
     Some((ua_core::time::now_ms() - t.as_millisecond()) as f64 / 1000.0)
 }
 
+/// SQL query for the most recent call by a caller inside a cooldown lookback
+/// window. Bounds `started_at` so SQLite seeks `idx_tool_calls_org_caller`
+/// `(org_id, caller, started_at)` instead of scanning the caller's entire
+/// history when `tool` has never been called.
+pub const COOLDOWN_SQL: &str = "SELECT MAX(started_at) FROM tool_calls \
+    WHERE org_id = ?3 AND caller = ?2 AND (tool = ?1 OR action_tool = ?1) AND started_at >= ?4";
+
+/// Lower-bound RFC 3339 UTC timestamp for a cooldown SQL lookup: `now` minus
+/// `cooldown.ceil() + 1` seconds, so second-precision truncation never drops a
+/// call that the Rust `age < cooldown` check would still treat as active.
+fn cooldown_cutoff(cooldown: f64) -> String {
+    let lookback_secs = cooldown.ceil() + 1.0;
+    let lookback_ms = (lookback_secs * 1000.0) as i64;
+    let cutoff_ms = ua_core::time::now_ms().saturating_sub(lookback_ms);
+    jiff::Timestamp::from_millisecond(cutoff_ms).map(ua_core::time::format_ts).unwrap_or_default()
+}
+
 /// Completed calls of `tool` by `label` in organization `org` inside the
 /// last `window` seconds, including calls of a consolidated tool whose action
 /// ran `tool` (`action_tool`). Timestamps have second precision: a call
@@ -995,15 +1012,15 @@ fn evaluate_with(
                 }
                 let cooldown = rule.cooldown_seconds.unwrap_or(0.0);
                 if cooldown > 0.0 {
+                    let cutoff = cooldown_cutoff(cooldown);
                     let last: Option<String> = conn
                         // Per caller: one identity's call must not put every
-                        // other identity into cooldown.
-                        .query_row(
-                            "SELECT MAX(started_at) FROM tool_calls WHERE org_id = ?3 AND caller = ?2 \
-                             AND (tool = ?1 OR action_tool = ?1)",
-                            params![tool, caller.label, caller.org_id],
-                            |r| r.get(0),
-                        )
+                        // other identity into cooldown. Bound `started_at` so
+                        // SQLite seeks `idx_tool_calls_org_caller` instead of
+                        // scanning the caller's full history.
+                        .query_row(COOLDOWN_SQL, params![tool, caller.label, caller.org_id, cutoff], |r| {
+                            r.get(0)
+                        })
                         .optional()
                         .map_err(|e| unavailable(&rule.name, e))?
                         .flatten();
