@@ -157,3 +157,62 @@ async fn a_legacy_human_delete_is_restored_only_by_a_human() {
         json!("Legacy note.")
     );
 }
+
+/// Index notes the importer carries over from the Python hub (`tagindex_*`,
+/// `masterindex*`, tagged `meta:index`) stay out of listing and search unless
+/// a tag filter asks for them, as on the Python hub (task #2929).
+#[tokio::test]
+async fn index_notes_are_hidden_unless_a_tag_filter_asks_for_them() {
+    let (db, cfg, a) = (db(), cfg(), agent("builder-1"));
+    let mut ids = Vec::new();
+    for title in ["Wombat runbook", "Memory Index: wombat"] {
+        let saved = save::save(
+            &db,
+            &cfg,
+            &a,
+            SaveRequest {
+                content: format!("{title}: wombat details."),
+                title: Some(title.into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        ids.push(saved["id"].as_str().unwrap().to_string());
+    }
+    let (real, index) = (ids[0].clone(), ids[1].clone());
+    let index_w = index.clone();
+    db.write(move |tx| {
+        tx.execute(
+            "UPDATE memory SET tags = '[\"meta:index\",\"meta:index:tag\"]' WHERE id = ?1",
+            rusqlite::params![index_w],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let ids_of = |v: &serde_json::Value, key: &str| -> Vec<String> {
+        v[key].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect()
+    };
+    let search = |tags: Option<Vec<String>>| {
+        search::search(
+            &db,
+            &cfg,
+            ua_core::DEFAULT_ORG,
+            SearchRequest { query: "wombat".into(), tags, ..Default::default() },
+        )
+    };
+    let list = |tag: Option<String>| {
+        search::list(&db, &cfg, ua_core::DEFAULT_ORG, search::ListRequest { tag, ..Default::default() })
+    };
+
+    assert_eq!(ids_of(&search(None).await.unwrap(), "results"), [real.clone()]);
+    assert_eq!(ids_of(&list(None).await.unwrap(), "items"), [real.clone()]);
+    assert_eq!(ids_of(&search(Some(vec!["meta:index".into()])).await.unwrap(), "results"), [index.clone()]);
+    assert_eq!(ids_of(&list(Some("meta:index:tag".into())).await.unwrap(), "items"), [index.clone()]);
+    // memory_get still reads an index note by id.
+    assert_eq!(
+        search::get(&db, &cfg, ua_core::DEFAULT_ORG, get_req(&index)).await.unwrap()["id"],
+        json!(index)
+    );
+}

@@ -14,7 +14,7 @@ use crate::blocking;
 
 use super::chunks::{self, BACKFILL_BATCH};
 use super::embed::{self, embedder_for_org};
-use super::note::{DELETED_TAG, NOTE_COLS, Note, days_ago, embed_text, fetch, text_sha};
+use super::note::{DELETED_TAG, INDEX_TAG, NOTE_COLS, Note, days_ago, embed_text, fetch, text_sha};
 
 /// Thresholds for [`prune_candidates`]. The `memory_prune_candidates` tool
 /// documents each field for agents.
@@ -29,15 +29,17 @@ pub struct PruneRequest {
     pub limit: Option<i64>,
 }
 
-/// Organization `org`'s notes that are not soft-deleted, newest first.
+/// Organization `org`'s notes that are not soft-deleted and not index notes
+/// ([`INDEX_TAG`]), newest first.
 fn live_notes(conn: &rusqlite::Connection, org: &str, extra: &str) -> UaResult<Vec<Note>> {
     let sql = format!(
         "SELECT {NOTE_COLS} FROM memory m \
-         WHERE m.org_id = ?2 AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?1) {extra} \
+         WHERE m.org_id = ?2 AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?1) \
+         AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?3) {extra} \
          ORDER BY m.updated_at DESC, m.seq DESC"
     );
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([DELETED_TAG, org], Note::from_row)?;
+    let rows = stmt.query_map([DELETED_TAG, org, INDEX_TAG], Note::from_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
@@ -386,6 +388,7 @@ fn next_stale_batch(
            AND m.seq > ?2 \
            AND m.superseded_by IS NULL \
            AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?3) \
+           AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?5) \
          ORDER BY m.seq ASC \
          LIMIT ?4",
     )?;
@@ -398,7 +401,7 @@ fn next_stale_batch(
 
     while pending.len() < BACKFILL_BATCH {
         let rows: Vec<ScanRow> = page_stmt
-            .query_map(params![org, cursor, DELETED_TAG, PAGE_SIZE], |r| {
+            .query_map(params![org, cursor, DELETED_TAG, PAGE_SIZE, INDEX_TAG], |r| {
                 Ok(ScanRow {
                     seq: r.get(0)?,
                     id: r.get(1)?,
@@ -635,7 +638,8 @@ pub fn embedding_freshness_counts(
          LEFT JOIN memory_embeddings e ON e.note_id = m.id AND e.org_id = m.org_id \
          WHERE m.org_id = ?1 \
            AND m.superseded_by IS NULL \
-           AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?2)",
+           AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?2) \
+           AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?3)",
     )?;
     let mut chunk_stmt = conn.prepare(
         "SELECT COUNT(*), \
@@ -643,7 +647,7 @@ pub fn embedding_freshness_counts(
          FROM memory_chunks \
          WHERE org_id = ?1 AND note_id = ?2",
     )?;
-    let rows = stmt.query_map(params![org, DELETED_TAG], |r| {
+    let rows = stmt.query_map(params![org, DELETED_TAG, INDEX_TAG], |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, Option<String>>(1)?,
