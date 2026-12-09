@@ -917,9 +917,12 @@ pub fn query_filtered(
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
     let sql = format!("SELECT {COLUMNS} FROM event_log WHERE {filters} AND ({predicate})");
     // With a cursor, page forward: the oldest `limit` rows after it, so a
-    // poller never skips rows. Without one, the newest `limit` rows. Both are
-    // returned oldest first.
-    let sql = if q.has_cursor() {
+    // poller never skips rows. A ULID cursor pages in ULID order, because
+    // imported history keeps its source ULIDs, which need not follow `seq`.
+    // Without a cursor, the newest `limit` rows. All are returned oldest first.
+    let sql = if q.after_ulid.is_some() {
+        format!("{sql} ORDER BY ulid ASC, seq ASC LIMIT {limit}")
+    } else if q.has_cursor() {
         format!("{sql} ORDER BY seq ASC LIMIT {limit}")
     } else {
         format!("SELECT * FROM ({sql} ORDER BY seq DESC LIMIT {limit}) ORDER BY seq ASC")
@@ -1286,6 +1289,59 @@ mod tests {
         let live = page.liveness.unwrap();
         assert_eq!(live.source_event_count, 2);
         assert!(live.last_event_at.is_some());
+    }
+
+    /// Imported history keeps its source ULIDs, so `seq` order and ULID order
+    /// can disagree. Paging by a ULID cursor must follow ULIDs and visit every
+    /// row once; the seq cursor keeps following `seq`.
+    #[test]
+    fn a_ulid_cursor_pages_imported_history_in_ulid_order() {
+        let db = Db::open_in_memory(&[SCHEMA]).unwrap();
+        // seq order: B, A, C. ULID order: A, B, C.
+        for (ulid, n) in [
+            ("01J0000000000000000000000B", 1),
+            ("01J0000000000000000000000A", 2),
+            ("01J0000000000000000000000C", 3),
+        ] {
+            db.write(|tx| {
+                tx.execute(
+                    "INSERT INTO event_log (ulid, channel, payload, created_at) \
+                     VALUES (?1, 'imported.event', ?2, '2026-01-01T00:00:00+00:00')",
+                    params![ulid, json!({ "n": n }).to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let n = |e: &Event| e.payload["n"].as_i64().unwrap();
+        let page = |q: EventQuery| db.read(|c| query(c, &q)).unwrap();
+        let chan = || Some(vec!["imported.event".to_string()]);
+        // One row per page from before the first ULID visits all three.
+        let mut cursor = "01J00000000000000000000000".to_string();
+        let mut seen = Vec::new();
+        loop {
+            let rows = page(EventQuery {
+                after_ulid: Some(cursor.clone()),
+                channels: chan(),
+                limit: Some(1),
+                ..Default::default()
+            });
+            let Some(e) = rows.last() else { break };
+            seen.push(n(e));
+            cursor = e.ulid.clone();
+        }
+        assert_eq!(seen, [2, 1, 3]);
+        // A larger page is ULID-ordered too.
+        let all = page(EventQuery { after_ulid: Some("0".into()), channels: chan(), ..Default::default() });
+        assert_eq!(all.iter().map(n).collect::<Vec<_>>(), [2, 1, 3]);
+        // The seq cursor and the newest page keep seq order.
+        let first = page(EventQuery { channels: chan(), ..Default::default() })[0].seq;
+        let by_seq = page(EventQuery { after_seq: Some(first - 1), channels: chan(), ..Default::default() });
+        assert_eq!(by_seq.iter().map(n).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(
+            page(EventQuery { channels: chan(), ..Default::default() }).iter().map(n).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
     }
 
     #[test]

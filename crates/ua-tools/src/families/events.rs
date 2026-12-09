@@ -199,8 +199,9 @@ pub struct QueryArgs {
     /// `*` matches every channel, anything else is exact. Unioned with
     /// `channel_prefix`.
     pub channels: Option<Vec<String>>,
-    /// Either a ULID cursor (exclusive: pass back `cursor` to read only newer
-    /// events, oldest first) or an RFC 3339 time (events created at or after
+    /// Either a ULID cursor (exclusive: pass back `cursor` to read the next
+    /// events in ULID order, which imported history need not share with
+    /// `seq`) or an RFC 3339 time (events created at or after
     /// it). Not with `after_seq`.
     pub since: Option<String>,
     /// 1-1000, default 100.
@@ -311,8 +312,9 @@ pub fn register(r: &mut Registry) {
         tool(
             "event_log_query",
             "Read ledger events in commit order with optional channel, time and cursor filters. With a \
-             cursor (after_seq, or a ULID since) the oldest events after it; without one the newest page, \
-             oldest first. Returns cursor (last ULID) and seq_cursor (last seq) to pass back, and \
+             cursor the oldest events after it (in seq order for after_seq, ULID order for a ULID \
+             since); without one the newest page, \
+             oldest first. Returns cursor (last ULID) and seq_cursor (highest seq) to pass back, and \
              source_event_count/last_event_at over the channel filter regardless of the cursor (an empty \
              page with a nonzero count is an idle window; omitted for an item_id read past its first page). \
              Message, session-handoff and conversation-handoff rows follow the caller's visibility (mailbox, \
@@ -335,7 +337,8 @@ pub fn register(r: &mut Registry) {
                 let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
                 let EventPage { events, liveness } =
                     ctx.hub.db().read_async(move |c| reader.query(c, &q)).await?;
-                let seq_cursor = events.last().map(|e| e.seq);
+                // A ULID-cursor page is in ULID order, so take the highest seq.
+                let seq_cursor = events.iter().map(|e| e.seq).max();
                 let cursor = events.last().map(|e| e.ulid.clone());
                 let count = events.len();
                 let events: Vec<Value> = events.into_iter().map(labelled).collect::<UaResult<_>>()?;

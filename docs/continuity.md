@@ -293,6 +293,8 @@ verification ever fails, the imported rows remain in place without rollback.
   first within it), where the Python hub starts at the oldest event. A
   consumer that must see every event pages with a cursor from its first call
   (`after_seq: 0`). The liveness count follows the caller's event visibility.
+  A ULID `since` pages in ULID order, as the Python hub does, so imported
+  history whose ULIDs do not follow `seq` is still read once each.
   `since` accepts an RFC 3339 time (inclusive) as well as a ULID cursor, and
   refuses anything else.
 - `queue_fold` folds only into a parked root, never into a folded task, so

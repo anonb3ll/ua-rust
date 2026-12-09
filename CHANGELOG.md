@@ -1123,7 +1123,8 @@ from its commit history.
 - `event_log_query` keeps the Python hub's wire contract (#2930), so the
   TypeScript SDK (whose schema requires `cursor`, `source_event_count` and
   `last_event_at`) and Python-era consumers work against this hub. `since`
-  is an exclusive ULID cursor (or an inclusive RFC 3339 time; anything else
+  is an exclusive ULID cursor, paged in ULID order so imported history
+  whose ULIDs do not follow `seq` is not skipped (or an inclusive RFC 3339 time; anything else
   is refused, and a ULID with `after_seq` too); `channels` entries ending in
   `*` are prefixes and a bare `*` matches all; `channels` and
   `channel_prefix` are unioned rather than both required; `item_id` keeps
