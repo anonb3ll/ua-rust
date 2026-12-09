@@ -884,7 +884,9 @@ update and delete triggers, unchanged since it was first applied),
 `ua.evidence.export_snapshot.v3`, which holds the checkpoint binding, the live
 release revisions, the self-resolution facts, the frozen approval facts
 (`request_digest`, `run_id`, `attempt`), the frozen artifact run facts
-(`run_id`, `attempt` per revision), and the organization's owned ids
+(`run_id`, `attempt` per revision), the per-approval default-ledger withheld
+stamps (`seq`, `created_at` so incremental exports bound by `seq > start_seq`
+rather than timestamp alone), and the organization's owned ids
 (including its checkpoints). A `v1` or `v2` snapshot is refused with a clear
 error naming what it lacks: the append-only table cannot re-capture it, so its
 checkpoint needs a new checkpoint. A development database created by this
