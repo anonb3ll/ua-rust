@@ -291,4 +291,39 @@ mod tests {
         assert_eq!(full_counts.counts.get(&20).copied(), Some(1));
         assert!(!full_counts.truncated);
     }
+
+    #[test]
+    fn non_default_org_queries_isolate_by_org_id() {
+        let conn = test_conn();
+        for (org_id, task_id, dep_id) in
+            [("org-b", 10, 1), ("org-b", 20, 10), ("org-c", 10, 2), ("org-c", 10, 3), ("org-c", 30, 10)]
+        {
+            conn.execute(
+                "INSERT INTO task_dependencies (org_id, task_id, depends_on_task_id, created_by) \
+                 VALUES (?1, ?2, ?3, 'builder-1')",
+                params![org_id, task_id, dep_id],
+            )
+            .unwrap();
+        }
+
+        let mut repo = SqliteTaskDependencies::new(&conn);
+        let org_b_edges = repo.list_task_dependency_edges_for_task("org-b", 10, 100).unwrap();
+        assert!(!org_b_edges.truncated);
+        assert_eq!(
+            org_b_edges.edges.iter().map(|e| (e.task_id, e.depends_on_task_id)).collect::<Vec<_>>(),
+            vec![(10, 1), (20, 10)]
+        );
+
+        let org_b_counts = repo.count_outgoing_task_dependencies("org-b", &[10, 20, 30], 100).unwrap();
+        assert!(!org_b_counts.truncated);
+        assert_eq!(org_b_counts.counts.get(&10).copied(), Some(1));
+        assert_eq!(org_b_counts.counts.get(&20).copied(), Some(1));
+        assert_eq!(org_b_counts.counts.get(&30).copied(), None);
+
+        let org_c_counts = repo.count_outgoing_task_dependencies("org-c", &[10, 20, 30], 100).unwrap();
+        assert!(!org_c_counts.truncated);
+        assert_eq!(org_c_counts.counts.get(&10).copied(), Some(2));
+        assert_eq!(org_c_counts.counts.get(&20).copied(), None);
+        assert_eq!(org_c_counts.counts.get(&30).copied(), Some(1));
+    }
 }

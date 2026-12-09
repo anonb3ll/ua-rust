@@ -806,6 +806,54 @@ describe("ControlCenterClient", () => {
     });
     await assert.rejects(() => malformed202.queueHealth(), HubValidationError);
   });
+
+  it("clears the request timeout timer on fast GET and POST responses and failures", async () => {
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const scheduled: unknown[] = [];
+    const cleared: unknown[] = [];
+    globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+      const handle = origSetTimeout(...args);
+      scheduled.push(handle);
+      return handle;
+    }) as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: Parameters<typeof clearTimeout>[0]) => {
+      cleared.push(handle);
+      return origClearTimeout(handle);
+    }) as typeof clearTimeout;
+
+    try {
+      const okClient = new ControlCenterClient({
+        baseUrl: "http://hub",
+        bearerToken: "tok",
+        timeoutMs: 30_000,
+        fetch: async (url) =>
+          url.endsWith("/api/tasks")
+            ? jsonResponse(201, { id: 91 })
+            : jsonResponse(200, manifest),
+      });
+      await okClient.platformManifest();
+      await okClient.createTask({ title: "cleanup check" });
+
+      const errClient = new ControlCenterClient({
+        baseUrl: "http://hub",
+        bearerToken: "tok",
+        timeoutMs: 30_000,
+        fetch: async () => jsonResponse(500, { error: "boom" }),
+      });
+      await assert.rejects(() => errClient.platformManifest(), HubTransportError);
+      await assert.rejects(() => errClient.createTask({ title: "err cleanup" }), HubTransportError);
+
+      assert.equal(scheduled.length, 4, "expected one timeout timer per request");
+      assert.deepEqual(cleared, scheduled, "every scheduled timer must be cleared in finally");
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      for (const handle of scheduled) {
+        origClearTimeout(handle as ReturnType<typeof setTimeout>);
+      }
+    }
+  });
 });
 
 function runRow(overrides: Record<string, unknown> = {}) {

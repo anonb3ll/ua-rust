@@ -319,47 +319,39 @@ const TASK_DETAIL_DEP_LIMIT: i64 = 2000;
 /// that exact SQL `LIMIT`.
 async fn load_task_deps(ui: &Ui, id: i64) -> UaResult<Deps> {
     let hub = ui.state.hub.clone();
-    ui.state
-        .registry
-        .run_read(
-            &ui.state.hub,
-            &ui.caller,
-            "dependency_list",
-            json!({ "task_id": id, "limit": TASK_DETAIL_DEP_LIMIT }),
-            move |caller, _args| async move {
-                let org = caller.org_id;
-                let res = hub
-                    .db()
-                    .read_async(move |c| {
-                        use ua_store::task_dependencies::{SqliteTaskDependencies, TaskDependenciesRead};
-                        SqliteTaskDependencies::new(c).list_task_dependency_edges_for_task(
-                            &org,
-                            id,
-                            TASK_DETAIL_DEP_LIMIT,
-                        )
-                    })
-                    .await?;
-                let mut waits_on = Vec::new();
-                let mut blocks = Vec::new();
-                for edge in res.edges {
-                    if edge.task_id == id {
-                        waits_on.push(DepView {
-                            id: edge.id,
-                            other: edge.depends_on_task_id,
-                            created_by: edge.created_by,
-                        });
-                    } else if edge.depends_on_task_id == id {
-                        blocks.push(DepView {
-                            id: edge.id,
-                            other: edge.task_id,
-                            created_by: edge.created_by,
-                        });
-                    }
+    ui.run_read(
+        "dependency_list",
+        json!({ "task_id": id, "limit": TASK_DETAIL_DEP_LIMIT }),
+        move |caller, _args| async move {
+            let org = caller.org_id;
+            let res = hub
+                .db()
+                .read_async(move |c| {
+                    use ua_store::task_dependencies::{SqliteTaskDependencies, TaskDependenciesRead};
+                    SqliteTaskDependencies::new(c).list_task_dependency_edges_for_task(
+                        &org,
+                        id,
+                        TASK_DETAIL_DEP_LIMIT,
+                    )
+                })
+                .await?;
+            let mut waits_on = Vec::new();
+            let mut blocks = Vec::new();
+            for edge in res.edges {
+                if edge.task_id == id {
+                    waits_on.push(DepView {
+                        id: edge.id,
+                        other: edge.depends_on_task_id,
+                        created_by: edge.created_by,
+                    });
+                } else if edge.depends_on_task_id == id {
+                    blocks.push(DepView { id: edge.id, other: edge.task_id, created_by: edge.created_by });
                 }
-                Ok(Deps { waits_on, blocks, truncated: res.truncated })
-            },
-        )
-        .await
+            }
+            Ok(Deps { waits_on, blocks, truncated: res.truncated })
+        },
+    )
+    .await
 }
 
 fn detail_of(v: &Value) -> TaskDetail {

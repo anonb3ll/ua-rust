@@ -316,6 +316,15 @@ impl Stopped {
     }
 }
 
+/// Lifecycle state of `agent` in organization `org`, if a lifecycle row exists
+/// (`"active"`, `"paused"`, `"terminated"`, or `"retired"`). Reads by the
+/// label's holder id when present, else an unbound row for the label, scoped
+/// strictly to `org` so another organization's agent reads as `None`.
+pub(crate) fn state_in(c: &Connection, org: &str, agent: &str) -> UaResult<Option<String>> {
+    let id = target_id(c, org, agent)?;
+    Ok(load_in(c, org, agent, id.as_deref())?.map(|r| r.state))
+}
+
 /// `agent`'s state when it is paused, terminated or retired, else `None`:
 /// read by `id` when the caller has the agent's id from the row naming it,
 /// else by the id of the label's holder (matched without regard to case),

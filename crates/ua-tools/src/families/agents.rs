@@ -853,12 +853,26 @@ pub(crate) fn own_session(
     }
 }
 
-/// Whether `label` can take a message now: `available` (a live session or a
-/// recent heartbeat), `degraded` (known but quiet; the message waits) or
-/// `unknown` (no liveness record). Returns the availability object and the
-/// delivery warning, if any. Never refuses a send: label mail is durable.
-/// Reads only organization `org`'s agent and sessions, so a label another
-/// organization holds is `unknown` here, exactly as an unregistered one.
+/// Whether `label` can take a message now, splitting the agent registry's
+/// lifecycle state (`registry_state`: `active`, `paused`, `terminated`,
+/// `retired`, or `unknown`) from heartbeat / session liveness (`liveness`:
+/// `live_session`, `online`, `idle`, `stale`, `offline`, `no_heartbeat`, or
+/// `unknown`).
+///
+/// - `available`: active in the registry with a live session or recent
+///   heartbeat (`online` / `idle`).
+/// - `reachable_by_mailbox`: active in the registry with no heartbeat history
+///   (`no_heartbeat`) or declared as a `cloud` agent; no stale warning is
+///   emitted because mailbox mail is durable and polled on demand.
+/// - `degraded`: active in the registry, non-cloud, and its last heartbeat is
+///   `stale` or `offline` with no live session.
+/// - `unavailable`: `paused`, `terminated`, or `retired` in the registry.
+/// - `unknown`: no agent, lifecycle, or live-session record in `org`.
+///
+/// Returns the availability object and the delivery warning, if any. Never
+/// refuses a send: label mail is durable. Reads only organization `org`'s
+/// agent, lifecycle, and sessions, so a label another organization holds reads
+/// as `unknown`, exactly as an unregistered one.
 pub(crate) fn availability(conn: &Connection, org: &str, label: &str) -> UaResult<(Value, Option<String>)> {
     let now = now_s();
     let live_cutoff = ago(SESSION_LIVE_MINUTES * 60);
@@ -874,29 +888,95 @@ pub(crate) fn availability(conn: &Connection, org: &str, label: &str) -> UaResul
         )
         .optional()?
         .is_some();
-    let last_seen: Option<Option<String>> = conn
-        .query_row("SELECT last_seen FROM agents WHERE org_id = ?1 AND label = ?2", [org, label], |r| {
-            r.get(0)
+    let agent_row: Option<(Option<String>, Option<String>)> = conn
+        .query_row("SELECT kind, last_seen FROM agents WHERE org_id = ?1 AND label = ?2", [org, label], |r| {
+            Ok((r.get(0)?, r.get(1)?))
         })
         .optional()?;
-    let (state, reason, warning) = if live {
-        ("available", "live_session", None)
+    let lifecycle_state = super::governance::state_in(conn, org, label)?;
+
+    let has_agent_row = agent_row.is_some();
+    let (kind, last_seen) = match agent_row {
+        Some((k, seen)) => (k, seen),
+        None => (None, None),
+    };
+    let is_cloud = kind.as_deref().is_some_and(|k| {
+        let low = k.trim().to_ascii_lowercase();
+        low == "cloud" || low.starts_with("cloud-") || low.starts_with("cloud_")
+    });
+    let registered = has_agent_row || lifecycle_state.is_some() || live;
+    let registry_state = match lifecycle_state.as_deref() {
+        Some(st) => st,
+        None if registered => "active",
+        None => "unknown",
+    };
+    let liveness = if live {
+        "live_session"
+    } else if let Some(seen) = last_seen.as_deref() {
+        match derive_status(Some(seen), now) {
+            "unknown" => "no_heartbeat",
+            st => st,
+        }
+    } else if registered {
+        "no_heartbeat"
     } else {
-        match last_seen {
-            Some(seen) if matches!(derive_status(seen.as_deref(), now), "online" | "idle") => {
-                ("available", "recent_heartbeat", None)
-            }
-            Some(_) => (
+        "unknown"
+    };
+
+    let (state, reason, warning) = match registry_state {
+        "paused" => (
+            "unavailable",
+            "agent_paused",
+            Some(format!(
+                "{label} is paused in the agent registry; the message is stored in its mailbox and will wait until resumed"
+            )),
+        ),
+        "terminated" => (
+            "unavailable",
+            "agent_terminated",
+            Some(format!(
+                "{label} is terminated in the agent registry; the message is stored in its mailbox and will wait until resumed"
+            )),
+        ),
+        "retired" => (
+            "unavailable",
+            "agent_retired",
+            Some(format!("{label} is retired in the agent registry; the message is stored in its mailbox")),
+        ),
+        "active" => match liveness {
+            "live_session" => ("available", "live_session", None),
+            "online" | "idle" => ("available", "recent_heartbeat", None),
+            "no_heartbeat" => ("reachable_by_mailbox", "active_no_heartbeat", None),
+            _ if is_cloud => ("reachable_by_mailbox", "active_cloud_mailbox", None),
+            "stale" => (
                 "degraded",
-                "no_live_session_or_recent_heartbeat",
+                "heartbeat_stale",
                 Some(format!(
-                    "{label} has no live session or recent heartbeat; the message is stored and will wait"
+                    "{label} is active in the registry, but its last heartbeat is stale with no live session; the message is stored in its mailbox and will wait"
                 )),
             ),
-            None => ("unknown", "no_liveness_record", None),
-        }
+            _ => (
+                "degraded",
+                "heartbeat_offline",
+                Some(format!(
+                    "{label} is active in the registry, but its last heartbeat is offline with no live session; the message is stored in its mailbox and will wait"
+                )),
+            ),
+        },
+        _ => ("unknown", "no_liveness_record", None),
     };
-    Ok((json!({ "agent": label, "availability": state, "reason": reason }), warning))
+    Ok((
+        json!({
+            "agent": label,
+            "availability": state,
+            "reason": reason,
+            "registry_state": registry_state,
+            "liveness": liveness,
+            "live_session": live,
+            "last_seen": last_seen,
+        }),
+        warning,
+    ))
 }
 
 // --- session rows ---------------------------------------------------------------
@@ -1589,6 +1669,13 @@ async fn session_end(ctx: ToolCtx, a: SessionEndArgs) -> UaResult<Value> {
         .await
 }
 
+fn format_session_list(sessions: Vec<Value>) -> Value {
+    let open = sessions.iter().filter(|s| s["status"].as_str().is_some_and(is_open)).count();
+    let live = sessions.iter().filter(|s| s["live"] == json!(true)).count();
+    let total = sessions.len();
+    json!({ "sessions": sessions, "open": open, "live": live, "total": total })
+}
+
 async fn session_list(ctx: ToolCtx, a: SessionListArgs) -> UaResult<Value> {
     let status = clean(a.status.as_deref());
     if let Some(s) = &status
@@ -1603,17 +1690,34 @@ async fn session_list(ctx: ToolCtx, a: SessionListArgs) -> UaResult<Value> {
     let agent = clean(a.agent.as_deref());
     let limit = a.limit.unwrap_or(50);
     let live_only = a.live_only;
+    let status = if live_only { Some("open".to_string()) } else { status };
     let org = ctx.caller.org_id.clone();
+
+    let (org_r, agent_r, status_r) = (org.clone(), agent.clone(), status.clone());
+    if let Some(result) = ctx
+        .hub
+        .db()
+        .read_async(move |c| {
+            use ua_store::agent_sessions::{AgentSessionsRead, SqliteAgentSessions};
+            let cutoff = ago(SESSION_ABANDON_MINUTES * 60);
+            if SqliteAgentSessions::new(c).has_reapable_agent_sessions(&OPEN_STATUSES, &cutoff)? {
+                return Ok(None);
+            }
+            let sessions =
+                list_sessions(c, &org_r, agent_r.as_deref(), status_r.as_deref(), limit, live_only)?;
+            Ok(Some(format_session_list(sessions)))
+        })
+        .await?
+    {
+        return Ok(result);
+    }
+
     ctx.hub
         .db()
         .write_async(move |tx| {
             reap(tx)?;
-            let status = if live_only { Some("open".to_string()) } else { status };
             let sessions = list_sessions(tx, &org, agent.as_deref(), status.as_deref(), limit, live_only)?;
-            let open = sessions.iter().filter(|s| s["status"].as_str().is_some_and(is_open)).count();
-            let live = sessions.iter().filter(|s| s["live"] == json!(true)).count();
-            let total = sessions.len();
-            Ok(json!({ "sessions": sessions, "open": open, "live": live, "total": total }))
+            Ok(format_session_list(sessions))
         })
         .await
 }
