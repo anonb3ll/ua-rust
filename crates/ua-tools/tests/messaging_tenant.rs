@@ -967,13 +967,15 @@ async fn registering_a_label_elsewhere_never_stops_or_changes_an_organizations_m
     let h = H::new();
     add_org(h.hub.db(), ORG_C, "active");
     let b_sender = agent(B_SENDER, ORG_B);
-    // A send's reply with its minted ids masked.
+    // A send's reply with its minted ids and admission timestamp masked.
     let masked = |v: &Value| {
         let mut v = v.clone();
         for k in ["message_id", "event_ulid", "seq", "conversation_id"] {
             assert!(!v[k].is_null(), "{k} in {v}");
             v[k] = json!("<minted>");
         }
+        assert!(v["delivery"]["admitted_at"].is_string(), "delivery.admitted_at in {v}");
+        v["delivery"]["admitted_at"] = json!("<minted>");
         v.to_string()
     };
     let send = |to: &'static str| {

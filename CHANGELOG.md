@@ -1170,6 +1170,13 @@ from its commit history.
 
 ### Changed
 
+- `message_send` availability and delivery signals distinguish
+  `registry_state` from `liveness` (dropping the misleading `not registered` /
+  `not live` phrasing when an unregistered recipient is still reachable via its
+  mailbox) and return explicit `delivery` metadata (`mode: "mailbox_pull"`,
+  `state`, `admitted_at`, `visible_to_recipient`, `summary`) across send,
+  inbox, list, ack, and reply (PR #247).
+
 - `vault_ingest_status` with `mark` writes its ledger row and event in the
   caller's organization instead of the default-organization constant. Every
   vault tool still refuses a caller outside the default organization, so the
