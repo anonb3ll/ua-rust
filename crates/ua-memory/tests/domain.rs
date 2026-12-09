@@ -206,10 +206,13 @@ async fn index_notes_are_hidden_unless_a_tag_filter_asks_for_them() {
         search::list(&db, &cfg, ua_core::DEFAULT_ORG, search::ListRequest { tag, ..Default::default() })
     };
 
-    assert_eq!(ids_of(&search(None).await.unwrap(), "results"), [real.clone()]);
-    assert_eq!(ids_of(&list(None).await.unwrap(), "items"), [real.clone()]);
-    assert_eq!(ids_of(&search(Some(vec!["meta:index".into()])).await.unwrap(), "results"), [index.clone()]);
-    assert_eq!(ids_of(&list(Some("meta:index:tag".into())).await.unwrap(), "items"), [index.clone()]);
+    assert_eq!(ids_of(&search(None).await.unwrap(), "results"), vec![real.clone()]);
+    assert_eq!(ids_of(&list(None).await.unwrap(), "items"), vec![real.clone()]);
+    assert_eq!(
+        ids_of(&search(Some(vec!["meta:index".into()])).await.unwrap(), "results"),
+        vec![index.clone()]
+    );
+    assert_eq!(ids_of(&list(Some("meta:index:tag".into())).await.unwrap(), "items"), vec![index.clone()]);
     // memory_get still reads an index note by id.
     assert_eq!(
         search::get(&db, &cfg, ua_core::DEFAULT_ORG, get_req(&index)).await.unwrap()["id"],
