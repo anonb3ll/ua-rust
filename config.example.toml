@@ -2,6 +2,10 @@
 # UA_* environment variables override anything set here.
 
 home = "~/.ua-rust"
+# SQLite database path. Defaults to "$home/ua.db".
+# db_path = "~/.ua-rust/ua.db"
+# Edition: "full" (default) or "core" (hides ledger features).
+# edition = "full"
 workspace = "~/projects"
 # Canonical directory, mode 0700, owned by the hub user and separate from hub data, workspaces and read roots.
 # deliverable_release_root = "/srv/ua-releases"
@@ -9,6 +13,15 @@ workspace = "~/projects"
 read_roots = []
 # vault_path = "~/notes"
 vault_write_dirs = ["Inbox", "Logs", "Wiki"]
+# Vault directory holding raw captures awaiting inbox ingest.
+# vault_inbox_dir = "Inbox"
+# Refuse a vault_write overwrite of an existing note without expected_revision.
+# vault_require_revision = false
+# Lowest memory-note confidence memory_promote accepts.
+# promote_min_confidence = 0.7
+# Obsidian Local REST API (loopback only). Prefer UA_OBSIDIAN_API_KEY in the
+# hub's environment rather than storing the key in this file.
+# obsidian_api_url = "https://127.0.0.1:27124"
 
 bind = "127.0.0.1:8765"
 # A loopback bind also holds the other loopback family on the same port
@@ -30,6 +43,28 @@ allowed_hosts = ["localhost", "127.0.0.1", "::1"]
 # keeps the inbound Host and needs no entry. Listing loopback lets any local
 # process pick its forwarded identity; `ua doctor` warns.
 # trusted_proxies = ["10.0.0.5"]
+# Static agent tokens (label:token entries or a path to a file). Prefer
+# UA_AGENT_TOKENS in the hub's environment or `ua token issue` managed tokens.
+# Browser Control Center sign-in (docs/auth.md). Set ui_cookie_secure = false
+# only for plain http://localhost development.
+# ui_cookie_secure = true
+# ui_session_ttl_hours = 12
+# login_link_ttl_secs = 600
+# webauthn_rp_id = "hub.example.com"
+
+# OAuth 2.1 authorization server for remote MCP clients (docs/auth.md).
+# Prefer UA_OAUTH_CLIENT_CREDENTIALS in the hub's environment for confidential
+# client_credentials entries (client_id|secret|identity).
+# oauth_enabled = false
+# oauth_dcr_enabled = true
+# oauth_dcr_unused_ttl_hours = 24.0
+# oauth_dcr_rate_per_hour = 20
+# oauth_cimd_enabled = false
+# oauth_cimd_allow = []
+# oauth_identities = ["remote-agent"]
+# oauth_profile = "public"
+# oauth_access_ttl_secs = 3600
+# oauth_refresh_ttl_days = 30
 
 # Who counts as a human operator. Only humans resolve approvals.
 human_identities = ["operator"]
@@ -62,6 +97,11 @@ node_max_per_agent = 8
 # graph_canvas_history_max = 20
 # graph_canvas_history_max_bytes = 10000000
 
+# Knowledge graph quotas per organization (graph_quota_exceeded past any limit).
+# graph_max_nodes_per_org = 500000
+# graph_max_edges_per_org = 2000000
+# graph_max_live_edges_per_node = 5000
+
 # Client evidence (evidence_append, POST /api/evidence) per identity per
 # rolling hour: events and serialized payload bytes. Past either the append
 # is refused with rate_limited.
@@ -73,6 +113,12 @@ node_max_per_agent = 8
 # plan_manage action delete); an action with no standalone tool is named as
 # tool:action, for example "plan_manage:close". See docs/policy.md.
 approval_tools = ["git_merge_task"]
+# Hours an approved, unconsumed one-shot pass stays valid.
+# approval_pass_ttl_hours = 24.0
+# YAML policy rules file (docs/policy.md).
+# policy_file = "~/.ua-rust/policy.yaml"
+# Agents revoked from every always-gated (prod) action.
+# revoked_agents = []
 
 # Programs run_cmd may start. Setting this replaces the built-in list.
 # shell_allowlist = ["git", "ls", "cat", "grep", "cargo"]
@@ -118,6 +164,31 @@ autonomy_max_cost_cents = 1000.0
 # Green-path validation gates, run in the task worktree; empty means every
 # cycle merge and PR transition waits for a human approval.
 # cycle_validation_command = ["cargo", "test", "--quiet"]
+# Extra non-secret hub environment variable names passed to the validation command.
+# cycle_validation_env = []
+
+# Dispatch supervisor lease lifetime (seconds) and reaper sweep interval
+# (unset = 1/3 of dispatch_lease_seconds; 0 = off).
+# dispatch_lease_seconds = 300
+# dispatch_reaper_interval_s = 100
+
+# Semantic memory embeddings (docs/memory.md). See [memory] below for backend
+# selection; API keys for openai_compat come exclusively from UA_EMBED_API_KEY
+# in the hub's environment.
+# embed_model = "BAAI/bge-small-en-v1.5"
+
+# Web search (web_search) and local Dash/Zeal docsets (dash_*). Keep search API
+# keys in the environment as UA_BRAVE_API_KEY / BRAVE_API_KEY or
+# UA_TAVILY_API_KEY / TAVILY_API_KEY rather than in this file.
+# search_provider = "auto"           # auto | ddg | brave | tavily
+# search_cache_ttl_min = 60.0
+# dash_docsets = []
+
+# Outbound notification webhook (notify, flush_digest). Keep the secret header
+# value in UA_NOTIFY_WEBHOOK_SECRET in the hub's environment.
+# notify_webhook_url = "https://hooks.example.com/ua"
+# notify_webhook_header = "Authorization"
+# notify_max_attempts = 3
 
 # Managed secrets (managed_secret_set) are encrypted at rest with this key:
 # 32 random bytes as base64 or hex (`openssl rand -base64 32`). Prefer the
@@ -161,6 +232,39 @@ autonomy_max_cost_cents = 1000.0
 # Users a message may @-mention; wildcards and groups are always refused.
 # zulip_mention_allowlist = ["Jane Doe"]
 # zulip_send_calls_per_hour = 30
+
+# Slack ingress (docs/slack.md): slash commands at /api/slack/commands and
+# Events API callbacks at /api/slack/events. Off by default; both routes
+# answer 404 unless slack_enabled is on AND UA_SLACK_SIGNING_SECRET is set in
+# the hub's environment (never in this file; the value is never logged or
+# stored). The routes need a public HTTPS URL; a hub on a private network
+# uses Socket Mode instead (below). Each Slack user who may use them is mapped
+# by [[slack_identities]] below.
+# slack_enabled = false              # UA_SLACK_ENABLED also sets it
+#
+# Slack Socket Mode (docs/slack.md#socket-mode): ua serve opens an outbound
+# WebSocket to Slack, so no public URL and no signing secret are needed. Off
+# by default; runs when this is on and the app-level token (xapp-..., scope
+# connections:write) is in the environment as UA_SLACK_APP_TOKEN, never in
+# this file. Uses the same [[slack_identities]] below; both may be on at once.
+# slack_socket_mode = false          # UA_SLACK_SOCKET_MODE also sets it
+
+# ---------------------------------------------------------------------------
+# Table sections (keep all top-level keys above the first [table] header)
+# ---------------------------------------------------------------------------
+
+# Prod-action scopes: label -> "merge|delete|..." (empty = unrestricted).
+# [agent_scopes]
+# builder-1 = "merge"
+
+# Memory embedder backend configuration (docs/memory.md).
+# [memory]
+# embedder = "auto"                  # auto | local | ollama | openai_compat | off
+# ollama_model = "nomic-embed-text"
+# ollama_url = "http://127.0.0.1:11434"
+# openai_compat_url = "https://embeddings.example.com/v1"
+# openai_compat_model = "text-embedding-3-small"
+
 # Logical channel names agents use, mapped to Zulip stream names.
 # [zulip_channels]
 # general = "general"
@@ -227,30 +331,16 @@ reviewer-1 = "reviewer"
 # get_page = "read"
 # put_page = "write"
 
-# Slack ingress (docs/slack.md): slash commands at /api/slack/commands and
-# Events API callbacks at /api/slack/events. Off by default; both routes
-# answer 404 unless slack_enabled is on AND UA_SLACK_SIGNING_SECRET is set in
-# the hub's environment (never in this file; the value is never logged or
-# stored). The routes need a public HTTPS URL; a hub on a private network
-# uses Socket Mode instead (below). Each Slack user who may use them is mapped by (team_id,
+# Slack user mapping (docs/slack.md): each Slack user who may use slash
+# commands, Events API callbacks, or Socket Mode is mapped by (team_id,
 # user_id) to a hub identity, which must be in human_identities (never an
 # agent label); anyone else is refused. Slack's user_name is never used.
 # Commands run as that identity through the normal profile, policy and
 # approval checks, recorded with transport "slack". /approve is refused
 # unless the mapping sets can_approve = true, so turning Slack on does not
 # widen who can approve.
-# slack_enabled = false              # UA_SLACK_ENABLED also sets it
-#
 # [[slack_identities]]
 # team_id = "T0000000000"
 # user_id = "U0000000000"
 # identity = "operator"
 # can_approve = false
-#
-# Slack Socket Mode (docs/slack.md#socket-mode): ua serve opens an outbound
-# WebSocket to Slack, so no public URL and no signing secret are needed. Off
-# by default; runs when this is on and the app-level token (xapp-..., scope
-# connections:write) is in the environment as UA_SLACK_APP_TOKEN, never in
-# this file. Uses the same slack_identities and rules as the HTTP routes;
-# both may be on at once.
-# slack_socket_mode = false          # UA_SLACK_SOCKET_MODE also sets it
