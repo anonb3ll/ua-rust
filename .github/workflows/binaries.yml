@@ -45,6 +45,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: binaries-${{ matrix.target }}
+      - name: Link clang's compiler-rt on macOS
+        # ort's CoreML objects call ___isPlatformVersionAtLeast (from
+        # @available), which lives in libclang_rt.osx.a; rustc's link line
+        # does not pull it in.
+        if: runner.os == 'macOS'
+        run: |
+          rt="$(clang --print-resource-dir)/lib/darwin"
+          test -f "$rt/libclang_rt.osx.a"
+          echo "RUSTFLAGS=-C link-arg=-L$rt -C link-arg=-lclang_rt.osx" >> "$GITHUB_ENV"
       - name: Build
         run: cargo build --release --locked -p ua-cli --features "$FEATURES"
       - name: Package
