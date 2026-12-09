@@ -569,19 +569,26 @@ impl Registry {
     /// Run a read-only repository query `run` under `name`'s full registry
     /// governance: org status, hub-internal grant, session-credential grant,
     /// policy profile overlay, profile allow-list, policy rules (including
-    /// rate limits and cooldowns), approval-gate refusal (`approval_required`
+    /// argument-sensitive threshold rules, rate limits, and cooldowns),
+    /// argument schema validation, approval-gate refusal (`approval_required`
     /// if policy or `approval_tools` gates `name`), and `tool_calls` recording
     /// (honoring `page_reads`/`page_view` skip rules when no policy file is
     /// loaded).
+    ///
+    /// Callers must pass truthful `args` reflecting the actual query bounds
+    /// (for example `limit` and `task_id`) so threshold and grant rules
+    /// evaluate against real inputs and fail closed if a required field is
+    /// absent or breached.
     pub async fn run_read<T, F, Fut>(
         &self,
         hub: &Hub,
         caller: &Caller,
         name: &'static str,
+        args: Value,
         run: F,
     ) -> UaResult<T>
     where
-        F: FnOnce(Caller) -> Fut,
+        F: FnOnce(Caller, Value) -> Fut,
         Fut: std::future::Future<Output = UaResult<T>>,
     {
         let Some(def) = self.tools.get(name) else {
@@ -591,7 +598,7 @@ impl Registry {
             return Err(UaError::internal(format!("run_read only admits read-only tools, not {name:?}")));
         }
         let Admitted { caller, args, policy_gated, reservation, route, route_policy_gated } =
-            self.admit(hub, caller, name, Value::Object(serde_json::Map::new()), true).await?;
+            self.admit(hub, caller, name, args, true).await?;
         let routed = route.as_ref().and_then(Route::recorded);
         if let Err(e) = pre_gate_check(self, def, route.as_ref(), &caller, &args) {
             let result: UaResult<T> = Err(e);
@@ -620,10 +627,26 @@ impl Registry {
             release_reservation(hub, &caller, reservation).await;
             return Err(err);
         }
+        if let Err(e) = def.check_args(&args) {
+            let result: UaResult<T> = Err(e);
+            let rec = Recorded { tool: name, action_tool: routed.as_deref() };
+            record_call(
+                hub,
+                &caller,
+                rec,
+                ua_core::time::now(),
+                std::time::Duration::ZERO,
+                &result,
+                reservation,
+                false,
+            )
+            .await;
+            return result;
+        }
         let page = skip_eligible(def, &args, plan.gated, reservation);
         let started_at = ua_core::time::now();
         let clock = std::time::Instant::now();
-        let result = run(caller.clone()).await;
+        let result = run(caller.clone(), args).await;
         let rec = Recorded { tool: name, action_tool: routed.as_deref() };
         match (&result, page) {
             (Ok(_), true) => {}

@@ -66,6 +66,7 @@
   {% match deps %}
   {% when Err(e) %}<p class="error" role="alert">{{ e }}</p>
   {% when Ok(d) %}
+  {% if d.truncated %}<p class="muted">Showing the first 2,000 dependency edges for this task.</p>{% endif %}
   <h3>Waits on</h3>
   {% if d.waits_on.is_empty() %}<p class="muted">Nothing.</p>{% else %}
   <ul>

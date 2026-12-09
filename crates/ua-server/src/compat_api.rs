@@ -1202,31 +1202,48 @@ async fn board(
 /// browser session.
 pub const BOARD_VIEW_TOOL: &str = "api_board";
 
-/// Exact outgoing dependency counts for the board's task IDs, governed through
-/// [`ua_tools::Registry::run_read`] for `dependency_list` (org status, grants,
-/// profile, policy, approval refusal) and queried in bounded chunks via
-/// `ua_store::task_dependencies` so `dep_count` never silently drops past
-/// 2,000 org-wide edges.
+const BOARD_DEP_EDGE_LIMIT: i64 = 2000;
+
+/// Outgoing dependency counts for the board's task IDs, governed through
+/// [`ua_tools::Registry::run_read`] for `dependency_list` with the truthful
+/// `limit` input (`BOARD_DEP_EDGE_LIMIT`) enforced in SQL across chunks via
+/// `ua_store::task_dependencies`. Unrelated org-wide edges are filtered out by
+/// `task_ids` before the limit applies, and if the board's visible tasks
+/// exceed `BOARD_DEP_EDGE_LIMIT` outgoing edges, `truncated` is returned as
+/// `true` so the caller never sees silent truncation.
 async fn load_board_dep_counts(
     state: &AppState,
     caller: &Caller,
     task_ids: Vec<i64>,
-) -> ua_core::UaResult<HashMap<i64, i64>> {
+) -> ua_core::UaResult<ua_store::task_dependencies::BoardDependencyCounts> {
     let hub = state.hub.clone();
     state
         .registry
-        .run_read(&state.hub, caller, "dependency_list", move |admitted| async move {
-            if task_ids.is_empty() {
-                return Ok(HashMap::new());
-            }
-            let org = admitted.org_id;
-            hub.db()
-                .read_async(move |c| {
-                    use ua_store::task_dependencies::{SqliteTaskDependencies, TaskDependenciesRead};
-                    SqliteTaskDependencies::new(c).count_outgoing_task_dependencies(&org, &task_ids)
-                })
-                .await
-        })
+        .run_read(
+            &state.hub,
+            caller,
+            "dependency_list",
+            json!({ "limit": BOARD_DEP_EDGE_LIMIT }),
+            move |admitted, _args| async move {
+                if task_ids.is_empty() {
+                    return Ok(ua_store::task_dependencies::BoardDependencyCounts {
+                        counts: HashMap::new(),
+                        truncated: false,
+                    });
+                }
+                let org = admitted.org_id;
+                hub.db()
+                    .read_async(move |c| {
+                        use ua_store::task_dependencies::{SqliteTaskDependencies, TaskDependenciesRead};
+                        SqliteTaskDependencies::new(c).count_outgoing_task_dependencies(
+                            &org,
+                            &task_ids,
+                            BOARD_DEP_EDGE_LIMIT,
+                        )
+                    })
+                    .await
+            },
+        )
         .await
 }
 
@@ -1270,7 +1287,10 @@ async fn board_view(state: AppState, caller: Caller, q: HashMap<String, String>)
     task_ids.sort_unstable();
     task_ids.dedup();
     let dep_counts = match load_board_dep_counts(&state, &caller, task_ids).await {
-        Ok(counts) => counts,
+        Ok(res) => {
+            truncated |= res.truncated;
+            res.counts
+        }
         Err(e) => {
             errors.push(e.to_string());
             HashMap::new()

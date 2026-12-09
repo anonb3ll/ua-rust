@@ -237,6 +237,7 @@ pub struct DepView {
 pub struct Deps {
     pub waits_on: Vec<DepView>,
     pub blocks: Vec<DepView>,
+    pub truncated: bool,
 }
 
 #[derive(Template, WebTemplate)]
@@ -308,39 +309,56 @@ async fn load_task(ui: &Ui, id: i64) -> UaResult<Option<Value>> {
         .await
 }
 
+const TASK_DETAIL_DEP_LIMIT: i64 = 2000;
+
 /// Outgoing (`waits_on`) and incoming (`blocks`) dependency edges for one task.
 /// `dependency_list` only filters outgoing edges and caps org-wide scans at
 /// 2,000 rows, so this read runs through [`ua_tools::Registry::run_read`] under
-/// `dependency_list` governance and queries `ua_store::task_dependencies`
-/// scoped directly to the task.
+/// `dependency_list` governance with the truthful `task_id` and `limit` inputs
+/// and queries `ua_store::task_dependencies` scoped directly to the task with
+/// that exact SQL `LIMIT`.
 async fn load_task_deps(ui: &Ui, id: i64) -> UaResult<Deps> {
     let hub = ui.state.hub.clone();
     ui.state
         .registry
-        .run_read(&ui.state.hub, &ui.caller, "dependency_list", move |caller| async move {
-            let org = caller.org_id;
-            let edges = hub
-                .db()
-                .read_async(move |c| {
-                    use ua_store::task_dependencies::{SqliteTaskDependencies, TaskDependenciesRead};
-                    SqliteTaskDependencies::new(c).list_task_dependency_edges_for_task(&org, id)
-                })
-                .await?;
-            let mut waits_on = Vec::new();
-            let mut blocks = Vec::new();
-            for edge in edges {
-                if edge.task_id == id {
-                    waits_on.push(DepView {
-                        id: edge.id,
-                        other: edge.depends_on_task_id,
-                        created_by: edge.created_by,
-                    });
-                } else if edge.depends_on_task_id == id {
-                    blocks.push(DepView { id: edge.id, other: edge.task_id, created_by: edge.created_by });
+        .run_read(
+            &ui.state.hub,
+            &ui.caller,
+            "dependency_list",
+            json!({ "task_id": id, "limit": TASK_DETAIL_DEP_LIMIT }),
+            move |caller, _args| async move {
+                let org = caller.org_id;
+                let res = hub
+                    .db()
+                    .read_async(move |c| {
+                        use ua_store::task_dependencies::{SqliteTaskDependencies, TaskDependenciesRead};
+                        SqliteTaskDependencies::new(c).list_task_dependency_edges_for_task(
+                            &org,
+                            id,
+                            TASK_DETAIL_DEP_LIMIT,
+                        )
+                    })
+                    .await?;
+                let mut waits_on = Vec::new();
+                let mut blocks = Vec::new();
+                for edge in res.edges {
+                    if edge.task_id == id {
+                        waits_on.push(DepView {
+                            id: edge.id,
+                            other: edge.depends_on_task_id,
+                            created_by: edge.created_by,
+                        });
+                    } else if edge.depends_on_task_id == id {
+                        blocks.push(DepView {
+                            id: edge.id,
+                            other: edge.task_id,
+                            created_by: edge.created_by,
+                        });
+                    }
                 }
-            }
-            Ok(Deps { waits_on, blocks })
-        })
+                Ok(Deps { waits_on, blocks, truncated: res.truncated })
+            },
+        )
         .await
 }
 

@@ -903,3 +903,119 @@ async fn board_and_task_detail_enforce_registry_admission_for_dependency_list() 
         "approval-gated dependency_list must not leak dep_count: {main_card2}"
     );
 }
+
+#[tokio::test]
+async fn board_and_task_detail_pass_truthful_limit_to_threshold_policy_rules() {
+    async fn seed_pair(hub: &TestHub) -> (i64, i64) {
+        let (_, p) = post(hub, "/api/tasks", Some(BUILDER), json!({ "title": "prereq" })).await;
+        let (_, m) = post(hub, "/api/tasks", Some(BUILDER), json!({ "title": "main" })).await;
+        let p_id = p["id"].as_i64().unwrap();
+        let m_id = m["id"].as_i64().unwrap();
+        let local = ua_core::Caller::local("local", ua_core::identity::Transport::Cli);
+        hub.state
+            .registry
+            .call(
+                &hub.state.hub,
+                &local,
+                "dependency_add",
+                json!({ "task_id": m_id, "depends_on_task_id": p_id }),
+            )
+            .await
+            .unwrap();
+        (p_id, m_id)
+    }
+
+    let make_hub = |tag: &str, yaml: &str| {
+        let path = std::env::temp_dir().join(format!(
+            "ua-deps-threshold-{tag}-{}-{}.yaml",
+            std::process::id(),
+            ua_core::time::now_ms()
+        ));
+        std::fs::write(&path, yaml).unwrap();
+        let mut cfg = config();
+        cfg.policy_file = Some(path.clone());
+        (TestHub::new(cfg), path)
+    };
+
+    // 1. Threshold allowing limit <= 2000 must allow both /api/board and /ui/tasks/:id
+    // (rather than failing closed as threshold_invalid for missing `limit`).
+    let (allow_hub, allow_path) = make_hub(
+        "allow",
+        "rules:\n  - name: allow_deps_2000\n    type: threshold\n    tool: dependency_list\n    field: limit\n    max: 2000\n",
+    );
+    let (p1, m1) = seed_pair(&allow_hub).await;
+    let (status, board_ok) = read(&allow_hub, "/api/board", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{board_ok}");
+    assert!(board_ok.get("error").is_none(), "threshold max: 2000 should allow /api/board: {board_ok}");
+    let open1 =
+        board_ok["columns"].as_array().unwrap().iter().find(|c| c["status"] == "open").unwrap()["cards"]
+            .as_array()
+            .unwrap();
+    let card1 = open1.iter().find(|c| c["id"] == m1).unwrap();
+    assert_eq!(card1["dep_count"], 1, "allowed threshold must return exact dep_count: {card1}");
+
+    let detail_ok = allow_hub.send(get(&format!("/ui/tasks/{m1}"), None, Some(BUILDER))).await;
+    assert_eq!(detail_ok.status(), StatusCode::OK);
+    let html_ok = common::text_body(detail_ok).await;
+    assert!(
+        html_ok.contains(&format!("/ui/tasks/{p1}")),
+        "threshold max: 2000 should render dependency link on task detail: {html_ok}"
+    );
+    let _ = std::fs::remove_file(&allow_path);
+
+    // 2. Tighter threshold (max: 500 < 2000) must refuse both adapters as threshold_breached.
+    let (tight_hub, tight_path) = make_hub(
+        "tight",
+        "rules:\n  - name: cap_deps_500\n    type: threshold\n    tool: dependency_list\n    field: limit\n    max: 500\n",
+    );
+    let (p2, m2) = seed_pair(&tight_hub).await;
+    let (status, board_tight) = read(&tight_hub, "/api/board", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{board_tight}");
+    assert!(
+        board_tight["error"].as_str().is_some_and(|e| e.contains("cap_deps_500")),
+        "threshold max: 500 must refuse /api/board dependency read: {board_tight}"
+    );
+    let open2 =
+        board_tight["columns"].as_array().unwrap().iter().find(|c| c["status"] == "open").unwrap()["cards"]
+            .as_array()
+            .unwrap();
+    let card2 = open2.iter().find(|c| c["id"] == m2).unwrap();
+    assert_eq!(card2["dep_count"], 0, "breached threshold must not leak dep_count: {card2}");
+
+    let detail_tight = tight_hub.send(get(&format!("/ui/tasks/{m2}"), None, Some(BUILDER))).await;
+    assert_eq!(detail_tight.status(), StatusCode::OK);
+    let html_tight = common::text_body(detail_tight).await;
+    assert!(
+        !html_tight.contains(&format!("/ui/tasks/{p2}")),
+        "breached threshold must withhold dependency link on task detail: {html_tight}"
+    );
+    let _ = std::fs::remove_file(&tight_path);
+
+    // 3. Threshold on an unprovided field must still fail closed (threshold_invalid).
+    let (missing_hub, missing_path) = make_hub(
+        "missing",
+        "rules:\n  - name: require_custom_metric\n    type: threshold\n    tool: dependency_list\n    field: unknown_metric\n    max: 10\n",
+    );
+    let (p3, m3) = seed_pair(&missing_hub).await;
+    let (status, board_missing) = read(&missing_hub, "/api/board", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{board_missing}");
+    assert!(
+        board_missing["error"].as_str().is_some_and(|e| e.contains("require_custom_metric")),
+        "missing threshold field must fail closed on /api/board: {board_missing}"
+    );
+    let open3 = board_missing["columns"].as_array().unwrap().iter().find(|c| c["status"] == "open").unwrap()
+        ["cards"]
+        .as_array()
+        .unwrap();
+    let card3 = open3.iter().find(|c| c["id"] == m3).unwrap();
+    assert_eq!(card3["dep_count"], 0, "missing threshold field must not leak dep_count: {card3}");
+
+    let detail_missing = missing_hub.send(get(&format!("/ui/tasks/{m3}"), None, Some(BUILDER))).await;
+    assert_eq!(detail_missing.status(), StatusCode::OK);
+    let html_missing = common::text_body(detail_missing).await;
+    assert!(
+        !html_missing.contains(&format!("/ui/tasks/{p3}")),
+        "missing threshold field must withhold dependency link on task detail: {html_missing}"
+    );
+    let _ = std::fs::remove_file(&missing_path);
+}
