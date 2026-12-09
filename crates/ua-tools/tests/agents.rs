@@ -380,3 +380,77 @@ async fn lifecycle_record_capture() {
     let no_key_again = call(&reg, &hub, &a, "lifecycle_record", json!({"kind": "stop"})).await;
     assert_ne!(no_key["event_id"], no_key_again["event_id"]);
 }
+
+/// `agent_list` reports fleet agents only, as the Python hub does: roster
+/// labels (or, with no roster, well-formed non-human labels) and agents bound
+/// to a registered node. Attribution strings stay out of `agents` and
+/// `counts` and show up in `unregistered` (task #2930).
+#[tokio::test]
+async fn agent_list_reports_fleet_agents_only() {
+    let seed = |hub: &Hub| {
+        let now = "2999-01-01T00:00:00+00:00";
+        hub.db()
+            .write(move |tx| {
+                for label in [
+                    "builder-1",
+                    "nightly-cron",
+                    "operator",
+                    "Alex (authorized in chat via builder-1)",
+                    "node-owner",
+                ] {
+                    tx.execute(
+                        "INSERT INTO agents (org_id, label, created_at, updated_at, last_seen) \
+                         VALUES ('default', ?1, ?2, ?2, ?2)",
+                        rusqlite::params![label, now],
+                    )?;
+                }
+                tx.execute(
+                    "INSERT INTO nodes (org_id, node, agent, facts_json, registered_at, updated_at) \
+                     VALUES ('default', 'node-a', 'node-owner', '{}', ?1, ?1)",
+                    [now],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    let labels = |v: &Value| -> Vec<String> {
+        let mut l: Vec<String> = v["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["label"].as_str().unwrap().to_string())
+            .collect();
+        l.sort();
+        l
+    };
+    let reg = builtin_registry();
+    let a = agent("builder-1");
+
+    // Open roster: well-formed, non-human labels, plus the node's agent.
+    let mut cfg = Config::for_home(std::env::temp_dir());
+    cfg.human_identities = vec!["operator".into()];
+    let hub = Hub::in_memory(cfg).unwrap();
+    seed(&hub);
+    let listed = call(&reg, &hub, &a, "agent_list", json!({})).await;
+    assert_eq!(labels(&listed), ["builder-1", "nightly-cron", "node-owner"], "{listed}");
+    assert_eq!(listed["unregistered"], json!(["Alex (authorized in chat via builder-1)"]));
+    let total: i64 = listed["counts"].as_object().unwrap().values().filter_map(Value::as_i64).sum();
+    assert_eq!(total, 3, "counts cover listed agents only: {listed}");
+
+    // Closed roster: roster labels (never-seen ones as `unknown`) and the node's agent.
+    let mut cfg = Config::for_home(std::env::temp_dir());
+    cfg.human_identities = vec!["operator".into()];
+    cfg.agent_roster = vec!["builder-1".into(), "builder-3".into()];
+    let hub = Hub::in_memory(cfg).unwrap();
+    seed(&hub);
+    let listed = call(&reg, &hub, &a, "agent_list", json!({})).await;
+    assert_eq!(labels(&listed), ["builder-1", "builder-3", "node-owner"], "{listed}");
+    assert_eq!(find(&listed["agents"], "label", "builder-3")["status"], "unknown");
+    assert_eq!(
+        listed["unregistered"],
+        json!(["Alex (authorized in chat via builder-1)", "nightly-cron"]),
+        "a human identity is never drift"
+    );
+    let listed = call(&reg, &hub, &a, "agent_list", json!({ "include_configured": false })).await;
+    assert_eq!(labels(&listed), ["builder-1", "node-owner"], "{listed}");
+}

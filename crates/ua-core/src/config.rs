@@ -92,6 +92,14 @@ pub struct Config {
     /// nobody. Setting it replaces that default rather than adding to it.
     #[serde(default, deserialize_with = "opt_string_or_list", skip_serializing_if = "Option::is_none")]
     pub lifecycle_operators: Option<Vec<String>>,
+    /// The fleet roster: the agent labels `agent_list` reports as fleet
+    /// agents (the Python hub's `UA_AGENT_LABELS`). It is a read filter, not
+    /// an authorization: any authenticated label still works. Empty (the
+    /// default) is an open roster, where every well-formed label that is not
+    /// a human identity is listed. Either way, an agent bound to a registered
+    /// node is listed.
+    #[serde(deserialize_with = "string_or_list")]
+    pub agent_roster: Vec<String>,
     /// Remote nodes one agent may hold in service (registered, not retired).
     /// A registration of a new node name past it is refused (`node_limit`).
     pub node_max_per_agent: u32,
@@ -795,6 +803,7 @@ impl Default for Config {
             agent_tokens: None,
             human_identities: Vec::new(),
             lifecycle_operators: None,
+            agent_roster: Vec::new(),
             node_max_per_agent: 8,
             node_queue_wait_s: 3600,
             node_wait_sweep_s: 60,

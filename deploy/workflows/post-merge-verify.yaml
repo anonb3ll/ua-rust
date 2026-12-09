@@ -1,0 +1,13 @@
+name: post-merge-verify
+description: "Run after a merge lands on the hub: a security audit and a refreshed system_doctor report. Test regression stays with CI on the exact head; the hub host runs no builds."
+inputs: []
+steps:
+  - name: audit
+    tool: security_audit
+    args:
+      remediate: false
+  # refresh: read the system as it is after the merge, not a cached report.
+  - name: doctor
+    tool: system_doctor
+    args:
+      refresh: true
