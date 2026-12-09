@@ -1,0 +1,77 @@
+name: binaries
+
+# Release builds of the `ua` binary for the machines that run a hub or a node
+# (macOS arm64 and Linux x86_64), as downloadable workflow artifacts. Run by
+# hand, or by pushing a `build/**` branch. Building here keeps release builds
+# off the hosts: a release build on an 8 GB hub host starves the hub it is
+# meant to replace. Artifacts are not a release; publishing one is separate.
+on:
+  workflow_dispatch:
+    inputs:
+      features:
+        description: Extra cargo features for ua-cli (comma separated)
+        default: embeddings
+        required: false
+  push:
+    branches: ['build/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: binaries-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            # ort's prebuilt ONNX Runtime objects target macOS 13.4+; linking
+            # at rustc's default 11.0 fails on ___isPlatformVersionAtLeast.
+            macos_target: '14.0'
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    env:
+      FEATURES: ${{ github.event.inputs.features || 'embeddings' }}
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_target }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: binaries-${{ matrix.target }}
+      - name: Link clang's compiler-rt on macOS
+        # ort's CoreML objects call ___isPlatformVersionAtLeast (from
+        # @available), which lives in libclang_rt.osx.a; rustc's link line
+        # does not pull it in.
+        if: runner.os == 'macOS'
+        run: |
+          rt="$(clang --print-resource-dir)/lib/darwin"
+          test -f "$rt/libclang_rt.osx.a"
+          echo "RUSTFLAGS=-C link-arg=-L$rt -C link-arg=-lclang_rt.osx" >> "$GITHUB_ENV"
+      - name: Build
+        run: cargo build --release --locked -p ua-cli --features "$FEATURES"
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="ua-${{ matrix.target }}"
+          mkdir "$out"
+          cp target/release/ua "$out/"
+          ./target/release/ua --version > "$out/VERSION"
+          echo "${GITHUB_SHA}" > "$out/COMMIT"
+          echo "$FEATURES" > "$out/FEATURES"
+          tar -czf "$out.tar.gz" "$out"
+          if command -v sha256sum >/dev/null; then sha256sum "$out.tar.gz"; else shasum -a 256 "$out.tar.gz"; fi > "$out.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ua-${{ matrix.target }}
+          path: |
+            ua-${{ matrix.target }}.tar.gz
+            ua-${{ matrix.target }}.tar.gz.sha256
+          retention-days: 14
