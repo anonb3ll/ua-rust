@@ -415,7 +415,7 @@ async fn client_credentials(state: &AppState, client: Client, form: &HashMap<Str
                 scope,
                 resource: &resource,
             };
-            insert_grant(tx, &g, &client.client_name, "configuration", "client_credentials")?;
+            insert_grant(tx, &g, &client.client_name, "configuration", None, "client_credentials")?;
             Ok(Outcome::Issued(issue_tokens(tx, &cfg, &g, false)?))
         })
         .await;

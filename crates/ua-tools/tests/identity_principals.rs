@@ -152,6 +152,9 @@ const M1_PARTS: [&str; 5] = [
     "identity.v1.people",
 ];
 
+/// Additive schema parts registered after M1 (they depend on `users`).
+const POST_M1_PARTS: [&str; 1] = ["oauth.v3.grant_approver_user_id"];
+
 #[test]
 fn a_fresh_store_gets_the_parts_and_reopening_applies_nothing() {
     let dir = tempfile::tempdir().unwrap();
@@ -161,8 +164,11 @@ fn a_fresh_store_gets_the_parts_and_reopening_applies_nothing() {
     assert_eq!(names[at..at + 2], [STORE_PART_NAME, PRINCIPALS_PART_NAME], "store part first");
     // The two guard parts sweep the tenant tables the earlier parts converted,
     // so they run after all of them; everything between the store part and
-    // them is an identity part. The M1 parts (people) follow the guards.
+    // them is an identity part. The M1 parts (people) follow the guards, and
+    // any post-M1 additive parts follow M1.
     let tail = &names[at + 2..];
+    let (tail, post_m1) = tail.split_at(tail.len().saturating_sub(POST_M1_PARTS.len()));
+    assert_eq!(post_m1, POST_M1_PARTS, "post-M1 parts follow M1");
     let (tail, m1) = tail.split_at(tail.len().saturating_sub(M1_PARTS.len()));
     assert_eq!(m1, M1_PARTS, "the M1 parts follow the guards");
     let (identity, guard) = tail.split_at(tail.len().saturating_sub(2));

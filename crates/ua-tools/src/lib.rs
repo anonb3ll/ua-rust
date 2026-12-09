@@ -349,6 +349,7 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(families::tokens::UI_SESSIONS_TENANT_PART.into());
     parts.push(families::tokens::UI_AUTH_USERS_PART.into());
     parts.push(ua_store::principal_refs::PEOPLE_PART.into());
+    parts.push(families::tokens::OAUTH_GRANT_APPROVER_PART.into());
     parts
 }
 

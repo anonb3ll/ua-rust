@@ -59,9 +59,10 @@ fn parts_before_m1() -> Vec<ua_store::Part> {
 #[test]
 fn the_m1_parts_follow_every_earlier_part_and_keep_their_checksums() {
     let names: Vec<&str> = ua_tools::schema_parts().iter().map(|p| p.name).collect();
-    assert_eq!(names[names.len() - M1.len()..], M1, "registered last, in this order");
+    let m1_at = names.iter().position(|n| *n == M1[0]).unwrap();
+    assert_eq!(&names[m1_at..m1_at + M1.len()], M1, "M1 parts stay in order");
     assert_eq!(
-        names[names.len() - M1.len() - 1],
+        names[m1_at - 1],
         ua_store::org::NO_MOVE_UPDATE_PART.name,
         "after the backfill (I6) and the tenant guard sweep"
     );
@@ -140,7 +141,12 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
         let mut conn = Connection::open(&path).unwrap();
         ua_store::schema::apply(&mut conn, &ua_tools::schema_parts()).unwrap()
     };
-    assert_eq!(applied, M1, "only the M1 parts were pending");
+    let expected: Vec<&str> = M1
+        .iter()
+        .copied()
+        .chain(std::iter::once(ua_tools::families::tokens::OAUTH_GRANT_APPROVER_PART.name))
+        .collect();
+    assert_eq!(applied, expected, "only the M1 and post-M1 parts were pending");
     let after = ua_store::identity::census_at(&path).unwrap();
     for (table, census) in &before {
         if ["schema_parts", "schema_procedures", "event_log", "principal_names"].contains(&table.as_str()) {

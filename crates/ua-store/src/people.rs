@@ -269,13 +269,33 @@ pub fn revoke_ui_session(tx: &mut WriteTx<'_>, id_hash: &str) -> UaResult<usize>
     )?)
 }
 
-/// What [`revoke_user_credentials`] ended, by kind.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// What [`revoke_user_credentials`] (and optional OAuth grant revocation in
+/// `ua login-revoke --oauth-grants`) ended, by kind.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RevokedCredentials {
     pub sessions: usize,
     pub login_links: usize,
     pub ceremonies: usize,
     pub passkeys: usize,
+    pub oauth_grants: usize,
+    pub oauth_tokens: usize,
+    /// Legacy live OAuth grants (`approved_by_user_id IS NULL`) whose display
+    /// name matches this user's name history ambiguously (e.g. a name hand-off
+    /// at the same whole second or a pre-bootstrap grant with no covering
+    /// `principal_names` interval). Left live and reported explicitly so
+    /// another person's grant is never revoked.
+    pub ambiguous_oauth_grants: Vec<String>,
+}
+
+/// Live OAuth grants classified for `ua login-revoke --oauth-grants`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ApproverOAuthGrants {
+    /// Live grant family ids unambiguously attributed to this user.
+    pub revocable: Vec<String>,
+    /// Legacy live grant family ids (`approved_by_user_id IS NULL`) that
+    /// cannot be unambiguously attributed to a single user at `created_at`
+    /// (left live for explicit operator review).
+    pub ambiguous: Vec<String>,
 }
 
 /// End every Control Center credential of user `user_id`, in every
@@ -302,7 +322,104 @@ pub fn revoke_user_credentials(
     let ceremonies = tx.execute("DELETE FROM webauthn_states WHERE user_id = ?1", [user_id])?;
     let passkeys =
         if passkeys { tx.execute("DELETE FROM passkeys WHERE user_id = ?1", [user_id])? } else { 0 };
-    Ok(RevokedCredentials { sessions, login_links, ceremonies, passkeys })
+    Ok(RevokedCredentials {
+        sessions,
+        login_links,
+        ceremonies,
+        passkeys,
+        oauth_grants: 0,
+        oauth_tokens: 0,
+        ambiguous_oauth_grants: Vec::new(),
+    })
+}
+
+/// Classify live (unrevoked) OAuth grants for `ua login-revoke --oauth-grants`.
+///
+/// - Grants carrying an immutable `approved_by_user_id` match solely by that
+///   id (`revocable` if equal to `user_id`, ignored otherwise), regardless of
+///   subsequent renames or same-second name reuse.
+/// - Legacy grants (`approved_by_user_id IS NULL`, excluding non-human
+///   `client_credentials` grants) are resolved through `principal_names` at
+///   whole-second resolution (`YYYY-MM-DDTHH:MM:SS`, matching `attribution.rs`):
+///   - When exactly one `user` principal held `approved_by` in `org_id` at
+///     `created_at` and it is `user_id`, the grant is `revocable`.
+///   - When multiple `user` principals held `approved_by` at that boundary
+///     second and `user_id` is one of them, the grant is `ambiguous` (left
+///     live and reported so another person's grant is never revoked).
+///   - When no `principal_names` interval covers `created_at` (e.g. a
+///     pre-bootstrap grant) and `user_id` held `approved_by` in `org_id`, the
+///     grant is `ambiguous` (left live and reported rather than guessed).
+pub fn live_oauth_grant_families_approved_by(c: &Connection, user_id: &str) -> UaResult<ApproverOAuthGrants> {
+    let mut stmt = c.prepare(
+        "SELECT family_id, approved_by_user_id, grant_type \
+         FROM oauth_grants \
+         WHERE revoked_at IS NULL \
+         ORDER BY created_at, family_id",
+    )?;
+    let rows: Vec<(String, Option<String>, String)> =
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?;
+
+    // Keyed by `g.family_id` (and `user_id` below); the name comparison is
+    // strictly column-to-column against `g.approved_by` (matching
+    // `attribution.rs`), so no caller-supplied label is ever a SQL key.
+    let mut holders_at = c.prepare(
+        "SELECT DISTINCT p.id FROM oauth_grants g \
+         JOIN principal_names p \
+           ON p.org_id = g.org_id \
+          AND p.kind = 'user' \
+          AND p.label = g.approved_by COLLATE NOCASE \
+          AND (p.from_at IS NULL \
+               OR substr(p.from_at, 1, 19) <= replace(substr(g.created_at, 1, 19), ' ', 'T')) \
+          AND (p.to_at IS NULL \
+               OR replace(substr(g.created_at, 1, 19), ' ', 'T') <= substr(p.to_at, 1, 19)) \
+         WHERE g.family_id = ?1",
+    )?;
+    let mut ever_held = c.prepare(
+        "SELECT 1 FROM oauth_grants g \
+         WHERE g.family_id = ?1 \
+           AND ( \
+             EXISTS (SELECT 1 FROM principal_names p \
+                     WHERE p.org_id = g.org_id AND p.kind = 'user' AND p.id = ?2 \
+                       AND p.label = g.approved_by COLLATE NOCASE) \
+             OR EXISTS (SELECT 1 FROM org_memberships m \
+                        WHERE m.org_id = g.org_id AND m.user_id = ?2 \
+                          AND m.name = g.approved_by COLLATE NOCASE) \
+           )",
+    )?;
+
+    let mut out = ApproverOAuthGrants::default();
+    for (family_id, approved_by_user_id, grant_type) in rows {
+        if let Some(uid) = approved_by_user_id {
+            if uid == user_id {
+                out.revocable.push(family_id);
+            }
+            continue;
+        }
+        if grant_type == "client_credentials" {
+            continue;
+        }
+        let hits: Vec<String> =
+            holders_at.query_map([&family_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        match hits.as_slice() {
+            [only] if only == user_id => out.revocable.push(family_id),
+            [_] => {}
+            [] => {
+                let held = ever_held
+                    .query_row(params![&family_id, user_id], |_| Ok(true))
+                    .optional()?
+                    .unwrap_or(false);
+                if held {
+                    out.ambiguous.push(family_id);
+                }
+            }
+            _ => {
+                if hits.iter().any(|id| id == user_id) {
+                    out.ambiguous.push(family_id);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Insert a single-use login link for user `user_id`, recording the name it

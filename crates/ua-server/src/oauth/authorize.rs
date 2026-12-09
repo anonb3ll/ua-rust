@@ -414,6 +414,7 @@ pub fn record_consent(
     let approver = session_in_tx(tx, cfg, sess)?.filter(|s| s.org_id == ua_core::DEFAULT_ORG && s.hub_owner);
     let Some(approver) = approver else { return Ok(Fenced::SourceGone) };
     let human = approver.label;
+    let approver_user_id = approver.user_id;
     let g = GrantInfo {
         family_id: c.family_id,
         client_id: c.client_id,
@@ -421,7 +422,7 @@ pub fn record_consent(
         scope: c.scope,
         resource: c.resource,
     };
-    insert_grant(tx, &g, c.client_name, &human, "authorization_code")?;
+    insert_grant(tx, &g, c.client_name, &human, Some(&approver_user_id), "authorization_code")?;
     tx.execute(
         "INSERT INTO oauth_codes (code_hash, family_id, client_id, redirect_uri, code_challenge, scope, \
          resource, subject, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",

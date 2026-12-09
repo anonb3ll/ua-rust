@@ -45,3 +45,63 @@ pub fn bootstrap(hub: &Hub) -> UaResult<BootstrapReport> {
 pub fn name_held_by_agent(c: &Connection, name: &str) -> UaResult<bool> {
     Ok(crate::families::agents::label_holder(c, name)?.is_some())
 }
+
+/// A verified Control Center browser session carried into tool execution so
+/// credential-issuing writes (`agent_token_issue`, `agent_token_rotate`)
+/// re-check that the session is still live inside the committing write
+/// transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiSessionFence {
+    pub id_hash: String,
+    pub generation: i64,
+    pub user_id: String,
+    pub org_id: String,
+}
+
+tokio::task_local! {
+    static UI_SESSION: UiSessionFence;
+}
+
+/// Run `f` with `fence` bound as the request's Control Center session.
+pub async fn scope_ui_session<F: std::future::Future>(fence: Option<UiSessionFence>, f: F) -> F::Output {
+    match fence {
+        Some(s) => UI_SESSION.scope(s, f).await,
+        None => f.await,
+    }
+}
+
+/// The Control Center session fence bound to the running request, if any.
+pub fn current_ui_session() -> Option<UiSessionFence> {
+    UI_SESSION.try_with(Clone::clone).ok()
+}
+
+/// Re-check a Control Center session inside a credential-issuing write
+/// transaction: the session row must still be live (unrevoked, unexpired), its
+/// membership must still hold `fence.generation` and be allowed to sign in, it
+/// must still bind to `fence.user_id` and `fence.org_id`, and that user must
+/// still be a hub owner. Fails closed with `Unauthenticated` if a concurrent
+/// `ua login-revoke`, logout, or membership change invalidated the session
+/// after middleware authentication.
+pub fn require_live_hub_owner_session(
+    c: &Connection,
+    cfg: &ua_core::Config,
+    fence: &UiSessionFence,
+) -> UaResult<()> {
+    let Some(row) = ua_store::people::ui_session(c, &fence.id_hash)? else {
+        return Err(ua_core::UaError::Unauthenticated(
+            "session revoked or expired before credential write".into(),
+        ));
+    };
+    let Some(m) = session_member(c, &row.org_id, &row.label, row.user_id.as_deref(), fence.generation)?
+    else {
+        return Err(ua_core::UaError::Unauthenticated(
+            "session membership changed or ended before credential write".into(),
+        ));
+    };
+    if m.user_id != fence.user_id || m.org_id != fence.org_id || !is_hub_owner(c, cfg, &m.user_id)? {
+        return Err(ua_core::UaError::Unauthenticated(
+            "session authority changed before credential write".into(),
+        ));
+    }
+    Ok(())
+}

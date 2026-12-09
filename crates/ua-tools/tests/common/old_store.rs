@@ -40,5 +40,6 @@ pub fn people_parts() -> Vec<&'static str> {
         ua_tools::families::org::people_parts().iter().map(|p| p.name).collect();
     names.push(ua_tools::families::tokens::UI_SESSIONS_TENANT_PART.name);
     names.push(ua_tools::families::tokens::UI_AUTH_USERS_PART.name);
+    names.push(ua_tools::families::tokens::OAUTH_GRANT_APPROVER_PART.name);
     names
 }
