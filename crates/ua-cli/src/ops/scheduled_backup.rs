@@ -31,6 +31,10 @@ pub const DEFAULT_KEEP_WEEKLY: u32 = 4;
 pub const DEFAULT_OFFSITE_TIMEOUT_SECS: u64 = 600;
 /// Environment fallback for `--gcs-uri`, read only in `--dir` mode.
 pub const GCS_URI_ENV: &str = "UA_BACKUP_GCS_URI";
+/// Environment fallback for `--age-recipient`, read only in `--dir` mode.
+pub const AGE_RECIPIENT_ENV: &str = "UA_BACKUP_AGE_RECIPIENT";
+/// Suffix of the encrypted offsite copy of a snapshot.
+const AGE_SUFFIX: &str = ".age";
 
 const SNAPSHOT_PREFIX: &str = "ua-";
 const SNAPSHOT_SUFFIX: &str = ".db";
@@ -75,7 +79,7 @@ struct Retention {
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Offsite {
     Skipped { reason: String },
-    Ok { tool: String, objects: Vec<String> },
+    Ok { tool: String, objects: Vec<String>, encrypted: bool },
     Failed { error: String, objects: Vec<String> },
 }
 
@@ -94,6 +98,11 @@ pub fn run(cfg: &Config, dir: &Path, args: &BackupArgs) -> anyhow::Result<()> {
         None => std::env::var(GCS_URI_ENV).ok().filter(|v| !v.trim().is_empty()),
     };
     let gcs_uri = gcs_uri.map(|u| validate_gcs_uri(&u)).transpose()?;
+    let age_recipient = match &args.age_recipient {
+        Some(r) => Some(r.clone()),
+        None => std::env::var(AGE_RECIPIENT_ENV).ok().filter(|v| !v.trim().is_empty()),
+    };
+    let age_recipient = age_recipient.map(|r| validate_age_recipient(&r)).transpose()?;
 
     ensure_dir_private(dir)?;
     check_private_dir(dir)?;
@@ -138,7 +147,13 @@ pub fn run(cfg: &Config, dir: &Path, args: &BackupArgs) -> anyhow::Result<()> {
 
     let offsite = match &gcs_uri {
         None => Offsite::Skipped { reason: format!("no --gcs-uri or {GCS_URI_ENV}") },
-        Some(uri) => copy_to_gcs(&[&dest, &manifest], uri, Duration::from_secs(args.offsite_timeout_secs)),
+        Some(uri) => offsite_copy(
+            &dest,
+            &manifest,
+            uri,
+            age_recipient.as_deref(),
+            Duration::from_secs(args.offsite_timeout_secs),
+        ),
     };
     let offsite_error = match &offsite {
         Offsite::Failed { error, .. } => Some(error.clone()),
@@ -225,8 +240,8 @@ fn plan_retention(stamps: &[DateTime], keep_daily: u32, keep_weekly: u32) -> BTr
 }
 
 /// Apply retention in `dir`. Touches only regular files named
-/// `ua-<timestamp>.db`, their `.sha256.json` manifests and stray
-/// `-wal`/`-shm` sidecars; never `newest`. Returns (kept, removed).
+/// `ua-<timestamp>.db`, their `.sha256.json` manifests, stray `-wal`/`-shm`
+/// sidecars and leftover `.age` copies; never `newest`. Returns (kept, removed).
 fn prune(
     dir: &Path,
     keep_daily: u32,
@@ -243,8 +258,13 @@ fn prune(
         if !ft.is_file() {
             continue;
         }
-        // A sidecar is never a valid snapshot (backups are standalone files).
-        if let Some(base) = name.strip_suffix("-wal").or_else(|| name.strip_suffix("-shm"))
+        // A sidecar is never a valid snapshot (backups are standalone files),
+        // and an encrypted copy left by a run killed mid-upload is never
+        // current (prune runs before this run's offsite copy is made).
+        if let Some(base) = name
+            .strip_suffix("-wal")
+            .or_else(|| name.strip_suffix("-shm"))
+            .or_else(|| name.strip_suffix(AGE_SUFFIX))
             && snapshot_stamp(base).is_some()
         {
             fs::remove_file(&path).with_context(|| format!("removing sidecar {}", path.display()))?;
@@ -319,20 +339,68 @@ fn resolve_tool(name: &str) -> Option<PathBuf> {
         .find(|p| is_executable(p))
 }
 
+/// An age recipient (`age1...` or an SSH public key), passed to `age -r`
+/// as one argument.
+fn validate_age_recipient(r: &str) -> anyhow::Result<String> {
+    let r = r.trim();
+    if r.is_empty() || r.starts_with('-') || r.chars().any(char::is_control) {
+        bail!("--age-recipient / {AGE_RECIPIENT_ENV} must be an age or SSH public key recipient");
+    }
+    Ok(r.to_string())
+}
+
+/// The offsite copy: the snapshot (encrypted to `recipient` with `age` when
+/// one is set, uploaded as `<name>.age`), then its manifest. The manifest
+/// stays plaintext: it holds the digest of the plaintext snapshot (checked
+/// after decrypting) and table counts, no row data. The encrypted file is a
+/// temporary in the private backup directory, removed after the upload.
+fn offsite_copy(
+    snapshot: &Path,
+    manifest: &Path,
+    uri: &str,
+    recipient: Option<&str>,
+    timeout: Duration,
+) -> Offsite {
+    let Some(recipient) = recipient else {
+        return copy_to_gcs(&[snapshot, manifest], uri, timeout, false);
+    };
+    let encrypted = snapshot.with_file_name(format!("{}{AGE_SUFFIX}", file_name(snapshot)));
+    let objects = vec![format!("{uri}/{}", file_name(&encrypted)), format!("{uri}/{}", file_name(manifest))];
+    let Some(age) = resolve_tool("age") else {
+        return Offsite::Failed {
+            error: "--age-recipient is set but `age` was not found on PATH".into(),
+            objects,
+        };
+    };
+    let argv: Vec<OsString> = vec![
+        "-r".into(),
+        recipient.into(),
+        "-o".into(),
+        encrypted.as_os_str().to_owned(),
+        snapshot.as_os_str().to_owned(),
+    ];
+    let result = match run_bounded(&age, &argv, timeout) {
+        Ok(()) => copy_to_gcs(&[&encrypted, manifest], uri, timeout, true),
+        Err(e) => Offsite::Failed { error: format!("age: {e}"), objects },
+    };
+    let _ = fs::remove_file(&encrypted);
+    result
+}
+
 /// Copy each file to `<uri>/<file name>`, the snapshot first and its
 /// manifest last, so a manifest offsite always has its snapshot beside it.
-/// Tries `gsutil cp`, then `gcloud storage cp`; the first tool that copies
-/// every file wins.
-fn copy_to_gcs(files: &[&Path], uri: &str, timeout: Duration) -> Offsite {
+/// Tries `gcloud storage cp`, then `gsutil cp` (in maintenance mode); the
+/// first tool that copies every file wins.
+fn copy_to_gcs(files: &[&Path], uri: &str, timeout: Duration, encrypted: bool) -> Offsite {
     let objects: Vec<String> = files.iter().map(|f| format!("{uri}/{}", file_name(f))).collect();
     let candidates: Vec<(String, PathBuf, Vec<&str>)> =
-        [("gsutil", vec!["cp"]), ("gcloud", vec!["storage", "cp"])]
+        [("gcloud", vec!["storage", "cp"]), ("gsutil", vec!["cp"])]
             .into_iter()
             .filter_map(|(name, sub)| resolve_tool(name).map(|bin| (name.to_string(), bin, sub)))
             .collect();
     if candidates.is_empty() {
         return Offsite::Failed {
-            error: "neither gsutil nor gcloud was found on PATH or in a Google Cloud SDK directory".into(),
+            error: "neither gcloud nor gsutil was found on PATH or in a Google Cloud SDK directory".into(),
             objects,
         };
     }
@@ -347,7 +415,7 @@ fn copy_to_gcs(files: &[&Path], uri: &str, timeout: Duration) -> Offsite {
                 continue 'tools;
             }
         }
-        return Offsite::Ok { tool: name.clone(), objects };
+        return Offsite::Ok { tool: name.clone(), objects, encrypted };
     }
     Offsite::Failed { error: errors.join("; "), objects }
 }
@@ -443,6 +511,15 @@ mod tests {
     fn retention_never_drops_the_only_snapshot() {
         let stamps = vec![dt("20261209T120000Z")];
         assert_eq!(plan_retention(&stamps, 1, 0).len(), 1);
+    }
+
+    #[test]
+    fn age_recipient_validation() {
+        assert_eq!(validate_age_recipient(" age1abc ").unwrap(), "age1abc");
+        assert_eq!(validate_age_recipient("ssh-ed25519 AAAAC3 me").unwrap(), "ssh-ed25519 AAAAC3 me");
+        assert!(validate_age_recipient("").is_err());
+        assert!(validate_age_recipient("-R").is_err());
+        assert!(validate_age_recipient("age1\nx").is_err());
     }
 
     #[test]

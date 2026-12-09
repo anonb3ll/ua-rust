@@ -37,6 +37,11 @@ pub struct BackupArgs {
     /// with gsutil or gcloud. Falls back to `UA_BACKUP_GCS_URI`.
     #[arg(long, requires = "dir", value_name = "GS_URI")]
     pub gcs_uri: Option<String>,
+    /// With `--dir`: encrypt the offsite snapshot to this age recipient
+    /// (`age1...` or an SSH public key) with the `age` tool before upload; the
+    /// object is `<name>.age`. Falls back to `UA_BACKUP_AGE_RECIPIENT`.
+    #[arg(long, requires = "dir", value_name = "RECIPIENT")]
+    pub age_recipient: Option<String>,
     /// With `--dir`: seconds one offsite copy command may run.
     #[arg(long, default_value_t = super::scheduled_backup::DEFAULT_OFFSITE_TIMEOUT_SECS)]
     pub offsite_timeout_secs: u64,
@@ -114,8 +119,14 @@ pub fn run_backup(cfg: &Config, args: BackupArgs) -> anyhow::Result<()> {
     let Some(to) = args.to.as_deref() else {
         bail!("pass --to <PATH> or --dir <DIR>");
     };
-    if args.keep_daily.is_some() || args.keep_weekly.is_some() || args.gcs_uri.is_some() {
-        bail!("--keep-daily, --keep-weekly and --gcs-uri apply only to scheduled backups (--dir)");
+    if args.keep_daily.is_some()
+        || args.keep_weekly.is_some()
+        || args.gcs_uri.is_some()
+        || args.age_recipient.is_some()
+    {
+        bail!(
+            "--keep-daily, --keep-weekly, --gcs-uri and --age-recipient apply only to scheduled backups (--dir)"
+        );
     }
     check_dir_owner(&cfg.home)?;
     let db_path = cfg.db_path();

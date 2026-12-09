@@ -15,15 +15,18 @@
     sudo launchctl bootstrap system /Library/LaunchDaemons/com.example.ua-backup.plist
     sudo launchctl kickstart system/com.example.ua-backup    # one run now, to check it
 
-  Offsite copy (optional): set UA_BACKUP_GCS_URI below to your bucket and
-  give _ua-hub its own gcloud configuration in CLOUDSDK_CONFIG, signed in as a
-  service account that can only create objects in that bucket
-  (roles/storage.objectCreator). docs/operations.md has the commands. gsutil
-  is tried first, then `gcloud storage cp`, from PATH below or the usual
-  Cloud SDK directories. With a bucket set, a failed copy exits non-zero (the
-  local snapshot is kept) and is logged to the stderr file below. Delete both
-  GCS keys to skip the copy. A calendar run missed while the Mac slept runs
-  at the next wake.
+  Offsite copy (optional, off as shipped): move the UA_BACKUP_GCS_URI and
+  CLOUDSDK_CONFIG keys out of the comment in EnvironmentVariables below, set
+  your bucket, and give _ua-hub its own gcloud configuration in
+  CLOUDSDK_CONFIG, signed in as a service account that can only create
+  objects in that bucket (roles/storage.objectCreator). Set
+  UA_BACKUP_AGE_RECIPIENT too (needs the `age` tool on PATH) so only
+  ciphertext leaves the Mac. docs/operations.md has the commands, and the
+  bucket lifecycle rule that keeps the offsite copy from growing forever.
+  `gcloud storage cp` is tried first, then gsutil, from PATH below or the
+  usual Cloud SDK directories. With a bucket set, a failed copy exits
+  non-zero (the local snapshot is kept) and is logged to the stderr file
+  below. A calendar run missed while the Mac slept runs at the next wake.
 -->
 <plist version="1.0">
 <dict>
@@ -56,10 +59,14 @@
     <string>/Library/Application Support/ua-rust</string>
     <key>PATH</key>
     <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+    <!-- Offsite copy, off until enabled (see the header comment):
     <key>UA_BACKUP_GCS_URI</key>
     <string>gs://replace-with-your-bucket/ua-rust</string>
     <key>CLOUDSDK_CONFIG</key>
     <string>/Library/Application Support/ua-rust-gcloud</string>
+    <key>UA_BACKUP_AGE_RECIPIENT</key>
+    <string>age1replace-with-your-public-key</string>
+    -->
   </dict>
 
   <key>WorkingDirectory</key>

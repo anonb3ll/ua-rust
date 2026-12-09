@@ -33,9 +33,10 @@ from its commit history.
   re-verifies the snapshot with a dry-run restore pinned to its digest
   (deleting it on failure), keeps the newest snapshot of 7 days and 4 older
   ISO weeks (`--keep-daily`, `--keep-weekly`), and copies the snapshot and
-  manifest to Google Cloud Storage with gsutil or gcloud when `--gcs-uri` or
-  `UA_BACKUP_GCS_URI` is set; a failed offsite copy fails the run with the
-  local snapshot kept. New templates `deploy/systemd/ua-backup.service`,
+  manifest to Google Cloud Storage with gcloud or gsutil when `--gcs-uri` or
+  `UA_BACKUP_GCS_URI` is set, encrypting the snapshot with `age` first when
+  `--age-recipient` or `UA_BACKUP_AGE_RECIPIENT` is set; a failed offsite
+  copy fails the run with the local snapshot kept. New templates `deploy/systemd/ua-backup.service`,
   `deploy/systemd/ua-backup.timer` and
   `deploy/launchd/com.example.ua-backup.plist` run it daily
   (docs/operations.md, "Scheduled backups").

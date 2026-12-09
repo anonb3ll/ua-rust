@@ -672,24 +672,44 @@ fn ua_backup_cmd(home: &Path, stubs: &Path) -> Command {
     cmd
 }
 
-/// Write executable `gsutil` and `gcloud` stand-ins into `dir`. With `ok`,
-/// gsutil copies `$2` to `$GS_ROOT/<object name>` and logs its arguments;
-/// otherwise both fail as a denied upload would.
+/// Write executable `gcloud` and `gsutil` stand-ins into `dir`. `works`
+/// names the one that copies (`$GS_ROOT/<object name>`, logging its
+/// arguments to `$GS_ROOT/log`); the other, or both with `"none"`, fails as
+/// a denied upload would.
 #[cfg(unix)]
-fn write_gcs_stubs(dir: &Path, ok: bool) {
+fn write_gcs_stubs(dir: &Path, works: &str) {
     use std::os::unix::fs::PermissionsExt;
     fs::create_dir_all(dir).unwrap();
-    let gsutil = if ok {
-        "#!/bin/sh\necho \"$*\" >> \"$GS_ROOT/log\"\ncp \"$2\" \"$GS_ROOT/${3##*/}\"\n"
+    let gcloud = if works == "gcloud" {
+        "#!/bin/sh\necho \"gcloud $*\" >> \"$GS_ROOT/log\"\ncp \"$3\" \"$GS_ROOT/${4##*/}\"\n"
+    } else {
+        "#!/bin/sh\necho 'ERROR: (gcloud.storage.cp) 403 denied' >&2\nexit 1\n"
+    };
+    let gsutil = if works == "gsutil" {
+        "#!/bin/sh\necho \"gsutil $*\" >> \"$GS_ROOT/log\"\ncp \"$2\" \"$GS_ROOT/${3##*/}\"\n"
     } else {
         "#!/bin/sh\necho 'AccessDeniedException: 403 gsutil denied' >&2\nexit 1\n"
     };
-    let gcloud = "#!/bin/sh\necho 'ERROR: (gcloud.storage.cp) 403 denied' >&2\nexit 1\n";
-    for (name, body) in [("gsutil", gsutil), ("gcloud", gcloud)] {
+    for (name, body) in [("gcloud", gcloud), ("gsutil", gsutil)] {
         let p = dir.join(name);
         fs::write(&p, body).unwrap();
         fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
     }
+}
+
+/// An `age` stand-in for `age -r R -o OUT IN`: OUT is `AGE:R` then IN's bytes.
+/// With `ok = false` it fails.
+#[cfg(unix)]
+fn write_age_stub(dir: &Path, ok: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let body = if ok {
+        "#!/bin/sh\n{ echo \"AGE:$2\"; cat \"$5\"; } > \"$4\"\n"
+    } else {
+        "#!/bin/sh\necho 'age: error: bad recipient' >&2\nexit 1\n"
+    };
+    let p = dir.join("age");
+    fs::write(&p, body).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
 #[cfg(unix)]
@@ -719,7 +739,7 @@ fn scheduled_backup_verifies_prunes_and_copies_offsite() {
     let gs_root = root.path().join("gcs");
     fs::create_dir_all(&gs_root).unwrap();
     let stubs = root.path().join("gcs-stubs");
-    write_gcs_stubs(&stubs, true);
+    write_gcs_stubs(&stubs, "gcloud");
 
     // Older generations (only the name matters to retention), a manifest, a
     // stray sidecar, and a file retention must never touch.
@@ -789,11 +809,13 @@ fn scheduled_backup_verifies_prunes_and_copies_offsite() {
 
     // Offsite: the snapshot, then its manifest, byte for byte.
     assert_eq!(rep["offsite"]["status"], "ok");
-    assert_eq!(rep["offsite"]["tool"], "gsutil");
+    assert_eq!(rep["offsite"]["tool"], "gcloud", "gcloud storage is preferred over gsutil");
+    assert_eq!(rep["offsite"]["encrypted"], false);
     assert_eq!(rep["offsite"]["objects"][0], format!("gs://bucket/ua-rust/{name}"));
     let log = fs::read_to_string(gs_root.join("log")).unwrap();
     let lines: Vec<&str> = log.lines().collect();
     assert_eq!(lines.len(), 2, "{log}");
+    assert!(lines[0].starts_with("gcloud storage cp "), "{log}");
     assert!(lines[0].ends_with(&format!("gs://bucket/ua-rust/{name}")), "{log}");
     assert!(lines[1].ends_with(&format!("gs://bucket/ua-rust/{name}.sha256.json")), "{log}");
     assert_eq!(fs::read(gs_root.join(&name)).unwrap(), fs::read(&snap).unwrap());
@@ -808,6 +830,69 @@ fn scheduled_backup_verifies_prunes_and_copies_offsite() {
 
 #[cfg(unix)]
 #[test]
+fn scheduled_backup_encrypts_the_offsite_snapshot_with_age() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("hub-home");
+    init_hub(&home);
+    let dir = root.path().join("backups");
+    private_dir(&dir);
+    let gs_root = root.path().join("gcs");
+    fs::create_dir_all(&gs_root).unwrap();
+    let stubs = root.path().join("gcs-stubs");
+    // gcloud is refused here, so this also covers the gsutil fallback.
+    write_gcs_stubs(&stubs, "gsutil");
+    write_age_stub(&stubs, true);
+
+    let out = ua_backup_cmd(&home, &stubs)
+        .env("GS_ROOT", &gs_root)
+        .env("UA_BACKUP_AGE_RECIPIENT", "age1testrecipient")
+        .args(["backup", "--dir", dir.to_str().unwrap(), "--gcs-uri", "gs://bucket/ua-rust"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    let rep = parse_stdout_json(&out);
+    let snap = PathBuf::from(rep["path"].as_str().unwrap());
+    let name = snap.file_name().unwrap().to_str().unwrap().to_string();
+    assert_eq!(rep["offsite"]["status"], "ok", "{}", rep["offsite"]);
+    assert_eq!(rep["offsite"]["tool"], "gsutil");
+    assert_eq!(rep["offsite"]["encrypted"], true);
+    assert_eq!(rep["offsite"]["objects"][0], format!("gs://bucket/ua-rust/{name}.age"));
+    assert_eq!(rep["offsite"]["objects"][1], format!("gs://bucket/ua-rust/{name}.sha256.json"));
+
+    // Only ciphertext leaves the host; the plaintext manifest rides beside it.
+    assert!(!gs_root.join(&name).exists(), "the plaintext snapshot is never uploaded");
+    let uploaded = fs::read(gs_root.join(format!("{name}.age"))).unwrap();
+    let mut want = b"AGE:age1testrecipient\n".to_vec();
+    want.extend(fs::read(&snap).unwrap());
+    assert_eq!(uploaded, want);
+    assert!(gs_root.join(format!("{name}.sha256.json")).is_file());
+    // The temporary encrypted copy is removed from the backup directory.
+    assert!(!dir.join(format!("{name}.age")).exists());
+
+    // An age failure fails the run, keeps the snapshot, uploads nothing.
+    write_age_stub(&stubs, false);
+    fs::remove_file(gs_root.join("log")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let out = ua_backup_cmd(&home, &stubs)
+        .env("GS_ROOT", &gs_root)
+        .args(["backup", "--dir", dir.to_str().unwrap(), "--gcs-uri", "gs://b/p", "--age-recipient", "age1x"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let rep = parse_stdout_json(&out);
+    assert_eq!(rep["offsite"]["status"], "failed");
+    assert!(rep["offsite"]["error"].as_str().unwrap().starts_with("age:"), "{}", rep["offsite"]);
+    assert!(PathBuf::from(rep["path"].as_str().unwrap()).is_file());
+    assert!(!gs_root.join("log").exists(), "nothing was uploaded");
+    let leftovers = fs::read_dir(&dir)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "age"))
+        .count();
+    assert_eq!(leftovers, 0);
+}
+
+#[cfg(unix)]
+#[test]
 fn scheduled_backup_offsite_failure_fails_the_run_and_keeps_the_snapshot() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("hub-home");
@@ -815,7 +900,7 @@ fn scheduled_backup_offsite_failure_fails_the_run_and_keeps_the_snapshot() {
     let dir = root.path().join("backups");
     private_dir(&dir);
     let stubs = root.path().join("gcs-stubs");
-    write_gcs_stubs(&stubs, false);
+    write_gcs_stubs(&stubs, "none");
 
     // The bucket comes from the environment this time.
     let out = ua_backup_cmd(&home, &stubs)
@@ -848,7 +933,7 @@ fn scheduled_backup_refuses_unsafe_dirs_and_mixed_modes() {
     let home = root.path().join("hub-home");
     init_hub(&home);
     let stubs = root.path().join("gcs-stubs");
-    write_gcs_stubs(&stubs, true);
+    write_gcs_stubs(&stubs, "gcloud");
 
     let shared = root.path().join("shared");
     fs::create_dir_all(&shared).unwrap();
@@ -879,6 +964,7 @@ fn scheduled_backup_refuses_unsafe_dirs_and_mixed_modes() {
         vec!["backup", "--to", "x.db", "--dir", "y"],
         vec!["backup", "--to", "x.db", "--keep-daily", "3"],
         vec!["backup", "--to", "x.db", "--gcs-uri", "gs://b"],
+        vec!["backup", "--to", "x.db", "--age-recipient", "age1x"],
         vec!["backup", "--dir", "y", "--force"],
         vec!["backup"],
     ] {

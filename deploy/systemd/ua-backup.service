@@ -14,12 +14,16 @@
 # (root-owned, 0600; systemd reads it before dropping to ua-hub):
 #   UA_BACKUP_GCS_URI=gs://replace-with-your-bucket/ua-rust
 #   CLOUDSDK_CONFIG=/var/lib/ua-rust-gcloud
+#   UA_BACKUP_AGE_RECIPIENT=age1replace-with-your-public-key
+# The age recipient (needs the `age` tool) encrypts the snapshot before it
+# leaves the host; keep the matching identity offline. Set a bucket lifecycle
+# delete rule too (docs/operations.md): retention here is local only.
 # and give ua-hub its own gcloud configuration, with a service account that
 # can only create objects in that bucket (roles/storage.objectCreator):
 #   sudo install -d -m 0700 -o ua-hub -g ua-hub /var/lib/ua-rust-gcloud
 #   sudo -u ua-hub CLOUDSDK_CONFIG=/var/lib/ua-rust-gcloud \
 #     gcloud auth activate-service-account --key-file=/path/to/key.json
-# then delete the key file. gsutil is tried first, then `gcloud storage cp`,
+# then delete the key file. `gcloud storage cp` is tried first, then gsutil,
 # from PATH or the usual Cloud SDK directories. With a bucket set, a failed
 # copy fails this unit (the local snapshot is kept), so `systemctl --failed`
 # and OnFailure= alerting see it. Without one, the copy is skipped.

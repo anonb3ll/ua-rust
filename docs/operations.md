@@ -126,10 +126,16 @@ ua backup --to /var/backups/ua-rust/ua-20261120.db --manifest
    manifests and stray `-wal`/`-shm` sidecars; other files in `DIR` are left
    alone;
 6. with `--gcs-uri gs://bucket/prefix` (or `UA_BACKUP_GCS_URI`), copies the
-   snapshot, then its manifest, to `gs://bucket/prefix/<name>` with `gsutil cp`
-   or else `gcloud storage cp` (found on `PATH` or in the usual Cloud SDK
-   directories, run with the caller's environment so `CLOUDSDK_CONFIG`
-   applies, each copy limited by `--offsite-timeout-secs`, default 600).
+   snapshot, then its manifest, to `gs://bucket/prefix/<name>` with
+   `gcloud storage cp` or else `gsutil cp` (found on `PATH` or in the usual
+   Cloud SDK directories, run with the caller's environment so
+   `CLOUDSDK_CONFIG` applies, each copy limited by `--offsite-timeout-secs`,
+   default 600). With `--age-recipient` (or `UA_BACKUP_AGE_RECIPIENT`) set to
+   an [age](https://age-encryption.org) public key, the snapshot is first
+   encrypted with the `age` tool and uploaded as `<name>.age` instead; the
+   temporary encrypted file is removed afterwards. The manifest stays
+   plaintext: it carries the plaintext snapshot's digest and table counts, no
+   row data.
 
 It prints a JSON summary (`path`, `manifest`, `backup`, `verified`,
 `retention`, `offsite`). A configured offsite copy that fails makes the run
@@ -148,8 +154,7 @@ to 15 minutes, `Persistent=true`), and
 (daily at 03:15). Both run as the hub user. For the offsite copy, give that
 user its own gcloud configuration signed in as a service account that can
 only create objects in the bucket (`roles/storage.objectCreator`; no read or
-delete, so a compromised host cannot erase the offsite history), and set
-object versioning or a retention policy on the bucket for its own lifecycle:
+delete, so a compromised host cannot erase the offsite history):
 
 ```sh
 sudo install -d -m 0700 -o ua-hub -g ua-hub /var/lib/ua-rust-gcloud
@@ -158,9 +163,34 @@ sudo -u ua-hub CLOUDSDK_CONFIG=/var/lib/ua-rust-gcloud \
 shred -u /path/to/key.json
 ```
 
-Retention applies to the local directory only. The offsite manifest is a
-second copy of the digest, kept apart from the backup directory, but it is
-still unsigned: for a restore, take `--expected-sha256` from a record you
+A snapshot holds message bodies, memory, people records and token hashes.
+Without `--age-recipient` it is uploaded in plaintext, readable by anyone
+with storage read on the bucket's project, so set a recipient and keep the
+matching identity offline. To restore from the offsite copy:
+
+```sh
+gcloud storage cp gs://bucket/ua-rust/ua-<ts>.db.age gs://bucket/ua-rust/ua-<ts>.db.sha256.json .
+age -d -i /path/to/offline-identity.txt -o ua-<ts>.db ua-<ts>.db.age
+ua restore --from ua-<ts>.db --dry-run --expected-sha256 <digest from the timer's log>
+```
+
+Retention applies to the local directory only, and the object-creator
+account cannot delete, so the bucket grows by one snapshot a day until a
+lifecycle rule removes old objects. Match it to local retention (7 daily
+plus 4 weekly is about 35 days):
+
+```sh
+cat > lifecycle.json <<'JSON'
+{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 35, "matchesPrefix": ["ua-rust/"]}}]}
+JSON
+gcloud storage buckets update gs://replace-with-your-bucket --lifecycle-file=lifecycle.json
+```
+
+A bucket retention policy (`--retention-period`) blocks deletion for its
+period, against a compromised host or a mistaken delete; keep it shorter
+than the lifecycle age, or the lifecycle rule cannot remove anything. The
+offsite manifest is a second copy of the digest, kept apart from the backup
+directory, but it is still unsigned: for a restore, take `--expected-sha256` from a record you
 trust (the summary in the timer's log, or the offsite manifest checked
 against it). Litestream ([`deploy/litestream/litestream.yml`](../deploy/litestream/litestream.yml))
 remains the option for continuous WAL replication to S3-compatible storage;
