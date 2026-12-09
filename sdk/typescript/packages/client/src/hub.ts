@@ -141,6 +141,7 @@ export type FetchLike = (
   status: number;
   headers: { get(name: string): string | null };
   text(): Promise<string>;
+  body?: { cancel?: () => Promise<unknown> | void } | null;
 }>;
 
 export type HubTransportOptions = {

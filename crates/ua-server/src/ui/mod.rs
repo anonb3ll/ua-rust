@@ -141,6 +141,17 @@ impl Ui {
         }
     }
 
+    /// Like [`Ui::call_read`], for a governed read-only repository query via
+    /// [`ua_tools::Registry::run_read`].
+    pub async fn run_read<T, F, Fut>(&self, tool: &'static str, args: Value, run: F) -> UaResult<T>
+    where
+        F: FnOnce(Caller, Value) -> Fut,
+        Fut: std::future::Future<Output = UaResult<T>>,
+    {
+        let fut = self.state.registry.run_read(&self.state.hub, &self.caller, tool, args, run);
+        if self.human_session() { ua_tools::registry::page_reads(fut).await } else { fut.await }
+    }
+
     /// Like [`Ui::call_read`], with the error flattened to display text.
     pub async fn read(&self, tool: &str, args: Value) -> Result<Value, String> {
         self.call_read(tool, args).await.map_err(|e| describe(tool, &e))

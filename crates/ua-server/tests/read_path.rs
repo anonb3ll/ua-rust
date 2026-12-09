@@ -67,6 +67,26 @@ async fn a_human_browser_session_composes_pages_without_tool_calls_rows() {
     assert_eq!(board.status(), StatusCode::OK);
     assert!(text_body(board).await.contains("Wire the board"));
     assert_eq!(total(&hub), before, "a page view wrote tool_calls rows: {:?}", rows(&hub));
+
+    // /ui/tasks/{id} also runs `task_comment` (a mixed read/write tool whose
+    // row is kept), so assert specifically that its `dependency_list` read
+    // runs inside `page_reads` and leaves no `tool_calls` row for a human
+    // browser session, while an agent caller still records `dependency_list`.
+    let detail = hub.send(get("/ui/tasks/1", Some(&cookie), None)).await;
+    assert_eq!(detail.status(), StatusCode::OK);
+    assert!(text_body(detail).await.contains("Wire the board"));
+    assert!(
+        !rows(&hub).iter().any(|(tool, _, _)| tool == "dependency_list"),
+        "human /ui/tasks/1 view wrote dependency_list row: {:?}",
+        rows(&hub)
+    );
+    let agent_detail = hub.send(get("/ui/tasks/1", None, Some(BUILDER))).await;
+    assert_eq!(agent_detail.status(), StatusCode::OK);
+    assert!(
+        rows(&hub).iter().any(|(tool, page, count)| tool == "dependency_list" && !page && *count == 1),
+        "agent /ui/tasks/1 view should record dependency_list: {:?}",
+        rows(&hub)
+    );
 }
 
 /// An agent bearer token reading the board is recorded: one summary row per

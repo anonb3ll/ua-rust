@@ -345,6 +345,18 @@ function encodePlatformPathSegment(value: string, label: string): string {
   return encodeURIComponent(value);
 }
 
+const DEFAULT_TIMEOUT_MS = 30_000;
+
+async function cancelResponseBody(
+  response: Awaited<ReturnType<FetchLike>>,
+): Promise<void> {
+  try {
+    await response.body?.cancel?.();
+  } catch {
+    // Best-effort cleanup so keep-alive sockets are not leaked.
+  }
+}
+
 export type ControlCenterClientOptions = {
   /** Hub origin, for example ``http://127.0.0.1:8765``. */
   baseUrl: string;
@@ -352,6 +364,11 @@ export type ControlCenterClientOptions = {
   bearerToken: string;
   /** Optional override for tests. Defaults to global ``fetch``. */
   fetch?: FetchLike;
+  /**
+   * Abort a request if the hub hasn't responded within this many
+   * milliseconds. Default 30000; set ``<= 0`` or ``Infinity`` to disable.
+   */
+  timeoutMs?: number;
 };
 
 export type {
@@ -367,6 +384,7 @@ export class ControlCenterClient {
   readonly baseUrl: string;
   private readonly bearerToken: string;
   private readonly fetchImpl: FetchLike;
+  private readonly timeoutMs: number;
 
   constructor(options: ControlCenterClientOptions) {
     if (!options.baseUrl?.trim()) {
@@ -375,9 +393,14 @@ export class ControlCenterClient {
     if (!options.bearerToken?.trim()) {
       throw new HubAuthError(0, "control center bearer token is required");
     }
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    if (typeof timeoutMs !== "number" || Number.isNaN(timeoutMs)) {
+      throw new HubValidationError("control center timeoutMs must be a number");
+    }
     this.baseUrl = options.baseUrl.replace(/\/$/, "");
     this.bearerToken = options.bearerToken;
     this.fetchImpl = options.fetch ?? (globalThis.fetch as FetchLike);
+    this.timeoutMs = timeoutMs;
   }
 
   /** Fetch the platform object registry; this never grants object access. */
@@ -551,43 +574,94 @@ export class ControlCenterClient {
     );
   }
 
+  private timeoutSignal(): {
+    signal: AbortSignal | undefined;
+    timedOut: () => boolean;
+    cleanup: () => void;
+  } {
+    if (!Number.isFinite(this.timeoutMs) || this.timeoutMs <= 0) {
+      return { signal: undefined, timedOut: () => false, cleanup: () => {} };
+    }
+    let didTimeout = false;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      didTimeout = true;
+      controller.abort(
+        new HubTransportError(`control center request timed out after ${this.timeoutMs}ms`),
+      );
+    }, this.timeoutMs);
+    return {
+      signal: controller.signal,
+      timedOut: () => didTimeout,
+      cleanup: () => clearTimeout(timer),
+    };
+  }
+
   private async getJson<T>(path: string, schema: z.ZodType<T>, label: string): Promise<T> {
-    let response: Awaited<ReturnType<FetchLike>>;
+    const { signal, timedOut, cleanup } = this.timeoutSignal();
     try {
-      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-        method: "GET",
-        headers: { Accept: "application/json", Authorization: `Bearer ${this.bearerToken}` },
-      });
-    } catch (cause) {
-      throw new HubTransportError("control center request failed", { cause });
-    }
-    if (response.status === 401 || response.status === 403) {
-      throw new HubAuthError(response.status, `control center rejected credentials (HTTP ${response.status})`);
-    }
-    if (!response.ok) throw new HubTransportError(`control center HTTP ${response.status}`, { status: response.status });
-    let payload: unknown;
-    try {
-      payload = JSON.parse(await response.text());
-    } catch (cause) {
-      throw new HubTransportError("control center returned invalid JSON", { cause });
-    }
-    if (response.status === 202) {
-      const pending = PendingApprovalEnvelope.safeParse(payload);
-      if (pending.success) {
-        throw new HubApprovalRequiredError(
-          pending.data.approval_id,
-          pending.data.tool,
-          pending.data.payload,
+      let response: Awaited<ReturnType<FetchLike>>;
+      try {
+        response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+          method: "GET",
+          headers: { Accept: "application/json", Authorization: `Bearer ${this.bearerToken}` },
+          ...(signal ? { signal } : {}),
+        });
+      } catch (cause) {
+        if (cause instanceof HubTransportError) {
+          throw cause;
+        }
+        if (timedOut()) {
+          throw new HubTransportError(
+            `control center request timed out after ${this.timeoutMs}ms`,
+            { cause },
+          );
+        }
+        throw new HubTransportError("control center request failed", { cause });
+      }
+      if (response.status === 401 || response.status === 403) {
+        await cancelResponseBody(response);
+        throw new HubAuthError(response.status, `control center rejected credentials (HTTP ${response.status})`);
+      }
+      if (!response.ok) {
+        await cancelResponseBody(response);
+        throw new HubTransportError(`control center HTTP ${response.status}`, { status: response.status });
+      }
+      let payload: unknown;
+      try {
+        payload = JSON.parse(await response.text());
+      } catch (cause) {
+        if (cause instanceof HubTransportError) {
+          throw cause;
+        }
+        if (timedOut()) {
+          throw new HubTransportError(
+            `control center request timed out after ${this.timeoutMs}ms`,
+            { cause },
+          );
+        }
+        throw new HubTransportError("control center returned invalid JSON", { cause });
+      }
+      if (response.status === 202) {
+        const pending = PendingApprovalEnvelope.safeParse(payload);
+        if (pending.success) {
+          throw new HubApprovalRequiredError(
+            pending.data.approval_id,
+            pending.data.tool,
+            pending.data.payload,
+          );
+        }
+        throw new HubValidationError(
+          `control center returned HTTP 202 with invalid pending approval for ${label}`,
+          { cause: pending.error },
         );
       }
-      throw new HubValidationError(
-        `control center returned HTTP 202 with invalid pending approval for ${label}`,
-        { cause: pending.error },
-      );
+      const parsed = schema.safeParse(payload);
+      if (!parsed.success) throw new HubValidationError(`control center returned invalid ${label}`, { cause: parsed.error });
+      return parsed.data;
+    } finally {
+      cleanup();
     }
-    const parsed = schema.safeParse(payload);
-    if (!parsed.success) throw new HubValidationError(`control center returned invalid ${label}`, { cause: parsed.error });
-    return parsed.data;
   }
 
   private async postJson<TRequest, TResponse>(
@@ -601,40 +675,68 @@ export class ControlCenterClient {
     if (!request.success) {
       throw new HubValidationError(`control center ${label} request is invalid`, { cause: request.error });
     }
-    let response: Awaited<ReturnType<FetchLike>>;
+    const { signal, timedOut, cleanup } = this.timeoutSignal();
     try {
-      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-        method: "POST",
-        headers: {
-          Accept: "application/json",
-          Authorization: `Bearer ${this.bearerToken}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(request.data),
-      });
-    } catch (cause) {
-      throw new HubTransportError("control center request failed", { cause });
+      let response: Awaited<ReturnType<FetchLike>>;
+      try {
+        response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+          method: "POST",
+          headers: {
+            Accept: "application/json",
+            Authorization: `Bearer ${this.bearerToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(request.data),
+          ...(signal ? { signal } : {}),
+        });
+      } catch (cause) {
+        if (cause instanceof HubTransportError) {
+          throw cause;
+        }
+        if (timedOut()) {
+          throw new HubTransportError(
+            `control center request timed out after ${this.timeoutMs}ms`,
+            { cause },
+          );
+        }
+        throw new HubTransportError("control center request failed", { cause });
+      }
+      if (response.status === 401 || response.status === 403) {
+        await cancelResponseBody(response);
+        throw new HubAuthError(response.status, `control center rejected credentials (HTTP ${response.status})`);
+      }
+      if (!response.ok) {
+        const detail = await response.text().catch(async () => {
+          await cancelResponseBody(response);
+          return "";
+        });
+        throw new HubTransportError(
+          `control center HTTP ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`,
+          { status: response.status },
+        );
+      }
+      let payload: unknown;
+      try {
+        payload = JSON.parse(await response.text());
+      } catch (cause) {
+        if (cause instanceof HubTransportError) {
+          throw cause;
+        }
+        if (timedOut()) {
+          throw new HubTransportError(
+            `control center request timed out after ${this.timeoutMs}ms`,
+            { cause },
+          );
+        }
+        throw new HubTransportError("control center returned invalid JSON", { cause });
+      }
+      const parsed = responseSchema.safeParse(payload);
+      if (!parsed.success) {
+        throw new HubValidationError(`control center returned invalid ${label} response`, { cause: parsed.error });
+      }
+      return parsed.data;
+    } finally {
+      cleanup();
     }
-    if (response.status === 401 || response.status === 403) {
-      throw new HubAuthError(response.status, `control center rejected credentials (HTTP ${response.status})`);
-    }
-    if (!response.ok) {
-      const detail = await response.text().catch(() => "");
-      throw new HubTransportError(
-        `control center HTTP ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`,
-        { status: response.status },
-      );
-    }
-    let payload: unknown;
-    try {
-      payload = JSON.parse(await response.text());
-    } catch (cause) {
-      throw new HubTransportError("control center returned invalid JSON", { cause });
-    }
-    const parsed = responseSchema.safeParse(payload);
-    if (!parsed.success) {
-      throw new HubValidationError(`control center returned invalid ${label} response`, { cause: parsed.error });
-    }
-    return parsed.data;
   }
 }

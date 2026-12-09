@@ -192,13 +192,41 @@ const ACTIVE: [&str; 4] = ["open", "doing", "waiting_review", "blocked"];
 // ---------------------------------------------------------------------------
 // Tasks
 
+/// Run a composed view (`GET /api/tasks`, `GET /api/board`) under `page_reads`
+/// for a verified human's browser session (0 `tool_calls` rows) or `page_view`
+/// (1 summary row under `tool`) for every other caller.
+async fn run_page_view<F: std::future::Future<Output = Response>>(
+    state: &AppState,
+    id: &AuthIdentity,
+    session: Option<&Extension<crate::login::UiSession>>,
+    who: &Caller,
+    tool: &'static str,
+    view: F,
+) -> Response {
+    if session.is_some() && id.verified && id.kind == ActorKind::Human {
+        ua_tools::registry::page_reads(view).await
+    } else {
+        ua_tools::registry::page_view(&state.hub, who, tool, view).await
+    }
+}
+
+/// The `tool_calls` name of a `/api/tasks` view by a caller other than a
+/// human's browser session.
+pub const TASKS_VIEW_TOOL: &str = "api_tasks";
+
+/// `GET /api/tasks` composes its answer by paging `task_list` across active
+/// statuses (plus optional `done`). For a verified human's browser session
+/// those reads run inside [`ua_tools::registry::page_reads`] and write no
+/// `tool_calls` rows; any other caller runs inside
+/// [`ua_tools::registry::page_view`] with tool `api_tasks`, writing one
+/// summary row per request.
 async fn tasks(
     State(state): State<AppState>,
     Extension(id): Extension<AuthIdentity>,
+    session: Option<Extension<crate::login::UiSession>>,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let caller = caller(&state, &id, &headers);
     let completed_after = match q.get("completed_after") {
         Some(raw) => match normalize_ts(raw) {
             Some(ts) => Some(ts),
@@ -208,6 +236,17 @@ async fn tasks(
         },
         None => None,
     };
+    let who = caller(&state, &id, &headers);
+    let view = tasks_view(state.clone(), who.clone(), q, completed_after);
+    run_page_view(&state, &id, session.as_ref(), &who, TASKS_VIEW_TOOL, view).await
+}
+
+async fn tasks_view(
+    state: AppState,
+    caller: Caller,
+    q: HashMap<String, String>,
+    completed_after: Option<String>,
+) -> Response {
     let project = q.get("project").filter(|p| !p.is_empty()).cloned();
     let mut all = Vec::new();
     let mut errors = Vec::new();
@@ -1155,18 +1194,58 @@ async fn board(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let who = caller(&state, &id, &headers);
-    let human_session = session.is_some() && id.verified && id.kind == ActorKind::Human;
     let view = board_view(state.clone(), who.clone(), q);
-    if human_session {
-        ua_tools::registry::page_reads(view).await
-    } else {
-        ua_tools::registry::page_view(&state.hub, &who, BOARD_VIEW_TOOL, view).await
-    }
+    run_page_view(&state, &id, session.as_ref(), &who, BOARD_VIEW_TOOL, view).await
 }
 
 /// The `tool_calls` name of a board view by a caller other than a human's
 /// browser session.
 pub const BOARD_VIEW_TOOL: &str = "api_board";
+
+const BOARD_DEP_EDGE_LIMIT: i64 = 2000;
+
+/// Outgoing dependency counts for the board's task IDs, governed through
+/// [`ua_tools::Registry::run_read`] for `dependency_list` with the truthful
+/// `limit` input (`BOARD_DEP_EDGE_LIMIT`) enforced in SQL across chunks via
+/// `ua_store::task_dependencies`. Unrelated org-wide edges are filtered out by
+/// `task_ids` before the limit applies, and if the board's visible tasks
+/// exceed `BOARD_DEP_EDGE_LIMIT` outgoing edges, `truncated` is returned as
+/// `true` so the caller never sees silent truncation.
+async fn load_board_dep_counts(
+    state: &AppState,
+    caller: &Caller,
+    task_ids: Vec<i64>,
+) -> ua_core::UaResult<ua_store::task_dependencies::BoardDependencyCounts> {
+    let hub = state.hub.clone();
+    state
+        .registry
+        .run_read(
+            &state.hub,
+            caller,
+            "dependency_list",
+            json!({ "limit": BOARD_DEP_EDGE_LIMIT }),
+            move |admitted, _args| async move {
+                if task_ids.is_empty() {
+                    return Ok(ua_store::task_dependencies::BoardDependencyCounts {
+                        counts: HashMap::new(),
+                        truncated: false,
+                    });
+                }
+                let org = admitted.org_id;
+                hub.db()
+                    .read_async(move |c| {
+                        use ua_store::task_dependencies::{SqliteTaskDependencies, TaskDependenciesRead};
+                        SqliteTaskDependencies::new(c).count_outgoing_task_dependencies(
+                            &org,
+                            &task_ids,
+                            BOARD_DEP_EDGE_LIMIT,
+                        )
+                    })
+                    .await
+            },
+        )
+        .await
+}
 
 async fn board_view(state: AppState, caller: Caller, q: HashMap<String, String>) -> Response {
     let now = now_s();
@@ -1185,32 +1264,38 @@ async fn board_view(state: AppState, caller: Caller, q: HashMap<String, String>)
     };
     let mut errors: Vec<String> = Vec::new();
     let mut tasks: Vec<Value> = Vec::new();
+    let mut truncated = false;
     for status in ACTIVE {
-        let (rows, e, _) = all_tasks(&state, &caller, status, &Map::new()).await;
+        let (rows, e, t) = all_tasks(&state, &caller, status, &Map::new()).await;
         tasks.extend(rows);
         errors.extend(e);
+        truncated |= t;
     }
     let mut done_extra = Map::new();
     done_extra.insert("completed_after".into(), json!(ts_from_s(now - DONE_WINDOW_DAYS * 86400)));
-    let (rows, e, _) = all_tasks(&state, &caller, "done", &done_extra).await;
+    let (rows, e, t) = all_tasks(&state, &caller, "done", &done_extra).await;
     tasks.extend(rows);
     errors.extend(e);
+    truncated |= t;
     if include_cancelled {
-        let (rows, e, _) = all_tasks(&state, &caller, "cancelled", &Map::new()).await;
+        let (rows, e, t) = all_tasks(&state, &caller, "cancelled", &Map::new()).await;
         tasks.extend(rows);
         errors.extend(e);
+        truncated |= t;
     }
-    let mut dep_counts: HashMap<i64, i64> = HashMap::new();
-    match state.registry.call(&state.hub, &caller, "dependency_list", json!({ "limit": 2000 })).await {
-        Ok(v) => {
-            for edge in v["dependencies"].as_array().into_iter().flatten() {
-                if let Some(t) = edge["task_id"].as_i64() {
-                    *dep_counts.entry(t).or_default() += 1;
-                }
-            }
+    let mut task_ids: Vec<i64> = tasks.iter().filter_map(|t| t["id"].as_i64()).collect();
+    task_ids.sort_unstable();
+    task_ids.dedup();
+    let dep_counts = match load_board_dep_counts(&state, &caller, task_ids).await {
+        Ok(res) => {
+            truncated |= res.truncated;
+            res.counts
         }
-        Err(e) => errors.push(e.to_string()),
-    }
+        Err(e) => {
+            errors.push(e.to_string());
+            HashMap::new()
+        }
+    };
     let mut columns: BTreeMap<&str, Vec<Value>> =
         BOARD_LABELS.iter().map(|(s, _)| (*s, Vec::new())).collect();
     let by_id: HashMap<i64, &Value> = tasks.iter().filter_map(|t| t["id"].as_i64().map(|i| (i, t))).collect();
@@ -1326,6 +1411,9 @@ async fn board_view(state: AppState, caller: Caller, q: HashMap<String, String>)
     if !errors.is_empty() {
         out["error"] = json!(errors.join("; "));
         out["errors"] = json!(errors);
+    }
+    if truncated {
+        out["truncated"] = json!(true);
     }
     Json(out).into_response()
 }

@@ -30,6 +30,7 @@ pub mod schema;
 pub mod session_credentials;
 pub mod session_profiles;
 pub mod task_comments;
+pub mod task_dependencies;
 pub mod tool_calls;
 
 pub use db::{Db, Fence, WriteTx};

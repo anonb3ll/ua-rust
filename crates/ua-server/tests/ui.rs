@@ -1182,6 +1182,91 @@ async fn another_organizations_approval_is_missing_over_http_and_the_ui() {
     assert_eq!(status, "pending", "nothing resolved organization B's approval");
 }
 
+#[tokio::test]
+async fn task_detail_loads_waits_on_and_blocks_past_2000_org_wide_edges() {
+    let (app, state) = app(local_config());
+    let me = local();
+
+    // Seed >2,000 unrelated task dependency edges directly in graph_edges so
+    // an org-wide dependency_list(limit=2000) would truncate before our target
+    // task's edges.
+    state
+        .hub
+        .db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO graph_nodes (id, org_id, kind, external_id, display_label, visibility, \
+                 asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, created_at, updated_at) \
+                 VALUES ('tn-bulk-root', 'default', 'task', '100000', 'bulk root', 'org', \
+                 'system', 'system', 'import', 'test:bulk', '{}', ?1, ?1)",
+                [&now],
+            )?;
+            let mut node_stmt = tx.prepare(
+                "INSERT INTO graph_nodes (id, org_id, kind, external_id, display_label, visibility, \
+                 asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, created_at, updated_at) \
+                 VALUES (?1, 'default', 'task', ?2, 'bulk', 'org', \
+                 'system', 'system', 'import', 'test:bulk', '{}', ?3, ?3)",
+            )?;
+            let mut edge_stmt = tx.prepare(
+                "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, assertion_scope, state, \
+                 weight, asserted_by, asserted_by_kind, asserted_at, source_kind, source_ref, \
+                 valid_from, meta_json) \
+                 VALUES (?1, 'default', ?2, 'tn-bulk-root', 'depends_on', '', 'active', 1.0, \
+                 'system', 'system', ?3, 'import', 'test:bulk', ?3, ?4)",
+            )?;
+            for i in 1..=2005_i64 {
+                let node_id = format!("tn-bulk-{i}");
+                let ext_id = (100_000 + i).to_string();
+                let edge_id = format!("te-bulk-{i}");
+                let meta = format!("{{\"dependency_id\":{i}}}");
+                node_stmt.execute(rusqlite::params![node_id, ext_id, now])?;
+                edge_stmt.execute(rusqlite::params![edge_id, node_id, now, meta])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let prereq = call(&state, &me, "task_add", json!({ "title": "Prereq task" })).await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let middle = call(&state, &me, "task_add", json!({ "title": "Middle task" })).await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let downstream =
+        call(&state, &me, "task_add", json!({ "title": "Downstream task" })).await.unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+    call(&state, &me, "dependency_add", json!({ "task_id": middle, "depends_on_task_id": prereq }))
+        .await
+        .unwrap();
+    call(&state, &me, "dependency_add", json!({ "task_id": downstream, "depends_on_task_id": middle }))
+        .await
+        .unwrap();
+
+    // Sanity check: org-wide dependency_list(limit=2000) is indeed truncated
+    // and omits the newly added edges.
+    let listed = call(&state, &me, "dependency_list", json!({ "limit": 2000 })).await.unwrap();
+    assert_eq!(listed["truncated"], true);
+    assert!(
+        !listed["dependencies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["task_id"] == middle || e["depends_on_task_id"] == middle),
+        "org-wide list should have truncated before middle's edges"
+    );
+
+    let resp = send(&app, get(&format!("/ui/tasks/{middle}"), None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    assert!(html.contains("Waits on"), "{html}");
+    assert!(html.contains(&format!("/ui/tasks/{prereq}")), "missing waits_on link: {html}");
+    assert!(html.contains("Blocks"), "{html}");
+    assert!(html.contains(&format!("/ui/tasks/{downstream}")), "missing blocks link: {html}");
+}
+
 /// Slice M2: a Control Center session holds one membership. The hub owner
 /// signed in to the default organization sees its pending approval in the
 /// inbox; switched to its membership in organization B, the same person

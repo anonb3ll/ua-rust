@@ -591,3 +591,431 @@ async fn queue_health_is_scoped_to_caller_organization() {
     assert_eq!(b_health["open"], 1, "{b_health}");
     assert_eq!(b_health["active"], 1, "{b_health}");
 }
+
+#[tokio::test]
+async fn api_tasks_batches_tool_calls_telemetry_like_api_board() {
+    let hub = TestHub::new(config());
+    let (status, _) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "telemetry task" })).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let count_calls = |hub: &TestHub| -> Vec<(String, i64)> {
+        hub.state
+            .hub
+            .db()
+            .read(|c| {
+                let mut stmt =
+                    c.prepare("SELECT tool, COUNT(*) FROM tool_calls GROUP BY tool ORDER BY tool")?;
+                Ok(stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
+            })
+            .unwrap()
+    };
+    let total_calls = |hub: &TestHub| -> i64 { count_calls(hub).iter().map(|(_, n)| n).sum() };
+
+    // A verified human browser session writes 0 tool_calls rows.
+    let cookie = hub.sign_in("operator").await;
+    let before_human = total_calls(&hub);
+    let resp = hub.send(get("/api/tasks?completed_after=2000-01-01", Some(&cookie), None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(total_calls(&hub), before_human, "human browser session wrote rows: {:?}", count_calls(&hub));
+
+    // An agent bearer token writes 1 summary row (`api_tasks`), not 4-5 `task_list` rows.
+    let before_agent = total_calls(&hub);
+    let (status, v) = read(&hub, "/api/tasks?completed_after=2000-01-01", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["total"], 1);
+    let after = count_calls(&hub);
+    assert_eq!(total_calls(&hub), before_agent + 1, "{after:?}");
+    assert!(after.contains(&("api_tasks".to_string(), 1)), "{after:?}");
+    assert!(
+        !after.iter().any(|(tool, _)| tool == "task_list"),
+        "inner task_list pages should not write individual rows: {after:?}"
+    );
+}
+
+#[tokio::test]
+async fn api_board_dep_counts_are_exact_past_2000_edges_and_report_truncation() {
+    let hub = TestHub::new(config());
+
+    // Seed >2,000 unrelated dependency edges in graph_edges first.
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO graph_nodes (id, org_id, kind, external_id, display_label, visibility, \
+                 asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, created_at, updated_at) \
+                 VALUES ('bn-bulk-root', 'default', 'task', '200000', 'bulk root', 'org', \
+                 'system', 'system', 'import', 'test:bulk', '{}', ?1, ?1)",
+                [&now],
+            )?;
+            let mut node_stmt = tx.prepare(
+                "INSERT INTO graph_nodes (id, org_id, kind, external_id, display_label, visibility, \
+                 asserted_by, asserted_by_kind, source_kind, source_ref, meta_json, created_at, updated_at) \
+                 VALUES (?1, 'default', 'task', ?2, 'bulk', 'org', \
+                 'system', 'system', 'import', 'test:bulk', '{}', ?3, ?3)",
+            )?;
+            let mut edge_stmt = tx.prepare(
+                "INSERT INTO graph_edges (id, org_id, src_id, dst_id, kind, assertion_scope, state, \
+                 weight, asserted_by, asserted_by_kind, asserted_at, source_kind, source_ref, \
+                 valid_from, meta_json) \
+                 VALUES (?1, 'default', ?2, 'bn-bulk-root', 'depends_on', '', 'active', 1.0, \
+                 'system', 'system', ?3, 'import', 'test:bulk', ?3, ?4)",
+            )?;
+            for i in 1..=2005_i64 {
+                let node_id = format!("bn-bulk-{i}");
+                let ext_id = (200_000 + i).to_string();
+                let edge_id = format!("be-bulk-{i}");
+                let meta = format!("{{\"dependency_id\":{i}}}");
+                node_stmt.execute(rusqlite::params![node_id, ext_id, now])?;
+                edge_stmt.execute(rusqlite::params![edge_id, node_id, now, meta])?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let (s1, p1) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "prereq 1" })).await;
+    assert_eq!(s1, StatusCode::CREATED, "{p1}");
+    let (s2, p2) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "prereq 2" })).await;
+    assert_eq!(s2, StatusCode::CREATED, "{p2}");
+    let (s3, main) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "main task" })).await;
+    assert_eq!(s3, StatusCode::CREATED, "{main}");
+
+    let p1_id = p1["id"].as_i64().unwrap();
+    let p2_id = p2["id"].as_i64().unwrap();
+    let main_id = main["id"].as_i64().unwrap();
+
+    let local = ua_core::Caller::local("local", ua_core::identity::Transport::Cli);
+    for dep in [p1_id, p2_id] {
+        hub.state
+            .registry
+            .call(
+                &hub.state.hub,
+                &local,
+                "dependency_add",
+                json!({ "task_id": main_id, "depends_on_task_id": dep }),
+            )
+            .await
+            .unwrap();
+    }
+
+    let (status, board) = read(&hub, "/api/board", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    assert!(board.get("truncated").is_none(), "non-truncated board should omit truncated: {board}");
+    let open_cards =
+        board["columns"].as_array().unwrap().iter().find(|c| c["status"] == "open").unwrap()["cards"]
+            .as_array()
+            .unwrap();
+    let main_card = open_cards.iter().find(|c| c["id"] == main_id).unwrap();
+    assert_eq!(main_card["dep_count"], 2, "dep_count should not drop past 2,000 org-wide edges: {main_card}");
+    let p1_card = open_cards.iter().find(|c| c["id"] == p1_id).unwrap();
+    assert_eq!(p1_card["dep_count"], 0, "prereq has no outgoing dependencies: {p1_card}");
+
+    // Non-default org reads exact dep_count from task_dependencies.
+    const ORG_B: &str = "org-b";
+    const B_TOKEN: &str = "org-b-board-token-0123456789abcdef";
+    let b_hash = ua_tools::families::tokens::digest(B_TOKEN);
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES (?1, ?1, 'Org B', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                [ORG_B],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) \
+                 VALUES (?1, 'org-b-builder', ?2, '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![ORG_B, b_hash],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (_, b_pre) = post(&hub, "/api/tasks", Some(B_TOKEN), json!({ "title": "org-b prereq" })).await;
+    let (_, b_main) = post(&hub, "/api/tasks", Some(B_TOKEN), json!({ "title": "org-b main" })).await;
+    let b_pre_id = b_pre["id"].as_i64().unwrap();
+    let b_main_id = b_main["id"].as_i64().unwrap();
+    let org_b_caller = ua_core::Caller {
+        org_id: ORG_B.into(),
+        ..ua_core::Caller::local("org-b-builder", ua_core::identity::Transport::Cli)
+    };
+    hub.state
+        .registry
+        .call(
+            &hub.state.hub,
+            &org_b_caller,
+            "dependency_add",
+            json!({ "task_id": b_main_id, "depends_on_task_id": b_pre_id }),
+        )
+        .await
+        .unwrap();
+    let (status, b_board) = read(&hub, "/api/board", B_TOKEN).await;
+    assert_eq!(status, StatusCode::OK, "{b_board}");
+    let b_open =
+        b_board["columns"].as_array().unwrap().iter().find(|c| c["status"] == "open").unwrap()["cards"]
+            .as_array()
+            .unwrap();
+    let b_card = b_open.iter().find(|c| c["id"] == b_main_id).unwrap();
+    assert_eq!(
+        b_card["dep_count"], 1,
+        "non-default org dep_count should come from task_dependencies: {b_card}"
+    );
+
+    // Profile without dependency_list gets profile-denied error and 0 dep_counts,
+    // without falsely marking task pages as truncated when task_list succeeded.
+    let (status, pub_board) = read(&hub, "/api/board", PUBLIC).await;
+    assert_eq!(status, StatusCode::OK, "{pub_board}");
+    assert!(
+        pub_board["error"].as_str().is_some_and(|e| e.contains("dependency_list")),
+        "public profile should be denied dependency_list: {pub_board}"
+    );
+    assert!(
+        pub_board.get("truncated").is_none(),
+        "non-truncated task_list pages should omit truncated: {pub_board}"
+    );
+
+    // When task_list fails/truncates (e.g. denied by policy), board surfaces truncated: true.
+    let policy_path = std::env::temp_dir().join(format!(
+        "ua-board-policy-{}-{}.yaml",
+        std::process::id(),
+        ua_core::time::now_ms()
+    ));
+    std::fs::write(
+        &policy_path,
+        "rules:\n  - name: deny_task_list\n    type: tool\n    tool: task_list\n    action: deny\n",
+    )
+    .unwrap();
+    let mut denied_cfg = config();
+    denied_cfg.policy_file = Some(policy_path.clone());
+    let denied_hub = TestHub::new(denied_cfg);
+    let (status, trunc_board) = read(&denied_hub, "/api/board", BUILDER).await;
+    let _ = std::fs::remove_file(&policy_path);
+    assert_eq!(status, StatusCode::OK, "{trunc_board}");
+    assert_eq!(
+        trunc_board["truncated"], true,
+        "truncated status pages should surface truncated: true: {trunc_board}"
+    );
+    assert!(
+        trunc_board["error"].as_str().is_some_and(|e| e.contains("deny_task_list")),
+        "denied task_list should report the policy error: {trunc_board}"
+    );
+}
+
+#[tokio::test]
+async fn board_and_task_detail_enforce_registry_admission_for_dependency_list() {
+    let policy_path = std::env::temp_dir().join(format!(
+        "ua-deps-admit-policy-{}-{}.yaml",
+        std::process::id(),
+        ua_core::time::now_ms()
+    ));
+    std::fs::write(
+        &policy_path,
+        "rules:\n  - name: deny_deps\n    type: tool\n    tool: dependency_list\n    action: deny\n",
+    )
+    .unwrap();
+    let mut cfg = config();
+    cfg.policy_file = Some(policy_path.clone());
+    let hub = TestHub::new(cfg);
+
+    let (_, p) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "prereq" })).await;
+    let (_, m) = post(&hub, "/api/tasks", Some(BUILDER), json!({ "title": "main" })).await;
+    let p_id = p["id"].as_i64().unwrap();
+    let m_id = m["id"].as_i64().unwrap();
+    let local = ua_core::Caller::local("local", ua_core::identity::Transport::Cli);
+    hub.state
+        .registry
+        .call(
+            &hub.state.hub,
+            &local,
+            "dependency_add",
+            json!({ "task_id": m_id, "depends_on_task_id": p_id }),
+        )
+        .await
+        .unwrap();
+
+    // BUILDER has developer profile (passes `may("dependency_list")`), but policy denies it.
+    let (status, board) = read(&hub, "/api/board", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{board}");
+    assert!(
+        board["error"].as_str().is_some_and(|e| e.contains("deny_deps")),
+        "policy denial on dependency_list must be enforced on /api/board: {board}"
+    );
+    let open_cards =
+        board["columns"].as_array().unwrap().iter().find(|c| c["status"] == "open").unwrap()["cards"]
+            .as_array()
+            .unwrap();
+    let main_card = open_cards.iter().find(|c| c["id"] == m_id).unwrap();
+    assert_eq!(main_card["dep_count"], 0, "denied dependency_list must not leak dep_count: {main_card}");
+
+    // Same policy denial must also apply on /ui/tasks/:id.
+    let resp = hub.send(get(&format!("/ui/tasks/{m_id}"), None, Some(BUILDER))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = common::text_body(resp).await;
+    assert!(
+        !html.contains(&format!("/ui/tasks/{p_id}")),
+        "denied dependency_list must not render dependency link on task detail: {html}"
+    );
+
+    // Policy require_approval on dependency_list must also refuse instead of bypassing approval.
+    let approval_policy = std::env::temp_dir().join(format!(
+        "ua-deps-approve-policy-{}-{}.yaml",
+        std::process::id(),
+        ua_core::time::now_ms()
+    ));
+    std::fs::write(
+        &approval_policy,
+        "rules:\n  - name: gate_deps\n    type: tool\n    tool: dependency_list\n    action: require_approval\n",
+    )
+    .unwrap();
+    let mut cfg2 = config();
+    cfg2.policy_file = Some(approval_policy.clone());
+    let hub2 = TestHub::new(cfg2);
+    let (_, p2) = post(&hub2, "/api/tasks", Some(BUILDER), json!({ "title": "prereq2" })).await;
+    let (_, m2) = post(&hub2, "/api/tasks", Some(BUILDER), json!({ "title": "main2" })).await;
+    let p2_id = p2["id"].as_i64().unwrap();
+    let m2_id = m2["id"].as_i64().unwrap();
+    hub2.state
+        .registry
+        .call(
+            &hub2.state.hub,
+            &local,
+            "dependency_add",
+            json!({ "task_id": m2_id, "depends_on_task_id": p2_id }),
+        )
+        .await
+        .unwrap();
+    let (status, board2) = read(&hub2, "/api/board", BUILDER).await;
+    let _ = std::fs::remove_file(&policy_path);
+    let _ = std::fs::remove_file(&approval_policy);
+    assert_eq!(status, StatusCode::OK, "{board2}");
+    assert!(
+        board2["error"].as_str().is_some_and(|e| e.contains("approval")),
+        "require_approval on dependency_list must refuse on /api/board: {board2}"
+    );
+    let open_cards2 =
+        board2["columns"].as_array().unwrap().iter().find(|c| c["status"] == "open").unwrap()["cards"]
+            .as_array()
+            .unwrap();
+    let main_card2 = open_cards2.iter().find(|c| c["id"] == m2_id).unwrap();
+    assert_eq!(
+        main_card2["dep_count"], 0,
+        "approval-gated dependency_list must not leak dep_count: {main_card2}"
+    );
+}
+
+#[tokio::test]
+async fn board_and_task_detail_pass_truthful_limit_to_threshold_policy_rules() {
+    async fn seed_pair(hub: &TestHub) -> (i64, i64) {
+        let (_, p) = post(hub, "/api/tasks", Some(BUILDER), json!({ "title": "prereq" })).await;
+        let (_, m) = post(hub, "/api/tasks", Some(BUILDER), json!({ "title": "main" })).await;
+        let p_id = p["id"].as_i64().unwrap();
+        let m_id = m["id"].as_i64().unwrap();
+        let local = ua_core::Caller::local("local", ua_core::identity::Transport::Cli);
+        hub.state
+            .registry
+            .call(
+                &hub.state.hub,
+                &local,
+                "dependency_add",
+                json!({ "task_id": m_id, "depends_on_task_id": p_id }),
+            )
+            .await
+            .unwrap();
+        (p_id, m_id)
+    }
+
+    let make_hub = |tag: &str, yaml: &str| {
+        let path = std::env::temp_dir().join(format!(
+            "ua-deps-threshold-{tag}-{}-{}.yaml",
+            std::process::id(),
+            ua_core::time::now_ms()
+        ));
+        std::fs::write(&path, yaml).unwrap();
+        let mut cfg = config();
+        cfg.policy_file = Some(path.clone());
+        (TestHub::new(cfg), path)
+    };
+
+    // 1. Threshold allowing limit <= 2000 must allow both /api/board and /ui/tasks/:id
+    // (rather than failing closed as threshold_invalid for missing `limit`).
+    let (allow_hub, allow_path) = make_hub(
+        "allow",
+        "rules:\n  - name: allow_deps_2000\n    type: threshold\n    tool: dependency_list\n    field: limit\n    max: 2000\n",
+    );
+    let (p1, m1) = seed_pair(&allow_hub).await;
+    let (status, board_ok) = read(&allow_hub, "/api/board", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{board_ok}");
+    assert!(board_ok.get("error").is_none(), "threshold max: 2000 should allow /api/board: {board_ok}");
+    let open1 =
+        board_ok["columns"].as_array().unwrap().iter().find(|c| c["status"] == "open").unwrap()["cards"]
+            .as_array()
+            .unwrap();
+    let card1 = open1.iter().find(|c| c["id"] == m1).unwrap();
+    assert_eq!(card1["dep_count"], 1, "allowed threshold must return exact dep_count: {card1}");
+
+    let detail_ok = allow_hub.send(get(&format!("/ui/tasks/{m1}"), None, Some(BUILDER))).await;
+    assert_eq!(detail_ok.status(), StatusCode::OK);
+    let html_ok = common::text_body(detail_ok).await;
+    assert!(
+        html_ok.contains(&format!("/ui/tasks/{p1}")),
+        "threshold max: 2000 should render dependency link on task detail: {html_ok}"
+    );
+    let _ = std::fs::remove_file(&allow_path);
+
+    // 2. Tighter threshold (max: 500 < 2000) must refuse both adapters as threshold_breached.
+    let (tight_hub, tight_path) = make_hub(
+        "tight",
+        "rules:\n  - name: cap_deps_500\n    type: threshold\n    tool: dependency_list\n    field: limit\n    max: 500\n",
+    );
+    let (p2, m2) = seed_pair(&tight_hub).await;
+    let (status, board_tight) = read(&tight_hub, "/api/board", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{board_tight}");
+    assert!(
+        board_tight["error"].as_str().is_some_and(|e| e.contains("cap_deps_500")),
+        "threshold max: 500 must refuse /api/board dependency read: {board_tight}"
+    );
+    let open2 =
+        board_tight["columns"].as_array().unwrap().iter().find(|c| c["status"] == "open").unwrap()["cards"]
+            .as_array()
+            .unwrap();
+    let card2 = open2.iter().find(|c| c["id"] == m2).unwrap();
+    assert_eq!(card2["dep_count"], 0, "breached threshold must not leak dep_count: {card2}");
+
+    let detail_tight = tight_hub.send(get(&format!("/ui/tasks/{m2}"), None, Some(BUILDER))).await;
+    assert_eq!(detail_tight.status(), StatusCode::OK);
+    let html_tight = common::text_body(detail_tight).await;
+    assert!(
+        !html_tight.contains(&format!("/ui/tasks/{p2}")),
+        "breached threshold must withhold dependency link on task detail: {html_tight}"
+    );
+    let _ = std::fs::remove_file(&tight_path);
+
+    // 3. Threshold on an unprovided field must still fail closed (threshold_invalid).
+    let (missing_hub, missing_path) = make_hub(
+        "missing",
+        "rules:\n  - name: require_custom_metric\n    type: threshold\n    tool: dependency_list\n    field: unknown_metric\n    max: 10\n",
+    );
+    let (p3, m3) = seed_pair(&missing_hub).await;
+    let (status, board_missing) = read(&missing_hub, "/api/board", BUILDER).await;
+    assert_eq!(status, StatusCode::OK, "{board_missing}");
+    assert!(
+        board_missing["error"].as_str().is_some_and(|e| e.contains("require_custom_metric")),
+        "missing threshold field must fail closed on /api/board: {board_missing}"
+    );
+    let open3 = board_missing["columns"].as_array().unwrap().iter().find(|c| c["status"] == "open").unwrap()
+        ["cards"]
+        .as_array()
+        .unwrap();
+    let card3 = open3.iter().find(|c| c["id"] == m3).unwrap();
+    assert_eq!(card3["dep_count"], 0, "missing threshold field must not leak dep_count: {card3}");
+
+    let detail_missing = missing_hub.send(get(&format!("/ui/tasks/{m3}"), None, Some(BUILDER))).await;
+    assert_eq!(detail_missing.status(), StatusCode::OK);
+    let html_missing = common::text_body(detail_missing).await;
+    assert!(
+        !html_missing.contains(&format!("/ui/tasks/{p3}")),
+        "missing threshold field must withhold dependency link on task detail: {html_missing}"
+    );
+    let _ = std::fs::remove_file(&missing_path);
+}
