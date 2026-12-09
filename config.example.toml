@@ -73,7 +73,8 @@ human_identities = ["operator"]
 # lifecycle_operators = ["operator"]
 # The fleet agent_list shows (a display filter, grants nothing). Unset lists
 # every well-formed agent label that is not a human identity; set, exactly
-# these labels, plus any agent bound to a registered node.
+# these labels, plus any agent bound to a registered node. Default
+# organization only.
 # agent_roster = ["builder-1", "builder-2"]
 # Remote nodes one agent may hold in service (registered, not retired).
 node_max_per_agent = 8

@@ -97,7 +97,8 @@ pub struct Config {
     /// an authorization: any authenticated label still works. Empty (the
     /// default) is an open roster, where every well-formed label that is not
     /// a human identity is listed. Either way, an agent bound to a registered
-    /// node is listed.
+    /// node is listed. Like every label-keyed setting it belongs to the
+    /// default organization: other organizations' listings ignore it.
     #[serde(deserialize_with = "string_or_list")]
     pub agent_roster: Vec<String>,
     /// Remote nodes one agent may hold in service (registered, not retired).

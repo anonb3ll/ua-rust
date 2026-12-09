@@ -314,4 +314,7 @@ verification ever fails, the imported rows remain in place without rollback.
   in the agent table but out of `agents` and `counts`. `unregistered` lists
   the labels seen in the last week that the filter leaves out, humans
   excepted, where the Python hub listed labels absent from its roster. Set
-  `agent_roster` from the live `UA_AGENT_LABELS` at cutover.
+  `agent_roster` from the live `UA_AGENT_LABELS` at cutover. The roster and
+  the human identities are configuration, the default organization's: they
+  apply to its listing only. Another organization lists its own well-formed
+  labels and node-bound agents, with nothing synthesized.

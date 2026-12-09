@@ -49,7 +49,7 @@ from its commit history.
   only, as the Python hub does: roster labels (or, with no roster,
   well-formed non-human labels) plus node-bound agents, with roster labels
   never seen as `unknown` (`include_configured`). Attribution strings move to
-  `unregistered`.
+  `unregistered`. The roster applies to the default organization only.
 - `deploy/workflows/`: the Python hub's reviewed workflow definitions ported
   (`weekly-export`, `audit-triage-file-tasks`, `post-merge-verify`,
   `smoke-echo`; not the role workflow `build-review-example` or

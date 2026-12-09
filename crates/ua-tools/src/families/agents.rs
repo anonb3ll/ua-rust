@@ -1358,7 +1358,9 @@ async fn heartbeat(ctx: ToolCtx, a: HeartbeatArgs) -> UaResult<Value> {
 /// ...)") stay in the `agents` table and out of `agents` and `counts`. With a
 /// roster, `include_configured` (default true) adds roster labels never seen,
 /// with status `unknown`. `unregistered` lists labels seen in the last week
-/// that this filter leaves out: the configuration-drift signal.
+/// that this filter leaves out: the configuration-drift signal. The roster and
+/// the human identities apply to the default organization only; another
+/// organization's listing uses the open filter over its own rows.
 pub(crate) async fn agent_list(ctx: ToolCtx, a: AgentListArgs) -> UaResult<Value> {
     use std::collections::BTreeSet;
     let org = ctx.caller.org_id.clone();
@@ -1373,10 +1375,17 @@ pub(crate) async fn agent_list(ctx: ToolCtx, a: AgentListArgs) -> UaResult<Value
         })
         .await?;
     let cfg = ctx.hub.cfg();
+    // `agent_roster` and the human identities are hub configuration, whose
+    // trust is the default organization's (see `Reserved`): they shape only
+    // that organization's listing. Another organization gets the open filter
+    // over its own rows and nothing synthesized.
+    let default_org = ctx.caller.org_id == ua_core::DEFAULT_ORG;
     // People are not fleet agents (a display filter, not an authority check).
-    let people: BTreeSet<&str> = ua_org::authz::person_labels(cfg).collect();
+    let people: BTreeSet<&str> =
+        if default_org { ua_org::authz::person_labels(cfg).collect() } else { BTreeSet::new() };
     let human = |label: &str| people.contains(label);
-    let roster: BTreeSet<&str> = cfg.agent_roster.iter().map(String::as_str).collect();
+    let roster: BTreeSet<&str> =
+        if default_org { cfg.agent_roster.iter().map(String::as_str).collect() } else { BTreeSet::new() };
     let is_fleet = |label: &str| {
         node_bound.contains(label)
             || if roster.is_empty() {
