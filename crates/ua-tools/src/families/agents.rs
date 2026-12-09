@@ -1852,6 +1852,120 @@ async fn lifecycle_record(ctx: ToolCtx, a: LifecycleArgs) -> UaResult<Value> {
     }))
 }
 
+/// Ledger channel for turn-end session-owed reports (`POST /api/inbox/session/owed`).
+pub const SESSION_OWED_TURN_CHANNEL: &str = "agent.session.owed.turn";
+
+/// `coordination_manage` `session_owed_check` arguments.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SessionOwedCheckArgs {
+    /// One of your own hub sessions.
+    pub session_id: String,
+}
+
+/// `coordination_manage` `session_owed_check`: the governed entry point for
+/// [`check_session_owed`] (`POST /api/inbox/session/owed` calls it through
+/// the registry, so profile, action and policy admission apply under the
+/// policy key `coordination_manage:session_owed_check`). A session that is
+/// missing or another agent's answers not_found.
+pub(crate) async fn session_owed_check(ctx: ToolCtx, a: SessionOwedCheckArgs) -> UaResult<Value> {
+    let session_id = a.session_id.trim();
+    if session_id.is_empty() {
+        return Err(UaError::invalid("session_id is required"));
+    }
+    match check_session_owed(&ctx.hub, &ctx.caller, session_id).await? {
+        Some(report) => serde_json::to_value(report).map_err(|e| UaError::internal(e.to_string())),
+        None => Err(UaError::not_found(format!(
+            "session '{session_id}' is not a session of '{}'",
+            ctx.caller.label
+        ))),
+    }
+}
+
+/// Compute what `caller`'s session `session_id` still owes at a turn end
+/// (unanswered `expects_reply` mail, unheld `next_owner` tasks, and `doing`
+/// claims with no other action path once the lease expires).
+///
+/// Returns `Ok(None)` if `session_id` does not exist in `caller.org_id` or
+/// belongs to another agent (so probes cannot tell missing sessions from other
+/// agents' sessions). Report-only: refuses nothing. When `count > 0`, records
+/// one deduplicated `agent.session.owed.turn` ledger event per distinct set of
+/// owed items.
+pub(crate) async fn check_session_owed(
+    hub: &crate::Hub,
+    caller: &Caller,
+    session_id: &str,
+) -> UaResult<Option<ua_store::inbox_owed::SessionOwedReport>> {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeSet;
+
+    let org = caller.org_id.clone();
+    let owner = caller.label.clone();
+    let sid = session_id.to_string();
+    let human_labels: Vec<String> = ua_org::authz::person_labels(hub.cfg()).map(String::from).collect();
+    let now_iso = ua_core::time::now();
+
+    let found = hub
+        .db()
+        .read_async(move |c| {
+            require_org(c, &org)?;
+            let Some(session) = ua_store::inbox_owed::load_session(c, &org, &sid)? else {
+                return Ok(None);
+            };
+            if session.agent != owner {
+                return Ok(None);
+            }
+            let report = ua_store::inbox_owed::owed_for_session(c, &session, &now_iso, &human_labels)?;
+            Ok(Some((session, report)))
+        })
+        .await?;
+
+    let Some((session, report)) = found else {
+        return Ok(None);
+    };
+
+    if report.count > 0 {
+        let message_ids: Vec<String> = report.unanswered.iter().map(|m| m.message_id.clone()).collect();
+        let task_ids: Vec<i64> = report
+            .next_moves
+            .iter()
+            .chain(&report.claims)
+            .map(|t| t.id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let items = serde_json::to_string(&json!([&message_ids, &task_ids])).unwrap_or_default();
+        let digest = hex::encode(Sha256::digest(items.as_bytes()));
+        let dedupe_key = format!("session-owed-turn:{}:{}", session.id, &digest[..16]);
+
+        let org = caller.org_id.clone();
+        let originator = caller.label.clone();
+        let is_default = org == ua_core::DEFAULT_ORG;
+        let payload = json!({
+            "session_id": session.id,
+            "agent": ledger_text(&org, &session.agent),
+            "status": session.status,
+            "counts": report.counts,
+            "count": report.count,
+            "other_open_sessions": report.other_open_sessions,
+            "message_ids": message_ids,
+            "task_ids": if is_default { json!(task_ids) } else { Value::Null },
+        });
+        let actor = ua_store::ledger::LedgerActor::of(caller);
+        ua_store::ledger::scope_actor(actor, async {
+            hub.db()
+                .write_async(move |tx| {
+                    require_org(tx, &org)?;
+                    emit(tx, &org, SESSION_OWED_TURN_CHANNEL, payload, &originator, Some(dedupe_key))
+                })
+                .await
+        })
+        .await?;
+    }
+
+    Ok(Some(report))
+}
+
 pub fn register(r: &mut Registry) {
     r.add(
         tool(

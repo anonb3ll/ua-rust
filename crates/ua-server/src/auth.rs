@@ -70,6 +70,12 @@ pub struct AuthIdentity {
     /// becomes [`ua_core::Caller::principal_kind`] / `principal_id` in
     /// [`caller_for`], and nowhere else.
     pub principal: Option<(PrincipalKind, String)>,
+    /// Whether this identity authenticated with a hub bearer token (a static
+    /// token from `UA_AGENT_TOKENS` or a managed `agent_tokens` token), as
+    /// opposed to an OAuth token, a Control Center session cookie, a `uas_`
+    /// session credential, or anonymous access. Bearer-only hook endpoints
+    /// (`/api/inbox/*`) require this.
+    pub hub_bearer: bool,
 }
 
 impl AuthIdentity {
@@ -82,6 +88,7 @@ impl AuthIdentity {
             grant: None,
             org_id: ua_core::DEFAULT_ORG.to_string(),
             principal: None,
+            hub_bearer: false,
         }
     }
 }
@@ -231,7 +238,15 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
             return None;
         }
         let principal = agent_principal(!human, agent_id);
-        return Some(AuthIdentity { label, kind, verified: true, grant: None, org_id, principal });
+        return Some(AuthIdentity {
+            label,
+            kind,
+            verified: true,
+            grant: None,
+            org_id,
+            principal,
+            hub_bearer: true,
+        });
     }
     if !cfg.oauth_enabled || !token.starts_with(oauth::ACCESS_PREFIX) {
         return None;
@@ -316,6 +331,7 @@ async fn resolve_session_credential(
             grant: Some(Arc::new(v.grant)),
             org_id: v.org,
             principal: v.principal,
+            hub_bearer: false,
         }),
         Ok(Err(refused)) => Err(Box::new(unauthorized(
             state,
@@ -450,7 +466,9 @@ async fn check_unauthenticated_allowed(state: &AppState) -> Result<(), &'static 
 pub async fn authenticate(State(state): State<AppState>, mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     let public = is_public_path(&path);
-    let cookie_scope = path_is(&path, "/ui") || path_is(&path, "/api");
+    // `/api/inbox/*` is strictly hub-bearer-only: a browser session cookie
+    // must never authenticate hook routes.
+    let cookie_scope = (path_is(&path, "/ui") || path_is(&path, "/api")) && !path_is(&path, "/api/inbox");
     let mut ui_fence: Option<ua_tools::people::UiSessionFence> = None;
     let identity = if let Some(tok) =
         bearer(req.headers()).filter(|t| !public && credentials::is_session_token(t))
@@ -528,6 +546,7 @@ pub fn session_identity(session: &login::UiSession) -> AuthIdentity {
         grant: None,
         org_id: session.org_id.clone(),
         principal: Some((PrincipalKind::User, session.user_id.clone())),
+        hub_bearer: false,
     }
 }
 

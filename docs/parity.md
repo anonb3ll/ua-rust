@@ -147,6 +147,7 @@ unless the last column says it is approved.
 | Family | Disposition | Note | State |
 |---|---|---|---|
 | Queue-health and node-session routes the SDK calls | Keep | Both `/api/queue-health` and `/api/action/node-session` are in | Done |
+| Hook inbox routes (`hub-inbox` hook, every harness) | Keep | `POST /api/inbox/session`, `GET /api/inbox/summary` and `POST /api/inbox/session/owed` keep the Python request and response shapes; hub bearer tokens only | Done |
 | Session-handoff failover | Keep | Completes a family that is otherwise in | Proposed |
 | Native-session resume and adopt | Redesign | On the node work queue and its fences, not a separate path | Proposed |
 | Discovered native sessions | Defer | Waits for the redesign above | Proposed |

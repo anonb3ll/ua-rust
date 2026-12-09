@@ -120,6 +120,25 @@ async fn a_minted_credential_reaches_only_its_paths_and_tools() {
     assert_eq!(json_body(resp).await["reason_code"], "session_credential_path");
     let (status, _, _) = post(&hub, "/api/node/heartbeat", &cred, json!({ "node": "node-a" })).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    // Including the hub-inbox hook routes, which take only a hub bearer.
+    let sessions = || -> i64 {
+        hub.state
+            .hub
+            .db()
+            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM agent_sessions", [], |r| r.get(0))?))
+            .unwrap()
+    };
+    let sessions_before = sessions();
+    for path in ["/api/inbox/session", "/api/inbox/session/owed"] {
+        let (status, v, _) =
+            post(&hub, path, &cred, json!({ "external_session_id": "h1", "session_id": "h1" })).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path}: {v}");
+        assert_eq!(v["reason_code"], "session_credential_path", "{path}: {v}");
+    }
+    let resp = hub.send(get("/api/inbox/summary", None, Some(&cred))).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json_body(resp).await["reason_code"], "session_credential_path");
+    assert_eq!(sessions(), sessions_before, "a refused credential registers no session");
     // Including the approval request route: a credential parks nothing.
     let approvals = || -> i64 {
         hub.state

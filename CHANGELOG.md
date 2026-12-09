@@ -12,6 +12,23 @@ from its commit history.
 
 ### Added
 
+- Hook inbox routes (task #2919): `POST /api/inbox/session` registers or
+  refreshes the caller's session (idempotent on `external_session_id`) and
+  restates its idle-wake opt-in without granting it; `GET /api/inbox/summary`
+  returns the read-only unread digest (newest first, at most 20 rows, `unread`
+  and `newest_seq` over all unread mail, never marks mail read); and
+  `POST /api/inbox/session/owed` reports what a session owes at a turn end
+  (unanswered `expects_reply` mail, `next_owner` tasks, claims with no other
+  action path) and ledgers each distinct owed set once on
+  `agent.session.owed.turn`. The owed check runs through the registry as the
+  new `coordination_manage` action `session_owed_check`, so profile, action
+  and policy admission (policy key `coordination_manage:session_owed_check`)
+  apply before it reads or writes anything. The shapes match the Python hub, so the shared
+  `hub-inbox` hook runs unchanged. All three take only a hub bearer token
+  (static or managed): a Control Center cookie, an OAuth token or a `uas_`
+  session credential answers 401. Another agent's or organization's session
+  reads as missing.
+
 - People and Control Center memberships (slice M2a of
   `docs/identity-migration.md`; no schema). On the hub host, `ua serve` and
   `ua login-link` run a once-only bootstrap for each configured
