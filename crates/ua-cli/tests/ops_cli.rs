@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// `PATH` with a stand-in `tailscale` first, one that reports the daemon as
 /// not running: `ua doctor`'s `tailscale_exposure` check then never reads the
@@ -741,9 +741,14 @@ fn scheduled_backup_verifies_prunes_and_copies_offsite() {
     let stubs = root.path().join("gcs-stubs");
     write_gcs_stubs(&stubs, "gcloud");
 
-    // Older completed generations (a snapshot plus its manifest; only the
-    // names matter to retention), what interrupted runs leave behind, and a
-    // file retention must never touch.
+    // A manifest recording `recorded` (its size and SHA-256).
+    let manifest_of = |recorded: &[u8]| {
+        use sha2::{Digest, Sha256};
+        json!({ "sha256": hex::encode(Sha256::digest(recorded)), "bytes": recorded.len() }).to_string()
+    };
+    // Older completed generations (a snapshot plus a manifest that matches
+    // it), what interrupted runs leave behind, and a file retention must
+    // never touch.
     for name in [
         "ua-20200108T031500Z.db",
         "ua-20200107T031500Z.db",
@@ -751,8 +756,12 @@ fn scheduled_backup_verifies_prunes_and_copies_offsite() {
         "ua-20191225T031500Z.db",
     ] {
         fs::write(dir.join(name), b"old").unwrap();
-        fs::write(dir.join(format!("{name}.sha256.json")), b"{}").unwrap();
+        fs::write(dir.join(format!("{name}.sha256.json")), manifest_of(b"old")).unwrap();
     }
+    // Later on Jan 8, same size, but its manifest's digest is another file's:
+    // it must not take Jan 8's slot either, and is left for an operator.
+    fs::write(dir.join("ua-20200108T221500Z.db"), b"bad").unwrap();
+    fs::write(dir.join("ua-20200108T221500Z.db.sha256.json"), manifest_of(b"old")).unwrap();
     // Later on Jan 8 than the verified pair, but never verified: it must not
     // take Jan 8's slot.
     fs::write(dir.join("ua-20200108T231500Z.db"), b"orphan").unwrap();
@@ -808,6 +817,8 @@ fn scheduled_backup_verifies_prunes_and_copies_offsite() {
         "ua-20200107T031500Z.db.sha256.json".to_string(),
         "ua-20200108T031500Z.db".to_string(),
         "ua-20200108T031500Z.db.sha256.json".to_string(),
+        "ua-20200108T221500Z.db".to_string(),
+        "ua-20200108T221500Z.db.sha256.json".to_string(),
         name.clone(),
         format!("{name}.sha256.json"),
     ];
@@ -816,6 +827,13 @@ fn scheduled_backup_verifies_prunes_and_copies_offsite() {
     assert_eq!(rep["retention"]["kept"], 3);
     // Two old pairs, the orphan, the partial, the lone manifest, the sidecar.
     assert_eq!(rep["retention"]["removed"].as_array().unwrap().len(), 8, "{}", rep["retention"]);
+    assert_eq!(
+        rep["retention"]["mismatched"],
+        json!([dir.join("ua-20200108T221500Z.db").display().to_string()]),
+        "{}",
+        rep["retention"]
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("does not match its manifest"));
 
     // Offsite: the snapshot, then its manifest, byte for byte.
     assert_eq!(rep["offsite"]["status"], "ok");

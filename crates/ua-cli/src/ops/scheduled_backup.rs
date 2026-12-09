@@ -80,6 +80,9 @@ struct Retention {
     keep_weekly: u32,
     kept: usize,
     removed: Vec<String>,
+    /// Snapshots whose manifest does not match them (size or digest): never
+    /// counted, never removed, left for an operator to inspect.
+    mismatched: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -167,7 +170,10 @@ pub fn run(cfg: &Config, dir: &Path, args: &BackupArgs) -> anyhow::Result<()> {
     };
     report.destination = std::path::absolute(&dest).unwrap_or_else(|_| dest.clone()).display().to_string();
 
-    let (kept, removed) = prune(dir, keep_daily, keep_weekly, &dest)?;
+    let (kept, removed, mismatched) = prune(dir, keep_daily, keep_weekly, &dest)?;
+    for p in &mismatched {
+        eprintln!("warning: {} does not match its manifest; it is not counted or removed", p.display());
+    }
 
     let offsite = match &gcs_uri {
         None => Offsite::Skipped { reason: format!("no --gcs-uri or {GCS_URI_ENV}") },
@@ -194,6 +200,7 @@ pub fn run(cfg: &Config, dir: &Path, args: &BackupArgs) -> anyhow::Result<()> {
             keep_weekly,
             kept,
             removed: removed.iter().map(|p| p.display().to_string()).collect(),
+            mismatched: mismatched.iter().map(|p| p.display().to_string()).collect(),
         },
         offsite,
     };
@@ -302,17 +309,21 @@ fn plan_retention(stamps: &[DateTime], keep_daily: u32, keep_weekly: u32) -> BTr
 /// Only a completed generation counts toward the daily and weekly slots: a
 /// regular `ua-<timestamp>.db` with a regular `.sha256.json` manifest beside
 /// it (a run writes the manifest after verifying the snapshot, then gives the
-/// snapshot its final name). Everything else this tool could have left
+/// snapshot its final name) whose recorded size and SHA-256 match the
+/// snapshot. A pair that does not match is neither counted nor removed: it is
+/// returned for the operator, since this tool never writes one. Everything
+/// else this tool could have left
 /// behind is removed and never counted: a snapshot with no manifest, a
 /// manifest with no snapshot, a `.ua-<timestamp>.db.partial` from an
 /// interrupted run, stray `-wal`/`-shm` sidecars and leftover `.age` copies.
-/// Other names are never touched, nor is `newest`. Returns (kept, removed).
+/// Other names are never touched, nor is `newest`. Returns (kept, removed,
+/// mismatched).
 fn prune(
     dir: &Path,
     keep_daily: u32,
     keep_weekly: u32,
     newest: &Path,
-) -> anyhow::Result<(usize, Vec<PathBuf>)> {
+) -> anyhow::Result<(usize, Vec<PathBuf>, Vec<PathBuf>)> {
     let mut names = BTreeSet::new();
     for entry in fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
         let entry = entry?;
@@ -332,6 +343,7 @@ fn prune(
     };
 
     let mut complete: Vec<(DateTime, String)> = Vec::new();
+    let mut mismatched = Vec::new();
     for name in &names {
         if dir.join(name) == newest {
             complete.push((
@@ -341,10 +353,12 @@ fn prune(
             continue;
         }
         if let Some(ts) = snapshot_stamp(name) {
-            if names.contains(&format!("{name}{MANIFEST_SUFFIX}")) {
+            if !names.contains(&format!("{name}{MANIFEST_SUFFIX}")) {
+                remove(name, "unverified snapshot")?;
+            } else if manifest_matches(dir, name) {
                 complete.push((ts, name.clone()));
             } else {
-                remove(name, "unverified snapshot")?;
+                mismatched.push(dir.join(name));
             }
             continue;
         }
@@ -385,7 +399,47 @@ fn prune(
             remove(&manifest, "old manifest")?;
         }
     }
-    Ok((kept, removed))
+    Ok((kept, removed, mismatched))
+}
+
+/// Largest manifest read: a real one is well under a kilobyte.
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
+/// Whether the manifest beside snapshot `name` in `dir` records exactly that
+/// file: its `bytes` and `sha256`. A manifest that cannot be read or parsed
+/// does not match.
+fn manifest_matches(dir: &Path, name: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let check = || -> anyhow::Result<bool> {
+        let manifest = dir.join(format!("{name}{MANIFEST_SUFFIX}"));
+        let meta = fs::symlink_metadata(&manifest)?;
+        if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
+            return Ok(false);
+        }
+        let m: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        let (Some(want_sha), Some(want_bytes)) = (m["sha256"].as_str(), m["bytes"].as_u64()) else {
+            return Ok(false);
+        };
+        let snapshot = dir.join(name);
+        if !fs::symlink_metadata(&snapshot)?.is_file() {
+            return Ok(false);
+        }
+        let mut file = fs::File::open(&snapshot)?;
+        if file.metadata()?.len() != want_bytes {
+            return Ok(false);
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Ok(hex::encode(hasher.finalize()).eq_ignore_ascii_case(want_sha))
+    };
+    check().unwrap_or(false)
 }
 
 fn file_name(p: &Path) -> String {
@@ -635,6 +689,18 @@ mod tests {
         d
     }
 
+    /// Write snapshot `name` holding `body`, and a manifest recording `recorded`
+    /// (its size and digest): pass `body` for a matching pair.
+    fn pair(dir: &Path, name: &str, body: &[u8], recorded: &[u8]) {
+        use sha2::{Digest, Sha256};
+        fs::write(dir.join(name), body).unwrap();
+        let manifest = serde_json::json!({
+            "sha256": hex::encode(Sha256::digest(recorded)),
+            "bytes": recorded.len(),
+        });
+        fs::write(dir.join(format!("{name}{MANIFEST_SUFFIX}")), manifest.to_string()).unwrap();
+    }
+
     fn listing(dir: &Path) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(dir)
             .unwrap()
@@ -658,14 +724,14 @@ mod tests {
         let d = dir_with(&[
             "ua-20261209T031500Z.db",
             "ua-20261209T031500Z.db.sha256.json",
-            "ua-20261208T031500Z.db",
-            "ua-20261208T031500Z.db.sha256.json",
             "ua-20261208T230000Z.db",
         ]);
+        pair(d.path(), "ua-20261208T031500Z.db", b"yesterday", b"yesterday");
         let newest = d.path().join("ua-20261209T031500Z.db");
-        let (kept, removed) = prune(d.path(), 2, 0, &newest).unwrap();
+        let (kept, removed, mismatched) = prune(d.path(), 2, 0, &newest).unwrap();
         assert_eq!(kept, 2);
         assert_eq!(removed, vec![d.path().join("ua-20261208T230000Z.db")]);
+        assert!(mismatched.is_empty());
         assert_eq!(
             listing(d.path()),
             [
@@ -691,8 +757,9 @@ mod tests {
             ".ua-notes.partial",
         ]);
         let newest = d.path().join("ua-20261209T031500Z.db");
-        let (kept, removed) = prune(d.path(), 7, 4, &newest).unwrap();
+        let (kept, removed, mismatched) = prune(d.path(), 7, 4, &newest).unwrap();
         assert_eq!(kept, 1);
+        assert!(mismatched.is_empty());
         assert_eq!(removed.len(), 4, "{removed:?}");
         assert_eq!(
             listing(d.path()),
@@ -704,6 +771,31 @@ mod tests {
                 "ua-20261209T031500Z.db.sha256.json"
             ]
         );
+    }
+
+    /// The CTO witness on #265 at fd647a42: a later snapshot on yesterday
+    /// with a well-formed manifest of the right size but the wrong digest must
+    /// not take yesterday's slot from the verified pair. Neither it nor a pair
+    /// with an unreadable manifest is counted or removed.
+    #[test]
+    fn a_pair_whose_digest_does_not_match_never_takes_a_slot() {
+        let d = dir_with(&["ua-20261209T031500Z.db", "ua-20261209T031500Z.db.sha256.json"]);
+        pair(d.path(), "ua-20261208T031500Z.db", b"good", b"good");
+        pair(d.path(), "ua-20261208T230000Z.db", b"evil", b"good");
+        pair(d.path(), "ua-20261208T231000Z.db", b"good", b"good");
+        fs::write(d.path().join("ua-20261208T231000Z.db.sha256.json"), b"not json").unwrap();
+        pair(d.path(), "ua-20261208T232000Z.db", b"long", b"longer");
+        let before = listing(d.path());
+        let newest = d.path().join("ua-20261209T031500Z.db");
+        let (kept, removed, mismatched) = prune(d.path(), 2, 0, &newest).unwrap();
+        assert_eq!(kept, 2);
+        assert!(removed.is_empty(), "{removed:?}");
+        assert_eq!(
+            mismatched,
+            ["ua-20261208T230000Z.db", "ua-20261208T231000Z.db", "ua-20261208T232000Z.db"]
+                .map(|n| d.path().join(n))
+        );
+        assert_eq!(listing(d.path()), before);
     }
 
     #[cfg(unix)]

@@ -34,13 +34,14 @@ from its commit history.
   (deleting it on failure) before giving it its final name, keeps the newest
   verified snapshot of 7 days and 4 older ISO weeks (`--keep-daily`,
   `--keep-weekly`; an unverified or interrupted run's files never take a slot
-  and are removed), refuses to overlap another run on the same directory,
-  and copies the snapshot and
-  manifest to Google Cloud Storage with gcloud or gsutil when `--gcs-uri` or
+  and are removed, and a snapshot whose manifest's size or digest does not
+  match is neither counted nor removed but reported), refuses to overlap
+  another run on the same directory, and copies the snapshot and manifest to
+  Google Cloud Storage with gcloud or gsutil when `--gcs-uri` or
   `UA_BACKUP_GCS_URI` is set, encrypting the snapshot with `age` first when
   `--age-recipient` or `UA_BACKUP_AGE_RECIPIENT` is set; a failed offsite
-  copy fails the run with the local snapshot kept. New templates `deploy/systemd/ua-backup.service`,
-  `deploy/systemd/ua-backup.timer` and
+  copy fails the run with the local snapshot kept. New templates
+  `deploy/systemd/ua-backup.service`, `deploy/systemd/ua-backup.timer` and
   `deploy/launchd/com.example.ua-backup.plist` run it daily
   (docs/operations.md, "Scheduled backups").
 

@@ -125,10 +125,16 @@ ua backup --to /var/backups/ua-rust/ua-20261120.db --manifest
    verified and has its manifest: that pair is a completed generation;
 5. applies retention over completed generations only: the newest of each of
    the last 7 distinct days (`--keep-daily`), then the newest of each of 4
-   older ISO weeks (`--keep-weekly`). Whatever an interrupted run left behind
-   never takes a slot and is removed: a `ua-<timestamp>.db` with no manifest,
-   a manifest with no snapshot, a `.partial` file, stray `-wal`/`-shm`
-   sidecars and leftover `.age` copies. Other files in `DIR` are left alone;
+   older ISO weeks (`--keep-weekly`). A generation counts only when its
+   manifest's `bytes` and `sha256` match the snapshot. Whatever an
+   interrupted run left behind never takes a slot and is removed: a
+   `ua-<timestamp>.db` with no manifest, a manifest with no snapshot, a
+   `.partial` file, stray `-wal`/`-shm` sidecars and leftover `.age` copies.
+   A snapshot whose manifest does not match it (wrong size or digest, or an
+   unreadable manifest) is something this tool never writes: it is neither
+   counted nor removed, and is listed in `retention.mismatched` with a
+   warning on stderr for an operator to inspect. Other files in `DIR` are
+   left alone;
 6. with `--gcs-uri gs://bucket/prefix` (or `UA_BACKUP_GCS_URI`), copies the
    snapshot, then its manifest, to `gs://bucket/prefix/<name>` with
    `gcloud storage cp` or else `gsutil cp` (found on `PATH` or in the usual
