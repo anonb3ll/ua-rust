@@ -342,8 +342,16 @@ passkey on the page you land on.
 `PrivateCookieJar`; the key is generated on first use and kept in the
 `ui_keys` table) and set with `HttpOnly; SameSite=Lax; Path=/` plus `Secure`
 unless `ui_cookie_secure` is off. It has no `Max-Age`; the server-side row
-bounds its life. Removing a label from `human_identities` ends its sessions at
-once. The hub keeps the key in memory and re-reads `ui_keys` at most once a
+bounds its life. The session id inside it ends in the membership's
+generation at sign-in (`<id>.<generation>`; the stored digest covers both),
+and the session resolves only while that is still the membership's
+generation: a rename, even back to the same name, or a removal and re-add
+ends it on the next request, even within the same second, and the row is
+revoked then. Removing a label from `human_identities` removes the person's
+hub authority on the next start, not the membership: their sessions keep
+working, as a `member` (verified as themselves, `reviewer` profile, no human
+authority) until `ua login-revoke <name>` ends them. See
+`docs/operations.md`, *Revoking and recovering a person's access*. The hub keeps the key in memory and re-reads `ui_keys` at most once a
 minute, so reading a cookie does not query it. A sign-in always encrypts its
 new cookie with the key the table holds at that moment, and refreshes the
 cached copy. There is no rotation command: deleting the `ui_keys` row makes
@@ -549,9 +557,9 @@ In `crates/ua-tools/src/families/tokens.rs`:
 
 | Tool | Notes |
 |---|---|
-| `agent_token_issue` | Human only. The caller supplies the value (32+ characters); the hub stores its digest and returns metadata, never the value. |
-| `agent_token_rotate` | Human only. Replaces the identity's newest active token; the old one stops working at once. |
-| `agent_token_list` | Metadata only (digests, status, dates). |
+| `agent_token_issue` | Human only (included in the `operator` allow-list profile). The caller supplies the value (32+ characters); the hub stores its digest and returns metadata, never the value. |
+| `agent_token_rotate` | Human only (included in the `operator` allow-list profile). Replaces the identity's newest active token; the old one stops working at once. |
+| `agent_token_list` | Metadata only (digests, status, dates; included in the `operator` allow-list profile). |
 | `oauth_device_manage` | `list` the live OAuth sessions (one per approved sign-in), or `revoke` one `session_id` or every session of an `identity`. Revoke needs a one-time human approval. |
 
 `ua token issue <label>` remains the one path that mints and prints a token

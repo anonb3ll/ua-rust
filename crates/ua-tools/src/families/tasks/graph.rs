@@ -21,7 +21,7 @@ use ua_graph::{
     AssertEdgeRequest, AssertedByKind, CycleCheckPolicy, EdgeKind, EdgeState, EnsureNodeRequest, NodeKind,
     PrincipalId, Provenance, RetractEdgeRequest, SourceKind, Visibility, normalize_timestamp,
 };
-use ua_org::authz::human;
+use ua_org::authz::person;
 use ua_store::graph::{GraphRepo, MigrationGraph, VisibilityScope};
 use ua_store::{EventInput, Procedure, WriteTx, ledger};
 
@@ -121,7 +121,7 @@ fn creator_principal_for_import(raw: &str) -> Result<(PrincipalId, AssertedByKin
 
 fn creator_principal_for_caller(caller: &Caller, by: &str) -> UaResult<(PrincipalId, AssertedByKind)> {
     let principal = PrincipalId::new(by)?;
-    let kind = if human(caller) { AssertedByKind::Person } else { AssertedByKind::Agent };
+    let kind = if person(caller) { AssertedByKind::Person } else { AssertedByKind::Agent };
     Ok((principal, kind))
 }
 

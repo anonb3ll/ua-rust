@@ -485,21 +485,33 @@ fn org_ids(conn: &Connection, table: &str, org: &str) -> UaResult<Vec<i64>> {
     Ok(ids)
 }
 
-fn resolved_approval_stamps(conn: &Connection, org: &str, cutoff_ts: &str) -> UaResult<Vec<String>> {
+fn resolved_approval_stamps(
+    conn: &Connection,
+    org: &str,
+    cutoff_ts: &str,
+    events: &ApprovalEventHistory,
+) -> UaResult<Vec<String>> {
     if !table_exists(conn, "approvals")?
         || !column_exists(conn, "approvals", "org_id")?
         || !column_exists(conn, "approvals", "resolved_at")?
     {
         return Ok(Vec::new());
     }
-    let mut stmt =
-        conn.prepare("SELECT resolved_at FROM approvals WHERE org_id = ?1 AND resolved_at IS NOT NULL")?;
-    let stamps: Vec<String> = stmt.query_map([org], |r| r.get(0))?.collect::<Result<_, _>>()?;
-    Ok(stamps
-        .into_iter()
-        .filter(|ts| cmp_ts(ts, cutoff_ts) != Ordering::Greater)
-        .map(|ts| normalize_ts_utc(&ts))
-        .collect())
+    let mut stmt = conn.prepare("SELECT id, resolved_at FROM approvals WHERE org_id = ?1")?;
+    let rows: Vec<(i64, Option<String>)> =
+        stmt.query_map([org], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    let mut stamps = Vec::new();
+    for (id, resolved_at) in rows {
+        if let Some(ev) = events.decided.get(&id) {
+            stamps.push(ev.created_at.clone());
+        } else if !events.resolved_after_cutoff.contains(&id)
+            && let Some(ts) = resolved_at
+            && cmp_ts(&ts, cutoff_ts) != Ordering::Greater
+        {
+            stamps.push(normalize_ts_utc(&ts));
+        }
+    }
+    Ok(stamps)
 }
 
 /// Capture a checkpoint's export inputs from the live tables.
@@ -521,7 +533,7 @@ pub fn snapshot_capture(conn: &Connection, cp: &Checkpoint) -> UaResult<ExportSn
     let (task_ids, approval_ids, deliverable_ids) = match org {
         Some(o) => {
             if o != DEFAULT_ORG {
-                let stamps = resolved_approval_stamps(conn, o, &cutoff_ts)?;
+                let stamps = resolved_approval_stamps(conn, o, &cutoff_ts, &resolved_events)?;
                 if !stamps.is_empty() {
                     withheld_rows.insert(CLASS_APPROVALS_IN_DEFAULT_LEDGER.to_string(), stamps);
                 }
@@ -791,6 +803,7 @@ fn live_release_revisions(conn: &Connection, org: Option<&str>) -> UaResult<Vec<
 /// the checkpoint cutoff.
 struct ResolvedDecisionAtCutoff {
     seq: i64,
+    created_at: String,
     decision: Option<String>,
     resolved_by: Option<String>,
     resolver_is_requester: Option<bool>,
@@ -861,7 +874,13 @@ fn resolved_events_at_cutoff(
                         payload.get("resolver_is_requester").and_then(serde_json::Value::as_bool);
                     history.decided.insert(
                         approval_id,
-                        ResolvedDecisionAtCutoff { seq, decision, resolved_by, resolver_is_requester },
+                        ResolvedDecisionAtCutoff {
+                            seq,
+                            created_at: normalize_ts_utc(&created_at),
+                            decision,
+                            resolved_by,
+                            resolver_is_requester,
+                        },
                     );
                 } else {
                     history.resolved_after_cutoff.insert(approval_id);

@@ -2058,7 +2058,8 @@ parts out with the identity parts (`common/old_store.rs`, `is_identity`):
 a store holding `org_memberships`' timeline triggers without
 `principal_names` fails the next table rebuild, as SQLite re-checks every
 trigger then. Left for M2: the bootstrap, a session's
-`user_id` agreeing with its label, and every reader.
+`user_id` agreeing with its label, and every reader (M2a built all but the
+`is_human` sweep; see *As built for M2a*).
 
 **M2. Bootstrap and verified humans** (no schema). The once-only bootstrap
 with tombstone; hub owner by id; `authz` reads memberships instead of
@@ -2067,6 +2068,120 @@ chooses a membership, every request re-validates it, switching rotates the
 session id and CSRF token. Tests: `login.rs`, `ui.rs`,
 `crates/ua-org/tests/humans.rs` (same-label negatives: a person `builder-1` in B never authenticates as A's
 agent or person `builder-1`). Rollback: revert.
+
+Delivered in two parts: **M2a** (this text) builds everything above except
+the `is_human` sweep; **M2b** is the sweep to zero.
+
+*As built for M2a.* No schema part; every table, trigger and column it uses
+came with M1. The SQL is `ua_store::people`; the rules are
+`ua_org::people`, which the adapters reach through `ua_tools::people` (the
+boundary test keeps `ua-server` off `ua-org`).
+
+- **The bootstrap** (`ua_org::people::bootstrap`) runs on the hub host from
+  configuration, at `ua serve` start and before `ua login-link` mints a
+  link; no tool runs it. For each `human_identities` label with no
+  tombstone (compared case-insensitively) it writes, in one transaction, a
+  `users` row with `bootstrap = 1`, an `org_owner` membership in the
+  default organization under that name (`added_by = 'bootstrap'`), the
+  `org_bootstrap` tombstone and one ledger event
+  (`agent.org.bootstrap`, ids in the payload). A tombstoned label is never
+  bootstrapped again, so a removed membership stays removed across
+  restarts. A default-organization membership under that name that the
+  bootstrap did not create is never adopted: it is reported
+  (MISCONFIGURED in the log) and is not a hub owner. A configuration entry
+  that parses as a user id creates nothing.
+- **A hub owner is a `users.id`** (`is_hub_owner`): an active user the
+  bootstrap created whose tombstone label, or whose id, the configuration
+  lists. Renaming the membership does not move the authority; removing the
+  label from the configuration removes the authority, not the membership.
+- **Login chooses a membership, by credential.** A login link is minted
+  only for a hub owner's default-organization membership and records its
+  `user_id`; consuming it signs in that user's membership by id. A passkey
+  sign-in starts in the default organization: the typed name only finds the
+  passkeys to offer, the credential that verifies names the user, and the
+  membership is chosen by that user's id. Passkeys, ceremonies and login
+  links store the `user_id`; a legacy row without one is refused, never
+  adopted by name (re-sign in with `ua login-link` and register a passkey
+  again).
+- **A session holds one membership, re-validated on every request**
+  (`session_member`). The M1 invariant comes first: the session's
+  `user_id` must be the member its organization and label name, under
+  exactly that name. Then the user and the organization must be active,
+  the role must be `org_owner` or `org_admin` (the roles that hold today's
+  operator authority; `team_lead`, `member` and `auditor` sign in once M2b
+  reads roles), and the membership must still be at the **generation** the
+  session opened under: the `seq` of the membership's open
+  `principal_names` interval (`AUTOINCREMENT`, so it only grows and is never
+  reused), which the cookie's session id ends in and the stored digest
+  covers. A removed or renamed membership, even one renamed back or removed
+  and added again in the same second, ends the session, and the row is
+  revoked then; so does a session opened before M2 (no `user_id`). No
+  timestamp is compared, and no schema changed.
+- **Hub authority is the user's, by id, on every request.** A session acts
+  as `ActorKind::Human` (the transitional operator authority all 37
+  remaining `is_human` sites read) only while `is_hub_owner(user_id)`;
+  otherwise as `ActorKind::Member` (`session_actor_kind`): verified as its
+  own name, never a human, an agent or a local-trust caller, under the
+  `reviewer` profile. So a hub owner removed from `human_identities` keeps
+  the membership and its tenant reads, and is refused every hub authority
+  by id before M2b: human-only tools, lifecycle, the profile bypass and
+  escalation, and OAuth consent (which also checks the session's hub
+  ownership directly). A member's session under a name an agent holds does
+  not resolve. M2b replaces `Member` with role reads.
+- **Revocation on the hub host.** `ua login-revoke <name|user-id>
+  [--passkeys]` revokes the person's sessions in every organization,
+  unused login links and pending ceremonies (and passkeys) by user id, with
+  one `agent.ui.credentials_revoked` event; the membership stays. The
+  procedure, and recovery with `ua login-link`, is `docs/operations.md`
+  section 8.
+- **Switching organizations** (`POST /login/switch`, CSRF-checked) chooses
+  the same user's membership in the target organization by id, revokes the
+  old session and opens a new one: a new session id and a new CSRF token.
+  A missing organization, one the person is not a member of, and one whose
+  membership does not sign in all answer the same `404`.
+  `GET /api/session` lists the person's own memberships that sign in.
+- **The session's principal** is `('user', users.id)` in its membership's
+  organization. A person session outside the default organization runs
+  under the `reviewer` profile until M3 records a membership's profile; it
+  never inherits a profile configured for the same name in the default
+  organization. OAuth consent needs a default-organization session.
+- **`is_human` ratchet.** `crates/ua-core/tests/authz_guard.rs` pins the
+  `is_human` definitions and calls outside `ua-org`
+  (`IS_HUMAN_OUTSIDE_ORG`): 42 before M2a, 37 after (the Control Center
+  sign-in in `login.rs` no longer asks `Config::is_human`). M2b moves the
+  rest onto memberships through `ua_org::authz` and sets it to 0. The
+  `ActorKind::Member` uses outside `ua-org` are pinned the same way
+  (`MEMBER_KIND_OUTSIDE_ORG`, 3: identity arms only), and `ua-tools`'
+  `actor_kind_check` fell from 43 to 35 as its verified-label helpers moved
+  onto `ua_org::authz::verified_label`.
+- **Hub `#2888`** (folded in): the approval gate's match of a call to its
+  denial, pass or pending request (`gate_via`, `peek`, `stale_pass`) and
+  `is_requester` no longer let a caller without a pair match a row that
+  records one. A row with a pair matches only the caller with that same
+  pair; only a row with no pair is matched by label. A person, CLI or stdio
+  caller that shares an agent's label cannot spend, be denied by, or join
+  that agent's request, and a person never approves a request its own label
+  recorded.
+
+Tests: `crates/ua-org/tests/humans.rs` (bootstrap once with its tombstone; a
+removed membership is not recreated; a membership the bootstrap did not
+create is not adopted; hub owner by id; a session holds exactly the
+membership its label names; a rename and back, or a removal and re-add, in
+one transaction advances the generation and ends the session; the session
+kind is decided by the user's id; a person `builder-1` in B never resolves
+as A's); `crates/ua-org` `authz` unit tests (a member holds no authority
+under any label or profile); `crates/ua-server/tests/login.rs` (a login link signs in by user id; a
+removed or renamed membership ends the session; switching rotates the
+session id and CSRF token; a refused switch never says whether the
+organization exists; a person `builder-1` in B never authenticates as A's
+agent or person; a removed hub owner keeps the membership and tenant reads
+but is refused hub authority by id, with a listed owner as the control; a
+rename and back, or a removal and re-add, in the same second ends the
+session; a revoked session id never becomes valid again; `ua
+login-revoke` by user id); `crates/ua-server/tests/ui.rs` (a switched session sees
+only its organization's inbox, and is sent to sign in once its membership is
+removed); `crates/ua-tools/tests/approvals_tenant.rs` (`#2888`: fails on the
+old predicate).
 
 **M3. Membership administration** (no schema). Add, remove, rename and
 role-set a membership; two-person rules (*Credentials for people*); the last
@@ -2129,7 +2244,7 @@ test file is `crates/ua-tools/tests/identity_two_org.rs` unless named.
 | 1 | `agent-1` in A, then in B | **not-built**: refused `agent_label_taken` (asserted as compatibility, `agents_tenant.rs:598`) | I8a, I9 |
 | 2 | `node-1` in A, then in B | **not-built**: refused `node_owned_elsewhere` (`nodes.rs:991`) | I8b, I9 |
 | 3 | Heartbeat / `session_start` as `agent-1` from B | partial: isolation built for distinct labels (`agents_tenant.rs`); same label impossible | I9 |
-| 4 | List agents, nodes, tasks, memory as A | partial: built for distinct labels (`agents_tenant`, `nodes_tenant`, `tasks_tenant`, `memory_tenant`); a default-organization hub reader still sees `other_org_*` counts (`nodes.rs:815`), which §4 allows only at hub-owner scope. **Stays `partial` until I9 and M2 land** and the test that closes this leak exists (architecture read) | I9, M2 |
+| 4 | List agents, nodes, tasks, memory as A | partial: built for distinct labels (`agents_tenant`, `nodes_tenant`, `tasks_tenant`, `memory_tenant`); a default-organization hub reader still sees `other_org_*` counts (`nodes.rs:815`), which §4 allows only at hub-owner scope. **Stays `partial` until I9 and M2b land** and the test that closes this leak exists (architecture read). M2a decides a hub owner by user id (`ua_org::people::is_hub_owner`); the node counts still read `is_human` until M2b | I9, M2b |
 | 5 | Read B's id as A | partial: `not_found` parity built for hub ids (`same_as_missing` in `agents_tenant.rs:165`, `nodes_tenant.rs:141`, `delegation_tenant.rs:238`); no `agent_id` / `node_id` exists | I4, I7a |
 | 6 | Secret, skill, project, team, office with B's name in A | partial: secret, skill and project built (`managed_secrets_tenant`, `skill_tenant`, `project_bindings_tenant`); **team not-built**; **office not-built** (the registry admits only `'default'`) | M4, M3 |
 | 7 | Approve A's request from B as one human with both memberships | **not-built**: no memberships | M5 |
@@ -2138,7 +2253,7 @@ test file is `crates/ua-tools/tests/identity_two_org.rs` unless named.
 | 10 | Suspend B, act as B and A | partial: refusal built as `organization_suspended` (`agents_tenant.rs:930`, `nodes_tenant.rs:772`); **owner/auditor reads and the suspend action not-built** | M7 |
 | 11 | Rename `agent-1` in A | **not-built**: no rename | I10 |
 | 12 | Restore the pre-migration backup | partial: backup and restore exist (`backup.rs:1007`, `:1437`); the drill is **not-built** | I3, I12 |
-| 13 | Person `builder-1` in B; agent and person `builder-1` in A | partial: schema built by M1 (`users`, `org_memberships` with a name unique per organization apart from agent labels, `principal_names` kind `user`; `people.rs`, `people_schema.rs`); **authentication not-built**: nothing creates a user or chooses a membership | M2 |
+| 13 | Person `builder-1` in B; agent and person `builder-1` in A | partial: schema built by M1 (`people.rs`, `people_schema.rs`); authentication built by M2a: the bootstrap creates users, login and switching choose a membership by user id, every request re-validates it, and a person `builder-1` in B never authenticates or resolves as A's agent or person `builder-1` (`humans.rs`, `login.rs`). Authority still reads `is_human` at 37 sites until M2b, and only a hub owner's session (by user id) acts as human there; any other person acts as `member`; membership administration is M3 | M2b, M3 |
 | 14 | Delegate to `agent-1` registered only in B | built for distinct labels (`delegation_tenant.rs`, owner decision (c)); same-label case after I9 | I9 (re-run) |
 | 15 | A's agent token acting as `agent-1` in B | partial: a token whose organization is not its agent's is refused (`org_tokens.rs:110`); same label impossible | I7a, I9 |
 | 16 | GitHub webhook to B's path with A's secret | built (`github_webhook.rs:107`, `github/org_automation_tests.rs:1055`) | — |

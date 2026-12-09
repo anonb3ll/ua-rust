@@ -591,8 +591,13 @@ async fn cooldown_query_is_time_bounded_and_enforces_window() {
     );
 
     // Seed historical unrelated calls and an expired call to profile_status
-    // outside the 60s cooldown window.
+    // outside the 60s cooldown window, plus calls just inside (now - 30s) and
+    // just outside (now - 62s) the 60s window to discriminate cooldown_seconds
+    // from a fixed lookback.
     let old_ts = "2020-01-01T00:00:00+00:00";
+    let now_ts = jiff::Timestamp::now();
+    let inside_window_ts = ua_core::time::format_ts(now_ts - jiff::SignedDuration::from_secs(30));
+    let outside_window_ts = ua_core::time::format_ts(now_ts - jiff::SignedDuration::from_secs(62));
     env.hub
         .db()
         .write(|tx| {
@@ -604,6 +609,18 @@ async fn cooldown_query_is_time_bounded_and_enforces_window() {
                 stmt.execute(rusqlite::params![ua_core::DEFAULT_ORG, "approval_pending", "builder-1", old_ts])?;
             }
             stmt.execute(rusqlite::params![ua_core::DEFAULT_ORG, "profile_status", "builder-1", old_ts])?;
+            stmt.execute(rusqlite::params![
+                ua_core::DEFAULT_ORG,
+                "profile_status",
+                "builder-inside",
+                inside_window_ts
+            ])?;
+            stmt.execute(rusqlite::params![
+                ua_core::DEFAULT_ORG,
+                "profile_status",
+                "builder-outside",
+                outside_window_ts
+            ])?;
             Ok(())
         })
         .unwrap();
@@ -613,6 +630,124 @@ async fn cooldown_query_is_time_bounded_and_enforces_window() {
     env.call(&one, "profile_status", json!({})).await.unwrap();
     // Immediate repeat is refused by cooldown.
     assert_eq!(env.denied(&one, "profile_status", json!({})).await, "episode_limited");
+    // A call 30s ago is still inside the 60s cooldown window -> refused.
+    assert_eq!(env.denied(&dev("builder-inside"), "profile_status", json!({})).await, "episode_limited");
+    // A call 62s ago is outside the 60s cooldown window -> allowed.
+    env.call(&dev("builder-outside"), "profile_status", json!({})).await.unwrap();
     // A caller that has never called profile_status is unaffected.
     env.call(&dev("builder-2"), "profile_status", json!({})).await.unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_after_work_starts_keeps_reservation_until_completion_and_commit() {
+    #[derive(serde::Deserialize, schemars::JsonSchema)]
+    #[serde(deny_unknown_fields)]
+    struct SlowArgs {
+        /// When true, pause after starting so the caller can disconnect mid-work.
+        #[serde(default)]
+        wait_for_release: bool,
+    }
+
+    let mut env = setup(
+        "rules:\n  - name: slow_budget\n    type: rate_limit\n    tool: slow_test_tool\n    max_calls: 1\n    window_seconds: 60\n",
+    );
+    let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let committed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (entered_tx, release_rx, committed_flag) = (entered.clone(), release.clone(), committed.clone());
+    env.reg.add(ua_tools::tool(
+        "slow_test_tool",
+        "test tool that holds open after work starts and then commits",
+        move |ctx, a: SlowArgs| {
+            let (entered_tx, release_rx, committed_flag) =
+                (entered_tx.clone(), release_rx.clone(), committed_flag.clone());
+            async move {
+                if a.wait_for_release {
+                    entered_tx.notify_one();
+                    release_rx.notified().await;
+                }
+                ctx.hub
+                    .db()
+                    .write_async(|tx| {
+                        tx.execute(
+                            "INSERT INTO tasks (org_id, title, notes, status, priority, created_at, updated_at) \
+                             VALUES ('default', 'committed after disconnect', '', 'open', 'med', ?1, ?1)",
+                            [ua_core::time::now()],
+                        )?;
+                        Ok(())
+                    })
+                    .await?;
+                committed_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(json!({ "ok": true }))
+            }
+        },
+    ));
+
+    let caller = Caller { enforce_profile: false, ..dev("builder-1") };
+    let count_outcome = |hub: &Hub, outcome: &str| -> i64 {
+        let outcome = outcome.to_string();
+        hub.db()
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM tool_calls WHERE tool = 'slow_test_tool' AND outcome = ?1",
+                    [outcome],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    };
+
+    let hub_c = env.hub.clone();
+    let reg_c = env.reg.clone();
+    let caller_c = caller.clone();
+    let handle = tokio::spawn(async move {
+        let _ = reg_c.call(&hub_c, &caller_c, "slow_test_tool", json!({ "wait_for_release": true })).await;
+    });
+
+    // Wait until the handler is executing (ownership has transferred to the work task).
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("slow handler never started");
+    assert_eq!(count_outcome(&env.hub, "running"), 1);
+
+    // Simulate HTTP client disconnect AFTER work started.
+    handle.abort();
+    assert!(handle.await.unwrap_err().is_cancelled());
+
+    // Give the runtime a moment to verify the reservation was NOT prematurely released.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        count_outcome(&env.hub, "running"),
+        1,
+        "disconnect after work starts must keep the running reservation until completion"
+    );
+    // A second call must still be blocked by the in-flight reservation.
+    let err = env.reg.call(&env.hub, &caller, "slow_test_tool", json!({ "wait_for_release": false })).await;
+    assert_eq!(err.unwrap_err().reason_code(), Some("rate_limited"));
+
+    // Allow the detached work task to finish and commit its DB write.
+    release.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while count_outcome(&env.hub, "running") > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(committed.load(std::sync::atomic::Ordering::SeqCst), "detached work must finish and commit");
+    assert_eq!(count_outcome(&env.hub, "running"), 0, "completed work must finalize its running row");
+    assert_eq!(count_outcome(&env.hub, "ok"), 1, "finalized row must record outcome='ok'");
+    let committed_tasks: i64 = env
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM tasks WHERE title = 'committed after disconnect'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(committed_tasks, 1);
+
+    // The completed call still occupies the rate-limit slot.
+    let err2 = env.reg.call(&env.hub, &caller, "slow_test_tool", json!({ "wait_for_release": false })).await;
+    assert_eq!(err2.unwrap_err().reason_code(), Some("rate_limited"));
 }

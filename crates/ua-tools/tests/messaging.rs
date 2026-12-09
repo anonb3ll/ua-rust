@@ -824,3 +824,273 @@ async fn a_send_with_no_recipient_is_refused_as_to_agent_required() {
     }
     assert_eq!(events(&hub, ""), before, "nothing recorded");
 }
+
+/// Regression for #2869: recipient availability splits the agent registry's
+/// lifecycle state (`registry_state`) from heartbeat / session liveness
+/// (`liveness`). Active cloud or unheartbeated agents report
+/// `reachable_by_mailbox` with no false stale warning, stale/offline non-cloud
+/// agents report `degraded`, stopped agents report `unavailable` even if they
+/// recently heartbeated, and another organization's agents remain `unknown`.
+#[tokio::test]
+async fn availability_splits_registry_state_from_heartbeat_liveness() {
+    let (hub, reg) = (hub(), builtin_registry());
+    let sender = agent("builder-1");
+    let human = Caller { kind: ActorKind::Human, enforce_profile: false, ..agent("operator") };
+    let now_ts = ua_core::time::now();
+    let stale_ts = ua_core::time::format_ts(jiff::Timestamp::now() - jiff::SignedDuration::from_mins(20));
+    let offline_ts = "2020-01-01T00:00:00+00:00";
+
+    // Seed agents covering each combination of (registry_state, kind, last_seen).
+    hub.db()
+        .write({
+            let stale_ts = stale_ts.clone();
+            let now_ts = now_ts.clone();
+            move |tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                     VALUES ('org-b', 'org-b', 'Org B', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                    [],
+                )?;
+                // Registered agent that has never heartbeated (last_seen IS NULL).
+                tx.execute(
+                    "INSERT INTO agents (org_id, label, kind, known, created_at, updated_at) \
+                     VALUES ('default', 'mailbox-only-1', 'worker', 1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                    [],
+                )?;
+                // Active lifecycle-only agent (no agents row at all).
+                tx.execute(
+                    "INSERT INTO agent_lifecycle (org_id, agent, state, action, actor, since) \
+                     VALUES ('default', 'lifecycle-only-1', 'active', 'resume', 'operator', '2026-01-01T00:00:00+00:00')",
+                    [],
+                )?;
+                // Cloud agent whose old heartbeat aged out (still active in registry).
+                tx.execute(
+                    "INSERT INTO agents (org_id, label, kind, known, last_seen, created_at, updated_at) \
+                     VALUES ('default', 'cloud-worker-1', 'cloud', 1, ?1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                    [offline_ts],
+                )?;
+                // Non-cloud agents with stale and offline heartbeats.
+                tx.execute(
+                    "INSERT INTO agents (org_id, label, kind, known, last_seen, created_at, updated_at) \
+                     VALUES ('default', 'stale-cli-1', 'cli', 1, ?1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                    [&stale_ts],
+                )?;
+                tx.execute(
+                    "INSERT INTO agents (org_id, label, kind, known, last_seen, created_at, updated_at) \
+                     VALUES ('default', 'offline-cli-1', 'cli', 1, ?1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                    [offline_ts],
+                )?;
+                // Recently-heartbeating agents that we will pause, terminate, and retire via governance.
+                for label in ["paused-worker-1", "terminated-worker-1", "retired-worker-1"] {
+                    tx.execute(
+                        "INSERT INTO agents (org_id, label, kind, known, last_seen, created_at, updated_at) \
+                         VALUES ('default', ?1, 'cli', 1, ?2, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                        rusqlite::params![label, &now_ts],
+                    )?;
+                }
+                // Paused lifecycle-only agent (no agents row at all).
+                tx.execute(
+                    "INSERT INTO agent_lifecycle (org_id, agent, state, action, reason, actor, since) \
+                     VALUES ('default', 'paused-lifecycle-only-1', 'paused', 'pause', 'maintenance', 'operator', '2026-01-01T00:00:00+00:00')",
+                    [],
+                )?;
+                // Another org's agent must remain invisible (`unknown`) from default org.
+                tx.execute(
+                    "INSERT INTO agents (org_id, label, kind, known, last_seen, created_at, updated_at) \
+                     VALUES ('org-b', 'foreign-agent-1', 'cloud', 1, ?1, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                    [&now_ts],
+                )?;
+                Ok(())
+            }
+        })
+        .unwrap();
+
+    // Pause, terminate, and retire through the real governance tools.
+    call(
+        &reg,
+        &hub,
+        &human,
+        "coordination_manage",
+        json!({ "action": "agent_pause", "params": { "agent": "paused-worker-1", "reason": "maintenance" } }),
+    )
+    .await;
+    call(
+        &reg,
+        &hub,
+        &human,
+        "coordination_manage",
+        json!({ "action": "agent_terminate", "params": { "agent": "terminated-worker-1", "reason": "stopped" } }),
+    )
+    .await;
+    call(
+        &reg,
+        &hub,
+        &human,
+        "coordination_manage",
+        json!({ "action": "agent_retire", "params": { "agent": "retired-worker-1", "reason": "decommissioned" } }),
+    )
+    .await;
+
+    // 1. Unregistered label: both signals unknown, no warning.
+    let unknown =
+        send(&reg, &hub, &sender, json!({ "act": "inform", "to_agent": "never-registered", "body": "hi" }))
+            .await;
+    assert_eq!(unknown["availability"]["availability"], "unknown");
+    assert_eq!(unknown["availability"]["reason"], "no_liveness_record");
+    assert_eq!(unknown["availability"]["registry_state"], "unknown");
+    assert_eq!(unknown["availability"]["liveness"], "unknown");
+    assert_eq!(unknown["availability"]["live_session"], false);
+    assert!(unknown["availability"]["last_seen"].is_null());
+    assert!(unknown.get("delivery_warning").is_none(), "{unknown}");
+
+    // 2. Active agent with no heartbeat (agents row or lifecycle-only row):
+    //    reachable_by_mailbox with NO false stale warning.
+    for label in ["mailbox-only-1", "lifecycle-only-1"] {
+        let sent =
+            send(&reg, &hub, &sender, json!({ "act": "inform", "to_agent": label, "body": "hi" })).await;
+        assert_eq!(sent["availability"]["availability"], "reachable_by_mailbox", "{label}: {sent}");
+        assert_eq!(sent["availability"]["reason"], "active_no_heartbeat", "{label}: {sent}");
+        assert_eq!(sent["availability"]["registry_state"], "active", "{label}: {sent}");
+        assert_eq!(sent["availability"]["liveness"], "no_heartbeat", "{label}: {sent}");
+        assert_eq!(sent["availability"]["live_session"], false, "{label}: {sent}");
+        assert!(sent["availability"]["last_seen"].is_null(), "{label}: {sent}");
+        assert!(sent.get("delivery_warning").is_none(), "no false warning for {label}: {sent}");
+    }
+
+    // 3. Active cloud agent with an aged heartbeat: liveness honestly reports
+    //    `offline`, while availability reports `reachable_by_mailbox` and no warning.
+    let cloud =
+        send(&reg, &hub, &sender, json!({ "act": "inform", "to_agent": "cloud-worker-1", "body": "hi" }))
+            .await;
+    assert_eq!(cloud["availability"]["availability"], "reachable_by_mailbox", "{cloud}");
+    assert_eq!(cloud["availability"]["reason"], "active_cloud_mailbox", "{cloud}");
+    assert_eq!(cloud["availability"]["registry_state"], "active", "{cloud}");
+    assert_eq!(cloud["availability"]["liveness"], "offline", "{cloud}");
+    assert_eq!(cloud["availability"]["last_seen"], offline_ts, "{cloud}");
+    assert!(cloud.get("delivery_warning").is_none(), "no false warning for cloud agent: {cloud}");
+
+    // 4. Non-cloud active agents with stale/offline heartbeats: degraded + warning.
+    let stale =
+        send(&reg, &hub, &sender, json!({ "act": "inform", "to_agent": "stale-cli-1", "body": "hi" })).await;
+    assert_eq!(stale["availability"]["availability"], "degraded", "{stale}");
+    assert_eq!(stale["availability"]["reason"], "heartbeat_stale", "{stale}");
+    assert_eq!(stale["availability"]["registry_state"], "active", "{stale}");
+    assert_eq!(stale["availability"]["liveness"], "stale", "{stale}");
+    assert!(stale["delivery_warning"].as_str().is_some_and(|w| w.contains("stale")), "{stale}");
+
+    let offline =
+        send(&reg, &hub, &sender, json!({ "act": "inform", "to_agent": "offline-cli-1", "body": "hi" }))
+            .await;
+    assert_eq!(offline["availability"]["availability"], "degraded", "{offline}");
+    assert_eq!(offline["availability"]["reason"], "heartbeat_offline", "{offline}");
+    assert_eq!(offline["availability"]["registry_state"], "active", "{offline}");
+    assert_eq!(offline["availability"]["liveness"], "offline", "{offline}");
+    assert!(offline["delivery_warning"].as_str().is_some_and(|w| w.contains("offline")), "{offline}");
+
+    // 5. Stopped agents (paused, terminated, retired) with fresh heartbeats and
+    //    a paused lifecycle-only agent: registry_state overrides liveness ->
+    //    unavailable + warning while durable mailbox send is still accepted.
+    for (label, want_state, want_reason, want_liveness, warn_word) in [
+        ("paused-worker-1", "paused", "agent_paused", "online", "paused"),
+        ("terminated-worker-1", "terminated", "agent_terminated", "online", "terminated"),
+        ("retired-worker-1", "retired", "agent_retired", "online", "retired"),
+        ("paused-lifecycle-only-1", "paused", "agent_paused", "no_heartbeat", "paused"),
+    ] {
+        let stopped =
+            send(&reg, &hub, &sender, json!({ "act": "inform", "to_agent": label, "body": "hi" })).await;
+        assert_eq!(stopped["accepted"], true, "{label}: durable mailbox mail is still accepted: {stopped}");
+        assert_eq!(stopped["availability"]["availability"], "unavailable", "{label}: {stopped}");
+        assert_eq!(stopped["availability"]["reason"], want_reason, "{label}: {stopped}");
+        assert_eq!(stopped["availability"]["registry_state"], want_state, "{label}: {stopped}");
+        assert_eq!(stopped["availability"]["liveness"], want_liveness, "{label}: {stopped}");
+        assert!(
+            stopped["delivery_warning"].as_str().is_some_and(|w| w.contains(warn_word)),
+            "{label}: {stopped}"
+        );
+    }
+
+    // 6. Foreign org's agent reads identically to an unknown label.
+    let foreign =
+        send(&reg, &hub, &sender, json!({ "act": "inform", "to_agent": "foreign-agent-1", "body": "hi" }))
+            .await;
+    assert_eq!(foreign["availability"]["availability"], "unknown", "{foreign}");
+    assert_eq!(foreign["availability"]["registry_state"], "unknown", "{foreign}");
+    assert_eq!(foreign["availability"]["liveness"], "unknown", "{foreign}");
+    assert!(foreign.get("delivery_warning").is_none(), "{foreign}");
+}
+
+/// Regression for #2869: the delivery state machine explains itself across
+/// `admitted` -> `read` -> `acked` -> `answered`, clarifying `mailbox_pull`,
+/// immediate recipient visibility, and `appended: "not_applicable"`.
+#[tokio::test]
+async fn delivery_state_machine_is_self_explaining_across_lifecycle() {
+    let (hub, reg) = (hub(), builtin_registry());
+    let (a, b) = (agent("builder-1"), agent("builder-2"));
+
+    // 1. Send -> admitted and immediately visible to recipient.
+    let sent = send(
+        &reg,
+        &hub,
+        &a,
+        json!({ "act": "query", "to_agent": "builder-2", "body": "status?", "expects_reply": true }),
+    )
+    .await;
+    let mid = sent["message_id"].as_str().unwrap().to_string();
+    assert_eq!(sent["delivery"]["state"], "admitted", "{sent}");
+    assert_eq!(sent["delivery"]["mode"], "mailbox_pull", "{sent}");
+    assert_eq!(sent["delivery"]["visible_to_recipient"], true, "{sent}");
+    assert_eq!(sent["delivery"]["appended"], "no", "{sent}");
+    assert!(sent["delivery"]["appended_at"].is_null(), "{sent}");
+    assert!(
+        sent["delivery"]["summary"].as_str().is_some_and(|s| s.contains("visible") && s.contains("mailbox")),
+        "{sent}"
+    );
+
+    // 2. message_list before read preserves the same self-explaining admitted shape.
+    let listed = call(&reg, &hub, &b, "message_list", json!({})).await;
+    assert_eq!(listed["messages"][0]["delivery"]["state"], "admitted");
+    assert_eq!(listed["messages"][0]["delivery"]["mode"], "mailbox_pull");
+    assert_eq!(listed["messages"][0]["delivery"]["visible_to_recipient"], true);
+    assert_eq!(listed["messages"][0]["delivery"]["appended"], "no");
+
+    // 3. message_inbox advances state and summary to `read`.
+    let inbox =
+        call(&reg, &hub, &b, "coordination_manage", json!({ "action": "message_inbox", "params": {} })).await;
+    assert_eq!(inbox["messages"][0]["delivery"]["state"], "read", "{inbox}");
+    assert!(inbox["messages"][0]["delivery"]["read_at"].is_string(), "{inbox}");
+    assert!(
+        inbox["messages"][0]["delivery"]["summary"].as_str().is_some_and(|s| s.contains("read")),
+        "{inbox}"
+    );
+
+    // 4. message_ack advances state to `acked`.
+    call(
+        &reg,
+        &hub,
+        &b,
+        "coordination_manage",
+        json!({ "action": "message_ack", "params": { "message_id": mid } }),
+    )
+    .await;
+    let acked = call(&reg, &hub, &b, "message_list", json!({})).await;
+    assert_eq!(acked["messages"][0]["delivery"]["state"], "acked", "{acked}");
+    assert_eq!(acked["messages"][0]["delivery"]["terminal"], "acked", "{acked}");
+    assert!(
+        acked["messages"][0]["delivery"]["summary"].as_str().is_some_and(|s| s.contains("acknowledged")),
+        "{acked}"
+    );
+
+    // 5. Replying advances state to `answered`.
+    send(
+        &reg,
+        &hub,
+        &b,
+        json!({ "act": "inform", "to_agent": "builder-1", "reply_to": mid, "body": "all green" }),
+    )
+    .await;
+    let answered = call(&reg, &hub, &a, "message_list", json!({})).await;
+    let orig = answered["messages"].as_array().unwrap().iter().find(|m| m["message_id"] == mid).unwrap();
+    assert_eq!(orig["delivery"]["state"], "answered", "{orig}");
+    assert_eq!(orig["delivery"]["terminal"], "answered", "{orig}");
+    assert!(orig["delivery"]["summary"].as_str().is_some_and(|s| s.contains("replied")), "{orig}");
+}

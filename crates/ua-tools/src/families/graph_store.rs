@@ -29,7 +29,7 @@ use ua_graph::{
     NodeKind, PrincipalId, Provenance, RetractEdgeRequest, SeedExpandRequest, SeedInput, ShortestPathRequest,
     SourceKind, WalkDirection,
 };
-use ua_org::authz::{Authority, Authz, human, verified_label};
+use ua_org::authz::{Authority, Authz, human, person, verified_label};
 use ua_store::Part;
 use ua_store::graph::{AdjacencyCursor, EdgeDirection, GraphRead, SqliteGraph, VisibilityScope};
 
@@ -226,7 +226,7 @@ pub struct EdgeRetractArgs {
 fn caller_scope(ctx: &ToolCtx) -> VisibilityScope {
     match verified_label(&ctx.caller) {
         Some(label) => {
-            let owner_type = if human(&ctx.caller) { "human" } else { "agent" };
+            let owner_type = if person(&ctx.caller) { "human" } else { "agent" };
             VisibilityScope::for_principal(owner_type, label, Vec::new())
         }
         None => VisibilityScope::org_only(),
@@ -268,7 +268,7 @@ fn verified_writer(ctx: &ToolCtx) -> UaResult<(PrincipalId, AssertedByKind)> {
         return Ok((PrincipalId::new(id)?, kind));
     }
     let principal = PrincipalId::new(label)?;
-    let kind = if human(&ctx.caller) { AssertedByKind::Person } else { AssertedByKind::Agent };
+    let kind = if person(&ctx.caller) { AssertedByKind::Person } else { AssertedByKind::Agent };
     Ok((principal, kind))
 }
 

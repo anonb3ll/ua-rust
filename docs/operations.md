@@ -32,7 +32,13 @@ Options:
   A hub whose `config.toml` still says so fails `ua doctor`'s
   `workspace_location` check: move the directory and update `workspace`.
 - `--operator <LABEL>`: initial human identity recorded in `human_identities`
-  and `[profiles]` (`operator` by default).
+  and `[profiles]` (`operator` by default). The allow-list `operator` profile
+  permits governed human-only agent token management (`agent_token_issue`,
+  `agent_token_rotate`, `agent_token_list`), approvals, and secrets without
+  directly granting agent execution tools (`fs_*`, `run_cmd`, `git_*`). Note
+  that minting a bearer token for an agent identity can still authenticate as
+  that agent and reach its configured profile's tools; `agent_token_issue` and
+  `agent_token_rotate` refuse configured human labels.
 - `--agent <LABEL>`: issue an initial bearer token in the same setup step
   (minted and committed **before** writing `config.toml`/`policy.yaml` so a
   refused human TTY check or lock leaves existing config untouched; raw token
@@ -586,7 +592,7 @@ store, read-only and before it applies any schema part:
 
 - `ua serve`, even with `--allow-newer-schema`;
 - `ua mcp`, `ua call` and `ua tools`;
-- `ua token issue` and `ua token revoke`, and `ua login-link`;
+- `ua token issue` and `ua token revoke`, `ua login-link` and `ua login-revoke`;
 - `ua init` (with or without `--agent`), `ua evidence` and
   `ua import python-hub`.
 
@@ -685,3 +691,95 @@ is a failed `migrate` check. For the identity parts (I4), the report gives the
 number of same-organization case-variant pairs in agents and nodes, and stderr
 carries the refusal itself, which names each pair by `org_id` and rowid. A
 refused migration applies nothing.
+
+## 8. Revoking and recovering a person's access
+
+A person signs in to the Control Center with a **membership** (a name and a
+role in one organization) bound to their **user id** (`docs/organization.md`,
+*People*). Two things are separate, and are revoked separately:
+
+- **Hub authority.** A person is a hub owner while `human_identities` lists
+  their bootstrap label or their user id, read when `ua serve` starts. Only a
+  hub owner's session acts as a human: resolves approvals, issues agent tokens,
+  consents for OAuth clients, and passes every other human-only check. Any
+  other signed-in person acts as a `member`: verified as their own name, under
+  the `reviewer` profile, with no human authority. This is decided by the user
+  id on every request, never by the name.
+- **Credentials.** Browser sessions (in every organization the person belongs
+  to), unused login links, pending passkey ceremonies and registered
+  passkeys. `ua login-revoke` ends them by user id.
+
+Removing a person from `human_identities` removes the authority, **not** the
+membership: their sessions keep working as a member until they are revoked.
+Membership administration (removing a membership) is slice M3 and has no
+supported command yet. Do not edit `org_memberships` by hand: a removed
+bootstrap membership is never recreated (its tombstone), so there is then no
+supported way back short of a restore.
+
+### Revoke a person
+
+Run on the hub host, as the hub's OS user, with the hub's configuration.
+
+```sh
+# 1. Hub authority: delete the person's label (and their user id, if it is
+#    listed) from human_identities in config.toml, then restart the hub.
+#    From the next request their sessions act as a member.
+systemctl restart ua-hub.service        # or stop and start `ua serve`
+
+# 2. Credentials: end every session, unused login link and pending ceremony,
+#    by user id. --passkeys also deletes their passkeys, so they cannot sign
+#    in again (a new login link is for hub owners only).
+ua login-revoke <name> --passkeys       # or: ua login-revoke <user-id>
+```
+
+`ua login-revoke` prints the user id and what it ended, and records one
+`agent.ui.credentials_revoked` ledger event naming the user id and the
+counts. It works while `ua serve` runs; each revoked session ends on its next
+request and never becomes valid again. Revocation is atomic with respect to
+in-flight sign-ins: a login link, passkey sign-in, organization switch,
+passkey registration or OAuth consent re-checks its link, ceremony, passkey
+or session in the transaction that writes the new credential, so one that
+was checked before the revocation and writes after it is refused. Other
+requests a session already authorized (for example an agent-token issue from
+the Control Center) are not re-checked and can still complete; when that
+matters, remove the person's hub authority and restart first, as above.
+`ua login-revoke` does not end credentials that outlive the session: OAuth
+grants the person approved stay live until their client revokes them
+(`/oauth/revoke`); there is no hub-side command to end one person's grants
+yet. Agent tokens they issued stay live until `ua token revoke <label>`. Without
+`--passkeys` a person who is no longer a hub owner can still sign in with a
+passkey, as a member. Keep the
+printed user id: it is how you restore the person later.
+
+To check: the person's browser gets `401` from `GET /api/session` (or is sent
+to `/login`); `ua login-link <name>` refuses a name that is no hub owner's.
+
+### Recover
+
+- **A hub owner removed by mistake.** Add their user id (printed by `ua
+  login-revoke`, and in the `agent.org.bootstrap` event and the serve log line
+  `bootstrapped a hub owner`) or their bootstrap label back to
+  `human_identities` and restart. The bootstrap does not run again; the
+  existing membership, and any session it still has, is a hub owner's again
+  at once. If their credentials were revoked, continue with the next item.
+- **A lost passkey, or revoked credentials** (the person is a hub owner):
+
+  ```sh
+  ua login-revoke <name> --passkeys     # optional: drop the lost key first
+  ua login-link <name>                  # interactive terminal on the hub host
+  ```
+
+  Open the link in the browser the person will use, press Continue, and
+  register a new passkey on the page that opens. `ua login-link` asks the
+  operator to type the name to confirm, and refuses without a terminal or with
+  `UA_AGENT_LABEL` set.
+- **A membership that was deleted** cannot be recovered with a command until
+  M3; restore the last backup taken before the deletion (section 4).
+- Root recovery with a step-up (`ua admin recover-passkey`,
+  `docs/executor.md` S14) is not built yet; `ua login-link` on the hub host is
+  the recovery path.
+
+A rename of the person's membership, or a removal and re-add, also ends their
+sessions, even within the same second: a session carries its membership's
+generation (a counter, never a timestamp) and resolves only while it is
+current. `ua restore --revoke-sessions` revokes every session (section 4).

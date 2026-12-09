@@ -92,7 +92,9 @@ pub fn lifecycle_rule(cfg: &Config, caller: &Caller) -> bool {
             cfg.lifecycle_operators.as_ref().is_some_and(|list| list.iter().any(|l| l == &caller.label))
                 && !cfg.is_human(&caller.label)
         }
-        ActorKind::Anonymous | ActorKind::System => false,
+        // A person who is not a hub owner holds no configured authority
+        // (slice M2a): `lifecycle_operators` is hub configuration.
+        ActorKind::Anonymous | ActorKind::System | ActorKind::Member => false,
     }
 }
 
@@ -113,10 +115,25 @@ pub fn person_labels(cfg: &Config) -> impl Iterator<Item = &str> {
     cfg.human_identities.iter().map(String::as_str)
 }
 
-/// The caller's verified label: an authenticated agent or human. Anonymous,
-/// system and internal callers have none.
+/// The caller's verified label: an authenticated agent, human or member
+/// (a person signed in who is not a hub owner, verified as itself; slice
+/// M2a). Anonymous, system and internal callers have none.
 pub fn verified_label(caller: &Caller) -> Option<&str> {
-    matches!(caller.kind, ActorKind::Agent | ActorKind::Human).then_some(caller.label.as_str())
+    matches!(caller.kind, ActorKind::Agent | ActorKind::Human | ActorKind::Member)
+        .then_some(caller.label.as_str())
+}
+
+/// Whether the caller is a verified person (a human, or a member who is not
+/// a hub owner): what a row it owns is owned by (`"human"`, never an agent's
+/// label). It grants no authority; [`human`] is the authority.
+pub fn person(caller: &Caller) -> bool {
+    matches!(caller.kind, ActorKind::Human | ActorKind::Member)
+}
+
+/// [`Authority::LocalTrustReader`]: the local unverified caller and the
+/// hub's own jobs only. Never a verified caller of any kind.
+fn local_trust(caller: &Caller) -> bool {
+    matches!(caller.kind, ActorKind::Anonymous | ActorKind::System)
 }
 
 /// [`Authority::TransitionalHuman`], for code that has no [`Config`] at hand
@@ -187,10 +204,9 @@ impl<'a> Authz<'a> {
     }
 
     fn holds_one(&self, caller: &Caller, a: &Authority) -> bool {
-        let verified = verified_label(caller);
         match *a {
             Authority::Operator => operator_rule(caller),
-            Authority::LocalTrustReader => verified.is_none(),
+            Authority::LocalTrustReader => local_trust(caller),
             Authority::LifecycleOperator => lifecycle_rule(self.cfg, caller),
             Authority::TransitionalHuman => human(caller),
         }
@@ -263,7 +279,7 @@ mod tests {
             Authority::LocalTrustReader
         ));
         assert!(holds(&Caller::system(), Authority::LocalTrustReader));
-        for kind in [ActorKind::Agent, ActorKind::Human] {
+        for kind in [ActorKind::Agent, ActorKind::Human, ActorKind::Member] {
             assert!(
                 !holds(&caller("x", kind, Profile::Coordinator), Authority::LocalTrustReader),
                 "{kind:?}"
@@ -337,11 +353,43 @@ mod tests {
             &caller("operator", ActorKind::Human, Profile::Operator),
             Authority::TransitionalHuman
         ));
-        for kind in [ActorKind::Agent, ActorKind::Anonymous, ActorKind::System] {
+        for kind in [ActorKind::Agent, ActorKind::Anonymous, ActorKind::System, ActorKind::Member] {
             assert!(
                 !holds(&caller("operator", kind, Profile::Coordinator), Authority::TransitionalHuman),
                 "{kind:?}"
             );
+        }
+    }
+
+    /// A person who is not a hub owner (slice M2a) holds no authority under
+    /// any label or profile: not operator, not lifecycle operator (even when
+    /// the list names its label), not human, and not the local-trust read
+    /// grant. It is verified as itself, and owns rows as a person.
+    #[test]
+    fn a_member_holds_no_authority_under_any_label_or_profile() {
+        let listed = Config {
+            human_identities: vec!["someone-else".into()],
+            lifecycle_operators: Some(vec!["operator".into()]),
+            ..Config::default()
+        };
+        let all = [
+            Authority::Operator,
+            Authority::LifecycleOperator,
+            Authority::LocalTrustReader,
+            Authority::TransitionalHuman,
+        ];
+        for label in ["operator", "fleet-bot", "local"] {
+            for profile in [Profile::Developer, Profile::Coordinator, Profile::Operator, Profile::Reviewer] {
+                let m = caller(label, ActorKind::Member, profile);
+                for cfg in [cfg(), listed.clone()] {
+                    for a in all {
+                        assert!(!Authz::new(&cfg).holds(&m, &[a], DEFAULT_ORG), "{label} {profile:?} {a:?}");
+                    }
+                }
+                assert!(!operator_rule(&m) && !human(&m) && !lifecycle_rule(&listed, &m));
+                assert_eq!(verified_label(&m), Some(label));
+                assert!(person(&m));
+            }
         }
     }
 

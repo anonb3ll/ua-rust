@@ -166,7 +166,7 @@ pub(crate) fn write_identity(caller: &Caller, claimed: Option<&str>) -> UaResult
     let claimed = claimed.map(str::trim).filter(|s| !s.is_empty());
     match caller.kind {
         ActorKind::Anonymous | ActorKind::System => Ok(claimed.unwrap_or(&caller.label).to_string()),
-        ActorKind::Agent | ActorKind::Human => match claimed {
+        ActorKind::Agent | ActorKind::Human | ActorKind::Member => match claimed {
             Some(c) if c != caller.label => Err(UaError::denied(
                 "identity_mismatch",
                 format!("claimed {c:?} but the caller is verified as {:?}", caller.label),
@@ -731,9 +731,7 @@ fn create(ctx: &ToolCtx, a: CreateArgs) -> UaResult<Value> {
     let specs = normalize_steps(&a.steps)?;
     let author = match a.author.as_deref() {
         Some(x) => Some(write_identity(&ctx.caller, Some(x))?),
-        None if matches!(ctx.caller.kind, ActorKind::Agent | ActorKind::Human) => {
-            Some(ctx.caller.label.clone())
-        }
+        None if ua_org::authz::verified_label(&ctx.caller).is_some() => Some(ctx.caller.label.clone()),
         None => None,
     };
     let scope =
@@ -1046,9 +1044,7 @@ fn step_claim(ctx: &ToolCtx, a: ClaimArgs) -> UaResult<Value> {
 fn handoff(ctx: &ToolCtx, a: HandoffArgs) -> UaResult<Value> {
     let agent = match a.agent.as_deref() {
         Some(x) => Some(write_identity(&ctx.caller, Some(x))?),
-        None if matches!(ctx.caller.kind, ActorKind::Agent | ActorKind::Human) => {
-            Some(ctx.caller.label.clone())
-        }
+        None if ua_org::authz::verified_label(&ctx.caller).is_some() => Some(ctx.caller.label.clone()),
         None => None,
     };
     let caller = ctx.caller.clone();

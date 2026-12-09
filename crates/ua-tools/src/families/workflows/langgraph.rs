@@ -21,7 +21,7 @@ use rusqlite::{OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use ua_core::{ActorKind, Caller, UaError, UaResult};
+use ua_core::{Caller, UaError, UaResult};
 
 use super::engine::{self, Definition, Report, RunRow, StepDef};
 use crate::hub::Hub;
@@ -131,7 +131,7 @@ fn budget_revision(hub: &Hub, task_id: i64) -> String {
 }
 
 fn verified(caller: &Caller) -> bool {
-    matches!(caller.kind, ActorKind::Agent | ActorKind::Human)
+    ua_org::authz::verified_label(caller).is_some()
 }
 
 struct TaskState {

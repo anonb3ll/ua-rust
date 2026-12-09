@@ -55,6 +55,34 @@ export class HubValidationError extends UnifiedAgentClientError {
 }
 
 /**
+ * The hub parked a GET route behind the human approval gate (HTTP 202 with
+ * `{approval_id, status: "pending", tool, payload}`). Surface a typed error
+ * rather than failing schema validation against the normal 200 payload.
+ */
+export class HubApprovalRequiredError extends UnifiedAgentClientError {
+  readonly status = 202;
+  readonly approvalId: number;
+  readonly tool: string;
+  readonly payload: Record<string, unknown>;
+
+  constructor(
+    approvalId: number,
+    tool: string,
+    payload: Record<string, unknown> = {},
+    message?: string,
+  ) {
+    super(
+      "approval_required",
+      message ?? `control center parked ${tool} pending human approval #${approvalId} (HTTP 202)`,
+    );
+    this.name = "HubApprovalRequiredError";
+    this.approvalId = approvalId;
+    this.tool = tool;
+    this.payload = payload;
+  }
+}
+
+/**
  * The hub's `initialize` response negotiated a protocol version this SDK
  * does not recognize. Fail closed rather than proceed with a session whose
  * wire contract this SDK cannot reason about — see

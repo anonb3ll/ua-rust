@@ -434,6 +434,11 @@ mod tests {
             resolve_profile_for_async(&hub, org, "builder-1", Some(&agent_id), Some("s-agent")).await,
             Profile::Research
         );
+        // Cross-org isolation: another org must not observe this org's agent_id binding.
+        assert_eq!(
+            resolve_profile_for_async(&hub, "org-b", "builder-1", Some(&agent_id), Some("s-agent")).await,
+            Profile::Developer
+        );
         // After a rename, agent_id still resolves the binding while the new label alone does not.
         hub.db()
             .write({

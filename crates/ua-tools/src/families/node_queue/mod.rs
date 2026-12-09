@@ -399,7 +399,7 @@ pub(crate) fn require_org(c: &Connection, org: &str) -> UaResult<()> {
 pub(crate) fn device_agent(caller: &Caller) -> UaResult<String> {
     match caller.kind {
         ActorKind::Agent => Ok(caller.label.clone()),
-        ActorKind::Human => Err(UaError::denied(
+        ActorKind::Human | ActorKind::Member => Err(UaError::denied(
             "agent_identity_required",
             "the node device plane runs under an authenticated agent identity, not a human one",
         )),

@@ -125,6 +125,137 @@ async fn rotate_links_rows_and_list_shows_metadata() {
     assert_eq!(bad.code(), "invalid_argument");
 }
 
+#[tokio::test]
+async fn operator_profile_allows_human_token_management_but_still_refuses_non_human() {
+    let (hub, reg) = (hub(), builtin_registry());
+    let human_op = Caller { profile: Profile::Operator, ..human() };
+    let agent_op = Caller { profile: Profile::Operator, ..agent("bot-op") };
+
+    // A non-human identity bound to the operator profile still fails `require_human`.
+    let denied = reg
+        .call(&hub, &agent_op, "agent_token_issue", json!({ "agent_label": "builder-1", "value": VALUE_A }))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), "denied", "{denied:?}");
+
+    // A verified human on the operator profile can issue, rotate, and list tokens.
+    let issued = reg
+        .call(&hub, &human_op, "agent_token_issue", json!({ "agent_label": "builder-1", "value": VALUE_A }))
+        .await
+        .unwrap();
+    assert_eq!(issued["ok"], true, "{issued}");
+    let rotated = reg
+        .call(
+            &hub,
+            &human_op,
+            "agent_token_rotate",
+            json!({ "agent_label": "builder-1", "new_value": VALUE_B }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rotated["ok"], true, "{rotated}");
+    let listed =
+        reg.call(&hub, &human_op, "agent_token_list", json!({ "agent_label": "builder-1" })).await.unwrap();
+    assert_eq!(listed["count"], 2, "{listed}");
+}
+
+#[tokio::test]
+async fn issue_and_rotate_refuse_configured_human_labels_case_insensitively() {
+    let mut cfg = Config::for_home(std::env::temp_dir());
+    cfg.human_identities = vec!["operator".into(), "owner".into()];
+    let hub = Hub::in_memory(cfg).unwrap();
+    let reg = builtin_registry();
+    let human_op = Caller { profile: Profile::Operator, ..human() };
+
+    for target in ["operator", "owner", "OWNER", "Operator"] {
+        let issue_err = reg
+            .call(&hub, &human_op, "agent_token_issue", json!({ "agent_label": target, "value": VALUE_A }))
+            .await
+            .unwrap_err();
+        assert_eq!(issue_err.code(), "denied", "{target}: {issue_err:?}");
+        assert!(
+            matches!(issue_err, ua_core::UaError::Denied { ref reason_code, .. } if reason_code == "human_label_refused"),
+            "{target}: expected human_label_refused, got {issue_err:?}"
+        );
+
+        let rotate_err = reg
+            .call(
+                &hub,
+                &human_op,
+                "agent_token_rotate",
+                json!({ "agent_label": target, "new_value": VALUE_B }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(rotate_err.code(), "denied", "{target}: {rotate_err:?}");
+        assert!(
+            matches!(rotate_err, ua_core::UaError::Denied { ref reason_code, .. } if reason_code == "human_label_refused"),
+            "{target}: expected human_label_refused, got {rotate_err:?}"
+        );
+    }
+
+    let (tokens, events): (i64, i64) = hub
+        .db()
+        .read(|c| {
+            let tokens = c.query_row("SELECT COUNT(*) FROM agent_tokens", [], |r| r.get(0))?;
+            let events = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE channel IN ('agent.token.issued', 'agent.token.rotated')",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((tokens, events))
+        })
+        .unwrap();
+    assert_eq!(tokens, 0, "no token row may be written for a refused human label");
+    assert_eq!(events, 0, "no token ledger event may be written for a refused human label");
+}
+
+#[tokio::test]
+async fn non_human_operator_is_refused_before_parking_an_approval_when_gated() {
+    let mut cfg = Config::for_home(std::env::temp_dir());
+    cfg.human_identities = vec!["operator".into()];
+    cfg.approval_tools = vec!["agent_token_issue".into(), "agent_token_rotate".into()];
+    cfg.managed_secret_key =
+        Some("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".to_string().into());
+    let hub = Hub::in_memory(cfg).unwrap();
+    let reg = builtin_registry();
+    let agent_op = Caller { profile: Profile::Operator, ..agent("bot-op") };
+    let human_op = Caller { profile: Profile::Operator, ..human() };
+
+    for (tool, args) in [
+        ("agent_token_issue", json!({ "agent_label": "builder-1", "value": VALUE_A })),
+        ("agent_token_rotate", json!({ "agent_label": "builder-1", "new_value": VALUE_B })),
+    ] {
+        let err = reg.call(&hub, &agent_op, tool, args.clone()).await.unwrap_err();
+        assert!(
+            matches!(err, ua_core::UaError::Denied { ref reason_code, .. } if reason_code == "human_only"),
+            "{tool}: non-human must fail pre_gate before approval parking, got {err:?}"
+        );
+        let req_err = reg.approval_request(&hub, &agent_op, tool, args).await.unwrap_err();
+        assert!(
+            matches!(req_err, ua_core::UaError::Denied { ref reason_code, .. } if reason_code == "human_only"),
+            "{tool}: approval_request must also refuse non-human before parking, got {req_err:?}"
+        );
+    }
+
+    let parked_after_agent: i64 =
+        hub.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(parked_after_agent, 0, "non-human calls must never park an approval row");
+
+    // Control: the gate itself is active and parks an approval for a verified human.
+    let gated = reg
+        .call(&hub, &human_op, "agent_token_issue", json!({ "agent_label": "builder-1", "value": VALUE_A }))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(gated, ua_core::UaError::ApprovalRequired { .. }),
+        "verified human call should reach the approval gate, got {gated:?}"
+    );
+    let parked_after_human: i64 =
+        hub.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(parked_after_human, 1, "human call parked exactly one approval");
+}
+
 fn seed_grant(hub: &Hub, family: &str, subject: &str) {
     hub.db()
         .write(|tx| {

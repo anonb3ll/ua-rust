@@ -19,6 +19,15 @@ pub enum ActorKind {
     System,
     /// No verified credential (stdio, or HTTP with auth not enforced).
     Anonymous,
+    /// A verified person signed in to an organization membership whose user
+    /// is not a hub owner (slice M2a of `docs/identity-migration.md`): a
+    /// hub owner removed from `human_identities` keeps the membership and
+    /// signs in, but by id holds no hub authority. It is verified as itself
+    /// (a claim of another label is refused) and is never a human, an agent
+    /// or anonymous, so every human, agent or local-trust check refuses it.
+    /// Transitional: M2b reads roles from memberships, and this kind goes
+    /// away with the `is_human` sweep.
+    Member,
 }
 
 /// Which adapter a call came through.

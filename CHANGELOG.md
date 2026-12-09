@@ -12,6 +12,39 @@ from its commit history.
 
 ### Added
 
+- People and Control Center memberships (slice M2a of
+  `docs/identity-migration.md`; no schema). On the hub host, `ua serve` and
+  `ua login-link` run a once-only bootstrap for each configured
+  `human_identities` label: a user, an `org_owner` membership in the
+  default organization and the `org_bootstrap` tombstone, so a removed
+  membership is never recreated and a membership the bootstrap did not
+  create is never adopted. A hub owner is decided by user id. Login chooses
+  a membership by credential (login link or passkey, never by the typed
+  name), every request re-validates it (a removed or renamed membership
+  ends the session, even when undone within the same second: the session
+  id carries the membership's generation, a counter, not a timestamp), and
+  `POST /login/switch` moves a session to the same person's membership in
+  another organization with a new session id and CSRF token. Hub authority
+  is the user's, by id, on every request: only a hub owner's session acts as
+  a human; any other person, such as a hub owner removed from
+  `human_identities` whose membership stays, acts as a `member` (verified
+  as itself, `reviewer` profile, no human authority, no OAuth consent).
+  `GET /api/session` lists the person's memberships and says whether they
+  are a hub owner. `ua login-revoke <name|user-id> [--passkeys]` revokes a
+  person's sessions, login links, ceremonies and optionally passkeys by user
+  id on the hub host (`docs/operations.md`, section 8). The `is_human`
+  checks outside `ua-org` are pinned at 37 (from 42) by `authz_guard`; M2b
+  takes them to zero.
+  - Revocation is now atomic with respect to in-flight sign-ins: the five
+    sign-in writes (login link, passkey sign-in, organization switch, passkey
+    registration, OAuth consent) re-check their source in the same
+    transaction that writes the new credential, so a `ua login-revoke` that
+    commits between a request's check and its write refuses that write
+    instead of leaving a new session, passkey or consent. It does not end
+    OAuth grants the person approved earlier or agent tokens they issued, and
+    other requests already authorized by a session can still complete
+    (`docs/operations.md`, section 8).
+
 - Ledger attribution by principal id (slice I7e of
   `docs/identity-migration.md`; no schema, no new hash form). An event a
   governed call writes under its caller's own label carries
@@ -1070,6 +1103,13 @@ from its commit history.
 
 ### Fixed
 
+- Approval requests that record their requester's principal pair are matched
+  only by that pair (hub `#2888`): a person, CLI or stdio caller sharing an
+  agent's label can no longer spend, be denied by, or join that agent's
+  approved pass, denial or pending request, and a person never approves a
+  request its own label recorded. Rows with no pair are matched by label,
+  as before.
+
 - A second identity backfill part, for a table family converted after I6,
   now applies beside `identity.v1.backfill` instead of aborting on a trigger
   or counter the first part already created. The shared objects (the marker
@@ -1281,6 +1321,17 @@ from its commit history.
 
 ### Behaviour changes
 
+- Control Center sessions, login links, passkeys and passkey ceremonies
+  without a `user_id` (made before slice M2a) are refused, not adopted by
+  name: sign in again with `ua login-link` and register the passkey again.
+  Only `org_owner` and `org_admin` memberships sign in until M2b reads
+  roles; a person session outside the default organization runs under the
+  `reviewer` profile until M3; OAuth consent needs a default-organization
+  session of a hub owner. Removing a label from `human_identities` no longer
+  ends that person's sessions: it removes their hub authority on the next
+  start, and the membership signs in as a `member` until `ua login-revoke`
+  ends its sessions. A session cookie from an earlier build of this slice
+  (no generation in its id) is refused: sign in again.
 - Workspace file tools refuse a symlink found at open time
   (`symlink_refused`). A path written through an in-root symlink still
   works: the policy check resolves it and the canonical path, which has no
