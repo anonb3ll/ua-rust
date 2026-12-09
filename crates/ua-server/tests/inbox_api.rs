@@ -147,6 +147,24 @@ async fn inbox_routes_require_hub_bearer_and_enforce_profiles() {
     assert_eq!(st, StatusCode::UNAUTHORIZED, "{body}");
     assert_eq!(body["error"], "hub bearer token required");
 
+    // 3b. Session credentials (`uas_`, what a dispatched harness holds) are
+    // refused on all three routes. The auth layer stops them before the
+    // handler: a session credential is valid only on /mcp, /api/tools and
+    // /api/whoami. `node_session.rs` repeats this with a minted credential.
+    let session_tok = format!("uas_{}", "A".repeat(43));
+    let (st, body) =
+        post_inbox(&hub, "/api/inbox/session", Some(&session_tok), json!({ "external_session_id": "u1" }))
+            .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["reason_code"], "session_credential_path", "{body}");
+    let (st, body) = get_inbox(&hub, "/api/inbox/summary", Some(&session_tok)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["reason_code"], "session_credential_path", "{body}");
+    let (st, body) =
+        post_inbox(&hub, "/api/inbox/session/owed", Some(&session_tok), json!({ "session_id": "u1" })).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["reason_code"], "session_credential_path", "{body}");
+
     // 4. Profile gates:
     // - `public` has neither `session_start` nor `message_list` -> 403 on all 3.
     let (st, _) =
