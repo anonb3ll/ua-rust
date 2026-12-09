@@ -741,8 +741,9 @@ fn scheduled_backup_verifies_prunes_and_copies_offsite() {
     let stubs = root.path().join("gcs-stubs");
     write_gcs_stubs(&stubs, "gcloud");
 
-    // Older generations (only the name matters to retention), a manifest, a
-    // stray sidecar, and a file retention must never touch.
+    // Older completed generations (a snapshot plus its manifest; only the
+    // names matter to retention), what interrupted runs leave behind, and a
+    // file retention must never touch.
     for name in [
         "ua-20200108T031500Z.db",
         "ua-20200107T031500Z.db",
@@ -750,8 +751,13 @@ fn scheduled_backup_verifies_prunes_and_copies_offsite() {
         "ua-20191225T031500Z.db",
     ] {
         fs::write(dir.join(name), b"old").unwrap();
+        fs::write(dir.join(format!("{name}.sha256.json")), b"{}").unwrap();
     }
-    fs::write(dir.join("ua-20200101T031500Z.db.sha256.json"), b"{}").unwrap();
+    // Later on Jan 8 than the verified pair, but never verified: it must not
+    // take Jan 8's slot.
+    fs::write(dir.join("ua-20200108T231500Z.db"), b"orphan").unwrap();
+    fs::write(dir.join(".ua-20200108T231600Z.db.partial"), b"partial").unwrap();
+    fs::write(dir.join("ua-20200102T031500Z.db.sha256.json"), b"{}").unwrap();
     fs::write(dir.join("ua-20200101T031500Z.db-wal"), b"").unwrap();
     fs::write(dir.join("notes.txt"), b"keep me").unwrap();
 
@@ -796,16 +802,20 @@ fn scheduled_backup_verifies_prunes_and_copies_offsite() {
         fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
     left.sort();
     let mut want = vec![
+        ".ua-backup.lock".to_string(),
         "notes.txt".to_string(),
         "ua-20200107T031500Z.db".to_string(),
+        "ua-20200107T031500Z.db.sha256.json".to_string(),
         "ua-20200108T031500Z.db".to_string(),
+        "ua-20200108T031500Z.db.sha256.json".to_string(),
         name.clone(),
         format!("{name}.sha256.json"),
     ];
     want.sort();
     assert_eq!(left, want);
     assert_eq!(rep["retention"]["kept"], 3);
-    assert_eq!(rep["retention"]["removed"].as_array().unwrap().len(), 4, "{}", rep["retention"]);
+    // Two old pairs, the orphan, the partial, the lone manifest, the sidecar.
+    assert_eq!(rep["retention"]["removed"].as_array().unwrap().len(), 8, "{}", rep["retention"]);
 
     // Offsite: the snapshot, then its manifest, byte for byte.
     assert_eq!(rep["offsite"]["status"], "ok");
@@ -923,6 +933,41 @@ fn scheduled_backup_offsite_failure_fails_the_run_and_keeps_the_snapshot() {
     let out = ua_backup_cmd(&home, &stubs).args(["backup", "--dir", dir.to_str().unwrap()]).output().unwrap();
     assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(parse_stdout_json(&out)["offsite"]["status"], "skipped");
+}
+
+#[cfg(unix)]
+#[test]
+fn scheduled_backup_refuses_to_overlap_another_run() {
+    use std::os::fd::AsRawFd;
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("hub-home");
+    init_hub(&home);
+    let dir = root.path().join("backups");
+    private_dir(&dir);
+    let stubs = root.path().join("gcs-stubs");
+    write_gcs_stubs(&stubs, "none");
+
+    // Stand in for a run that is still going: hold the directory lock.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".ua-backup.lock"))
+        .unwrap();
+    // SAFETY: flock on a descriptor this test owns.
+    assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+    let out = ua_backup_cmd(&home, &stubs).args(["backup", "--dir", dir.to_str().unwrap()]).output().unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("in progress"), "{stderr}");
+    let names: Vec<String> =
+        fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, [".ua-backup.lock"], "the refused run wrote nothing");
+
+    drop(held);
+    let out = ua_backup_cmd(&home, &stubs).args(["backup", "--dir", dir.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[cfg(unix)]

@@ -112,19 +112,23 @@ ua backup --to /var/backups/ua-rust/ua-20261120.db --manifest
 
 1. refuses a backup directory that is a symbolic link, is not owned by the
    current user, or is writable by group or others (it creates a missing one
-   `0700`);
-2. takes the snapshot as above, to `DIR/ua-<UTC YYYYMMDDTHHMMSSZ>.db`, under
-   the shared hub lock;
-3. re-reads the installed file as `ua restore --dry-run --expected-sha256`
-   would (integrity, schema against this build, `AUTOINCREMENT` counters, the
-   ledger chain, and the digest). A snapshot that fails is deleted and the run
-   fails, so retention never counts it as a good generation;
-4. writes `DIR/ua-<timestamp>.db.sha256.json`;
-5. applies retention: the newest snapshot of each of the last 7 distinct days
-   (`--keep-daily`), then the newest of each of 4 older ISO weeks
-   (`--keep-weekly`). It removes only `ua-<timestamp>.db` files, their
-   manifests and stray `-wal`/`-shm` sidecars; other files in `DIR` are left
-   alone;
+   `0700`), then takes an exclusive lock on `DIR/.ua-backup.lock` for the
+   whole run. A second run on the same directory while one is in progress
+   fails at once instead of overlapping it;
+2. takes the snapshot as above, under the shared hub lock, to a hidden
+   `DIR/.ua-<UTC YYYYMMDDTHHMMSSZ>.db.partial`;
+3. re-reads that file as `ua restore --dry-run --expected-sha256` would
+   (integrity, schema against this build, `AUTOINCREMENT` counters, the ledger
+   chain, and the digest). A snapshot that fails is deleted and the run fails;
+4. writes `DIR/ua-<timestamp>.db.sha256.json`, then renames the snapshot to
+   `DIR/ua-<timestamp>.db`. A snapshot carries its final name only once it is
+   verified and has its manifest: that pair is a completed generation;
+5. applies retention over completed generations only: the newest of each of
+   the last 7 distinct days (`--keep-daily`), then the newest of each of 4
+   older ISO weeks (`--keep-weekly`). Whatever an interrupted run left behind
+   never takes a slot and is removed: a `ua-<timestamp>.db` with no manifest,
+   a manifest with no snapshot, a `.partial` file, stray `-wal`/`-shm`
+   sidecars and leftover `.age` copies. Other files in `DIR` are left alone;
 6. with `--gcs-uri gs://bucket/prefix` (or `UA_BACKUP_GCS_URI`), copies the
    snapshot, then its manifest, to `gs://bucket/prefix/<name>` with
    `gcloud storage cp` or else `gsutil cp` (found on `PATH` or in the usual

@@ -39,6 +39,13 @@ const AGE_SUFFIX: &str = ".age";
 const SNAPSHOT_PREFIX: &str = "ua-";
 const SNAPSHOT_SUFFIX: &str = ".db";
 const STAMP_FORMAT: &str = "%Y%m%dT%H%M%SZ";
+/// A snapshot being taken is named `.ua-<stamp>.db.partial` until verified.
+const PARTIAL_PREFIX: &str = ".";
+const PARTIAL_SUFFIX: &str = ".partial";
+/// Held (flock, exclusive) for the whole of one `--dir` run.
+const LOCK_NAME: &str = ".ua-backup.lock";
+/// Suffix `manifest_path_for` appends to a snapshot name.
+const MANIFEST_SUFFIX: &str = ".sha256.json";
 /// Well-known Google Cloud SDK install locations, searched after `PATH`
 /// (a launchd or systemd job often runs with a minimal `PATH`).
 const SDK_BIN_DIRS: &[&str] = &[
@@ -106,27 +113,35 @@ pub fn run(cfg: &Config, dir: &Path, args: &BackupArgs) -> anyhow::Result<()> {
 
     ensure_dir_private(dir)?;
     check_private_dir(dir)?;
+    // One run at a time per directory: snapshot, verification, retention and
+    // the offsite copy all happen under this lock, so retention never sees
+    // another run's half-written generation.
+    let _dir_lock = lock_dir(dir)?;
 
     let stamp = jiff::Timestamp::now().strftime(STAMP_FORMAT).to_string();
     let name = format!("{SNAPSHOT_PREFIX}{stamp}{SNAPSHOT_SUFFIX}");
     let dest = dir.join(&name);
     let manifest = manifest_path_for(&dest);
-    if fs::symlink_metadata(&dest).is_ok() || fs::symlink_metadata(&manifest).is_ok() {
-        bail!("a backup for this second already exists: {}", dest.display());
+    let partial = dir.join(format!("{PARTIAL_PREFIX}{name}{PARTIAL_SUFFIX}"));
+    for p in [&dest, &manifest, &partial] {
+        if fs::symlink_metadata(p).is_ok() {
+            bail!("a backup for this second already exists: {}", p.display());
+        }
     }
 
+    // The snapshot is taken under a hidden name and gets its final
+    // `ua-<stamp>.db` name only once it is verified and its manifest is
+    // written. Retention counts only such completed pairs.
     let db_path = cfg.db_path();
-    let report = {
+    let mut report = {
         // Shared, like `ua serve`: a live hub keeps serving while this runs.
         let _lock = ua_import::HubLock::acquire_shared(&db_path, "backup")?;
-        backup_database(&db_path, &dest, false)?
+        backup_database(&db_path, &partial, false)?
     };
 
-    // Re-read the installed file as a restore would, pinned to the digest
-    // just taken. A snapshot that fails is removed, so a later run and the
-    // retention pass never count it as a good generation.
-    let verified = match restore_database(
-        &dest,
+    // Re-read the file as a restore would, pinned to the digest just taken.
+    let verified = restore_database(
+        &partial,
         &dir.join("ua.db"),
         RestoreOptions {
             dry_run: true,
@@ -134,14 +149,23 @@ pub fn run(cfg: &Config, dir: &Path, args: &BackupArgs) -> anyhow::Result<()> {
             expected_schema: Some((ua_tools::schema_parts(), ua_tools::optional_schema_parts())),
             ..Default::default()
         },
-    ) {
-        Ok(r) => Verified { sha256: r.sha256, quick_check: r.quick_check, ledger_ok: r.ledger.ok },
+    )
+    .map(|r| Verified { sha256: r.sha256, quick_check: r.quick_check, ledger_ok: r.ledger.ok })
+    .and_then(|v| write_manifest(&manifest, &report, false).map(|()| v))
+    .and_then(|v| {
+        fs::rename(&partial, &dest)
+            .with_context(|| format!("installing {} as {}", partial.display(), dest.display()))?;
+        Ok(v)
+    });
+    let verified = match verified {
+        Ok(v) => v,
         Err(e) => {
-            let _ = fs::remove_file(&dest);
-            return Err(e.context(format!("verifying {} failed; snapshot removed", dest.display())));
+            let _ = fs::remove_file(&partial);
+            let _ = fs::remove_file(&manifest);
+            return Err(e.context(format!("backup {} was not completed; snapshot removed", dest.display())));
         }
     };
-    write_manifest(&manifest, &report, false)?;
+    report.destination = std::path::absolute(&dest).unwrap_or_else(|_| dest.clone()).display().to_string();
 
     let (kept, removed) = prune(dir, keep_daily, keep_weekly, &dest)?;
 
@@ -207,6 +231,39 @@ fn check_private_dir(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Take the per-directory run lock without waiting: a second run while one is
+/// in progress fails instead of queueing behind it. The lock file stays in
+/// place; only the `flock` matters, and it is released when the process exits.
+#[cfg(unix)]
+fn lock_dir(dir: &Path) -> anyhow::Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join(LOCK_NAME);
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .with_context(|| format!("opening backup lock {}", path.display()))?;
+    // SAFETY: `flock` on a descriptor this function owns for its lifetime.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            bail!("another `ua backup --dir` run is in progress in {}", dir.display());
+        }
+        return Err(err).with_context(|| format!("locking {}", path.display()));
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn lock_dir(dir: &Path) -> anyhow::Result<fs::File> {
+    bail!("`ua backup --dir` needs a Unix host (directory lock for {})", dir.display())
+}
+
 /// The timestamp in a `ua-YYYYMMDDTHHMMSSZ.db` name, or `None` for any other name.
 fn snapshot_stamp(name: &str) -> Option<DateTime> {
     let stamp = name.strip_prefix(SNAPSHOT_PREFIX)?.strip_suffix(SNAPSHOT_SUFFIX)?;
@@ -239,58 +296,95 @@ fn plan_retention(stamps: &[DateTime], keep_daily: u32, keep_weekly: u32) -> BTr
     keep
 }
 
-/// Apply retention in `dir`. Touches only regular files named
-/// `ua-<timestamp>.db`, their `.sha256.json` manifests, stray `-wal`/`-shm`
-/// sidecars and leftover `.age` copies; never `newest`. Returns (kept, removed).
+/// Apply retention in `dir`. The caller holds the directory lock, so no other
+/// run is writing here.
+///
+/// Only a completed generation counts toward the daily and weekly slots: a
+/// regular `ua-<timestamp>.db` with a regular `.sha256.json` manifest beside
+/// it (a run writes the manifest after verifying the snapshot, then gives the
+/// snapshot its final name). Everything else this tool could have left
+/// behind is removed and never counted: a snapshot with no manifest, a
+/// manifest with no snapshot, a `.ua-<timestamp>.db.partial` from an
+/// interrupted run, stray `-wal`/`-shm` sidecars and leftover `.age` copies.
+/// Other names are never touched, nor is `newest`. Returns (kept, removed).
 fn prune(
     dir: &Path,
     keep_daily: u32,
     keep_weekly: u32,
     newest: &Path,
 ) -> anyhow::Result<(usize, Vec<PathBuf>)> {
-    let mut removed = Vec::new();
-    let mut snapshots: Vec<(DateTime, PathBuf)> = Vec::new();
+    let mut names = BTreeSet::new();
     for entry in fs::read_dir(dir).with_context(|| format!("listing {}", dir.display()))? {
         let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
-        let path = entry.path();
-        let ft = entry.file_type()?;
-        if !ft.is_file() {
+        if entry.file_type()?.is_file()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            names.insert(name.to_owned());
+        }
+    }
+
+    let mut removed = Vec::new();
+    let mut remove = |name: &str, what: &str| -> anyhow::Result<()> {
+        let path = dir.join(name);
+        fs::remove_file(&path).with_context(|| format!("removing {what} {}", path.display()))?;
+        removed.push(path);
+        Ok(())
+    };
+
+    let mut complete: Vec<(DateTime, String)> = Vec::new();
+    for name in &names {
+        if dir.join(name) == newest {
+            complete.push((
+                snapshot_stamp(name).context("this run's snapshot has an unexpected name")?,
+                name.clone(),
+            ));
+            continue;
+        }
+        if let Some(ts) = snapshot_stamp(name) {
+            if names.contains(&format!("{name}{MANIFEST_SUFFIX}")) {
+                complete.push((ts, name.clone()));
+            } else {
+                remove(name, "unverified snapshot")?;
+            }
+            continue;
+        }
+        if let Some(base) = name.strip_suffix(MANIFEST_SUFFIX)
+            && snapshot_stamp(base).is_some()
+        {
+            if !names.contains(base) {
+                remove(name, "orphaned manifest")?;
+            }
             continue;
         }
         // A sidecar is never a valid snapshot (backups are standalone files),
-        // and an encrypted copy left by a run killed mid-upload is never
-        // current (prune runs before this run's offsite copy is made).
-        if let Some(base) = name
+        // an encrypted copy left by a run killed mid-upload is never current
+        // (prune runs before this run's offsite copy is made), and a partial
+        // file belongs to a run that no longer holds the lock.
+        let leftover = name
             .strip_suffix("-wal")
             .or_else(|| name.strip_suffix("-shm"))
             .or_else(|| name.strip_suffix(AGE_SUFFIX))
-            && snapshot_stamp(base).is_some()
-        {
-            fs::remove_file(&path).with_context(|| format!("removing sidecar {}", path.display()))?;
-            removed.push(path);
-            continue;
-        }
-        if let Some(ts) = snapshot_stamp(&name) {
-            snapshots.push((ts, path));
+            .or_else(|| name.strip_prefix(PARTIAL_PREFIX).and_then(|n| n.strip_suffix(PARTIAL_SUFFIX)));
+        if leftover.is_some_and(|base| snapshot_stamp(base).is_some()) {
+            remove(name, "leftover")?;
         }
     }
-    snapshots.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    let stamps: Vec<DateTime> = snapshots.iter().map(|s| s.0).collect();
+
+    complete.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let stamps: Vec<DateTime> = complete.iter().map(|s| s.0).collect();
     let keep = plan_retention(&stamps, keep_daily, keep_weekly);
-    for (i, (_, path)) in snapshots.iter().enumerate() {
-        if keep.contains(&i) || path == newest {
+    let mut kept = 0;
+    for (i, (_, name)) in complete.iter().enumerate() {
+        if keep.contains(&i) || dir.join(name) == newest {
+            kept += 1;
             continue;
         }
-        fs::remove_file(path).with_context(|| format!("removing old snapshot {}", path.display()))?;
-        removed.push(path.clone());
-        let manifest = manifest_path_for(path);
-        if fs::symlink_metadata(&manifest).is_ok_and(|m| m.is_file()) {
-            fs::remove_file(&manifest).with_context(|| format!("removing {}", manifest.display()))?;
-            removed.push(manifest);
+        remove(name, "old snapshot")?;
+        let manifest = format!("{name}{MANIFEST_SUFFIX}");
+        if names.contains(&manifest) {
+            remove(&manifest, "old manifest")?;
         }
     }
-    let kept = snapshots.len() - removed.iter().filter(|p| snapshot_stamp(&file_name(p)).is_some()).count();
     Ok((kept, removed))
 }
 
@@ -530,5 +624,96 @@ mod tests {
         assert!(validate_gcs_uri("gs://").is_err());
         assert!(validate_gcs_uri("gs:///x").is_err());
         assert!(validate_gcs_uri("gs://b/x y").is_err());
+    }
+
+    /// A directory holding `files` (each an empty regular file).
+    fn dir_with(files: &[&str]) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        for f in files {
+            fs::write(d.path().join(f), b"").unwrap();
+        }
+        d
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn manifest_suffix_matches_manifest_path_for() {
+        let p = Path::new("/x/ua-20261209T031500Z.db");
+        assert_eq!(file_name(&manifest_path_for(p)), format!("ua-20261209T031500Z.db{MANIFEST_SUFFIX}"));
+    }
+
+    /// The CTO witness on #265: with two daily slots, an incomplete snapshot
+    /// later on yesterday must not take yesterday's slot and push out
+    /// yesterday's verified pair.
+    #[test]
+    fn an_unverified_orphan_never_takes_a_retention_slot() {
+        let d = dir_with(&[
+            "ua-20261209T031500Z.db",
+            "ua-20261209T031500Z.db.sha256.json",
+            "ua-20261208T031500Z.db",
+            "ua-20261208T031500Z.db.sha256.json",
+            "ua-20261208T230000Z.db",
+        ]);
+        let newest = d.path().join("ua-20261209T031500Z.db");
+        let (kept, removed) = prune(d.path(), 2, 0, &newest).unwrap();
+        assert_eq!(kept, 2);
+        assert_eq!(removed, vec![d.path().join("ua-20261208T230000Z.db")]);
+        assert_eq!(
+            listing(d.path()),
+            [
+                "ua-20261208T031500Z.db",
+                "ua-20261208T031500Z.db.sha256.json",
+                "ua-20261209T031500Z.db",
+                "ua-20261209T031500Z.db.sha256.json",
+            ]
+        );
+    }
+
+    #[test]
+    fn prune_clears_leftovers_and_leaves_foreign_files() {
+        let d = dir_with(&[
+            "ua-20261209T031500Z.db",
+            "ua-20261209T031500Z.db.sha256.json",
+            ".ua-20261208T031500Z.db.partial",
+            "ua-20261207T031500Z.db.sha256.json",
+            "ua-20261206T031500Z.db-wal",
+            "ua-20261206T031500Z.db.age",
+            LOCK_NAME,
+            "notes.txt",
+            ".ua-notes.partial",
+        ]);
+        let newest = d.path().join("ua-20261209T031500Z.db");
+        let (kept, removed) = prune(d.path(), 7, 4, &newest).unwrap();
+        assert_eq!(kept, 1);
+        assert_eq!(removed.len(), 4, "{removed:?}");
+        assert_eq!(
+            listing(d.path()),
+            [
+                ".ua-backup.lock",
+                ".ua-notes.partial",
+                "notes.txt",
+                "ua-20261209T031500Z.db",
+                "ua-20261209T031500Z.db.sha256.json"
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_run_on_the_same_directory_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let held = lock_dir(d.path()).unwrap();
+        let err = lock_dir(d.path()).unwrap_err().to_string();
+        assert!(err.contains("in progress"), "{err}");
+        drop(held);
+        lock_dir(d.path()).unwrap();
     }
 }

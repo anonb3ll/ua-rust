@@ -31,8 +31,11 @@ from its commit history.
 - Scheduled verified backups: `ua backup --dir DIR` writes
   `ua-<UTC timestamp>.db` and its SHA-256 manifest into a private directory,
   re-verifies the snapshot with a dry-run restore pinned to its digest
-  (deleting it on failure), keeps the newest snapshot of 7 days and 4 older
-  ISO weeks (`--keep-daily`, `--keep-weekly`), and copies the snapshot and
+  (deleting it on failure) before giving it its final name, keeps the newest
+  verified snapshot of 7 days and 4 older ISO weeks (`--keep-daily`,
+  `--keep-weekly`; an unverified or interrupted run's files never take a slot
+  and are removed), refuses to overlap another run on the same directory,
+  and copies the snapshot and
   manifest to Google Cloud Storage with gcloud or gsutil when `--gcs-uri` or
   `UA_BACKUP_GCS_URI` is set, encrypting the snapshot with `age` first when
   `--age-recipient` or `UA_BACKUP_AGE_RECIPIENT` is set; a failed offsite
