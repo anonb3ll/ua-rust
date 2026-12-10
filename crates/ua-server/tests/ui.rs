@@ -1469,8 +1469,12 @@ async fn refused_run_and_routine_reads_show_the_refusal() {
     let (app, state) = app(cfg);
     let sid = start_session(&state, "builder-1", None).await;
 
-    // The operator profile has the run tools but not routine_list.
+    // The operator profile reads runs and routines (task #2936); research reads neither.
     let resp = send(&app, get("/ui/routines", Some(OPERATOR_TOKEN))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    assert!(!html.contains("is not available to your profile"), "{html}");
+    let resp = send(&app, get("/ui/routines", Some(BUILDER_TOKEN))).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert!(body_text(resp).await.contains("routine_list is not available to your profile"));
     let resp = send(&app, get("/ui/runs", Some(OPERATOR_TOKEN))).await;
