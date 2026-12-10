@@ -191,11 +191,11 @@ pub async fn register(
     if uds.is_some() {
         return (
             StatusCode::FORBIDDEN,
-            [
-                (header::CACHE_CONTROL, "no-store"),
-                (header::CONTENT_TYPE, "application/json"),
-            ],
-            r#"{"error":"invalid_client_metadata","error_description":"dynamic client registration is not accepted over a local socket; provision the client administratively"}"#,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!({
+                "error": "invalid_client_metadata",
+                "error_description": "dynamic client registration is not accepted over a local socket; provision the client administratively"
+            })),
         )
             .into_response();
     }

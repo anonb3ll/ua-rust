@@ -245,7 +245,9 @@ Rules the server enforces:
   grant count against the 10 000-client cap, and each remote address may
   register `oauth_dcr_rate_per_hour` clients per hour (HTTP 429 beyond). The
   remote address is the peer, or its `X-Forwarded-For` only when the peer
-  is in `trusted_proxies` (see "Forwarded headers").
+  is in `trusted_proxies` (see "Forwarded headers"). Over a Unix-socket
+  listener registration is refused (HTTP 403): there is no remote address
+  to bound it by, so a local client is provisioned administratively instead.
 - **Resource indicators** (RFC 8707). `resource` may be omitted (the token is
   for `/mcp`), `<public_url>/mcp`, or `<public_url>` (valid on `/mcp` and
   `/api`). Anything else is `invalid_target`. The bearer check enforces the
