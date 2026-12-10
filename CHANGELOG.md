@@ -12,6 +12,15 @@ from its commit history.
 
 ### Added
 
+- Control Center run and routine pages (task #2936): `/ui/runs` lists runs
+  from `run_list`, filtered by agent and kind (passed to the tool) and by
+  status (matched on the newest 200 runs, as the tool has no status filter);
+  `/ui/runs/{id}` shows one run from `run_get` with links to its task,
+  delegation and dispatch run; `/ui/routines` shows each routine from
+  `routine_list` with its trigger, paused state and five newest fire
+  receipts (status, reason, created task, workflow run). All three are
+  read-only, run through the registry as the request's caller, and show a
+  refused read on the page. The header links Runs and Routines.
 - `coordination_manage` action `handoff_ground` (task #2925): the receiver's
   check of a typed handoff, with the Python hub's report shape. Each claim
   (the `reviewed_head_sha` and each `evidence` item) gets a tier and
@@ -1190,6 +1199,11 @@ from its commit history.
   accounting); databases previously imported before this fix should be freshly
   re-imported. `fix_self_ref` also skips optional self-reference columns absent
   from older Python hub schemas (#2941).
+- `handoff_ground` (task #2925): a cited message counts only between the
+  handoff's own sender and recipient, so an operator who reads every mailbox
+  no longer grounds someone else's handoff as a party to it; and a CI run whose
+  head GitHub does not report is a `mismatch` against `reviewed_head_sha`, as
+  a PR's is. Both edges came over from the Python hub.
 - `event_log_query` keeps the Python hub's wire contract (#2930), so the
   TypeScript SDK (whose schema requires `cursor`, `source_event_count` and
   `last_event_at`) and Python-era consumers work against this hub. `since`
@@ -1280,6 +1294,13 @@ from its commit history.
   action `get`, `approval_pending`) instead of a generic "unknown action"
   (task #2925). The dispositions are in `docs/parity.md`; the "unknown action"
   list still names only the actions that run.
+
+- Routine reads (task #2936): `routine_list` is now visible to the `developer`
+  (and so `lead`) and `operator` profiles, so the signed-in operator can read
+  routine fires on `/ui/routines`. A human session with no explicit profile
+  resolves to `developer`. `routine_add`, `routine_fire` and `routine_pause`
+  stay denied to them, and `reviewer` still denies all four. The Python hub
+  denied `routine_list` to its developer profile.
 
 - `message_send` availability and delivery signals distinguish
   `registry_state` from `liveness` (dropping the misleading `not registered` /

@@ -1,0 +1,19 @@
+{% extends "ui/base.html" %}
+{% block content %}
+<p><a href="/ui/runs">← Runs</a></p>
+<h1>Run <span class="mono">{{ run.run_id }}</span></h1>
+<p>
+  <span class="chip">{{ run.kind }}</span> <span class="chip">{{ run.status }}</span>
+  {% if run.abandoned %}<span class="chip bad">abandoned{% if !run.abandon_reason.is_empty() %}: {{ run.abandon_reason }}{% endif %}</span>{% endif %}
+  <span class="muted">· {{ run.agent }} · started <time>{{ run.started_at }}</time>{% if !run.ended_at.is_empty() %} · ended <time>{{ run.ended_at }}</time>{% endif %} · {{ evidence }} ledger event(s)</span>
+</p>
+{% if !run.task_id.is_empty() %}<p>Task: <a href="/ui/tasks/{{ run.task_id }}">#{{ run.task_id }}</a></p>{% endif %}
+{% if !delegation_id.is_empty() %}<p>Delegation: <a href="/ui/delegations/{{ delegation_id }}">#{{ delegation_id }}</a></p>{% endif %}
+{% if let Some((href, d)) = dispatch_run %}<p>Dispatch run: <a href="{{ href }}">{{ d }}</a></p>{% endif %}
+<section class="panel" aria-labelledby="fields-h">
+  <h2 id="fields-h">Details</h2>
+  <dl class="fields">
+  {% for (k, v) in fields %}<dt>{{ k }}</dt><dd>{% if v.contains('\n') %}<pre>{{ v }}</pre>{% else %}{{ v }}{% endif %}</dd>{% endfor %}
+  </dl>
+</section>
+{% endblock %}

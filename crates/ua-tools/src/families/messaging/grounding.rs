@@ -6,8 +6,8 @@
 //! `reviewed_head_sha`, and each `evidence` item) and checks each claim's
 //! reference against state this hub can read:
 //!
-//! - **message**: the message exists between the handoff's parties, and who
-//!   sent it (T0 when a person's identity sent it as that caller's verified
+//! - **message**: the message exists between the handoff's parties (its
+//!   sender and its recipient, whoever grounds it), and who sent it (T0 when a person's identity sent it as that caller's verified
 //!   identity, T2 otherwise: an agent, or an unverified caller using a
 //!   person's label). Never its body.
 //! - **commit**, **pr**, **ci_run**: read from GitHub with the caller's
@@ -233,7 +233,10 @@ fn same_sha(a: Option<&str>, b: Option<&str>) -> bool {
 /// Who the handoff is between, and the head it says was reviewed.
 struct Context {
     sender: String,
-    caller: Option<String>,
+    /// The handoff's recipient label: the caller's own label only when the
+    /// handoff names none (it was sent to one session). An operator who reads
+    /// every mailbox grounds a handoff between two others as those two.
+    recipient: Option<String>,
     reviewed_head_sha: Option<String>,
 }
 
@@ -316,7 +319,7 @@ impl Resolvers<'_> {
             Ok(r) => r,
             Err(e) => return Outcome::new(INSUFFICIENT, None, format!("resolver failed: {}", e.code())),
         };
-        let party = |l: &str| l == cx.sender || cx.caller.as_deref() == Some(l);
+        let party = |l: &str| l == cx.sender || cx.recipient.as_deref() == Some(l);
         let Some(row) = row.filter(|r| party(&r.sender) || party(&r.recipient)) else {
             return Outcome::new(MISMATCH, None, "no such message between the handoff's parties");
         };
@@ -421,13 +424,16 @@ impl Resolvers<'_> {
         let conclusion = v["conclusion"].as_str().unwrap_or("").to_ascii_lowercase();
         let head = v["head_sha"].as_str().map(str::to_string);
         let observed = json!({ "status": status, "conclusion": conclusion, "head": head });
-        if let (Some(reviewed), Some(h)) = (&cx.reviewed_head_sha, &head)
-            && !same_sha(Some(h), Some(reviewed))
+        // Fail closed like the PR resolver: a run whose head is unknown does
+        // not cover the reviewed head (the Python hub skipped the check).
+        if let Some(reviewed) = &cx.reviewed_head_sha
+            && !same_sha(head.as_deref(), Some(reviewed))
         {
+            let shown = head.as_deref().unwrap_or("unknown");
             return Outcome::new(
                 MISMATCH,
                 Some(T1),
-                format!("run covers {h}, not the reviewed head {reviewed}"),
+                format!("run covers {shown}, not the reviewed head {reviewed}"),
             )
             .with(observed);
         }
@@ -521,7 +527,7 @@ impl Resolvers<'_> {
 
 /// Check each claim in `handoff` and build the report. A resolver failure is
 /// an `insufficient` claim, never an error.
-async fn ground(ctx: &ToolCtx, handoff: Option<&Value>, sender: &str, caller: Option<String>) -> Value {
+async fn ground(ctx: &ToolCtx, handoff: Option<&Value>, sender: &str, recipient: Option<String>) -> Value {
     let Some(handoff) = handoff.filter(|h| h.as_object().is_some_and(|o| !o.is_empty())) else {
         return json!({
             "mode": "report",
@@ -538,8 +544,11 @@ async fn ground(ctx: &ToolCtx, handoff: Option<&Value>, sender: &str, caller: Op
             "budget": RESOLVER_BUDGET,
         });
     };
-    let cx =
-        Context { sender: sender.to_string(), caller, reviewed_head_sha: text(handoff, "reviewed_head_sha") };
+    let cx = Context {
+        sender: sender.to_string(),
+        recipient,
+        reviewed_head_sha: text(handoff, "reviewed_head_sha"),
+    };
     let mut resolvers = Resolvers { ctx, gh: None };
     let mut calls = 0;
     let mut results: Vec<Map<String, Value>> = Vec::new();
@@ -713,8 +722,12 @@ pub(super) async fn handoff_ground(ctx: ToolCtx, a: GroundArgs) -> UaResult<Valu
         )));
     }
     let sender = row["from_agent"].as_str().unwrap_or_default().to_string();
-    let caller = me.clone().or(to_agent);
-    let mut report = ground(&ctx, row.get("handoff"), &sender, caller).await;
+    let recipient = row["to_agent"]
+        .as_str()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .or_else(|| me.clone().or(to_agent));
+    let mut report = ground(&ctx, row.get("handoff"), &sender, recipient).await;
     report["message_id"] = row["message_id"].clone();
     report["from_agent"] = json!(sender);
     report["to_agent"] = row["to_agent"].clone();
