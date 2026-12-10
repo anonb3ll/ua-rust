@@ -75,15 +75,15 @@ fn turn_summary(
     ev: &Value,
 ) -> UaResult<()> {
     let Some(task_id) = item.task_id else { return Ok(()) };
-    // Counts over this turn's recorded events.
-    // Another organization's ACP events keep no turn in the default ledger
-    // (`ledger_payload`), so its summary counts nothing.
+    // Counts over this turn's recorded events in the item's own organization ledger partition.
     let rows: Vec<String> = {
         let mut stmt = tx.prepare(
-            "SELECT payload FROM event_log WHERE channel = ?1 AND json_extract(payload, '$.kind') = 'acp_event' \
-             AND json_extract(payload, '$.item_id') = ?2 AND json_extract(payload, '$.turn_id') = ?3",
+            "SELECT payload FROM event_log WHERE org_id = ?1 AND channel = ?2 \
+             AND json_extract(payload, '$.kind') = 'acp_event' \
+             AND json_extract(payload, '$.item_id') = ?3 AND json_extract(payload, '$.turn_id') = ?4",
         )?;
-        stmt.query_map(params![CHANNEL, item.id, turn], |r| r.get(0))?.collect::<Result<_, _>>()?
+        stmt.query_map(params![item.org_id, CHANNEL, item.id, turn], |r| r.get(0))?
+            .collect::<Result<_, _>>()?
     };
     let (mut calls, mut updates, mut failed) = (0, 0, 0);
     for p in rows.iter().filter_map(|s| serde_json::from_str::<Value>(s).ok()) {

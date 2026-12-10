@@ -621,6 +621,26 @@ async fn code_sha_bypass_via_register_omission_or_heartbeat_clear_is_blocked() {
     h.ok(&device(), "node_heartbeat", json!({ "node": NODE, "facts": { "code_sha": null } })).await;
     assert!(!h.admits_work().await, "clearing code_sha on heartbeat must void acceptance");
     assert!(h.stored_state().as_str().unwrap().contains("code_sha"), "{}", h.stored_state());
+
+    // 3. Even when `nodes.facts_json` has no `code_sha` at all, an `accepted` row
+    //    carrying SHA A still catches a later heartbeat reporting SHA B via `active_code_sha`.
+    h.accept().await;
+    h.sql(&format!("UPDATE node_acceptance SET code_sha = '{}' WHERE node = '{NODE}'", sha('a')));
+    h.sql(&format!(
+        "UPDATE nodes SET facts_json = json_remove(facts_json, '$.code_sha') WHERE node = '{NODE}'"
+    ));
+    assert_eq!(h.scalar(&format!("SELECT state FROM node_acceptance WHERE node = '{NODE}'")), "accepted");
+    assert_eq!(
+        h.scalar(&format!("SELECT json_extract(facts_json, '$.code_sha') FROM nodes WHERE node = '{NODE}'")),
+        Value::Null
+    );
+    assert!(h.admits_work().await);
+    h.ok(&device(), "node_heartbeat", json!({ "node": NODE, "facts": { "code_sha": sha('b') } })).await;
+    assert!(
+        !h.admits_work().await,
+        "accepted row code_sha must void acceptance on SHA drift even if nodes.facts_json lacks code_sha"
+    );
+    assert!(h.stored_state().as_str().unwrap().contains("code_sha"), "{}", h.stored_state());
 }
 
 #[tokio::test]

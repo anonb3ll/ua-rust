@@ -865,13 +865,14 @@ async fn organization_b_node_names_prompts_and_outputs_never_reach_the_default_l
     let transitions = b_ledger.iter().filter(|(c, ..)| c == "agent.dispatch.transition").count();
     assert!(node_events >= 6, "B's node events are written to B's org partition: {node_events}");
     assert!(transitions >= 2, "{transitions}");
-    // Nothing from organization B leaks into the default organization's ledger.
-    for (channel, originator, dedupe, payload) in &default_ledger {
+    // Nothing from organization B leaks into either ledger partition while
+    // VISIBLE_EVENT does not filter public channels by org_id.
+    for (channel, originator, dedupe, payload) in default_ledger.iter().chain(b_ledger.iter()) {
         let row = format!("{channel} {originator:?} {dedupe:?} {payload}");
         for secret in
             [NODE_B, ROOT_B, B_DEVICE, B_LEAD, B_PROMPT, B_PROGRESS, B_OUTPUT, "osprey-session-not-real"]
         {
-            assert!(!row.contains(secret), "{secret} reached the default ledger: {row}");
+            assert!(!row.contains(secret), "{secret} reached the ledger: {row}");
         }
     }
     // Every organization-B event lives in B's ledger partition with neutral originator and its ids.
@@ -1114,6 +1115,11 @@ async fn a_default_operator_recovers_a_name_another_organization_holds() {
         ORG_B,
         "retired in its own organization"
     );
+    assert_eq!(
+        h.text(&format!("SELECT retired_by FROM nodes WHERE node = '{NODE_B}'")),
+        "system",
+        "cross-org hub recovery must not store the default-org operator label on org B's node"
+    );
     // Again: unchanged, and still none of B's row (its retirement reason).
     let again = h
         .manage(&human(), "node_retire", json!({ "node": NODE_B, "reason": "fake second", "any_org": true }))
@@ -1135,7 +1141,8 @@ async fn a_default_operator_recovers_a_name_another_organization_holds() {
     assert_eq!(h.text(&format!("SELECT org_id FROM nodes WHERE node = '{NODE_B}'")), DEFAULT_ORG);
 
     // The recovery's ledger entries belong to B's own org partition (never the
-    // default ledger), with the neutral originator and B's full payload.
+    // default ledger), with the neutral originator and redacted payload until
+    // VISIBLE_EVENT filters public channels by org_id.
     let default_recovery: Vec<_> = h
         .ledger_for(DEFAULT_ORG)
         .into_iter()
@@ -1153,7 +1160,11 @@ async fn a_default_operator_recovers_a_name_another_organization_holds() {
         assert_eq!(originator.as_deref(), Some("system"), "{channel}");
         assert_eq!(dedupe, &None);
         let v: Value = serde_json::from_str(payload).unwrap();
-        assert_eq!(v["node"], NODE_B, "{channel}: {payload}");
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["kind"], "{channel}: {payload}");
+        for secret in [NODE_B, B_DEVICE, B_REASON, ROOT_B, "operator"] {
+            assert!(!payload.contains(secret), "{secret} reached the recovery ledger payload: {payload}");
+        }
     }
 }
 

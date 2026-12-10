@@ -289,13 +289,58 @@ pub(crate) fn record(
     emit(tx, org, CHANNEL, payload, by, None)
 }
 
+/// Keys an event about another organization's node, item, follow-up or run
+/// keeps in the ledger until `VISIBLE_EVENT` filters public channels by
+/// `org_id`: hub-generated ids, counts, and states and codes the hub chooses
+/// from a fixed set. Node names, hosts, agents, actors, paths, prompts,
+/// commands, reasons, notes and outputs are dropped.
+const ORG_EVENT_KEYS: [&str; 21] = [
+    "kind",
+    "item_id",
+    "run_id",
+    "task_id",
+    "status",
+    "state",
+    "run_state",
+    "attempt",
+    "attempts",
+    "fence",
+    "retry_count",
+    "backend",
+    "seq",
+    "followup_id",
+    "credential_id",
+    "terminal",
+    "timestamp",
+    "termination_outcome",
+    "proposals",
+    "changed",
+    "executable",
+];
+
+/// An event payload as the ledger may hold it while `VISIBLE_EVENT` does not
+/// filter public channels by `org_id`: the payload itself for the default
+/// organization, else only [`ORG_EVENT_KEYS`].
+pub(crate) fn ledger_payload(org: &str, payload: Value) -> Value {
+    if org == ua_core::DEFAULT_ORG {
+        return payload;
+    }
+    match payload {
+        Value::Object(m) => {
+            Value::Object(m.into_iter().filter(|(k, _)| ORG_EVENT_KEYS.contains(&k.as_str())).collect())
+        }
+        _ => Value::Null,
+    }
+}
+
 /// Append a node or dispatch event about a row of organization `org`.
 ///
-/// The ledger row carries `org` (the affected row's organization), so each
-/// organization's partition keeps its full payload while the originator uses
-/// `approvals::ledger_originator`. Dedupe keys for non-default organizations
-/// stay in `org:<hub>` form so hub-wide uniqueness never depends on a
-/// tenant-chosen name.
+/// The ledger row carries `org` (the affected row's organization) and the
+/// originator uses `approvals::ledger_originator`. Until `VISIBLE_EVENT`
+/// filters public channels by `org_id`, another organization's payload keeps
+/// only [`ORG_EVENT_KEYS`] (`ledger_payload`). Dedupe keys for non-default
+/// organizations stay in `org:<hub>` form so hub-wide uniqueness never depends
+/// on a tenant-chosen name.
 pub(crate) fn emit(
     tx: &mut WriteTx<'_>,
     org: &str,
@@ -306,7 +351,7 @@ pub(crate) fn emit(
 ) -> UaResult<Option<String>> {
     let default = org == ua_core::DEFAULT_ORG;
     let by = crate::approvals::ledger_originator(org, by);
-    let mut ev = EventInput::new(org, channel, payload).by(by);
+    let mut ev = EventInput::new(org, channel, ledger_payload(org, payload)).by(by);
     if let Some(d) = dedupe {
         ev = ev.dedupe(if default { d.named } else { format!("org:{}", d.hub) });
     }

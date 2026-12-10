@@ -713,10 +713,9 @@ pub struct AttestArgs {
 }
 
 /// Device acceptance reads its evidence (the acceptance items' ACP events)
-/// back from the ledger, and another organization's node events keep no
-/// event data in the default organization's ledger (`ledger_payload`), so a
-/// run can only be evaluated for the default organization's nodes. Another
-/// organization is refused before anything is queued.
+/// back from the ledger and currently runs only for the default
+/// organization's nodes. Another organization is refused before anything is
+/// queued.
 fn default_only(org: &str) -> UaResult<()> {
     if org == ua_core::DEFAULT_ORG {
         Ok(())
@@ -762,16 +761,11 @@ fn first_root(node: &NodeRow) -> Option<String> {
         .find_map(|r| r.get("path").and_then(Value::as_str).map(str::to_string))
 }
 
-/// The `code_sha` recorded on the node's live (`pending` or `passed`) acceptance, if any.
+/// The `code_sha` recorded on the node's live (`pending` or `accepted`) acceptance, if any.
 pub(crate) fn active_code_sha(c: &Connection, org: &str, node: &str) -> UaResult<Option<String>> {
-    let sha: Option<Option<String>> = c
-        .query_row(
-            "SELECT code_sha FROM node_acceptance WHERE org_id = ?1 AND node = ?2 AND state IN ('pending', 'passed')",
-            params![org, node],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(sha.flatten())
+    Ok(load_row(c, org, node)?
+        .filter(|r| matches!(r.state.as_str(), "pending" | "accepted"))
+        .and_then(|r| r.code_sha))
 }
 
 /// `coordination_manage(action="node_acceptance_start")`: queue a run's two

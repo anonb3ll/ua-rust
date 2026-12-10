@@ -1476,18 +1476,21 @@ fn recovery_answer(out: Value, org: &str) -> Value {
 
 /// Run an operator action on `name` in [`action_org`], shaping another
 /// organization's answer with [`recovery_answer`]. The ledger entry is the
-/// action's own `emit` in the node's organization, so another
-/// organization's node gets the neutral originator and only its ids.
-async fn operator_action<F>(ctx: &ToolCtx, name: String, hub: bool, act: F) -> UaResult<Value>
+/// action's own `emit` in the node's organization; under cross-org hub
+/// recovery (`org != caller_org`) the default-org operator's label is
+/// replaced with `"system"` so it never enters another organization's rows
+/// or ledger payloads.
+async fn operator_action<F>(ctx: &ToolCtx, name: String, who: String, hub: bool, act: F) -> UaResult<Value>
 where
-    F: FnOnce(&mut WriteTx<'_>, &str) -> UaResult<Value> + Send + 'static,
+    F: FnOnce(&mut WriteTx<'_>, &str, &str) -> UaResult<Value> + Send + 'static,
 {
     let caller_org = ctx.caller.org_id.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
             let org = action_org(tx, &caller_org, &name, hub)?;
-            let out = act(tx, &org)?;
+            let actor = if org == caller_org { who.as_str() } else { "system" };
+            let out = act(tx, &org, actor)?;
             Ok(if org == caller_org { out } else { recovery_answer(out, &org) })
         })
         .await
@@ -1503,7 +1506,10 @@ async fn change_retirement(ctx: ToolCtx, a: RetireArgs, retire: bool) -> UaResul
     let name = validate_node_name(&a.node)?;
     let reason = retire_reason(a.reason.as_deref())?;
     let n = name.clone();
-    operator_action(&ctx, name, hub, move |tx, org| set_retired(tx, org, &n, &who, &reason, retire)).await
+    operator_action(&ctx, name, who, hub, move |tx, org, actor| {
+        set_retired(tx, org, &n, actor, &reason, retire)
+    })
+    .await
 }
 
 /// `coordination_manage(action="node_retire")`.
@@ -1663,7 +1669,7 @@ pub(crate) async fn node_forget(ctx: ToolCtx, a: RetireArgs) -> UaResult<Value> 
     let name = validate_node_name(&a.node)?;
     let reason = retire_reason(a.reason.as_deref())?;
     let n = name.clone();
-    operator_action(&ctx, name, hub, move |tx, org| forget(tx, org, &n, &who, &reason)).await
+    operator_action(&ctx, name, who, hub, move |tx, org, actor| forget(tx, org, &n, actor, &reason)).await
 }
 
 pub fn register(r: &mut Registry) {

@@ -572,6 +572,41 @@ async fn sweep_delivers_command_notice_on_expired_lease() {
 }
 
 #[tokio::test]
+async fn sweep_delivers_command_notice_on_expired_wait() {
+    let h = H::new();
+    h.register_default().await;
+    // Mark the node offline so wait_expires_at is enforced by sweep_tx.
+    h.sql("UPDATE nodes SET last_heartbeat = '2000-01-01T00:00:00+00:00'");
+    let params =
+        json!({ "node": NODE, "argv": ["cargo", "check"], "cwd": "/srv/work/repo", "timeout_s": 60 });
+    let parked = h.manage(&lead(), "node_command_start", params.clone()).await.unwrap_err();
+    let UaError::ApprovalRequired { approval_id, .. } = parked else { panic!("expected an approval") };
+    h.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+    let id = h.manage(&lead(), "node_command_start", params).await.unwrap()["item_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Leave the supervised command queued and expire its wait window.
+    h.sql(&format!(
+        "UPDATE node_dispatch SET wait_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = '{id}'"
+    ));
+    let swept = ua_tools::families::node_queue::sweep(&h.hub, None).unwrap();
+    assert_eq!(swept["waits_expired"], json!([id]));
+    assert_eq!(swept["notices_delivered"], json!(1));
+
+    let inbox = h.ok(&lead(), "message_list", json!({ "to_agent": "lead-1" })).await;
+    let msgs = inbox["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs.len(),
+        1,
+        "owner must receive a notice when a supervised command's wait expires: {inbox}"
+    );
+    assert_eq!(msgs[0]["from_agent"], "hub-node");
+    assert!(msgs[0]["body"].as_str().unwrap().contains("waiting_expired_node_offline"), "{}", msgs[0]);
+}
+
+#[tokio::test]
 async fn follow_ups_reach_a_running_acp_session() {
     let h = H::new();
     h.register_default().await;
