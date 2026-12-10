@@ -248,8 +248,12 @@ fn socket_spec(
     let group_policy = |gid: Option<u32>| gid.map(|g| (uds::Policy::Group(g), Some(g)));
     Ok(match name {
         uds::ListenerName::Node | uds::ListenerName::Runs => {
-            let (policy, group) = uid_policy(sockets.node_uid)?
-                .ok_or_else(|| anyhow::anyhow!("a {} listener needs sockets.node_uid", name.as_str()))?;
+            // A node listener needs the node's uid; without it none is opened,
+            // the same fail-closed answer as a group listener without its
+            // group, and doctor says the same.
+            let Some((policy, group)) = uid_policy(sockets.node_uid)? else {
+                return Ok(None);
+            };
             Some((policy, group))
         }
         uds::ListenerName::Operator => group_policy(sockets.operator_gid),
@@ -274,6 +278,8 @@ fn socket_servers(
         return Ok(Vec::new());
     };
     let owner = uds::own_uid();
+    // The root itself: traversable, not writable by the groups that use it.
+    uds::check_socket_root(&root, owner)?;
     let uds_app = app.clone().into_make_service_with_connect_info::<uds::UdsPeer>();
     let mut servers = Vec::new();
     for name in uds::ListenerName::ALL {

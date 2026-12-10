@@ -3,8 +3,9 @@
 //! S1, section 7.1).
 //!
 //! [`peer_cred`] reads the kernel's record of the connected peer (never
-//! anything the peer says about itself), [`check_dir`] refuses a socket
-//! directory other users can reach, and [`check_policy`] applies one
+//! anything the peer says about itself), [`check_socket_root`] and
+//! [`check_listener_dir`] refuse a socket directory other users can write or
+//! reach, and [`check_policy`] applies one
 //! listener's accept policy to a record. [`Guarded`] is the listener: it
 //! re-checks its directory and the peer on every accept, and closes a refused
 //! connection before any HTTP reaches the router. The one accept-policy
@@ -27,7 +28,7 @@ pub struct PeerCred {
     pub pid: Option<i32>,
 }
 
-/// This process's uid, the value [`check_dir`], [`check_listener_dir`] and the
+/// This process's uid, the value [`check_listener_dir`], [`check_socket_root`] and the
 /// listeners' policies are usually called with.
 pub fn own_uid() -> u32 {
     // SAFETY: `getuid` reads a process-wide value and cannot fail.
@@ -85,42 +86,6 @@ pub fn peer_cred(stream: &tokio::net::UnixStream) -> io::Result<PeerCred> {
     Ok(PeerCred { uid, gid, pid: (pid_rc == 0 && pid > 0).then_some(pid) })
 }
 
-/// Refuse a directory a hub socket may not live in: it must be a directory,
-/// owned by `owner_uid`, with no group or other permission bits (`0700`).
-///
-/// A socket that any other user can reach is one that user can connect to;
-/// the accept policy still checks the peer uid, but the directory check is
-/// what makes the path itself unreachable, and it is cheap enough to re-run at
-/// start and on every re-check (docs/executor.md, R6).
-pub fn check_dir(dir: &Path, owner_uid: u32) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-
-    let meta = std::fs::metadata(dir)?;
-    if !meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{}: not a directory", dir.display()),
-        ));
-    }
-    let mode = meta.mode() & 0o777;
-    if mode & 0o077 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{}: mode {mode:04o} is reachable by group or others; a hub socket directory must be 0700",
-                dir.display()
-            ),
-        ));
-    }
-    if meta.uid() != owner_uid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{}: owned by uid {}, not the hub's uid {owner_uid}", dir.display(), meta.uid()),
-        ));
-    }
-    Ok(())
-}
-
 /// One hub Unix-socket listener (docs/executor.md, section 6.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ListenerName {
@@ -153,13 +118,16 @@ impl ListenerName {
     }
 
     /// The socket file name inside the socket directory.
+    ///
+    /// Not `hub.sock`: the egress-channel guard scans `hub.*` literals as event
+    /// channels, and a socket file is not one.
     pub fn socket_file(self) -> &'static str {
         match self {
             Self::Node => "node.sock",
             Self::Runs => "runs.sock",
             Self::Mcp => "mcp.sock",
             Self::Operator => "op.sock",
-            Self::Client => "hub.sock",
+            Self::Client => "client.sock",
         }
     }
 }
@@ -194,35 +162,79 @@ pub enum Policy {
     Refuse(&'static str),
 }
 
+/// The passwd entry's name and primary gid for `uid`.
+///
+/// The buffer grows on `ERANGE` instead of turning a long entry into
+/// "no such user", which would refuse a valid uid.
+fn passwd_of(uid: u32) -> io::Result<(std::ffi::CString, u32)> {
+    use std::ffi::CStr;
+
+    let mut buf = vec![0u8; 1024];
+    loop {
+        let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `pwd` and `buf` are valid for the sizes passed; `found`
+        // points into `pwd`.
+        let rc = unsafe {
+            libc::getpwuid_r(uid, &raw mut pwd, buf.as_mut_ptr().cast(), buf.len(), &raw mut found)
+        };
+        if rc == libc::ERANGE {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || found.is_null() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("no local user for uid {uid}")));
+        }
+        // SAFETY: `pw_name` is a NUL-terminated string inside `buf`.
+        let name = unsafe { CStr::from_ptr(pwd.pw_name) }.to_owned();
+        return Ok((name, pwd.pw_gid as u32));
+    }
+}
+
+/// One `getgrouplist` call. Apple's signature takes `c_int` and `*mut c_int`
+/// for the base gid and the group array; Linux takes `gid_t` and `*mut gid_t`.
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+fn getgrouplist_once(name: &std::ffi::CStr, primary: u32, want: &mut libc::c_int) -> (libc::c_int, Vec<u32>) {
+    let mut gids = vec![0 as libc::gid_t; (*want).max(1) as usize];
+    let mut n = *want;
+    // SAFETY: `gids` has `n` entries; `getgrouplist` writes at most that many
+    // and sets `n` to the needed count on -1.
+    let rc = unsafe { libc::getgrouplist(name.as_ptr(), primary, gids.as_mut_ptr(), &raw mut n) };
+    *want = n;
+    if rc >= 0 {
+        gids.truncate(n.max(0) as usize);
+    }
+    (rc, gids)
+}
+
+/// One `getgrouplist` call. Apple's signature takes `c_int` and `*mut c_int`
+/// for the base gid and the group array; Linux takes `gid_t` and `*mut gid_t`.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn getgrouplist_once(name: &std::ffi::CStr, primary: u32, want: &mut libc::c_int) -> (libc::c_int, Vec<u32>) {
+    let mut gids = vec![0 as libc::c_int; (*want).max(1) as usize];
+    let mut n = *want;
+    // A local gid fits in `c_int` (gids above 2^31 are not allocated in
+    // practice); the base gid is the passwd entry's primary group.
+    let base = primary as libc::c_int;
+    // SAFETY: `gids` has `n` entries; `getgrouplist` writes at most that many
+    // and sets `n` to the needed count on -1.
+    let rc = unsafe { libc::getgrouplist(name.as_ptr(), base, gids.as_mut_ptr(), &raw mut n) };
+    *want = n;
+    (rc, gids.into_iter().map(|g| g as u32).collect())
+}
+
 /// The supplementary group ids of `uid`, including the primary group.
 ///
 /// A peer's `gid` from the socket record is only its primary group, so group
 /// membership is resolved through the system's user and group database. A uid
 /// with no passwd entry has no groups, and the caller refuses it.
 pub fn groups_of(uid: u32) -> io::Result<Vec<u32>> {
-    use std::ffi::CStr;
-
-    let mut buf = vec![0u8; 4096];
-    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut found: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: `pwd` and `buf` are valid for the sizes passed; `found` points
-    // into `pwd`.
-    let rc =
-        unsafe { libc::getpwuid_r(uid, &raw mut pwd, buf.as_mut_ptr().cast(), buf.len(), &raw mut found) };
-    if rc != 0 || found.is_null() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, format!("no local user for uid {uid}")));
-    }
-    // SAFETY: `pw_name` is a NUL-terminated string inside `buf`.
-    let name = unsafe { CStr::from_ptr(pwd.pw_name) };
+    let (name, primary) = passwd_of(uid)?;
     let mut ngroups: libc::c_int = 16;
     loop {
-        let mut gids = vec![0 as libc::gid_t; ngroups.max(1) as usize];
         let mut want = ngroups;
-        // SAFETY: `gids` has `want` entries; `getgrouplist` writes at most
-        // that many and sets `want` to the needed count on -1.
-        let rc = unsafe { libc::getgrouplist(name.as_ptr(), pwd.pw_gid, gids.as_mut_ptr(), &raw mut want) };
+        let (rc, gids) = getgrouplist_once(&name, primary, &mut want);
         if rc >= 0 {
-            gids.truncate(want.max(0) as usize);
             return Ok(gids);
         }
         if want <= ngroups {
@@ -240,17 +252,7 @@ pub fn groups_of(uid: u32) -> io::Result<Vec<u32>> {
 /// group-reachable by that uid's *primary* group, which is the one the peer
 /// presents at `connect` time when it sets no supplementary groups.
 pub fn primary_gid_of(uid: u32) -> io::Result<u32> {
-    let mut buf = vec![0u8; 4096];
-    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut found: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: as in `groups_of`: `pwd` and `buf` are valid for the sizes
-    // passed, and `found` points into `pwd`.
-    let rc =
-        unsafe { libc::getpwuid_r(uid, &raw mut pwd, buf.as_mut_ptr().cast(), buf.len(), &raw mut found) };
-    if rc != 0 || found.is_null() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, format!("no local user for uid {uid}")));
-    }
-    Ok(pwd.pw_gid as u32)
+    passwd_of(uid).map(|(_, gid)| gid)
 }
 
 /// Apply a listener's accept policy to a peer's kernel record.
@@ -281,11 +283,13 @@ pub fn check_policy(policy: Policy, peer: PeerCred) -> Result<(), String> {
 pub fn check_listener_dir(dir: &Path, owner_uid: u32, group: Option<u32>) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
 
-    let meta = std::fs::metadata(dir)?;
-    if !meta.is_dir() {
+    // `symlink_metadata`: a symlinked listener directory is refused, not
+    // followed to a directory that passes the checks.
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.file_type().is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{}: not a directory", dir.display()),
+            format!("{}: not a directory (a symlink is refused, not followed)", dir.display()),
         ));
     }
     let mode = meta.mode() & 0o7777;
@@ -296,6 +300,24 @@ pub fn check_listener_dir(dir: &Path, owner_uid: u32, group: Option<u32>) -> io:
                 "{}: mode {mode:04o} is reachable by other users; a hub socket directory must not be",
                 dir.display()
             ),
+        ));
+    }
+    // Group-write lets a group member unlink the socket and bind their own,
+    // collecting the credentials peers send to it; setuid on a directory has
+    // no meaning the hub should accept at all.
+    if mode & 0o020 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{}: mode {mode:04o} is group-writable; a member could replace the socket",
+                dir.display()
+            ),
+        ));
+    }
+    if mode & 0o4000 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{}: mode {mode:04o} has the setuid bit; refusing", dir.display()),
         ));
     }
     if meta.uid() != owner_uid {
@@ -341,6 +363,50 @@ pub fn check_listener_dir(dir: &Path, owner_uid: u32, group: Option<u32>) -> io:
     Ok(())
 }
 
+/// Check the directory the per-listener directories live in.
+///
+/// It is shared with every listener's groups, so it is traversable (mode
+/// `0755`-like) but must not be writable by group or others: a writable root
+/// lets a member replace a whole listener directory. Owned by the hub (or
+/// root, as `tmpfiles.d` creates it).
+pub fn check_socket_root(dir: &Path, owner_uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: not a directory (a symlink is refused, not followed)", dir.display()),
+        ));
+    }
+    let mode = meta.mode() & 0o7777;
+    if mode & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{}: mode {mode:04o} is writable by group or others; a member could replace a listener directory",
+                dir.display()
+            ),
+        ));
+    }
+    if meta.uid() != owner_uid && meta.uid() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{}: owned by uid {}, not the hub's {owner_uid} or root", dir.display(), meta.uid()),
+        ));
+    }
+    if mode & 0o001 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{}: mode {mode:04o} is not traversable by the listeners' groups (needs 0755)",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Bind one listener's socket at `path` with mode `0660`.
 ///
 /// A socket left by a previous run and owned by this uid is removed first; any
@@ -348,7 +414,16 @@ pub fn check_listener_dir(dir: &Path, owner_uid: u32, group: Option<u32>) -> io:
 pub fn bind_socket(path: &Path) -> io::Result<tokio::net::UnixListener> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
-    if let Ok(meta) = std::fs::metadata(path) {
+    // `symlink_metadata`: a symlink is refused rather than followed (a link at
+    // the socket path could point at a socket elsewhere that `remove_file`
+    // would then unlink).
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{}: is a symlink; refusing to replace it", path.display()),
+            ));
+        }
         if !meta.file_type().is_socket() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
@@ -407,13 +482,6 @@ impl axum::serve::Listener for Guarded {
                     continue;
                 }
             };
-            // Runtime re-check (R6): the directory can change after start.
-            if let Err(e) = check_listener_dir(&self.dir, self.owner_uid, self.group) {
-                tracing::error!(listener = self.listener.as_str(), error = %e, "socket directory refused on re-check; closing the connection and every later one");
-                drop(stream);
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                continue;
-            }
             let peer = match peer_cred(&stream) {
                 Ok(p) => p,
                 Err(e) => {
@@ -422,15 +490,43 @@ impl axum::serve::Listener for Guarded {
                     continue;
                 }
             };
-            if let Err(refusal) = check_policy(self.policy, peer) {
-                tracing::warn!(
-                    listener = self.listener.as_str(),
-                    peer_uid = peer.uid,
-                    refusal = %refusal,
-                    "connection refused by the listener's accept policy"
-                );
-                drop(stream);
-                continue;
+            // Runtime re-check (R6) and the policy's group lookup block on the
+            // filesystem and NSS, so they run off the async task: a slow
+            // directory or user database must not stall every other
+            // connection's accept.
+            let (dir, owner, group, policy) = (self.dir.clone(), self.owner_uid, self.group, self.policy);
+            let verdict = tokio::task::spawn_blocking(move || {
+                check_listener_dir(&dir, owner, group).map_err(|e| format!("directory: {e}"))?;
+                check_policy(policy, peer).map_err(|e| format!("policy: {e}"))
+            })
+            .await;
+            match verdict {
+                Ok(Ok(())) => {}
+                Ok(Err(refusal)) => {
+                    tracing::warn!(
+                        listener = self.listener.as_str(),
+                        peer_uid = peer.uid,
+                        refusal = %refusal,
+                        "connection refused before any HTTP"
+                    );
+                    drop(stream);
+                    if refusal.starts_with("directory:") {
+                        // A directory that stopped being safe stays unsafe for
+                        // every later connection; slow the loop so the log is
+                        // not a hot spin.
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    tracing::error!(
+                        listener = self.listener.as_str(),
+                        error = %e,
+                        "accept check did not complete; closing the connection"
+                    );
+                    drop(stream);
+                    continue;
+                }
             }
             return (stream, UdsPeer { listener: self.listener, peer });
         }
@@ -450,35 +546,5 @@ impl axum::serve::Listener for Guarded {
 impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, Guarded>> for UdsPeer {
     fn connect_info(stream: axum::serve::IncomingStream<'_, Guarded>) -> Self {
         *stream.remote_addr()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_mode_with_any_other_bit_is_refused() {
-        let dir = std::env::temp_dir().join(format!("ua-uds-dir-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(check_dir(&dir, own_uid()).is_ok());
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o701)).unwrap();
-        let err = check_dir(&dir, own_uid()).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
-        assert!(check_dir(&dir, own_uid()).is_err());
-        // The owner check is separate from the mode check.
-        assert!(check_dir(&dir, own_uid().wrapping_add(1)).is_err());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn a_file_is_not_a_socket_directory() {
-        let path = std::env::temp_dir().join(format!("ua-uds-file-{}", std::process::id()));
-        std::fs::write(&path, b"x").unwrap();
-        assert_eq!(check_dir(&path, own_uid()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        let _ = std::fs::remove_file(path);
     }
 }

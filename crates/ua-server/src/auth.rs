@@ -538,9 +538,8 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
     // decides who the caller is; this says how it reached the hub, which a
     // node credential is bound to (docs/executor.md, section 6.2).
     let mut identity = identity;
-    if let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<UdsPeer>>() {
-        identity.transport = Transport::Uds(*peer);
-    }
+    identity.transport =
+        transport_of(req.extensions().get::<ConnectInfo<UdsPeer>>().map(|ConnectInfo(peer)| *peer));
     req.extensions_mut().insert(identity);
     ua_tools::people::scope_ui_session(ui_fence, next.run(req)).await
 }
@@ -569,6 +568,13 @@ pub fn session_identity(session: &login::UiSession) -> AuthIdentity {
 
 fn anonymous() -> AuthIdentity {
     AuthIdentity::in_default(LOCAL_LABEL, ActorKind::Anonymous, false)
+}
+
+/// The transport an identity carries from its connection: the listener and
+/// kernel peer record when the request arrived on a Unix socket, TCP
+/// otherwise. The one place a request's transport is decided.
+pub fn transport_of(peer: Option<UdsPeer>) -> Transport {
+    peer.map_or(Transport::Tcp, Transport::Uds)
 }
 
 fn unauthorized(state: &AppState, error: Option<&str>, msg: &str) -> Response {

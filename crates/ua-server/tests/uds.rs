@@ -10,8 +10,8 @@ use std::os::unix::fs::PermissionsExt;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use ua_server::uds::{
-    Guarded, ListenerName, PeerCred, Policy, UdsPeer, bind_socket, check_dir, check_listener_dir,
-    check_policy, groups_of, own_uid, peer_cred, primary_gid_of,
+    Guarded, ListenerName, PeerCred, Policy, UdsPeer, bind_socket, check_listener_dir, check_policy,
+    check_socket_root, groups_of, own_uid, peer_cred, primary_gid_of,
 };
 
 fn socket_dir(tag: &str) -> std::path::PathBuf {
@@ -29,7 +29,7 @@ fn mode(dir: &std::path::Path, mode: u32) {
 async fn the_kernel_reports_this_process_as_the_peer() {
     let dir = socket_dir("peer");
     let path = dir.join("s");
-    check_dir(&dir, own_uid()).expect("0700 and ours");
+    check_listener_dir(&dir, own_uid(), None).expect("0700 and ours");
 
     let listener = tokio::net::UnixListener::bind(&path).unwrap();
     let accepted = tokio::spawn(async move {
@@ -51,16 +51,16 @@ async fn the_kernel_reports_this_process_as_the_peer() {
 async fn a_socket_directory_others_can_reach_is_refused_before_and_after_bind() {
     let dir = socket_dir("mode");
     mode(&dir, 0o777);
-    let err = check_dir(&dir, own_uid()).expect_err("0777 must be refused");
+    let err = check_listener_dir(&dir, own_uid(), None).expect_err("0777 must be refused");
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
 
     // The same check re-run after the bind refuses the same way: a re-check is
     // not weaker than the start-up check.
     mode(&dir, 0o700);
-    check_dir(&dir, own_uid()).unwrap();
+    check_listener_dir(&dir, own_uid(), None).unwrap();
     let _listener = tokio::net::UnixListener::bind(dir.join("s")).unwrap();
     mode(&dir, 0o750);
-    assert!(check_dir(&dir, own_uid()).is_err(), "a later 0750 is caught on re-check");
+    assert!(check_listener_dir(&dir, own_uid(), None).is_err(), "a later 0750 is caught on re-check");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -137,14 +137,23 @@ async fn a_stale_socket_this_uid_owns_is_replaced_and_another_file_is_not() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-async fn spawn_guarded(dir: &std::path::Path, name: ListenerName, policy: Policy) -> std::path::PathBuf {
+async fn spawn_guarded_router(
+    dir: &std::path::Path,
+    name: ListenerName,
+    policy: Policy,
+    app: axum::Router,
+) -> std::path::PathBuf {
     let path = dir.join(name.socket_file());
     let listener = bind_socket(&path).unwrap();
     let guarded = Guarded::new(listener, name, policy, dir.to_path_buf(), own_uid(), None);
-    let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
     let svc = app.into_make_service_with_connect_info::<UdsPeer>();
     tokio::spawn(axum::serve(guarded, svc).into_future());
     path
+}
+
+async fn spawn_guarded(dir: &std::path::Path, name: ListenerName, policy: Policy) -> std::path::PathBuf {
+    let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
+    spawn_guarded_router(dir, name, policy, app).await
 }
 
 async fn get(path: &std::path::Path) -> String {
@@ -180,5 +189,76 @@ async fn a_directory_made_reachable_later_stops_new_connections() {
     mode(&dir, 0o777);
     let body = get(&path).await;
     assert!(body.is_empty(), "a directory others can reach closes new connections: {body:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_group_writable_or_setuid_listener_dir_is_refused() {
+    let dir = socket_dir("grpwrite");
+    let primary = primary_gid_of(own_uid()).unwrap();
+    mode(&dir, 0o2770);
+    let err = check_listener_dir(&dir, own_uid(), Some(primary)).expect_err("2770");
+    assert!(err.to_string().contains("group-writable"), "{err}");
+    mode(&dir, 0o6700);
+    let err = check_listener_dir(&dir, own_uid(), None).expect_err("setuid");
+    assert!(err.to_string().contains("setuid"), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_symlinked_directory_or_socket_is_refused_not_followed() {
+    let real = socket_dir("real");
+    let link = std::env::temp_dir().join(format!("ua-uds-link-{}", std::process::id()));
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let err = check_listener_dir(&link, own_uid(), None).expect_err("a symlink is not a listener dir");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+    let _ = std::fs::remove_file(&link);
+
+    let target = real.join("target");
+    std::fs::write(&target, b"x").unwrap();
+    let socket_link = real.join("node.sock");
+    std::os::unix::fs::symlink(&target, &socket_link).unwrap();
+    let err = bind_socket(&socket_link).expect_err("a symlink at the socket path");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+    assert!(target.exists(), "the symlink target is untouched");
+    let _ = std::fs::remove_dir_all(real);
+}
+
+#[test]
+fn the_socket_root_must_be_traversable_but_not_writable_by_the_groups() {
+    let root = socket_dir("root");
+    mode(&root, 0o755);
+    check_socket_root(&root, own_uid()).expect("0755, ours");
+    mode(&root, 0o775);
+    assert!(check_socket_root(&root, own_uid()).is_err(), "group-writable root");
+    mode(&root, 0o757);
+    assert!(check_socket_root(&root, own_uid()).is_err(), "world-writable root");
+    mode(&root, 0o700);
+    assert!(check_socket_root(&root, own_uid()).is_err(), "not traversable by a group");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+async fn report_peer(axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<UdsPeer>) -> String {
+    format!("{}:{}", peer.listener.as_str(), peer.peer.uid)
+}
+
+#[tokio::test]
+async fn the_kernel_peer_record_reaches_the_handler_as_connect_info() {
+    let dir = socket_dir("peerinfo");
+    let app = axum::Router::new().route("/", axum::routing::get(report_peer));
+    let path = spawn_guarded_router(&dir, ListenerName::Client, Policy::Uid(own_uid()), app).await;
+    let body = get(&path).await;
+    assert!(body.starts_with("HTTP/1.1 200"), "{body:?}");
+    let want = format!("client:{}", own_uid());
+    assert!(body.ends_with(&want), "the handler sees the listener and peer: {body:?}");
+
+    // The same record is what `auth::authenticate` turns into the identity's
+    // transport: UDS with the listener and peer off a socket, plain TCP when
+    // there is none.
+    let peer =
+        UdsPeer { listener: ListenerName::Client, peer: PeerCred { uid: own_uid(), gid: 0, pid: None } };
+    assert_eq!(ua_server::auth::transport_of(Some(peer)), ua_server::uds::Transport::Uds(peer));
+    assert_eq!(ua_server::auth::transport_of(None), ua_server::uds::Transport::Tcp);
     let _ = std::fs::remove_dir_all(dir);
 }

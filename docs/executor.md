@@ -446,7 +446,7 @@ service account can pre-create a path another one trusts):
 | `/run/ua-hub/runs/runs.sock` | ua-hub:ua-node | dir 2750, socket 0660 | node per-run proxy (`uas_` only) |
 | `/run/ua-hub/mcp/mcp.sock` | ua-hub:ua-mcp | dir 2750, socket 0660 | MCP shims (peer cgroup checked) |
 | `/run/ua-hub/operator/op.sock` | ua-hub:ua-operator | dir 2750, socket 0660 | people in `ua-operator`; absent when hub and agent uids are equal |
-| `/run/ua-hub/client/hub.sock` | ua-hub:ua-client | dir 2750, socket 0660 | interactive agent clients with a bearer (section 7.2) |
+| `/run/ua-hub/client/client.sock` | ua-hub:ua-client | dir 2750, socket 0660 | interactive agent clients with a bearer (section 7.2) |
 | `/run/ua-node/` | ua-node:ua-node | 0711 | traverse only |
 | `/run/ua-node/spawn.sock` | ua-node:ua-agent | socket 0660 in a 0750 dir | run shims (peer cgroup checked) |
 | `/run/ua-node/r/<run_id>/hub.sock` | ua-node:ua-agent | dir 0750, socket 0660 | the run's processes (peer cgroup checked, R7) |

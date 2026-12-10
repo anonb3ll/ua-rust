@@ -607,10 +607,18 @@ fn check_socket_dirs(cfg: &Config) -> CheckResult {
     };
     let uid = uds::own_uid();
     let mut enabled: Vec<(&str, Option<u32>)> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
+    if let Err(e) = uds::check_socket_root(root, uid) {
+        problems.push(format!("root: {e}"));
+    }
     if let Some(node_uid) = cfg.sockets.node_uid {
-        let group = uds::primary_gid_of(node_uid).ok();
-        enabled.push(("node", group));
-        enabled.push(("runs", group));
+        match uds::primary_gid_of(node_uid) {
+            Ok(group) => {
+                enabled.push(("node", Some(group)));
+                enabled.push(("runs", Some(group)));
+            }
+            Err(e) => problems.push(format!("node_uid {node_uid}: {e}")),
+        }
     }
     if let Some(gid) = cfg.sockets.operator_gid {
         enabled.push(("operator", Some(gid)));
@@ -619,21 +627,20 @@ fn check_socket_dirs(cfg: &Config) -> CheckResult {
         enabled.push(("client", Some(gid)));
     }
     if enabled.is_empty() {
-        return check(
-            "socket_dirs",
-            Status::Fail,
+        let detail = if problems.is_empty() {
             format!(
                 "sockets.dir={} is set but no listener has a policy (node_uid, operator_gid or client_gid), so none is opened",
                 root.display()
-            ),
-        );
+            )
+        } else {
+            problems.join("; ")
+        };
+        return check("socket_dirs", Status::Fail, detail);
     }
-    let failures: Vec<String> = enabled
-        .iter()
-        .filter_map(|(name, group)| {
-            uds::check_listener_dir(&root.join(name), uid, *group).err().map(|e| format!("{name}: {e}"))
-        })
-        .collect();
+    let mut failures = problems;
+    failures.extend(enabled.iter().filter_map(|(name, group)| {
+        uds::check_listener_dir(&root.join(name), uid, *group).err().map(|e| format!("{name}: {e}"))
+    }));
     if failures.is_empty() {
         check(
             "socket_dirs",
