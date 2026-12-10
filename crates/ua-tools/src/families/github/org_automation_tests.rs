@@ -250,7 +250,7 @@ mod cases {
                         kind.secret_name(),
                         kind.consumer(),
                         &sealed,
-                        true,
+                        managed_secrets::PutGate::Bypass,
                     )?;
                     assert!(out.is_ok());
                     Ok(())

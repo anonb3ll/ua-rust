@@ -25,6 +25,20 @@ pub struct ToolCtx {
     pub caller: Caller,
 }
 
+tokio::task_local! {
+    /// Whether the current registry call is approval-gated by `always_gated`,
+    /// `approval_tools`, or a policy `require_approval` rule. Read by
+    /// `gates_in_handler` tools (such as `managed_secret_set` and
+    /// `github_credential_set`) that conditionally gate inside the handler.
+    static REGISTRY_GATED: bool;
+}
+
+/// True while running a tool handler whose registry gate plan requires approval
+/// (via `always_gated`, `approval_tools`, or a policy `require_approval` rule).
+pub(crate) fn registry_gated() -> bool {
+    REGISTRY_GATED.try_with(|&b| b).unwrap_or(false)
+}
+
 type BoxFut = Pin<Box<dyn Future<Output = UaResult<Value>> + Send>>;
 type Handler = Arc<dyn Fn(ToolCtx, Value) -> BoxFut + Send + Sync>;
 
@@ -487,10 +501,11 @@ impl Registry {
             let caller_owned = caller.clone();
             let tool_name = name.to_string();
             let action_tool = routed.clone();
+            let gated = plan.gated;
             reservation.transfer_to_work();
             let handler_fut = (def.handler)(ctx, args);
             let work = async move {
-                let result = handler_fut.await;
+                let result = REGISTRY_GATED.scope(gated, handler_fut).await;
                 let rec = Recorded { tool: &tool_name, action_tool: action_tool.as_deref() };
                 record_call(
                     &hub_owned,
@@ -525,7 +540,7 @@ impl Registry {
                 .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))));
         }
 
-        let result = (def.handler)(ctx, args).await;
+        let result = REGISTRY_GATED.scope(plan.gated, (def.handler)(ctx, args)).await;
         let rec = Recorded { tool: name, action_tool: routed.as_deref() };
         match (&result, page) {
             (Ok(_), true) => {}

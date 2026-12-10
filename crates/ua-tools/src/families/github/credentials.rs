@@ -574,18 +574,13 @@ impl std::fmt::Debug for SetArgs {
     }
 }
 
-/// What an approval of `github_credential_set` binds: the reserved name and
-/// consumer, the keyed fingerprint and the size, never the value.
-fn set_gate_payload(cfg: &Config, args: &Value) -> Value {
-    let kind = args.get("kind").cloned().and_then(|k| serde_json::from_value::<CredentialKind>(k).ok());
-    let value = args.get("value").and_then(Value::as_str).unwrap_or("");
-    let fp = managed_secrets::config_fingerprint(cfg, value);
-    let (name, consumer) = kind.map(|k| (k.secret_name(), k.consumer())).unwrap_or(("", ""));
-    managed_secrets::set_payload(name, consumer, fp.as_deref(), value.len())
-}
-
 async fn github_credential_set(ctx: ToolCtx, a: SetArgs) -> UaResult<Value> {
     const TOOL: &str = "github_credential_set";
+    let gate = if crate::registry::registry_gated() {
+        managed_secrets::PutGate::Always
+    } else {
+        managed_secrets::PutGate::ReplaceOnly
+    };
     let (cfg, caller) = (ctx.hub.cfg().clone(), ctx.caller.clone());
     let org = caller.org_id.clone();
     {
@@ -597,9 +592,6 @@ async fn github_credential_set(ctx: ToolCtx, a: SetArgs) -> UaResult<Value> {
     let sealed: Sealed =
         managed_secrets::seal_value(&cfg, &org, kind.secret_name(), kind.consumer(), &a.value)?;
     drop(a.value);
-    // With github_credential_set in approval_tools the registry has already
-    // consumed a pass for this exact payload.
-    let registry_gated = cfg.approval_tools.iter().any(|t| t == TOOL);
     let hub = ctx.hub.clone();
     let blocked_org = org.clone();
     let out = ctx
@@ -616,18 +608,15 @@ async fn github_credential_set(ctx: ToolCtx, a: SetArgs) -> UaResult<Value> {
                 kind.secret_name(),
                 kind.consumer(),
                 &sealed,
-                registry_gated,
+                gate,
             )? {
                 Ok(s) => s,
                 Err(not_stored) => return Ok(Err(not_stored)),
             };
-            // ORG-EVENT-DEFAULT: use the credential's organization once
-            // callers can resolve to other organizations and org_guard
-            // allows it. The payload is enumerated values and ids only.
             ledger::append(
                 tx,
                 EventInput::new(
-                    ua_core::DEFAULT_ORG,
+                    &org,
                     "github.credential.set",
                     json!({ "kind": kind, "replaced": stored.replaced, "approval_id": stored.approval_id }),
                 )
@@ -687,11 +676,10 @@ async fn github_credential_clear(ctx: ToolCtx, a: ClearArgs) -> UaResult<Value> 
                 Ok(done) => done,
                 Err(pending) => return Ok(Err(pending)),
             };
-            // ORG-EVENT-DEFAULT: as in github_credential_set.
             ledger::append(
                 tx,
                 EventInput::new(
-                    ua_core::DEFAULT_ORG,
+                    &org,
                     "github.credential.cleared",
                     json!({ "kind": kind, "approval_id": approval_id }),
                 )
@@ -734,9 +722,8 @@ pub fn register(r: &mut Registry) {
              managed_secret_key.",
             github_credential_set,
         )
-        .gate_payload(set_gate_payload)
         .secret_args()
-        .handler_may_gate(crate::HandlerGate::Always)
+        .gates_in_handler()
         .family("secrets"),
     );
     r.add(
@@ -819,7 +806,7 @@ mod tests {
                     kind.secret_name(),
                     kind.consumer(),
                     &sealed,
-                    true,
+                    managed_secrets::PutGate::Bypass,
                 )?;
                 assert!(out.is_ok());
                 Ok(())
@@ -830,17 +817,17 @@ mod tests {
     /// Store through `put` under `cfg` and return what it said. A refusal
     /// `put` ledgers is committed, as the tool commits it.
     fn try_store(hub: &Hub, cfg: &Config, org: &str, kind: CredentialKind, value: &str) -> UaResult<()> {
-        try_put(hub, cfg, org, kind, value, true)
+        try_put(hub, cfg, org, kind, value, managed_secrets::PutGate::Bypass)
     }
 
-    /// [`try_store`], gated by `put` itself unless `registry_gated`.
+    /// [`try_store`], gated by `put` itself according to `gate`.
     fn try_put(
         hub: &Hub,
         cfg: &Config,
         org: &str,
         kind: CredentialKind,
         value: &str,
-        registry_gated: bool,
+        gate: managed_secrets::PutGate,
     ) -> UaResult<()> {
         let sealed =
             managed_secrets::seal_value(cfg, org, kind.secret_name(), kind.consumer(), value).unwrap();
@@ -856,7 +843,7 @@ mod tests {
                 kind.secret_name(),
                 kind.consumer(),
                 &sealed,
-                registry_gated,
+                gate,
             )?;
             Ok(out.map(|_| ()))
         })?;
@@ -882,18 +869,21 @@ mod tests {
         hub.db().read(move |c| scan_shared_webhook_secrets(c, &cfg)).unwrap().into_iter().collect()
     }
 
-    /// `(payload, originator)` of every `github.credential.refused` event.
-    fn refused_events(hub: &Hub) -> Vec<(Value, String)> {
+    /// `(payload, originator, org_id)` of every `github.credential.refused` event.
+    fn refused_events(hub: &Hub) -> Vec<(Value, String, String)> {
         hub.db()
             .read(|c| {
                 let mut stmt = c.prepare(
-                    "SELECT payload, originator FROM event_log WHERE channel = 'github.credential.refused' \
+                    "SELECT payload, originator, org_id FROM event_log WHERE channel = 'github.credential.refused' \
                      ORDER BY seq",
                 )?;
                 let rows = stmt
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(rows.into_iter().map(|(p, o)| (serde_json::from_str(&p).unwrap(), o)).collect())
+                Ok(rows
+                    .into_iter()
+                    .map(|(p, o, org)| (serde_json::from_str(&p).unwrap(), o, org))
+                    .collect())
             })
             .unwrap()
     }
@@ -914,7 +904,8 @@ mod tests {
         let events = refused_events(&hub);
         assert_eq!(events.len(), 2, "each probe is recorded");
         let want = managed_secrets::config_fingerprint(&cfg, B_HOOK).unwrap();
-        for (payload, originator) in &events {
+        for (payload, originator, org_id) in &events {
+            assert_eq!(org_id, ORG_C, "refusal event must be attributed to the affected org");
             assert_eq!(payload["fingerprint"], want.as_str());
             assert_eq!(payload["reason"], SECRET_IN_USE);
             assert_eq!(originator, approvals::NEUTRAL_ORIGINATOR);
@@ -935,9 +926,67 @@ mod tests {
         let cfg = hub.cfg().clone();
         store(&hub, ORG_B, CredentialKind::WebhookSecret, B_HOOK);
         store(&hub, ORG_C, CredentialKind::WebhookSecret, "fake-org-c-webhook-not-real");
-        let err = try_put(&hub, &cfg, ORG_C, CredentialKind::WebhookSecret, B_HOOK, false).unwrap_err();
+        let err = try_put(
+            &hub,
+            &cfg,
+            ORG_C,
+            CredentialKind::WebhookSecret,
+            B_HOOK,
+            managed_secrets::PutGate::ReplaceOnly,
+        )
+        .unwrap_err();
         assert!(matches!(err, UaError::ApprovalRequired { .. }), "{err:?}");
         assert!(refused_events(&hub).is_empty(), "no answer about the value before approval");
+    }
+
+    #[tokio::test]
+    async fn github_credential_set_refuses_unauthorized_caller_before_approval_when_gated() {
+        let mut cfg = Config::for_home(std::env::temp_dir().join("ua-gh-cred-gate-2960"));
+        cfg.managed_secret_key = Some(KEY.to_string().into());
+        cfg.approval_tools = vec!["github_credential_set".into()];
+        let hub = Hub::in_memory(cfg).unwrap();
+        let reg = crate::builtin_registry();
+
+        // An agent with Coordinator profile must fail authz before any approval
+        // (and keyed fingerprint) is parked.
+        let agent = Caller {
+            label: "boss".into(),
+            kind: ua_core::ActorKind::Agent,
+            profile: ua_core::Profile::Coordinator,
+            enforce_profile: true,
+            session_key: Some("s1".into()),
+            transport: ua_core::identity::Transport::Mcp,
+            org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        let err = reg
+            .call(
+                &hub,
+                &agent,
+                "github_credential_set",
+                json!({ "kind": "token", "value": "probe-candidate-secret" }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.reason_code(), Some("operator_only"), "{err:?}");
+
+        // A human in the default org must also fail before parking any approval.
+        let human = Caller { kind: ua_core::ActorKind::Human, enforce_profile: false, ..agent };
+        let err = reg
+            .call(
+                &hub,
+                &human,
+                "github_credential_set",
+                json!({ "kind": "token", "value": "probe-candidate-secret" }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.reason_code(), Some("github_credential_in_hub_config"), "{err:?}");
+
+        let pending: i64 =
+            hub.db().read(|c| Ok(c.query_row("SELECT COUNT(*) FROM approvals", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(pending, 0, "unauthorized or refused callers must park zero approvals");
     }
 
     /// The startup check finds every route whose secret another route

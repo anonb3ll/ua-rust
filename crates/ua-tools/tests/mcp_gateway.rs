@@ -397,7 +397,79 @@ async fn an_approved_gate_on_managed_secret_set_binds_the_fingerprint_not_the_va
     assert!(!h.all_text().contains(TOKEN), "the approval row holds no value");
     // A replacement takes the registry's one approval, not a second one.
     let args = json!({ "name": "gated", "consumer": "mcp:fake", "value": "rotated-value" });
-    assert_eq!(h.approved(&ops(), "managed_secret_set", args).await["replaced"], true);
+    let replaced = h.approved(&ops(), "managed_secret_set", args).await;
+    assert_eq!(replaced["replaced"], true);
+    assert!(replaced["approval_id"].is_i64());
+}
+
+async fn gated_managed_secret_set_refuses_non_admin_without_parking_fingerprint() {
+    let h = H::with(|c| c.approval_tools = vec!["managed_secret_set".into()]);
+    let cos = caller("boss", ActorKind::Agent, Profile::Coordinator);
+    let e = h
+        .err(
+            &cos,
+            "managed_secret_set",
+            json!({ "name": "probe", "consumer": "mcp:fake", "value": "guess-secret-value" }),
+        )
+        .await;
+    assert_eq!(reason(&e), "operator_only");
+    let pending = h.ok(&human(), "approval_pending", json!({})).await;
+    assert_eq!(
+        pending["pending"].as_array().unwrap().len(),
+        0,
+        "non-admin must not park an approval or obtain a keyed fingerprint: {pending}"
+    );
+}
+
+async fn policy_require_approval_on_managed_secret_set_replaces_in_one_pass() {
+    let dir = std::env::temp_dir().join(format!("ua-secret-policy-2960-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let policy_path = dir.join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        "rules:\n  - {name: gate_secrets, type: tool, tool: managed_secret_set, action: require_approval}\n",
+    )
+    .unwrap();
+    let h = H::with(|c| {
+        c.policy_file = Some(policy_path.clone());
+    });
+
+    // Non-admin is refused before parking any approval even under policy require_approval.
+    let cos = caller("boss", ActorKind::Agent, Profile::Coordinator);
+    let e = h
+        .err(&cos, "managed_secret_set", json!({ "name": "gated", "consumer": "mcp:fake", "value": "probe" }))
+        .await;
+    assert_eq!(reason(&e), "operator_only");
+    let pending = h.ok(&human(), "approval_pending", json!({})).await;
+    assert_eq!(pending["pending"].as_array().unwrap().len(), 0);
+
+    // First write requires one approval (policy require_approval).
+    let first = h
+        .approved(
+            &ops(),
+            "managed_secret_set",
+            json!({ "name": "gated", "consumer": "mcp:fake", "value": TOKEN }),
+        )
+        .await;
+    assert_eq!(first["stored"], true);
+    assert_eq!(first["replaced"], false);
+    assert!(first["approval_id"].is_i64());
+
+    // Replacing the existing secret under policy require_approval must succeed
+    // in ONE approval pass (never double-gating into an infinite loop).
+    let second = h
+        .approved(
+            &ops(),
+            "managed_secret_set",
+            json!({ "name": "gated", "consumer": "mcp:fake", "value": "rotated-under-policy" }),
+        )
+        .await;
+    assert_eq!(second["stored"], true);
+    assert_eq!(second["replaced"], true);
+    assert!(second["approval_id"].is_i64());
+    assert!(!h.all_text().contains("rotated-under-policy"));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 async fn replacing_a_secret_needs_an_approval_bound_to_the_new_value() {
@@ -871,6 +943,8 @@ macro_rules! tests {
 const TESTS: &[(&str, Test)] = tests![
     secrets_are_write_only_encrypted_and_operator_only,
     an_approved_gate_on_managed_secret_set_binds_the_fingerprint_not_the_value,
+    gated_managed_secret_set_refuses_non_admin_without_parking_fingerprint,
+    policy_require_approval_on_managed_secret_set_replaces_in_one_pass,
     replacing_a_secret_needs_an_approval_bound_to_the_new_value,
     secret_admin_is_an_identity_not_a_profile,
     registration_needs_an_operator_and_a_human_approval,
