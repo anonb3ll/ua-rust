@@ -1177,6 +1177,16 @@ from its commit history.
 
 ### Fixed
 
+- `GET /api/approvals/{id}` and `GET /ui/tasks/{id}` now run through
+  `Registry::run_read` under `approval_pending` and `task_list` instead of
+  checking only the static profile before querying SQLite, so suspended
+  organizations, policy rules, profile overlays and `tool_calls` recording
+  apply to them like the list routes; live event streams (`events.rs`) now
+  check non-default organization status on re-check (revoking suspended
+  organizations with `organization_suspended`) and trigger immediate re-checks
+  on `agent.oauth.sessions_revoked`, `agent.oauth.refresh_reuse`,
+  `agent.oauth.code_reuse`, `agent.ui.credentials_revoked`,
+  `agent.ui.org_switched`, `agent.lifecycle` and `agent.org.settings` (#2939).
 - `event_log_query` keeps the Python hub's wire contract (#2930), so the
   TypeScript SDK (whose schema requires `cursor`, `source_event_count` and
   `last_event_at`) and Python-era consumers work against this hub. `since`
