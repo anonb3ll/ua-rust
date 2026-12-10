@@ -1,0 +1,14 @@
+# Timer for ua-backup.service: one verified backup a day. See
+# docs/operations.md, "Scheduled backups".
+
+[Unit]
+Description=Daily ua-rust verified backup
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+# Spread start times across hosts, and run a missed backup after boot.
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

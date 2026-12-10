@@ -106,6 +106,106 @@ ua backup --to /var/backups/ua-rust/ua-20261120.db --manifest
 > from the backup directory**, because the sibling `<backup>.sha256.json` manifest
 > is unsigned.
 
+### Scheduled backups (`ua backup --dir`)
+
+`--dir` is the mode a timer runs. One run:
+
+1. refuses a backup directory that is a symbolic link, is not owned by the
+   current user, or is writable by group or others (it creates a missing one
+   `0700`), then takes an exclusive lock on `DIR/.ua-backup.lock` for the
+   whole run. A second run on the same directory while one is in progress
+   fails at once instead of overlapping it;
+2. takes the snapshot as above, under the shared hub lock, to a hidden
+   `DIR/.ua-<UTC YYYYMMDDTHHMMSSZ>.db.partial`;
+3. re-reads that file as `ua restore --dry-run --expected-sha256` would
+   (integrity, schema against this build, `AUTOINCREMENT` counters, the ledger
+   chain, and the digest). A snapshot that fails is deleted and the run fails;
+4. writes `DIR/ua-<timestamp>.db.sha256.json`, then renames the snapshot to
+   `DIR/ua-<timestamp>.db`. A snapshot carries its final name only once it is
+   verified and has its manifest: that pair is a completed generation;
+5. applies retention over completed generations only: the newest of each of
+   the last 7 distinct days (`--keep-daily`), then the newest of each of 4
+   older ISO weeks (`--keep-weekly`). A generation counts only when its
+   manifest's `bytes` and `sha256` match the snapshot. Whatever an
+   interrupted run left behind never takes a slot and is removed: a
+   `ua-<timestamp>.db` with no manifest, a manifest with no snapshot, a
+   `.partial` file, stray `-wal`/`-shm` sidecars and leftover `.age` copies.
+   A snapshot whose manifest does not match it (wrong size or digest, or an
+   unreadable manifest) is something this tool never writes: it is neither
+   counted nor removed, and is listed in `retention.mismatched` with a
+   warning on stderr for an operator to inspect. Other files in `DIR` are
+   left alone;
+6. with `--gcs-uri gs://bucket/prefix` (or `UA_BACKUP_GCS_URI`), copies the
+   snapshot, then its manifest, to `gs://bucket/prefix/<name>` with
+   `gcloud storage cp` or else `gsutil cp` (found on `PATH` or in the usual
+   Cloud SDK directories, run with the caller's environment so
+   `CLOUDSDK_CONFIG` applies, each copy limited by `--offsite-timeout-secs`,
+   default 600). With `--age-recipient` (or `UA_BACKUP_AGE_RECIPIENT`) set to
+   an [age](https://age-encryption.org) public key, the snapshot is first
+   encrypted with the `age` tool and uploaded as `<name>.age` instead; the
+   temporary encrypted file is removed afterwards. The manifest stays
+   plaintext: it carries the plaintext snapshot's digest and table counts, no
+   row data.
+
+It prints a JSON summary (`path`, `manifest`, `backup`, `verified`,
+`retention`, `offsite`). A configured offsite copy that fails makes the run
+exit non-zero after the summary, with the local snapshot kept, so the
+scheduler records the failure. The Python hub's runner treated an upload
+failure as success; this does not.
+
+```sh
+ua backup --dir /var/lib/ua-rust-backups --gcs-uri gs://replace-with-your-bucket/ua-rust
+```
+
+Templates: [`deploy/systemd/ua-backup.service`](../deploy/systemd/ua-backup.service)
+with [`ua-backup.timer`](../deploy/systemd/ua-backup.timer) (daily, 03:15 plus up
+to 15 minutes, `Persistent=true`), and
+[`deploy/launchd/com.example.ua-backup.plist`](../deploy/launchd/com.example.ua-backup.plist)
+(daily at 03:15). Both run as the hub user. For the offsite copy, give that
+user its own gcloud configuration signed in as a service account that can
+only create objects in the bucket (`roles/storage.objectCreator`; no read or
+delete, so a compromised host cannot erase the offsite history):
+
+```sh
+sudo install -d -m 0700 -o ua-hub -g ua-hub /var/lib/ua-rust-gcloud
+sudo -u ua-hub CLOUDSDK_CONFIG=/var/lib/ua-rust-gcloud \
+  gcloud auth activate-service-account --key-file=/path/to/key.json
+shred -u /path/to/key.json
+```
+
+A snapshot holds message bodies, memory, people records and token hashes.
+Without `--age-recipient` it is uploaded in plaintext, readable by anyone
+with storage read on the bucket's project, so set a recipient and keep the
+matching identity offline. To restore from the offsite copy:
+
+```sh
+gcloud storage cp gs://bucket/ua-rust/ua-<ts>.db.age gs://bucket/ua-rust/ua-<ts>.db.sha256.json .
+age -d -i /path/to/offline-identity.txt -o ua-<ts>.db ua-<ts>.db.age
+ua restore --from ua-<ts>.db --dry-run --expected-sha256 <digest from the timer's log>
+```
+
+Retention applies to the local directory only, and the object-creator
+account cannot delete, so the bucket grows by one snapshot a day until a
+lifecycle rule removes old objects. Match it to local retention (7 daily
+plus 4 weekly is about 35 days):
+
+```sh
+cat > lifecycle.json <<'JSON'
+{"rule": [{"action": {"type": "Delete"}, "condition": {"age": 35, "matchesPrefix": ["ua-rust/"]}}]}
+JSON
+gcloud storage buckets update gs://replace-with-your-bucket --lifecycle-file=lifecycle.json
+```
+
+A bucket retention policy (`--retention-period`) blocks deletion for its
+period, against a compromised host or a mistaken delete; keep it shorter
+than the lifecycle age, or the lifecycle rule cannot remove anything. The
+offsite manifest is a second copy of the digest, kept apart from the backup
+directory, but it is still unsigned: for a restore, take `--expected-sha256` from a record you
+trust (the summary in the timer's log, or the offsite manifest checked
+against it). Litestream ([`deploy/litestream/litestream.yml`](../deploy/litestream/litestream.yml))
+remains the option for continuous WAL replication to S3-compatible storage;
+the scheduled snapshot is the verified point-in-time copy a restore drill uses.
+
 ## 4. Verified restore (`ua restore`)
 
 Always stop both `ua serve` **and** any external replicator such as Litestream

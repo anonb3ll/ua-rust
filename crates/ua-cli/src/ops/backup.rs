@@ -13,14 +13,38 @@ use super::{reject_if_symlink, write_atomic_file};
 #[derive(Debug, Clone, Args)]
 pub struct BackupArgs {
     /// Destination path for the verified SQLite snapshot.
-    #[arg(long)]
-    pub to: PathBuf,
+    #[arg(long, required_unless_present = "dir", conflicts_with = "dir")]
+    pub to: Option<PathBuf>,
     /// Overwrite an existing backup (and manifest, if requested).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "dir")]
     pub force: bool,
-    /// Also write `<to>.sha256.json` alongside the backup with digest and metadata.
+    /// Also write `<to>.sha256.json` alongside the backup with digest and metadata
+    /// (always on with `--dir`).
     #[arg(long)]
     pub manifest: bool,
+    /// Scheduled mode: write `DIR/ua-<UTC timestamp>.db` plus its manifest,
+    /// verify it with a pinned dry-run restore, apply retention, and copy it
+    /// offsite when a GCS URI is set. DIR must be private (owner-only writes).
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+    /// With `--dir`: keep the newest snapshot of this many distinct days [default: 7].
+    #[arg(long, requires = "dir")]
+    pub keep_daily: Option<u32>,
+    /// With `--dir`: also keep the newest snapshot of this many older ISO weeks [default: 4].
+    #[arg(long, requires = "dir")]
+    pub keep_weekly: Option<u32>,
+    /// With `--dir`: copy the snapshot and manifest to `gs://bucket[/prefix]`
+    /// with gsutil or gcloud. Falls back to `UA_BACKUP_GCS_URI`.
+    #[arg(long, requires = "dir", value_name = "GS_URI")]
+    pub gcs_uri: Option<String>,
+    /// With `--dir`: encrypt the offsite snapshot to this age recipient
+    /// (`age1...` or an SSH public key) with the `age` tool before upload; the
+    /// object is `<name>.age`. Falls back to `UA_BACKUP_AGE_RECIPIENT`.
+    #[arg(long, requires = "dir", value_name = "RECIPIENT")]
+    pub age_recipient: Option<String>,
+    /// With `--dir`: seconds one offsite copy command may run.
+    #[arg(long, default_value_t = super::scheduled_backup::DEFAULT_OFFSITE_TIMEOUT_SECS)]
+    pub offsite_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -65,16 +89,48 @@ struct BackupManifest<'a> {
     table_counts: &'a std::collections::BTreeMap<String, u64>,
 }
 
-fn manifest_path_for(backup_path: &Path) -> PathBuf {
+pub(crate) fn manifest_path_for(backup_path: &Path) -> PathBuf {
     let mut name = backup_path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(".sha256.json");
     backup_path.with_file_name(name)
 }
 
+/// Write `report`'s manifest (digest and metadata) to `path`, `0600`.
+pub(crate) fn write_manifest(path: &Path, report: &BackupReport, force: bool) -> anyhow::Result<()> {
+    let manifest = BackupManifest {
+        sha256: &report.sha256,
+        bytes: report.bytes,
+        created_at: &report.created_at,
+        quick_check: &report.quick_check,
+        ledger: &report.ledger,
+        ledger_head_seq: report.ledger_head_seq,
+        ledger_head_hash: &report.ledger_head_hash,
+        table_counts: &report.table_counts,
+    };
+    let mut json_bytes = serde_json::to_vec_pretty(&manifest).context("serializing backup manifest")?;
+    json_bytes.push(b'\n');
+    write_atomic_file(path, &json_bytes, force)
+}
+
 pub fn run_backup(cfg: &Config, args: BackupArgs) -> anyhow::Result<()> {
+    if let Some(dir) = &args.dir {
+        return super::scheduled_backup::run(cfg, dir, &args);
+    }
+    let Some(to) = args.to.as_deref() else {
+        bail!("pass --to <PATH> or --dir <DIR>");
+    };
+    if args.keep_daily.is_some()
+        || args.keep_weekly.is_some()
+        || args.gcs_uri.is_some()
+        || args.age_recipient.is_some()
+    {
+        bail!(
+            "--keep-daily, --keep-weekly, --gcs-uri and --age-recipient apply only to scheduled backups (--dir)"
+        );
+    }
     check_dir_owner(&cfg.home)?;
     let db_path = cfg.db_path();
-    let manifest_path = args.manifest.then(|| manifest_path_for(&args.to));
+    let manifest_path = args.manifest.then(|| manifest_path_for(to));
     if let Some(mp) = &manifest_path {
         reject_if_symlink(mp, "manifest")?;
         if !args.force && std::fs::symlink_metadata(mp).is_ok() {
@@ -85,22 +141,10 @@ pub fn run_backup(cfg: &Config, args: BackupArgs) -> anyhow::Result<()> {
     // Shared lock matches `ua serve` and `ua mcp`, so live backups succeed while
     // exclusive `import` or `restore` operations block concurrent backups.
     let _lock = ua_import::HubLock::acquire_shared(&db_path, "backup")?;
-    let report: BackupReport = backup_database(&db_path, &args.to, args.force)?;
+    let report: BackupReport = backup_database(&db_path, to, args.force)?;
 
     if let Some(mp) = &manifest_path {
-        let manifest = BackupManifest {
-            sha256: &report.sha256,
-            bytes: report.bytes,
-            created_at: &report.created_at,
-            quick_check: &report.quick_check,
-            ledger: &report.ledger,
-            ledger_head_seq: report.ledger_head_seq,
-            ledger_head_hash: &report.ledger_head_hash,
-            table_counts: &report.table_counts,
-        };
-        let mut json_bytes = serde_json::to_vec_pretty(&manifest).context("serializing backup manifest")?;
-        json_bytes.push(b'\n');
-        write_atomic_file(mp, &json_bytes, args.force)?;
+        write_manifest(mp, &report, args.force)?;
     }
 
     println!("{}", serde_json::to_string_pretty(&report)?);

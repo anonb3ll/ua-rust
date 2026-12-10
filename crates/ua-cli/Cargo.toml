@@ -53,6 +53,7 @@ secrecy.workspace = true
 ulid.workspace = true
 rusqlite.workspace = true
 dotenvy.workspace = true
+jiff.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
