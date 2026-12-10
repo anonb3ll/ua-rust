@@ -1,0 +1,38 @@
+{% extends "ui/base.html" %}
+{% block content %}
+<h1>Routines</h1>
+<p class="muted">Each routine with its newest {{ recent }} fire receipts. A created fire opens a task and may run the routine's workflow.</p>
+{% match routines %}
+{% when Err(e) %}<p class="error" role="alert">{{ e }}</p>
+{% when Ok(rows) %}
+{% if rows.is_empty() %}<p class="muted">No routines.</p>{% else %}
+{% for r in rows %}
+<section class="panel" aria-labelledby="routine-{{ r.id }}-h">
+  <h2 id="routine-{{ r.id }}-h">#{{ r.id }} {{ r.title }}</h2>
+  <p>
+    <span class="chip">{{ r.trigger }}</span>{% if !r.schedule.is_empty() %} <span class="mono">{{ r.schedule }}</span>{% endif %}
+    {% if r.paused %}<span class="chip warn">paused</span>{% else %}<span class="chip ok">active</span>{% endif %}
+    <span class="muted">· owner {{ r.owner }} · project {{ r.project }}{% if !r.workflow.is_empty() %} · workflow {{ r.workflow }}{% endif %}</span>
+  </p>
+  {% if r.fires.is_empty() %}<p class="muted">No fires yet.</p>{% else %}
+  <div class="table-wrap"><table>
+  <thead><tr><th scope="col">Fire</th><th scope="col">Scheduled for</th><th scope="col">Status</th><th scope="col">Reason</th><th scope="col">Task</th><th scope="col">Workflow run</th></tr></thead>
+  <tbody>
+  {% for f in r.fires %}
+  <tr>
+    <td>{{ f.id }}</td>
+    <td><time>{{ f.scheduled_for }}</time></td>
+    <td><span class="chip">{{ f.status }}</span></td>
+    <td>{{ f.reason }}</td>
+    <td>{% if !f.task_id.is_empty() %}<a href="/ui/tasks/{{ f.task_id }}">#{{ f.task_id }}</a>{% endif %}</td>
+    <td>{% if !f.workflow_run_id.is_empty() %}<a class="mono" href="{{ f.workflow_href }}">{{ f.workflow_run_id }}</a>{% if !f.workflow_status.is_empty() %} <span class="chip">{{ f.workflow_status }}</span>{% endif %}{% endif %}</td>
+  </tr>
+  {% endfor %}
+  </tbody>
+  </table></div>
+  {% endif %}
+</section>
+{% endfor %}
+{% endif %}
+{% endmatch %}
+{% endblock %}
