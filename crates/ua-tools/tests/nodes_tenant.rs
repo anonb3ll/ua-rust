@@ -281,6 +281,22 @@ impl H {
             })
             .unwrap()
     }
+
+    /// `event_log` rows belonging to organization `org`.
+    fn ledger_for(&self, org: &str) -> Vec<(String, Option<String>, Option<String>, String)> {
+        let org = org.to_string();
+        self.hub
+            .db()
+            .read(move |c| {
+                let mut stmt = c.prepare(
+                    "SELECT channel, originator, dedupe_key, payload FROM event_log \
+                     WHERE org_id = ?1 ORDER BY seq",
+                )?;
+                let rows = stmt.query_map([&org], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                Ok(rows.collect::<Result<Vec<_>, _>>()?)
+            })
+            .unwrap()
+    }
 }
 
 fn names(c: &rusqlite::Connection, kind: &str, table: &str) -> Vec<String> {
@@ -843,12 +859,14 @@ async fn organization_b_node_names_prompts_and_outputs_never_reach_the_default_l
     let run_id = out["run_id"].as_str().unwrap().to_string();
     h.ok(&device_b(), "dispatch_cancel", json!({ "run_id": run_id, "reason": B_OUTPUT })).await;
 
-    let ledger = h.ledger();
-    let node_events = ledger.iter().filter(|(c, ..)| c.starts_with("agent.node")).count();
-    let transitions = ledger.iter().filter(|(c, ..)| c == "agent.dispatch.transition").count();
-    assert!(node_events >= 6, "the events are still written: {node_events}");
+    let default_ledger = h.ledger_for(DEFAULT_ORG);
+    let b_ledger = h.ledger_for(ORG_B);
+    let node_events = b_ledger.iter().filter(|(c, ..)| c.starts_with("agent.node")).count();
+    let transitions = b_ledger.iter().filter(|(c, ..)| c == "agent.dispatch.transition").count();
+    assert!(node_events >= 6, "B's node events are written to B's org partition: {node_events}");
     assert!(transitions >= 2, "{transitions}");
-    for (channel, originator, dedupe, payload) in &ledger {
+    // Nothing from organization B leaks into the default organization's ledger.
+    for (channel, originator, dedupe, payload) in &default_ledger {
         let row = format!("{channel} {originator:?} {dedupe:?} {payload}");
         for secret in
             [NODE_B, ROOT_B, B_DEVICE, B_LEAD, B_PROMPT, B_PROGRESS, B_OUTPUT, "osprey-session-not-real"]
@@ -856,8 +874,8 @@ async fn organization_b_node_names_prompts_and_outputs_never_reach_the_default_l
             assert!(!row.contains(secret), "{secret} reached the default ledger: {row}");
         }
     }
-    // Every organization-B event is the neutral system's, and keeps its ids.
-    let b_rows: Vec<_> = ledger
+    // Every organization-B event lives in B's ledger partition with neutral originator and its ids.
+    let b_rows: Vec<_> = b_ledger
         .iter()
         .filter(|(c, _, _, p)| {
             (c.starts_with("agent.node") || c == "agent.dispatch.transition")
@@ -1116,21 +1134,26 @@ async fn a_default_operator_recovers_a_name_another_organization_holds() {
     h.register(&device_a(), NODE_B, ROOT_A).await;
     assert_eq!(h.text(&format!("SELECT org_id FROM nodes WHERE node = '{NODE_B}'")), DEFAULT_ORG);
 
-    // The recovery's ledger entries are B's: the neutral originator and ids
-    // only, none of B's node, agent, reason or the acting operator.
-    let ledger = h.ledger();
+    // The recovery's ledger entries belong to B's own org partition (never the
+    // default ledger), with the neutral originator and B's full payload.
+    let default_recovery: Vec<_> = h
+        .ledger_for(DEFAULT_ORG)
+        .into_iter()
+        .filter(|(c, ..)| c == "agent.node.retire" || c == "agent.node.forget")
+        .collect();
+    assert!(
+        default_recovery.is_empty(),
+        "B's recovery must not land in default ledger: {default_recovery:?}"
+    );
+    let b_ledger = h.ledger_for(ORG_B);
     let recovery: Vec<_> =
-        ledger.iter().filter(|(c, ..)| c == "agent.node.retire" || c == "agent.node.forget").collect();
+        b_ledger.iter().filter(|(c, ..)| c == "agent.node.retire" || c == "agent.node.forget").collect();
     assert_eq!(recovery.len(), 2, "{recovery:?}");
     for (channel, originator, dedupe, payload) in recovery {
         assert_eq!(originator.as_deref(), Some("system"), "{channel}");
         assert_eq!(dedupe, &None);
         let v: Value = serde_json::from_str(payload).unwrap();
-        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["kind"], "{channel}: {payload}");
-        for secret in [NODE_B, B_DEVICE, B_REASON, ROOT_B, "operator"] {
-            assert!(!payload.contains(secret), "{secret} reached the default ledger: {payload}");
-        }
+        assert_eq!(v["node"], NODE_B, "{channel}: {payload}");
     }
 }
 
@@ -1360,7 +1383,7 @@ async fn a_command_notice_is_mailed_within_its_own_organization() {
     assert!(!a_inbox.to_string().contains(B_OUTPUT) && !a_inbox.to_string().contains(&b_item), "{a_inbox}");
 
     // Nothing of B's notice reaches the default ledger as text or originator.
-    for (channel, originator, dedupe, payload) in h.ledger() {
+    for (channel, originator, dedupe, payload) in h.ledger_for(DEFAULT_ORG) {
         let row = format!("{channel} {originator:?} {dedupe:?} {payload}");
         for secret in [B_OUTPUT, B_LEAD, NODE_B] {
             assert!(!row.contains(secret), "{secret} reached the default ledger: {row}");

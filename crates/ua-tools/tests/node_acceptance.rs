@@ -597,3 +597,39 @@ async fn a_waiting_claim_does_not_poll_the_writer_while_acceptance_is_pending() 
     assert_eq!(got["item"]["item_id"], item.as_str());
     assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
 }
+
+#[tokio::test]
+async fn code_sha_bypass_via_register_omission_or_heartbeat_clear_is_blocked() {
+    let h = H::new(true);
+    let sha = |c: char| c.to_string().repeat(40);
+    h.register().await;
+    h.accept().await;
+
+    // 1. Report code_sha = sha('a'), then re-register WITHOUT code_sha (routine restart):
+    //    acceptance stays intact, but reporting sha('b') afterwards MUST void acceptance.
+    h.ok(&device(), "node_heartbeat", json!({ "node": NODE, "facts": { "code_sha": sha('a') } })).await;
+    assert!(h.admits_work().await);
+    h.register().await;
+    assert!(h.admits_work().await, "restart omitting code_sha keeps acceptance");
+    h.ok(&device(), "node_heartbeat", json!({ "node": NODE, "facts": { "code_sha": sha('b') } })).await;
+    assert!(!h.admits_work().await, "new code_sha after register omission must void acceptance");
+    assert!(h.stored_state().as_str().unwrap().contains("code_sha"), "{}", h.stored_state());
+
+    // 2. Explicitly clearing code_sha via heartbeat (null / malformed) voids acceptance at once.
+    h.accept().await;
+    assert!(h.admits_work().await);
+    h.ok(&device(), "node_heartbeat", json!({ "node": NODE, "facts": { "code_sha": null } })).await;
+    assert!(!h.admits_work().await, "clearing code_sha on heartbeat must void acceptance");
+    assert!(h.stored_state().as_str().unwrap().contains("code_sha"), "{}", h.stored_state());
+}
+
+#[tokio::test]
+async fn node_acceptance_start_refuses_retired_node() {
+    let h = H::new(true);
+    h.register().await;
+    h.lifecycle("node_retire", json!({})).await;
+    let err = h.manage(&device(), "node_acceptance_start", json!({ "node": NODE })).await.unwrap_err();
+    assert_eq!(reason(&err), "node_retired");
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM node_acceptance"), json!(0));
+    assert_eq!(h.scalar("SELECT COUNT(*) FROM node_dispatch"), json!(0));
+}

@@ -538,6 +538,40 @@ async fn an_idle_claim_retries_only_its_own_nodes_notices() {
 }
 
 #[tokio::test]
+async fn sweep_delivers_command_notice_on_expired_lease() {
+    let h = H::new();
+    h.register_default().await;
+    let params =
+        json!({ "node": NODE, "argv": ["cargo", "check"], "cwd": "/srv/work/repo", "timeout_s": 60 });
+    let parked = h.manage(&lead(), "node_command_start", params.clone()).await.unwrap_err();
+    let UaError::ApprovalRequired { approval_id, .. } = parked else { panic!("expected an approval") };
+    h.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+    let id = h.manage(&lead(), "node_command_start", params).await.unwrap()["item_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Claim the supervised command, then expire its lease so sweep_tx fails it.
+    h.claim().await;
+    h.sql(&format!(
+        "UPDATE node_dispatch SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = '{id}'"
+    ));
+    let swept = ua_tools::families::node_queue::sweep(&h.hub, None).unwrap();
+    assert_eq!(swept["leases_failed"], json!([id]));
+    assert_eq!(swept["notices_delivered"], json!(1));
+
+    let inbox = h.ok(&lead(), "message_list", json!({ "to_agent": "lead-1" })).await;
+    let msgs = inbox["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs.len(),
+        1,
+        "owner must receive a notice when a supervised command's lease expires: {inbox}"
+    );
+    assert_eq!(msgs[0]["from_agent"], "hub-node");
+    assert!(msgs[0]["body"].as_str().unwrap().contains("lease_expired"), "{}", msgs[0]);
+}
+
+#[tokio::test]
 async fn follow_ups_reach_a_running_acp_session() {
     let h = H::new();
     h.register_default().await;

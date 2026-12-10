@@ -801,14 +801,30 @@ fn identity_facts(version: Option<&str>, facts: &Map<String, Value>) -> Map<Stri
 const ACCEPTANCE_FACTS: [&str; 3] = ["code_sha", "backends", "harnesses"];
 
 /// The acceptance facts that differ between `old` and `new`. `code_sha` may
-/// arrive by heartbeat only, so a registration (or heartbeat) without one
-/// leaves it unjudged; `backends` and `harnesses` (every field of each
-/// harness) change only by registering.
-fn moved_acceptance_facts(old: &Map<String, Value>, new: &Map<String, Value>) -> Vec<&'static str> {
+/// arrive by heartbeat only, so an omission without an explicit clear leaves
+/// it unjudged; explicitly clearing a previously recorded `code_sha`, or
+/// reporting a `code_sha` different from `old` or `accepted_sha`, counts as
+/// moved. `backends` and `harnesses` (every field of each harness) change only
+/// by registering.
+fn moved_acceptance_facts(
+    old: &Map<String, Value>,
+    new: &Map<String, Value>,
+    accepted_sha: Option<&str>,
+    cleared_code_sha: bool,
+) -> Vec<&'static str> {
     ACCEPTANCE_FACTS
         .into_iter()
         .filter(|k| match *k {
-            "code_sha" => new.get(*k).is_some_and(|n| old.get(*k).is_some_and(|o| o != n)),
+            "code_sha" => {
+                if cleared_code_sha && (old.get(*k).is_some() || accepted_sha.is_some()) {
+                    true
+                } else {
+                    new.get(*k).is_some_and(|n| {
+                        old.get(*k).is_some_and(|o| o != n)
+                            || accepted_sha.is_some_and(|a| n.as_str() != Some(a))
+                    })
+                }
+            }
             _ => old.get(*k) != new.get(*k),
         })
         .collect()
@@ -989,9 +1005,13 @@ async fn node_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
     let agent = node_agent(&ctx.caller)?;
     let name = validate_node_name(&a.node)?;
     let version = bounded_version(a.version)?;
-    let (facts, dropped) = match raw_facts(a.facts)? {
-        Some(raw) => bound_facts(&raw),
-        None => (Map::new(), Vec::new()),
+    let (mut facts, dropped, raw_had_code_sha) = match raw_facts(a.facts)? {
+        Some(raw) => {
+            let had = raw.contains_key("code_sha");
+            let (f, d) = bound_facts(&raw);
+            (f, d, had)
+        }
+        None => (Map::new(), Vec::new(), false),
     };
     let cap = i64::from(ctx.hub.cfg().node_max_per_agent);
     // The node belongs to the registering caller's organization, for good
@@ -1065,7 +1085,18 @@ async fn node_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
             // A device acceptance vouched for the code and harnesses the node
             // had: a registration that changes them ends it.
             if let Some((_, _, _, old_facts, _, node_id)) = &existing {
-                let moved = moved_acceptance_facts(&load_facts(old_facts), &facts);
+                let old = load_facts(old_facts);
+                let accepted_sha = super::node_queue::acceptance::active_code_sha(tx, &org, &name)?;
+                // `code_sha` may arrive by heartbeat only: an ordinary restart
+                // registration that omits `code_sha` keeps the stored one so a
+                // later heartbeat with a different SHA is still detected.
+                if !raw_had_code_sha
+                    && let Some(prev_sha) = old.get("code_sha")
+                {
+                    facts.insert("code_sha".into(), prev_sha.clone());
+                }
+                let cleared_code_sha = raw_had_code_sha && !facts.contains_key("code_sha");
+                let moved = moved_acceptance_facts(&old, &facts, accepted_sha.as_deref(), cleared_code_sha);
                 if !moved.is_empty() {
                     let why = format!("node_changed ({})", moved.join(", "));
                     super::node_queue::acceptance::void_tx(tx, &org, &name, node_id.as_deref(), &why, false)?;
@@ -1163,7 +1194,9 @@ async fn node_heartbeat(ctx: ToolCtx, a: HeartbeatArgs) -> UaResult<Value> {
                 let old = load_facts(&stored);
                 let (facts, d) = heartbeat_facts(old.clone(), &update);
                 dropped = d;
-                let moved = moved_acceptance_facts(&old, &facts);
+                let accepted_sha = super::node_queue::acceptance::active_code_sha(tx, &org, &name)?;
+                let cleared_code_sha = update.contains_key("code_sha") && !facts.contains_key("code_sha");
+                let moved = moved_acceptance_facts(&old, &facts, accepted_sha.as_deref(), cleared_code_sha);
                 if !moved.is_empty() {
                     let why = format!("node_changed ({})", moved.join(", "));
                     super::node_queue::acceptance::void_tx(tx, &org, &name, node_id.as_deref(), &why, false)?;
