@@ -2,13 +2,13 @@
 //! socket may live in, and what a listener accepts (docs/executor.md, slice
 //! S1, section 7.1).
 //!
-//! Nothing here is wired into a listener yet. [`peer_cred`] reads the kernel's
-//! record of the connected peer (never anything the peer says about itself),
-//! [`check_dir`] refuses a socket directory other users can reach, and
-//! [`check_peer`] applies one listener's accept policy to a record. The
-//! per-listener accept loops and the `AuthIdentity` fields that carry these
-//! are the next cut of S1; this module is their foundation and is inert until
-//! used.
+//! [`peer_cred`] reads the kernel's record of the connected peer (never
+//! anything the peer says about itself), [`check_dir`] refuses a socket
+//! directory other users can reach, and [`check_policy`] applies one
+//! listener's accept policy to a record. [`Guarded`] is the listener: it
+//! re-checks its directory and the peer on every accept, and closes a refused
+//! connection before any HTTP reaches the router. The one accept-policy
+//! implementation is [`Policy`]; there is no second, older one.
 
 use std::io;
 use std::path::Path;
@@ -27,15 +27,11 @@ pub struct PeerCred {
     pub pid: Option<i32>,
 }
 
-/// What one listener accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Accept {
-    /// Only a peer running as the hub's own uid (the default for the node,
-    /// runs, mcp and client sockets in slice S1).
-    OwnerOnly,
-    /// Any uid that can open the socket: only for the deliberately shared
-    /// operator socket.
-    AnyUid,
+/// This process's uid, the value [`check_dir`], [`check_listener_dir`] and the
+/// listeners' policies are usually called with.
+pub fn own_uid() -> u32 {
+    // SAFETY: `getuid` reads a process-wide value and cannot fail.
+    unsafe { libc::getuid() }
 }
 
 /// The kernel's record of the peer on `stream`.
@@ -123,28 +119,6 @@ pub fn check_dir(dir: &Path, owner_uid: u32) -> io::Result<()> {
         ));
     }
     Ok(())
-}
-
-/// Apply one listener's accept policy to a peer's kernel record.
-///
-/// Returns the refusal a listener logs and closes on; the caller never turns it
-/// into a request.
-pub fn check_peer(policy: Accept, owner_uid: u32, peer: PeerCred) -> Result<(), String> {
-    match policy {
-        Accept::AnyUid => Ok(()),
-        Accept::OwnerOnly if peer.uid == owner_uid => Ok(()),
-        Accept::OwnerOnly => Err(format!(
-            "peer uid {} is not the hub's uid {owner_uid}; this listener accepts its owner only",
-            peer.uid
-        )),
-    }
-}
-
-/// This process's uid, the value [`check_dir`] and [`check_peer`] are usually
-/// called with.
-pub fn own_uid() -> u32 {
-    // SAFETY: `getuid` reads a process-wide value and cannot fail.
-    unsafe { libc::getuid() }
 }
 
 /// One hub Unix-socket listener (docs/executor.md, section 6.1).
@@ -506,15 +480,5 @@ mod tests {
         std::fs::write(&path, b"x").unwrap();
         assert_eq!(check_dir(&path, own_uid()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn owner_only_refuses_another_uid_and_any_uid_does_not() {
-        let me = PeerCred { uid: own_uid(), gid: 0, pid: Some(1) };
-        let other = PeerCred { uid: own_uid().wrapping_add(1), gid: 0, pid: Some(2) };
-        assert!(check_peer(Accept::OwnerOnly, own_uid(), me).is_ok());
-        let refusal = check_peer(Accept::OwnerOnly, own_uid(), other).unwrap_err();
-        assert!(refusal.contains("owner only"), "{refusal}");
-        assert!(check_peer(Accept::AnyUid, own_uid(), other).is_ok());
     }
 }

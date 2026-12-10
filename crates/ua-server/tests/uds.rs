@@ -10,8 +10,8 @@ use std::os::unix::fs::PermissionsExt;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use ua_server::uds::{
-    Accept, Guarded, ListenerName, PeerCred, Policy, UdsPeer, bind_socket, check_dir, check_listener_dir,
-    check_peer, check_policy, groups_of, own_uid, peer_cred, primary_gid_of,
+    Guarded, ListenerName, PeerCred, Policy, UdsPeer, bind_socket, check_dir, check_listener_dir,
+    check_policy, groups_of, own_uid, peer_cred, primary_gid_of,
 };
 
 fn socket_dir(tag: &str) -> std::path::PathBuf {
@@ -42,7 +42,7 @@ async fn the_kernel_reports_this_process_as_the_peer() {
     assert_eq!(cred.uid, own_uid(), "the peer is this uid: {cred:?}");
     assert_eq!(cred.gid, unsafe { libc::getgid() }, "{cred:?}");
     assert!(cred.pid.is_some(), "a local stream reports the peer pid here: {cred:?}");
-    check_peer(Accept::OwnerOnly, own_uid(), cred).expect("this uid is accepted by owner-only");
+    check_policy(Policy::Uid(own_uid()), cred).expect("this uid is accepted by owner-only");
     drop(client);
     let _ = std::fs::remove_dir_all(dir);
 }
