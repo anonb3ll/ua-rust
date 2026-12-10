@@ -722,23 +722,21 @@ async fn approval_detail(
         return err(StatusCode::BAD_REQUEST, "invalid approval id; expected integer");
     };
     let caller = caller(&state, &id, &headers);
-    if !may(&caller, "approval_pending") {
-        return err(
-            StatusCode::FORBIDDEN,
-            format!("approval_pending is not available to profile {}", caller.profile),
-        );
-    }
-    // Only the caller's organization: another organization's approval
-    // answers exactly as a missing one.
-    let org = caller.org_id.clone();
+    let hub = state.hub.clone();
     let row = match state
-        .hub
-        .db()
-        .read_async(move |c| {
-            approvals::get(c, &org, approval_id).map(Some).or_else(|e| match e {
-                UaError::NotFound(_) => Ok(None),
-                other => Err(other),
-            })
+        .registry
+        .run_read(&state.hub, &caller, "approval_pending", json!({}), move |caller, _args| async move {
+            // Only the caller's organization: another organization's approval
+            // answers exactly as a missing one.
+            let org = caller.org_id;
+            hub.db()
+                .read_async(move |c| {
+                    approvals::get(c, &org, approval_id).map(Some).or_else(|e| match e {
+                        UaError::NotFound(_) => Ok(None),
+                        other => Err(other),
+                    })
+                })
+                .await
         })
         .await
     {
