@@ -481,10 +481,12 @@ export class HubTransport {
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
       Authorization: `Bearer ${this.bearerToken}`,
-      ...extra,
     };
     if (this.sessionId) {
       headers["mcp-session-id"] = this.sessionId;
+    }
+    if (extra) {
+      Object.assign(headers, extra);
     }
     return headers;
   }
@@ -514,8 +516,8 @@ export class HubTransport {
     } catch (err) {
       if (err instanceof HubTransportError && err.status === 404) {
         // Only clear the shared session if nobody has already replaced it with
-        // a fresh session (or is mid-handshake with sessionId === null).
-        if (usedSessionId === null || this.sessionId === usedSessionId) {
+        // a fresh session while this request was in flight.
+        if (usedSessionId !== null && this.sessionId === usedSessionId) {
           this.sessionId = null;
           this.negotiatedProtocolVersion = null;
           this.negotiatedServerCapabilities = null;
