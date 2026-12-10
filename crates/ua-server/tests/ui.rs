@@ -1417,7 +1417,9 @@ async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
     assert_eq!(hub.send(req).await.status(), StatusCode::FORBIDDEN);
     assert_eq!(task_count(&hub.state), 2);
 
-    // No `/ui` write route takes a cookie session without the token.
+    // No `/ui` write route takes a cookie session without the token, and the
+    // refusal is `protect`'s (an HTML page), not the auth middleware's JSON
+    // `missing or wrong X-CSRF-Token`, which `/ui` no longer uses.
     for uri in [
         "/ui/tasks",
         "/ui/approvals/1/resolve",
@@ -1430,7 +1432,45 @@ async fn a_cookie_session_posts_to_the_ui_with_the_token_its_page_renders() {
         let resp =
             hub.send(common::form(uri, &[("title", "x"), ("decision", "approve")], Some(&cookie))).await;
         assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
+        let body = common::text_body(resp).await;
+        assert!(body.contains("missing or invalid CSRF token"), "{uri}: {body}");
     }
+    // ... while the page's token is accepted on a second write route.
+    let note = Request::post("/ui/tasks/1/note")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::COOKIE, cookie.as_str())
+        .header("x-csrf-token", hx.as_str())
+        .body(Body::from("append_note=from+a+session"))
+        .unwrap();
+    let resp = hub.send(note).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers()[header::LOCATION], "/ui/tasks/1?flash=note_added");
+
+    // A path no `/ui` route matches, and the static files, take no write
+    // without the token either.
+    for uri in ["/ui/static/x", "/ui/nope"] {
+        let resp = hub.send(common::form(uri, &[("title", "x")], Some(&cookie))).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{uri}");
+        let body = common::text_body(resp).await;
+        assert!(body.contains("missing or invalid CSRF token"), "{uri}: {body}");
+    }
+
+    // A multipart body is never searched for `_csrf`: only the header or a
+    // urlencoded field counts.
+    let boundary = "XyZb0undary";
+    let multipart = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"_csrf\"\r\n\r\n{field}\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nMultipart\r\n--{boundary}--\r\n"
+    );
+    let req = Request::post("/ui/tasks")
+        .header(header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+        .header(header::COOKIE, cookie.as_str())
+        .body(Body::from(multipart))
+        .unwrap();
+    let resp = hub.send(req).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(common::text_body(resp).await.contains("missing or invalid CSRF token"));
+    assert_eq!(task_count(&hub.state), 2);
 
     // (e) `/api` is unchanged: a cookie request needs the header.
     let api = |token: Option<&str>| {
@@ -1473,5 +1513,48 @@ async fn a_cookie_session_resolves_an_approval_with_the_inbox_form() {
         hub.send(common::form(&uri, &[("decision", "approve"), ("_csrf", &field)], Some(&cookie))).await;
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(resp.headers()[header::LOCATION], "/ui/inbox?flash=approved");
+    assert_eq!(approval_status(&hub.state, id), "approved");
+}
+
+/// A `/ui` request with both a bearer token and a session cookie
+/// authenticates as the bearer, so the session's token does not count: the
+/// `ua_csrf` double-submit check applies, as for any bearer request (#2938).
+#[tokio::test]
+async fn a_bearer_with_a_session_cookie_uses_the_double_submit_check() {
+    let hub = common::TestHub::new(gated_config());
+    let id = park(&hub.state, "Bearer and cookie").await;
+    let cookie = hub.sign_in("operator").await;
+    let session_token = hub.csrf(&cookie).await;
+    let uri = format!("/ui/approvals/{id}/resolve");
+    let resolve = |cookies: String, header_token: Option<&str>, body: String| {
+        let mut b = Request::post(uri.as_str())
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::AUTHORIZATION, format!("Bearer {OPERATOR_TOKEN}"))
+            .header(header::COOKIE, cookies);
+        if let Some(t) = header_token {
+            b = b.header("x-csrf-token", t);
+        }
+        b.body(Body::from(body)).unwrap()
+    };
+
+    // The session's token, in the header or the field, without a `ua_csrf`
+    // cookie: refused.
+    let resp = hub.send(resolve(cookie.clone(), Some(&session_token), "decision=approve".into())).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(common::text_body(resp).await.contains("missing CSRF cookie"));
+    let resp =
+        hub.send(resolve(cookie.clone(), None, format!("decision=approve&_csrf={session_token}"))).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    // A `ua_csrf` cookie with the session's token presented: refused.
+    let double = "d".repeat(64);
+    let both = format!("{cookie}; ua_csrf={double}");
+    let resp = hub.send(resolve(both.clone(), Some(&session_token), "decision=approve".into())).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(common::text_body(resp).await.contains("missing or invalid CSRF token"));
+    assert_eq!(approval_status(&hub.state, id), "pending");
+
+    // The double-submit pair is what passes, as the bearer.
+    let resp = hub.send(resolve(both, Some(&double), "decision=approve".into())).await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(approval_status(&hub.state, id), "approved");
 }
