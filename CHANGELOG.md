@@ -21,9 +21,13 @@ from its commit history.
   GitHub only for a repository bound to a project when the organization has a
   token (otherwise `insufficient`). A high-risk `next_action` needs a verified
   T0 or T1 claim, and a handoff that says an approval was given is never
-  `verified` (`authorization: "not_checked"`). Visibility is `message_list`'s.
-  It is read-only: unlike the Python hub it writes no `agent.message.grounding`
-  event.
+  `verified` (`authorization: "not_checked"`, read from `next_action` too).
+  A cited message is T0 only when a person sent it as a verified identity, an
+  `expect` a resolver does not recognise is `insufficient`, and a GitHub 404
+  is `insufficient` (the token may not see the repository). Visibility is
+  `message_list`'s. Unlike the Python hub it writes no
+  `agent.message.grounding` event; its only write is the session heartbeat
+  when `session_id` is given.
 - `coordination_manage` accepts the Python hub's spellings `dependency_list`,
   `dependency_add`, `dependency_remove`, `handoff_list` and `lineage` (they run
   those tools on `params`, gated under the tool's own name) and `handoff` (a

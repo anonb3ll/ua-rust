@@ -1757,6 +1757,60 @@ async fn handoff_ground_reads_commits_prs_and_runs_from_the_forge() {
     assert_eq!((r["high_risk"].as_bool(), r["verdict"].as_str()), (Some(true), Some("mismatch")));
 }
 
+/// An expectation the resolver cannot compare is never verified on the
+/// reference's existence, and a 404 is not proof of absence.
+#[tokio::test]
+async fn handoff_ground_never_verifies_an_unrecognised_expectation() {
+    let h = H::new().await;
+    {
+        let mut m = h.mock.lock().unwrap();
+        m.pulls.insert(7, pull(7, FULL, false));
+        m.runs.insert(101, run(FULL, "completed", Some("failure")));
+    }
+    h.bind().await;
+    // No reviewed head, so these claims are the only ones that could meet
+    // the high-risk rule.
+    let handoff = |evidence: Value| {
+        json!({
+            "act": "handoff", "to_agent": "builder-2", "body": "over to you",
+            "handoff": { "done": ["reviewed"], "next_action": "merge PR 7", "repo": REPO, "evidence": evidence },
+        })
+    };
+    let evidence = json!([
+        { "kind": "ci_run", "ref": "101", "expect": "passing" },
+        { "kind": "pr", "ref": "7", "expect": "mergeable" },
+        { "kind": "pr", "ref": "99" },
+    ]);
+    let r = ground(&h, &h.ok(&builder(), "message_send", handoff(evidence)).await).await;
+    let ci = grounded(&r, "ci_run", "101");
+    assert_eq!(ci["verdict"], "insufficient", "{ci}");
+    assert!(ci["detail"].as_str().unwrap().contains("unrecognised expectation \"passing\""), "{ci}");
+    assert_eq!(ci["observed"]["conclusion"], "failure");
+    let pr = grounded(&r, "pr", "7");
+    assert_eq!(pr["verdict"], "insufficient", "{pr}");
+    assert!(pr["detail"].as_str().unwrap().contains("unrecognised expectation \"mergeable\""), "{pr}");
+    let gone = grounded(&r, "pr", "99");
+    assert_eq!(gone["verdict"], "insufficient", "a 404 may be a token that cannot see the repo: {gone}");
+    assert!(gone["detail"].as_str().unwrap().contains("404"), "{gone}");
+    assert_eq!(r["authorization"], "not_claimed");
+    assert_eq!(
+        (r["verdict"].as_str(), r["high_risk_met"].as_bool()),
+        (Some("insufficient"), Some(false)),
+        "{r}"
+    );
+    let evidence = json!([{ "kind": "pr", "ref": "7", "expect": "approved" }]);
+    let r = ground(&h, &h.ok(&builder(), "message_send", handoff(evidence)).await).await;
+    let pr = grounded(&r, "pr", "7");
+    assert_eq!(pr["verdict"], "insufficient", "{pr}");
+    assert!(pr["detail"].as_str().unwrap().contains("unrecognised expectation \"approved\""), "{pr}");
+    assert_eq!(r["high_risk_met"], false);
+
+    // No expectation: a run is held to success.
+    let evidence = json!([{ "kind": "ci_run", "ref": "101" }]);
+    let r = ground(&h, &h.ok(&builder(), "message_send", handoff(evidence)).await).await;
+    assert_eq!(grounded(&r, "ci_run", "101")["verdict"], "mismatch", "{r}");
+}
+
 #[tokio::test]
 async fn handoff_ground_without_a_token_reads_nothing() {
     let h = H::with(|c| c.github_token_value = None).await;

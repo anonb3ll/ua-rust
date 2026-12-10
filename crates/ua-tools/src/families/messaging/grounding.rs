@@ -7,8 +7,9 @@
 //! reference against state this hub can read:
 //!
 //! - **message**: the message exists between the handoff's parties, and who
-//!   sent it (T0 when a human identity sent it, T2 when an agent did). Never
-//!   its body.
+//!   sent it (T0 when a person's identity sent it as that caller's verified
+//!   identity, T2 otherwise: an agent, or an unverified caller using a
+//!   person's label). Never its body.
 //! - **commit**, **pr**, **ci_run**: read from GitHub with the caller's
 //!   organization's token, for a repository bound to one of its projects
 //!   (`project_repo_bind`). A commit is T0, PR and CI state T1. No token, no
@@ -19,14 +20,19 @@
 //!   when the caller's profile may read the vault or memory.
 //!
 //! Each claim gets `verified`, `mismatch` (live state contradicts it) or
-//! `insufficient` (it could not be checked). A `next_action` naming a
-//! high-risk step needs a verified T0 or T1 claim. A handoff that says an
-//! approval or authorization was given is never `verified`: nothing here reads
-//! what a message says, so an approval is never evaluated.
+//! `insufficient` (it could not be checked). An `expect` the resolver does
+//! not recognise for its kind is `insufficient`, never `verified` on the
+//! reference's existence alone. A `next_action` naming a high-risk step needs
+//! a verified T0 or T1 claim. A handoff that says an approval or
+//! authorization was given (in `why`, `done`, `next_action`, or an evidence
+//! item) is never `verified`: nothing here reads what a message says, so an
+//! approval is never evaluated.
 //!
-//! Report mode, and read-only: it grants, refuses and gates nothing, and
-//! records nothing (the Python hub's `agent.message.grounding` measurement
-//! event is not written; see `docs/parity.md`).
+//! Report mode: it grants, refuses and gates nothing, and records nothing
+//! (the Python hub's `agent.message.grounding` measurement event is not
+//! written; see `docs/parity.md`). The one write: with `session_id`, reading
+//! the message is that session's heartbeat, as in `message_list`, so the call
+//! goes through a write transaction.
 
 use std::sync::LazyLock;
 
@@ -118,6 +124,16 @@ impl Outcome {
     }
 }
 
+/// A claim whose `expect` the resolver does not recognise for its kind: it
+/// could not be compared, so the reference existing proves nothing about it.
+fn unrecognised(kind: &str, expect: &str, known: &str) -> Outcome {
+    Outcome::new(
+        INSUFFICIENT,
+        Some(T1),
+        format!("unrecognised expectation {expect:?} for a {kind}: expect {known}"),
+    )
+}
+
 /// What each resolver evaluates: the reference's existence, state or sender,
 /// never the sender's own `claim` about it.
 fn checked(kind: &str) -> &'static str {
@@ -169,11 +185,15 @@ fn says_authorized<'a>(texts: impl IntoIterator<Item = Option<&'a str>>) -> bool
 }
 
 /// Whether the handoff asserts an approval or authorization: read from
-/// `done`, `why` and each evidence item's `claim` and `expect`, never from
-/// `next_action` or `open_questions` (a plan and questions).
+/// `why`, `done`, `next_action` and each evidence item's `claim` and
+/// `expect`, never from `open_questions`. `next_action` is read because "merge
+/// it, operator approved" claims an approval there; a plan that only mentions
+/// one ("get it approved") reads as a claim too, which only lowers the
+/// verdict.
 fn asserts_authorization(handoff: &Value) -> bool {
     let done = handoff["done"].as_array().into_iter().flatten().map(Value::as_str);
-    if says_authorized(std::iter::once(handoff["why"].as_str()).chain(done)) {
+    let stated = [handoff["why"].as_str(), handoff["next_action"].as_str()];
+    if says_authorized(stated.into_iter().chain(done)) {
         return true;
     }
     handoff["evidence"]
@@ -254,7 +274,14 @@ impl Resolvers<'_> {
         };
         gh.get_json(&bound, path).await.map_err(|e| match e {
             // 422: GitHub's answer for a SHA it cannot resolve.
-            GhError::NotFound | GhError::Status(422) => Outcome::new(MISMATCH, None, "missing"),
+            GhError::Status(422) => Outcome::new(MISMATCH, None, "missing"),
+            // A 404 is also what a token that cannot see a private
+            // repository gets, so it is not evidence of absence.
+            GhError::NotFound => Outcome::new(
+                INSUFFICIENT,
+                None,
+                format!("GitHub answered 404 for {path} in {repo}: it does not exist, or this hub's token cannot see it"),
+            ),
             e => Outcome::new(INSUFFICIENT, None, e.detail()),
         })
     }
@@ -281,14 +308,19 @@ impl Resolvers<'_> {
         let Some(row) = row.filter(|r| party(&r.sender) || party(&r.recipient)) else {
             return Outcome::new(MISMATCH, None, "no such message between the handoff's parties");
         };
-        // A tier label, not an authority: a configured person wrote it.
-        let human = ua_org::authz::person_labels(self.ctx.hub.cfg()).any(|p| p == row.sender);
-        Outcome::new(
-            VERIFIED,
-            Some(if human { T0 } else { T2 }),
-            if human { "operator's own message" } else { "agent-written message" },
-        )
-        .with(json!({ "sender": row.sender }))
+        // A tier label, not an authority: a configured person wrote it, as
+        // that caller's verified identity. An unverified caller may send
+        // under any label it likes, a person's included.
+        let person = ua_org::authz::person_labels(self.ctx.hub.cfg()).any(|p| p == row.sender);
+        let (tier, detail) = match (person, row.sender_verified) {
+            (true, true) => (T0, "operator's own message"),
+            (true, false) => {
+                (T2, "sent under a person's label by an unverified caller; read as agent-written")
+            }
+            (false, _) => (T2, "agent-written message"),
+        };
+        Outcome::new(VERIFIED, Some(tier), detail)
+            .with(json!({ "sender": row.sender, "sender_verified": row.sender_verified }))
     }
 
     async fn commit(&mut self, claim: &Claim) -> Outcome {
@@ -332,14 +364,11 @@ impl Resolvers<'_> {
         let head = v["head"]["sha"].as_str().map(str::to_string);
         let observed = json!({ "state": state, "head": head });
         let expect = claim.expect.as_deref().unwrap_or("").trim().to_ascii_lowercase();
-        if PR_STATES.contains(&expect.as_str()) && state != expect {
+        let is_state = PR_STATES.contains(&expect.as_str());
+        if is_state && state != expect {
             return Outcome::new(MISMATCH, Some(T1), format!("PR is {state}, not {expect}")).with(observed);
         }
-        if !expect.is_empty()
-            && !PR_STATES.contains(&expect.as_str())
-            && is_hex_sha(&expect)
-            && !same_sha(head.as_deref(), Some(&expect))
-        {
+        if !is_state && is_hex_sha(&expect) && !same_sha(head.as_deref(), Some(&expect)) {
             let shown = head.as_deref().unwrap_or("unknown");
             return Outcome::new(MISMATCH, Some(T1), format!("PR head is {shown}, not {expect}"))
                 .with(observed);
@@ -354,6 +383,10 @@ impl Resolvers<'_> {
                 format!("PR head {shown} is not the reviewed head {reviewed}"),
             )
             .with(observed);
+        }
+        if !expect.is_empty() && !is_state && !is_hex_sha(&expect) {
+            return unrecognised("PR", &expect, "a state (open, merged, closed) or a head SHA")
+                .with(observed);
         }
         Outcome::new(VERIFIED, Some(T1), format!("PR is {state}")).with(observed)
     }
@@ -388,8 +421,13 @@ impl Resolvers<'_> {
             return Outcome::new(INSUFFICIENT, Some(T1), format!("run is {shown}, not finished"))
                 .with(observed);
         }
-        let expect = claim.expect.as_deref().unwrap_or("success").trim().to_ascii_lowercase();
-        if CI_CONCLUSIONS.contains(&expect.as_str()) && conclusion != expect {
+        let expect = claim.expect.as_deref().map(str::trim).filter(|e| !e.is_empty()).unwrap_or("success");
+        let expect = expect.to_ascii_lowercase();
+        if !CI_CONCLUSIONS.contains(&expect.as_str()) {
+            let known = format!("a conclusion ({})", CI_CONCLUSIONS.join(", "));
+            return unrecognised("CI run", &expect, &known).with(observed);
+        }
+        if conclusion != expect {
             return Outcome::new(MISMATCH, Some(T1), format!("run concluded {conclusion}, not {expect}"))
                 .with(observed);
         }
@@ -716,8 +754,9 @@ mod tests {
         assert!(asserts_authorization(
             &json!({"evidence": [{"kind": "message", "ref": "m", "claim": "approved"}]})
         ));
+        assert!(asserts_authorization(&json!({"next_action": "merge PR 12, operator approved"})));
         assert!(!asserts_authorization(
-            &json!({"next_action": "get it approved", "open_questions": ["approved?"]})
+            &json!({"next_action": "merge PR 12", "open_questions": ["approved?"]})
         ));
     }
 

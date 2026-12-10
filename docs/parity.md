@@ -272,9 +272,30 @@ resolver checks the reference, never the sender's `claim`; a high-risk
 `next_action` needs a verified T0 or T1 claim; a handoff that says an approval
 was given is never `verified`; at most 15 resolver calls. What differs:
 
-- **Read-only.** It writes no `agent.message.grounding` event, so the
+- **Records nothing.** It writes no `agent.message.grounding` event, so the
   mismatch rate is not measured here. Adding it is a follow-up if that number
-  is wanted.
+  is wanted. Its one write: with `session_id`, reading the message is that
+  session's heartbeat (as in `message_list`), so that call runs in a write
+  transaction.
+- **A person's message is T0 only when it was sent verified.** A cited
+  message sent under a person's label is T0 only when the payload's
+  `sender_verified` is true; an unverified caller may send under any label, so
+  its message is T2 and does not meet the high-risk rule. The Python hub gave
+  T0 to any message whose sender label was a person's.
+- **An unrecognised `expect` is `insufficient`.** For a PR, `expect` must be
+  a state (`open`, `merged`, `closed`) or a head SHA; for a CI run, a
+  conclusion (`success`, `failure`, `cancelled`, `skipped`, `neutral`,
+  `timed_out`), and an empty one means `success`. Anything else ("approved",
+  "passing") is `insufficient` with a detail naming it. The Python hub skipped
+  the comparison and verified the claim on the reference's existence.
+- **`next_action` is read for an approval claim.** "merge PR 12, operator
+  approved" is `authorization: "not_checked"`. The Python hub read only
+  `why`, `done` and the evidence items. A plan that only mentions an approval
+  ("get it approved") reads as a claim too, which only lowers the verdict.
+- **A 404 is `insufficient`.** GitHub answers 404 both for a PR or run that
+  does not exist and for a private repository the token cannot see, so it is
+  not evidence of absence. A 422 for a SHA GitHub cannot resolve stays
+  `mismatch`, as in the Python hub, which treated both as missing.
 - **GitHub through the hub's client.** Commits, PRs and CI runs are read with
   the organization's own token and only for a repository bound to one of its
   projects (`project_repo_bind`). With no binding or no token the claim is
@@ -283,7 +304,13 @@ was given is never `verified`; at most 15 resolver calls. What differs:
   `insufficient`; the Python hub looked in local checkouts.
 - **Notes need read access.** A `doc` claim is checked only when the caller's
   profile may call `vault_read` (a vault path) or `memory_get`
-  (`memory:<id>`); otherwise it is `insufficient`.
+  (`memory:<id>`); otherwise it is `insufficient`. Only the profile is
+  checked: policy rules and `approval_tools` that would gate those tools are
+  not, so a note a policy rule would refuse can still be confirmed to exist.
+- **Tasks are an existence check within the organization.** A `task` claim
+  reads any task in the caller's organization with no profile check, so it
+  says whether a task id exists there and its status, whatever the caller's
+  profile.
 
 ## Open question for the maintainer
 

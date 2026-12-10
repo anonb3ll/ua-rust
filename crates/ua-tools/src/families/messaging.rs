@@ -743,13 +743,22 @@ struct Parent {
     recipient: String,
     conversation_id: String,
     sender_session: Option<String>,
+    /// Whether `sender` was the sending caller's authenticated identity
+    /// (the payload's `sender_verified`), not only a label it chose. A
+    /// message written before the field existed reads as unverified.
+    sender_verified: bool,
 }
 
 fn parent(conn: &Connection, org: &str, message_id: &str) -> UaResult<Option<Parent>> {
     Ok(conn
         .query_row(
-            "SELECT sender, recipient, conversation_id, sender_session FROM message_index \
-             WHERE org_id = ?2 AND message_id = ?1",
+            &format!(
+                "SELECT m.sender, m.recipient, m.conversation_id, m.sender_session, \
+                 json_extract({p}, '$.sender_verified') IS 1 \
+                 FROM message_index m LEFT JOIN event_log e ON e.ulid = m.event_ulid \
+                 WHERE m.org_id = ?2 AND m.message_id = ?1",
+                p = PAYLOAD_OF_M
+            ),
             params![message_id, org],
             |r| {
                 Ok(Parent {
@@ -757,6 +766,7 @@ fn parent(conn: &Connection, org: &str, message_id: &str) -> UaResult<Option<Par
                     recipient: r.get(1)?,
                     conversation_id: r.get(2)?,
                     sender_session: r.get(3)?,
+                    sender_verified: r.get(4)?,
                 })
             },
         )
