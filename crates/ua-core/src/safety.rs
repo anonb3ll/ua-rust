@@ -29,43 +29,109 @@ pub const DEPENDENCY_DIRS: &[&str] = &["node_modules", ".venv", "venv", "target"
 /// their presence means the caller expected one: refuse rather than surprise.
 const SHELL_META: &[char] = &['|', '&', ';', '<', '>', '`', '$', '(', ')', '\n'];
 
-/// Normalize a path lexically (no filesystem access): drop `.`, apply `..`.
-fn lexical_normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
+/// Canonicalize a path that may not exist yet, following POSIX symlink
+/// semantics before applying `..` (#2946).
+///
+/// Existing paths delegate directly to [`Path::canonicalize`]. Missing paths
+/// walk left-to-right from an absolute base, canonicalizing existing prefixes
+/// (and resolving dangling symlinks, up to 40 hops) *before* popping on `..`,
+/// so `link/../target` resolves relative to `link`'s real target rather than
+/// collapsing `link/..` lexically.
+pub fn canonicalize_lenient(p: &Path) -> std::io::Result<PathBuf> {
+    if p.as_os_str().is_empty() {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no existing ancestor"));
     }
-    out
+    if let Ok(real) = p.canonicalize() {
+        return Ok(real);
+    }
+    let full = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir()?.join(p) };
+    let mut hops = 0usize;
+    resolve_lenient_hops(&full, &mut hops)
 }
 
-/// Canonicalize a path that may not exist yet: resolve the deepest existing
-/// ancestor (following symlinks) and append the remainder.
-pub fn canonicalize_lenient(p: &Path) -> std::io::Result<PathBuf> {
-    let norm = lexical_normalize(p);
-    let mut existing = norm.as_path();
-    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
-    loop {
-        match existing.canonicalize() {
-            Ok(mut base) => {
-                for part in rest.iter().rev() {
-                    base.push(part);
-                }
-                return Ok(base);
+const MAX_SYMLINK_HOPS: usize = 40;
+
+fn resolve_lenient_hops(full: &Path, hops: &mut usize) -> std::io::Result<PathBuf> {
+    let mut cur = PathBuf::new();
+    let mut missing_depth: usize = 0;
+    for comp in full.components() {
+        match comp {
+            Component::Prefix(pre) => {
+                cur.push(pre.as_os_str());
+                missing_depth = 0;
             }
-            Err(_) => {
-                let Some(name) = existing.file_name() else {
-                    return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no existing ancestor"));
-                };
-                rest.push(name);
-                existing = existing.parent().unwrap_or(Path::new("/"));
+            Component::RootDir => {
+                cur.push(comp.as_os_str());
+                missing_depth = 0;
+            }
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if missing_depth == 0 {
+                    match cur.canonicalize() {
+                        Ok(real) => cur = real,
+                        Err(_) => {
+                            // If `cur` itself is a dangling symlink, resolve its
+                            // target so a write/arg through a dangling symlink
+                            // cannot appear inside a sandbox root. Count total
+                            // expansions across the entire call so branching
+                            // chains (`aK -> nx/../a(K-1)/../a(K-1)`) fail fast.
+                            if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                                && meta.file_type().is_symlink()
+                                && let Ok(target) = std::fs::read_link(&cur)
+                            {
+                                *hops += 1;
+                                if *hops > MAX_SYMLINK_HOPS {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidInput,
+                                        "too many levels of symbolic links",
+                                    ));
+                                }
+                                let next = if target.is_absolute() {
+                                    target
+                                } else {
+                                    cur.parent().unwrap_or(Path::new("/")).join(target)
+                                };
+                                cur = resolve_lenient_hops(&next, hops)?;
+                                if cur.exists() {
+                                    missing_depth = 0;
+                                } else {
+                                    missing_depth = 1;
+                                }
+                            } else {
+                                missing_depth = 1;
+                            }
+                        }
+                    }
+                } else {
+                    missing_depth += 1;
+                }
+            }
+            Component::ParentDir => {
+                if missing_depth > 0 {
+                    cur.pop();
+                    missing_depth -= 1;
+                } else {
+                    cur.pop();
+                    if let Ok(real) = cur.canonicalize() {
+                        cur = real;
+                    }
+                }
             }
         }
+    }
+    let mut probe = cur.as_path();
+    loop {
+        if probe.exists() {
+            return Ok(cur);
+        }
+        let Some(parent) = probe.parent() else {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no existing ancestor"));
+        };
+        if parent == probe {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no existing ancestor"));
+        }
+        probe = parent;
     }
 }
 
@@ -356,7 +422,17 @@ pub fn vet_command(cmd: &str, allowlist: &[String]) -> UaResult<VettedCommand> {
 }
 
 /// git options that take their value in the next argument.
-const GIT_VALUE_FLAGS: &[&str] = &["-C", "-c", "--git-dir", "--work-tree", "--namespace"];
+const GIT_VALUE_FLAGS: &[&str] = &[
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--attr-source",
+    "--config-env",
+    "--shallow-file",
+    "--super-prefix",
+];
 
 /// The global options before a git subcommand.
 pub fn git_global_options(args: &[String]) -> &[String] {
@@ -532,6 +608,17 @@ mod tests {
         assert_eq!(code("git restore src/a.rs").as_deref(), Some("destructive"));
         assert_eq!(code("git restore --staged src/a.rs"), None);
         assert_eq!(code("git clean -fd").as_deref(), Some("destructive"));
+        assert_eq!(code("git --attr-source HEAD reset --hard").as_deref(), Some("destructive"));
+        assert_eq!(code("git --attr-source HEAD clean -fd").as_deref(), Some("destructive"));
+        assert_eq!(code("git --super-prefix sub/ reset --hard").as_deref(), Some("destructive"));
+        assert_eq!(
+            code("git --config-env core.sshCommand=ENV status").as_deref(),
+            Some("git_config_override")
+        );
+        assert_eq!(
+            code("git --config-env=core.sshCommand=ENV status").as_deref(),
+            Some("git_config_override")
+        );
         assert_eq!(code("find . -delete").as_deref(), Some("destructive"));
         assert_eq!(code(r"find . -exec rm {} \;").as_deref(), Some("destructive"));
         assert_eq!(code("find . -name x"), None);
@@ -595,5 +682,76 @@ mod tests {
         let dirs = vec!["Wiki".to_string()];
         assert!(resolve_in_vault("Wiki/out/x.md", &root, &dirs, true).is_err());
         assert!(resolve_in_vault("Wiki/out/x.md", &root, &dirs, false).is_err());
+    }
+
+    /// `canonicalize_lenient` follows symlinks before applying `..` (matching
+    /// POSIX), and follows dangling symlinks, so `link/../target` cannot bypass
+    /// sandbox, secret-path, or hook-dir checks (#2946).
+    #[cfg(unix)]
+    #[test]
+    fn canonicalize_lenient_resolves_symlinks_before_parent_dir() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ws_root = ws.path().canonicalize().unwrap();
+        let outside_root = outside.path().canonicalize().unwrap();
+        std::fs::create_dir_all(outside_root.join("sub")).unwrap();
+        std::fs::write(outside_root.join("secret.txt"), "top-secret").unwrap();
+        std::os::unix::fs::symlink(outside_root.join("sub"), ws_root.join("link")).unwrap();
+
+        // Existing target reached via symlink + `..`: must resolve outside ws_root.
+        let resolved_existing = canonicalize_lenient(&ws_root.join("link/../secret.txt")).unwrap();
+        assert_eq!(resolved_existing, outside_root.join("secret.txt"));
+        assert!(resolve_in_root("link/../secret.txt", std::slice::from_ref(&ws_root), false).is_err());
+
+        // Non-existent target reached via symlink + `..`: must still resolve outside ws_root.
+        let resolved_missing = canonicalize_lenient(&ws_root.join("link/../new-file.txt")).unwrap();
+        assert_eq!(resolved_missing, outside_root.join("new-file.txt"));
+        assert!(resolve_in_root("link/../new-file.txt", std::slice::from_ref(&ws_root), true).is_err());
+
+        // Secret directory reached via symlink + `..` inside workspace.
+        std::fs::create_dir_all(ws_root.join("service.env/sub")).unwrap();
+        std::fs::write(ws_root.join("service.env/notes.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(ws_root.join("service.env/sub"), ws_root.join("envlink")).unwrap();
+        assert!(resolve_in_root("envlink/../notes.txt", std::slice::from_ref(&ws_root), false).is_err());
+
+        // Dangling symlink pointing outside workspace must resolve outside ws_root.
+        std::os::unix::fs::symlink(outside_root.join("does-not-exist"), ws_root.join("dangling")).unwrap();
+        let resolved_dangling = canonicalize_lenient(&ws_root.join("dangling")).unwrap();
+        assert_eq!(resolved_dangling, outside_root.join("does-not-exist"));
+        assert!(resolve_in_root("dangling", std::slice::from_ref(&ws_root), true).is_err());
+
+        // Branching dangling chain (`aK -> nx/../a(K-1)/../a(K-1)`) must hit
+        // the shared total-hop cap in milliseconds rather than going
+        // exponential.
+        let chain_dir = ws_root.join("chain");
+        std::fs::create_dir_all(&chain_dir).unwrap();
+        std::fs::create_dir_all(chain_dir.join("a0")).unwrap();
+        for k in 1..=20 {
+            let target = format!("nx/../a{0}/../a{0}", k - 1);
+            std::os::unix::fs::symlink(target, chain_dir.join(format!("a{k}"))).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let err = canonicalize_lenient(&chain_dir.join("a20")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "unexpected err: {err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "branching symlink chain took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn git_shallow_file_value_flag_cannot_hide_destructive_subcommands() {
+        let allow = vec!["git".to_string()];
+        for cmd in [
+            "git --shallow-file status reset --hard",
+            "git --shallow-file status clean -fdx",
+            "git --attr-source HEAD reset --hard",
+            "git --super-prefix foo/ reset --hard",
+        ] {
+            let err = vet_command(cmd, &allow).expect_err(&format!("{cmd} must be refused"));
+            assert_eq!(err.reason_code(), Some("destructive"), "{cmd}: {err:?}");
+        }
+        assert!(vet_command("git --shallow-file .git/shallow status", &allow).is_ok());
     }
 }
