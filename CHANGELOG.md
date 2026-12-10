@@ -1207,6 +1207,15 @@ from its commit history.
     before selecting each skill's latest active version, classifying hash-yanked
     twins as `yanked` (not `synced`) and non-yanked versions as `synced` or
     `unassigned` rather than falsely flagging them `yanked`.
+- TypeScript SDK (`@unified-agent/client`, #2945): `memorySearch()` now
+  treats `explanation.entity` and `explanation.entity_matches` as optional
+  (matching `ua-rust`'s `memory_search` payload), `capabilityCatalog()` accepts
+  `clis: null` (redacted for non-operator callers), `taskClaim()` accepts
+  contested-lease responses (`{ id, claimed: false, safe_wait }`; **breaking**
+  return-type widening from `Task` to `Task | TaskClaimContested`, updated
+  `examples/node-worker.mjs` to check `claimed === false`), and `HubTransport`
+  fixes concurrent handshake / 404 session-recovery races plus wraps mid-body
+  `response.text()` errors and timeout aborts as retryable `HubTransportError`s.
 - `GET /api/approvals/{id}` and `GET /ui/tasks/{id}` now run through
   `Registry::run_read` under `approval_pending` and `task_list` instead of
   checking only the static profile before querying SQLite, so suspended

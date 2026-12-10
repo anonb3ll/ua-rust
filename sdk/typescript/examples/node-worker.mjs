@@ -73,12 +73,18 @@ async function claimAndProcessOneBatch() {
   for (const [index, result] of claims.entries()) {
     const task = open[index];
     if (result.status === "fulfilled") {
+      if (result.value.claimed === false) {
+        // Losing a race for a task another worker claimed first resolves with
+        // `{ id, claimed: false, ... }` on ua-rust — skip without acting on it.
+        console.log(
+          `task ${task.id} already claimed by ${result.value.claimed_by ?? "another worker"}; skipping`,
+        );
+        continue;
+      }
       claimed += 1;
       await processTask(result.value);
     } else {
-      // Losing a race for a task another worker claimed first is normal —
-      // HubRpcError here, not a transport failure. Anything else (timeout,
-      // auth) is worth logging loudly.
+      // Transport or RPC failure (timeout, auth, etc.) is worth logging loudly.
       console.warn(`claim failed for task ${task.id}: ${result.reason?.message ?? result.reason}`);
     }
   }
