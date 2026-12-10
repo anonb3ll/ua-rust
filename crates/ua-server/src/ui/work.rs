@@ -285,28 +285,24 @@ const DETAIL_COLUMNS: &str = "id, title, notes, status, priority, project, domai
      worktree_path, next_owner, waiting_on, untrusted";
 
 async fn load_task(ui: &Ui, id: i64) -> UaResult<Option<Value>> {
-    if !ui.may("task_list") {
-        return Err(UaError::denied(
-            "profile_denied",
-            format!("task_list is not available to profile {}", ui.caller.profile),
-        ));
-    }
-    // The viewer's organization's task only; another organization's task
-    // answers as a missing one.
-    let org = ui.caller.org_id.clone();
-    ui.state
-        .hub
-        .db()
-        .read_async(move |c| {
-            use rusqlite::OptionalExtension;
-            Ok(c.query_row(
-                &format!("SELECT {DETAIL_COLUMNS} FROM tasks WHERE org_id = ?1 AND id = ?2"),
-                rusqlite::params![org, id],
-                row_value,
-            )
-            .optional()?)
-        })
-        .await
+    let hub = ui.state.hub.clone();
+    ui.run_read("task_list", json!({ "limit": 1 }), move |caller, _args| async move {
+        // The viewer's organization's task only; another organization's task
+        // answers as a missing one.
+        let org = caller.org_id;
+        hub.db()
+            .read_async(move |c| {
+                use rusqlite::OptionalExtension;
+                Ok(c.query_row(
+                    &format!("SELECT {DETAIL_COLUMNS} FROM tasks WHERE org_id = ?1 AND id = ?2"),
+                    rusqlite::params![org, id],
+                    row_value,
+                )
+                .optional()?)
+            })
+            .await
+    })
+    .await
 }
 
 const TASK_DETAIL_DEP_LIMIT: i64 = 2000;
