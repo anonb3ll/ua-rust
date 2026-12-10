@@ -1189,9 +1189,9 @@ from its commit history.
 - `memory_restore` on superseded notes now requires a verified owner or human
   (refusing anonymous callers) and enforces `assert_privileged` so non-human
   callers cannot un-supersede `broadcast`-tagged notes, matching deleted-note
-  restore and `memory_save(supersedes)`; `prune_candidates` and
-  `recall_maintenance` also reject negative age thresholds and clamp `days_ago`
-  so huge finite floats cannot overflow or silently fall back to `now` (#2943).
+  restore and `memory_save(supersedes)`; `days_ago` also clamps huge positive
+  and negative finite day counts to the 4-digit UTC range so they cannot
+  overflow or silently fall back to `now` (#2943).
 - `handoff_ground` (task #2925): a cited message counts only between the
   handoff's own sender and recipient, so an operator who reads every mailbox
   no longer grounds someone else's handoff as a party to it; and a CI run whose

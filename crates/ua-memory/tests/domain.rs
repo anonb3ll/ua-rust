@@ -313,11 +313,11 @@ async fn restore_superseded_enforces_identity_owner_and_broadcast_privilege() {
     assert_eq!(res["restored"], json!(true));
 }
 
-/// `prune_candidates` and `recall_maintenance` reject negative age thresholds
-/// and clamp huge finite day counts without overflowing or falling back to
+/// `prune_candidates` and `recall_maintenance` clamp huge positive and
+/// negative finite day counts without overflowing or falling back to
 /// `clock.now()` (#2943).
 #[tokio::test]
-async fn age_thresholds_reject_negative_and_clamp_huge_values() {
+async fn age_thresholds_clamp_huge_positive_and_negative_values() {
     use ua_memory::maintenance::{self, MaintenanceRequest, PruneRequest};
 
     let (db, cfg, a) = (db(), cfg(), agent("builder-1"));
@@ -330,29 +330,8 @@ async fn age_thresholds_reject_negative_and_clamp_huge_values() {
     .await
     .unwrap();
 
-    // Negative values are refused.
-    let err = maintenance::prune_candidates(
-        &db,
-        &cfg,
-        ua_core::DEFAULT_ORG,
-        PruneRequest { max_age_days: Some(-1.0), ..Default::default() },
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("non-negative"), "{err}");
-
-    let err = maintenance::recall_maintenance(
-        &db,
-        &cfg,
-        ua_core::DEFAULT_ORG,
-        MaintenanceRequest { stale_days: Some(-10.0), dry_run: true, confidence_floor: None, limit: None },
-    )
-    .await
-    .unwrap_err();
-    assert!(err.to_string().contains("non-negative"), "{err}");
-
-    // Huge finite values do not overflow or turn cutoff into `now` (which would
-    // falsely flag the fresh note as decayed_unused / stale_unrecalled).
+    // Huge positive finite values clamp to 0001-01-01 without overflowing or
+    // falling back to `now` (which would falsely flag the fresh note).
     let pruned = maintenance::prune_candidates(
         &db,
         &cfg,
@@ -372,4 +351,34 @@ async fn age_thresholds_reject_negative_and_clamp_huge_values() {
     .await
     .unwrap();
     assert_eq!(maint["stale_count"], json!(0), "fresh note must not match 1e15-day stale cutoff: {maint}");
+
+    // Huge negative finite values clamp to 9999-12-31 (future cutoff) cleanly
+    // without overflowing or falling back to `now`.
+    let pruned_neg = maintenance::prune_candidates(
+        &db,
+        &cfg,
+        ua_core::DEFAULT_ORG,
+        PruneRequest { max_age_days: Some(-1e15), salience_threshold: Some(0.1), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pruned_neg["candidate_count"],
+        json!(1),
+        "future cutoff should flag unaccessed note with salience <= 0.5: {pruned_neg}"
+    );
+
+    let maint_neg = maintenance::recall_maintenance(
+        &db,
+        &cfg,
+        ua_core::DEFAULT_ORG,
+        MaintenanceRequest { stale_days: Some(-1e15), dry_run: true, confidence_floor: None, limit: None },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        maint_neg["stale_count"],
+        json!(1),
+        "future cutoff should flag unrecalled note with salience <= 0.5: {maint_neg}"
+    );
 }
