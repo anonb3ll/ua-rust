@@ -31,6 +31,12 @@ pub enum UaError {
     ConflictCode { reason: String, reason_code: String },
     #[error("unauthenticated: {0}")]
     Unauthenticated(String),
+    /// A tool this hub registers but has not built: its disposition in
+    /// `docs/parity.md` is Defer. It runs nothing and says so; over HTTP it
+    /// is a `501`. Clients branch on `reason_code` (for example
+    /// `tool_deferred`).
+    #[error("not implemented: {reason}")]
+    NotImplemented { reason: String, reason_code: String },
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -62,12 +68,20 @@ impl UaError {
         Self::ConflictCode { reason: reason.into(), reason_code: reason_code.into() }
     }
 
-    /// The reason code of a denial, coded conflict, or coded invalid argument, if any.
+    /// A tool or capability this hub has not built (see
+    /// [`UaError::NotImplemented`]).
+    pub fn not_implemented(reason_code: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self::NotImplemented { reason: reason.into(), reason_code: reason_code.into() }
+    }
+
+    /// The reason code of a denial, coded conflict, coded invalid argument or
+    /// unbuilt tool, if any.
     pub fn reason_code(&self) -> Option<&str> {
         match self {
             Self::Denied { reason_code, .. }
             | Self::ConflictCode { reason_code, .. }
-            | Self::InvalidArgumentCode { reason_code, .. } => Some(reason_code),
+            | Self::InvalidArgumentCode { reason_code, .. }
+            | Self::NotImplemented { reason_code, .. } => Some(reason_code),
             _ => None,
         }
     }
@@ -85,6 +99,7 @@ impl UaError {
             Self::ApprovalRequired { .. } => "approval_required",
             Self::Conflict(_) | Self::ConflictCode { .. } => "conflict",
             Self::Unauthenticated(_) => "unauthenticated",
+            Self::NotImplemented { .. } => "not_implemented",
             Self::Internal(_) => "internal",
         }
     }
@@ -95,7 +110,8 @@ impl UaError {
         match self {
             Self::Denied { reason_code, .. }
             | Self::ConflictCode { reason_code, .. }
-            | Self::InvalidArgumentCode { reason_code, .. } => body["reason_code"] = json!(reason_code),
+            | Self::InvalidArgumentCode { reason_code, .. }
+            | Self::NotImplemented { reason_code, .. } => body["reason_code"] = json!(reason_code),
             Self::ApprovalRequired { approval_id, tool } => {
                 body["approval_id"] = json!(approval_id);
                 body["tool"] = json!(tool);

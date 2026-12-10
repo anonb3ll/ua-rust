@@ -12,6 +12,20 @@ from its commit history.
 
 ### Added
 
+- Tool dispositions from the parity inventory (task #2926). The six
+  `horizon2_*` tools and `org_proposal` are registered as deferred tools
+  (`ua-tools` `families::deferred`): every call answers the new error
+  `not_implemented` (reason code `tool_deferred`, HTTP `501`) with what the
+  tool waits for, before any approval is parked, and reads and writes
+  nothing. `GET /api/work-proposals` and `GET /api/work-proposals/{id}` read
+  work proposals through `coordination_manage` with the Python hub's shapes;
+  `/api/org-proposals*` and `/api/proposals` answer `501` naming their
+  disposition. `docs/parity.md` records these, schedules the family reviews
+  of `bug_worker_manage`, `red_team_qa` and `synthetic_workflow`, and lists
+  proposed Drops (not yet approved) for the GCP tools, the credential pool,
+  `model_quota_status`, `deployment_claim`, `gemini_ask`, `pi_run_task`,
+  `propose_skill_clusters`, `browser_derive_task_reference`,
+  `cloud_worker_recover` and the LLM broker route.
 - Control Center run and routine pages (task #2936): `/ui/runs` lists runs
   from `run_list`, filtered by agent and kind (passed to the tool) and by
   status (matched on the newest 200 runs, as the tool has no status filter);

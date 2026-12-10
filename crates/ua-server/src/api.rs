@@ -105,6 +105,7 @@ pub fn status_for(e: &UaError) -> StatusCode {
         UaError::Conflict(_) | UaError::ConflictCode { .. } => StatusCode::CONFLICT,
         UaError::Unauthenticated(_) => StatusCode::UNAUTHORIZED,
         UaError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        UaError::NotImplemented { .. } => StatusCode::NOT_IMPLEMENTED,
     }
 }
 

@@ -215,7 +215,10 @@ are not yet. The work-product routes (`/api/work-products*`) still answer 501.
 The older hub's team specs, design panels, friction rollups, Approval Ledger
 actions and its run, cost, allowance and eval reads in `observability_manage`
 and `coordination_manage` answer `action_not_ported` with the replacement to
-use ([docs/parity.md](docs/parity.md)).
+use ([docs/parity.md](docs/parity.md)). The Horizon 2 connector tools
+(`horizon2_*`) and `org_proposal` are registered but deferred: every call
+answers `not_implemented` (`501` over HTTP), as do `/api/org-proposals*` and
+`/api/proposals`.
 
 ## License
 

@@ -100,7 +100,7 @@ fn err(status: StatusCode, msg: impl Into<String>) -> Response {
 
 pub(crate) fn tool_err(e: &UaError) -> Response {
     let mut body = json!({ "error": e.to_string(), "code": e.code() });
-    if let UaError::Denied { reason_code, .. } = e {
+    if let UaError::Denied { reason_code, .. } | UaError::NotImplemented { reason_code, .. } = e {
         body["reason_code"] = json!(reason_code);
     }
     if let UaError::Internal(_) = e {
