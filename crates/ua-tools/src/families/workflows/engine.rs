@@ -505,6 +505,9 @@ pub(crate) struct RunRow {
     pub inputs: Map<String, Value>,
     pub task_id: Option<i64>,
     pub owner: String,
+    /// Principal id of `owner` recorded by the `workflow_runs.owner>owner_id`
+    /// trigger (slice I5), or `None` for legacy / human-owned runs.
+    pub owner_id: Option<String>,
     pub owner_profile: String,
     pub status: String,
     /// The run's organization: its starter's, or its routine's. Every later
@@ -516,7 +519,7 @@ pub(crate) struct RunRow {
 pub(crate) fn load_run(conn: &Connection, org: &str, run_id: &str) -> UaResult<Option<RunRow>> {
     Ok(conn
         .query_row(
-            "SELECT run_id, kind, name, definition_digest, inputs, task_id, owner, owner_profile, status, org_id \
+            "SELECT run_id, kind, name, definition_digest, inputs, task_id, owner, owner_id, owner_profile, status, org_id \
              FROM workflow_runs WHERE run_id = ?1 AND org_id = ?2",
             params![run_id, org],
             |r| {
@@ -529,9 +532,10 @@ pub(crate) fn load_run(conn: &Connection, org: &str, run_id: &str) -> UaResult<O
                     inputs: serde_json::from_str(&inputs).unwrap_or_default(),
                     task_id: r.get(5)?,
                     owner: r.get(6)?,
-                    owner_profile: r.get(7)?,
-                    status: r.get(8)?,
-                    org_id: r.get(9)?,
+                    owner_id: r.get(7)?,
+                    owner_profile: r.get(8)?,
+                    status: r.get(9)?,
+                    org_id: r.get(10)?,
                 })
             },
         )
