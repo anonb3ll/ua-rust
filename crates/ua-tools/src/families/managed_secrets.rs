@@ -1366,4 +1366,103 @@ mod tests {
         assert!(!reserved("githubish", "mcp:docs"));
         assert!(!reserved("gh", "mcp:github"));
     }
+
+    #[test]
+    fn non_default_org_secret_events_land_in_row_org_with_null_names_and_system_originator() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_home(dir.path());
+        cfg.managed_secret_key = Some(K1.into());
+        let hub = crate::hub::Hub::in_memory(cfg.clone()).unwrap();
+        let ops = Caller {
+            label: "ops-1".into(),
+            kind: ua_core::ActorKind::Human,
+            profile: ua_core::Profile::Operator,
+            enforce_profile: true,
+            session_key: None,
+            transport: ua_core::identity::Transport::Mcp,
+            org_id: DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                     VALUES ('org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                    [],
+                )?;
+                let sealed_b = seal_value(&cfg, "org-b", "b-secret", "mcp:docs-b", "fake-val-b")?;
+                let res_b = put(
+                    tx,
+                    &cfg,
+                    &ops,
+                    "org-b",
+                    "managed_secret_set",
+                    "b-secret",
+                    "mcp:docs-b",
+                    &sealed_b,
+                    PutGate::Bypass,
+                )?;
+                assert!(res_b.is_ok());
+                let sealed_a = seal_value(&cfg, DEFAULT_ORG, "a-secret", "mcp:docs-a", "fake-val-a")?;
+                let res_a = put(
+                    tx,
+                    &cfg,
+                    &ops,
+                    DEFAULT_ORG,
+                    "managed_secret_set",
+                    "a-secret",
+                    "mcp:docs-a",
+                    &sealed_a,
+                    PutGate::Bypass,
+                )?;
+                assert!(res_a.is_ok());
+                let gone_b = orphan_consumer(tx, "org-b", "mcp:docs-b", "ops-1", 41, "server_revoked")?;
+                assert_eq!(gone_b, ["b-secret"]);
+                let gone_a = orphan_consumer(tx, DEFAULT_ORG, "mcp:docs-a", "ops-1", 42, "server_revoked")?;
+                assert_eq!(gone_a, ["a-secret"]);
+                Ok(())
+            })
+            .unwrap();
+
+        let rows: Vec<(String, String, Option<String>, String)> = hub
+            .db()
+            .read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT org_id, channel, originator, payload FROM event_log \
+                     WHERE channel = 'managed_secret.deleted' ORDER BY seq",
+                )?;
+                let out = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(out)
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+
+        // Org B event: row's own org_id, neutral system originator, null name & consumer.
+        let (org_b, ch_b, orig_b, payload_b) = &rows[0];
+        assert_eq!(org_b, "org-b");
+        assert_eq!(ch_b, "managed_secret.deleted");
+        assert_eq!(orig_b.as_deref(), Some("system"));
+        let pb: Value = serde_json::from_str(payload_b).unwrap();
+        assert_eq!(pb["name"], Value::Null, "{pb}");
+        assert_eq!(pb["consumer"], Value::Null, "{pb}");
+        assert_eq!(pb["approval_id"], 41);
+        assert!(!payload_b.contains("b-secret") && !payload_b.contains("mcp:docs-b"), "{payload_b}");
+
+        // Default org event: default org_id, operator originator, real name & consumer.
+        let (org_a, ch_a, orig_a, payload_a) = &rows[1];
+        assert_eq!(org_a, DEFAULT_ORG);
+        assert_eq!(ch_a, "managed_secret.deleted");
+        assert_eq!(orig_a.as_deref(), Some("ops-1"));
+        let pa: Value = serde_json::from_str(payload_a).unwrap();
+        assert_eq!(pa["name"], "a-secret");
+        assert_eq!(pa["consumer"], "mcp:docs-a");
+        assert_eq!(pa["approval_id"], 42);
+
+        // ledger_text directly matches the same rule used by managed_secret.set.
+        assert_eq!(ledger_text("org-b", "b-secret"), Value::Null);
+        assert_eq!(ledger_text(DEFAULT_ORG, "a-secret"), json!("a-secret"));
+    }
 }

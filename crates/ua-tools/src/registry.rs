@@ -507,9 +507,10 @@ impl Registry {
             let work = async move {
                 let result = REGISTRY_GATED.scope(gated, handler_fut).await;
                 if matches!(result, Err(UaError::ApprovalRequired { .. })) {
-                    // A call parked by its handler has not run; release the
-                    // reservation without recording a tool_calls row so
-                    // cooldowns and rate limits do not block the approved retry.
+                    // Any handler returning ApprovalRequired has parked before
+                    // side effects (matching pre-handler GateOutcome::Pending):
+                    // release the reservation without writing a tool_calls row
+                    // so cooldowns and rate limits do not block the approved retry.
                     release_reservation(&mut reservation).await;
                     return result;
                 }

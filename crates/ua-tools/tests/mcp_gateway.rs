@@ -425,16 +425,16 @@ async fn policy_require_approval_on_managed_secret_set_replaces_in_one_pass() {
     let dir = std::env::temp_dir().join(format!("ua-secret-policy-2960-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let policy_path = dir.join("policy.yaml");
-    // Pair require_approval with a cooldown and a rate_limit so we also verify
-    // that parking in a gates_in_handler() tool releases its reservation and
-    // does not block the approved retry.
+    // Pair require_approval with a cooldown and a 1-call rate_limit so we verify
+    // that parking in a handler releases its reservation and writes no tool_calls
+    // row (otherwise either cooldown or rate_limit would block the approved retry).
     std::fs::write(
         &policy_path,
         concat!(
             "rules:\n",
             "  - {name: gate_secrets, type: tool, tool: managed_secret_set, action: require_approval}\n",
             "  - {name: cool_secrets, type: cooldown, tool: managed_secret_set, cooldown_seconds: 60}\n",
-            "  - {name: limit_secrets, type: rate_limit, tool: managed_secret_set, max_calls: 2, window_seconds: 60}\n",
+            "  - {name: limit_secrets, type: rate_limit, tool: managed_secret_set, max_calls: 1, window_seconds: 60}\n",
             "  - {name: gate_gh, type: tool, tool: github_credential_set, action: require_approval}\n",
         ),
     )
@@ -456,7 +456,7 @@ async fn policy_require_approval_on_managed_secret_set_replaces_in_one_pass() {
     let pending = h.ok(&human(), "approval_pending", json!({})).await;
     assert_eq!(pending["pending"].as_array().unwrap().len(), 0);
 
-    // First write parks once (must not consume cooldown or rate_limit), then succeeds on approved retry.
+    // First write parks once (must not consume cooldown or the 1-call rate_limit), then succeeds on approved retry.
     let first = h
         .approved(
             &ops(),
@@ -468,8 +468,8 @@ async fn policy_require_approval_on_managed_secret_set_replaces_in_one_pass() {
     assert_eq!(first["replaced"], false);
     assert!(first["approval_id"].is_i64());
 
-    // Clear the recorded tool_call timestamp so cooldown permits the replacement attempt,
-    // while keeping the rate_limit budget at 1 of 2 used.
+    // Rewind the completed first call's timestamp out of both the cooldown and
+    // rate_limit windows so the replacement attempt can proceed cleanly.
     h.hub
         .db()
         .write(|tx| {

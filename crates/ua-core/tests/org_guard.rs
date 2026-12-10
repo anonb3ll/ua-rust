@@ -10,10 +10,9 @@
 //!   [`GLOBAL_DEFAULT_EVENT_FILES`] and [`LEGACY_DEFAULT_EVENT_FILES`]) or an
 //!   explicit row-org expression pinned in [`EVENT_ORG_ALLOWED`]. An event
 //!   carries the organization of the row it is about, never `caller.org_id` or
-//!   an arbitrary expression. Calls to shared helpers that still hard-code
-//!   `DEFAULT_ORG` ([`LEGACY_DEFAULT_EMITTERS`]) are counted in the same
-//!   two-way ratchet so new files cannot silently route tenant events to
-//!   `DEFAULT_ORG`;
+//!   an arbitrary expression. Every non-method `emit(` / `org_emit(` call is
+//!   counted in the same two-way ratchet, and aliasing `EventInput`, `emit`, or
+//!   `org_emit` with `as` outside tests is forbidden;
 //! - `org_id` in a `Caller { .. }` literal must be `DEFAULT_ORG`; the
 //!   shorthand `Caller { org_id, .. }` fails too. The one exception is the
 //!   HTTP resolver ([`RESOLVER_ALLOWED`]): `caller_for` builds a caller in
@@ -158,58 +157,99 @@ const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/registry.rs", 1),
 ];
 
-/// Shared cross-module helpers that still hard-code `DEFAULT_ORG` internally.
-/// Calls to these helpers count against [`LEGACY_DEFAULT_EVENT_FILES`] in the
-/// same exact two-way ratchet as `EventInput::new(DEFAULT_ORG, ...)` and
-/// `EventInput { org_id: DEFAULT_ORG, .. }` literals, so no new file can
-/// silently route tenant events into `DEFAULT_ORG` through a legacy helper.
-/// Remove each helper from this list in the PR that converts it to row org.
-const LEGACY_DEFAULT_EMITTERS: &[&str] =
-    &["agents::emit(", "tasks::emit(", "plans::emit(", "node_queue::emit("];
+/// Free-function and path-qualified emitter names that still hard-code
+/// `DEFAULT_ORG` internally. Every non-method, non-definition call to these
+/// (`emit(` or `org_emit(` whether bare after `use`, `use super::*`, or
+/// path-qualified) counts against [`LEGACY_DEFAULT_EVENT_FILES`] in the same
+/// exact two-way ratchet as `EventInput::new(DEFAULT_ORG, ...)` and
+/// `EventInput { org_id: DEFAULT_ORG, .. }` literals.
+const LEGACY_EMIT_CALLEES: &[&str] = &["emit(", "org_emit("];
+
+/// Aliasing `EventInput`, `emit`, or `org_emit` outside tests could hide a
+/// `DEFAULT_ORG` ledger write from the scanner; forbid it.
+const FORBIDDEN_ALIASES: &[&str] = &["EventInput as ", "emit as ", "org_emit as "];
+
+/// Find every non-method, non-definition call to `callee` (e.g. `"emit("` or
+/// `"org_emit("`) in `m`. Matches bare `emit(` and path-qualified
+/// `foo::emit(`, skipping method calls (`.emit(`), identifiers ending in the
+/// name (`can_emit(`), and definitions (`fn emit(`).
+fn find_free_calls<'a>(m: &'a str, callee: &'a str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (at, _) in m.match_indices(callee) {
+        if let Some(prev) = m[..at].chars().next_back()
+            && (prev == '.' || prev.is_alphanumeric() || prev == '_')
+        {
+            continue;
+        }
+        let before = m[..at].trim_end();
+        if before.strip_suffix("fn").is_some_and(|b| b.is_empty() || b.ends_with(char::is_whitespace)) {
+            continue;
+        }
+        out.push(at);
+    }
+    out
+}
 
 /// Tenant-scoped files whose `DEFAULT_ORG` event sites (direct
 /// `EventInput::new(DEFAULT_ORG, ...)`, `EventInput { org_id: DEFAULT_ORG, .. }`
-/// struct literals, and calls to [`LEGACY_DEFAULT_EMITTERS`]) are still pending
-/// migration to the affected row's organization (task #2954). This list only
-/// shrinks: each family leaves it in the same PR that converts its ledger
-/// writes to `EVENT_ORG_ALLOWED`, so no converted file can regress to
+/// struct literals, and non-method `emit(` / `org_emit(` calls) are still
+/// pending migration to the affected row's organization (task #2954). This
+/// list only shrinks: each family leaves it in the same PR that converts its
+/// ledger writes to `EVENT_ORG_ALLOWED`, so no converted file can regress to
 /// `DEFAULT_ORG` and no stale entry can linger.
 const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-deliverables/src/files.rs", 4),
     ("ua-deliverables/src/lib.rs", 2),
+    ("ua-memory/src/lifecycle.rs", 4),
     ("ua-memory/src/note.rs", 1),
+    ("ua-memory/src/save.rs", 3),
     ("ua-store/src/graph.rs", 1),
     ("ua-store/src/org.rs", 1),
     ("ua-tools/src/approvals.rs", 4),
-    ("ua-tools/src/families/agents.rs", 2),
+    ("ua-tools/src/families/agents.rs", 8),
     ("ua-tools/src/families/code/index.rs", 1),
     ("ua-tools/src/families/code/lint.rs", 1),
     ("ua-tools/src/families/continuity/conversation.rs", 1),
-    ("ua-tools/src/families/continuity/handoff.rs", 1),
+    ("ua-tools/src/families/continuity/handoff.rs", 7),
+    ("ua-tools/src/families/continuity/merged.rs", 2),
+    ("ua-tools/src/families/continuity/queue.rs", 4),
+    ("ua-tools/src/families/continuity/workflow.rs", 5),
+    ("ua-tools/src/families/cycles.rs", 1),
+    ("ua-tools/src/families/delegation.rs", 6),
     ("ua-tools/src/families/dispatch/credential.rs", 3),
     ("ua-tools/src/families/dispatch/mod.rs", 1),
     ("ua-tools/src/families/evidence.rs", 2),
     ("ua-tools/src/families/export.rs", 2),
+    ("ua-tools/src/families/github/authz.rs", 4),
+    ("ua-tools/src/families/github/mod.rs", 1),
+    ("ua-tools/src/families/github/poll.rs", 1),
+    ("ua-tools/src/families/github/webhook.rs", 2),
     ("ua-tools/src/families/governance/bindings.rs", 2),
     ("ua-tools/src/families/governance/claim_release.rs", 2),
     ("ua-tools/src/families/governance/holds.rs", 1),
-    ("ua-tools/src/families/governance/lifecycle.rs", 5),
-    ("ua-tools/src/families/governance/proposals.rs", 1),
+    ("ua-tools/src/families/governance/lifecycle.rs", 6),
+    ("ua-tools/src/families/governance/proposals.rs", 7),
     ("ua-tools/src/families/governance/worktrees.rs", 1),
     ("ua-tools/src/families/graph.rs", 2),
     ("ua-tools/src/families/harness_config/mod.rs", 1),
     ("ua-tools/src/families/messaging.rs", 2),
+    ("ua-tools/src/families/node_queue/claim.rs", 1),
     ("ua-tools/src/families/node_queue/credentials.rs", 3),
-    ("ua-tools/src/families/node_queue/mod.rs", 1),
+    ("ua-tools/src/families/node_queue/mod.rs", 2),
+    ("ua-tools/src/families/node_queue/relay.rs", 1),
     ("ua-tools/src/families/nodes.rs", 4),
-    ("ua-tools/src/families/notify.rs", 1),
-    ("ua-tools/src/families/plans.rs", 1),
-    ("ua-tools/src/families/relay/mod.rs", 2),
+    ("ua-tools/src/families/notify.rs", 4),
+    ("ua-tools/src/families/plans.rs", 11),
+    ("ua-tools/src/families/relay/mod.rs", 10),
     ("ua-tools/src/families/routines.rs", 6),
     ("ua-tools/src/families/sessions_lifecycle.rs", 1),
-    ("ua-tools/src/families/skill_registry.rs", 1),
-    ("ua-tools/src/families/tasks/graph.rs", 1),
+    ("ua-tools/src/families/skill_registry.rs", 6),
+    ("ua-tools/src/families/skill_sources/mod.rs", 2),
+    ("ua-tools/src/families/tasks/comments.rs", 1),
+    ("ua-tools/src/families/tasks/goals.rs", 5),
+    ("ua-tools/src/families/tasks/graph.rs", 5),
     ("ua-tools/src/families/tasks/mod.rs", 1),
+    ("ua-tools/src/families/tasks/write.rs", 9),
     ("ua-tools/src/families/tokens.rs", 2),
     ("ua-tools/src/families/wake.rs", 2),
     ("ua-tools/src/families/workflows/engine.rs", 3),
@@ -315,9 +355,25 @@ fn findings_with_default_ratchet(
                 record_default(at, "EventInput::new", &mut out);
             }
         }
-        for helper in LEGACY_DEFAULT_EMITTERS {
-            for at in find_all(&m, helper) {
-                record_default(at, helper.trim_end_matches('('), &mut out);
+        for alias in FORBIDDEN_ALIASES {
+            for (at, _) in m.match_indices(alias) {
+                if let Some(prev) = m[..at].chars().next_back()
+                    && (prev.is_alphanumeric() || prev == '_')
+                {
+                    continue;
+                }
+                if enforce_default_allowlist {
+                    out.push(format!(
+                        "{name}:{}: aliasing `{}` outside tests bypasses org_guard",
+                        line_of(&m, at),
+                        alias.trim()
+                    ));
+                }
+            }
+        }
+        for callee in LEGACY_EMIT_CALLEES {
+            for at in find_free_calls(&m, callee) {
+                record_default(at, callee.trim_end_matches('('), &mut out);
             }
         }
         if enforce_default_allowlist && default_count < allowed_cap {
@@ -505,11 +561,14 @@ fn converted_and_unlisted_files_cannot_write_default_org_events() {
         findings_with_default_ratchet(&[(PathBuf::from(path), src.to_string())], true, false)
     };
     // Converted families (managed_secrets, github/credentials) and brand-new files
-    // must not regress to DEFAULT_ORG via EventInput::new, struct literal, or legacy helper.
+    // must not regress to DEFAULT_ORG via EventInput::new, struct literal, qualified
+    // or bare imported/super-glob emit/org_emit, or EventInput/emit aliasing.
     for path in [
         "crates/ua-tools/src/families/managed_secrets.rs",
         "crates/ua-tools/src/families/github/credentials.rs",
         "crates/ua-tools/src/families/brand_new_family.rs",
+        "crates/ua-tools/src/families/tasks/new_sub.rs",
+        "crates/ua-memory/src/new_mod.rs",
     ] {
         for (kind, snippet) in [
             ("EventInput::new", "fn f() { EventInput::new(ua_core::DEFAULT_ORG, \"x\", p); }"),
@@ -521,12 +580,37 @@ fn converted_and_unlisted_files_cannot_write_default_org_events() {
             ("tasks::emit", "fn f() { crate::families::tasks::emit(tx, org, c, p, by); }"),
             ("plans::emit", "fn f() { crate::families::plans::emit(tx, caller, c, p); }"),
             ("node_queue::emit", "fn f() { super::node_queue::emit(tx, org, c, p, by, None); }"),
+            ("bare imported emit", "use crate::families::tasks::emit; fn f() { emit(tx, org, c, p, by); }"),
+            ("super::* emit", "use super::*; fn f() { emit(tx, org, c, p, by); }"),
+            ("skill_registry::emit", "use super::skill_registry::emit; fn f() { emit(tx, c, p, by); }"),
+            ("note::emit", "fn f() { crate::note::emit(tx, org, c, p, by); }"),
+            ("delegation::org_emit", "fn f() { delegation::org_emit(tx, org, caller, c, p); }"),
         ] {
             let found = check_default(path, snippet);
             assert_eq!(found.len(), 1, "{path} ({kind}): {found:?}");
             assert!(found[0].contains("DEFAULT_ORG event outside"), "{path} ({kind}): {found:?}");
         }
+        for (kind, snippet) in [
+            (
+                "EventInput alias",
+                "use ua_store::EventInput as Ev; fn f() { Ev::new(ua_core::DEFAULT_ORG, \"x\", p); }",
+            ),
+            ("emit alias", "use crate::families::tasks::emit as e; fn f() { e(tx, org, c, p, by); }"),
+            (
+                "org_emit alias",
+                "use crate::families::delegation::org_emit as oe; fn f() { oe(tx, org, caller, c, p); }",
+            ),
+        ] {
+            let found = check_default(path, snippet);
+            assert_eq!(found.len(), 1, "{path} ({kind}): {found:?}");
+            assert!(found[0].contains("bypasses org_guard"), "{path} ({kind}): {found:?}");
+        }
     }
+    // Method calls like `self.emit(...)` are not legacy ledger emitters.
+    assert!(
+        check_default("crates/ua-tools/src/families/brand_new_family.rs", "fn f() { self.emit(x); }")
+            .is_empty()
+    );
     // Global files are also two-way exact: spare allowance cannot accumulate.
     let spare = check_default("crates/ua-tools/src/registry.rs", "fn f() {}");
     assert_eq!(spare.len(), 1, "{spare:?}");
