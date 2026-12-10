@@ -137,6 +137,12 @@ pub fn org_counts(conn: &Connection) -> UaResult<Option<OrgCounts>> {
     Ok(Some(OrgCounts { total, non_default }))
 }
 
+/// Status of organization `org_id` in `orgs` (`Some("active")`,
+/// `Some("suspended")`, or `None` when absent).
+pub fn org_status(conn: &Connection, org_id: &str) -> UaResult<Option<String>> {
+    Ok(conn.query_row("SELECT status FROM orgs WHERE id = ?1", [org_id], |r| r.get(0)).optional()?)
+}
+
 fn sql_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }

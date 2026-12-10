@@ -6,6 +6,8 @@
 
 #![cfg(unix)]
 
+mod common;
+
 use std::os::unix::fs::PermissionsExt;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -312,5 +314,59 @@ async fn the_kernel_peer_record_reaches_the_handler_as_connect_info() {
         UdsPeer { listener: ListenerName::Client, peer: PeerCred { uid: own_uid(), gid: 0, pid: None } };
     assert_eq!(ua_server::auth::transport_of(Some(peer)), ua_server::uds::Transport::Uds(peer));
     assert_eq!(ua_server::auth::transport_of(None), ua_server::uds::Transport::Tcp);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Send one raw HTTP/1.1 request over the socket at `path` and read the whole
+/// response (the request asks the server to close the connection).
+async fn exchange(path: &std::path::Path, request: &str) -> String {
+    let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    let _ = stream.read_to_string(&mut response).await;
+    response
+}
+
+/// The production router (`ua_server::router`, the one `ua serve` puts behind
+/// every listener) served over a guarded Unix socket this process may use.
+async fn spawn_production_router(tag: &str) -> (common::TestHub, std::path::PathBuf, std::path::PathBuf) {
+    let dir = socket_dir(tag);
+    let hub = common::TestHub::new(common::config());
+    let path =
+        spawn_guarded_router(&dir, ListenerName::Client, Policy::Uid(own_uid()), hub.app.clone()).await;
+    (hub, dir, path)
+}
+
+#[tokio::test]
+async fn the_production_router_over_a_socket_answers_401_without_a_bearer() {
+    let (_hub, dir, path) = spawn_production_router("401").await;
+    // An admitted peer is not an authenticated caller: the client listener
+    // still needs a bearer on every request.
+    let response =
+        exchange(&path, "GET /api/tools HTTP/1.1\r\nHost: hub.example.com\r\nConnection: close\r\n\r\n")
+            .await;
+    assert!(response.starts_with("HTTP/1.1 401"), "no bearer over a socket is refused: {response:?}");
+    assert!(response.to_ascii_lowercase().contains("www-authenticate: bearer"), "{response:?}");
+    assert!(response.contains("\"unauthenticated\""), "{response:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn dynamic_client_registration_over_a_socket_answers_403() {
+    let (hub, dir, path) = spawn_production_router("dcr").await;
+    let body = r#"{"client_name":"Socket client","redirect_uris":["https://client.example.com/callback"]}"#;
+    // The same registration with no socket peer is accepted, so the refusal
+    // below is the socket's.
+    let off_socket =
+        hub.send(common::post_json("/oauth/register", &serde_json::from_str(body).unwrap(), &[])).await;
+    assert_eq!(off_socket.status(), axum::http::StatusCode::CREATED);
+    let request = format!(
+        "POST /oauth/register HTTP/1.1\r\nHost: hub.example.com\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let response = exchange(&path, &request).await;
+    assert!(response.starts_with("HTTP/1.1 403"), "DCR is refused over a socket: {response:?}");
+    assert!(response.contains("not accepted over a local socket"), "{response:?}");
     let _ = std::fs::remove_dir_all(dir);
 }

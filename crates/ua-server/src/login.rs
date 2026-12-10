@@ -9,8 +9,10 @@
 //! `ua_session`: `HttpOnly`, `SameSite=Lax`, `Path=/`, and `Secure` unless
 //! `ui_cookie_secure` is off. The database keeps only its SHA-256 digest plus
 //! a per-session CSRF token. The auth middleware honours the cookie on `/ui`
-//! and `/api` only, never on `/mcp`, and requires the `X-CSRF-Token` header
-//! on every state-changing cookie request. See `docs/auth.md`.
+//! and `/api` only, never on `/mcp`. Every state-changing cookie request
+//! needs the session's CSRF token: on `/api` in the `X-CSRF-Token` header
+//! (checked by the auth middleware), on `/ui` in that header or a `_csrf`
+//! form field (checked by `ui::csrf::protect`). See `docs/auth.md`.
 //!
 //! A session holds one **membership** (slice M2 of
 //! `docs/identity-migration.md`): a person (`users.id`) in one organization,
@@ -385,9 +387,10 @@ pub fn session_from_headers_blocking(state: &AppState, headers: &HeaderMap) -> O
     }
 }
 
-/// Constant-time CSRF check.
+/// Constant-time CSRF check. A session without a token matches nothing.
 pub fn csrf_matches(session: &UiSession, provided: Option<&str>) -> bool {
-    provided.is_some_and(|p| bool::from(p.as_bytes().ct_eq(session.csrf_token.as_bytes())))
+    !session.csrf_token.is_empty()
+        && provided.is_some_and(|p| bool::from(p.as_bytes().ct_eq(session.csrf_token.as_bytes())))
 }
 
 /// Whether a method changes state (and so needs the CSRF header).
@@ -575,19 +578,33 @@ pub fn revoke_person(
     Ok((user_id, revoked))
 }
 
-/// Keep post-login redirects on this site.
+/// Where a sign-in goes when `next` is missing or refused.
+const DEFAULT_NEXT: &str = "/ui";
+
+/// Keep post-login redirects on this site. `next` must be a path on this
+/// hub: printable ASCII only (`0x21..=0x7e`: no space, no control character
+/// such as the tab or newline browsers strip, which turns `/\t/evil` into
+/// `//evil`, and nothing that cannot go in a `Location` header), starting
+/// with one `/` (not `//`), with no backslash (browsers read it as `/`), and
+/// still on the same origin when joined onto a fixed base. Anything else
+/// gets [`DEFAULT_NEXT`].
 fn safe_next(next: Option<&str>) -> String {
     match next {
-        Some(n)
-            if n.starts_with('/')
-                && !n.starts_with("//")
-                && !n.starts_with("/\\")
-                && !n.contains(['\r', '\n']) =>
-        {
-            n.to_string()
-        }
-        _ => "/ui".into(),
+        Some(n) if is_local_path(n) => n.to_string(),
+        _ => DEFAULT_NEXT.into(),
     }
+}
+
+fn is_local_path(n: &str) -> bool {
+    const BASE: &str = "http://hub.invalid/";
+    if !n.starts_with('/')
+        || n.starts_with("//")
+        || !n.bytes().all(|b| (0x21..=0x7e).contains(&b) && b != b'\\')
+    {
+        return false;
+    }
+    let Ok(base) = url::Url::parse(BASE) else { return false };
+    base.join(n).is_ok_and(|u| u.origin() == base.origin() && u.host_str() == base.host_str())
 }
 
 fn server_error(e: UaError) -> Response {
@@ -1451,6 +1468,42 @@ mod tests {
         assert_eq!(safe_next(Some("https://evil.example.com")), "/ui");
         assert_eq!(safe_next(Some("/\\evil.example.com")), "/ui");
         assert_eq!(safe_next(None), "/ui");
+    }
+
+    #[test]
+    fn next_refuses_what_a_browser_would_turn_into_another_host() {
+        // `Query` has already decoded the value, so `/%09/evil` arrives as a
+        // tab; the literal `%09` stays a harmless path segment.
+        for bad in [
+            "/\t/evil.example.com",
+            "/\n/evil.example.com",
+            "/\r/evil.example.com",
+            "/\u{0}",
+            "/\u{7f}",
+            "//evil.example.com",
+            "/\\evil.example.com",
+            "/ui\\..\\..\\evil",
+            "/ /evil.example.com",
+            "/ui/work x",
+            "/é",
+            "/ui/\u{2028}",
+            "",
+            "ui/work",
+            "evil.example.com",
+            "https://evil.example.com/",
+            "javascript:alert(1)",
+        ] {
+            assert_eq!(safe_next(Some(bad)), "/ui", "{bad:?}");
+        }
+        for good in
+            ["/ui/work?x=1", "/ui", "/login/passkeys", "/ui/tasks/7?flash=task_created#c", "/%09/evil"]
+        {
+            assert_eq!(safe_next(Some(good)), good, "{good:?}");
+        }
+        // Whatever is kept is a valid `Location` value.
+        for n in ["/ui/work?x=1", "/%09/evil"] {
+            assert!(axum::http::HeaderValue::from_str(&safe_next(Some(n))).is_ok());
+        }
     }
 
     #[test]
