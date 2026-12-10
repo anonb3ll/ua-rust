@@ -914,13 +914,22 @@ fn begin_send(
     let approval = approvals::get(tx, &caller.org_id, id)?;
     // The record drops the text once decided; the SHA-256 still binds it.
     let stored_text = approval.payload.get("text").filter(|t| !t.is_null());
+    let same_requester = match approval.requested_by_id.as_deref() {
+        Some(id) => caller.principal().is_some_and(|(kind, own)| {
+            approval.requested_by_kind.as_deref() == Some(kind.as_str()) && own == id
+        }),
+        None => approval.requested_by.as_deref() == Some(caller.label.as_str()),
+    };
     let bound = approval.tool == TOOL
-        && approval.requested_by.as_deref() == Some(caller.label.as_str())
+        && same_requester
         && without_text(&approval.payload) == without_text(&payload)
         && stored_text.is_none_or(|t| Some(t) == payload.get("text"));
     if !bound {
         let mut changed =
             approvals::changed_fields(&without_text(&approval.payload), &without_text(&payload));
+        if !same_requester {
+            changed.push("requester".into());
+        }
         if changed.is_empty() {
             changed.push("text".into());
         }
