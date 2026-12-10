@@ -790,21 +790,12 @@ async fn run_cmd(
                                                 OR (agent_id IS NULL AND agent_label = ?1 COLLATE NOCASE))",
                                         rusqlite::params![label, now, ua_core::DEFAULT_ORG, agent_id],
                                     )?;
-                                    let renamed_holders: Vec<(String, Option<String>)> = {
-                                        let mut stmt = tx.prepare(
-                                            "SELECT DISTINCT t.agent_id, a.label \
-                                             FROM agent_tokens t \
-                                             LEFT JOIN agents a ON a.agent_id = t.agent_id AND a.org_id = t.org_id \
-                                             WHERE t.org_id = ?1 AND t.status = 'active' \
-                                               AND t.agent_id IS NOT NULL \
-                                               AND t.agent_label = ?2 COLLATE NOCASE \
-                                             ORDER BY a.label, t.agent_id",
+                                    let renamed_holders =
+                                        ua_store::principal_ids::active_bound_token_holders_for_recorded_label(
+                                            tx,
+                                            ua_core::DEFAULT_ORG,
+                                            label,
                                         )?;
-                                        stmt.query_map(rusqlite::params![ua_core::DEFAULT_ORG, label], |r| {
-                                            Ok((r.get(0)?, r.get(1)?))
-                                        })?
-                                        .collect::<Result<Vec<_>, _>>()?
-                                    };
                                     ua_store::ledger::append(
                                         tx,
                                         ua_store::EventInput::new(

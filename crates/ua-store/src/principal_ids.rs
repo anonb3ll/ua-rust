@@ -148,6 +148,40 @@ pub fn set_memory_author_id(c: &Connection, org: &str, id: &str, author_id: &str
     Ok(())
 }
 
+/// Active bound `agent_tokens` holders in `org` whose recorded `agent_label`
+/// matches `recorded_label` case-insensitively, paired with each holder's
+/// current label in `agents` (if not forgotten). Used by `ua token revoke` to
+/// print an operator hint when an agent was renamed and active bound tokens
+/// still carry its old label.
+pub fn active_bound_token_holders_for_recorded_label(
+    c: &Connection,
+    org: &str,
+    recorded_label: &str,
+) -> UaResult<Vec<(String, Option<String>)>> {
+    let mut stmt = c.prepare(
+        "SELECT DISTINCT t.agent_id, t.agent_label, a.label \
+         FROM agent_tokens t \
+         LEFT JOIN agents a ON a.agent_id = t.agent_id AND a.org_id = t.org_id \
+         WHERE t.org_id = ?1 AND t.status = 'active' \
+           AND t.agent_id IS NOT NULL \
+         ORDER BY a.label, t.agent_id",
+    )?;
+    let mut rows = stmt
+        .query_map(params![org], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
+        })?
+        .filter_map(|row| match row {
+            Ok((aid, recorded, current)) if recorded.eq_ignore_ascii_case(recorded_label) => {
+                Some(Ok((aid, current)))
+            }
+            Ok(_) => None,
+            Err(e) => Some(Err(e)),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    rows.dedup();
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
