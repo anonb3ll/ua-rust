@@ -219,3 +219,166 @@ async fn index_notes_are_hidden_unless_a_tag_filter_asks_for_them() {
         json!(index)
     );
 }
+
+/// Un-superseding a note via `memory_restore` requires the verified note owner
+/// or a verified human (refusing anonymous callers and other agents), and
+/// enforces privileged-tag checks for `broadcast` notes (#2943).
+#[tokio::test]
+async fn restore_superseded_enforces_identity_owner_and_broadcast_privilege() {
+    let (db, cfg) = (db(), cfg());
+    let owner = agent("builder-1");
+    let other = agent("builder-2");
+    let anon = Caller { kind: ActorKind::Anonymous, label: "local".into(), ..agent("local") };
+    let human = Caller { kind: ActorKind::Human, ..agent("operator") };
+
+    // 1. Owned note superseded by its owner.
+    let old_id = save::save(
+        &db,
+        &cfg,
+        &owner,
+        SaveRequest { content: "First fact about widgets.".into(), ..Default::default() },
+    )
+    .await
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    save::save(
+        &db,
+        &cfg,
+        &owner,
+        SaveRequest {
+            content: "Updated fact about widgets.".into(),
+            supersedes: Some(old_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Anonymous caller is refused (unverified).
+    let err = lifecycle::restore(&db, &cfg, &anon, old_id.clone()).await.unwrap_err();
+    assert!(matches!(&err, UaError::Denied { reason_code, .. } if reason_code == "unverified"), "{err:?}");
+    // Another verified agent is refused (not_owner).
+    let err = lifecycle::restore(&db, &cfg, &other, old_id.clone()).await.unwrap_err();
+    assert!(matches!(&err, UaError::Denied { reason_code, .. } if reason_code == "not_owner"), "{err:?}");
+    // Owner succeeds.
+    let res = lifecycle::restore(&db, &cfg, &owner, old_id.clone()).await.unwrap();
+    assert_eq!(res["restored"], json!(true));
+
+    // 2. Broadcast-tagged note superseded by a human: even if an agent's label
+    // matches `author`, a non-human cannot un-supersede a broadcast note.
+    let bc_id = save::save(
+        &db,
+        &cfg,
+        &human,
+        SaveRequest {
+            content: "Fleet broadcast notice.".into(),
+            tags: Some(vec!["broadcast".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    save::save(
+        &db,
+        &cfg,
+        &human,
+        SaveRequest {
+            content: "Newer fleet broadcast notice.".into(),
+            tags: Some(vec!["broadcast".into()]),
+            supersedes: Some(bc_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    // Simulate a broadcast note whose author column matches a non-human agent.
+    let bc_w = bc_id.clone();
+    db.write(move |tx| {
+        tx.execute("UPDATE memory SET author = 'builder-1' WHERE id = ?1", rusqlite::params![bc_w])?;
+        Ok(())
+    })
+    .unwrap();
+
+    let err = lifecycle::restore(&db, &cfg, &owner, bc_id.clone()).await.unwrap_err();
+    assert!(matches!(&err, UaError::Denied { .. }), "non-human must not restore broadcast: {err:?}");
+    let err = lifecycle::restore(&db, &cfg, &anon, bc_id.clone()).await.unwrap_err();
+    assert!(matches!(&err, UaError::Denied { .. }), "anonymous must not restore broadcast: {err:?}");
+    // Verified human succeeds.
+    let res = lifecycle::restore(&db, &cfg, &human, bc_id.clone()).await.unwrap();
+    assert_eq!(res["restored"], json!(true));
+}
+
+/// `prune_candidates` and `recall_maintenance` clamp huge positive and
+/// negative finite day counts without overflowing or falling back to
+/// `clock.now()` (#2943).
+#[tokio::test]
+async fn age_thresholds_clamp_huge_positive_and_negative_values() {
+    use ua_memory::maintenance::{self, MaintenanceRequest, PruneRequest};
+
+    let (db, cfg, a) = (db(), cfg(), agent("builder-1"));
+    save::save(
+        &db,
+        &cfg,
+        &a,
+        SaveRequest { content: "Fresh low-salience note.".into(), salience: Some(0.4), ..Default::default() },
+    )
+    .await
+    .unwrap();
+
+    // Huge positive finite values clamp to 0001-01-01 without overflowing or
+    // falling back to `now` (which would falsely flag the fresh note).
+    let pruned = maintenance::prune_candidates(
+        &db,
+        &cfg,
+        ua_core::DEFAULT_ORG,
+        PruneRequest { max_age_days: Some(1e15), salience_threshold: Some(0.1), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pruned["candidate_count"], json!(0), "fresh note must not match 1e15-day cutoff: {pruned}");
+
+    let maint = maintenance::recall_maintenance(
+        &db,
+        &cfg,
+        ua_core::DEFAULT_ORG,
+        MaintenanceRequest { stale_days: Some(1e15), dry_run: true, confidence_floor: None, limit: None },
+    )
+    .await
+    .unwrap();
+    assert_eq!(maint["stale_count"], json!(0), "fresh note must not match 1e15-day stale cutoff: {maint}");
+
+    // Huge negative finite values clamp to 9999-12-31 (future cutoff) cleanly
+    // without overflowing or falling back to `now`.
+    let pruned_neg = maintenance::prune_candidates(
+        &db,
+        &cfg,
+        ua_core::DEFAULT_ORG,
+        PruneRequest { max_age_days: Some(-1e15), salience_threshold: Some(0.1), ..Default::default() },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        pruned_neg["candidate_count"],
+        json!(1),
+        "future cutoff should flag unaccessed note with salience <= 0.5: {pruned_neg}"
+    );
+
+    let maint_neg = maintenance::recall_maintenance(
+        &db,
+        &cfg,
+        ua_core::DEFAULT_ORG,
+        MaintenanceRequest { stale_days: Some(-1e15), dry_run: true, confidence_floor: None, limit: None },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        maint_neg["stale_count"],
+        json!(1),
+        "future cutoff should flag unrecalled note with salience <= 0.5: {maint_neg}"
+    );
+}

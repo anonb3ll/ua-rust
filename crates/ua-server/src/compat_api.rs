@@ -112,7 +112,7 @@ pub(crate) fn public_error_message(e: &UaError) -> String {
 
 pub(crate) fn tool_err(e: &UaError) -> Response {
     let mut body = json!({ "error": public_error_message(e), "code": e.code() });
-    if let UaError::Denied { reason_code, .. } = e {
+    if let UaError::Denied { reason_code, .. } | UaError::NotImplemented { reason_code, .. } = e {
         body["reason_code"] = json!(reason_code);
     }
     (status_for(e), Json(body)).into_response()

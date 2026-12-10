@@ -1000,12 +1000,7 @@ pub fn graph_edge_update_weight<R: GraphRepo>(
 /// this function.
 pub fn retract_edge<R: GraphRepo>(repo: &mut R, req: RetractEdgeRequest) -> UaResult<GraphEdgeRow> {
     repo.require_org_exists(&req.org_id)?;
-    if req.org_id != DEFAULT_ORG
-        && req.retractor_kind != AssertedByKind::System
-        && !is_principal_id(&req.retractor, req.retractor_kind)
-    {
-        return Err(principal_id_refusal(&req.org_id));
-    }
+    validate_actor(&req.org_id, &req.retractor, req.retractor_kind)?;
 
     let edge = repo
         .get_edge_by_id(&req.org_id, &req.edge_id)?

@@ -689,7 +689,7 @@ const FULL_COLS: &str = "id, name, version, content_hash, source, published_by, 
 
 fn version_row(r: &Row<'_>) -> rusqlite::Result<Value> {
     let manifest: Option<String> = r.get(7)?;
-    let mut v = json!({
+    Ok(json!({
         "id": r.get::<_, i64>(0)?,
         "name": r.get::<_, String>(1)?,
         "version": r.get::<_, i64>(2)?,
@@ -697,11 +697,7 @@ fn version_row(r: &Row<'_>) -> rusqlite::Result<Value> {
         "published_by": r.get::<_, Option<String>>(5)?,
         "published_at": r.get::<_, String>(6)?,
         "package_manifest": manifest.and_then(|m| serde_json::from_str::<Value>(&m).ok()),
-    });
-    if let Ok(content) = r.get::<_, String>(8) {
-        v["content"] = json!(content);
-    }
-    Ok(v)
+    }))
 }
 
 struct RawVersionRow {
@@ -714,13 +710,15 @@ struct RawVersionRow {
 }
 
 fn raw_version_row(r: &Row<'_>) -> rusqlite::Result<RawVersionRow> {
-    let public = version_row(r)?;
+    let mut public = version_row(r)?;
+    let content: String = r.get(8)?;
+    public["content"] = json!(content);
     Ok(RawVersionRow {
         public,
         content_hash: r.get(3)?,
         source: r.get(4)?,
         manifest_raw: r.get(7)?,
-        content: r.get(8)?,
+        content,
         payload_raw: r.get(9)?,
     })
 }
@@ -1328,26 +1326,39 @@ fn positive(version: Option<i64>) -> UaResult<Option<i64>> {
     }
 }
 
-/// Resolve `raw` inside the workspace without following any symlink: every
-/// component is checked with `symlink_metadata`. A path that is missing and
-/// one outside the workspace get the same refusal. Returns the absolute path
-/// and its workspace-relative form.
+/// Resolve `raw` inside the caller's workspace sandbox without following any
+/// symlink: every component is checked with `symlink_metadata`. Honors
+/// `agent_workspaces` (`deny` and per-agent roots) and non-default org refusal
+/// via `workspace::sandbox`. A path that is missing and one outside the
+/// sandbox get the same refusal. Returns the absolute path and its
+/// sandbox-relative form.
 fn workspace_target(ctx: &ToolCtx, raw: &str) -> UaResult<(PathBuf, String)> {
     let not_found = || UaError::not_found(format!("{raw:?} does not exist inside the workspace"));
     let raw_t = raw.trim();
     if raw_t.contains('\0') {
         return Err(not_found());
     }
-    // The hub workspace is the default organization's (see
-    // `workspace::sandbox`): another organization reads nothing there.
-    if ctx.caller.org_id != ua_core::DEFAULT_ORG {
-        return Err(crate::families::workspace::workspace_org_unsupported());
-    }
-    let ws = ctx.hub.cfg().workspace_root();
-    let ws_real = ws.canonicalize().map_err(|_| not_found())?;
+    let sb = crate::families::workspace::sandbox(ctx)?;
+    let ws_real = sb.root;
+    let configured_root = match ctx.hub.cfg().agent_workspaces.get(&ctx.caller.label) {
+        Some(v) => {
+            let trimmed = v.trim();
+            if let Some(rest) = trimmed.strip_prefix("~/")
+                && let Some(home) = std::env::var_os("HOME")
+            {
+                PathBuf::from(home).join(rest)
+            } else {
+                PathBuf::from(trimmed)
+            }
+        }
+        None => ctx.hub.cfg().workspace_root(),
+    };
     let p = Path::new(if raw_t.is_empty() { "." } else { raw_t });
     let rel: PathBuf = if p.is_absolute() {
-        p.strip_prefix(&ws_real).or_else(|_| p.strip_prefix(&ws)).map_err(|_| not_found())?.to_path_buf()
+        p.strip_prefix(&ws_real)
+            .or_else(|_| p.strip_prefix(&configured_root))
+            .map_err(|_| not_found())?
+            .to_path_buf()
     } else {
         p.to_path_buf()
     };
@@ -2321,10 +2332,18 @@ fn list(ctx: &ToolCtx, p: ListParams) -> UaResult<Value> {
     ctx.hub.db().read(|c| {
         let mut stmt = c.prepare(
             "SELECT sv.id, sv.name, sv.version, sv.content_hash, sv.source, sv.published_by, \
-                    sv.published_at, sv.package_manifest, y.yanked_at, y.reason \
+                    sv.published_at, sv.package_manifest, \
+                    (SELECT y.yanked_at FROM skill_version_yanks y \
+                     WHERE y.org_id = sv.org_id \
+                       AND ((y.name = sv.name AND y.version = sv.version) OR y.content_hash = sv.content_hash) \
+                     ORDER BY (y.name = sv.name AND y.version = sv.version) DESC, y.yanked_at DESC \
+                     LIMIT 1) AS yanked_at, \
+                    (SELECT y.reason FROM skill_version_yanks y \
+                     WHERE y.org_id = sv.org_id \
+                       AND ((y.name = sv.name AND y.version = sv.version) OR y.content_hash = sv.content_hash) \
+                     ORDER BY (y.name = sv.name AND y.version = sv.version) DESC, y.yanked_at DESC \
+                     LIMIT 1) AS yank_reason \
              FROM skill_versions sv \
-             LEFT JOIN skill_version_yanks y \
-               ON y.org_id = sv.org_id AND y.name = sv.name AND y.version = sv.version \
              WHERE sv.org_id = ?1 AND (?2 IS NULL OR sv.name = ?2) \
              ORDER BY sv.name, sv.version DESC",
         )?;
@@ -2594,6 +2613,27 @@ fn drift_compare_hash(stored_hash: &str, manifest: Option<&Value>) -> String {
 }
 
 fn drift(ctx: &ToolCtx, p: DriftParams) -> UaResult<Value> {
+    let who = author(ctx)?;
+    if ctx.caller.enforce_profile && !ctx.caller.profile.allows_tool("fs_read") {
+        return Err(UaError::denied(
+            "profile_denied",
+            "checking skill drift reads the workspace and requires read access",
+        ));
+    }
+    let label = p.agent_label.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if let Some(ref l) = label
+        && l != &who
+        && !Authz::new(ctx.hub.cfg()).holds(
+            &ctx.caller,
+            &[Authority::Operator, Authority::LifecycleOperator],
+            &ctx.caller.org_id,
+        )
+    {
+        return Err(UaError::denied(
+            "not_own_agent",
+            "drift with agent_label checks the caller's own skills; an operator may check any agent's",
+        ));
+    }
     let (root, _) = workspace_target(ctx, &p.surface_dir)?;
     if !is_real_dir(&root) {
         return Err(UaError::invalid(format!("not a directory: {:?}", p.surface_dir)));
@@ -2630,7 +2670,6 @@ fn drift(ctx: &ToolCtx, p: DriftParams) -> UaResult<Value> {
         let hash = package_hash(&build_manifest(&members));
         on_disk.insert(name, hash);
     }
-    let label = p.agent_label.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let profile = match (p.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()), &label) {
         (Some(raw), _) => Some(profile_target(raw)?),
         (None, Some(l)) => {
@@ -2638,18 +2677,30 @@ fn drift(ctx: &ToolCtx, p: DriftParams) -> UaResult<Value> {
         }
         (None, None) => None,
     };
-    // The registry side: every skill's latest non-yanked version, any yanked
+    // The registry side: every skill's latest non-yanked version (excluding
+    // both exact `(name, version)` yanks and hash-yanked twins), any yanked
     // versions (so installed-but-yanked skills are flagged rather than called
     // unregistered), and with an agent the versions it resolves to (pins honoured).
     let org = ctx.caller.org_id.as_str();
     let (all_latest, yanked_rows, resolved) = ctx.hub.db().read(|c| {
         let mut stmt = c.prepare(
-            "SELECT sv.name, sv.version, sv.content_hash, sv.package_manifest FROM skill_versions sv \
-             JOIN (SELECT name, MAX(version) AS version FROM skill_versions WHERE org_id = ?1 GROUP BY name) latest \
-             ON sv.name = latest.name AND sv.version = latest.version \
-             LEFT JOIN skill_version_yanks y \
-               ON y.org_id = sv.org_id AND y.name = sv.name AND y.version = sv.version \
-             WHERE sv.org_id = ?1 AND y.version IS NULL",
+            "SELECT sv.name, sv.version, sv.content_hash, sv.package_manifest \
+             FROM skill_versions sv \
+             WHERE sv.org_id = ?1 \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM skill_version_yanks y \
+                   WHERE y.org_id = sv.org_id \
+                     AND ((y.name = sv.name AND y.version = sv.version) OR y.content_hash = sv.content_hash) \
+               ) \
+               AND sv.version = ( \
+                   SELECT MAX(sv2.version) FROM skill_versions sv2 \
+                   WHERE sv2.org_id = sv.org_id AND sv2.name = sv.name \
+                     AND NOT EXISTS ( \
+                         SELECT 1 FROM skill_version_yanks y2 \
+                         WHERE y2.org_id = sv2.org_id \
+                           AND ((y2.name = sv2.name AND y2.version = sv2.version) OR y2.content_hash = sv2.content_hash) \
+                     ) \
+               )",
         )?;
         let rows = stmt
             .query_map([org], |r| {
@@ -2731,7 +2782,9 @@ fn drift(ctx: &ToolCtx, p: DriftParams) -> UaResult<Value> {
                         "yanked_at": y_at,
                         "reason": y_reason,
                     }));
-                } else if let Some((y_ver, y_at, y_reason)) = yanked_by_name.get(&name) {
+                } else if !latest_all.contains_key(&name)
+                    && let Some((y_ver, y_at, y_reason)) = yanked_by_name.get(&name)
+                {
                     yanked.push(json!({
                         "name": name,
                         "on_disk_hash": h,

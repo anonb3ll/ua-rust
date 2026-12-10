@@ -179,6 +179,13 @@ async fn start_authority(hub: &Hub, caller: &Caller, task_id: i64) -> UaResult<S
             format!("task #{task_id} is claimed by {claimed_by:?}, not the caller"),
         ));
     }
+    let now = ua_core::time::now();
+    if !task.lock_expires_at.as_deref().is_some_and(|exp| exp > now.as_str()) {
+        return Err(UaError::denied(
+            "stale_authority",
+            format!("task #{task_id} claim lease has expired; renew the claim before running"),
+        ));
+    }
     Ok(claimed_by)
 }
 

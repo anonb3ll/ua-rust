@@ -1130,12 +1130,13 @@ pub(crate) async fn cancel_run(
             // The intent alone ends the run credential's access, before any
             // stop is attempted.
             super::credential::revoke_for_run(tx, &org2, &rid2, "cancelled", Some(&actor2))?;
-            Ok(Ok(()))
+            Ok(Ok(run.fence))
         })
         .await?;
-    if let Err(r) = intent {
-        return Ok(r);
-    }
+    let intent_fence = match intent {
+        Ok(fence) => fence,
+        Err(r) => return Ok(r),
+    };
 
     // 2. Stop the process (re-read: a launch may have recorded a pid since).
     // A node-routed run is stopped by its node: cessation is confirmed only
@@ -1146,6 +1147,13 @@ pub(crate) async fn cancel_run(
         .read_async(move |c| load_run(c, &org3, &rid3))
         .await?
         .ok_or_else(|| UaError::not_found(format!("unknown dispatch run: {rid}")))?;
+    if fresh.fence != intent_fence {
+        return Ok(refusal(
+            "stale_fence",
+            &rid,
+            json!({ "expected_fence": intent_fence, "fence": fresh.fence, "state": fresh.state }),
+        ));
+    }
     let termination = match fresh.evidence_ref.clone().filter(|e| e.starts_with("node:")) {
         Some(ev) => {
             let (by, org4) = (actor.clone(), org.clone());
@@ -1164,7 +1172,17 @@ pub(crate) async fn cancel_run(
     let mut out = hub
         .db()
         .write_async(move |tx| {
-            finalize_cancellation(tx, &org, &rid, &actor, "cancel", &reason, termination, cessation)
+            finalize_cancellation(
+                tx,
+                &org,
+                &rid,
+                intent_fence,
+                &actor,
+                "cancel",
+                &reason,
+                termination,
+                cessation,
+            )
         })
         .await?;
     if let Some(o) = out.as_object_mut() {
@@ -1188,6 +1206,7 @@ async fn retry_cancellation(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
             run.state, run.termination_outcome
         )));
     }
+    let expected_fence = run.fence;
     let termination = blocking(move || Ok(executor::terminate(&run))).await?;
     let cessation = classify_termination(termination);
     let (actor, org) = (ctx.caller.label.clone(), ctx.caller.org_id.clone());
@@ -1195,10 +1214,30 @@ async fn retry_cancellation(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
         .hub
         .db()
         .write_async(move |tx| {
+            let Some(current) = load_run(tx, &org, &rid)? else {
+                return Ok(refusal("unknown_run", &rid, json!({})));
+            };
+            if current.fence != expected_fence {
+                return Ok(refusal(
+                    "stale_fence",
+                    &rid,
+                    json!({ "expected_fence": expected_fence, "fence": current.fence, "state": current.state }),
+                ));
+            }
+            if !reconcilable_for_retry(&current)
+                && !(current.state == "cancelled" && current.termination_outcome.as_deref() == Some("confirmed"))
+            {
+                return Ok(refusal(
+                    "not_reconcilable",
+                    &rid,
+                    json!({ "state": current.state, "termination_outcome": current.termination_outcome }),
+                ));
+            }
             finalize_cancellation(
                 tx,
                 &org,
                 &rid,
+                expected_fence,
                 &actor,
                 "operator",
                 "retry_cancellation",
@@ -1225,6 +1264,7 @@ async fn confirm_cancellation(ctx: ToolCtx, a: ConfirmArgs) -> UaResult<Value> {
             run.state, run.termination_outcome
         )));
     }
+    let expected_fence = run.fence;
     let note =
         a.note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or("operator_confirmed".into());
     let (actor, org) = (ctx.caller.label.clone(), ctx.caller.org_id.clone());
@@ -1232,11 +1272,31 @@ async fn confirm_cancellation(ctx: ToolCtx, a: ConfirmArgs) -> UaResult<Value> {
         .hub
         .db()
         .write_async(move |tx| {
+            let Some(current) = load_run(tx, &org, &rid)? else {
+                return Ok(refusal("unknown_run", &rid, json!({})));
+            };
+            if current.fence != expected_fence {
+                return Ok(refusal(
+                    "stale_fence",
+                    &rid,
+                    json!({ "expected_fence": expected_fence, "fence": current.fence, "state": current.state }),
+                ));
+            }
+            if !matches!(current.state.as_str(), "cancelled" | "blocked")
+                || current.termination_outcome.as_deref() == Some("confirmed")
+            {
+                return Ok(refusal(
+                    "not_reconcilable",
+                    &rid,
+                    json!({ "state": current.state, "termination_outcome": current.termination_outcome }),
+                ));
+            }
             let reason = format!("operator_override:{note}");
             finalize_cancellation(
                 tx,
                 &org,
                 &rid,
+                expected_fence,
                 &actor,
                 "operator",
                 &reason,

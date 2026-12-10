@@ -11,6 +11,7 @@ pub mod code;
 pub mod continuity;
 pub mod core_schema;
 pub mod cycles;
+pub mod deferred;
 pub mod delegation;
 pub mod deliverables;
 pub mod dispatch;
@@ -106,6 +107,7 @@ pub fn register(r: &mut Registry) {
     capability::register(r);
     code::register(r);
     cycles::register(r);
+    deferred::register(r);
     delegation::register(r);
     deliverables::register(r);
     dispatch::register(r);

@@ -629,14 +629,17 @@ pub(crate) fn record_exit(
     Ok(())
 }
 
-/// Commit a cancellation outcome. `cessation` is `confirmed` or `unknown`;
-/// `termination` is the raw result of the stop attempt. A run already
-/// cancelled with confirmed cessation is reported as `already_finalized`.
+/// Commit a cancellation outcome for `expected_fence`. `cessation` is
+/// `confirmed` or `unknown`; `termination` is the raw result of the stop
+/// attempt. Refuses with `stale_fence` if the run has moved to a newer fence
+/// (for example after `dispatch_resume`). A run already cancelled at
+/// `expected_fence` with confirmed cessation is reported as `already_finalized`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_cancellation(
     tx: &mut WriteTx<'_>,
     org: &str,
     run_id: &str,
+    expected_fence: i64,
     actor: &str,
     source: &str,
     reason: &str,
@@ -644,6 +647,13 @@ pub(crate) fn finalize_cancellation(
     cessation: &'static str,
 ) -> UaResult<Value> {
     let Some(run) = load_run(tx, org, run_id)? else { return Ok(refusal("unknown_run", run_id, json!({}))) };
+    if run.fence != expected_fence {
+        return Ok(refusal(
+            "stale_fence",
+            run_id,
+            json!({ "expected_fence": expected_fence, "fence": run.fence, "state": run.state }),
+        ));
+    }
     if run.state == "cancelled" && run.termination_outcome.as_deref() == Some("confirmed") {
         return Ok(json!({
             "ok": true, "run_id": run_id, "state": "cancelled", "termination": termination,
@@ -754,4 +764,96 @@ pub(crate) fn check_run_owner(caller: &ua_core::Caller, tool: &str, run: &Run) -
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hub::Hub;
+    use ua_core::Config;
+
+    #[test]
+    fn finalize_cancellation_refuses_stale_fence_and_preserves_resumed_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::open(Config::for_home(dir.path().join("home"))).unwrap();
+        let org = ua_core::DEFAULT_ORG;
+        let run_id = "run-fence-2942";
+        let ts = now();
+
+        // Seed task + resumed run at fence 2 (state = running).
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO tasks (id, title, status, priority, created_at, updated_at, current_run_id, current_run_agent) \
+                     VALUES (1, 'Fenced task', 'doing', 'med', ?1, ?1, ?2, 'worker-1')",
+                    params![ts, run_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, fence, attempt, created_at, updated_at, org_id) \
+                     VALUES (?1, 1, 'worker-1', 'running', 'operator', 2, 2, ?2, ?2, ?3)",
+                    params![run_id, ts, org],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        // A late cancellation from fence 1 must refuse with stale_fence and
+        // leave fence 2 running and bound to the task.
+        let stale = hub
+            .db()
+            .write(|tx| {
+                finalize_cancellation(
+                    tx,
+                    org,
+                    run_id,
+                    1,
+                    "lease-reaper",
+                    "reaper",
+                    "reconciled_cancellation",
+                    "already_gone",
+                    "confirmed",
+                )
+            })
+            .unwrap();
+        assert_eq!(stale["ok"], json!(false), "{stale}");
+        assert_eq!(stale["reason"], json!("stale_fence"), "{stale}");
+        assert_eq!(stale["expected_fence"], json!(1), "{stale}");
+        assert_eq!(stale["fence"], json!(2), "{stale}");
+
+        let (state, fence, task_run): (String, i64, Option<String>) = hub
+            .db()
+            .read(|c| {
+                let (s, f): (String, i64) =
+                    c.query_row("SELECT state, fence FROM dispatch_runs WHERE run_id = ?1", [run_id], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+                let tr: Option<String> =
+                    c.query_row("SELECT current_run_id FROM tasks WHERE id = 1", [], |r| r.get(0))?;
+                Ok((s, f, tr))
+            })
+            .unwrap();
+        assert_eq!(state, "running");
+        assert_eq!(fence, 2);
+        assert_eq!(task_run.as_deref(), Some(run_id));
+
+        // Matching fence 2 commits the cancellation cleanly.
+        let ok = hub
+            .db()
+            .write(|tx| {
+                finalize_cancellation(
+                    tx,
+                    org,
+                    run_id,
+                    2,
+                    "operator",
+                    "cancel",
+                    "cancelled_by_test",
+                    "already_gone",
+                    "confirmed",
+                )
+            })
+            .unwrap();
+        assert_eq!(ok["ok"], json!(true), "{ok}");
+        assert_eq!(ok["state"], json!("cancelled"), "{ok}");
+    }
 }

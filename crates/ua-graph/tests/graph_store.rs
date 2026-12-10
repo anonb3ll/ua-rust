@@ -4142,3 +4142,165 @@ fn every_graph_nodes_read_applies_the_visibility_predicate() {
          only the find_node_by_*_internal_sql writer lookups may skip it: {offenders:?}"
     );
 }
+
+#[test]
+fn k_hop_seed_truncation_does_not_emit_dangling_edges() {
+    let db = open_graph_db();
+    let scope = note_scope();
+    let a = ensure_org_node(&db, DEFAULT_ORG, NodeKind::Task, "task-trunc-a");
+    let b = ensure_org_node(&db, DEFAULT_ORG, NodeKind::Task, "task-trunc-b");
+    db.write(|tx| {
+        assert_edge(
+            tx,
+            AssertEdgeRequest {
+                org_id: DEFAULT_ORG.into(),
+                src_id: a.id.clone(),
+                dst_id: b.id.clone(),
+                kind: EdgeKind::DependsOn,
+                assertion_scope: String::new(),
+                state: EdgeState::Active,
+                weight: 1.0,
+                provenance: prov_agent("builder-1"),
+                valid_from: None,
+                valid_to: None,
+                meta_json: None,
+                scope: scope.clone(),
+                generic: false,
+                max_edges_per_org: 0,
+                max_live_edges_per_node: 0,
+                cycle_bounds: CycleCheckPolicy::default(),
+            },
+        )?;
+        Ok(())
+    })
+    .expect("assert edge a -> b");
+
+    let res = db
+        .read_mut(|c| {
+            k_hop(
+                &mut SqliteGraph::new(c),
+                KHopRequest {
+                    org_id: DEFAULT_ORG.into(),
+                    seed_ids: vec![a.id.clone(), b.id.clone()],
+                    max_hops: Some(1),
+                    direction: EdgeDirection::Out,
+                    edge_kinds: vec![],
+                    node_kinds: vec![],
+                    as_of: None,
+                    include_proposed: false,
+                    max_nodes: Some(1),
+                    max_edges: Some(10),
+                    max_degree_per_node: Some(10),
+                    max_visited_edges: Some(10),
+                    skip_hubs_over: None,
+                    deadline_ms: None,
+                    scope: scope.clone(),
+                },
+            )
+        })
+        .expect("k_hop");
+    assert_eq!(res.nodes.len(), 1);
+    assert_eq!(res.nodes[0].id, a.id);
+    assert!(res.edges.is_empty(), "edge to truncated seed must not be emitted: {:?}", res.edges);
+    assert!(res.truncated);
+    assert_eq!(res.truncation_reason.as_deref(), Some("node_cap"));
+}
+
+#[test]
+fn retract_edge_rejects_mismatched_system_actor_and_kind() {
+    let db = open_graph_db();
+    let scope = note_scope();
+    let a = ensure_org_node(&db, DEFAULT_ORG, NodeKind::Task, "task-retract-a");
+    let b = ensure_org_node(&db, DEFAULT_ORG, NodeKind::Task, "task-retract-b");
+    let edge = db
+        .write(|tx| {
+            assert_edge(
+                tx,
+                AssertEdgeRequest {
+                    org_id: DEFAULT_ORG.into(),
+                    src_id: a.id.clone(),
+                    dst_id: b.id.clone(),
+                    kind: EdgeKind::DependsOn,
+                    assertion_scope: String::new(),
+                    state: EdgeState::Active,
+                    weight: 1.0,
+                    provenance: prov_agent("builder-1"),
+                    valid_from: None,
+                    valid_to: None,
+                    meta_json: None,
+                    scope: scope.clone(),
+                    generic: false,
+                    max_edges_per_org: 0,
+                    max_live_edges_per_node: 0,
+                    cycle_bounds: CycleCheckPolicy::default(),
+                },
+            )
+        })
+        .expect("assert edge");
+
+    for (retractor, retractor_kind) in [
+        (PrincipalId::system(), AssertedByKind::Agent),
+        (PrincipalId::new("builder-1").expect("agent"), AssertedByKind::System),
+    ] {
+        let err = db
+            .write(|tx| {
+                retract_edge(
+                    tx,
+                    RetractEdgeRequest {
+                        org_id: DEFAULT_ORG.into(),
+                        edge_id: edge.id.clone(),
+                        retractor,
+                        retractor_kind,
+                        valid_to: None,
+                        generic: true,
+                    },
+                )
+            })
+            .expect_err("mismatched system retractor/kind must be rejected");
+        assert!(matches!(err, ua_core::UaError::InvalidArgument(_)), "expected InvalidArgument, got {err:?}");
+    }
+}
+
+#[test]
+fn seed_expand_rejects_overflowing_total_seed_weight() {
+    let db = open_graph_db();
+    let scope = note_scope();
+    let a = ensure_org_node(&db, DEFAULT_ORG, NodeKind::Task, "task-ppr-a");
+    let b = ensure_org_node(&db, DEFAULT_ORG, NodeKind::Task, "task-ppr-b");
+
+    for seeds in [
+        vec![
+            SeedInput { node_id: a.id.clone(), weight: f64::MAX },
+            SeedInput { node_id: b.id.clone(), weight: f64::MAX },
+        ],
+        vec![
+            SeedInput { node_id: a.id.clone(), weight: f64::MAX },
+            SeedInput { node_id: a.id.clone(), weight: f64::MAX },
+        ],
+    ] {
+        let err = db
+            .read_mut(|c| {
+                seed_expand(
+                    &mut SqliteGraph::new(c),
+                    SeedExpandRequest {
+                        org_id: DEFAULT_ORG.into(),
+                        seeds,
+                        edge_kinds: vec![],
+                        node_kinds: vec![],
+                        as_of: None,
+                        include_proposed: false,
+                        walk_direction: WalkDirection::Out,
+                        damping: None,
+                        max_iters: None,
+                        eps: None,
+                        max_results: Some(10),
+                        skip_hubs_over: None,
+                        deadline_ms: None,
+                        scope: scope.clone(),
+                    },
+                )
+            })
+            .expect_err("overflowing total seed weight must be rejected");
+        assert!(matches!(err, ua_core::UaError::InvalidArgument(_)), "expected InvalidArgument, got {err:?}");
+    }
+}
