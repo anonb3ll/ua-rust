@@ -1194,16 +1194,6 @@ from its commit history.
 
 ### Fixed
 
-- `ua-core` and `ua-ingress` security & config fixes (#2946):
-  `canonicalize_lenient` now resolves symlinks (including dangling symlinks,
-  capped at 40 total symlink expansions) before applying `..` instead of
-  collapsing `..` lexically first, closing a `link/../target` bypass of
-  workspace `path-escape`, `secret-path`, and `hook_dir` checks;
-  `GIT_VALUE_FLAGS` now includes `--attr-source`, `--config-env`,
-  `--shallow-file`, and `--super-prefix`; `ua-ingress` refuses RFC 8215
-  local-use NAT64 `64:ff9b:1::/48` in `Class::Public` (keeping only well-known
-  `64:ff9b::/96`), and `relay::gates` flags local-use NAT64 as non-publishable;
-  and `Config::normalized()` expands `~` on `deliverable_release_root`.
 - TypeScript SDK (`@unified-agent/client`, #2945): `memorySearch()` now
   treats `explanation.entity` and `explanation.entity_matches` as optional
   (matching `ua-rust`'s `memory_search` payload), `capabilityCatalog()` accepts
