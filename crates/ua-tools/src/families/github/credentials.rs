@@ -47,8 +47,8 @@
 //! the one-time approval a replacement or a clear binds, which the approval
 //! queue's readers can see.
 //! Events (`github.credential.set`, `github.credential.cleared`) carry the
-//! kind, whether a value was replaced and the approval id; they stay in the
-//! default organization's ledger (`ORG-EVENT-DEFAULT`) with originator
+//! kind, whether a value was replaced and the approval id; they are written to
+//! the credential's own organization (`event_log.org_id`) with originator
 //! `system` for another organization.
 
 use rusqlite::{Connection, OptionalExtension};
@@ -1229,5 +1229,76 @@ mod tests {
         assert!(!format!("{c:?}").contains(B_TOKEN));
         let a = SetArgs { kind: CredentialKind::Token, value: B_TOKEN.into() };
         assert!(!format!("{a:?}").contains(B_TOKEN));
+    }
+
+    #[test]
+    fn github_credential_set_put_gate_always_replaces_in_one_approval_pass() {
+        let hub = hub(false);
+        let cfg = hub.cfg().clone();
+        let req = Caller {
+            label: "org-b-ops".into(),
+            kind: ua_core::ActorKind::Human,
+            profile: ua_core::Profile::Operator,
+            enforce_profile: true,
+            session_key: None,
+            transport: ua_core::identity::Transport::Mcp,
+            org_id: ORG_B.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        let approve_in_org = |hub: &Hub, id: i64| {
+            let now = ua_core::time::now();
+            hub.db()
+                .write(|tx| {
+                    tx.execute(
+                        "UPDATE approvals SET status = 'approved', resolved_by = 'approver', \
+                         resolved_at = ?2, updated_at = ?2 WHERE org_id = ?3 AND id = ?1",
+                        rusqlite::params![id, now, ORG_B],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let put_always = |hub: &Hub, sealed: &Sealed| -> UaResult<managed_secrets::Stored> {
+            let out = hub.db().write(|tx| {
+                managed_secrets::put(
+                    tx,
+                    &cfg,
+                    &req,
+                    ORG_B,
+                    "github_credential_set",
+                    TOKEN_SECRET,
+                    API_CONSUMER,
+                    sealed,
+                    managed_secrets::PutGate::Always,
+                )
+            })?;
+            out.map_err(|ns| ns.into_error("github_credential_set"))
+        };
+        // First write under PutGate::Always (e.g. policy require_approval) parks once and succeeds after one approval.
+        let s1 = managed_secrets::seal_value(&cfg, ORG_B, TOKEN_SECRET, API_CONSUMER, B_TOKEN).unwrap();
+        let UaError::ApprovalRequired { approval_id: id1, .. } = put_always(&hub, &s1).err().unwrap() else {
+            panic!("expected approval_required for first gated write");
+        };
+        approve_in_org(&hub, id1);
+        let stored1 = put_always(&hub, &s1).ok().unwrap();
+        assert!(!stored1.replaced);
+        assert_eq!(stored1.approval_id, Some(id1));
+
+        // Replacing an existing credential under PutGate::Always must park once and succeed on the
+        // approved retry in ONE pass (no double-gate loop).
+        let s2 =
+            managed_secrets::seal_value(&cfg, ORG_B, TOKEN_SECRET, API_CONSUMER, "fake-rotated-tok").unwrap();
+        let UaError::ApprovalRequired { approval_id: id2, .. } = put_always(&hub, &s2).err().unwrap() else {
+            panic!("expected approval_required for gated replacement");
+        };
+        approve_in_org(&hub, id2);
+        let stored2 = put_always(&hub, &s2).ok().unwrap();
+        assert!(stored2.replaced);
+        assert_eq!(stored2.approval_id, Some(id2));
+        assert_eq!(
+            value(&resolve(&hub, ORG_B, CredentialKind::Token).unwrap()).as_deref(),
+            Some("fake-rotated-tok")
+        );
     }
 }

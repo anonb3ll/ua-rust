@@ -56,12 +56,13 @@
 //!   or the approval queue cannot confirm a guessed value offline.
 //!   `managed_secret_list` leaves it (and the size and key id) out for a
 //!   reserved GitHub credential row.
-//! * **Ledger names only.** Events carry the name and consumer, never the
-//!   value or its fingerprint; for another organization's secret even the
-//!   name and consumer are `null` and the originator is `system`
-//!   (`ORG-EVENT-DEFAULT`). `tool_calls` rows never hold arguments, and an
-//!   approval for `managed_secret_set` (when an operator lists it in
-//!   `approval_tools`) binds the fingerprint, not the value.
+//! * **Ledger names only.** Events are written to the secret's own
+//!   organization (`event_log.org_id`) and carry the name and consumer, never
+//!   the value or its fingerprint; until ledger readers (`VISIBLE_EVENT`)
+//!   filter by organization, another organization's name and consumer stay
+//!   `null` (`ledger_text`) and its originator is `system`. `tool_calls` rows
+//!   never hold arguments, and an approval for `managed_secret_set` binds the
+//!   fingerprint, not the value.
 //!
 //! Key rotation: list the new key first and the old one after it. Existing
 //! rows keep decrypting; `managed_secret_list` shows `key_current: false` for
@@ -535,7 +536,7 @@ pub(crate) fn orphan_consumer(
                 org,
                 "managed_secret.deleted",
                 json!({
-                    "name": name, "consumer": consumer,
+                    "name": ledger_text(org, name), "consumer": ledger_text(org, consumer),
                     "approval_id": approval_id, "reason": why,
                 }),
             )
@@ -543,6 +544,12 @@ pub(crate) fn orphan_consumer(
         )?;
     }
     Ok(names)
+}
+
+/// A caller-chosen name or label for an event: kept `null` for non-default
+/// organizations until ledger readers (`VISIBLE_EVENT`) filter by `org_id`.
+fn ledger_text(org: &str, text: &str) -> Value {
+    if org == DEFAULT_ORG { json!(text) } else { Value::Null }
 }
 
 // --- the shared write path -----------------------------------------------------------
@@ -931,7 +938,7 @@ async fn managed_secret_set(ctx: ToolCtx, a: SetArgs) -> UaResult<Value> {
                     &org,
                     "managed_secret.set",
                     json!({
-                        "name": name, "consumer": consumer,
+                        "name": ledger_text(&org, &name), "consumer": ledger_text(&org, &consumer),
                         "replaced": stored.replaced, "approval_id": stored.approval_id,
                     }),
                 )
@@ -1042,7 +1049,7 @@ async fn managed_secret_delete(ctx: ToolCtx, a: DeleteArgs) -> UaResult<Value> {
                     &org,
                     "managed_secret.deleted",
                     json!({
-                        "name": name, "consumer": consumer,
+                        "name": ledger_text(&org, &name), "consumer": ledger_text(&org, &consumer),
                         "approval_id": approval_id,
                     }),
                 )

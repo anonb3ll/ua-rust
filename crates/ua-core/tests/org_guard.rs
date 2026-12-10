@@ -6,11 +6,14 @@
 //! only source, so it runs the same under `--no-default-features`):
 //!
 //! - `EventInput::new`'s first argument, and `org_id` in an `EventInput { .. }`
-//!   literal, must be `DEFAULT_ORG`. An event carries the organization of
-//!   the row it is about, never the caller's, so `caller.org_id` or any other
-//!   expression fails. The one exception is the vault ingest mark
-//!   ([`EVENT_ORG_ALLOWED`]), whose event names the organization its row was
-//!   just written in;
+//!   literal, must be either `DEFAULT_ORG` (only in the exact-count allowlists
+//!   [`GLOBAL_DEFAULT_EVENT_FILES`] and [`LEGACY_DEFAULT_EVENT_FILES`]) or an
+//!   explicit row-org expression pinned in [`EVENT_ORG_ALLOWED`]. An event
+//!   carries the organization of the row it is about, never `caller.org_id` or
+//!   an arbitrary expression. Calls to shared helpers that still hard-code
+//!   `DEFAULT_ORG` ([`LEGACY_DEFAULT_EMITTERS`]) are counted in the same
+//!   two-way ratchet so new files cannot silently route tenant events to
+//!   `DEFAULT_ORG`;
 //! - `org_id` in a `Caller { .. }` literal must be `DEFAULT_ORG`; the
 //!   shorthand `Caller { org_id, .. }` fails too. The one exception is the
 //!   HTTP resolver ([`RESOLVER_ALLOWED`]): `caller_for` builds a caller in
@@ -155,11 +158,22 @@ const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/registry.rs", 1),
 ];
 
-/// Tenant-scoped files whose `EventInput::new(DEFAULT_ORG, ...)` sites are
-/// still pending migration to the affected row's organization (task #2954).
-/// This list only shrinks: each family leaves it in the same PR that converts
-/// its ledger writes to `EVENT_ORG_ALLOWED`, so no converted file can regress
-/// to `DEFAULT_ORG` and no stale entry can linger.
+/// Shared cross-module helpers that still hard-code `DEFAULT_ORG` internally.
+/// Calls to these helpers count against [`LEGACY_DEFAULT_EVENT_FILES`] in the
+/// same exact two-way ratchet as `EventInput::new(DEFAULT_ORG, ...)` and
+/// `EventInput { org_id: DEFAULT_ORG, .. }` literals, so no new file can
+/// silently route tenant events into `DEFAULT_ORG` through a legacy helper.
+/// Remove each helper from this list in the PR that converts it to row org.
+const LEGACY_DEFAULT_EMITTERS: &[&str] =
+    &["agents::emit(", "tasks::emit(", "plans::emit(", "node_queue::emit("];
+
+/// Tenant-scoped files whose `DEFAULT_ORG` event sites (direct
+/// `EventInput::new(DEFAULT_ORG, ...)`, `EventInput { org_id: DEFAULT_ORG, .. }`
+/// struct literals, and calls to [`LEGACY_DEFAULT_EMITTERS`]) are still pending
+/// migration to the affected row's organization (task #2954). This list only
+/// shrinks: each family leaves it in the same PR that converts its ledger
+/// writes to `EVENT_ORG_ALLOWED`, so no converted file can regress to
+/// `DEFAULT_ORG` and no stale entry can linger.
 const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-deliverables/src/files.rs", 4),
     ("ua-deliverables/src/lib.rs", 2),
@@ -167,32 +181,39 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-store/src/graph.rs", 1),
     ("ua-store/src/org.rs", 1),
     ("ua-tools/src/approvals.rs", 4),
-    ("ua-tools/src/families/agents.rs", 1),
+    ("ua-tools/src/families/agents.rs", 2),
     ("ua-tools/src/families/code/index.rs", 1),
     ("ua-tools/src/families/code/lint.rs", 1),
     ("ua-tools/src/families/continuity/conversation.rs", 1),
     ("ua-tools/src/families/continuity/handoff.rs", 1),
-    ("ua-tools/src/families/evidence.rs", 1),
+    ("ua-tools/src/families/dispatch/credential.rs", 3),
+    ("ua-tools/src/families/dispatch/mod.rs", 1),
+    ("ua-tools/src/families/evidence.rs", 2),
     ("ua-tools/src/families/export.rs", 2),
     ("ua-tools/src/families/governance/bindings.rs", 2),
     ("ua-tools/src/families/governance/claim_release.rs", 2),
     ("ua-tools/src/families/governance/holds.rs", 1),
+    ("ua-tools/src/families/governance/lifecycle.rs", 5),
     ("ua-tools/src/families/governance/proposals.rs", 1),
     ("ua-tools/src/families/governance/worktrees.rs", 1),
     ("ua-tools/src/families/graph.rs", 2),
     ("ua-tools/src/families/harness_config/mod.rs", 1),
-    ("ua-tools/src/families/messaging.rs", 1),
-    ("ua-tools/src/families/node_queue/credentials.rs", 1),
+    ("ua-tools/src/families/messaging.rs", 2),
+    ("ua-tools/src/families/node_queue/credentials.rs", 3),
     ("ua-tools/src/families/node_queue/mod.rs", 1),
+    ("ua-tools/src/families/nodes.rs", 4),
     ("ua-tools/src/families/notify.rs", 1),
     ("ua-tools/src/families/plans.rs", 1),
     ("ua-tools/src/families/relay/mod.rs", 2),
-    ("ua-tools/src/families/routines.rs", 5),
+    ("ua-tools/src/families/routines.rs", 6),
     ("ua-tools/src/families/sessions_lifecycle.rs", 1),
     ("ua-tools/src/families/skill_registry.rs", 1),
     ("ua-tools/src/families/tasks/graph.rs", 1),
     ("ua-tools/src/families/tasks/mod.rs", 1),
+    ("ua-tools/src/families/tokens.rs", 2),
+    ("ua-tools/src/families/wake.rs", 2),
     ("ua-tools/src/families/workflows/engine.rs", 3),
+    ("ua-tools/src/sessions.rs", 1),
 ];
 
 /// The value the resolver's literals may set `org_id` to.
@@ -202,20 +223,47 @@ const RESOLVER_ORG: &str = "id.org_id.clone()";
 const GITHUB_CALLER_FOR_HOME: &str = "ua-tools/src/families/github/";
 
 fn findings(files: &[(PathBuf, String)]) -> Vec<String> {
-    findings_with_default_ratchet(files, false)
+    findings_with_default_ratchet(files, false, false)
 }
 
 fn findings_with_default_ratchet(
     files: &[(PathBuf, String)],
     enforce_default_allowlist: bool,
+    check_unvisited: bool,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    let mut legacy_seen: std::collections::BTreeMap<&'static str, usize> =
-        LEGACY_DEFAULT_EVENT_FILES.iter().map(|(s, _)| (*s, 0)).collect();
+    let mut visited_global: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
+    let mut visited_legacy: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
     for (path, src) in files {
         let name = path.display();
         let m = without_tests(src);
         let unix_path = path.to_string_lossy().replace('\\', "/");
+        let global_entry =
+            GLOBAL_DEFAULT_EVENT_FILES.iter().find(|(suffix, _)| unix_path.ends_with(suffix)).copied();
+        let legacy_entry =
+            LEGACY_DEFAULT_EVENT_FILES.iter().find(|(suffix, _)| unix_path.ends_with(suffix)).copied();
+        if let Some((suffix, _)) = global_entry {
+            visited_global.insert(suffix);
+        }
+        if let Some((suffix, _)) = legacy_entry {
+            visited_legacy.insert(suffix);
+        }
+        let allowed_cap = global_entry.map_or(0, |(_, g)| g) + legacy_entry.map_or(0, |(_, l)| l);
+        let mut default_count = 0usize;
+        let mut record_default = |at: usize, what: &str, out: &mut Vec<String>| {
+            if !enforce_default_allowlist {
+                return;
+            }
+            default_count += 1;
+            if default_count > allowed_cap {
+                out.push(format!(
+                    "{name}:{}: {what} writes a DEFAULT_ORG event outside GLOBAL_DEFAULT_EVENT_FILES / \
+                     LEGACY_DEFAULT_EVENT_FILES (allowed {allowed_cap}, saw {default_count}); tenant \
+                     events must write the affected row's org_id",
+                    line_of(&m, at)
+                ));
+            }
+        };
         let mut resolver_left =
             RESOLVER_ALLOWED.iter().find(|(suffix, _)| unix_path.ends_with(suffix)).map_or(0, |(_, n)| *n);
         for ty in ["Caller", "EventInput"] {
@@ -227,17 +275,19 @@ fn findings_with_default_ratchet(
                 }
                 let open = at + ty.len() + 1;
                 let body = &m[open + 1..close_brace(&m, open) - 1];
-                if let Some(v) = org_field(body)
-                    && !is_default_org(v)
-                {
-                    if ty == "Caller" && resolver_left > 0 && v == RESOLVER_ORG {
-                        resolver_left -= 1;
-                        continue;
+                if let Some(v) = org_field(body) {
+                    if !is_default_org(v) {
+                        if ty == "Caller" && resolver_left > 0 && v == RESOLVER_ORG {
+                            resolver_left -= 1;
+                            continue;
+                        }
+                        out.push(format!(
+                            "{name}:{}: {ty} literal sets org_id to `{v}`, not DEFAULT_ORG",
+                            line_of(&m, at)
+                        ));
+                    } else if ty == "EventInput" {
+                        record_default(at, "EventInput literal", &mut out);
                     }
-                    out.push(format!(
-                        "{name}:{}: {ty} literal sets org_id to `{v}`, not DEFAULT_ORG",
-                        line_of(&m, at)
-                    ));
                 }
             }
         }
@@ -246,13 +296,6 @@ fn findings_with_default_ratchet(
             .filter(|(suffix, _, _)| unix_path.ends_with(suffix))
             .map(|(_, expr, n)| (*expr, *n))
             .collect();
-        let global_cap = GLOBAL_DEFAULT_EVENT_FILES
-            .iter()
-            .find(|(suffix, _)| unix_path.ends_with(suffix))
-            .map(|(_, n)| *n);
-        let legacy_entry =
-            LEGACY_DEFAULT_EVENT_FILES.iter().find(|(suffix, _)| unix_path.ends_with(suffix)).copied();
-        let mut default_count = 0usize;
         for at in find_all(&m, "EventInput::new(") {
             let from = at + "EventInput::new(".len();
             let arg = expr_at(&m, from, m.len());
@@ -268,29 +311,20 @@ fn findings_with_default_ratchet(
                      organization of the affected row)",
                     line_of(&m, at)
                 ));
-            } else if enforce_default_allowlist {
-                default_count += 1;
-                let allowed_cap = match (global_cap, legacy_entry) {
-                    (Some(g), None) => g,
-                    (None, Some((suffix, l))) => {
-                        *legacy_seen.get_mut(suffix).unwrap() += 1;
-                        l
-                    }
-                    (Some(g), Some((suffix, l))) => {
-                        *legacy_seen.get_mut(suffix).unwrap() += 1;
-                        g + l
-                    }
-                    (None, None) => 0,
-                };
-                if default_count > allowed_cap {
-                    out.push(format!(
-                        "{name}:{}: EventInput::new uses DEFAULT_ORG outside GLOBAL_DEFAULT_EVENT_FILES / \
-                         LEGACY_DEFAULT_EVENT_FILES (allowed {allowed_cap}, saw {default_count}); tenant \
-                         events must write the affected row's org_id",
-                        line_of(&m, at)
-                    ));
-                }
+            } else {
+                record_default(at, "EventInput::new", &mut out);
             }
+        }
+        for helper in LEGACY_DEFAULT_EMITTERS {
+            for at in find_all(&m, helper) {
+                record_default(at, helper.trim_end_matches('('), &mut out);
+            }
+        }
+        if enforce_default_allowlist && default_count < allowed_cap {
+            out.push(format!(
+                "{name}: GLOBAL_DEFAULT_EVENT_FILES / LEGACY_DEFAULT_EVENT_FILES allows {allowed_cap} \
+                 DEFAULT_ORG site(s) but only {default_count} remain; shrink or remove the entry"
+            ));
         }
         for (at, _) in m.match_indices(".org_id =") {
             if m[at..].starts_with(".org_id ==") {
@@ -335,13 +369,18 @@ fn findings_with_default_ratchet(
             }
         }
     }
-    if enforce_default_allowlist {
-        for &(suffix, cap) in LEGACY_DEFAULT_EVENT_FILES {
-            let seen = legacy_seen[suffix];
-            if seen < cap {
+    if enforce_default_allowlist && check_unvisited {
+        for &(suffix, cap) in GLOBAL_DEFAULT_EVENT_FILES {
+            if cap == 0 || !visited_global.contains(suffix) {
                 out.push(format!(
-                    "LEGACY_DEFAULT_EVENT_FILES entry {suffix:?} allows {cap} DEFAULT_ORG site(s) but only \
-                     {seen} remain; shrink or remove the entry"
+                    "GLOBAL_DEFAULT_EVENT_FILES entry {suffix:?} (cap {cap}) matches no file or has zero cap"
+                ));
+            }
+        }
+        for &(suffix, cap) in LEGACY_DEFAULT_EVENT_FILES {
+            if cap == 0 || !visited_legacy.contains(suffix) {
+                out.push(format!(
+                    "LEGACY_DEFAULT_EVENT_FILES entry {suffix:?} (cap {cap}) matches no file or has zero cap"
                 ));
             }
         }
@@ -370,7 +409,7 @@ fn non_test_callers_and_events_are_in_the_default_organization() {
         })
         .sum();
     assert!(events > 100, "found only {events} EventInput::new and emit( calls outside tests");
-    let found = findings_with_default_ratchet(&files, true);
+    let found = findings_with_default_ratchet(&files, true, true);
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
@@ -463,21 +502,36 @@ fn the_vault_ingest_mark_is_the_one_event_in_the_callers_organization() {
 #[test]
 fn converted_and_unlisted_files_cannot_write_default_org_events() {
     let check_default = |path: &str, src: &str| {
-        findings_with_default_ratchet(&[(PathBuf::from(path), src.to_string())], true)
-            .into_iter()
-            .filter(|f| !f.starts_with("LEGACY_DEFAULT_EVENT_FILES"))
-            .collect::<Vec<_>>()
+        findings_with_default_ratchet(&[(PathBuf::from(path), src.to_string())], true, false)
     };
-    // Converted families (managed_secrets, github/credentials) must not regress to DEFAULT_ORG.
+    // Converted families (managed_secrets, github/credentials) and brand-new files
+    // must not regress to DEFAULT_ORG via EventInput::new, struct literal, or legacy helper.
     for path in [
         "crates/ua-tools/src/families/managed_secrets.rs",
         "crates/ua-tools/src/families/github/credentials.rs",
         "crates/ua-tools/src/families/brand_new_family.rs",
     ] {
-        let found = check_default(path, "fn f() { EventInput::new(ua_core::DEFAULT_ORG, \"x\", p); }");
-        assert_eq!(found.len(), 1, "{path}: {found:?}");
-        assert!(found[0].contains("DEFAULT_ORG outside"), "{found:?}");
+        for (kind, snippet) in [
+            ("EventInput::new", "fn f() { EventInput::new(ua_core::DEFAULT_ORG, \"x\", p); }"),
+            (
+                "EventInput literal",
+                "fn f() { let _ = EventInput { org_id: ua_core::DEFAULT_ORG.into(), channel: c, payload: p }; }",
+            ),
+            ("agents::emit", "fn f() { crate::families::agents::emit(tx, org, c, p, by, None); }"),
+            ("tasks::emit", "fn f() { crate::families::tasks::emit(tx, org, c, p, by); }"),
+            ("plans::emit", "fn f() { crate::families::plans::emit(tx, caller, c, p); }"),
+            ("node_queue::emit", "fn f() { super::node_queue::emit(tx, org, c, p, by, None); }"),
+        ] {
+            let found = check_default(path, snippet);
+            assert_eq!(found.len(), 1, "{path} ({kind}): {found:?}");
+            assert!(found[0].contains("DEFAULT_ORG event outside"), "{path} ({kind}): {found:?}");
+        }
     }
+    // Global files are also two-way exact: spare allowance cannot accumulate.
+    let spare = check_default("crates/ua-tools/src/registry.rs", "fn f() {}");
+    assert_eq!(spare.len(), 1, "{spare:?}");
+    assert!(spare[0].contains("shrink or remove"), "{spare:?}");
+
     // Converted families may write their pinned row-org expression, not caller.org_id.
     let ok = check_default(
         "crates/ua-tools/src/families/managed_secrets.rs",

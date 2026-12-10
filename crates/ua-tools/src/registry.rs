@@ -506,6 +506,13 @@ impl Registry {
             let handler_fut = (def.handler)(ctx, args);
             let work = async move {
                 let result = REGISTRY_GATED.scope(gated, handler_fut).await;
+                if matches!(result, Err(UaError::ApprovalRequired { .. })) {
+                    // A call parked by its handler has not run; release the
+                    // reservation without recording a tool_calls row so
+                    // cooldowns and rate limits do not block the approved retry.
+                    release_reservation(&mut reservation).await;
+                    return result;
+                }
                 let rec = Recorded { tool: &tool_name, action_tool: action_tool.as_deref() };
                 record_call(
                     &hub_owned,
@@ -541,6 +548,9 @@ impl Registry {
         }
 
         let result = REGISTRY_GATED.scope(plan.gated, (def.handler)(ctx, args)).await;
+        if matches!(result, Err(UaError::ApprovalRequired { .. })) {
+            return result;
+        }
         let rec = Recorded { tool: name, action_tool: routed.as_deref() };
         match (&result, page) {
             (Ok(_), true) => {}

@@ -425,9 +425,18 @@ async fn policy_require_approval_on_managed_secret_set_replaces_in_one_pass() {
     let dir = std::env::temp_dir().join(format!("ua-secret-policy-2960-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let policy_path = dir.join("policy.yaml");
+    // Pair require_approval with a cooldown and a rate_limit so we also verify
+    // that parking in a gates_in_handler() tool releases its reservation and
+    // does not block the approved retry.
     std::fs::write(
         &policy_path,
-        "rules:\n  - {name: gate_secrets, type: tool, tool: managed_secret_set, action: require_approval}\n",
+        concat!(
+            "rules:\n",
+            "  - {name: gate_secrets, type: tool, tool: managed_secret_set, action: require_approval}\n",
+            "  - {name: cool_secrets, type: cooldown, tool: managed_secret_set, cooldown_seconds: 60}\n",
+            "  - {name: limit_secrets, type: rate_limit, tool: managed_secret_set, max_calls: 2, window_seconds: 60}\n",
+            "  - {name: gate_gh, type: tool, tool: github_credential_set, action: require_approval}\n",
+        ),
     )
     .unwrap();
     let h = H::with(|c| {
@@ -440,10 +449,14 @@ async fn policy_require_approval_on_managed_secret_set_replaces_in_one_pass() {
         .err(&cos, "managed_secret_set", json!({ "name": "gated", "consumer": "mcp:fake", "value": "probe" }))
         .await;
     assert_eq!(reason(&e), "operator_only");
+    let e = h.err(&cos, "github_credential_set", json!({ "kind": "token", "value": "probe" })).await;
+    assert_eq!(reason(&e), "operator_only");
+    let e = h.err(&ops(), "github_credential_set", json!({ "kind": "token", "value": "probe" })).await;
+    assert_eq!(reason(&e), "github_credential_in_hub_config");
     let pending = h.ok(&human(), "approval_pending", json!({})).await;
     assert_eq!(pending["pending"].as_array().unwrap().len(), 0);
 
-    // First write requires one approval (policy require_approval).
+    // First write parks once (must not consume cooldown or rate_limit), then succeeds on approved retry.
     let first = h
         .approved(
             &ops(),
@@ -455,8 +468,22 @@ async fn policy_require_approval_on_managed_secret_set_replaces_in_one_pass() {
     assert_eq!(first["replaced"], false);
     assert!(first["approval_id"].is_i64());
 
-    // Replacing the existing secret under policy require_approval must succeed
-    // in ONE approval pass (never double-gating into an infinite loop).
+    // Clear the recorded tool_call timestamp so cooldown permits the replacement attempt,
+    // while keeping the rate_limit budget at 1 of 2 used.
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE tool_calls SET started_at = '2000-01-01T00:00:00+00:00' WHERE tool = 'managed_secret_set'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Replacing the existing secret under policy require_approval + cooldown + rate_limit
+    // must succeed in ONE approval pass (never double-gating into an infinite loop and
+    // never consuming cooldown/rate_limit on the parked call).
     let second = h
         .approved(
             &ops(),
