@@ -232,15 +232,24 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
             }
         }
         assert_privileged(&caller, &n.tags, Some(n.salience))?;
-        let mut restored_tags = n.tags.clone();
-        restored_tags.retain(|t| t != SUPERSEDED_BY_HUMAN_TAG);
-        let since = note::last_version(tx, &org, &id)?;
-        let ts = clock.now();
+        let stripped = n.tags.iter().any(|t| t == SUPERSEDED_BY_HUMAN_TAG);
+        let new_tags = if stripped {
+            let mut restored_tags = n.tags.clone();
+            restored_tags.retain(|t| t != SUPERSEDED_BY_HUMAN_TAG);
+            Some(json_text(&restored_tags))
+        } else {
+            None
+        };
+        let since = if stripped { note::last_version(tx, &org, &id)? } else { 0 };
         tx.execute(
-            "UPDATE memory SET superseded_by = NULL, valid_to = NULL, tags = ?1 WHERE id = ?2 AND org_id = ?3",
-            params![json_text(&restored_tags), id, org],
+            "UPDATE memory SET superseded_by = NULL, valid_to = NULL, \
+             tags = COALESCE(?1, tags) WHERE id = ?2 AND org_id = ?3",
+            params![new_tags, id, org],
         )?;
-        note::stamp_versions(tx, &org, &id, since, &ts)?;
+        if stripped {
+            let ts = clock.now();
+            note::stamp_versions(tx, &org, &id, since, &ts)?;
+        }
         emit(
             tx,
             &org,

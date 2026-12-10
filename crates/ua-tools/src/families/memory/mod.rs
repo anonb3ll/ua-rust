@@ -181,12 +181,14 @@ fn register_save(r: &mut Registry) {
     r.add(
         tool(
             "memory_save",
-            "Create a memory note (omit id) or update one (pass id). Replacing a note another author owns is \
-             refused unless overwrite=True (the old text is kept as a tombstone); append=True adds an attributed \
-             block instead. Omitted title/tags keep stored values on update. Supports salience, confidence, \
-             expires_at, supersedes (create only), contradicts, epistemic/evidence, idempotency_key and \
-             expected_revision (compare-and-set). The broadcast tag and salience above 0.8 are human-only. \
-             Every content or tag change is kept in the note's version history. Returns {id, created, revision}.",
+            "Create a memory note (omit id) or update one (pass id). Replacing or superseding a note another \
+             author owns is refused unless a verified human operator passes overwrite=True (on in-place update \
+             the old text is kept as a tombstone); append=True adds an attributed block instead. Omitted \
+             title/tags keep stored values on update. Supports salience, confidence, expires_at, supersedes \
+             (create only), contradicts, epistemic/evidence, idempotency_key and expected_revision \
+             (compare-and-set). The broadcast tag and salience above 0.8 are human-only (including updates, \
+             appends, supersedes and restores). Every content or tag change is kept in the note's version \
+             history. Returns {id, created, revision}.",
             save,
         )
         .family("memory"),

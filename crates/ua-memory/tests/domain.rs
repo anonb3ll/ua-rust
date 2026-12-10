@@ -513,7 +513,8 @@ async fn human_supersede_overwrite_and_salience_restore_guards() {
     assert_eq!(got_a["tags"], json!(["pref"]), "meta:superseded-by-human must be stripped on restore");
 
     // 3. A verified human unlisted in `cfg.human_identities` also blocks agent
-    //    un-supersede via `meta:superseded-by-human`.
+    //    un-supersede via `meta:superseded-by-human`, and the note owner CANNOT
+    //    strip `meta:superseded-by-human` via `memory_save` update to bypass it.
     save::save(
         &db,
         &cfg,
@@ -527,6 +528,20 @@ async fn human_supersede_overwrite_and_salience_restore_guards() {
     )
     .await
     .unwrap();
+    let e_strip_marker = save::save(
+        &db,
+        &cfg,
+        &b1,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            content: "Owner tries to strip meta:superseded-by-human.".into(),
+            tags: Some(vec!["pref".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e_strip_marker.reason_code(), Some("human_only"), "{e_strip_marker:?}");
     let e_unlisted = lifecycle::restore(&db, &cfg, &b1, note_a.clone()).await.unwrap_err();
     assert_eq!(e_unlisted.reason_code(), Some("human_only"), "{e_unlisted:?}");
     let restored2 = lifecycle::restore(&db, &cfg, &unlisted_human, note_a.clone()).await.unwrap();

@@ -33,7 +33,8 @@ pub struct SaveRequest {
     /// Append an attributed block to an existing note instead of replacing
     /// its content. Safe on a peer's note. Needs `id`.
     pub append: bool,
-    /// Replace a note owned by another author. The replaced content is kept
+    /// Replace or supersede a note owned by another author. Restricted to a
+    /// verified human operator; on in-place update the replaced content is kept
     /// as an attributed tombstone at the end of the new content.
     pub overwrite: bool,
     /// On create: only report similar existing notes, write nothing.
@@ -510,6 +511,15 @@ fn update(tx: &mut WriteTx<'_>, caller: &Caller, p: Prepared, id: &str, ts: &str
     let author = p.author.as_deref();
     let verified_actor = verified(caller);
     let human = ua_org::authz::human(caller);
+    if !human && old.tags.iter().any(|t| t == SUPERSEDED_BY_HUMAN_TAG) {
+        return Err(UaError::denied(
+            "human_only",
+            format!(
+                "memory note {id:?} was superseded by a verified human; only a verified human \
+                 identity can edit or restore it."
+            ),
+        ));
+    }
     let owner = old.author.as_deref();
     let peer = owner.is_some() && owner != verified_actor;
     // Clobber guard: only the verified note owner or a verified human operator
@@ -540,7 +550,17 @@ fn update(tx: &mut WriteTx<'_>, caller: &Caller, p: Prepared, id: &str, ts: &str
     } else {
         p.content.clone()
     };
-    let final_tags = p.tags.clone().unwrap_or_else(|| old.tags.clone());
+    let mut final_tags = p.tags.clone().unwrap_or_else(|| old.tags.clone());
+    if !human {
+        // Non-human callers cannot strip system `meta:*` markers on update.
+        for t in &old.tags {
+            if t.starts_with("meta:") && !final_tags.contains(t) {
+                final_tags.push(t.clone());
+            }
+        }
+        final_tags.sort();
+        final_tags.dedup();
+    }
     // A broadcast or high-salience note stays human-only even when `tags` or
     // `salience` is omitted or cleared on update.
     assert_privileged(caller, &old.tags, Some(old.salience))?;
