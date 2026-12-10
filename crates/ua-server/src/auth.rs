@@ -18,7 +18,9 @@
 //!
 //! Without a bearer, a Control Center session cookie authenticates `/ui` and
 //! `/api` requests (never `/mcp`), and every state-changing cookie request
-//! must carry the session's CSRF token in `X-CSRF-Token`.
+//! must carry the session's CSRF token: on `/api` in `X-CSRF-Token`, checked
+//! here; on `/ui` in that header or a `_csrf` form field, checked by
+//! [`crate::ui::csrf::protect`] (the one CSRF check there).
 //!
 //! Comparison is constant time. A 401 carries the RFC 9728 challenge
 //! (`resource_metadata`) when OAuth is on. With `enforce_auth` off — a
@@ -495,7 +497,13 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
     } else if let Some(session) =
         if cookie_scope { login::session_from_headers(&state, req.headers()).await } else { None }
     {
-        if login::is_unsafe(req.method()) {
+        // `/ui` has exactly one CSRF check, `ui::csrf::protect`: it expects
+        // this session's token in the header or the `_csrf` form field (no-JS
+        // forms send no header) and checks the origin. Every `/ui` route is
+        // in `ui::routes`, under that layer, and its handlers' `Ui`
+        // extractor refuses a request that layer did not pass. Everything
+        // else in cookie scope (`/api`) needs the header here.
+        if login::is_unsafe(req.method()) && !path_is(&path, "/ui") {
             let provided = req.headers().get(CSRF_HEADER).and_then(|v| v.to_str().ok());
             if !login::csrf_matches(&session, provided) {
                 let body = serde_json::json!({ "ok": false, "error": "csrf", "message": "missing or wrong X-CSRF-Token" });

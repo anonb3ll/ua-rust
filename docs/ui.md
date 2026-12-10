@@ -93,10 +93,14 @@ machines.
 
 ## Security
 
-- **CSRF.** A random token lives in the `ua_csrf` cookie (`SameSite=Strict`,
-  `HttpOnly`, path `/ui`, `Secure` over HTTPS). Pages render the same token
-  into `hx-headers`, so htmx sends it as `X-CSRF-Token`; plain forms carry it
-  in a hidden `_csrf` field. A POST without a matching token, with a
+- **CSRF.** One check, `ui::csrf::protect`, guards every state-changing
+  `/ui` request. For a signed-in browser session the token is the session's
+  own CSRF token (the one `GET /api/session` returns). Without a session (a
+  bearer token, or local anonymous use) it is a random token in the
+  `ua_csrf` cookie (`SameSite=Strict`, `HttpOnly`, path `/ui`, `Secure` over
+  HTTPS), issued on the first page. Pages render that token into
+  `hx-headers`, so htmx sends it as `X-CSRF-Token`; plain forms carry it in
+  a hidden `_csrf` field. A POST without a matching token, with a
   cross-site `Sec-Fetch-Site`, or with an `Origin` that matches neither the
   host the request names nor the origin of `public_url` is refused with
   `403`. `X-Forwarded-Host` and `X-Forwarded-Proto` count only from a peer
