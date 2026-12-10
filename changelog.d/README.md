@@ -45,8 +45,8 @@ scripts/changelog-compile.sh           # fold them in (release time only)
 entries do not start with a `- ` bullet, or a `### ` line names a section
 `[Unreleased]` does not have. The `vocab` CI job runs
 `scripts/changelog-gate.sh`, which runs that check and fails a pull request
-that edits `CHANGELOG.md` directly, unless it is a release compile (it deletes every
-fragment and leaves none) or its number is in
+that edits `CHANGELOG.md` directly, unless it is a release compile (it deletes
+every fragment and leaves none) or its number is in
 `scripts/changelog-grandfathered.txt`.
 
 Folding runs by hand when a release is cut (`docs/operations.md`, section 9).
