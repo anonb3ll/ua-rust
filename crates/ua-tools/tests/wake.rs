@@ -602,3 +602,51 @@ async fn any_verified_human_may_decline() {
         w.manage(&agent("lead-1"), "session_wake_decline", json!({ "session_id": sid })).await.unwrap_err();
     assert_eq!(code(&e), "not_authorized");
 }
+
+#[tokio::test]
+async fn wake_check_refuses_stopped_agent_and_delivered_receipt_keeps_breaker_pause() {
+    let w = W::new();
+    let sid = w.setup("box", "box").await;
+    w.arm(&sid).await;
+    w.send("request", true).await;
+    w.age_mail();
+    let offer = w.poll("box").await.remove(0);
+
+    // Stopping the agent after the offer was issued must cause node_wake_check to refuse it.
+    let op = Caller { profile: Profile::Operator, enforce_profile: false, ..human() };
+    w.manage(&op, "agent_pause", json!({ "agent": "builder-1", "reason": "maintenance" })).await.unwrap();
+    let checked = w.check(&offer).await;
+    assert_eq!(
+        checked["valid"], false,
+        "in-flight offer must not pass check while agent is stopped: {checked}"
+    );
+
+    // Resume the agent, check succeeds, then simulate 3 unacked attempts (breaker tripped)
+    // and deliver a receipt with unacked_wakes = 0 -> paused_reason must stay 'no_inbox_read'.
+    w.manage(&op, "agent_resume", json!({ "agent": "builder-1", "reason": "back online" })).await.unwrap();
+    let checked = w.check(&offer).await;
+    assert_eq!(checked["valid"], true, "{checked}");
+    w.sql(&format!(
+        "UPDATE session_wake SET unacked_attempts = 3, unacked_wakes = 0, paused_reason = 'no_inbox_read' \
+         WHERE session_id = '{sid}'"
+    ));
+    let r = w.receipt(&offer, "delivered", None).await;
+    assert_eq!(r["recorded"], true, "{r}");
+    let paused: Option<String> = w
+        .hub
+        .db()
+        .read({
+            let sid = sid.clone();
+            move |c| {
+                Ok(c.query_row("SELECT paused_reason FROM session_wake WHERE session_id = ?1", [sid], |r| {
+                    r.get(0)
+                })?)
+            }
+        })
+        .unwrap();
+    assert_eq!(
+        paused.as_deref(),
+        Some("no_inbox_read"),
+        "delivered receipt must not clear paused_reason while unacked_attempts >= BREAKER_AFTER"
+    );
+}

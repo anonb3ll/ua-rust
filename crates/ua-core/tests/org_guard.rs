@@ -123,6 +123,7 @@ const RESOLVER_ALLOWED: &[(&str, usize)] = &[("ua-server/src/auth.rs", 2)];
 /// the affected row's organization.
 const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-tools/src/families/vault/ingest.rs", "m.org", 1),
+    ("ua-tools/src/families/node_queue/mod.rs", "org", 1),
     ("ua-tools/src/families/managed_secrets.rs", "org", 2),
     ("ua-tools/src/families/managed_secrets.rs", "&org", 2),
     ("ua-tools/src/families/github/credentials.rs", "&org", 2),
@@ -335,7 +336,7 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/messaging.rs", 2),
     ("ua-tools/src/families/node_queue/claim.rs", 1),
     ("ua-tools/src/families/node_queue/credentials.rs", 3),
-    ("ua-tools/src/families/node_queue/mod.rs", 2),
+    ("ua-tools/src/families/node_queue/mod.rs", 1),
     ("ua-tools/src/families/node_queue/relay.rs", 1),
     ("ua-tools/src/families/nodes.rs", 4),
     ("ua-tools/src/families/notify.rs", 4),

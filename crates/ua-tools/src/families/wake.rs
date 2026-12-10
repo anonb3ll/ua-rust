@@ -782,6 +782,9 @@ fn check_offer(
             remaining = 0.0;
         }
     }
+    if remaining > 0.0 && governance::stopped(tx, &row.agent, None)?.is_some() {
+        remaining = 0.0;
+    }
     if remaining > 0.0 && trigger(tx, org, &row.agent, &sid, row.last_wake_seq, seq)?.n == 0 {
         remaining = 0.0;
     }
@@ -904,7 +907,11 @@ fn record_receipt(
                 if fresh_hour { Some(stamp) } else { row.hour_started_at },
                 if fresh_hour { 1 } else { row.wakes_last_hour + 1 },
                 unacked,
-                (unacked >= BREAKER_AFTER).then_some(PAUSED_NO_READ),
+                if unacked.max(row.unacked_attempts) >= BREAKER_AFTER {
+                    Some(PAUSED_NO_READ)
+                } else {
+                    row.paused_reason.as_deref()
+                },
                 same_generation,
                 outcome,
                 reason,

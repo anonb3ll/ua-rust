@@ -713,10 +713,11 @@ pub struct AttestArgs {
 }
 
 /// Device acceptance reads its evidence (the acceptance items' ACP events)
-/// back from the ledger, and another organization's node events keep no
-/// event data in the default organization's ledger (`ledger_payload`), so a
-/// run can only be evaluated for the default organization's nodes. Another
-/// organization is refused before anything is queued.
+/// back from the ledger; another organization's node events are still reduced
+/// by `ledger_payload` (dropping ACP payload detail until `VISIBLE_EVENT`
+/// filters public channels by `org_id`), so a run can only be evaluated for
+/// the default organization's nodes. Another organization is refused before
+/// anything is queued.
 fn default_only(org: &str) -> UaResult<()> {
     if org == ua_core::DEFAULT_ORG {
         Ok(())
@@ -762,6 +763,13 @@ fn first_root(node: &NodeRow) -> Option<String> {
         .find_map(|r| r.get("path").and_then(Value::as_str).map(str::to_string))
 }
 
+/// The `code_sha` recorded on the node's live (`pending` or `accepted`) acceptance, if any.
+pub(crate) fn active_code_sha(c: &Connection, org: &str, node: &str) -> UaResult<Option<String>> {
+    Ok(load_row(c, org, node)?
+        .filter(|r| matches!(r.state.as_str(), "pending" | "accepted"))
+        .and_then(|r| r.code_sha))
+}
+
 /// `coordination_manage(action="node_acceptance_start")`: queue a run's two
 /// jobs and its tracking row in one transaction. Takes no approval: the
 /// jobs run no model and no harness.
@@ -774,6 +782,12 @@ pub(crate) async fn node_acceptance_start(ctx: ToolCtx, a: NodeArgs) -> UaResult
         .db()
         .write_async(move |tx| {
             let node = authorize(tx, &hub, &c2, &who, &name)?;
+            if node.retired {
+                return Err(UaError::denied(
+                    nodes::RETIRED_CODE,
+                    format!("node {name:?} is retired; un-retire it before starting device acceptance"),
+                ));
+            }
             default_only(&node.org_id)?;
             let org = node.org_id.clone();
             // Expire an abandoned run before reserving a new one.
