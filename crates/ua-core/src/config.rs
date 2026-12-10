@@ -1946,4 +1946,21 @@ provider_fallback = true
             lines_or_list(serde_json::Value::String("x y\n\n z,w \n".into())).unwrap();
         assert_eq!(one.iter().map(|p| p.expose_secret()).collect::<Vec<_>>(), vec!["x y", "z,w"]);
     }
+
+    #[test]
+    fn deliverable_release_root_expands_leading_tilde() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("c.toml");
+        std::fs::write(&file, "deliverable_release_root = \"~/ua-releases\"\n").unwrap();
+        let cfg = Config::load_inner(Some(&file), false).unwrap();
+        let expected = expand_tilde(Path::new("~/ua-releases"));
+        assert_eq!(cfg.deliverable_release_root, Some(expected));
+        if std::env::var_os("HOME").is_some() {
+            assert!(
+                cfg.deliverable_release_root.as_ref().is_some_and(|p| p.is_absolute()),
+                "expected absolute path when HOME is set: {:?}",
+                cfg.deliverable_release_root
+            );
+        }
+    }
 }

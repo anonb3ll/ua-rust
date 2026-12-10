@@ -45,18 +45,13 @@ pub fn canonicalize_lenient(p: &Path) -> std::io::Result<PathBuf> {
         return Ok(real);
     }
     let full = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir()?.join(p) };
-    resolve_lenient_depth(&full, 0)
+    let mut hops = 0usize;
+    resolve_lenient_hops(&full, &mut hops)
 }
 
 const MAX_SYMLINK_HOPS: usize = 40;
 
-fn resolve_lenient_depth(full: &Path, depth: usize) -> std::io::Result<PathBuf> {
-    if depth > MAX_SYMLINK_HOPS {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "too many levels of symbolic links",
-        ));
-    }
+fn resolve_lenient_hops(full: &Path, hops: &mut usize) -> std::io::Result<PathBuf> {
     let mut cur = PathBuf::new();
     let mut missing_depth: usize = 0;
     for comp in full.components() {
@@ -78,17 +73,26 @@ fn resolve_lenient_depth(full: &Path, depth: usize) -> std::io::Result<PathBuf> 
                         Err(_) => {
                             // If `cur` itself is a dangling symlink, resolve its
                             // target so a write/arg through a dangling symlink
-                            // cannot appear inside a sandbox root.
+                            // cannot appear inside a sandbox root. Count total
+                            // expansions across the entire call so branching
+                            // chains (`aK -> nx/../a(K-1)/../a(K-1)`) fail fast.
                             if let Ok(meta) = std::fs::symlink_metadata(&cur)
                                 && meta.file_type().is_symlink()
                                 && let Ok(target) = std::fs::read_link(&cur)
                             {
+                                *hops += 1;
+                                if *hops > MAX_SYMLINK_HOPS {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidInput,
+                                        "too many levels of symbolic links",
+                                    ));
+                                }
                                 let next = if target.is_absolute() {
                                     target
                                 } else {
                                     cur.parent().unwrap_or(Path::new("/")).join(target)
                                 };
-                                cur = resolve_lenient_depth(&next, depth + 1)?;
+                                cur = resolve_lenient_hops(&next, hops)?;
                                 if cur.exists() {
                                     missing_depth = 0;
                                 } else {
@@ -404,11 +408,7 @@ pub fn vet_command(cmd: &str, allowlist: &[String]) -> UaResult<VettedCommand> {
     {
         return Err(UaError::denied("git_config_override", "git config overrides are refused"));
     }
-    if program == "git"
-        && git_global_options(&parts)
-            .iter()
-            .any(|a| a.starts_with("-c") || a == "--config-env" || a.starts_with("--config-env="))
-    {
+    if program == "git" && git_global_options(&parts).iter().any(|a| a.starts_with("-c")) {
         return Err(UaError::denied("git_config_override", "git config overrides are refused"));
     }
     let vetted = VettedCommand { program, args: parts };
@@ -430,6 +430,7 @@ const GIT_VALUE_FLAGS: &[&str] = &[
     "--namespace",
     "--attr-source",
     "--config-env",
+    "--shallow-file",
     "--super-prefix",
 ];
 
@@ -718,5 +719,39 @@ mod tests {
         let resolved_dangling = canonicalize_lenient(&ws_root.join("dangling")).unwrap();
         assert_eq!(resolved_dangling, outside_root.join("does-not-exist"));
         assert!(resolve_in_root("dangling", std::slice::from_ref(&ws_root), true).is_err());
+
+        // Branching dangling chain (`aK -> nx/../a(K-1)/../a(K-1)`) must hit
+        // the shared total-hop cap in milliseconds rather than going
+        // exponential.
+        let chain_dir = ws_root.join("chain");
+        std::fs::create_dir_all(&chain_dir).unwrap();
+        std::fs::create_dir_all(chain_dir.join("a0")).unwrap();
+        for k in 1..=20 {
+            let target = format!("nx/../a{0}/../a{0}", k - 1);
+            std::os::unix::fs::symlink(target, chain_dir.join(format!("a{k}"))).unwrap();
+        }
+        let started = std::time::Instant::now();
+        let err = canonicalize_lenient(&chain_dir.join("a20")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "unexpected err: {err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "branching symlink chain took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn git_shallow_file_value_flag_cannot_hide_destructive_subcommands() {
+        let allow = vec!["git".to_string()];
+        for cmd in [
+            "git --shallow-file status reset --hard",
+            "git --shallow-file status clean -fdx",
+            "git --attr-source HEAD reset --hard",
+            "git --super-prefix foo/ reset --hard",
+        ] {
+            let err = vet_command(cmd, &allow).expect_err(&format!("{cmd} must be refused"));
+            assert_eq!(err.reason_code(), Some("destructive"), "{cmd}: {err:?}");
+        }
+        assert!(vet_command("git --shallow-file .git/shallow status", &allow).is_ok());
     }
 }
