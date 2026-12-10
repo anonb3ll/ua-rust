@@ -35,6 +35,11 @@
 //! task edited in between is skipped. Each close appends an
 //! `agent.github.closed_on_merge` event.
 //!
+//! Unless it is a dry run, every matched task's claimant and `next_owner`
+//! hear that the PR merged: one `inform` from the hub service `pr-watch`
+//! each, idempotent per (repository, PR, merge commit, task, recipient), so a
+//! repeated poll or redelivery replays the first notice (`notify_merged`).
+//!
 //! Merged PRs come from three places: the webhook (`pull_request` closed and
 //! merged), the poller (an open PR that left the open list and is merged),
 //! and `coordination_manage(action="queue_close_merged")`, which looks every
@@ -223,6 +228,8 @@ fn assess(
         "prior_evidence_ref": str_field(row, "evidence_ref"),
         "task_revision": str_field(row, "updated_at"),
         "base_ref": pr.base_ref,
+        "claimed_by": str_field(row, "claimed_by"),
+        "next_owner": str_field(row, "next_owner"),
     });
     if links.len() > 1 {
         entry["outcome"] = json!("ambiguous");
@@ -343,9 +350,18 @@ pub(crate) async fn close_merged(
             })
             .await?;
     }
+    let (notified, notice_errors) = if dry_run {
+        (Vec::new(), Vec::new())
+    } else {
+        let all: Vec<&Value> =
+            closed.iter().chain(&skipped).chain(&ambiguous).chain(&blocked).chain(&off_branch).collect();
+        notify_merged(hub, &org, &all).await
+    };
     Ok(json!({
         "dry_run": dry_run,
         "prs_considered": considered,
+        "notified": notified,
+        "notice_errors": notice_errors,
         "would_close": would_close,
         "closed": closed,
         "skipped": skipped,
@@ -362,6 +378,97 @@ fn text_of(org: &str, v: &Value) -> Value {
         Some(t) => ledger_text(org, t),
         None => Value::Null,
     }
+}
+
+/// The hub service that tells a task's people its pull request merged.
+pub(crate) const NOTICE_SENDER: &str = "pr-watch";
+
+/// Who hears that a task's pull request merged: its claimant and its
+/// `next_owner`, once each, never the notice sender itself.
+fn notice_recipients(m: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for key in ["claimed_by", "next_owner"] {
+        if let Some(label) = m[key].as_str().map(str::trim).filter(|l| !l.is_empty())
+            && label != NOTICE_SENDER
+            && !out.iter().any(|o| o == label)
+        {
+            out.push(label.to_string());
+        }
+    }
+    out
+}
+
+/// The notice's client id: one per (repository, PR, merge commit, task,
+/// recipient), so a repeated poll, a webhook redelivery or an on-demand pass
+/// over the same merge replays the first send instead of sending again.
+/// Message ids allow letters, digits, `.`, `_`, `:` and `-` up to 200
+/// characters; a longer id is replaced by its SHA-256.
+fn notice_id(m: &Value, recipient: &str) -> String {
+    let raw = format!(
+        "pr-merged:{}:{}:{}:t{}:{recipient}",
+        m["repo"].as_str().unwrap_or_default(),
+        m["pr"].as_u64().unwrap_or_default(),
+        m["merge_sha"].as_str().unwrap_or_default(),
+        m["task_id"].as_i64().unwrap_or_default(),
+    );
+    let id: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-') { c } else { ':' })
+        .collect();
+    if id.len() <= 200 {
+        return id;
+    }
+    use sha2::Digest;
+    format!("pr-merged:{}", hex::encode(sha2::Sha256::digest(raw.as_bytes())))
+}
+
+/// The notice body, in the shape the Python hub's pr-watch sent.
+fn notice_body(m: &Value) -> String {
+    let (url, id, sha) = (
+        m["pr_url"].as_str().unwrap_or_default(),
+        m["task_id"].as_i64().unwrap_or_default(),
+        m["merge_sha"].as_str().unwrap_or_default(),
+    );
+    if m["outcome"] == "close" {
+        return format!(
+            "PR {url}, task #{id} merged as {sha}. The hub closed the task with the merge commit as its evidence."
+        );
+    }
+    let mut body = format!("PR {url}, task #{id} merged as {sha}. Close the task once its proof is in.");
+    if let Some(reason) = m["reason"].as_str().filter(|r| !r.trim().is_empty()) {
+        let reason: String = reason.chars().take(300).collect();
+        body.push_str(&format!(" It was not closed on merge: {reason}."));
+    }
+    body
+}
+
+/// Tell each matched task's claimant and `next_owner` that its pull request
+/// merged, as [`NOTICE_SENDER`] in organization `org`. A failed send is
+/// reported and never undoes a close.
+async fn notify_merged(hub: &Hub, org: &str, matches: &[&Value]) -> (Vec<Value>, Vec<Value>) {
+    let (mut sent, mut errors) = (Vec::new(), Vec::new());
+    let mut seen = BTreeSet::new();
+    for m in matches {
+        let task = m["task_id"].as_i64();
+        for to in notice_recipients(m) {
+            let mid = notice_id(m, &to);
+            if !seen.insert(mid.clone()) {
+                continue;
+            }
+            let (o, t, id, body) = (org.to_string(), to.clone(), mid.clone(), notice_body(m));
+            let res = hub
+                .db()
+                .write_async(move |tx| {
+                    crate::families::messaging::send_system(tx, &o, NOTICE_SENDER, &t, None, &id, &body, task)
+                })
+                .await;
+            match res {
+                Ok(v) => sent.push(json!({ "task_id": task, "to_agent": to, "message_id": v["message_id"] })),
+                Err(e) => errors.push(json!({ "task_id": task, "to_agent": to, "error": e.to_string() })),
+            }
+        }
+    }
+    (sent, errors)
 }
 
 async fn close_one(hub: &Hub, actor: &Caller, m: &Value) -> UaResult<()> {

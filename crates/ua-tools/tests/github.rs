@@ -590,6 +590,62 @@ async fn queue_close_merged_is_a_dry_run_by_default() {
     assert_eq!(h.get_task(open_pr).await["status"], "open");
 }
 
+#[tokio::test]
+async fn a_merge_tells_the_claimant_and_next_owner_once() {
+    let h = H::new().await;
+    h.bind().await;
+    let claimed = h.task("being worked", Some("example/repo#7")).await;
+    h.ok(&builder(), "task_claim", json!({ "id": claimed })).await;
+    h.ok(&builder(), "task_update", json!({ "id": claimed, "next_owner": "reviewer-1" })).await;
+    // No claimant and no next owner: it closes on merge and nobody is told.
+    let unowned = h.task("nobody holds it", Some("example/repo#7")).await;
+
+    let out = h.deliver("pull_request", "notice-1", &merged_payload(7)).await.unwrap();
+    let result = &out["result"];
+    assert_eq!(result["closed"][0]["task_id"], unowned, "{out}");
+    let mut told: Vec<(i64, String)> = result["notified"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (n["task_id"].as_i64().unwrap(), n["to_agent"].as_str().unwrap().to_string()))
+        .collect();
+    told.sort();
+    assert_eq!(told, vec![(claimed, "builder-1".into()), (claimed, "reviewer-1".into())], "{out}");
+    assert_eq!(result["notice_errors"], json!([]), "{out}");
+
+    let inbox = |who: Caller, label: &'static str| {
+        let h = &h;
+        async move {
+            let out = h.ok(&who, "message_list", json!({ "to_agent": label })).await;
+            out["messages"].as_array().cloned().unwrap_or_default()
+        }
+    };
+    let mine = inbox(builder(), "builder-1").await;
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    assert_eq!(mine[0]["from_agent"], "pr-watch");
+    assert_eq!(mine[0]["act"], "inform");
+    let body = mine[0]["body"].as_str().unwrap();
+    assert!(body.contains(&format!("task #{claimed} merged as {MERGE_SHA}")), "{body}");
+    assert!(body.contains("Close the task once its proof is in"), "{body}");
+    assert!(body.contains("live claim"), "the reason it stayed open is given: {body}");
+    let reviewer = caller("reviewer-1", ActorKind::Agent, Profile::Developer);
+    assert_eq!(inbox(reviewer.clone(), "reviewer-1").await.len(), 1);
+
+    // The same merge seen again (an on-demand pass here; a poll or a
+    // redelivery alike) replays the first notice instead of sending another.
+    h.mock.lock().unwrap().pulls.insert(7, pull(7, FULL, true));
+    let again = h.act_ok(&human(), "queue_close_merged", json!({ "dry_run": false })).await;
+    assert_eq!(again["notified"].as_array().unwrap().len(), 2, "{again}");
+    assert!(again["notified"][0]["message_id"].as_str().is_some(), "{again}");
+    assert_eq!(inbox(builder(), "builder-1").await.len(), 1, "no second notice");
+    assert_eq!(inbox(reviewer, "reviewer-1").await.len(), 1, "no second notice");
+    assert_eq!(h.get_task(claimed).await["status"], "doing", "a notice never closes a claimed task");
+
+    // A dry run tells nobody.
+    let dry = h.act_ok(&lead(), "queue_close_merged", json!({})).await;
+    assert_eq!(dry["notified"], json!([]), "{dry}");
+}
+
 // --- review-ready notification and the review queue -----------------------------------
 
 #[tokio::test]
