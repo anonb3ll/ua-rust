@@ -21,9 +21,10 @@
 //!
 //! Each claim gets `verified`, `mismatch` (live state contradicts it) or
 //! `insufficient` (it could not be checked). An `expect` the resolver does
-//! not recognise for its kind is `insufficient`, never `verified` on the
-//! reference's existence alone. A `next_action` naming a high-risk step needs
-//! a verified T0 or T1 claim. A handoff that says an approval or
+//! not recognise for its kind (any `expect` at all on a message, commit or doc
+//! claim, which check existence only) is `insufficient`, never `verified` on
+//! the reference's existence alone. A `next_action` naming a high-risk step
+//! needs a verified T0 or T1 claim and no contradicted claim. A handoff that says an approval or
 //! authorization was given (in `why`, `done`, `next_action`, or an evidence
 //! item) is never `verified`: nothing here reads what a message says, so an
 //! approval is never evaluated.
@@ -132,6 +133,14 @@ fn unrecognised(kind: &str, expect: &str, known: &str) -> Outcome {
         Some(T1),
         format!("unrecognised expectation {expect:?} for a {kind}: expect {known}"),
     )
+}
+
+/// The claim's `expect`, when it says anything. The message, commit and doc
+/// resolvers check existence only, so any expectation they are given is one
+/// they cannot compare: it is `insufficient`, never `verified` on existence.
+fn uncomparable(kind: &str, claim: &Claim) -> Option<Outcome> {
+    let e = claim.expect.as_deref().map(str::trim).filter(|e| !e.is_empty())?;
+    Some(unrecognised(kind, e, "no expectation (a claim of this kind checks existence only)"))
 }
 
 /// What each resolver evaluates: the reference's existence, state or sender,
@@ -299,6 +308,9 @@ impl Resolvers<'_> {
     }
 
     async fn message(&mut self, claim: &Claim, cx: &Context) -> Outcome {
+        if let Some(o) = uncomparable("message", claim) {
+            return o;
+        }
         let (org, id) = (self.ctx.caller.org_id.clone(), claim.reference.clone());
         let row = match self.ctx.hub.db().read_async(move |c| parent(c, &org, &id)).await {
             Ok(r) => r,
@@ -324,6 +336,9 @@ impl Resolvers<'_> {
     }
 
     async fn commit(&mut self, claim: &Claim) -> Outcome {
+        if let Some(o) = uncomparable("commit", claim) {
+            return o;
+        }
         if !is_hex_sha(&claim.reference) {
             return Outcome::new(MISMATCH, None, "not a commit SHA");
         }
@@ -467,6 +482,9 @@ impl Resolvers<'_> {
     }
 
     async fn doc(&mut self, claim: &Claim) -> Outcome {
+        if let Some(o) = uncomparable("doc", claim) {
+            return o;
+        }
         if let Some(id) = claim.reference.strip_prefix("memory:") {
             if !self.profile_allows("memory_get") {
                 return Outcome::new(INSUFFICIENT, None, "memory_get is not available to your profile");
@@ -638,7 +656,10 @@ async fn ground(ctx: &ToolCtx, handoff: Option<&Value>, sender: &str, caller: Op
         "verdict": verdict,
         "reasons": reasons,
         "high_risk": high_risk,
-        "high_risk_met": strong && authorization != AUTH_NOT_CHECKED,
+        // Stricter than the Python hub: a contradicted claim anywhere in the
+        // handoff also fails the high-risk rule, so a consumer reading
+        // `high_risk_met` alone never proceeds on a `mismatch` report.
+        "high_risk_met": strong && authorization != AUTH_NOT_CHECKED && verdict != MISMATCH,
         "authorization": authorization,
         "authorization_checked": false,
         "authorization_reference": if cited { json!(AUTH_REF_OPERATOR_MESSAGE) } else { Value::Null },

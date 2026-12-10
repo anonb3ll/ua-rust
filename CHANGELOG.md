@@ -23,7 +23,9 @@ from its commit history.
   T0 or T1 claim, and a handoff that says an approval was given is never
   `verified` (`authorization: "not_checked"`, read from `next_action` too).
   A cited message is T0 only when a person sent it as a verified identity, an
-  `expect` a resolver does not recognise is `insufficient`, and a GitHub 404
+  `expect` a resolver does not recognise (any `expect` on a message, commit or
+  doc claim) is `insufficient`, `high_risk_met` is false when any claim is a
+  `mismatch`, and a GitHub 404
   is `insufficient` (the token may not see the repository). Visibility is
   `message_list`'s. Unlike the Python hub it writes no
   `agent.message.grounding` event; its only write is the session heartbeat

@@ -286,8 +286,13 @@ was given is never `verified`; at most 15 resolver calls. What differs:
   a state (`open`, `merged`, `closed`) or a head SHA; for a CI run, a
   conclusion (`success`, `failure`, `cancelled`, `skipped`, `neutral`,
   `timed_out`), and an empty one means `success`. Anything else ("approved",
-  "passing") is `insufficient` with a detail naming it. The Python hub skipped
-  the comparison and verified the claim on the reference's existence.
+  "passing") is `insufficient` with a detail naming it. Message, commit and
+  doc claims check existence only, so any `expect` on them is `insufficient`.
+  The Python hub skipped the comparison and verified the claim on the
+  reference's existence.
+- **`high_risk_met` is false when any claim is a `mismatch`.** The Python hub
+  set it from the strongest verified claim alone, so a report whose overall
+  verdict was `mismatch` could still say the high-risk rule was met.
 - **`next_action` is read for an approval claim.** "merge PR 12, operator
   approved" is `authorization: "not_checked"`. The Python hub read only
   `why`, `done` and the evidence items. A plan that only mentions an approval

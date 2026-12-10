@@ -1896,10 +1896,23 @@ async fn handoff_ground_never_verifies_an_unrecognised_expectation() {
     assert!(pr["detail"].as_str().unwrap().contains("unrecognised expectation \"approved\""), "{pr}");
     assert_eq!(r["high_risk_met"], false);
 
-    // No expectation: a run is held to success.
-    let evidence = json!([{ "kind": "ci_run", "ref": "101" }]);
+    // No expectation: a run is held to success, and a contradicted claim
+    // fails the high-risk rule even beside a verified one.
+    h.mock.lock().unwrap().commits.push(FULL.to_string());
+    let evidence = json!([{ "kind": "ci_run", "ref": "101" }, { "kind": "commit", "ref": FULL }]);
     let r = ground(&h, &h.ok(&builder(), "message_send", handoff(evidence)).await).await;
     assert_eq!(grounded(&r, "ci_run", "101")["verdict"], "mismatch", "{r}");
+    assert_eq!(grounded(&r, "commit", FULL)["verdict"], "verified", "{r}");
+    assert_eq!((r["verdict"].as_str(), r["high_risk_met"].as_bool()), (Some("mismatch"), Some(false)), "{r}");
+
+    // A commit claim checks existence only: any expectation it carries is
+    // one nothing compares, so it never verifies on the SHA existing.
+    let evidence = json!([{ "kind": "commit", "ref": FULL, "expect": "CI green and merged to main" }]);
+    let r = ground(&h, &h.ok(&builder(), "message_send", handoff(evidence)).await).await;
+    let c = grounded(&r, "commit", FULL);
+    assert_eq!(c["verdict"], "insufficient", "{c}");
+    assert!(c["detail"].as_str().unwrap().contains("checks existence only"), "{c}");
+    assert_eq!(r["high_risk_met"], false, "{r}");
 }
 
 #[tokio::test]
