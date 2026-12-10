@@ -31,6 +31,8 @@ struct Mock {
     jobs: HashMap<u64, Value>,
     check_runs: HashMap<u64, Value>,
     pulls: HashMap<u64, Value>,
+    /// Optional HTTP error status to return for specific `pulls/{number}` lookups.
+    pull_errors: HashMap<u64, u16>,
     /// Commits that exist, by full SHA.
     commits: Vec<String>,
     /// Workflow file blob SHA by (path, ref).
@@ -96,8 +98,14 @@ async fn serve_mock(State(m): State<Shared>, req: Request) -> Response {
                 (200, json!(m.open), Some(m.open_etag.clone()))
             }
         }
-        ["pulls", _] => match num(1).and_then(|n| m.pulls.get(&n).cloned()) {
-            Some(v) => (200, v, None),
+        ["pulls", _] => match num(1) {
+            Some(n) if m.pull_errors.contains_key(&n) => {
+                (m.pull_errors[&n], json!({ "message": "temporary upstream error" }), None)
+            }
+            Some(n) => match m.pulls.get(&n).cloned() {
+                Some(v) => (200, v, None),
+                None => (404, json!({ "message": "Not Found" }), None),
+            },
             None => (404, json!({ "message": "Not Found" }), None),
         },
         ["commits", sha] => match m.commits.iter().find(|c| c.starts_with(*sha)).cloned() {
@@ -560,6 +568,81 @@ async fn polling_uses_etags_and_closes_merged_prs() {
     let task = h.get_task(t).await;
     assert_eq!((task["status"].as_str(), task["evidence_ref"].as_str()), (Some("done"), Some(MERGE_SHA)));
     assert_eq!(h.events("agent.github.polled").await.len(), 1);
+}
+
+/// A transient failure on `pulls/{number}` must not drop a merged PR: the PR
+/// stays in persisted `open_json`, the ETag is withheld (`NULL`), and
+/// `last_error` is recorded so the next poll retries the lookup and closes the
+/// task once GitHub recovers (#2942).
+#[tokio::test]
+async fn polling_preserves_failed_lookup_prs_and_retries_without_304() {
+    let h = H::new().await;
+    h.bind().await;
+    let t = h.task("transient-merge", Some("example/repo#5")).await;
+    {
+        let mut m = h.mock.lock().unwrap();
+        m.open = vec![pull(5, FULL, false), pull(6, FULL, false)];
+        m.open_etag = "\"v1\"".into();
+    }
+    let first = poll_once(&h.hub).await.unwrap();
+    assert_eq!(first["repos"][0]["open"], 2, "{first}");
+
+    // PR 5 leaves the open list (merged), but `pulls/5` returns 502 transiently.
+    {
+        let mut m = h.mock.lock().unwrap();
+        m.open = vec![pull(6, FULL, false)];
+        m.open_etag = "\"v2\"".into();
+        m.pull_errors.insert(5, 502);
+    }
+    let failed = poll_once(&h.hub).await.unwrap();
+    assert_eq!(failed["repos"][0]["merged"], json!([]), "{failed}");
+    assert_eq!(failed["repos"][0]["lookup_errors"].as_array().unwrap().len(), 1, "{failed}");
+    assert_eq!(h.get_task(t).await["status"], "open");
+
+    // DB state must withhold ETag, retain PR 5 in open_json, and record last_error.
+    let (etag, open_json, last_error): (Option<String>, String, Option<String>) = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT etag, open_json, last_error FROM github_poll_repos WHERE repo = ?1",
+                [REPO],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert!(etag.is_none(), "etag must be withheld while lookups failed: {etag:?}");
+    assert!(open_json.contains("\"5\""), "failed lookup PR must remain in open_json: {open_json}");
+    assert!(last_error.is_some(), "last_error must record the lookup failure");
+
+    // GitHub recovers; open list and ETag `"v2"` are unchanged. Because ETag
+    // was withheld, the next poll fetches fresh, retries `pulls/5`, and closes the task.
+    {
+        let mut m = h.mock.lock().unwrap();
+        m.pull_errors.remove(&5);
+        m.pulls.insert(5, pull(5, FULL, true));
+    }
+    let recovered = poll_once(&h.hub).await.unwrap();
+    assert_eq!(recovered["repos"][0]["merged"], json!([5]), "{recovered}");
+    assert_eq!(recovered["repos"][0]["lookup_errors"], json!([]), "{recovered}");
+    let task = h.get_task(t).await;
+    assert_eq!((task["status"].as_str(), task["evidence_ref"].as_str()), (Some("done"), Some(MERGE_SHA)));
+
+    // After clean recovery, ETag is saved, PR 5 is removed, and last_error is cleared.
+    let (etag2, open_json2, last_error2): (Option<String>, String, Option<String>) = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT etag, open_json, last_error FROM github_poll_repos WHERE repo = ?1",
+                [REPO],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(etag2.as_deref(), Some("\"v2\""));
+    assert!(!open_json2.contains("\"5\""), "{open_json2}");
+    assert!(last_error2.is_none(), "{last_error2:?}");
 }
 
 #[tokio::test]

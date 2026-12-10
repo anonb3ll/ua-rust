@@ -1003,3 +1003,58 @@ async fn a_draft_cannot_point_at_another_organizations_approval() {
         assert_eq!(st["approval_status"], "pending", "{st}");
     }
 }
+
+/// Regression test for task #2952: `begin_send` matches the approval requester
+/// by `(requested_by_kind, requested_by_id)` principal pair when present, so a
+/// renamed agent can send its approved draft and another principal reusing the
+/// old label is refused.
+#[tokio::test]
+async fn relay_send_matches_approval_requester_by_principal_pair_across_rename() {
+    let h = H::new().await;
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO agents (label, org_id, agent_id, created_at, updated_at) \
+                 VALUES ('relay-agent', 'default', 'aid-relay-1', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut orig = agent();
+    orig.principal_kind = Some(ua_core::PrincipalKind::Agent);
+    orig.principal_id = Some("aid-relay-1".into());
+
+    let draft = h.relay(&orig, "draft", json!({ "target": TARGET, "text": CLEAN })).await;
+    assert_eq!(draft["status"], "draft", "{draft}");
+    let draft_id = draft["draft_id"].as_i64().unwrap();
+    let req = h.relay(&orig, "request_send", json!({ "draft_id": draft_id })).await;
+    assert_eq!(req["status"], "pending_approval", "{req}");
+    let approval_id = req["approval_id"].as_i64().unwrap();
+    h.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+
+    // Rename the agent row (`relay-agent` -> `relay-agent-renamed`).
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE agents SET label = 'relay-agent-renamed' WHERE agent_id = 'aid-relay-1'", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    // A different principal that reused the old label must be refused.
+    let mut impostor = agent();
+    impostor.principal_kind = Some(ua_core::PrincipalKind::Agent);
+    impostor.principal_id = Some("aid-other-2".into());
+    let err = h.refused(&impostor, "send", json!({ "draft_id": draft_id, "text": CLEAN })).await;
+    assert_eq!(reason(&err), "not_requester", "{err:?}");
+
+    // The same principal after rename (`relay-agent` -> `relay-agent-renamed`)
+    // passes both `Row::owned_by` and `begin_send`'s approval binding check.
+    let mut renamed = orig.clone();
+    renamed.label = "relay-agent-renamed".into();
+    let sent = h.relay(&renamed, "send", json!({ "draft_id": draft_id, "text": CLEAN })).await;
+    assert_eq!(sent["status"], "sent", "{sent}");
+    assert_eq!(h.mock.requests().len(), 1);
+}

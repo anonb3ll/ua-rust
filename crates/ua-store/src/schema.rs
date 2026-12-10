@@ -365,9 +365,11 @@ pub fn apply_checked<P: Into<Part> + Copy>(
                 anyhow::bail!("schema part {}: a standalone procedure left a transaction open", alone.name);
             }
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            record(&tx, alone, Some(&generated))?;
+            if pending(&tx, alone)? {
+                record(&tx, alone, Some(&generated))?;
+                applied.push(alone.name);
+            }
             tx.commit()?;
-            applied.push(alone.name);
         }
         rest = after;
     }
@@ -589,5 +591,41 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(names, ["before.v1"]);
+    }
+
+    #[test]
+    fn a_standalone_part_recorded_concurrently_before_record_tx_succeeds() {
+        fn self_recording_alone(conn: &Connection, args: &'static [&'static str]) -> anyhow::Result<String> {
+            let generated = alone(conn, args)?;
+            // Simulate a concurrent opener committing the `schema_parts` row
+            // after `pending(conn, alone)` returned true and before this
+            // connection starts its `Immediate` record transaction.
+            let tx = conn.unchecked_transaction()?;
+            let part = Part::from(Procedure {
+                name: "alone.v1",
+                version: 1,
+                standalone: true,
+                run: self_recording_alone,
+                args: &[],
+            });
+            record(&tx, &part, Some(&generated))?;
+            tx.commit()?;
+            Ok(generated)
+        }
+
+        let (_dir, mut conn) = file_db();
+        let racing = Part::from(Procedure {
+            name: "alone.v1",
+            version: 1,
+            standalone: true,
+            run: self_recording_alone,
+            args: &[],
+        });
+        let applied = apply(&mut conn, &[Part::from(BEFORE), racing, Part::from(AFTER)]).unwrap();
+        assert_eq!(applied, ["before.v1", "after.v1"]);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_parts WHERE name = 'alone.v1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
     }
 }

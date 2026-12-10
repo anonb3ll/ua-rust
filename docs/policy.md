@@ -530,7 +530,10 @@ hub builds from the task carries the block only. Only a verified human caller
 decides (the `approval_resolve` rule); an `approver` argument grants nothing
 and must name the caller. `work_proposal_withdraw` (the proposer, before any
 decision), `work_proposal_get`, `work_proposal_list` and
-`work_proposal_recover` complete the set.
+`work_proposal_recover` complete the set. Over HTTP, `GET
+/api/work-proposals` (query `status`, `proposer`, `limit`) and `GET
+/api/work-proposals/{id}` read through `coordination_manage` with the Python
+hub's shapes (`crates/ua-server/src/proposals_api.rs`).
 
 `project_repo_bind`, `project_repo_unbind`, `project_repo_get` and
 `project_repo_list` bind a project stream to a normalized `owner/name`

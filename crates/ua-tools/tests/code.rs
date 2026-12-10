@@ -255,7 +255,7 @@ async fn symbol_reads_refuse_a_fifo_or_link_swapped_in() {
     }
     std::os::unix::fs::symlink(outside.path().join("missing.rs"), src.join("dangling.rs")).unwrap();
     let e = env.call("fs_list_symbols", json!({ "file_path": "src/dangling.rs" })).await.unwrap_err();
-    assert_eq!(reason(&e), "symlink_refused", "{e}");
+    assert_eq!(reason(&e), "outside_sandbox", "{e}");
 
     let stop = Arc::new(AtomicBool::new(false));
     let swapper = {

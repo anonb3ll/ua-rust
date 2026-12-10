@@ -1178,3 +1178,200 @@ async fn drift_flags_installed_yanked_skill_and_hash_wide_yank_blocks_other_name
     assert_eq!(twin_note["reason"], "yanked");
     assert_eq!(twin_note["skipped"], "yanked");
 }
+
+/// Regression tests for task #2951:
+/// 1. `workspace_target` honors `agent_workspaces` (`deny` and per-agent roots)
+///    in `drift` and `publish {name, path}` staging; `drift` enforces `fs_read`
+///    profile and verified identity.
+/// 2. `drift` with `agent_label` enforces `not_own_agent` for non-operators.
+/// 3. `list` does not leak `yanked_at` into `"content"` and marks hash-yanked
+///    twins `yanked: true`.
+/// 4. `drift` classifies hash-yanked twins as `yanked` (not `synced`),
+///    unassigned active v2 after yanked v1 as `unassigned` (not `yanked`), and
+///    active v1 after yanked v2 as `synced` (not `yanked`).
+#[tokio::test]
+async fn drift_and_list_enforce_sandbox_authz_clean_content_and_hash_yank_classification() {
+    let agent_ws = tempfile::tempdir().unwrap();
+    let agent_ws_path = agent_ws.path().to_path_buf();
+    let h = Harness::with_cfg(|cfg| {
+        cfg.agent_workspaces.insert("denied-dev".into(), "deny".into());
+        cfg.agent_workspaces.insert("isolated-dev".into(), agent_ws_path.to_string_lossy().into_owned());
+        cfg.agent_workspaces.insert("denied-ops".into(), "deny".into());
+        cfg.lifecycle_operators = Some(vec!["ops-bot".into(), "denied-ops".into()]);
+    });
+
+    // Seed a secret skill in the hub root workspace and a distinct skill in isolated-dev's root.
+    let hub_surface = h.ws().join("surface");
+    write_skill_dir(&hub_surface, "hub-only-skill", "hub root secret body", &[]);
+    let iso_surface = agent_ws.path().join("surface");
+    write_skill_dir(&iso_surface, "isolated-skill", "isolated workspace body", &[]);
+
+    // 1a. `agent_workspaces = deny` blocks `drift` and `publish {name, path}` staging.
+    let denied_dev = dev_agent("denied-dev", DEFAULT_ORG);
+    let err = h.reg_call(&denied_dev, "drift", json!({ "surface_dir": "." })).await.unwrap_err();
+    assert_eq!(err.reason_code(), Some("workspace_denied"), "{err:?}");
+
+    let mut denied_ops = ops_bot();
+    denied_ops.label = "denied-ops".into();
+    let err = h
+        .reg_call(
+            &denied_ops,
+            "publish",
+            json!({ "name": "hub-only-skill", "path": "surface/hub-only-skill" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("workspace_denied"), "{err:?}");
+
+    // 1b. Per-agent workspace root restricts `drift` to that agent's root (never hub root).
+    let iso_dev = dev_agent("isolated-dev", DEFAULT_ORG);
+    let iso_drift = h.reg_call(&iso_dev, "drift", json!({ "surface_dir": "surface" })).await.unwrap();
+    let unreg_names: Vec<&str> =
+        iso_drift["unregistered"].as_array().unwrap().iter().filter_map(|v| v["name"].as_str()).collect();
+    assert_eq!(unreg_names, vec!["isolated-skill"], "must scan only per-agent root: {iso_drift}");
+
+    // 1c. Unauthenticated caller is refused (`identity_required`) and an
+    //     allowlist profile without `fs_read` is refused (`profile_denied`).
+    let anon = Caller::local("anon", Transport::Cli);
+    let err = h.reg_call(&anon, "drift", json!({ "surface_dir": "surface" })).await.unwrap_err();
+    assert_eq!(err.reason_code(), Some("identity_required"), "{err:?}");
+
+    let mut no_read = dev_agent("op-no-read", DEFAULT_ORG);
+    no_read.profile = Profile::Operator;
+    no_read.enforce_profile = true;
+    let err = h.reg_call(&no_read, "drift", json!({ "surface_dir": "surface" })).await.unwrap_err();
+    assert_eq!(err.reason_code(), Some("profile_denied"), "{err:?}");
+
+    // 2. Non-operator calling `drift` with another agent's `agent_label` is refused `not_own_agent`.
+    let src_root = h.ws().join("src-skills");
+    write_skill_dir(&src_root, "secret-assigned", "assigned body", &[]);
+    h.publish_skill("secret-assigned", "src-skills/secret-assigned").await;
+    h.assign_skill("secret-assigned", "other-worker", Some(1)).await;
+
+    let b1 = dev_agent("builder-1", DEFAULT_ORG);
+    let err = h
+        .reg_call(&b1, "drift", json!({ "surface_dir": "surface", "agent_label": "other-worker" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("not_own_agent"), "{err:?}");
+
+    // Self and operator still succeed.
+    let self_drift = h
+        .reg_call(&b1, "drift", json!({ "surface_dir": "surface", "agent_label": "builder-1" }))
+        .await
+        .unwrap();
+    assert_eq!(self_drift["comparison"], "resolved_assignments");
+    let op_drift = h
+        .reg_call(&ops_bot(), "drift", json!({ "surface_dir": "surface", "agent_label": "other-worker" }))
+        .await
+        .unwrap();
+    assert!(
+        op_drift["missing"].as_array().unwrap().iter().any(|m| m["name"] == "secret-assigned"),
+        "operator drift must see other-worker's assignment: {op_drift}"
+    );
+
+    // 3 & 4. Publish `alpha` v1, duplicate its exact content_hash as `alpha-twin` v1,
+    // yank `alpha` v1, and publish fixed `alpha` v2.
+    write_skill_dir(&src_root, "alpha", "alpha v1 bad payload", &[]);
+    let pub_a1 = h.publish_skill("alpha", "src-skills/alpha").await;
+    let hash_a1 = pub_a1["skill"]["content_hash"].as_str().unwrap().to_string();
+    let (md_a1, manifest_a1, payload_a1): (String, Option<String>, Option<String>) = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT content, package_manifest, package_payload FROM skill_versions \
+                 WHERE org_id = 'default' AND name = 'alpha' AND version = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO skill_versions (org_id, name, version, content_hash, source, content, \
+                 published_by, published_at, package_manifest, package_payload) \
+                 VALUES ('default', 'alpha-twin', 1, ?1, 'src/alpha-twin/SKILL.md', ?2, 'ops-bot', \
+                 '2026-01-01T00:00:00+00:00', ?3, ?4)",
+                params![hash_a1, md_a1, manifest_a1, payload_a1],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    h.gated_reg(&human_op(), "yank", json!({ "name": "alpha", "version": 1, "reason": "bad-v1" })).await;
+    write_skill_dir(&src_root, "alpha", "alpha v2 fixed payload", &[]);
+    h.publish_skill("alpha", "src-skills/alpha").await;
+
+    // 3a. `list` on `alpha` v1 must NOT put `yanked_at` into `"content"`.
+    let listed_alpha = h.reg_call(&ops_bot(), "list", json!({ "name": "alpha" })).await.unwrap();
+    let a1_row =
+        listed_alpha["skills"].as_array().unwrap().iter().find(|s| s["version"] == 1).expect("alpha v1");
+    assert_eq!(a1_row["yanked"], true);
+    assert!(a1_row.get("content").is_none(), "list must not leak yanked_at into content: {a1_row}");
+
+    // 3b. `list` on `alpha-twin` v1 must report `yanked: true` (hash-yanked twin) and no `content`.
+    let listed_twin = h.reg_call(&ops_bot(), "list", json!({ "name": "alpha-twin" })).await.unwrap();
+    let twin_row = &listed_twin["skills"].as_array().unwrap()[0];
+    assert_eq!(twin_row["yanked"], true, "hash-yanked twin must show yanked=true in list: {twin_row}");
+    assert!(twin_row.get("content").is_none(), "twin list row must not carry content: {twin_row}");
+
+    // 4a. Unscoped `drift` with `alpha-twin` v1 (exact same bytes/hash as yanked `alpha` v1)
+    //     on disk must classify it as `yanked`, NOT `synced`.
+    let check_surf = h.ws().join("check-yanks");
+    std::fs::create_dir_all(check_surf.join("alpha-twin")).unwrap();
+    std::fs::write(check_surf.join("alpha-twin/SKILL.md"), &md_a1).unwrap();
+    let d_twin = h.reg_call(&ops_bot(), "drift", json!({ "surface_dir": "check-yanks" })).await.unwrap();
+    assert!(
+        !d_twin["synced"].as_array().unwrap().iter().any(|s| s["name"] == "alpha-twin"),
+        "hash-yanked twin must never be synced: {d_twin}"
+    );
+    assert!(
+        d_twin["yanked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|y| y["name"] == "alpha-twin" && y["yanked_skill"] == "alpha"),
+        "hash-yanked twin must be classified as yanked: {d_twin}"
+    );
+
+    // 4b. Scoped `drift` with valid unassigned `alpha` v2 on disk must classify as `unassigned`, NOT `yanked`.
+    let surf_v2 = h.ws().join("check-v2");
+    write_skill_dir(&surf_v2, "alpha", "alpha v2 fixed payload", &[]);
+    let d_v2 = h
+        .reg_call(&b1, "drift", json!({ "surface_dir": "check-v2", "agent_label": "builder-1" }))
+        .await
+        .unwrap();
+    assert!(
+        !d_v2["yanked"].as_array().unwrap().iter().any(|y| y["name"] == "alpha"),
+        "valid unassigned v2 must not be flagged yanked: {d_v2}"
+    );
+    assert!(
+        d_v2["unassigned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["name"] == "alpha" && u["registry_version"] == 2),
+        "valid unassigned v2 must appear in unassigned: {d_v2}"
+    );
+
+    // 4c. Publish `beta` v1 (active) and v2 (yanked); install active v1 on disk.
+    // Unscoped `drift` must classify active v1 as `synced`, NOT `yanked`.
+    write_skill_dir(&src_root, "beta", "beta v1 good payload", &[]);
+    h.publish_skill("beta", "src-skills/beta").await;
+    write_skill_dir(&src_root, "beta", "beta v2 bad payload", &[]);
+    h.publish_skill("beta", "src-skills/beta").await;
+    h.gated_reg(&human_op(), "yank", json!({ "name": "beta", "version": 2, "reason": "bad-v2" })).await;
+    let surf_beta = h.ws().join("check-beta");
+    write_skill_dir(&surf_beta, "beta", "beta v1 good payload", &[]);
+    let d_beta = h.reg_call(&ops_bot(), "drift", json!({ "surface_dir": "check-beta" })).await.unwrap();
+    assert!(
+        !d_beta["yanked"].as_array().unwrap().iter().any(|y| y["name"] == "beta"),
+        "active v1 must not be flagged yanked when v2 was yanked: {d_beta}"
+    );
+    assert!(
+        d_beta["synced"].as_array().unwrap().iter().any(|s| s["name"] == "beta" && s["version"] == 1),
+        "active v1 must be classified as synced: {d_beta}"
+    );
+}

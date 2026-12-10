@@ -522,12 +522,28 @@ pub fn run_verify_bundle(
             }
         };
 
-    let mut pinned_hub: Option<PinnedHubHead> = base_trust
-        .signed_checkpoints
-        .iter()
-        .max_by_key(|p| p.seq)
-        .map(|p| PinnedHubHead { seq: p.seq, hash: p.hash.clone() });
-    let mut pinned_org: Option<PinnedOrgHead> = None;
+    let mut hub_pins_by_seq: std::collections::BTreeMap<i64, String> = std::collections::BTreeMap::new();
+    for p in &base_trust.signed_checkpoints {
+        if let Some(existing) = hub_pins_by_seq.get(&p.seq) {
+            if !existing.eq_ignore_ascii_case(&p.hash) {
+                eprintln!(
+                    "cannot verify: conflicting signed_checkpoints at seq {} ({existing} vs {})",
+                    p.seq, p.hash
+                );
+                return Ok(ExitCode::from(2));
+            }
+        } else {
+            hub_pins_by_seq.insert(p.seq, p.hash.clone());
+        }
+    }
+    struct OrgPinCandidate {
+        org_id: String,
+        global_from_hash: Option<String>,
+        global_head_hash: String,
+        org_row_count: i64,
+        org_chain_hash: String,
+    }
+    let mut org_pins: Vec<OrgPinCandidate> = Vec::new();
 
     for path in prev_checkpoints {
         let parsed = match load_checkpoint_file(&path) {
@@ -555,22 +571,139 @@ pub fn run_verify_bundle(
             CheckpointClass::Hub => {
                 let seq = parsed.checkpoint.seq.expect("validated hub");
                 let hash = parsed.checkpoint.hash.expect("validated hub");
-                if pinned_hub.as_ref().is_none_or(|cur| seq > cur.seq) {
-                    pinned_hub = Some(PinnedHubHead { seq, hash });
+                if let Some(existing) = hub_pins_by_seq.get(&seq) {
+                    if !existing.eq_ignore_ascii_case(&hash) {
+                        eprintln!(
+                            "cannot verify: conflicting --prev-checkpoint hub head at seq {seq} ({existing} vs {hash})"
+                        );
+                        return Ok(ExitCode::from(2));
+                    }
+                } else {
+                    hub_pins_by_seq.insert(seq, hash);
                 }
             }
             CheckpointClass::Org => {
                 let org_id = parsed.checkpoint.org_id.expect("validated org");
+                let global_from_hash = parsed.checkpoint.global_from_hash;
                 let global_head_hash = parsed.checkpoint.global_head_hash.expect("validated org");
                 let org_row_count = parsed.checkpoint.org_row_count.expect("validated org");
                 let org_chain_hash = parsed.checkpoint.org_chain_hash.expect("validated org");
-                if pinned_org.as_ref().is_none_or(|cur| org_row_count > cur.org_row_count) {
-                    pinned_org =
-                        Some(PinnedOrgHead { org_id, global_head_hash, org_row_count, org_chain_hash });
+                if let Some(first) = org_pins.first()
+                    && first.org_id != org_id
+                {
+                    eprintln!(
+                        "cannot verify: conflicting org_id across --prev-checkpoint files ({:?} vs {:?})",
+                        first.org_id, org_id
+                    );
+                    return Ok(ExitCode::from(2));
                 }
+                org_pins.push(OrgPinCandidate {
+                    org_id,
+                    global_from_hash,
+                    global_head_hash,
+                    org_row_count,
+                    org_chain_hash,
+                });
             }
         }
     }
+
+    let pinned_hub: Option<PinnedHubHead> =
+        hub_pins_by_seq.into_iter().next_back().map(|(seq, hash)| PinnedHubHead { seq, hash });
+
+    let pinned_org: Option<PinnedOrgHead> = if org_pins.is_empty() {
+        None
+    } else {
+        let max_rows = org_pins.iter().map(|p| p.org_row_count).max().expect("non-empty");
+        let at_max: Vec<&OrgPinCandidate> = org_pins.iter().filter(|p| p.org_row_count == max_rows).collect();
+        let chain_hash = &at_max[0].org_chain_hash;
+        for p in &at_max[1..] {
+            if !p.org_chain_hash.eq_ignore_ascii_case(chain_hash) {
+                eprintln!(
+                    "cannot verify: conflicting --prev-checkpoint org_chain_hash at org_row_count {max_rows} ({chain_hash} vs {})",
+                    p.org_chain_hash
+                );
+                return Ok(ExitCode::from(2));
+            }
+        }
+        // Merge duplicates on `global_head_hash` alone (case-insensitive; `org_chain_hash`
+        // agreement is already verified above) so a full export (`genesis -> H2`) and an
+        // incremental export (`H1 -> H2`) to the same head agree instead of conflicting,
+        // while still collecting every `global_from_hash` edge into each head so zero-row
+        // continuations (`next.global_from_hash == prev.global_head_hash`) resolve in any order.
+        struct OrgHeadGroup<'a> {
+            head_lower: String,
+            rep: &'a OrgPinCandidate,
+            from_hashes: std::collections::HashSet<String>,
+        }
+        let mut groups: Vec<OrgHeadGroup<'_>> = Vec::new();
+        for p in &at_max {
+            let head_lower = p.global_head_hash.to_ascii_lowercase();
+            let from_lower = p.global_from_hash.as_deref().map(str::to_ascii_lowercase);
+            if let Some(g) = groups.iter_mut().find(|g| g.head_lower == head_lower) {
+                if let Some(f) = from_lower {
+                    g.from_hashes.insert(f);
+                }
+            } else {
+                let mut from_hashes = std::collections::HashSet::new();
+                if let Some(f) = from_lower {
+                    from_hashes.insert(f);
+                }
+                groups.push(OrgHeadGroup { head_lower, rep: p, from_hashes });
+            }
+        }
+        // Any group whose `global_head_hash` is not extended by a different group's
+        // `global_from_hash` is a terminal head; there must be exactly one.
+        let heads: Vec<&OrgHeadGroup<'_>> = groups
+            .iter()
+            .filter(|cand| {
+                !groups.iter().any(|other| {
+                    other.head_lower != cand.head_lower && other.from_hashes.contains(&cand.head_lower)
+                })
+            })
+            .collect();
+        if heads.len() != 1 {
+            eprintln!(
+                "cannot verify: conflicting --prev-checkpoint org global_head_hash values at org_row_count {max_rows}"
+            );
+            return Ok(ExitCode::from(2));
+        }
+        // Verify every distinct non-head group chains into the single head (no disconnected fork/cycle).
+        let head = heads[0];
+        let mut reached: std::collections::HashSet<String> =
+            std::collections::HashSet::from([head.head_lower.clone()]);
+        loop {
+            let mut progressed = false;
+            for cand in &groups {
+                if reached.contains(&cand.head_lower) {
+                    continue;
+                }
+                let links = groups.iter().any(|other| {
+                    reached.contains(&other.head_lower) && other.from_hashes.contains(&cand.head_lower)
+                });
+                if links {
+                    reached.insert(cand.head_lower.clone());
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        if reached.len() != groups.len() {
+            eprintln!(
+                "cannot verify: conflicting --prev-checkpoint org checkpoints at org_row_count {max_rows}"
+            );
+            return Ok(ExitCode::from(2));
+        }
+        let head_pin = head.rep;
+        Some(PinnedOrgHead {
+            org_id: head_pin.org_id.clone(),
+            global_head_hash: head_pin.global_head_hash.clone(),
+            org_row_count: head_pin.org_row_count,
+            org_chain_hash: head_pin.org_chain_hash.clone(),
+        })
+    };
 
     let mut bundle_trust = BundleVerifyTrust {
         anchor: base_trust.anchor,

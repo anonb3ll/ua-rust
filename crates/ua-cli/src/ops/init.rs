@@ -354,10 +354,13 @@ fn run_inner(
     // refused interactive human TTY check or lock leaves existing config untouched.
     // If installing config/policy subsequently fails, roll back any `.bak-*` files
     // and revoke the newly minted token so no unshown active token is left behind.
-    let mut minted_context: Option<(Hub, i64, String)> = None;
+    // Keep the shared `HubLock` inside `minted_context` so it outlives `hub`
+    // across any rollback write (Rust drops tuple fields in declaration order,
+    // so placing `Hub` before `HubLock` closes SQLite before releasing the lock).
+    let mut minted_context: Option<(Hub, ua_import::HubLock, i64, String)> = None;
     let issued_token = if let Some(agent_label) = agent.as_deref() {
         let db_path = cfg.db_path();
-        let _lock = ua_import::HubLock::acquire_shared(&db_path, "init")?;
+        let lock = ua_import::HubLock::acquire_shared(&db_path, "init")?;
         let hub = Hub::open_with(cfg.clone(), allow_newer_schema)?;
         let prev_max_id: i64 = hub
             .db()
@@ -365,7 +368,7 @@ fn run_inner(
             .context("reading agent_tokens high-water mark before minting initial token")?;
         let token = crate::issue_agent_token(&cfg, &hub, agent_label, Some("ua init"), "cli")?;
         set_owner_only_file(&db_path)?;
-        minted_context = Some((hub, prev_max_id, agent_label.to_string()));
+        minted_context = Some((hub, lock, prev_max_id, agent_label.to_string()));
         Some(IssuedToken { agent: agent_label.to_string(), token })
     } else {
         None
@@ -412,7 +415,7 @@ fn run_inner(
             let _ = fs::rename(bak, orig);
         }
         let mut revoke_note = String::new();
-        if let Some((hub, prev_max_id, label)) = minted_context {
+        if let Some((hub, lock, prev_max_id, label)) = minted_context {
             let now = ua_core::time::now();
             let rev = hub.db().write(|tx| {
                 let changed = tx.execute(
@@ -433,6 +436,8 @@ fn run_inner(
                 }
                 Ok(changed)
             });
+            drop(hub);
+            drop(lock);
             if matches!(rev, Ok(n) if n > 0) {
                 revoke_note = format!(" (revoked unshown initial token for `{label}`)");
             } else {

@@ -397,3 +397,37 @@ fn a_grant_or_seat_is_bound_to_its_holder_and_rebinding_it_is_a_change() {
         assert_eq!(e["principal_id"], "id-y", "{e}");
     }
 }
+
+#[test]
+fn register_seat_prefers_office_slug_over_another_offices_display_name() {
+    let db = db();
+    db.write(|tx| {
+        // First office has slug "alpha" and display name "platform".
+        // Second office has slug "platform" and display name "Beta".
+        register_office(
+            tx,
+            DEFAULT_ORG_ID,
+            RegisterOffice {
+                slug: "alpha".into(),
+                name: "Platform".into(),
+                profiles: vec!["developer".into()],
+            },
+            "operator",
+        )?;
+        register_office(
+            tx,
+            DEFAULT_ORG_ID,
+            RegisterOffice {
+                slug: "platform".into(),
+                name: "Beta".into(),
+                profiles: vec!["reviewer".into()],
+            },
+            "operator",
+        )?;
+        let seated =
+            register_seat(tx, DEFAULT_ORG_ID, seat("reviewer-1", "platform", "reviewer", None), "operator")?;
+        assert_eq!(seated.value.office, "platform");
+        Ok(())
+    })
+    .unwrap();
+}

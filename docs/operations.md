@@ -289,8 +289,9 @@ Key restore safeguards:
    via `fs::rename`, stale sidecars are cleared, WAL mode + `ops.restored` +
    post-install checks run, and on failure the original DB + sidecars are restored in
    place (or rollback staging is preserved on disk and reported if rollback itself
-   fails). Pass `--revoke-sessions` to invalidate UI sessions, login links, OAuth
-   grants/tokens/codes/requests, and node `session_credentials` in the restore
+   fails). Pass `--revoke-sessions` to invalidate UI sessions, login links,
+   passkey challenges (`webauthn_states`), OAuth grants/tokens/codes/requests,
+   and node `session_credentials` in the restore
    transaction; **note that `--revoke-sessions` does not revoke `agent_tokens`,
    static `UA_AGENT_TOKENS`, or `managed_secrets` ciphertext**—rotate compromised agent
    tokens (`ua token revoke`/`rotate`) and managed secrets separately.

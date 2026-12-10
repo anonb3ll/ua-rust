@@ -55,6 +55,7 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
                 tx,
                 &run.org_id,
                 &run.run_id,
+                run.fence,
                 ACTOR,
                 "reaper",
                 "reconciled_cancellation",
