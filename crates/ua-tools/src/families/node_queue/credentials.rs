@@ -790,18 +790,12 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
             return Ok(Decision::Refuse("node_stale", Some(id)));
         }
     }
-    if governance::is_retired(c, &agent)? {
-        return Ok(Decision::Lapse("agent_retired", id));
-    }
-    if label_refused(hub, &agent) {
-        return Ok(Decision::Refuse("label_revoked", Some(id)));
-    }
+    let reserved = crate::families::agents::Reserved::of(hub.cfg());
     // Defence in depth, as for a managed token: the credential's
     // organization must be the one holding its subject's label (a
     // configuration-reserved label is the default organization's). The
     // `_org_parent` triggers keep a credential in its item's organization,
     // but nothing there ties the item's agent label to that organization.
-    let reserved = crate::families::agents::Reserved::of(hub.cfg());
     if crate::families::agents::label_org(c, &reserved, &agent)?.is_some_and(|held| held != org) {
         return Ok(Decision::Refuse("org_mismatch", Some(id)));
     }
@@ -809,8 +803,9 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
     // under the label it holds now. The node check above is by id (slice
     // I7c); the item, run and task checks are keyed by the item, run and task
     // the credential names, not a label. A renamed agent keeps its
-    // credential, and every label refusal also applies to the name it holds
-    // now.
+    // credential, and retirement/revocation apply to the name it holds now —
+    // never to the stale recorded `agent_label` (which another agent in the
+    // same organization may later reuse and retire).
     let (agent_id, node_id) = ids;
     let (agent, principal) = match (agent_id, node_id) {
         (Some(agent_id), _) => {
@@ -834,8 +829,15 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
             }
             (current, Some((PrincipalKind::Agent, agent_id)))
         }
-        (None, Some(node_id)) => (agent, Some((PrincipalKind::Node, node_id))),
-        (None, None) => (agent, None),
+        (None, node_id) => {
+            if governance::is_retired(c, &agent)? {
+                return Ok(Decision::Lapse("agent_retired", id));
+            }
+            if label_refused(hub, &agent) {
+                return Ok(Decision::Refuse("label_revoked", Some(id)));
+            }
+            (agent, node_id.map(|nid| (PrincipalKind::Node, nid)))
+        }
     };
     let touch =
         last_used.as_deref().and_then(parse_ts).is_none_or(|t| (now - t).as_secs() >= LAST_USED_RESOLUTION_S);
