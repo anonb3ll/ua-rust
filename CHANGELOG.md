@@ -1277,6 +1277,13 @@ from its commit history.
   (task #2925). The dispositions are in `docs/parity.md`; the "unknown action"
   list still names only the actions that run.
 
+- Routine reads (task #2936): `routine_list` is now visible to the `developer`
+  (and so `lead`) and `operator` profiles, so the signed-in operator can read
+  routine fires on `/ui/routines`. A human session with no explicit profile
+  resolves to `developer`. `routine_add`, `routine_fire` and `routine_pause`
+  stay denied to them, and `reviewer` still denies all four. The Python hub
+  denied `routine_list` to its developer profile.
+
 - `message_send` availability and delivery signals distinguish
   `registry_state` from `liveness` (dropping the misleading `not registered` /
   `not live` phrasing when an unregistered recipient is still reachable via its
