@@ -92,9 +92,14 @@
 //! forget it; until it does, that row keeps the default credential for the
 //! label from recording anything (`agent_label_blocked`). Between that
 //! retire and the forget the label reads as retired hub-wide, so the
-//! default credential is refused until the forget. Events
-//! about another organization's agent carry no label, reason or actor
-//! (`ORG-EVENT-DEFAULT`, through `agents::emit`).
+//! default credential is refused until the forget. Events about another
+//! organization's agent carry no label, reason or actor (`ORG-EVENT-DEFAULT`,
+//! through `agents::emit`), cross-org hub recovery records `"system"` in the
+//! target organization's `agent_lifecycle.actor` and `imposed_by` (and on
+//! side-effect cancellations/revocations), and emits a matching
+//! `agent.governance.hub_recovery` audit event in the default organization
+//! carrying the actor, target `org_id`, verb, and target `event_ulid` with no
+//! target-organization content.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
@@ -114,6 +119,7 @@ use ua_core::names::{self, NameKind};
 use ua_org::authz::{Authority, Authz};
 
 pub const CHANNEL: &str = "agent.lifecycle";
+pub const HUB_RECOVERY_CHANNEL: &str = "agent.governance.hub_recovery";
 const MAX_OWNER: usize = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -876,6 +882,8 @@ async fn change(
         .write_async(move |tx| {
             let (label, who, reason) = (l2, w2, r2);
             let org = action_org(tx, &reserved, &co, &label, hub)?;
+            let cross_org = org != co;
+            let target_actor = if cross_org { "system" } else { who.as_str() };
             agents::require_org(tx, &org)?;
             // The label finds the agent; everything after keys on its id.
             let id = target_id(tx, &org, &label)?;
@@ -890,7 +898,27 @@ async fn change(
                 current = load_in(tx, &org, &label, Some(id))?;
             }
             if verb == Verb::Forget {
-                return forget(tx, &reserved, &org, &label, id.as_deref(), &who, &reason, current.as_ref());
+                let (changed, target_event_ulid) =
+                    forget(tx, &reserved, &org, &label, id.as_deref(), target_actor, &reason, current.as_ref())?;
+                if cross_org
+                    && let Some(target_event_ulid) = target_event_ulid.as_deref()
+                {
+                    agents::emit(
+                        tx,
+                        ua_core::DEFAULT_ORG,
+                        HUB_RECOVERY_CHANNEL,
+                        json!({
+                            "kind": "hub_recovery",
+                            "verb": verb.as_str(),
+                            "actor": who,
+                            "target_org_id": org,
+                            "target_event_ulid": target_event_ulid,
+                        }),
+                        &who,
+                        None,
+                    )?;
+                }
+                return Ok(changed);
             }
             // A lifecycle row for a label held nowhere (a pause or retire
             // before it ever registered) holds a new name.
@@ -924,15 +952,20 @@ async fn change(
                         ),
                     ));
                 }
-                revoked = Some(revoke_credentials(tx, &org, &label, id.as_deref(), &who, &at, "agent_retired")?);
+                revoked =
+                    Some(revoke_credentials(tx, &org, &label, id.as_deref(), target_actor, &at, "agent_retired")?);
             }
             let stored = current.as_ref().map_or(label.clone(), |r| r.agent.clone());
             // Who imposed the stop in force: an operator's stop is recorded
             // and survives the agent's own transitions; a return to active
             // (which only an operator may make over an operator's stop)
-            // clears it.
+            // clears it. Under cross-org hub recovery, store `"system"` so the
+            // default-org operator's label never enters another organization's
+            // row (even if that label matches the target agent).
             let imposed_by = if target == "active" {
                 None
+            } else if cross_org {
+                Some("system".to_string())
             } else if (maintainer || hub) && !who.eq_ignore_ascii_case(&label) {
                 Some(who.clone())
             } else {
@@ -971,7 +1004,7 @@ async fn change(
                     state,
                     verb.as_str(),
                     (!reason.is_empty()).then_some(&reason),
-                    who,
+                    target_actor,
                     imposed_by,
                     owner,
                     at,
@@ -995,7 +1028,7 @@ async fn change(
                 "previous": state,
                 "action": verb.as_str(),
                 "reason": ledger_label(&org, (!reason.is_empty()).then_some(reason.as_str())),
-                "actor": ledger_text(&org, &who),
+                "actor": ledger_text(&org, target_actor),
                 "imposed_by": ledger_label(&org, imposed_by.as_deref()),
                 "at": at,
             });
@@ -1003,17 +1036,35 @@ async fn change(
                 payload["owner"] = ledger_label(&org, owner.as_deref());
                 payload["revoked"] = revoked.clone().unwrap_or(Value::Null);
             }
-            agents::emit(tx, &org, CHANNEL, payload, &who, None)?;
+            let target_event_ulid = agents::emit_ulid(tx, &org, CHANNEL, payload, target_actor, None)?;
+            if cross_org
+                && let Some(target_event_ulid) = target_event_ulid.as_deref()
+            {
+                agents::emit(
+                    tx,
+                    ua_core::DEFAULT_ORG,
+                    HUB_RECOVERY_CHANNEL,
+                    json!({
+                        "kind": "hub_recovery",
+                        "verb": verb.as_str(),
+                        "actor": who,
+                        "target_org_id": org,
+                        "target_event_ulid": target_event_ulid,
+                    }),
+                    &who,
+                    None,
+                )?;
+            }
 
             // Stops on what the hub can reach. Runs are cancelled after commit.
             let mut stops = Vec::new();
             let mut runs = Vec::new();
             if target != "active" {
                 runs = live_runs(tx, &org, &stored, id.as_deref())?;
-                stops.extend(stop_node_items(tx, &org, &stored, id.as_deref(), &who, verb != Verb::Pause)?);
+                stops.extend(stop_node_items(tx, &org, &stored, id.as_deref(), target_actor, verb != Verb::Pause)?);
                 let run_tasks: Vec<i64> = runs.iter().map(|(_, t, _)| *t).collect();
                 if verb == Verb::Terminate {
-                    stops.extend(release_claims(tx, &org, &stored, id.as_deref(), &who, &reason)?);
+                    stops.extend(release_claims(tx, &org, &stored, id.as_deref(), target_actor, &reason)?);
                 } else {
                     for (task, _) in doing_claims(tx, &org, &stored, id.as_deref())? {
                         if !run_tasks.contains(&task) {
@@ -1032,19 +1083,20 @@ async fn change(
         })
         .await?;
 
+    let stop_actor = if out.org == caller_org { who.as_str() } else { "system" };
     let mut stops = out.stops;
     if !out.runs.is_empty() {
         let why = format!("agent {}: {reason}", verb.target());
-        stops.extend(stop_runs(&ctx.hub, &who, out.runs, &why).await);
+        stops.extend(stop_runs(&ctx.hub, stop_actor, out.runs, &why).await);
     }
     if out.changed && !stops.is_empty() {
         let org = out.org.clone();
         let (by, payload) = (
-            who.clone(),
+            stop_actor.to_string(),
             json!({
                 "kind": "lifecycle.stops_requested",
                 "agent": ledger_text(&org, &label),
-                "actor": ledger_text(&org, &who),
+                "actor": ledger_text(&org, stop_actor),
                 "stops": redact_stops(&org, &stops),
             }),
         );
@@ -1105,7 +1157,7 @@ fn forget(
     who: &str,
     reason: &str,
     current: Option<&Row>,
-) -> UaResult<Changed> {
+) -> UaResult<(Changed, Option<String>)> {
     // The refusal protects the default organization's configured
     // credential for the label. Another organization's row for a reserved
     // label (reached only through hub recovery) is a stale squat on it, and
@@ -1198,7 +1250,7 @@ fn forget(
               OR (principal_id IS NULL AND identity = ?2 COLLATE NOCASE))",
         params![org, stored, id],
     )?;
-    agents::emit(
+    let event_ulid = agents::emit_ulid(
         tx,
         org,
         CHANNEL,
@@ -1214,14 +1266,17 @@ fn forget(
         who,
         None,
     )?;
-    Ok(Changed {
-        state: json!({ "agent": stored, "state": "forgotten", "forgotten": true }),
-        changed: true,
-        stops: Vec::new(),
-        runs: Vec::new(),
-        revoked: Some(revoked),
-        org: org.to_string(),
-    })
+    Ok((
+        Changed {
+            state: json!({ "agent": stored, "state": "forgotten", "forgotten": true }),
+            changed: true,
+            stops: Vec::new(),
+            runs: Vec::new(),
+            revoked: Some(revoked),
+            org: org.to_string(),
+        },
+        event_ulid,
+    ))
 }
 
 /// `coordination_manage(action="agent_pause")`.

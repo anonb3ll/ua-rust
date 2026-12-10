@@ -1166,6 +1166,72 @@ async fn a_default_operator_recovers_a_name_another_organization_holds() {
             assert!(!payload.contains(secret), "{secret} reached the recovery ledger payload: {payload}");
         }
     }
+
+    // The default organization gets an `agent.node.hub_recovery` audit event
+    // for each mutating cross-org recovery (not the idempotent second retire),
+    // naming the default-org operator, target org, verb, and B's event_ulid,
+    // with zero B content.
+    let hub_recovery_rows: Vec<(Option<String>, Option<String>, String)> = h
+        .hub
+        .db()
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT originator, dedupe_key, payload FROM event_log \
+                 WHERE org_id = ?1 AND channel = 'agent.node.hub_recovery' ORDER BY seq",
+            )?;
+            let rows = stmt
+                .query_map([DEFAULT_ORG], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(hub_recovery_rows.len(), 2, "retire + forget only (no no-op): {hub_recovery_rows:?}");
+    let b_ulids: Vec<(String, String)> = h
+        .hub
+        .db()
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT channel, ulid FROM event_log \
+                 WHERE org_id = ?1 AND channel IN ('agent.node.retire', 'agent.node.forget') ORDER BY seq",
+            )?;
+            let rows =
+                stmt.query_map([ORG_B], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(b_ulids.len(), 2, "{b_ulids:?}");
+    assert_eq!(retired["event_ulid"].as_str(), Some(b_ulids[0].1.as_str()));
+    assert_eq!(forgot["event_ulid"].as_str(), Some(b_ulids[1].1.as_str()));
+    for ((originator, dedupe, payload), (expected_verb, expected_ulid)) in
+        hub_recovery_rows.iter().zip([("retire", b_ulids[0].1.as_str()), ("forget", b_ulids[1].1.as_str())])
+    {
+        assert_eq!(originator.as_deref(), Some("operator"), "{payload}");
+        assert_eq!(dedupe, &None);
+        let v: Value = serde_json::from_str(payload).unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["actor", "kind", "target_event_ulid", "target_org_id", "verb"], "{payload}");
+        assert_eq!(v["kind"], "hub_recovery");
+        assert_eq!(v["verb"], expected_verb);
+        assert_eq!(v["actor"], "operator");
+        assert_eq!(v["target_org_id"], ORG_B);
+        assert_eq!(v["target_event_ulid"], expected_ulid);
+        for secret in [NODE_B, B_DEVICE, B_REASON, ROOT_B] {
+            assert!(!payload.contains(secret), "{secret} reached default hub_recovery payload: {payload}");
+        }
+    }
+
+    // Same-org retire with any_org=true must NOT emit agent.node.hub_recovery
+    // and keeps the operator's own label in retired_by.
+    let same_retire = h
+        .manage(&human(), "node_retire", json!({ "node": NODE_B, "reason": "local retire", "any_org": true }))
+        .await
+        .unwrap();
+    assert_eq!(same_retire["retired_by"], "operator", "{same_retire}");
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.node.hub_recovery'"),
+        2,
+        "same-org retire must not emit hub_recovery"
+    );
 }
 
 #[tokio::test]

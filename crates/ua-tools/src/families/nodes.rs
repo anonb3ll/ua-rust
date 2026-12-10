@@ -1475,12 +1475,22 @@ fn recovery_answer(out: Value, org: &str) -> Value {
 }
 
 /// Run an operator action on `name` in [`action_org`], shaping another
-/// organization's answer with [`recovery_answer`]. The ledger entry is the
-/// action's own `emit` in the node's organization; under cross-org hub
-/// recovery (`org != caller_org`) the default-org operator's label is
-/// replaced with `"system"` so it never enters another organization's rows
-/// or ledger payloads.
-async fn operator_action<F>(ctx: &ToolCtx, name: String, who: String, hub: bool, act: F) -> UaResult<Value>
+/// organization's answer with [`recovery_answer`]. The action's own `emit`
+/// records the transition in the node's organization; under cross-org hub
+/// recovery (`org != caller_org`) the default-org operator's label is replaced
+/// with `"system"` so it never enters another organization's rows or ledger
+/// payloads, and a matching `agent.node.hub_recovery` audit event is emitted
+/// in [`ua_core::DEFAULT_ORG`] carrying the actor, target organization, verb,
+/// and target `event_ulid` (with no target-organization content) whenever the
+/// action mutates state.
+async fn operator_action<F>(
+    ctx: &ToolCtx,
+    name: String,
+    who: String,
+    hub: bool,
+    verb: &'static str,
+    act: F,
+) -> UaResult<Value>
 where
     F: FnOnce(&mut WriteTx<'_>, &str, &str) -> UaResult<Value> + Send + 'static,
 {
@@ -1489,15 +1499,36 @@ where
         .db()
         .write_async(move |tx| {
             let org = action_org(tx, &caller_org, &name, hub)?;
-            let actor = if org == caller_org { who.as_str() } else { "system" };
+            let cross_org = org != caller_org;
+            let actor = if cross_org { "system" } else { who.as_str() };
             let out = act(tx, &org, actor)?;
-            Ok(if org == caller_org { out } else { recovery_answer(out, &org) })
+            if !cross_org {
+                return Ok(out);
+            }
+            if let Some(target_event_ulid) = out["event_ulid"].as_str() {
+                super::node_queue::emit(
+                    tx,
+                    ua_core::DEFAULT_ORG,
+                    "agent.node.hub_recovery",
+                    json!({
+                        "kind": "hub_recovery",
+                        "verb": verb,
+                        "actor": who,
+                        "target_org_id": org,
+                        "target_event_ulid": target_event_ulid,
+                    }),
+                    &who,
+                    None,
+                )?;
+            }
+            Ok(recovery_answer(out, &org))
         })
         .await
 }
 
 async fn change_retirement(ctx: ToolCtx, a: RetireArgs, retire: bool) -> UaResult<Value> {
     let verb = if retire { "retire" } else { "un-retire" };
+    let audit_verb = if retire { "retire" } else { "unretire" };
     let who = lifecycle_operator(&ctx, verb)?;
     if !retire && a.any_org == Some(true) {
         return Err(UaError::invalid("any_org applies to node_retire and node_forget only"));
@@ -1506,7 +1537,7 @@ async fn change_retirement(ctx: ToolCtx, a: RetireArgs, retire: bool) -> UaResul
     let name = validate_node_name(&a.node)?;
     let reason = retire_reason(a.reason.as_deref())?;
     let n = name.clone();
-    operator_action(&ctx, name, who, hub, move |tx, org, actor| {
+    operator_action(&ctx, name, who, hub, audit_verb, move |tx, org, actor| {
         set_retired(tx, org, &n, actor, &reason, retire)
     })
     .await
@@ -1669,7 +1700,8 @@ pub(crate) async fn node_forget(ctx: ToolCtx, a: RetireArgs) -> UaResult<Value> 
     let name = validate_node_name(&a.node)?;
     let reason = retire_reason(a.reason.as_deref())?;
     let n = name.clone();
-    operator_action(&ctx, name, who, hub, move |tx, org, actor| forget(tx, org, &n, actor, &reason)).await
+    operator_action(&ctx, name, who, hub, "forget", move |tx, org, actor| forget(tx, org, &n, actor, &reason))
+        .await
 }
 
 pub fn register(r: &mut Registry) {
