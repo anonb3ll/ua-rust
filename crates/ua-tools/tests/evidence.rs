@@ -103,6 +103,80 @@ async fn ledger_paginates_the_callers_visible_message_rows() {
         call(&reg, &hub, &observer, "event_log_query", json!({ "channels": ["agent.message.inform"] })).await;
     assert_eq!(hidden_only["count"], 0);
     assert_eq!(hidden_only["next_after_seq"], Value::Null);
+    // The liveness count follows the same visibility: it never counts rows
+    // the caller cannot see.
+    assert_eq!(hidden_only["source_event_count"], 0);
+    assert_eq!(hidden_only["last_event_at"], Value::Null);
+}
+
+/// The Python hub's `event_log_query` wire contract (#2930): ULID and seq
+/// cursors, wildcard and unioned channel filters, `item_id`, and liveness.
+#[tokio::test]
+async fn event_log_query_keeps_the_python_wire_contract() {
+    use ua_store::ledger::{EventInput, append};
+    let hub = hub();
+    let reg = builtin_registry();
+    let who = Caller { kind: ActorKind::Human, profile: Profile::Operator, ..agent("operator") };
+    for (ch, item) in
+        [("test.node.a", "i1"), ("test.node.b", "i2"), ("test.other", "i1"), ("test.node.c", "i1")]
+    {
+        hub.db()
+            .write(|tx| append(tx, EventInput::new(ua_core::DEFAULT_ORG, ch, json!({ "item_id": item }))))
+            .unwrap();
+    }
+    let q = |args: Value| {
+        let (reg, hub, who) = (&reg, &hub, &who);
+        async move { call(reg, hub, who, "event_log_query", args).await }
+    };
+    let chans = |page: &Value| -> Vec<String> {
+        page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["channel"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // A trailing * is a prefix, unioned with channel_prefix.
+    let page = q(json!({ "channels": ["test.node.*"], "channel_prefix": "test.oth" })).await;
+    assert_eq!(chans(&page), ["test.node.a", "test.node.b", "test.other", "test.node.c"]);
+    assert_eq!(page["source_event_count"], 4);
+    assert!(page["last_event_at"].is_string());
+    assert_eq!(page["cursor"], page["events"][3]["ulid"]);
+    assert_eq!(page["seq_cursor"], page["events"][3]["seq"]);
+    assert_eq!(page["next_after_seq"], page["seq_cursor"]);
+
+    // since as a ULID is an exclusive cursor that pages forward; the
+    // liveness fields ignore it.
+    let first = q(json!({ "channels": ["test.*"], "since": page["events"][0]["ulid"], "limit": 2 })).await;
+    assert_eq!(chans(&first), ["test.node.b", "test.other"]);
+    let rest = q(json!({ "channels": ["test.*"], "since": first["cursor"] })).await;
+    assert_eq!(chans(&rest), ["test.node.c"]);
+    let idle = q(json!({ "channels": ["test.*"], "since": rest["cursor"] })).await;
+    assert_eq!((idle["count"].clone(), idle["cursor"].clone()), (json!(0), Value::Null));
+    assert_eq!(idle["source_event_count"], 4, "an idle window still reports the source");
+
+    // item_id keeps one item's events. Its first page carries the source
+    // fields; a page past it omits them.
+    let item = q(json!({ "channels": ["test.node.*"], "item_id": "i1" })).await;
+    assert_eq!(chans(&item), ["test.node.a", "test.node.c"]);
+    assert_eq!(item["source_event_count"], 3);
+    let next =
+        q(json!({ "channels": ["test.node.*"], "item_id": "i1", "after_seq": item["events"][0]["seq"] }))
+            .await;
+    assert_eq!(chans(&next), ["test.node.c"]);
+    assert!(next.get("source_event_count").is_none() && next.get("last_event_at").is_none());
+
+    // An RFC 3339 since is an inclusive time bound; anything else is refused,
+    // as is a ULID since together with after_seq.
+    let timed = q(json!({ "channels": ["test.*"], "since": "2000-01-01T00:00:00Z" })).await;
+    assert_eq!(timed["count"], 4);
+    for args in
+        [json!({ "since": "yesterday" }), json!({ "since": page["events"][0]["ulid"], "after_seq": 0 })]
+    {
+        let err = reg.call(&hub, &who, "event_log_query", args.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("since"), "{args}: {err}");
+    }
 }
 
 #[tokio::test]

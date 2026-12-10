@@ -13,7 +13,7 @@
  *     tool errors only, never request/response bodies wholesale.
  *   - Read-only: every call here is a GET-shaped tool (task_list,
  *     memory_search, profile_status, system_doctor, mcp_health_telemetry,
- *     approval_pending, dispatch_delivery_receipt, tools/list). No task_update, no approval_resolve, no
+ *     event_log_query, approval_pending, dispatch_delivery_receipt, tools/list). No task_update, no approval_resolve, no
  *     mutation of any kind — this suite must be safe to run against the real
  *     production hub on a schedule without an operator standing by.
  *
@@ -126,6 +126,18 @@ describe("SDK conformance — live hub (gated)", { skip: !LIVE }, () => {
     const report = await client.systemDoctor();
     assert.ok(Array.isArray(report.checks));
     assert.ok(report.summary && typeof report.summary.live === "number");
+  });
+
+  it("event_log_query: live page validates, with cursors and liveness", async () => {
+    const page = await client.eventLogQuery({ after_seq: 0, limit: 5 });
+    assert.ok(Array.isArray(page.events));
+    assert.equal(page.count, page.events.length);
+    assert.equal(typeof page.source_event_count, "number");
+    if (page.count > 0) {
+      assert.equal(page.cursor, page.events[page.count - 1]!.ulid);
+      const next = await client.eventLogQuery({ since: page.cursor!, limit: 1 });
+      assert.ok(next.events.every((e) => e.ulid > page.cursor!));
+    }
   });
 
   it("mcp_health_telemetry: live hub reports MCP runtime health", async () => {

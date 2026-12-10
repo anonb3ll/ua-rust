@@ -770,19 +770,138 @@ pub fn append_surviving(tx: &mut WriteTx<'_>, input: EventInput) -> UaResult<Opt
 }
 
 /// Filters for [`query`].
+///
+/// The channel filter is a union: an event matches when its channel is one
+/// of `channels`, or starts with a `channels` entry that ends in `*` (a bare
+/// `*` matches every channel), or starts with `channel_prefix`. With neither
+/// set (or only an empty list) channels are not filtered.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct EventQuery {
     pub channels: Option<Vec<String>>,
     pub channel_prefix: Option<String>,
+    /// Inclusive lower bound on `created_at`, in the stored timestamp form.
     pub since: Option<String>,
+    /// Exclusive ULID cursor: only events whose `ulid` sorts after it. Pages
+    /// forward like `after_seq`.
+    pub after_ulid: Option<String>,
     pub after_seq: Option<i64>,
     pub originator: Option<String>,
+    /// Only events whose payload's top-level `item_id` equals this.
+    pub item_id: Option<String>,
     pub limit: Option<usize>,
+    /// Also report [`Liveness`] for the channel filter.
+    #[serde(default)]
+    pub with_liveness: bool,
+}
+
+/// Whether a channel source has ever written: how many events pass the
+/// channel filter (and the caller's predicate), and the newest one's
+/// `created_at`. Cursors, time, originator and item filters are ignored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Liveness {
+    pub source_event_count: i64,
+    pub last_event_at: Option<String>,
+}
+
+/// One page of [`query_filtered`].
+#[derive(Debug, Clone)]
+pub struct EventPage {
+    pub events: Vec<Event>,
+    /// Set when the query asked for it (`with_liveness`).
+    pub liveness: Option<Liveness>,
+}
+
+impl EventQuery {
+    /// The exact channel names and the prefixes this query matches, or
+    /// `None` when it does not filter by channel.
+    pub fn channel_matchers(&self) -> Option<(Vec<&str>, Vec<&str>)> {
+        let mut exact = Vec::new();
+        let mut prefixes = Vec::new();
+        for c in self.channels.iter().flatten() {
+            match c.strip_suffix('*') {
+                Some("") => return None,
+                Some(p) => prefixes.push(p),
+                None => exact.push(c.as_str()),
+            }
+        }
+        if let Some(p) = &self.channel_prefix {
+            if p.is_empty() {
+                return None;
+            }
+            prefixes.push(p.strip_suffix('*').unwrap_or(p));
+        }
+        if prefixes.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        (!exact.is_empty() || !prefixes.is_empty()).then_some((exact, prefixes))
+    }
+
+    /// Whether `channel` passes the channel filter.
+    pub fn channel_matches(&self, channel: &str) -> bool {
+        self.channel_matchers().is_none_or(|(exact, prefixes)| {
+            exact.contains(&channel) || prefixes.iter().any(|p| channel.starts_with(p))
+        })
+    }
+
+    /// Whether this query pages forward from a cursor.
+    fn has_cursor(&self) -> bool {
+        self.after_seq.is_some() || self.after_ulid.is_some()
+    }
+
+    /// The `WHERE` filters (without the leading `WHERE`), with their values.
+    /// `cursors` adds the cursor, time, originator and item filters; without
+    /// it only the channel filter applies.
+    fn filters(&self, cursors: bool) -> (String, Vec<Box<dyn rusqlite::ToSql>>) {
+        let mut sql = String::from("1=1");
+        let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+        if let Some((exact, prefixes)) = self.channel_matchers() {
+            let mut any = Vec::new();
+            if !exact.is_empty() {
+                any.push(format!("channel IN ({})", vec!["?"; exact.len()].join(",")));
+                for c in &exact {
+                    args.push(Box::new(c.to_string()));
+                }
+            }
+            for p in &prefixes {
+                any.push("substr(channel, 1, length(?)) = ?".to_string());
+                args.push(Box::new(p.to_string()));
+                args.push(Box::new(p.to_string()));
+            }
+            sql.push_str(&format!(" AND ({})", any.join(" OR ")));
+        }
+        if !cursors {
+            return (sql, args);
+        }
+        if let Some(s) = &self.since {
+            sql.push_str(" AND created_at >= ?");
+            args.push(Box::new(s.clone()));
+        }
+        if let Some(u) = &self.after_ulid {
+            sql.push_str(" AND ulid > ?");
+            args.push(Box::new(u.clone()));
+        }
+        if let Some(a) = self.after_seq {
+            sql.push_str(" AND seq > ?");
+            args.push(Box::new(a));
+        }
+        if let Some(o) = &self.originator {
+            sql.push_str(" AND originator = ?");
+            args.push(Box::new(o.clone()));
+        }
+        if let Some(i) = &self.item_id {
+            // CASE is evaluated lazily, so a malformed payload never reaches json_extract.
+            sql.push_str(
+                " AND (CASE WHEN json_valid(payload) THEN json_extract(payload, '$.item_id') END) = ?",
+            );
+            args.push(Box::new(i.clone()));
+        }
+        (sql, args)
+    }
 }
 
 /// Read events in commit order.
 pub fn query(conn: &Connection, q: &EventQuery) -> UaResult<Vec<Event>> {
-    query_filtered(conn, q, "1=1", &[])
+    Ok(query_filtered(conn, q, "1=1", &[])?.events)
 }
 
 /// Read events with an additional SQL predicate applied before pagination.
@@ -793,49 +912,37 @@ pub fn query_filtered(
     q: &EventQuery,
     predicate: &'static str,
     values: &[&dyn rusqlite::ToSql],
-) -> UaResult<Vec<Event>> {
-    let mut sql = format!("SELECT {COLUMNS} FROM event_log WHERE 1=1");
-    let mut args: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
-    if let Some(chs) = q.channels.as_ref().filter(|c| !c.is_empty()) {
-        let marks = vec!["?"; chs.len()].join(",");
-        sql.push_str(&format!(" AND channel IN ({marks})"));
-        for c in chs {
-            args.push(Box::new(c.clone()));
-        }
-    }
-    if let Some(p) = &q.channel_prefix {
-        sql.push_str(" AND substr(channel, 1, length(?)) = ?");
-        args.push(Box::new(p.clone()));
-        args.push(Box::new(p.clone()));
-    }
-    if let Some(s) = &q.since {
-        sql.push_str(" AND created_at >= ?");
-        args.push(Box::new(s.clone()));
-    }
-    if let Some(a) = q.after_seq {
-        sql.push_str(" AND seq > ?");
-        args.push(Box::new(a));
-    }
-    if let Some(o) = &q.originator {
-        sql.push_str(" AND originator = ?");
-        args.push(Box::new(o.clone()));
-    }
+) -> UaResult<EventPage> {
+    let (filters, args) = q.filters(true);
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
-    sql.push_str(" AND (");
-    sql.push_str(predicate);
-    sql.push(')');
+    let sql = format!("SELECT {COLUMNS} FROM event_log WHERE {filters} AND ({predicate})");
     // With a cursor, page forward: the oldest `limit` rows after it, so a
-    // poller never skips rows. Without one, the newest `limit` rows. Both are
-    // returned oldest first.
-    let sql = if q.after_seq.is_some() {
+    // poller never skips rows. A ULID cursor pages in ULID order, because
+    // imported history keeps its source ULIDs, which need not follow `seq`.
+    // Without a cursor, the newest `limit` rows. All are returned oldest first.
+    let sql = if q.after_ulid.is_some() {
+        format!("{sql} ORDER BY ulid ASC, seq ASC LIMIT {limit}")
+    } else if q.has_cursor() {
         format!("{sql} ORDER BY seq ASC LIMIT {limit}")
     } else {
         format!("SELECT * FROM ({sql} ORDER BY seq DESC LIMIT {limit}) ORDER BY seq ASC")
     };
     let mut stmt = conn.prepare(&sql)?;
     let bindings = args.iter().map(|b| b.as_ref()).chain(values.iter().copied());
-    let rows = stmt.query_map(rusqlite::params_from_iter(bindings), from_row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let events = stmt.query_map(rusqlite::params_from_iter(bindings), from_row)?.collect::<Result<_, _>>()?;
+    let liveness = if q.with_liveness {
+        let (filters, args) = q.filters(false);
+        let sql =
+            format!("SELECT COUNT(*), MAX(created_at) FROM event_log WHERE {filters} AND ({predicate})");
+        let mut stmt = conn.prepare(&sql)?;
+        let bindings = args.iter().map(|b| b.as_ref()).chain(values.iter().copied());
+        Some(stmt.query_row(rusqlite::params_from_iter(bindings), |r| {
+            Ok(Liveness { source_event_count: r.get(0)?, last_event_at: r.get(1)? })
+        })?)
+    } else {
+        None
+    };
+    Ok(EventPage { events, liveness })
 }
 
 /// Outcome of [`verify`].
@@ -1120,6 +1227,121 @@ mod tests {
         // Without a cursor: the newest rows, oldest first.
         let newest = db.read(|c| query(c, &EventQuery { limit: Some(2), ..Default::default() })).unwrap();
         assert_eq!(newest.iter().map(|e| e.payload["i"].as_i64().unwrap()).collect::<Vec<_>>(), [8, 9]);
+    }
+
+    #[test]
+    fn channel_filters_union_wildcards_ulid_cursor_and_item_id() {
+        let db = Db::open_in_memory(&[SCHEMA]).unwrap();
+        for (ch, item) in [("a.one", "x"), ("a.two", "y"), ("b.one", "x"), ("c.one", "z"), ("c.two", "x")] {
+            db.write(|tx| append(tx, EventInput::new(ua_core::DEFAULT_ORG, ch, json!({ "item_id": item }))))
+                .unwrap();
+        }
+        let chans = |q: EventQuery| -> Vec<String> {
+            db.read(|c| query(c, &q))
+                .unwrap()
+                .into_iter()
+                .map(|e| e.channel)
+                .filter(|c| c != ACTOR_MARKER_CHANNEL)
+                .collect()
+        };
+        let list = |v: &[&str]| Some(v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        // Exact names and a trailing-* prefix, unioned with channel_prefix.
+        assert_eq!(
+            chans(EventQuery {
+                channels: list(&["b.one", "c.*"]),
+                channel_prefix: Some("a.t".into()),
+                ..Default::default()
+            }),
+            ["a.two", "b.one", "c.one", "c.two"]
+        );
+        // A bare * and an empty prefix do not filter.
+        assert_eq!(chans(EventQuery { channels: list(&["*"]), ..Default::default() }).len(), 5);
+        assert!(
+            EventQuery { channel_prefix: Some(String::new()), ..Default::default() }
+                .channel_matchers()
+                .is_none()
+        );
+        // item_id keeps one item's events.
+        assert_eq!(
+            chans(EventQuery { item_id: Some("x".into()), ..Default::default() }),
+            ["a.one", "b.one", "c.two"]
+        );
+        // The ULID cursor is exclusive and pages forward.
+        let all = db
+            .read(|c| query(c, &EventQuery { channels: list(&["a.*", "b.*", "c.*"]), ..Default::default() }))
+            .unwrap();
+        let after = chans(EventQuery {
+            after_ulid: Some(all[1].ulid.clone()),
+            channels: list(&["a.*", "b.*", "c.*"]),
+            limit: Some(2),
+            ..Default::default()
+        });
+        assert_eq!(after, ["b.one", "c.one"]);
+        // Liveness counts the channel filter only.
+        let q = EventQuery {
+            channels: list(&["c.*"]),
+            after_seq: Some(i64::MAX),
+            with_liveness: true,
+            ..Default::default()
+        };
+        let page = db.read(|c| query_filtered(c, &q, "1=1", &[])).unwrap();
+        assert!(page.events.is_empty());
+        let live = page.liveness.unwrap();
+        assert_eq!(live.source_event_count, 2);
+        assert!(live.last_event_at.is_some());
+    }
+
+    /// Imported history keeps its source ULIDs, so `seq` order and ULID order
+    /// can disagree. Paging by a ULID cursor must follow ULIDs and visit every
+    /// row once; the seq cursor keeps following `seq`.
+    #[test]
+    fn a_ulid_cursor_pages_imported_history_in_ulid_order() {
+        let db = Db::open_in_memory(&[SCHEMA]).unwrap();
+        // seq order: B, A, C. ULID order: A, B, C.
+        for (ulid, n) in [
+            ("01J0000000000000000000000B", 1),
+            ("01J0000000000000000000000A", 2),
+            ("01J0000000000000000000000C", 3),
+        ] {
+            db.write(|tx| {
+                tx.execute(
+                    "INSERT INTO event_log (ulid, channel, payload, created_at) \
+                     VALUES (?1, 'imported.event', ?2, '2026-01-01T00:00:00+00:00')",
+                    params![ulid, json!({ "n": n }).to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        let n = |e: &Event| e.payload["n"].as_i64().unwrap();
+        let page = |q: EventQuery| db.read(|c| query(c, &q)).unwrap();
+        let chan = || Some(vec!["imported.event".to_string()]);
+        // One row per page from before the first ULID visits all three.
+        let mut cursor = "01J00000000000000000000000".to_string();
+        let mut seen = Vec::new();
+        loop {
+            let rows = page(EventQuery {
+                after_ulid: Some(cursor.clone()),
+                channels: chan(),
+                limit: Some(1),
+                ..Default::default()
+            });
+            let Some(e) = rows.last() else { break };
+            seen.push(n(e));
+            cursor = e.ulid.clone();
+        }
+        assert_eq!(seen, [2, 1, 3]);
+        // A larger page is ULID-ordered too.
+        let all = page(EventQuery { after_ulid: Some("0".into()), channels: chan(), ..Default::default() });
+        assert_eq!(all.iter().map(n).collect::<Vec<_>>(), [2, 1, 3]);
+        // The seq cursor and the newest page keep seq order.
+        let first = page(EventQuery { channels: chan(), ..Default::default() })[0].seq;
+        let by_seq = page(EventQuery { after_seq: Some(first - 1), channels: chan(), ..Default::default() });
+        assert_eq!(by_seq.iter().map(n).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(
+            page(EventQuery { channels: chan(), ..Default::default() }).iter().map(n).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
     }
 
     #[test]

@@ -380,6 +380,22 @@ describe("SDK conformance — mock hub (deterministic)", () => {
     assert.equal(result.source_event_count, 1);
   });
 
+  it("event_log_query: an item read past its first page omits the liveness fields", async () => {
+    const c = client({
+      event_log_query: {
+        events: [],
+        count: 0,
+        cursor: null,
+        seq_cursor: null,
+        next_after_seq: null,
+      },
+    });
+    const result = await c.eventLogQuery({ item_id: "item-1", after_seq: 41 });
+    assert.equal(result.count, 0);
+    assert.equal(result.source_event_count, undefined);
+    assert.equal(result.seq_cursor, null);
+  });
+
   it("event_log_verify: valid chain report validates required fields", async () => {
     const c = client({
       event_log_verify: {

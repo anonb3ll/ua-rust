@@ -193,8 +193,14 @@ const EventLogQueryResult = z
     events: z.array(EventLogEntry).default([]),
     count: z.number().int().nonnegative(),
     cursor: z.string().nullable(),
-    source_event_count: z.number().int().nonnegative(),
-    last_event_at: z.string().nullable(),
+    /** Last `seq` returned; pass back as `after_seq` (the gap-free cursor). */
+    seq_cursor: z.number().int().nullable().optional(),
+    /**
+     * Matching events ever written, regardless of the cursor. Omitted for an
+     * `item_id` read past its first page.
+     */
+    source_event_count: z.number().int().nonnegative().optional(),
+    last_event_at: z.string().nullable().optional(),
   })
   .passthrough();
 export type EventLogQueryResult = z.infer<typeof EventLogQueryResult>;
@@ -343,10 +349,16 @@ const DeliveryReceiptResult = z
 export type DeliveryReceipt = z.infer<typeof DeliveryReceiptResult>;
 
 export type EventLogQueryParams = {
+  /** Channel names; a trailing `*` is a prefix and a bare `*` matches all. */
   channels?: string[];
   /** Prefix filter, unioned with channels by the hub. */
   channel_prefix?: string;
+  /** Exclusive ULID cursor: a previous call's `cursor`. Not with `after_seq`. */
   since?: string;
+  /** Gap-free cursor: a previous call's `seq_cursor`. Not with `since`. */
+  after_seq?: number;
+  /** Only events whose payload's top-level `item_id` equals this. */
+  item_id?: string;
   limit?: number;
 };
 
@@ -792,9 +804,12 @@ export class UnifiedAgentClient {
   }
 
   /**
-   * Read the append-only event log (`event_log_query`),
-   * oldest first. `since` is an exclusive ULID cursor — pass back the
-   * previous call's `cursor` to resume with no re-processing and no gap.
+   * Read the append-only event log (`event_log_query`), oldest first.
+   * `since` is an exclusive ULID cursor (pass back the previous call's
+   * `cursor`); `after_seq` is the gap-free one (pass back `seq_cursor`).
+   * Without a cursor the Python hub starts at the oldest event and ua-rust
+   * returns the newest page, so a consumer that must see every event should
+   * page with a cursor from its first call (`after_seq: 0`).
    * `channel_prefix` accepts the hub's single-prefix filter.
    */
   async eventLogQuery(

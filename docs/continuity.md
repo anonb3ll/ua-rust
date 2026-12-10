@@ -287,6 +287,16 @@ verification ever fails, the imported rows remain in place without rollback.
 ## Differences from the Python hub
 
 - Parking uses its own columns instead of `archived_at` plus notes markers.
+- `event_log_query` takes the Python hub's arguments and returns its fields
+  (`cursor`, `seq_cursor`, `source_event_count`, `last_event_at`, plus
+  `next_after_seq`), but without a cursor it returns the newest page (oldest
+  first within it), where the Python hub starts at the oldest event. A
+  consumer that must see every event pages with a cursor from its first call
+  (`after_seq: 0`). The liveness count follows the caller's event visibility.
+  A ULID `since` pages in ULID order, as the Python hub does, so imported
+  history whose ULIDs do not follow `seq` is still read once each.
+  `since` accepts an RFC 3339 time (inclusive) as well as a ULID cursor, and
+  refuses anything else.
 - `queue_fold` folds only into a parked root, never into a folded task, so
   unparking the root always restores the whole fold.
 - `queue_close_merged` matches a task's `evidence_ref` and `closes:` markers rather than

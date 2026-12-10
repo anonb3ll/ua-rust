@@ -1136,6 +1136,19 @@ from its commit history.
 
 ### Fixed
 
+- `event_log_query` keeps the Python hub's wire contract (#2930), so the
+  TypeScript SDK (whose schema requires `cursor`, `source_event_count` and
+  `last_event_at`) and Python-era consumers work against this hub. `since`
+  is an exclusive ULID cursor, paged in ULID order so imported history
+  whose ULIDs do not follow `seq` is not skipped (or an inclusive RFC 3339 time; anything else
+  is refused, and a ULID with `after_seq` too); `channels` entries ending in
+  `*` are prefixes and a bare `*` matches all; `channels` and
+  `channel_prefix` are unioned rather than both required; `item_id` keeps
+  one item's events. The result adds `cursor`, `seq_cursor` and the
+  `source_event_count`/`last_event_at` liveness pair, counted over the
+  caller's visible events and omitted for an `item_id` read past its first
+  page. The SDK accepts `after_seq` and `item_id`, and treats the liveness
+  fields as optional.
 - Approval requests that record their requester's principal pair are matched
   only by that pair (hub `#2888`): a person, CLI or stdio caller sharing an
   agent's label can no longer spend, be denied by, or join that agent's
