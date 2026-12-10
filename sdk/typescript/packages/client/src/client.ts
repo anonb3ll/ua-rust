@@ -22,21 +22,23 @@ const TaskListResult = z.object({
   tasks: z.array(Task).default([]),
 });
 
-const MemorySearchExplanation = z.object({
-  why: z.array(z.string()),
-  lexical: z.number(),
-  semantic: z.number().nullable(),
-  recency: z.number(),
-  salience: z.number(),
-  access: z.number(),
-  feedback: z.number(),
-  entity: z.number(),
-  host: z.string().nullable(),
-  superseded: z.boolean(),
-  expired: z.boolean(),
-  entity_matches: z.array(z.object({ kind: z.string(), value: z.string() })),
-  matched_tags: z.array(z.string()),
-});
+const MemorySearchExplanation = z
+  .object({
+    why: z.array(z.string()),
+    lexical: z.number(),
+    semantic: z.number().nullable(),
+    recency: z.number(),
+    salience: z.number(),
+    access: z.number(),
+    feedback: z.number(),
+    entity: z.number().optional(),
+    host: z.string().nullable(),
+    superseded: z.boolean(),
+    expired: z.boolean(),
+    entity_matches: z.array(z.object({ kind: z.string(), value: z.string() })).optional(),
+    matched_tags: z.array(z.string()),
+  })
+  .passthrough();
 
 const MemorySearchHitSchema = z.object({
   id: z.string().min(1),
@@ -95,7 +97,7 @@ const CapabilityCatalogResult = z
     agents: z.array(z.unknown()),
     mcp_tools: z.array(z.string()),
     mcp_client_matrix: z.unknown(),
-    clis: z.array(z.string()),
+    clis: z.array(z.string()).nullable(),
     skills: z.array(z.unknown()),
     workflows: z.array(z.unknown()),
     health: z.unknown(),
@@ -475,6 +477,26 @@ export type TaskUpdateParams = {
   idempotency_key?: string;
 };
 
+const TaskClaimSafeWait = z
+  .object({
+    owner: z.string().nullable().optional(),
+    waiting_on: z.string().nullable().optional(),
+    until: z.string().nullable().optional(),
+    generation: z.number().int().nonnegative().optional(),
+    claimed_by: z.string().nullable().optional(),
+  })
+  .passthrough();
+
+const TaskClaimContestedSchema = z
+  .object({
+    id: z.number().int(),
+    claimed: z.literal(false),
+    safe_wait: TaskClaimSafeWait,
+  })
+  .passthrough();
+export type TaskClaimContested = z.infer<typeof TaskClaimContestedSchema>;
+export type TaskClaimResult = TaskType | TaskClaimContested;
+
 export type TaskClaimParams = {
   id: number;
   agent: string;
@@ -599,10 +621,13 @@ export class UnifiedAgentClient {
   async taskClaim(
     params: TaskClaimParams,
     options: CallToolOptions = {},
-  ): Promise<TaskType> {
+  ): Promise<TaskClaimResult> {
     const raw = await this.transport.callTool("task_claim", compact(params), options);
     if (!this.validate) {
-      return raw as TaskType;
+      return raw as TaskClaimResult;
+    }
+    if (raw.claimed === false) {
+      return parseOrThrow(TaskClaimContestedSchema, raw, "task_claim");
     }
     return parseOrThrow(Task, raw, "task_claim");
   }
