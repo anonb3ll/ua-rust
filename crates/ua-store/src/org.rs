@@ -231,6 +231,14 @@ pub const NO_MOVE_PART: Procedure = Procedure {
 /// created at conversion time) left the indexes out.
 pub const NO_MOVE_UPDATE_PART: Procedure = no_move_refresh_part("organization.v1.tenant_no_move_update");
 
+/// `organization.v1.tenant_no_move_partial_predicate`: refreshes both no-move
+/// guards (`no_move_refresh_part`) after [`tenant_no_move_sql`] gained
+/// `new_predicate` (`NEW.*`) filtering for partial unique indexes, so existing
+/// databases replace older `<table>_org_no_move` triggers that falsely rejected
+/// cross-org inserts of rows outside a partial unique index's predicate.
+pub const NO_MOVE_PARTIAL_PREDICATE_PART: Procedure =
+    no_move_refresh_part("organization.v1.tenant_no_move_partial_predicate");
+
 /// A part that brings both no-move guards (`<table>_org_no_move` and
 /// `<table>_org_no_move_update`) on every tenant table up to the live schema.
 ///
@@ -380,8 +388,9 @@ struct UniqueKey {
     term: String,
     /// A partial index's `WHERE` predicate, evaluated on the stored row.
     predicate: Option<String>,
-    /// The same predicate evaluated on the new row (`NEW.<column>`). Only the
-    /// update guard reads it; see [`tenant_no_move_update_sql`].
+    /// The same predicate evaluated on the new row (`NEW.<column>`). Both the
+    /// insert and update guards read it; see [`tenant_no_move_sql`] and
+    /// [`tenant_no_move_update_sql`].
     new_predicate: Option<String>,
 }
 
@@ -686,9 +695,10 @@ pub(crate) fn tenant_no_move_sql(conn: &Connection, table: &str) -> anyhow::Resu
         disjuncts.push("((NEW.rowid >= 0 AND rowid = NEW.rowid))".to_string());
     }
     for k in &id.uniques {
-        disjuncts.push(match &k.predicate {
-            Some(p) => format!("(({}) AND ({}))", k.term, p),
-            None => format!("({})", k.term),
+        disjuncts.push(match (&k.predicate, &k.new_predicate) {
+            (Some(p), Some(np)) => format!("(({}) AND ({}) AND ({}))", k.term, p, np),
+            (Some(p), None) => format!("(({}) AND ({}))", k.term, p),
+            (None, _) => format!("({})", k.term),
         });
     }
     Ok(Some(format!(
@@ -1695,6 +1705,69 @@ mod tests {
         let err = conn.execute("UPDATE OR REPLACE holds SET status = 'active' WHERE id = 2", []).unwrap_err();
         assert!(is_org_no_move(&err), "{err}");
         assert_eq!(org_of(&conn, "SELECT org_id FROM holds WHERE status = 'active'"), "default");
+    }
+
+    /// A partial UNIQUE index applies to an INSERT only when both the existing
+    /// row and the new row satisfy its predicate: inserting a non-matching row
+    /// for another organization with the same key value passes, while inserting
+    /// a matching row is refused with `org_id cannot change`.
+    #[test]
+    fn the_insert_guard_reads_a_partial_index_on_both_rows_and_refresh_upgrades_existing_dbs() {
+        let mut conn = tenant_db_with_org_b();
+        conn.execute_batch(
+            "CREATE TABLE holds (id INTEGER PRIMARY KEY, org_id TEXT NOT NULL DEFAULT 'default', \
+             task INTEGER NOT NULL, status TEXT NOT NULL);
+             CREATE UNIQUE INDEX holds_active
+             ON holds (task)
+             WHERE status = 'active';
+             CREATE TRIGGER holds_org_immutable BEFORE UPDATE OF org_id ON holds \
+             WHEN OLD.org_id IS NOT NULL AND NEW.org_id IS NOT OLD.org_id \
+             BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;
+             INSERT INTO holds (id, task, status) VALUES (1, 7, 'active');",
+        )
+        .unwrap();
+        let sql = tenant_no_move_sql(&conn, "holds").unwrap().unwrap();
+        assert!(sql.contains("(status = 'active') AND (NEW.status = 'active')"), "{sql}");
+        conn.execute_batch(&sql).unwrap();
+
+        // Non-matching row for org-b with the same key value succeeds.
+        conn.execute("INSERT INTO holds (id, org_id, task, status) VALUES (2, 'org-b', 7, 'released')", [])
+            .unwrap();
+        // Matching row for org-b with the same key value is still refused.
+        let err = conn
+            .execute(
+                "INSERT OR REPLACE INTO holds (id, org_id, task, status) VALUES (3, 'org-b', 7, 'active')",
+                [],
+            )
+            .unwrap_err();
+        assert!(is_org_no_move(&err), "{err}");
+        assert_eq!(org_of(&conn, "SELECT org_id FROM holds WHERE status = 'active'"), "default");
+
+        // Simulate a legacy DB whose `holds_org_no_move` omitted `NEW.status = 'active'`,
+        // then apply `NO_MOVE_PARTIAL_PREDICATE_PART` and verify it refreshes the trigger.
+        conn.execute_batch(
+            "DROP TRIGGER holds_org_no_move;
+             CREATE TRIGGER holds_org_no_move BEFORE INSERT ON holds \
+             WHEN EXISTS (SELECT 1 FROM holds WHERE org_id IS NOT NEW.org_id AND (((task = NEW.task) AND (status = 'active')))) \
+             BEGIN SELECT RAISE(ABORT, 'org_id cannot change'); END;",
+        )
+        .unwrap();
+        let stale_err = conn
+            .execute("INSERT INTO holds (id, org_id, task, status) VALUES (4, 'org-b', 7, 'released')", [])
+            .unwrap_err();
+        assert!(is_org_no_move(&stale_err), "legacy trigger falsely blocks non-matching insert: {stale_err}");
+
+        let applied = apply(&mut conn, &[Part::from(NO_MOVE_PARTIAL_PREDICATE_PART)]).unwrap();
+        assert_eq!(applied, ["organization.v1.tenant_no_move_partial_predicate"]);
+        conn.execute("INSERT INTO holds (id, org_id, task, status) VALUES (4, 'org-b', 7, 'released')", [])
+            .unwrap();
+        let active_err = conn
+            .execute(
+                "INSERT OR REPLACE INTO holds (id, org_id, task, status) VALUES (5, 'org-b', 7, 'active')",
+                [],
+            )
+            .unwrap_err();
+        assert!(is_org_no_move(&active_err), "{active_err}");
     }
 
     /// Tables converted before the update guard existed take its part, which

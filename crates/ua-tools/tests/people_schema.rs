@@ -144,7 +144,10 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
     let expected: Vec<&str> = M1
         .iter()
         .copied()
-        .chain(std::iter::once(ua_tools::families::tokens::OAUTH_GRANT_APPROVER_PART.name))
+        .chain([
+            ua_tools::families::tokens::OAUTH_GRANT_APPROVER_PART.name,
+            ua_store::org::NO_MOVE_PARTIAL_PREDICATE_PART.name,
+        ])
         .collect();
     assert_eq!(applied, expected, "only the M1 and post-M1 parts were pending");
     let after = ua_store::identity::census_at(&path).unwrap();
