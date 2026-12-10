@@ -450,6 +450,47 @@ async fn seed(h: &H) -> Seed {
     Seed { a_sid, b_sid }
 }
 
+/// `agent_roster` is configuration, the default organization's (#2930 CTO
+/// hold on #266): it filters and synthesizes rows in that organization's
+/// `agent_list` only. Another organization lists its own agents with the open
+/// filter, never the default roster's unseen labels.
+#[tokio::test]
+async fn the_agent_roster_shapes_only_the_default_organizations_listing() {
+    let h = H::with(|cfg, _| cfg.agent_roster = vec![A_AGENT.into(), "roster-only".into()]);
+    seed(&h).await;
+    let (a, b) = (agent(A_AGENT, DEFAULT_ORG), agent(B_AGENT, ORG_B));
+    h.ok(&agent("b-extra", ORG_B), "agent_heartbeat", json!({ "host": B_HOST, "kind": "cli" })).await;
+    let listing = |v: &Value| -> (Vec<String>, i64) {
+        let mut l: Vec<String> = v["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["label"].as_str().unwrap().to_string())
+            .collect();
+        l.sort();
+        (l, v["counts"].as_object().unwrap().values().filter_map(Value::as_i64).sum())
+    };
+
+    // Default organization: the roster, with the unseen label synthesized.
+    let da = h.ok(&a, "agent_list", json!({})).await;
+    assert_eq!(listing(&da), (vec![A_AGENT.to_string(), "roster-only".to_string()], 2), "{da}");
+    let synth = da["agents"].as_array().unwrap().iter().find(|x| x["label"] == "roster-only").unwrap();
+    assert_eq!(synth["status"], "unknown");
+
+    // Organization B: its own agents, open filter, nothing synthesized, and
+    // its agents are not drift against a roster that is not its own.
+    let db = h.ok(&b, "agent_list", json!({})).await;
+    assert_eq!(listing(&db), (vec!["b-extra".to_string(), B_AGENT.to_string()], 2), "{db}");
+    assert!(!db.to_string().contains("roster-only") && !db.to_string().contains(A_AGENT), "{db}");
+    assert_eq!(db["unregistered"], json!([]), "{db}");
+
+    // Parity: without a roster, organization B's listing is the same.
+    let open = H::new();
+    seed(&open).await;
+    open.ok(&agent("b-extra", ORG_B), "agent_heartbeat", json!({ "host": B_HOST, "kind": "cli" })).await;
+    assert_eq!(listing(&open.ok(&b, "agent_list", json!({})).await), listing(&db));
+}
+
 #[tokio::test]
 async fn every_read_is_isolated_per_organization() {
     let h = H::new();

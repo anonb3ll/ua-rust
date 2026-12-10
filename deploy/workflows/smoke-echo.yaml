@@ -1,0 +1,17 @@
+# Minimal example workflow. Definitions are code: they live in the repo, are
+# reviewed and CI-validated, and may only call the curated step tools.
+name: smoke-echo
+description: >-
+  Smoke-test workflow: echoes an input via run_cmd (allowlist and approval gate
+  apply) and reports the captured stdout through explicit step data passing.
+inputs:
+  - message
+steps:
+  - name: echo
+    tool: run_cmd
+    args:
+      command: "echo {{ inputs.message }}"
+  - name: vet
+    tool: run_cmd_check
+    args:
+      command: "echo {{ steps.echo.stdout }}"

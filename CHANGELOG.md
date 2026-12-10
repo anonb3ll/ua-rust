@@ -44,6 +44,18 @@ from its commit history.
   `deploy/systemd/ua-backup.service`, `deploy/systemd/ua-backup.timer` and
   `deploy/launchd/com.example.ua-backup.plist` run it daily
   (docs/operations.md, "Scheduled backups").
+- `agent_roster` in `config.toml`, the fleet roster `agent_list` reports
+  (the Python hub's `UA_AGENT_LABELS`). `agent_list` now lists fleet agents
+  only, as the Python hub does: roster labels (or, with no roster,
+  well-formed non-human labels) plus node-bound agents, with roster labels
+  never seen as `unknown` (`include_configured`). Attribution strings move to
+  `unregistered`. The roster applies to the default organization only.
+- `deploy/workflows/`: the Python hub's reviewed workflow definitions ported
+  (`weekly-export`, `audit-triage-file-tasks`, `post-merge-verify`,
+  `smoke-echo`; not the role workflow `build-review-example` or
+  `review-and-PR`, whose `review_and_notify` tool this hub lacks), with a
+  test that each loads and passes only arguments its tools accept. Point
+  `workflow_dir` at it.
 
 - People and Control Center memberships (slice M2a of
   `docs/identity-migration.md`; no schema). On the hub host, `ua serve` and

@@ -1207,8 +1207,8 @@ pub struct HeartbeatArgs {
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentListArgs {
-    /// Include configured labels never seen. This hub has no configured
-    /// roster, so every listed agent has been seen; accepted for compatibility.
+    /// Add `agent_roster` labels never seen, with status `unknown`
+    /// (default true). No effect without a configured roster.
     pub include_configured: Option<bool>,
 }
 
@@ -1350,27 +1350,79 @@ async fn heartbeat(ctx: ToolCtx, a: HeartbeatArgs) -> UaResult<Value> {
 }
 
 /// `agent_list`, also the `agent_list` action of `coordination_manage`.
-pub(crate) async fn agent_list(ctx: ToolCtx, _a: AgentListArgs) -> UaResult<Value> {
+///
+/// Lists fleet agents only, as the Python hub does: a label on the configured
+/// `agent_roster`, or, with no roster configured, any well-formed label that
+/// is not a human identity; either way, any agent bound to a registered node.
+/// Attribution strings (a cron emitter's name, prose such as "Alex (via
+/// ...)") stay in the `agents` table and out of `agents` and `counts`. With a
+/// roster, `include_configured` (default true) adds roster labels never seen,
+/// with status `unknown`. `unregistered` lists labels seen in the last week
+/// that this filter leaves out: the configuration-drift signal. The roster and
+/// the human identities apply to the default organization only; another
+/// organization's listing uses the open filter over its own rows.
+pub(crate) async fn agent_list(ctx: ToolCtx, a: AgentListArgs) -> UaResult<Value> {
+    use std::collections::BTreeSet;
     let org = ctx.caller.org_id.clone();
-    ctx.hub
+    let (node_bound, rows): (BTreeSet<String>, Vec<Value>) = ctx
+        .hub
         .db()
         .read_async(move |c| {
-            let agents = list_agents(c, &org)?;
-            let mut counts = Map::new();
-            for a in &agents {
-                let status = a["status"].as_str().unwrap_or("unknown").to_string();
-                let n = counts.get(&status).and_then(Value::as_i64).unwrap_or(0) + 1;
-                counts.insert(status, json!(n));
-            }
-            let unregistered: Vec<String> = {
-                let mut stmt = c.prepare(
-                    "SELECT label FROM agents WHERE org_id = ?2 AND known = 0 AND last_seen >= ?1 ORDER BY label",
-                )?;
-                stmt.query_map([ago(7 * 86_400), org.clone()], |r| r.get(0))?.collect::<Result<_, _>>()?
-            };
-            Ok(json!({ "agents": agents, "counts": counts, "unregistered": unregistered }))
+            let mut stmt =
+                c.prepare("SELECT DISTINCT agent FROM nodes WHERE org_id = ?1 AND retired_at IS NULL")?;
+            let node_bound = stmt.query_map([&org], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            Ok((node_bound, list_agents(c, &org)?))
         })
-        .await
+        .await?;
+    let cfg = ctx.hub.cfg();
+    // `agent_roster` and the human identities are hub configuration, whose
+    // trust is the default organization's (see `Reserved`): they shape only
+    // that organization's listing. Another organization gets the open filter
+    // over its own rows and nothing synthesized.
+    let default_org = ctx.caller.org_id == ua_core::DEFAULT_ORG;
+    // People are not fleet agents (a display filter, not an authority check).
+    let people: BTreeSet<&str> =
+        if default_org { ua_org::authz::person_labels(cfg).collect() } else { BTreeSet::new() };
+    let human = |label: &str| people.contains(label);
+    let roster: BTreeSet<&str> =
+        if default_org { cfg.agent_roster.iter().map(String::as_str).collect() } else { BTreeSet::new() };
+    let is_fleet = |label: &str| {
+        node_bound.contains(label)
+            || if roster.is_empty() {
+                !human(label) && names::legacy_name_ok(NameKind::Agent, "label", label).is_ok()
+            } else {
+                roster.contains(label)
+            }
+    };
+    let (mut agents, left_out): (Vec<Value>, Vec<Value>) =
+        rows.into_iter().partition(|a| is_fleet(a["label"].as_str().unwrap_or_default()));
+    if a.include_configured.unwrap_or(true) {
+        let seen: BTreeSet<String> =
+            agents.iter().filter_map(|a| a["label"].as_str().map(str::to_string)).collect();
+        for label in roster.iter().filter(|l| !seen.contains(**l)) {
+            agents.push(json!({
+                "label": label, "kind": "unknown", "host": null, "known": true, "first_seen": null,
+                "status": "unknown", "last_seen": null, "last_seen_via": null, "pid": null,
+                "version": null, "meta": {}, "open_sessions": 0, "active_tasks": 0,
+            }));
+        }
+    }
+    let mut counts = Map::new();
+    for a in &agents {
+        let status = a["status"].as_str().unwrap_or("unknown").to_string();
+        let n = counts.get(&status).and_then(Value::as_i64).unwrap_or(0) + 1;
+        counts.insert(status, json!(n));
+    }
+    let recent = ago(7 * 86_400);
+    let mut unregistered: Vec<String> = left_out
+        .iter()
+        .filter(|a| a["last_seen"].as_str().is_some_and(|s| s >= recent.as_str()))
+        .filter_map(|a| a["label"].as_str())
+        .filter(|l| !human(l))
+        .map(str::to_string)
+        .collect();
+    unregistered.sort();
+    Ok(json!({ "agents": agents, "counts": counts, "unregistered": unregistered }))
 }
 
 /// `agent_context`, also the `agent_context` action of `coordination_manage`.

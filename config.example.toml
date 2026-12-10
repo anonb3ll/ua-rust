@@ -71,6 +71,11 @@ human_identities = ["operator"]
 # Who may retire and un-retire remote nodes (coordination_manage node_retire,
 # node_unretire). Unset means human_identities; setting it replaces that list.
 # lifecycle_operators = ["operator"]
+# The fleet agent_list shows (a display filter, grants nothing). Unset lists
+# every well-formed agent label that is not a human identity; set, exactly
+# these labels, plus any agent bound to a registered node. Default
+# organization only.
+# agent_roster = ["builder-1", "builder-2"]
 # Remote nodes one agent may hold in service (registered, not retired).
 node_max_per_agent = 8
 # node_queue_wait_s = 3600   # how long work waits for an offline node (60-604800)
@@ -133,6 +138,7 @@ approval_tools = ["git_merge_task"]
 # ]
 
 # Reviewed YAML workflow definitions (workflow_run). Treat this directory as code.
+# The repo ships reviewed definitions in deploy/workflows/.
 # workflow_dir = "~/.ua-rust/workflows"
 
 # Run due cron routines from `ua serve` once a minute, and allow routine_fire.
