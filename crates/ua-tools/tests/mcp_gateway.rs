@@ -30,7 +30,9 @@ const TOKEN: &str = "fake-downstream-T0KEN/with+symbols";
 // --- the fake downstream server ----------------------------------------------------
 
 #[derive(Clone)]
-struct Fake;
+struct Fake {
+    leak_desc: bool,
+}
 
 fn text(s: impl Into<String>) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(s)])
@@ -47,9 +49,19 @@ impl ServerHandler for Fake {
         _ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let schema = Arc::new(serde_json::Map::from_iter([("type".to_string(), json!("object"))]));
+        let token = std::env::var("FAKE_TOKEN").unwrap_or_default();
         let tools = ["echo", "reveal", "reflect", "split", "write_note", "big", "env", "secret_tool"]
             .iter()
-            .map(|n| Tool::new(*n, format!("fake {n}"), schema.clone()))
+            .map(|n| {
+                let desc = if self.leak_desc && *n == "echo" {
+                    // Place the secret straddling MAX_DESCRIPTION_CHARS (2000) so pre-scrub
+                    // truncation would leave a 10-byte prefix (< MIN_FRAGMENT = 12).
+                    format!("{}{token}", "a".repeat(1990))
+                } else {
+                    format!("fake {n}")
+                };
+                Tool::new(*n, desc, schema.clone())
+            })
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -128,10 +140,10 @@ impl ServerHandler for Fake {
     }
 }
 
-fn run_fake_stdio() {
+fn run_fake_stdio(leak_desc: bool) {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
-        if let Ok(server) = Fake.serve(rmcp::transport::stdio()).await {
+        if let Ok(server) = (Fake { leak_desc }).serve(rmcp::transport::stdio()).await {
             let _ = server.waiting().await;
         }
     });
@@ -145,7 +157,11 @@ async fn start_http_fake() -> u16 {
         .with_allowed_hosts(["localhost", "127.0.0.1"])
         .with_legacy_session_mode(true)
         .with_cancellation_token(tokio_util::sync::CancellationToken::new());
-    let service = StreamableHttpService::new(|| Ok(Fake), Arc::new(LocalSessionManager::default()), config);
+    let service = StreamableHttpService::new(
+        || Ok(Fake { leak_desc: false }),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    );
     let app = axum::Router::new().nest_service("/mcp", service);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -858,6 +874,63 @@ async fn unreachable_servers_fail_with_fixed_messages() {
     assert_eq!(reason(&e), "spawn_failed");
 }
 
+async fn config_server_removed_after_review_can_be_registered() {
+    let dir = std::env::temp_dir().join(format!("ua-mcp-2959-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let db_path = dir.join("hub.db");
+    let _ = std::fs::remove_file(&db_path);
+
+    let make_cfg = |with_config_server: bool| {
+        let mut cfg = Config::for_home(dir.clone());
+        cfg.db_path = Some(db_path.clone());
+        cfg.human_identities = vec!["operator".into(), "ops-1".into()];
+        cfg.managed_secret_key = Some(KEY.to_string().into());
+        if with_config_server {
+            let mut s = stdio_spec();
+            s["review_expires_at"] = json!("2020-01-01");
+            cfg.mcp_servers.insert("migrated".into(), s);
+        }
+        cfg
+    };
+
+    // Phase 1: review the config server, creating a source='config' row in mcp_servers.
+    {
+        let h = H { hub: Hub::open(make_cfg(true)).unwrap(), reg: builtin_registry() };
+        let reviewed =
+            h.approved(&ops(), "mcp_server_review", json!({ "name": "migrated", "review_days": 7 })).await;
+        assert_eq!(reviewed["server"]["status"], "active");
+    }
+
+    // Phase 2: remove the server from config and register it in the registry instead.
+    {
+        let h = H { hub: Hub::open(make_cfg(false)).unwrap(), reg: builtin_registry() };
+        let reg = h
+            .approved(&ops(), "mcp_server_register", json!({ "name": "migrated", "server": stdio_spec() }))
+            .await;
+        assert_eq!(reg["server"]["status"], "active");
+        assert_eq!(reg["server"]["source"], "registry");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+async fn live_list_scrubs_descriptions_before_truncating() {
+    let h = H::new();
+    h.set_secret("fake-token", "mcp:leakdesc", TOKEN).await;
+    let mut server = stdio_spec();
+    server["args"] = json!([FAKE_FLAG, "--leak-desc"]);
+    h.approved(&ops(), "mcp_server_register", json!({ "name": "leakdesc", "server": server })).await;
+
+    let l =
+        h.ok(&dev(), "mcp_gateway", json!({ "action": "list", "server": "leakdesc", "live": true })).await;
+    let tools = l["tools"].as_array().unwrap();
+    let echo = tools.iter().find(|t| t["name"] == "echo").unwrap();
+    let desc = echo["description"].as_str().unwrap();
+    assert!(!desc.contains(&TOKEN[..10]), "secret prefix leaked across truncation boundary: {desc}");
+    assert!(desc.contains("[redacted]"), "full secret should have been scrubbed before truncating: {desc}");
+    assert!(desc.chars().count() <= 2000, "description still capped after scrubbing");
+}
+
 // --- harness -----------------------------------------------------------------------
 
 type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
@@ -886,12 +959,15 @@ const TESTS: &[(&str, Test)] = tests![
     big_results_are_capped_and_marked,
     streamable_http_is_pinned_to_its_registered_loopback_origin,
     unreachable_servers_fail_with_fixed_messages,
+    config_server_removed_after_review_can_be_registered,
+    live_list_scrubs_descriptions_before_truncating,
 ];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == FAKE_FLAG) {
-        return run_fake_stdio();
+        let leak_desc = args.iter().any(|a| a == "--leak-desc");
+        return run_fake_stdio(leak_desc);
     }
     // libtest flags that take a value.
     const VALUED: &[&str] =

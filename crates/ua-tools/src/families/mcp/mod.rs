@@ -398,8 +398,8 @@ impl ServerSpec {
         if let Some(bad) = self.tools.keys().find(|t| !check_tool_name(t)) {
             return Err(UaError::invalid(format!("tool name {bad:?} is not a valid MCP tool name")));
         }
-        for p in &self.read_profiles {
-            p.parse::<Profile>().map_err(UaError::invalid)?;
+        for p in &mut self.read_profiles {
+            *p = p.parse::<Profile>().map_err(UaError::invalid)?.as_str().to_string();
         }
         self.read_profiles.sort();
         self.read_profiles.dedup();
@@ -893,6 +893,7 @@ async fn mcp_server_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
         .db()
         .write_async(move |tx| {
             if let Some(row) = load_row(tx, &name)?
+                && row.source == "registry"
                 && row.revoked_at.is_none()
             {
                 return Err(UaError::conflict_code(
@@ -1222,6 +1223,19 @@ mod tests {
         assert!(norm(http("http://10.0.0.2/mcp", Some(AddressScope::Loopback))).is_err());
         assert!(norm(http("http://10.0.0.2/mcp", Some(AddressScope::Private))).is_ok());
         assert!(norm(http("http://169.254.169.254/mcp", Some(AddressScope::Private))).is_err(), "metadata");
+        let cgnat_imds = format!("http://{}/mcp", std::net::Ipv4Addr::new(100, 100, 100, 200));
+        assert!(
+            norm(http(&cgnat_imds, Some(AddressScope::Private))).is_err(),
+            "alibaba cloud metadata in CGNAT"
+        );
+        assert!(
+            norm(http("http://[fd00:ec2::254]/mcp", Some(AddressScope::Private))).is_err(),
+            "aws ipv6 metadata in ULA"
+        );
+        assert!(
+            norm(http("http://[fd20:ce::254]/mcp", Some(AddressScope::Private))).is_err(),
+            "oracle/gcp ipv6 metadata in ULA"
+        );
         assert!(norm(http("https://u:p@docs.example.com/mcp", None)).is_err(), "userinfo");
         assert!(norm(http("https://docs.example.com/mcp?k=v", None)).is_err(), "query");
         assert!(norm(http("https://docs.example.com/mcp#f", None)).is_err(), "fragment");
@@ -1291,5 +1305,36 @@ mod tests {
         assert_eq!(parse_expiry("2027-01-02").as_deref(), Some("2027-01-02T00:00:00+00:00"));
         assert_eq!(parse_expiry("2027-01-02T03:04:05Z").as_deref(), Some("2027-01-02T03:04:05+00:00"));
         assert!(parse_expiry("soon").is_none());
+    }
+
+    #[test]
+    fn legacy_read_profiles_aliases_are_canonicalized_and_match_reads_allowed() {
+        let mut s = http("https://docs.example.com/mcp", None);
+        s.read_profiles = Profile::LEGACY_ALIASES.iter().map(|(alias, _)| (*alias).to_string()).collect();
+        s.read_profiles.push("lead".into());
+        let s = norm(s).unwrap();
+        let mut expected: Vec<String> =
+            Profile::LEGACY_ALIASES.iter().map(|(_, p)| p.as_str().to_string()).collect();
+        expected.push("lead".into());
+        expected.sort();
+        expected.dedup();
+        assert_eq!(s.read_profiles, expected);
+        let cfg = Config::for_home(std::env::temp_dir());
+        let lead = Caller {
+            label: "lead-1".into(),
+            kind: ua_core::ActorKind::Agent,
+            profile: Profile::Lead,
+            enforce_profile: true,
+            session_key: None,
+            transport: ua_core::identity::Transport::Mcp,
+            org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        let rev = Caller { label: "rev-1".into(), profile: Profile::Reviewer, ..lead.clone() };
+        let dev = Caller { label: "dev-1".into(), profile: Profile::Developer, ..lead.clone() };
+        assert!(s.reads_allowed(&cfg, &lead));
+        assert!(s.reads_allowed(&cfg, &rev));
+        assert!(!s.reads_allowed(&cfg, &dev));
     }
 }

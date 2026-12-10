@@ -320,8 +320,7 @@ async fn list(ctx: &ToolCtx, server: &Server, live: bool, t: &mut Trace) -> UaRe
         let mut found: HashMap<String, Value> = HashMap::new();
         for tool in downstream {
             if server.spec.tools.contains_key(tool.name.as_ref()) {
-                let description: String =
-                    tool.description.as_deref().unwrap_or("").chars().take(MAX_DESCRIPTION_CHARS).collect();
+                let description = tool.description.as_deref().unwrap_or("").to_string();
                 found.insert(
                     tool.name.to_string(),
                     json!({ "description": description, "input_schema": Value::Object((*tool.input_schema).clone()) }),
@@ -343,9 +342,21 @@ async fn list(ctx: &ToolCtx, server: &Server, live: bool, t: &mut Trace) -> UaRe
         }
         out["uncatalogued_count"] = json!(uncatalogued);
         out["tools"] = json!(rows);
+        // Scrub full descriptions BEFORE truncating so a cut at MAX_DESCRIPTION_CHARS
+        // cannot trim a secret below MIN_FRAGMENT and let a prefix slip through.
         if forms.scrub_value(&mut out) {
             t.withheld = true;
             return Err(fail("result_withheld", WITHHELD));
+        }
+        if let Some(tools) = out.get_mut("tools").and_then(Value::as_array_mut) {
+            for row in tools.iter_mut() {
+                if let Some(desc) = row.get("description").and_then(Value::as_str)
+                    && desc.chars().count() > MAX_DESCRIPTION_CHARS
+                {
+                    let cut: String = desc.chars().take(MAX_DESCRIPTION_CHARS).collect();
+                    row["description"] = json!(cut);
+                }
+            }
         }
         t.truncated = cap(&mut out);
     } else {
@@ -533,10 +544,39 @@ fn cap(out: &mut Value) -> bool {
     if total <= MAX_RESPONSE_BYTES {
         return false;
     }
-    if let Some(tools) = out.get_mut("tools").and_then(Value::as_array_mut) {
-        for row in tools.iter_mut() {
-            if let Some(m) = row.as_object_mut() {
-                m.remove("input_schema");
+    if out.get("tools").and_then(Value::as_array).is_some() {
+        let out_size = |v: &Value| serde_json::to_string(v).map(|s| s.len()).unwrap_or(usize::MAX);
+        if let Some(tools) = out.get_mut("tools").and_then(Value::as_array_mut) {
+            for row in tools.iter_mut() {
+                if let Some(m) = row.as_object_mut() {
+                    m.remove("input_schema");
+                }
+            }
+        }
+        let mut max_bytes = MAX_DESCRIPTION_CHARS;
+        while out_size(out) > MAX_RESPONSE_BYTES && max_bytes > 0 {
+            if let Some(tools) = out.get_mut("tools").and_then(Value::as_array_mut) {
+                for row in tools.iter_mut() {
+                    if let Some(desc) = row.get("description").and_then(Value::as_str)
+                        && desc.len() > max_bytes
+                    {
+                        let mut end = max_bytes;
+                        while !desc.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        row["description"] = json!(&desc[..end]);
+                    }
+                }
+            }
+            max_bytes /= 2;
+        }
+        if out_size(out) > MAX_RESPONSE_BYTES
+            && let Some(tools) = out.get_mut("tools").and_then(Value::as_array_mut)
+        {
+            for row in tools.iter_mut() {
+                if let Some(m) = row.as_object_mut() {
+                    m.remove("description");
+                }
             }
         }
         return true;
@@ -852,6 +892,28 @@ mod tests {
         assert!(out.get("structured_content").is_none());
         let mut small = json!({ "content": [{ "type": "text", "text": "ok" }] });
         assert!(!cap(&mut small));
+    }
+
+    #[test]
+    fn big_live_list_descriptions_are_bounded_to_max_response_bytes() {
+        let long_desc = "é".repeat(MAX_DESCRIPTION_CHARS);
+        let tools: Vec<Value> = (0..256)
+            .map(|i| {
+                json!({
+                    "name": format!("tool_{i:03}"),
+                    "access": "read",
+                    "present": true,
+                    "description": long_desc,
+                    "input_schema": { "type": "object" },
+                })
+            })
+            .collect();
+        let mut out = json!({ "server": "big", "status": "active", "live": true, "tools": tools });
+        assert!(serde_json::to_string(&out).unwrap().len() > MAX_RESPONSE_BYTES);
+        assert!(cap(&mut out));
+        let final_len = serde_json::to_string(&out).unwrap().len();
+        assert!(final_len <= MAX_RESPONSE_BYTES, "list still exceeded cap: {final_len}");
+        assert!(out["tools"].as_array().unwrap().iter().all(|t| t.get("input_schema").is_none()));
     }
 
     #[test]

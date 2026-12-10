@@ -266,17 +266,19 @@ impl Redactor {
     }
 
     /// Redact every string and key in `v`. True when a fragment survives, in
-    /// one string or split across consecutive string values (an array's
-    /// items, an object's values in key order): the caller must then
-    /// withhold `v`. A caller that knows another reading order (content
-    /// blocks) checks it with [`Self::crosses`] as well.
+    /// one string or split across consecutive string values, object keys, or
+    /// interleaved keys and values: the caller must then withhold `v`. A
+    /// caller that knows another reading order (content blocks) checks it with
+    /// [`Self::crosses`] as well.
     pub fn scrub_value(&self, v: &mut Value) -> bool {
         if self.is_empty() {
             return false;
         }
-        let mut parts = Vec::new();
-        collect(v, &mut parts);
-        let crossing = self.crosses(&parts);
+        let mut values = Vec::new();
+        let mut keys = Vec::new();
+        let mut interleaved = Vec::new();
+        collect_streams(v, &mut values, &mut keys, &mut interleaved);
+        let crossing = self.crosses(&values) || self.crosses(&keys) || self.crosses(&interleaved);
         let mut residual = false;
         self.walk(v, &mut residual);
         residual || crossing
@@ -304,12 +306,28 @@ impl Redactor {
     }
 }
 
-/// Every string value in `v`, in order (keys are scrubbed on their own).
-fn collect<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+/// Collect values-only, keys-only, and interleaved key+value string streams in
+/// traversal order so secrets split across values, across object keys, or
+/// across key/value boundaries are all detected by `crosses`.
+fn collect_streams<'a>(
+    v: &'a Value,
+    values: &mut Vec<&'a str>,
+    keys: &mut Vec<&'a str>,
+    interleaved: &mut Vec<&'a str>,
+) {
     match v {
-        Value::String(s) => out.push(s),
-        Value::Array(a) => a.iter().for_each(|x| collect(x, out)),
-        Value::Object(m) => m.values().for_each(|x| collect(x, out)),
+        Value::String(s) => {
+            values.push(s);
+            interleaved.push(s);
+        }
+        Value::Array(a) => a.iter().for_each(|x| collect_streams(x, values, keys, interleaved)),
+        Value::Object(m) => {
+            for (k, x) in m {
+                keys.push(k);
+                interleaved.push(k);
+                collect_streams(x, values, keys, interleaved);
+            }
+        }
         _ => {}
     }
 }
@@ -424,6 +442,30 @@ mod tests {
         let text = v.to_string();
         assert!(!text.contains(V) && !text.contains("T0KEN"), "{text}");
         assert_eq!(v[REDACTED], "é[redacted]é");
+    }
+
+    #[test]
+    fn fragments_split_across_object_keys_or_key_value_boundaries_are_flagged() {
+        // Split across consecutive object keys (serde_json Map is BTreeMap: "fake-dow" < "nstream-"),
+        // each key holding a short slice (< MIN_FRAGMENT).
+        let mut key_key = json!({
+            &V[..8]: 1,
+            &V[8..16]: 2,
+        });
+        assert!(r().scrub_value(&mut key_key), "key-key split must be flagged: {key_key}");
+
+        // Split across an object key and its own string value, each part too short alone.
+        let mut key_val = json!({
+            format!("k_{}", &V[..8]): format!("{}_v", &V[8..16]),
+        });
+        assert!(r().scrub_value(&mut key_val), "key-value split must be flagged: {key_val}");
+
+        // Split across a value and the next object key ("a" < "nstream-...").
+        let mut val_key = json!({
+            "a": &V[..8],
+            format!("{}_z", &V[8..16]): "ok",
+        });
+        assert!(r().scrub_value(&mut val_key), "value-key split must be flagged: {val_key}");
     }
 
     #[test]

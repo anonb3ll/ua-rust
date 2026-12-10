@@ -56,6 +56,9 @@ fn classify_v4(ip: Ipv4Addr) -> Option<AddressScope> {
 
 /// The scope `ip` belongs to, or `None` when no scope admits it.
 pub fn classify(ip: IpAddr) -> Option<AddressScope> {
+    if ua_ingress::addr::is_cloud_metadata(ip) {
+        return None;
+    }
     match ip {
         IpAddr::V4(v4) => classify_v4(v4),
         IpAddr::V6(v6) => {
@@ -157,8 +160,13 @@ mod tests {
 
     #[test]
     fn addresses_in_no_scope() {
+        let alibaba_v4 = Ipv4Addr::new(100, 100, 100, 200);
+        assert_eq!(classify(IpAddr::V4(alibaba_v4)), None, "cloud metadata in CGNAT range");
+        assert_eq!(classify(IpAddr::V6(alibaba_v4.to_ipv6_mapped())), None, "mapped cloud metadata");
         for ip in [
             "169.254.169.254", // cloud metadata
+            "fd00:ec2::254",   // AWS IPv6 IMDS (in ULA range)
+            "fd20:ce::254",    // Oracle/GCP IPv6 metadata (in ULA range)
             "169.254.1.1",
             "0.0.0.0",
             "255.255.255.255",
