@@ -65,9 +65,11 @@ pub fn mark_rehearsal(conn: &Connection) -> anyhow::Result<()> {
 }
 
 /// Whether the database file at `path` carries the rehearsal marker, read
-/// through a read-only connection. A missing file carries none.
+/// through a read-only connection. A missing file (or dangling symlink)
+/// carries none; symlinks to regular files are followed, while non-regular
+/// targets (directories, FIFOs, devices) are refused.
 pub fn rehearsal_marker_at(path: &Path) -> anyhow::Result<bool> {
-    let meta = match std::fs::symlink_metadata(path) {
+    let meta = match std::fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e).with_context(|| format!("inspecting {}", path.display())),
         Ok(m) => m,

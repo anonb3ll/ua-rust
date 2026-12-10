@@ -1199,12 +1199,14 @@ from its commit history.
     human identities case-insensitively (`ua_tools::families::tokens::is_human_label`)
     before minting tokens without an interactive operator TTY;
   - `ua token revoke` now trims labels, matches unbound tokens case-insensitively,
-    and resolves bound `agent_id` for the default organization so renamed agents'
-    tokens are revoked by their current label;
+    resolves bound `agent_id` for the default organization so renamed agents'
+    tokens are revoked by their current label, prints a hint naming the current
+    label when active bound rows still carry a renamed agent's old label, and
+    records `agent_id` and `count` on `agent.token.revoked`;
   - `ua restore` now inspects the rehearsal marker on the staged, SHA-256-verified
     immutable copy inside `restore_database` rather than pre-opening `--from`
-    before validation, and `rehearsal_marker_at` refuses non-regular files
-    (including symlinks);
+    before validation, and `rehearsal_marker_at` follows symlinks to regular
+    files while refusing non-regular targets;
   - `ua restore --revoke-sessions` now also expires `webauthn_states` passkey
     ceremony challenges;
   - `ua_store::evidence_bundle::verify_bundle_dir` uses checked addition when
@@ -1214,7 +1216,8 @@ from its commit history.
     `org_id`;
   - `ua evidence verify --prev-checkpoint` now refuses conflicting hub checkpoint
     hashes at equal `seq` and mismatched `org_id` values across org checkpoints
-    (exit 2), and resolves zero-row org continuation pins regardless of CLI order;
+    (exit 2), merges agreeing org checkpoints on `global_head_hash`, and
+    resolves zero-row org continuation pins regardless of CLI order;
   - `ua init` keeps its shared `HubLock` inside `minted_context` until after any
     rollback write completes;
   - `ua_store::db::open_reader` drops `SQLITE_OPEN_URI` so reader opens match the

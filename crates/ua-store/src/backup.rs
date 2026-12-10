@@ -2814,7 +2814,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_reports_rehearsal_warning_from_staged_copy_and_marker_rejects_symlinks() {
+    fn restore_reports_rehearsal_warning_from_staged_copy_and_marker_follows_regular_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src.db");
         let db = Db::open(&src, &[LEDGER_SCHEMA, META_SCHEMA]).unwrap();
@@ -2829,11 +2829,22 @@ mod tests {
         let bak = dir.path().join("bak.db");
         let bak_rep = backup_database(&src, &bak, false).unwrap();
 
+        // A directory (non-regular file) is refused; a symlink pointing to a
+        // regular database file is followed so symlinked ua.db deployments work.
+        let dir_err = crate::identity::rehearsal_marker_at(dir.path()).unwrap_err();
+        assert!(dir_err.to_string().contains("non-regular"), "unexpected error: {dir_err:#}");
+
         #[cfg(unix)]
         {
             let link = dir.path().join("link.db");
             std::os::unix::fs::symlink(&bak, &link).unwrap();
-            let err = crate::identity::rehearsal_marker_at(&link).unwrap_err();
+            assert!(
+                crate::identity::rehearsal_marker_at(&link).unwrap(),
+                "symlink to regular rehearsal DB must be followed and report true"
+            );
+            let dir_link = dir.path().join("dir-link.db");
+            std::os::unix::fs::symlink(dir.path(), &dir_link).unwrap();
+            let err = crate::identity::rehearsal_marker_at(&dir_link).unwrap_err();
             assert!(err.to_string().contains("non-regular"), "unexpected error: {err:#}");
         }
 

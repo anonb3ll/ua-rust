@@ -939,39 +939,40 @@ fn verify_prev_checkpoint_refuses_conflicts_and_advances_zero_row_org_continuati
     );
 
     // 2. Conflicting org_id across org --prev-checkpoint files must fail closed with exit 2.
-    let make_org_cp = |path: &Path, id: &str, org: &str, from: &str, head: &str, count: i64, chain: &str| {
-        let cp = ua_store::evidence::Checkpoint {
-            checkpoint_id: id.into(),
-            class: ua_store::evidence::CheckpointClass::Org,
-            org_id: Some(org.into()),
-            seq: None,
-            hash: None,
-            window: Some(ua_store::evidence::Window {
-                start: "2026-01-01T00:00:00Z".into(),
-                end: "2026-01-02T00:00:00Z".into(),
-            }),
-            global_from_hash: Some(from.into()),
-            global_head_hash: Some(head.into()),
-            org_row_count: Some(count),
-            org_chain_hash: Some(chain.into()),
-            key_id: "k-pin-1".into(),
-            signed_at: "2026-01-02T00:00:00Z".into(),
+    let make_org_cp =
+        |path: &Path, id: &str, org: &str, from: Option<&str>, head: &str, count: i64, chain: &str| {
+            let cp = ua_store::evidence::Checkpoint {
+                checkpoint_id: id.into(),
+                class: ua_store::evidence::CheckpointClass::Org,
+                org_id: Some(org.into()),
+                seq: None,
+                hash: None,
+                window: Some(ua_store::evidence::Window {
+                    start: "2026-01-01T00:00:00Z".into(),
+                    end: "2026-01-02T00:00:00Z".into(),
+                }),
+                global_from_hash: from.map(str::to_string),
+                global_head_hash: Some(head.into()),
+                org_row_count: Some(count),
+                org_chain_hash: Some(chain.into()),
+                key_id: "k-pin-1".into(),
+                signed_at: "2026-01-02T00:00:00Z".into(),
+            };
+            let doc = serde_json::json!({
+                "format": conflict_val["format"],
+                "checkpoint": cp,
+                "digest": cp.digest(),
+            });
+            std::fs::write(path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
         };
-        let doc = serde_json::json!({
-            "format": conflict_val["format"],
-            "checkpoint": cp,
-            "digest": cp.digest(),
-        });
-        std::fs::write(path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
-    };
     let h0 = "0".repeat(64);
     let h1 = "1".repeat(64);
     let h2 = "2".repeat(64);
     let c1 = "a".repeat(64);
     let org_a = work.path().join("org-a.json");
     let org_b = work.path().join("org-b.json");
-    make_org_cp(&org_a, "cp-org-a", "org-a", &h0, &h1, 5, &c1);
-    make_org_cp(&org_b, "cp-org-b", "org-b", &h0, &h1, 5, &c1);
+    make_org_cp(&org_a, "cp-org-a", "org-a", Some(&h0), &h1, 5, &c1);
+    make_org_cp(&org_b, "cp-org-b", "org-b", Some(&h0), &h1, 5, &c1);
 
     let org_conflict = run_ua(
         offline,
@@ -1005,7 +1006,7 @@ fn verify_prev_checkpoint_refuses_conflicts_and_advances_zero_row_org_continuati
     // 3. Zero-row org continuation (equal org_row_count, cp2.global_from_hash == cp1.global_head_hash)
     //    is accepted cleanly in either CLI order without conflicting.
     let org_a2 = work.path().join("org-a2.json");
-    make_org_cp(&org_a2, "cp-org-a2", "org-a", &h1, &h2, 5, &c1);
+    make_org_cp(&org_a2, "cp-org-a2", "org-a", Some(&h1), &h2, 5, &c1);
     let cont_out = run_ua(
         offline,
         &[
@@ -1025,10 +1026,38 @@ fn verify_prev_checkpoint_refuses_conflicts_and_advances_zero_row_org_continuati
     );
     ok(&cont_out, "zero-row org continuation in reverse CLI order");
 
+    // 3b. A full export (genesis -> H2) plus an incremental export (H1 -> H2) at
+    //     the same org_row_count and org_chain_hash agree on global_head_hash
+    //     and must merge cleanly in any order (including alongside A: h0 -> h1).
+    let org_full_h2 = work.path().join("org-a-full-h2.json");
+    make_org_cp(&org_full_h2, "cp-org-a-full-h2", "org-a", Some(&h0), &h2, 5, &c1);
+    for (label, cps) in [
+        ("full + incremental", vec![&org_full_h2, &org_a2]),
+        ("incremental + full", vec![&org_a2, &org_full_h2]),
+        ("full + A + incremental", vec![&org_full_h2, &org_a, &org_a2]),
+    ] {
+        let mut args = vec![
+            "evidence",
+            "verify",
+            "--bundle",
+            hub_bundle.to_str().unwrap(),
+            "--anchor-key",
+            &pub_key,
+            "--anchor-key-id",
+            "k-pin-1",
+        ];
+        for cp in cps {
+            args.push("--prev-checkpoint");
+            args.push(cp.to_str().unwrap());
+        }
+        let out = run_ua(offline, &args);
+        ok(&out, label);
+    }
+
     // 4. Disconnected/forked org checkpoints at equal org_row_count must fail closed with exit 2.
     let h3 = "3".repeat(64);
     let org_fork = work.path().join("org-a-fork.json");
-    make_org_cp(&org_fork, "cp-org-a-fork", "org-a", &h0, &h3, 5, &c1);
+    make_org_cp(&org_fork, "cp-org-a-fork", "org-a", Some(&h0), &h3, 5, &c1);
     let fork_out = run_ua(
         offline,
         &[

@@ -626,34 +626,39 @@ pub fn run_verify_bundle(
                 return Ok(ExitCode::from(2));
             }
         }
-        // Deduplicate identical (global_head_hash, global_from_hash) entries (case-insensitive on hashes)
-        // and resolve zero-row continuations (`next.global_from_hash == prev.global_head_hash`) in any order.
-        let mut distinct: Vec<&OrgPinCandidate> = Vec::new();
+        // Merge duplicates on `global_head_hash` alone (case-insensitive; `org_chain_hash`
+        // agreement is already verified above) so a full export (`genesis -> H2`) and an
+        // incremental export (`H1 -> H2`) to the same head agree instead of conflicting,
+        // while still collecting every `global_from_hash` edge into each head so zero-row
+        // continuations (`next.global_from_hash == prev.global_head_hash`) resolve in any order.
+        struct OrgHeadGroup<'a> {
+            head_lower: String,
+            rep: &'a OrgPinCandidate,
+            from_hashes: std::collections::HashSet<String>,
+        }
+        let mut groups: Vec<OrgHeadGroup<'_>> = Vec::new();
         for p in &at_max {
-            let dup = distinct.iter().any(|d| {
-                d.global_head_hash.eq_ignore_ascii_case(&p.global_head_hash)
-                    && match (&d.global_from_hash, &p.global_from_hash) {
-                        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                        (None, None) => true,
-                        _ => false,
-                    }
-            });
-            if !dup {
-                distinct.push(p);
+            let head_lower = p.global_head_hash.to_ascii_lowercase();
+            let from_lower = p.global_from_hash.as_deref().map(str::to_ascii_lowercase);
+            if let Some(g) = groups.iter_mut().find(|g| g.head_lower == head_lower) {
+                if let Some(f) = from_lower {
+                    g.from_hashes.insert(f);
+                }
+            } else {
+                let mut from_hashes = std::collections::HashSet::new();
+                if let Some(f) = from_lower {
+                    from_hashes.insert(f);
+                }
+                groups.push(OrgHeadGroup { head_lower, rep: p, from_hashes });
             }
         }
-        // If two entries share the same global_head_hash with different global_from_hash,
-        // or if more than one distinct head is unextended by any zero-row continuation, refuse.
-        let heads: Vec<&OrgPinCandidate> = distinct
+        // Any group whose `global_head_hash` is not extended by a different group's
+        // `global_from_hash` is a terminal head; there must be exactly one.
+        let heads: Vec<&OrgHeadGroup<'_>> = groups
             .iter()
-            .copied()
             .filter(|cand| {
-                !distinct.iter().any(|other| {
-                    !other.global_head_hash.eq_ignore_ascii_case(&cand.global_head_hash)
-                        && other
-                            .global_from_hash
-                            .as_deref()
-                            .is_some_and(|from| from.eq_ignore_ascii_case(&cand.global_head_hash))
+                !groups.iter().any(|other| {
+                    other.head_lower != cand.head_lower && other.from_hashes.contains(&cand.head_lower)
                 })
             })
             .collect();
@@ -663,26 +668,21 @@ pub fn run_verify_bundle(
             );
             return Ok(ExitCode::from(2));
         }
-        // Verify every distinct non-head entry chains into the single head (no disconnected fork/cycle).
+        // Verify every distinct non-head group chains into the single head (no disconnected fork/cycle).
         let head = heads[0];
         let mut reached: std::collections::HashSet<String> =
-            std::collections::HashSet::from([head.global_head_hash.to_ascii_lowercase()]);
+            std::collections::HashSet::from([head.head_lower.clone()]);
         loop {
             let mut progressed = false;
-            for cand in &distinct {
-                let h = cand.global_head_hash.to_ascii_lowercase();
-                if reached.contains(&h) {
+            for cand in &groups {
+                if reached.contains(&cand.head_lower) {
                     continue;
                 }
-                let links = distinct.iter().any(|other| {
-                    reached.contains(&other.global_head_hash.to_ascii_lowercase())
-                        && other
-                            .global_from_hash
-                            .as_deref()
-                            .is_some_and(|from| from.eq_ignore_ascii_case(&cand.global_head_hash))
+                let links = groups.iter().any(|other| {
+                    reached.contains(&other.head_lower) && other.from_hashes.contains(&cand.head_lower)
                 });
                 if links {
-                    reached.insert(h);
+                    reached.insert(cand.head_lower.clone());
                     progressed = true;
                 }
             }
@@ -690,17 +690,18 @@ pub fn run_verify_bundle(
                 break;
             }
         }
-        if reached.len() != distinct.len() {
+        if reached.len() != groups.len() {
             eprintln!(
                 "cannot verify: conflicting --prev-checkpoint org checkpoints at org_row_count {max_rows}"
             );
             return Ok(ExitCode::from(2));
         }
+        let head_pin = head.rep;
         Some(PinnedOrgHead {
-            org_id: head.org_id.clone(),
-            global_head_hash: head.global_head_hash.clone(),
-            org_row_count: head.org_row_count,
-            org_chain_hash: head.org_chain_hash.clone(),
+            org_id: head_pin.org_id.clone(),
+            global_head_hash: head_pin.global_head_hash.clone(),
+            org_row_count: head_pin.org_row_count,
+            org_chain_hash: head_pin.org_chain_hash.clone(),
         })
     };
 

@@ -780,7 +780,7 @@ async fn run_cmd(
                                     anyhow::bail!("agent label must not be empty");
                                 }
                                 let now = ua_core::time::now();
-                                let n = hub.db().write(|tx| {
+                                let (n, renamed_holders) = hub.db().write(|tx| {
                                     let agent_id =
                                         ua_tools::families::tokens::static_token_agent_id(tx, label)?;
                                     let n = tx.execute(
@@ -790,18 +790,50 @@ async fn run_cmd(
                                                 OR (agent_id IS NULL AND agent_label = ?1 COLLATE NOCASE))",
                                         rusqlite::params![label, now, ua_core::DEFAULT_ORG, agent_id],
                                     )?;
+                                    let renamed_holders: Vec<(String, Option<String>)> = {
+                                        let mut stmt = tx.prepare(
+                                            "SELECT DISTINCT t.agent_id, a.label \
+                                             FROM agent_tokens t \
+                                             LEFT JOIN agents a ON a.agent_id = t.agent_id AND a.org_id = t.org_id \
+                                             WHERE t.org_id = ?1 AND t.status = 'active' \
+                                               AND t.agent_id IS NOT NULL \
+                                               AND t.agent_label = ?2 COLLATE NOCASE \
+                                             ORDER BY a.label, t.agent_id",
+                                        )?;
+                                        stmt.query_map(rusqlite::params![ua_core::DEFAULT_ORG, label], |r| {
+                                            Ok((r.get(0)?, r.get(1)?))
+                                        })?
+                                        .collect::<Result<Vec<_>, _>>()?
+                                    };
                                     ua_store::ledger::append(
                                         tx,
                                         ua_store::EventInput::new(
                                             ua_core::DEFAULT_ORG,
                                             "agent.token.revoked",
-                                            serde_json::json!({ "agent": label }),
+                                            serde_json::json!({
+                                                "agent": label,
+                                                "agent_id": agent_id,
+                                                "count": n,
+                                            }),
                                         )
                                         .by("cli"),
                                     )?;
-                                    Ok(n)
+                                    Ok((n, renamed_holders))
                                 })?;
                                 println!("revoked {n} token(s) for {label}");
+                                for (holder_id, current_label) in renamed_holders {
+                                    match current_label {
+                                        Some(current) => eprintln!(
+                                            "note: active bound token(s) recorded under `{label}` belong to \
+                                             renamed agent `{current}` (agent_id={holder_id}); run \
+                                             `ua token revoke {current}` to revoke them"
+                                        ),
+                                        None => eprintln!(
+                                            "note: active bound token(s) recorded under `{label}` reference \
+                                             forgotten agent_id={holder_id} (already refused on auth)"
+                                        ),
+                                    }
+                                }
                             }
                         },
                         Cmd::Evidence(args) => return ops::evidence::run(&hub, args),

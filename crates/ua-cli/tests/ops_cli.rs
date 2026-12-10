@@ -1102,9 +1102,35 @@ fn token_issue_refuses_case_variant_human_and_revoke_handles_case_and_renamed_ag
     conn.execute("UPDATE agents SET label = 'new-worker' WHERE agent_id = 'aid-rename-1'", []).unwrap();
     drop(conn);
 
-    // Revoking by the new label (even different case) revokes the bound token.
+    // Revoking by the old label leaves the bound token active (safer when a label
+    // is reused) and prints a hint naming the current label on stderr.
+    let revoke_old = ua_cmd(&home).args(["token", "revoke", "old-worker"]).output().unwrap();
+    assert!(revoke_old.status.success(), "stderr={}", String::from_utf8_lossy(&revoke_old.stderr));
+    let old_stdout = String::from_utf8_lossy(&revoke_old.stdout);
+    let old_stderr = String::from_utf8_lossy(&revoke_old.stderr);
+    assert!(old_stdout.contains("revoked 0 token(s)"), "stdout={old_stdout}");
+    assert!(
+        old_stderr.contains("new-worker") && old_stderr.contains("aid-rename-1"),
+        "expected hint naming current label and agent_id on stderr, got: {old_stderr}"
+    );
+
+    // Revoking by the new label (even different case) revokes the bound token
+    // and records agent_id + count in the ledger event.
     let revoke_renamed = ua_cmd(&home).args(["token", "revoke", "New-Worker"]).output().unwrap();
     assert!(revoke_renamed.status.success(), "stderr={}", String::from_utf8_lossy(&revoke_renamed.stderr));
     let out_str = String::from_utf8_lossy(&revoke_renamed.stdout);
     assert!(out_str.contains("revoked 1 token(s)"), "stdout={out_str}");
+
+    let conn = rusqlite::Connection::open(home.join("ua.db")).unwrap();
+    let last_payload: String = conn
+        .query_row(
+            "SELECT payload FROM event_log WHERE channel = 'agent.token.revoked' ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let ev: Value = serde_json::from_str(&last_payload).unwrap();
+    assert_eq!(ev["agent"], "New-Worker");
+    assert_eq!(ev["agent_id"], "aid-rename-1");
+    assert_eq!(ev["count"], 1);
 }
