@@ -1186,6 +1186,12 @@ from its commit history.
 
 ### Fixed
 
+- `handoff_ground` (task #2925): a cited message counts only between the
+  handoff's own sender and recipient, so an operator who reads every mailbox
+  no longer grounds someone else's handoff as a party to it; and a CI run whose
+  head GitHub does not report is a `mismatch` against `reviewed_head_sha`, as
+  a PR's is. Both edges came over from the Python hub.
+
 - `event_log_query` keeps the Python hub's wire contract (#2930), so the
   TypeScript SDK (whose schema requires `cursor`, `source_event_count` and
   `last_event_at`) and Python-era consumers work against this hub. `since`
