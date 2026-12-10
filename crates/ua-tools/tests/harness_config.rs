@@ -1436,12 +1436,18 @@ async fn multi_file_bundle_skills_enforce_front_matter_secrets_and_approval_visi
     let e = refusal(bundle_with_files(vec![make_file("SKILL.md", bad_fm)]));
     assert!(e.contains("allowed-tools"), "{e}");
 
-    // 2. Credential material in SKILL.md inside files, in skill body/content,
-    //    and in rules.* is refused.
+    // 2. Credential material in SKILL.md inside files, in skill description,
+    //    body/content, and in rules.* is refused.
     let fake_tok = format!("{}_{}", "ghp", "A".repeat(36));
     let bad_secret = format!("# Skill\ntoken = {fake_tok}\n");
     let e = refusal(bundle_with_files(vec![make_file("SKILL.md", &bad_secret)]));
     assert!(e.contains("credential material"), "{e}");
+    let e = refusal(json!({
+        "version": "v-desc-secret",
+        "skills": [{ "name": "desc-sec", "description": format!("uses {fake_tok}"), "body": "clean" }],
+    }));
+    assert!(e.contains("credential material"), "{e}");
+    assert!(!e.contains(&fake_tok), "token must not leak into error: {e}");
     let e = refusal(json!({
         "version": "v-body-secret",
         "skills": [{ "name": "body-sec", "description": "s", "body": bad_secret }],
@@ -1457,6 +1463,44 @@ async fn multi_file_bundle_skills_enforce_front_matter_secrets_and_approval_visi
         "rules": { "claude": format!("use token {fake_tok}") },
     }));
     assert!(e.contains("credential material"), "{e}");
+    assert!(!e.contains(&fake_tok), "token must not leak into error: {e}");
+
+    // 2b. A stored active bundle containing a secret in rules.* fails closed
+    //     with `unsafe_bundle` on read without leaking the token into errors
+    //     or harness_config_status output.
+    {
+        let h_stored = H::new();
+        h_stored.register().await;
+        let stored_bundle = json!({
+            "version": "v-stored-secret",
+            "rules": { "claude": format!("secret = {fake_tok}") },
+            "skills": [],
+            "mcp_servers": [],
+        });
+        h_stored
+            .hub
+            .db()
+            .write({
+                let bj = stored_bundle.to_string();
+                move |tx| {
+                    tx.execute(
+                        "INSERT INTO harness_config_bundles (org_id, version, published_at, published_by, bundle_json, active) \
+                         VALUES ('default', 'v-stored-secret', '2026-01-01T00:00:00+00:00', 'operator', ?1, 1)",
+                        [bj],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let err = h_stored
+            .call(&device(), "node_config", json!({ "action": "get", "node": NODE }))
+            .await
+            .unwrap_err();
+        assert_eq!(reason(&err), "unsafe_bundle", "{err:?}");
+        assert!(!format!("{err:?}").contains(&fake_tok), "token leaked in error: {err:?}");
+        let st = h_stored.call(&human(), "harness_config_status", json!({})).await;
+        assert!(!format!("{st:?}").contains(&fake_tok), "token leaked in status: {st:?}");
+    }
 
     // 3. Disallowed front-matter in a companion markdown file is refused.
     let bad_doc = "---\ntools: [Bash]\n---\nnotes\n";

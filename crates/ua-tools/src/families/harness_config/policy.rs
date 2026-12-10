@@ -343,6 +343,11 @@ fn check_text(b: &Bundle) -> UaResult<()> {
         if let Some(why) = description_refusal(&s.description) {
             return refuse(format!("skill {:?} description {why}", s.name));
         }
+        if !check_secrets("skill-description-payload", &s.description).is_empty()
+            || !check_private_key("SKILL.md", &s.description).is_empty()
+        {
+            return refuse(format!("skill {:?} description contains credential material", s.name));
+        }
         let findings = skill_findings(&s.description, &s.body);
         if !findings.is_empty() {
             return refuse(format!("skill {:?} refused: {}", s.name, findings.join("; ")));
@@ -375,7 +380,7 @@ fn check_text(b: &Bundle) -> UaResult<()> {
                     s.name, f.path, *c as u32
                 ));
             }
-            if f.path == "SKILL.md" || f.path.to_ascii_lowercase().ends_with(".md") {
+            if f.path.to_ascii_lowercase().ends_with(".md") {
                 let findings = front_matter_findings(&text, FrontMatterOf::Skill);
                 if !findings.is_empty() {
                     return refuse(format!(

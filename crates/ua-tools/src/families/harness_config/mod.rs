@@ -279,14 +279,22 @@ fn effective(
         if let Some(why) = policy::description_refusal(&description) {
             findings.insert(0, format!("description {why}"));
         }
+        if !super::audit::rules::check_secrets("skill-description-payload", &description).is_empty()
+            || !super::audit::rules::check_private_key("SKILL.md", &description).is_empty()
+        {
+            findings.push("description: contains credential material".into());
+        }
         if !super::audit::rules::check_secrets("skill-body-payload", &s.content).is_empty()
             || !super::audit::rules::check_private_key("SKILL.md", &s.content).is_empty()
         {
             findings.push("body: contains credential material".into());
         }
         for member in &s.files {
+            if member.path == "SKILL.md" {
+                continue;
+            }
             let lossy = String::from_utf8_lossy(&member.bytes);
-            if member.path != "SKILL.md" && member.path.to_ascii_lowercase().ends_with(".md") {
+            if member.path.to_ascii_lowercase().ends_with(".md") {
                 for f in policy::front_matter_findings(&lossy, super::skills::FrontMatterOf::Skill) {
                     findings.push(format!("file {:?}: {f}", member.path));
                 }
@@ -295,9 +303,6 @@ fn effective(
                 || !super::audit::rules::check_private_key(&member.path, &lossy).is_empty()
             {
                 findings.push(format!("file {:?}: contains credential material", member.path));
-            }
-            if member.path == "SKILL.md" {
-                continue;
             }
             for (line, c) in super::skills::hidden_chars(&lossy) {
                 findings.push(format!(
