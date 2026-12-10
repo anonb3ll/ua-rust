@@ -12,6 +12,15 @@ from its commit history.
 
 ### Added
 
+- Control Center run and routine pages (task #2936): `/ui/runs` lists runs
+  from `run_list`, filtered by agent and kind (passed to the tool) and by
+  status (matched on the newest 200 runs, as the tool has no status filter);
+  `/ui/runs/{id}` shows one run from `run_get` with links to its task,
+  delegation and dispatch run; `/ui/routines` shows each routine from
+  `routine_list` with its trigger, paused state and five newest fire
+  receipts (status, reason, created task, workflow run). All three are
+  read-only, run through the registry as the request's caller, and show a
+  refused read on the page. The header links Runs and Routines.
 - Merge notices (task #2933): when close-on-merge matches a task to a merged
   PR (webhook, poller or `queue_close_merged`), the task's claimant and
   `next_owner` each get one `inform` message from `pr-watch`, idempotent per
