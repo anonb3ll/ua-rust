@@ -300,10 +300,24 @@ pub(crate) fn ts_ms(s: &str) -> Option<i64> {
     ua_core::time::parse_ts(s).map(|t| t.as_millisecond())
 }
 
-/// Storage form of `clock`'s now minus `days`.
+/// Storage form of `clock`'s now minus `days` (clamped at non-negative days
+/// and `0001-01-01T00:00:00+00:00`, never overflowing or silently returning
+/// `clock.now()` on huge finite values).
 pub(crate) fn days_ago(clock: &ua_core::time::Clock, days: f64) -> String {
-    let ms = clock.now_ms() - (days * 86_400_000.0) as i64;
-    jiff::Timestamp::from_millisecond(ms).map(ua_core::time::format_ts).unwrap_or_else(|_| clock.now())
+    // Earliest 4-digit AD UTC timestamp (`0001-01-01T00:00:00+00:00`) so ISO
+    // string comparisons (`updated_at < cutoff`) always order below any real
+    // note timestamp and parse as a standard 4-digit-year RFC 3339 value.
+    const MIN_CUTOFF_MS: i64 = -62_135_596_800_000;
+    let delta_ms = if !days.is_finite() || days <= 0.0 {
+        0i64
+    } else {
+        let scaled = days * 86_400_000.0;
+        if scaled >= i64::MAX as f64 { i64::MAX } else { scaled as i64 }
+    };
+    let ms = clock.now_ms().saturating_sub(delta_ms).max(MIN_CUTOFF_MS);
+    jiff::Timestamp::from_millisecond(ms)
+        .map(ua_core::time::format_ts)
+        .unwrap_or_else(|_| "0001-01-01T00:00:00+00:00".into())
 }
 
 /// Storage form of `s` plus `secs` seconds.

@@ -52,6 +52,9 @@ pub async fn prune_candidates(db: &Db, cfg: &Config, org: &str, a: PruneRequest)
     if !threshold.is_finite() || !max_age.is_finite() {
         return Err(UaError::invalid("salience_threshold and max_age_days must be finite numbers"));
     }
+    if max_age < 0.0 {
+        return Err(UaError::invalid("max_age_days must be non-negative"));
+    }
     let limit = a.limit.unwrap_or(50).max(0) as usize;
     let cutoff = days_ago(&cfg.clock, max_age);
     let org = org.to_string();
@@ -724,6 +727,9 @@ pub async fn recall_maintenance(db: &Db, cfg: &Config, org: &str, a: Maintenance
     let floor = a.confidence_floor.unwrap_or(0.35);
     if !stale_days.is_finite() || !floor.is_finite() {
         return Err(UaError::invalid("stale_days and confidence_floor must be finite numbers"));
+    }
+    if stale_days < 0.0 {
+        return Err(UaError::invalid("stale_days must be non-negative"));
     }
     let limit = a.limit.unwrap_or(100).max(0) as usize;
     let cutoff = days_ago(&cfg.clock, stale_days);

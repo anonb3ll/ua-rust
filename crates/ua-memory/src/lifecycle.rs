@@ -199,16 +199,24 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
         let Some(was) = n.superseded_by.clone() else {
             return Ok(json!({ "id": id, "restored": false, "was_superseded_by": null }));
         };
-        // Restore reverses a supersede, so it takes the same owner rule.
-        if let Some(actor) = &actor
-            && !human
-            && n.author.as_deref() != Some(actor.as_str())
-        {
-            return Err(UaError::denied(
-                "not_owner",
-                "only the note owner or a verified human can restore it",
-            ));
+        // Restore reverses a supersede: require the note owner or a verified
+        // human (an anonymous caller cannot un-supersede notes), and re-check
+        // privileged tags because a restored broadcast note is active again.
+        if !human {
+            let Some(actor) = actor.as_deref() else {
+                return Err(UaError::denied(
+                    "unverified",
+                    "restoring a superseded memory note requires a verified identity",
+                ));
+            };
+            if n.author.as_deref() != Some(actor) {
+                return Err(UaError::denied(
+                    "not_owner",
+                    "only the note owner or a verified human can restore it",
+                ));
+            }
         }
+        assert_privileged(&caller, &n.tags, None)?;
         tx.execute(
             "UPDATE memory SET superseded_by = NULL, valid_to = NULL WHERE id = ?1 AND org_id = ?2",
             params![id, org],
