@@ -1558,3 +1558,163 @@ async fn a_bearer_with_a_session_cookie_uses_the_double_submit_check() {
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(approval_status(&hub.state, id), "approved");
 }
+
+// ---------------------------------------------------------------------------
+// Runs and routines
+
+/// A verified human with no profile limits, the caller that may add and fire
+/// routines.
+fn human() -> Caller {
+    Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Coordinator,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Mcp,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    }
+}
+
+async fn start_session(state: &AppState, agent: &str, task_id: Option<i64>) -> String {
+    let mut args = json!({ "kind": "interactive", "agent": agent });
+    if let Some(t) = task_id {
+        args["task_id"] = json!(t);
+    }
+    call(state, &local(), "session_start", args).await.unwrap()["session_id"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn a_run_lists_and_its_detail_links_the_task() {
+    let (app, state) = app(local_config());
+    let task = call(&state, &local(), "task_add", json!({ "title": "Run me" })).await.unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let sid = start_session(&state, "builder-1", Some(task)).await;
+
+    let resp = send(&app, get("/ui/runs", None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    assert!(html.contains(&format!("href=\"/ui/runs/{sid}\"")), "{html}");
+    assert!(html.contains(&format!("href=\"/ui/tasks/{task}\"")), "{html}");
+    assert!(html.contains("aria-current=\"page\">Runs</a>"), "{html}");
+
+    let resp = send(&app, get(&format!("/ui/runs/{sid}"), None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    assert!(html.contains(&format!("<a href=\"/ui/tasks/{task}\">#{task}</a>")), "{html}");
+    assert!(html.contains("builder-1") && html.contains("session_kind"), "{html}");
+
+    // An unknown id is the tool's not-found, rendered on the page.
+    let resp = send(&app, get("/ui/runs/no-such-run", None)).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    assert!(body_text(resp).await.contains("unknown run"));
+}
+
+#[tokio::test]
+async fn run_filters_narrow_the_list() {
+    let (app, state) = app(local_config());
+    let mine = start_session(&state, "builder-1", None).await;
+    let theirs = start_session(&state, "builder-2", None).await;
+    call(&state, &local(), "session_end", json!({ "session_id": theirs, "status": "failed" })).await.unwrap();
+
+    let page = |uri: &'static str| {
+        let app = app.clone();
+        async move {
+            let resp = send(&app, get(uri, None)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            body_text(resp).await
+        }
+    };
+    let all = page("/ui/runs").await;
+    assert!(all.contains(&mine) && all.contains(&theirs), "{all}");
+
+    let by_agent = page("/ui/runs?agent=builder-1").await;
+    assert!(by_agent.contains(&mine) && !by_agent.contains(&theirs), "{by_agent}");
+    assert!(by_agent.contains("value=\"builder-1\""), "{by_agent}");
+
+    let by_status = page("/ui/runs?status=failed").await;
+    assert!(by_status.contains(&theirs) && !by_status.contains(&mine), "{by_status}");
+
+    let by_kind = page("/ui/runs?kind=dispatch").await;
+    assert!(!by_kind.contains(&mine) && by_kind.contains("No runs."), "{by_kind}");
+
+    // An unknown kind is dropped rather than refused.
+    let bogus = page("/ui/runs?kind=bogus").await;
+    assert!(bogus.contains(&mine), "{bogus}");
+}
+
+#[tokio::test]
+async fn routines_show_their_newest_fire_receipts() {
+    let mut cfg = local_config();
+    cfg.routines_enabled = true;
+    let (app, state) = app(cfg);
+    let me = human();
+    let id = call(&state, &me, "routine_add", json!({ "title": "Nightly <sweep>", "trigger": "api" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let fire = call(&state, &me, "routine_fire", json!({ "routine_id": id, "idempotency_key": "evt-1" }))
+        .await
+        .unwrap();
+    assert_eq!(fire["status"], "created", "{fire}");
+    let task = fire["task_id"].as_i64().unwrap();
+    let quiet = call(&state, &me, "routine_add", json!({ "title": "Quiet one", "trigger": "webhook" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    call(&state, &me, "routine_pause", json!({ "routine_id": quiet })).await.unwrap();
+
+    let resp = send(&app, get("/ui/routines", None)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    for needle in [
+        "Nightly &#60;sweep&#62;",
+        "<span class=\"chip\">created</span>",
+        &format!("<a href=\"/ui/tasks/{task}\">#{task}</a>"),
+        "Quiet one",
+        "<span class=\"chip warn\">paused</span>",
+        "No fires yet.",
+        "aria-current=\"page\">Routines</a>",
+    ] {
+        assert!(html.contains(needle), "lacks {needle:?}: {html}");
+    }
+    assert!(!html.contains("Nightly <sweep>"), "unescaped title");
+}
+
+#[tokio::test]
+async fn refused_run_and_routine_reads_show_the_refusal() {
+    let mut cfg = config();
+    // A profile without the run tools.
+    cfg.profiles.insert("builder-1".into(), "research".into());
+    let (app, state) = app(cfg);
+    let sid = start_session(&state, "builder-1", None).await;
+
+    // The operator profile reads runs and routines (task #2936); research reads neither.
+    let resp = send(&app, get("/ui/routines", Some(OPERATOR_TOKEN))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    assert!(!html.contains("is not available to your profile"), "{html}");
+    let resp = send(&app, get("/ui/routines", Some(BUILDER_TOKEN))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_text(resp).await.contains("routine_list is not available to your profile"));
+    let resp = send(&app, get("/ui/runs", Some(OPERATOR_TOKEN))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(body_text(resp).await.contains(&sid));
+
+    let resp = send(&app, get("/ui/runs", Some(BUILDER_TOKEN))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let html = body_text(resp).await;
+    assert!(html.contains("run_list is not available to your profile"), "{html}");
+    assert!(!html.contains(&sid));
+
+    let resp = send(&app, get(&format!("/ui/runs/{sid}"), Some(BUILDER_TOKEN))).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    let html = body_text(resp).await;
+    assert!(html.contains("run_get is not available to your profile"), "{html}");
+    assert!(html.contains("Run unavailable"), "{html}");
+}

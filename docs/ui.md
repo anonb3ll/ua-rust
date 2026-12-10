@@ -18,6 +18,8 @@ disk).
 | Delegation | `/ui/delegations/{id}` | One delegation's fields and spec. |
 | Agents | `/ui/agents` | The roster with liveness and live sessions. |
 | Messages | `/ui/messages` | Messages, filtered by recipient and unread. |
+| Runs | `/ui/runs`, `/ui/runs/{id}` | Runs from every run store (`run_list`), newest first, filtered by agent and kind (the tool's filters) and by status (matched on the newest 200 runs, as `run_list` has no status filter); one run's fields (`run_get`) with links to its task, delegation and dispatch run. |
+| Routines | `/ui/routines` | Every routine (`routine_list`) with its trigger, schedule and paused state, and its five newest fire receipts: status, reason, the task the fire created and the workflow run. |
 | Memory | `/ui/memory`, `/ui/memory/{id}` | Search memory notes and read one. |
 | Activity | `/ui/activity` | The event ledger as a live feed (server-sent events), filtered by channel prefix. The hash-chain check (`event_log_verify`, which recomputes every entry) runs only when asked: the Verify the hash chain button (`?verify=1`). |
 
