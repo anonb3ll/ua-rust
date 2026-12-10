@@ -19,6 +19,7 @@ mod activity;
 mod coord;
 mod inbox;
 mod memory;
+mod runs;
 mod work;
 
 use std::collections::HashMap;
@@ -57,6 +58,9 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/delegations/{id}", get(coord::delegation))
         .route("/ui/agents", get(coord::agents))
         .route("/ui/messages", get(coord::messages))
+        .route("/ui/runs", get(runs::runs))
+        .route("/ui/runs/{id}", get(runs::run))
+        .route("/ui/routines", get(runs::routines))
         .route("/ui/memory", get(memory::search))
         .route("/ui/memory/{id}", get(memory::note))
         .route("/ui/activity", get(activity::page))
