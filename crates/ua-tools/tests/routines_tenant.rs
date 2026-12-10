@@ -732,9 +732,47 @@ async fn stopped_and_revoked_routine_owners_are_denied_workflow_execution() {
             .unwrap(),
         "denied"
     );
+    // Paused owner is also denied on routine_fire and reconcile_fires rerun.
+    let add_pause_api = reg
+        .call(
+            &hub,
+            &pause_owner,
+            "routine_add",
+            json!({
+                "title": "Paused owner api routine",
+                "trigger": "api",
+                "workflow": "vet",
+                "inputs": { "command": "check" },
+            }),
+        )
+        .await
+        .unwrap();
+    let pause_api_rid = add_pause_api["id"].as_i64().unwrap();
+    let fired_paused = reg
+        .call(
+            &hub,
+            &op,
+            "routine_fire",
+            json!({ "routine_id": pause_api_rid, "idempotency_key": "paused-1" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fired_paused["workflow"]["status"], "denied", "{fired_paused}");
+    let now_p = ua_core::time::now();
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE routine_runs SET workflow_status = NULL, created_at = ?2 WHERE routine_id = ?1",
+                rusqlite::params![pause_api_rid, now_p],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let rec_paused = routines::reconcile_fires(&hub).await.unwrap();
+    assert_eq!(rec_paused["workflows"][0]["status"], "denied", "{rec_paused}");
 
     // 2. Retired, forgotten, and re-registered agent label: stored owner_id no longer matches
-    //    the label's new holder -> denied on both routine_fire and reconcile_fires rerun.
+    //    the label's new holder -> denied on pause, unpause, routine_fire, and reconcile_fires.
     let reused = Caller { label: "lead-reuse".into(), ..lead(DEFAULT_ORG) };
     reg.call(&hub, &reused, "agent_heartbeat", json!({})).await.unwrap();
     let add = reg
@@ -771,6 +809,24 @@ async fn stopped_and_revoked_routine_owners_are_denied_workflow_execution() {
     // A brand-new agent registers under the same label (new agent_id, active state).
     let fresh = Caller { session_key: Some("fresh-session".into()), ..reused.clone() };
     reg.call(&hub, &fresh, "agent_heartbeat", json!({})).await.unwrap();
+    // Reused label must NOT pause, unpause, or fire the previous principal's routine.
+    let e_pause = reg
+        .call(&hub, &fresh, "routine_pause", json!({ "routine_id": rid, "paused": true }))
+        .await
+        .unwrap_err();
+    assert_eq!(e_pause.reason_code(), Some("not_owner"), "{e_pause:?}");
+    reg.call(&hub, &op, "routine_pause", json!({ "routine_id": rid, "paused": true })).await.unwrap();
+    let e_unpause = reg
+        .call(&hub, &fresh, "routine_pause", json!({ "routine_id": rid, "paused": false }))
+        .await
+        .unwrap_err();
+    assert_eq!(e_unpause.reason_code(), Some("not_owner"), "{e_unpause:?}");
+    reg.call(&hub, &op, "routine_pause", json!({ "routine_id": rid, "paused": false })).await.unwrap();
+    let e_fire = reg
+        .call(&hub, &fresh, "routine_fire", json!({ "routine_id": rid, "idempotency_key": "hijack-1" }))
+        .await
+        .unwrap_err();
+    assert_eq!(e_fire.reason_code(), Some("not_owner"), "{e_fire:?}");
     let fired = reg
         .call(&hub, &op, "routine_fire", json!({ "routine_id": rid, "idempotency_key": "stopped-1" }))
         .await
@@ -1005,6 +1061,45 @@ async fn member_owner_can_pause_and_fire_own_routine_without_running_workflow_as
         .unwrap();
     assert_eq!(fired["status"], "created");
     assert_eq!(fired["workflow"]["status"], "not_run", "{fired}");
+
+    // Unattended path (cron tick): seed a real membership row for `member-1` (not in
+    // `human_identities`) and verify an unattended tick also marks the workflow `not_run`
+    // rather than falling back to `ActorKind::Agent`.
+    hub.db()
+        .write(|tx| {
+            ua_store::people::bootstrap(tx, "member-1")?;
+            Ok(())
+        })
+        .unwrap();
+    let cron_add = reg
+        .call(
+            &hub,
+            &member,
+            "routine_add",
+            json!({
+                "title": "Member cron workflow routine",
+                "trigger": "cron",
+                "schedule": "*/5 * * * *",
+                "start_at": "2026-01-01T00:00:00+00:00",
+                "workflow": "vet",
+                "inputs": { "command": "check" },
+            }),
+        )
+        .await
+        .unwrap();
+    let cron_rid = cron_add["id"].as_i64().unwrap();
+    let ticked = routines::tick(&hub, ts("2026-01-01T00:05:00+00:00"), false).await.unwrap();
+    assert_eq!(ticked["workflows"][0]["status"], "not_run", "{ticked}");
+    assert_eq!(
+        hub.db()
+            .read(|c| Ok(c.query_row(
+                "SELECT workflow_status FROM routine_runs WHERE routine_id = ?1",
+                [cron_rid],
+                |r| r.get::<_, String>(0),
+            )?))
+            .unwrap(),
+        "not_run"
+    );
     assert_eq!(
         hub.db()
             .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get::<_, i64>(0))?))

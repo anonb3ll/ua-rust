@@ -437,14 +437,6 @@ fn routine_by_id_raw(c: &Connection, org: &str, id: i64) -> UaResult<Option<Map<
         .optional()?)
 }
 
-/// A routine of `org` by id; another organization's answers as a missing one.
-fn routine_by_id(c: &Connection, org: &str, id: i64) -> UaResult<Option<Map<String, Value>>> {
-    Ok(routine_by_id_raw(c, org, id)?.map(|mut m| {
-        crate::families::tasks::drop_reference_ids("routines", &mut m);
-        m
-    }))
-}
-
 /// A routine row without the owner's reference id (slice I5b), so a reply
 /// keeps its shape until a reader keys on the id.
 fn routine_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Map<String, Value>> {
@@ -468,22 +460,37 @@ fn require_org(c: &Connection, org: &str) -> UaResult<()> {
     Ok(())
 }
 
-/// Whether `caller` may fire or pause a routine owned by `owner`: the owner
-/// itself (a verified agent, human, or member), or a verified human.
-fn may_operate(caller: &Caller, owner: &str) -> bool {
-    caller.is_human() || ua_org::authz::verified_label(caller) == Some(owner)
-}
-
-fn require_operator(caller: &Caller, routine: &Map<String, Value>) -> UaResult<()> {
+/// Whether `caller` may fire or pause `routine` in `org`: a verified human, or
+/// the routine's owner verified by principal id when `owner_id` is stored
+/// (preventing a new agent that reuses a retired/forgotten label from operating
+/// the previous principal's routines). Legacy rows with `owner_id IS NULL`
+/// (including I6 `forget_reuse` rows) fall back to verified-label equality via
+/// [`crate::families::agents::names_agent`], matching `tasks/write.rs` and
+/// `nodes.rs`.
+fn require_operator(
+    c: &Connection,
+    org: &str,
+    caller: &Caller,
+    routine: &Map<String, Value>,
+) -> UaResult<()> {
     let owner = routine["owner"].as_str().unwrap_or_default();
-    if may_operate(caller, owner) {
-        Ok(())
-    } else {
-        Err(UaError::denied(
-            "not_owner",
-            format!("only the routine's owner ({owner:?}), verified, or a verified human may do this"),
-        ))
+    if caller.is_human() {
+        return Ok(());
     }
+    if let Some(caller_label) = ua_org::authz::verified_label(caller) {
+        let owner_id = routine.get("owner_id").and_then(Value::as_str);
+        let caller_id = match caller.principal() {
+            Some((kind, id)) => (kind == ua_core::PrincipalKind::Agent).then(|| id.to_string()),
+            None => crate::families::agents::holder_id(c, org, caller_label)?,
+        };
+        if crate::families::agents::names_agent(owner, owner_id, caller_label, caller_id.as_deref()) {
+            return Ok(());
+        }
+    }
+    Err(UaError::denied(
+        "not_owner",
+        format!("only the routine's owner ({owner:?}), verified, or a verified human may do this"),
+    ))
 }
 
 /// The caller a routine's workflow runs as: its owner, never wider than the
@@ -1127,8 +1134,8 @@ async fn routine_pause(ctx: ToolCtx, a: PauseArgs) -> UaResult<Value> {
             let org = caller.org_id.as_str();
             require_org(tx, org)?;
             let routine =
-                routine_by_id(tx, org, a.routine_id)?.ok_or_else(|| UaError::not_found("unknown routine"))?;
-            require_operator(&caller, &routine)?;
+                routine_by_id_raw(tx, org, a.routine_id)?.ok_or_else(|| UaError::not_found("unknown routine"))?;
+            require_operator(tx, org, &caller, &routine)?;
             let previous = routine["paused"].as_i64().unwrap_or(0) != 0;
             let now = ua_core::time::now();
             tx.execute(
@@ -1175,8 +1182,8 @@ async fn routine_fire(ctx: ToolCtx, a: FireArgs) -> UaResult<Value> {
             let org = caller.org_id.clone();
             require_org(tx, &org)?;
             let routine =
-                routine_by_id(tx, &org, a.routine_id)?.ok_or_else(|| UaError::not_found("unknown routine"))?;
-            require_operator(&caller, &routine)?;
+                routine_by_id_raw(tx, &org, a.routine_id)?.ok_or_else(|| UaError::not_found("unknown routine"))?;
+            require_operator(tx, &org, &caller, &routine)?;
             // Human authority only when the human owner fires in person; track
             // member owners explicitly so workflows never run as an Agent.
             let attended = if routine["owner"].as_str() == Some(caller.label.as_str()) {
