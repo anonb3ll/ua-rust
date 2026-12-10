@@ -18,10 +18,14 @@
 //! | `GET  /api/queue-health` | `coordination_manage` (`queue_health`) |
 //!
 //! `/api/nodes/*` paths other than the ones [`crate::node_api`] serves
-//! (discovered native sessions) are not built yet and answer `501` with
-//! `{"error": "not_implemented", "capability": ...}`. `GET /api/nodes` and
-//! `GET /api/nodes/acceptance` are served by [`crate::node_api`]; runs, platform
-//! objects, evidence and work products by [`crate::platform_api`].
+//! (discovered native sessions) are **retired, not pending**: `docs/parity.md`
+//! records native-session resume and adopt as a redesign on the node work
+//! queue, and discovered native sessions as deferred behind it. The route
+//! answers `501` with `{"error": "not_implemented", "capability": "nodes"}` and
+//! a message naming that disposition, so a client sees why rather than a
+//! promise. `GET /api/nodes` and `GET /api/nodes/acceptance` are served by
+//! [`crate::node_api`]; runs, platform objects, evidence and work products by
+//! [`crate::platform_api`].
 //!
 //! Writes go through [`ua_tools::Registry::call`] with the request's caller,
 //! except `/api/approvals/request`: it queues a request without running or
@@ -62,7 +66,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/capability-catalog", get(capability_catalog))
         .route("/api/board", get(board))
         .route("/api/queue-health", get(queue_health))
-        .route("/api/nodes/{*rest}", any(|| async { not_built("nodes", "discovered native sessions") }))
+        .route("/api/nodes/{*rest}", any(native_sessions_retired))
 }
 
 pub(crate) fn not_built(capability: &str, what: &str) -> Response {
@@ -70,6 +74,22 @@ pub(crate) fn not_built(capability: &str, what: &str) -> Response {
         "error": "not_implemented",
         "capability": capability,
         "message": format!("{what} is not built in this hub yet"),
+    });
+    (StatusCode::NOT_IMPLEMENTED, Json(body)).into_response()
+}
+
+/// `/api/nodes/*` beyond what [`crate::node_api`] serves: retired by
+/// disposition, not promised. `docs/parity.md` designs native-session resume
+/// and adopt as a redesign on the node work queue, and defers discovered
+/// native sessions behind it, so the refusal names that instead of saying the
+/// route is merely unbuilt.
+async fn native_sessions_retired() -> Response {
+    let body = json!({
+        "error": "not_implemented",
+        "capability": "nodes",
+        "message": "native-session resume and adopt are retired in this hub: docs/parity.md designs them \
+                    on the node work queue, and discovered native sessions wait behind that redesign. \
+                    Use node dispatch, claim and the work queue meanwhile.",
     });
     (StatusCode::NOT_IMPLEMENTED, Json(body)).into_response()
 }
