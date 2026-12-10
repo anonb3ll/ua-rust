@@ -382,3 +382,252 @@ async fn age_thresholds_clamp_huge_positive_and_negative_values() {
         "future cutoff should flag unrecalled note with salience <= 0.5: {maint_neg}"
     );
 }
+
+/// Human-supersede restore protection (`human_only`), owner-or-human
+/// `overwrite=true` gating (in-place and supersede), anonymous author-spoofing
+/// refusal, and salience re-checks on restore (#2950).
+#[tokio::test]
+async fn human_supersede_overwrite_and_salience_restore_guards() {
+    let (db, mut cfg) = (db(), cfg());
+    cfg.human_identities = vec!["operator".into()];
+    let b1 = agent("builder-1");
+    let b2 = agent("builder-2");
+    let anon = Caller { kind: ActorKind::Anonymous, label: "local".into(), ..agent("local") };
+    let op = Caller { kind: ActorKind::Human, ..agent("operator") };
+    // A verified human whose label is NOT in `cfg.human_identities` still
+    // stamps `meta:superseded-by-human` so non-humans cannot undo it.
+    let unlisted_human = Caller { kind: ActorKind::Human, ..agent("alice-human") };
+
+    // 1. Agent saves note A; peer agent cannot overwrite or supersede it even
+    //    with `overwrite=true`, and anonymous cannot spoof the owner's author.
+    let note_a = save::save(
+        &db,
+        &cfg,
+        &b1,
+        SaveRequest {
+            content: "Original fact A.".into(),
+            tags: Some(vec!["pref".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let e_peer_update = save::save(
+        &db,
+        &cfg,
+        &b2,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            content: "Peer overwrite.".into(),
+            overwrite: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e_peer_update.reason_code(), Some("not_owner"), "{e_peer_update:?}");
+
+    let e_peer_supersede = save::save(
+        &db,
+        &cfg,
+        &b2,
+        SaveRequest {
+            content: "Peer supersede.".into(),
+            supersedes: Some(note_a.clone()),
+            overwrite: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e_peer_supersede.reason_code(), Some("not_owner"), "{e_peer_supersede:?}");
+
+    let e_anon_spoof_update = save::save(
+        &db,
+        &cfg,
+        &anon,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            author: Some("builder-1".into()),
+            content: "Spoofed update.".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e_anon_spoof_update.reason_code(), Some("not_owner"), "{e_anon_spoof_update:?}");
+
+    let e_anon_spoof_supersede = save::save(
+        &db,
+        &cfg,
+        &anon,
+        SaveRequest {
+            author: Some("builder-1".into()),
+            content: "Spoofed supersede.".into(),
+            supersedes: Some(note_a.clone()),
+            overwrite: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e_anon_spoof_supersede.reason_code(), Some("not_owner"), "{e_anon_spoof_supersede:?}");
+
+    // 2. Verified human supersedes note A with `overwrite=true`: builder-1
+    //    (note owner) MUST be refused `human_only` on `memory_restore`.
+    save::save(
+        &db,
+        &cfg,
+        &op,
+        SaveRequest {
+            content: "Human correction for A.".into(),
+            supersedes: Some(note_a.clone()),
+            overwrite: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let e_owner_restore = lifecycle::restore(&db, &cfg, &b1, note_a.clone()).await.unwrap_err();
+    assert_eq!(e_owner_restore.reason_code(), Some("human_only"), "{e_owner_restore:?}");
+
+    // Even if a legacy row lacked `meta:superseded-by-human`, replacement author
+    // matching `cfg.human_identities` still enforces `human_only`.
+    let a_w = note_a.clone();
+    db.write(move |tx| {
+        tx.execute("UPDATE memory SET tags = '[\"pref\"]' WHERE id = ?1", rusqlite::params![a_w])?;
+        Ok(())
+    })
+    .unwrap();
+    let e_legacy_human = lifecycle::restore(&db, &cfg, &b1, note_a.clone()).await.unwrap_err();
+    assert_eq!(e_legacy_human.reason_code(), Some("human_only"), "{e_legacy_human:?}");
+
+    // Verified human restores A cleanly and strips `meta:superseded-by-human`.
+    let restored = lifecycle::restore(&db, &cfg, &op, note_a.clone()).await.unwrap();
+    assert_eq!(restored["restored"], json!(true));
+    let got_a = search::get(&db, &cfg, ua_core::DEFAULT_ORG, get_req(&note_a)).await.unwrap();
+    assert_eq!(got_a["tags"], json!(["pref"]), "meta:superseded-by-human must be stripped on restore");
+
+    // 3. A verified human unlisted in `cfg.human_identities` also blocks agent
+    //    un-supersede via `meta:superseded-by-human`.
+    save::save(
+        &db,
+        &cfg,
+        &unlisted_human,
+        SaveRequest {
+            content: "Unlisted human correction.".into(),
+            supersedes: Some(note_a.clone()),
+            overwrite: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let e_unlisted = lifecycle::restore(&db, &cfg, &b1, note_a.clone()).await.unwrap_err();
+    assert_eq!(e_unlisted.reason_code(), Some("human_only"), "{e_unlisted:?}");
+    let restored2 = lifecycle::restore(&db, &cfg, &unlisted_human, note_a.clone()).await.unwrap();
+    assert_eq!(restored2["restored"], json!(true));
+    let got_a2 = search::get(&db, &cfg, ua_core::DEFAULT_ORG, get_req(&note_a)).await.unwrap();
+    assert_eq!(got_a2["tags"], json!(["pref"]));
+
+    // 4. High-salience (> 0.8) note owned by builder-1: restoring either a
+    //    superseded or soft-deleted high-salience note stays `human_only`, and
+    //    an agent cannot strip `broadcast` via `tags: []`.
+    let hi_id = save::save(
+        &db,
+        &cfg,
+        &op,
+        SaveRequest { content: "Critical invariant.".into(), salience: Some(0.95), ..Default::default() },
+    )
+    .await
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let hi_w = hi_id.clone();
+    db.write(move |tx| {
+        tx.execute("UPDATE memory SET author = 'builder-1' WHERE id = ?1", rusqlite::params![hi_w])?;
+        Ok(())
+    })
+    .unwrap();
+    // Agent cannot supersede a high-salience note even if author matches.
+    let e_hi_sup = save::save(
+        &db,
+        &cfg,
+        &b1,
+        SaveRequest {
+            content: "Agent tries to supersede high salience.".into(),
+            supersedes: Some(hi_id.clone()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e_hi_sup.reason_code(), Some("human_only"), "{e_hi_sup:?}");
+
+    // Simulate a non-human supersede pointer on the high-salience note: owner
+    // restore MUST still fail `human_only` because `assert_privileged` checks salience.
+    let dummy = save::save(&db, &cfg, &b1, SaveRequest { content: "Dummy.".into(), ..Default::default() })
+        .await
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (hi_w2, dummy_w) = (hi_id.clone(), dummy.clone());
+    db.write(move |tx| {
+        tx.execute("UPDATE memory SET superseded_by = ?2 WHERE id = ?1", rusqlite::params![hi_w2, dummy_w])?;
+        Ok(())
+    })
+    .unwrap();
+    let e_hi_restore_sup = lifecycle::restore(&db, &cfg, &b1, hi_id.clone()).await.unwrap_err();
+    assert_eq!(e_hi_restore_sup.reason_code(), Some("human_only"), "{e_hi_restore_sup:?}");
+    assert_eq!(lifecycle::restore(&db, &cfg, &op, hi_id.clone()).await.unwrap()["restored"], json!(true));
+
+    // Delete as builder-1, then restore as builder-1 -> refused `human_only`
+    // because the restored note carries salience 0.95.
+    lifecycle::delete(&db, &cfg, &b1, hi_id.clone()).await.unwrap();
+    let e_hi_restore_del = lifecycle::restore(&db, &cfg, &b1, hi_id.clone()).await.unwrap_err();
+    assert_eq!(e_hi_restore_del.reason_code(), Some("human_only"), "{e_hi_restore_del:?}");
+    assert_eq!(lifecycle::restore(&db, &cfg, &op, hi_id.clone()).await.unwrap()["restored"], json!(true));
+
+    // Broadcast tag cannot be stripped by an agent passing `tags: Some([])`.
+    let bc_id = save::save(
+        &db,
+        &cfg,
+        &op,
+        SaveRequest {
+            content: "Fleet broadcast.".into(),
+            tags: Some(vec!["broadcast".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bc_w = bc_id.clone();
+    db.write(move |tx| {
+        tx.execute("UPDATE memory SET author = 'builder-1' WHERE id = ?1", rusqlite::params![bc_w])?;
+        Ok(())
+    })
+    .unwrap();
+    let e_strip_bc = save::save(
+        &db,
+        &cfg,
+        &b1,
+        SaveRequest {
+            id: Some(bc_id),
+            content: "Stripped broadcast.".into(),
+            tags: Some(vec![]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e_strip_bc.reason_code(), Some("human_only"), "{e_strip_bc:?}");
+}

@@ -15,6 +15,8 @@ use super::rank;
 pub(crate) const DELETED_TAG: &str = "meta:deleted";
 /// Set beside [`DELETED_TAG`] when a human deleted the note: only a human may restore it.
 pub(crate) const DELETED_BY_HUMAN_TAG: &str = "meta:deleted-by-human";
+/// Set on a note when a verified human superseded it: only a human may un-supersede it.
+pub(crate) const SUPERSEDED_BY_HUMAN_TAG: &str = "meta:superseded-by-human";
 /// Pseudo-tag that selects notes without tags.
 pub(crate) const UNTAGGED: &str = "untagged";
 /// Tag on auto-maintained index notes (the Python hub's `tagindex_*` and
