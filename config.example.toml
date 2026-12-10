@@ -350,3 +350,16 @@ reviewer-1 = "reviewer"
 # user_id = "U0000000000"
 # identity = "operator"
 # can_approve = false
+
+# Unix-socket listeners for the node channel (docs/executor.md, section 6.1).
+# All unset binds none: the hub serves TCP only. When dir is set, each enabled
+# listener lives in <dir>/<name>/<name>.sock (mode 0660); the directory must
+# exist, be owned by the hub uid, and be mode 2750 with the listener's group
+# for a group listener. `node` and `runs` need node_uid; `operator` and
+# `client` need their group. `mcp` stays closed until the peer cgroup check
+# exists.
+# [sockets]
+# dir = "/run/ua-hub"
+# node_uid = 970
+# operator_gid = 971
+# client_gid = 972

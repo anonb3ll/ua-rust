@@ -597,6 +597,54 @@ fn port_hold_verdict(p: &PortHold) -> (Status, String) {
     (Status::Pass, format!("{state}; {restarts}"))
 }
 
+/// `socket_dirs`: a configured Unix-socket listener directory must exist, be
+/// owned by the hub's uid, and be reachable only as its policy allows
+/// (docs/executor.md, section 6.1). Read-only.
+fn check_socket_dirs(cfg: &Config) -> CheckResult {
+    use ua_server::uds;
+    let Some(root) = cfg.sockets.dir.as_deref() else {
+        return check("socket_dirs", Status::Pass, "no unix listeners configured");
+    };
+    let uid = uds::own_uid();
+    let mut enabled: Vec<(&str, Option<u32>)> = Vec::new();
+    if let Some(node_uid) = cfg.sockets.node_uid {
+        let group = uds::primary_gid_of(node_uid).ok();
+        enabled.push(("node", group));
+        enabled.push(("runs", group));
+    }
+    if let Some(gid) = cfg.sockets.operator_gid {
+        enabled.push(("operator", Some(gid)));
+    }
+    if let Some(gid) = cfg.sockets.client_gid {
+        enabled.push(("client", Some(gid)));
+    }
+    if enabled.is_empty() {
+        return check(
+            "socket_dirs",
+            Status::Fail,
+            format!(
+                "sockets.dir={} is set but no listener has a policy (node_uid, operator_gid or client_gid), so none is opened",
+                root.display()
+            ),
+        );
+    }
+    let failures: Vec<String> = enabled
+        .iter()
+        .filter_map(|(name, group)| {
+            uds::check_listener_dir(&root.join(name), uid, *group).err().map(|e| format!("{name}: {e}"))
+        })
+        .collect();
+    if failures.is_empty() {
+        check(
+            "socket_dirs",
+            Status::Pass,
+            format!("{} listener dir(s) under {}", enabled.len(), root.display()),
+        )
+    } else {
+        check("socket_dirs", Status::Fail, failures.join("; "))
+    }
+}
+
 /// `hub_port_hold`: with a loopback `bind`, is the address `localhost`
 /// resolves to held by the hub, or could another local process take it?
 /// Read-only: a connect (no data) to each loopback address of the port, and
@@ -829,6 +877,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
             checks.push(check_origin_security(&cfg, args.allow_non_loopback));
             checks.push(check_trusted_proxies(&cfg));
             checks.push(check_hub_port_hold(&cfg));
+            checks.push(check_socket_dirs(&cfg));
             checks.push(match ua_tools::families::workspace::cargo_config_warning(&cfg) {
                 Some(w) => check("cargo_config", Status::Warn, w),
                 None => check("cargo_config", Status::Pass, "no untrusted ancestor cargo config found"),

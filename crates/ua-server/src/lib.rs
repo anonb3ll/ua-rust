@@ -27,6 +27,7 @@ pub mod ui;
 use std::sync::Arc;
 
 use axum::Router;
+use futures::FutureExt;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use ua_tools::{Hub, Registry};
@@ -210,14 +211,98 @@ pub async fn serve_http_on(
         Err(why) => tracing::info!("{why}"),
     }
     start_slack_socket(&state, &ct);
-    let app = router(state, ct.clone()).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let app = router(state.clone(), ct.clone());
+    let app_tcp = app.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
     // One router (one MCP session manager) behind every listener; each drains on the same token.
-    let servers = listeners.into_iter().map(|listener| {
-        let ct = ct.clone();
-        axum::serve(listener, app.clone())
-            .with_graceful_shutdown(async move { ct.cancelled_owned().await })
-            .into_future()
-    });
+    let mut servers: Vec<_> = listeners
+        .into_iter()
+        .map(|listener| {
+            let ct = ct.clone();
+            axum::serve(listener, app_tcp.clone())
+                .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+                .into_future()
+                .boxed()
+        })
+        .collect();
+    servers.extend(socket_servers(&state, &app, &ct)?);
     futures::future::try_join_all(servers).await?;
     Ok(())
+}
+
+/// One bound Unix-socket listener and the policy it enforces, or `None` for a
+/// listener whose accept policy cannot be evaluated yet (fail closed: the
+/// socket is not opened at all).
+type SocketServer = std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<()>> + Send>>;
+
+fn socket_spec(
+    name: uds::ListenerName,
+    cfg: &ua_core::Config,
+) -> anyhow::Result<Option<(uds::Policy, Option<u32>)>> {
+    let sockets = &cfg.sockets;
+    let uid_policy = |uid: Option<u32>| -> anyhow::Result<Option<(uds::Policy, Option<u32>)>> {
+        let Some(uid) = uid else { return Ok(None) };
+        let group = uds::primary_gid_of(uid)
+            .map_err(|e| anyhow::anyhow!("uid {uid} has no resolvable primary group: {e}"))?;
+        Ok(Some((uds::Policy::Uid(uid), Some(group))))
+    };
+    let group_policy = |gid: Option<u32>| gid.map(|g| (uds::Policy::Group(g), Some(g)));
+    Ok(match name {
+        uds::ListenerName::Node | uds::ListenerName::Runs => {
+            let (policy, group) = uid_policy(sockets.node_uid)?
+                .ok_or_else(|| anyhow::anyhow!("a {} listener needs sockets.node_uid", name.as_str()))?;
+            Some((policy, group))
+        }
+        uds::ListenerName::Operator => group_policy(sockets.operator_gid),
+        uds::ListenerName::Client => group_policy(sockets.client_gid),
+        // The MCP listener's policy needs the peer's cgroup (Linux) or pool
+        // uid and nonce (macOS), neither of which this hub reads yet.
+        uds::ListenerName::Mcp => None,
+    })
+}
+
+/// Bind and serve every configured Unix-socket listener.
+///
+/// Inert unless `[sockets] dir` is set: with no directory the hub binds no
+/// socket and the returned list is empty, so serving behaviour is unchanged.
+fn socket_servers(
+    state: &AppState,
+    app: &axum::Router,
+    ct: &CancellationToken,
+) -> anyhow::Result<Vec<SocketServer>> {
+    let cfg = state.hub.cfg();
+    let Some(root) = cfg.sockets.dir.clone() else {
+        return Ok(Vec::new());
+    };
+    let owner = uds::own_uid();
+    let uds_app = app.clone().into_make_service_with_connect_info::<uds::UdsPeer>();
+    let mut servers = Vec::new();
+    for name in uds::ListenerName::ALL {
+        let Some((policy, group)) = socket_spec(name, cfg)? else {
+            tracing::warn!(
+                listener = name.as_str(),
+                node_uid = cfg.sockets.node_uid,
+                "unix listener not opened: its accept policy is not configured or not \
+                 implementable here (fail closed)"
+            );
+            continue;
+        };
+        let dir = root.join(name.as_str());
+        // Fail start on a directory another user can reach (R6).
+        uds::check_listener_dir(&dir, owner, group)?;
+        let listener = uds::bind_socket(&dir.join(name.socket_file()))?;
+        tracing::info!(
+            listener = name.as_str(),
+            socket = %dir.join(name.socket_file()).display(),
+            "unix listener bound"
+        );
+        let guarded = uds::Guarded::new(listener, name, policy, dir, owner, group);
+        let ct = ct.clone();
+        servers.push(
+            axum::serve(guarded, uds_app.clone())
+                .with_graceful_shutdown(async move { ct.cancelled_owned().await })
+                .into_future()
+                .boxed(),
+        );
+    }
+    Ok(servers)
 }
