@@ -1,0 +1,16 @@
+# Pull requests allowed to edit CHANGELOG.md directly (read by
+# scripts/changelog-gate.sh, task #2953). Each was already open, with a
+# CHANGELOG.md edit, when changelog fragments (changelog.d/) were introduced.
+# One pull request number per line; `#` starts a comment. Remove an entry once
+# its pull request has landed or closed. Add none: new work uses changelog.d/.
+289
+288
+287
+286
+285
+283
+282
+281
+279
+278
+184

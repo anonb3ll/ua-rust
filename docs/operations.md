@@ -1,7 +1,8 @@
 # Operations guide
 
 This guide covers bootstrapping, health checking, backing up, restoring, and
-running `ua` in production. All deployment files under `deploy/` are
+running `ua` in production, and the release step that folds the changelog
+fragments (section 9). All deployment files under `deploy/` are
 ready-to-adapt templates using placeholder paths and identities.
 
 Run every hub administrative command (`ua init`, `ua doctor`, `ua backup`,
@@ -892,3 +893,25 @@ A rename of the person's membership, or a removal and re-add, also ends their
 sessions, even within the same second: a session carries its membership's
 generation (a counter, never a timestamp) and resolves only while it is
 current. `ua restore --revoke-sessions` revokes every session (section 4).
+
+## 9. Cutting a release: fold the changelog fragments
+
+Pull requests do not edit `CHANGELOG.md`; each adds its entries as
+`changelog.d/<task-id>.md` (format: `changelog.d/README.md`). When a release
+is cut, fold them in by hand on a release branch, before the version heading
+is written:
+
+```sh
+scripts/changelog-compile.sh --check   # every fragment valid; changes nothing
+scripts/changelog-compile.sh           # fold, delete the fragments, list them
+git diff CHANGELOG.md                  # review the folded entries
+git add -A CHANGELOG.md changelog.d/
+```
+
+The compile takes the fragments in ascending task-id order and puts each
+fragment's entries at the top of its section under `[Unreleased]`, so the
+newest task reads first. It deletes every fragment it folded, so running it
+again adds nothing. Then turn `[Unreleased]` into the version's section, as
+Keep a Changelog describes, and open the release pull request. Because that pull request deletes fragments,
+the CI changelog gate (`scripts/changelog-gate.sh`) accepts its
+`CHANGELOG.md` edit.
