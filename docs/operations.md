@@ -912,6 +912,8 @@ The compile takes the fragments in ascending task-id order and puts each
 fragment's entries at the top of its section under `[Unreleased]`, so the
 newest task reads first. It deletes every fragment it folded, so running it
 again adds nothing. Then turn `[Unreleased]` into the version's section, as
-Keep a Changelog describes, and open the release pull request. Because that pull request deletes fragments,
-the CI changelog gate (`scripts/changelog-gate.sh`) accepts its
-`CHANGELOG.md` edit.
+Keep a Changelog describes, and write a new empty `[Unreleased]` above it with
+the same section headings (`### Added`, `### Changed` and the rest): the
+fragment check run on every pull request needs them. Open the release pull
+request. Because it deletes every fragment and leaves none behind, the CI
+changelog gate (`scripts/changelog-gate.sh`) accepts its `CHANGELOG.md` edit.

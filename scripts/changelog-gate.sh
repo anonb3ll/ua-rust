@@ -13,8 +13,10 @@
 # It fails when CHANGELOG.md is among the changed files, unless
 #   - the pull request number is listed in scripts/changelog-grandfathered.txt
 #     (opened before fragments existed), or
-#   - the pull request deletes one or more changelog.d/<task-id>.md files, which
-#     is what a release compile (scripts/changelog-compile.sh) does.
+#   - the pull request deletes one or more changelog.d/<task-id>.md files and
+#     leaves none behind, which is what a release compile
+#     (scripts/changelog-compile.sh) does. Deleting one fragment while others
+#     remain is not a release: it would drop another task's entry silently.
 # It always runs `scripts/changelog-compile.sh --check` on the fragments.
 set -euo pipefail
 
@@ -79,8 +81,13 @@ if [[ -f $grandfathered ]] && sed 's/#.*//' "$grandfathered" | tr -s ' \t' '\n' 
 fi
 
 if [[ $deletes_fragment -eq 1 ]]; then
-  echo "changelog-gate: PR #$pr edits CHANGELOG.md and deletes fragments: a release compile"
-  exit 0
+  left=$(find "$root/changelog.d" -maxdepth 1 -type f -name '*.md' ! -name README.md 2>/dev/null | sort)
+  if [[ -z $left ]]; then
+    echo "changelog-gate: PR #$pr edits CHANGELOG.md and deletes every fragment: a release compile"
+    exit 0
+  fi
+  echo "changelog-gate: PR #$pr deletes fragments but leaves these, so it is not a release compile:" >&2
+  printf '  %s\n' "${left//$root\//}" >&2
 fi
 
 cat >&2 <<EOF

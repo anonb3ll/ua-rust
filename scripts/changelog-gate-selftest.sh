@@ -71,8 +71,12 @@ gate "direct edit on stdin (name-status) fails" 1 9999 < <(printf 'M\tCHANGELOG.
 gate "grandfathered PR passes" 0 289 CHANGELOG.md
 gate "grandfathered list ignores comments" 1 2953 CHANGELOG.md
 gate "fragment-only PR passes" 0 9999 < <(printf 'A\tchangelog.d/10.md\nM\tsrc/lib.rs\n')
-gate "release PR (deletes fragments, edits CHANGELOG.md) passes" 0 9999 \
+gate "deleting one fragment while others remain is not a release" 1 9999 \
+  < <(printf 'D\tchangelog.d/11.md\nM\tCHANGELOG.md\n')
+mv "$tmp/repo/changelog.d/10.md" "$tmp/10.md.keep"
+gate "release PR (deletes every fragment, edits CHANGELOG.md) passes" 0 9999 \
   < <(printf 'D\tchangelog.d/10.md\nD\tchangelog.d/11.md\nM\tCHANGELOG.md\n')
+mv "$tmp/10.md.keep" "$tmp/repo/changelog.d/10.md"
 gate "deleting the README is not a release" 1 9999 \
   < <(printf 'D\tchangelog.d/README.md\nM\tCHANGELOG.md\n')
 gate "renaming CHANGELOG.md fails" 1 9999 < <(printf 'R100\tCHANGELOG.md\tdocs/CHANGES.md\n')
