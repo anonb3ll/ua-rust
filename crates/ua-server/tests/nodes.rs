@@ -530,3 +530,19 @@ async fn action_node_session_drives_start_cancel_restart_and_fails_closed() {
     assert_eq!(restarted["restarted_from"], item_id);
     assert_eq!(restarted["status"], "queued");
 }
+
+/// `/api/nodes/*` beyond list and acceptance is retired by disposition, not a
+/// pending port: the refusal says where the redesign lives, so a Control
+/// Center client is not left waiting for a route that will not arrive.
+#[tokio::test]
+async fn native_session_routes_read_as_retired_not_unbuilt() {
+    let hub = TestHub::new(config());
+    let resp = hub.send(get("/api/nodes/abc/sessions", None, Some(OTHER))).await;
+    assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    let v = json_body(resp).await;
+    assert_eq!(v["error"], "not_implemented");
+    assert_eq!(v["capability"], "nodes");
+    let message = v["message"].as_str().unwrap_or_default();
+    assert!(message.contains("docs/parity.md"), "{v}");
+    assert!(message.contains("node work queue"), "{v}");
+}
