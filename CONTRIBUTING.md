@@ -61,6 +61,28 @@ scripts/vocab-check.sh
 CI runs the full suite. Commit messages: imperative subject, a short body
 saying what and why.
 
+## Changelog
+
+Do not edit `CHANGELOG.md` in a pull request. Write the entry in
+`changelog.d/<task-id>.md` (for example `changelog.d/2953.md`), in the same
+style as the `[Unreleased]` entries; `changelog.d/README.md` describes the
+format, including how to file an entry under a section other than `Added`.
+Every pull request that edited `CHANGELOG.md` conflicted with every other one
+open at the time; separate fragment files do not.
+
+```sh
+scripts/changelog-compile.sh --check   # validate the fragments
+scripts/changelog-gate-selftest.sh     # the gate's and the compiler's tests
+```
+
+The `vocab` CI job runs `scripts/changelog-gate.sh` on every pull request. It
+fails when the pull request edits `CHANGELOG.md`, unless it is a release
+compile (it deletes `changelog.d/` fragments) or its number is listed in
+`scripts/changelog-grandfathered.txt` (pull requests already open when
+fragments arrived; remove an entry once its pull request lands). Fragments
+are folded into `CHANGELOG.md` only when a release is cut
+([docs/operations.md](docs/operations.md), section 9).
+
 ## Cloud Build CI
 
 `scripts/cloud-ci.sh` runs the `check` and `vocab` jobs of
