@@ -110,6 +110,14 @@ impl std::fmt::Debug for ToolDef {
 }
 
 impl ToolDef {
+    /// The handler alone: no admission, gate or `tool_calls` row. Only for
+    /// [`crate::routes::run_standalone`], a consolidated tool's action that
+    /// runs this tool's handler after the registry gated the call under this
+    /// tool's name.
+    pub(crate) fn run_routed(&self, ctx: ToolCtx, args: Value) -> BoxFut {
+        (self.handler)(ctx, args)
+    }
+
     pub fn family(mut self, family: &'static str) -> Self {
         self.family = family;
         self
