@@ -1270,6 +1270,7 @@ async fn cookie_agent_token_issue_and_rotate_validated_before_a_revocation_are_r
             org_id: s.org_id.clone(),
             principal: Some((ua_core::PrincipalKind::User, s.user_id.clone())),
             hub_bearer: false,
+            transport: ua_server::uds::Transport::Tcp,
         };
         ua_server::auth::caller_for(&hub.state, &id, None, ua_core::identity::Transport::Http)
     };
@@ -1555,6 +1556,7 @@ async fn cookie_agent_token_fence_survives_policy_spawned_registry_call() {
             org_id: s.org_id.clone(),
             principal: Some((ua_core::PrincipalKind::User, s.user_id.clone())),
             hub_bearer: false,
+            transport: ua_server::uds::Transport::Tcp,
         };
         ua_server::auth::caller_for(&hub.state, &id, None, ua_core::identity::Transport::Http)
     };
