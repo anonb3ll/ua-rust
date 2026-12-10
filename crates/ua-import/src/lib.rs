@@ -80,6 +80,21 @@ pub fn pre_backfill_schema_parts() -> Vec<Part> {
         .collect()
 }
 
+/// Choose the schema parts for opening `db_path` before [`import`].
+///
+/// Uses [`pre_backfill_schema_parts`] whenever `identity.v1.backfill` is not
+/// yet recorded in `db_path`'s `schema_parts` table (a new database, a refused
+/// import that left an empty schema behind, or an interrupted import), so
+/// [`import`] runs `identity.v1.backfill` natively over the copied rows.
+/// Uses [`schema_parts`] only when `identity.v1.backfill` is already recorded.
+pub fn import_schema_parts(db_path: &Path) -> anyhow::Result<Vec<Part>> {
+    if ua_store::principal_backfill::backfill_recorded_at(db_path)? {
+        Ok(schema_parts())
+    } else {
+        Ok(pre_backfill_schema_parts())
+    }
+}
+
 /// Tuning for a run.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -257,7 +272,14 @@ pub fn dry_run(source: &Path) -> anyhow::Result<Report> {
     Ok(report)
 }
 
-/// Import `source` into `db`, which must carry [`schema_parts`].
+/// Import `source` into `db`.
+///
+/// Open `db` with [`import_schema_parts`] (which selects
+/// [`pre_backfill_schema_parts`] whenever `identity.v1.backfill` is not yet
+/// recorded, so the released backfill runs natively over the imported rows,
+/// and [`schema_parts`] when it is already recorded). For a database
+/// previously imported before `#2941`, the supported migration is a fresh
+/// re-import into a new database rather than healing in place.
 pub fn import(db: &Db, source: &Path, opts: &Options) -> anyhow::Result<Report> {
     let batch = opts.batch_size.max(1);
     let src = open_source(source)?;
@@ -344,7 +366,10 @@ pub fn import(db: &Db, source: &Path, opts: &Options) -> anyhow::Result<Report> 
         report.notes.push("identity.v1.backfill applied over imported rows".into());
     } else if identity.agents_minted > 0 || identity.nodes_minted > 0 || identity.intervals_opened > 0 {
         report.notes.push(format!(
-            "post-import principal identities finalized (agents_minted={}, nodes_minted={}, intervals_opened={})",
+            "post-import principal identities healed on an already-backfilled database \
+             (agents_minted={}, nodes_minted={}, intervals_opened={}); watermarks and \
+             identity_backfill_unresolved were not updated — re-import into a fresh database \
+             for full backfill accounting",
             identity.agents_minted, identity.nodes_minted, identity.intervals_opened
         ));
     }
