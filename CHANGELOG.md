@@ -22,7 +22,7 @@ from its commit history.
   `/api/org-proposals*` and `/api/proposals` answer `501` naming their
   disposition. `docs/parity.md` records these, schedules the family reviews
   of `bug_worker_manage`, `red_team_qa` and `synthetic_workflow`, and lists
-  proposed Drops (not yet approved) for the GCP tools, the credential pool,
+  as Defer, with Drop proposed but not approved, the GCP tools, the credential pool,
   `model_quota_status`, `deployment_claim`, `gemini_ask`, `pi_run_task`,
   `propose_skill_clusters`, `browser_derive_task_reference`,
   `cloud_worker_recover` and the LLM broker route.
