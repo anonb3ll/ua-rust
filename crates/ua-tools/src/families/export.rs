@@ -2362,4 +2362,73 @@ mod tests {
         assert_eq!(after["first_bad_seq"], ev1.seq);
         assert_ne!(after["rolling_hash"], before["rolling_hash"]);
     }
+
+    #[test]
+    fn manifest_rows_redact_other_organizations_ordinary_events_for_tenant_readers() {
+        let c = db();
+        c.execute_batch(
+            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at)
+             VALUES ('org-a', 'org-a', 'Org A', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00'),
+                    ('org-b', 'org-b', 'Org B', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00');",
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO event_log (ulid, channel, payload, created_at, prev_hash, entry_hash, org_id, hash_v)
+             VALUES ('01ARZ3NDEKTSV4RRFFQ69G5FA1', 'agent.harness_config.report', '{\"node\":\"node-a\"}', \
+                     '2026-01-01T00:00:01+00:00', 'GENESIS', 'h1', 'org-a', 2),
+                    ('01ARZ3NDEKTSV4RRFFQ69G5FA2', 'agent.harness_config.report', '{\"node\":\"node-b-secret\"}', \
+                     '2026-01-01T00:00:02+00:00', 'h1', 'h2', 'org-b', 2)",
+            [],
+        )
+        .unwrap();
+
+        let cfg = Config { human_identities: vec!["hub-admin".into()], ..Default::default() };
+        let org_a_reader = EventReader::new(
+            &cfg,
+            &Caller {
+                label: "ops-a".into(),
+                kind: ua_core::ActorKind::Human,
+                profile: ua_core::Profile::Operator,
+                enforce_profile: true,
+                session_key: Some("sa".into()),
+                transport: Transport::Mcp,
+                org_id: "org-a".into(),
+                principal_kind: None,
+                principal_id: None,
+            },
+        );
+        let hub_admin_reader = EventReader::new(
+            &cfg,
+            &Caller {
+                label: "hub-admin".into(),
+                kind: ua_core::ActorKind::Human,
+                profile: ua_core::Profile::Operator,
+                enforce_profile: false,
+                session_key: Some("sh".into()),
+                transport: Transport::Mcp,
+                org_id: ua_core::DEFAULT_ORG.into(),
+                principal_kind: None,
+                principal_id: None,
+            },
+        );
+
+        let mut buf_a = Vec::new();
+        write_manifest(&c, "ops-a", Some(""), &org_a_reader, caps(1 << 20, 10), &mut buf_a).unwrap();
+        let doc_a: Value = serde_json::from_slice(&buf_a).unwrap();
+        let rows_a = doc_a["event_log"]["rows"].as_array().unwrap();
+        assert_eq!(rows_a.len(), 2);
+        assert_eq!(rows_a[0]["ulid"], "01ARZ3NDEKTSV4RRFFQ69G5FA1");
+        assert!(rows_a[0].get("redacted").is_none(), "org-a row must be visible: {doc_a}");
+        assert_eq!(rows_a[1]["ulid"], "01ARZ3NDEKTSV4RRFFQ69G5FA2");
+        assert_eq!(rows_a[1]["redacted"], true, "org-b row must be redacted to org-a: {doc_a}");
+        assert!(!String::from_utf8_lossy(&buf_a).contains("node-b-secret"));
+
+        let mut buf_admin = Vec::new();
+        write_manifest(&c, "hub-admin", Some(""), &hub_admin_reader, caps(1 << 20, 10), &mut buf_admin)
+            .unwrap();
+        let doc_admin: Value = serde_json::from_slice(&buf_admin).unwrap();
+        let rows_admin = doc_admin["event_log"]["rows"].as_array().unwrap();
+        assert_eq!(rows_admin.len(), 2);
+        assert!(rows_admin.iter().all(|r| r.get("redacted").is_none()), "{doc_admin}");
+    }
 }
