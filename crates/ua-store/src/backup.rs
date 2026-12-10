@@ -1280,9 +1280,15 @@ fn revoke_active_sessions(
     now: &str,
 ) -> anyhow::Result<BTreeMap<String, u64>> {
     let mut revoked = BTreeMap::new();
-    let updates: [(&str, &str, bool); 7] = [
+    let updates: [(&str, &str, bool); 8] = [
         ("ui_sessions", "UPDATE ui_sessions SET revoked_at = ?1 WHERE revoked_at IS NULL", true),
         ("login_links", "UPDATE login_links SET used_at = ?1 WHERE used_at IS NULL", true),
+        (
+            "webauthn_states",
+            "UPDATE webauthn_states SET expires_at = '1970-01-01T00:00:00+00:00' \
+             WHERE expires_at > '1970-01-01T00:00:00+00:00'",
+            false,
+        ),
         (
             "oauth_grants",
             "UPDATE oauth_grants SET revoked_at = ?1, revoked_reason = 'restore' WHERE revoked_at IS NULL",
@@ -1315,6 +1321,15 @@ fn revoke_active_sessions(
 fn safety_note(safety_backup: &Option<String>) -> String {
     safety_backup.as_deref().map(|p| format!(" (safety backup at {p})")).unwrap_or_default()
 }
+
+/// The warning when the backup's rehearsal marker cannot be read.
+const REHEARSAL_UNREADABLE_WARNING: &str = "could not read this backup's rehearsal marker; it may be an \
+    identity-migration rehearsal copy, which `ua serve` and every hub command refuse";
+
+/// The warning for restoring a backup taken from a rehearsal copy.
+const REHEARSAL_BACKUP_WARNING: &str = "this backup is of an identity-migration rehearsal copy (it carries the \
+    `rehearsal` marker): `ua serve` and every hub command refuse the restored database. Restore a backup of the \
+    serving store instead";
 
 type PostCommitHook<'a> = &'a dyn Fn(&Path) -> anyhow::Result<()>;
 
@@ -1608,7 +1623,7 @@ fn restore_database_with_hooks(
         }
     }
 
-    let (quick_check, ledger_report, schema_compat, restored_head_seq, restored_head_hash) = {
+    let (quick_check, ledger_report, schema_compat, restored_head_seq, restored_head_hash, rehearsal_warning) = {
         let conn = open_read_only_immutable(&staged_db)?;
         let check = run_integrity_pragma(&conn, "PRAGMA integrity_check")?;
         if check != "ok" {
@@ -1705,8 +1720,21 @@ fn restore_database_with_hooks(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        (check, report, schema_compat, head.as_ref().map(|h| h.0), head.and_then(|h| h.1))
+        // Inspect the rehearsal marker on the staged, SHA-256-verified immutable copy
+        // rather than re-opening the untrusted source path (avoids TOCTOU, symlink,
+        // FIFO, and pre-digest SQLite opens).
+        let rehearsal_warning = match crate::identity::is_rehearsal(&conn) {
+            Ok(true) => Some(REHEARSAL_BACKUP_WARNING.to_string()),
+            Ok(false) => None,
+            Err(e) => Some(format!("{REHEARSAL_UNREADABLE_WARNING}: {e:#}")),
+        };
+        (check, report, schema_compat, head.as_ref().map(|h| h.0), head.and_then(|h| h.1), rehearsal_warning)
     };
+
+    let mut warnings = Vec::new();
+    if let Some(w) = rehearsal_warning {
+        warnings.push(w);
+    }
 
     if opts.dry_run {
         return Ok(RestoreReport {
@@ -1722,7 +1750,7 @@ fn restore_database_with_hooks(
             safety_backup_sidecars: Vec::new(),
             revoked_sessions: BTreeMap::new(),
             restored_event_seq: None,
-            warnings: Vec::new(),
+            warnings,
         });
     }
 
@@ -1739,7 +1767,6 @@ fn restore_database_with_hooks(
     // Checkpoint and truncate any hot WAL into the existing database BEFORE staging
     // rollback hard links, so SQLite unlinks `-wal`/`-shm` cleanly while keeping
     // all committed frames inside `rollback/main`.
-    let mut warnings = Vec::new();
     match quiesce_existing_wal(&abs_dst) {
         Ok(()) => {}
         Err(QuiesceFailure::Busy(msg)) => {
@@ -2725,6 +2752,7 @@ mod tests {
             sql: "
             CREATE TABLE ui_sessions (id_hash TEXT PRIMARY KEY, revoked_at TEXT);
             CREATE TABLE login_links (token_hash TEXT PRIMARY KEY, used_at TEXT);
+            CREATE TABLE webauthn_states (id_hash TEXT PRIMARY KEY, kind TEXT, label TEXT, state TEXT, expires_at TEXT);
             CREATE TABLE oauth_grants (family_id TEXT PRIMARY KEY, revoked_at TEXT, revoked_reason TEXT);
             CREATE TABLE oauth_tokens (token_hash TEXT PRIMARY KEY, status TEXT NOT NULL, revoked_at TEXT);
             CREATE TABLE oauth_codes (code_hash TEXT PRIMARY KEY, used_at TEXT);
@@ -2738,6 +2766,10 @@ mod tests {
         db.write(|tx| {
             tx.execute("INSERT INTO ui_sessions (id_hash) VALUES ('s1')", [])?;
             tx.execute("INSERT INTO login_links (token_hash) VALUES ('l1')", [])?;
+            tx.execute(
+                "INSERT INTO webauthn_states (id_hash, kind, label, state, expires_at) VALUES ('wa1', 'login', 'alice', '{}', '2099-01-01T00:00:00Z')",
+                [],
+            )?;
             tx.execute("INSERT INTO oauth_grants (family_id) VALUES ('g1')", [])?;
             tx.execute("INSERT INTO oauth_tokens (token_hash, status) VALUES ('t1', 'active')", [])?;
             tx.execute("INSERT INTO oauth_codes (code_hash) VALUES ('c1')", [])?;
@@ -2763,14 +2795,76 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rep.revoked_sessions.get("ui_sessions"), Some(&1));
+        assert_eq!(rep.revoked_sessions.get("webauthn_states"), Some(&1));
         assert_eq!(rep.revoked_sessions.get("oauth_requests"), Some(&1));
         assert_eq!(rep.revoked_sessions.get("session_credentials"), Some(&1));
         let conn = open_read_only(&dest).unwrap();
         let active_ui: i64 = conn
             .query_row("SELECT COUNT(*) FROM ui_sessions WHERE revoked_at IS NULL", [], |r| r.get(0))
             .unwrap();
+        let webauthn: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM webauthn_states WHERE expires_at > '1970-01-01T00:00:00+00:00'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         let reqs: i64 = conn.query_row("SELECT COUNT(*) FROM oauth_requests", [], |r| r.get(0)).unwrap();
-        assert_eq!((active_ui, reqs), (0, 0));
+        assert_eq!((active_ui, webauthn, reqs), (0, 0, 0));
+    }
+
+    #[test]
+    fn restore_reports_rehearsal_warning_from_staged_copy_and_marker_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.db");
+        let db = Db::open(&src, &[LEDGER_SCHEMA, META_SCHEMA]).unwrap();
+        db.write(|tx| {
+            crate::identity::mark_rehearsal(tx)?;
+            ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, "seed", json!({})))?;
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+
+        let bak = dir.path().join("bak.db");
+        let bak_rep = backup_database(&src, &bak, false).unwrap();
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.db");
+            std::os::unix::fs::symlink(&bak, &link).unwrap();
+            let err = crate::identity::rehearsal_marker_at(&link).unwrap_err();
+            assert!(err.to_string().contains("non-regular"), "unexpected error: {err:#}");
+        }
+
+        let dest = dir.path().join("dest.db");
+        let dry = restore_database(
+            &bak,
+            &dest,
+            RestoreOptions {
+                dry_run: true,
+                expected_sha256: Some(bak_rep.sha256.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            dry.warnings.iter().any(|w| w.contains("rehearsal")),
+            "dry_run should warn on staged rehearsal backup: {:?}",
+            dry.warnings
+        );
+
+        let live = restore_database(
+            &bak,
+            &dest,
+            RestoreOptions { expected_sha256: Some(bak_rep.sha256), ..Default::default() },
+        )
+        .unwrap();
+        assert!(
+            live.warnings.iter().any(|w| w.contains("rehearsal")),
+            "restore should warn on staged rehearsal backup: {:?}",
+            live.warnings
+        );
     }
 
     #[test]

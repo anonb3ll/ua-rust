@@ -1186,6 +1186,32 @@ from its commit history.
 
 ### Fixed
 
+- `ua-cli` and `ua-store` security, restore, and evidence-verifier bugs (task #2947):
+  - `ua token issue` now trims labels (rejecting empty) and matches configured
+    human identities case-insensitively (`ua_tools::families::tokens::is_human_label`)
+    before minting tokens without an interactive operator TTY;
+  - `ua token revoke` now trims labels, matches unbound tokens case-insensitively,
+    and resolves bound `agent_id` for the default organization so renamed agents'
+    tokens are revoked by their current label;
+  - `ua restore` now inspects the rehearsal marker on the staged, SHA-256-verified
+    immutable copy inside `restore_database` rather than pre-opening `--from`
+    before validation, and `rehearsal_marker_at` refuses non-regular files
+    (including symlinks);
+  - `ua restore --revoke-sessions` now also expires `webauthn_states` passkey
+    ceremony challenges;
+  - `ua_store::evidence_bundle::verify_bundle_dir` uses checked addition when
+    summing `withheld.json` class counts (refusing `withheld_count_mismatch` on
+    `u64` overflow) and returns a clean `Refused` (`invalid_org_id`) verdict
+    instead of panicking when `compute_entry_hash_for_version` rejects an event's
+    `org_id`;
+  - `ua evidence verify --prev-checkpoint` now refuses conflicting hub checkpoint
+    hashes at equal `seq` and mismatched `org_id` values across org checkpoints
+    (exit 2), and resolves zero-row org continuation pins regardless of CLI order;
+  - `ua init` keeps its shared `HubLock` inside `minted_context` until after any
+    rollback write completes;
+  - `ua_store::db::open_reader` drops `SQLITE_OPEN_URI` so reader opens match the
+    writer's literal-path handling.
+
 - `handoff_ground` (task #2925): a cited message counts only between the
   handoff's own sender and recipient, so an operator who reads every mailbox
   no longer grounds someone else's handoff as a party to it; and a CI run whose

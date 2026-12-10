@@ -48,7 +48,7 @@ use support::{find_all, sources, without_tests};
 
 /// The checked-in counts: `(crate, category, count)`. A missing entry is 0.
 const BASELINE: &[(&str, &str, usize)] = &[
-    ("ua-cli", "is_human_call", 2),
+    ("ua-cli", "is_human_call", 1),
     // Slack identity validation inside `Config`, beside the primitive.
     ("ua-core", "is_human_call", 2),
     ("ua-memory", "actor_kind_check", 1),
@@ -257,7 +257,7 @@ fn tally(files: &[(PathBuf, String)]) -> BTreeMap<(String, &'static str), usize>
 /// M2a moved the Control Center sign-in onto memberships (`ua-server`'s
 /// `login.rs`, 42 -> 37); M2b sweeps the rest onto `ua_org::authz` and sets
 /// this to 0. Like [`BASELINE`], it only goes down.
-const IS_HUMAN_OUTSIDE_ORG: usize = 37;
+const IS_HUMAN_OUTSIDE_ORG: usize = 36;
 
 fn baseline() -> BTreeMap<(String, &'static str), usize> {
     BASELINE.iter().map(|(k, c, n)| ((k.to_string(), *c), *n)).collect()

@@ -175,9 +175,16 @@ pub(crate) fn issue_agent_token(
     note: Option<&str>,
     by: &str,
 ) -> anyhow::Result<String> {
+    let label = label.trim();
+    if label.is_empty() {
+        anyhow::bail!("agent label must not be empty");
+    }
     // A token for a human identity grants approval rights over HTTP;
-    // mint one only on an operator's explicit confirmation.
-    if cfg.is_human(label) && (std::env::var_os("UA_AGENT_LABEL").is_some() || !confirm_on_tty(label)) {
+    // mint one only on an operator's explicit confirmation (matched
+    // case-insensitively, matching the rest of the label namespace).
+    if ua_tools::families::tokens::is_human_label(cfg, label)
+        && (std::env::var_os("UA_AGENT_LABEL").is_some() || !confirm_on_tty(label))
+    {
         anyhow::bail!("issuing a token for human {label:?} needs an operator at an interactive terminal");
     }
     let mut raw = [0u8; 32];
@@ -760,19 +767,28 @@ async fn run_cmd(
                         }
                         Cmd::Token { cmd } => match cmd {
                             TokenCmd::Issue { label, note } => {
-                                let token = issue_agent_token(&cfg, &hub, &label, note.as_deref(), "cli")?;
+                                let label = label.trim();
+                                let token = issue_agent_token(&cfg, &hub, label, note.as_deref(), "cli")?;
                                 eprintln!(
                                     "Token for {label} (shown once; store it in the agent's secret store):"
                                 );
                                 println!("{token}");
                             }
                             TokenCmd::Revoke { label } => {
+                                let label = label.trim();
+                                if label.is_empty() {
+                                    anyhow::bail!("agent label must not be empty");
+                                }
                                 let now = ua_core::time::now();
                                 let n = hub.db().write(|tx| {
+                                    let agent_id =
+                                        ua_tools::families::tokens::static_token_agent_id(tx, label)?;
                                     let n = tx.execute(
                                         "UPDATE agent_tokens SET status = 'revoked', revoked_at = ?2 \
-                                         WHERE org_id = ?3 AND agent_label = ?1 AND status = 'active'",
-                                        rusqlite::params![label, now, ua_core::DEFAULT_ORG],
+                                         WHERE org_id = ?3 AND status = 'active' \
+                                           AND ((?4 IS NOT NULL AND agent_id = ?4) \
+                                                OR (agent_id IS NULL AND agent_label = ?1 COLLATE NOCASE))",
+                                        rusqlite::params![label, now, ua_core::DEFAULT_ORG, agent_id],
                                     )?;
                                     ua_store::ledger::append(
                                         tx,

@@ -1040,3 +1040,71 @@ fn scheduled_backup_refuses_unsafe_dirs_and_mixed_modes() {
         .unwrap();
     assert!(!out.status.success());
 }
+
+#[test]
+fn token_issue_refuses_case_variant_human_and_revoke_handles_case_and_renamed_agent() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("hub-home");
+    let workspace = root.path().join("work");
+
+    let init = ua_cmd(root.path())
+        .args([
+            "init",
+            "--home",
+            home.to_str().unwrap(),
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--operator",
+            "alice",
+            "--agent",
+            "builder-1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "init stderr={}", String::from_utf8_lossy(&init.stderr));
+
+    // Case-variant human label ("ALICE" when configured operator is "alice") must
+    // still require an interactive operator terminal.
+    let human_upper =
+        ua_cmd(&home).env("UA_AGENT_LABEL", "builder-1").args(["token", "issue", "ALICE"]).output().unwrap();
+    assert!(!human_upper.status.success(), "uppercase human label must be refused without operator TTY");
+    let stderr = String::from_utf8_lossy(&human_upper.stderr);
+    assert!(stderr.contains("interactive terminal"), "unexpected stderr: {stderr}");
+
+    // Whitespace-only label must be refused cleanly.
+    let empty_issue = ua_cmd(&home).args(["token", "issue", "   "]).output().unwrap();
+    assert!(!empty_issue.status.success());
+
+    // Issue a token for `builder-2` and revoke it using uppercase `BUILDER-2` (unbound row).
+    let issue_b2 = ua_cmd(&home).args(["token", "issue", "builder-2"]).output().unwrap();
+    assert!(issue_b2.status.success(), "stderr={}", String::from_utf8_lossy(&issue_b2.stderr));
+    let revoke_b2 = ua_cmd(&home).args(["token", "revoke", "BUILDER-2"]).output().unwrap();
+    assert!(revoke_b2.status.success(), "stderr={}", String::from_utf8_lossy(&revoke_b2.stderr));
+    let revoke_b2_out = String::from_utf8_lossy(&revoke_b2.stdout);
+    assert!(revoke_b2_out.contains("revoked 1 token(s)"), "stdout={revoke_b2_out}");
+
+    // Simulate a renamed agent: create `old-worker` with `agent_id = 'aid-rename-1'`,
+    // bind its token, then rename the `agents` row to `new-worker`.
+    let conn = rusqlite::Connection::open(home.join("ua.db")).unwrap();
+    conn.execute(
+        "INSERT INTO agents (label, org_id, agent_id, created_at, updated_at) \
+         VALUES ('old-worker', 'default', 'aid-rename-1', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO agent_tokens (org_id, agent_label, agent_id, token_hash, status, issued_at, issued_by) \
+         VALUES ('default', 'old-worker', 'aid-rename-1', 'hash_renamed_worker_1', 'active', '2026-01-01T00:00:00+00:00', 'cli')",
+        [],
+    )
+    .unwrap();
+    conn.execute("UPDATE agents SET label = 'new-worker' WHERE agent_id = 'aid-rename-1'", []).unwrap();
+    drop(conn);
+
+    // Revoking by the new label (even different case) revokes the bound token.
+    let revoke_renamed = ua_cmd(&home).args(["token", "revoke", "New-Worker"]).output().unwrap();
+    assert!(revoke_renamed.status.success(), "stderr={}", String::from_utf8_lossy(&revoke_renamed.stderr));
+    let out_str = String::from_utf8_lossy(&revoke_renamed.stdout);
+    assert!(out_str.contains("revoked 1 token(s)"), "stdout={out_str}");
+}
