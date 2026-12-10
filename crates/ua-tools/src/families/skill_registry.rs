@@ -56,7 +56,9 @@
 //! See `docs/skills.md` and `docs/skill-sources.md`.
 
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(not(unix))]
 use std::fs::OpenOptions;
+#[cfg(not(unix))]
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -1326,13 +1328,14 @@ fn positive(version: Option<i64>) -> UaResult<Option<i64>> {
     }
 }
 
-/// Resolve `raw` inside the caller's workspace sandbox without following any
-/// symlink: every component is checked with `symlink_metadata`. Honors
-/// `agent_workspaces` (`deny` and per-agent roots) and non-default org refusal
-/// via `workspace::sandbox`. A path that is missing and one outside the
-/// sandbox get the same refusal. Returns the absolute path and its
-/// sandbox-relative form.
-fn workspace_target(ctx: &ToolCtx, raw: &str) -> UaResult<(PathBuf, String)> {
+/// Resolve `raw` to `(sandbox_root, validated_relative_segments)` inside the
+/// caller's workspace sandbox, honoring `agent_workspaces` (`deny` and
+/// per-agent roots) and non-default org refusal via `workspace::sandbox`.
+/// Rejects NUL bytes, `..`, and out-of-sandbox absolute paths with `not_found`
+/// so missing and out-of-sandbox paths get the same refusal. Actual directory
+/// traversal happens strictly via `openat` (`install_fs` on Unix) so no middle
+/// segment can be swapped for a symlink between check and read.
+fn workspace_relative(ctx: &ToolCtx, raw: &str) -> UaResult<(PathBuf, Vec<String>)> {
     let not_found = || UaError::not_found(format!("{raw:?} does not exist inside the workspace"));
     let raw_t = raw.trim();
     if raw_t.contains('\0') {
@@ -1362,31 +1365,23 @@ fn workspace_target(ctx: &ToolCtx, raw: &str) -> UaResult<(PathBuf, String)> {
     } else {
         p.to_path_buf()
     };
-    let mut cur = ws_real;
     let mut parts = Vec::new();
     for comp in rel.components() {
         match comp {
-            Component::Normal(seg) => {
-                cur.push(seg);
-                parts.push(seg.to_string_lossy().into_owned());
-                let meta = std::fs::symlink_metadata(&cur).map_err(|_| not_found())?;
-                if meta.file_type().is_symlink() {
-                    return Err(UaError::invalid(format!(
-                        "{raw:?} passes through a symlink; symlinks are not followed"
-                    )));
-                }
-            }
+            Component::Normal(seg) => parts.push(seg.to_string_lossy().into_owned()),
             Component::CurDir => {}
             _ => return Err(not_found()),
         }
     }
-    Ok((cur, parts.join("/")))
+    Ok((ws_real, parts))
 }
 
+#[cfg(not(unix))]
 fn is_regular_file(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
 }
 
+#[cfg(not(unix))]
 fn is_real_dir(p: &Path) -> bool {
     std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
 }
@@ -1395,6 +1390,7 @@ fn is_real_dir(p: &Path) -> bool {
 /// publish target (either a `SKILL.md` file or a skill directory). Refuses
 /// symlinks, missing `SKILL.md`, and publishing directly from the workspace
 /// root.
+#[cfg(not(unix))]
 fn skill_dir(target: &Path, rel: &str, shown: &str) -> UaResult<(PathBuf, String)> {
     let (dir, rel_dir) = if is_regular_file(target) {
         if target.file_name().is_none_or(|n| n != "SKILL.md") {
@@ -1436,6 +1432,7 @@ fn skill_dir(target: &Path, rel: &str, shown: &str) -> UaResult<(PathBuf, String
 
 /// Read a regular non-symlink file up to `cap` bytes without blocking on
 /// special files or following a symlink swapped into place.
+#[cfg(not(unix))]
 fn read_regular_nofollow(path: &Path, label: &str, cap: usize) -> UaResult<Vec<u8>> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|_| UaError::invalid(format!("{label} could not be read")))?;
@@ -1447,18 +1444,7 @@ fn read_regular_nofollow(path: &Path, label: &str, cap: usize) -> UaResult<Vec<u
     }
     let mut opts = OpenOptions::new();
     opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW);
-    }
-    let mut file = opts.open(path).map_err(|e| {
-        if e.raw_os_error() == Some(libc::ELOOP) {
-            UaError::invalid(format!("{label} is a symlink; symlinks are not followed"))
-        } else {
-            UaError::invalid(format!("{label} could not be read"))
-        }
-    })?;
+    let mut file = opts.open(path).map_err(|_| UaError::invalid(format!("{label} could not be read")))?;
     let opened = file.metadata().map_err(|_| UaError::invalid(format!("{label} could not be read")))?;
     if !opened.is_file() {
         return Err(UaError::invalid(format!("{label} is a special file and cannot be packaged")));
@@ -1477,6 +1463,7 @@ fn read_regular_nofollow(path: &Path, label: &str, cap: usize) -> UaResult<Vec<u
 /// Capture every regular file inside `dir` (without following symlinks) into
 /// an in-memory map keyed by canonical POSIX relative path. Every file is
 /// recorded with mode `0o644` (executable bits on disk are never honoured).
+#[cfg(not(unix))]
 fn capture_package(dir: &Path, shown: &str) -> UaResult<BTreeMap<String, PackageMember>> {
     if !is_real_dir(dir) {
         return Err(UaError::invalid(format!("{shown:?} is not a skill directory")));
@@ -2198,16 +2185,19 @@ pub(super) fn stage_members(
 /// `publish {staging_id}` versions the staged copy without reading the
 /// workspace again.
 fn stage(ctx: &ToolCtx, who: &str, name: Option<String>, path: &str) -> UaResult<Value> {
-    let name = check_name(name.as_deref().unwrap_or_default())?;
-    let (target, rel) = workspace_target(ctx, path)?;
-    let (dir, rel_md) = skill_dir(&target, &rel, path)?;
-    let members = capture_package(&dir, path)?;
-    let review = super::skills::review_dirs(vec![dir.clone()], &dir, "info");
-    // Re-check SKILL.md did not change while skill_review read it from disk.
-    let md_after = read_regular_nofollow(&dir.join("SKILL.md"), "SKILL.md", MAX_SKILL_FILE_BYTES)?;
-    if md_after != members["SKILL.md"].bytes {
-        return Err(UaError::conflict("skill changed while it was being reviewed; retry publish"));
+    if ctx.caller.enforce_profile && !ctx.caller.profile.allows_tool("fs_read") {
+        return Err(UaError::denied(
+            "profile_denied",
+            "staging a workspace skill reads the workspace and requires read access",
+        ));
     }
+    let name = check_name(name.as_deref().unwrap_or_default())?;
+    let (sb_root, parts) = workspace_relative(ctx, path)?;
+    let (dir_name, rel_md, members) = install_fs::capture_workspace_skill(&sb_root, &parts, path)?;
+    let md_text = std::str::from_utf8(&members["SKILL.md"].bytes)
+        .map_err(|_| UaError::invalid("SKILL.md must be valid UTF-8"))?;
+    let member_paths: BTreeSet<String> = members.keys().cloned().collect();
+    let review = super::skills::review_in_memory(&dir_name, md_text, &member_paths, "info");
     stage_members(ctx, who, name, rel_md, None, members, review)
 }
 
@@ -2634,42 +2624,8 @@ fn drift(ctx: &ToolCtx, p: DriftParams) -> UaResult<Value> {
             "drift with agent_label checks the caller's own skills; an operator may check any agent's",
         ));
     }
-    let (root, _) = workspace_target(ctx, &p.surface_dir)?;
-    if !is_real_dir(&root) {
-        return Err(UaError::invalid(format!("not a directory: {:?}", p.surface_dir)));
-    }
-    let mut on_disk: BTreeMap<String, String> = BTreeMap::new();
-    let mut entries = 0;
-    let mut dirs = Vec::new();
-    for e in std::fs::read_dir(&root)
-        .map_err(|e| UaError::invalid(format!("cannot read {:?}: {e}", p.surface_dir)))?
-    {
-        let Ok(e) = e else { continue };
-        entries += 1;
-        if entries > MAX_DRIFT_ENTRIES {
-            return Err(UaError::invalid(format!(
-                "drift scan exceeds the {MAX_DRIFT_ENTRIES}-entry work limit"
-            )));
-        }
-        // No symlink is followed: neither a linked skill directory nor a
-        // linked SKILL.md counts.
-        let path = e.path();
-        if is_real_dir(&path) && is_regular_file(&path.join("SKILL.md")) {
-            dirs.push(path);
-            if dirs.len() > MAX_DRIFT_SKILLS {
-                return Err(UaError::invalid(format!(
-                    "drift scan exceeds the {MAX_DRIFT_SKILLS}-skill directory limit"
-                )));
-            }
-        }
-    }
-    dirs.sort();
-    for d in dirs {
-        let name = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let members = capture_package(&d, &name)?;
-        let hash = package_hash(&build_manifest(&members));
-        on_disk.insert(name, hash);
-    }
+    let (sb_root, parts) = workspace_relative(ctx, &p.surface_dir)?;
+    let on_disk = install_fs::scan_workspace_drift(&sb_root, &parts, &p.surface_dir)?;
     let profile = match (p.profile.as_deref().map(str::trim).filter(|s| !s.is_empty()), &label) {
         (Some(raw), _) => Some(profile_target(raw)?),
         (None, Some(l)) => {
@@ -3084,9 +3040,9 @@ mod install_fs {
     use ua_core::{UaError, UaResult};
 
     use super::{
-        MAX_PACKAGE_BYTES, MAX_PACKAGE_ENTRIES, MAX_PACKAGE_FILE_BYTES, MAX_PACKAGE_FILES,
-        MAX_SKILL_FILE_BYTES, MODE_FILE, PackageMember, portable_collision_key, sha256_bytes,
-        validate_package_path, verify_existing_matches_registry,
+        MAX_DRIFT_ENTRIES, MAX_DRIFT_SKILLS, MAX_PACKAGE_BYTES, MAX_PACKAGE_ENTRIES, MAX_PACKAGE_FILE_BYTES,
+        MAX_PACKAGE_FILES, MAX_SKILL_FILE_BYTES, MODE_FILE, PackageMember, build_manifest, package_hash,
+        portable_collision_key, sha256_bytes, validate_package_path, verify_existing_matches_registry,
     };
 
     /// Flags for directory handles used only for path traversal and `*at`
@@ -3374,7 +3330,7 @@ mod install_fs {
                 *entries_seen += 1;
                 if *entries_seen > MAX_PACKAGE_ENTRIES {
                     return Err(UaError::invalid(format!(
-                        "directory {label:?} exceeds {MAX_PACKAGE_ENTRIES} entries"
+                        "directory {label:?} exceeds the {MAX_PACKAGE_ENTRIES}-entry limit"
                     )));
                 }
                 let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
@@ -3395,7 +3351,7 @@ mod install_fs {
                 } else if ftype == libc::S_IFREG {
                     if members.len() >= MAX_PACKAGE_FILES {
                         return Err(UaError::invalid(format!(
-                            "directory {label:?} exceeds {MAX_PACKAGE_FILES} files"
+                            "directory {label:?} exceeds the {MAX_PACKAGE_FILES}-file limit"
                         )));
                     }
                     if !portable.insert(portable_collision_key(&clean)) {
@@ -3406,7 +3362,7 @@ mod install_fs {
                     *total_bytes = total_bytes.saturating_add(bytes.len());
                     if *total_bytes > MAX_PACKAGE_BYTES {
                         return Err(UaError::invalid(format!(
-                            "directory {label:?} exceeds {MAX_PACKAGE_BYTES} bytes"
+                            "directory {label:?} exceeds the {MAX_PACKAGE_BYTES}-byte limit"
                         )));
                     }
                     let sha256 = sha256_bytes(&bytes);
@@ -3425,6 +3381,165 @@ mod install_fs {
         let mut total_bytes = 0usize;
         walk(root_fd, "", &mut members, &mut portable, &mut entries_seen, &mut total_bytes, label)?;
         Ok(members)
+    }
+
+    /// Open `sb_root` component-by-component from `/` and walk `parts` via
+    /// `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` without following
+    /// symlinks. Missing components return `not_found` (matching out-of-sandbox
+    /// refusals), symlinks return `invalid`, and non-directory components map
+    /// via `not_dir`.
+    fn open_workspace_dir_chain(
+        sb_root: &Path,
+        parts: &[String],
+        shown: &str,
+        not_dir: impl Fn() -> UaError,
+    ) -> UaResult<OwnedFd> {
+        let not_found = || UaError::not_found(format!("{shown:?} does not exist inside the workspace"));
+        let mut cur_fd = open_dir_chain(sb_root, &[], false, shown)?;
+        for seg in parts {
+            let cseg = c_seg(seg)?;
+            cur_fd = match openat_ancestor_dir(cur_fd.as_raw_fd(), &cseg) {
+                Ok(fd) => fd,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(not_found()),
+                Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(UaError::invalid(format!(
+                        "{shown:?} passes through a symlink; symlinks are not followed"
+                    )));
+                }
+                Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
+                    // On Linux, `O_PATH | O_DIRECTORY | O_NOFOLLOW` can return
+                    // `ENOTDIR` rather than `ELOOP` when the entry is a symlink;
+                    // check `fstatat(..., AT_SYMLINK_NOFOLLOW)` so symlinks keep
+                    // their explicit `invalid_argument` refusal.
+                    if let Ok(st) = fstatat_nofollow(&cur_fd, &cseg)
+                        && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+                    {
+                        return Err(UaError::invalid(format!(
+                            "{shown:?} passes through a symlink; symlinks are not followed"
+                        )));
+                    }
+                    return Err(not_dir());
+                }
+                Err(_) => return Err(not_found()),
+            };
+        }
+        Ok(cur_fd)
+    }
+
+    /// Resolve a workspace publish target (`SKILL.md` or a skill directory)
+    /// strictly via per-segment `openat` handles and capture its entire package
+    /// without re-traversing string paths.
+    pub(super) fn capture_workspace_skill(
+        sb_root: &Path,
+        parts: &[String],
+        shown: &str,
+    ) -> UaResult<(String, String, BTreeMap<String, PackageMember>)> {
+        let not_found = || UaError::not_found(format!("{shown:?} does not exist inside the workspace"));
+        if parts.is_empty() {
+            return Err(UaError::invalid(
+                "publish takes one skill directory inside the workspace, not the workspace root",
+            ));
+        }
+        let parent_parts = &parts[..parts.len() - 1];
+        let last = &parts[parts.len() - 1];
+        let parent_fd = open_workspace_dir_chain(sb_root, parent_parts, shown, not_found)?;
+        let last_c = c_seg(last)?;
+        let st = match fstatat_nofollow(&parent_fd, &last_c) {
+            Ok(st) => st,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(not_found()),
+            Err(_) => return Err(not_found()),
+        };
+        let ftype = st.st_mode & libc::S_IFMT;
+        if ftype == libc::S_IFLNK {
+            return Err(UaError::invalid(format!(
+                "{shown:?} passes through a symlink; symlinks are not followed"
+            )));
+        }
+        let (dir_fd, dir_name, rel_dir) = if ftype == libc::S_IFREG {
+            if last != "SKILL.md" {
+                return Err(UaError::invalid(format!("{shown:?} is a file but not a SKILL.md")));
+            }
+            if parent_parts.is_empty() {
+                return Err(UaError::invalid(
+                    "SKILL.md must live inside its own skill directory, not at the workspace root",
+                ));
+            }
+            let dir_fd = openat_dir(parent_fd.as_raw_fd(), c".").map_err(|_| not_found())?;
+            (dir_fd, parent_parts[parent_parts.len() - 1].clone(), parent_parts.join("/"))
+        } else if ftype == libc::S_IFDIR {
+            let dir_fd = openat_dir(parent_fd.as_raw_fd(), &last_c).map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    UaError::invalid(format!("{shown:?} passes through a symlink; symlinks are not followed"))
+                } else {
+                    not_found()
+                }
+            })?;
+            match fstatat_nofollow(&dir_fd, c"SKILL.md") {
+                Ok(md_st) if (md_st.st_mode & libc::S_IFMT) == libc::S_IFLNK => {
+                    return Err(UaError::invalid("SKILL.md is a symlink; symlinks are not followed"));
+                }
+                Ok(md_st) if (md_st.st_mode & libc::S_IFMT) == libc::S_IFREG => {}
+                _ => {
+                    return Err(UaError::invalid(format!(
+                        "{shown:?} has no SKILL.md at its root; publish takes one skill directory or SKILL.md file"
+                    )));
+                }
+            }
+            (dir_fd, last.clone(), parts.join("/"))
+        } else {
+            return Err(UaError::invalid(format!("{shown:?} is neither a SKILL.md nor a skill directory")));
+        };
+        let members = capture_package_from_dirfd(&dir_fd, shown)?;
+        if !members.contains_key("SKILL.md") {
+            return Err(UaError::invalid(format!(
+                "{shown:?} has no SKILL.md at its root; publish takes one skill directory or SKILL.md file"
+            )));
+        }
+        Ok((dir_name, format!("{rel_dir}/SKILL.md"), members))
+    }
+
+    /// Scan a workspace surface directory for drift strictly via per-segment
+    /// `openat` / `fstatat` handles without following symlinks.
+    pub(super) fn scan_workspace_drift(
+        sb_root: &Path,
+        parts: &[String],
+        shown: &str,
+    ) -> UaResult<BTreeMap<String, String>> {
+        let not_dir = || UaError::invalid(format!("not a directory: {shown:?}"));
+        let root_anc = open_workspace_dir_chain(sb_root, parts, shown, not_dir)?;
+        let root_fd = openat_dir(root_anc.as_raw_fd(), c".")
+            .map_err(|e| UaError::invalid(format!("cannot read {shown:?}: {e}")))?;
+        let names =
+            read_dir_names(&root_fd).map_err(|e| UaError::invalid(format!("cannot read {shown:?}: {e}")))?;
+        if names.len() > MAX_DRIFT_ENTRIES {
+            return Err(UaError::invalid(format!(
+                "drift scan exceeds the {MAX_DRIFT_ENTRIES}-entry work limit"
+            )));
+        }
+        let mut on_disk: BTreeMap<String, String> = BTreeMap::new();
+        let mut skills_seen = 0usize;
+        for name in names {
+            let Ok(cseg) = c_seg(&name) else { continue };
+            let Ok(st) = fstatat_nofollow(&root_fd, &cseg) else { continue };
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                continue;
+            }
+            let Ok(child_fd) = openat_dir(root_fd.as_raw_fd(), &cseg) else { continue };
+            let Ok(md_st) = fstatat_nofollow(&child_fd, c"SKILL.md") else { continue };
+            if (md_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                continue;
+            }
+            skills_seen += 1;
+            if skills_seen > MAX_DRIFT_SKILLS {
+                return Err(UaError::invalid(format!(
+                    "drift scan exceeds the {MAX_DRIFT_SKILLS}-skill directory limit"
+                )));
+            }
+            let members = capture_package_from_dirfd(&child_fd, &name)?;
+            let hash = package_hash(&build_manifest(&members));
+            on_disk.insert(name, hash);
+        }
+        Ok(on_disk)
     }
 
     /// Write one verified package member inside `stage_fd` using `mkdirat`,
@@ -3820,7 +3935,7 @@ mod install_fs {
 
 #[cfg(not(unix))]
 mod install_fs {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::path::{Path, PathBuf};
@@ -3828,9 +3943,85 @@ mod install_fs {
     use ua_core::{UaError, UaResult};
 
     use super::{
-        PackageMember, capture_package, portable_collision_key, validate_package_path,
+        MAX_DRIFT_ENTRIES, MAX_DRIFT_SKILLS, PackageMember, build_manifest, capture_package, is_real_dir,
+        is_regular_file, package_hash, portable_collision_key, skill_dir, validate_package_path,
         verify_existing_matches_registry,
     };
+
+    fn walk_existing_workspace(sb_root: &Path, parts: &[String], shown: &str) -> UaResult<PathBuf> {
+        let not_found = || UaError::not_found(format!("{shown:?} does not exist inside the workspace"));
+        let mut cur = sb_root.to_path_buf();
+        for seg in parts {
+            cur.push(seg);
+            let meta = std::fs::symlink_metadata(&cur).map_err(|_| not_found())?;
+            if meta.file_type().is_symlink() {
+                return Err(UaError::invalid(format!(
+                    "{shown:?} passes through a symlink; symlinks are not followed"
+                )));
+            }
+        }
+        Ok(cur)
+    }
+
+    pub(super) fn capture_workspace_skill(
+        sb_root: &Path,
+        parts: &[String],
+        shown: &str,
+    ) -> UaResult<(String, String, BTreeMap<String, PackageMember>)> {
+        let target = walk_existing_workspace(sb_root, parts, shown)?;
+        let rel = parts.join("/");
+        let (dir, rel_md) = skill_dir(&target, &rel, shown)?;
+        let dir_name = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let members = capture_package(&dir, shown)?;
+        if !members.contains_key("SKILL.md") {
+            return Err(UaError::invalid(format!(
+                "{shown:?} has no SKILL.md at its root; publish takes one skill directory or SKILL.md file"
+            )));
+        }
+        Ok((dir_name, rel_md, members))
+    }
+
+    pub(super) fn scan_workspace_drift(
+        sb_root: &Path,
+        parts: &[String],
+        shown: &str,
+    ) -> UaResult<BTreeMap<String, String>> {
+        let root = walk_existing_workspace(sb_root, parts, shown)?;
+        if !is_real_dir(&root) {
+            return Err(UaError::invalid(format!("not a directory: {shown:?}")));
+        }
+        let mut on_disk: BTreeMap<String, String> = BTreeMap::new();
+        let mut entries = 0;
+        let mut dirs = Vec::new();
+        for e in
+            std::fs::read_dir(&root).map_err(|e| UaError::invalid(format!("cannot read {shown:?}: {e}")))?
+        {
+            let Ok(e) = e else { continue };
+            entries += 1;
+            if entries > MAX_DRIFT_ENTRIES {
+                return Err(UaError::invalid(format!(
+                    "drift scan exceeds the {MAX_DRIFT_ENTRIES}-entry work limit"
+                )));
+            }
+            let path = e.path();
+            if is_real_dir(&path) && is_regular_file(&path.join("SKILL.md")) {
+                dirs.push(path);
+                if dirs.len() > MAX_DRIFT_SKILLS {
+                    return Err(UaError::invalid(format!(
+                        "drift scan exceeds the {MAX_DRIFT_SKILLS}-skill directory limit"
+                    )));
+                }
+            }
+        }
+        dirs.sort();
+        for d in dirs {
+            let name = d.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let members = capture_package(&d, &name)?;
+            let hash = package_hash(&build_manifest(&members));
+            on_disk.insert(name, hash);
+        }
+        Ok(on_disk)
+    }
 
     fn walk_target_dir(sb_root: &Path, parts: &[String], create: bool, shown: &str) -> UaResult<PathBuf> {
         let mut cur = sb_root.to_path_buf();
