@@ -1207,6 +1207,17 @@ from its commit history.
   - `ua_store::schema::apply_checked` re-checks `pending(&tx, alone)` inside
     the `Immediate` record transaction so concurrent non-serve opens do not
     fail on a duplicate `schema_parts.name` insert.
+- `GET /api/approvals/{id}` and `GET /ui/tasks/{id}` now run through
+  `Registry::run_read` under `approval_pending` and `task_list` instead of
+  checking only the static profile before querying SQLite, so suspended
+  organizations, policy rules, profile overlays and `tool_calls` recording
+  apply to them like the list routes; live event streams (`events.rs`) now
+  check non-default organization status on re-check (revoking suspended
+  organizations with `organization_suspended`) and trigger immediate re-checks
+  on `agent.oauth.sessions_revoked`, `agent.oauth.refresh_reuse`,
+  `agent.oauth.code_reuse`, `agent.ui.credentials_revoked`,
+  `agent.ui.org_switched`, `agent.lifecycle` and `agent.org.settings` (#2939).
+
 - `guard::protect` now enforces the `allowed_hosts` / `public_url` DNS-rebinding
   Host check on `/login/*`, `/logout`, and `/oauth/*` in addition to `/api` and
   `/ui`, aligns `/api` `same_origin` with `ui::csrf::check_origin` (honoring
