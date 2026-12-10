@@ -154,7 +154,7 @@ async fn backfill(ui: &Ui, prefix: &str) -> Result<Vec<EventRow>, String> {
         .db()
         .read_async(|c| Ok(c.query_row("SELECT COALESCE(MAX(seq), 0) FROM event_log", [], |r| r.get(0))?))
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::ui::describe("event_log_query", &e))?;
     let mut args = json!({ "after_seq": (max - BACKFILL_SCAN).max(0), "limit": BACKFILL_SCAN });
     if !prefix.is_empty() {
         args["channel_prefix"] = json!(prefix);

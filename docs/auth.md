@@ -311,7 +311,7 @@ Code: `crates/ua-server/src/login.rs`.
 
 | Route | Purpose |
 |---|---|
-| `GET /login?next=/ui/...` | Sign-in page (passkey). |
+| `GET /login?next=/ui/...` | Sign-in page (passkey). `next` must be a path on this hub: printable ASCII only (no space, tab, newline or other control character, nothing non-ASCII), one leading `/` (not `//`), no backslash, and still on the same origin when joined onto a fixed base URL. Anything else signs in to `/ui`. |
 | `POST /login/passkey/start`, `/login/passkey/finish` | Passkey assertion (JSON). |
 | `GET /login/link?token=...` | Confirmation page for a login link. Does not consume it, so link previews cannot burn it. |
 | `POST /login/link` | Consumes the link and opens a session. |
@@ -373,9 +373,23 @@ cookie request needs the CSRF token as well.
 ## CSRF: integrating the UI
 
 Every state-changing request (anything but `GET`, `HEAD`, `OPTIONS`) that
-authenticates with the session cookie must carry the session's CSRF token in
-the `X-CSRF-Token` header. Without it the middleware answers 403
-`{"error": "csrf"}`. Bearer-authenticated requests need no CSRF token.
+authenticates with the session cookie must carry the session's CSRF token.
+Each path has exactly one check:
+
+- **`/api`:** the token in the `X-CSRF-Token` header, checked by the auth
+  middleware (`auth::authenticate`). Without it the middleware answers 403
+  `{"error": "csrf"}`. Bearer-authenticated `/api` requests need no CSRF
+  token.
+- **`/ui`:** the token in the `X-CSRF-Token` header or, for a form without
+  JavaScript, a `_csrf` field of an `application/x-www-form-urlencoded`
+  body, checked by the UI's own middleware (`ui::csrf::protect`), which also
+  refuses a cross-site `Origin` or `Sec-Fetch-Site`; a refusal is an HTML
+  403. The auth middleware leaves `/ui` to it. That middleware sits on every
+  `/ui` route, and the UI handlers' `Ui` extractor refuses a request it did
+  not pass. The page renders the same session token into `hx-headers` and
+  every `_csrf` field. A `/ui` request without a session (a bearer token, or
+  local anonymous use) uses a double-submit `ua_csrf` cookie instead
+  ([ui.md](ui.md#security)).
 
 Two ways to get the token:
 
