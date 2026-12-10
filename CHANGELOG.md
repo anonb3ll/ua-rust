@@ -1194,19 +1194,6 @@ from its commit history.
 
 ### Fixed
 
-- `skill_registry` workspace sandbox, authorization, list, and yank-drift fixes (#2951):
-  - `workspace_target` (used by `drift` and `publish {name, path}` staging) now
-    resolves paths through `workspace::sandbox` so `agent_workspaces` (`deny` and
-    per-agent roots) are enforced instead of reading the hub root workspace, and
-    `drift` now enforces verified identity, `fs_read` profile access, and
-    `not_own_agent` when `agent_label` names another agent (operators retain
-    cross-agent checks);
-  - `list` no longer copies `yanked_at` into `"content"` on yanked versions and
-    now reports `yanked: true` for hash-yanked twins;
-  - `drift` now excludes both exact `(name, version)` yanks and hash-yanked twins
-    before selecting each skill's latest active version, classifying hash-yanked
-    twins as `yanked` (not `synced`) and non-yanked versions as `synced` or
-    `unassigned` rather than falsely flagging them `yanked`.
 - TypeScript SDK (`@unified-agent/client`, #2945): `memorySearch()` now
   treats `explanation.entity` and `explanation.entity_matches` as optional
   (matching `ua-rust`'s `memory_search` payload), `capabilityCatalog()` accepts
