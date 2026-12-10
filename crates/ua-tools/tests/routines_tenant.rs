@@ -405,33 +405,24 @@ async fn organization_b_writes_land_in_organization_b() {
     let replay =
         h.ok(&b, "routine_fire", json!({ "routine_id": id, "idempotency_key": "b-private-key" })).await;
     assert_eq!(replay["replayed"], true, "{replay}");
-    // B's client-chosen fire key never reaches the (default organization's)
-    // ledger, not even as an unsalted digest a guess could confirm: the
-    // event names B's receipt row, with the neutral originator.
-    assert_eq!(h.count("SELECT COUNT(*) FROM event_log WHERE payload LIKE '%b-private-key%' OR dedupe_key LIKE '%b-private-key%'"), 0);
-    let digest = {
-        use sha2::Digest;
-        hex::encode(sha2::Sha256::digest(b"event:b-private-key"))
-    };
-    let raw_digest = {
-        use sha2::Digest;
-        hex::encode(sha2::Sha256::digest(b"b-private-key"))
-    };
+    // B's routine events belong to B's own org partition (never the default
+    // organization's ledger), with the neutral originator, full fire_key in
+    // payload, and hub-unique receipt-id dedupe key.
     assert_eq!(
-        h.count(&format!(
-            "SELECT COUNT(*) FROM event_log WHERE payload LIKE '%sha256:%' OR payload LIKE '%{digest}%' \
-             OR payload LIKE '%{raw_digest}%' OR dedupe_key LIKE '%sha256:%'"
-        )),
+        h.count(
+            "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' \
+             AND (payload LIKE '%b-private-key%' OR dedupe_key LIKE '%b-private-key%')"
+        ),
         0
     );
     let row = h.count(&format!("SELECT id FROM routine_runs WHERE routine_id = {id}"));
     assert_eq!(
         h.text(&format!(
-            "SELECT originator || '|' || json_extract(payload, '$.fire_key') || '|' || dedupe_key FROM event_log \
-             WHERE channel = 'agent.routine.fired' AND json_extract(payload, '$.routine_id') = {id}"
+            "SELECT org_id || '|' || originator || '|' || json_extract(payload, '$.fire_key') || '|' || dedupe_key \
+             FROM event_log WHERE channel = 'agent.routine.fired' AND json_extract(payload, '$.routine_id') = {id}"
         ))
         .as_deref(),
-        Some(format!("system|run:{row}|routine:{id}:run:{row}:create").as_str())
+        Some(format!("org-b|system|event:b-private-key|routine:{id}:run:{row}:create").as_str())
     );
 
     // B's workflow runs and checkpoints are B's.
@@ -674,4 +665,167 @@ fn the_owner_reference_ids_upgrade_the_legacy_store_and_leave_its_rows_null() {
 #[test]
 fn new_owner_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() {
     reference_ids::dual_write(REFERENCE_TABLES);
+}
+
+#[tokio::test]
+async fn stopped_and_revoked_routine_owners_are_denied_workflow_execution() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("workflows")).unwrap();
+    std::fs::write(dir.path().join("workflows").join("vet.yaml"), VET).unwrap();
+    let mut cfg = Config::for_home(dir.path());
+    cfg.human_identities = vec!["operator".into()];
+    cfg.profiles.insert("lead-1".into(), "coordinator".into());
+    cfg.profiles.insert("revoked-lead".into(), "coordinator".into());
+    cfg.revoked_agents = vec!["REVOKED-LEAD".into()];
+    cfg.routines_enabled = true;
+    cfg.workspace = Some(dir.path().to_path_buf());
+    let hub = Hub::in_memory(cfg).unwrap();
+    let reg = builtin_registry();
+    let op = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        session_key: Some("op".into()),
+        transport: Transport::Mcp,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    // 1. Paused/retired owner via agent_controls -> workflow_status = 'denied', 0 workflow_runs.
+    let add = reg
+        .call(
+            &hub,
+            &lead(DEFAULT_ORG),
+            "routine_add",
+            json!({
+                "title": "Stopped owner routine",
+                "trigger": "api",
+                "workflow": "vet",
+                "inputs": { "command": "check" },
+            }),
+        )
+        .await
+        .unwrap();
+    let rid = add["id"].as_i64().unwrap();
+    reg.call(
+        &hub,
+        &op,
+        "coordination_manage",
+        json!({ "action": "agent_retire", "params": { "agent": "lead-1", "reason": "decommissioned" } }),
+    )
+    .await
+    .unwrap();
+    let fired = reg
+        .call(&hub, &op, "routine_fire", json!({ "routine_id": rid, "idempotency_key": "stopped-1" }))
+        .await
+        .unwrap();
+    assert_eq!(fired["workflow"]["status"], "denied", "{fired}");
+    assert_eq!(
+        hub.db()
+            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get::<_, i64>(0))?))
+            .unwrap(),
+        0,
+        "stopped owner must not execute scheduled workflow"
+    );
+
+    // 2. Owner listed in cfg.revoked_agents (case-insensitive) -> workflow_status = 'denied'.
+    let rid2 = hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO routines (org_id, title, trigger, lane, project, domain, concurrency, catch_up, \
+                 cursor_at, activity_gate, activity_gate_scope, workflow, workflow_inputs, owner, created_at, \
+                 updated_at) VALUES ('default', 'Revoked owner routine', 'api', 'default', 'default', \
+                 'professional', 'skip', 'last', '2026-01-01T00:00:00+00:00', 'always', 'org', 'vet', \
+                 '{\"command\":\"check\"}', 'revoked-lead', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .unwrap();
+    let fired2 = reg
+        .call(&hub, &op, "routine_fire", json!({ "routine_id": rid2, "idempotency_key": "revoked-1" }))
+        .await
+        .unwrap();
+    assert_eq!(fired2["workflow"]["status"], "denied", "{fired2}");
+    assert_eq!(
+        hub.db()
+            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get::<_, i64>(0))?))
+            .unwrap(),
+        0,
+        "revoked owner must not execute scheduled workflow"
+    );
+}
+
+#[tokio::test]
+async fn suspended_orgs_are_skipped_by_tick_and_release_queued() {
+    let h = H::new();
+    let b = lead(ORG_B);
+    let r = h
+        .ok(
+            &b,
+            "routine_add",
+            json!({
+                "title": "Org B cron",
+                "trigger": "cron",
+                "schedule": "*/5 * * * *",
+                "start_at": "2026-01-01T00:00:00+00:00",
+                "concurrency": "queue",
+            }),
+        )
+        .await;
+    let rid = r["id"].as_i64().unwrap();
+
+    // First two fires create one open task and one queued (blocked) task.
+    routines::tick(&h.hub, ts("2026-01-01T00:05:00+00:00"), false).await.unwrap();
+    routines::tick(&h.hub, ts("2026-01-01T00:10:00+00:00"), false).await.unwrap();
+    assert_eq!(h.count(&format!("SELECT COUNT(*) FROM routine_runs WHERE routine_id = {rid}")), 2);
+
+    // Complete task #1 so task #2 WOULD be eligible for release_queued, then suspend org-b.
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE tasks SET status = 'done' WHERE org_id = 'org-b' AND status = 'open'", [])?;
+            tx.execute("UPDATE orgs SET status = 'suspended' WHERE id = 'org-b'", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+    let ticked = routines::tick(&h.hub, ts("2026-01-01T00:15:00+00:00"), false).await.unwrap();
+    assert_eq!(ticked["created"], 0, "suspended org must not fire new cron routines: {ticked}");
+    assert_eq!(ticked["released"], 0, "suspended org must not release queued tasks: {ticked}");
+    assert_eq!(h.count(&format!("SELECT COUNT(*) FROM routine_runs WHERE routine_id = {rid}")), 2);
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM tasks WHERE org_id = 'org-b' AND status = 'blocked'"),
+        1,
+        "queued task stays blocked while org is suspended"
+    );
+}
+
+#[tokio::test]
+async fn member_owner_can_pause_and_fire_own_routine() {
+    let h = H::new();
+    let member = Caller {
+        label: "member-1".into(),
+        kind: ActorKind::Member,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: Some("m1".into()),
+        transport: Transport::Mcp,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let added = h.ok(&member, "routine_add", json!({ "title": "Member routine", "trigger": "api" })).await;
+    let rid = added["id"].as_i64().unwrap();
+
+    let paused = h.ok(&member, "routine_pause", json!({ "routine_id": rid, "paused": true })).await;
+    assert_eq!(paused["paused"], 1);
+    let unpaused = h.ok(&member, "routine_pause", json!({ "routine_id": rid, "paused": false })).await;
+    assert_eq!(unpaused["paused"], 0);
+    let fired =
+        h.ok(&member, "routine_fire", json!({ "routine_id": rid, "idempotency_key": "member-fire-1" })).await;
+    assert_eq!(fired["status"], "created");
 }

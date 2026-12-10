@@ -124,7 +124,10 @@ const RESOLVER_ALLOWED: &[(&str, usize)] = &[("ua-server/src/auth.rs", 2)];
 /// (`require_hub_org`), so the value is `DEFAULT_ORG` today; naming the
 /// caller's organization keeps the row and the event right if that fence is
 /// lifted. Nothing else may name a non-default organization.
-const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[("ua-tools/src/families/vault/ingest.rs", "m.org", 1)];
+const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
+    ("ua-tools/src/families/vault/ingest.rs", "m.org", 1),
+    ("ua-tools/src/families/routines.rs", "&org", 5),
+];
 
 /// The value the resolver's literals may set `org_id` to.
 const RESOLVER_ORG: &str = "id.org_id.clone()";
