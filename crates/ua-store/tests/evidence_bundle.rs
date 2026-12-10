@@ -9311,6 +9311,7 @@ const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
     ("invalid_bundle_json", 2),
     ("invalid_event_json", 1),
     ("invalid_evidence_rows", 1),
+    ("invalid_org_id", 1),
     ("invalid_policy_revisions", 1),
     ("invalid_receipt_filename", 2),
     ("invalid_receipt_json", 1),
@@ -9325,7 +9326,7 @@ const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
     // `unlisted_payload_in_clear` or `forbidden_private_content`, by the
     // class a row's content scan finds.
     ("var reason", 1),
-    ("withheld_count_mismatch", 2),
+    ("withheld_count_mismatch", 3),
 ];
 
 /// The functions the main path calls once it reads the rows (and does not
