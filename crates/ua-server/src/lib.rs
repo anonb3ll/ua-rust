@@ -314,3 +314,107 @@ fn socket_servers(
     }
     Ok(servers)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    fn state(cfg: ua_core::Config) -> AppState {
+        AppState::new(Hub::in_memory(cfg).unwrap(), Arc::new(ua_tools::builtin_registry()))
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ua-socket-spec-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    /// A per-listener directory in mode 2750 belonging to `gid`, as a group
+    /// listener needs it.
+    fn listener_dir(root: &std::path::Path, name: uds::ListenerName, gid: u32) {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = root.join(name.as_str());
+        std::fs::create_dir(&dir).unwrap();
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path; the uid is left unchanged.
+        assert_eq!(unsafe { libc::chown(c.as_ptr(), u32::MAX, gid) }, 0, "chgrp {gid} {}", dir.display());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o2750)).unwrap();
+    }
+
+    /// Every listener's policy configured for this process.
+    fn all_policies(cfg: &mut ua_core::Config) -> (u32, u32) {
+        let me = uds::own_uid();
+        let primary = uds::primary_gid_of(me).expect("this uid has a passwd entry");
+        cfg.sockets.node_uid = Some(me);
+        cfg.sockets.operator_gid = Some(primary);
+        cfg.sockets.client_gid = Some(primary);
+        (me, primary)
+    }
+
+    #[test]
+    fn socket_spec_opens_nothing_unconfigured_and_never_mcp() {
+        let cfg = ua_core::Config::for_home(std::env::temp_dir());
+        for name in uds::ListenerName::ALL {
+            assert_eq!(socket_spec(name, &cfg).unwrap(), None, "{} with no [sockets] config", name.as_str());
+        }
+
+        let mut cfg = ua_core::Config::for_home(std::env::temp_dir());
+        let (me, primary) = all_policies(&mut cfg);
+        for name in uds::ListenerName::ALL {
+            let want = match name {
+                uds::ListenerName::Node | uds::ListenerName::Runs => {
+                    Some((uds::Policy::Uid(me), Some(primary)))
+                }
+                uds::ListenerName::Operator | uds::ListenerName::Client => {
+                    Some((uds::Policy::Group(primary), Some(primary)))
+                }
+                // Every other listener configured, and still no MCP socket.
+                uds::ListenerName::Mcp => None,
+            };
+            assert_eq!(socket_spec(name, &cfg).unwrap(), want, "{}", name.as_str());
+        }
+    }
+
+    #[tokio::test]
+    async fn socket_servers_bind_nothing_by_default_and_never_mcp() {
+        let ct = CancellationToken::new();
+
+        // No `[sockets]` configuration: no socket, no error.
+        let st = state(ua_core::Config::for_home(std::env::temp_dir()));
+        let app = router(st.clone(), ct.clone());
+        assert!(socket_servers(&st, &app, &ct).unwrap().is_empty(), "no dir binds no socket");
+
+        // A directory alone opens nothing: every listener lacks its policy.
+        let root = temp_dir("dir-only");
+        let mut cfg = ua_core::Config::for_home(std::env::temp_dir());
+        cfg.sockets.dir = Some(root.clone());
+        let st = state(cfg);
+        assert!(socket_servers(&st, &app, &ct).unwrap().is_empty(), "a dir without policies binds nothing");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "nothing is created under the root");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Every policy configured, and an MCP directory that would pass the
+        // checks: the four other listeners bind, MCP does not.
+        let root = temp_dir("all");
+        let mut cfg = ua_core::Config::for_home(std::env::temp_dir());
+        cfg.sockets.dir = Some(root.clone());
+        let (_, primary) = all_policies(&mut cfg);
+        for name in uds::ListenerName::ALL {
+            listener_dir(&root, name, primary);
+        }
+        let st = state(cfg);
+        let servers = socket_servers(&st, &app, &ct).unwrap();
+        assert_eq!(servers.len(), 4, "node, runs, operator and client");
+        for name in uds::ListenerName::ALL {
+            let sock = root.join(name.as_str()).join(name.socket_file());
+            assert_eq!(sock.exists(), name != uds::ListenerName::Mcp, "{}", sock.display());
+        }
+        assert_eq!(std::fs::read_dir(root.join("mcp")).unwrap().count(), 0, "the MCP directory stays empty");
+        drop(servers);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

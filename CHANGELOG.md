@@ -26,6 +26,14 @@ from its commit history.
   `model_quota_status`, `deployment_claim`, `gemini_ask`, `pi_run_task`,
   `propose_skill_clusters`, `browser_derive_task_reference`,
   `cloud_worker_recover` and the LLM broker route.
+- Tests for the Unix-socket listeners (task #2944): with no `[sockets]`
+  configuration the hub binds no socket, a socket directory alone binds none
+  either, and with every policy configured the node, runs, operator and
+  client sockets bind while `mcp` never does; the production router served
+  over a socket answers 401 to a request without a bearer and 403 to
+  `POST /oauth/register`. The macOS `getgrouplist` comment now agrees that
+  Apple reports the stored count, not the needed one. Tests and a comment
+  only.
 - Control Center run and routine pages (task #2936): `/ui/runs` lists runs
   from `run_list`, filtered by agent and kind (passed to the tool) and by
   status (matched on the newest 200 runs, as the tool has no status filter);
@@ -1951,6 +1959,25 @@ from its commit history.
 
 ### Security
 
+- Signed-in browsers can change state in the Control Center again (task
+  #2938). Two CSRF checks disagreed on `/ui`: the auth middleware wanted the
+  session's token in `X-CSRF-Token`, while the UI's middleware wanted the
+  `ua_csrf` cookie's token, which pages rendered, so every cookie-session
+  `POST /ui/*` answered 403 (a no-JS form, which sends no header, too). Now
+  `/ui` has one check, `ui::csrf::protect`: for a browser session it expects
+  the session's own token in the header or the `_csrf` form field, still
+  checks the origin, and pages render that token; without a session (bearer
+  or local anonymous) the `ua_csrf` double-submit cookie is unchanged. The
+  auth middleware keeps its header check for `/api`. An empty session token
+  matches nothing.
+- `/login?next=` no longer redirects off the site or answers 500 (task
+  #2938). `next=/%09/evil.example.com` decoded to `/<tab>/evil.example.com`,
+  which passed the check, and browsers strip the tab, giving
+  `//evil.example.com`; `next=/%00` or a non-ASCII path could not go in the
+  `Location` header and failed the request. `next` must now be printable
+  ASCII without space or backslash, start with one `/` (not `//`), and stay
+  on the same origin when joined onto a fixed base URL; anything else signs
+  in to `/ui`.
 - `fs_read`, `fs_write`, `fs_list`, `fs_search`, `read_image` and the
   symbol tools' file reads (`fs_index_symbols`, `fs_repo_map`,
   `fs_list_symbols`) open beneath the workspace (or read) root instead of by

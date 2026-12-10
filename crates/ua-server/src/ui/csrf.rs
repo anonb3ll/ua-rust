@@ -1,14 +1,26 @@
 //! CSRF protection for state-changing UI requests.
 //!
-//! Double-submit token: a random per-browser token lives in the `ua_csrf`
-//! cookie (`SameSite=Strict`, `HttpOnly`, path `/ui`). Pages render the same
-//! token into `hx-headers` on `<body>`, so every htmx request sends it as the
-//! `X-CSRF-Token` header; plain forms carry it in a hidden `_csrf` field for
-//! clients without JavaScript. A non-safe request is refused unless the
-//! presented token equals the cookie (constant-time compare). A cross-site
-//! `Sec-Fetch-Site` or an `Origin` that matches neither the host the request
-//! names nor the origin of `public_url` is refused before the token is
-//! checked.
+//! This is the one CSRF check on `/ui`; the auth middleware leaves `/ui` to
+//! it ([`crate::auth::authenticate`]). The expected token depends on how the
+//! request authenticated:
+//!
+//! - **Browser session** (the auth middleware put a
+//!   [`crate::login::UiSession`] in the request extensions): the session's
+//!   own CSRF token, the one `GET /api/session` returns. No `ua_csrf` cookie
+//!   is involved or issued.
+//! - **Anything else** (a bearer token, or local anonymous use with
+//!   `enforce_auth` off): a double-submit token. A random per-browser token
+//!   lives in the `ua_csrf` cookie (`SameSite=Strict`, `HttpOnly`, path
+//!   `/ui`), and the presented token must equal it.
+//!
+//! Either way the token is inserted as [`CsrfToken`], pages render it into
+//! `hx-headers` on `<body>`, so every htmx request sends it as the
+//! `X-CSRF-Token` header, and plain forms carry it in a hidden `_csrf` field
+//! for clients without JavaScript. A non-safe request is refused unless the
+//! presented token equals the expected one (constant-time compare). A
+//! cross-site `Sec-Fetch-Site` or an `Origin` that matches neither the host
+//! the request names nor the origin of `public_url` is refused before the
+//! token is checked.
 //!
 //! `X-Forwarded-Host` and `X-Forwarded-Proto` count only from a peer in
 //! `trusted_proxies` ([`crate::proxy`]); anyone else can set them. The
@@ -119,6 +131,13 @@ fn check_origin(h: &HeaderMap, uri: &axum::http::Uri, trust: Trust<'_>) -> Resul
     if ok { Ok(()) } else { Err("origin does not match this host") }
 }
 
+/// Constant-time token compare. An empty expected token matches nothing.
+fn token_matches(expected: &str, presented: Option<&str>) -> bool {
+    !expected.is_empty()
+        && presented
+            .is_some_and(|p| p.len() == expected.len() && bool::from(p.as_bytes().ct_eq(expected.as_bytes())))
+}
+
 fn is_form(h: &HeaderMap) -> bool {
     header_str(h, header::CONTENT_TYPE.as_str())
         .is_some_and(|c| c.to_ascii_lowercase().starts_with("application/x-www-form-urlencoded"))
@@ -142,7 +161,11 @@ pub async fn protect(State(state): State<AppState>, req: Request, next: Next) ->
     let public = cfg.public_url.as_deref().and_then(|u| Url::parse(u).ok());
     let trust =
         Trust { proxy: proxy::is_trusted(cfg, proxy::peer_ip(req.extensions())), public: public.as_ref() };
-    let existing = cookie_token(req.headers());
+    // A browser session, put there by the auth middleware (which runs
+    // first: it is layered on the whole router, this only on `/ui`), brings
+    // its own token. Only without one does the `ua_csrf` cookie count.
+    let session = crate::login::csrf_token(req.extensions()).map(str::to_string);
+    let existing = if session.is_some() { None } else { cookie_token(req.headers()) };
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     let secure = is_https(req.headers(), req.uri(), trust);
     let mut req = req;
@@ -150,7 +173,10 @@ pub async fn protect(State(state): State<AppState>, req: Request, next: Next) ->
         if let Err(why) = check_origin(req.headers(), req.uri(), trust) {
             return refuse(why);
         }
-        let Some(expected) = existing.clone() else { return refuse("missing CSRF cookie") };
+        let expected = match (&session, &existing) {
+            (Some(t), _) | (None, Some(t)) => t.clone(),
+            (None, None) => return refuse("missing CSRF cookie"),
+        };
         let mut presented = header_str(req.headers(), HEADER).map(str::to_string);
         if presented.is_none() && is_form(req.headers()) {
             let (parts, body) = req.into_parts();
@@ -163,16 +189,13 @@ pub async fn protect(State(state): State<AppState>, req: Request, next: Next) ->
                 .and_then(|pairs| pairs.into_iter().find(|(k, _)| k == FIELD).map(|(_, v)| v));
             req = Request::from_parts(parts, Body::from(bytes));
         }
-        let matches = presented.is_some_and(|p| {
-            p.len() == expected.len() && bool::from(p.as_bytes().ct_eq(expected.as_bytes()))
-        });
-        if !matches {
+        if !token_matches(&expected, presented.as_deref()) {
             return refuse("missing or invalid CSRF token");
         }
     }
-    let (token, fresh) = match existing {
-        Some(t) => (t, false),
-        None => (new_token(), true),
+    let (token, fresh) = match (session, existing) {
+        (Some(t), _) | (None, Some(t)) => (t, false),
+        (None, None) => (new_token(), true),
     };
     req.extensions_mut().insert(CsrfToken(token.clone()));
     let mut resp = next.run(req).await;
@@ -196,6 +219,18 @@ pub async fn protect(State(state): State<AppState>, req: Request, next: Next) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_compare_needs_an_exact_non_empty_match() {
+        let t = "a".repeat(43);
+        assert!(token_matches(&t, Some(&t)));
+        assert!(!token_matches(&t, None));
+        assert!(!token_matches(&t, Some("")));
+        assert!(!token_matches(&t, Some(&"a".repeat(42))));
+        assert!(!token_matches(&t, Some(&"b".repeat(43))));
+        assert!(!token_matches("", Some("")));
+        assert!(!token_matches("", None));
+    }
 
     #[test]
     fn cookie_parsing_rejects_malformed_tokens() {
