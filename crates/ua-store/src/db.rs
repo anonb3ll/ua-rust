@@ -186,10 +186,22 @@ fn lock_pool(inner: &Inner) -> MutexGuard<'_, Pool> {
     inner.readers.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Ensure a relative path starting with `file:` is opened as a literal
+/// filesystem path rather than interpreted as a SQLite URI (bundled SQLite
+/// compiles with `SQLITE_USE_URI=1`).
+fn literal_sqlite_path(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if path.is_relative() && path.to_string_lossy().starts_with("file:") {
+        std::borrow::Cow::Owned(Path::new(".").join(path))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
 fn open_reader(path: &Path) -> rusqlite::Result<Connection> {
+    let literal = literal_sqlite_path(path);
     let r = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_URI,
+        literal.as_ref(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     r.busy_timeout(std::time::Duration::from_secs(10))?;
     r.execute_batch("PRAGMA temp_store = MEMORY;")?;
@@ -255,7 +267,8 @@ impl Db {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let mut writer = Connection::open(path)?;
+        let literal = literal_sqlite_path(path);
+        let mut writer = Connection::open(literal.as_ref())?;
         configure(&writer)?;
         let mut ignored = Vec::new();
         schema::apply_checked(&mut writer, parts, &mut |c| {
@@ -967,5 +980,24 @@ mod tests {
         drop(pool);
         let temp: i64 = db.read(|c| Ok(c.query_row("PRAGMA temp_store", [], |r| r.get(0))?)).unwrap();
         assert_eq!(temp, 2, "temp_store = MEMORY");
+    }
+
+    #[test]
+    fn open_reader_does_not_interpret_file_uri_syntax() {
+        // Without SQLITE_OPEN_URI, a literal `file:...` path is treated as an
+        // ordinary filename (matching the writer's Connection::open) rather than
+        // opening an in-memory database via `?mode=memory`.
+        let err = open_reader(Path::new("file:ua_store_nonexistent_test?mode=memory"))
+            .expect_err("open_reader must not parse SQLite URI syntax");
+        assert!(
+            matches!(
+                err,
+                rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error { code: rusqlite::ErrorCode::CannotOpen, .. },
+                    _
+                )
+            ),
+            "expected CannotOpen, got {err:?}"
+        );
     }
 }
