@@ -816,3 +816,94 @@ async fn non_default_org_workflow_events_are_redacted_and_expired_claim_refuses_
         .unwrap();
     assert_eq!(runs_after, runs_before, "expired claim must not create a workflow_runs row");
 }
+
+#[tokio::test]
+async fn langgraph_start_authority_binds_principal_id_refuses_unverified_and_parses_lease_offsets() {
+    let h = H::new();
+    let bot_a = agent("bot-a");
+    h.ok(&bot_a, "agent_heartbeat", json!({})).await;
+    let task = claimed_task(&h, &bot_a).await;
+
+    // 1. Unverified (Anonymous) caller is refused with `identity_required`.
+    let anon = Caller {
+        label: "bot-a".into(),
+        kind: ActorKind::Anonymous,
+        profile: Profile::Developer,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Mcp,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let e_anon = h.err(&anon, "langgraph_run", json!({ "task_id": task, "query": "x" })).await;
+    assert_eq!(e_anon.reason_code(), Some("identity_required"), "{e_anon:?}");
+
+    // 2. Rename bot-a -> bot-a-renamed (same agent_id), then register a fresh bot-a (new agent_id).
+    let old_id: String = h
+        .hub
+        .db()
+        .read(|c| Ok(c.query_row("SELECT agent_id FROM agents WHERE label = 'bot-a'", [], |r| r.get(0))?))
+        .unwrap();
+    h.hub
+        .db()
+        .write({
+            let old_id = old_id.clone();
+            move |tx| {
+                tx.execute("UPDATE agents SET label = 'bot-a-renamed' WHERE agent_id = ?1", [old_id])?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let fresh_bot_a = Caller { session_key: Some("fresh-session".into()), ..agent("bot-a") };
+    h.ok(&fresh_bot_a, "agent_heartbeat", json!({})).await;
+    let new_id: String = h
+        .hub
+        .db()
+        .read(|c| Ok(c.query_row("SELECT agent_id FROM agents WHERE label = 'bot-a'", [], |r| r.get(0))?))
+        .unwrap();
+    assert_ne!(old_id, new_id);
+
+    // New holder of label "bot-a" must be refused `not_claimant`, both with explicit principal_id
+    // and with label-only caller resolved via agents::holder_id.
+    let e_reused_label = h.err(&fresh_bot_a, "langgraph_run", json!({ "task_id": task, "query": "x" })).await;
+    assert_eq!(e_reused_label.reason_code(), Some("not_claimant"), "{e_reused_label:?}");
+    let fresh_with_pair = Caller {
+        principal_kind: Some(ua_core::PrincipalKind::Agent),
+        principal_id: Some(new_id),
+        ..fresh_bot_a
+    };
+    let e_reused_pair =
+        h.err(&fresh_with_pair, "langgraph_run", json!({ "task_id": task, "query": "x" })).await;
+    assert_eq!(e_reused_pair.reason_code(), Some("not_claimant"), "{e_reused_pair:?}");
+
+    // Renamed original holder (`bot-a-renamed`, same agent_id) retains authority over its claim.
+    let renamed_a = Caller {
+        label: "bot-a-renamed".into(),
+        principal_kind: Some(ua_core::PrincipalKind::Agent),
+        principal_id: Some(old_id),
+        ..agent("bot-a-renamed")
+    };
+    let started = h.ok(&renamed_a, "langgraph_run", json!({ "task_id": task, "query": "ok" })).await;
+    assert_eq!(started["outcome"], "approval_interrupted", "{started}");
+
+    // 3. Lease comparison uses timestamp parsing (`tasks::ts_le`), not string ordering:
+    //    a timestamp 30 minutes in the past formatted with `+02:00` has a lexicographically
+    //    larger local hour than `now` in `+00:00`, yet MUST be rejected as `stale_authority`.
+    let past_offset = ua_core::time::format_ts(
+        jiff::Timestamp::now().checked_add(jiff::SignedDuration::from_mins(90)).unwrap(),
+    )
+    .replacen("+00:00", "+02:00", 1);
+    h.hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE tasks SET lock_expires_at = ?2 WHERE id = ?1",
+                rusqlite::params![task, past_offset],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let e_offset = h.err(&renamed_a, "langgraph_run", json!({ "task_id": task, "query": "ok" })).await;
+    assert_eq!(e_offset.reason_code(), Some("stale_authority"), "{e_offset:?}");
+}

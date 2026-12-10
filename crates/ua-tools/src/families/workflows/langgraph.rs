@@ -130,13 +130,10 @@ fn budget_revision(hub: &Hub, task_id: i64) -> String {
     )
 }
 
-fn verified(caller: &Caller) -> bool {
-    ua_org::authz::verified_label(caller).is_some()
-}
-
 struct TaskState {
     status: String,
     claimed_by: Option<String>,
+    claimed_by_id: Option<String>,
     lock_expires_at: Option<String>,
 }
 
@@ -147,20 +144,35 @@ async fn task_state(hub: &Hub, org: &str, task_id: i64) -> UaResult<Option<TaskS
     hub.db()
         .read_async(move |c| {
             Ok(c.query_row(
-                "SELECT status, claimed_by, lock_expires_at FROM tasks WHERE org_id = ?1 AND id = ?2",
+                "SELECT status, claimed_by, claimed_by_id, lock_expires_at FROM tasks WHERE org_id = ?1 AND id = ?2",
                 rusqlite::params![org, task_id],
-                |r| Ok(TaskState { status: r.get(0)?, claimed_by: r.get(1)?, lock_expires_at: r.get(2)? }),
+                |r| {
+                    Ok(TaskState {
+                        status: r.get(0)?,
+                        claimed_by: r.get(1)?,
+                        claimed_by_id: r.get(2)?,
+                        lock_expires_at: r.get(3)?,
+                    })
+                },
             )
             .optional()?)
         })
         .await
 }
 
-/// A new run needs a claimed task in `doing`; a verified caller must hold the claim.
+/// A new run needs a claimed task in `doing` held by the verified caller
+/// (matched by principal id when the claim carries `claimed_by_id`, else by
+/// label) with an unexpired claim lease.
 async fn start_authority(hub: &Hub, caller: &Caller, task_id: i64) -> UaResult<String> {
     if task_id <= 0 {
         return Err(UaError::invalid("task_id must be a positive integer"));
     }
+    let Some(caller_label) = ua_org::authz::verified_label(caller) else {
+        return Err(UaError::denied(
+            "identity_required",
+            "a verified caller is required to start a langgraph run",
+        ));
+    };
     let task = task_state(hub, &caller.org_id, task_id)
         .await?
         .ok_or_else(|| UaError::invalid(format!("task #{task_id} not found")))?;
@@ -173,14 +185,26 @@ async fn start_authority(hub: &Hub, caller: &Caller, task_id: i64) -> UaResult<S
     let Some(claimed_by) = task.claimed_by else {
         return Err(UaError::invalid(format!("task #{task_id} is unclaimed; claim the task before running")));
     };
-    if verified(caller) && caller.label != claimed_by {
+    let caller_id = match caller.principal() {
+        Some((kind, id)) => (kind == ua_core::PrincipalKind::Agent).then(|| id.to_string()),
+        None => {
+            let (org, label) = (caller.org_id.clone(), caller_label.to_string());
+            hub.db().read_async(move |c| crate::families::agents::holder_id(c, &org, &label)).await?
+        }
+    };
+    if !crate::families::agents::names_agent(
+        &claimed_by,
+        task.claimed_by_id.as_deref(),
+        caller_label,
+        caller_id.as_deref(),
+    ) {
         return Err(UaError::denied(
             "not_claimant",
             format!("task #{task_id} is claimed by {claimed_by:?}, not the caller"),
         ));
     }
     let now = ua_core::time::now();
-    if !task.lock_expires_at.as_deref().is_some_and(|exp| exp > now.as_str()) {
+    if !task.lock_expires_at.as_deref().is_some_and(|exp| !crate::families::tasks::ts_le(exp, &now)) {
         return Err(UaError::denied(
             "stale_authority",
             format!("task #{task_id} claim lease has expired; renew the claim before running"),
@@ -203,7 +227,7 @@ async fn origin_lapse(hub: &Hub, run: &RunRow) -> UaResult<Option<String>> {
     }
     let now = ua_core::time::now();
     match task.lock_expires_at {
-        Some(exp) if exp.as_str() > now.as_str() => Ok(None),
+        Some(exp) if !crate::families::tasks::ts_le(&exp, &now) => Ok(None),
         _ => Ok(Some("origin claim lease expired".into())),
     }
 }
