@@ -721,3 +721,98 @@ async fn routine_fires_left_by_a_stopped_hub_are_reconciled_at_startup() {
     assert_eq!(again["rerun"], json!([]), "{again}");
     assert_eq!(again["interrupted"], json!([]), "{again}");
 }
+
+/// Regression tests for task #2952:
+/// 1. Non-default org workflow ledger writes redact `originator`,
+///    `inputs_sha256`, and `output_digest` in `DEFAULT_ORG`'s `event_log`.
+/// 2. `langgraph_run` refuses to start when the task's claim lease has expired
+///    (`stale_authority`) without creating a `workflow_runs` row.
+#[tokio::test]
+async fn non_default_org_workflow_events_are_redacted_and_expired_claim_refuses_langgraph_start() {
+    let h = H::new();
+    h.def(
+        "list-open",
+        "inputs: [status]\nsteps:\n  - name: list\n    tool: task_list\n    args: { status: \"{{ inputs.status }}\" }\n",
+    );
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org-b', 'org-b', 'Org B', '[\"developer\",\"coordinator\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. Run workflow as a non-default org caller: ledger events in DEFAULT_ORG
+    //    must redact originator, inputs_sha256, and output_digest.
+    let mut org_b_caller = agent("orgb-secret-worker");
+    org_b_caller.org_id = "org-b".into();
+    let run = h
+        .ok(&org_b_caller, "workflow_run", json!({ "name": "list-open", "inputs": { "status": "open" } }))
+        .await;
+    assert_eq!(run["status"], "done", "{run}");
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+
+    let rows: Vec<(String, Option<String>, Value)> = h
+        .hub
+        .db()
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT channel, originator, payload FROM event_log \
+                 WHERE channel IN ('agent.workflow.started', 'agent.workflow.step', 'agent.workflow.finished') \
+                 ORDER BY seq ASC",
+            )?;
+            let out = stmt
+                .query_map([], |r| {
+                    let ch: String = r.get(0)?;
+                    let orig: Option<String> = r.get(1)?;
+                    let payload: String = r.get(2)?;
+                    Ok((ch, orig, serde_json::from_str::<Value>(&payload).unwrap()))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(out)
+        })
+        .unwrap();
+    let org_b_events: Vec<_> = rows.iter().filter(|(_, _, p)| p["run_id"] == run_id).collect();
+    assert_eq!(org_b_events.len(), 3, "expected started/step/finished: {org_b_events:?}");
+    for (ch, orig, payload) in &org_b_events {
+        assert_eq!(orig.as_deref(), Some("system"), "{ch} leaked non-default org originator: {orig:?}");
+        if ch == "agent.workflow.started" {
+            assert_eq!(payload["inputs_sha256"], Value::Null, "{ch} leaked inputs_sha256: {payload}");
+        }
+        if ch == "agent.workflow.step" {
+            assert_eq!(payload["output_digest"], Value::Null, "{ch} leaked output_digest: {payload}");
+        }
+    }
+
+    // 2. Expired claim lease must be refused at `langgraph_run` start with `stale_authority`
+    //    and must not insert a `workflow_runs` row.
+    let b = agent("builder-1");
+    let task = claimed_task(&h, &b).await;
+    h.hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE tasks SET lock_expires_at = '2000-01-01T00:00:00+00:00' WHERE id = ?1",
+                [task],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let runs_before: i64 = h
+        .hub
+        .db()
+        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get(0))?))
+        .unwrap();
+    let err = h.err(&b, "langgraph_run", json!({ "task_id": task, "query": "rust cron crates" })).await;
+    assert_eq!(err.reason_code(), Some("stale_authority"), "{err:?}");
+    let runs_after: i64 = h
+        .hub
+        .db()
+        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(runs_after, runs_before, "expired claim must not create a workflow_runs row");
+}

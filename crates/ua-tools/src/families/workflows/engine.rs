@@ -591,7 +591,8 @@ pub(crate) async fn create_run(
             // ORG-EVENT-DEFAULT: use the run's organization once org_guard allows it.
             ledger::append(
                 tx,
-                EventInput::new(ua_core::DEFAULT_ORG,
+                EventInput::new(
+                    ua_core::DEFAULT_ORG,
                     "agent.workflow.started",
                     json!({
                         "run_id": run_id,
@@ -599,10 +600,10 @@ pub(crate) async fn create_run(
                         "workflow": name,
                         "task_id": task_id,
                         "definition_digest": digest,
-                        "inputs_sha256": sha256_hex(&inputs_text),
+                        "inputs_sha256": crate::families::plans::ledger_text(&org, &sha256_hex(&inputs_text)),
                     }),
                 )
-                .by(caller.label.clone()),
+                .by(crate::approvals::ledger_originator(&org, &caller.label)),
             )?;
             Ok(())
         })
@@ -1008,7 +1009,8 @@ async fn checkpoint(
             // ORG-EVENT-DEFAULT: use the run's organization once org_guard allows it.
             ledger::append(
                 tx,
-                EventInput::new(ua_core::DEFAULT_ORG,
+                EventInput::new(
+                    ua_core::DEFAULT_ORG,
                     "agent.workflow.step",
                     json!({
                         "run_id": rid,
@@ -1016,11 +1018,11 @@ async fn checkpoint(
                         "tool": tool,
                         "status": status,
                         "attempts": attempts,
-                        "output_digest": digest,
+                        "output_digest": digest.as_deref().map(|d| crate::families::plans::ledger_text(&org, d)),
                         "approval_id": approval_id,
                     }),
                 )
-                .by(label),
+                .by(crate::approvals::ledger_originator(&org, &label)),
             )?;
             Ok(true)
         })
@@ -1105,9 +1107,15 @@ async fn run_steps(
             if n == 0 {
                 return Ok(false);
             }
+            // ORG-EVENT-DEFAULT: use the run's organization once org_guard allows it.
             ledger::append(
                 tx,
-                EventInput::new(ua_core::DEFAULT_ORG, "agent.workflow.finished", json!({ "run_id": rid, "status": st })).by(label),
+                EventInput::new(
+                    ua_core::DEFAULT_ORG,
+                    "agent.workflow.finished",
+                    json!({ "run_id": rid, "status": st }),
+                )
+                .by(crate::approvals::ledger_originator(&org, &label)),
             )?;
             Ok(true)
         })
