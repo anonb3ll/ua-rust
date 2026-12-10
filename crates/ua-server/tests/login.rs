@@ -166,6 +166,35 @@ async fn ui_without_session_redirects_to_login() {
     assert!(page.contains("passkey"));
 }
 
+/// `/login?next=` never leaves the site and never answers 500 (#2938):
+/// `%09` decodes to a tab browsers strip (`/\t/evil` becomes `//evil`),
+/// and `%00` or non-ASCII cannot go in a `Location` header.
+#[tokio::test]
+async fn login_next_stays_on_site_and_never_fails() {
+    let hub = TestHub::new(config());
+    let cookie = hub.sign_in("operator").await;
+    for (next, to) in [
+        ("/%00", "/ui"),
+        ("/%09/evil.example.com", "/ui"),
+        ("/%0a/evil.example.com", "/ui"),
+        ("%2F%2Fevil.example.com", "/ui"),
+        ("/%5Cevil.example.com", "/ui"),
+        ("/%C3%A9", "/ui"),
+        ("/%20/evil.example.com", "/ui"),
+        ("%2Fui%2Fwork%3Fx%3D1", "/ui/work?x=1"),
+    ] {
+        let resp = hub.send(get(&format!("/login?next={next}"), Some(&cookie), None)).await;
+        assert!(resp.status().is_redirection(), "{next}: {}", resp.status());
+        assert_eq!(location(&resp), to, "{next}");
+    }
+    // Signed out, the page carries the same safe destination.
+    let resp = hub.send(get("/login?next=/%09/evil.example.com", None, None)).await;
+    assert_eq!(resp.status(), 200);
+    let page = text_body(resp).await;
+    assert!(page.contains("data-next=\"/ui\""), "{page}");
+    assert!(!page.contains("evil.example.com"));
+}
+
 #[tokio::test]
 async fn passkey_start_does_not_reveal_identities() {
     let hub = TestHub::new(config());

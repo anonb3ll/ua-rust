@@ -79,8 +79,15 @@ const AUTH_CHANNELS: &[&str] = &[
     "agent.token.revoked",
     "agent.token.rotated",
     "agent.oauth.token_revoked",
+    "agent.oauth.sessions_revoked",
+    "agent.oauth.refresh_reuse",
+    "agent.oauth.code_reuse",
     "agent.ui.logout",
+    "agent.ui.credentials_revoked",
+    "agent.ui.org_switched",
     "agent.session.ended",
+    "agent.lifecycle",
+    "agent.org.settings",
     "agent.profile.changed",
     "agent.config.revision",
 ];
@@ -257,6 +264,16 @@ enum Admission {
 /// Blocking: it reads the database and the policy file (cached by mtime and
 /// size in [`policy::load`]).
 fn admit(state: &AppState, caller: &Caller, scope: &EventScope) -> Result<Admission, &'static str> {
+    if caller.org_id != ua_core::DEFAULT_ORG {
+        let org = caller.org_id.clone();
+        let status =
+            state.hub.db().read(|c| ua_store::org::org_status(c, &org)).map_err(|_| "policy_unavailable")?;
+        match status.as_deref() {
+            Some("active") => {}
+            None => return Err("unknown_organization"),
+            Some(_) => return Err("organization_suspended"),
+        }
+    }
     let loaded = state.hub.cfg().policy_file.as_deref().map(policy::load);
     let mut profile = caller.profile;
     if let Some(Ok(p)) = &loaded
@@ -1178,5 +1195,77 @@ mod tests {
         });
         assert_eq!(gap, Some((scoped_rows[29], Some(live))));
         assert_eq!(c.visibility_reads, 0);
+    }
+
+    #[tokio::test]
+    async fn suspending_a_non_default_org_revokes_its_stream_on_recheck() {
+        let state = state();
+        state
+            .hub
+            .db()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                     VALUES ('org-b', 'org-b', 'Org B', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let org_caller = Caller {
+            label: "builder-b".into(),
+            kind: ActorKind::Agent,
+            profile: ua_core::Profile::Developer,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Http,
+            org_id: "org-b".into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        let scope = EventScope::default();
+        assert_eq!(admit(&state, &org_caller, &scope), Ok(Admission::Allowed));
+
+        state
+            .hub
+            .db()
+            .write(|tx| {
+                tx.execute("UPDATE orgs SET status = 'suspended' WHERE id = 'org-b'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(admit(&state, &org_caller, &scope), Err("organization_suspended"));
+
+        let missing = Caller { org_id: "org-missing".into(), ..org_caller };
+        assert_eq!(admit(&state, &missing, &scope), Err("unknown_organization"));
+    }
+
+    #[tokio::test]
+    async fn live_revocation_channels_trigger_immediate_stream_recheck() {
+        let state = state();
+        let caller = Caller::local("local", Transport::Http);
+        let mut cursor_seq = 0;
+        for ch in [
+            "agent.oauth.sessions_revoked",
+            "agent.oauth.refresh_reuse",
+            "agent.oauth.code_reuse",
+            "agent.ui.credentials_revoked",
+            "agent.ui.org_switched",
+            "agent.lifecycle",
+            "agent.org.settings",
+        ] {
+            let auth = StreamAuth {
+                credential: Credential::Bearer(SecretString::from("not-a-known-token".to_string())),
+                ..local_auth()
+            };
+            let c = scoped(&state, "agent.task.", auth, &caller, cursor_seq);
+            append(&state, ch);
+            cursor_seq = append(&state, "agent.task.updated");
+            let (item, _) = tokio::time::timeout(Duration::from_secs(5), c.next())
+                .await
+                .unwrap_or_else(|_| panic!("stream did not recheck on {ch}"))
+                .unwrap_or_else(|| panic!("stream ended without notice on {ch}"));
+            assert!(matches!(item, StreamItem::Revoked { reason: "credential_invalid" }), "{ch}: {item:?}");
+        }
     }
 }
