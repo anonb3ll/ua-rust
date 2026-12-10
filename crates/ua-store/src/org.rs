@@ -386,12 +386,20 @@ pub(crate) fn tenant_sql(conn: &Connection, table: &str) -> anyhow::Result<Vec<S
 struct UniqueKey {
     /// A comparison against the new row, e.g. `(a) = (NEW.a)`.
     term: String,
-    /// A partial index's `WHERE` predicate, evaluated on the stored row.
-    predicate: Option<String>,
-    /// The same predicate evaluated on the new row (`NEW.<column>`). Both the
-    /// insert and update guards read it; see [`tenant_no_move_sql`] and
+    /// For a partial index, the `WHERE` predicate evaluated on the stored row
+    /// and on the new row (`NEW.<column>`). Both the insert and update guards
+    /// require both rows to satisfy it; see [`tenant_no_move_sql`] and
     /// [`tenant_no_move_update_sql`].
-    new_predicate: Option<String>,
+    predicate: Option<(String, String)>,
+}
+
+impl UniqueKey {
+    fn disjunct(&self) -> String {
+        match &self.predicate {
+            Some((p, np)) => format!("(({}) AND ({}) AND ({}))", self.term, p, np),
+            None => format!("({})", self.term),
+        }
+    }
 }
 
 /// The UNIQUE indexes on `table` whose columns do not include `org_id`.
@@ -429,7 +437,6 @@ fn unique_keys(conn: &Connection, table: &str) -> anyhow::Result<Vec<UniqueKey>>
             .flatten();
         let mut terms = Vec::new();
         let mut predicate = None;
-        let mut new_predicate = None;
         match sql.as_deref() {
             Some(sql) => {
                 let Some(elements) = index_elements(sql) else {
@@ -443,8 +450,8 @@ fn unique_keys(conn: &Connection, table: &str) -> anyhow::Result<Vec<UniqueKey>>
                     let Some(p) = index_where(sql) else {
                         bail!("{table}: cannot read the WHERE of partial unique index {name}: {sql}");
                     };
-                    new_predicate = Some(new_form(&p, table, conn)?);
-                    predicate = Some(p);
+                    let np = new_form(&p, table, conn)?;
+                    predicate = Some((p, np));
                 }
             }
             None => {
@@ -459,7 +466,7 @@ fn unique_keys(conn: &Connection, table: &str) -> anyhow::Result<Vec<UniqueKey>>
         if terms.is_empty() {
             bail!("{table}: unique index {name} has no columns");
         }
-        out.push(UniqueKey { term: terms.join(" AND "), predicate, new_predicate });
+        out.push(UniqueKey { term: terms.join(" AND "), predicate });
     }
     Ok(out)
 }
@@ -695,11 +702,7 @@ pub(crate) fn tenant_no_move_sql(conn: &Connection, table: &str) -> anyhow::Resu
         disjuncts.push("((NEW.rowid >= 0 AND rowid = NEW.rowid))".to_string());
     }
     for k in &id.uniques {
-        disjuncts.push(match (&k.predicate, &k.new_predicate) {
-            (Some(p), Some(np)) => format!("(({}) AND ({}) AND ({}))", k.term, p, np),
-            (Some(p), None) => format!("(({}) AND ({}))", k.term, p),
-            (None, _) => format!("({})", k.term),
-        });
+        disjuncts.push(k.disjunct());
     }
     Ok(Some(format!(
         "CREATE TRIGGER {table}_org_no_move BEFORE INSERT ON {table} \
@@ -765,11 +768,7 @@ pub(crate) fn tenant_no_move_update_sql(conn: &Connection, table: &str) -> anyho
         disjuncts.push("(rowid = NEW.rowid)".to_string());
     }
     for k in &id.uniques {
-        disjuncts.push(match (&k.predicate, &k.new_predicate) {
-            (Some(p), Some(np)) => format!("(({}) AND ({}) AND ({}))", k.term, p, np),
-            (Some(p), None) => format!("(({}) AND ({}))", k.term, p),
-            (None, _) => format!("({})", k.term),
-        });
+        disjuncts.push(k.disjunct());
     }
     let own_row = if id.without_rowid {
         // A `WITHOUT ROWID` table always declares a primary key.
