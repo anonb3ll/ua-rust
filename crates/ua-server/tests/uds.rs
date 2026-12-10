@@ -143,9 +143,19 @@ async fn spawn_guarded_router(
     policy: Policy,
     app: axum::Router,
 ) -> std::path::PathBuf {
+    spawn_guarded_with_group(dir, name, policy, None, app).await
+}
+
+async fn spawn_guarded_with_group(
+    dir: &std::path::Path,
+    name: ListenerName,
+    policy: Policy,
+    group: Option<u32>,
+    app: axum::Router,
+) -> std::path::PathBuf {
     let path = dir.join(name.socket_file());
     let listener = bind_socket(&path).unwrap();
-    let guarded = Guarded::new(listener, name, policy, dir.to_path_buf(), own_uid(), None);
+    let guarded = Guarded::new(listener, name, policy, dir.to_path_buf(), own_uid(), group);
     let svc = app.into_make_service_with_connect_info::<UdsPeer>();
     tokio::spawn(axum::serve(guarded, svc).into_future());
     path
@@ -154,6 +164,48 @@ async fn spawn_guarded_router(
 async fn spawn_guarded(dir: &std::path::Path, name: ListenerName, policy: Policy) -> std::path::PathBuf {
     let app = axum::Router::new().route("/", axum::routing::get(|| async { "ok" }));
     spawn_guarded_router(dir, name, policy, app).await
+}
+
+fn set_group(path: &std::path::Path, gid: u32) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is a valid NUL-terminated path; the uid is left unchanged.
+    let rc = unsafe { libc::chown(c.as_ptr(), u32::MAX, gid) };
+    assert_eq!(rc, 0, "chgrp {} on {}", gid, path.display());
+}
+
+#[tokio::test]
+async fn a_group_listener_admits_a_member_and_refuses_a_non_member() {
+    let dir = socket_dir("group");
+    let primary = primary_gid_of(own_uid()).expect("this uid has a passwd entry");
+    mode(&dir, 0o2750);
+    set_group(&dir, primary);
+    let path = spawn_guarded_with_group(
+        &dir,
+        ListenerName::Runs,
+        Policy::Group(primary),
+        Some(primary),
+        ok_router(),
+    )
+    .await;
+    assert!(get(&path).await.starts_with("HTTP/1.1 200"), "a peer in the listener's group is admitted");
+
+    let mine = groups_of(own_uid()).unwrap();
+    let foreign =
+        (1..2048u32).find(|g| *g != primary && !mine.contains(g)).expect("some gid this uid is not in");
+    let own_only = socket_dir("group-refused");
+    let path =
+        spawn_guarded_with_group(&own_only, ListenerName::Runs, Policy::Group(foreign), None, ok_router())
+            .await;
+    let body = get(&path).await;
+    assert!(body.is_empty(), "a peer outside the group is refused: {body:?}");
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(own_only);
+}
+
+fn ok_router() -> axum::Router {
+    axum::Router::new().route("/", axum::routing::get(|| async { "ok" }))
 }
 
 async fn get(path: &std::path::Path) -> String {

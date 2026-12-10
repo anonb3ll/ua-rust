@@ -179,6 +179,9 @@ fn passwd_of(uid: u32) -> io::Result<(std::ffi::CString, u32)> {
             libc::getpwuid_r(uid, &raw mut pwd, buf.as_mut_ptr().cast(), buf.len(), &raw mut found)
         };
         if rc == libc::ERANGE {
+            if buf.len() >= 1 << 20 {
+                return Err(io::Error::other(format!("passwd entry for uid {uid} is larger than 1 MiB")));
+            }
             buf.resize(buf.len() * 2, 0);
             continue;
         }
@@ -219,7 +222,14 @@ fn getgrouplist_once(name: &std::ffi::CStr, primary: u32, want: &mut libc::c_int
     // SAFETY: `gids` has `n` entries; `getgrouplist` writes at most that many
     // and sets `n` to the needed count on -1.
     let rc = unsafe { libc::getgrouplist(name.as_ptr(), base, gids.as_mut_ptr(), &raw mut n) };
+    // Apple sets `*ngroups` to the number of groups stored (not, as Linux
+    // does on -1, to the number needed), so cut the buffer to it on success:
+    // the rest is zero-filled and gid 0 must never read as a member of the
+    // peer (Policy::Group(0) would then admit everyone).
     *want = n;
+    if rc >= 0 {
+        gids.truncate(n.max(0) as usize);
+    }
     (rc, gids.into_iter().map(|g| g as u32).collect())
 }
 
@@ -237,12 +247,16 @@ pub fn groups_of(uid: u32) -> io::Result<Vec<u32>> {
         if rc >= 0 {
             return Ok(gids);
         }
-        if want <= ngroups {
+        // Linux names the size needed on -1; Apple leaves the stored count,
+        // which equals the buffer size on overflow. Double when the call did
+        // not name a larger size, with a cap so a broken NSS cannot loop us.
+        let next = if want > ngroups { want } else { ngroups.saturating_mul(2) };
+        if next > 65_536 {
             return Err(io::Error::other(format!(
-                "getgrouplist refused uid {uid} without naming a larger size"
+                "getgrouplist cannot list uid {uid}'s groups in 65536 entries"
             )));
         }
-        ngroups = want;
+        ngroups = next;
     }
 }
 
@@ -492,8 +506,9 @@ impl axum::serve::Listener for Guarded {
             };
             // Runtime re-check (R6) and the policy's group lookup block on the
             // filesystem and NSS, so they run off the async task: a slow
-            // directory or user database must not stall every other
-            // connection's accept.
+            // directory or user database stalls this listener's next accept,
+            // never the runtime or the other listeners (the blocking pool is
+            // per-call, not one thread).
             let (dir, owner, group, policy) = (self.dir.clone(), self.owner_uid, self.group, self.policy);
             let verdict = tokio::task::spawn_blocking(move || {
                 check_listener_dir(&dir, owner, group).map_err(|e| format!("directory: {e}"))?;

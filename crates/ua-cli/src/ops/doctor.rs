@@ -627,15 +627,19 @@ fn check_socket_dirs(cfg: &Config) -> CheckResult {
         enabled.push(("client", Some(gid)));
     }
     if enabled.is_empty() {
-        let detail = if problems.is_empty() {
-            format!(
-                "sockets.dir={} is set but no listener has a policy (node_uid, operator_gid or client_gid), so none is opened",
-                root.display()
-            )
-        } else {
-            problems.join("; ")
-        };
-        return check("socket_dirs", Status::Fail, detail);
+        if problems.is_empty() {
+            // Startup warns per listener and opens none; doctor should not
+            // fail a config that only leaves the sockets off.
+            return check(
+                "socket_dirs",
+                Status::Warn,
+                format!(
+                    "sockets.dir={} is set but no listener has a policy (node_uid, operator_gid or client_gid); startup opens none",
+                    root.display()
+                ),
+            );
+        }
+        return check("socket_dirs", Status::Fail, problems.join("; "));
     }
     let mut failures = problems;
     failures.extend(enabled.iter().filter_map(|(name, group)| {

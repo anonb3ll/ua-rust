@@ -177,12 +177,27 @@ fn rate_ok(addr: IpAddr, per_hour: u32) -> bool {
 pub async fn register(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
+    uds: Option<Extension<ConnectInfo<crate::uds::UdsPeer>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let cfg = state.hub.cfg();
     if !cfg.oauth_enabled || !cfg.oauth_dcr_enabled {
         return not_enabled();
+    }
+    // The per-address limit has no address to key on over a Unix socket, so
+    // refuse registration there rather than register without a limit. A local
+    // client is provisioned administratively instead.
+    if uds.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::CONTENT_TYPE, "application/json"),
+            ],
+            r#"{"error":"invalid_client_metadata","error_description":"dynamic client registration is not accepted over a local socket; provision the client administratively"}"#,
+        )
+            .into_response();
     }
     if let Some(addr) = remote_addr(cfg, peer.map(|Extension(ConnectInfo(a))| a), &headers)
         && !rate_ok(addr, cfg.oauth_dcr_rate_per_hour)
