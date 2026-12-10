@@ -1194,19 +1194,6 @@ from its commit history.
 
 ### Fixed
 
-- `ua-graph`, `ua-org`, and `ua-store` schema/query correctness (task #2948):
-  - `ua_graph::query::k_hop` now rebuilds `visited_nodes` after truncating
-    excess seeds to `max_nodes`, preventing dangling edges to dropped seeds;
-  - `ua_graph::write::retract_edge` now calls `validate_actor` so mismatched
-    `system` actor/kind pairs are rejected consistently with `graph_node_update`
-    and `graph_edge_update`;
-  - `ua_graph::query::seed_expand` rejects non-finite or non-positive summed
-    seed weights before dividing;
-  - `ua_org::registry::register_seat_by` matches office `slug` before `name`,
-    matching `find_office`;
-  - `ua_store::schema::apply_checked` re-checks `pending(&tx, alone)` inside
-    the `Immediate` record transaction so concurrent non-serve opens do not
-    fail on a duplicate `schema_parts.name` insert.
 - TypeScript SDK (`@unified-agent/client`, #2945): `memorySearch()` now
   treats `explanation.entity` and `explanation.entity_matches` as optional
   (matching `ua-rust`'s `memory_search` payload), `capabilityCatalog()` accepts
