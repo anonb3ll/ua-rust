@@ -31,6 +31,24 @@ pub const DEFAULT_GITHUB_API_URL: &str = "https://api.github.com";
 /// Vault directories agents may write to by default.
 pub const DEFAULT_VAULT_WRITE_DIRS: &[&str] = &["Inbox", "Logs", "Wiki"];
 
+/// Unix-socket listeners for the node channel (docs/executor.md, section 6.1).
+///
+/// Every field is unset by default: the hub serves TCP only and binds no Unix
+/// socket unless `dir` names an existing private directory (owned by the hub
+/// uid, mode `2750` when a group listener is configured).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct Sockets {
+    /// Directory holding every listener's socket. `None` binds none.
+    pub dir: Option<PathBuf>,
+    /// The node's uid: `node` and `runs` accept this uid only.
+    pub node_uid: Option<u32>,
+    /// The operator group: `operator` accepts its members (people).
+    pub operator_gid: Option<u32>,
+    /// The client group: `client` accepts its members; a bearer is still
+    /// required on every request.
+    pub client_gid: Option<u32>,
+}
+
 /// The full runtime configuration.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -70,6 +88,9 @@ pub struct Config {
     /// when it is already in use. `false` serves `bind` alone (`ua doctor`
     /// warns). Ignored for other binds and under socket activation.
     pub bind_all_loopback: bool,
+    /// Unix-socket listeners for the node channel; all unset binds none
+    /// (docs/executor.md, section 6.1).
+    pub sockets: Sockets,
     /// Require a verified credential on every HTTP request.
     pub enforce_auth: bool,
     /// Host headers the HTTP hub answers (DNS-rebinding guard).
@@ -798,6 +819,7 @@ impl Default for Config {
             obsidian_api_key: None,
             bind: SocketAddr::from(([127, 0, 0, 1], 8765)),
             bind_all_loopback: true,
+            sockets: Sockets::default(),
             enforce_auth: true,
             allowed_hosts: vec!["localhost".into(), "127.0.0.1".into(), "::1".into()],
             trusted_proxies: Vec::new(),
@@ -1516,6 +1538,15 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sockets_are_off_by_default_and_parse_as_a_section() {
+        assert!(Config::default().sockets.dir.is_none(), "no listener is bound by default");
+        let s: Sockets =
+            serde_json::from_str(r#"{"dir":"/run/ua-hub","node_uid":1001,"operator_gid":1002}"#).unwrap();
+        assert_eq!(s.dir.as_deref(), Some(Path::new("/run/ua-hub")));
+        assert_eq!((s.node_uid, s.operator_gid, s.client_gid), (Some(1001), Some(1002), None));
+    }
+
     use super::*;
 
     #[test]

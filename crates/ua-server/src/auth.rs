@@ -32,7 +32,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Redirect, Response};
@@ -45,6 +45,7 @@ use ua_tools::grant::SessionGrant;
 use crate::AppState;
 use crate::login::{self, CSRF_HEADER};
 use crate::oauth;
+use crate::uds::{Transport, UdsPeer};
 
 /// The verified principal of one HTTP request.
 #[derive(Debug, Clone)]
@@ -78,6 +79,11 @@ pub struct AuthIdentity {
     /// session credential, or anonymous access. Bearer-only hook endpoints
     /// (`/api/inbox/*`) require this.
     pub hub_bearer: bool,
+    /// How the request reached the hub (docs/executor.md, section 6.1). A
+    /// Unix-socket connection carries the listener that accepted it and the
+    /// kernel's peer record; a node credential is bound to both. TCP requests
+    /// carry [`Transport::Tcp`].
+    pub transport: Transport,
 }
 
 impl AuthIdentity {
@@ -91,6 +97,7 @@ impl AuthIdentity {
             org_id: ua_core::DEFAULT_ORG.to_string(),
             principal: None,
             hub_bearer: false,
+            transport: Transport::Tcp,
         }
     }
 }
@@ -248,6 +255,7 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
             org_id,
             principal,
             hub_bearer: true,
+            transport: Transport::Tcp,
         });
     }
     if !cfg.oauth_enabled || !token.starts_with(oauth::ACCESS_PREFIX) {
@@ -334,6 +342,7 @@ async fn resolve_session_credential(
             org_id: v.org,
             principal: v.principal,
             hub_bearer: false,
+            transport: Transport::Tcp,
         }),
         Ok(Err(refused)) => Err(Box::new(unauthorized(
             state,
@@ -533,6 +542,12 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
     } else {
         anonymous()
     };
+    // A Unix-socket connection's kernel peer record: the authentication above
+    // decides who the caller is; this says how it reached the hub, which a
+    // node credential is bound to (docs/executor.md, section 6.2).
+    let mut identity = identity;
+    identity.transport =
+        transport_of(req.extensions().get::<ConnectInfo<UdsPeer>>().map(|ConnectInfo(peer)| *peer));
     req.extensions_mut().insert(identity);
     ua_tools::people::scope_ui_session(ui_fence, next.run(req)).await
 }
@@ -555,11 +570,19 @@ pub fn session_identity(session: &login::UiSession) -> AuthIdentity {
         org_id: session.org_id.clone(),
         principal: Some((PrincipalKind::User, session.user_id.clone())),
         hub_bearer: false,
+        transport: Transport::Tcp,
     }
 }
 
 fn anonymous() -> AuthIdentity {
     AuthIdentity::in_default(LOCAL_LABEL, ActorKind::Anonymous, false)
+}
+
+/// The transport an identity carries from its connection: the listener and
+/// kernel peer record when the request arrived on a Unix socket, TCP
+/// otherwise. The one place a request's transport is decided.
+pub fn transport_of(peer: Option<UdsPeer>) -> Transport {
+    peer.map_or(Transport::Tcp, Transport::Uds)
 }
 
 fn unauthorized(state: &AppState, error: Option<&str>, msg: &str) -> Response {
