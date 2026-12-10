@@ -469,6 +469,185 @@ fn later_run(conn: &Connection, args: &'static [&'static str]) -> anyhow::Result
     backfill_run(conn, args, false)
 }
 
+/// Whether `identity.v1.backfill` is already recorded in `path`'s
+/// `schema_parts` table, checked read-only before opening or migrating the DB.
+///
+/// A missing file or a database without `schema_parts` (or without
+/// [`BACKFILL_PART_NAME`] recorded — for example after a refused or interrupted
+/// import) returns `Ok(false)`.
+pub fn backfill_recorded_at(path: &std::path::Path) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("inspecting {}", path.display())),
+        Ok(_) => {}
+    }
+    let conn = crate::backup::open_read_only(path)?;
+    if !principal_refs::table_exists(&conn, "schema_parts")? {
+        return Ok(false);
+    }
+    let recorded: Option<i64> = conn
+        .query_row("SELECT 1 FROM schema_parts WHERE name = ?1", [BACKFILL_PART_NAME], |r| r.get(0))
+        .optional()?;
+    Ok(recorded.is_some())
+}
+
+/// Outcome of post-import identity finalization ([`finalize_post_import`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PostImportBackfill {
+    /// `true` when `identity.v1.backfill` ran natively as a schema part after
+    /// the import (target DB opened with `pre_backfill_schema_parts`).
+    pub applied_backfill_part: bool,
+    /// `agents` rows whose `agent_id` was minted post-import.
+    pub agents_minted: u64,
+    /// `nodes` rows whose `node_id` was minted post-import.
+    pub nodes_minted: u64,
+    /// `principal_names` intervals opened post-import.
+    pub intervals_opened: u64,
+}
+
+/// Mint UUIDv7 principal IDs for every `agents` and `nodes` row with a `NULL`
+/// id. Shared by [`run`] (step 1 of `identity.v1.backfill`) and
+/// [`finalize_post_import`].
+fn mint_missing_principal_ids(conn: &Connection) -> anyhow::Result<(u64, u64)> {
+    let mut agents_minted = 0u64;
+    let mut nodes_minted = 0u64;
+    for (table, column, is_agent) in [("agents", "agent_id", true), ("nodes", "node_id", false)] {
+        let rowids: Vec<i64> = conn
+            .prepare(&format!("SELECT rowid FROM {table} WHERE {column} IS NULL ORDER BY rowid"))?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut stmt = conn.prepare(&format!("UPDATE {table} SET {column} = ?1 WHERE rowid = ?2"))?;
+        for rowid in rowids {
+            let id = if is_agent {
+                crate::principals::mint_agent_id().to_string()
+            } else {
+                crate::principals::mint_node_id().to_string()
+            };
+            stmt.execute((id, rowid)).with_context(|| format!("minting {table}.{column}"))?;
+            if is_agent {
+                agents_minted += 1;
+            } else {
+                nodes_minted += 1;
+            }
+        }
+    }
+    Ok((agents_minted, nodes_minted))
+}
+
+/// Open a `principal_names` interval for every `agents` and `nodes` row that
+/// has a non-NULL id and no open interval yet. Shared by [`run`] (step 2 of
+/// `identity.v1.backfill`, with `use_reuse_table = true`) and
+/// [`finalize_post_import`] (`use_reuse_table = false`).
+fn open_missing_intervals(conn: &Connection, now: &str, use_reuse_table: bool) -> anyhow::Result<u64> {
+    let mut opened = 0u64;
+    for (table, kind, id, name, at) in [
+        ("agents", "agent", "agent_id", "label", "created_at"),
+        ("nodes", "node", "node_id", "node", "registered_at"),
+    ] {
+        // The start: the row's own creation time in the storage form, else
+        // the migration instant; for a pointable candidate during native
+        // backfill, none.
+        let pointable = if use_reuse_table && kind == "agent" {
+            "(SELECT c.forget_event FROM temp.identity_backfill_reuse c WHERE c.agent_rowid = a.rowid)"
+        } else {
+            "NULL"
+        };
+        // (org_id, id, name, start, forget event of a pointable candidate)
+        type Opening = (String, String, String, Option<String>, Option<String>);
+        let rows: Vec<Opening> = conn
+            .prepare(&format!(
+                "SELECT a.org_id, a.{id}, a.{name}, \
+                        COALESCE(strftime('{STORAGE_FORM}', a.{at}), ?1), {pointable} \
+                 FROM {table} a \
+                 WHERE a.{id} IS NOT NULL \
+                   AND NOT EXISTS (SELECT 1 FROM principal_names p \
+                       WHERE p.kind = '{kind}' AND p.id = a.{id} AND p.to_at IS NULL) \
+                 ORDER BY a.rowid"
+            ))?
+            .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+            .collect::<Result<_, _>>()?;
+        for (org, pid, label, from, forget) in rows {
+            let from_at = if forget.is_some() { None } else { from };
+            conn.execute(
+                "INSERT INTO principal_names (org_id, kind, id, label, from_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                (&org, kind, &pid, &label, &from_at),
+            )
+            .with_context(|| format!("opening the interval of {table} {kind} id {pid}"))?;
+            opened += 1;
+            if let Some(event) = forget {
+                let seq = conn.last_insert_rowid();
+                conn.execute(
+                    "INSERT INTO principal_names_start_unknown (seq, org_id, forget_event, recorded_at) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    (seq, &org, &event, now),
+                )?;
+            }
+        }
+    }
+    Ok(opened)
+}
+
+/// Finalize principal identities after importing legacy rows from a Python hub
+/// database into `db` (#2941).
+///
+/// - When `identity.v1.backfill` has not been applied yet (a target DB opened
+///   with `ua_import::pre_backfill_schema_parts()`), applies [`BACKFILL_PART`]
+///   natively over the imported data so `agent_id`/`node_id` minting,
+///   `forget_reuse_candidates`, `principal_names`, label-resolved I5
+///   references, unresolved counts, watermarks, guards and propagation
+///   triggers all run with the exact released DDL.
+/// - When `identity.v1.backfill` was already applied (an existing target DB or
+///   a caller that opened with `ua_import::schema_parts()`), this fallback
+///   cannot record unknown starts or `identity_backfill_unresolved` counts
+///   (the released guards are already installed): it refuses if any agent
+///   needing an interval is a forget-and-reuse candidate (a fresh re-import
+///   into a new database is required), and otherwise mints missing principal
+///   IDs and opens their `principal_names` intervals in `STORAGE_FORM`, firing
+///   the installed propagation triggers for rows above the watermark.
+pub fn finalize_post_import(db: &crate::Db) -> anyhow::Result<PostImportBackfill> {
+    let applied = db.apply_parts(&[BACKFILL_PART])?;
+    if !applied.is_empty() {
+        return Ok(PostImportBackfill { applied_backfill_part: true, ..Default::default() });
+    }
+    let mut stats = PostImportBackfill::default();
+    db.write(|tx| {
+        let unopened_agents: std::collections::BTreeMap<i64, String> = tx
+            .prepare(
+                "SELECT a.rowid, a.label FROM agents a \
+                 WHERE a.agent_id IS NULL \
+                    OR NOT EXISTS (SELECT 1 FROM principal_names p \
+                        WHERE p.kind = 'agent' AND p.id = a.agent_id AND p.to_at IS NULL) \
+                 ORDER BY a.rowid",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        if !unopened_agents.is_empty() {
+            let candidates = crate::identity::forget_reuse_candidates(tx)?;
+            let blocked: Vec<String> =
+                candidates.iter().filter_map(|c| unopened_agents.get(&c.rowid).cloned()).collect();
+            if !blocked.is_empty() {
+                return Err(ua_core::UaError::InvalidArgument(format!(
+                    "cannot heal post-import principal identities on an already-backfilled database: {} \
+                     imported agent(s) ({}) are forget-and-reuse candidates that require \
+                     identity.v1.backfill to run natively (unknown interval starts and unresolved counters \
+                     cannot be written after backfill guards are installed); re-import into a fresh database \
+                     instead",
+                    blocked.len(),
+                    blocked.join(", ")
+                )));
+            }
+        }
+        let (agents_minted, nodes_minted) = mint_missing_principal_ids(tx)?;
+        let now = ua_core::time::now();
+        let intervals_opened = open_missing_intervals(tx, &now, false)?;
+        stats.agents_minted = agents_minted;
+        stats.nodes_minted = nodes_minted;
+        stats.intervals_opened = intervals_opened;
+        Ok(())
+    })?;
+    Ok(stats)
+}
+
 fn backfill_run(conn: &Connection, args: &'static [&'static str], released: bool) -> anyhow::Result<String> {
     if args.is_empty() {
         bail!("a backfill part must list at least one reference");
@@ -572,19 +751,7 @@ fn run(conn: &Connection, entries: &[Entry], released: bool) -> anyhow::Result<S
     }
 
     // 1. Mint an id for every principal row without one.
-    for (table, column, mint) in [
-        ("agents", "agent_id", (|| crate::principals::mint_agent_id().to_string()) as fn() -> String),
-        ("nodes", "node_id", || crate::principals::mint_node_id().to_string()),
-    ] {
-        let rowids: Vec<i64> = conn
-            .prepare(&format!("SELECT rowid FROM {table} WHERE {column} IS NULL ORDER BY rowid"))?
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<_, _>>()?;
-        let mut stmt = conn.prepare(&format!("UPDATE {table} SET {column} = ?1 WHERE rowid = ?2"))?;
-        for rowid in rowids {
-            stmt.execute((mint(), rowid)).with_context(|| format!("minting {table}.{column}"))?;
-        }
-    }
+    mint_missing_principal_ids(conn)?;
 
     // 2. Open an interval for every principal without an open one.
     let now = ua_core::time::now();
@@ -600,46 +767,7 @@ fn run(conn: &Connection, entries: &[Entry], released: bool) -> anyhow::Result<S
             stmt.execute((c.rowid, &c.forget_event))?;
         }
     }
-    for (table, kind, id, name, at) in [
-        ("agents", "agent", "agent_id", "label", "created_at"),
-        ("nodes", "node", "node_id", "node", "registered_at"),
-    ] {
-        // The start: the row's own creation time in the storage form, else
-        // the migration instant; for a pointable candidate, none.
-        let pointable = if kind == "agent" {
-            "(SELECT c.forget_event FROM temp.identity_backfill_reuse c WHERE c.agent_rowid = a.rowid)"
-        } else {
-            "NULL"
-        };
-        // (org_id, id, name, start, forget event of a pointable candidate)
-        type Opening = (String, String, String, Option<String>, Option<String>);
-        let rows: Vec<Opening> = conn
-            .prepare(&format!(
-                "SELECT a.org_id, a.{id}, a.{name}, \
-                        COALESCE(strftime('{STORAGE_FORM}', a.{at}), ?1), {pointable} \
-                 FROM {table} a WHERE NOT EXISTS (SELECT 1 FROM principal_names p \
-                     WHERE p.kind = '{kind}' AND p.id = a.{id} AND p.to_at IS NULL) \
-                 ORDER BY a.rowid"
-            ))?
-            .query_map([&now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
-            .collect::<Result<_, _>>()?;
-        for (org, pid, label, from, forget) in rows {
-            let from_at = if forget.is_some() { None } else { from };
-            conn.execute(
-                "INSERT INTO principal_names (org_id, kind, id, label, from_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-                (&org, kind, &pid, &label, &from_at),
-            )
-            .with_context(|| format!("opening the interval of {table} {kind} id {pid}"))?;
-            if let Some(event) = forget {
-                let seq = conn.last_insert_rowid();
-                conn.execute(
-                    "INSERT INTO principal_names_start_unknown (seq, org_id, forget_event, recorded_at) \
-                     VALUES (?1, ?2, ?3, ?4)",
-                    (seq, &org, &event, &now),
-                )?;
-            }
-        }
-    }
+    open_missing_intervals(conn, &now, true)?;
 
     // 3. Fill every label-resolved reference, then count what stays NULL.
     for e in entries {

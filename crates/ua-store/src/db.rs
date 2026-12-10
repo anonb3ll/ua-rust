@@ -357,6 +357,14 @@ impl Db {
         out
     }
 
+    /// Apply additional schema parts on the writer connection (for example,
+    /// running `identity.v1.backfill` after `ua import python-hub` copies
+    /// legacy rows into a freshly opened database).
+    pub fn apply_parts<P: Into<Part> + Copy>(&self, parts: &[P]) -> anyhow::Result<Vec<&'static str>> {
+        let mut conn = self.inner.writer.lock().map_err(|_| anyhow::anyhow!("writer lock poisoned"))?;
+        crate::schema::apply(&mut conn, parts)
+    }
+
     /// Run `f` on a read connection. Blocking: from async code use
     /// [`Db::read_async`].
     pub fn read<T>(&self, f: impl FnOnce(&Connection) -> UaResult<T>) -> UaResult<T> {
