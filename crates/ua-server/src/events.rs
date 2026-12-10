@@ -1333,17 +1333,48 @@ mod tests {
                 .seq)
             })
             .unwrap();
+        let seq_b2 = state
+            .hub
+            .db()
+            .write(|tx| {
+                Ok(ledger::append(
+                    tx,
+                    EventInput::new("org-b", "agent.harness_config.report", json!({ "node": "b-node-2" })),
+                )?
+                .unwrap()
+                .seq)
+            })
+            .unwrap();
 
         let (items_a, stream_a) = drain_with(stream_a, seq_a).await;
         assert_eq!(seqs(&items_a), vec![seq_a], "org-a must see only org-a: {items_a:?}");
         assert_eq!(stream_a.visibility_reads, 0, "ordinary-channel org check stays in memory");
 
-        let (items_b, stream_b) = drain_with(stream_b, seq_b).await;
-        assert_eq!(seqs(&items_b), vec![seq_b], "org-b must see only org-b: {items_b:?}");
+        let (items_b, stream_b) = drain_with(stream_b, seq_b2).await;
+        assert_eq!(
+            seqs(&items_b),
+            vec![seq_b, seq_b2],
+            "org-b must skip intervening org-a event seq_a={seq_a}: {items_b:?}"
+        );
         assert_eq!(stream_b.visibility_reads, 0);
 
-        let (items_admin, stream_admin) = drain_with(stream_admin, seq_a).await;
-        assert_eq!(seqs(&items_admin), vec![seq_b, seq_a], "unrestricted admin sees both: {items_admin:?}");
+        let (items_admin, stream_admin) = drain_with(stream_admin, seq_b2).await;
+        assert_eq!(
+            seqs(&items_admin),
+            vec![seq_b, seq_a, seq_b2],
+            "unrestricted admin sees all orgs: {items_admin:?}"
+        );
         assert_eq!(stream_admin.visibility_reads, 0);
+
+        // Backfill (`Last-Event-ID` / `since_seq`) must also isolate ordinary
+        // events by org without leaking intervening cross-org rows.
+        let mut backfill_b = scoped(&state, "agent.", local_auth(), &org_b_op, seq_b);
+        backfill_b.backfill(seq_b).await;
+        let (backfill_items_b, _) = drain_with(backfill_b, seq_b2).await;
+        assert_eq!(
+            seqs(&backfill_items_b),
+            vec![seq_b2],
+            "org-b backfill past seq_b must skip org-a seq_a={seq_a}: {backfill_items_b:?}"
+        );
     }
 }
