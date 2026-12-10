@@ -300,6 +300,7 @@ pub fn k_hop<R: GraphRead>(repo: &mut R, req: KHopRequest) -> UaResult<KHopResul
     if ordered_node_ids.len() > max_nodes {
         ordered_node_ids.truncate(max_nodes);
         frontier.truncate(max_nodes);
+        visited_nodes = ordered_node_ids.iter().cloned().collect();
         truncated = true;
         truncation_reason = Some("node_cap".to_string());
     }
@@ -833,6 +834,10 @@ pub fn seed_expand<R: GraphRead>(repo: &mut R, req: SeedExpandRequest) -> UaResu
             },
         });
     }
+    let total_seed_weight: f64 = seed_weights.values().sum();
+    if !total_seed_weight.is_finite() || total_seed_weight <= 0.0 {
+        return Err(UaError::invalid("total seed weight must be finite and > 0.0"));
+    }
 
     // Attempt exact slice first; fall back to bounded 2-hop ego subgraph if org exceeds caps.
     // Both paths run under SQLite's progress_handler wall-clock deadline.
@@ -973,7 +978,6 @@ pub fn seed_expand<R: GraphRead>(repo: &mut R, req: SeedExpandRequest) -> UaResu
     };
 
     // Teleport vector normalized to sum = 1.0
-    let total_seed_weight: f64 = seed_weights.values().sum();
     let mut teleport = vec![0.0f64; n];
     for (sid, w) in &seed_weights {
         if let Some(&idx) = id_to_idx.get(sid) {

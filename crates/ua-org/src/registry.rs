@@ -465,7 +465,8 @@ pub fn register_seat_by(
     let offices = repo.offices(org_id)?;
     let office = offices
         .iter()
-        .find(|o| o.slug.eq_ignore_ascii_case(office_query) || o.name.eq_ignore_ascii_case(office_query))
+        .find(|o| o.slug.eq_ignore_ascii_case(office_query))
+        .or_else(|| offices.iter().find(|o| o.name.eq_ignore_ascii_case(office_query)))
         .ok_or_else(|| UaError::not_found(format!("unknown office {office_query:?}")))?;
     let allowed = repo.allowed_profiles(org_id)?;
     let profile = one_profile(&input.profile, &allowed)?;

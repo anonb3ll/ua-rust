@@ -70,8 +70,9 @@ pub struct RestoreArgs {
     /// Skip writing a `.pre-restore-*.bak` safety copy of the existing database.
     #[arg(long)]
     pub no_safety_backup: bool,
-    /// Invalidate active UI sessions, login links, OAuth grants/tokens/codes/requests,
-    /// and node session credentials inside the restore transaction (does not revoke
+    /// Invalidate active UI sessions, login links, passkey challenges
+    /// (`webauthn_states`), OAuth grants/tokens/codes/requests, and node
+    /// session credentials inside the restore transaction (does not revoke
     /// `agent_tokens`, static `UA_AGENT_TOKENS`, or `managed_secrets`).
     #[arg(long)]
     pub revoke_sessions: bool,
@@ -164,19 +165,7 @@ pub fn run_restore(cfg: &Config, args: RestoreArgs) -> anyhow::Result<()> {
         Some(ua_import::HubLock::acquire(&db_path, "restore")?)
     };
 
-    // A backup of a rehearsal copy carries its marker: restored as the hub,
-    // `ua serve` and every hub command would refuse it.
-    // An unreadable marker warns too (fail closed): the restored database
-    // would be refused by every hub command either way.
-    let rehearsal = match ua_store::identity::rehearsal_marker_at(&args.from) {
-        Ok(marked) => marked.then(|| REHEARSAL_BACKUP.to_string()),
-        Err(e) => Some(format!("{REHEARSAL_UNREADABLE}: {e:#}")),
-    };
-    if let Some(w) = &rehearsal {
-        eprintln!("warning: {w}");
-    }
-
-    let mut report = restore_database(
+    let report = restore_database(
         &args.from,
         &db_path,
         RestoreOptions {
@@ -190,19 +179,10 @@ pub fn run_restore(cfg: &Config, args: RestoreArgs) -> anyhow::Result<()> {
             expected_schema: Some((ua_tools::schema_parts(), ua_tools::optional_schema_parts())),
         },
     )?;
-    if let Some(w) = rehearsal {
-        report.warnings.push(w);
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
     }
 
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
-
-/// The warning when the backup's rehearsal marker cannot be read.
-const REHEARSAL_UNREADABLE: &str = "could not read this backup's rehearsal marker; it may be an \
-    identity-migration rehearsal copy, which `ua serve` and every hub command refuse";
-
-/// The warning for restoring a backup taken from a rehearsal copy.
-const REHEARSAL_BACKUP: &str = "this backup is of an identity-migration rehearsal copy (it carries the \
-    `rehearsal` marker): `ua serve` and every hub command refuse the restored database. Restore a backup of the \
-    serving store instead";

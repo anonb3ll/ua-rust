@@ -198,15 +198,29 @@ async fn poll_repo(hub: &Hub, gh: &GitHub, repo: &BoundRepo) -> UaResult<Value> 
     // Pull requests that left the open list: merged ones close their tasks.
     let mut merged = Vec::new();
     let mut lookups = Vec::new();
+    let mut persisted_open = now_open.clone();
+    let mut lookup_error_code: Option<String> = None;
     if let Some(before) = &before {
-        for number in before.keys().filter(|n| !now_open.contains_key(n) && (!full || **n >= oldest)) {
+        for (number, head) in
+            before.iter().filter(|(n, _)| !now_open.contains_key(*n) && (!full || **n >= oldest))
+        {
             match gh.get_json(repo, &format!("pulls/{number}")).await {
                 Ok(pr) => {
                     if let Some(m) = merged_from_api(&name, &pr) {
                         merged.push(m);
                     }
                 }
-                Err(e) => lookups.push(json!({ "pr": number, "error": e.detail() })),
+                Err(e) => {
+                    // Keep failed-lookup PRs in persisted `open_json` and
+                    // withhold the ETag so the next poll retries `pulls/{number}`
+                    // instead of receiving 304 Not Modified and dropping a
+                    // merged PR (#2942).
+                    persisted_open.insert(*number, head.clone());
+                    if lookup_error_code.is_none() {
+                        lookup_error_code = Some(e.code());
+                    }
+                    lookups.push(json!({ "pr": number, "error": e.detail() }));
+                }
             }
         }
     }
@@ -225,7 +239,8 @@ async fn poll_repo(hub: &Hub, gh: &GitHub, repo: &BoundRepo) -> UaResult<Value> 
         "closure": closure,
         "lookup_errors": lookups,
     });
-    let open_json = serde_json::to_string(&now_open).unwrap_or_else(|_| "{}".into());
+    let persisted_etag = if lookups.is_empty() { new_etag } else { None };
+    let open_json = serde_json::to_string(&persisted_open).unwrap_or_else(|_| "{}".into());
     // Another organization's event carries counts and numbers, never its
     // repository name or closure text (`ledger_text`).
     let event = if org == ua_core::DEFAULT_ORG {
@@ -244,10 +259,10 @@ async fn poll_repo(hub: &Hub, gh: &GitHub, repo: &BoundRepo) -> UaResult<Value> 
         .write_async(move |tx| {
             tx.execute(
                 "INSERT INTO github_poll_repos (org_id, repo, etag, open_json, polled_at, changed_at, last_error) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, NULL) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6) \
                  ON CONFLICT (org_id, repo) DO UPDATE SET etag = excluded.etag, open_json = excluded.open_json, \
-                 polled_at = excluded.polled_at, changed_at = excluded.changed_at, last_error = NULL",
-                rusqlite::params![org, name, new_etag, open_json, now],
+                 polled_at = excluded.polled_at, changed_at = excluded.changed_at, last_error = excluded.last_error",
+                rusqlite::params![org, name, persisted_etag, open_json, now, lookup_error_code],
             )?;
             if changed {
                 emit(tx, &org, "agent.github.polled", event, GITHUB_ACTOR)?;

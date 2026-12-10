@@ -1,7 +1,8 @@
 # Operations guide
 
 This guide covers bootstrapping, health checking, backing up, restoring, and
-running `ua` in production. All deployment files under `deploy/` are
+running `ua` in production, and the release step that folds the changelog
+fragments (section 9). All deployment files under `deploy/` are
 ready-to-adapt templates using placeholder paths and identities.
 
 Run every hub administrative command (`ua init`, `ua doctor`, `ua backup`,
@@ -288,8 +289,9 @@ Key restore safeguards:
    via `fs::rename`, stale sidecars are cleared, WAL mode + `ops.restored` +
    post-install checks run, and on failure the original DB + sidecars are restored in
    place (or rollback staging is preserved on disk and reported if rollback itself
-   fails). Pass `--revoke-sessions` to invalidate UI sessions, login links, OAuth
-   grants/tokens/codes/requests, and node `session_credentials` in the restore
+   fails). Pass `--revoke-sessions` to invalidate UI sessions, login links,
+   passkey challenges (`webauthn_states`), OAuth grants/tokens/codes/requests,
+   and node `session_credentials` in the restore
    transaction; **note that `--revoke-sessions` does not revoke `agent_tokens`,
    static `UA_AGENT_TOKENS`, or `managed_secrets` ciphertext**—rotate compromised agent
    tokens (`ua token revoke`/`rotate`) and managed secrets separately.
@@ -892,3 +894,27 @@ A rename of the person's membership, or a removal and re-add, also ends their
 sessions, even within the same second: a session carries its membership's
 generation (a counter, never a timestamp) and resolves only while it is
 current. `ua restore --revoke-sessions` revokes every session (section 4).
+
+## 9. Cutting a release: fold the changelog fragments
+
+Pull requests do not edit `CHANGELOG.md`; each adds its entries as
+`changelog.d/<task-id>.md` (format: `changelog.d/README.md`). When a release
+is cut, fold them in by hand on a release branch, before the version heading
+is written:
+
+```sh
+scripts/changelog-compile.sh --check   # every fragment valid; changes nothing
+scripts/changelog-compile.sh           # fold, delete the fragments, list them
+git diff CHANGELOG.md                  # review the folded entries
+git add -A CHANGELOG.md changelog.d/
+```
+
+The compile takes the fragments in ascending task-id order and puts each
+fragment's entries at the top of its section under `[Unreleased]`, so the
+newest task reads first. It deletes every fragment it folded, so running it
+again adds nothing. Then turn `[Unreleased]` into the version's section, as
+Keep a Changelog describes, and write a new empty `[Unreleased]` above it with
+the same section headings (`### Added`, `### Changed` and the rest): the
+fragment check run on every pull request needs them. Open the release pull
+request. Because it deletes every fragment and leaves none behind, the CI
+changelog gate (`scripts/changelog-gate.sh`) accepts its `CHANGELOG.md` edit.
