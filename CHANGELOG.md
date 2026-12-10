@@ -1194,19 +1194,6 @@ from its commit history.
 
 ### Fixed
 
-- `ua import python-hub` (`ua-import`) now finalizes principal identities
-  after copying legacy rows: `ua_import::import_schema_parts()` checks
-  `schema_parts` read-only (not file existence) and opens any target where
-  `identity.v1.backfill` is not yet recorded (fresh, refused, or interrupted
-  imports) with `pre_backfill_schema_parts()`, then runs `identity.v1.backfill`
-  natively once all tables and ledger rows are imported. Imports into an
-  already-backfilled database refuse loudly if any agent needing an interval is
-  a forget-and-reuse candidate (and otherwise mint `NULL` `agents.agent_id` /
-  `nodes.node_id` rows, open their `principal_names` intervals and note that a
-  fresh re-import into a new database is recommended for full backfill
-  accounting); databases previously imported before this fix should be freshly
-  re-imported. `fix_self_ref` also skips optional self-reference columns absent
-  from older Python hub schemas (#2941).
 - TypeScript SDK (`@unified-agent/client`, #2945): `memorySearch()` now
   treats `explanation.entity` and `explanation.entity_matches` as optional
   (matching `ua-rust`'s `memory_search` payload), `capabilityCatalog()` accepts
@@ -1238,6 +1225,7 @@ from its commit history.
   no longer grounds someone else's handoff as a party to it; and a CI run whose
   head GitHub does not report is a `mismatch` against `reviewed_head_sha`, as
   a PR's is. Both edges came over from the Python hub.
+
 - `event_log_query` keeps the Python hub's wire contract (#2930), so the
   TypeScript SDK (whose schema requires `cursor`, `source_event_count` and
   `last_event_at`) and Python-era consumers work against this hub. `since`
