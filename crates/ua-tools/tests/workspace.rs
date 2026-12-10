@@ -214,10 +214,10 @@ async fn sandbox_escapes_are_refused() {
     }
 }
 
-/// fs_* open beneath the workspace root without following links: a link the
-/// policy gate cannot see through (dangling) or that would carry the access
-/// out is refused at open time, while a path written through an in-root link
-/// still works because the gate resolves it to the canonical path first.
+/// fs_* open beneath the workspace root without following links: a dangling
+/// link out of the root is refused at the policy gate (before open), while a
+/// path written through an in-root link still works because the gate resolves
+/// it to the canonical path first.
 #[cfg(unix)]
 #[tokio::test]
 async fn fs_tools_open_beneath_the_root() {
@@ -244,17 +244,17 @@ async fn fs_tools_open_beneath_the_root() {
     env.ok("fs_write", json!({ "path": "alias/c/m.txt", "content": "via alias" })).await;
     assert_eq!(std::fs::read_to_string(env.ws.join("a/b/c/m.txt")).unwrap(), "via alias");
 
-    // A dangling leaf link out of the root: the gate cannot resolve it, the open refuses it.
+    // A dangling leaf link out of the root: canonicalize_lenient resolves the
+    // dangling target and the policy gate refuses it before open (#2946).
     symlink(outside.join("created.txt"), env.ws.join("dangling")).unwrap();
     for append in [false, true] {
         let args = json!({ "path": "dangling", "content": "x", "append": append });
-        assert_eq!(reason(&env.call("fs_write", args).await.unwrap_err()), "symlink_refused");
+        assert_eq!(reason(&env.call("fs_write", args).await.unwrap_err()), "outside_sandbox");
     }
     let args = json!({ "path": "dangling", "content": "x", "expected_content_hash": "" });
-    let e = env.call("fs_write", args).await.unwrap_err();
-    assert!(e.to_string().contains("refuse symlink destinations"), "{e}");
+    assert_eq!(reason(&env.call("fs_write", args).await.unwrap_err()), "outside_sandbox");
     let e = env.call("fs_read", json!({ "path": "dangling" })).await.unwrap_err();
-    assert_eq!(reason(&e), "symlink_refused");
+    assert_eq!(reason(&e), "outside_sandbox");
     assert!(!outside.join("created.txt").exists(), "nothing was written outside the root");
 
     // A leaf or middle link to an existing outside target is refused by the gate.

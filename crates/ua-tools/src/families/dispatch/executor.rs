@@ -471,18 +471,40 @@ fn wait_group_gone(pgid: i64) -> bool {
 
 /// Attempt to stop a run's process. Blocking (it may wait briefly for an
 /// orphan group to exit). Returns `killed` (a child this process
-/// supervises, signalled), `killed_orphan` (a proven orphan group,
-/// signalled and empty), `kill_unconfirmed` (a proven orphan group,
-/// signalled, a member still present), `already_gone` (no process recorded,
-/// or the recorded child and its whole group no longer exist) or `not_ours`
-/// (something may still run that this process cannot vouch for; nothing is
-/// signalled).
+/// supervises at the same fence, signalled), `stale_fence` (this process
+/// supervises a different fence of the same run; nothing is signalled),
+/// `killed_orphan` (a proven orphan group, signalled and empty),
+/// `kill_unconfirmed` (a proven orphan group, signalled, a member still
+/// present), `already_gone` (no process recorded, or the recorded child and
+/// its whole group no longer exist) or `not_ours` (something may still run
+/// that this process cannot vouch for; nothing is signalled).
 pub(crate) fn terminate(run: &Run) -> &'static str {
-    let ours = LIVE.lock().ok().and_then(|m| m.get(&run.run_id).map(|c| (c.pgid, c.kill.clone())));
-    if let Some((pgid, kill)) = ours {
-        kill_group(pgid);
-        kill.notify_one();
-        return "killed";
+    enum LiveMatch {
+        SameFence(Option<u32>, Arc<tokio::sync::Notify>),
+        OtherFence,
+        None,
+    }
+    let matched = LIVE
+        .lock()
+        .ok()
+        .and_then(|m| {
+            m.get(&run.run_id).map(|c| {
+                if c.fence == run.fence {
+                    LiveMatch::SameFence(c.pgid, c.kill.clone())
+                } else {
+                    LiveMatch::OtherFence
+                }
+            })
+        })
+        .unwrap_or(LiveMatch::None);
+    match matched {
+        LiveMatch::SameFence(pgid, kill) => {
+            kill_group(pgid);
+            kill.notify_one();
+            return "killed";
+        }
+        LiveMatch::OtherFence => return "stale_fence",
+        LiveMatch::None => {}
     }
     let Some(pid) = run.pid else { return "already_gone" };
     if run.pgid.is_none() {
@@ -766,6 +788,7 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
                             tx,
                             &org,
                             &rid,
+                            fence,
                             &actor,
                             "launcher",
                             "cancelled_during_launch",
@@ -1245,5 +1268,55 @@ mod tests {
         for n in ["PATH", "HOME", "KEYBOARD", "MONKEY_PATCH"] {
             assert!(!looks_secret(n), "{n}");
         }
+    }
+
+    #[tokio::test]
+    async fn terminate_refuses_stale_fence_without_signalling_newer_live_child() {
+        let run_id = format!("run-fence-guard-{}", std::process::id());
+        let kill = Arc::new(Notify::new());
+        let notified = kill.notified();
+        tokio::pin!(notified);
+        // Register fence 2 as the live supervised child for this run_id.
+        LIVE.lock().unwrap().insert(run_id.clone(), LiveChild { fence: 2, pgid: None, kill: kill.clone() });
+
+        let make_run = |fence: i64| Run {
+            run_id: run_id.clone(),
+            org_id: ua_core::DEFAULT_ORG.into(),
+            task_id: 1,
+            agent_label: "worker-1".into(),
+            agent_id: None,
+            harness: None,
+            state: "running".into(),
+            fence,
+            attempt: fence,
+            termination_outcome: None,
+            pid: Some(999_999),
+            evidence_ref: None,
+            failure_reason: None,
+            lease_expires_at: None,
+            workdir: None,
+            prompt: None,
+            pgid: None,
+            pid_start_time: None,
+            supervisor_pid: None,
+            supervisor_start_time: None,
+        };
+
+        // A stale fence 1 terminate call must return stale_fence and never
+        // notify fence 2's kill handle or fall through to orphan_proof.
+        assert_eq!(terminate(&make_run(1)), "stale_fence");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut notified).await.is_err(),
+            "stale fence must not wake the live newer fence's kill handle"
+        );
+
+        // Matching fence 2 signals and wakes the live handle.
+        assert_eq!(terminate(&make_run(2)), "killed");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), notified).await.is_ok(),
+            "matching fence must notify the live child's kill handle"
+        );
+
+        live_remove(&run_id, 2);
     }
 }

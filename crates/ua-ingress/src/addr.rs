@@ -28,8 +28,9 @@
 //!   (`2001:db8::/32`, `3fff::/20`) and IETF protocol assignments `2001::/23`
 //!   (Teredo included);
 //! - IPv6 forms that carry an IPv4 address (mapped, compatible, translated,
-//!   NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`, 6to4)
-//!   whose IPv4 address is refused;
+//!   NAT64 well-known `64:ff9b::/96`, 6to4) whose IPv4 address is refused
+//!   (RFC 8215 local-use NAT64 `64:ff9b:1::/48` is non-globally-routable and
+//!   permits non-`/96` RFC 6052 encodings, so it is refused as reserved);
 //! - the IPv4-compatible form `::a.b.c.d` whatever it carries: RFC 4291
 //!   deprecated it, it sits in `::/8`, which is not routed on the internet,
 //!   and no current transition mechanism produces it, so no reachable
@@ -177,8 +178,8 @@ pub fn embedded_v4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
     if s[..4] == [0; 4] && s[4] == 0xffff && s[5] == 0 {
         return Some(from(s[6], s[7])); // ::ffff:0:a.b.c.d (translated)
     }
-    if s[0] == 0x64 && s[1] == 0xff9b && (s[2..6] == [0; 4] || s[2] == 1) {
-        return Some(from(s[6], s[7])); // NAT64, well-known and local-use
+    if s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4] {
+        return Some(from(s[6], s[7])); // NAT64 well-known prefix (RFC 6052 64:ff9b::/96)
     }
     if s[0] == 0x2002 {
         return Some(from(s[1], s[2])); // 6to4
@@ -414,13 +415,14 @@ mod tests {
             ("::ffff:0:127.0.0.1", Some("loopback")),
             ("::ffff:0:192.168.0.1", Some("private")),
             ("::ffff:0:8.8.8.8", None),
-            // NAT64, well-known and local-use: judged as the IPv4 address.
-            // The rest of 64:ff9b::/32 is outside 2000::/3.
+            // NAT64 well-known (64:ff9b::/96): judged as the IPv4 address.
+            // Local-use 64:ff9b:1::/48 and the rest of 64:ff9b::/32 fall
+            // outside 2000::/3 and are refused as reserved.
             ("64:ff9b::7f00:1", Some("loopback")),
             ("64:ff9b::a9fe:a9fe", Some("link-local (includes cloud metadata)")),
             ("64:ff9b::808:808", None),
-            ("64:ff9b:1::808:808", None),
-            ("64:ff9b:1::a00:1", Some("private")),
+            ("64:ff9b:1::808:808", Some("reserved")),
+            ("64:ff9b:1::a00:1", Some("reserved")),
             ("64:ff9b:2::808:808", Some("reserved")),
             // 6to4: judged as the IPv4 address.
             ("2002:7f00:1::", Some("loopback")),
@@ -444,7 +446,7 @@ mod tests {
         let table: &[(&str, Option<&str>, Option<&str>)] = &[
             // (address, Class::Public, Class::GlobalUnicastOnly)
             ("64:ff9b::808:808", None, Some("NAT64")),
-            ("64:ff9b:1::808:808", None, Some("NAT64")),
+            ("64:ff9b:1::808:808", Some("reserved"), Some("reserved")),
             ("2002:808:808::", None, Some("6to4")),
             ("64:ff9b::7f00:1", Some("loopback"), Some("loopback")),
             ("2002:a00:1::", Some("private"), Some("private")),
@@ -633,12 +635,29 @@ mod tests {
         all
     }
 
-    /// The one class where [`Class::Public`] is deliberately stricter than
-    /// the old web classifier: IPv4-compatible `::a.b.c.d` of a public IPv4
-    /// address (deprecated, not routed, so no reachable destination).
+    /// Classes where [`Class::Public`] is deliberately stricter than the old
+    /// web classifier:
+    /// - IPv4-compatible `::a.b.c.d` of a public IPv4 address (deprecated, not
+    ///   routed);
+    /// - RFC 8215 local-use NAT64 `64:ff9b:1::/48` (non-globally-routable, and
+    ///   RFC 6052 /48, /56, /64 embeddings put the IPv4 target in `s[3..6]`
+    ///   while ignoring `s[6..8]`, #2946).
     fn public_stricter_than_web(ip: IpAddr) -> bool {
         let IpAddr::V6(a) = ip else { return false };
-        a.segments()[..6] == [0; 6]
+        let s = a.segments();
+        s[..6] == [0; 6] || (s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1)
+    }
+
+    #[test]
+    fn nat64_local_use_prefix_is_refused_in_public_class() {
+        // Well-known RFC 6052 64:ff9b::/96 of a public IPv4 remains allowed.
+        assert!(is_public("64:ff9b::808:808".parse().unwrap()));
+        // Well-known /96 of link-local metadata stays refused.
+        assert!(!is_public("64:ff9b::a9fe:a9fe".parse().unwrap()));
+        // Local-use RFC 8215 64:ff9b:1::/48 is refused even with a public suffix.
+        assert!(!is_public("64:ff9b:1::808:808".parse().unwrap()));
+        // RFC 6052 /48 local-use encoding 169.254.169.254 in middle segments with 8.8.8.8 suffix.
+        assert!(!is_public("64:ff9b:1:a9fe:00a9:fe00:0808:0808".parse().unwrap()));
     }
 
     #[test]

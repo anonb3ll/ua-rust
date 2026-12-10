@@ -53,6 +53,28 @@ jobs:
       # The allowlist's class scoping is the guard that keeps a role-name
       # exception from hiding a private address on the same line; pin it.
       - run: scripts/vocab-check-selftest.sh
+      # Changelog entries go in changelog.d/<task-id>.md, not CHANGELOG.md, so
+      # one landing stops making every open PR conflict (#2953). The gate runs
+      # from the head because main had no copy when it was added; it is a
+      # process check that reads no secret, not a security boundary.
+      #
+      # The changed files come from git, not the API, so the job needs no new
+      # permission. The checkout is the PR's merge commit at depth 1; fetching
+      # that commit at depth 2 brings its first parent, the base it was merged
+      # onto, and the diff between the two is exactly what the PR changes, with
+      # no merge-base search however far the base has moved.
+      - name: Changelog fragments
+        if: github.event_name == 'pull_request'
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          git fetch --no-tags --depth=2 origin "$(git rev-parse HEAD)"
+          if ! git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+            echo "expected the PR's merge commit to be checked out" >&2
+            exit 1
+          fi
+          git diff --no-renames --name-status HEAD^1 HEAD >"$RUNNER_TEMP/pr-files"
+          scripts/changelog-gate.sh "$PR_NUMBER" <"$RUNNER_TEMP/pr-files"
 
   check:
     runs-on: ubuntu-latest

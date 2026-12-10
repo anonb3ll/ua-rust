@@ -946,6 +946,8 @@ fn v6_kind(ip: Ipv6Addr) -> Option<&'static str> {
     let s = ip.segments();
     if ip.is_loopback() {
         Some("loopback address")
+    } else if s[0] == 0x64 && s[1] == 0xff9b && s[2] == 1 {
+        Some("local-use NAT64 address")
     } else if (s[0] & 0xfe00) == 0xfc00 {
         Some("unique local address")
     } else if (s[0] & 0xffc0) == 0xfe80 {
@@ -1296,6 +1298,8 @@ mod tests {
         assert_eq!(host_kind("0177.0.0.1"), Some("loopback address"));
         assert_eq!(host_kind("0x7f.1"), Some("loopback address"));
         assert_eq!(host_kind("2130706433"), Some("loopback address"));
+        assert_eq!(host_kind("[64:ff9b:1::a00:1]"), Some("local-use NAT64 address"));
+        assert_eq!(host_kind("[64:ff9b:1::808:808]"), Some("local-use NAT64 address"));
         assert_eq!(host_kind("8.8.8.8"), None);
     }
 

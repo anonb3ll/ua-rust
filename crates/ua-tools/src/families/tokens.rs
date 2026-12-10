@@ -408,7 +408,7 @@ fn require_human_rotate(caller: &ua_core::Caller, _args: &Value) -> UaResult<()>
     require_human_caller(caller, "agent_token_rotate")
 }
 
-fn is_human_label(cfg: &ua_core::Config, label: &str) -> bool {
+pub fn is_human_label(cfg: &ua_core::Config, label: &str) -> bool {
     ua_org::authz::person_labels(cfg).any(|h| h.eq_ignore_ascii_case(label))
 }
 

@@ -1466,7 +1466,14 @@ pub fn verify_bundle_dir_with_limits(
             ));
         }
     };
-    let withheld_sum: u64 = withheld.classes.values().sum();
+    let Some(withheld_sum) = withheld.classes.values().try_fold(0u64, |acc, &n| acc.checked_add(n)) else {
+        verdict.integrity = ClaimReport::new(ClaimStatus::Refused, "withheld.json class counts overflow u64");
+        return Ok(verdict.refuse(
+            "withheld_count_mismatch",
+            "withheld.json class counts overflow u64",
+            Some(json!({ "file": "withheld.json" })),
+        ));
+    };
     if withheld.total != withheld_sum || withheld.total != manifest.counts.withheld_total {
         verdict.integrity = ClaimReport::new(ClaimStatus::Refused, "withheld.json total mismatch");
         return Ok(verdict.refuse(
@@ -1774,7 +1781,7 @@ pub fn verify_bundle_dir_with_limits(
             continue;
         }
 
-        let expected_hash = compute_entry_hash_for_version(
+        let Some(expected_hash) = compute_entry_hash_for_version(
             ev.hash_v,
             ev.prev_hash.as_deref(),
             &ev.ulid,
@@ -1786,8 +1793,17 @@ pub fn verify_bundle_dir_with_limits(
             &ev.created_at,
             ev.dedupe_key.as_deref(),
             Some(ev.org_id.as_str()),
-        )
-        .expect("hash_v validated above");
+        ) else {
+            verdict.integrity = ClaimReport::new(
+                ClaimStatus::Refused,
+                format!("event at {pos:?} has invalid org_id for hash_v = {}", ev.hash_v),
+            );
+            return Ok(verdict.refuse(
+                "invalid_org_id",
+                format!("event at {pos:?} has invalid org_id {:?} for hash_v = {}", ev.org_id, ev.hash_v),
+                Some(json!({ "seq": ev.seq, "org_seq": ev.org_seq, "hash_v": ev.hash_v })),
+            ));
+        };
         if !expected_hash.eq_ignore_ascii_case(entry_hash) {
             verdict.integrity =
                 ClaimReport::new(ClaimStatus::Refused, format!("entry_hash mismatch at {pos:?}"));

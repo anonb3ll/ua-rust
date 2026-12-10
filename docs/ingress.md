@@ -29,8 +29,10 @@ Refused in both classes:
   multicast, everything outside `2000::/3` (the rest of `64:ff9b::/32`
   included), `2001:db8::/32`, `3fff::/20` and `2001::/23`.
 - IPv6 forms that carry an IPv4 address (mapped `::ffff:a.b.c.d`,
-  translated `::ffff:0:a.b.c.d`, NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`,
-  6to4 `2002::/16`) when that IPv4 address is refused.
+  translated `::ffff:0:a.b.c.d`, well-known NAT64 `64:ff9b::/96`,
+  6to4 `2002::/16`) when that IPv4 address is refused. RFC 8215 local-use
+  NAT64 (`64:ff9b:1::/48`) is not globally routable and permits non-`/96`
+  RFC 6052 layouts, so it is refused as reserved.
 - The IPv4-compatible form `::a.b.c.d`, whatever it carries. RFC 4291
   deprecated it, it lies in `::/8`, which is not routed on the internet,
   and no current transition mechanism produces it, so no reachable

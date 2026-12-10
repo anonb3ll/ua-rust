@@ -9311,6 +9311,7 @@ const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
     ("invalid_bundle_json", 2),
     ("invalid_event_json", 1),
     ("invalid_evidence_rows", 1),
+    ("invalid_org_id", 1),
     ("invalid_policy_revisions", 1),
     ("invalid_receipt_filename", 2),
     ("invalid_receipt_json", 1),
@@ -9325,7 +9326,7 @@ const ROWS_REGION_REFUSALS: &[(&str, usize)] = &[
     // `unlisted_payload_in_clear` or `forbidden_private_content`, by the
     // class a row's content scan finds.
     ("var reason", 1),
-    ("withheld_count_mismatch", 2),
+    ("withheld_count_mismatch", 3),
 ];
 
 /// The functions the main path calls once it reads the rows (and does not
@@ -11768,4 +11769,57 @@ fn pre_2913_v3_snapshot_without_withheld_approval_stamps_loads_and_counts() {
         vec![2],
         "expected single entry counting seq=11 (despite ts tie) + seq=None at ts_in, got {mixed_counts:?}"
     );
+}
+
+#[test]
+fn withheld_class_sum_overflow_and_hash_v2_empty_org_id_refuse_without_panicking() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust = BundleVerifyTrust {
+        anchor: Some(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk }),
+        ..Default::default()
+    };
+
+    // 1. Overflowing `withheld.json` class counts must return a clean Refused verdict,
+    //    not wrap or panic.
+    let overflow_dir = tempdir().unwrap();
+    let overflow_bundle = overflow_dir.path().join("bundle");
+    copy_dir_recursive(&fixtures_root().join("good_hub"), &overflow_bundle);
+    let mut classes = BTreeMap::new();
+    classes.insert("a".to_string(), u64::MAX);
+    classes.insert("b".to_string(), 1u64);
+    let withheld = WithheldReport { total: 0, classes };
+    std::fs::write(overflow_bundle.join("withheld.json"), to_canonical_bytes(&withheld).unwrap()).unwrap();
+    remanifest_and_resign(&overflow_bundle, &sk, false);
+    let v = verify_bundle_dir(&overflow_bundle, &trust).unwrap();
+    assert!(!v.ok);
+    assert_eq!(v.exit_code, 1);
+    assert_eq!(v.reason.as_deref(), Some("withheld_count_mismatch"), "{v:?}");
+
+    // 2. A hash_v = 2 event with an empty `org_id` must return a clean Refused verdict
+    //    instead of panicking on `compute_entry_hash_for_version(...).expect(...)`.
+    let bad_org_dir = tempdir().unwrap();
+    let bad_org_bundle = bad_org_dir.path().join("bundle");
+    copy_dir_recursive(&fixtures_root().join("good_hub"), &bad_org_bundle);
+    let events_path = bad_org_bundle.join("ledger/events.jsonl");
+    let raw = std::fs::read_to_string(&events_path).unwrap();
+    let mut lines: Vec<String> = Vec::new();
+    let mut mutated = false;
+    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+        let mut ev: BundleLedgerEvent = serde_json::from_str(line).unwrap();
+        if !mutated && !ev.redacted && ev.entry_hash.is_some() {
+            ev.hash_v = HASH_V2;
+            ev.org_id = String::new();
+            mutated = true;
+        }
+        lines.push(String::from_utf8(to_canonical_bytes(&ev).unwrap()).unwrap());
+    }
+    assert!(mutated, "fixture good_hub must contain at least one hashed non-redacted event");
+    let mut out = lines.join("\n");
+    out.push('\n');
+    std::fs::write(&events_path, out).unwrap();
+    remanifest_and_resign(&bad_org_bundle, &sk, false);
+    let v = verify_bundle_dir(&bad_org_bundle, &trust).unwrap();
+    assert!(!v.ok);
+    assert_eq!(v.exit_code, 1);
+    assert_eq!(v.reason.as_deref(), Some("invalid_org_id"), "{v:?}");
 }
