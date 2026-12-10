@@ -469,6 +469,90 @@ fn later_run(conn: &Connection, args: &'static [&'static str]) -> anyhow::Result
     backfill_run(conn, args, false)
 }
 
+/// Outcome of post-import identity finalization ([`finalize_post_import`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PostImportBackfill {
+    /// `true` when `identity.v1.backfill` ran natively as a schema part after
+    /// the import (fresh target DB opened with `pre_backfill_schema_parts`).
+    pub applied_backfill_part: bool,
+    /// `agents` rows whose `agent_id` was minted post-import.
+    pub agents_minted: u64,
+    /// `nodes` rows whose `node_id` was minted post-import.
+    pub nodes_minted: u64,
+    /// `principal_names` intervals opened post-import.
+    pub intervals_opened: u64,
+}
+
+/// Finalize principal identities after importing legacy rows from a Python hub
+/// database into `db` (#2941).
+///
+/// - When `identity.v1.backfill` has not been applied yet (a fresh target DB
+///   opened with `ua_import::pre_backfill_schema_parts()`), applies
+///   [`BACKFILL_PART`] natively over the imported data so `agent_id`/`node_id`
+///   minting, `forget_reuse_candidates`, `principal_names`, label-resolved I5
+///   references, unresolved counts, watermarks, guards and propagation
+///   triggers all run with the exact released DDL.
+/// - When `identity.v1.backfill` was already applied (an existing target DB or
+///   a caller that opened with `ua_import::schema_parts()`), mints any `NULL`
+///   `agents.agent_id` / `nodes.node_id` rows and opens their `principal_names`
+///   intervals in `STORAGE_FORM`, which fires the installed propagation
+///   triggers for imported rows above the watermark.
+pub fn finalize_post_import(db: &crate::Db) -> anyhow::Result<PostImportBackfill> {
+    let applied = db.apply_parts(&[BACKFILL_PART])?;
+    if !applied.is_empty() {
+        return Ok(PostImportBackfill { applied_backfill_part: true, ..Default::default() });
+    }
+    let mut stats = PostImportBackfill::default();
+    db.write(|tx| {
+        for (table, column, is_agent) in [("agents", "agent_id", true), ("nodes", "node_id", false)] {
+            let rowids: Vec<i64> = tx
+                .prepare(&format!("SELECT rowid FROM {table} WHERE {column} IS NULL ORDER BY rowid"))?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            let mut stmt = tx.prepare(&format!("UPDATE {table} SET {column} = ?1 WHERE rowid = ?2"))?;
+            for rowid in rowids {
+                let id = if is_agent {
+                    crate::principals::mint_agent_id().to_string()
+                } else {
+                    crate::principals::mint_node_id().to_string()
+                };
+                stmt.execute((id, rowid))?;
+                if is_agent {
+                    stats.agents_minted += 1;
+                } else {
+                    stats.nodes_minted += 1;
+                }
+            }
+        }
+        let now = ua_core::time::now();
+        for (table, kind, id, name, at) in [
+            ("agents", "agent", "agent_id", "label", "created_at"),
+            ("nodes", "node", "node_id", "node", "registered_at"),
+        ] {
+            let rows: Vec<(String, String, String, String)> = tx
+                .prepare(&format!(
+                    "SELECT a.org_id, a.{id}, a.{name}, COALESCE(strftime('{STORAGE_FORM}', a.{at}), ?1) \
+                     FROM {table} a \
+                     WHERE a.{id} IS NOT NULL \
+                       AND NOT EXISTS (SELECT 1 FROM principal_names p \
+                           WHERE p.kind = '{kind}' AND p.id = a.{id} AND p.to_at IS NULL) \
+                     ORDER BY a.rowid"
+                ))?
+                .query_map([&now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<_, _>>()?;
+            for (org, pid, label, from_at) in rows {
+                tx.execute(
+                    "INSERT INTO principal_names (org_id, kind, id, label, from_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    (&org, kind, &pid, &label, &from_at),
+                )?;
+                stats.intervals_opened += 1;
+            }
+        }
+        Ok(())
+    })?;
+    Ok(stats)
+}
+
 fn backfill_run(conn: &Connection, args: &'static [&'static str], released: bool) -> anyhow::Result<String> {
     if args.is_empty() {
         bail!("a backfill part must list at least one reference");

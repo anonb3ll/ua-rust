@@ -68,6 +68,18 @@ pub fn schema_parts() -> Vec<Part> {
     parts
 }
 
+/// [`schema_parts`] without `identity.v1.backfill`, for opening a brand-new
+/// target database ahead of [`import`]. [`import`] applies
+/// `identity.v1.backfill` once every legacy table and ledger row is copied,
+/// so imported `agents`, `nodes`, `principal_names`, `forget_reuse_candidates`
+/// and label-resolved reference IDs are populated natively (#2941).
+pub fn pre_backfill_schema_parts() -> Vec<Part> {
+    schema_parts()
+        .into_iter()
+        .filter(|p| p.name != ua_store::principal_backfill::BACKFILL_PART_NAME)
+        .collect()
+}
+
 /// Tuning for a run.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -291,7 +303,10 @@ pub fn import(db: &Db, source: &Path, opts: &Options) -> anyhow::Result<Report> 
                 }
             }
             cleared_branches += eff.binding_branches_cleared;
-            if let Some(sr) = map.self_ref {
+            if let Some(sr) = map.self_ref
+                && plan.cols.iter().any(|c| c == sr.col)
+                && plan.cols.iter().any(|c| c == sr.key)
+            {
                 fix_self_ref(&src, db, map, sr)?;
             }
             if src_has_sqlite_sequence {
@@ -323,6 +338,15 @@ pub fn import(db: &Db, source: &Path, opts: &Options) -> anyhow::Result<Report> 
             Ok(())
         })?;
         report.notes.push("full-text indexes rebuilt".into());
+    }
+    let identity = ua_store::principal_backfill::finalize_post_import(db)?;
+    if identity.applied_backfill_part {
+        report.notes.push("identity.v1.backfill applied over imported rows".into());
+    } else if identity.agents_minted > 0 || identity.nodes_minted > 0 || identity.intervals_opened > 0 {
+        report.notes.push(format!(
+            "post-import principal identities finalized (agents_minted={}, nodes_minted={}, intervals_opened={})",
+            identity.agents_minted, identity.nodes_minted, identity.intervals_opened
+        ));
     }
     let verified = db.read(ledger::verify)?;
     if !verified.ok {

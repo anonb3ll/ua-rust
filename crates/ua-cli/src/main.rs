@@ -581,12 +581,12 @@ async fn run_cmd(
                         // read-only, before the exclusive lock).
                         ua_store::identity::refuse_opening_rehearsal(&cfg.db_path())?;
                         let _lock = ua_import::HubLock::acquire(&cfg.db_path(), "import")?;
-                        let db = ua_tools::hub::open_db(
-                            &cfg.db_path(),
-                            &ua_import::schema_parts(),
-                            allow_newer()?,
-                            None,
-                        )?;
+                        let parts = if cfg.db_path().exists() {
+                            ua_import::schema_parts()
+                        } else {
+                            ua_import::pre_backfill_schema_parts()
+                        };
+                        let db = ua_tools::hub::open_db(&cfg.db_path(), &parts, allow_newer()?, None)?;
                         let opts = ua_import::Options { drop_org_scope, ..Default::default() };
                         ua_import::import(&db, &from, &opts)?
                     };

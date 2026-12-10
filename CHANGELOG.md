@@ -1177,6 +1177,16 @@ from its commit history.
 
 ### Fixed
 
+- `ua import python-hub` (`ua-import`) now finalizes principal identities
+  after copying legacy rows: a fresh target database opens with
+  `ua_import::pre_backfill_schema_parts()` and runs `identity.v1.backfill`
+  natively once all tables and ledger rows are imported (and imports into an
+  already-backfilled database mint any `NULL` `agents.agent_id` /
+  `nodes.node_id` rows and open their `principal_names` intervals so the
+  installed propagation triggers fill label-resolved I5 reference IDs), instead
+  of running `identity.v1.backfill` on an empty database and leaving imported
+  principal and reference IDs permanently `NULL`; `fix_self_ref` also skips
+  optional self-reference columns absent from older Python hub schemas (#2941).
 - `event_log_query` keeps the Python hub's wire contract (#2930), so the
   TypeScript SDK (whose schema requires `cursor`, `source_event_count` and
   `last_event_at`) and Python-era consumers work against this hub. `since`

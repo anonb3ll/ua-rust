@@ -1626,3 +1626,178 @@ async fn imported_vectors_and_chunks_do_not_score_until_backfill_reembeds() {
     assert_eq!(after["retrieval"]["semantic"]["matched_count"], 1, "{after}");
     assert_eq!(after["results"][0]["id"], "note-a", "{after}");
 }
+
+/// A fresh import opened with `pre_backfill_schema_parts()` runs
+/// `identity.v1.backfill` natively after copying every legacy table, so
+/// imported agents and nodes get minted IDs, open `principal_names` intervals,
+/// populated I5 reference IDs, and real backfill watermarks (#2941).
+#[test]
+fn fresh_import_applies_identity_backfill_natively_over_imported_rows() {
+    let f = fixture();
+    {
+        let src = Connection::open(&f.path).unwrap();
+        src.execute("UPDATE tasks SET claimed_by = 'agent-1' WHERE id = 1", []).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("fresh.db");
+    let db = Db::open(&db_path, &ua_import::pre_backfill_schema_parts()).unwrap();
+    let report = ua_import::import(&db, &f.path, &opts()).unwrap();
+    assert!(
+        report.notes.iter().any(|note| note.contains("identity.v1.backfill applied")),
+        "{:?}",
+        report.notes
+    );
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM agents WHERE agent_id IS NULL"), 0);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM nodes WHERE node_id IS NULL"), 0);
+    let agent_count = n(&db, "SELECT COUNT(*) FROM agents");
+    let node_count = n(&db, "SELECT COUNT(*) FROM nodes");
+    assert!(agent_count > 0 && node_count > 0);
+    assert_eq!(
+        n(&db, "SELECT COUNT(*) FROM principal_names WHERE kind = 'agent' AND to_at IS NULL"),
+        agent_count
+    );
+    assert_eq!(
+        n(&db, "SELECT COUNT(*) FROM principal_names WHERE kind = 'node' AND to_at IS NULL"),
+        node_count
+    );
+    assert_eq!(
+        n(&db, "SELECT COUNT(*) FROM tasks WHERE claimed_by = 'agent-1' AND claimed_by_id IS NOT NULL"),
+        1
+    );
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM agent_tokens WHERE agent_id IS NULL"), 0);
+    assert_eq!(
+        n(&db, "SELECT COUNT(*) FROM message_index WHERE recipient = 'agent-1' AND recipient_id IS NOT NULL"),
+        n(&db, "SELECT COUNT(*) FROM message_index WHERE recipient = 'agent-1'")
+    );
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM schema_parts WHERE name = 'identity.v1.backfill'"), 1);
+    // Re-opening with the full schema_parts (as `ua serve` and `ua doctor` do)
+    // succeeds cleanly with zero unknown/newer parts.
+    drop(db);
+    let reopened = Db::open(&db_path, &ua_import::schema_parts()).unwrap();
+    assert!(reopened.ignored_newer_parts().is_empty());
+}
+
+/// Importing into a target database that already ran `identity.v1.backfill`
+/// (empty-DB schema open or resumed import) still mints principal IDs, opens
+/// `principal_names` intervals and fills imported reference IDs via the
+/// propagation triggers, and re-running is idempotent (#2941).
+#[test]
+fn import_into_already_backfilled_db_mints_ids_and_propagates_refs() {
+    let f = fixture();
+    {
+        let src = Connection::open(&f.path).unwrap();
+        src.execute("UPDATE tasks SET claimed_by = 'agent-1' WHERE id = 1", []).unwrap();
+    }
+    let db = target();
+    ua_import::import(&db, &f.path, &opts()).unwrap();
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM agents WHERE agent_id IS NULL"), 0);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM nodes WHERE node_id IS NULL"), 0);
+    assert_eq!(
+        n(&db, "SELECT COUNT(*) FROM tasks WHERE claimed_by = 'agent-1' AND claimed_by_id IS NOT NULL"),
+        1
+    );
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM agent_tokens WHERE agent_id IS NULL"), 0);
+
+    let minted_before: String = db
+        .read(|c| Ok(c.query_row("SELECT agent_id FROM agents WHERE label = 'agent-1'", [], |r| r.get(0))?))
+        .unwrap();
+    // Re-running import leaves minted IDs and open intervals untouched.
+    ua_import::import(&db, &f.path, &opts()).unwrap();
+    let minted_after: String = db
+        .read(|c| Ok(c.query_row("SELECT agent_id FROM agents WHERE label = 'agent-1'", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(minted_before, minted_after);
+}
+
+/// An older Python source database lacking optional self-referencing columns
+/// (`agent_tokens.rotated_from`, `task_comments.parent_comment_id`,
+/// `goals.parent_goal_id`) imports cleanly without failing in `fix_self_ref`
+/// (#2941).
+#[test]
+fn import_skips_fix_self_ref_when_source_lacks_optional_self_ref_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("older_py.db");
+    {
+        let c = Connection::open(&src_path).unwrap();
+        c.execute_batch(
+            "CREATE TABLE event_log (
+                seq INTEGER PRIMARY KEY,
+                ulid TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                originator TEXT,
+                episode_id TEXT,
+                causal_parent_id TEXT,
+                created_at TEXT NOT NULL,
+                dedupe_key TEXT,
+                prev_hash TEXT,
+                entry_hash TEXT
+            );
+            CREATE TABLE agents (
+                label TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE agent_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_label TEXT NOT NULL,
+                token_hash TEXT NOT NULL,
+                hash_algo TEXT NOT NULL DEFAULT 'sha256',
+                status TEXT NOT NULL DEFAULT 'active',
+                issued_at TEXT NOT NULL
+            );
+            CREATE TABLE tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                priority TEXT NOT NULL DEFAULT 'med',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE task_comments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id INTEGER NOT NULL,
+                author TEXT NOT NULL,
+                body TEXT NOT NULL,
+                thread_revision INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE goals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        c.execute("INSERT INTO agents (label, created_at, updated_at) VALUES ('legacy-1', ?1, ?1)", [T0])
+            .unwrap();
+        let hash = "a".repeat(64);
+        c.execute(
+            "INSERT INTO agent_tokens (id, agent_label, token_hash, status, issued_at) VALUES (1, 'legacy-1', ?1, 'active', ?2)",
+            params![hash, T0],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO tasks (id, title, created_at, updated_at) VALUES (1, 'Legacy task', ?1, ?1)",
+            [T0],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO task_comments (id, task_id, author, body, thread_revision, created_at) VALUES (1, 1, 'legacy-1', 'hi', 1, ?1)",
+            [T0],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO goals (id, title, status, created_at, updated_at) VALUES (1, 'Legacy goal', 'open', ?1, ?1)",
+            [T0],
+        )
+        .unwrap();
+    }
+    let db = Db::open_in_memory(&ua_import::pre_backfill_schema_parts()).unwrap();
+    ua_import::import(&db, &src_path, &opts()).unwrap();
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM agent_tokens WHERE agent_id IS NOT NULL"), 1);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM task_comments"), 1);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM goals"), 1);
+}
