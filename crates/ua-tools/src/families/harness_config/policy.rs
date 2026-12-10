@@ -333,6 +333,11 @@ fn check_text(b: &Bundle) -> UaResult<()> {
         if !findings.is_empty() {
             return refuse(format!("rules.{surface} refused: {}", findings.join("; ")));
         }
+        if !check_secrets("harness-rules-payload", text).is_empty()
+            || !check_private_key(surface, text).is_empty()
+        {
+            return refuse(format!("rules.{surface} contains credential material"));
+        }
     }
     for s in &b.skills {
         if let Some(why) = description_refusal(&s.description) {
@@ -341,6 +346,11 @@ fn check_text(b: &Bundle) -> UaResult<()> {
         let findings = skill_findings(&s.description, &s.body);
         if !findings.is_empty() {
             return refuse(format!("skill {:?} refused: {}", s.name, findings.join("; ")));
+        }
+        if !check_secrets("skill-body-payload", &s.body).is_empty()
+            || !check_private_key("SKILL.md", &s.body).is_empty()
+        {
+            return refuse(format!("skill {:?} body contains credential material", s.name));
         }
         for f in &s.files {
             validate_package_path(&f.path)?;

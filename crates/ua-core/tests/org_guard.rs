@@ -114,16 +114,11 @@ const SYSTEM_FOR_ALLOWED: &[(&str, usize)] = &[("ua-tools/src/families/github/mo
 /// credential resolved to, `id.org_id`.
 const RESOLVER_ALLOWED: &[(&str, usize)] = &[("ua-server/src/auth.rs", 2)];
 
-/// The only places `EventInput::new` may name an organization other than
-/// `DEFAULT_ORG`, as (path suffix, the exact argument, calls allowed there):
-/// the vault ingest mark's `record_mark`. Its row and its event both carry
-/// `m.org`, the caller's organization, and the upsert's `DO UPDATE ... WHERE
-/// vault_ingest_ledger.org_id = excluded.org_id` (a refusal when it touches
-/// nothing) makes `m.org` the affected row's organization, as the rule
-/// requires. Every vault tool is fenced to the default organization
-/// (`require_hub_org`), so the value is `DEFAULT_ORG` today; naming the
-/// caller's organization keeps the row and the event right if that fence is
-/// lifted. Nothing else may name a non-default organization.
+/// Places where `EventInput::new` names the affected row's organization rather
+/// than `DEFAULT_ORG`, as `(path suffix, exact org expression, calls allowed)`.
+/// Every converted tenant family joins this list with its pinned row-org
+/// expression so a site cannot accidentally pass `caller.org_id` instead of
+/// the affected row's organization.
 const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-tools/src/families/vault/ingest.rs", "m.org", 1),
     ("ua-tools/src/families/harness_config/mod.rs", "org", 1),

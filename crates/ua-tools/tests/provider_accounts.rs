@@ -630,6 +630,11 @@ async fn non_default_org_is_refused_provider_account_tools_and_clear_error_clear
     for (who, tool, args) in [
         (&org_b_dev, "provider_account_list", json!({})),
         (&org_b_dev, "provider_quota_status", json!({})),
+        (
+            &org_b_op,
+            "provider_account_register",
+            json!({ "label": "acct-b", "provider": "openai", "billing": "api" }),
+        ),
         (&org_b_op, "provider_account_update", json!({ "label": "acct-1", "notes": "x" })),
         (&org_b_op, "provider_account_disable", json!({ "label": "acct-1" })),
     ] {

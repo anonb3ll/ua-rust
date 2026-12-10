@@ -1436,10 +1436,26 @@ async fn multi_file_bundle_skills_enforce_front_matter_secrets_and_approval_visi
     let e = refusal(bundle_with_files(vec![make_file("SKILL.md", bad_fm)]));
     assert!(e.contains("allowed-tools"), "{e}");
 
-    // 2. Credential material in SKILL.md inside files is refused (no SKILL.md exemption).
+    // 2. Credential material in SKILL.md inside files, in skill body/content,
+    //    and in rules.* is refused.
     let fake_tok = format!("{}_{}", "ghp", "A".repeat(36));
     let bad_secret = format!("# Skill\ntoken = {fake_tok}\n");
     let e = refusal(bundle_with_files(vec![make_file("SKILL.md", &bad_secret)]));
+    assert!(e.contains("credential material"), "{e}");
+    let e = refusal(json!({
+        "version": "v-body-secret",
+        "skills": [{ "name": "body-sec", "description": "s", "body": bad_secret }],
+    }));
+    assert!(e.contains("credential material"), "{e}");
+    let e = refusal(json!({
+        "version": "v-content-secret",
+        "skills": [{ "name": "content-sec", "description": "s", "content": bad_secret }],
+    }));
+    assert!(e.contains("credential material"), "{e}");
+    let e = refusal(json!({
+        "version": "v-rules-secret",
+        "rules": { "claude": format!("use token {fake_tok}") },
+    }));
     assert!(e.contains("credential material"), "{e}");
 
     // 3. Disallowed front-matter in a companion markdown file is refused.
