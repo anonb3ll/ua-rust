@@ -76,8 +76,8 @@ async fn a_human_browser_session_composes_pages_without_tool_calls_rows() {
     assert_eq!(detail.status(), StatusCode::OK);
     assert!(text_body(detail).await.contains("Wire the board"));
     assert!(
-        !rows(&hub).iter().any(|(tool, _, _)| tool == "dependency_list"),
-        "human /ui/tasks/1 view wrote dependency_list row: {:?}",
+        !rows(&hub).iter().any(|(tool, _, _)| tool == "dependency_list" || tool == "task_list"),
+        "human /ui/tasks/1 view wrote dependency_list or task_list row: {:?}",
         rows(&hub)
     );
     let agent_detail = hub.send(get("/ui/tasks/1", None, Some(BUILDER))).await;
@@ -85,6 +85,11 @@ async fn a_human_browser_session_composes_pages_without_tool_calls_rows() {
     assert!(
         rows(&hub).iter().any(|(tool, page, count)| tool == "dependency_list" && !page && *count == 1),
         "agent /ui/tasks/1 view should record dependency_list: {:?}",
+        rows(&hub)
+    );
+    assert!(
+        rows(&hub).iter().any(|(tool, page, count)| tool == "task_list" && !page && *count == 1),
+        "agent /ui/tasks/1 view should record task_list: {:?}",
         rows(&hub)
     );
 }
@@ -225,4 +230,128 @@ async fn an_mcp_tool_call_is_tracked_and_recorded() {
     assert!(body.contains("Wire the board"), "{body}");
     assert_eq!(total(&hub), before + 1, "{:?}", rows(&hub));
     assert!(hub.state.calls.is_empty(), "the tracked call finished");
+}
+
+/// `GET /api/approvals/{id}` and `GET /ui/tasks/{id}` run through
+/// `Registry::run_read`, so policy rules and suspended organizations refuse
+/// them just like the list endpoints (#2939).
+#[tokio::test]
+async fn approval_detail_and_task_detail_enforce_policy_and_org_suspension() {
+    // 1. Policy deny blocks both detail routes.
+    let policy = std::env::temp_dir().join(format!("ua-read-path-deny-{}.yaml", std::process::id()));
+    std::fs::write(
+        &policy,
+        "version: 1\nrules:\n  - tool: approval_pending\n    action: deny\n  - tool: task_list\n    action: deny\n",
+    )
+    .unwrap();
+    let mut cfg = config();
+    cfg.policy_file = Some(policy.clone());
+    let hub = TestHub::new(cfg);
+    seed(&hub).await;
+    let approval_id: i64 = hub
+        .state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, requested_by, status, created_at, updated_at) \
+                 VALUES ('default', 'task_add', '{\"title\":\"secret-approval\"}', 'builder-1', 'pending', \
+                 '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .unwrap();
+
+    let resp = hub.send(get(&format!("/api/approvals/{approval_id}"), None, Some(BUILDER))).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(!text_body(resp).await.contains("secret-approval"));
+
+    let resp = hub.send(get("/ui/tasks/1", None, Some(BUILDER))).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(!text_body(resp).await.contains("Wire the board"));
+    let _ = std::fs::remove_file(&policy);
+
+    // 2. Suspending a non-default org blocks both detail routes for its token.
+    let hub = TestHub::new(config());
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES ('org-b', 'org-b', 'Org B', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let org_human = Caller {
+        label: "owner-b".into(),
+        kind: ua_core::ActorKind::Human,
+        profile: ua_core::Profile::Developer,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: "org-b".into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let org_token = "org-b-managed-token-value-0123456789";
+    hub.state
+        .registry
+        .call(
+            &hub.state.hub,
+            &org_human,
+            "agent_token_issue",
+            json!({ "agent_label": "worker-b", "value": org_token }),
+        )
+        .await
+        .unwrap();
+    let task_id = hub
+        .state
+        .registry
+        .call(&hub.state.hub, &org_human, "task_add", json!({ "title": "Org B secret task" }))
+        .await
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    let org_approval_id: i64 = hub
+        .state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, requested_by, status, created_at, updated_at) \
+                 VALUES ('org-b', 'task_add', '{\"title\":\"org-b-secret-approval\"}', 'worker-b', 'pending', \
+                 '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(tx.last_insert_rowid())
+        })
+        .unwrap();
+
+    // Active org succeeds on both routes.
+    let resp = hub.send(get(&format!("/api/approvals/{org_approval_id}"), None, Some(org_token))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(text_body(resp).await.contains("org-b-secret-approval"));
+    let resp = hub.send(get(&format!("/ui/tasks/{task_id}"), None, Some(org_token))).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(text_body(resp).await.contains("Org B secret task"));
+
+    // Suspend the org: both detail routes refuse with 403 and leak nothing.
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE orgs SET status = 'suspended' WHERE id = 'org-b'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let resp = hub.send(get(&format!("/api/approvals/{org_approval_id}"), None, Some(org_token))).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(!text_body(resp).await.contains("org-b-secret-approval"));
+    let resp = hub.send(get(&format!("/ui/tasks/{task_id}"), None, Some(org_token))).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    assert!(!text_body(resp).await.contains("Org B secret task"));
 }

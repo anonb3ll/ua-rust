@@ -1204,6 +1204,17 @@ from its commit history.
   local-use NAT64 `64:ff9b:1::/48` in `Class::Public` (keeping only well-known
   `64:ff9b::/96`), and `relay::gates` flags local-use NAT64 as non-publishable;
   and `Config::normalized()` expands `~` on `deliverable_release_root`.
+- `GET /api/approvals/{id}` and `GET /ui/tasks/{id}` now run through
+  `Registry::run_read` under `approval_pending` and `task_list` instead of
+  checking only the static profile before querying SQLite, so suspended
+  organizations, policy rules, profile overlays and `tool_calls` recording
+  apply to them like the list routes; live event streams (`events.rs`) now
+  check non-default organization status on re-check (revoking suspended
+  organizations with `organization_suspended`) and trigger immediate re-checks
+  on `agent.oauth.sessions_revoked`, `agent.oauth.refresh_reuse`,
+  `agent.oauth.code_reuse`, `agent.ui.credentials_revoked`,
+  `agent.ui.org_switched`, `agent.lifecycle` and `agent.org.settings` (#2939).
+
 - `guard::protect` now enforces the `allowed_hosts` / `public_url` DNS-rebinding
   Host check on `/login/*`, `/logout`, and `/oauth/*` in addition to `/api` and
   `/ui`, aligns `/api` `same_origin` with `ui::csrf::check_origin` (honoring
