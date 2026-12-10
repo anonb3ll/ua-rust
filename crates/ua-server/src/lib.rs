@@ -21,6 +21,7 @@ pub mod proxy;
 pub mod slack_api;
 #[cfg(feature = "slack-socket")]
 pub mod slack_socket;
+pub mod uds;
 pub mod ui;
 
 use std::sync::Arc;

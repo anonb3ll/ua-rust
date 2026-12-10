@@ -33,7 +33,12 @@ from its commit history.
   those tools on `params`, gated under the tool's own name) and `handoff` (a
   full governed call of the `handoff` tool, so `delegate`'s gates apply)
   (task #2925).
-
+- Merge notices (task #2933): when close-on-merge matches a task to a merged
+  PR (webhook, poller or `queue_close_merged`), the task's claimant and
+  `next_owner` each get one `inform` message from `pr-watch`, idempotent per
+  (repository, PR, merge commit, task, recipient). The result reports them
+  under `notified` and `notice_errors`. This replaces the Python hub's
+  pr-watch merge message.
 - Hook inbox routes (task #2919): `POST /api/inbox/session` registers or
   refreshes the caller's session (idempotent on `external_session_id`) and
   restates its idle-wake opt-in without granting it; `GET /api/inbox/summary`
