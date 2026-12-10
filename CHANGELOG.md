@@ -21,11 +21,12 @@ from its commit history.
   work proposals through `coordination_manage` with the Python hub's shapes;
   `/api/org-proposals*` and `/api/proposals` answer `501` naming their
   disposition. `docs/parity.md` records these, schedules the family reviews
-  of `bug_worker_manage`, `red_team_qa` and `synthetic_workflow`, and lists
-  as Defer, with Drop proposed but not approved, the GCP tools, the credential pool,
-  `model_quota_status`, `deployment_claim`, `gemini_ask`, `pi_run_task`,
-  `propose_skill_clusters`, `browser_derive_task_reference`,
-  `cloud_worker_recover` and the LLM broker route.
+  of `bug_worker_manage`, `red_team_qa` and `synthetic_workflow`, and keeps
+  at Defer, unregistered, ten candidates for Drop that the maintainer has not
+  approved: the GCP tools, the credential pool, `model_quota_status`,
+  `deployment_claim`, `gemini_ask`, `pi_run_task`, `propose_skill_clusters`,
+  `browser_derive_task_reference`, `cloud_worker_recover` and the LLM broker
+  route.
 - Tests for the Unix-socket listeners (task #2944): with no `[sockets]`
   configuration the hub binds no socket, a socket directory alone binds none
   either, and with every policy configured the node, runs, operator and

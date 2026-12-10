@@ -372,24 +372,27 @@ them and the allow-list profiles do not.
 **Defer, pending the maintainer's decision.** The maintainer has not approved
 any of these as Drop (2026-12-10). Each stays Defer until the maintainer
 approves its row (step 7 above); a row the maintainer approves moves to Drop
-in a later change. Meanwhile the tool or route is absent, as it is today: no
-code registers it. The "Case for Drop" column says why it was proposed. Whether a
-dropped tool should answer with a refusal for a release is the open question
-below.
+in a later change.
+
+These rows are an exception to the rule that a deferred tool answers `501`:
+each is absent, as it is today, and no code registers it. Registering ten
+refusals that may be dropped anyway would only add surface. The "Case for
+Drop" column says why each was proposed. Whether a dropped tool should answer
+with a refusal for a release is the open question below.
 
 | Tool or route | Disposition | Callers found | Case for Drop | Instead |
 |---|---|---|---|---|
-| `gcloud_ops` | Defer (Drop proposed) | Docs only | Not every tool: it ran bounded operations on the Python hub's own Google Cloud deployment | The `gcloud` CLI. To run it on a remote machine through the hub: `node_command_start` with `gcloud` in that node's allowlist, behind a one-time human approval |
-| `gcloud_inventory` | Defer (Drop proposed) | Docs only | As `gcloud_ops`: an inventory of the Python hub's own project | The `gcloud` CLI |
-| `credential_pool_list`, `credential_pool_register`, `credential_pool_revoke` | Defer (Drop proposed) | None | One mechanism per concern: superseded by the provider-account registry | `provider_account_list`, `provider_account_register`, `provider_account_update`, `provider_account_disable` |
-| `model_quota_status` | Defer (Drop proposed) | Docs only | One mechanism per concern: superseded by quota observed per provider account | `provider_quota_status` |
-| `deployment_claim` | Defer (Drop proposed) | Docs only | It turned a hub running without authentication into an authenticated one by minting the first administrator credential over MCP. This hub starts with authentication on, and its first credentials are minted on the hub host | `ua init` and `ua token issue <label>` on the hub host ([operations](operations.md)) |
-| `gemini_ask` | Defer (Drop proposed) | Docs only | Non-goal: no model calls made by the hub | The agent calls the model itself, under its own credentials and budget |
-| `pi_run_task` | Defer (Drop proposed) | Docs only | One mechanism per concern: Pi is an ordinary harness on the dispatch path here | `dispatch_task` with a Pi harness ([dispatch](dispatch.md#provider-accounts)) |
-| `propose_skill_clusters` | Defer (Drop proposed) | None | No caller. It wrote skill outlines, clustered from promoted memory, into the vault inbox; skill versions here are stored and assigned through the skill registry | None. `memory_search` finds the promoted notes, and a skill goes into the registry as a version ([skills](skills.md)) |
-| `browser_derive_task_reference` | Defer (Drop proposed) | Docs only | No authenticated producer client exists; the Python hub had already taken it out of its default profile | None |
-| `cloud_worker_recover` | Defer (Drop proposed) | None | Not every tool: it restarted the Python hub's own private cloud worker through `gcloud_ops`. Cloud executors are deferred (above) | The `gcloud` CLI |
-| `POST /api/llm/v1/chat/completions` (the LLM broker) | Defer (Drop proposed) | None outside the Python hub | Non-goal: no model calls made by the hub | Agents call their providers directly, under their own credentials and budgets |
+| `gcloud_ops` | Defer, absent (Drop proposed) | Docs only | Not every tool: it ran bounded operations on the Python hub's own Google Cloud deployment | The `gcloud` CLI. To run it on a remote machine through the hub: `node_command_start` with `gcloud` in that node's allowlist, behind a one-time human approval |
+| `gcloud_inventory` | Defer, absent (Drop proposed) | Docs only | As `gcloud_ops`: an inventory of the Python hub's own project | The `gcloud` CLI |
+| `credential_pool_list`, `credential_pool_register`, `credential_pool_revoke` | Defer, absent (Drop proposed) | None | One mechanism per concern: superseded by the provider-account registry | `provider_account_list`, `provider_account_register`, `provider_account_update`, `provider_account_disable` |
+| `model_quota_status` | Defer, absent (Drop proposed) | Docs only | One mechanism per concern: superseded by quota observed per provider account | `provider_quota_status` |
+| `deployment_claim` | Defer, absent (Drop proposed) | Docs only | It turned a hub running without authentication into an authenticated one by minting the first administrator credential over MCP. This hub starts with authentication on, and its first credentials are minted on the hub host | `ua init` and `ua token issue <label>` on the hub host ([operations](operations.md)) |
+| `gemini_ask` | Defer, absent (Drop proposed) | Docs only | Non-goal: no model calls made by the hub | The agent calls the model itself, under its own credentials and budget |
+| `pi_run_task` | Defer, absent (Drop proposed) | Docs only | One mechanism per concern: Pi is an ordinary harness on the dispatch path here | `dispatch_task` with a Pi harness ([dispatch](dispatch.md#provider-accounts)) |
+| `propose_skill_clusters` | Defer, absent (Drop proposed) | None | No caller. It wrote skill outlines, clustered from promoted memory, into the vault inbox; skill versions here are stored and assigned through the skill registry | None. `memory_search` finds the promoted notes, and a skill goes into the registry as a version ([skills](skills.md)) |
+| `browser_derive_task_reference` | Defer, absent (Drop proposed) | Docs only | No authenticated producer client exists; the Python hub had already taken it out of its default profile | None |
+| `cloud_worker_recover` | Defer, absent (Drop proposed) | None | Not every tool: it restarted the Python hub's own private cloud worker through `gcloud_ops`. Cloud executors are deferred (above) | The `gcloud` CLI |
+| `POST /api/llm/v1/chat/completions` (the LLM broker) | Defer, absent (Drop proposed) | None outside the Python hub | Non-goal: no model calls made by the hub | Agents call their providers directly, under their own credentials and budgets |
 
 ## Open question for the maintainer
 
