@@ -418,8 +418,9 @@ Every matched task, closed or not, has its claimant (`claimed_by`) and its
 `next_owner` told that the PR merged: one `inform` message each from the hub
 service `pr-watch`, linked to the task. A task left open says "Close the task
 once its proof is in" and gives the reason it was not closed (a live claim,
-an ambiguous link, an off-branch merge); a closed task says the hub closed it
-with the merge commit as evidence. The client id of each notice is
+an ambiguous link); an off-branch merge leads with the branch it merged into
+and says the task stays open until its work lands on the merge branch; a
+closed task says the hub closed it with the merge commit as evidence. The client id of each notice is
 `pr-merged:<owner>:<name>:<pr>:<merge sha>:t<task>:<recipient>` (or
 `pr-merged:` and the SHA-256 of that text, when it is over 200 characters or
 holds a character a message id cannot), so a repeated poll, a webhook

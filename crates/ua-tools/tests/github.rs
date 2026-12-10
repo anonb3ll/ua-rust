@@ -646,6 +646,41 @@ async fn a_merge_tells_the_claimant_and_next_owner_once() {
     assert_eq!(dry["notified"], json!([]), "{dry}");
 }
 
+#[tokio::test]
+async fn a_merge_notice_says_why_the_task_stayed_open() {
+    let h = H::new().await;
+    h.bind().await;
+    let ambiguous = h.task("two prs", Some("example/repo#30 and example/repo#31")).await;
+    h.ok(&builder(), "task_claim", json!({ "id": ambiguous })).await;
+    let stacked = h.task("stacked", Some("example/repo#32")).await;
+    h.ok(&builder(), "task_claim", json!({ "id": stacked })).await;
+
+    let out = h.deliver("pull_request", "why-1", &merged_payload(30)).await.unwrap();
+    assert_eq!(out["result"]["ambiguous"][0]["task_id"], ambiguous, "{out}");
+    let mut off = merged_payload(32);
+    off["pull_request"]["base"]["ref"] = json!("feature-31");
+    let out = h.deliver("pull_request", "why-2", &off).await.unwrap();
+    assert_eq!(out["result"]["merged_to_non_default"][0]["task_id"], stacked, "{out}");
+
+    let inbox = h.ok(&builder(), "message_list", json!({ "to_agent": "builder-1" })).await;
+    let body_for = |task: i64| -> String {
+        let msgs = inbox["messages"].as_array().unwrap();
+        let mine: Vec<&Value> = msgs.iter().filter(|m| m["task_id"].as_i64() == Some(task)).collect();
+        assert_eq!(mine.len(), 1, "one notice for task {task}: {msgs:?}");
+        mine[0]["body"].as_str().unwrap().to_string()
+    };
+    let amb = body_for(ambiguous);
+    assert!(amb.contains("Close the task once its proof is in"), "{amb}");
+    assert!(amb.contains("links 2 pull requests"), "{amb}");
+    let stack = body_for(stacked);
+    assert!(
+        stack.starts_with("PR https://github.com/example/repo/pull/32 merged into feature-31 as"),
+        "an off-branch merge leads with where it merged: {stack}"
+    );
+    assert!(stack.contains(&format!("Task #{stacked} stays open until its work lands on main")), "{stack}");
+    assert!(!stack.contains("Close the task"), "{stack}");
+}
+
 // --- review-ready notification and the review queue -----------------------------------
 
 #[tokio::test]

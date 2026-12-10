@@ -436,6 +436,17 @@ fn notice_body(m: &Value) -> String {
             "PR {url}, task #{id} merged as {sha}. The hub closed the task with the merge commit as its evidence."
         );
     }
+    if m["outcome"] == "merged_to_non_default" {
+        // Lead with where it merged: that commit is not on the merge branch,
+        // so this is no close order.
+        let (base, want) = (
+            m["base_ref"].as_str().unwrap_or("an unknown branch"),
+            m["merge_branch"].as_str().unwrap_or("unknown"),
+        );
+        return format!(
+            "PR {url} merged into {base} as {sha}, not the merge branch {want}. Task #{id} stays open until its work lands on {want}."
+        );
+    }
     let mut body = format!("PR {url}, task #{id} merged as {sha}. Close the task once its proof is in.");
     if let Some(reason) = m["reason"].as_str().filter(|r| !r.trim().is_empty()) {
         let reason: String = reason.chars().take(300).collect();
