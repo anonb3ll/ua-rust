@@ -1210,6 +1210,7 @@ impl Config {
         self.db_path = self.db_path.map(|p| expand_tilde(&p));
         self.workspace = self.workspace.map(|p| expand_tilde(&p));
         self.vault_path = self.vault_path.map(|p| expand_tilde(&p));
+        self.deliverable_release_root = self.deliverable_release_root.map(|p| expand_tilde(&p));
         self.read_roots = self.read_roots.iter().map(|p| expand_tilde(p)).collect();
         self.public_url = self.public_url.map(|u| u.trim().trim_end_matches('/').to_string());
         self.canonicalize_profile_names();

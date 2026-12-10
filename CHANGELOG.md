@@ -1186,6 +1186,16 @@ from its commit history.
 
 ### Fixed
 
+- `ua-core` and `ua-ingress` security & config fixes (#2946):
+  `canonicalize_lenient` now resolves symlinks (including dangling symlinks)
+  before applying `..` instead of collapsing `..` lexically first, closing a
+  `link/../target` bypass of workspace `path-escape`, `secret-path`, and
+  `hook_dir` checks; `GIT_VALUE_FLAGS` now includes `--attr-source`,
+  `--config-env`, and `--super-prefix` (and `vet_command` refuses
+  `--config-env` as a git config override); `ua-ingress` refuses RFC 8215
+  local-use NAT64 `64:ff9b:1::/48` in `Class::Public` (keeping only well-known
+  `64:ff9b::/96`); and `Config::normalized()` expands `~` on
+  `deliverable_release_root`.
 - `handoff_ground` (task #2925): a cited message counts only between the
   handoff's own sender and recipient, so an operator who reads every mailbox
   no longer grounds someone else's handoff as a party to it; and a CI run whose
