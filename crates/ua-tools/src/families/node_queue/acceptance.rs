@@ -713,9 +713,11 @@ pub struct AttestArgs {
 }
 
 /// Device acceptance reads its evidence (the acceptance items' ACP events)
-/// back from the ledger and currently runs only for the default
-/// organization's nodes. Another organization is refused before anything is
-/// queued.
+/// back from the ledger; another organization's node events are still reduced
+/// by `ledger_payload` (dropping ACP payload detail until `VISIBLE_EVENT`
+/// filters public channels by `org_id`), so a run can only be evaluated for
+/// the default organization's nodes. Another organization is refused before
+/// anything is queued.
 fn default_only(org: &str) -> UaResult<()> {
     if org == ua_core::DEFAULT_ORG {
         Ok(())

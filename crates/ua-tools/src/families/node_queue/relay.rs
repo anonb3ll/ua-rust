@@ -75,7 +75,10 @@ fn turn_summary(
     ev: &Value,
 ) -> UaResult<()> {
     let Some(task_id) = item.task_id else { return Ok(()) };
-    // Counts over this turn's recorded events in the item's own organization ledger partition.
+    // Counts over this turn's recorded events in the item's own organization
+    // ledger partition. Another organization's ACP events still drop `turn_id`
+    // under `ledger_payload` (until `VISIBLE_EVENT` filters by `org_id`), so
+    // its summary counts 0.
     let rows: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT payload FROM event_log WHERE org_id = ?1 AND channel = ?2 \

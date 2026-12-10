@@ -1224,6 +1224,7 @@ async fn another_organizations_dedupe_keys_carry_only_hub_ids() {
             h.queue(&lead, node, "fake prompt", json!({ "backend": "acp:claude", "task_id": tid })).await;
         h.ok(&device, "node_claim", json!({ "node": node })).await;
         let events = json!({ "node": node, "item_id": item, "events": [
+            { "kind": "tool_call", "turn_id": "t1" },
             { "kind": "turn_end", "turn_id": "t1" },
         ] });
         h.ok(&device, "node_events", events).await;
@@ -1231,10 +1232,20 @@ async fn another_organizations_dedupe_keys_carry_only_hub_ids() {
         h.ok(&device, "node_heartbeat", json!({ "node": node, "running": item })).await;
         items.push(item);
     }
-    let keys: Vec<String> = h.ledger().into_iter().filter_map(|(_, _, d, _)| d).collect();
+    let ledger = h.ledger();
+    let keys: Vec<String> = ledger.iter().filter_map(|(_, _, d, _)| d.clone()).collect();
     let (a, b) = (&items[0], &items[1]);
-    // The default organization's keys are unchanged.
-    assert!(keys.contains(&format!("turn_summary:{NODE_A}:{a}:t1")), "{keys:?}");
+    // The default organization's keys are unchanged, and its turn_summary
+    // counts the recorded ACP events under the org_id-scoped ledger query.
+    let a_summary_key = format!("turn_summary:{NODE_A}:{a}:t1");
+    assert!(keys.contains(&a_summary_key), "{keys:?}");
+    let a_summary: Value = ledger
+        .iter()
+        .find(|(_, _, d, _)| d.as_deref() == Some(a_summary_key.as_str()))
+        .map(|(_, _, _, p)| serde_json::from_str(p).unwrap())
+        .expect("default-org turn_summary event");
+    assert!(a_summary["events"].as_u64().unwrap_or(0) >= 2, "{a_summary}");
+    assert_eq!(a_summary["tool_calls"], 1, "{a_summary}");
     assert!(keys.contains(&format!("cancel_relayed:{a}:1")), "{keys:?}");
     // B's keys are built from hub ids alone.
     let b_keys: Vec<&String> = keys.iter().filter(|k| k.contains(b.as_str())).collect();
