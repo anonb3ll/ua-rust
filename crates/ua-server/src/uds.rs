@@ -220,7 +220,7 @@ fn getgrouplist_once(name: &std::ffi::CStr, primary: u32, want: &mut libc::c_int
     // practice); the base gid is the passwd entry's primary group.
     let base = primary as libc::c_int;
     // SAFETY: `gids` has `n` entries; `getgrouplist` writes at most that many
-    // and sets `n` to the needed count on -1.
+    // and sets `n` to the number it stored.
     let rc = unsafe { libc::getgrouplist(name.as_ptr(), base, gids.as_mut_ptr(), &raw mut n) };
     // Apple sets `*ngroups` to the number of groups stored (not, as Linux
     // does on -1, to the number needed), so cut the buffer to it on success:
