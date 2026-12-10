@@ -283,4 +283,92 @@ describe("UnifiedAgentClient", () => {
     });
     assert.equal(result.written, true);
   });
+
+  it("accepts ua-rust memorySearch hits without entity fields, nullable capabilityCatalog clis, and contested taskClaim (#2945)", async () => {
+    const client = new UnifiedAgentClient({
+      url: "http://hub/mcp",
+      bearerToken: "tok",
+      fetch: mockHub({
+        memory_search: () => ({
+          results: [
+            {
+              id: "note-1",
+              title: "Release notes",
+              tags: ["ops"],
+              author: "builder-1",
+              updated_at: "2026-12-10T00:00:00+00:00",
+              salience: 0.8,
+              confidence: 0.9,
+              last_accessed: null,
+              access_count: 1,
+              superseded_by: null,
+              source_host: "host-a",
+              expires_at: null,
+              feedback_helpful: 0,
+              feedback_not_helpful: 0,
+              feedback_stale: 0,
+              feedback_wrong: 0,
+              snippet: "release checklist",
+              score: 1.5,
+              similarity: 0.72,
+              combined_score: 0.85,
+              recency: 1.0,
+              explanation: {
+                why: ["lexical", "semantic"],
+                lexical: 1.5,
+                semantic: 0.72,
+                recency: 1.0,
+                salience: 0.8,
+                access: 0.1,
+                feedback: 0.0,
+                host: "host-a",
+                superseded: false,
+                expired: false,
+                matched_tags: [],
+              },
+            },
+          ],
+        }),
+        capability_catalog: () => ({
+          read_only: true,
+          install_is_explicit: true,
+          approval_gated: true,
+          versions: { hub: "0.1.0" },
+          agents: [],
+          mcp_tools: ["task_list"],
+          mcp_client_matrix: {},
+          clis: null,
+          skills: [],
+          workflows: [],
+          health: { ok: true },
+          boundaries: {},
+          prerequisites: null,
+        }),
+        task_claim: () => ({
+          id: 42,
+          claimed: false,
+          safe_wait: {
+            owner: "builder-2",
+            waiting_on: "CI",
+            until: "2026-12-10T01:00:00+00:00",
+            generation: 3,
+            claimed_by: "builder-2",
+          },
+        }),
+      }),
+    });
+
+    const hits = await client.memorySearch({ query: "release" });
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0]?.id, "note-1");
+
+    const catalog = await client.capabilityCatalog();
+    assert.equal(catalog.clis, null);
+
+    const claim = await client.taskClaim({ id: 42, agent: "builder-1" });
+    assert.equal("claimed" in claim && claim.claimed, false);
+    if ("claimed" in claim && claim.claimed === false) {
+      assert.equal(claim.safe_wait.claimed_by, "builder-2");
+    }
+  });
 });
