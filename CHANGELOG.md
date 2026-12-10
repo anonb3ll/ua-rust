@@ -1192,6 +1192,12 @@ from its commit history.
   restore and `memory_save(supersedes)`; `days_ago` also clamps huge positive
   and negative finite day counts to the 4-digit UTC range so they cannot
   overflow or silently fall back to `now` (#2943).
+- `guard::protect` now enforces the `allowed_hosts` / `public_url` DNS-rebinding
+  Host check on `/login/*`, `/logout`, and `/oauth/*` in addition to `/api` and
+  `/ui`, aligns `/api` `same_origin` with `ui::csrf::check_origin` (honoring
+  `public_url`, trusted proxies' `X-Forwarded-Host`, and case/default-port
+  normalization), and `compat_api` / `ui` mask `UaError::Internal` text as
+  `"internal error"` across all remaining error paths (#2940).
 - `handoff_ground` (task #2925): a cited message counts only between the
   handoff's own sender and recipient, so an operator who reads every mailbox
   no longer grounds someone else's handoff as a party to it; and a CI run whose

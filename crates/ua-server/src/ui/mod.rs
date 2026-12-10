@@ -217,7 +217,7 @@ pub fn describe(tool: &str, e: &UaError) -> String {
         UaError::Denied { reason_code, reason } if reason_code == "profile_denied" => {
             format!("{tool} is not available to your profile ({reason})")
         }
-        other => other.to_string(),
+        other => crate::compat_api::public_error_message(other),
     }
 }
 
