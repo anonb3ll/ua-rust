@@ -1202,6 +1202,16 @@ async fn handoff_ground_checks_each_claim_against_live_state() {
     let r =
         coord(&reg, &hub, &b, "handoff_ground", json!({"message_id": cites["message_id"]})).await.unwrap();
     assert_eq!(claim(&r, "message", &fid)["verdict"], "mismatch");
+    // An operator who reads every mailbox grounds it as the handoff's own
+    // parties, not as itself: the operator's message from builder-3 is still
+    // not evidence for builder-1's handoff to builder-2.
+    let as_operator =
+        coord(&reg, &hub, &operator, "handoff_ground", json!({"message_id": cites["message_id"]}))
+            .await
+            .unwrap();
+    assert_eq!(claim(&as_operator, "message", &fid)["verdict"], "mismatch", "{as_operator}");
+    let r = coord(&reg, &hub, &operator, "handoff_ground", json!({"message_id": mid})).await.unwrap();
+    assert_eq!(claim(&r, "message", &note_id)["verdict"], "verified", "the sender received it: {r}");
     // Only a handoff the caller can see is grounded.
     let e = coord(&reg, &hub, &b, "handoff_ground", json!({"message_id": note_id})).await.unwrap_err();
     assert_eq!(e.code(), "not_found", "builder-2 is not a party to the operator's note: {e}");

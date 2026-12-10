@@ -1848,6 +1848,25 @@ async fn handoff_ground_reads_commits_prs_and_runs_from_the_forge() {
     assert_eq!((r["high_risk"].as_bool(), r["verdict"].as_str()), (Some(true), Some("mismatch")));
 }
 
+/// A run whose head GitHub does not report does not cover the reviewed head:
+/// the CI resolver fails closed, as the PR resolver does.
+#[tokio::test]
+async fn handoff_ground_fails_a_run_with_no_head_against_the_reviewed_head() {
+    let h = H::new().await;
+    {
+        let mut m = h.mock.lock().unwrap();
+        m.runs.insert(103, json!({ "head_sha": null, "status": "completed", "conclusion": "success" }));
+    }
+    h.bind().await;
+    let sent =
+        h.ok(&builder(), "message_send", grounded_handoff(json!([{ "kind": "ci_run", "ref": "103" }]))).await;
+    let r = ground(&h, &sent).await;
+    let ci = grounded(&r, "ci_run", "103");
+    assert_eq!((ci["verdict"].as_str(), ci["tier"].as_str()), (Some("mismatch"), Some("T1")), "{ci}");
+    assert!(ci["detail"].as_str().unwrap().contains("run covers unknown, not the reviewed head"), "{ci}");
+    assert_eq!((r["verdict"].as_str(), r["high_risk_met"].as_bool()), (Some("mismatch"), Some(false)), "{r}");
+}
+
 /// An expectation the resolver cannot compare is never verified on the
 /// reference's existence, and a 404 is not proof of absence.
 #[tokio::test]

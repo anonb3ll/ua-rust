@@ -228,8 +228,8 @@ the Python definitions themselves. "Docs only"
 means the action is named in documentation and nowhere a client calls it.
 
 A Drop or a Redesign that changes what a person can do is read by the
-maintainer before it lands (step 7 above). None of the rows below is approved
-yet.
+maintainer before it lands (step 7 above). The maintainer approved every row
+below on 2026-12-10 (task #2925, landed in PR #271).
 
 ### `observability_manage`
 
