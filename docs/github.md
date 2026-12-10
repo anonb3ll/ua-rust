@@ -420,9 +420,12 @@ service `pr-watch`, linked to the task. A task left open says "Close the task
 once its proof is in" and gives the reason it was not closed (a live claim,
 an ambiguous link, an off-branch merge); a closed task says the hub closed it
 with the merge commit as evidence. The client id of each notice is
-`pr-merged:<owner>:<name>:<pr>:<merge sha>:t<task>:<recipient>`, so a repeated
-poll, a webhook redelivery or a later `queue_close_merged` over the same merge
-replays the first notice instead of sending another. A task with neither a
+`pr-merged:<owner>:<name>:<pr>:<merge sha>:t<task>:<recipient>` (or
+`pr-merged:` and the SHA-256 of that text, when it is over 200 characters or
+holds a character a message id cannot), so a repeated poll, a webhook
+redelivery or a later `queue_close_merged` over the same merge replays the
+first notice instead of sending another. The first notice's text stands: a
+task told it stayed open is not told again if a later pass closes it. A task with neither a
 claimant nor a `next_owner` gets no notice, and a dry run sends none. The
 result lists the sends under `notified` and any refused send under
 `notice_errors`; a refused send never undoes a close.

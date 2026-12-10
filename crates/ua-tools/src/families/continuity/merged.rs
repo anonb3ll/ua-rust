@@ -402,7 +402,8 @@ fn notice_recipients(m: &Value) -> Vec<String> {
 /// recipient), so a repeated poll, a webhook redelivery or an on-demand pass
 /// over the same merge replays the first send instead of sending again.
 /// Message ids allow letters, digits, `.`, `_`, `:` and `-` up to 200
-/// characters; a longer id is replaced by its SHA-256.
+/// characters; an id that would break either rule is replaced by the SHA-256
+/// of its raw form.
 fn notice_id(m: &Value, recipient: &str) -> String {
     let raw = format!(
         "pr-merged:{}:{}:{}:t{}:{recipient}",
@@ -411,11 +412,12 @@ fn notice_id(m: &Value, recipient: &str) -> String {
         m["merge_sha"].as_str().unwrap_or_default(),
         m["task_id"].as_i64().unwrap_or_default(),
     );
-    let id: String = raw
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-') { c } else { ':' })
-        .collect();
-    if id.len() <= 200 {
+    // The repository's `/` is the one character mapped (to `:`); any other
+    // character outside the allowed set, or an id over 200 characters, takes
+    // the hash, so two labels that differ only there never share an id.
+    let id = raw.replacen('/', ":", 1);
+    if id.len() <= 200 && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
+    {
         return id;
     }
     use sha2::Digest;
@@ -600,7 +602,27 @@ pub(crate) fn merged_from_api(repo: &str, pr: &Value) -> Option<MergedPr> {
 
 #[cfg(test)]
 mod tests {
-    use super::{closes_markers, pr_links};
+    use super::{closes_markers, notice_id, pr_links};
+    use serde_json::json;
+
+    #[test]
+    fn notice_ids_are_stable_valid_and_distinct() {
+        let m = json!({ "repo": "owner/repo", "pr": 7, "merge_sha": "a".repeat(40), "task_id": 3 });
+        let plain = notice_id(&m, "builder-1");
+        assert_eq!(plain, format!("pr-merged:owner:repo:7:{}:t3:builder-1", "a".repeat(40)));
+        assert_eq!(plain, notice_id(&m, "builder-1"), "the same merge and recipient give the same id");
+        // Labels that differ only in a character the id cannot carry still differ.
+        let (at, colon) = (notice_id(&m, "a@b"), notice_id(&m, "a:b"));
+        assert_ne!(at, colon);
+        let long = notice_id(&m, &"x".repeat(190));
+        for id in [&plain, &at, &colon, &long] {
+            assert!(id.len() <= 200, "{id}");
+            assert!(
+                id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-')),
+                "{id}"
+            );
+        }
+    }
 
     #[test]
     fn links_are_urls_or_short_references() {
