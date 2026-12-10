@@ -163,11 +163,111 @@ const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
 /// path-qualified) counts against [`LEGACY_DEFAULT_EVENT_FILES`] in the same
 /// exact two-way ratchet as `EventInput::new(DEFAULT_ORG, ...)` and
 /// `EventInput { org_id: DEFAULT_ORG, .. }` literals.
+///
+/// Scope note: this scanner matches emitters by name (`EventInput`, `emit`,
+/// `org_emit`). Public helpers with other names that write `DEFAULT_ORG`
+/// events internally (e.g. `approvals::refused`, `ua_deliverables::create`,
+/// `governance::bindings::project_repo_bind`) are out of scope at their call
+/// sites and are instead pinned at their defining files in
+/// [`LEGACY_DEFAULT_EVENT_FILES`].
+///
+/// Rename convention: when converting a file's `emit` or `org_emit` helper to
+/// write the affected row's `org_id`, rename it (e.g. `emit_for_org` or
+/// `append_event`) or inline `EventInput::new(row_org, ...)` so the converted
+/// file leaves [`LEGACY_DEFAULT_EVENT_FILES`] cleanly without tripping this
+/// name-based check.
 const LEGACY_EMIT_CALLEES: &[&str] = &["emit(", "org_emit("];
 
 /// Aliasing `EventInput`, `emit`, or `org_emit` outside tests could hide a
 /// `DEFAULT_ORG` ledger write from the scanner; forbid it.
 const FORBIDDEN_ALIASES: &[&str] = &["EventInput as ", "emit as ", "org_emit as "];
+
+/// Ranges `(start, end)` of `use ...;` statements (single- or multi-line) in
+/// masked source `m`.
+fn use_stmt_ranges(m: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = m[pos..].find("use ") {
+        let at = pos + rel;
+        let word_start = m[..at].chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        if word_start && let Some(semi) = m[at..].find(';') {
+            out.push((at, at + semi + 1));
+            pos = at + semi + 1;
+        } else {
+            pos = at + 4;
+        }
+    }
+    out
+}
+
+fn in_ranges(ranges: &[(usize, usize)], at: usize) -> bool {
+    ranges.iter().any(|&(s, e)| at >= s && at < e)
+}
+
+/// Detect indirect references to `EventInput`, `EventInput::new`, `emit`, or
+/// `org_emit` that could bypass call-site counting outside `use` statements
+/// and `fn` definitions:
+/// - type aliases ending in `= ...EventInput;`
+/// - UFCS `<...EventInput>::`
+/// - function-value references `EventInput::new` not followed by `(`
+/// - bare or path-qualified `emit` / `org_emit` not followed by `(` or `!`
+fn find_indirections(m: &str) -> Vec<(usize, &'static str)> {
+    let uses = use_stmt_ranges(m);
+    let mut out = Vec::new();
+
+    // 1. Type alias `= EventInput;` or `= foo::EventInput;`
+    for (at, _) in m.match_indices("EventInput;") {
+        let before = m[..at].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == ':');
+        if before.trim_end().ends_with('=') && !in_ranges(&uses, at) {
+            out.push((at, "= EventInput;"));
+        }
+    }
+
+    // 2. UFCS `<EventInput>::` or `<foo::EventInput>::`
+    for (at, _) in m.match_indices("EventInput>::") {
+        let before = m[..at].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == ':');
+        if before.trim_end().ends_with('<') && !in_ranges(&uses, at) {
+            out.push((at, "<EventInput>::"));
+        }
+    }
+
+    // 3. `EventInput::new` not followed by `(` (e.g. `let mk = EventInput::new;`)
+    for (at, _) in m.match_indices("EventInput::new") {
+        let after = &m[at + "EventInput::new".len()..];
+        let next = after.chars().next();
+        if next.is_none_or(|c| c != '(' && !c.is_alphanumeric() && c != '_') && !in_ranges(&uses, at) {
+            out.push((at, "EventInput::new"));
+        }
+    }
+
+    // 4. `emit` / `org_emit` used as a value (not followed by `(` or `!`, not a
+    //    method `.emit`, not `fn emit`, and outside `use ...;`).
+    for sym in ["emit", "org_emit"] {
+        for (at, _) in m.match_indices(sym) {
+            if in_ranges(&uses, at) {
+                continue;
+            }
+            if let Some(prev) = m[..at].chars().next_back()
+                && (prev == '.' || prev.is_alphanumeric() || prev == '_')
+            {
+                continue;
+            }
+            let after = &m[at + sym.len()..];
+            if let Some(next) = after.chars().next()
+                && (next == '(' || next == '!' || next.is_alphanumeric() || next == '_')
+            {
+                continue;
+            }
+            let before = m[..at].trim_end();
+            if before.strip_suffix("fn").is_some_and(|b| b.is_empty() || b.ends_with(char::is_whitespace)) {
+                continue;
+            }
+            out.push((at, sym));
+        }
+    }
+
+    out
+}
 
 /// Find every non-method, non-definition call to `callee` (e.g. `"emit("` or
 /// `"org_emit("`) in `m`. Matches bare `emit(` and path-qualified
@@ -369,6 +469,14 @@ fn findings_with_default_ratchet(
                         alias.trim()
                     ));
                 }
+            }
+        }
+        if enforce_default_allowlist {
+            for (at, what) in find_indirections(&m) {
+                out.push(format!(
+                    "{name}:{}: indirect reference `{what}` outside tests bypasses org_guard",
+                    line_of(&m, at)
+                ));
             }
         }
         for callee in LEGACY_EMIT_CALLEES {
@@ -600,6 +708,15 @@ fn converted_and_unlisted_files_cannot_write_default_org_events() {
                 "org_emit alias",
                 "use crate::families::delegation::org_emit as oe; fn f() { oe(tx, org, caller, c, p); }",
             ),
+            ("type alias EventInput", "type Ev = ua_store::EventInput; fn f() { let _ = Ev::new(x, y, z); }"),
+            (
+                "UFCS <EventInput>::",
+                "fn f() { let _ = <ua_store::EventInput>::new(ua_core::DEFAULT_ORG, \"x\", p); }",
+            ),
+            ("EventInput::new value", "fn f() { let mk = EventInput::new; let _ = mk(d, \"x\", p); }"),
+            ("bare emit value", "use crate::families::tasks::emit; fn f() { let _ = items.map(emit); }"),
+            ("qualified emit value", "fn f() { let e = tasks::emit; e(tx, org, c, p, by); }"),
+            ("org_emit value", "fn f() { let e = delegation::org_emit; e(tx, org, caller, c, p); }"),
         ] {
             let found = check_default(path, snippet);
             assert_eq!(found.len(), 1, "{path} ({kind}): {found:?}");
