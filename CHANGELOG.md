@@ -1194,12 +1194,6 @@ from its commit history.
 
 ### Fixed
 
-- `memory_restore` on superseded notes now requires a verified owner or human
-  (refusing anonymous callers) and enforces `assert_privileged` so non-human
-  callers cannot un-supersede `broadcast`-tagged notes, matching deleted-note
-  restore and `memory_save(supersedes)`; `days_ago` also clamps huge positive
-  and negative finite day counts to the 4-digit UTC range so they cannot
-  overflow or silently fall back to `now` (#2943).
 - TypeScript SDK (`@unified-agent/client`, #2945): `memorySearch()` now
   treats `explanation.entity` and `explanation.entity_matches` as optional
   (matching `ua-rust`'s `memory_search` payload), `capabilityCatalog()` accepts
