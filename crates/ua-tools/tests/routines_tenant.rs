@@ -422,7 +422,7 @@ async fn organization_b_writes_land_in_organization_b() {
              FROM event_log WHERE channel = 'agent.routine.fired' AND json_extract(payload, '$.routine_id') = {id}"
         ))
         .as_deref(),
-        Some(format!("org-b|system|event:b-private-key|routine:{id}:run:{row}:create").as_str())
+        Some(format!("org-b|system|run:{row}|routine:{id}:run:{row}:create").as_str())
     );
 
     // B's workflow runs and checkpoints are B's.
@@ -693,14 +693,57 @@ async fn stopped_and_revoked_routine_owners_are_denied_workflow_execution() {
         principal_id: None,
     };
 
-    // 1. Paused/retired owner via agent_controls -> workflow_status = 'denied', 0 workflow_runs.
+    // 1. Paused owner (tick path) and retired owner (routine_fire path) -> workflow_status = 'denied'.
+    let pause_owner = Caller { label: "lead-pause".into(), ..lead(DEFAULT_ORG) };
+    let add_cron = reg
+        .call(
+            &hub,
+            &pause_owner,
+            "routine_add",
+            json!({
+                "title": "Paused owner cron routine",
+                "trigger": "cron",
+                "schedule": "*/5 * * * *",
+                "start_at": "2026-01-01T00:00:00+00:00",
+                "workflow": "vet",
+                "inputs": { "command": "check" },
+            }),
+        )
+        .await
+        .unwrap();
+    let cron_rid = add_cron["id"].as_i64().unwrap();
+    reg.call(
+        &hub,
+        &op,
+        "coordination_manage",
+        json!({ "action": "agent_pause", "params": { "agent": "lead-pause", "reason": "cooldown" } }),
+    )
+    .await
+    .unwrap();
+    let ticked = routines::tick(&hub, ts("2026-01-01T00:05:00+00:00"), false).await.unwrap();
+    assert_eq!(ticked["workflows"][0]["status"], "denied", "{ticked}");
+    assert_eq!(
+        hub.db()
+            .read(|c| Ok(c.query_row(
+                "SELECT workflow_status FROM routine_runs WHERE routine_id = ?1",
+                [cron_rid],
+                |r| r.get::<_, String>(0),
+            )?))
+            .unwrap(),
+        "denied"
+    );
+
+    // 2. Retired, forgotten, and re-registered agent label: stored owner_id no longer matches
+    //    the label's new holder -> denied on both routine_fire and reconcile_fires rerun.
+    let reused = Caller { label: "lead-reuse".into(), ..lead(DEFAULT_ORG) };
+    reg.call(&hub, &reused, "agent_heartbeat", json!({})).await.unwrap();
     let add = reg
         .call(
             &hub,
-            &lead(DEFAULT_ORG),
+            &reused,
             "routine_add",
             json!({
-                "title": "Stopped owner routine",
+                "title": "Retired then reused owner routine",
                 "trigger": "api",
                 "workflow": "vet",
                 "inputs": { "command": "check" },
@@ -713,24 +756,49 @@ async fn stopped_and_revoked_routine_owners_are_denied_workflow_execution() {
         &hub,
         &op,
         "coordination_manage",
-        json!({ "action": "agent_retire", "params": { "agent": "lead-1", "reason": "decommissioned" } }),
+        json!({ "action": "agent_retire", "params": { "agent": "lead-reuse", "reason": "decommissioned" } }),
     )
     .await
     .unwrap();
+    reg.call(
+        &hub,
+        &op,
+        "coordination_manage",
+        json!({ "action": "agent_forget", "params": { "agent": "lead-reuse", "reason": "decommissioned" } }),
+    )
+    .await
+    .unwrap();
+    // A brand-new agent registers under the same label (new agent_id, active state).
+    let fresh = Caller { session_key: Some("fresh-session".into()), ..reused.clone() };
+    reg.call(&hub, &fresh, "agent_heartbeat", json!({})).await.unwrap();
     let fired = reg
         .call(&hub, &op, "routine_fire", json!({ "routine_id": rid, "idempotency_key": "stopped-1" }))
         .await
         .unwrap();
     assert_eq!(fired["workflow"]["status"], "denied", "{fired}");
+    // Reset workflow_status to NULL with a recent created_at so reconcile_fires reruns it;
+    // the rerun path must also deny it.
+    let now_s = ua_core::time::now();
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE routine_runs SET workflow_status = NULL, created_at = ?2 WHERE routine_id = ?1",
+                rusqlite::params![rid, now_s],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let rec = routines::reconcile_fires(&hub).await.unwrap();
+    assert_eq!(rec["workflows"][0]["status"], "denied", "{rec}");
     assert_eq!(
         hub.db()
             .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get::<_, i64>(0))?))
             .unwrap(),
         0,
-        "stopped owner must not execute scheduled workflow"
+        "stopped/reused owner must not execute scheduled workflow"
     );
 
-    // 2. Owner listed in cfg.revoked_agents (case-insensitive) -> workflow_status = 'denied'.
+    // 3. Owner listed in cfg.revoked_agents (case-insensitive) -> workflow_status = 'denied'.
     let rid2 = hub
         .db()
         .write(|tx| {
@@ -802,11 +870,83 @@ async fn suspended_orgs_are_skipped_by_tick_and_release_queued() {
         1,
         "queued task stays blocked while org is suspended"
     );
+
+    // Seed an unstarted recent workflow fire for org-b while suspended: reconcile_fires must skip it.
+    let now_s = ua_core::time::now();
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE routines SET workflow = 'vet' WHERE id = ?1", [rid])?;
+            tx.execute(
+                "UPDATE routine_runs SET status = 'created', workflow_status = NULL, created_at = ?2 \
+                 WHERE routine_id = ?1 AND status = 'created'",
+                rusqlite::params![rid, now_s],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let rec_suspended = routines::reconcile_fires(&h.hub).await.unwrap();
+    assert_eq!(rec_suspended["rerun"].as_array().unwrap().len(), 0, "{rec_suspended}");
+
+    // Reactivate org-b: reconcile_fires picks up the rerun and tick releases the queued task.
+    // Also exercise routine_pause and stale reconcile so all five agent.routine.* channels are
+    // asserted to land in org-b's ledger partition (never default).
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute("UPDATE orgs SET status = 'active' WHERE id = 'org-b'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    let rec_active = routines::reconcile_fires(&h.hub).await.unwrap();
+    assert_eq!(rec_active["rerun"].as_array().unwrap().len(), 1, "{rec_active}");
+    let ticked_active = routines::tick(&h.hub, ts("2026-01-01T00:15:00+00:00"), false).await.unwrap();
+    assert_eq!(ticked_active["released"], 1, "{ticked_active}");
+    h.ok(&b, "routine_pause", json!({ "routine_id": rid, "paused": true })).await;
+    // Mark a fire as running so reconcile_fires writes agent.routine.fire_reconciled in org-b.
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE routine_runs SET workflow_status = 'running' WHERE id = (SELECT MAX(id) FROM routine_runs WHERE routine_id = ?1)",
+                [rid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let rec_int = routines::reconcile_fires(&h.hub).await.unwrap();
+    assert_eq!(rec_int["interrupted"].as_array().unwrap().len(), 1, "{rec_int}");
+
+    for ch in [
+        "agent.routine.added",
+        "agent.routine.fired",
+        "agent.routine.paused",
+        "agent.routine.released",
+        "agent.routine.fire_reconciled",
+    ] {
+        assert!(
+            h.count(&format!("SELECT COUNT(*) FROM event_log WHERE channel = '{ch}' AND org_id = 'org-b'"))
+                >= 1,
+            "{ch} must be written under org-b"
+        );
+        assert_eq!(
+            h.count(&format!("SELECT COUNT(*) FROM event_log WHERE channel = '{ch}' AND org_id = 'default'")),
+            0,
+            "{ch} for org-b must not land in default ledger"
+        );
+    }
 }
 
 #[tokio::test]
-async fn member_owner_can_pause_and_fire_own_routine() {
-    let h = H::new();
+async fn member_owner_can_pause_and_fire_own_routine_without_running_workflow_as_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("workflows")).unwrap();
+    std::fs::write(dir.path().join("workflows").join("vet.yaml"), VET).unwrap();
+    let mut cfg = Config::for_home(dir.path());
+    cfg.routines_enabled = true;
+    cfg.workspace = Some(dir.path().to_path_buf());
+    let hub = Hub::in_memory(cfg).unwrap();
+    let reg = builtin_registry();
     let member = Caller {
         label: "member-1".into(),
         kind: ActorKind::Member,
@@ -818,14 +958,58 @@ async fn member_owner_can_pause_and_fire_own_routine() {
         principal_kind: None,
         principal_id: None,
     };
-    let added = h.ok(&member, "routine_add", json!({ "title": "Member routine", "trigger": "api" })).await;
+    let other_member = Caller { label: "member-2".into(), ..member.clone() };
+    let sys_impostor = Caller { kind: ActorKind::System, enforce_profile: false, ..member.clone() };
+
+    let added = reg
+        .call(
+            &hub,
+            &member,
+            "routine_add",
+            json!({
+                "title": "Member workflow routine",
+                "trigger": "api",
+                "workflow": "vet",
+                "inputs": { "command": "check" },
+            }),
+        )
+        .await
+        .unwrap();
     let rid = added["id"].as_i64().unwrap();
 
-    let paused = h.ok(&member, "routine_pause", json!({ "routine_id": rid, "paused": true })).await;
+    // Negative cases: another Member and a System caller with matching label are refused.
+    let e_other = reg
+        .call(&hub, &other_member, "routine_pause", json!({ "routine_id": rid, "paused": true }))
+        .await
+        .unwrap_err();
+    assert_eq!(e_other.reason_code(), Some("not_owner"), "{e_other:?}");
+    let e_sys = reg
+        .call(&hub, &sys_impostor, "routine_pause", json!({ "routine_id": rid, "paused": true }))
+        .await
+        .unwrap_err();
+    assert_eq!(e_sys.reason_code(), Some("not_owner"), "{e_sys:?}");
+
+    // Owner Member can pause, unpause, and fire its own routine; the workflow must NOT
+    // fall back to ActorKind::Agent (recorded as not_run, 0 workflow_runs).
+    let paused =
+        reg.call(&hub, &member, "routine_pause", json!({ "routine_id": rid, "paused": true })).await.unwrap();
     assert_eq!(paused["paused"], 1);
-    let unpaused = h.ok(&member, "routine_pause", json!({ "routine_id": rid, "paused": false })).await;
+    let unpaused = reg
+        .call(&hub, &member, "routine_pause", json!({ "routine_id": rid, "paused": false }))
+        .await
+        .unwrap();
     assert_eq!(unpaused["paused"], 0);
-    let fired =
-        h.ok(&member, "routine_fire", json!({ "routine_id": rid, "idempotency_key": "member-fire-1" })).await;
+    let fired = reg
+        .call(&hub, &member, "routine_fire", json!({ "routine_id": rid, "idempotency_key": "member-fire-1" }))
+        .await
+        .unwrap();
     assert_eq!(fired["status"], "created");
+    assert_eq!(fired["workflow"]["status"], "not_run", "{fired}");
+    assert_eq!(
+        hub.db()
+            .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM workflow_runs", [], |r| r.get::<_, i64>(0))?))
+            .unwrap(),
+        0,
+        "member-owned routine workflow must never execute as ActorKind::Agent"
+    );
 }
