@@ -1186,6 +1186,14 @@ from its commit history.
 
 ### Fixed
 
+- TypeScript SDK (`@unified-agent/client`, #2945): `memorySearch()` now
+  treats `explanation.entity` and `explanation.entity_matches` as optional
+  (matching `ua-rust`'s `memory_search` payload), `capabilityCatalog()` accepts
+  `clis: null` (redacted for non-operator callers), `taskClaim()` accepts
+  contested-lease responses (`{ id, claimed: false, safe_wait }`), and
+  `HubTransport` fixes concurrent handshake / 404 session-recovery races plus
+  wraps mid-body `response.text()` errors and timeout aborts as retryable
+  `HubTransportError`s.
 - `handoff_ground` (task #2925): a cited message counts only between the
   handoff's own sender and recipient, so an operator who reads every mailbox
   no longer grounds someone else's handoff as a party to it; and a CI run whose

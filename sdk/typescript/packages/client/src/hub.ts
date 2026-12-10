@@ -291,11 +291,11 @@ export class HubTransport {
   }
 
   async ensureSession(): Promise<string> {
-    if (this.sessionId) {
-      return this.sessionId;
-    }
     if (this.sessionInit) {
       return this.sessionInit;
+    }
+    if (this.sessionId) {
+      return this.sessionId;
     }
     this.sessionInit = this.handshake()
       .catch((err) => {
@@ -362,13 +362,19 @@ export class HubTransport {
     if (!sessionId) {
       throw new HubTransportError("hub returned no mcp-session-id on initialize");
     }
+    const serverCapabilities = parseServerCapabilities(resultObj.capabilities);
+    await this.post(
+      {
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+      },
+      undefined,
+      undefined,
+      { "mcp-session-id": sessionId },
+    );
     this.negotiatedProtocolVersion = negotiated;
-    this.negotiatedServerCapabilities = parseServerCapabilities(resultObj.capabilities);
+    this.negotiatedServerCapabilities = serverCapabilities;
     this.sessionId = sessionId;
-    await this.post({
-      jsonrpc: "2.0",
-      method: "notifications/initialized",
-    });
     return sessionId;
   }
 
@@ -502,13 +508,18 @@ export class HubTransport {
     signal?: AbortSignal,
     onProgress?: (event: HubProgressEvent) => void,
   ): Promise<{ body: JsonRpcResponse; headers: { get(name: string): string | null } }> {
+    const usedSessionId = this.sessionId;
     try {
       return await this.post(payload, signal, onProgress);
     } catch (err) {
       if (err instanceof HubTransportError && err.status === 404) {
-        this.sessionId = null;
-        this.negotiatedProtocolVersion = null;
-        this.negotiatedServerCapabilities = null;
+        // Only clear the shared session if nobody has already replaced it with
+        // a fresh session (or is mid-handshake with sessionId === null).
+        if (usedSessionId === null || this.sessionId === usedSessionId) {
+          this.sessionId = null;
+          this.negotiatedProtocolVersion = null;
+          this.negotiatedServerCapabilities = null;
+        }
         await this.ensureSession();
         return await this.post(payload, signal, onProgress);
       }
@@ -520,10 +531,11 @@ export class HubTransport {
     payload: JsonRpcRequest,
     signal?: AbortSignal,
     onProgress?: (event: HubProgressEvent) => void,
+    extraHeaders?: Record<string, string>,
   ): Promise<{ body: JsonRpcResponse; headers: { get(name: string): string | null } }> {
-    const { signal: effectiveSignal, cleanup } = this.boundedSignal(signal);
+    const { signal: effectiveSignal, didTimeout, cleanup } = this.boundedSignal(signal);
     try {
-      return await this.postWithSignal(payload, effectiveSignal, onProgress);
+      return await this.postWithSignal(payload, effectiveSignal, didTimeout, onProgress, extraHeaders);
     } finally {
       cleanup();
     }
@@ -537,13 +549,16 @@ export class HubTransport {
    */
   private boundedSignal(callerSignal?: AbortSignal): {
     signal: AbortSignal | undefined;
+    didTimeout: () => boolean;
     cleanup: () => void;
   } {
     if (this.requestTimeoutMs <= 0) {
-      return { signal: callerSignal, cleanup: () => {} };
+      return { signal: callerSignal, didTimeout: () => false, cleanup: () => {} };
     }
     const controller = new AbortController();
+    let timedOut = false;
     const timer = setTimeout(() => {
+      timedOut = true;
       controller.abort(
         new HubTransportError(`hub request timed out after ${this.requestTimeoutMs}ms`),
       );
@@ -556,6 +571,7 @@ export class HubTransport {
     }
     return {
       signal: controller.signal,
+      didTimeout: () => timedOut,
       cleanup: () => {
         clearTimeout(timer);
         callerSignal?.removeEventListener("abort", forwardAbort);
@@ -563,30 +579,41 @@ export class HubTransport {
     };
   }
 
+  private mapTransportError(cause: unknown, didTimeout: () => boolean): never {
+    if (didTimeout()) {
+      if (cause instanceof HubTransportError) {
+        throw cause;
+      }
+      throw new HubTransportError(`hub request timed out after ${this.requestTimeoutMs}ms`, {
+        cause,
+      });
+    }
+    if (cause instanceof HubTransportError) {
+      throw cause;
+    }
+    if (isAbortError(cause)) {
+      throw cause;
+    }
+    throw new HubTransportError("hub request failed", { cause });
+  }
+
   private async postWithSignal(
     payload: JsonRpcRequest,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    didTimeout: () => boolean,
     onProgress?: (event: HubProgressEvent) => void,
+    extraHeaders?: Record<string, string>,
   ): Promise<{ body: JsonRpcResponse; headers: { get(name: string): string | null } }> {
     let response: Awaited<ReturnType<FetchLike>>;
     try {
       response = await this.fetchImpl(this.url, {
         method: "POST",
-        headers: this.headers(),
+        headers: this.headers(extraHeaders),
         body: JSON.stringify(payload),
         ...(signal ? { signal } : {}),
       });
     } catch (cause) {
-      // Our own timeout sets a HubTransportError as the abort reason; surface
-      // it as-is rather than wrapping it again. A caller's own AbortSignal
-      // still propagates unwrapped (isAbortError), unchanged from before.
-      if (cause instanceof HubTransportError) {
-        throw cause;
-      }
-      if (isAbortError(cause)) {
-        throw cause;
-      }
-      throw new HubTransportError("hub request failed", { cause });
+      this.mapTransportError(cause, didTimeout);
     }
     if (response.status === 401 || response.status === 403) {
       throw new HubAuthError(
@@ -601,7 +628,12 @@ export class HubTransport {
         { status: response.status },
       );
     }
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (cause) {
+      this.mapTransportError(cause, didTimeout);
+    }
     let body: JsonRpcResponse;
     try {
       const contentType = response.headers.get("content-type") || "";
