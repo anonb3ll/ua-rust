@@ -1186,6 +1186,17 @@ from its commit history.
 
 ### Fixed
 
+- `dispatch` cancellation and lease-reaper paths are now fenced against
+  resumed fences (`executor::terminate` checks `c.fence == run.fence` before
+  signalling a live process group and returns `stale_fence` rather than
+  killing a newer fence or falling through to `orphan_proof`;
+  `finalize_cancellation` takes `expected_fence` and refuses with `stale_fence`
+  on mismatch, propagated from `cancel_run`, `retry_cancellation`,
+  `confirm_cancellation`, `reaper`, `executor`, and `node_queue`), and the
+  GitHub poller preserves failed-lookup PRs in `open_json`, withholds `etag`
+  (`NULL`), and records `last_error` when `pulls/{number}` fails transiently so
+  merged PRs are retried on the next poll rather than permanently dropped behind
+  `304 Not Modified` (#2942).
 - `handoff_ground` (task #2925): a cited message counts only between the
   handoff's own sender and recipient, so an operator who reads every mailbox
   no longer grounds someone else's handoff as a party to it; and a CI run whose
