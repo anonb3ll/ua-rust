@@ -148,6 +148,19 @@ pub const MANAGERS: &[Manager] = &[
             ("agents", Standalone("agent_list")),
             ("context", Standalone("agent_context")),
             ("delegation_stats", Own),
+            // Python hub actions that are not ported (task #2925): each
+            // answers with [`not_ported`], naming what to use instead.
+            ("anomalies_notify", Refused),
+            ("heartbeat", Refused),
+            ("runs_in_flight", Refused),
+            ("run_history", Refused),
+            ("run_coverage", Refused),
+            ("cost_rollup", Refused),
+            ("budget_status", Refused),
+            ("tool_allowance", Refused),
+            ("scorecard", Refused),
+            ("eval_suites", Refused),
+            ("eval_record", Refused),
         ],
     },
     Manager {
@@ -168,8 +181,25 @@ pub const MANAGERS: &[Manager] = &[
             ("agent_states", Own),
             ("agent_terminate", Own),
             ("agent_unretire", Own),
+            ("approval_ledger_poll", Refused),
+            ("approval_ledger_rerequest", Refused),
             ("conversation_handoff", Own),
             ("conversation_handoffs", Own),
+            // The Python hub's spellings of tools this hub registers on their
+            // own (task #2925). `handoff` is a door to `delegate`, so it runs
+            // as a full governed call that applies those gates too.
+            ("dependency_add", Standalone("dependency_add")),
+            ("dependency_list", Standalone("dependency_list")),
+            ("dependency_remove", Standalone("dependency_remove")),
+            ("friction_accept", Refused),
+            ("friction_claim_fixed", Refused),
+            ("friction_recheck", Refused),
+            ("friction_report", Refused),
+            ("friction_rollup", Refused),
+            ("handoff", Nested("handoff")),
+            ("handoff_ground", Own),
+            ("handoff_list", Standalone("handoff_list")),
+            ("lineage", Standalone("lineage")),
             ("message_ack", Own),
             ("message_inbox", Own),
             ("node_acceptance_attest", Own),
@@ -186,6 +216,13 @@ pub const MANAGERS: &[Manager] = &[
             ("node_reassign", Own),
             ("node_retire", Own),
             ("node_unretire", Own),
+            ("panel_answer", Refused),
+            ("panel_cancel", Refused),
+            ("panel_decide", Refused),
+            ("panel_get", Refused),
+            ("panel_list", Refused),
+            ("panel_open", Refused),
+            ("panel_reveal", Refused),
             ("project_repo_bind", Own),
             ("project_repo_get", Own),
             ("project_repo_list", Own),
@@ -217,6 +254,14 @@ pub const MANAGERS: &[Manager] = &[
             ("task_holds", Own),
             ("task_workflow_get", Own),
             ("task_workflow_set", Own),
+            ("team_list", Refused),
+            ("team_restore", Refused),
+            ("team_restore_preview", Refused),
+            ("team_seat", Refused),
+            ("team_snapshot", Refused),
+            ("team_snapshots", Refused),
+            ("team_spec_commit", Refused),
+            ("team_up", Refused),
             ("work_proposal_decide", Own),
             ("work_proposal_file", Own),
             ("work_proposal_get", Own),
@@ -582,6 +627,138 @@ pub fn unhandled(tool: &str, action: &str) -> UaError {
     UaError::internal(format!("{tool}: action {action:?} is in routes::MANAGERS but has no handler"))
 }
 
+/// Python hub actions of the consolidated tools that this hub does not port
+/// (task #2925), with what a caller uses instead. Each is a
+/// [`Target::Refused`] action, so it answers [`not_ported`] rather than
+/// "unknown action"; `docs/parity.md` records each disposition.
+pub const NOT_PORTED: &[(&str, &str, &str)] = &[
+    (
+        "observability_manage",
+        "anomalies_notify",
+        "use observability_manage action anomalies, then send what needs attention with notify",
+    ),
+    (
+        "observability_manage",
+        "heartbeat",
+        "use agent_heartbeat (same arguments), or session_start, which doubles as a heartbeat",
+    ),
+    (
+        "observability_manage",
+        "runs_in_flight",
+        "use run_list (each row's status and lease say whether it is live), or task_list with status doing",
+    ),
+    ("observability_manage", "run_history", "use run_list (filter by task_id, agent or kind) or run_get"),
+    ("observability_manage", "run_coverage", NO_REPLACEMENT),
+    (
+        "observability_manage",
+        "cost_rollup",
+        "no replacement (usage and billing ledgers are a Redesign in docs/parity.md); an autonomous \
+         cycle's spend is in autonomous_cycle_manage action get",
+    ),
+    (
+        "observability_manage",
+        "budget_status",
+        "use autonomous_cycle_manage action get (a cycle's budgets and usage); see docs/parity.md",
+    ),
+    ("observability_manage", "tool_allowance", NO_REPLACEMENT),
+    (
+        "observability_manage",
+        "scorecard",
+        "no replacement (observability_manage action performance gives per-caller call and error \
+         counts); see docs/parity.md",
+    ),
+    ("observability_manage", "eval_suites", NO_REPLACEMENT),
+    ("observability_manage", "eval_record", NO_REPLACEMENT),
+    (
+        "coordination_manage",
+        "approval_ledger_poll",
+        "the GitHub poller runs under ua serve (github_poll_interval_s), and approval_pending lists open \
+         approvals; see docs/parity.md",
+    ),
+    (
+        "coordination_manage",
+        "approval_ledger_rerequest",
+        "use approval_pending to find the approval; see docs/parity.md",
+    ),
+    ("coordination_manage", "friction_accept", NO_REPLACEMENT),
+    ("coordination_manage", "friction_claim_fixed", NO_REPLACEMENT),
+    ("coordination_manage", "friction_recheck", NO_REPLACEMENT),
+    ("coordination_manage", "friction_report", NO_REPLACEMENT),
+    ("coordination_manage", "friction_rollup", NO_REPLACEMENT),
+    ("coordination_manage", "panel_answer", NO_REPLACEMENT),
+    ("coordination_manage", "panel_cancel", NO_REPLACEMENT),
+    ("coordination_manage", "panel_decide", NO_REPLACEMENT),
+    ("coordination_manage", "panel_get", NO_REPLACEMENT),
+    ("coordination_manage", "panel_list", NO_REPLACEMENT),
+    ("coordination_manage", "panel_open", NO_REPLACEMENT),
+    ("coordination_manage", "panel_reveal", NO_REPLACEMENT),
+    ("coordination_manage", "team_list", TEAM_DEFERRED),
+    ("coordination_manage", "team_restore", TEAM_DEFERRED),
+    ("coordination_manage", "team_restore_preview", TEAM_DEFERRED),
+    ("coordination_manage", "team_seat", TEAM_DEFERRED),
+    ("coordination_manage", "team_snapshot", TEAM_DEFERRED),
+    ("coordination_manage", "team_snapshots", TEAM_DEFERRED),
+    ("coordination_manage", "team_spec_commit", TEAM_DEFERRED),
+    ("coordination_manage", "team_up", TEAM_DEFERRED),
+];
+
+const NO_REPLACEMENT: &str = "no replacement; see docs/parity.md";
+
+const TEAM_DEFERRED: &str = "no replacement yet: team specs and snapshots wait for the team work tracked in \
+                             task #2682 (the agent_roster setting and agent_list cover the roster); see \
+                             docs/parity.md";
+
+/// The refusal of a [`Target::Refused`] action listed in [`NOT_PORTED`]: it
+/// names the action, says it is not ported, and names the replacement
+/// (reason code `action_not_ported`).
+pub fn not_ported(tool: &str, action: &str) -> UaError {
+    let instead =
+        NOT_PORTED.iter().find(|(t, a, _)| *t == tool && *a == action).map_or(NO_REPLACEMENT, |(_, _, r)| *r);
+    UaError::invalid_code(
+        "action_not_ported",
+        format!("{tool}: action {action:?} is not ported to this hub; {instead}"),
+    )
+}
+
+/// Whether `action` (canonical) of `tool` is a [`Target::Refused`] action.
+pub fn is_refused(tool: &str, action: &str) -> bool {
+    manager(tool).is_some_and(|m| m.actions.iter().any(|(a, t)| *a == action && *t == Refused))
+}
+
+/// Run the handler of the standalone tool that `action` of `tool` maps to
+/// ([`Target::Standalone`]) on the action's `params`, for a consolidated
+/// tool's handler arm. The registry has already applied that tool's gates
+/// to the call, under the tool's own name, before the consolidated handler
+/// runs.
+pub(crate) async fn run_standalone(
+    tool: &str,
+    action: &str,
+    ctx: crate::registry::ToolCtx,
+    params: Value,
+) -> Result<Value, UaError> {
+    let Some((_, Standalone(target))) = manager(tool).and_then(|m| m.resolve(action)) else {
+        return Err(unhandled(tool, action));
+    };
+    let def = crate::builtin_registry_shared()
+        .get(target)
+        .ok_or_else(|| UaError::internal(format!("{tool}:{action} -> {target} is not registered")))?;
+    def.run_routed(ctx, params).await
+}
+
+/// A [`Target::Nested`] action: a full governed call of that tool on the
+/// action's `params`, as the caller, so every gate of that tool applies once.
+pub(crate) async fn run_nested(
+    tool: &str,
+    action: &str,
+    ctx: crate::registry::ToolCtx,
+    params: Value,
+) -> Result<Value, UaError> {
+    let Some((_, Nested(target))) = manager(tool).and_then(|m| m.resolve(action)) else {
+        return Err(unhandled(tool, action));
+    };
+    crate::builtin_registry_shared().call(&ctx.hub, &ctx.caller, target, params).await
+}
+
 /// The name an `approval_tools` entry or a plain policy `tool` stands for.
 /// A `tool:action` spelling of an action that has a standalone tool reads as
 /// that tool (`plan_manage:delete` is `plan_delete`), and an alias spelling
@@ -874,6 +1051,64 @@ mod tests {
         assert!(route("task_add", &json!({ "action": "x" })).unwrap().is_none());
         assert!(route("plan_manage", &json!({ "action": "explode" })).is_err());
         assert!(route("config_revision_manage", &json!({ "action": "List" })).is_err());
+    }
+
+    #[test]
+    fn python_coordination_spellings_route_to_the_standalone_tools() {
+        // Task #2925: the Python hub's coordination_manage spellings of tools
+        // this hub registers on their own run those tools' handlers, gated
+        // under their names, on `params`.
+        for (action, tool) in [
+            ("dependency_list", "dependency_list"),
+            ("dependency_add", "dependency_add"),
+            ("dependency_remove", "dependency_remove"),
+            ("handoff_list", "handoff_list"),
+            ("lineage", "lineage"),
+        ] {
+            let r = route("coordination_manage", &json!({ "action": action, "params": { "x": 1 } }))
+                .unwrap()
+                .unwrap();
+            assert_eq!(r.target, Standalone(tool), "{action}");
+            assert_eq!(r.gate_name().as_deref(), Some(tool));
+            assert_eq!(r.args, json!({ "x": 1 }));
+        }
+        // `handoff` is a door to `delegate`: a nested governed call of it.
+        let r = route("coordination_manage", &json!({ "action": "handoff" })).unwrap().unwrap();
+        assert_eq!(r.target, Nested("handoff"));
+        assert_eq!(r.gate_name(), None);
+        assert_eq!(r.recorded().as_deref(), Some("handoff"));
+        let r = route("coordination_manage", &json!({ "action": "handoff_ground" })).unwrap().unwrap();
+        assert_eq!(r.gate_name().as_deref(), Some("coordination_manage:handoff_ground"));
+    }
+
+    #[test]
+    fn every_refused_python_action_names_a_replacement() {
+        // Each refused action of these tools has a NOT_PORTED row, and each
+        // row is a refused action: the refusal says what to use instead.
+        for tool in ["observability_manage", "coordination_manage"] {
+            let refused: BTreeSet<&str> = manager(tool)
+                .unwrap()
+                .actions
+                .iter()
+                .filter(|(_, t)| *t == Refused)
+                .map(|(a, _)| *a)
+                .collect();
+            let listed: BTreeSet<&str> =
+                NOT_PORTED.iter().filter(|(t, _, _)| *t == tool).map(|(_, a, _)| *a).collect();
+            assert_eq!(refused, listed, "{tool}");
+            for a in &refused {
+                assert!(is_refused(tool, a));
+                let e = not_ported(tool, a);
+                assert_eq!(e.reason_code(), Some("action_not_ported"));
+                assert!(e.to_string().contains(&format!("{a:?} is not ported")), "{e}");
+                // Routed as refused, and left out of the unknown-action list.
+                let r = route(tool, &json!({ "action": a })).unwrap().unwrap();
+                assert_eq!((r.target, r.gate_name()), (Refused, None));
+                assert!(!manager(tool).unwrap().action_names().contains(a), "{tool}:{a}");
+                assert!(check_gate_name(&format!("{tool}:{a}")).unwrap_err().contains("refuses"));
+            }
+        }
+        assert!(NOT_PORTED.iter().all(|(t, a, _)| is_refused(t, a)));
     }
 
     #[test]

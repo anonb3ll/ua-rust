@@ -305,6 +305,8 @@ async fn activity_metrics_and_task_anomalies() {
         .await
         .unwrap_err();
     assert_eq!(bad.code(), "invalid_argument");
+    assert_eq!(bad.reason_code(), Some("action_not_ported"), "{bad}");
+    assert!(bad.to_string().contains("run_list"), "a refusal names the replacement: {bad}");
     let bad = reg
         .call(&hub, &who, "observability_manage", json!({ "action": "activity", "params": { "bogus": 1 } }))
         .await
