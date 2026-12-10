@@ -135,6 +135,7 @@ impl Env {
         let to = match tool {
             "delegate" | "handoff" => args.get("to_agent"),
             "delegation_manage" if args["action"] == "create" => args["params"].get("to_agent"),
+            "coordination_manage" if args["action"] == "handoff" => args["params"].get("to_agent"),
             _ => None,
         };
         let Some(to) = to.and_then(Value::as_str) else { return };
@@ -365,6 +366,46 @@ async fn a_nested_governed_call_is_gated_once() {
     let rows = e.approvals();
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!(rows[0].2, "consumed");
+}
+
+#[tokio::test]
+async fn the_coordination_handoff_spelling_is_held_to_delegates_gates() {
+    // `coordination_manage` action `handoff` (the Python hub's spelling) is a
+    // governed call of the `handoff` door, so `delegate`'s gate holds.
+    let e = env(None, |c| c.approval_tools = vec!["delegate".into()]);
+    let me = agent("lead-1", Profile::Developer);
+    let params = json!({ "task_spec": SPEC, "to_agent": "builder-1" });
+    let (tool, id) =
+        pending(e.manage(&me, "coordination_manage", "handoff", params.clone()).await.unwrap_err());
+    assert_eq!(tool, "delegate");
+    e.approve(id).await;
+    let out = e.manage(&me, "coordination_manage", "handoff", params).await.unwrap();
+    assert!(out["handoff_id"].as_i64().is_some(), "{out}");
+    assert_eq!(e.approvals().len(), 1);
+}
+
+#[tokio::test]
+async fn an_action_that_is_not_ported_names_its_replacement() {
+    let e = env(None, |_| {});
+    let me = agent("coord-1", Profile::Coordinator);
+    for (tool, action, _) in ua_tools::routes::NOT_PORTED {
+        let err = e.manage(&me, tool, action, json!({})).await.unwrap_err();
+        assert_eq!(err.code(), "invalid_argument", "{tool}:{action}");
+        assert_eq!(err.reason_code(), Some("action_not_ported"), "{tool}:{action}: {err}");
+        let msg = err.to_string();
+        assert!(msg.contains(&format!("{action:?} is not ported")), "{msg}");
+    }
+    let msg = e.manage(&me, "observability_manage", "heartbeat", json!({})).await.unwrap_err().to_string();
+    assert!(msg.contains("agent_heartbeat"), "{msg}");
+    let msg =
+        e.manage(&me, "observability_manage", "runs_in_flight", json!({})).await.unwrap_err().to_string();
+    assert!(msg.contains("run_list"), "{msg}");
+    let msg = e.manage(&me, "coordination_manage", "panel_open", json!({})).await.unwrap_err().to_string();
+    assert!(msg.contains("no replacement; see docs/parity.md"), "{msg}");
+    // An unknown action still lists only the actions that run.
+    let msg = e.manage(&me, "coordination_manage", "explode", json!({})).await.unwrap_err().to_string();
+    assert!(msg.contains("unknown action") && msg.contains("handoff_ground"), "{msg}");
+    assert!(!msg.contains("panel_open") && !msg.contains("team_up"), "{msg}");
 }
 
 #[tokio::test]
@@ -819,6 +860,12 @@ fn fixture(tool: &str, s: &Seed, me: &str) -> Value {
             json!({ "cycle_id": c, "to_state": "implement", "idempotency_key": "k-1", "agent": me })
         }
         "export_tasks" | "export_memory" | "export_journal" => json!({ "write_to_vault": false }),
+        "dependency_list" | "handoff_list" => json!({}),
+        // The seeded delegation made a task; a second id does not exist, so
+        // both doors refuse the same way.
+        "dependency_add" => json!({ "task_id": 1, "depends_on_task_id": 2 }),
+        "dependency_remove" => json!({ "dependency_id": 1 }),
+        "lineage" => json!({ "task_id": 1 }),
         other => panic!("no fixture for {other}: add one so its mapping is checked"),
     }
 }

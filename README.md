@@ -172,7 +172,7 @@ vulnerability.
 | Area | Tools and features | Docs |
 |---|---|---|
 | Kernel | Identity, bearer tokens, 10 session profiles, policy rules, approvals, hash-chained ledger | [policy](docs/policy.md) |
-| Coordination | Tasks and dependencies, goals, plans, delegation, messaging, agents and sessions | |
+| Coordination | Tasks and dependencies, goals, plans, delegation, messaging with typed handoffs and their grounding (`handoff_ground`), agents and sessions | |
 | Memory and vault | Memory notes (FTS5, optional embeddings), Obsidian vault read/write, graph query, journal | |
 | Workspace | `fs_*`, `run_cmd`, `git_*`, worktrees, code intelligence (tree-sitter), web search and fetch | |
 | Execution | Dispatch with leases and fences, harness executor, workflows with checkpoints, cron routines, autonomous cycles | [dispatch](docs/dispatch.md) |
@@ -212,6 +212,10 @@ deliverables reviewed through task stages rather than a port
 ([docs/parity.md](docs/parity.md)): deliverables and revisions of the commit
 kind are in; handoff binding, release through approval and file deliverables
 are not yet. The work-product routes (`/api/work-products*`) still answer 501.
+The older hub's team specs, design panels, friction rollups, Approval Ledger
+actions and its run, cost, allowance and eval reads in `observability_manage`
+and `coordination_manage` answer `action_not_ported` with the replacement to
+use ([docs/parity.md](docs/parity.md)).
 
 ## License
 

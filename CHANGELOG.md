@@ -12,6 +12,24 @@ from its commit history.
 
 ### Added
 
+- `coordination_manage` action `handoff_ground` (task #2925): the receiver's
+  check of a typed handoff, with the Python hub's report shape. Each claim
+  (the `reviewed_head_sha` and each `evidence` item) gets a tier and
+  `verified`, `mismatch` or `insufficient`: a message between the handoff's
+  parties and who sent it (never its body), a task's status, a vault or memory
+  note the caller's profile may read, and a commit, PR or CI run read from
+  GitHub only for a repository bound to a project when the organization has a
+  token (otherwise `insufficient`). A high-risk `next_action` needs a verified
+  T0 or T1 claim, and a handoff that says an approval was given is never
+  `verified` (`authorization: "not_checked"`). Visibility is `message_list`'s.
+  It is read-only: unlike the Python hub it writes no `agent.message.grounding`
+  event.
+- `coordination_manage` accepts the Python hub's spellings `dependency_list`,
+  `dependency_add`, `dependency_remove`, `handoff_list` and `lineage` (they run
+  those tools on `params`, gated under the tool's own name) and `handoff` (a
+  full governed call of the `handoff` tool, so `delegate`'s gates apply)
+  (task #2925).
+
 - Hook inbox routes (task #2919): `POST /api/inbox/session` registers or
   refreshes the caller's session (idempotent on `external_session_id`) and
   restates its idle-wake opt-in without granting it; `GET /api/inbox/summary`
@@ -1227,6 +1245,17 @@ from its commit history.
   `scripts/vocab-check-selftest.sh` pins both directions and runs in CI.
 
 ### Changed
+
+- The Python hub's `observability_manage` actions `anomalies_notify`,
+  `heartbeat`, `runs_in_flight`, `run_history`, `run_coverage`,
+  `cost_rollup`, `budget_status`, `tool_allowance`, `scorecard`,
+  `eval_suites` and `eval_record`, and its `coordination_manage` actions
+  `team_*`, `panel_*`, `friction_*` and `approval_ledger_*`, answer
+  `invalid_argument` with reason code `action_not_ported` and the replacement
+  to use (for example `agent_heartbeat`, `run_list`, `autonomous_cycle_manage`
+  action `get`, `approval_pending`) instead of a generic "unknown action"
+  (task #2925). The dispositions are in `docs/parity.md`; the "unknown action"
+  list still names only the actions that run.
 
 - `message_send` availability and delivery signals distinguish
   `registry_state` from `liveness` (dropping the misleading `not registered` /

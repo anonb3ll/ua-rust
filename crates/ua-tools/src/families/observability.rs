@@ -878,14 +878,36 @@ pub struct ManageArgs {
     /// One of activity, metrics, anomalies, performance, agents, context,
     /// delegation_stats. The underlying function names (agent_activity,
     /// metrics_snapshot, check_anomalies, perf_summary, agent_list,
-    /// agent_context, delegation_ledger) are accepted too.
+    /// agent_context, delegation_ledger) are accepted too. The Python hub's
+    /// heartbeat, run, budget, allowance, scorecard and eval actions are not
+    /// ported: each answers with what to use instead.
     pub action: String,
     /// The action's keyword arguments.
     pub params: Option<Value>,
 }
 
-pub(crate) const ACTIONS: [&str; 7] =
-    ["activity", "metrics", "anomalies", "performance", "agents", "context", "delegation_stats"];
+/// Every action the handler accepts: the ported ones, then the Python hub's
+/// actions it refuses by name (`routes::NOT_PORTED`).
+pub(crate) const ACTIONS: [&str; 18] = [
+    "activity",
+    "metrics",
+    "anomalies",
+    "performance",
+    "agents",
+    "context",
+    "delegation_stats",
+    "anomalies_notify",
+    "heartbeat",
+    "runs_in_flight",
+    "run_history",
+    "run_coverage",
+    "cost_rollup",
+    "budget_status",
+    "tool_allowance",
+    "scorecard",
+    "eval_suites",
+    "eval_record",
+];
 
 pub(crate) fn canonical_action(action: &str) -> UaResult<&'static str> {
     let a = action.trim().to_ascii_lowercase();
@@ -900,9 +922,12 @@ pub(crate) fn canonical_action(action: &str) -> UaResult<&'static str> {
         other => other,
     };
     ACTIONS.iter().find(|x| **x == a).copied().ok_or_else(|| {
-        UaError::invalid(format!(
-            "action must be one of {ACTIONS:?} (heartbeat, run and budget actions are not in this build)"
-        ))
+        let ported: Vec<&str> = ACTIONS
+            .iter()
+            .copied()
+            .filter(|x| !crate::routes::is_refused("observability_manage", x))
+            .collect();
+        UaError::invalid(format!("action must be one of {ported:?}"))
     })
 }
 
@@ -953,6 +978,9 @@ async fn manage(ctx: ToolCtx, a: ManageArgs) -> UaResult<Value> {
             let args: DelegationStatsArgs = parse_params("observability", act, p)?;
             let org = ctx.caller.org_id.clone();
             read(&ctx, move |c| delegation_stats(c, &org, args)).await
+        }
+        other if crate::routes::is_refused("observability_manage", other) => {
+            Err(crate::routes::not_ported("observability_manage", other))
         }
         other => Err(crate::routes::unhandled("observability_manage", other)),
     }
@@ -2431,7 +2459,10 @@ pub fn register(r: &mut Registry) {
              buckets count only its own calls), agents (agent_list), \
              context (agent_context), delegation_stats (params agent, window_days, since: per-agent delegation \
              counts sent and received, states, completion rate, and completion and first-claim latencies in \
-             seconds, plus per-pair state counts). `params` holds the action's arguments. Read-only.",
+             seconds, plus per-pair state counts). `params` holds the action's arguments. Read-only. The Python \
+             hub's heartbeat, run, cost, budget, allowance, scorecard and eval actions are not ported: each \
+             answers action_not_ported naming what to use instead (agent_heartbeat, run_list, \
+             autonomous_cycle_manage).",
             manage,
         )
         .family("observability")

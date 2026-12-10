@@ -31,6 +31,8 @@ struct Mock {
     jobs: HashMap<u64, Value>,
     check_runs: HashMap<u64, Value>,
     pulls: HashMap<u64, Value>,
+    /// Commits that exist, by full SHA.
+    commits: Vec<String>,
     /// Workflow file blob SHA by (path, ref).
     contents: HashMap<(String, String), String>,
     default_branch: Option<String>,
@@ -98,6 +100,10 @@ async fn serve_mock(State(m): State<Shared>, req: Request) -> Response {
             Some(v) => (200, v, None),
             None => (404, json!({ "message": "Not Found" }), None),
         },
+        ["commits", sha] => match m.commits.iter().find(|c| c.starts_with(*sha)).cloned() {
+            Some(full) => (200, json!({ "sha": full }), None),
+            None => (422, json!({ "message": "No commit found for SHA" }), None),
+        },
         _ => (404, json!({ "message": "Not Found" }), None),
     };
     m.log.push((pq, inm, status, auth));
@@ -151,6 +157,7 @@ fn job(name: &str, head: &str, conclusion: &str, attempt: u64) -> Value {
 fn pull(number: u64, head: &str, merged: bool) -> Value {
     json!({
         "number": number,
+        "state": if merged { "closed" } else { "open" },
         "merged": merged,
         "merged_at": if merged { json!(now_ts()) } else { Value::Null },
         "updated_at": now_ts(),
@@ -1672,4 +1679,94 @@ async fn an_internal_failure_releases_the_records_and_the_redelivery_is_processe
     assert_eq!(states(&h, "flaky").await, ["body_sha256=finished", "delivery_id=finished"]);
     assert_eq!(h.events("agent.github.webhook.received").await.len(), 2, "one per attempt");
     assert_eq!(h.deliver("check_run", "flaky", &run).await.unwrap_err(), WebhookError::Replayed);
+}
+
+// --- handoff grounding ----------------------------------------------------------------
+
+/// A typed handoff from `builder()` to builder-2 that names `evidence`, says
+/// `REPO` at `FULL` was reviewed and that the next step is a merge.
+fn grounded_handoff(evidence: Value) -> Value {
+    json!({
+        "act": "handoff", "to_agent": "builder-2", "body": "over to you",
+        "handoff": { "done": ["reviewed"], "next_action": "merge PR 7", "repo": REPO,
+                     "reviewed_head_sha": &FULL[..12], "evidence": evidence },
+    })
+}
+
+/// builder-2 grounds the message `sent`.
+async fn ground(h: &H, sent: &Value) -> Value {
+    let to = caller("builder-2", ActorKind::Agent, Profile::Developer);
+    h.act_ok(&to, "handoff_ground", json!({ "message_id": sent["message_id"] })).await
+}
+
+fn grounded<'a>(report: &'a Value, kind: &str, reference: &str) -> &'a Value {
+    report["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["kind"] == kind && c["ref"] == reference)
+        .unwrap_or_else(|| panic!("no {kind} {reference} in {report}"))
+}
+
+#[tokio::test]
+async fn handoff_ground_reads_commits_prs_and_runs_from_the_forge() {
+    let h = H::new().await;
+    {
+        let mut m = h.mock.lock().unwrap();
+        m.commits.push(FULL.to_string());
+        m.pulls.insert(7, pull(7, FULL, false));
+        m.pulls.insert(8, pull(8, OTHER_FULL, true));
+        m.runs.insert(101, run(FULL, "completed", Some("success")));
+        m.runs.insert(102, run(FULL, "in_progress", None));
+    }
+    let evidence = json!([
+        { "kind": "pr", "ref": "#7", "expect": "open" },
+        { "kind": "ci_run", "ref": "101" },
+        { "kind": "commit", "ref": "1234567" },
+    ]);
+    // Not bound yet: nothing is looked up, and nothing is guessed.
+    let sent = h.ok(&builder(), "message_send", grounded_handoff(evidence.clone())).await;
+    let r = ground(&h, &sent).await;
+    assert_eq!(r["verdict"], "insufficient", "{r}");
+    assert!(grounded(&r, "pr", "#7")["detail"].as_str().unwrap().contains("not bound"), "{r}");
+    assert!(h.requests().is_empty(), "an unbound repository is never read");
+
+    h.bind().await;
+    let sent = h.ok(&builder(), "message_send", grounded_handoff(evidence)).await;
+    let r = ground(&h, &sent).await;
+    let head = grounded(&r, "commit", &FULL[..12]);
+    assert_eq!((head["verdict"].as_str(), head["tier"].as_str()), (Some("verified"), Some("T0")), "{r}");
+    let pr = grounded(&r, "pr", "#7");
+    assert_eq!((pr["verdict"].as_str(), pr["tier"].as_str()), (Some("verified"), Some("T1")), "{pr}");
+    assert_eq!(pr["observed"]["state"], "open");
+    let ci = grounded(&r, "ci_run", "101");
+    assert_eq!((ci["verdict"].as_str(), ci["tier"].as_str()), (Some("verified"), Some("T1")), "{ci}");
+    let missing = grounded(&r, "commit", "1234567");
+    assert_eq!(missing["verdict"], "mismatch", "GitHub's 422 for an unknown SHA: {missing}");
+    assert_eq!(r["verdict"], "mismatch");
+    assert!(!h.requests().is_empty() && h.requests().iter().all(|(_, _, _, auth)| *auth));
+
+    // A merged PR whose head is not the reviewed one, and an unfinished run.
+    let evidence = json!([{ "kind": "pr", "ref": "8" }, { "kind": "ci_run", "ref": "102" }]);
+    let sent = h.ok(&builder(), "message_send", grounded_handoff(evidence)).await;
+    let r = ground(&h, &sent).await;
+    let pr = grounded(&r, "pr", "8");
+    assert_eq!(pr["verdict"], "mismatch", "{pr}");
+    assert!(pr["detail"].as_str().unwrap().contains("not the reviewed head"), "{pr}");
+    assert_eq!(grounded(&r, "ci_run", "102")["verdict"], "insufficient");
+    assert_eq!((r["high_risk"].as_bool(), r["verdict"].as_str()), (Some(true), Some("mismatch")));
+}
+
+#[tokio::test]
+async fn handoff_ground_without_a_token_reads_nothing() {
+    let h = H::with(|c| c.github_token_value = None).await;
+    h.mock.lock().unwrap().pulls.insert(7, pull(7, FULL, false));
+    h.bind().await;
+    let sent =
+        h.ok(&builder(), "message_send", grounded_handoff(json!([{ "kind": "pr", "ref": "7" }]))).await;
+    let r = ground(&h, &sent).await;
+    let pr = grounded(&r, "pr", "7");
+    assert_eq!(pr["verdict"], "insufficient", "{pr}");
+    assert!(pr["detail"].as_str().unwrap().contains("github_token_env"), "{pr}");
+    assert!(h.requests().is_empty(), "no request without a token");
 }

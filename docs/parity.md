@@ -207,6 +207,84 @@ Differences from the Python hub in `message_send`, `message_list`, and
   `delivery.appended` remains `"no"` (keeping the Python hub's `"yes"`/`"no"`
   wire contract) because this hub does not push-append messages into sessions.
 
+## Consolidated-tool actions (task #2925)
+
+The Python hub's `observability_manage` and `coordination_manage` take some
+actions that ua-rust did not have. Each now has a disposition, and each answers
+a caller correctly: a ported action runs, an alias runs the tool it names, and
+every other one is refused with reason code `action_not_ported` and a message
+that names the action, says it is not ported, and names the replacement (or
+"no replacement; see docs/parity.md"). The refusals are one table,
+`routes::NOT_PORTED`; the "unknown action" message still lists only the
+actions that run. This answers the open question below for these actions only,
+and only until it is decided.
+
+**Evidence.** The Python hub records no action-level telemetry (its gateway
+event log names only the tool), so there is no shadow traffic to count. A
+static search for callers stands in for it: the operator's agent
+configuration repository, the Python hub's `scripts/`, `packages/` and
+`deploy/`, and the installed Claude Code and Hermes skills, excluding tests and
+the Python definitions themselves. "Docs only"
+means the action is named in documentation and nowhere a client calls it.
+
+A Drop or a Redesign that changes what a person can do is read by the
+maintainer before it lands (step 7 above). None of the rows below is approved
+yet.
+
+### `observability_manage`
+
+| Action | Disposition | Callers found | Replacement |
+|---|---|---|---|
+| `heartbeat` | Redesign | Docs only | `agent_heartbeat` (the same arguments), or `session_start`, which doubles as a heartbeat. The write stays out of a read-only tool |
+| `anomalies_notify` | Redesign | None | `observability_manage` action `anomalies`, then `notify`: reading and notifying stay two tools with their own gates |
+| `runs_in_flight` | Redesign | Docs only | `run_list` (each row's status and lease say whether it is live), or `task_list` with status `doing` |
+| `run_history` | Redesign | None (Python scripts call the module, not the action) | `run_list` filtered by `task_id`, `agent` or `kind`, and `run_get` |
+| `run_coverage` | Drop | Docs only | None |
+| `cost_rollup` | Defer | Docs only | Waits for the billing and usage ledgers (a Redesign, above). A cycle's spend is in `autonomous_cycle_manage` action `get` |
+| `budget_status` | Redesign | Docs only | `autonomous_cycle_manage` action `get`: a cycle's budgets and usage |
+| `tool_allowance` | Drop | Docs only | None. A rate-limited call is refused with the policy's reason |
+| `scorecard` | Drop | Docs only | None. `observability_manage` action `performance` gives per-caller call and error counts |
+| `eval_suites` | Drop | Docs only | None |
+| `eval_record` | Drop | Docs only | None |
+
+### `coordination_manage`
+
+| Action | Disposition | Callers found | Replacement |
+|---|---|---|---|
+| `handoff_ground` | Keep | One: the Hermes `unified-agent-hub` skill tells agents to ground a handoff with it | Ported; see below |
+| `dependency_list`, `dependency_add`, `dependency_remove` | Merge | None | The standalone tools of the same names, run on `params` and gated under those names |
+| `handoff_list`, `lineage` | Merge | None | The standalone tools of the same names, as above |
+| `handoff` | Merge | None | A full governed call of the `handoff` tool, so `delegate`'s profile entry, policy rules and approval gate apply |
+| `approval_ledger_poll` | Redesign | A Hermes reference doc and the Python docs only | The GitHub poller under `ua serve` (`github_poll_interval_s`); `approval_pending` lists open approvals |
+| `approval_ledger_rerequest` | Drop | A Hermes reference doc and the Python docs only | `approval_pending` to find the approval. The Python hub's Approval Ledger connector is not ported |
+| `team_up`, `team_list`, `team_seat`, `team_spec_commit` | Defer | Docs only | Waits for the team work in task #2682. The `agent_roster` setting and `agent_list` cover the roster |
+| `team_snapshot`, `team_snapshots`, `team_restore_preview`, `team_restore` | Defer | Docs only | Waits for task #2682, as above |
+| `panel_open`, `panel_list`, `panel_get`, `panel_answer`, `panel_reveal`, `panel_decide`, `panel_cancel` | Drop | None | None |
+| `friction_report`, `friction_rollup`, `friction_accept`, `friction_claim_fixed`, `friction_recheck` | Drop | None | None |
+
+### Differences in `handoff_ground`
+
+It keeps the Python report: `verdict` (`verified`, `mismatch` or
+`insufficient`), `reasons`, `high_risk` and `high_risk_met`, `authorization`,
+`authorization_checked` (always false) and `authorization_reference`, and per
+claim `tier`, `checked`, `reference` and `verdict`. The rules are the same: a
+resolver checks the reference, never the sender's `claim`; a high-risk
+`next_action` needs a verified T0 or T1 claim; a handoff that says an approval
+was given is never `verified`; at most 15 resolver calls. What differs:
+
+- **Read-only.** It writes no `agent.message.grounding` event, so the
+  mismatch rate is not measured here. Adding it is a follow-up if that number
+  is wanted.
+- **GitHub through the hub's client.** Commits, PRs and CI runs are read with
+  the organization's own token and only for a repository bound to one of its
+  projects (`project_repo_bind`). With no binding or no token the claim is
+  `insufficient`, never a guess. The Python hub ran `gh` for any repository.
+- **No local checkout.** A commit claim without a repository is
+  `insufficient`; the Python hub looked in local checkouts.
+- **Notes need read access.** A `doc` claim is checked only when the caller's
+  profile may call `vault_read` (a vault path) or `memory_get`
+  (`memory:<id>`); otherwise it is `insufficient`.
+
 ## Open question for the maintainer
 
 Should a dropped tool keep answering for one release with a clear refusal that
