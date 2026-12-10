@@ -12,6 +12,14 @@ from its commit history.
 
 ### Added
 
+- Tests for the Unix-socket listeners (task #2944): with no `[sockets]`
+  configuration the hub binds no socket, a socket directory alone binds none
+  either, and with every policy configured the node, runs, operator and
+  client sockets bind while `mcp` never does; the production router served
+  over a socket answers 401 to a request without a bearer and 403 to
+  `POST /oauth/register`. The macOS `getgrouplist` comment now agrees that
+  Apple reports the stored count, not the needed one. Tests and a comment
+  only.
 - Control Center run and routine pages (task #2936): `/ui/runs` lists runs
   from `run_list`, filtered by agent and kind (passed to the tool) and by
   status (matched on the newest 200 runs, as the tool has no status filter);
