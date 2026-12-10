@@ -98,13 +98,22 @@ fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({ "error": msg.into() }))).into_response()
 }
 
+/// External error message safe for HTTP responses: internal errors log at warn
+/// level and return `"internal error"` instead of leaking store or OS details.
+pub(crate) fn public_error_message(e: &UaError) -> String {
+    match e {
+        UaError::Internal(msg) => {
+            tracing::warn!(error = %msg, "internal error masked from HTTP response");
+            "internal error".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
 pub(crate) fn tool_err(e: &UaError) -> Response {
-    let mut body = json!({ "error": e.to_string(), "code": e.code() });
+    let mut body = json!({ "error": public_error_message(e), "code": e.code() });
     if let UaError::Denied { reason_code, .. } | UaError::NotImplemented { reason_code, .. } = e {
         body["reason_code"] = json!(reason_code);
-    }
-    if let UaError::Internal(_) = e {
-        body["error"] = json!("internal error");
     }
     (status_for(e), Json(body)).into_response()
 }
@@ -201,7 +210,7 @@ async fn all_tasks(
                     return (out, None, false);
                 }
             }
-            Err(e) => return (out, Some(e.to_string()), true),
+            Err(e) => return (out, Some(public_error_message(&e)), true),
         }
     }
     (out, None, true)
@@ -1035,7 +1044,8 @@ async fn sessions(
             Json(v).into_response()
         }
         Err(UaError::ApprovalRequired { approval_id, tool }) => pending(approval_id, &tool, args),
-        Err(e) => (status_for(&e), Json(json!({ "sessions": [], "error": e.to_string() }))).into_response(),
+        Err(e) => (status_for(&e), Json(json!({ "sessions": [], "error": public_error_message(&e) })))
+            .into_response(),
     }
 }
 
@@ -1315,7 +1325,7 @@ async fn board_view(state: AppState, caller: Caller, q: HashMap<String, String>)
             res.counts
         }
         Err(e) => {
-            errors.push(e.to_string());
+            errors.push(public_error_message(&e));
             HashMap::new()
         }
     };
@@ -1376,7 +1386,7 @@ async fn board_view(state: AppState, caller: Caller, q: HashMap<String, String>)
                 }
             }
         }
-        Err(e) => errors.push(e.to_string()),
+        Err(e) => errors.push(public_error_message(&e)),
     }
     let mut lane_counts: BTreeMap<String, i64> = BTreeMap::new();
     let mut agent_counts: BTreeMap<String, i64> = BTreeMap::new();

@@ -1,4 +1,4 @@
-//! Browser-facing request guard for `/api` and `/ui`.
+//! Browser-facing request guard for `/api`, `/ui`, `/login`, `/logout` and `/oauth`.
 //!
 //! - DNS rebinding: a request naming a host that is neither in
 //!   `allowed_hosts` nor the host of `public_url` is refused, and each
@@ -13,7 +13,7 @@
 //!   `application/json`, which a cross-site page cannot do without a CORS
 //!   preflight this server never grants (except the signed Slack routes,
 //!   which take a form and no credential). The `/ui` forms have their own
-//!   double-submit token check (`ui::csrf`).
+//!   CSRF check (`ui::csrf`).
 
 use std::collections::HashSet;
 use std::sync::{LazyLock, Mutex};
@@ -109,13 +109,38 @@ fn first_refusal(host: &str) -> bool {
     seen.insert(host.to_string())
 }
 
-fn same_origin(h: &HeaderMap, uri: &Uri) -> bool {
+/// Whether `authority` (`host[:port]` from `Host`, `:authority`, or a trusted
+/// `X-Forwarded-Host`) matches the host and port of parsed `origin` (with
+/// default ports and case normalized).
+fn origin_matches_authority(origin: &url::Url, authority: &str) -> bool {
+    if !matches!(origin.scheme(), "http" | "https")
+        || authority.is_empty()
+        || authority.contains(['@', '/', '?', '#', '\\'])
+    {
+        return false;
+    }
+    url::Url::parse(&format!("{}://{authority}/", origin.scheme())).is_ok_and(|a| {
+        a.host() == origin.host() && a.port_or_known_default() == origin.port_or_known_default()
+    })
+}
+
+/// Refuse cross-site requests by `Sec-Fetch-Site` and `Origin`. `Origin`
+/// must name the host the request was sent to (`Host` or HTTP/2 `:authority`),
+/// a trusted proxy's `X-Forwarded-Host`, or the origin of `public_url` —
+/// matching `ui::csrf::check_origin` so proxied `/api` browser requests work
+/// the same way as `/ui` requests (#2940).
+fn same_origin(h: &HeaderMap, uri: &Uri, cfg: &Config, peer_ip: Option<std::net::IpAddr>) -> bool {
     if header_str(h, "sec-fetch-site") == Some("cross-site") {
         return false;
     }
-    let Some(origin) = header_str(h, header::ORIGIN.as_str()) else { return true };
-    let Some(host) = request_authority(h, uri) else { return false };
-    origin == format!("http://{host}") || origin == format!("https://{host}")
+    let Some(origin_raw) = header_str(h, header::ORIGIN.as_str()) else { return true };
+    let Ok(origin) = url::Url::parse(origin_raw) else { return false };
+    let names = |host: &str| origin_matches_authority(&origin, host);
+    let proxy_trusted = crate::proxy::is_trusted(cfg, peer_ip);
+    let public = cfg.public_url.as_deref().and_then(|u| url::Url::parse(u).ok());
+    request_authority(h, uri).is_some_and(names)
+        || (proxy_trusted && crate::proxy::forwarded_last(h, "x-forwarded-host").is_some_and(names))
+        || public.is_some_and(|p| p.origin().is_tuple() && origin.origin() == p.origin())
 }
 
 fn has_body(h: &HeaderMap) -> bool {
@@ -136,11 +161,17 @@ pub async fn protect(State(state): State<AppState>, req: Request, next: Next) ->
     let path = req.uri().path();
     let api = path == "/api" || path.starts_with("/api/");
     let ui = path == "/ui" || path.starts_with("/ui/");
-    if !(api || ui) {
+    let auth_flow = path == "/login"
+        || path.starts_with("/login/")
+        || path == "/logout"
+        || path == "/oauth"
+        || path.starts_with("/oauth/");
+    if !(api || ui || auth_flow) {
         return next.run(req).await;
     }
+    let cfg = state.hub.cfg();
     let h = req.headers();
-    if !host_allowed(&effective_allowed_hosts(state.hub.cfg()), h, req.uri()) {
+    if !host_allowed(&effective_allowed_hosts(cfg), h, req.uri()) {
         let host: String =
             named_hosts(h, req.uri()).join(" ").chars().filter(|c| !c.is_control()).take(255).collect();
         if first_refusal(&host) {
@@ -151,7 +182,8 @@ pub async fn protect(State(state): State<AppState>, req: Request, next: Next) ->
     }
     let safe = matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS);
     if api && !safe {
-        if !same_origin(h, req.uri()) {
+        let peer_ip = crate::proxy::peer_ip(req.extensions());
+        if !same_origin(h, req.uri(), cfg, peer_ip) {
             return refuse(StatusCode::FORBIDDEN, "cross-site request");
         }
         // Slack sends slash commands as a form. Those routes take no cookie
@@ -226,11 +258,48 @@ mod tests {
         let good: Uri = "https://hub.example.com/api/whoami".parse().unwrap();
         assert!(!host_allowed(&allowed, &h, &good), "an allowed authority does not excuse the Host");
         // Origin comparison uses the authority when there is no Host header.
+        let cfg = Config::for_home(std::env::temp_dir());
         let mut o = HeaderMap::new();
         o.insert(header::ORIGIN, "https://hub.example.com".parse().unwrap());
-        assert!(same_origin(&o, &good));
+        assert!(same_origin(&o, &good, &cfg, None));
         o.insert(header::ORIGIN, "https://rebound.example.net".parse().unwrap());
-        assert!(!same_origin(&o, &good));
+        assert!(!same_origin(&o, &good, &cfg, None));
+    }
+
+    /// Proxied `/api` requests honor `public_url` and trusted `X-Forwarded-Host`
+    /// while refusing untrusted `X-Forwarded-Host` (#2940).
+    #[test]
+    fn same_origin_matches_public_url_and_trusted_proxy_forwarded_host() {
+        let mut cfg = Config::for_home(std::env::temp_dir());
+        cfg.public_url = Some("https://hub.example.com".into());
+        cfg.trusted_proxies = vec!["10.0.0.1".into()];
+        let uri = Uri::from_static("/api/tools/task_list");
+
+        // Rewritten Host: localhost:8765 with Origin matching public_url -> allowed.
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, "localhost:8765".parse().unwrap());
+        h.insert(header::ORIGIN, "https://hub.example.com".parse().unwrap());
+        assert!(same_origin(&h, &uri, &cfg, None));
+        // Wrong scheme against https public_url -> refused.
+        h.insert(header::ORIGIN, "http://hub.example.com".parse().unwrap());
+        assert!(!same_origin(&h, &uri, &cfg, None));
+
+        // Trusted proxy X-Forwarded-Host -> allowed; untrusted peer -> refused.
+        let mut xf = HeaderMap::new();
+        xf.insert(header::HOST, "localhost:8765".parse().unwrap());
+        xf.insert("x-forwarded-host", "proxy.example.com:8443".parse().unwrap());
+        xf.insert(header::ORIGIN, "https://proxy.example.com:8443".parse().unwrap());
+        let trusted: std::net::IpAddr = "10.0.0.1".parse().unwrap();
+        let untrusted: std::net::IpAddr = "10.0.0.2".parse().unwrap();
+        assert!(same_origin(&xf, &uri, &cfg, Some(trusted)));
+        assert!(!same_origin(&xf, &uri, &cfg, Some(untrusted)));
+        assert!(!same_origin(&xf, &uri, &cfg, None));
+
+        // Case and default port normalization against Host.
+        let mut norm = HeaderMap::new();
+        norm.insert(header::HOST, "HUB.EXAMPLE.COM:443".parse().unwrap());
+        norm.insert(header::ORIGIN, "https://hub.example.com".parse().unwrap());
+        assert!(same_origin(&norm, &uri, &Config::for_home(std::env::temp_dir()), None));
     }
 
     /// Edge cases: a trailing dot names the same host (only one dot), case
