@@ -601,3 +601,60 @@ printf '{"type":"agent_end"}\n'
         assert!(status["accounts"][0]["last_success_at"].is_string());
     }
 }
+
+#[tokio::test]
+async fn non_default_org_is_refused_provider_account_tools_and_clear_error_clears_orphan_timestamps() {
+    let h = H::with(|_, _| {});
+    h.register("acct-1", "openai").await;
+    h.ok(
+        &human(),
+        "provider_account_update",
+        json!({ "label": "acct-1", "notes": "default-org-billing-note" }),
+    )
+    .await;
+
+    // Seed org-b and confirm non-default callers cannot read or modify hub provider accounts.
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org-b', 'org-b', 'Org B', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let org_b_dev = Caller { org_id: "org-b".into(), ..agent("dev-b") };
+    let org_b_op = Caller { org_id: "org-b".into(), ..human() };
+    for (who, tool, args) in [
+        (&org_b_dev, "provider_account_list", json!({})),
+        (&org_b_dev, "provider_quota_status", json!({})),
+        (&org_b_op, "provider_account_update", json!({ "label": "acct-1", "notes": "x" })),
+        (&org_b_op, "provider_account_disable", json!({ "label": "acct-1" })),
+    ] {
+        let e = h.call(who, tool, args).await.unwrap_err();
+        assert_eq!(code(&e), "org_unsupported", "{tool}: {e:?}");
+        assert!(!format!("{e:?}").contains("default-org-billing-note"));
+    }
+
+    // clear_error=true clears last_error_at and last_error_run even when last_error_class is NULL.
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE provider_accounts SET last_error_class = NULL, \
+                 last_error_at = '2026-01-02T00:00:00+00:00', last_error_run = 'run-orphan-1' \
+                 WHERE label = 'acct-1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let upd =
+        h.ok(&human(), "provider_account_update", json!({ "label": "acct-1", "clear_error": true })).await;
+    assert_eq!(upd["changed"], json!(["last_error"]));
+    assert_eq!(upd["account"]["last_error_class"], Value::Null);
+    assert_eq!(upd["account"]["last_error_at"], Value::Null);
+    assert_eq!(upd["account"]["last_error_run"], Value::Null);
+}

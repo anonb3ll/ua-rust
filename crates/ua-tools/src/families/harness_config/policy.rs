@@ -365,9 +365,19 @@ fn check_text(b: &Bundle) -> UaResult<()> {
                     s.name, f.path, *c as u32
                 ));
             }
-            if f.path != "SKILL.md"
-                && (!check_secrets("skill-package-payload", &text).is_empty()
-                    || !check_private_key(&f.path, &text).is_empty())
+            if f.path == "SKILL.md" || f.path.to_ascii_lowercase().ends_with(".md") {
+                let findings = front_matter_findings(&text, FrontMatterOf::Skill);
+                if !findings.is_empty() {
+                    return refuse(format!(
+                        "skill {:?} file {:?} refused: {}",
+                        s.name,
+                        f.path,
+                        findings.join("; ")
+                    ));
+                }
+            }
+            if !check_secrets("skill-package-payload", &text).is_empty()
+                || !check_private_key(&f.path, &text).is_empty()
             {
                 return refuse(format!("skill {:?} file {:?} contains credential material", s.name, f.path));
             }

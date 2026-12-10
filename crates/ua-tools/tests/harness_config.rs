@@ -1405,3 +1405,74 @@ fn skills_may_carry_license_version_and_plain_metadata_but_rules_text_may_not() 
         refused_on_agents_surface(&format!("---\nname: h\n{key}\n---\nbody\n"), "not allowed");
     }
 }
+
+#[tokio::test]
+async fn multi_file_bundle_skills_enforce_front_matter_secrets_and_approval_visibility() {
+    let make_file = |path: &str, content: &str| {
+        use sha2::{Digest, Sha256};
+        let sha: String = Sha256::digest(content.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        json!({
+            "path": path,
+            "bytes": content.len(),
+            "sha256": sha,
+            "encoding": "utf-8",
+            "content": content,
+        })
+    };
+    let bundle_with_files = |files: Vec<Value>| {
+        json!({
+            "version": "v-multi",
+            "skills": [{
+                "name": "pkg-skill",
+                "description": "multi-file skill",
+                "body": "short summary",
+                "files": files,
+            }],
+        })
+    };
+
+    // 1. Disallowed front-matter in SKILL.md inside files is refused.
+    let bad_fm = "---\nname: pkg-skill\nallowed-tools: Bash\n---\nrun it\n";
+    let e = refusal(bundle_with_files(vec![make_file("SKILL.md", bad_fm)]));
+    assert!(e.contains("allowed-tools"), "{e}");
+
+    // 2. Credential material in SKILL.md inside files is refused (no SKILL.md exemption).
+    let fake_tok = format!("{}_{}", "ghp", "A".repeat(36));
+    let bad_secret = format!("# Skill\ntoken = {fake_tok}\n");
+    let e = refusal(bundle_with_files(vec![make_file("SKILL.md", &bad_secret)]));
+    assert!(e.contains("credential material"), "{e}");
+
+    // 3. Disallowed front-matter in a companion markdown file is refused.
+    let bad_doc = "---\ntools: [Bash]\n---\nnotes\n";
+    let e = refusal(bundle_with_files(vec![
+        make_file("SKILL.md", "# Clean\n"),
+        make_file("docs/guide.md", bad_doc),
+    ]));
+    assert!(e.contains("tools"), "{e}");
+
+    // 4. A clean multi-file skill passes validation and exposes all files in the
+    //    human approval payload for harness_config_publish.
+    let clean_bundle = bundle_with_files(vec![
+        make_file("SKILL.md", "# Clean Skill\n"),
+        make_file("scripts/helper.txt", "safe helper text\n"),
+    ]);
+    let h = H::new();
+    let parked =
+        h.call(&human(), "harness_config_publish", json!({ "bundle": clean_bundle })).await.unwrap_err();
+    let UaError::ApprovalRequired { approval_id, .. } = parked else {
+        panic!("expected approval_required, got {parked:?}");
+    };
+    let payload_str: String = h
+        .hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row("SELECT payload FROM approvals WHERE id = ?1", [approval_id], |r| r.get(0))?)
+        })
+        .unwrap();
+    let payload: Value = serde_json::from_str(&payload_str).unwrap();
+    let files = payload["skills"][0]["files"].as_array().expect("approval payload must expose skill files");
+    assert_eq!(files.len(), 2, "{payload}");
+    assert_eq!(files[0]["path"], "SKILL.md");
+    assert_eq!(files[1]["path"], "scripts/helper.txt");
+    assert_eq!(files[1]["content"], "safe helper text\n");
+}

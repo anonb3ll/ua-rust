@@ -182,11 +182,9 @@ const DIFF_TIMEOUT: Duration = Duration::from_millis(500);
 
 const MAX_DESCRIPTION: usize = 1024;
 
-fn record(tx: &mut WriteTx<'_>, kind: &str, mut payload: Value, by: &str) -> UaResult<()> {
+fn record(tx: &mut WriteTx<'_>, org: &str, kind: &str, mut payload: Value, by: &str) -> UaResult<()> {
     payload["kind"] = json!(kind);
-    // ORG-EVENT-DEFAULT: use the row's organization once callers can resolve
-    // to other organizations and org_guard allows it.
-    ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, CHANNEL, payload).by(by.to_string()))?;
+    ledger::append(tx, EventInput::new(org, CHANNEL, payload).by(approvals::ledger_originator(org, by)))?;
     Ok(())
 }
 
@@ -620,14 +618,11 @@ pub(crate) fn close_for_node(
         params![node, now, by, org, node_id],
     )?;
     if n > 0 {
-        // ORG-EVENT-DEFAULT: another organization's node name stays out of
-        // the default ledger.
-        let node_ref = super::plans::ledger_text(org, node);
-        let by = if org == ua_core::DEFAULT_ORG { by } else { "system" };
         record(
             tx,
+            org,
             "harness_config_closed",
-            json!({ "node": node_ref, "reason": reason, "proposals": n }),
+            json!({ "node": node, "reason": reason, "proposals": n }),
             by,
         )?;
     }
@@ -996,6 +991,7 @@ fn commit_report(tx: &mut WriteTx<'_>, hub: &Hub, caller: &Caller, plan: ReportP
             .collect();
         record(
             tx,
+            org,
             "harness_config_report",
             json!({ "node": node, "bundle_version": version, "proposals": summary }),
             agent,
@@ -1157,6 +1153,7 @@ fn commit_applied(
     )?;
     record(
         tx,
+        org,
         "harness_config_applied",
         json!({
             "node": p.node,
@@ -1245,12 +1242,24 @@ fn publish_payload(org: &str, b: &Bundle) -> Value {
         "bundle_sha256": b.sha256(),
         "surfaces": b.surfaces().into_iter().map(|(n, s)| json!({ "surface": n, "path": s.path, "kind": s.kind })).collect::<Vec<_>>(),
         "rules": rules,
-        "skills": b.skills.iter().map(|s| json!({
-            "name": s.name,
-            "description": s.description,
-            "sha256": content_hash(&s.body),
-            "body": s.body,
-        })).collect::<Vec<_>>(),
+        "skills": b.skills.iter().map(|s| {
+            let mut item = json!({
+                "name": s.name,
+                "description": s.description,
+                "sha256": content_hash(&s.body),
+                "body": s.body,
+            });
+            if !s.files.is_empty() {
+                item["files"] = json!(s.files.iter().map(|f| json!({
+                    "path": f.path,
+                    "bytes": f.bytes,
+                    "sha256": f.sha256,
+                    "encoding": f.encoding,
+                    "content": f.content,
+                })).collect::<Vec<_>>());
+            }
+            item
+        }).collect::<Vec<_>>(),
         "mcp_servers": b.mcp_servers.iter().map(|s| json!({
             "name": s.name, "url": s.url, "auth": s.auth, "transport": s.transport,
         })).collect::<Vec<_>>(),
@@ -1314,6 +1323,7 @@ async fn publish(ctx: ToolCtx, a: PublishArgs) -> UaResult<Value> {
             let surfaces: Vec<String> = bundle.surfaces().into_keys().collect();
             record(
                 tx,
+                &org,
                 "harness_config_publish",
                 json!({
                     "version": bundle.version,
