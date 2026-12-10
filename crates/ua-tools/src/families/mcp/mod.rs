@@ -398,8 +398,8 @@ impl ServerSpec {
         if let Some(bad) = self.tools.keys().find(|t| !check_tool_name(t)) {
             return Err(UaError::invalid(format!("tool name {bad:?} is not a valid MCP tool name")));
         }
-        for p in &mut self.read_profiles {
-            *p = p.parse::<Profile>().map_err(UaError::invalid)?.as_str().to_string();
+        for p in &self.read_profiles {
+            p.parse::<Profile>().map_err(UaError::invalid)?;
         }
         self.read_profiles.sort();
         self.read_profiles.dedup();
@@ -538,7 +538,7 @@ impl ServerSpec {
         if self.read_profiles.is_empty() {
             return managed_secrets::is_secret_admin(cfg, caller);
         }
-        self.read_profiles.iter().any(|p| p == caller.profile.as_str())
+        self.read_profiles.iter().any(|p| Profile::canonical_name(p) == Some(caller.profile.as_str()))
     }
 }
 
@@ -1234,7 +1234,11 @@ mod tests {
         );
         assert!(
             norm(http("http://[fd20:ce::254]/mcp", Some(AddressScope::Private))).is_err(),
-            "oracle/gcp ipv6 metadata in ULA"
+            "gcp ipv6 metadata in ULA"
+        );
+        assert!(
+            norm(http("http://[fd00:c1::a9fe:a9fe]/mcp", Some(AddressScope::Private))).is_err(),
+            "oracle ipv6 metadata in ULA"
         );
         assert!(norm(http("https://u:p@docs.example.com/mcp", None)).is_err(), "userinfo");
         assert!(norm(http("https://docs.example.com/mcp?k=v", None)).is_err(), "query");
@@ -1308,17 +1312,18 @@ mod tests {
     }
 
     #[test]
-    fn legacy_read_profiles_aliases_are_canonicalized_and_match_reads_allowed() {
+    fn legacy_read_profiles_aliases_preserve_spec_hash_and_match_reads_allowed() {
         let mut s = http("https://docs.example.com/mcp", None);
-        s.read_profiles = Profile::LEGACY_ALIASES.iter().map(|(alias, _)| (*alias).to_string()).collect();
-        s.read_profiles.push("lead".into());
+        let mut raw_profiles: Vec<String> =
+            Profile::LEGACY_ALIASES.iter().map(|(alias, _)| (*alias).to_string()).collect();
+        raw_profiles.push("lead".into());
+        s.read_profiles = raw_profiles.clone();
         let s = norm(s).unwrap();
-        let mut expected: Vec<String> =
-            Profile::LEGACY_ALIASES.iter().map(|(_, p)| p.as_str().to_string()).collect();
-        expected.push("lead".into());
-        expected.sort();
-        expected.dedup();
-        assert_eq!(s.read_profiles, expected);
+        // Stored spec keeps the written profile names so existing review/revocation
+        // rows keyed by spec_sha256 remain valid across upgrades.
+        raw_profiles.sort();
+        raw_profiles.dedup();
+        assert_eq!(s.read_profiles, raw_profiles);
         let cfg = Config::for_home(std::env::temp_dir());
         let lead = Caller {
             label: "lead-1".into(),

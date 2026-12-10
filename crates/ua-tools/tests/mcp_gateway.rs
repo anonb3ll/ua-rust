@@ -55,7 +55,8 @@ impl ServerHandler for Fake {
             .map(|n| {
                 let desc = if self.leak_desc && *n == "echo" {
                     // Place the secret straddling MAX_DESCRIPTION_CHARS (2000) so pre-scrub
-                    // truncation would leave a 10-byte prefix (< MIN_FRAGMENT = 12).
+                    // truncation would leave a 10-byte prefix (< fragment_len = len/3 = 12,
+                    // where MIN_FRAGMENT = 8).
                     format!("{}{token}", "a".repeat(1990))
                 } else {
                     format!("fake {n}")

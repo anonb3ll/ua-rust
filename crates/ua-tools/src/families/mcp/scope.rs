@@ -164,9 +164,10 @@ mod tests {
         assert_eq!(classify(IpAddr::V4(alibaba_v4)), None, "cloud metadata in CGNAT range");
         assert_eq!(classify(IpAddr::V6(alibaba_v4.to_ipv6_mapped())), None, "mapped cloud metadata");
         for ip in [
-            "169.254.169.254", // cloud metadata
-            "fd00:ec2::254",   // AWS IPv6 IMDS (in ULA range)
-            "fd20:ce::254",    // Oracle/GCP IPv6 metadata (in ULA range)
+            "169.254.169.254",    // cloud metadata
+            "fd00:ec2::254",      // AWS IPv6 IMDS (in ULA range)
+            "fd20:ce::254",       // GCP IPv6 metadata (in ULA range)
+            "fd00:c1::a9fe:a9fe", // Oracle IPv6 metadata (in ULA range)
             "169.254.1.1",
             "0.0.0.0",
             "255.255.255.255",

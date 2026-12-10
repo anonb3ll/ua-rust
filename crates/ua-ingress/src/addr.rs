@@ -141,13 +141,14 @@ pub fn is_private_network(ip: IpAddr) -> bool {
 
 /// Well-known cloud instance-metadata addresses outside link-local, which
 /// sit inside ranges a class may otherwise admit: one provider's IPv4
-/// metadata service in the shared address space, and two providers' IPv6
+/// metadata service in the shared address space, and three providers' IPv6
 /// metadata services in unique local space. (The common `169.254.169.254`
 /// and other link-local metadata addresses are refused as link-local.)
 const CLOUD_METADATA_V4: &[Ipv4Addr] = &[Ipv4Addr::new(100, 100, 100, 200)];
 const CLOUD_METADATA_V6: &[Ipv6Addr] = &[
     Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
     Ipv6Addr::new(0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254),
+    Ipv6Addr::new(0xfd00, 0x00c1, 0, 0, 0, 0, 0xa9fe, 0xa9fe),
 ];
 
 /// A well-known cloud instance-metadata address outside link-local
@@ -294,6 +295,7 @@ mod tests {
             "64:ff9b::100.100.100.200",
             "fd00:ec2::254",
             "fd20:ce::254",
+            "fd00:c1::a9fe:a9fe",
         ] {
             assert!(is_cloud_metadata(yes.parse().unwrap()), "{yes}");
         }

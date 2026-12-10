@@ -274,14 +274,17 @@ impl Redactor {
         if self.is_empty() {
             return false;
         }
-        let mut values = Vec::new();
-        let mut keys = Vec::new();
-        let mut interleaved = Vec::new();
-        collect_streams(v, &mut values, &mut keys, &mut interleaved);
-        let crossing = self.crosses(&values) || self.crosses(&keys) || self.crosses(&interleaved);
+        let check_crossing = |val: &Value| {
+            let mut values = Vec::new();
+            let mut keys = Vec::new();
+            let mut interleaved = Vec::new();
+            collect_streams(val, &mut values, &mut keys, &mut interleaved);
+            self.crosses(&values) || self.crosses(&keys) || self.crosses(&interleaved)
+        };
+        let crossing = check_crossing(v);
         let mut residual = false;
         self.walk(v, &mut residual);
-        residual || crossing
+        residual || crossing || check_crossing(v)
     }
 
     fn walk(&self, v: &mut Value, residual: &mut bool) {
@@ -466,6 +469,18 @@ mod tests {
             format!("{}_z", &V[8..16]): "ok",
         });
         assert!(r().scrub_value(&mut val_key), "value-key split must be flagged: {val_key}");
+
+        // Scrubbing a key re-sorts the object (`[redacted]` sorts before `a`), making two
+        // previously separated value fragments adjacent: post-scrub `crosses` must catch it.
+        let mut resorted = json!({
+            "a": &V[..8],
+            format!("{V}_sep"): "sep",
+            "z": &V[8..16],
+        });
+        assert!(
+            r().scrub_value(&mut resorted),
+            "post-scrub key re-sort adjacency must be flagged: {resorted}"
+        );
     }
 
     #[test]
