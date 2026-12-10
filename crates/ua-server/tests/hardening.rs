@@ -689,6 +689,8 @@ async fn an_http2_authority_outside_the_allowlist_is_refused() {
         ("https://localhost:8765/api/whoami", StatusCode::OK),
         ("https://rebound.example.com/api/whoami", StatusCode::FORBIDDEN),
         ("https://rebound.example.com/ui/work", StatusCode::FORBIDDEN),
+        ("https://rebound.example.com/login", StatusCode::FORBIDDEN),
+        ("https://rebound.example.com/oauth/authorize", StatusCode::FORBIDDEN),
     ] {
         let req = Request::get(uri)
             .version(axum::http::Version::HTTP_2)
@@ -698,6 +700,75 @@ async fn an_http2_authority_outside_the_allowlist_is_refused() {
         assert!(req.headers().get(header::HOST).is_none());
         assert_eq!(hub.send(req).await.status(), status, "{uri}");
     }
+}
+
+/// DNS-rebinding Host allowlist covers `/login/*`, `/logout`, and `/oauth/*`,
+/// and proxied `POST /api/*` requests honor `public_url` and trusted
+/// `X-Forwarded-Host` while refusing untrusted proxies (#2940).
+#[tokio::test]
+async fn host_guard_covers_login_and_oauth_and_proxied_api_origin() {
+    use axum::http::Method;
+    let mut cfg = stream_config();
+    cfg.public_url = Some("https://hub.example.com".into());
+    cfg.trusted_proxies = vec!["10.0.0.5".into()];
+    let hub = TestHub::new(cfg);
+
+    // Untrusted Host on /login, /logout, /oauth/register, /oauth/authorize -> 403.
+    for (method, path) in [
+        (Method::GET, "/login"),
+        (Method::POST, "/logout"),
+        (Method::POST, "/oauth/register"),
+        (Method::GET, "/oauth/authorize"),
+    ] {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "rebound.example.net")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(hub.send(req).await.status(), StatusCode::FORBIDDEN, "{path} must reject foreign Host");
+    }
+
+    // Allowed Host on /login -> 200.
+    let ok_login =
+        Request::get("/login").header(header::HOST, "hub.example.com").body(Body::empty()).unwrap();
+    assert_eq!(hub.send(ok_login).await.status(), StatusCode::OK);
+
+    // Proxied POST /api/* where reverse proxy rewrites Host to localhost:8765
+    // while browser sends Origin matching public_url -> allowed.
+    let mut proxied = post_json(
+        "/api/tools/task_list",
+        &json!({}),
+        &[
+            ("authorization", &format!("Bearer {AGENT_A}")),
+            ("host", "localhost:8765"),
+            ("origin", "https://hub.example.com"),
+        ],
+    );
+    proxied.extensions_mut().insert(ConnectInfo("127.0.0.1:43210".parse::<SocketAddr>().unwrap()));
+    assert_eq!(hub.send(proxied).await.status(), StatusCode::OK);
+
+    // Trusted proxy X-Forwarded-Host -> allowed; untrusted peer -> 403.
+    let make_xf = |peer: &str| {
+        let mut req = post_json(
+            "/api/tools/task_list",
+            &json!({}),
+            &[
+                ("authorization", &format!("Bearer {AGENT_A}")),
+                ("host", "localhost:8765"),
+                ("x-forwarded-host", "proxy.example.net"),
+                ("origin", "https://proxy.example.net"),
+            ],
+        );
+        req.extensions_mut().insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        req
+    };
+    assert_eq!(hub.send(make_xf("10.0.0.5:43210")).await.status(), StatusCode::OK);
+    assert_eq!(hub.send(make_xf("10.0.0.9:43210")).await.status(), StatusCode::FORBIDDEN);
+
+    // UI error helper masks UaError::Internal details.
+    let masked = ua_server::ui::describe("task_list", &UaError::internal("sqlite disk path /secret/db"));
+    assert_eq!(masked, "internal error");
 }
 
 /// A shutdown cancels the server's token, and an open event stream ends on

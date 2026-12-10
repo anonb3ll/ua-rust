@@ -1197,6 +1197,12 @@ from its commit history.
   `agent.oauth.code_reuse`, `agent.ui.credentials_revoked`,
   `agent.ui.org_switched`, `agent.lifecycle` and `agent.org.settings` (#2939).
 
+- `guard::protect` now enforces the `allowed_hosts` / `public_url` DNS-rebinding
+  Host check on `/login/*`, `/logout`, and `/oauth/*` in addition to `/api` and
+  `/ui`, aligns `/api` `same_origin` with `ui::csrf::check_origin` (honoring
+  `public_url`, trusted proxies' `X-Forwarded-Host`, and case/default-port
+  normalization), and `compat_api` / `ui` mask `UaError::Internal` text as
+  `"internal error"` across all remaining error paths (#2940).
 - `handoff_ground` (task #2925): a cited message counts only between the
   handoff's own sender and recipient, so an operator who reads every mailbox
   no longer grounds someone else's handoff as a party to it; and a CI run whose
