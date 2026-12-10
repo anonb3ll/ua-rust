@@ -999,12 +999,14 @@ mod tests {
         for s in ["93.184.215.14", "1.1.1.1", "2606:4700:4700::1111", "::ffff:8.8.8.8"] {
             assert!(non_public_reason(s.parse().unwrap()).is_none(), "{s} should be allowed");
         }
-        // NAT64 and 6to4 are judged by the IPv4 address they carry (an
-        // IPv6-only network reaches IPv4 sites through NAT64). The deprecated
-        // IPv4-compatible form is refused whatever it carries.
-        for s in ["64:ff9b::808:808", "64:ff9b:1::808:808", "2002:808:808::"] {
+        // Well-known NAT64 (64:ff9b::/96) and 6to4 are judged by the IPv4 address
+        // they carry (an IPv6-only network reaches IPv4 sites through NAT64).
+        // Local-use NAT64 (RFC 8215 64:ff9b:1::/48) and the deprecated
+        // IPv4-compatible form are refused whatever they carry.
+        for s in ["64:ff9b::808:808", "2002:808:808::"] {
             assert!(non_public_reason(s.parse().unwrap()).is_none(), "{s} should be allowed");
         }
+        assert!(non_public_reason("64:ff9b:1::808:808".parse().unwrap()).is_some());
         assert!(non_public_reason("::8.8.8.8".parse().unwrap()).is_some());
         // The loopback test hook admits loopback and nothing else.
         let hooked = ua_ingress::Addresses::PublicOrLoopback;
