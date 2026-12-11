@@ -24,12 +24,14 @@ const M1: [&str; 5] = [
 ];
 /// Post-M1 additive parts, in registration order
 /// (`oauth.v3.grant_approver_user_id`, the two `memory.scope.v1` parts,
-/// `organization.v1.tenant_no_move_partial_predicate`).
-const POST_M1: [&str; 4] = [
+/// `organization.v1.tenant_no_move_partial_predicate`,
+/// `mcp_servers.v2.principal_ids`).
+const POST_M1: [&str; 5] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
     "organization.v1.tenant_no_move_partial_predicate",
+    "mcp_servers.v2.principal_ids",
 ];
 
 use std::os::unix::fs::PermissionsExt;
@@ -705,7 +707,8 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
             POST_M1[0],
             POST_M1[1],
             POST_M1[2],
-            POST_M1[3]
+            POST_M1[3],
+            POST_M1[4]
         ]),
         "{report:#}"
     );
@@ -737,6 +740,7 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
             ua_store::principal_refs::CREDENTIALS_PART_NAME,
             ua_store::principal_refs::MESSAGING_PART_NAME,
             ua_store::principal_refs::WORK_PART_NAME,
+            POST_M1[4],
             POST_M1[1],
             POST_M1[2],
             POST_M1[0],
@@ -766,11 +770,11 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
         i5b.contains(n) || *n == i5c || *n == i5d || *n == I6 || M1.contains(n) || POST_M1.contains(n)
     };
     // The M1 and post-M1 parts as the fence sorts them: `identity.v1.people`
-    // among the identity parts, the two `memory.scope.v1` ones, then
-    // `oauth.v3.grant_approver_user_id`, and the five `organization.*` ones
-    // after them.
-    let (people, mem, post, m1_org) =
-        (M1[4], [POST_M1[1], POST_M1[2]], POST_M1[0], [POST_M1[3], M1[2], M1[0], M1[1], M1[3]]);
+    // among the identity parts, `mcp_servers.v2.principal_ids`, the two
+    // `memory.scope.v1` ones, then `oauth.v3.grant_approver_user_id`, and the
+    // five `organization.*` ones after them.
+    let (people, mcp, mem, post, m1_org) =
+        (M1[4], POST_M1[4], [POST_M1[1], POST_M1[2]], POST_M1[0], [POST_M1[3], M1[2], M1[0], M1[1], M1[3]]);
     let i4_only: Vec<&str> = ua_tools::known_schema_part_names()
         .into_iter()
         .filter(|n| *n != ua_store::principal_refs::CREDENTIALS_PART_NAME && !later(n))
@@ -789,6 +793,7 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
             ua_store::principal_refs::CREDENTIALS_PART_NAME,
             i5c,
             i5b[3],
+            mcp,
             mem[0],
             mem[1],
             post,
@@ -805,8 +810,8 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
     assert_eq!(
         fence.unknown_parts,
         [
-            I6, i5b[0], i5b[1], i5d, i5b[2], people, i5c, i5b[3], mem[0], mem[1], post, m1_org[0], m1_org[1],
-            m1_org[2], m1_org[3], m1_org[4]
+            I6, i5b[0], i5b[1], i5d, i5b[2], people, i5c, i5b[3], mcp, mem[0], mem[1], post, m1_org[0],
+            m1_org[1], m1_org[2], m1_org[3], m1_org[4]
         ]
     );
     let i5b_only: Vec<&str> = ua_tools::known_schema_part_names()
@@ -817,7 +822,10 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
     assert!(fence.refuses);
     assert_eq!(
         fence.unknown_parts,
-        [I6, i5d, people, i5c, mem[0], mem[1], post, m1_org[0], m1_org[1], m1_org[2], m1_org[3], m1_org[4]]
+        [
+            I6, i5d, people, i5c, mcp, mem[0], mem[1], post, m1_org[0], m1_org[1], m1_org[2], m1_org[3],
+            m1_org[4]
+        ]
     );
     let i5c_only: Vec<&str> = ua_tools::known_schema_part_names()
         .into_iter()
@@ -827,7 +835,7 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
     assert!(fence.refuses);
     assert_eq!(
         fence.unknown_parts,
-        [I6, i5d, people, mem[0], mem[1], post, m1_org[0], m1_org[1], m1_org[2], m1_org[3], m1_org[4]]
+        [I6, i5d, people, mcp, mem[0], mem[1], post, m1_org[0], m1_org[1], m1_org[2], m1_org[3], m1_org[4]]
     );
     let i5d_only: Vec<&str> = ua_tools::known_schema_part_names()
         .into_iter()
@@ -837,7 +845,7 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
     assert!(fence.refuses);
     assert_eq!(
         fence.unknown_parts,
-        [I6, people, mem[0], mem[1], post, m1_org[0], m1_org[1], m1_org[2], m1_org[3], m1_org[4]]
+        [I6, people, mcp, mem[0], mem[1], post, m1_org[0], m1_org[1], m1_org[2], m1_org[3], m1_org[4]]
     );
     // An I6 build (every part before M1) refuses it naming the M1 and post-M1 parts only.
     let i6_only: Vec<&str> = ua_tools::known_schema_part_names()
@@ -848,7 +856,7 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
     assert!(fence.refuses);
     assert_eq!(
         fence.unknown_parts,
-        [people, mem[0], mem[1], post, m1_org[0], m1_org[1], m1_org[2], m1_org[3], m1_org[4]]
+        [people, mcp, mem[0], mem[1], post, m1_org[0], m1_org[1], m1_org[2], m1_org[3], m1_org[4]]
     );
 
     // --fence-only with this build: the fence accepts the copy, so the
