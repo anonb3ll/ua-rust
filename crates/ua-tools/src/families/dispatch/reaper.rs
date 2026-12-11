@@ -66,18 +66,20 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
         reconciled.push(json!({ "run_id": run.run_id, "termination": termination, "cessation": cessation, "result": res }));
     }
 
-    // 2. Expired leases.
-    let live = db.read(|c| {
-        runs_where(
-            c,
-            "state IN ('claimed','launched','running') AND lease_expires_at IS NOT NULL \
-             AND termination_outcome IS NULL AND (evidence_ref IS NULL OR evidence_ref NOT LIKE 'node:%')",
-        )
-    })?;
+    // 2. Expired leases (load all live runs once so step 3 can reuse the same
+    // set to protect active run logs without a second query).
+    let all_live = db.read(|c| runs_where(c, "state IN ('claimed','launched','running')"))?;
+    let active_ids: std::collections::HashSet<String> = all_live.iter().map(|r| r.run_id.clone()).collect();
     let now_ts = jiff::Timestamp::now();
     let lease = hub.cfg().dispatch_lease_seconds.max(1);
     let (mut reclaimed, mut renewed, mut failed) = (Vec::new(), Vec::new(), Vec::new());
-    for run in live {
+    for run in all_live {
+        if run.lease_expires_at.is_none()
+            || run.termination_outcome.is_some()
+            || run.evidence_ref.as_deref().is_some_and(|e| e.starts_with("node:"))
+        {
+            continue;
+        }
         let expired =
             run.lease_expires_at.as_deref().and_then(ua_core::time::parse_ts).is_none_or(|exp| exp <= now_ts);
         if !expired {
@@ -131,11 +133,6 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
     }
 
     // 3. Prune expired finished run logs (skipping any live runs).
-    let active_ids: std::collections::HashSet<String> = db
-        .read(|c| runs_where(c, "state IN ('claimed','launched','running')"))?
-        .into_iter()
-        .map(|r| r.run_id)
-        .collect();
     let pruned_logs = executor::prune_run_logs(hub.cfg(), &active_ids);
 
     Ok(json!({
