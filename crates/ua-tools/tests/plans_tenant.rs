@@ -25,8 +25,9 @@ const ORG_B: &str = "org-b";
 const UNKNOWN: &str = "missing-org";
 const PARTS: [&str; 2] = ["organization.v1.tools.plans", "plans.v2.org_scope"];
 const TABLES: [&str; 3] = ["plans", "plan_steps", "plan_checkpoints"];
-/// Organization-B labels that must never reach the default organization's
-/// ledger: a step owner, and the agent a system caller claims to act as.
+/// Organization-B labels that must never leak to the default organization's
+/// ledger or cross-org readers: a step owner, and the agent a system caller
+/// claims to act as.
 const B_OWNER: &str = "Project Falcon acquisition";
 const B_AGENT: &str = "Kestrel night-shift runner";
 
@@ -151,17 +152,17 @@ impl H {
             .unwrap()
     }
 
-    /// Every ledger payload on `channel`, oldest first.
-    fn payloads(&self, channel: &str) -> Vec<Value> {
+    /// Every `(org_id, payload)` on `channel`, oldest first.
+    fn org_payloads(&self, channel: &str) -> Vec<(String, Value)> {
         let channel = channel.to_string();
         self.hub
             .db()
             .read(move |c| {
-                let rows: Vec<String> = c
-                    .prepare("SELECT payload FROM event_log WHERE channel = ?1 ORDER BY seq")?
-                    .query_map([&channel], |r| r.get(0))?
+                let rows: Vec<(String, String)> = c
+                    .prepare("SELECT org_id, payload FROM event_log WHERE channel = ?1 ORDER BY seq")?
+                    .query_map([&channel], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<Result<_, _>>()?;
-                Ok(rows.iter().map(|p| serde_json::from_str(p).unwrap()).collect())
+                Ok(rows.into_iter().map(|(o, p)| (o, serde_json::from_str(&p).unwrap())).collect())
             })
             .unwrap()
     }
@@ -467,49 +468,163 @@ async fn organization_b_writes_land_in_organization_b() {
     let a_after: Vec<Vec<String>> = TABLES.iter().map(|t| h.orgs_of(t, &a_id)).collect();
     assert_eq!(a_after, a_before);
 
-    // Organization B's free text and labels never reach the default
-    // organization's ledger: the fields stay, as null.
-    let created = h.payloads("agent.plan.created");
-    assert_eq!(created[0]["goal"], "Alpha plan");
-    assert_eq!(created[0]["scope"], "shared-scope");
-    assert_eq!((created[1]["goal"].clone(), created[1]["scope"].clone()), (Value::Null, Value::Null));
-    assert_eq!(created[1]["plan_id"], id.as_str());
+    // Every `agent.plan.*` event for organization B's plan lands in
+    // `event_log` under `org_id = 'org-b'` with its full payload, while
+    // `default` holds only organization A's plan events and zero org-B text (#2954).
+    let created = h.org_payloads("agent.plan.created");
+    assert_eq!(created.len(), 2, "{created:?}");
+    assert_eq!(created[0].0, DEFAULT_ORG);
+    assert_eq!(created[0].1["goal"], "Alpha plan");
+    assert_eq!(created[0].1["scope"], "shared-scope");
+    assert_eq!(created[1].0, ORG_B);
+    assert_eq!(created[1].1["goal"], "Beta plan");
+    assert_eq!(created[1].1["scope"], "shared-scope");
+    assert_eq!(created[1].1["plan_id"], id.as_str());
     for needle in ["Beta", "beta secret", B_OWNER, B_AGENT] {
-        let leaked = h.count(&format!("SELECT COUNT(*) FROM event_log WHERE payload LIKE '%{needle}%'"));
+        let leaked = h.count(&format!(
+            "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' AND payload LIKE '%{needle}%'"
+        ));
         assert_eq!(leaked, 0, "{needle:?} reached the default organization's ledger");
     }
-    let updated = h.payloads("agent.plan.step_updated");
-    assert_eq!((updated.len(), updated[0]["owner"].clone()), (1, Value::Null), "{updated:?}");
-    let claimed = h.payloads("agent.plan.step_claimed");
+    let org_b_plan_events = h.count(&format!(
+        "SELECT COUNT(*) FROM event_log WHERE channel LIKE 'agent.plan.%' AND org_id = '{ORG_B}'"
+    ));
+    assert!(
+        org_b_plan_events >= 13,
+        "expected all org-b plan events in org-b ledger, got {org_b_plan_events}"
+    );
+    let default_plan_events =
+        h.count("SELECT COUNT(*) FROM event_log WHERE channel LIKE 'agent.plan.%' AND org_id = 'default'");
+    assert_eq!(default_plan_events, 1, "default ledger holds only Alpha's create event so far");
+
+    let updated = h.org_payloads("agent.plan.step_updated");
+    assert_eq!(updated.len(), 1, "{updated:?}");
+    assert_eq!(updated[0].0, ORG_B);
+    assert_eq!(updated[0].1["owner"], B_OWNER, "{updated:?}");
+
+    let claimed = h.org_payloads("agent.plan.step_claimed");
     assert_eq!(claimed.len(), 2, "{claimed:?}");
-    assert!(claimed.iter().all(|p| p["agent"].is_null()), "{claimed:?}");
-    let handoffs = h.payloads("agent.plan.handoff");
+    assert!(claimed.iter().all(|(o, _)| o == ORG_B), "{claimed:?}");
+    assert_eq!(claimed[0].1["agent"], "builder-1", "{claimed:?}");
+    assert_eq!(claimed[1].1["agent"], B_AGENT, "{claimed:?}");
+
+    let handoffs = h.org_payloads("agent.plan.handoff");
     assert_eq!(handoffs.len(), 2, "{handoffs:?}");
-    for p in &handoffs {
-        assert_eq!((p["agent"].clone(), p["next_owner"].clone()), (Value::Null, Value::Null), "{p}");
-        assert_eq!(p["next_step_idx"], 1, "{p}");
+    assert!(handoffs.iter().all(|(o, _)| o == ORG_B), "{handoffs:?}");
+    assert_eq!(
+        (handoffs[0].1["agent"].as_str(), handoffs[0].1["next_owner"].as_str()),
+        (Some("builder-1"), Some(B_OWNER)),
+        "{handoffs:?}"
+    );
+    assert_eq!(
+        (handoffs[1].1["agent"].as_str(), handoffs[1].1["next_owner"].as_str()),
+        (Some(B_AGENT), Some(B_OWNER)),
+        "{handoffs:?}"
+    );
+
+    let closed = h.org_payloads("agent.plan.closed");
+    assert_eq!(closed.len(), 1, "{closed:?}");
+    assert_eq!(closed[0].0, ORG_B);
+    assert_eq!(closed[0].1["reason"], "beta secret reason", "{closed:?}");
+
+    // `event_log_query` isolation: org-B reads its own unredacted plan events
+    // (never Alpha), a restricted default-org caller reads only Alpha (never
+    // Beta), a third org sees none, and a hub admin sees both.
+    const ORG_C: &str = "org-c";
+    add_org(&h.hub, ORG_C);
+    let q_b =
+        h.reg.call(&h.hub, &b, "event_log_query", json!({ "channel_prefix": "agent.plan." })).await.unwrap();
+    let q_b_text = q_b.to_string();
+    for expected in ["Beta plan", "beta secret reason", B_OWNER, B_AGENT] {
+        assert!(q_b_text.contains(expected), "org-b missing {expected:?} in event_log_query: {q_b}");
     }
+    assert!(!q_b_text.contains("Alpha plan"), "org-b saw default org plan: {q_b}");
+
+    let me = agent(DEFAULT_ORG);
+    let q_a =
+        h.reg.call(&h.hub, &me, "event_log_query", json!({ "channel_prefix": "agent.plan." })).await.unwrap();
+    let q_a_text = q_a.to_string();
+    assert!(q_a_text.contains("Alpha plan"), "default caller missing Alpha plan: {q_a}");
+    for secret in ["Beta", "beta secret", B_OWNER, B_AGENT] {
+        assert!(!q_a_text.contains(secret), "default caller saw org-b {secret:?}: {q_a}");
+    }
+
+    let q_c = h
+        .reg
+        .call(&h.hub, &agent(ORG_C), "event_log_query", json!({ "channel_prefix": "agent.plan." }))
+        .await
+        .unwrap();
+    assert_eq!(q_c["events"].as_array().unwrap().len(), 0, "org-c must see no plan events: {q_c}");
+
+    let hub_admin = Caller::local("local", Transport::Http);
+    let q_admin = h
+        .reg
+        .call(&h.hub, &hub_admin, "event_log_query", json!({ "channel_prefix": "agent.plan." }))
+        .await
+        .unwrap();
+    let q_admin_text = q_admin.to_string();
+    assert!(q_admin_text.contains("Alpha plan"), "{q_admin}");
+    assert!(q_admin_text.contains("Beta plan"), "{q_admin}");
+
+    // `platform_object_get(kind="evidence_event")` enforces the same org fence
+    // on individual `agent.plan.*` event ULIDs.
+    let b_created_ulid: String = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT ulid FROM event_log WHERE channel = 'agent.plan.created' AND org_id = ?1",
+                [ORG_B],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let ev_b = h
+        .reg
+        .call(&h.hub, &b, "platform_object_get", json!({ "kind": "evidence_event", "id": b_created_ulid }))
+        .await
+        .unwrap();
+    assert_eq!(ev_b["evidence_event"]["payload_parsed"]["goal"], "Beta plan", "{ev_b}");
+    let ev_a_err = h
+        .reg
+        .call(&h.hub, &me, "platform_object_get", json!({ "kind": "evidence_event", "id": b_created_ulid }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        ev_a_err.code(),
+        UaError::not_found("").code(),
+        "default caller must not read org-b plan event: {ev_a_err}"
+    );
 
     let d = h.ok(&b, "delete", json!({ "plan_id": id })).await;
     assert_eq!(d, json!({ "deleted": true }));
+    let deleted = h.org_payloads("agent.plan.deleted");
+    assert_eq!(deleted.len(), 1, "{deleted:?}");
+    assert_eq!(deleted[0].0, ORG_B);
+    assert_eq!(deleted[0].1["plan_id"], id.as_str());
     for t in TABLES {
         assert_eq!(h.count(&format!("SELECT COUNT(*) FROM {t} WHERE org_id = 'org-b'")), 0, "{t}");
     }
     assert_eq!(h.snapshot(), a_rows, "organization A's rows survive B's delete");
 
-    // The default organization's own labels are still recorded.
-    let me = agent(DEFAULT_ORG);
+    // The default organization's own labels are recorded in the default ledger.
     h.ok(&me, "update", json!({ "plan_id": a_id, "step_idx": 0, "owner": "alpha-owner" })).await;
     h.ok(&me, "step_claim", json!({ "plan_id": a_id, "step_idx": 2 })).await;
     let h0 = h.ok(&me, "handoff", json!({ "plan_id": a_id, "step_idx": 2 })).await;
     assert_eq!(h0["next_step"]["step_idx"], 0, "{h0}");
-    assert_eq!(h.payloads("agent.plan.step_updated").last().unwrap()["owner"], "alpha-owner");
-    assert_eq!(h.payloads("agent.plan.step_claimed").last().unwrap()["agent"], "builder-1");
-    let last = h.payloads("agent.plan.handoff").pop().unwrap();
+    let last_upd = h.org_payloads("agent.plan.step_updated").pop().unwrap();
+    assert_eq!((last_upd.0.as_str(), last_upd.1["owner"].as_str()), (DEFAULT_ORG, Some("alpha-owner")));
+    let last_claim = h.org_payloads("agent.plan.step_claimed").pop().unwrap();
+    assert_eq!((last_claim.0.as_str(), last_claim.1["agent"].as_str()), (DEFAULT_ORG, Some("builder-1")));
+    let last = h.org_payloads("agent.plan.handoff").pop().unwrap();
     assert_eq!(
-        (last["agent"].as_str(), last["next_owner"].as_str()),
-        (Some("builder-1"), Some("alpha-owner"))
+        (last.0.as_str(), last.1["agent"].as_str(), last.1["next_owner"].as_str()),
+        (DEFAULT_ORG, Some("builder-1"), Some("alpha-owner"))
     );
+
+    // Mixed-org hash chain verifies cleanly after all plan writes.
+    let report = h.hub.db().read(ua_store::ledger::verify).unwrap();
+    assert!(report.ok, "ledger chain failed verification: {report:?}");
 }
 
 /// A step or checkpoint cannot be moved under another organization's plan

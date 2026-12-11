@@ -97,7 +97,7 @@ result is "as good as or better than a leading memory system" is currently
 |---|---|---|
 | 1. Evidence | — | none |
 | 2. Chunks and embedder | `organization.v1` (the chunk fence reads `memory.org_id`) | `memory.chunks.v1` |
-| 3. Scoped recall | `organization.v3` (team visibility needs `teams`; owner backfill needs `users` from `organization.v2`) | `memory.scope.v1` |
+| 3. Scoped recall | `organization.v2.people` (owner backfill); `teams` wait for `organization.v3` | `memory.scope.v1` (private/org), `memory.scope.v2` (team) |
 | 4. Link store, consolidation, workbench | step 3 | `memory.links.v1`, `memory.consolidation.v1` |
 | 5. Graph leg | step 4 | none |
 | 6. Context pack, distillation | step 3 | `memory.episodes.v1` |
@@ -329,14 +329,29 @@ packaged install path, not for `cargo build`.
 There is no visibility on memory, so recall cannot be constrained by tenant or
 team. This depends on the organization spine and is not faked before it lands.
 
+**Slice split (normative).** Tenant scope and team scope are two parts, because
+the second one has a prerequisite that does not exist yet. `organization.v2.people`
+is applied: `users` and `org_memberships` are there, so ownership can be
+backfilled and `private`/`org` visibility can be enforced today. `teams` are
+`organization.v3`, which is not written, so a `team` tier cannot be enforced and
+will not be pretended: `memory.scope.v1` gives a note exactly two tiers —
+`private` and `org` — and the database refuses `'team'`, so a writer that asks
+for team visibility fails closed instead of writing a row no membership table
+can authorise. `memory.scope.v2` adds `team_id`, the `'team'` tier and the two
+scope triggers in one part, when `teams` and `team_members` exist. The
+organization setting `memory_default_visibility` already accepts `'team'`; while
+v2 is absent, a default of `team` resolves to `private` **without reading
+`team_members`** — that query would fail with `no such table` rather than match
+nothing — which is the fallback the table under **Default visibility** describes
+and not a separate rule.
+
 **Columns.** `organization.v1` adds `org_id` to `memory`, `memory_versions` and
 `memory_embeddings`, with the generated existence and immutability triggers;
 this part does not touch `org_id`. It adds:
 
 ```sql
 ALTER TABLE memory ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'
-    CHECK (visibility IN ('private','team','org'));
-ALTER TABLE memory ADD COLUMN team_id TEXT;
+    CHECK (visibility IN ('private','org'));
 ALTER TABLE memory ADD COLUMN owner_type TEXT
     CHECK (owner_type IS NULL OR owner_type IN ('human','agent','org','team'));
 ALTER TABLE memory ADD COLUMN owner TEXT;          -- users.id, agent label, org id or team id
@@ -347,14 +362,31 @@ ALTER TABLE memory ADD COLUMN credential_id TEXT;  -- set for session-grant writ
 -- parity backfill, in the same migration. owner_verified stays 0 for every row:
 -- no historical write carries proof of who made it.
 UPDATE memory SET visibility = 'org';
+-- A person's name is the membership's, not the user's: `users` carries no name
+-- (organization doc, open question 3), and one user may hold different names in
+-- different organizations. So the backfill resolves a note's `author` against
+-- the membership in the note's own organization, and a name that is a membership
+-- in one organization does not re-own a note in another.
 UPDATE memory SET owner_type = 'human',
-                  owner = (SELECT u.id FROM users u WHERE u.label = memory.author COLLATE NOCASE)
- WHERE EXISTS (SELECT 1 FROM users u WHERE u.label = memory.author COLLATE NOCASE);
+                  owner = (SELECT m.user_id FROM org_memberships m
+                            WHERE m.org_id = memory.org_id
+                              AND m.name = memory.author COLLATE NOCASE)
+ WHERE EXISTS (SELECT 1 FROM org_memberships m
+                WHERE m.org_id = memory.org_id
+                  AND m.name = memory.author COLLATE NOCASE);
 UPDATE memory SET owner_type = 'agent', owner = author
  WHERE owner_type IS NULL AND author IS NOT NULL;
 UPDATE memory SET owner_type = 'org', owner = org_id
  WHERE owner_type IS NULL;
 
+```
+
+**Team scope (`memory.scope.v2`).** When `organization.v3` adds `teams` and
+`team_members`, v2 rebuilds `memory` — SQLite cannot widen a `CHECK` in place,
+and the rebuild follows the pattern `organization.v1.tenant_no_move` set — to
+accept `'team'`, adds `team_id TEXT`, and installs the two scope triggers:
+
+```sql
 CREATE TRIGGER IF NOT EXISTS memory_team_scope_insert
 BEFORE INSERT ON memory
 WHEN (NEW.visibility = 'team') != (NEW.team_id IS NOT NULL)
@@ -368,6 +400,11 @@ WHEN (NEW.visibility = 'team') != (NEW.team_id IS NOT NULL)
       (SELECT org_id FROM teams WHERE id = NEW.team_id))
 BEGIN SELECT RAISE(ABORT, 'team_id must be set exactly for team visibility, in the same org'); END;
 ```
+
+The rebuild carries every column, index and trigger v1 installed, and v2's
+acceptance is the negative form: a `'team'` row whose `team_id` belongs to
+another organization is refused, and widening a note into `team` is refused for
+an owner who is not a member of that team.
 
 **Ownership is not verification.** `owner` says who a note belongs to;
 `owner_verified` says the hub can prove it. Only the write path sets it, from
@@ -383,9 +420,10 @@ historical proof to derive it from: the ledger records the originator label
 but not whether that write was authenticated, and the predecessor's `author`
 was free text. Failing closed costs convenience, not safety: on an upgraded
 hub, `context_pack` injects nothing until an operator attests.
-`ua memory attest-owners --author <label>` is that path — operator-only, one
-`memory.owner_verified` ledger event per note (ids only, never title or
-content), idempotent, and refused for a label that is not a `users` row.
+`ua memory attest-owners --org <org> --author <name>` is that path —
+operator-only, one `memory.owner_verified` ledger event per note (ids only,
+never title or content), idempotent, and refused for a name that is not a
+membership in that organization.
 Nothing else promotes a note to verified.
 
 The column default is the **narrowest** tier, so an insert that forgets
@@ -397,15 +435,24 @@ extended so an `INSERT INTO memory` that omits `visibility`, `owner`,
 **Owners.** `owner` is who the note belongs to; `author` stays the writer
 stamped by `write_author`. They differ for consolidation summaries and
 session-grant writes. The owner backfill above maps a note to a human when its
-author is a `users` label, else to its agent, else to the organization. A
-`users` row can also appear after this part has applied (bootstrap of a newly
-listed hub owner, an import). So **this** PR also owns the human re-own step
-(`owner_type = 'human', owner = users.id` where `owner_type = 'agent'` and
-`owner` equals that user's label, case-insensitively): it is a `MemoryRepo`
-method, `reown_for_user`, which the organization doc's bootstrap and the
-importer call through a hook `ua-memory` registers. Before `memory.scope.v1`
-exists there is no hook and nothing to re-own; the step is idempotent, and it
-runs through `MemoryRepo`, so the authorizer admits it. A consolidation summary of an `org` or
+author is a name held by a membership in the note's organization, else to its
+agent, else to the organization. `users` deliberately carries **no name** — a
+person's name is org-local and lives on `org_memberships.name` — so the mapping
+is per organization by construction: one user with different names in two
+organizations is owned correctly in each, and the same spelling in another
+organization's membership changes nothing.
+
+A membership can also appear after this part has applied (bootstrap of a newly
+listed hub owner, an import). So **this** PR also owns the human re-own step: a
+`MemoryRepo` method `reown_for_user(org_id, user_id, name)` that sets
+`owner_type = 'human', owner = user_id` where `owner_type = 'agent'` and `owner`
+equals `name` case-insensitively **within `org_id`**, which the organization
+doc's bootstrap and the importer call through a hook `ua-memory` registers. The
+organization parameter is not decoration: without it, re-owning a person in one
+organization would rewrite another organization's notes that happen to use the
+same label. Before `memory.scope.v1` exists there is no hook and nothing to
+re-own; the step is idempotent, and it runs through `MemoryRepo`, so the
+authorizer admits it. A consolidation summary of an `org` or
 `team` group is owned by that organization or team (`owner_type = 'org'` or
 `'team'`).
 
@@ -420,7 +467,7 @@ keyed by `users.id`:
 
 - `private`: the owner only — for an agent owner, that agent; for a human
   owner, that human;
-- `team`: the human and agent members of `team_id` (`team_members`);
+- `team` (v2, with `team_id`): the human and agent members of `team_id` (`team_members`);
 - `org`: every member of the organization.
 
 `private` and `team` need a verified identity to read or write. An anonymous
@@ -558,9 +605,13 @@ including `context_pack` through `session_packet`. A test fails when a tool on
 the session allowlist has no explicit narrowing rule.
 
 **Revisions change once.** `Note::revision` gains `org_id`, `visibility`,
-`team_id`, `owner_type` and `owner`. Every note's revision therefore changes at
-deploy, and a client holding an old revision gets one `expected_revision`
-conflict, after which it re-reads. This is stated in the release notes.
+`team_id`, `owner_type` and `owner`. `team_id` enters the digest as
+`COALESCE(team_id, '')`: the empty string while `memory.scope.v1` is the newest
+part, and the column's value once `memory.scope.v2` adds it — which is still the
+empty string for every note without a team. So a note's revision changes
+**once**, at the deploy that applies v1, and not again when v2 lands. A client
+holding an old revision gets one `expected_revision` conflict, after which it
+re-reads. This is stated in the release notes.
 
 ### 4. Links, consolidation and the contradiction workbench
 
@@ -813,6 +864,15 @@ CREATE TABLE IF NOT EXISTS memory_invalidations (
 
 **Any change invalidates, and invalidation purges.** A trigger on `memory`
 catches every write path, so no tool can forget the hook:
+
+**`team_id` in this trigger is v2's shape.** `memory.scope.v1` does not create the
+column, and SQLite accepts a `CREATE TRIGGER` that names `OLD.team_id` on a table
+without it — then fails every `UPDATE` on that table with `no such column:
+OLD.team_id`. Step 4 depends only on step 3 and may land before v2, so v1 creates
+this trigger with `team_id` removed from both `UPDATE OF` and the `WHEN` list, and
+`memory.scope.v2`'s rebuild recreates it with both, alongside the grouping rule
+("one `org_id`, `visibility`, `team_id`") and `scope_key`. The SQL below is the v2
+form; drop the two `team_id` mentions for v1.
 
 ```sql
 CREATE TRIGGER IF NOT EXISTS memory_consolidation_invalidate
@@ -1129,8 +1189,9 @@ Evidence and embeddings
 
 Scope
 
-8. **Differential isolation.** Inserting another organization's notes, another
-   owner's `private` notes and another team's `team` notes — including ones
+8. **Differential isolation.** Inserting another organization's notes and
+   another owner's `private` notes — and, once v2 lands, another team's `team`
+   notes — including ones
    sharing the query's terms and entities — leaves every corpus query's ids,
    order, raw lexical and semantic scores, counts, explanations and confidence
    fields identical, on every leg including chunks and graph — including when
@@ -1152,26 +1213,35 @@ Scope
 12. **Defaults fail closed.** An `INSERT INTO memory` omitting `visibility`,
     `owner` or `owner_verified` is caught by the insert-walking test; a saved
     note takes its organization's default; a new organization defaults to
-    `private`; `'default'` is `org` after migration; with a `team` default, a
-    caller in two teams saves `private`; `team` without `team_id`, or with
-    another organization's team, is refused.
+    `private`; `'default'` is `org` after migration; a `team` default
+    resolves to `private` in v1 **without reading `team_members`**, since that
+    query would fail with `no such table` rather than match nothing; a `'team'`
+    write is refused by the column `CHECK`; no v1 write path sets
+    `owner_type = 'team'`. Once v2 lands: a caller in two teams with a `team`
+    default saves `private`, and `team` without `team_id`, or with another
+    organization's team, is refused.
 13. **Owners.** After migration and bootstrap, a note written by a configured
-    human is owned by that `users` row; a hub owner bootstrapped after
-    `memory.scope.v1` gets their notes re-owned through `reown_for_user`, and so
-    does a user the importer creates; re-running bootstrap or import changes
-    nothing further; the re-own runs through `MemoryRepo` and is not denied by
-    the authorizer; a summary of an `org` group is owned by the organization.
+    human is owned by that membership's user — resolved within the note's
+    organization, since a name is the membership's and `users` carries none; a
+    hub owner bootstrapped after `memory.scope.v1` gets their notes re-owned
+    through `reown_for_user(org_id, user_id, name)`, and so does a user the
+    importer creates; re-owning in one organization leaves another
+    organization's identically labelled notes alone; re-running bootstrap or
+    import changes nothing further; the re-own runs through `MemoryRepo` and is
+    not denied by the authorizer; a summary of an `org` group is owned by the
+    organization.
     **Ownership proof:** every note the migration and the importer write has
     `owner_verified = 0`; a verified human's write has `1`, and an agent's,
     system caller's or anonymous caller's write has `0` even when it supplies a
     human `author`; `reown_for_user` never raises the flag; `attest-owners` is
-    operator-only, refuses a label that is not a `users` row, writes ids only to
+    operator-only, refuses a name that is not a membership in the named
+    organization, writes ids only to
     the ledger, and is idempotent; no tool argument sets the column.
-14. **Visibility changes.** Only the owner widens, and widening into a team
+14. **Visibility changes.** Only the owner widens; widening into a team (v2)
     needs membership; an `org_admin` cannot read, narrow or delete a `private`
     note they cannot see, and can narrow an `org` note; narrowing invalidates
     the note's consolidations and retires its topical edges; an anonymous
-    caller cannot read or write `private` or `team` notes.
+    caller cannot read or write `private` notes, and (v2) neither `team` notes.
 15. **Supersession.** Superseding an `org` note with a `private` or `team` one
     is refused; a note superseded by one the caller cannot see stays visible to
     that caller with `superseded_by` empty.

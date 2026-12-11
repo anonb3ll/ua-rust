@@ -191,18 +191,30 @@ pub(crate) fn parse_params<T: DeserializeOwned>(
         .map_err(|e| UaError::invalid(format!("invalid params for {family} action {action:?}: {e}")))
 }
 
-/// Append a ledger event attributed to the caller.
+/// Append a ledger event to the affected row's organization `org`,
+/// attributed to the caller.
+pub(crate) fn emit_for_org(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    caller: &Caller,
+    channel: &str,
+    payload: Value,
+) -> UaResult<()> {
+    ledger::append(tx, EventInput::new(org, channel, payload).by(caller.label.clone()))?;
+    Ok(())
+}
+
+/// Append a ledger event to `DEFAULT_ORG`, attributed to the caller.
 ///
-/// Shared by the plans, cycles and delegation families.
+/// Legacy helper retained only for the cycles and delegation families until
+/// they migrate to [`emit_for_org`] (#2954).
 pub(crate) fn emit(tx: &mut WriteTx<'_>, caller: &Caller, channel: &str, payload: Value) -> UaResult<()> {
-    // ORG-EVENT-DEFAULT: use the row's organization once callers can resolve
-    // to other organizations and org_guard allows it. The cycles and
-    // delegation families share this function; the `agent.plan.*`,
-    // `agent.cycle.*` and `agent.delegation.*` callers pass another
+    // ORG-EVENT-DEFAULT: retained until `cycles` and `delegation` convert to
+    // row-org events via `emit_for_org` (#2954). Those callers pass another
     // organization's free text and labels through `ledger_text` or
-    // `ledger_label`, so only ids, counts and statuses reach this ledger
-    // (`delegation::org_emit` also gives such an event the neutral `system`
-    // originator).
+    // `ledger_label`, so only ids, counts and statuses reach the default
+    // ledger (`delegation::org_emit` also gives such an event the neutral
+    // `system` originator).
     ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, channel, payload).by(caller.label.clone()))?;
     Ok(())
 }
@@ -233,18 +245,18 @@ fn require_org(c: &Connection, org: &str) -> UaResult<()> {
     Ok(())
 }
 
-/// Free text (a goal, a scope, a close reason) for a plan event's payload.
-/// Plan events are still written to the default organization's ledger
-/// (`ORG-EVENT-DEFAULT`), so another organization's text is left out (`null`)
-/// rather than recorded there; the payload keeps its shape. The cycles family
-/// uses it for the same reason.
+/// Free text (a title, reason, or label) for families whose events are still
+/// written to the default organization's ledger (`ORG-EVENT-DEFAULT`, #2954):
+/// another organization's text is left out (`null`) rather than recorded there;
+/// the payload keeps its shape. Deleted in #2954 Stage 3 once every family
+/// writes to its affected row's organization.
 pub(crate) fn ledger_text(org: &str, text: &str) -> Value {
     if org == ua_core::DEFAULT_ORG { json!(text) } else { Value::Null }
 }
 
-/// An optional caller-supplied label (a step owner, a claiming or finishing
-/// agent) for a plan event's payload, under the same rule as `ledger_text`:
-/// another organization's label is `null` in the default ledger.
+/// An optional caller-supplied label under the same interim rule as
+/// [`ledger_text`]: another organization's label is `null` in the default
+/// ledger until its family converts to row-org events (#2954).
 pub(crate) fn ledger_label(org: &str, label: Option<&str>) -> Value {
     match label {
         Some(l) => ledger_text(org, l),
@@ -401,7 +413,7 @@ fn maybe_autocomplete(
             params![org, plan_id, ts],
         )?;
         if n > 0 {
-            emit(tx, caller, "agent.plan.completed", json!({ "plan_id": plan_id }))?;
+            emit_for_org(tx, org, caller, "agent.plan.completed", json!({ "plan_id": plan_id }))?;
         }
     }
     Ok(())
@@ -769,14 +781,15 @@ fn create(ctx: &ToolCtx, a: CreateArgs) -> UaResult<Value> {
                 ],
             )?;
         }
-        emit(
+        emit_for_org(
             tx,
+            &org,
             &caller,
             "agent.plan.created",
             json!({
                 "plan_id": plan_id,
-                "goal": ledger_text(&org, &goal),
-                "scope": ledger_text(&org, &scope),
+                "goal": goal,
+                "scope": scope,
                 "step_count": specs.len(),
             }),
         )?;
@@ -824,15 +837,16 @@ fn update(ctx: &ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             params![org, step.id, ts],
         )?;
         touch(tx, &org, &a.plan_id, &ts)?;
-        emit(
+        emit_for_org(
             tx,
+            &org,
             &caller,
             "agent.plan.step_updated",
             json!({
                 "plan_id": a.plan_id,
                 "step_idx": a.step_idx,
                 "status": a.status,
-                "owner": ledger_label(&org, a.owner.as_deref()),
+                "owner": a.owner,
             }),
         )?;
         maybe_autocomplete(tx, &caller, &org, &a.plan_id, &ts)?;
@@ -894,7 +908,7 @@ fn checkpoint(ctx: &ToolCtx, a: CheckpointArgs) -> UaResult<Value> {
         context.insert("outputs".into(), Value::Object(a.outputs.unwrap_or_default()));
         let seq = insert_checkpoint(tx, &org, &a.plan_id, context, a.note.as_deref(), &ts)?;
         touch(tx, &org, &a.plan_id, &ts)?;
-        emit(tx, &caller, "agent.plan.checkpointed", json!({ "plan_id": a.plan_id, "seq": seq }))?;
+        emit_for_org(tx, &org, &caller, "agent.plan.checkpointed", json!({ "plan_id": a.plan_id, "seq": seq }))?;
         Ok(json!({ "plan_id": a.plan_id, "seq": seq, "checkpoint": checkpoint_at(tx, &org, &a.plan_id, seq)? }))
     })
 }
@@ -959,8 +973,9 @@ fn step_retry(ctx: &ToolCtx, a: RetryArgs) -> UaResult<Value> {
                 params![org, a.plan_id, esc],
             )?;
         }
-        emit(
+        emit_for_org(
             tx,
+            &org,
             &caller,
             "agent.plan.step_retried",
             json!({ "plan_id": a.plan_id, "step_idx": a.step_idx, "retries": retries, "escalated": escalated }),
@@ -1026,11 +1041,12 @@ fn step_claim(ctx: &ToolCtx, a: ClaimArgs) -> UaResult<Value> {
             )));
         }
         touch(tx, &org, &a.plan_id, &ts)?;
-        emit(
+        emit_for_org(
             tx,
+            &org,
             &caller,
             "agent.plan.step_claimed",
-            json!({ "plan_id": a.plan_id, "step_idx": a.step_idx, "agent": ledger_text(&org, &agent) }),
+            json!({ "plan_id": a.plan_id, "step_idx": a.step_idx, "agent": agent }),
         )?;
         let steps = load_steps(tx, &org, &a.plan_id)?;
         Ok(json!({
@@ -1074,16 +1090,17 @@ fn handoff(ctx: &ToolCtx, a: HandoffArgs) -> UaResult<Value> {
         let next_idx = next_actionable(&steps);
         let next_step = next_idx.and_then(|i| steps.iter().find(|s| s.idx == i));
         let finisher = agent.clone().or(step.owner.clone());
-        emit(
+        emit_for_org(
             tx,
+            &org,
             &caller,
             "agent.plan.handoff",
             json!({
                 "plan_id": a.plan_id,
                 "step_idx": a.step_idx,
-                "agent": ledger_label(&org, finisher.as_deref()),
+                "agent": finisher,
                 "next_step_idx": next_idx,
-                "next_owner": ledger_label(&org, next_step.and_then(|s| s.owner.as_deref())),
+                "next_owner": next_step.and_then(|s| s.owner.as_deref()),
             }),
         )?;
         let next_json = next_step.map(|s| s.json.clone());
@@ -1127,11 +1144,12 @@ fn close(ctx: &ToolCtx, a: CloseArgs) -> UaResult<Value> {
             params![org, a.plan_id],
         )?;
         touch(tx, &org, &a.plan_id, &ts)?;
-        emit(
+        emit_for_org(
             tx,
+            &org,
             &caller,
             "agent.plan.closed",
-            json!({ "plan_id": a.plan_id, "reason": ledger_text(&org, &reason), "seq": seq }),
+            json!({ "plan_id": a.plan_id, "reason": reason, "seq": seq }),
         )?;
         Ok(json!({
             "plan": get_plan(tx, &org, &a.plan_id)?,
@@ -1150,7 +1168,7 @@ fn delete(ctx: &ToolCtx, a: PlanIdArgs) -> UaResult<Value> {
         // they are always in the plan's organization.
         let n = tx.execute("DELETE FROM plans WHERE org_id = ?1 AND id = ?2", params![org, a.plan_id])?;
         if n > 0 {
-            emit(tx, &caller, "agent.plan.deleted", json!({ "plan_id": a.plan_id }))?;
+            emit_for_org(tx, &org, &caller, "agent.plan.deleted", json!({ "plan_id": a.plan_id }))?;
         }
         Ok(json!({ "deleted": n > 0 }))
     })
@@ -1260,7 +1278,7 @@ fn structure_result(
     if let (Some(p), Value::Object(d)) = (payload.as_object_mut(), detail) {
         p.extend(d);
     }
-    emit(tx, caller, channel, payload)?;
+    emit_for_org(tx, org, caller, channel, payload)?;
     let steps = load_steps(tx, org, plan_id)?;
     let mut out = Map::new();
     out.insert("plan".into(), get_plan(tx, org, plan_id)?);
