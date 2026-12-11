@@ -1,7 +1,6 @@
-//! Scoped recall, write side (`memory.scope.v1`, `docs/memory.md`): a
-//! note's visibility tier, its owner and whether the hub can prove that
-//! owner. The read side (every reader scoped by visibility) is a later
-//! slice; until it lands these columns are recorded, not enforced on read.
+//! Scoped recall (`memory.scope.v1`, `docs/memory.md` §3): a note's
+//! visibility tier, its owner, whether the hub can prove that owner, and
+//! the read scope every reader of memory applies.
 //!
 //! Rules this module owns:
 //! - a note is `private` or `org`; `team` waits for `memory.scope.v2`;
@@ -13,20 +12,20 @@
 //! - `owner_verified` is set by the write path only for a verified human
 //!   writing its own note, and by [`attest_owners`]; never from a request;
 //! - a `private` note needs an owner a later read can match: a verified
-//!   human or agent with an id. An anonymous caller writes `org` notes only.
+//!   human or agent with an id. An anonymous caller writes `org` notes only;
+//! - a reader sees its organization's `org` notes and the `private` notes it
+//!   owns, by the same key the writer stamped ([`ReadScope::for_caller`]).
+//!   An unverified caller sees `org` notes only. An invisible note answers
+//!   exactly like a missing one.
 
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use ua_core::{Caller, PrincipalKind, UaError, UaResult};
 use ua_org::authz;
-use ua_store::{EventInput, WriteTx, ledger};
-
-/// Whether a writer may create a `private` note. Off until the read side
-/// filters by owner (part B of task #2847): a `private` row every member
-/// of the organization can still read would promise a tier the hub does not
-/// keep. Part B turns this on in the same change that scopes the readers, so
-/// at every landing no `private` row exists that a reader does not filter.
-pub const PRIVATE_WRITABLE: bool = false;
+use ua_store::graph::VisibilityScope;
+pub use ua_store::graph::{MEMORY_SCOPE_M, MEMORY_SCOPE_S};
+use ua_store::{Db, EventInput, WriteTx, ledger};
 
 /// A note's visibility tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,14 +56,9 @@ impl Visibility {
 
     /// A requested tier. `team` is refused until `memory.scope.v2`, so a
     /// writer that asks for it fails instead of writing a row no membership
-    /// can authorise; `private` is refused until [`PRIVATE_WRITABLE`].
+    /// can authorise.
     pub fn parse(raw: &str) -> UaResult<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "private" if !PRIVATE_WRITABLE => Err(UaError::invalid_code(
-                "private_not_available",
-                "visibility 'private' is not available yet: memory reads are not filtered by owner \
-                 until the read-scope part of scoped recall ships; use 'org'",
-            )),
             "private" => Ok(Self::Private),
             "org" => Ok(Self::Org),
             "team" => Err(UaError::invalid(
@@ -75,16 +69,72 @@ impl Visibility {
         }
     }
 
-    /// The tier a note gets when the writer named none (an organization
-    /// default, or the note it supersedes): `private` writes as `org` until
-    /// [`PRIVATE_WRITABLE`], which is what such a note is to a reader today.
-    pub(crate) fn writable(self) -> Self {
-        if self == Self::Private && !PRIVATE_WRITABLE { Self::Org } else { self }
-    }
-
     /// A stored value. Anything unrecognised reads as the narrowest tier.
     pub(crate) fn from_stored(raw: &str) -> Self {
         if raw == "org" { Self::Org } else { Self::Private }
+    }
+}
+
+/// What a reader may see: one organization's notes, and within it the
+/// `org` notes plus the `private` notes the caller owns. Every read of
+/// memory binds one, so there is no unscoped reader to forget.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadScope {
+    /// The caller's organization.
+    pub org: String,
+    /// The caller's owner key; [`VisibilityScope::org_only`] for a caller
+    /// whose identity the hub cannot prove.
+    pub vis: VisibilityScope,
+}
+
+impl ReadScope {
+    /// Sees organization `org`'s `org` notes only: an unverified caller, or
+    /// a hub job reading on no one's behalf.
+    pub fn org_only(org: impl Into<String>) -> Self {
+        Self { org: org.into(), vis: VisibilityScope::org_only() }
+    }
+
+    /// The scope of `caller` in its own organization. The owner key is the
+    /// one [`write_owner`] stamps on the caller's own notes:
+    /// - a person: the user its credential is bound to, else the user its
+    ///   membership name names in the organization;
+    /// - an agent: its verified agent id;
+    /// - anyone the hub cannot verify (anonymous, system, a session
+    ///   credential naming no agent id): no key, `org` notes only.
+    pub fn for_caller(c: &Connection, caller: &Caller) -> UaResult<Self> {
+        let org = caller.org_id.clone();
+        if authz::verified_label(caller).is_none() {
+            return Ok(Self::org_only(org));
+        }
+        let key = if authz::person(caller) {
+            let user = match caller.principal() {
+                Some((PrincipalKind::User, id)) => Some(id.to_string()),
+                _ => membership_user(c, &org, &caller.label)?,
+            };
+            user.map(|u| ("human", u))
+        } else {
+            match caller.principal() {
+                Some((PrincipalKind::Agent, id)) => Some(("agent", id.to_string())),
+                _ => None,
+            }
+        };
+        Ok(match key {
+            Some((kind, id)) => Self { org, vis: VisibilityScope::for_principal(kind, id, Vec::new()) },
+            None => Self::org_only(org),
+        })
+    }
+
+    /// [`Self::for_caller`] on a read connection of `db`.
+    pub async fn resolve(db: &Db, caller: &Caller) -> UaResult<Self> {
+        let caller = caller.clone();
+        db.read_async(move |c| Self::for_caller(c, &caller)).await
+    }
+
+    /// The binds of [`MEMORY_SCOPE_M`] (and [`ua_store::graph::MEMORY_SCOPE_S`]),
+    /// in order: the organization, then the owner key (or two `NULL`s).
+    pub fn binds(&self) -> Vec<SqlValue> {
+        let [ot, oid] = self.vis.memory_owner_binds();
+        vec![SqlValue::Text(self.org.clone()), ot, oid]
     }
 }
 

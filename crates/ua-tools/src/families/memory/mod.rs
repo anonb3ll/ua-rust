@@ -22,6 +22,7 @@ use serde_json::Value;
 use ua_core::UaResult;
 use ua_memory::maintenance::{MaintenanceRequest, PruneRequest};
 use ua_memory::save::SaveRequest;
+use ua_memory::scope::ReadScope;
 use ua_memory::search::{GetRequest, ListRequest, SearchRequest};
 
 use ua_store::SchemaPart;
@@ -121,11 +122,11 @@ pub struct SaveArgs {
     /// On update: the `revision` `memory_get` returned. If the note changed
     /// since, nothing is written and the call fails with `conflict`.
     pub expected_revision: Option<String>,
-    /// `org` (every member of the organization). On create, omitted takes
-    /// the organization's default, or the visibility of the note it
-    /// supersedes; on update, omitted keeps it. `private` (the owner only)
-    /// is refused until reads are filtered by owner, and a `private` default
-    /// writes `org` until then; `team` is not available yet.
+    /// `private` (the owner only: a verified human, or an agent whose
+    /// credential names its id) or `org` (every member of the organization).
+    /// On create, omitted takes the organization's default, or the
+    /// visibility of the note it supersedes; on update, omitted keeps it.
+    /// Only the owner widens a note. `team` is not available yet.
     pub visibility: Option<String>,
 }
 
@@ -197,7 +198,7 @@ fn register_save(r: &mut Registry) {
              the old text is kept as a tombstone); append=True adds an attributed block instead. Omitted \
              title/tags keep stored values on update. Supports salience, confidence, expires_at, supersedes \
              (create only), contradicts, epistemic/evidence, idempotency_key and expected_revision \
-             (compare-and-set), and visibility (org; private is not available until reads are filtered by owner). \
+             (compare-and-set), and visibility (private: the owner only; org: the whole organization). \
              The broadcast tag and salience above 0.8 are human-only (including updates, \
              appends, supersedes and restores). Every content or tag change is kept in the note's version \
              history. Returns {id, created, revision}.",
@@ -285,15 +286,18 @@ impl From<GetArgs> for GetRequest {
 }
 
 async fn search(ctx: ToolCtx, a: SearchArgs) -> UaResult<Value> {
-    ua_memory::search::search(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller.org_id, a.into()).await
+    let scope = ReadScope::resolve(ctx.hub.db(), &ctx.caller).await?;
+    ua_memory::search::search(ctx.hub.db(), ctx.hub.cfg(), &scope, a.into()).await
 }
 
 async fn list(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
-    ua_memory::search::list(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller.org_id, a.into()).await
+    let scope = ReadScope::resolve(ctx.hub.db(), &ctx.caller).await?;
+    ua_memory::search::list(ctx.hub.db(), ctx.hub.cfg(), &scope, a.into()).await
 }
 
 async fn get(ctx: ToolCtx, a: GetArgs) -> UaResult<Value> {
-    ua_memory::search::get(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller.org_id, a.into()).await
+    let scope = ReadScope::resolve(ctx.hub.db(), &ctx.caller).await?;
+    ua_memory::search::get(ctx.hub.db(), ctx.hub.cfg(), &scope, a.into()).await
 }
 
 fn register_search(r: &mut Registry) {
@@ -456,12 +460,13 @@ impl From<MaintenanceArgs> for MaintenanceRequest {
 }
 
 async fn prune_candidates(ctx: ToolCtx, a: PruneArgs) -> UaResult<Value> {
-    ua_memory::maintenance::prune_candidates(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller.org_id, a.into()).await
+    let scope = ReadScope::resolve(ctx.hub.db(), &ctx.caller).await?;
+    ua_memory::maintenance::prune_candidates(ctx.hub.db(), ctx.hub.cfg(), &scope, a.into()).await
 }
 
 async fn recall_maintenance(ctx: ToolCtx, a: MaintenanceArgs) -> UaResult<Value> {
-    ua_memory::maintenance::recall_maintenance(ctx.hub.db(), ctx.hub.cfg(), &ctx.caller.org_id, a.into())
-        .await
+    let scope = ReadScope::resolve(ctx.hub.db(), &ctx.caller).await?;
+    ua_memory::maintenance::recall_maintenance(ctx.hub.db(), ctx.hub.cfg(), &scope, a.into()).await
 }
 
 fn register_maintenance(r: &mut Registry) {
