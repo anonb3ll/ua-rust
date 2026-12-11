@@ -975,7 +975,11 @@ impl LogRedactor {
 
 /// Scrub exact run secrets, PEM private key blocks, `Bearer` tokens, and
 /// `audit::rules::redact_secrets` credential shapes from one chunk of run log
-/// text. `in_pem` persists across line-buffered calls on the same stream.
+/// text. `in_pem` persists across line-buffered calls on the same stream: an
+/// unterminated `-----BEGIN ... PRIVATE KEY-----` header fails safe by leaving
+/// `in_pem = true` (over-redacting subsequent lines until a matching
+/// `-----END ... PRIVATE KEY-----` line arrives) rather than risking key-body
+/// leakage.
 pub fn redact_log_text(text: &str, exact_secrets: &[SecretString], in_pem: &mut bool) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
@@ -987,11 +991,6 @@ pub fn redact_log_text(text: &str, exact_secrets: &[SecretString], in_pem: &mut 
         if *in_pem {
             if trimmed.contains("-----END ") && trimmed.contains("PRIVATE KEY-----") {
                 *in_pem = false;
-                continue;
-            }
-            if trimmed.is_empty() {
-                *in_pem = false;
-                out.push_str(line);
             }
             continue;
         }
@@ -1057,10 +1056,14 @@ impl Tail {
 const STDERR_TAIL_BYTES: usize = 8 * 1024;
 const STDOUT_TAIL_BYTES: usize = 64 * 1024;
 /// Maximum bytes buffered on a newline-free stream before flushing a prefix.
-const DRAIN_MAX_LINE_BYTES: usize = 32 * 1024;
-/// Tail kept across newline-free flushes so secrets straddling buffer
-/// boundaries are still matched whole.
-const DRAIN_OVERLAP_BYTES: usize = 512;
+pub const DRAIN_MAX_LINE_BYTES: usize = 32 * 1024;
+/// Minimum tail kept across newline-free flushes so secrets straddling buffer
+/// boundaries are still matched whole. Must comfortably exceed the longest
+/// minted session credential (`uas_` + base64url) and vendor token shapes.
+pub const DRAIN_OVERLAP_BYTES: usize = 512;
+
+const _: () = assert!(DRAIN_OVERLAP_BYTES >= 256);
+const _: () = assert!(DRAIN_MAX_LINE_BYTES >= DRAIN_OVERLAP_BYTES * 8);
 
 fn utf8_floor_boundary(buf: &[u8], idx: usize) -> usize {
     let mut i = idx.min(buf.len());
@@ -1068,6 +1071,52 @@ fn utf8_floor_boundary(buf: &[u8], idx: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+/// True for bytes that can appear inside a credential token, key=value
+/// assignment, or URL credential so a forced newline-free flush does not slice
+/// a secret in half.
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=' | b':' | b'@' | b'"' | b'\'')
+}
+
+/// Choose a split point `<= buf.len() - DRAIN_OVERLAP_BYTES` on a forced
+/// newline-free flush that lands on a non-token boundary (and before any
+/// immediately preceding `Bearer`/`Basic` prefix) so neither a token nor a
+/// `Bearer <token>` / `Basic <token>` pair is cut in half. Falls back to the
+/// UTF-8 floor boundary if no delimiter exists within the buffer.
+fn forced_flush_split(buf: &[u8]) -> usize {
+    let target = utf8_floor_boundary(buf, buf.len().saturating_sub(DRAIN_OVERLAP_BYTES));
+    if target == 0 {
+        return 0;
+    }
+    let mut split = target;
+    while split > 0 && is_token_byte(buf[split - 1]) {
+        split -= 1;
+    }
+    if split == 0 {
+        // The entire prefix is one uninterrupted run of token bytes; fall back
+        // to the bounded UTF-8 split so memory cannot grow unboundedly.
+        return target;
+    }
+    // If the word immediately before the delimiter is `Bearer` or `Basic`
+    // (case-insensitive), keep it with the following token in the held-back tail.
+    let mut before_ws = split;
+    while before_ws > 0 && matches!(buf[before_ws - 1], b' ' | b'\t') {
+        before_ws -= 1;
+    }
+    let mut word_start = before_ws;
+    while word_start > 0 && is_token_byte(buf[word_start - 1]) {
+        word_start -= 1;
+    }
+    let prev_word = &buf[word_start..before_ws];
+    if (prev_word.eq_ignore_ascii_case(b"bearer") || prev_word.eq_ignore_ascii_case(b"basic"))
+        && word_start > 0
+    {
+        split = word_start;
+    }
+    utf8_floor_boundary(buf, split)
 }
 
 async fn write_redacted(
@@ -1128,8 +1177,7 @@ async fn drain<R: AsyncRead + Unpin>(
                         break;
                     }
                 } else if pending.len() >= DRAIN_MAX_LINE_BYTES {
-                    let keep_from =
-                        utf8_floor_boundary(&pending, pending.len().saturating_sub(DRAIN_OVERLAP_BYTES));
+                    let keep_from = forced_flush_split(&pending);
                     if keep_from > 0 {
                         let ready: Vec<u8> = pending.drain(..keep_from).collect();
                         if !write_redacted(&ready, &sink, &tail, &redactor, &mut in_pem).await {

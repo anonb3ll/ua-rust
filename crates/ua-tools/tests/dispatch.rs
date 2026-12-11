@@ -1280,6 +1280,57 @@ exit 1
         assert!(scrubbed.contains("val=[REDACTED_SECRET]"), "{scrubbed}");
         assert!(scrubbed.contains("[REDACTED_PRIVATE_KEY]"), "{scrubbed}");
         assert!(scrubbed.contains("still-ok"), "{scrubbed}");
+
+        // Unterminated PEM header fails safe: subsequent lines stay redacted.
+        let mut unterminated = false;
+        let p1 = executor::redact_log_text(
+            "-----BEGIN RSA PRIVATE KEY-----\nsecret-body-line\n\nstill-body\n",
+            &[],
+            &mut unterminated,
+        );
+        assert!(unterminated, "unterminated PEM header must keep in_pem=true");
+        assert!(!p1.contains("secret-body-line") && !p1.contains("still-body"), "{p1}");
+        assert!(p1.contains("[REDACTED_PRIVATE_KEY]"), "{p1}");
+
+        // Assert the drain overlap comfortably exceeds a minted uas_ credential length.
+        let minted_sample = format!("uas_{}", "a".repeat(64));
+        assert!(
+            executor::DRAIN_OVERLAP_BYTES > minted_sample.len() + 128,
+            "DRAIN_OVERLAP_BYTES must exceed minted token length with margin"
+        );
+    }
+
+    #[tokio::test]
+    async fn long_newline_free_line_redacts_secrets_straddling_forced_flush_boundary() {
+        // Construct a single >64 KiB line with NO newline until EOF, placing a
+        // ghp_ token directly across the first (DRAIN_MAX_LINE_BYTES -
+        // DRAIN_OVERLAP_BYTES) cut (32256) and a `Bearer <token>` directly
+        // across a second forced-flush cut (~64512).
+        let h = H::with(|c| {
+            let pairs1 = (executor::DRAIN_MAX_LINE_BYTES - executor::DRAIN_OVERLAP_BYTES - 10) / 2;
+            let pairs2 = (executor::DRAIN_MAX_LINE_BYTES - executor::DRAIN_OVERLAP_BYTES - 60) / 2;
+            let script = format!(
+                r#"awk 'BEGIN {{ for (i = 0; i < {pairs1}; i++) printf "x "; printf "ghp_%s ", "9876543210abcdefghijklmnopqrstuvwxyzABCD"; for (i = 0; i < {pairs2}; i++) printf "y "; printf "Bearer %s ", "QwErTyUiOpAsDfGhJkLzXcVbNm1234567890"; for (i = 0; i < 300; i++) printf "z "; printf "tail-ok" }}'"#
+            );
+            c.harnesses.insert("longline".into(), harness(&["/bin/sh", "-c", &script], 10));
+        });
+        let tid = h.task().await;
+        let rid = h.dispatch(tid, Some("longline")).await["run_id"].as_str().unwrap().to_string();
+        let r = h.wait_for(&rid, |r| r["terminal"] == true).await;
+        assert_eq!(r["run_state"], "finished", "{r}");
+
+        let log = h.log(&r);
+        assert!(
+            log.contains("tail-ok"),
+            "trailing text after forced flush should survive: len={}",
+            log.len()
+        );
+        assert!(log.contains("[REDACTED_SECRET]"), "tokens straddling 32 KiB cut must be redacted");
+        assert!(
+            !log.contains("ghp_9876543210") && !log.contains("9876543210abcdef"),
+            "ghp_ token straddling forced-flush boundary leaked into run log"
+        );
+        assert!(!log.contains("QwErTyUiOpAsDfGh"), "Bearer token in >32 KiB single line leaked into run log");
     }
 
     #[tokio::test]

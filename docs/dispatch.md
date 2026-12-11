@@ -414,7 +414,10 @@ mark is ledgered as `agent.routine.fire_reconciled`.
   `uas_` credential, any credential-named value inherited through
   `env_allowlist`, known credential shapes (provider API keys, GitHub/Slack
   tokens, JWTs, URL passwords, `Bearer` tokens), and PEM private key blocks
-  are replaced with `[REDACTED_SECRET]` or `[REDACTED_PRIVATE_KEY]`. The
+  are replaced with `[REDACTED_SECRET]` or `[REDACTED_PRIVATE_KEY]`. An
+  unterminated `-----BEGIN ... PRIVATE KEY-----` header fails safe (subsequent
+  lines remain suppressed until a matching `-----END ... PRIVATE KEY-----`
+  line arrives), and `output_bytes` counts the redacted bytes produced. The
   lease reaper prunes finished `*.log` files older than
   `dispatch_log_retention_days` (default 30; `0` disables pruning), leaving
   active runs, symlinks, and other files untouched.
