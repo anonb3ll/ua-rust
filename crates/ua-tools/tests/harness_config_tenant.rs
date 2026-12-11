@@ -938,6 +938,179 @@ async fn an_unknown_organization_is_refused_before_any_write() {
     assert_eq!(reason(&e), "unknown_organization", "{e:?}");
 }
 
+/// After #2964 (`VISIBLE_EVENT` filters ordinary channels by `org_id`),
+/// `agent.harness_config` events (`harness_config_report`,
+/// `harness_config_applied`, `harness_config_closed`) keep unredacted node
+/// names in each organization's own partition: a tenant's own callers read
+/// their own node names via `event_log_query`, while another organization's
+/// operator and a restricted default-org reader see none of them across both
+/// `event_log_query` and `export_migration_manifest` (#2963).
+#[tokio::test]
+async fn harness_config_events_carry_own_node_names_and_isolate_across_orgs_and_export() {
+    const ORG_C: &str = "org-c";
+
+    let h = H::new();
+    add_org(&h.hub, ORG_C);
+    let bundle = json!({
+        "version": "v1",
+        "rules": { "claude": "claude rules\n", "agents": "agents rules\n" }
+    });
+    h.publish_default(bundle.clone()).await;
+    h.seed_bundle(ORG_B, bundle);
+
+    let (a, b) = (device(DEFAULT_ORG), device(ORG_B));
+    h.register(&a, NODE).await;
+    h.register(&b, NODE_B).await;
+
+    // Emit report, applied, and closed events for DEFAULT_ORG (`node-a`).
+    let got_a = h.config(&a, NODE, json!({})).await.unwrap();
+    let r_a_claude = h.report(&a, NODE, &got_a, "claude").await;
+    let _r_a_agents = h.report(&a, NODE, &got_a, "agents").await;
+    h.approve(r_a_claude["proposals"][0]["approval_id"].as_i64().unwrap()).await;
+    h.config(
+        &a,
+        NODE,
+        json!({ "action": "applied", "surface": "claude", "desired_hash": got_a["rendered"]["claude"]["hash"] }),
+    )
+    .await
+    .unwrap();
+    h.ok(
+        &human(),
+        "coordination_manage",
+        json!({ "action": "node_reassign", "params": { "node": NODE, "to_agent": "builder-2", "reason": "handoff" } }),
+    )
+    .await;
+
+    // Emit report, applied, and closed events for ORG_B (`node-b`).
+    let got_b = h.config(&b, NODE_B, json!({})).await.unwrap();
+    let r_b_claude = h.report(&b, NODE_B, &got_b, "claude").await;
+    let _r_b_agents = h.report(&b, NODE_B, &got_b, "agents").await;
+    let b_approval = r_b_claude["proposals"][0]["approval_id"].as_i64().unwrap();
+    h.hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE approvals SET status = 'approved', resolved_by = 'operator', resolved_at = ?2, \
+                 updated_at = ?2 WHERE org_id = 'org-b' AND id = ?1",
+                rusqlite::params![b_approval, ua_core::time::now()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    h.config(
+        &b,
+        NODE_B,
+        json!({ "action": "applied", "surface": "claude", "desired_hash": got_b["rendered"]["claude"]["hash"] }),
+    )
+    .await
+    .unwrap();
+    h.ok(
+        &human(),
+        "coordination_manage",
+        json!({ "action": "node_retire", "params": { "node": NODE_B, "reason": "retire", "any_org": true } }),
+    )
+    .await;
+    h.ok(
+        &human(),
+        "coordination_manage",
+        json!({ "action": "node_forget", "params": { "node": NODE_B, "reason": "forget", "any_org": true } }),
+    )
+    .await;
+
+    let org_b_op = Caller {
+        label: "ops-b".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: true,
+        session_key: Some("sb".into()),
+        transport: Transport::Mcp,
+        org_id: ORG_B.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let org_c_op = Caller { label: "ops-c".into(), org_id: ORG_C.into(), ..org_b_op.clone() };
+    let default_coord = Caller {
+        label: "coord-default".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: Some("sc".into()),
+        transport: Transport::Mcp,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    // 1. `event_log_query`: ORG_B's own operator and device read ORG_B's
+    //    unredacted `node-b` across report, applied, and closed, never `node-a`.
+    for viewer in [&org_b_op, &b] {
+        let q = h.ok(viewer, "event_log_query", json!({ "channels": ["agent.harness_config"] })).await;
+        let events = q["events"].as_array().unwrap();
+        let kinds: Vec<&str> = events.iter().filter_map(|e| e["payload"]["kind"].as_str()).collect();
+        for expected in ["harness_config_report", "harness_config_applied", "harness_config_closed"] {
+            assert!(kinds.contains(&expected), "{} missing {expected}: {q}", viewer.label);
+        }
+        assert!(
+            events.iter().all(|e| e["payload"]["node"].as_str() == Some(NODE_B)),
+            "{} expected raw {NODE_B} on every org-b event: {q}",
+            viewer.label
+        );
+        assert!(!q.to_string().contains(NODE), "{} saw {NODE}: {q}", viewer.label);
+    }
+
+    // Another organization's operator (`ORG_C`) sees zero harness_config events.
+    let q_c = h.ok(&org_c_op, "event_log_query", json!({ "channels": ["agent.harness_config"] })).await;
+    assert_eq!(q_c["events"].as_array().unwrap().len(), 0, "org-c must see no rows: {q_c}");
+
+    // Restricted default-org callers see `node-a` across all kinds, never `node-b`.
+    for viewer in [&a, &default_coord] {
+        let q = h.ok(viewer, "event_log_query", json!({ "channels": ["agent.harness_config"] })).await;
+        let events = q["events"].as_array().unwrap();
+        let kinds: Vec<&str> = events.iter().filter_map(|e| e["payload"]["kind"].as_str()).collect();
+        for expected in ["harness_config_report", "harness_config_applied", "harness_config_closed"] {
+            assert!(kinds.contains(&expected), "{} missing {expected}: {q}", viewer.label);
+        }
+        assert!(!q.to_string().contains(NODE_B), "{} saw {NODE_B}: {q}", viewer.label);
+        assert!(q.to_string().contains(NODE), "{} missing {NODE}: {q}", viewer.label);
+    }
+
+    // Unrestricted hub admin sees both organizations' harness_config events.
+    let q_admin = h.ok(&human(), "event_log_query", json!({ "channels": ["agent.harness_config"] })).await;
+    assert!(q_admin.to_string().contains(NODE), "{q_admin}");
+    assert!(q_admin.to_string().contains(NODE_B), "{q_admin}");
+
+    // 2. `export_migration_manifest`: ORG_B is refused with `org_unsupported`,
+    //    restricted default-org coordinator gets `node-a` while every ORG_B
+    //    row is redacted, and unrestricted hub admin sees both.
+    let manifest_args = json!({ "events_since_ulid": "00000000000000000000000000" });
+    let org_b_coord = Caller { org_id: ORG_B.into(), ..default_coord.clone() };
+    let org_b_human = Caller { org_id: ORG_B.into(), ..human() };
+    for b_exporter in [&org_b_coord, &org_b_human] {
+        let e = h.call(b_exporter, "export_migration_manifest", manifest_args.clone()).await.unwrap_err();
+        assert_eq!(reason(&e), "org_unsupported", "{e:?}");
+    }
+
+    let exported = h.ok(&default_coord, "export_migration_manifest", manifest_args.clone()).await;
+    let rows = exported["manifest"]["event_log"]["rows"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|r| r["channel"] == "agent.harness_config" && r["payload"].to_string().contains(NODE)),
+        "default-org coordinator should see default harness_config rows: {exported}"
+    );
+    assert!(
+        !exported["manifest"]["event_log"].to_string().contains(NODE_B),
+        "org-b node name leaked into default-org manifest export: {exported}"
+    );
+    assert!(
+        rows.iter().any(|r| r["redacted"] == true),
+        "org-b event rows should be redacted for restricted coordinator: {exported}"
+    );
+
+    let admin_exported = h.ok(&human(), "export_migration_manifest", manifest_args).await;
+    assert!(admin_exported["manifest"]["event_log"].to_string().contains(NODE), "{admin_exported}");
+    assert!(admin_exported["manifest"]["event_log"].to_string().contains(NODE_B), "{admin_exported}");
+}
+
 // --- reference ids (slice I5b) ------------------------------------------------------------------
 
 /// The tables of this family that carry an I5b reference id: harness configuration proposals, drift and report windows.
