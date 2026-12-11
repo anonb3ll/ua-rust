@@ -518,7 +518,7 @@ Inventory of the paths that read the table today, and the rule for each:
 
 | Path | Today | Rule |
 |---|---|---|
-| `memory_search` | `Filter` | Scope in the same `WHERE` as the FTS match, the vector candidate set, the chunk scan and every graph hop; BM25 from scoped statistics (below) |
+| `memory_search` | `Filter` | Scope in the same `WHERE` as the FTS match, the vector candidate set, the chunk scan and every graph hop; BM25 from scoped statistics (below; v1 reads whole-index statistics, an accepted exception) |
 | `memory_list` | `Filter` | Scoped |
 | `memory_get`, `note_links`, versions | by id, unscoped | Scoped; linked ids, `supersedes`, `superseded_by` and `contradicts` show only visible notes |
 | `memory_save` update / append / overwrite, `linked_note` for `supersedes`/`contradicts` | by id | Scoped; a hidden target is `not_found` |
@@ -566,6 +566,19 @@ tokenizer and nothing can drift from the index:
   statistics would still decide which visible notes reach the candidate set.
   The leg now fetches every eligible match (up to `MAX_LEXICAL_MATCHES`, below),
   scores it in Rust, and only then keeps the top `FTS_LIMIT`.
+
+**v1 exception: whole-index statistics are accepted.** The first release of
+scoped reads (task #2847 part B) puts the scope predicate in the lexical leg's
+`WHERE`, so a hidden note never appears, never takes one of the `FTS_LIMIT`
+slots and never enters a count. It still scores with FTS5's own `bm25()`, in
+`search.rs` and in `session_packet`'s related memory, so `N`, document
+frequency and average field length still count every note in the index. The
+consequence, accepted for v1: a hidden note can change a visible note's raw
+lexical score, and so its lexical order and which visible notes reach the top
+`FTS_LIMIT`. A caller can therefore tell that a term occurs in some note it
+cannot see, but not which note, whose, or what it says. Scoring from scoped
+statistics as described above is task #2975; when it lands this exception is
+removed.
 
 **The scan is bounded.** Two constants keep a scoped query's cost independent
 of corpus size; neither is a setting:
@@ -1197,7 +1210,12 @@ Scope
    fields identical, on every leg including chunks and graph — including when
    more than `FTS_LIMIT` hidden notes match the query (the cap applies after
    scoped scoring) — and the lexical leg's term forms equal FTS5's own
-   tokenization for a query with stemming and diacritics.
+   tokenization for a query with stemming and diacritics. **v1 exception**
+   (§3): until task #2975 scores from scoped statistics, raw lexical scores
+   may differ, and with them lexical order and which visible notes the fused
+   result keeps. No hidden note may appear, take a slot or enter a count, and
+   with the lexical leg held fixed every other leg, count and explanation must
+   be identical.
 9. **Every path is scoped.** A connection outside `MemoryRepo` and the
    allowlist is denied a memory read by the authorizer; each tool in the
    inventory returns nothing invisible; an invisible id produces the same
@@ -1324,8 +1342,8 @@ Graph, pack, distillation, import
     mirrors and are all present after the run even when the superseding note
     was imported after the note it supersedes; a manifest compare distinguishes
     a retired edge from a live one.
-29. **Bounded lexical leg.** A query with more than `MAX_QUERY_TERMS` distinct
-    terms scores the first 32 in FTS5 order, identically on repeat; a query
+29. **Bounded lexical leg** (with task #2975). A query with more than
+    `MAX_QUERY_TERMS` distinct terms scores the first 32 in FTS5 order, identically on repeat; a query
     matching more than `MAX_LEXICAL_MATCHES` eligible notes scores a
     deterministic 10,000 and reports `lexical_truncated: true`; hidden notes
     never change which visible matches are scored; p95 stays under 100 ms on the

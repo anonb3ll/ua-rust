@@ -296,19 +296,27 @@ fn is_index_id(id: &str) -> bool {
     id.starts_with("masterindex") || id.starts_with("tagindex_")
 }
 
-/// Organization `org`'s notes.
+/// The notes `scope` can see: its organization's `org` notes and the
+/// `private` notes the caller owns. A `superseded_by` naming a note the
+/// caller cannot see reads as null.
 fn memory_records(
     c: &Connection,
-    org: &str,
+    scope: &ua_memory::scope::ReadScope,
     tag: Option<&str>,
     since_day: Option<&str>,
 ) -> UaResult<Vec<Value>> {
-    let mut stmt = c.prepare(
-        "SELECT id, title, content, tags, author, created_at, updated_at, salience, confidence, superseded_by, \
-         source_host, epistemic, evidence, valid_from, contradicts, valid_to FROM memory WHERE org_id = ?1 \
-         ORDER BY updated_at, id",
-    )?;
-    let rows = stmt.query_map([org], row_map)?;
+    let (pred, sp) = (ua_memory::scope::MEMORY_SCOPE_M, scope.binds());
+    let (spred, ssp) = (ua_memory::scope::MEMORY_SCOPE_S, scope.binds());
+    let mut stmt = c.prepare(&format!(
+        "SELECT m.id, m.title, m.content, m.tags, m.author, m.created_at, m.updated_at, m.salience, m.confidence, \
+         CASE WHEN EXISTS (SELECT 1 FROM memory s WHERE s.id = m.superseded_by AND {spred}) \
+              THEN m.superseded_by END AS superseded_by, \
+         m.source_host, m.epistemic, m.evidence, m.valid_from, m.contradicts, m.valid_to FROM memory m \
+         WHERE {pred} ORDER BY m.updated_at, m.id"
+    ))?;
+    let mut p: Vec<SqlValue> = ssp;
+    p.extend(sp);
+    let rows = stmt.query_map(params_from_iter(p), row_map)?;
     let mut out = Vec::new();
     for row in rows {
         let r = row?;
@@ -359,11 +367,14 @@ async fn export_memory(ctx: ToolCtx, a: MemoryArgs) -> UaResult<Value> {
     }
     let since_day =
         a.since.as_deref().map(|s| normalize_since("since", s)).transpose()?.map(|s| s[..10].to_string());
-    let (tag, org) = (a.tag.clone(), ctx.caller.org_id.clone());
+    let (tag, who) = (a.tag.clone(), ctx.caller.clone());
     let records = ctx
         .hub
         .db()
-        .read_async(move |c| memory_records(c, &org, tag.as_deref(), since_day.as_deref()))
+        .read_async(move |c| {
+            let scope = ua_memory::scope::ReadScope::for_caller(c, &who)?;
+            memory_records(c, &scope, tag.as_deref(), since_day.as_deref())
+        })
         .await?;
     let n = records.len();
     let (content, ext) = if format == "jsonl" {

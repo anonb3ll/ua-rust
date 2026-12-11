@@ -65,7 +65,7 @@ async fn save_search_get_delete_restore_without_a_registry() {
     let hits = search::search(
         &db,
         &cfg,
-        ua_core::DEFAULT_ORG,
+        &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
         SearchRequest { query: "wombat".into(), ..Default::default() },
     )
     .await
@@ -74,7 +74,10 @@ async fn save_search_get_delete_restore_without_a_registry() {
     assert_eq!(hits["results"][0]["id"], json!(id));
     assert_eq!(hits["results"][0]["trust"]["level"], json!("untrusted"));
 
-    let note = search::get(&db, &cfg, ua_core::DEFAULT_ORG, get_req(&id)).await.unwrap();
+    let note =
+        search::get(&db, &cfg, &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG), get_req(&id))
+            .await
+            .unwrap();
     assert_eq!(note["author"], json!("builder-1"));
     assert_eq!(note["access_count"], json!(1), "the search counted one access");
 
@@ -89,7 +92,7 @@ async fn save_search_get_delete_restore_without_a_registry() {
     let gone = search::search(
         &db,
         &cfg,
-        ua_core::DEFAULT_ORG,
+        &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
         SearchRequest { query: "wombat".into(), ..Default::default() },
     )
     .await
@@ -153,7 +156,9 @@ async fn a_legacy_human_delete_is_restored_only_by_a_human() {
     let restored = lifecycle::restore(&db, &cfg, &owner, id.clone()).await.unwrap();
     assert_eq!(restored["restored"], json!(true));
     assert_eq!(
-        search::get(&db, &cfg, ua_core::DEFAULT_ORG, get_req(&id)).await.unwrap()["content"],
+        search::get(&db, &cfg, &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG), get_req(&id))
+            .await
+            .unwrap()["content"],
         json!("Legacy note.")
     );
 }
@@ -194,16 +199,17 @@ async fn index_notes_are_hidden_unless_a_tag_filter_asks_for_them() {
     let ids_of = |v: &serde_json::Value, key: &str| -> Vec<String> {
         v[key].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect()
     };
+    let scope = ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG);
     let search = |tags: Option<Vec<String>>| {
         search::search(
             &db,
             &cfg,
-            ua_core::DEFAULT_ORG,
+            &scope,
             SearchRequest { query: "wombat".into(), tags, ..Default::default() },
         )
     };
     let list = |tag: Option<String>| {
-        search::list(&db, &cfg, ua_core::DEFAULT_ORG, search::ListRequest { tag, ..Default::default() })
+        search::list(&db, &cfg, &scope, search::ListRequest { tag, ..Default::default() })
     };
 
     assert_eq!(ids_of(&search(None).await.unwrap(), "results"), vec![real.clone()]);
@@ -215,7 +221,9 @@ async fn index_notes_are_hidden_unless_a_tag_filter_asks_for_them() {
     assert_eq!(ids_of(&list(Some("meta:index:tag".into())).await.unwrap(), "items"), vec![index.clone()]);
     // memory_get still reads an index note by id.
     assert_eq!(
-        search::get(&db, &cfg, ua_core::DEFAULT_ORG, get_req(&index)).await.unwrap()["id"],
+        search::get(&db, &cfg, &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG), get_req(&index))
+            .await
+            .unwrap()["id"],
         json!(index)
     );
 }
@@ -335,7 +343,7 @@ async fn age_thresholds_clamp_huge_positive_and_negative_values() {
     let pruned = maintenance::prune_candidates(
         &db,
         &cfg,
-        ua_core::DEFAULT_ORG,
+        &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
         PruneRequest { max_age_days: Some(1e15), salience_threshold: Some(0.1), ..Default::default() },
     )
     .await
@@ -345,7 +353,7 @@ async fn age_thresholds_clamp_huge_positive_and_negative_values() {
     let maint = maintenance::recall_maintenance(
         &db,
         &cfg,
-        ua_core::DEFAULT_ORG,
+        &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
         MaintenanceRequest { stale_days: Some(1e15), dry_run: true, confidence_floor: None, limit: None },
     )
     .await
@@ -357,7 +365,7 @@ async fn age_thresholds_clamp_huge_positive_and_negative_values() {
     let pruned_neg = maintenance::prune_candidates(
         &db,
         &cfg,
-        ua_core::DEFAULT_ORG,
+        &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
         PruneRequest { max_age_days: Some(-1e15), salience_threshold: Some(0.1), ..Default::default() },
     )
     .await
@@ -371,7 +379,7 @@ async fn age_thresholds_clamp_huge_positive_and_negative_values() {
     let maint_neg = maintenance::recall_maintenance(
         &db,
         &cfg,
-        ua_core::DEFAULT_ORG,
+        &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
         MaintenanceRequest { stale_days: Some(-1e15), dry_run: true, confidence_floor: None, limit: None },
     )
     .await
@@ -509,7 +517,14 @@ async fn human_supersede_overwrite_and_salience_restore_guards() {
     // Verified human restores A cleanly and strips `meta:superseded-by-human`.
     let restored = lifecycle::restore(&db, &cfg, &op, note_a.clone()).await.unwrap();
     assert_eq!(restored["restored"], json!(true));
-    let got_a = search::get(&db, &cfg, ua_core::DEFAULT_ORG, get_req(&note_a)).await.unwrap();
+    let got_a = search::get(
+        &db,
+        &cfg,
+        &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
+        get_req(&note_a),
+    )
+    .await
+    .unwrap();
     assert_eq!(got_a["tags"], json!(["pref"]), "meta:superseded-by-human must be stripped on restore");
 
     // 3. A verified human unlisted in `cfg.human_identities` also blocks agent
@@ -546,7 +561,14 @@ async fn human_supersede_overwrite_and_salience_restore_guards() {
     assert_eq!(e_unlisted.reason_code(), Some("human_only"), "{e_unlisted:?}");
     let restored2 = lifecycle::restore(&db, &cfg, &unlisted_human, note_a.clone()).await.unwrap();
     assert_eq!(restored2["restored"], json!(true));
-    let got_a2 = search::get(&db, &cfg, ua_core::DEFAULT_ORG, get_req(&note_a)).await.unwrap();
+    let got_a2 = search::get(
+        &db,
+        &cfg,
+        &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
+        get_req(&note_a),
+    )
+    .await
+    .unwrap();
     assert_eq!(got_a2["tags"], json!(["pref"]));
 
     // 3b. Non-human callers CANNOT forge `meta:*` markers on create or on a
@@ -638,7 +660,14 @@ async fn human_supersede_overwrite_and_salience_restore_guards() {
     )
     .await
     .unwrap();
-    let got_idx = search::get(&db, &cfg, ua_core::DEFAULT_ORG, get_req(&idx_note)).await.unwrap();
+    let got_idx = search::get(
+        &db,
+        &cfg,
+        &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
+        get_req(&idx_note),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         got_idx["tags"],
         json!(["meta:index", "other"]),

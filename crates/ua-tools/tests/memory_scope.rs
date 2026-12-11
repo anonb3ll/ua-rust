@@ -1,7 +1,8 @@
-//! Scoped recall, write side (`memory.scope.v1`, task #2847,
-//! `docs/memory.md`): a note's visibility, its owner (a key, never a label)
-//! and whether the hub can prove that owner. The read side is a later
-//! slice, so nothing here asserts who can read a note.
+//! Scoped recall (`memory.scope.v1`, task #2847, `docs/memory.md` §3): a
+//! note's visibility, its owner (a key, never a label), whether the hub can
+//! prove that owner, and who can read it: every reader of memory sees its
+//! organization's `org` notes and the `private` notes it owns, and an
+//! invisible note answers exactly like a missing one.
 //!
 //! Negative rows first: they fail on a tree without the slice. Every value
 //! is fake.
@@ -57,6 +58,8 @@ fn human() -> Caller {
 fn anonymous() -> Caller {
     caller("anon-claim", ActorKind::Anonymous, DEFAULT_ORG)
 }
+
+const OTHER: &str = "builder-scope-2";
 
 fn reason(e: &UaError) -> String {
     e.reason_code().map(str::to_string).unwrap_or_else(|| e.code().to_string())
@@ -121,6 +124,16 @@ impl H {
                 Ok(())
             })
             .map_err(|e| e.to_string())
+    }
+
+    /// Agent `label` of `org`, registered, with a credential naming its
+    /// agent id: the owner key of its notes.
+    async fn bound(&self, label: &str, org: &str) -> Caller {
+        let plain = caller(label, ActorKind::Agent, org);
+        self.reg.call(&self.hub, &plain, "agent_heartbeat", json!({})).await.unwrap();
+        let id =
+            self.text(&format!("SELECT agent_id FROM agents WHERE label = '{label}' AND org_id = '{org}'"));
+        Caller { principal_kind: Some(PrincipalKind::Agent), principal_id: Some(id), ..plain }
     }
 
     fn user_of(&self, org: &str, name: &str) -> String {
@@ -239,55 +252,49 @@ async fn a_store_upgraded_past_the_scope_parts_keeps_every_note_org_visible() {
 
 // --- the writer --------------------------------------------------------------------------------
 
-/// Until reads are filtered by owner, `private` is refused on every write
-/// path, whoever asks: a `private` row every member could still read would
-/// promise a tier the hub does not keep.
+/// `private` is written only for an owner a later read can match: a
+/// verified human, or an agent whose credential names its id. Anyone else
+/// is refused, never quietly given an `org` note it did not ask for.
 #[tokio::test]
-async fn private_is_refused_until_reads_filter_it() {
+async fn private_is_written_only_for_an_owner_a_reader_can_match() {
     let h = H::new();
-    for who in [human(), agent(DEFAULT_ORG), anonymous()] {
-        let e = h
-            .call(&who, "memory_save", json!({ "content": "secret fake", "visibility": "private" }))
-            .await
-            .unwrap_err();
-        assert_eq!(reason(&e), "private_not_available", "{} {e}", who.label);
-    }
-    let shared = h.save(&human(), json!({ "content": "shared fake" })).await;
+    let user = h.user_of(DEFAULT_ORG, HUMAN);
+    let mine = h.save(&human(), json!({ "content": "secret fake", "visibility": "private" })).await;
+    assert_eq!(h.scope_of(&mine), ("private".into(), Some("human".into()), Some(user), 1));
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let theirs = h.save(&a, json!({ "content": "agent secret fake", "visibility": "private" })).await;
+    assert_eq!(h.scope_of(&theirs), ("private".into(), Some("agent".into()), a.principal_id.clone(), 0));
+
     let e = h
-        .call(
-            &human(),
-            "memory_save",
-            json!({ "id": shared, "content": "shared fake", "visibility": "private" }),
-        )
+        .call(&anonymous(), "memory_save", json!({ "content": "anon fake", "visibility": "private" }))
         .await
         .unwrap_err();
-    assert_eq!(reason(&e), "private_not_available", "{e}");
+    assert_eq!(reason(&e), "verified_identity_required", "{e}");
     let e = h
-        .call(
-            &human(),
-            "memory_save",
-            json!({ "content": "hiding fake", "supersedes": shared, "visibility": "private" }),
-        )
+        .call(&agent(DEFAULT_ORG), "memory_save", json!({ "content": "plain fake", "visibility": "private" }))
         .await
         .unwrap_err();
-    assert_eq!(reason(&e), "private_not_available", "{e}");
-    assert_eq!(h.scope_of(&shared).0, "org");
-    let n: i64 =
-        h.text("SELECT CAST(COUNT(*) AS TEXT) FROM memory WHERE visibility = 'private'").parse().unwrap();
-    assert_eq!(n, 0, "no private row exists that a reader does not filter");
+    assert_eq!(reason(&e), "owner_required", "{e}");
 }
 
 /// An organization whose default is `private` (or `team`, which has no
-/// table to read yet) writes `org` notes until reads are filtered: what such
-/// a note is to a reader today. An anonymous caller only claims its author.
+/// table to read yet, so `private`) writes `private` notes for an owner it
+/// can match, and refuses a writer it cannot match unless it asks for `org`.
 #[tokio::test]
-async fn a_private_default_writes_org_notes_until_reads_filter_them() {
+async fn a_private_default_writes_private_notes_and_refuses_an_unmatchable_writer() {
     let h = H::new();
-    let id = h.save(&agent(ORG_P), json!({ "content": "p fake" })).await;
-    assert_eq!(h.scope_of(&id), ("org".into(), Some("agent".into()), None, 0));
+    let a = h.bound("builder-scope-p", ORG_P).await;
+    let id = h.save(&a, json!({ "content": "p fake" })).await;
+    assert_eq!(h.scope_of(&id), ("private".into(), Some("agent".into()), a.principal_id.clone(), 0));
     h.sql(&format!("UPDATE orgs SET memory_default_visibility = 'team' WHERE id = '{ORG_B}'")).unwrap();
-    let id = h.save(&agent(ORG_B), json!({ "content": "t fake" })).await;
-    assert_eq!(h.scope_of(&id).0, "org");
+    let id = h.save(&h.bound("builder-scope-b", ORG_B).await, json!({ "content": "t fake" })).await;
+    assert_eq!(h.scope_of(&id).0, "private");
+    let e = h.call(&agent(ORG_P), "memory_save", json!({ "content": "plain fake" })).await.unwrap_err();
+    assert_eq!(reason(&e), "owner_required", "{e}");
+    let id = h.save(&agent(ORG_P), json!({ "content": "plain fake", "visibility": "org" })).await;
+    assert_eq!(h.scope_of(&id), ("org".into(), Some("agent".into()), None, 0));
+    // The default organization's default stays `org`: an anonymous caller
+    // only claims its author, and writes `org` notes.
     let id = h.save(&anonymous(), json!({ "content": "anon fake", "author": "claimed-agent" })).await;
     assert_eq!(h.scope_of(&id), ("org".into(), Some("agent".into()), None, 0));
     let id = h.save(&anonymous(), json!({ "content": "anon fake" })).await;
@@ -328,8 +335,8 @@ async fn owners_are_keys_and_only_a_verified_humans_own_note_is_verified() {
     assert_eq!(h.scope_of(&plain), ("org".into(), Some("agent".into()), None, 0));
 }
 
-/// A `private` row (only raw SQL can make one in this part) widens only at
-/// its owner's hand, and its ledger events carry ids only.
+/// A `private` row widens only at its owner's hand, and its ledger events
+/// carry ids only.
 #[tokio::test]
 async fn a_private_row_widens_only_by_its_owner_and_its_events_carry_ids_only() {
     let h = H::new();
@@ -357,15 +364,31 @@ async fn a_private_row_widens_only_by_its_owner_and_its_events_carry_ids_only() 
         )
         .await
         .unwrap_err();
-    assert_eq!(reason(&e), "not_owner", "{e}");
+    // Another caller cannot see the note at all: not_found, as if missing.
+    assert_eq!(e.code(), UaError::not_found("").code(), "{e}");
     assert_eq!(h.scope_of(id).0, "private");
     h.save(&human(), json!({ "id": id, "content": "secret fake", "visibility": "org" })).await;
     assert_eq!(h.scope_of(id).0, "org");
     assert_eq!(h.event("agent.memory.saved", id)["title"], "Heron fake-title");
-    // A replacement of a private note need not stay private: it can only widen.
+    // A replacement takes its target's tier unless it names a wider one; it
+    // never narrows.
     h.sql("UPDATE memory SET visibility = 'private' WHERE id = 'private00001'").unwrap();
     let r = h.save(&human(), json!({ "content": "replacement fake", "supersedes": id })).await;
-    assert_eq!(h.scope_of(&r).0, "org");
+    assert_eq!(h.scope_of(&r).0, "private");
+    h.save(&human(), json!({ "id": r, "content": "replacement fake", "visibility": "org" })).await;
+    let r2 = h
+        .save(&human(), json!({ "content": "replacement 2 fake", "supersedes": r, "visibility": "org" }))
+        .await;
+    assert_eq!(h.scope_of(&r2).0, "org");
+    let e = h
+        .call(
+            &human(),
+            "memory_save",
+            json!({ "content": "narrow fake", "supersedes": r2, "visibility": "private" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("at least as visible"), "{e}");
 }
 
 // --- re-own and attest -------------------------------------------------------------------------
@@ -405,4 +428,137 @@ async fn reown_moves_the_owner_not_the_proof_and_attest_is_the_only_promotion() 
     assert!(again.attested.is_empty());
     assert_eq!(again.already_verified, 1);
     assert_eq!(h.scope_of(&there).3, 0);
+}
+
+// --- the readers -------------------------------------------------------------------------------
+
+/// The error a reader gets for note `id`, with the id taken out: an
+/// invisible note and a missing one must give the same code, reason and text.
+fn shape(e: &UaError, id: &str) -> (String, String, String) {
+    (e.code().to_string(), reason(e), e.to_string().replace(id, "<id>"))
+}
+
+fn ids(v: &Value, key: &str) -> Vec<String> {
+    v[key].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// A private note is read by its owner and by no one else, on every
+/// reader: by id, search, list, links, the platform object reader, export,
+/// and every write path that reads its target first. To anyone else it is
+/// exactly a missing note.
+#[tokio::test]
+async fn a_private_note_is_read_by_its_owner_only_and_is_otherwise_a_missing_note() {
+    let h = H::new();
+    let owner = h.bound(AGENT, DEFAULT_ORG).await;
+    let other = h.bound(OTHER, DEFAULT_ORG).await;
+    let id = h
+        .save(&owner, json!({ "title": "Heron", "content": "heronfake secret", "visibility": "private" }))
+        .await;
+    let shared = h.save(&owner, json!({ "content": "heronfake shared", "visibility": "org" })).await;
+    const MISSING: &str = "nosuchnote01";
+
+    // The owner reads it everywhere.
+    let got = h.call(&owner, "memory_get", json!({ "id": id })).await.unwrap();
+    assert_eq!(got["content"], "heronfake secret");
+    let found = h.call(&owner, "memory_search", json!({ "query": "heronfake" })).await.unwrap();
+    assert!(ids(&found, "results").contains(&id), "{found}");
+    let listed = h.call(&owner, "memory_list", json!({})).await.unwrap();
+    assert!(ids(&listed, "items").contains(&id), "{listed}");
+
+    for who in [other.clone(), agent(DEFAULT_ORG), anonymous(), human()] {
+        let l = who.label.clone();
+        let hidden = h.call(&who, "memory_get", json!({ "id": id })).await.unwrap_err();
+        let missing = h.call(&who, "memory_get", json!({ "id": MISSING })).await.unwrap_err();
+        assert_eq!(shape(&hidden, &id), shape(&missing, MISSING), "{l}: memory_get is an oracle");
+        let found = h.call(&who, "memory_search", json!({ "query": "heronfake" })).await.unwrap();
+        assert_eq!(ids(&found, "results"), vec![shared.clone()], "{l}: search");
+        let listed = h.call(&who, "memory_list", json!({})).await.unwrap();
+        assert!(!ids(&listed, "items").contains(&id), "{l}: list");
+        let p = h.call(&who, "platform_object_get", json!({ "kind": "memory_note", "id": id })).await;
+        let q = h.call(&who, "platform_object_get", json!({ "kind": "memory_note", "id": MISSING })).await;
+        match (p, q) {
+            (Err(a), Err(b)) => assert_eq!(shape(&a, &id), shape(&b, MISSING), "{l}: platform_object_get"),
+            (a, b) => assert_eq!(
+                a.map(|v| v.to_string().replace(&id, "<id>")).ok(),
+                b.map(|v| v.to_string().replace(MISSING, "<id>")).ok(),
+                "{l}: platform_object_get"
+            ),
+        }
+    }
+
+    // Every write path that reads its target first: hidden is not_found.
+    let (hr, or) = (&h, &other);
+    let w = |args: Value| async move { hr.call(or, "memory_save", args).await.unwrap_err() };
+    let hidden = w(json!({ "id": id, "content": "x", "append": true })).await;
+    let missing = w(json!({ "id": MISSING, "content": "x", "append": true })).await;
+    assert_eq!(shape(&hidden, &id), shape(&missing, MISSING), "update");
+    let hidden = w(json!({ "content": "x", "supersedes": id })).await;
+    let missing = w(json!({ "content": "x", "supersedes": MISSING })).await;
+    assert_eq!(shape(&hidden, &id), shape(&missing, MISSING), "supersedes");
+    let hidden = w(json!({ "content": "x", "contradicts": [id] })).await;
+    let missing = w(json!({ "content": "x", "contradicts": [MISSING] })).await;
+    assert_eq!(shape(&hidden, &id), shape(&missing, MISSING), "contradicts");
+    for tool in ["memory_restore", "memory_feedback"] {
+        let mut a = json!({ "id": id });
+        let mut b = json!({ "id": MISSING });
+        if tool == "memory_feedback" {
+            a["signal"] = json!("wrong");
+            b["signal"] = json!("wrong");
+        }
+        let hidden = h.call(&other, tool, a).await.unwrap_err();
+        let missing = h.call(&other, tool, b).await.unwrap_err();
+        assert_eq!(shape(&hidden, &id), shape(&missing, MISSING), "{tool}");
+    }
+    let del = h.call(&other, "memory_delete", json!({ "id": id })).await.unwrap();
+    assert_eq!(del, h.call(&other, "memory_delete", json!({ "id": MISSING })).await.unwrap());
+    assert_eq!(h.scope_of(&id).0, "private");
+    let got = h.call(&owner, "memory_get", json!({ "id": id })).await.unwrap();
+    assert_eq!(got["content"], "heronfake secret", "nothing the outsider did reached the note");
+    assert_eq!(got["feedback_wrong"], 0);
+
+    // Export carries the caller's visible notes only.
+    let out = h.call(&other, "export_memory", json!({ "write_to_vault": false })).await.unwrap();
+    assert!(!out["content"].as_str().unwrap().contains("heronfake secret"), "{out}");
+    let out = h.call(&owner, "export_memory", json!({ "write_to_vault": false })).await.unwrap();
+    assert!(out["content"].as_str().unwrap().contains("heronfake secret"));
+}
+
+/// Links to a note the caller cannot see read as absent: a hidden
+/// replacement does not hide the note it supersedes (`superseded_by` reads
+/// as null and the note stays live in search and listing), a hidden
+/// contradiction is not counted, and neither id appears in `links`.
+#[tokio::test]
+async fn links_to_a_hidden_note_read_as_absent() {
+    let h = H::new();
+    let owner = h.bound(AGENT, DEFAULT_ORG).await;
+    let reader = h.bound(OTHER, DEFAULT_ORG).await;
+    let target = h.save(&reader, json!({ "content": "egretfake target", "visibility": "org" })).await;
+    let hider = h
+        .save(
+            &owner,
+            json!({ "content": "egretfake hider", "visibility": "private", "contradicts": [target] }),
+        )
+        .await;
+    // Only raw SQL can make a hidden replacement: the writer refuses to
+    // supersede a note with a narrower one.
+    h.sql(&format!("UPDATE memory SET superseded_by = '{hider}' WHERE id = '{target}'")).unwrap();
+
+    let got = h.call(&reader, "memory_get", json!({ "id": target })).await.unwrap();
+    assert!(got["superseded_by"].is_null(), "{got}");
+    assert!(!got.to_string().contains(&hider), "the hidden id leaked: {got}");
+    assert_eq!(got["confidence_posterior"]["open_contradictions"].as_i64().unwrap_or(0), 0, "{got}");
+    let found = h.call(&reader, "memory_search", json!({ "query": "egretfake" })).await.unwrap();
+    assert_eq!(ids(&found, "results"), vec![target.clone()], "{found}");
+    assert!(!found.to_string().contains(&hider), "{found}");
+    let listed = h.call(&reader, "memory_list", json!({})).await.unwrap();
+    assert!(ids(&listed, "items").contains(&target), "{listed}");
+
+    // The owner of the replacement sees the supersession and the dispute.
+    let got = h.call(&owner, "memory_get", json!({ "id": target })).await.unwrap();
+    assert_eq!(got["superseded_by"], json!(hider), "{got}");
+    assert_eq!(got["confidence_posterior"]["open_contradictions"], 1, "{got}");
+    let listed = h.call(&owner, "memory_list", json!({})).await.unwrap();
+    assert!(!ids(&listed, "items").contains(&target), "superseded for the owner: {listed}");
+    let got = h.call(&owner, "memory_get", json!({ "id": hider })).await.unwrap();
+    assert_eq!(got["contradicts"], json!([target]), "{got}");
 }

@@ -773,7 +773,7 @@ async fn search_keys(
     let hits = search::search(
         db,
         cfg,
-        ua_core::DEFAULT_ORG,
+        &crate::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
         SearchRequest { query: query.to_string(), as_of, limit: Some(SEARCH_LIMIT), ..Default::default() },
     )
     .await?;
@@ -1106,7 +1106,7 @@ async fn score_question_in(
     let hits = search::search(
         &db,
         cfg,
-        ua_core::DEFAULT_ORG,
+        &crate::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
         SearchRequest { query: q.question.clone(), limit: Some(SEARCH_LIMIT), ..Default::default() },
     )
     .await
@@ -1124,7 +1124,7 @@ async fn score_question_in(
         let again = search::search(
             &db,
             cfg,
-            ua_core::DEFAULT_ORG,
+            &crate::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
             SearchRequest {
                 query: q.question.clone(),
                 as_of: Some(as_of),

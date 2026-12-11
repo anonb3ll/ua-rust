@@ -46,12 +46,15 @@ const SQL_BASELINE: &[(&str, &str, usize)] = &[
     ("ua-memory", "src/bench.rs", 5),
     ("ua-memory", "src/embed.rs", 8),
     ("ua-memory", "src/lifecycle.rs", 5),
-    ("ua-memory", "src/maintenance.rs", 8),
-    ("ua-memory", "src/note.rs", 10),
-    // #2847 part A (recorded allowance, CTO ruling 2026-12-11): the memory
-    // domain keeps its own queries in ua-memory; save.rs +1 (the supersede
+    ("ua-memory", "src/maintenance.rs", 6),
+    // #2847 (recorded allowance, CTO ruling 2026-12-11): the memory domain
+    // keeps its own queries in ua-memory. Part A: save.rs +1 (the supersede
     // visibility check), scope.rs 10 (owner resolution, re-own, attest,
-    // backfill). The read-side scope predicate goes to ua-store in part B.
+    // backfill). Part B: note.rs +2 (the unscoped re-read a writer uses for
+    // the row it just wrote, and the visible-link lookup), offset by
+    // maintenance.rs -2; the scope predicate itself is ua-store's
+    // `graph::MEMORY_SCOPE_M`, constant text with bound values only.
+    ("ua-memory", "src/note.rs", 12),
     ("ua-memory", "src/save.rs", 8),
     ("ua-memory", "src/scope.rs", 10),
     ("ua-memory", "src/search.rs", 8),
@@ -166,7 +169,6 @@ const FROZEN_HELPERS: &[(&str, &str, &str)] = &[
     ("ua-import", "src/lib.rs", "exists"),
     ("ua-import", "src/lib.rs", "fix_self_ref"),
     ("ua-memory", "src/embed.rs", "nearest"),
-    ("ua-memory", "src/maintenance.rs", "live_notes"),
     ("ua-memory", "src/note.rs", "fetch_many"),
     ("ua-memory", "src/search.rs", "lexical_leg"),
     ("ua-tools", "src/families/agents.rs", "count_by"),

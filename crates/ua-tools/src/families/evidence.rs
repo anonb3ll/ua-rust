@@ -736,10 +736,10 @@ fn fts_check(c: &Connection, ix: &FtsIndex, org: &str) -> UaResult<Value> {
     }))
 }
 
-/// Dangling references. The memory supersede count covers only organization
-/// `org`'s notes, and a pointer counts as dangling when no note of that
+/// Dangling references. The memory supersede count covers only the notes
+/// `scope` can see, and a pointer counts as dangling when no note of that
 /// organization holds the id it names.
-fn dangling(c: &Connection, org: &str) -> UaResult<Value> {
+fn dangling(c: &Connection, scope: &ua_memory::scope::ReadScope) -> UaResult<Value> {
     let mut by_ref: BTreeMap<String, i64> = BTreeMap::new();
     {
         let mut stmt = c.prepare("PRAGMA foreign_key_check")?;
@@ -749,11 +749,14 @@ fn dangling(c: &Connection, org: &str) -> UaResult<Value> {
             *by_ref.entry(format!("{table}->{parent}")).or_default() += 1;
         }
     }
+    let (pred, sp) = (ua_memory::scope::MEMORY_SCOPE_M, scope.binds());
     let superseded: i64 = c.query_row(
-        "SELECT COUNT(*) FROM memory m WHERE m.org_id = ?1 AND m.superseded_by IS NOT NULL \
-         AND m.superseded_by != '' \
-         AND NOT EXISTS (SELECT 1 FROM memory s WHERE s.id = m.superseded_by AND s.org_id = m.org_id)",
-        [org],
+        &format!(
+            "SELECT COUNT(*) FROM memory m WHERE {pred} AND m.superseded_by IS NOT NULL \
+             AND m.superseded_by != '' \
+             AND NOT EXISTS (SELECT 1 FROM memory s WHERE s.id = m.superseded_by AND s.org_id = m.org_id)"
+        ),
+        params_from_iter(sp),
         |r| r.get(0),
     )?;
     if superseded > 0 {
@@ -765,22 +768,28 @@ fn dangling(c: &Connection, org: &str) -> UaResult<Value> {
 
 async fn state_sync_verify(ctx: ToolCtx, _a: VerifyArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
+    let who = ctx.caller.clone();
     let (fts, refs, chain, counts) = ctx
         .hub
         .db()
         .read_async(move |c| {
             let fts: Vec<Value> =
                 fts_indexes(c)?.iter().map(|ix| fts_check(c, ix, &org)).collect::<UaResult<_>>()?;
+            // Memory counts cover the notes the caller can see.
+            let scope = ua_memory::scope::ReadScope::for_caller(c, &who)?;
+            let (pred, sp) = (ua_memory::scope::MEMORY_SCOPE_M, scope.binds());
             let counts: (i64, i64) = (
                 c.query_row(
-                    "SELECT COUNT(*) FROM memory WHERE org_id = ?1 \
-                     AND id NOT LIKE 'masterindex%' AND id NOT LIKE 'tagindex_%'",
-                    [&org],
+                    &format!(
+                        "SELECT COUNT(*) FROM memory m WHERE {pred} \
+                         AND m.id NOT LIKE 'masterindex%' AND m.id NOT LIKE 'tagindex_%'"
+                    ),
+                    params_from_iter(sp),
                     |r| r.get(0),
                 )?,
                 c.query_row("SELECT COUNT(*) FROM tasks WHERE org_id = ?1", [&org], |r| r.get(0))?,
             );
-            Ok((fts, dangling(c, &org)?, chain_integrity(c)?, counts))
+            Ok((fts, dangling(c, &scope)?, chain_integrity(c)?, counts))
         })
         .await?;
     let drifted: Vec<String> = fts
