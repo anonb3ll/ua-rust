@@ -290,10 +290,10 @@ pub(crate) fn record(
 }
 
 /// Keys an event about another organization's node, item, follow-up or run
-/// keeps in the default organization's ledger: hub-generated ids, counts,
-/// and states and codes the hub chooses from a fixed set. Node names, hosts,
-/// agents, actors, paths, prompts, commands, reasons, notes and outputs are
-/// dropped.
+/// keeps in the ledger until `VISIBLE_EVENT` filters public channels by
+/// `org_id`: hub-generated ids, counts, and states and codes the hub chooses
+/// from a fixed set. Node names, hosts, agents, actors, paths, prompts,
+/// commands, reasons, notes and outputs are dropped.
 const ORG_EVENT_KEYS: [&str; 21] = [
     "kind",
     "item_id",
@@ -318,9 +318,9 @@ const ORG_EVENT_KEYS: [&str; 21] = [
     "executable",
 ];
 
-/// An event payload as the default organization's ledger may hold it: the
-/// payload itself for the default organization, else only
-/// [`ORG_EVENT_KEYS`].
+/// An event payload as the ledger may hold it while `VISIBLE_EVENT` does not
+/// filter public channels by `org_id`: the payload itself for the default
+/// organization, else only [`ORG_EVENT_KEYS`].
 pub(crate) fn ledger_payload(org: &str, payload: Value) -> Value {
     if org == ua_core::DEFAULT_ORG {
         return payload;
@@ -335,14 +335,12 @@ pub(crate) fn ledger_payload(org: &str, payload: Value) -> Value {
 
 /// Append a node or dispatch event about a row of organization `org`.
 ///
-/// ORG-EVENT-DEFAULT: the ledger row stays in the default organization until
-/// `org_guard` admits another (the task family's `emit` rule). So another
-/// organization's event keeps only [`ORG_EVENT_KEYS`] (no node name, host,
-/// agent, path, prompt, command or output) and its originator is the neutral
-/// `system`, never the acting agent. `agent.node` and
-/// `agent.dispatch.transition` are ordinary visible channels
-/// (`VISIBLE_EVENT` restricts neither), which is why the payload is reduced
-/// here rather than hidden on read.
+/// The ledger row carries `org` (the affected row's organization) and the
+/// originator uses `approvals::ledger_originator`. Until `VISIBLE_EVENT`
+/// filters public channels by `org_id`, another organization's payload keeps
+/// only [`ORG_EVENT_KEYS`] (`ledger_payload`). Dedupe keys for non-default
+/// organizations stay in `org:<hub>` form so hub-wide uniqueness never depends
+/// on a tenant-chosen name.
 pub(crate) fn emit(
     tx: &mut WriteTx<'_>,
     org: &str,
@@ -352,9 +350,8 @@ pub(crate) fn emit(
     dedupe: Option<Dedupe>,
 ) -> UaResult<Option<String>> {
     let default = org == ua_core::DEFAULT_ORG;
-    let by = if default { by } else { "system" };
-    let mut ev =
-        EventInput::new(ua_core::DEFAULT_ORG, channel, ledger_payload(org, payload)).by(by.to_string());
+    let by = crate::approvals::ledger_originator(org, by);
+    let mut ev = EventInput::new(org, channel, ledger_payload(org, payload)).by(by);
     if let Some(d) = dedupe {
         ev = ev.dedupe(if default { d.named } else { format!("org:{}", d.hub) });
     }
@@ -1603,6 +1600,7 @@ pub(crate) fn sweep_tx(tx: &mut WriteTx<'_>, node: Option<&str>, actor: &str) ->
                 actor,
             )?;
             relay::drop_open_followups(tx, &item.org_id, &item.id, "session_ended_before_delivery")?;
+            command::record_completion(tx, &item, "failed", &receipt)?;
             close_linked_run(tx, &item, "failed", Some(WAIT_EXPIRED), actor, false)?;
             expired.push(item.id);
         }
@@ -1636,6 +1634,7 @@ pub(crate) fn sweep_tx(tx: &mut WriteTx<'_>, node: Option<&str>, actor: &str) ->
             )?;
             relay::drop_open_followups(tx, &item.org_id, &item.id, "delivery_unconfirmed")?;
             credentials::revoke_for_item(tx, &item.org_id, &item.id, "lease_expired", actor)?;
+            command::record_completion(tx, &item, "failed", &receipt)?;
             close_linked_run(tx, &item, "failed", Some(LEASE_EXPIRED), actor, false)?;
             failed.push(item.id);
         }

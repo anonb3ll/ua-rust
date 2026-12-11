@@ -57,9 +57,17 @@ fn research_definition(auto_record: bool) -> Definition {
     Definition {
         name: RESEARCH.into(),
         description: Some("Governed research run: gated web_search, synthesis, task receipt.".into()),
-        inputs: ["task_id", "query", "run_id", "claimed_by", "budget_revision", "auto_record"]
-            .map(String::from)
-            .to_vec(),
+        inputs: [
+            "task_id",
+            "query",
+            "run_id",
+            "claimed_by",
+            "claimed_by_id",
+            "budget_revision",
+            "auto_record",
+        ]
+        .map(String::from)
+        .to_vec(),
         steps,
     }
 }
@@ -77,7 +85,7 @@ fn governed_definition() -> Definition {
     Definition {
         name: GOVERNED.into(),
         description: Some("Governed plan, build, verify, merge chain with gated receipts.".into()),
-        inputs: ["task_id", "query", "run_id", "claimed_by"].map(String::from).to_vec(),
+        inputs: ["task_id", "query", "run_id", "claimed_by", "claimed_by_id"].map(String::from).to_vec(),
         steps: vec![
             StepDef::local(
                 "plan",
@@ -97,7 +105,7 @@ fn progress_definition() -> Definition {
     Definition {
         name: PROGRESS.into(),
         description: Some("One gated progress receipt on the run's task.".into()),
-        inputs: ["task_id", "output_digest", "run_id", "claimed_by"].map(String::from).to_vec(),
+        inputs: ["task_id", "output_digest", "run_id", "claimed_by", "claimed_by_id"].map(String::from).to_vec(),
         steps: vec![
             StepDef::call(
                 "note",
@@ -130,13 +138,10 @@ fn budget_revision(hub: &Hub, task_id: i64) -> String {
     )
 }
 
-fn verified(caller: &Caller) -> bool {
-    ua_org::authz::verified_label(caller).is_some()
-}
-
 struct TaskState {
     status: String,
     claimed_by: Option<String>,
+    claimed_by_id: Option<String>,
     lock_expires_at: Option<String>,
 }
 
@@ -147,20 +152,40 @@ async fn task_state(hub: &Hub, org: &str, task_id: i64) -> UaResult<Option<TaskS
     hub.db()
         .read_async(move |c| {
             Ok(c.query_row(
-                "SELECT status, claimed_by, lock_expires_at FROM tasks WHERE org_id = ?1 AND id = ?2",
+                "SELECT status, claimed_by, claimed_by_id, lock_expires_at FROM tasks WHERE org_id = ?1 AND id = ?2",
                 rusqlite::params![org, task_id],
-                |r| Ok(TaskState { status: r.get(0)?, claimed_by: r.get(1)?, lock_expires_at: r.get(2)? }),
+                |r| {
+                    Ok(TaskState {
+                        status: r.get(0)?,
+                        claimed_by: r.get(1)?,
+                        claimed_by_id: r.get(2)?,
+                        lock_expires_at: r.get(3)?,
+                    })
+                },
             )
             .optional()?)
         })
         .await
 }
 
-/// A new run needs a claimed task in `doing`; a verified caller must hold the claim.
-async fn start_authority(hub: &Hub, caller: &Caller, task_id: i64) -> UaResult<String> {
+struct StartClaim {
+    claimed_by: String,
+    claimed_by_id: Option<String>,
+}
+
+/// A new run needs a claimed task in `doing` held by the verified caller
+/// (matched by principal id when the claim carries `claimed_by_id`, else by
+/// label) with an unexpired claim lease.
+async fn start_authority(hub: &Hub, caller: &Caller, task_id: i64) -> UaResult<StartClaim> {
     if task_id <= 0 {
         return Err(UaError::invalid("task_id must be a positive integer"));
     }
+    let Some(caller_label) = ua_org::authz::verified_label(caller) else {
+        return Err(UaError::denied(
+            "identity_required",
+            "a verified caller is required to start a langgraph run",
+        ));
+    };
     let task = task_state(hub, &caller.org_id, task_id)
         .await?
         .ok_or_else(|| UaError::invalid(format!("task #{task_id} not found")))?;
@@ -173,20 +198,26 @@ async fn start_authority(hub: &Hub, caller: &Caller, task_id: i64) -> UaResult<S
     let Some(claimed_by) = task.claimed_by else {
         return Err(UaError::invalid(format!("task #{task_id} is unclaimed; claim the task before running")));
     };
-    if verified(caller) && caller.label != claimed_by {
+    let caller_id = super::caller_agent_id(hub, caller, caller_label).await?;
+    if !crate::families::agents::names_agent(
+        &claimed_by,
+        task.claimed_by_id.as_deref(),
+        caller_label,
+        caller_id.as_deref(),
+    ) {
         return Err(UaError::denied(
             "not_claimant",
             format!("task #{task_id} is claimed by {claimed_by:?}, not the caller"),
         ));
     }
     let now = ua_core::time::now();
-    if !task.lock_expires_at.as_deref().is_some_and(|exp| exp > now.as_str()) {
+    if !task.lock_expires_at.as_deref().is_some_and(|exp| !crate::families::tasks::ts_le(exp, &now)) {
         return Err(UaError::denied(
             "stale_authority",
             format!("task #{task_id} claim lease has expired; renew the claim before running"),
         ));
     }
-    Ok(claimed_by)
+    Ok(StartClaim { claimed_by, claimed_by_id: task.claimed_by_id })
 }
 
 /// Why a stored run's origin authority no longer holds, if it does not.
@@ -198,12 +229,24 @@ async fn origin_lapse(hub: &Hub, run: &RunRow) -> UaResult<Option<String>> {
     if task.status != "doing" {
         return Ok(Some(format!("origin task is {}", task.status)));
     }
-    if task.claimed_by.as_deref() != run.inputs.get("claimed_by").and_then(Value::as_str) {
+    let Some(current_label) = task.claimed_by.as_deref() else {
+        return Ok(Some("origin task owner changed".into()));
+    };
+    let Some(start_label) = run.inputs.get("claimed_by").and_then(Value::as_str) else {
+        return Ok(Some("origin task owner changed".into()));
+    };
+    let start_id = run.inputs.get("claimed_by_id").and_then(Value::as_str);
+    let same_claimant = match (start_id, task.claimed_by_id.as_deref()) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => current_label == start_label,
+        _ => false,
+    };
+    if !same_claimant {
         return Ok(Some("origin task owner changed".into()));
     }
     let now = ua_core::time::now();
     match task.lock_expires_at {
-        Some(exp) if exp.as_str() > now.as_str() => Ok(None),
+        Some(exp) if !crate::families::tasks::ts_le(&exp, &now) => Ok(None),
         _ => Ok(Some("origin claim lease expired".into())),
     }
 }
@@ -294,6 +337,12 @@ async fn resume_checks(
     kind: &str,
     task_id: Option<i64>,
 ) -> UaResult<Result<RunRow, Value>> {
+    if ua_org::authz::verified_label(caller).is_none() {
+        return Err(UaError::denied(
+            "identity_required",
+            "a verified caller is required to resume a langgraph run",
+        ));
+    }
     if !engine::is_ulid(run_id) {
         return Err(UaError::invalid("run_id must be a 26-character Crockford ULID"));
     }
@@ -322,7 +371,7 @@ async fn resume_checks(
     {
         return Err(UaError::invalid("task_id does not match the run"));
     }
-    if let Err(e) = super::check_resume_authority(caller, &run) {
+    if let Err(e) = super::check_resume_authority(hub, caller, &run).await {
         let code = match &e {
             UaError::Denied { reason_code, .. } => reason_code.clone(),
             _ => "not_run_owner".into(),
@@ -430,7 +479,7 @@ async fn langgraph_run(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
     }
     let Some(task_id) = a.task_id else { return Err(UaError::invalid("task_id must be a positive integer")) };
     let Some(query) = query else { return Err(UaError::invalid("query must not be empty")) };
-    let claimed_by = start_authority(hub, &ctx.caller, task_id).await?;
+    let claim = start_authority(hub, &ctx.caller, task_id).await?;
     let run_id = engine::new_run_id();
     let revision = budget_revision(hub, task_id);
     let def = research_definition(a.auto_record);
@@ -438,7 +487,8 @@ async fn langgraph_run(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
         "task_id": task_id,
         "query": query,
         "run_id": run_id,
-        "claimed_by": claimed_by,
+        "claimed_by": claim.claimed_by,
+        "claimed_by_id": claim.claimed_by_id,
         "budget_revision": revision,
         "auto_record": a.auto_record,
     });
@@ -497,10 +547,15 @@ async fn langgraph_workflow_run(ctx: ToolCtx, a: WorkflowRunArgs) -> UaResult<Va
             (run, report, true)
         }
         None => {
-            let claimed_by = start_authority(hub, &ctx.caller, a.task_id).await?;
+            let claim = start_authority(hub, &ctx.caller, a.task_id).await?;
             let run_id = engine::new_run_id();
-            let inputs =
-                json!({ "task_id": a.task_id, "query": query, "run_id": run_id, "claimed_by": claimed_by });
+            let inputs = json!({
+                "task_id": a.task_id,
+                "query": query,
+                "run_id": run_id,
+                "claimed_by": claim.claimed_by,
+                "claimed_by_id": claim.claimed_by_id,
+            });
             let inputs = inputs.as_object().cloned().unwrap_or_default();
             let (run, report) = start(hub, &ctx.caller, &run_id, GOVERNED, &def, inputs, a.task_id).await?;
             (run, report, false)
@@ -551,13 +606,14 @@ async fn langgraph_progress_note(ctx: ToolCtx, a: ProgressArgs) -> UaResult<Valu
             (run, report, true)
         }
         None => {
-            let claimed_by = start_authority(hub, &ctx.caller, a.task_id).await?;
+            let claim = start_authority(hub, &ctx.caller, a.task_id).await?;
             let run_id = engine::new_run_id();
             let inputs = json!({
                 "task_id": a.task_id,
                 "output_digest": a.output_digest,
                 "run_id": run_id,
-                "claimed_by": claimed_by,
+                "claimed_by": claim.claimed_by,
+                "claimed_by_id": claim.claimed_by_id,
             });
             let inputs = inputs.as_object().cloned().unwrap_or_default();
             let (run, report) = start(hub, &ctx.caller, &run_id, PROGRESS, &def, inputs, a.task_id).await?;

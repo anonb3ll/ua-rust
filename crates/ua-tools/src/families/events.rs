@@ -41,7 +41,8 @@ pub(super) const VISIBLE_EVENT: &str = "(
         AND channel NOT GLOB 'agent.mailbox.*'
         AND channel <> 'agent.lifecycle.handoff'
         AND channel <> 'agent.lifecycle.handoff_hook'
-        AND channel <> 'agent.conversation.handoff')
+        AND channel <> 'agent.conversation.handoff'
+        AND (org_id = ? OR ?))
     OR (channel GLOB 'agent.message.*' AND org_id = ? AND (? OR EXISTS (
         SELECT 1 FROM message_index i WHERE i.event_ulid = event_log.ulid
           AND i.org_id = event_log.org_id
@@ -145,8 +146,10 @@ impl EventReader {
         &self.org
     }
 
-    pub(super) fn bindings(&self) -> [&dyn ToSql; 19] {
+    pub(super) fn bindings(&self) -> [&dyn ToSql; 21] {
         [
+            &self.org,
+            &self.unrestricted,
             &DEFAULT_ORG,
             &self.unrestricted,
             &self.party,
@@ -167,6 +170,14 @@ impl EventReader {
             &DEFAULT_ORG,
             &self.party,
         ]
+    }
+
+    /// Whether this reader may see an ordinary-channel (non-restricted) live
+    /// event in memory without hitting SQLite: unrestricted readers see every
+    /// organization; every other reader sees only its own organization's rows
+    /// (matching the `(org_id = ? OR ?)` clause of [`VISIBLE_EVENT`]).
+    pub fn can_see_ordinary(&self, event: &Event) -> bool {
+        self.unrestricted || event.org_id == self.org
     }
 
     /// One page this reader may see, with [`ledger::Liveness`] over its
@@ -392,6 +403,7 @@ mod tests {
             dedupe_key: None,
             prev_hash: None,
             entry_hash: None,
+            org_id: DEFAULT_ORG.into(),
         }
     }
 

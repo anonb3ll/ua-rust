@@ -435,6 +435,34 @@ async fn the_secret_tools_act_in_the_callers_organization_only() {
     assert_eq!(h.rows(), vec![(ORG_B.into(), "docs-token".into(), "mcp:docs".into())]);
     let e = h.err(&op, "managed_secret_delete", json!({ "name": "docs-token" })).await;
     assert_eq!(e.code(), "not_found", "B's row answers as a missing one: {e:?}");
+
+    // Both `managed_secret.set` and `managed_secret.deleted` events land in
+    // the secret's organization with operator originator and metadata.
+    let events: Vec<(String, String, Option<String>, String)> = h
+        .hub
+        .db()
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT org_id, channel, originator, payload FROM event_log \
+                 WHERE channel IN ('managed_secret.set', 'managed_secret.deleted') ORDER BY seq",
+            )?;
+            let out = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(out)
+        })
+        .unwrap();
+    assert_eq!(events.len(), 3, "initial set + replace + delete: {events:?}");
+    for (org_id, ch, originator, payload) in &events {
+        assert_eq!(org_id, DEFAULT_ORG, "{events:?}");
+        assert_eq!(originator.as_deref(), Some("operator"), "{events:?}");
+        let p: Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(p["name"], "docs-token", "{ch}: {p}");
+        assert_eq!(p["consumer"], "mcp:docs", "{ch}: {p}");
+    }
+    assert_eq!(events[0].1, "managed_secret.set");
+    assert_eq!(events[1].1, "managed_secret.set");
+    assert_eq!(events[2].1, "managed_secret.deleted");
 }
 
 #[tokio::test]

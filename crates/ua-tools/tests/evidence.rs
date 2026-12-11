@@ -1271,3 +1271,176 @@ mod bundle_corpus {
         }
     }
 }
+
+/// Ordinary-channel rows in `VISIBLE_EVENT` are scoped to the reader's own
+/// organization (with hub-operator unrestricted bypass) across
+/// `event_log_query`, `EventReader::includes`, and `evidence_report` (#2964).
+#[tokio::test]
+async fn ordinary_channel_events_are_org_isolated_across_query_and_evidence() {
+    use ua_store::ledger::{EventInput, append};
+    use ua_tools::families::events::EventReader;
+
+    let mut cfg = Config::for_home(std::env::temp_dir());
+    cfg.human_identities = vec!["hub-admin".into()];
+    let hub = Hub::in_memory(cfg).unwrap();
+    let reg = builtin_registry();
+
+    hub.db()
+        .write(|tx| {
+            for org in ["org-a", "org-b"] {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                     VALUES (?1, ?1, ?1, '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
+                    [org],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let org_a_op = Caller {
+        label: "ops-a".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: true,
+        session_key: Some("sa".into()),
+        transport: Transport::Mcp,
+        org_id: "org-a".into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let org_a_dev = Caller { org_id: "org-a".into(), ..agent("dev-a") };
+    let org_b_op = Caller { label: "ops-b".into(), org_id: "org-b".into(), ..org_a_op.clone() };
+    let hub_admin = Caller {
+        label: "hub-admin".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        session_key: Some("sh".into()),
+        transport: Transport::Mcp,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let default_dev = agent("dev-default");
+
+    // Org A creates a task so we can also test `evidence_report` task-linked event visibility.
+    let task_a = call(&reg, &hub, &org_a_dev, "task_add", json!({ "title": "Org A task" })).await;
+    let task_a_id = task_a["id"].as_i64().unwrap();
+
+    let (ev_a, ev_b, ev_default_auth) = hub
+        .db()
+        .write(|tx| {
+            let a = append(
+                tx,
+                EventInput::new(
+                    "org-a",
+                    "agent.harness_config.report",
+                    json!({ "node": "org-a-node", "task_id": task_a_id }),
+                )
+                .by("dev-a"),
+            )?
+            .unwrap();
+            let b = append(
+                tx,
+                EventInput::new(
+                    "org-b",
+                    "agent.harness_config.report",
+                    json!({ "node": "org-b-secret-node", "task_id": task_a_id }),
+                )
+                .by("dev-b"),
+            )?
+            .unwrap();
+            let auth = append(
+                tx,
+                EventInput::new(ua_core::DEFAULT_ORG, "agent.ui.login", json!({ "method": "passkey" }))
+                    .by("hub-admin"),
+            )?
+            .unwrap();
+            Ok((a, b, auth))
+        })
+        .unwrap();
+
+    // 1. `event_log_query` + `EventReader::includes`:
+    //    - Org A operator & agent see Org A's row, NEVER Org B's row and NEVER
+    //      default-org hub auth events.
+    for reader_caller in [&org_a_op, &org_a_dev] {
+        let q = call(
+            &reg,
+            &hub,
+            reader_caller,
+            "event_log_query",
+            json!({ "channels": ["agent.harness_config.*", "agent.ui.login"] }),
+        )
+        .await;
+        let nodes: Vec<&str> =
+            q["events"].as_array().unwrap().iter().filter_map(|e| e["payload"]["node"].as_str()).collect();
+        assert_eq!(nodes, ["org-a-node"], "{} saw wrong rows: {q}", reader_caller.label);
+        assert!(!q.to_string().contains("org-b-secret-node"), "{q}");
+        assert!(!q.to_string().contains("agent.ui.login"), "{q}");
+
+        let r = EventReader::new(hub.cfg(), reader_caller);
+        assert!(hub.db().read(|c| r.includes(c, ev_a.seq)).unwrap());
+        assert!(!hub.db().read(|c| r.includes(c, ev_b.seq)).unwrap());
+        assert!(!hub.db().read(|c| r.includes(c, ev_default_auth.seq)).unwrap());
+    }
+
+    //    - Org B operator sees Org B's row only.
+    let q_b = call(
+        &reg,
+        &hub,
+        &org_b_op,
+        "event_log_query",
+        json!({ "channels": ["agent.harness_config.*", "agent.ui.login"] }),
+    )
+    .await;
+    let nodes_b: Vec<&str> =
+        q_b["events"].as_array().unwrap().iter().filter_map(|e| e["payload"]["node"].as_str()).collect();
+    assert_eq!(nodes_b, ["org-b-secret-node"], "{q_b}");
+
+    //    - Default-org non-operator agent sees default-org auth row, NEVER Org A or Org B.
+    let q_def = call(
+        &reg,
+        &hub,
+        &default_dev,
+        "event_log_query",
+        json!({ "channels": ["agent.harness_config.*", "agent.ui.login"] }),
+    )
+    .await;
+    assert!(!q_def.to_string().contains("org-a-node"), "{q_def}");
+    assert!(!q_def.to_string().contains("org-b-secret-node"), "{q_def}");
+    assert!(q_def.to_string().contains("agent.ui.login"), "{q_def}");
+
+    //    - Unrestricted hub admin sees Org A, Org B, and default-org rows.
+    let q_admin = call(
+        &reg,
+        &hub,
+        &hub_admin,
+        "event_log_query",
+        json!({ "channels": ["agent.harness_config.*", "agent.ui.login"] }),
+    )
+    .await;
+    assert!(q_admin.to_string().contains("org-a-node"), "{q_admin}");
+    assert!(q_admin.to_string().contains("org-b-secret-node"), "{q_admin}");
+    assert!(q_admin.to_string().contains("agent.ui.login"), "{q_admin}");
+
+    // 2. `evidence_report` (shares `VISIBLE_EVENT` at both :385 and :439):
+    //    Org A's task report shows Org A's event only and never leaks Org B's
+    //    event that carried the same task_id; filtering by Org B's originator
+    //    returns 0 records.
+    let org_a_human_unforced = Caller { enforce_profile: false, ..org_a_op.clone() };
+    for viewer in [&org_a_dev, &org_a_human_unforced] {
+        let ev_rep = call(&reg, &hub, viewer, "evidence_report", json!({ "task_id": task_a_id })).await;
+        let ev_ulids: Vec<&str> = ev_rep["records"][0]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["ulid"].as_str())
+            .collect();
+        assert!(ev_ulids.contains(&ev_a.ulid.as_str()), "org-a event missing: {ev_rep}");
+        assert!(!ev_ulids.contains(&ev_b.ulid.as_str()), "org-b event leaked into org-a evidence: {ev_rep}");
+
+        let by_b = call(&reg, &hub, viewer, "evidence_report", json!({ "agent": "dev-b" })).await;
+        assert_eq!(by_b["total_records"], 0, "org-b originator must not match via EXISTS: {by_b}");
+    }
+}

@@ -677,6 +677,7 @@ mod tests {
             ("::100.100.100.200", "cloud metadata"),
             ("fd00:ec2::254", "cloud metadata"),
             ("fd20:ce::254", "cloud metadata"),
+            ("fd00:c1::a9fe:a9fe", "cloud metadata"),
             ("169.254.169.254", "link-local (includes cloud metadata)"),
             ("::ffff:169.254.169.254", "link-local (includes cloud metadata)"),
             ("64:ff9b::169.254.169.254", "link-local (includes cloud metadata)"),
@@ -709,7 +710,13 @@ mod tests {
             Addresses::LoopbackOnly,
         ];
         for a in all {
-            for m in ["100.100.100.200", "::ffff:100.100.100.200", "fd00:ec2::254", "fd20:ce::254"] {
+            for m in [
+                "100.100.100.200",
+                "::ffff:100.100.100.200",
+                "fd00:ec2::254",
+                "fd20:ce::254",
+                "fd00:c1::a9fe:a9fe",
+            ] {
                 assert_eq!(a.check(m.parse().unwrap()), Err("cloud metadata"), "{a:?} {m}");
             }
         }

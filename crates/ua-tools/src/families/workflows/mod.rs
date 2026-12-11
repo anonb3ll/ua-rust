@@ -199,9 +199,46 @@ pub(crate) fn report_json(workflow: &str, report: &engine::Report, resumed: bool
     out
 }
 
-/// Refuse a resume by anyone but the run's owner, or under another profile.
-pub(crate) fn check_resume_authority(caller: &ua_core::Caller, run: &engine::RunRow) -> UaResult<()> {
-    if caller.label != run.owner {
+/// Resolve the caller's agent principal id for `names_agent` matching: an
+/// authenticated `Agent` principal carries its own id; non-`Agent` principals
+/// (`Person`, `Node`) return `None` so they fail closed rather than falling
+/// back to a label lookup; a legacy caller without a principal pair resolves
+/// via the current holder of `caller_label` in the caller's organization.
+pub(crate) async fn caller_agent_id(
+    hub: &crate::hub::Hub,
+    caller: &ua_core::Caller,
+    caller_label: &str,
+) -> UaResult<Option<String>> {
+    match caller.principal() {
+        Some((kind, id)) => Ok((kind == ua_core::PrincipalKind::Agent).then(|| id.to_string())),
+        None => {
+            let (org, label) = (caller.org_id.clone(), caller_label.to_string());
+            hub.db().read_async(move |c| crate::families::agents::holder_id(c, &org, &label)).await
+        }
+    }
+}
+
+/// Refuse a resume by an unverified caller, anyone but the run's owner
+/// (matched by `owner_id` when the run carries one, else by label), or under
+/// another profile.
+pub(crate) async fn check_resume_authority(
+    hub: &crate::hub::Hub,
+    caller: &ua_core::Caller,
+    run: &engine::RunRow,
+) -> UaResult<()> {
+    let Some(caller_label) = ua_org::authz::verified_label(caller) else {
+        return Err(UaError::denied(
+            "identity_required",
+            "a verified caller is required to resume a workflow run",
+        ));
+    };
+    let caller_id = caller_agent_id(hub, caller, caller_label).await?;
+    if !crate::families::agents::names_agent(
+        &run.owner,
+        run.owner_id.as_deref(),
+        caller_label,
+        caller_id.as_deref(),
+    ) {
         return Err(UaError::denied(
             "not_run_owner",
             format!("run {} belongs to {:?}; only its owner may resume it", run.run_id, run.owner),
@@ -270,7 +307,7 @@ async fn workflow_run(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
                     def.name
                 )));
             }
-            check_resume_authority(&ctx.caller, &run)?;
+            check_resume_authority(&ctx.hub, &ctx.caller, &run).await?;
             if let Some(inputs) = &a.inputs
                 && *inputs != run.inputs
             {
