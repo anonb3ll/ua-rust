@@ -357,8 +357,8 @@ async fn remote_endpoint_is_blocked_without_org_allow_remote_embedder() {
     hub.db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, allow_remote_embedder, created_at) \
-                 VALUES ('org-remote', 'org-remote', 'Org Remote', '[\"developer\"]', 1, '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, allow_remote_embedder, created_at) \
+                 VALUES ('org', 'org-remote', 'org-remote', 'Org Remote', '[\"developer\"]', 1, '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             Ok(())
@@ -614,8 +614,8 @@ async fn doctor_embedded_count_excludes_stale_vectors_until_backfill() {
     hub.db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
-                 VALUES ('org-other', 'org-other', 'Org Other', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org', 'org-other', 'org-other', 'Org Other', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             tx.execute(
@@ -739,9 +739,9 @@ async fn startup_backfill_automatically_reembeds_active_orgs_and_skips_suspended
     hub.db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) VALUES \
-                 ('org-0-suspended', 'org-0-suspended', 'Org Suspended', 'suspended', '[\"developer\"]', '2026-01-01T00:00:00+00:00'), \
-                 ('org-z-active', 'org-z-active', 'Org Active', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, status, allowed_profiles, created_at) VALUES \
+                 ('org', 'org-0-suspended', 'org-0-suspended', 'Org Suspended', 'suspended', '[\"developer\"]', '2026-01-01T00:00:00+00:00'), \
+                 ('org', 'org-z-active', 'org-z-active', 'Org Active', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             tx.execute(
@@ -961,8 +961,8 @@ async fn save_and_backfill_enforce_per_org_allow_remote_embedder_gate() {
     hub.db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, allow_remote_embedder, created_at) \
-                 VALUES ('org-remote-ok', 'org-remote-ok', 'Org Remote OK', '[\"developer\"]', 1, '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, allow_remote_embedder, created_at) \
+                 VALUES ('org', 'org-remote-ok', 'org-remote-ok', 'Org Remote OK', '[\"developer\"]', 1, '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             Ok(())
@@ -1468,8 +1468,8 @@ async fn system_doctor_makes_zero_network_or_dns_calls_for_ollama_and_unflagged_
             .db()
             .write(|tx| {
                 tx.execute(
-                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, allow_remote_embedder, created_at) \
-                     VALUES ('org-flag', 'org-flag', 'Flagged', '[\"developer\"]', 1, '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, allow_remote_embedder, created_at) \
+                     VALUES ('org', 'org-flag', 'org-flag', 'Flagged', '[\"developer\"]', 1, '2026-01-01T00:00:00+00:00')",
                     [],
                 )?;
                 Ok(())

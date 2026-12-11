@@ -2308,8 +2308,8 @@ mod tests {
         let ev1 = store
             .write(|tx| {
                 tx.execute(
-                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
-                     VALUES ('org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+                     VALUES ('org', 'org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
                     [],
                 )?;
                 ledger::append(
@@ -2367,9 +2367,9 @@ mod tests {
     fn manifest_rows_redact_other_organizations_ordinary_events_for_tenant_readers() {
         let c = db();
         c.execute_batch(
-            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at)
-             VALUES ('org-a', 'org-a', 'Org A', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00'),
-                    ('org-b', 'org-b', 'Org B', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00');",
+            "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at)
+             VALUES ('org', 'org-a', 'org-a', 'Org A', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00'),
+                    ('org', 'org-b', 'org-b', 'Org B', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00');",
         )
         .unwrap();
         c.execute(

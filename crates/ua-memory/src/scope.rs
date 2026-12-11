@@ -17,10 +17,16 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use ua_core::{ActorKind, Caller, PrincipalKind, UaError, UaResult};
-use ua_store::WriteTx;
+use ua_core::{Caller, PrincipalKind, UaError, UaResult};
+use ua_org::authz;
+use ua_store::{EventInput, WriteTx, ledger};
 
-use super::note::emit;
+/// Whether a writer may create a `private` note. Off until the read side
+/// filters by owner (part B of task #2847): a `private` row every member
+/// of the organization can still read would promise a tier the hub does not
+/// keep. Part B turns this on in the same change that scopes the readers, so
+/// at every landing no `private` row exists that a reader does not filter.
+pub const PRIVATE_WRITABLE: bool = false;
 
 /// A note's visibility tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,9 +57,14 @@ impl Visibility {
 
     /// A requested tier. `team` is refused until `memory.scope.v2`, so a
     /// writer that asks for it fails instead of writing a row no membership
-    /// can authorise.
+    /// can authorise; `private` is refused until [`PRIVATE_WRITABLE`].
     pub fn parse(raw: &str) -> UaResult<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "private" if !PRIVATE_WRITABLE => Err(UaError::invalid_code(
+                "private_not_available",
+                "visibility 'private' is not available yet: memory reads are not filtered by owner \
+                 until the read-scope part of scoped recall ships; use 'org'",
+            )),
             "private" => Ok(Self::Private),
             "org" => Ok(Self::Org),
             "team" => Err(UaError::invalid(
@@ -62,6 +73,13 @@ impl Visibility {
             )),
             other => Err(UaError::invalid(format!("visibility must be one of private, org; got {other:?}"))),
         }
+    }
+
+    /// The tier a note gets when the writer named none (an organization
+    /// default, or the note it supersedes): `private` writes as `org` until
+    /// [`PRIVATE_WRITABLE`], which is what such a note is to a reader today.
+    pub(crate) fn writable(self) -> Self {
+        if self == Self::Private && !PRIVATE_WRITABLE { Self::Org } else { self }
     }
 
     /// A stored value. Anything unrecognised reads as the narrowest tier.
@@ -127,31 +145,28 @@ fn membership_user(c: &Connection, org: &str, name: &str) -> UaResult<Option<Str
 ///
 /// - A person (a human, or a member signed in by id): the user its
 ///   credential is bound to, else the membership its verified label names
-///   in `org`. Verified only for [`ActorKind::Human`] with a user.
-/// - An agent, or an anonymous caller that names an author: that agent,
-///   keyed by the verified agent id (`None` for a claimed author).
-/// - The hub itself, or an anonymous caller naming no one: the organization.
+///   in `org`. Verified only for a verified human with a user.
+/// - Anyone else who names an author (an agent, or an unverified caller
+///   claiming one): that agent, keyed by the verified agent id (`None` for a
+///   claimed author), as the backfill owns such notes.
+/// - A caller naming no one: the organization.
 pub(crate) fn write_owner(
     c: &Connection,
     caller: &Caller,
     org: &str,
     author: Option<&str>,
 ) -> UaResult<Owner> {
-    Ok(match caller.kind {
-        ActorKind::Human | ActorKind::Member => {
-            let user = match caller.principal() {
-                Some((PrincipalKind::User, id)) => Some(id.to_string()),
-                _ => membership_user(c, org, &caller.label)?,
-            };
-            let verified = caller.kind == ActorKind::Human && user.is_some();
-            Owner { kind: "human", id: user, verified }
-        }
-        ActorKind::Agent | ActorKind::Anonymous if author.is_some() => Owner {
-            kind: "agent",
-            id: author.and_then(|a| caller.actor_agent_id(a)).map(str::to_string),
-            verified: false,
-        },
-        _ => Owner { kind: "org", id: Some(org.to_string()), verified: false },
+    if authz::person(caller) {
+        let user = match caller.principal() {
+            Some((PrincipalKind::User, id)) => Some(id.to_string()),
+            _ => membership_user(c, org, &caller.label)?,
+        };
+        let verified = authz::human(caller) && user.is_some();
+        return Ok(Owner { kind: "human", id: user, verified });
+    }
+    Ok(match author {
+        Some(a) => Owner { kind: "agent", id: caller.actor_agent_id(a).map(str::to_string), verified: false },
+        None => Owner { kind: "org", id: Some(org.to_string()), verified: false },
     })
 }
 
@@ -160,10 +175,10 @@ pub(crate) fn check_private_owner(caller: &Caller, owner: &Owner, vis: Visibilit
     if vis != Visibility::Private {
         return Ok(());
     }
-    if caller.kind == ActorKind::Anonymous {
+    if authz::verified_label(caller).is_none() {
         return Err(UaError::denied(
             "verified_identity_required",
-            "an anonymous caller can write only org-visible notes: pass visibility='org', or authenticate",
+            "an unverified caller can write only org-visible notes: pass visibility='org', or authenticate",
         ));
     }
     if !owner.can_own_private() {
@@ -251,7 +266,13 @@ pub fn attest_owners(tx: &mut WriteTx<'_>, org: &str, name: &str, actor: &str) -
     )?;
     for id in &pending {
         tx.execute("UPDATE memory SET owner_verified = 1 WHERE org_id = ?1 AND id = ?2", params![org, id])?;
-        emit(tx, org, "agent.memory.owner_verified", json!({ "id": id, "owner_type": "human" }), actor)?;
+        // Ids only, on the note's own organization's ledger (task #2954's
+        // target shape; the older memory events still write the default one).
+        ledger::append(
+            tx,
+            EventInput::new(org, "agent.memory.owner_verified", json!({ "id": id, "owner_type": "human" }))
+                .by(actor.to_string()),
+        )?;
     }
     Ok(AttestReport {
         org_id: org.to_string(),

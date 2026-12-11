@@ -239,32 +239,59 @@ async fn a_store_upgraded_past_the_scope_parts_keeps_every_note_org_visible() {
 
 // --- the writer --------------------------------------------------------------------------------
 
-/// An anonymous caller only claims its author: it writes org notes only.
+/// Until reads are filtered by owner, `private` is refused on every write
+/// path, whoever asks: a `private` row every member could still read would
+/// promise a tier the hub does not keep.
 #[tokio::test]
-async fn an_anonymous_caller_cannot_write_a_private_note() {
+async fn private_is_refused_until_reads_filter_it() {
     let h = H::new();
+    for who in [human(), agent(DEFAULT_ORG), anonymous()] {
+        let e = h
+            .call(&who, "memory_save", json!({ "content": "secret fake", "visibility": "private" }))
+            .await
+            .unwrap_err();
+        assert_eq!(reason(&e), "private_not_available", "{} {e}", who.label);
+    }
+    let shared = h.save(&human(), json!({ "content": "shared fake" })).await;
     let e = h
-        .call(&anonymous(), "memory_save", json!({ "content": "anon fake", "visibility": "private" }))
+        .call(
+            &human(),
+            "memory_save",
+            json!({ "id": shared, "content": "shared fake", "visibility": "private" }),
+        )
         .await
         .unwrap_err();
-    assert_eq!(reason(&e), "verified_identity_required", "{e}");
-    let id = h.save(&anonymous(), json!({ "content": "anon fake", "author": "claimed-agent" })).await;
-    assert_eq!(h.scope_of(&id), ("org".into(), Some("agent".into()), None, 0));
+    assert_eq!(reason(&e), "private_not_available", "{e}");
+    let e = h
+        .call(
+            &human(),
+            "memory_save",
+            json!({ "content": "hiding fake", "supersedes": shared, "visibility": "private" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "private_not_available", "{e}");
+    assert_eq!(h.scope_of(&shared).0, "org");
+    let n: i64 =
+        h.text("SELECT CAST(COUNT(*) AS TEXT) FROM memory WHERE visibility = 'private'").parse().unwrap();
+    assert_eq!(n, 0, "no private row exists that a reader does not filter");
 }
 
-/// An organization whose default is private: a caller without an id the
-/// hub can match later cannot own a private note, so it must say `org`.
+/// An organization whose default is `private` (or `team`, which has no
+/// table to read yet) writes `org` notes until reads are filtered: what such
+/// a note is to a reader today. An anonymous caller only claims its author.
 #[tokio::test]
-async fn a_private_default_needs_an_owner_with_an_id() {
+async fn a_private_default_writes_org_notes_until_reads_filter_them() {
     let h = H::new();
-    let e = h.call(&agent(ORG_P), "memory_save", json!({ "content": "p fake" })).await.unwrap_err();
-    assert_eq!(reason(&e), "owner_required", "{e}");
-    let id = h.save(&agent(ORG_P), json!({ "content": "p fake", "visibility": "org" })).await;
-    assert_eq!(h.scope_of(&id).0, "org");
-    // A team default resolves to private (no team table to read).
+    let id = h.save(&agent(ORG_P), json!({ "content": "p fake" })).await;
+    assert_eq!(h.scope_of(&id), ("org".into(), Some("agent".into()), None, 0));
     h.sql(&format!("UPDATE orgs SET memory_default_visibility = 'team' WHERE id = '{ORG_B}'")).unwrap();
-    let e = h.call(&agent(ORG_B), "memory_save", json!({ "content": "t fake" })).await.unwrap_err();
-    assert_eq!(reason(&e), "owner_required", "{e}");
+    let id = h.save(&agent(ORG_B), json!({ "content": "t fake" })).await;
+    assert_eq!(h.scope_of(&id).0, "org");
+    let id = h.save(&anonymous(), json!({ "content": "anon fake", "author": "claimed-agent" })).await;
+    assert_eq!(h.scope_of(&id), ("org".into(), Some("agent".into()), None, 0));
+    let id = h.save(&anonymous(), json!({ "content": "anon fake" })).await;
+    assert_eq!(h.scope_of(&id), ("org".into(), Some("org".into()), Some(DEFAULT_ORG.into()), 0));
 }
 
 #[tokio::test]
@@ -284,8 +311,8 @@ async fn team_visibility_is_refused_until_teams_exist() {
 async fn owners_are_keys_and_only_a_verified_humans_own_note_is_verified() {
     let h = H::new();
     let user = h.user_of(DEFAULT_ORG, HUMAN);
-    let mine = h.save(&human(), json!({ "content": "human fake", "visibility": "private" })).await;
-    assert_eq!(h.scope_of(&mine), ("private".into(), Some("human".into()), Some(user), 1));
+    let mine = h.save(&human(), json!({ "content": "human fake" })).await;
+    assert_eq!(h.scope_of(&mine), ("org".into(), Some("human".into()), Some(user), 1));
 
     h.reg.call(&h.hub, &agent(DEFAULT_ORG), "agent_heartbeat", json!({})).await.unwrap();
     let agent_id = h.text(&format!("SELECT agent_id FROM agents WHERE label = '{AGENT}'"));
@@ -294,81 +321,51 @@ async fn owners_are_keys_and_only_a_verified_humans_own_note_is_verified() {
         principal_id: Some(agent_id.clone()),
         ..agent(DEFAULT_ORG)
     };
-    let theirs = h.save(&bound, json!({ "content": "agent fake", "visibility": "private" })).await;
-    assert_eq!(h.scope_of(&theirs), ("private".into(), Some("agent".into()), Some(agent_id), 0));
+    let theirs = h.save(&bound, json!({ "content": "agent fake" })).await;
+    assert_eq!(h.scope_of(&theirs), ("org".into(), Some("agent".into()), Some(agent_id), 0));
 
-    // The organization's default (`org` for the default organization).
     let plain = h.save(&agent(DEFAULT_ORG), json!({ "content": "plain fake" })).await;
     assert_eq!(h.scope_of(&plain), ("org".into(), Some("agent".into()), None, 0));
 }
 
-/// Only the owner widens; the owner or a verified human narrows; a
-/// replacement reaches at least as far as the note it supersedes.
+/// A `private` row (only raw SQL can make one in this part) widens only at
+/// its owner's hand, and its ledger events carry ids only.
 #[tokio::test]
-async fn visibility_changes_follow_ownership_and_supersession_never_hides_a_note() {
+async fn a_private_row_widens_only_by_its_owner_and_its_events_carry_ids_only() {
     let h = H::new();
-    let shared = h.save(&agent(DEFAULT_ORG), json!({ "content": "shared fake" })).await;
-    // A private replacement of an org note would hide it.
-    let e = h
-        .call(
-            &agent(DEFAULT_ORG),
-            "memory_save",
-            json!({ "content": "hiding fake", "supersedes": shared, "visibility": "private" }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(e.code(), UaError::invalid("").code(), "{e}");
-    assert!(e.to_string().contains("at least as visible"), "{e}");
-
-    let private = h.save(&human(), json!({ "content": "secret fake", "visibility": "private" })).await;
-    // Someone else cannot widen it.
-    let e = h
-        .call(
-            &agent(DEFAULT_ORG),
-            "memory_save",
-            json!({ "id": private, "content": "x", "append": true, "visibility": "org" }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(reason(&e), "not_owner", "{e}");
-    assert_eq!(h.scope_of(&private).0, "private");
-    // Its owner can, and can narrow it back.
-    h.save(&human(), json!({ "id": private, "content": "secret fake", "visibility": "org" })).await;
-    assert_eq!(h.scope_of(&private).0, "org");
-    h.save(&human(), json!({ "id": private, "content": "secret fake", "visibility": "private" })).await;
-    assert_eq!(h.scope_of(&private).0, "private");
-
-    // An org-owned note has no owner a private read could match.
-    let anon = h.save(&anonymous(), json!({ "content": "unowned fake" })).await;
-    let e = h
-        .call(
-            &human(),
-            "memory_save",
-            json!({ "id": anon, "content": "unowned fake", "overwrite": true, "visibility": "private" }),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(e.code(), UaError::invalid("").code(), "{e}");
-}
-
-/// A private note's ledger event carries ids only: no title, tags, author
-/// or revision.
-#[tokio::test]
-async fn a_private_notes_events_carry_ids_only() {
-    let h = H::new();
-    let id = h
-        .save(
-            &human(),
-            json!({ "content": "secret fake", "title": "Heron fake-title", "tags": ["heron-tag"], "visibility": "private" }),
-        )
-        .await;
-    let p = h.event("agent.memory.saved", &id);
+    let user = h.user_of(DEFAULT_ORG, HUMAN);
+    let now = "2026-01-01T00:00:00+00:00";
+    h.sql(&format!(
+        "INSERT INTO memory (org_id, id, title, content, tags, author, visibility, owner_type, owner_id, \
+             owner_verified, created_at, updated_at) \
+         VALUES ('default', 'private00001', 'Heron fake-title', 'secret fake', '[\"heron-tag\"]', '{HUMAN}', \
+             'private', 'human', '{user}', 1, '{now}', '{now}')"
+    ))
+    .unwrap();
+    let id = "private00001";
+    h.save(&human(), json!({ "id": id, "content": "more secret fake", "append": true })).await;
+    let p = h.event("agent.memory.saved", id);
     assert_eq!(p["visibility"], "private");
     for field in ["title", "tags", "author", "revision"] {
         assert!(p[field].is_null(), "{field} leaked: {p}");
     }
-    let shared = h.save(&human(), json!({ "content": "open fake", "title": "Open fake-title" })).await;
-    assert_eq!(h.event("agent.memory.saved", &shared)["title"], "Open fake-title");
+    let e = h
+        .call(
+            &agent(DEFAULT_ORG),
+            "memory_save",
+            json!({ "id": id, "content": "x", "append": true, "visibility": "org" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "not_owner", "{e}");
+    assert_eq!(h.scope_of(id).0, "private");
+    h.save(&human(), json!({ "id": id, "content": "secret fake", "visibility": "org" })).await;
+    assert_eq!(h.scope_of(id).0, "org");
+    assert_eq!(h.event("agent.memory.saved", id)["title"], "Heron fake-title");
+    // A replacement of a private note need not stay private: it can only widen.
+    h.sql("UPDATE memory SET visibility = 'private' WHERE id = 'private00001'").unwrap();
+    let r = h.save(&human(), json!({ "content": "replacement fake", "supersedes": id })).await;
+    assert_eq!(h.scope_of(&r).0, "org");
 }
 
 // --- re-own and attest -------------------------------------------------------------------------

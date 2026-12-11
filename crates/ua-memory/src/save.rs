@@ -70,11 +70,11 @@ pub struct SaveRequest {
     /// On update: the `revision` `memory_get` returned. If the note changed
     /// since, nothing is written and the call fails with `conflict`.
     pub expected_revision: Option<String>,
-    /// `private` (the owner only) or `org` (every member of the
-    /// organization). On create, omitted takes the organization's default
-    /// (a replacement takes the visibility of the note it supersedes); on
-    /// update, omitted keeps it. Only the owner widens a note; the owner or
-    /// a verified human narrows it. `team` is not available yet.
+    /// `org` (every member of the organization). On create, omitted takes
+    /// the organization's default, or the visibility of the note it
+    /// supersedes; on update, omitted keeps it. `private` (the owner only)
+    /// is refused until reads are filtered by owner, and a `private` default
+    /// writes `org` until then; `team` is not available yet.
     pub visibility: Option<String>,
 }
 
@@ -861,8 +861,8 @@ fn create(
     // reaches exactly as far), else the organization's default.
     let vis = match (p.visibility, &target) {
         (Some(v), _) => v,
-        (None, Some(t)) => Visibility::from_stored(&t.visibility),
-        (None, None) => scope::default_visibility(tx, org)?,
+        (None, Some(t)) => Visibility::from_stored(&t.visibility).writable(),
+        (None, None) => scope::default_visibility(tx, org)?.writable(),
     };
     if let Some(t) = &target
         && vis.reach() < Visibility::from_stored(&t.visibility).reach()

@@ -121,12 +121,11 @@ pub struct SaveArgs {
     /// On update: the `revision` `memory_get` returned. If the note changed
     /// since, nothing is written and the call fails with `conflict`.
     pub expected_revision: Option<String>,
-    /// `private` (the owner only) or `org` (every member of the
-    /// organization). On create, omitted takes the organization's default
-    /// (a replacement takes the visibility of the note it supersedes); on
-    /// update, omitted keeps it. Only the owner widens a note; the owner or
-    /// a verified human narrows it. An anonymous caller writes `org` notes
-    /// only. `team` is not available yet.
+    /// `org` (every member of the organization). On create, omitted takes
+    /// the organization's default, or the visibility of the note it
+    /// supersedes; on update, omitted keeps it. `private` (the owner only)
+    /// is refused until reads are filtered by owner, and a `private` default
+    /// writes `org` until then; `team` is not available yet.
     pub visibility: Option<String>,
 }
 
@@ -198,7 +197,7 @@ fn register_save(r: &mut Registry) {
              the old text is kept as a tombstone); append=True adds an attributed block instead. Omitted \
              title/tags keep stored values on update. Supports salience, confidence, expires_at, supersedes \
              (create only), contradicts, epistemic/evidence, idempotency_key and expected_revision \
-             (compare-and-set), and visibility (private or org; omitted takes the organization's default). \
+             (compare-and-set), and visibility (org; private is not available until reads are filtered by owner). \
              The broadcast tag and salience above 0.8 are human-only (including updates, \
              appends, supersedes and restores). Every content or tag change is kept in the note's version \
              history. Returns {id, created, revision}.",
@@ -577,8 +576,8 @@ mod tests {
         hub.db()
             .write(|tx| {
                 tx.execute(
-                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
-                     VALUES ('org-drift', 'org-drift', 'Org drift', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+                     VALUES ('org', 'org-drift', 'org-drift', 'Org drift', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
                     [],
                 )?;
                 Ok(())

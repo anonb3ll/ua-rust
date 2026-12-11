@@ -547,8 +547,8 @@ mod tests {
         hub.db()
             .write(|tx| {
                 tx.execute(
-                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
-                     VALUES ('org-b', 'org-b', 'B', '[]', '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+                     VALUES ('org', 'org-b', 'org-b', 'B', '[]', '2026-01-01T00:00:00+00:00')",
                     [],
                 )?;
                 record_mark(tx, &mark("org-b", "h1", "curator-b"))
@@ -586,8 +586,8 @@ mod tests {
         hub.db()
             .write(|tx| {
                 tx.execute(
-                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
-                     VALUES ('org-b', 'org-b', 'B', '[]', '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+                     VALUES ('org', 'org-b', 'org-b', 'B', '[]', '2026-01-01T00:00:00+00:00')",
                     [],
                 )?;
                 record_mark(tx, &mark(ua_core::DEFAULT_ORG, "h1", "curator-1"))
