@@ -394,15 +394,16 @@ pub(crate) fn require_org(c: &Connection, org: &str) -> UaResult<()> {
 
 /// The verified agent a device-plane call acts for (the node's owner).
 pub(crate) fn device_agent(caller: &Caller) -> UaResult<String> {
-    match caller.kind {
-        ActorKind::Agent => Ok(caller.label.clone()),
-        ActorKind::Human | ActorKind::Member => Err(UaError::denied(
+    // A person of any kind (a hub owner or not) is never a node's agent.
+    if ua_org::authz::person(caller) {
+        return Err(UaError::denied(
             "agent_identity_required",
             "the node device plane runs under an authenticated agent identity, not a human one",
-        )),
-        ActorKind::System | ActorKind::Anonymous => {
-            Err(UaError::Unauthenticated("a node needs an authenticated agent identity".into()))
-        }
+        ));
+    }
+    match caller.kind {
+        ActorKind::Agent => Ok(caller.label.clone()),
+        _ => Err(UaError::Unauthenticated("a node needs an authenticated agent identity".into())),
     }
 }
 

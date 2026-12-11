@@ -15,7 +15,10 @@
 //!   to the same name) or a removal and re-add advances the generation, with
 //!   no timestamp involved, so it ends the session even within one second;
 //! - the session's actor kind is decided by the user's id: a hub owner acts as
-//!   a human, any other person as a member;
+//!   a human, any other person as a person;
+//! - every role signs in, and a suspended organization admits only its owners
+//!   and auditors; what a membership may do is its role, re-read on every
+//!   call, and no role is ever hub authority (slice M2c);
 //! - same-label negatives (§10 row 13): a person `builder-1` in B never
 //!   resolves as A's person `builder-1`, and the answer for a name held in
 //!   another organization is the answer for a name held nowhere.
@@ -258,21 +261,33 @@ fn a_session_holds_exactly_the_membership_its_label_names() {
     assert!(session_at(&db, DEFAULT_ORG, "operator", Some(&id), opened).is_some());
     assert_eq!(session_at(&db, DEFAULT_ORG, "operator", Some(&id), opened - 1), None);
 
-    // Roles that do not sign in yet, a suspended user and a suspended
-    // organization answer like a missing membership.
-    sql(&db, &format!("UPDATE org_memberships SET role = 'member' WHERE user_id = '{id}'"));
-    assert_eq!(session(&db, DEFAULT_ORG, "operator", Some(&id)), None);
-    sql(&db, &format!("UPDATE org_memberships SET role = 'org_admin' WHERE user_id = '{id}'"));
-    assert!(session(&db, DEFAULT_ORG, "operator", Some(&id)).is_some(), "an admin signs in");
+    // Every role signs in (slice M2c); a suspended user answers like a
+    // missing membership.
+    for role in ["team_lead", "member", "auditor", "org_admin"] {
+        sql(&db, &format!("UPDATE org_memberships SET role = '{role}' WHERE user_id = '{id}'"));
+        assert!(session(&db, DEFAULT_ORG, "operator", Some(&id)).is_some(), "{role} signs in");
+    }
     sql(&db, &format!("UPDATE users SET status = 'suspended' WHERE id = '{id}'"));
     assert_eq!(session(&db, DEFAULT_ORG, "operator", Some(&id)), None);
     sql(&db, &format!("UPDATE users SET status = 'active' WHERE id = '{id}'"));
+    // A suspended organization: its owners and auditors still sign in (to
+    // read only, which the membership gate enforces); every other role
+    // answers like a missing membership.
     user(&db, PERSON_B);
     member(&db, ORG_B, PERSON_B, "builder-1", "org_owner");
     assert!(session(&db, ORG_B, "builder-1", Some(PERSON_B)).is_some());
     sql(&db, &format!("UPDATE orgs SET status = 'suspended' WHERE id = '{ORG_B}'"));
-    assert_eq!(session(&db, ORG_B, "builder-1", Some(PERSON_B)), None);
-    assert_eq!(read(&db, |c| people::login_member(c, ORG_B, PERSON_B)), None);
+    for (role, signs_in) in [
+        ("org_owner", true),
+        ("auditor", true),
+        ("org_admin", false),
+        ("team_lead", false),
+        ("member", false),
+    ] {
+        sql(&db, &format!("UPDATE org_memberships SET role = '{role}' WHERE user_id = '{PERSON_B}'"));
+        assert_eq!(session(&db, ORG_B, "builder-1", Some(PERSON_B)).is_some(), signs_in, "{role}");
+        assert_eq!(read(&db, |c| people::login_member(c, ORG_B, PERSON_B)).is_some(), signs_in, "{role}");
+    }
 }
 
 /// Deterministic invalidation (CTO hold on #233): a rename and a rename back,
@@ -356,14 +371,14 @@ fn the_session_kind_is_decided_by_the_users_id() {
     };
     assert_eq!(kind(&cfg), ActorKind::Human);
     let removed = self::cfg(&["someone-else"]);
-    assert_eq!(kind(&removed), ActorKind::Member);
+    assert_eq!(kind(&removed), ActorKind::Person);
     assert!(session(&db, DEFAULT_ORG, "operator", Some(&id)).is_some(), "the membership stays and signs in");
     assert_eq!(kind(&self::cfg(&[id.as_str()])), ActorKind::Human, "listed by id");
     // A person who is not a hub owner never keeps a configured profile; a
     // hub owner does only in the default organization.
     assert!(people::person_keeps_configured_profile(ActorKind::Human, DEFAULT_ORG));
     assert!(!people::person_keeps_configured_profile(ActorKind::Human, ORG_B));
-    assert!(!people::person_keeps_configured_profile(ActorKind::Member, DEFAULT_ORG));
+    assert!(!people::person_keeps_configured_profile(ActorKind::Person, DEFAULT_ORG));
 }
 
 /// §10 row 13: person `builder-1` in B and person `builder-1` in A (the
@@ -470,4 +485,129 @@ fn a_person_label_is_answered_for_one_organization() {
     assert!(!person(&dropped, DEFAULT_ORG, "builder-1"));
     assert!(!person(&dropped, ORG_B, "agent-1"));
     assert!(!person(&dropped, ORG_B, "  "));
+}
+
+/// A person's Control Center session caller (`('user', users.id)`): what
+/// `ua-server` builds from a live session.
+fn session_caller(org: &str, label: &str, user_id: &str, kind: ua_core::ActorKind) -> ua_core::Caller {
+    ua_core::Caller {
+        kind,
+        org_id: org.into(),
+        principal_kind: Some(ua_core::names::PrincipalKind::User),
+        principal_id: Some(user_id.into()),
+        ..ua_core::Caller::local(label, ua_core::identity::Transport::Http)
+    }
+}
+
+/// Slice M2c: a membership's role is read from the row on every call, for
+/// the caller's own organization and user, and gates what the session may
+/// do at all. A member or auditor holds no hub authority; an auditor, and an
+/// owner or auditor of a suspended organization, read only; a same-named
+/// membership in another organization grants nothing; a read failure
+/// refuses.
+#[test]
+fn a_role_is_read_from_the_membership_and_is_never_hub_authority() {
+    use ua_core::ActorKind;
+    use ua_org::authz::{self, Authority, Authz, OrgRole};
+    let db = db();
+    let cfg = cfg(&["operator"]);
+    bootstrap(&db, &cfg);
+    user(&db, PERSON_B);
+    member(&db, DEFAULT_ORG, PERSON_B, "member-1", "member");
+    let me = session_caller(DEFAULT_ORG, "member-1", PERSON_B, ActorKind::Person);
+    let gate = |c: &ua_core::Caller, read_only: bool| {
+        let c = c.clone();
+        read(&db, move |conn| Ok(authz::membership_gate(conn, &c, read_only)))
+    };
+    let role = |c: &ua_core::Caller, min: OrgRole, org: &str| {
+        let (c, org) = (c.clone(), org.to_string());
+        read(&db, move |conn| authz::holds_org_role(conn, &c, min, &org))
+    };
+    let hub = [Authority::Operator, Authority::TransitionalHuman, Authority::LifecycleOperator];
+    let set_role =
+        |r: &str| sql(&db, &format!("UPDATE org_memberships SET role = '{r}' WHERE user_id = '{PERSON_B}'"));
+
+    // Every role, read now: no hub authority, whatever it is.
+    for r in OrgRole::ALL {
+        set_role(r.as_str());
+        let m = read(&db, {
+            let me = me.clone();
+            move |c| authz::caller_membership(c, &me)
+        });
+        assert_eq!(m.map(|m| (m.role, m.org_active)), Some((r, true)), "{r:?}");
+        assert!(!authz::human(&me), "{r:?}");
+        assert!(!Authz::new(&cfg).holds(&me, &hub, DEFAULT_ORG), "{r:?}");
+        assert!(gate(&me, true).is_ok(), "{r:?} reads");
+        assert_eq!(gate(&me, false).is_ok(), r != OrgRole::Auditor, "{r:?} writes");
+    }
+    // `OrgRole { min }` follows the role; the auditor is outside the order.
+    set_role("member");
+    assert!(role(&me, OrgRole::Member, DEFAULT_ORG));
+    assert!(!role(&me, OrgRole::TeamLead, DEFAULT_ORG));
+    assert!(!role(&me, OrgRole::Auditor, DEFAULT_ORG), "a member reads no audit export");
+    set_role("auditor");
+    assert_eq!(gate(&me, false).unwrap_err().reason_code(), Some("role_read_only"));
+    assert!(role(&me, OrgRole::Auditor, DEFAULT_ORG));
+    assert!(!role(&me, OrgRole::Member, DEFAULT_ORG), "an auditor writes nothing");
+    set_role("org_admin");
+    assert!(role(&me, OrgRole::OrgAdmin, DEFAULT_ORG));
+    assert!(!role(&me, OrgRole::OrgOwner, DEFAULT_ORG));
+    assert!(!Authz::new(&cfg).holds(&me, &hub, DEFAULT_ORG), "an admin is no hub owner");
+
+    // The membership must still be the caller's: its own name, an active user.
+    let renamed = session_caller(DEFAULT_ORG, "someone-else", PERSON_B, ActorKind::Person);
+    assert_eq!(gate(&renamed, true).unwrap_err().reason_code(), Some("membership_required"));
+    assert!(!role(&renamed, OrgRole::Member, DEFAULT_ORG));
+
+    // Same name, other organization: a membership `member-1` in B, for a user
+    // with none in the default organization, grants nothing here, and a role
+    // in B is no role over the default organization's rows.
+    user(&db, THIRD);
+    member(&db, ORG_B, THIRD, "member-1", "org_owner");
+    let stranger = session_caller(DEFAULT_ORG, "member-1", THIRD, ActorKind::Person);
+    assert_eq!(gate(&stranger, true).unwrap_err().reason_code(), Some("membership_required"));
+    assert!(!role(&stranger, OrgRole::Member, DEFAULT_ORG));
+    let in_b = session_caller(ORG_B, "member-1", THIRD, ActorKind::Person);
+    assert!(gate(&in_b, false).is_ok());
+    assert!(!role(&in_b, OrgRole::Member, DEFAULT_ORG), "another organization's rows");
+
+    // A suspended organization: its owner and auditor read only, every other
+    // role is refused.
+    sql(&db, &format!("UPDATE orgs SET status = 'suspended' WHERE id = '{ORG_B}'"));
+    for (r, reads) in [("org_owner", true), ("auditor", true), ("org_admin", false), ("member", false)] {
+        sql(&db, &format!("UPDATE org_memberships SET role = '{r}' WHERE user_id = '{THIRD}'"));
+        assert_eq!(gate(&in_b, true).is_ok(), reads, "{r} reads");
+        assert_eq!(gate(&in_b, false).unwrap_err().reason_code(), Some("organization_suspended"), "{r}");
+    }
+
+    // A caller that is no person session is not gated and holds no role: an
+    // agent, and a hub owner signed in by bearer token (no principal).
+    let agent = ua_core::Caller {
+        kind: ActorKind::Agent,
+        ..ua_core::Caller::local("member-1", ua_core::identity::Transport::Http)
+    };
+    assert!(gate(&agent, false).is_ok());
+    assert!(!role(&agent, OrgRole::Member, DEFAULT_ORG));
+    let bearer = ua_core::Caller {
+        kind: ActorKind::Human,
+        ..ua_core::Caller::local("operator", ua_core::identity::Transport::Http)
+    };
+    assert!(gate(&bearer, false).is_ok());
+    assert!(!role(&bearer, OrgRole::Member, DEFAULT_ORG));
+
+    // A read that fails refuses: never a role, never a pass.
+    sql(&db, "ALTER TABLE org_memberships RENAME TO org_memberships_gone");
+    set_role_fails(&db);
+    assert!(gate(&me, true).is_err());
+    let failed = read(&db, {
+        let me = me.clone();
+        move |c| Ok(authz::holds_org_role(c, &me, OrgRole::Member, DEFAULT_ORG).is_err())
+    });
+    assert!(failed);
+}
+
+fn set_role_fails(db: &Db) {
+    assert!(
+        db.read(|c| Ok(c.query_row("SELECT 1 FROM org_memberships", [], |r| r.get::<_, i64>(0))?)).is_err()
+    );
 }

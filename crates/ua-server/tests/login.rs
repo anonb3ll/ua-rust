@@ -550,7 +550,9 @@ async fn switching_organization_rotates_the_session_id_and_the_csrf_token() {
 
 /// A switch to an organization the person holds no signing-in membership in
 /// answers exactly as one that does not exist, and leaves the session as it
-/// was.
+/// was. Every role signs in since slice M2c, so the membership that does not
+/// is a `member` of a suspended organization (only its owners and auditors
+/// sign in, to read).
 #[tokio::test]
 async fn a_refused_switch_never_says_whether_the_organization_exists() {
     let hub = TestHub::new(config());
@@ -559,6 +561,7 @@ async fn a_refused_switch_never_says_whether_the_organization_exists() {
     add_org(&hub, ORG_B);
     add_org(&hub, "org-login-c");
     add_member(&hub, "org-login-c", &id, "member-1", "member");
+    exec(&hub, "UPDATE orgs SET status = 'suspended' WHERE id = 'org-login-c'");
     let csrf = hub.csrf(&cookie).await;
     let mut answers = Vec::new();
     for org in [ORG_B, "org-login-c", "org-login-nowhere"] {
@@ -714,10 +717,10 @@ async fn a_removed_hub_owner_keeps_the_membership_but_no_hub_authority_by_id() {
     let v = v.unwrap();
     assert_eq!(
         (v["identity"].as_str(), v["kind"].as_str(), v["hub_owner"].as_bool(), v["org_id"].as_str()),
-        (Some("operator"), Some("member"), Some(false), Some("default"))
+        (Some("operator"), Some("person"), Some(false), Some("default"))
     );
     let who = json_body(hub.send(get("/api/whoami", Some(&removed), None)).await).await;
-    assert_eq!((who["kind"].as_str(), who["profile"].as_str()), (Some("member"), Some("reviewer")));
+    assert_eq!((who["kind"].as_str(), who["profile"].as_str()), (Some("person"), Some("reviewer")));
 
     // Tenant access: reads of its own organization still work.
     let (status, v) = cookie_call(&hub, &removed, "task_list", json!({})).await;

@@ -36,7 +36,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use ua_core::{ActorKind, Caller, UaError, UaResult};
+use ua_core::{Caller, UaError, UaResult};
 use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
 
 use crate::registry::{Registry, ToolCtx, blocking, tool};
@@ -164,14 +164,15 @@ pub(crate) fn row_map(r: &Row<'_>) -> rusqlite::Result<Map<String, Value>> {
 /// is refused rather than silently rewritten.
 pub(crate) fn write_identity(caller: &Caller, claimed: Option<&str>) -> UaResult<String> {
     let claimed = claimed.map(str::trim).filter(|s| !s.is_empty());
-    match caller.kind {
-        ActorKind::Anonymous | ActorKind::System => Ok(claimed.unwrap_or(&caller.label).to_string()),
-        ActorKind::Agent | ActorKind::Human | ActorKind::Member => match claimed {
-            Some(c) if c != caller.label => Err(UaError::denied(
+    // A verified caller of any kind (agent, hub owner or other person).
+    match ua_org::authz::verified_label(caller) {
+        None => Ok(claimed.unwrap_or(&caller.label).to_string()),
+        Some(label) => match claimed {
+            Some(c) if c != label => Err(UaError::denied(
                 "identity_mismatch",
-                format!("claimed {c:?} but the caller is verified as {:?}", caller.label),
+                format!("claimed {c:?} but the caller is verified as {label:?}"),
             )),
-            _ => Ok(caller.label.clone()),
+            _ => Ok(label.to_string()),
         },
     }
 }
