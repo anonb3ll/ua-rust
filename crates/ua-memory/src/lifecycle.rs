@@ -11,11 +11,12 @@ use super::note::{
     self, DELETED_BY_HUMAN_TAG, DELETED_TAG, SUPERSEDED_BY_HUMAN_TAG, assert_privileged, emit, json_list,
     json_text, ledger_label, verified,
 };
+use super::scope::ReadScope;
 
 /// Soft-delete note `id` of the caller's organization as `caller`: its
 /// content becomes an attributed tombstone and it is tagged [`DELETED_TAG`].
-/// Returns `{deleted}`; `false` for a missing note, and for another
-/// organization's, alike.
+/// Returns `{deleted}`; `false` for a missing note, another organization's
+/// and one the caller cannot see, alike.
 pub async fn delete(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaResult<Value> {
     let Some(actor) = verified(caller).map(str::to_string) else {
         return Err(UaError::denied(
@@ -24,10 +25,12 @@ pub async fn delete(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRes
         ));
     };
     let human = ua_org::authz::human(caller);
-    let (label, org, clock) = (caller.label.clone(), caller.org_id.clone(), cfg.clock);
+    let (who, label, org, clock) = (caller.clone(), caller.label.clone(), caller.org_id.clone(), cfg.clock);
     db.write_async(move |tx| {
         note::require_org(tx, &org)?;
-        let Some(n) = note::fetch(tx, &org, &id)? else { return Ok(json!({ "deleted": false })) };
+        // A note the caller cannot see answers like a missing one.
+        let scope = ReadScope::for_caller(tx, &who)?;
+        let Some(n) = note::fetch(tx, &scope, &id)? else { return Ok(json!({ "deleted": false })) };
         if n.is_deleted() {
             return Ok(json!({ "deleted": false }));
         }
@@ -91,7 +94,14 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
     db.write_async(move |tx| {
         let org = caller.org_id.clone();
         note::require_org(tx, &org)?;
-        let n = note::require(tx, &org, &id)?;
+        let scope = ReadScope::for_caller(tx, &caller)?;
+        let n = note::require(tx, &scope, &id)?;
+        // A replacement the caller cannot see is treated as no replacement
+        // (as the eligibility filter treats it): its id is never returned.
+        let superseded_by = match &n.superseded_by {
+            Some(by) if note::fetch(tx, &scope, by)?.is_some() => Some(by.clone()),
+            _ => None,
+        };
         let actor = verified(&caller).map(str::to_string);
         let human = ua_org::authz::human(&caller);
         if n.is_deleted() {
@@ -180,7 +190,7 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
                 }),
                 &caller.label,
             )?;
-            let revision = note::require(tx, &org, &id)?.revision();
+            let revision = note::require_unscoped(tx, &org, &id)?.revision();
             let mut res = json!({
                 "id": id,
                 "restored": true,
@@ -189,14 +199,14 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
                 "restored_version": version,
                 "revision": revision,
             });
-            if let Some(by) = &n.superseded_by {
+            if let Some(by) = &superseded_by {
                 // Undelete only; a second memory_restore re-promotes it.
                 res["superseded_by"] = json!(by);
             }
             return Ok(res);
         }
 
-        let Some(was) = n.superseded_by.clone() else {
+        let Some(was) = superseded_by else {
             return Ok(json!({ "id": id, "restored": false, "was_superseded_by": null }));
         };
         // Restore reverses a supersede: require a verified caller, enforce the
@@ -210,7 +220,7 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
                     "restoring a superseded memory note requires a verified identity",
                 ));
             };
-            let repl_author = note::fetch(tx, &org, &was)?.and_then(|r| r.author);
+            let repl_author = note::fetch(tx, &scope, &was)?.and_then(|r| r.author);
             let human_superseded = n.tags.iter().any(|t| t == SUPERSEDED_BY_HUMAN_TAG)
                 || repl_author.as_deref().is_some_and(|a| humans.iter().any(|h| h == a));
             if human_superseded {
@@ -278,10 +288,12 @@ pub async fn feedback(db: &Db, cfg: &Config, caller: &Caller, id: String, signal
         return Err(UaError::invalid("signal must be one of helpful, not_helpful, stale, wrong"));
     };
     let column = *column;
-    let (label, org, now) = (caller.label.clone(), caller.org_id.clone(), cfg.clock.now());
+    let (who, label, org, now) =
+        (caller.clone(), caller.label.clone(), caller.org_id.clone(), cfg.clock.now());
     db.write_async(move |tx| {
         note::require_org(tx, &org)?;
-        note::require(tx, &org, &id)?;
+        let scope = ReadScope::for_caller(tx, &who)?;
+        note::require(tx, &scope, &id)?;
         // Feedback is not an edit: content, tags and updated_at stay. A
         // helpful vote is also an explicit upvote for ranking.
         let upvote = if signal == "helpful" { ", upvoted_count = upvoted_count + 1" } else { "" };
@@ -290,10 +302,10 @@ pub async fn feedback(db: &Db, cfg: &Config, caller: &Caller, id: String, signal
             params![id, org],
         )?;
         emit(tx, &org, "agent.memory.feedback", json!({ "id": id, "signal": signal }), &label)?;
-        let n = note::require(tx, &org, &id)?;
-        let open = note::open_contradictions(tx, &org, None, &now)?.get(&id).copied().unwrap_or(0);
+        let n = note::require(tx, &scope, &id)?;
+        let open = note::open_contradictions(tx, &scope, None, &now)?.get(&id).copied().unwrap_or(0);
         let mut res = json!({ "id": id, "signal": signal });
-        if let (Some(obj), Value::Object(summary)) = (res.as_object_mut(), n.summary()) {
+        if let (Some(obj), Value::Object(summary)) = (res.as_object_mut(), n.summary_in(tx, &scope)?) {
             obj.extend(summary);
         }
         res["confidence_posterior"] = n.confidence_block(open);

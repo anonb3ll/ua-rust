@@ -204,21 +204,6 @@ pub(crate) fn emit_for_org(
     Ok(())
 }
 
-/// Append a ledger event to `DEFAULT_ORG`, attributed to the caller.
-///
-/// Legacy helper retained only for the cycles and delegation families until
-/// they migrate to [`emit_for_org`] (#2954).
-pub(crate) fn emit(tx: &mut WriteTx<'_>, caller: &Caller, channel: &str, payload: Value) -> UaResult<()> {
-    // ORG-EVENT-DEFAULT: retained until `cycles` and `delegation` convert to
-    // row-org events via `emit_for_org` (#2954). Those callers pass another
-    // organization's free text and labels through `ledger_text` or
-    // `ledger_label`, so only ids, counts and statuses reach the default
-    // ledger (`delegation::org_emit` also gives such an event the neutral
-    // `system` originator).
-    ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, channel, payload).by(caller.label.clone()))?;
-    Ok(())
-}
-
 fn new_plan_id() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);

@@ -1,6 +1,6 @@
 //! The note row, timestamps, identity guards and the shared eligibility filter.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -10,6 +10,7 @@ use ua_core::{ActorKind, Caller, UaError, UaResult};
 use ua_store::{EventInput, WriteTx, ledger};
 
 use super::rank;
+use super::scope::{MEMORY_SCOPE_M, MEMORY_SCOPE_S, ReadScope};
 
 /// Tag a soft-deleted note carries. Not a column, so it travels with exports.
 pub(crate) const DELETED_TAG: &str = "meta:deleted";
@@ -45,7 +46,7 @@ pub(crate) const NOTE_COLS: &str = "m.id, m.title, m.content, m.tags, m.author, 
      m.updated_at, m.salience, m.confidence, m.last_accessed, m.access_count, m.source_host, \
      m.superseded_by, m.expires_at, m.feedback_helpful, m.feedback_not_helpful, m.feedback_stale, \
      m.feedback_wrong, m.recalled_count, m.upvoted_count, m.epistemic, m.evidence, m.valid_from, \
-     m.valid_to, m.contradicts, m.seq";
+     m.valid_to, m.contradicts, m.seq, m.org_id, m.visibility, m.owner_type, m.owner_id, m.owner_verified";
 
 /// One stored note.
 #[derive(Debug, Clone)]
@@ -76,6 +77,15 @@ pub(crate) struct Note {
     pub contradicts: Vec<String>,
     /// Insertion order (the `memory` rowid). Search breaks score ties on it.
     pub seq: i64,
+    pub org_id: String,
+    /// `private` or `org` (`memory.scope.v1`).
+    pub visibility: String,
+    /// `human`, `agent`, `org` (or `team` once v2 exists).
+    pub owner_type: Option<String>,
+    /// A key, never a label: `users.id`, the agent id or the organization id.
+    pub owner_id: Option<String>,
+    /// The hub can prove the owner wrote it (or an operator attested it).
+    pub owner_verified: bool,
 }
 
 pub(crate) fn json_list(raw: Option<String>) -> Vec<String> {
@@ -127,6 +137,11 @@ impl Note {
             valid_to: r.get(24)?,
             contradicts: json_list(r.get(25)?),
             seq: r.get(26)?,
+            org_id: r.get(27)?,
+            visibility: r.get(28)?,
+            owner_type: r.get(29)?,
+            owner_id: r.get(30)?,
+            owner_verified: r.get::<_, i64>(31)? != 0,
         })
     }
 
@@ -154,8 +169,8 @@ impl Note {
         !(self.superseded_by.is_some() && self.valid_to.is_none())
     }
 
-    /// The summary every listing returns.
-    pub(crate) fn summary(&self) -> Value {
+    /// The stored summary, unscrubbed: readers render [`Self::summary_seen`].
+    fn summary(&self) -> Value {
         let mut v = json!({
             "id": self.id,
             "title": self.title,
@@ -173,6 +188,10 @@ impl Note {
             "feedback_not_helpful": self.feedback[1],
             "feedback_stale": self.feedback[2],
             "feedback_wrong": self.feedback[3],
+            "visibility": self.visibility,
+            "owner_type": self.owner_type,
+            "owner_id": self.owner_id,
+            "owner_verified": self.owner_verified,
         });
         // Epistemic fields appear only on a labelled note.
         if let Some(e) = &self.epistemic {
@@ -191,6 +210,47 @@ impl Note {
             v["valid_to"] = json!(t);
         }
         v
+    }
+
+    /// The notes this note links to by `superseded_by` and `contradicts`:
+    /// what [`Self::summary_seen`] needs to know the visibility of.
+    pub(crate) fn linked_ids(&self) -> Vec<String> {
+        let mut ids = self.contradicts.clone();
+        ids.extend(self.superseded_by.iter().cloned());
+        ids
+    }
+
+    /// Is the note superseded by a note in `seen` (the caller can see)?
+    pub(crate) fn superseded_seen(&self, seen: &HashSet<String>) -> bool {
+        self.superseded_by.as_ref().is_some_and(|by| seen.contains(by))
+    }
+
+    /// [`Self::summary`] as a caller who can see the notes in `seen` sees it:
+    /// a `superseded_by` naming a note outside `seen` reads as `null`, and
+    /// `contradicts` lists only notes in `seen`, so neither the hiding nor
+    /// the hidden id leaks. The stored row (and [`Self::revision`]) is
+    /// unchanged.
+    pub(crate) fn summary_seen(&self, seen: &HashSet<String>) -> Value {
+        let mut v = self.summary();
+        if self.superseded_by.is_some() && !self.superseded_seen(seen) {
+            v["superseded_by"] = Value::Null;
+        }
+        if !self.contradicts.is_empty() {
+            let shown: Vec<&String> = self.contradicts.iter().filter(|id| seen.contains(*id)).collect();
+            if shown.is_empty() {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("contradicts");
+                }
+            } else {
+                v["contradicts"] = json!(shown);
+            }
+        }
+        v
+    }
+
+    /// [`Self::summary_seen`] for `scope`, looking the links up.
+    pub(crate) fn summary_in(&self, conn: &Connection, scope: &ReadScope) -> UaResult<Value> {
+        Ok(self.summary_seen(&visible_ids(conn, scope, &self.linked_ids())?))
     }
 
     /// `sha256:<hex>` over every edited field (not the access, recall or
@@ -216,6 +276,14 @@ impl Note {
             ["valid_from", self.valid_from],
             ["valid_to", self.valid_to],
             ["contradicts", self.contradicts],
+            // Scope (`memory.scope.v1`). `team_id` is the empty string until
+            // `memory.scope.v2` adds the column, and stays empty for a note
+            // without a team, so a revision changes once, when v1 applies.
+            ["org_id", self.org_id],
+            ["visibility", self.visibility],
+            ["team_id", ""],
+            ["owner_type", self.owner_type],
+            ["owner_id", self.owner_id],
         ]);
         format!("sha256:{}", hex::encode(Sha256::digest(state.to_string().as_bytes())))
     }
@@ -235,9 +303,25 @@ pub(crate) fn text_sha(text: &str) -> String {
     hex::encode(Sha256::digest(text.as_bytes()))
 }
 
-/// Note `id` of organization `org`. Another organization's note answers
-/// exactly like a missing one.
-pub(crate) fn fetch(conn: &Connection, org: &str, id: &str) -> UaResult<Option<Note>> {
+/// Note `id`, if `scope` can see it. Another organization's note and a note
+/// the scope cannot see answer exactly like a missing one.
+pub(crate) fn fetch(conn: &Connection, scope: &ReadScope, id: &str) -> UaResult<Option<Note>> {
+    let (pred, mut p) = (MEMORY_SCOPE_M, scope.binds());
+    p.insert(0, SqlValue::Text(id.to_string()));
+    Ok(conn
+        .query_row(
+            &format!("SELECT {NOTE_COLS} FROM memory m WHERE m.id = ? AND {pred}"),
+            rusqlite::params_from_iter(p),
+            Note::from_row,
+        )
+        .optional()?)
+}
+
+/// Note `id` of organization `org` whatever its visibility: only for a
+/// write path re-reading the row it has just written or checked through
+/// [`fetch`], or a hub job acting on no caller's behalf. Never returned to a
+/// caller as a read.
+pub(crate) fn fetch_unscoped(conn: &Connection, org: &str, id: &str) -> UaResult<Option<Note>> {
     Ok(conn
         .query_row(
             &format!("SELECT {NOTE_COLS} FROM memory m WHERE m.id = ?1 AND m.org_id = ?2"),
@@ -247,8 +331,34 @@ pub(crate) fn fetch(conn: &Connection, org: &str, id: &str) -> UaResult<Option<N
         .optional()?)
 }
 
-pub(crate) fn require(conn: &Connection, org: &str, id: &str) -> UaResult<Note> {
-    fetch(conn, org, id)?.ok_or_else(|| UaError::not_found(format!("no memory note with id {id:?}")))
+/// The one `not_found` for a note that is missing, in another organization,
+/// or invisible to the caller: same code, same message.
+pub(crate) fn not_found(id: &str) -> UaError {
+    UaError::not_found(format!("no memory note with id {id:?}"))
+}
+
+pub(crate) fn require(conn: &Connection, scope: &ReadScope, id: &str) -> UaResult<Note> {
+    fetch(conn, scope, id)?.ok_or_else(|| not_found(id))
+}
+
+/// [`fetch_unscoped`] that must find the row (the write path's re-read).
+pub(crate) fn require_unscoped(conn: &Connection, org: &str, id: &str) -> UaResult<Note> {
+    fetch_unscoped(conn, org, id)?.ok_or_else(|| not_found(id))
+}
+
+/// Which of `ids` `scope` can see.
+pub(crate) fn visible_ids(conn: &Connection, scope: &ReadScope, ids: &[String]) -> UaResult<HashSet<String>> {
+    if ids.is_empty() {
+        return Ok(Default::default());
+    }
+    let (pred, sp) = (MEMORY_SCOPE_M, scope.binds());
+    let mut p = vec![SqlValue::Text(json_text(ids))];
+    p.extend(sp);
+    let mut stmt = conn.prepare(&format!(
+        "SELECT m.id FROM memory m WHERE m.id IN (SELECT value FROM json_each(?)) AND {pred}"
+    ))?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(p), |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 /// Fetch the given notes (any order) that also pass `filter` (which names
@@ -413,9 +523,10 @@ pub struct Filter {
 /// What makes a note eligible for search, listing or a contradiction count.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Eligibility {
-    /// The organization whose notes are eligible. Always set: the default
-    /// (empty) matches no note.
-    pub org: String,
+    /// The organization whose notes are eligible, and the caller's reach in
+    /// it. Always set: the default (empty organization) matches no note,
+    /// and the default reach is `org` notes only.
+    pub scope: ReadScope,
     /// Notes must carry all of these (`untagged` selects notes without tags).
     pub tags: Vec<String>,
     pub author: Option<String>,
@@ -429,31 +540,42 @@ pub(crate) struct Eligibility {
 
 impl Eligibility {
     pub(crate) fn filter(&self) -> Filter {
-        // The organization comes first, so every query built on this filter
-        // (the FTS leg, the vector scan, listing) ranks and caps only the
-        // caller's organization's notes.
+        // The organization and the caller's reach come first, so every query
+        // built on this filter (the FTS leg, the vector scan, listing, a
+        // contradiction count) ranks and caps only notes the caller can see.
+        let (scope_sql, mut p) = (MEMORY_SCOPE_M, self.scope.binds());
         let mut sql = vec![
-            "m.org_id = ?".to_string(),
+            scope_sql.to_string(),
             "NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?)".to_string(),
         ];
-        let mut p = vec![SqlValue::Text(self.org.clone()), SqlValue::Text(DELETED_TAG.into())];
+        p.push(SqlValue::Text(DELETED_TAG.into()));
         if !wants_index_notes(&self.tags) {
             sql.push("NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?)".into());
             p.push(SqlValue::Text(INDEX_TAG.into()));
         }
+        // A `superseded_by` naming a note the caller cannot see is treated
+        // as NULL, so a hidden replacement neither hides the note nor
+        // reveals that it exists.
+        let (sup_sql, sup_p) = (MEMORY_SCOPE_S, self.scope.binds());
+        let unsuperseded = format!(
+            "(m.superseded_by IS NULL OR NOT EXISTS (SELECT 1 FROM memory s WHERE s.id = m.superseded_by AND {sup_sql}))"
+        );
         match &self.as_of {
-            None => sql.push("m.superseded_by IS NULL".into()),
+            None => {
+                sql.push(unsuperseded);
+                p.extend(sup_p);
+            }
             Some(at) => {
-                sql.push(
+                sql.push(format!(
                     "(m.valid_from IS NULL OR m.valid_from <= ?) AND (m.valid_to IS NULL OR ? < m.valid_to) \
-                     AND m.created_at <= ? AND (m.superseded_by IS NULL OR m.valid_to IS NOT NULL)"
-                        .into(),
-                );
+                     AND m.created_at <= ? AND ({unsuperseded} OR m.valid_to IS NOT NULL)"
+                ));
                 p.extend([
                     SqlValue::Text(at.clone()),
                     SqlValue::Text(at.clone()),
                     SqlValue::Text(at.clone()),
                 ]);
+                p.extend(sup_p);
             }
         }
         if let Some(h) = &self.source_host {
@@ -488,12 +610,14 @@ impl Eligibility {
 /// decides expiry.
 pub(crate) fn open_contradictions(
     conn: &Connection,
-    org: &str,
+    scope: &ReadScope,
     as_of: Option<&str>,
     now: &str,
 ) -> UaResult<HashMap<String, i64>> {
+    // Only disputing notes the caller can see count, so a hidden
+    // contradiction moves neither a visible note's confidence nor its rank.
     let elig = Eligibility {
-        org: org.to_string(),
+        scope: scope.clone(),
         as_of: as_of.map(str::to_string),
         now: now.to_string(),
         ..Default::default()
@@ -516,10 +640,11 @@ pub(crate) fn open_contradictions(
     Ok(out)
 }
 
-/// A note another note points at (supersedes / contradicts): must exist in
-/// organization `org` and not be deleted.
-pub(crate) fn linked_note(conn: &Connection, org: &str, id: &str, field: &str) -> UaResult<Note> {
-    let note = fetch(conn, org, id)?
+/// A note another note points at (supersedes / contradicts): must be
+/// visible to `scope` and not be deleted. A hidden note answers like a
+/// missing one.
+pub(crate) fn linked_note(conn: &Connection, scope: &ReadScope, id: &str, field: &str) -> UaResult<Note> {
+    let note = fetch(conn, scope, id)?
         .ok_or_else(|| UaError::invalid(format!("{field}: no memory note with id {id:?}")))?;
     if note.is_deleted() {
         return Err(UaError::invalid(format!("{field}: memory note {id:?} is deleted")));
@@ -528,46 +653,63 @@ pub(crate) fn linked_note(conn: &Connection, org: &str, id: &str, field: &str) -
 }
 
 /// The note's typed links, derived from its supersede pointer, its
-/// `contradicts` list and its `memory:<id>` evidence refs. Only organization
-/// `org`'s notes are followed: a ref naming another organization's note
-/// shows no title, and that note's inbound links are never listed.
-pub(crate) fn note_links(conn: &Connection, org: &str, note: &Note) -> UaResult<Value> {
-    let title_of = |id: &str| -> UaResult<Option<String>> {
+/// `contradicts` list and its `memory:<id>` evidence refs. Only notes
+/// `scope` can see are listed, in either direction: a link to a note in
+/// another organization or hidden from the caller is left out, id and all,
+/// so the list is no oracle for notes the caller cannot read.
+pub(crate) fn note_links(conn: &Connection, scope: &ReadScope, note: &Note) -> UaResult<Value> {
+    let title_of = |id: &str| -> UaResult<Option<Option<String>>> {
+        let (pred, mut p) = (MEMORY_SCOPE_M, scope.binds());
+        p.insert(0, SqlValue::Text(id.to_string()));
         Ok(conn
-            .query_row("SELECT title FROM memory WHERE id = ?1 AND org_id = ?2", params![id, org], |r| {
-                r.get::<_, Option<String>>(0)
-            })
-            .optional()?
-            .flatten())
+            .query_row(
+                &format!("SELECT m.title FROM memory m WHERE m.id = ? AND {pred}"),
+                rusqlite::params_from_iter(p),
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?)
     };
     let mut out = Vec::new();
-    let replaced = superseded_notes(conn, org, &note.id)?;
+    let replaced = superseded_notes(conn, scope, &note.id)?;
     for id in &replaced {
-        out.push(json!({ "id": id, "rel": "supersedes", "title": title_of(id)? }));
+        if let Some(title) = title_of(id)? {
+            out.push(json!({ "id": id, "rel": "supersedes", "title": title }));
+        }
     }
     for id in &note.contradicts {
-        out.push(json!({ "id": id, "rel": "contradicts", "title": title_of(id)? }));
+        if let Some(title) = title_of(id)? {
+            out.push(json!({ "id": id, "rel": "contradicts", "title": title }));
+        }
     }
     for r in &note.evidence {
-        if let Some(id) = r.strip_prefix("memory:") {
-            out.push(json!({ "id": id, "rel": "evidence", "title": title_of(id)? }));
+        if let Some(id) = r.strip_prefix("memory:")
+            && let Some(title) = title_of(id)?
+        {
+            out.push(json!({ "id": id, "rel": "evidence", "title": title }));
         }
     }
     let mut inbound = Vec::new();
-    if let Some(by) = &note.superseded_by {
-        inbound.push(json!({ "id": by, "rel": "supersedes", "title": title_of(by)? }));
+    if let Some(by) = &note.superseded_by
+        && let Some(title) = title_of(by)?
+    {
+        inbound.push(json!({ "id": by, "rel": "supersedes", "title": title }));
     }
-    let mut stmt = conn.prepare(
+    let (pred, sp) = (MEMORY_SCOPE_M, scope.binds());
+    let mut stmt = conn.prepare(&format!(
         "SELECT m.id, m.title, \
-           EXISTS (SELECT 1 FROM json_each(m.contradicts) WHERE value = ?1), \
-           EXISTS (SELECT 1 FROM json_each(m.evidence) WHERE value = ?2) \
+           EXISTS (SELECT 1 FROM json_each(m.contradicts) WHERE value = ?), \
+           EXISTS (SELECT 1 FROM json_each(m.evidence) WHERE value = ?) \
          FROM memory m \
-         WHERE m.org_id = ?3 AND ( \
-            (m.contradicts IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(m.contradicts) WHERE value = ?1)) \
-            OR (m.evidence IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(m.evidence) WHERE value = ?2))) \
-         ORDER BY m.created_at, m.id LIMIT 200",
-    )?;
-    let rows = stmt.query_map(params![note.id, format!("memory:{}", note.id), org], |r| {
+         WHERE {pred} AND ( \
+            (m.contradicts IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(m.contradicts) WHERE value = ?)) \
+            OR (m.evidence IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(m.evidence) WHERE value = ?))) \
+         ORDER BY m.created_at, m.id LIMIT 200"
+    ))?;
+    let ev = format!("memory:{}", note.id);
+    let mut p = vec![SqlValue::Text(note.id.clone()), SqlValue::Text(ev.clone())];
+    p.extend(sp);
+    p.extend([SqlValue::Text(note.id.clone()), SqlValue::Text(ev)]);
+    let rows = stmt.query_map(rusqlite::params_from_iter(p), |r| {
         Ok((
             r.get::<_, String>(0)?,
             r.get::<_, Option<String>>(1)?,
@@ -589,11 +731,15 @@ pub(crate) fn note_links(conn: &Connection, org: &str, note: &Note) -> UaResult<
     Ok(json!({ "out": out, "in": inbound }))
 }
 
-/// The ids of organization `org`'s notes that `id` superseded, oldest first.
-pub(crate) fn superseded_notes(conn: &Connection, org: &str, id: &str) -> UaResult<Vec<String>> {
-    let mut stmt = conn
-        .prepare("SELECT id FROM memory WHERE superseded_by = ?1 AND org_id = ?2 ORDER BY created_at, id")?;
-    Ok(stmt.query_map(params![id, org], |r| r.get(0))?.collect::<Result<_, _>>()?)
+/// The ids of the notes `id` superseded that `scope` can see, oldest first.
+pub(crate) fn superseded_notes(conn: &Connection, scope: &ReadScope, id: &str) -> UaResult<Vec<String>> {
+    let (pred, sp) = (MEMORY_SCOPE_M, scope.binds());
+    let mut stmt = conn.prepare(&format!(
+        "SELECT m.id FROM memory m WHERE m.superseded_by = ? AND {pred} ORDER BY m.created_at, m.id"
+    ))?;
+    let mut p = vec![SqlValue::Text(id.to_string())];
+    p.extend(sp);
+    Ok(stmt.query_map(rusqlite::params_from_iter(p), |r| r.get(0))?.collect::<Result<_, _>>()?)
 }
 
 /// The newest version captured in `memory_versions` for note `id` (0 for none).

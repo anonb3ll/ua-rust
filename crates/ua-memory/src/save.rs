@@ -13,6 +13,7 @@ use super::note::{
     json_text, ledger_label, ledger_text, linked_note, text_sha, verified, write_author,
 };
 use super::rank;
+use super::scope::{self, ReadScope, Visibility};
 use crate::blocking;
 
 /// What to save. The `memory_save` tool documents each field for agents.
@@ -69,6 +70,12 @@ pub struct SaveRequest {
     /// On update: the `revision` `memory_get` returned. If the note changed
     /// since, nothing is written and the call fails with `conflict`.
     pub expected_revision: Option<String>,
+    /// `private` (the owner only: a verified human, or an agent whose
+    /// credential names its id) or `org` (every member of the organization).
+    /// On create, omitted takes the organization's default, or the
+    /// visibility of the note it supersedes; on update, omitted keeps it.
+    /// Only the owner widens a note. `team` is not available yet.
+    pub visibility: Option<String>,
 }
 
 /// Validated arguments.
@@ -93,6 +100,7 @@ struct Prepared {
     contradicts: Option<Vec<String>>,
     evidence_replace: bool,
     expected_revision: Option<String>,
+    visibility: Option<Visibility>,
 }
 
 fn unit_interval(v: Option<f64>, field: &str) -> UaResult<Option<f64>> {
@@ -110,6 +118,7 @@ impl Prepared {
             return Err(UaError::invalid("content must not be empty"));
         }
         let author = write_author(caller, a.author)?;
+        let visibility = a.visibility.as_deref().map(Visibility::parse).transpose()?;
         let epistemic = match a.epistemic.as_deref().map(|s| s.trim().to_lowercase()) {
             None => None,
             Some(e) if e == "fact" || e == "inferred" => Some(e),
@@ -217,8 +226,17 @@ impl Prepared {
             contradicts,
             evidence_replace: a.evidence_replace,
             expected_revision: a.expected_revision,
+            visibility,
         })
     }
+}
+
+/// A memory event's free-text field: recorded (under the default-ledger
+/// rule of [`ledger_text`]) only for an `org` note. A `private` note's
+/// event carries ids only, never its title, tags, author or revision (a
+/// plain hash lets an auditor confirm guessed content).
+fn scoped_text(org: &str, visibility: &str, v: Value) -> Value {
+    if visibility == Visibility::Org.as_str() { ledger_text(org, v) } else { Value::Null }
 }
 
 struct Outcome {
@@ -266,10 +284,14 @@ pub async fn save(db: &Db, cfg: &Config, caller: &Caller, req: SaveRequest) -> U
             }
         }
         if let Some((v, _)) = create_vecs.as_ref() {
-            let (v, m, content, org) =
-                (v.clone(), identity.clone(), p.content.clone(), caller.org_id.clone());
+            let (v, m, content, who) = (v.clone(), identity.clone(), p.content.clone(), caller.clone());
             let now = cfg.clock.now();
-            similar = db.read_async(move |c| similar_notes(c, &org, &m, &v, &content, &now)).await?;
+            similar = db
+                .read_async(move |c| {
+                    let scope = ReadScope::for_caller(c, &who)?;
+                    similar_notes(c, &scope, &m, &v, &content, &now)
+                })
+                .await?;
         }
     }
     if p.check_only {
@@ -302,7 +324,8 @@ pub async fn save(db: &Db, cfg: &Config, caller: &Caller, req: SaveRequest) -> U
                 let clock = cfg.clock;
                 let res = db
                     .write_async(move |tx| {
-                        if let Some(n) = note::fetch(tx, &org, &id)?
+                        // The writer's own re-read of the row it just committed.
+                        if let Some(n) = note::fetch_unscoped(tx, &org, &id)?
                             && text_sha(&embed_text(n.title.as_deref(), &n.content)) == sha
                         {
                             embed::store_vector(tx, &org, &id, &identity, &v, &sha, &clock.now())?;
@@ -323,18 +346,19 @@ pub async fn save(db: &Db, cfg: &Config, caller: &Caller, req: SaveRequest) -> U
     Ok(result)
 }
 
-/// Organization `org`'s live notes at least [`rank::DEDUP_THRESHOLD`]
-/// similar to a new note's vector.
+/// The live notes `scope` can see that are at least
+/// [`rank::DEDUP_THRESHOLD`] similar to a new note's vector: a note the
+/// caller cannot see is never compared or returned.
 fn similar_notes(
     conn: &rusqlite::Connection,
-    org: &str,
+    scope: &ReadScope,
     model: &str,
     v: &[f32],
     content: &str,
     now: &str,
 ) -> UaResult<Vec<Value>> {
     let elig = Eligibility {
-        org: org.to_string(),
+        scope: scope.clone(),
         include_expired: true,
         now: now.to_string(),
         ..Default::default()
@@ -342,7 +366,7 @@ fn similar_notes(
     let hits = BruteForceIndex.nearest(conn, model, v, &elig.filter(), rank::DEDUP_THRESHOLD, 10)?;
     let mut out = Vec::new();
     for (id, sim) in hits {
-        if let Some(n) = note::fetch(conn, org, &id)? {
+        if let Some(n) = note::fetch(conn, scope, &id)? {
             out.push(json!({
                 "id": id,
                 "title": n.title,
@@ -394,7 +418,12 @@ const SAVE_TOOL: &str = "memory_save";
 /// wrote or last updated the note it names; for anyone else the key is fresh
 /// and the save goes ahead under that caller's scoped key, rather than being
 /// silently answered with another caller's receipt.
-fn saved_receipt(tx: &WriteTx<'_>, caller: &Caller, key: &str) -> UaResult<Option<String>> {
+fn saved_receipt(
+    tx: &WriteTx<'_>,
+    caller: &Caller,
+    scope: &ReadScope,
+    key: &str,
+) -> UaResult<Option<String>> {
     let read = |k: &str| -> UaResult<Option<String>> {
         Ok(tx
             .query_row(
@@ -416,23 +445,29 @@ fn saved_receipt(tx: &WriteTx<'_>, caller: &Caller, key: &str) -> UaResult<Optio
         .ok()
         .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_string));
     let Some(id) = id else { return Ok(None) };
-    let mine = note::fetch(tx, &caller.org_id, &id)?.is_some_and(|n| {
+    let mine = note::fetch(tx, scope, &id)?.is_some_and(|n| {
         let me = Some(caller.label.as_str());
         n.author.as_deref() == me || n.updated_by.as_deref() == me
     });
     Ok(mine.then_some(raw))
 }
 
-fn idempotent_replay(tx: &WriteTx<'_>, caller: &Caller, p: &Prepared) -> UaResult<Option<Value>> {
+fn idempotent_replay(
+    tx: &WriteTx<'_>,
+    caller: &Caller,
+    scope: &ReadScope,
+    p: &Prepared,
+) -> UaResult<Option<Value>> {
     let Some(key) = &p.idempotency_key else { return Ok(None) };
-    let Some(raw) = saved_receipt(tx, caller, key)? else { return Ok(None) };
+    let Some(raw) = saved_receipt(tx, caller, scope, key)? else { return Ok(None) };
     let cached: Value = serde_json::from_str(&raw).map_err(|e| UaError::internal(e.to_string()))?;
-    // A receipt names a note of the caller's organization, or it is not
-    // returned: notes are never hard-deleted, so a receipt whose note this
-    // organization cannot see was written by another one, and returning it
-    // would hand over that note's id and revision. The refusal names neither.
+    // A receipt names a note the caller can see, or it is not returned:
+    // notes are never hard-deleted, so a receipt whose note this caller
+    // cannot see names another organization's note or one narrowed away
+    // from the caller, and returning it would hand over that note's id and
+    // revision. The refusal names neither.
     if let Some(id) = cached.get("id").and_then(Value::as_str)
-        && note::fetch(tx, &caller.org_id, id)?.is_none()
+        && note::fetch(tx, scope, id)?.is_none()
     {
         return Err(UaError::conflict_code(
             "idempotency_key_conflict",
@@ -444,7 +479,7 @@ fn idempotent_replay(tx: &WriteTx<'_>, caller: &Caller, p: &Prepared) -> UaResul
     let check_id = p.id.clone().or_else(|| cached.get("id").and_then(Value::as_str).map(str::to_string));
     let mut replay_tags = p.tags.clone().unwrap_or_default();
     if let Some(id) = check_id
-        && let Some(n) = note::fetch(tx, &caller.org_id, &id)?
+        && let Some(n) = note::fetch(tx, scope, &id)?
     {
         if n.is_deleted() {
             return Err(UaError::invalid(format!(
@@ -486,21 +521,31 @@ fn write(
     clock: Clock,
 ) -> UaResult<Outcome> {
     note::require_org(tx, &caller.org_id)?;
-    if let Some(cached) = idempotent_replay(tx, caller, &p)? {
+    // Every note this save reads (its target, a linked note, a receipt's
+    // note) is read through the caller's scope: a hidden note is not_found.
+    let scope = ReadScope::for_caller(tx, caller)?;
+    if let Some(cached) = idempotent_replay(tx, caller, &scope, &p)? {
         return Ok(Outcome { result: cached, embed_after: None });
     }
     // Read inside the write transaction, so timestamps (and version
     // history) follow commit order under contention.
     let ts = clock.now();
     match p.id.clone() {
-        Some(id) => update(tx, caller, p, &id, &ts),
-        None => create(tx, caller, p, vectors, &ts),
+        Some(id) => update(tx, caller, &scope, p, &id, &ts),
+        None => create(tx, caller, &scope, p, vectors, &ts),
     }
 }
 
-fn update(tx: &mut WriteTx<'_>, caller: &Caller, p: Prepared, id: &str, ts: &str) -> UaResult<Outcome> {
+fn update(
+    tx: &mut WriteTx<'_>,
+    caller: &Caller,
+    scope: &ReadScope,
+    p: Prepared,
+    id: &str,
+    ts: &str,
+) -> UaResult<Outcome> {
     let org = caller.org_id.as_str();
-    let old = note::fetch(tx, org, id)?.ok_or_else(|| {
+    let old = note::fetch(tx, scope, id)?.ok_or_else(|| {
         UaError::not_found(format!("no memory note with id {id:?}; omit id to create a new note"))
     })?;
     if let Some(expected) = &p.expected_revision {
@@ -625,7 +670,7 @@ fn update(tx: &mut WriteTx<'_>, caller: &Caller, p: Prepared, id: &str, ts: &str
             if linked == id {
                 return Err(UaError::invalid("a note cannot contradict itself"));
             }
-            linked_note(tx, org, linked, "contradicts")?;
+            linked_note(tx, scope, linked, "contradicts")?;
         }
     }
     let final_contradicts = p.contradicts.clone().unwrap_or_else(|| old.contradicts.clone());
@@ -638,12 +683,20 @@ fn update(tx: &mut WriteTx<'_>, caller: &Caller, p: Prepared, id: &str, ts: &str
     let final_confidence = p.confidence.or(old.confidence);
     let final_expires =
         if p.clear_expires_at { None } else { p.expires_at.clone().or_else(|| old.expires_at.clone()) };
+    let old_vis = Visibility::from_stored(&old.visibility);
+    let final_vis = match p.visibility {
+        Some(v) if v != old_vis => {
+            change_visibility(tx, caller, &old, author, old_vis, v)?;
+            v
+        }
+        _ => old_vis,
+    };
 
     let since = note::last_version(tx, org, id)?;
     tx.execute(
         "UPDATE memory SET content = ?1, title = ?2, tags = ?3, updated_at = ?4, updated_by = ?5, salience = ?6, \
-         confidence = ?7, expires_at = ?8, epistemic = ?9, evidence = ?10, valid_from = ?11, contradicts = ?12 \
-         WHERE id = ?13 AND org_id = ?14",
+         confidence = ?7, expires_at = ?8, epistemic = ?9, evidence = ?10, valid_from = ?11, contradicts = ?12, \
+         visibility = ?15 WHERE id = ?13 AND org_id = ?14",
         params![
             final_content,
             final_title,
@@ -658,12 +711,14 @@ fn update(tx: &mut WriteTx<'_>, caller: &Caller, p: Prepared, id: &str, ts: &str
             final_valid_from,
             json_opt(&final_contradicts),
             id,
-            org
+            org,
+            final_vis.as_str()
         ],
     )?;
     note::stamp_versions(tx, org, id, since, ts)?;
-    let saved = note::require(tx, org, id)?;
+    let saved = note::require_unscoped(tx, org, id)?;
     let revision = saved.revision();
+    let vis = saved.visibility.as_str();
     emit(
         tx,
         org,
@@ -672,10 +727,11 @@ fn update(tx: &mut WriteTx<'_>, caller: &Caller, p: Prepared, id: &str, ts: &str
             "id": id,
             "created": false,
             "mode": if p.append { "append" } else { "replace" },
-            "author": ledger_label(org, author),
-            "title": ledger_text(org, json!(saved.title)),
-            "tags": ledger_text(org, json!(saved.tags)),
-            "revision": ledger_text(org, json!(revision)),
+            "visibility": vis,
+            "author": if vis == Visibility::Org.as_str() { ledger_label(org, author) } else { Value::Null },
+            "title": scoped_text(org, vis, json!(saved.title)),
+            "tags": scoped_text(org, vis, json!(saved.tags)),
+            "revision": scoped_text(org, vis, json!(revision)),
         }),
         &caller.label,
     )?;
@@ -685,6 +741,63 @@ fn update(tx: &mut WriteTx<'_>, caller: &Caller, p: Prepared, id: &str, ts: &str
         (old.title.as_deref(), old.content.as_str()) != (saved.title.as_deref(), saved.content.as_str());
     let embed_after = changed.then(|| (id.to_string(), saved.title.clone(), saved.content.clone()));
     Ok(Outcome { result, embed_after })
+}
+
+/// Change a note's visibility from `from` to `to`, or refuse. Widening is
+/// the owner's alone; narrowing is the owner's or a verified human's, and
+/// needs an owner a `private` read can match. A note that supersedes
+/// another cannot be narrowed below it, so superseding never hides a note
+/// from someone who could read it.
+fn change_visibility(
+    tx: &WriteTx<'_>,
+    caller: &Caller,
+    old: &Note,
+    author: Option<&str>,
+    from: Visibility,
+    to: Visibility,
+) -> UaResult<()> {
+    let id = old.id.as_str();
+    let me = scope::write_owner(tx, caller, &old.org_id, author)?;
+    let is_owner = me.is(old.owner_type.as_deref(), old.owner_id.as_deref());
+    if to.reach() > from.reach() {
+        if !is_owner {
+            return Err(UaError::denied(
+                "not_owner",
+                format!("only the owner of memory note {id:?} can widen its visibility to {:?}", to.as_str()),
+            ));
+        }
+        return Ok(());
+    }
+    if !is_owner && !ua_org::authz::human(caller) {
+        return Err(UaError::denied(
+            "not_owner",
+            format!("only the owner of memory note {id:?} or a verified human can narrow its visibility"),
+        ));
+    }
+    if to == Visibility::Private
+        && !(matches!(old.owner_type.as_deref(), Some("human" | "agent")) && old.owner_id.is_some())
+    {
+        return Err(UaError::invalid(format!(
+            "memory note {id:?} has no owner a private read can match (owner_type {:?}); it stays org-visible",
+            old.owner_type
+        )));
+    }
+    let wider: Option<String> = tx
+        .query_row(
+            "SELECT id FROM memory WHERE org_id = ?1 AND superseded_by = ?2 AND visibility = 'org' LIMIT 1",
+            params![old.org_id, id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(sup) = wider
+        && to.reach() < Visibility::Org.reach()
+    {
+        return Err(UaError::invalid(format!(
+            "memory note {id:?} supersedes {sup:?}, which is org-visible; a replacement cannot be narrowed \
+             below the note it supersedes"
+        )));
+    }
+    Ok(())
 }
 
 /// When a superseded note stopped being valid: the replacement's
@@ -726,6 +839,7 @@ fn new_note_id(tx: &WriteTx<'_>) -> UaResult<String> {
 fn create(
     tx: &mut WriteTx<'_>,
     caller: &Caller,
+    scope: &ReadScope,
     p: Prepared,
     vectors: Option<CreateVectors>,
     ts: &str,
@@ -739,12 +853,12 @@ fn create(
     }
     let contradicts = p.contradicts.clone().unwrap_or_default();
     for linked in &contradicts {
-        linked_note(tx, org, linked, "contradicts")?;
+        linked_note(tx, scope, linked, "contradicts")?;
     }
     let target = match &p.supersedes {
         None => None,
         Some(sid) => {
-            let target = linked_note(tx, org, sid, "supersedes")?;
+            let target = linked_note(tx, scope, sid, "supersedes")?;
             if let Some(by) = &target.superseded_by {
                 return Err(UaError::invalid(format!(
                     "memory note {sid:?} is already superseded by {by:?}; supersede that note instead"
@@ -771,6 +885,27 @@ fn create(
         }
     };
 
+    // Scope: an explicit tier, else the superseded note's (a replacement
+    // reaches exactly as far), else the organization's default.
+    let vis = match (p.visibility, &target) {
+        (Some(v), _) => v,
+        (None, Some(t)) => Visibility::from_stored(&t.visibility),
+        (None, None) => scope::default_visibility(tx, org)?,
+    };
+    if let Some(t) = &target
+        && vis.reach() < Visibility::from_stored(&t.visibility).reach()
+    {
+        return Err(UaError::invalid(format!(
+            "memory note {:?} is {}-visible; its replacement must be at least as visible (got {:?}), \
+             so superseding never hides a note",
+            t.id,
+            t.visibility,
+            vis.as_str()
+        )));
+    }
+    let owner = scope::write_owner(tx, caller, org, author)?;
+    scope::check_private_owner(caller, &owner, vis)?;
+
     let id = new_note_id(tx)?;
     let tags = p.tags.clone().unwrap_or_default();
     // A labelled note is valid from its creation unless told otherwise.
@@ -788,8 +923,9 @@ fn create(
     let author_id = author.and_then(|a| caller.actor_agent_id(a));
     tx.execute(
         "INSERT INTO memory (org_id, id, title, content, tags, author, updated_by, created_at, updated_at, \
-         salience, confidence, source_host, expires_at, epistemic, evidence, valid_from, contradicts) \
-         VALUES (?15, ?1, ?2, ?3, ?4, ?5, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+         salience, confidence, source_host, expires_at, epistemic, evidence, valid_from, contradicts, \
+         visibility, owner_type, owner_id, owner_verified) \
+         VALUES (?15, ?1, ?2, ?3, ?4, ?5, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?16, ?17, ?18, ?19)",
         params![
             id,
             p.title,
@@ -805,7 +941,11 @@ fn create(
             json_opt(&p.evidence),
             valid_from,
             json_opt(&contradicts),
-            org
+            org,
+            vis.as_str(),
+            owner.kind,
+            owner.id,
+            owner.verified
         ],
     )?;
     if let Some(author_id) = author_id {
@@ -857,8 +997,9 @@ fn create(
         embed::store_chunks(tx, org, &id, &model, &chunks, &sha)?;
     }
 
-    let saved = note::require(tx, org, &id)?;
+    let saved = note::require_unscoped(tx, org, &id)?;
     let revision = saved.revision();
+    let v = vis.as_str();
     emit(
         tx,
         org,
@@ -867,10 +1008,11 @@ fn create(
             "id": id,
             "created": true,
             "mode": "create",
-            "author": ledger_label(org, author),
-            "title": ledger_text(org, json!(saved.title)),
-            "tags": ledger_text(org, json!(saved.tags)),
-            "revision": ledger_text(org, json!(revision)),
+            "visibility": v,
+            "author": if vis == Visibility::Org { ledger_label(org, author) } else { Value::Null },
+            "title": scoped_text(org, v, json!(saved.title)),
+            "tags": scoped_text(org, v, json!(saved.tags)),
+            "revision": scoped_text(org, v, json!(revision)),
             "supersedes": p.supersedes,
         }),
         &caller.label,

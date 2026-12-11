@@ -575,7 +575,7 @@ async fn run_cmd(
                     println!("{}", serde_json::to_string_pretty(&cfg)?);
                     Ok(ExitCode::SUCCESS)
                 }
-                Cmd::Memory(args) => {
+                Cmd::Memory(args) if !args.needs_hub() => {
                     ops::memory_models::run(&cfg, args).await?;
                     Ok(ExitCode::SUCCESS)
                 }
@@ -859,11 +859,11 @@ async fn run_cmd(
                                 );
                             }
                         }
+                        Cmd::Memory(args) => ops::memory_models::run_with_hub(&hub, args)?,
                         Cmd::Init(_)
                         | Cmd::Doctor(_)
                         | Cmd::Org(_)
                         | Cmd::Config
-                        | Cmd::Memory(_)
                         | Cmd::Import { .. }
                         | Cmd::Backup(_)
                         | Cmd::Restore(_) => unreachable!(),

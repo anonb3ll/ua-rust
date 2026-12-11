@@ -113,7 +113,7 @@ the approval queue.
 | Field | Meaning |
 |---|---|
 | `transport` | `stdio` (a child process) or `streamable_http`. |
-| `command`, `args`, `cwd`, `env` | stdio only. `command` is an absolute path, run without a shell. `env` holds non-secret settings; loader and interpreter hooks (`LD_*`, `DYLD_*`, `PATH`, `NODE_OPTIONS`, ...), the hub's `UA_*` names and anything that looks like a credential are refused. |
+| `command`, `binary_sha256`, `args`, `cwd`, `env` | stdio only. `command` is an absolute path, run without a shell. `binary_sha256` is the 64-character hex SHA-256 of the executable file at `command`; `mcp_server_register` and `mcp_server_review` compute and pin it automatically when omitted, and reject a mismatched value. `env` holds non-secret settings; loader and interpreter hooks (`LD_*`, `DYLD_*`, `PATH`, `NODE_OPTIONS`, ...), the hub's `UA_*` names and anything that looks like a credential are refused. |
 | `url`, `address_scope` | streamable_http only. See [Address scope](#address-scope). |
 | `secrets` | Managed secrets injected by name: `bearer` (HTTP `Authorization`), `header:<Name>` (another HTTP header) or `env:<NAME>` (a stdio child's environment). Each must be bound to consumer `mcp:<name>`. At most 8. |
 | `tools` | Every downstream tool the gateway may call, classified `read` or `write` by the reviewer. 1-256 entries. Nothing the server says about its own tools (annotations, its tool list) changes this. |
@@ -149,6 +149,7 @@ timestamp). There is no environment-variable form.
 [mcp_servers.codegraph]
 transport = "stdio"
 command = "/usr/local/bin/codegraph-mcp"
+binary_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 args = ["--read-only"]
 secrets = [{ secret = "codegraph-key", inject = "env:CODEGRAPH_KEY" }]
 review_expires_at = "2027-03-01"
@@ -187,16 +188,21 @@ name cannot be both declared in config and registered.
    rule such as `tool: "mcp_gateway.docs.*"` holds however the call is made.
 5. The server has a free call slot (4 at a time). A busy server refuses the
    call (`server_busy`) instead of queuing it.
-6. The server's secrets decrypt for consumer `mcp:<server>`.
-7. A write, or a call a policy rule sends to approval, needs a one-time human
+6. For a stdio server, the executable at `command` is checked against its
+   pinned `binary_sha256`. A mismatch refuses (`binary_digest_mismatch`), an
+   unreadable or non-regular file refuses (`binary_unreadable`), and a stdio
+   server with `secrets` but no pinned digest refuses (`binary_not_pinned`)
+   before any secret is decrypted.
+7. The server's secrets decrypt for consumer `mcp:<server>`.
+8. A write, or a call a policy rule sends to approval, needs a one-time human
    approval. A write's approval binds the server, the tool, the exact
-   arguments, the spec hash and each injected secret's keyed fingerprint
-   (`secrets: {name: fingerprint}`) under the queue name `mcp_gateway_write`,
-   so a credential replaced after the approval needs a new one. The
-   first call parks with an `approval_id`, and the identical call runs once a
-   human approves it. Steps 5 and 6 come first, so a call that would fail
-   anyway does not spend the approval.
-8. The call runs within the server's timeout.
+   arguments, the spec hash, any pinned `binary_sha256` and each injected
+   secret's keyed fingerprint (`secrets: {name: fingerprint}`) under the queue
+   name `mcp_gateway_write`, so a credential or stdio binary replaced after
+   the approval needs a new one. The first call parks with an `approval_id`,
+   and the identical call runs once a human approves it. Steps 5-7 come first,
+   so a call that would fail anyway does not spend the approval.
+9. The call runs within the server's timeout.
 
 `action: "list"` returns the catalogued tools and their class. With
 `live: true` it also asks the server for each catalogued tool's description
@@ -225,7 +231,12 @@ with `is_error: true`.
   redirect. Its resolver answers only for the registered host name, checks
   every address it returns against the scope, and hands the connection only
   those addresses, so a rebinding DNS answer cannot redirect a call.
-- **Stdio children.** The child starts from an empty environment: a few
+- **Stdio children.** Every registered or reviewed stdio server pins the
+  SHA-256 digest (`binary_sha256`) of the regular file at `command` in its
+  approval payload and record. A stdio server with `secrets` and no pinned
+  digest is refused (`binary_not_pinned`), and a binary whose digest changed
+  is refused (`binary_digest_mismatch`) before secrets decrypt or any child
+  spawns. The child starts from an empty environment: a few
   plumbing names (`PATH`, `HOME`, `LANG`, ...), the spec's `env`, and its
   injected secrets. It never inherits the hub's environment, so
   `UA_MANAGED_SECRET_KEY` and agent tokens stay out of it. Its stderr is
@@ -262,6 +273,12 @@ with `is_error: true`.
 - The client uses the `initialize` handshake (protocol 2025-11-25). Servers
   that only speak the stateless 2026-07-28 revision are not reached yet.
 - Each call opens a fresh session: a stdio server starts once per call.
+- Stdio `binary_sha256` pins the executable file at `command` itself, not
+  shared libraries or script files passed in `args` to a generic interpreter
+  (such as `node` or `python3`), and cannot close a concurrent filesystem
+  swap between the pre-spawn hash and `execve`. Point `command` at a
+  self-contained binary or an executable script in a directory unprivileged
+  processes cannot write.
 - Policy `rate_limit` and `cooldown` rules count `tool_calls` rows. Those rows
   carry the tool name `mcp_gateway`, so rate-limit `mcp_gateway` itself; a
   rate limit on `mcp_gateway.<server>.<tool>` never trips.

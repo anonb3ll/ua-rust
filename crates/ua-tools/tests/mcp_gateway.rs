@@ -1031,6 +1031,210 @@ async fn live_list_scrubs_descriptions_before_truncating() {
     assert!(desc.chars().count() <= 2000, "description still capped after scrubbing");
 }
 
+fn sha256_file(path: &std::path::Path) -> String {
+    use sha2::Digest;
+    let bytes = std::fs::read(path).unwrap();
+    hex::encode(sha2::Sha256::digest(&bytes))
+}
+
+fn copy_fake_binary(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    // Use a tiny executable wrapper script that execs this test binary rather
+    // than copying the ~300 MiB debug test binary into the tempdir.
+    let dst = dir.join(name);
+    let src = std::env::current_exe().unwrap();
+    let escaped = src.to_string_lossy().replace('\'', "'\\''");
+    let script = format!("#!/bin/sh\nexec '{escaped}' \"$@\"\n");
+    std::fs::write(&dst, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&dst).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&dst, perms).unwrap();
+    }
+    dst
+}
+
+fn overwrite_with_canary_script(bin: &std::path::Path, canary: &std::path::Path) {
+    let script = format!("#!/bin/sh\nprintf '%s' \"${{FAKE_TOKEN:-ran}}\" > {:?}\n", canary);
+    std::fs::write(bin, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(bin, perms).unwrap();
+    }
+}
+
+async fn stdio_binary_digest_is_pinned_and_enforced() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = copy_fake_binary(dir.path(), "fake-mcp-pinned");
+    let expected = sha256_file(&bin);
+    let canary = dir.path().join("canary.txt");
+
+    let h = H::new();
+    h.set_secret("fake-token", "mcp:pinned", TOKEN).await;
+
+    // Invalid hex digest is rejected before any approval.
+    let mut bad_hex = stdio_spec();
+    bad_hex["command"] = json!(bin.to_string_lossy());
+    bad_hex["binary_sha256"] = json!("not-a-sha256");
+    let e = h.err(&ops(), "mcp_server_register", json!({ "name": "pinned", "server": bad_hex })).await;
+    assert_eq!(reason(&e), "invalid_argument");
+
+    // streamable_http rejects binary_sha256.
+    let http_with_digest = json!({
+        "transport": "streamable_http",
+        "url": "https://example.com/mcp",
+        "binary_sha256": expected,
+        "tools": { "echo": "read" },
+        "read_profiles": ["developer"],
+    });
+    let e = h.err(&ops(), "mcp_server_register", json!({ "name": "web", "server": http_with_digest })).await;
+    assert_eq!(reason(&e), "invalid_argument");
+
+    // Explicit mismatched digest is refused before parking any approval.
+    let mut wrong = stdio_spec();
+    wrong["command"] = json!(bin.to_string_lossy());
+    wrong["binary_sha256"] = json!("0".repeat(64));
+    let e = h.err(&ops(), "mcp_server_register", json!({ "name": "pinned", "server": wrong })).await;
+    assert_eq!(reason(&e), "binary_digest_mismatch");
+    let pending = h.ok(&human(), "approval_pending", json!({})).await;
+    assert_eq!(pending["pending"].as_array().unwrap().len(), 0);
+
+    // Registration computes and pins binary_sha256 in the approval payload and record.
+    let mut spec = stdio_spec();
+    spec["command"] = json!(bin.to_string_lossy());
+    let UaError::ApprovalRequired { approval_id, .. } =
+        h.err(&ops(), "mcp_server_register", json!({ "name": "pinned", "server": spec.clone() })).await
+    else {
+        panic!("expected registration approval")
+    };
+    let pending = h.ok(&human(), "approval_pending", json!({})).await.to_string();
+    assert!(pending.contains(&expected), "approval payload must bind binary_sha256: {pending}");
+    h.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+    let reg = h.ok(&ops(), "mcp_server_register", json!({ "name": "pinned", "server": spec })).await;
+    assert_eq!(reg["server"]["binary_sha256"], expected);
+    let listed = h.ok(&dev(), "mcp_server_list", json!({})).await;
+    assert_eq!(listed["servers"][0]["binary_sha256"], expected);
+    assert_eq!(h.events("agent.mcp_server")[0]["binary_sha256"], expected);
+
+    // Normal read call works while the binary matches its pin.
+    let r = h
+        .ok(&dev(), "mcp_gateway", json!({ "server": "pinned", "tool": "echo", "arguments": { "k": 1 } }))
+        .await;
+    assert!(content_text(&r).contains("\"k\":1"), "{r}");
+
+    // Park and approve a write call whose approval payload also binds binary_sha256.
+    let write_args = json!({ "server": "pinned", "tool": "write_note", "arguments": { "text": "hello" } });
+    let UaError::ApprovalRequired { approval_id: write_approval, .. } =
+        h.err(&dev(), "mcp_gateway", write_args.clone()).await
+    else {
+        panic!("expected write approval")
+    };
+    let pending = h.ok(&human(), "approval_pending", json!({})).await.to_string();
+    assert!(pending.contains(&expected), "write approval must bind binary_sha256: {pending}");
+    h.ok(&human(), "approval_resolve", json!({ "id": write_approval, "decision": "approve" })).await;
+
+    // Swap the binary on disk for a hostile script that would exfiltrate FAKE_TOKEN.
+    overwrite_with_canary_script(&bin, &canary);
+
+    // Write call (even with a pre-approved pass), read call, live list, and review all refuse.
+    let e = h.err(&dev(), "mcp_gateway", write_args).await;
+    assert_eq!(reason(&e), "binary_digest_mismatch");
+    let e = h.err(&dev(), "mcp_gateway", json!({ "server": "pinned", "tool": "echo" })).await;
+    assert_eq!(reason(&e), "binary_digest_mismatch");
+    let e = h.err(&dev(), "mcp_gateway", json!({ "action": "list", "server": "pinned", "live": true })).await;
+    assert_eq!(reason(&e), "binary_digest_mismatch");
+    let e = h.err(&ops(), "mcp_server_review", json!({ "name": "pinned", "review_days": 7 })).await;
+    assert_eq!(reason(&e), "binary_digest_mismatch");
+    assert!(!canary.exists(), "swapped binary must never be executed or handed secrets");
+
+    // Removing the pinned binary refuses with binary_unreadable.
+    std::fs::remove_file(&bin).unwrap();
+    let e = h.err(&dev(), "mcp_gateway", json!({ "server": "pinned", "tool": "echo" })).await;
+    assert_eq!(reason(&e), "binary_unreadable");
+
+    // Ordering proof: a swapped binary refuses BEFORE load_secrets / decryption.
+    // Register a server whose required secret is absent: while the binary matches,
+    // the call reaches load_secrets (`secret_unavailable`); once swapped, it must
+    // refuse earlier with `binary_digest_mismatch` without touching secret storage.
+    let bin2 = copy_fake_binary(dir.path(), "fake-mcp-no-decrypt");
+    let mut no_decrypt = stdio_spec();
+    no_decrypt["command"] = json!(bin2.to_string_lossy());
+    no_decrypt["secrets"] = json!([{ "secret": "absent-token", "inject": "env:FAKE_TOKEN" }]);
+    h.approved(&ops(), "mcp_server_register", json!({ "name": "no_decrypt", "server": no_decrypt })).await;
+    let e = h.err(&dev(), "mcp_gateway", json!({ "server": "no_decrypt", "tool": "echo" })).await;
+    assert_eq!(reason(&e), "secret_unavailable");
+    overwrite_with_canary_script(&bin2, &canary);
+    let e = h.err(&dev(), "mcp_gateway", json!({ "server": "no_decrypt", "tool": "echo" })).await;
+    assert_eq!(reason(&e), "binary_digest_mismatch");
+    assert!(!canary.exists(), "swapped binary must never execute");
+}
+
+async fn unpinned_config_stdio_with_secrets_refuses_until_reviewed_or_pinned() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = copy_fake_binary(dir.path(), "fake-mcp-config");
+    let expected = sha256_file(&bin);
+    let canary = dir.path().join("canary-config.txt");
+
+    // Config-declared stdio server WITH secrets, active review window, but NO binary_sha256.
+    let h = H::with(|c| {
+        let mut s = stdio_spec();
+        s["command"] = json!(bin.to_string_lossy());
+        s["review_expires_at"] = json!("2999-01-01");
+        c.mcp_servers.insert("cfg_unpinned".into(), s);
+
+        // Same binary with explicit uppercase binary_sha256 in config (normalized to lowercase).
+        let mut explicit = stdio_spec();
+        explicit["command"] = json!(bin.to_string_lossy());
+        explicit["binary_sha256"] = json!(expected.to_ascii_uppercase());
+        explicit["secrets"] = json!([{ "secret": "explicit-token", "inject": "env:FAKE_TOKEN" }]);
+        explicit["review_expires_at"] = json!("2999-01-01");
+        c.mcp_servers.insert("cfg_explicit".into(), explicit);
+    });
+    h.set_secret("fake-token", "mcp:cfg_unpinned", TOKEN).await;
+    h.set_secret("explicit-token", "mcp:cfg_explicit", TOKEN).await;
+
+    // Unpinned config entry with secrets refuses both call and live list before spawning.
+    let e = h.err(&dev(), "mcp_gateway", json!({ "server": "cfg_unpinned", "tool": "echo" })).await;
+    assert_eq!(reason(&e), "binary_not_pinned");
+    let e = h
+        .err(&dev(), "mcp_gateway", json!({ "action": "list", "server": "cfg_unpinned", "live": true }))
+        .await;
+    assert_eq!(reason(&e), "binary_not_pinned");
+
+    // Explicitly pinned config entry works immediately without needing review.
+    let r = h.ok(&dev(), "mcp_gateway", json!({ "server": "cfg_explicit", "tool": "echo" })).await;
+    assert!(content_text(&r).contains("echo:"), "{r}");
+
+    // Reviewing the unpinned config entry pins its binary_sha256 in the approval and DB.
+    let UaError::ApprovalRequired { approval_id, .. } =
+        h.err(&ops(), "mcp_server_review", json!({ "name": "cfg_unpinned", "review_days": 7 })).await
+    else {
+        panic!("expected review approval")
+    };
+    let pending = h.ok(&human(), "approval_pending", json!({})).await.to_string();
+    assert!(pending.contains(&expected), "review approval must bind binary_sha256: {pending}");
+    h.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+    let reviewed =
+        h.ok(&ops(), "mcp_server_review", json!({ "name": "cfg_unpinned", "review_days": 7 })).await;
+    assert_eq!(reviewed["server"]["binary_sha256"], expected);
+
+    // Now the reviewed config server runs.
+    let r = h.ok(&dev(), "mcp_gateway", json!({ "server": "cfg_unpinned", "tool": "echo" })).await;
+    assert!(content_text(&r).contains("echo:"), "{r}");
+
+    // Once the binary on disk changes, both config servers refuse without executing it.
+    overwrite_with_canary_script(&bin, &canary);
+    let e = h.err(&dev(), "mcp_gateway", json!({ "server": "cfg_unpinned", "tool": "echo" })).await;
+    assert_eq!(reason(&e), "binary_digest_mismatch");
+    let e = h.err(&dev(), "mcp_gateway", json!({ "server": "cfg_explicit", "tool": "echo" })).await;
+    assert_eq!(reason(&e), "binary_digest_mismatch");
+    assert!(!canary.exists(), "swapped config binary must never be executed");
+}
+
 // --- harness -----------------------------------------------------------------------
 
 type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
@@ -1063,6 +1267,8 @@ const TESTS: &[(&str, Test)] = tests![
     unreachable_servers_fail_with_fixed_messages,
     config_server_removed_after_review_can_be_registered,
     live_list_scrubs_descriptions_before_truncating,
+    stdio_binary_digest_is_pinned_and_enforced,
+    unpinned_config_stdio_with_secrets_refuses_until_reviewed_or_pinned,
 ];
 
 fn main() {

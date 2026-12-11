@@ -198,15 +198,15 @@ fn an_office_cannot_be_replaced_into_another_organization() {
 fn a_replace_on_a_unique_column_beside_the_key_is_refused() {
     let h = H::new();
     h.exec(&format!(
-        "INSERT INTO memory (id, content, created_at, updated_at) \
-         VALUES ('note-1', 'default plan', '{TS}', '{TS}')"
+        "INSERT INTO memory (visibility, id, content, created_at, updated_at) \
+         VALUES ('org', 'note-1', 'default plan', '{TS}', '{TS}')"
     ))
     .unwrap();
     assert_refused(
         &h,
         &format!(
-            "INSERT OR REPLACE INTO memory (id, org_id, content, created_at, updated_at) \
-             VALUES ('note-1', '{ORG_B}', 'planted', '{TS}', '{TS}')"
+            "INSERT OR REPLACE INTO memory (visibility, id, org_id, content, created_at, updated_at) \
+             VALUES ('org', 'note-1', '{ORG_B}', 'planted', '{TS}', '{TS}')"
         ),
     );
     assert_eq!(org_of(&h, "memory", "id = 'note-1'"), DEFAULT_ORG);
@@ -393,9 +393,9 @@ fn an_update_or_replace_cannot_take_another_organizations_office_key_or_rowid() 
 fn an_update_or_replace_cannot_take_another_organizations_unique_value() {
     let h = H::new();
     h.exec(&format!(
-        "INSERT INTO memory (id, org_id, content, created_at, updated_at) VALUES \
-         ('note-1', '{DEFAULT_ORG}', 'default plan', '{TS}', '{TS}'), \
-         ('note-2', '{ORG_B}', 'org-b plan', '{TS}', '{TS}')"
+        "INSERT INTO memory (visibility, id, org_id, content, created_at, updated_at) VALUES \
+         ('org', 'note-1', '{DEFAULT_ORG}', 'default plan', '{TS}', '{TS}'), \
+         ('org', 'note-2', '{ORG_B}', 'org-b plan', '{TS}', '{TS}')"
     ))
     .unwrap();
     assert_refused(&h, "UPDATE OR REPLACE memory SET id = 'note-1' WHERE id = 'note-2'");

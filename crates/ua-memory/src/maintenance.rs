@@ -14,7 +14,10 @@ use crate::blocking;
 
 use super::chunks::{self, BACKFILL_BATCH};
 use super::embed::{self, embedder_for_org};
-use super::note::{DELETED_TAG, INDEX_TAG, NOTE_COLS, Note, days_ago, embed_text, fetch, text_sha};
+use super::note::{
+    self, DELETED_TAG, INDEX_TAG, NOTE_COLS, Note, days_ago, embed_text, fetch_unscoped, text_sha,
+};
+use super::scope::{MEMORY_SCOPE_M, ReadScope};
 
 /// Thresholds for [`prune_candidates`]. The `memory_prune_candidates` tool
 /// documents each field for agents.
@@ -29,24 +32,34 @@ pub struct PruneRequest {
     pub limit: Option<i64>,
 }
 
-/// Organization `org`'s notes that are not soft-deleted and not index notes
-/// ([`INDEX_TAG`]), newest first.
-fn live_notes(conn: &rusqlite::Connection, org: &str, extra: &str) -> UaResult<Vec<Note>> {
+/// The notes `scope` can see that are not soft-deleted and not index notes
+/// ([`INDEX_TAG`]), newest first, with the linked notes among them the
+/// scope can see (for [`Note::superseded_seen`]).
+fn live_notes(
+    conn: &rusqlite::Connection,
+    scope: &ReadScope,
+) -> UaResult<(Vec<Note>, std::collections::HashSet<String>)> {
+    let (pred, mut p) = (MEMORY_SCOPE_M, scope.binds());
     let sql = format!(
         "SELECT {NOTE_COLS} FROM memory m \
-         WHERE m.org_id = ?2 AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?1) \
-         AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?3) {extra} \
+         WHERE {pred} AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?) \
+         AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?) \
          ORDER BY m.updated_at DESC, m.seq DESC"
     );
+    p.push(rusqlite::types::Value::Text(DELETED_TAG.into()));
+    p.push(rusqlite::types::Value::Text(INDEX_TAG.into()));
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map([DELETED_TAG, org, INDEX_TAG], Note::from_row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let notes: Vec<Note> =
+        stmt.query_map(rusqlite::params_from_iter(p), Note::from_row)?.collect::<Result<_, _>>()?;
+    let linked: Vec<String> = notes.iter().flat_map(Note::linked_ids).collect();
+    let seen = note::visible_ids(conn, scope, &linked)?;
+    Ok((notes, seen))
 }
 
-/// Organization `org`'s live notes that look superseded, low-salience, or
+/// The live notes `scope` can see that look superseded, low-salience, or
 /// old and never accessed, most reasons first.
 /// `cfg.clock` dates the age cutoff.
-pub async fn prune_candidates(db: &Db, cfg: &Config, org: &str, a: PruneRequest) -> UaResult<Value> {
+pub async fn prune_candidates(db: &Db, cfg: &Config, scope: &ReadScope, a: PruneRequest) -> UaResult<Value> {
     let threshold = a.salience_threshold.unwrap_or(0.3);
     let max_age = a.max_age_days.unwrap_or(30.0);
     if !threshold.is_finite() || !max_age.is_finite() {
@@ -54,12 +67,15 @@ pub async fn prune_candidates(db: &Db, cfg: &Config, org: &str, a: PruneRequest)
     }
     let limit = a.limit.unwrap_or(50).max(0) as usize;
     let cutoff = days_ago(&cfg.clock, max_age);
-    let org = org.to_string();
+    let scope = scope.clone();
     db.read_async(move |c| {
         let mut candidates: Vec<(usize, f64, Value)> = Vec::new();
-        for n in live_notes(c, &org, "")? {
+        let (notes, seen) = live_notes(c, &scope)?;
+        for n in notes {
             let mut reasons = Vec::new();
-            if n.superseded_by.is_some() {
+            // A replacement the caller cannot see is no replacement.
+            let superseded_by = n.superseded_by.clone().filter(|_| n.superseded_seen(&seen));
+            if superseded_by.is_some() {
                 reasons.push("superseded");
             }
             if n.salience < threshold {
@@ -82,7 +98,7 @@ pub async fn prune_candidates(db: &Db, cfg: &Config, org: &str, a: PruneRequest)
                     "updated_at": n.updated_at,
                     "salience": n.salience,
                     "access_count": n.access_count,
-                    "superseded_by": n.superseded_by,
+                    "superseded_by": superseded_by,
                     "reasons": reasons,
                 }),
             ));
@@ -561,7 +577,8 @@ pub async fn backfill_embeddings_capped(
                         if seen_ids.insert(item.id.clone(), ()).is_some() {
                             continue;
                         }
-                        if let Some(n) = fetch(tx, &org_w, &item.id)?
+                        // A hub job writing vectors, on no caller's behalf.
+                        if let Some(n) = fetch_unscoped(tx, &org_w, &item.id)?
                             && !n.is_deleted()
                             && n.superseded_by.is_none()
                             && text_sha(&embed_text(n.title.as_deref(), &n.content)) == item.expected_sha
@@ -709,11 +726,17 @@ pub async fn backfill_all_orgs_step(
     Ok(reports)
 }
 
-/// Organization `org`'s stale (old, never recalled, salience <= 0.5) and
-/// low-confidence notes, plus a best-effort embedding backfill pass in batches
+/// The stale (old, never recalled, salience <= 0.5) and low-confidence
+/// notes `scope` can see, plus a best-effort embedding backfill pass in batches
 /// of [`BACKFILL_BATCH`] (8) notes. Refuses `dry_run = false`: it never
 /// deletes or modifies any note. `cfg.clock` dates the staleness cutoff.
-pub async fn recall_maintenance(db: &Db, cfg: &Config, org: &str, a: MaintenanceRequest) -> UaResult<Value> {
+pub async fn recall_maintenance(
+    db: &Db,
+    cfg: &Config,
+    scope: &ReadScope,
+    a: MaintenanceRequest,
+) -> UaResult<Value> {
+    let org = scope.org.as_str();
     if !a.dry_run {
         return Err(UaError::invalid(
             "recall_maintenance never deletes; it is a report. Review the candidates, then remove specific \
@@ -727,11 +750,13 @@ pub async fn recall_maintenance(db: &Db, cfg: &Config, org: &str, a: Maintenance
     }
     let limit = a.limit.unwrap_or(100).max(0) as usize;
     let cutoff = days_ago(&cfg.clock, stale_days);
-    let org_owned = org.to_string();
+    let read_scope = scope.clone();
     let mut out = db
         .read_async(move |c| {
-            let mut notes = live_notes(c, &org_owned, "AND m.superseded_by IS NULL")?;
-            notes.reverse(); // oldest first
+            let (notes, seen) = live_notes(c, &read_scope)?;
+            // Unsuperseded, oldest first; a hidden replacement does not count.
+            let mut notes: Vec<Note> = notes.into_iter().filter(|n| !n.superseded_seen(&seen)).collect();
+            notes.reverse();
             let (mut stale, mut low) = (Vec::new(), Vec::new());
             for n in &notes {
                 if n.updated_at < cutoff && n.recalled_count == 0 && n.salience <= 0.5 {

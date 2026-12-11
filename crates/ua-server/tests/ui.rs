@@ -1100,8 +1100,8 @@ async fn another_organizations_approval_is_missing_over_http_and_the_ui() {
         .db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, created_at) \
-                 VALUES ('org-b', 'org-b', 'Org B', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, created_at) \
+                 VALUES ('org', 'org-b', 'org-b', 'Org B', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             Ok(())
@@ -1300,8 +1300,8 @@ async fn a_switched_session_sees_only_its_organizations_inbox() {
         .db()
         .write(move |tx| {
             tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
-                 VALUES ('org-b', 'org-b', 'Org B', '[\"reviewer\"]', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org', 'org-b', 'org-b', 'Org B', '[\"reviewer\"]', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             tx.execute(

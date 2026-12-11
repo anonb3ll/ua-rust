@@ -52,7 +52,7 @@ async fn get(db: &Db, cfg: &Config, id: &str, as_of: Option<&str>) -> Value {
         include_versions: true,
         count_access: false,
     };
-    search::get(db, cfg, ua_core::DEFAULT_ORG, req).await.unwrap()
+    search::get(db, cfg, &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG), req).await.unwrap()
 }
 
 async fn put(db: &Db, cfg: &Config, req: SaveRequest) -> String {
@@ -134,7 +134,10 @@ async fn maintenance_ages_notes_on_the_injected_clock() {
         let db = &db;
         async move {
             let req = PruneRequest { max_age_days: Some(30.0), ..Default::default() };
-            maintenance::prune_candidates(db, &cfg, org, req).await.unwrap()["candidates"].clone()
+            maintenance::prune_candidates(db, &cfg, &ua_memory::scope::ReadScope::org_only(org), req)
+                .await
+                .unwrap()["candidates"]
+                .clone()
         }
     };
     assert_eq!(prune(at("2026-01-20T00:00:00+00:00")).await, json!([]));
@@ -151,7 +154,10 @@ async fn maintenance_ages_notes_on_the_injected_clock() {
                 confidence_floor: None,
                 limit: None,
             };
-            maintenance::recall_maintenance(db, &cfg, org, req).await.unwrap()["stale_count"].clone()
+            maintenance::recall_maintenance(db, &cfg, &ua_memory::scope::ReadScope::org_only(org), req)
+                .await
+                .unwrap()["stale_count"]
+                .clone()
         }
     };
     assert_eq!(stale(at(T4)).await, json!(0));
@@ -330,7 +336,10 @@ async fn index_notes_stay_out_of_maintenance() {
     // Prune: both notes are old, unused and unembedded; only the real one is a candidate.
     let req = PruneRequest { max_age_days: Some(30.0), ..Default::default() };
     let candidates =
-        maintenance::prune_candidates(&db, &at(T2), org, req).await.unwrap()["candidates"].clone();
+        maintenance::prune_candidates(&db, &at(T2), &ua_memory::scope::ReadScope::org_only(org), req)
+            .await
+            .unwrap()["candidates"]
+            .clone();
     let ids: Vec<&str> = candidates.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
     assert_eq!(ids, vec![real.as_str()], "{candidates}");
 

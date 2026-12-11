@@ -78,7 +78,10 @@ CREATE TABLE IF NOT EXISTS memory (
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL,
     superseded_by TEXT,
-    expires_at    TEXT
+    expires_at    TEXT,
+    visibility    TEXT NOT NULL DEFAULT 'org',
+    owner_type    TEXT,
+    owner_id      TEXT
 );";
 
 fn main() {

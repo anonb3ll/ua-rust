@@ -53,6 +53,9 @@ tempfile = "3"
 [profile.dev]
 debug = "line-tables-only"
 
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 4

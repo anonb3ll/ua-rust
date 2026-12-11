@@ -745,15 +745,27 @@ fn read(hub: &Hub, caller: &Caller, c: &Connection, kind: &str, id: &str) -> UaR
             decode(&mut s, &["meta"]);
             Value::Object(s)
         }),
-        // A note of the reader's organization, without `org_id`.
-        "memory_note" => org_row(
-            c,
-            "SELECT id, title, content, tags, author, updated_by, created_at, updated_at, salience, confidence, \
-             source_host, superseded_by, expires_at, epistemic, evidence, valid_from, valid_to FROM memory \
-             WHERE id = ?1 AND org_id = ?2",
-            id,
-            &caller.org_id,
-        )?
+        // A note the reader can see (its organization's `org` notes and the
+        // `private` notes it owns), without `org_id`; a hidden note answers
+        // like a missing one, and a `superseded_by` naming a note the reader
+        // cannot see reads as null.
+        "memory_note" => {
+            let scope = ua_memory::scope::ReadScope::for_caller(c, caller)?;
+            let (pred, sp) = (ua_memory::scope::MEMORY_SCOPE_M, scope.binds());
+            let (spred, ssp) = (ua_memory::scope::MEMORY_SCOPE_S, scope.binds());
+            let sql = format!(
+                "SELECT m.id, m.title, m.content, m.tags, m.author, m.updated_by, m.created_at, m.updated_at, \
+                 m.salience, m.confidence, m.source_host, \
+                 CASE WHEN EXISTS (SELECT 1 FROM memory s WHERE s.id = m.superseded_by AND {spred}) \
+                      THEN m.superseded_by END AS superseded_by, \
+                 m.expires_at, m.epistemic, m.evidence, m.valid_from, m.valid_to FROM memory m \
+                 WHERE m.id = ? AND {pred}"
+            );
+            let mut p = ssp;
+            p.push(rusqlite::types::Value::Text(id.to_string()));
+            p.extend(sp);
+            c.query_row(&sql, params_from_iter(p), row_map).optional()?
+        }
         .map(|mut m| {
             decode(&mut m, &["tags"]);
             let mut v = Value::Object(m);

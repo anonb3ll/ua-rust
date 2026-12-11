@@ -350,6 +350,12 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(families::tokens::UI_AUTH_USERS_PART.into());
     parts.push(ua_store::principal_refs::PEOPLE_PART.into());
     parts.push(families::tokens::OAUTH_GRANT_APPROVER_PART.into());
+    // Scoped recall (`docs/memory.md`, task #2847): a note's visibility and
+    // owner columns, then the parity backfill, which resolves a note's
+    // author against `org_memberships` and keys an agent owner by
+    // `memory.author_id`. After the people parts and `identity.v1.memory`.
+    parts.push(families::memory::SCOPE_PART.into());
+    parts.push(families::memory::SCOPE_BACKFILL_PART.into());
     // Refresh the `BEFORE INSERT` no-move guards so partial UNIQUE indexes
     // require `NEW.*` to satisfy the index predicate as well as the existing
     // row (task #2949), preventing false `org_id cannot change` aborts on

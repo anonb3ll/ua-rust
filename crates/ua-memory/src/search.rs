@@ -30,6 +30,7 @@ use ua_store::Db;
 use super::embed::{self, BruteForceIndex, VectorIndex, embedder_for_org};
 use super::note::{self, Eligibility, NOTE_COLS, Note, json_list, json_text, mark_untrusted};
 use super::rank;
+use super::scope::ReadScope;
 use crate::blocking;
 
 // ── memory_search ──────────────────────────────────────────────────────────
@@ -67,6 +68,8 @@ struct Gathered {
     sims: HashMap<String, f32>,
     notes: Vec<Note>,
     contradictions: HashMap<String, i64>,
+    /// The linked notes (`superseded_by`, `contradicts`) the caller can see.
+    seen: HashSet<String>,
 }
 
 fn lexical_leg(
@@ -150,12 +153,14 @@ fn gather(
         Some(v) => {
             let outside: Vec<String> =
                 ids.iter().filter(|id| !semantic.iter().any(|(s, _)| s == *id)).cloned().collect();
-            index.similarities(conn, &elig.org, model, v, &outside)?
+            index.similarities(conn, &elig.scope.org, model, v, &outside)?
         }
         None => HashMap::new(),
     };
-    let contradictions = note::open_contradictions(conn, &elig.org, elig.as_of.as_deref(), &elig.now)?;
-    Ok(Gathered { lexical, semantic, sims, notes, contradictions })
+    let contradictions = note::open_contradictions(conn, &elig.scope, elig.as_of.as_deref(), &elig.now)?;
+    let linked: Vec<String> = notes.iter().flat_map(Note::linked_ids).collect();
+    let seen = note::visible_ids(conn, &elig.scope, &linked)?;
+    Ok(Gathered { lexical, semantic, sims, notes, contradictions, seen })
 }
 
 fn snippet_of(content: &str) -> String {
@@ -203,12 +208,15 @@ struct Candidate {
 /// retrieval}` (and `as_of` when given). Hits get their access and recall
 /// counters bumped, best effort.
 ///
-/// Both legs filter on `org` inside their query, so another organization's
-/// notes never take a candidate slot, a rank or a result. The lexical score
+/// Both legs filter on the caller's scope (its organization, and within it
+/// `org` notes plus the `private` notes it owns) inside their query, so a
+/// note the caller cannot see never takes a candidate slot, a rank or a
+/// result, and never counts as an open contradiction. The lexical score
 /// is FTS5's bm25 over the one hub-wide `memory_fts` index, whose corpus
 /// statistics count every organization's notes (`docs/organization.md`,
 /// accepted leak candidates).
-pub async fn search(db: &Db, cfg: &Config, org: &str, a: SearchRequest) -> UaResult<Value> {
+pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) -> UaResult<Value> {
+    let org = scope.org.as_str();
     let cleaned = a.query.replace('"', " ");
     let tokens: Vec<String> = cleaned.split_whitespace().map(str::to_string).collect();
     if tokens.is_empty() {
@@ -218,7 +226,7 @@ pub async fn search(db: &Db, cfg: &Config, org: &str, a: SearchRequest) -> UaRes
     let limit = a.limit.unwrap_or(10).clamp(1, 50) as usize;
     let now = cfg.clock.now();
     let elig = Eligibility {
-        org: org.to_string(),
+        scope: scope.clone(),
         tags: a
             .tags
             .unwrap_or_default()
@@ -325,12 +333,12 @@ pub async fn search(db: &Db, cfg: &Config, org: &str, a: SearchRequest) -> UaRes
             "prior_inputs": prior_inputs,
             "confidence_posterior": conf,
             "host": n.source_host,
-            "superseded": n.superseded_by.is_some(),
+            "superseded": n.superseded_seen(&g.seen),
             "expired": n.is_expired_at(&at),
             "matched_tags": matched_tags(&tokens, &n.tags),
             "graph": null,
         });
-        let mut item = n.summary();
+        let mut item = n.summary_seen(&g.seen);
         item["snippet"] = json!(snippet);
         item["score"] = json!(fts.map(|h| h.score));
         item["similarity"] = if has_semantic { json!(similarity) } else { Value::Null };
@@ -487,9 +495,9 @@ pub struct ListRequest {
     pub tags: Option<Vec<String>>,
 }
 
-/// Organization `org`'s live notes newest first: returns `{items}`.
+/// The live notes `scope` can see, newest first: returns `{items}`.
 /// `cfg.clock` decides expiry.
-pub async fn list(db: &Db, cfg: &Config, org: &str, a: ListRequest) -> UaResult<Value> {
+pub async fn list(db: &Db, cfg: &Config, scope: &ReadScope, a: ListRequest) -> UaResult<Value> {
     let limit = a.limit.unwrap_or(50).clamp(1, 200);
     let mut wanted: Vec<String> = a.tags.unwrap_or_default();
     if let Some(t) = a.tag {
@@ -498,7 +506,7 @@ pub async fn list(db: &Db, cfg: &Config, org: &str, a: ListRequest) -> UaResult<
     wanted.sort();
     wanted.dedup();
     let elig = Eligibility {
-        org: org.to_string(),
+        scope: scope.clone(),
         tags: wanted,
         author: a.author,
         include_expired: a.include_expired,
@@ -514,10 +522,11 @@ pub async fn list(db: &Db, cfg: &Config, org: &str, a: ListRequest) -> UaResult<
         let mut p = f.params;
         p.push(SqlValue::Integer(limit));
         let mut stmt = c.prepare(&sql)?;
-        let items: Vec<Value> = stmt
-            .query_map(rusqlite::params_from_iter(p), Note::from_row)?
-            .map(|r| r.map(|n| n.summary()))
-            .collect::<Result<_, _>>()?;
+        let notes: Vec<Note> =
+            stmt.query_map(rusqlite::params_from_iter(p), Note::from_row)?.collect::<Result<_, _>>()?;
+        let linked: Vec<String> = notes.iter().flat_map(Note::linked_ids).collect();
+        let seen = note::visible_ids(c, &elig.scope, &linked)?;
+        let items: Vec<Value> = notes.iter().map(|n| n.summary_seen(&seen)).collect();
         Ok(json!({ "items": items }))
     })
     .await
@@ -580,13 +589,13 @@ fn versions(conn: &Connection, org: &str, id: &str, as_of: Option<&str>) -> UaRe
 
 fn compose(
     conn: &Connection,
-    org: &str,
+    scope: &ReadScope,
     id: &str,
     as_of: Option<&str>,
     include_versions: bool,
     now: &str,
 ) -> UaResult<Value> {
-    let n = note::require(conn, org, id)?;
+    let n = note::require(conn, scope, id)?;
     if let Some(at) = as_of
         && !n.valid_at(at)
     {
@@ -603,7 +612,7 @@ fn compose(
              Call memory_get without as_of to read it."
         )));
     }
-    let mut res = n.summary();
+    let mut res = n.summary_in(conn, scope)?;
     res["content"] = json!(n.content);
     res["updated_by"] = json!(n.updated_by);
     res["created_at"] = json!(n.created_at);
@@ -611,30 +620,33 @@ fn compose(
     if n.is_deleted() {
         res["deleted"] = json!(true);
     }
-    let replaced = note::superseded_notes(conn, org, id)?;
+    let replaced = note::superseded_notes(conn, scope, id)?;
     if !replaced.is_empty() {
         res["supersedes"] = json!(replaced);
     }
-    res["links"] = note::note_links(conn, org, &n)?;
-    let open = note::open_contradictions(conn, org, as_of, now)?.get(id).copied().unwrap_or(0);
+    res["links"] = note::note_links(conn, scope, &n)?;
+    let open = note::open_contradictions(conn, scope, as_of, now)?.get(id).copied().unwrap_or(0);
     res["confidence_posterior"] = n.confidence_block(open);
     if include_versions {
-        let (v, total) = versions(conn, org, id, as_of)?;
+        // The note itself passed the scope above; its versions are its own.
+        let (v, total) = versions(conn, &scope.org, id, as_of)?;
         res["versions"] = json!(v);
         res["versions_total"] = json!(total);
     }
     Ok(res)
 }
 
-/// One note of organization `org` with its content, revision, links and
+/// One note `scope` can see, with its content, revision, links and
 /// confidence posterior, including a superseded or deleted one. Another
-/// organization's note answers `not_found`, exactly like a missing one.
-pub async fn get(db: &Db, cfg: &Config, org: &str, a: GetRequest) -> UaResult<Value> {
+/// organization's note, and a note the scope cannot see, answer `not_found`
+/// exactly like a missing one.
+pub async fn get(db: &Db, cfg: &Config, scope: &ReadScope, a: GetRequest) -> UaResult<Value> {
     let as_of = a.as_of.as_deref().map(|v| note::parse_instant(v, "as_of", false)).transpose()?;
     let (id, include_versions) = (a.id, a.include_versions);
-    let (read_id, read_org, now) = (id.clone(), org.to_string(), cfg.clock.now());
+    let org = scope.org.as_str();
+    let (read_id, read_scope, now) = (id.clone(), scope.clone(), cfg.clock.now());
     let mut res = db
-        .read_async(move |c| compose(c, &read_org, &read_id, as_of.as_deref(), include_versions, &now))
+        .read_async(move |c| compose(c, &read_scope, &read_id, as_of.as_deref(), include_versions, &now))
         .await?;
     if a.count_access {
         // Access telemetry, best effort (see the module docs): it never

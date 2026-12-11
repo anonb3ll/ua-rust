@@ -30,7 +30,10 @@ CREATE TABLE IF NOT EXISTS memory (
     created_at    TEXT NOT NULL,
     updated_at    TEXT NOT NULL,
     superseded_by TEXT,
-    expires_at    TEXT
+    expires_at    TEXT,
+    visibility    TEXT NOT NULL DEFAULT 'org',
+    owner_type    TEXT,
+    owner_id      TEXT
 );";
 
 fn open_graph_db() -> Db {
@@ -3749,6 +3752,60 @@ fn narrowing_a_note_in_memory_alone_removes_its_node_from_graph_reads() {
     assert_eq!(got, None, "a superseded note's node is no longer readable");
     assert!(nbrs.is_empty(), "neighbors drops a superseded note: {nbrs:?}");
     assert!(!kh.contains(&note.id), "k_hop drops a superseded note: {kh:?}");
+}
+
+/// The note row's own scope decides too (`memory.scope.v1`, task #2847): a
+/// note made `private` in `memory` alone reads through its `org`-visible node
+/// for its owner only.
+#[test]
+fn a_private_note_reads_through_its_node_only_for_its_owner() {
+    let db = open_graph_db();
+    let org_only = note_scope();
+    let owner = VisibilityScope::for_principal("agent", "owner-1", vec![]);
+    let outsider = VisibilityScope::for_principal("agent", "outsider", vec![]);
+    let hub = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, "note-hub-p");
+    let note = ensure_org_node(&db, DEFAULT_ORG, NodeKind::MemoryNote, "note-private");
+    db.write(|tx| {
+        assert_edge(
+            tx,
+            AssertEdgeRequest {
+                org_id: DEFAULT_ORG.into(),
+                src_id: hub.id.clone(),
+                dst_id: note.id.clone(),
+                kind: EdgeKind::Extends,
+                assertion_scope: String::new(),
+                state: EdgeState::Active,
+                weight: 1.0,
+                provenance: prov_agent("builder-1"),
+                valid_from: None,
+                valid_to: None,
+                meta_json: None,
+                scope: org_only.clone(),
+                generic: true,
+                max_edges_per_org: 0,
+                max_live_edges_per_node: 0,
+                cycle_bounds: CycleCheckPolicy::default(),
+            },
+        )?;
+        tx.execute(
+            "UPDATE memory SET visibility = 'private', owner_type = 'agent', owner_id = 'owner-1' \
+             WHERE id = 'note-private'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("assert edge, narrow the note");
+
+    for (who, scope) in [("org-only", &org_only), ("outsider", &outsider)] {
+        let (got, nbrs, kh) = read_note_ids(&db, &note.id, &hub.id, scope);
+        assert_eq!(got, None, "{who}: node_get hides another's private note");
+        assert!(nbrs.is_empty(), "{who}: neighbors hides it: {nbrs:?}");
+        assert!(!kh.contains(&note.id), "{who}: k_hop hides it: {kh:?}");
+    }
+    let (got, nbrs, kh) = read_note_ids(&db, &note.id, &hub.id, &owner);
+    assert_eq!(got.as_deref(), Some(note.id.as_str()), "the owner reads its private note");
+    assert_eq!(nbrs, vec![note.id.clone()]);
+    assert!(kh.contains(&note.id), "{kh:?}");
 }
 
 #[test]

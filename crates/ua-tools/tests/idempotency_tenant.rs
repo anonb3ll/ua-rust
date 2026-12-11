@@ -59,7 +59,7 @@ fn old_parts() -> Vec<ua_store::Part> {
 
 fn org_sql(id: &str) -> String {
     format!(
-        "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) VALUES ('{id}', '{id}', 'Org', \
+        "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) VALUES ('org', '{id}', '{id}', 'Org', \
          '[\"developer\",\"coordinator\",\"operator\"]', '2026-01-01T00:00:00+00:00');"
     )
 }

@@ -855,8 +855,8 @@ async fn availability_splits_registry_state_from_heartbeat_liveness() {
             let now_ts = now_ts.clone();
             move |tx| {
                 tx.execute(
-                    "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
-                     VALUES ('org-b', 'org-b', 'Org B', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, status, allowed_profiles, created_at) \
+                     VALUES ('org', 'org-b', 'org-b', 'Org B', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
                     [],
                 )?;
                 // Registered agent that has never heartbeated (last_seen IS NULL).
