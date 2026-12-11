@@ -357,8 +357,8 @@ async fn remote_endpoint_is_blocked_without_org_allow_remote_embedder() {
     hub.db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, allow_remote_embedder, created_at) \
-                 VALUES ('org-remote', 'org-remote', 'Org Remote', '[\"developer\"]', 1, '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, allow_remote_embedder, created_at) \
+                 VALUES ('org', 'org-remote', 'org-remote', 'Org Remote', '[\"developer\"]', 1, '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             Ok(())
@@ -614,15 +614,15 @@ async fn doctor_embedded_count_excludes_stale_vectors_until_backfill() {
     hub.db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
-                 VALUES ('org-other', 'org-other', 'Org Other', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org', 'org-other', 'org-other', 'Org Other', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             tx.execute(
-                "INSERT INTO memory (id, org_id, title, content, tags, created_at, updated_at) VALUES \
-                 ('n-imp', 'default', 'Imported', 'imported body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'), \
-                 ('n-sha', 'default', 'Edited', 'edited body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'), \
-                 ('n-other', 'org-other', 'Other org', 'other body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO memory (visibility, id, org_id, title, content, tags, created_at, updated_at) VALUES \
+                 ('org', 'n-imp', 'default', 'Imported', 'imported body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'), \
+                 ('org', 'n-sha', 'default', 'Edited', 'edited body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'), \
+                 ('org', 'n-other', 'org-other', 'Other org', 'other body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             tx.execute(
@@ -739,16 +739,16 @@ async fn startup_backfill_automatically_reembeds_active_orgs_and_skips_suspended
     hub.db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) VALUES \
-                 ('org-0-suspended', 'org-0-suspended', 'Org Suspended', 'suspended', '[\"developer\"]', '2026-01-01T00:00:00+00:00'), \
-                 ('org-z-active', 'org-z-active', 'Org Active', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, status, allowed_profiles, created_at) VALUES \
+                 ('org', 'org-0-suspended', 'org-0-suspended', 'Org Suspended', 'suspended', '[\"developer\"]', '2026-01-01T00:00:00+00:00'), \
+                 ('org', 'org-z-active', 'org-z-active', 'Org Active', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             tx.execute(
-                "INSERT INTO memory (id, org_id, title, content, tags, created_at, updated_at) VALUES \
-                 ('n-def', 'default', 'Default', 'default body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'), \
-                 ('n-sus', 'org-0-suspended', 'Suspended', 'suspended body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'), \
-                 ('n-act', 'org-z-active', 'Active', 'active body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO memory (visibility, id, org_id, title, content, tags, created_at, updated_at) VALUES \
+                 ('org', 'n-def', 'default', 'Default', 'default body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'), \
+                 ('org', 'n-sus', 'org-0-suspended', 'Suspended', 'suspended body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'), \
+                 ('org', 'n-act', 'org-z-active', 'Active', 'active body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             Ok(())
@@ -841,14 +841,14 @@ async fn failing_notes_never_starve_later_notes_and_avoid_retry_storm() {
         .write(|tx| {
             for i in 0..64 {
                 tx.execute(
-                    "INSERT INTO memory (id, org_id, title, content, tags, created_at, updated_at) \
-                     VALUES (?1, 'default', ?2, 'REJECT_ME payload', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO memory (visibility, id, org_id, title, content, tags, created_at, updated_at) \
+                     VALUES ('org', ?1, 'default', ?2, 'REJECT_ME payload', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
                     rusqlite::params![format!("bad-{i:02}"), format!("Bad {i}")],
                 )?;
             }
             tx.execute(
-                "INSERT INTO memory (id, org_id, title, content, tags, created_at, updated_at) \
-                 VALUES ('good-65', 'default', 'Good tail', 'valid tail body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO memory (visibility, id, org_id, title, content, tags, created_at, updated_at) \
+                 VALUES ('org', 'good-65', 'default', 'Good tail', 'valid tail body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             Ok(())
@@ -906,8 +906,8 @@ async fn failing_notes_never_starve_later_notes_and_avoid_retry_storm() {
         .write(|tx| {
             for i in 0..64 {
                 tx.execute(
-                    "INSERT INTO memory (id, org_id, title, content, tags, created_at, updated_at) \
-                     VALUES (?1, 'default', ?2, 'REJECT_ME payload', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO memory (visibility, id, org_id, title, content, tags, created_at, updated_at) \
+                     VALUES ('org', ?1, 'default', ?2, 'REJECT_ME payload', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
                     rusqlite::params![format!("only-bad-{i:02}"), format!("Only Bad {i}")],
                 )?;
             }
@@ -961,8 +961,8 @@ async fn save_and_backfill_enforce_per_org_allow_remote_embedder_gate() {
     hub.db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, allow_remote_embedder, created_at) \
-                 VALUES ('org-remote-ok', 'org-remote-ok', 'Org Remote OK', '[\"developer\"]', 1, '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, allow_remote_embedder, created_at) \
+                 VALUES ('org', 'org-remote-ok', 'org-remote-ok', 'Org Remote OK', '[\"developer\"]', 1, '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             Ok(())
@@ -1019,9 +1019,9 @@ async fn save_and_backfill_enforce_per_org_allow_remote_embedder_gate() {
     hub.db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO memory (id, org_id, title, content, tags, created_at, updated_at) VALUES \
-                 ('bf-def', 'default', 'DefBF', 'default-secret-backfill', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'), \
-                 ('bf-rem', 'org-remote-ok', 'RemBF', 'remote-allowed-backfill', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO memory (visibility, id, org_id, title, content, tags, created_at, updated_at) VALUES \
+                 ('org', 'bf-def', 'default', 'DefBF', 'default-secret-backfill', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'), \
+                 ('org', 'bf-rem', 'org-remote-ok', 'RemBF', 'remote-allowed-backfill', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             Ok(())
@@ -1077,8 +1077,8 @@ async fn spawn_backfill_stops_without_hot_looping_on_401_or_failing_corpus() {
         .write(|tx| {
             for i in 0..70 {
                 tx.execute(
-                    "INSERT INTO memory (id, org_id, title, content, tags, created_at, updated_at) \
-                     VALUES (?1, 'default', 'T', 'body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO memory (visibility, id, org_id, title, content, tags, created_at, updated_at) \
+                     VALUES ('org', ?1, 'default', 'T', 'body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
                     [format!("n401-{i:02}")],
                 )?;
             }
@@ -1122,8 +1122,8 @@ async fn spawn_backfill_stops_without_hot_looping_on_401_or_failing_corpus() {
         .write(|tx| {
             for i in 0..70 {
                 tx.execute(
-                    "INSERT INTO memory (id, org_id, title, content, tags, created_at, updated_at) \
-                     VALUES (?1, 'default', 'T', 'body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO memory (visibility, id, org_id, title, content, tags, created_at, updated_at) \
+                     VALUES ('org', ?1, 'default', 'T', 'body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
                     [format!("n400-{i:02}")],
                 )?;
             }
@@ -1195,8 +1195,8 @@ async fn auth_refused_backfill_uses_exponential_backoff_on_injected_clock() {
         .write(|tx| {
             for i in 0..4 {
                 tx.execute(
-                    "INSERT INTO memory (id, org_id, title, content, tags, created_at, updated_at) \
-                     VALUES (?1, 'default', 'T', 'body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO memory (visibility, id, org_id, title, content, tags, created_at, updated_at) \
+                     VALUES ('org', ?1, 'default', 'T', 'body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
                     [format!("auth-{i}")],
                 )?;
             }
@@ -1280,8 +1280,8 @@ async fn auth_refused_backfill_uses_exponential_backoff_on_injected_clock() {
     hub.db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO memory (id, org_id, title, content, tags, created_at, updated_at) \
-                 VALUES ('auth-after-reset', 'default', 'T', 'body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO memory (visibility, id, org_id, title, content, tags, created_at, updated_at) \
+                 VALUES ('org', 'auth-after-reset', 'default', 'T', 'body', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             Ok(())
@@ -1361,8 +1361,8 @@ async fn system_doctor_makes_zero_network_or_dns_calls_for_ollama_and_unflagged_
     hub.db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO memory (id, org_id, title, content, tags, created_at, updated_at) VALUES \
-                 ('zn-1', 'default', 'One', 'body one', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO memory (visibility, id, org_id, title, content, tags, created_at, updated_at) VALUES \
+                 ('org', 'zn-1', 'default', 'One', 'body one', '[]', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             Ok(())
@@ -1468,8 +1468,8 @@ async fn system_doctor_makes_zero_network_or_dns_calls_for_ollama_and_unflagged_
             .db()
             .write(|tx| {
                 tx.execute(
-                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, allow_remote_embedder, created_at) \
-                     VALUES ('org-flag', 'org-flag', 'Flagged', '[\"developer\"]', 1, '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, allow_remote_embedder, created_at) \
+                     VALUES ('org', 'org-flag', 'org-flag', 'Flagged', '[\"developer\"]', 1, '2026-01-01T00:00:00+00:00')",
                     [],
                 )?;
                 Ok(())

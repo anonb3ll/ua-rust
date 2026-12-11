@@ -114,7 +114,10 @@ async fn promote(ctx: ToolCtx, a: PromoteArgs) -> UaResult<Value> {
         .read_async(move |conn| {
             Ok(conn
                 .query_row(
+                    // Only an `org`-visible note is copied into the shared
+                    // vault; a private one answers like a missing one.
                     "SELECT title, content, author, confidence FROM memory WHERE id = ?1 AND org_id = ?2 \
+                     AND visibility = 'org' \
                      AND NOT EXISTS (SELECT 1 FROM json_each(memory.tags) WHERE value = 'meta:deleted')",
                     params![id2, org],
                     |r| {

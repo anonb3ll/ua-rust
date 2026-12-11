@@ -26,6 +26,11 @@ url = "2.5"
 # (no C toolchain). No new crate: all of these are already in Cargo.lock.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The WebSocket dial (`socket`): TLS over a TCP stream with the platform
+# verifier, the same rustls/ring stack. reqwest already depends on both, so
+# they add no crate to the build (they moved here from ua-server).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-platform-verifier = "0.7"
 
 # Dev-only: manifest parsing and tempdir fixtures for tests/ingress_guard.rs.
 # Both crates are already in Cargo.lock.

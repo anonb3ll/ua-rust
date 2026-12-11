@@ -39,6 +39,7 @@ pub(crate) mod note;
 pub mod rank;
 pub mod save;
 pub mod schema;
+pub mod scope;
 pub mod search;
 
 pub use embed::{
@@ -58,7 +59,8 @@ pub use note::{Filter, mark_untrusted};
 pub use note::{ledger_label, ledger_originator, ledger_text};
 pub use schema::{
     CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, IDENTITY_PART, IDENTITY_PART_NAME, IDENTITY_REFS,
-    ORG_SCOPE, SCHEMA, TENANT_PART, VERSIONS_SCHEMA, org_parts, schema_parts,
+    ORG_SCOPE, SCHEMA, SCOPE_BACKFILL_PART, SCOPE_BACKFILL_PART_NAME, SCOPE_PART, SCOPE_PART_NAME,
+    TENANT_PART, VERSIONS_SCHEMA, org_parts, schema_parts,
 };
 
 use ua_core::{UaError, UaResult};

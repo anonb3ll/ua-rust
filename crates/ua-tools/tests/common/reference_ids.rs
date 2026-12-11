@@ -487,7 +487,7 @@ fn template(conn: &Connection, table: &str, org: &Org) -> Vec<(&'static str, Val
             .unwrap();
             vec![("plan_id", t(&plan)), ("step_idx", Value::Integer(0))]
         }
-        "memory" => vec![("id", t(&uniq("mem"))), ("content", t("note"))],
+        "memory" => vec![("id", t(&uniq("mem"))), ("content", t("note")), ("visibility", t("org"))],
         "message_index" => vec![
             ("message_id", t(&uniq("m"))),
             ("recipient", spare_agent()),

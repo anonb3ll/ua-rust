@@ -368,20 +368,26 @@ async fn to_memory(ctx: ToolCtx, a: ToMemoryArgs) -> UaResult<Value> {
             continue;
         }
         let sub_tag = format!("vault:{}", sub.trim_matches('/').to_lowercase().replace(' ', "_"));
-        let (t, st, org) = (title.clone(), sub_tag.clone(), ctx.caller.org_id.clone());
-        // The note this vault page was copied into before, if any, in the
-        // caller's organization (the save below writes there too).
+        let (t, st, who) = (title.clone(), sub_tag.clone(), ctx.caller.clone());
+        // The note this vault page was copied into before, if any, among the
+        // notes the ingesting caller can see (the save below writes as it).
         let existing: Option<(String, String)> = ctx
             .hub
             .db()
             .read_async(move |conn| {
+                let scope = ua_memory::scope::ReadScope::for_caller(conn, &who)?;
+                let (pred, sp) = (ua_memory::scope::MEMORY_SCOPE_M, scope.binds());
+                let mut p = vec![rusqlite::types::Value::Text(t), rusqlite::types::Value::Text(st)];
+                p.extend(sp);
                 Ok(conn
                     .query_row(
-                        "SELECT id, content FROM memory WHERE title = ?1 AND org_id = ?3 \
-                         AND EXISTS (SELECT 1 FROM json_each(memory.tags) WHERE value = ?2) \
-                         AND NOT EXISTS (SELECT 1 FROM json_each(memory.tags) WHERE value = 'meta:deleted') \
-                         ORDER BY seq LIMIT 1",
-                        params![t, st, org],
+                        &format!(
+                            "SELECT m.id, m.content FROM memory m WHERE m.title = ? \
+                             AND EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?) AND {pred} \
+                             AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = 'meta:deleted') \
+                             ORDER BY m.seq LIMIT 1"
+                        ),
+                        rusqlite::params_from_iter(p),
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?)
@@ -547,8 +553,8 @@ mod tests {
         hub.db()
             .write(|tx| {
                 tx.execute(
-                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
-                     VALUES ('org-b', 'org-b', 'B', '[]', '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+                     VALUES ('org', 'org-b', 'org-b', 'B', '[]', '2026-01-01T00:00:00+00:00')",
                     [],
                 )?;
                 record_mark(tx, &mark("org-b", "h1", "curator-b"))
@@ -586,8 +592,8 @@ mod tests {
         hub.db()
             .write(|tx| {
                 tx.execute(
-                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
-                     VALUES ('org-b', 'org-b', 'B', '[]', '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+                     VALUES ('org', 'org-b', 'org-b', 'B', '[]', '2026-01-01T00:00:00+00:00')",
                     [],
                 )?;
                 record_mark(tx, &mark(ua_core::DEFAULT_ORG, "h1", "curator-1"))

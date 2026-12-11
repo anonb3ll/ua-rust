@@ -59,7 +59,7 @@ async fn ranked(db: &Db, cfg: &Config, query: &str) -> Vec<Value> {
     let hits = search::search(
         db,
         cfg,
-        ua_core::DEFAULT_ORG,
+        &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
         SearchRequest { query: query.into(), limit: Some(50), ..Default::default() },
     )
     .await
@@ -182,7 +182,7 @@ async fn semantic_ties_break_on_insertion_order() {
     let hits = search::search(
         &db,
         &cfg,
-        ua_core::DEFAULT_ORG,
+        &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
         SearchRequest { query: "zyxwvut".into(), limit: Some(50), ..Default::default() },
     )
     .await
@@ -208,7 +208,7 @@ async fn exact_guard_drops_semantic_only_neighbours_for_an_identifier_token() {
     let hits = search::search(
         &db,
         &cfg,
-        ua_core::DEFAULT_ORG,
+        &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
         SearchRequest { query: "quartz-17".into(), limit: Some(10), ..Default::default() },
     )
     .await
@@ -238,7 +238,7 @@ async fn plain_word_keeps_semantic_only_neighbours_beside_a_weak_lexical_hit() {
     let hits = search::search(
         &db,
         &cfg,
-        ua_core::DEFAULT_ORG,
+        &ua_memory::scope::ReadScope::org_only(ua_core::DEFAULT_ORG),
         SearchRequest { query: "car".into(), limit: Some(10), ..Default::default() },
     )
     .await

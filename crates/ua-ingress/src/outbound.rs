@@ -326,7 +326,7 @@ pub type Lookup = Arc<dyn Fn(&str) -> LookupFuture + Send + Sync>;
 
 type LookupFuture = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
 
-fn system_lookup() -> Lookup {
+pub(crate) fn system_lookup() -> Lookup {
     Arc::new(|host: &str| {
         let host = host.to_string();
         Box::pin(async move { Ok(tokio::net::lookup_host((host.as_str(), 0)).await?.collect()) })

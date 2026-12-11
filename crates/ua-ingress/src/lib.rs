@@ -12,8 +12,10 @@
 //!
 //! - [`inbound`]: the one inbound-delivery table (first sight, duplicates,
 //!   deliveries taken on and never finished), with its schema parts;
+//! - [`socket`]: the one WebSocket dial (resolve, address check, TCP, TLS
+//!   with the platform verifier) under a WebSocket [`Policy`];
 //! - [`probe`]: whether something listens on a loopback address (a connect
-//!   that sends nothing; nothing else is dialled).
+//!   that sends nothing).
 //!
 //! Signature checks for inbound deliveries move here in later slices. A ratchet test
 //! (`tests/ingress_guard.rs`) counts the duplicates that are still outside
@@ -26,6 +28,7 @@ pub mod inbound;
 pub mod outbound;
 pub mod policy;
 pub mod probe;
+pub mod socket;
 
 pub use outbound::{
     Body, Lookup, Outbound, OutboundError, Request, ResolvedEndpoint, Response, resolve_endpoint,

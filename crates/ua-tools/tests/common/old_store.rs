@@ -21,8 +21,8 @@ pub fn without(leave_out: impl Fn(&str) -> bool) -> Vec<Part> {
 }
 
 /// An identity part (I4, I5 and later), registered after every family part,
-/// or a part of slice M1 (people), registered after the identity parts and
-/// the no-move guard sweep: `organization.v1.tools.ui_sessions` refuses a
+/// or a part registered after the identity parts and the no-move guard
+/// sweep (slice M1's people parts, then memory's scope parts): `organization.v1.tools.ui_sessions` refuses a
 /// store whose other tables do not yet carry their guards, and the rest need
 /// it or the identity store.
 pub fn is_identity(name: &str) -> bool {
@@ -41,6 +41,10 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_tools::families::tokens::UI_SESSIONS_TENANT_PART.name);
     names.push(ua_tools::families::tokens::UI_AUTH_USERS_PART.name);
     names.push(ua_tools::families::tokens::OAUTH_GRANT_APPROVER_PART.name);
+    // Scoped recall (task #2847): the backfill reads `org_memberships` and
+    // `memory.author_id`, so both scope parts follow the people parts.
+    names.push(ua_tools::families::memory::SCOPE_PART.name);
+    names.push(ua_tools::families::memory::SCOPE_BACKFILL_PART.name);
     names.push(ua_store::org::NO_MOVE_PARTIAL_PREDICATE_PART.name);
     names.push(ua_tools::families::mcp::SCHEMA_V2_PRINCIPAL_IDS.name);
     names

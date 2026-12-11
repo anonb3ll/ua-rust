@@ -686,8 +686,8 @@ async fn state_sync_verify_detects_and_repairs_drift() {
         &format!(
             "DROP TRIGGER task_fts_ai;
              INSERT INTO tasks (title, created_at, updated_at) VALUES ('unindexed', '{now}', '{now}');
-             INSERT INTO memory (id, content, created_at, updated_at, superseded_by)
-                 VALUES ('orphan-note', 'x', '{now}', '{now}', 'no-such-note');"
+             INSERT INTO memory (visibility, id, content, created_at, updated_at, superseded_by)
+                 VALUES ('org', 'orphan-note', 'x', '{now}', '{now}', 'no-such-note');"
         ),
     );
     let drift = call(&reg, &hub, &who, "state_sync_verify", json!({})).await;
@@ -729,8 +729,8 @@ async fn another_organizations_resync_is_ledgered_as_system() {
     let reg = builtin_registry();
     exec(
         &hub,
-        "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
-         VALUES ('org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+        "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+         VALUES ('org', 'org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
     );
     let who = Caller { org_id: "org-b".into(), ..agent("kestrel-fake-b") };
     let now = ua_core::time::now();
@@ -977,8 +977,8 @@ mod bundle_corpus {
                 // Without this the corpus would export an edge whose endpoint
                 // no read can see, which is precisely what the rule refuses.
                 tx.execute(
-                    "INSERT INTO memory (id, content, tags, created_at, updated_at, org_id) \
-                     VALUES (?1, 'corpus note', '[]', ?2, ?2, ?3)",
+                    "INSERT INTO memory (visibility, id, content, tags, created_at, updated_at, org_id) \
+                     VALUES ('org', ?1, 'corpus note', '[]', ?2, ?2, ?3)",
                     rusqlite::params![ext, ua_core::time::now(), org],
                 )?;
                 let (row, _) = graph_node_ensure(
@@ -1038,8 +1038,8 @@ mod bundle_corpus {
         hub.db()
             .write(|tx| {
                 tx.execute(
-                    "INSERT INTO orgs (id, slug, display_name, status, created_at) \
-                     VALUES ('org-b', 'org-b', 'Org B', 'active', ?1)",
+                    "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, status, created_at) \
+                     VALUES ('org', 'org-b', 'org-b', 'Org B', 'active', ?1)",
                     [ua_core::time::now()],
                 )?;
                 Ok(())
@@ -1289,8 +1289,8 @@ async fn ordinary_channel_events_are_org_isolated_across_query_and_evidence() {
         .write(|tx| {
             for org in ["org-a", "org-b"] {
                 tx.execute(
-                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
-                     VALUES (?1, ?1, ?1, '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
+                    "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+                     VALUES ('org', ?1, ?1, ?1, '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
                     [org],
                 )?;
             }

@@ -602,33 +602,102 @@ async fn organization_b_writes_land_in_organization_b() {
     );
 
     // Organization B's text and claimed labels never reach the default
-    // organization's ledger: the stop reason stays in the payload, as null.
+    // organization's ledger: every org-B cycle event lands under org_id = ORG_B
+    // with its full stop_reason and acting originator.
     for needle in [B_REASON, B_CAP, B_AGENT, "Falcon", "Kestrel"] {
         let leaked = h.count(&format!(
-            "SELECT COUNT(*) FROM event_log WHERE payload LIKE '%{needle}%' OR originator LIKE '%{needle}%'"
+            "SELECT COUNT(*) FROM event_log WHERE org_id = '{DEFAULT_ORG}' \
+             AND (payload LIKE '%{needle}%' OR originator LIKE '%{needle}%')"
         ));
         assert_eq!(leaked, 0, "{needle:?} reached the default organization's ledger");
     }
-    let b_events: Vec<Value> = h
-        .events()
-        .into_iter()
-        .filter(|e| [&id, &blocked, &sys_id].iter().any(|c| e["cycle_id"] == ***c))
-        .collect();
-    assert_eq!(b_events.len(), 10, "{b_events:?}");
-    assert!(b_events.iter().all(|e| e.get("stop_reason") == Some(&Value::Null)), "{b_events:?}");
-
-    // The default organization's own stop reason is still recorded.
-    h.ok(&me, "kill", json!({ "cycle_id": a_id, "agent": "builder-1", "reason": "alpha stop" })).await;
-    let last = h.events().pop().unwrap();
-    assert_eq!(last["stop_reason"], "killed by builder-1: alpha stop", "{last}");
-    let by: String = h
+    let b_rows: Vec<(String, String, Value, String)> = h
         .hub
         .db()
         .read(|c| {
-            Ok(c.query_row("SELECT originator FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))?)
+            let mut stmt = c.prepare(
+                "SELECT ulid, org_id, payload, originator FROM event_log \
+                 WHERE channel = 'agent.cycle.updated' ORDER BY seq",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let ulid: String = r.get(0)?;
+                    let org: String = r.get(1)?;
+                    let raw: String = r.get(2)?;
+                    let orig: String = r.get(3)?;
+                    Ok((ulid, org, serde_json::from_str::<Value>(&raw).unwrap(), orig))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
         })
         .unwrap();
+    let b_events: Vec<&(String, String, Value, String)> = b_rows
+        .iter()
+        .filter(|(_, _, p, _)| [&id, &blocked, &sys_id].iter().any(|c| p["cycle_id"] == ***c))
+        .collect();
+    assert_eq!(b_events.len(), 10, "{b_events:?}");
+    assert!(
+        b_events.iter().all(|(_, org, _, _)| org == ORG_B),
+        "all org-B events must have org_id={ORG_B}: {b_events:?}"
+    );
+    assert!(
+        b_events.iter().any(|(_, _, p, orig)| p["cycle_id"] == sys_id
+            && p["action"] == "kill"
+            && p["stop_reason"].as_str().unwrap_or("").contains(B_REASON)
+            && orig == B_AGENT),
+        "org-B kill event should carry unredacted stop_reason and actor originator: {b_events:?}"
+    );
+    assert!(
+        b_events.iter().any(|(_, _, p, _)| p["cycle_id"] == blocked
+            && p["stop_reason"].as_str().unwrap_or("").contains(B_CAP)),
+        "org-B blocked event should carry unredacted capability stop_reason: {b_events:?}"
+    );
+
+    // The default organization's own stop reason lands in DEFAULT_ORG.
+    h.ok(&me, "kill", json!({ "cycle_id": a_id, "agent": "builder-1", "reason": "alpha stop" })).await;
+    let last = h.events().pop().unwrap();
+    assert_eq!(last["stop_reason"], "killed by builder-1: alpha stop", "{last}");
+    let (last_org, by): (String, String) = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT org_id, originator FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?)
+        })
+        .unwrap();
+    assert_eq!(last_org, DEFAULT_ORG);
     assert_eq!(by, "builder-1");
+
+    // Cross-org read isolation through event_log_query and platform_object_get.
+    let q_b = h
+        .call(&b, "event_log_query", json!({ "channels": ["agent.cycle.updated"], "limit": 50 }))
+        .await
+        .unwrap();
+    let q_b_events = q_b["events"].as_array().unwrap();
+    assert_eq!(q_b_events.len(), 10, "{q_b}");
+    assert!(q_b_events.iter().all(|e| e["payload"]["cycle_id"] != a_id), "{q_b}");
+
+    let q_a = h
+        .call(&me, "event_log_query", json!({ "channels": ["agent.cycle.updated"], "limit": 50 }))
+        .await
+        .unwrap();
+    let q_a_events = q_a["events"].as_array().unwrap();
+    assert!(!q_a_events.is_empty(), "{q_a}");
+    assert!(
+        q_a_events.iter().all(|e| [&id, &blocked, &sys_id].iter().all(|c| e["payload"]["cycle_id"] != ***c)),
+        "default org must never see org-B cycle events: {q_a}"
+    );
+
+    let b_ulid = &b_events[0].0;
+    let got_b =
+        h.call(&b, "platform_object_get", json!({ "kind": "evidence_event", "id": b_ulid })).await.unwrap();
+    assert_eq!(got_b["evidence_event"]["ulid"], b_ulid.as_str(), "{got_b}");
+    let miss_a = h
+        .call(&me, "platform_object_get", json!({ "kind": "evidence_event", "id": b_ulid }))
+        .await
+        .unwrap_err();
+    assert_eq!(miss_a.code(), "not_found");
 }
 
 // --- same-organization parent triggers ---------------------------------------------------------

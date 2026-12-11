@@ -23,13 +23,11 @@ mcp-gateway = ["ua-tools/mcp-gateway"]
 mcp-server = ["dep:rmcp", "ua-tools/mcp-server"]
 # Slack Socket Mode: an outbound WebSocket to Slack, so a hub with no public
 # URL can serve Slack. On by default (it adds only tungstenite's protocol code;
-# TLS is the rustls + ring + platform verifier stack reqwest already uses), and
+# the dial and TLS are `ua_ingress::socket`), and
 # it does nothing until `slack_socket_mode` and `UA_SLACK_APP_TOKEN` are set.
 # Without it, `slack_socket_mode = true` is reported as not compiled in.
 slack-socket = [
     "dep:tokio-tungstenite",
-    "dep:tokio-rustls",
-    "dep:rustls-platform-verifier",
     "ua-tools/slack-socket",
 ]
 # Off by default, as in ua-tools.
@@ -68,11 +66,9 @@ webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"]
 # Same TLS setup as ua-tools: rustls with the ring provider (no C toolchain).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # Slack Socket Mode (feature `slack-socket`): the WebSocket protocol only. No
-# TLS feature of its own: the connection is wrapped in tokio-rustls with the
-# platform verifier, the same rustls/ring stack reqwest uses.
+# TLS feature of its own: it runs over the stream `ua_ingress::socket`
+# dials (TCP, then rustls with the platform verifier).
 tokio-tungstenite = { version = "0.28", optional = true, default-features = false, features = ["handshake"] }
-tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
-rustls-platform-verifier = { version = "0.7", optional = true }
 askama = "0.16.1"
 askama_web = { version = "0.16.0", features = ["axum-0.8"] }
 memory-serve = "2.4.0"

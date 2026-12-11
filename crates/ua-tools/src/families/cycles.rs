@@ -42,7 +42,7 @@ use ua_core::{ActorKind, Caller, UaError, UaResult};
 use ua_store::{Procedure, SchemaPart, WriteTx};
 
 use crate::approvals::{self, GateOutcome};
-use crate::families::plans::{emit, ledger_text, parse_params, row_map, write_identity};
+use crate::families::plans::{emit_for_org, parse_params, row_map, write_identity};
 use crate::hub::Hub;
 use crate::registry::{Registry, ToolCtx, tool};
 
@@ -320,11 +320,9 @@ fn transition_json(
     Ok(c.query_row(&sql, all.as_slice(), |r| Ok(Value::Object(row_map(r)?))).optional()?)
 }
 
-/// Append `agent.cycle.updated` to the default organization's ledger
-/// (`ORG-EVENT-DEFAULT`, through `emit`). For a cycle outside it, the stop
-/// reason (caller-supplied text) is `null`, and the event is attributed to
-/// the caller's own label rather than the agent a system or anonymous caller
-/// claims to act as.
+/// Append `agent.cycle.updated` to the affected cycle's organization via
+/// [`emit_for_org`]. Each cycle event stays inside its own organization's
+/// ledger, carrying the full `stop_reason` and acting agent label.
 fn updated_event(
     tx: &mut WriteTx<'_>,
     caller: &Caller,
@@ -340,14 +338,13 @@ fn updated_event(
         "task_id": cycle.get("task_id"),
         "state": cycle.get("state"),
         "version": cycle.get("version"),
-        "stop_reason": s(cycle, "stop_reason").map_or(Value::Null, |r| ledger_text(org, r)),
+        "stop_reason": cycle.get("stop_reason").cloned().unwrap_or(Value::Null),
     });
     if let (Some(p), Value::Object(e)) = (payload.as_object_mut(), extra) {
         p.extend(e);
     }
-    let by = if org == ua_core::DEFAULT_ORG { actor } else { caller.label.as_str() };
-    let caller = Caller { label: by.to_string(), ..Caller::system() };
-    emit(tx, &caller, "agent.cycle.updated", payload)
+    let ev_caller = Caller { label: actor.to_string(), ..caller.clone() };
+    emit_for_org(tx, org, &ev_caller, "agent.cycle.updated", payload)
 }
 
 // ---------------------------------------------------------------------------

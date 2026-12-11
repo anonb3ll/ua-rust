@@ -501,8 +501,14 @@ impl Resolvers<'_> {
                 include_versions: false,
                 count_access: false,
             };
-            let (hub, org) = (&self.ctx.hub, &self.ctx.caller.org_id);
-            return match ua_memory::search::get(hub.db(), hub.cfg(), org, req).await {
+            let hub = &self.ctx.hub;
+            // The note is checked as the caller would read it: a note the
+            // caller cannot see is "no such memory note", like a missing one.
+            let scope = match ua_memory::scope::ReadScope::resolve(hub.db(), &self.ctx.caller).await {
+                Ok(s) => s,
+                Err(e) => return Outcome::new(INSUFFICIENT, None, format!("resolver failed: {}", e.code())),
+            };
+            return match ua_memory::search::get(hub.db(), hub.cfg(), &scope, req).await {
                 Ok(note) => Outcome::new(VERIFIED, Some(T2), "memory note exists")
                     .with(json!({ "author": note["author"] })),
                 Err(e) if e.code() == "not_found" => Outcome::new(MISMATCH, None, "no such memory note"),

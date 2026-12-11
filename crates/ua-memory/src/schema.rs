@@ -263,7 +263,96 @@ pub const IDENTITY_REFS: &[&str] = &["memory.author>author_id@agent:passed"];
 pub const IDENTITY_PART: Procedure = ua_store::principal_refs::ref_part(IDENTITY_PART_NAME, IDENTITY_REFS);
 
 /// The organization parts, in application order, after [`schema_parts`] and
-/// `organization.v1.store`.
+/// `organization.v1.store`. [`SCOPE_PART`] is last: it needs `org_id`.
 pub fn org_parts() -> Vec<Part> {
-    vec![TENANT_PART.into(), ORG_SCOPE.into(), CHUNKS_SCHEMA.into(), CHUNKS_TENANT_PART.into()]
+    vec![
+        TENANT_PART.into(),
+        ORG_SCOPE.into(),
+        CHUNKS_SCHEMA.into(),
+        CHUNKS_TENANT_PART.into(),
+        SCOPE_PART.into(),
+    ]
 }
+
+/// The name of [`SCOPE_PART`].
+pub const SCOPE_PART_NAME: &str = "memory.scope.v1";
+
+/// `memory.scope.v1` (`docs/memory.md`, Scoped recall): who a note belongs
+/// to and who may read it. Two tiers only: `team` needs `organization.v3`
+/// and comes with `memory.scope.v2`, so the column refuses it.
+///
+/// - `visibility` defaults to the **narrowest** tier, so an insert that
+///   forgets it fails closed: a `private` row needs an `owner_id`, and the
+///   triggers below refuse one without.
+/// - `owner_id` is a key, never a label: `users.id` for a human owner,
+///   `memory.author_id` (`identity.v1.memory`) for an agent, the note's
+///   `org_id` for an organization. A legacy agent note whose `author_id` is
+///   NULL keeps a NULL `owner_id`; it can only be `org`-visible.
+/// - `owner_verified` is proof, not inference: only the write path sets it
+///   (a verified human writing its own note) and `ua memory attest-owners`.
+///   It needs an `owner_id`.
+/// - `credential_id` names the session credential behind a session-grant
+///   write. Nothing sets it yet: a grant reaches no memory writer.
+///
+/// No backfill here: the stores that use only `ua-memory`'s parts (the
+/// domain tests, the bench) have no `org_memberships`. The hub runs
+/// [`SCOPE_BACKFILL_PART`] after the people parts.
+pub const SCOPE_PART: SchemaPart = SchemaPart {
+    name: SCOPE_PART_NAME,
+    sql: "
+ALTER TABLE memory ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'
+    CHECK (visibility IN ('private','org'));
+ALTER TABLE memory ADD COLUMN owner_type TEXT
+    CHECK (owner_type IS NULL OR owner_type IN ('human','agent','org','team'));
+ALTER TABLE memory ADD COLUMN owner_id TEXT;
+ALTER TABLE memory ADD COLUMN owner_verified INTEGER NOT NULL DEFAULT 0
+    CHECK (owner_verified IN (0,1));
+ALTER TABLE memory ADD COLUMN credential_id TEXT;
+
+CREATE TRIGGER IF NOT EXISTS memory_scope_owner_insert BEFORE INSERT ON memory
+WHEN (NEW.visibility = 'private' OR NEW.owner_verified = 1) AND NEW.owner_id IS NULL
+BEGIN SELECT RAISE(ABORT, 'a private or owner-verified memory note needs an owner_id'); END;
+CREATE TRIGGER IF NOT EXISTS memory_scope_owner_update
+BEFORE UPDATE OF visibility, owner_id, owner_verified ON memory
+WHEN (NEW.visibility = 'private' OR NEW.owner_verified = 1) AND NEW.owner_id IS NULL
+BEGIN SELECT RAISE(ABORT, 'a private or owner-verified memory note needs an owner_id'); END;
+
+CREATE INDEX IF NOT EXISTS idx_memory_org_scope ON memory(org_id, visibility, owner_type, owner_id);
+",
+};
+
+/// The name of [`SCOPE_BACKFILL_PART`].
+pub const SCOPE_BACKFILL_PART_NAME: &str = "memory.scope.v1.backfill";
+
+/// `memory.scope.v1.backfill`: parity for the notes written before
+/// [`SCOPE_PART`]. Every note becomes `org`-visible (what every note was),
+/// and gets an owner:
+///
+/// 1. a human, when its `author` is a membership's name **in the note's own
+///    organization** (a person's name is org-local, `org_memberships.name`;
+///    `users` carries none), so the same spelling in another organization
+///    re-owns nothing;
+/// 2. else its agent, keyed by `author_id` (NULL when the write carried no
+///    verified agent id);
+/// 3. else its organization.
+///
+/// `owner_verified` stays 0 for every row: no historical write carries
+/// proof of who made it. Registered by `ua-tools` after
+/// `organization.v2.people` and `identity.v1.memory`, whose tables it reads.
+pub const SCOPE_BACKFILL_PART: SchemaPart = SchemaPart {
+    name: SCOPE_BACKFILL_PART_NAME,
+    sql: "
+UPDATE memory SET visibility = 'org';
+UPDATE memory SET owner_type = 'human',
+                  owner_id = (SELECT m.user_id FROM org_memberships m
+                               WHERE m.org_id = memory.org_id
+                                 AND m.name = memory.author COLLATE NOCASE)
+ WHERE EXISTS (SELECT 1 FROM org_memberships m
+                WHERE m.org_id = memory.org_id
+                  AND m.name = memory.author COLLATE NOCASE);
+UPDATE memory SET owner_type = 'agent', owner_id = author_id
+ WHERE owner_type IS NULL AND author IS NOT NULL;
+UPDATE memory SET owner_type = 'org', owner_id = org_id
+ WHERE owner_type IS NULL;
+",
+};

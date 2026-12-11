@@ -246,6 +246,55 @@ impl VisibilityScope {
     }
 }
 
+/// The memory read scope (`docs/memory.md` §3, "Who sees what") on the
+/// `memory` alias `m`: one organization's `org` notes, and its `private`
+/// notes only for their owner, compared as a key pair `(owner_type,
+/// owner_id)`. Binds, in order, with anonymous placeholders: the
+/// organization id, then [`VisibilityScope::memory_owner_binds`].
+///
+/// Every reader of memory notes uses this text (or [`MEMORY_SCOPE_S`]), and
+/// the graph's `memory_note` join uses the same rule
+/// ([`push_memory_visibility_sql`], pinned to this text by a unit test), so
+/// the rule cannot drift between them. The text is constant: only bound
+/// values vary with the caller, never SQL.
+///
+/// An unverified caller binds `NULL` for both owner halves, and `= NULL` is
+/// never true, so it sees `org` notes only. `memory.scope.v1` has no
+/// `team_id` column and refuses `'team'` by a CHECK, so `team_ids` play no
+/// part until `memory.scope.v2` adds the tier.
+pub const MEMORY_SCOPE_M: &str = "m.org_id = ? AND (m.visibility = 'org' \
+     OR (m.visibility = 'private' AND m.owner_type = ? AND m.owner_id = ?))";
+
+/// [`MEMORY_SCOPE_M`] on the alias `s` (a second `memory` row in the same
+/// statement, such as the note a `superseded_by` names). Same binds.
+pub const MEMORY_SCOPE_S: &str = "s.org_id = ? AND (s.visibility = 'org' \
+     OR (s.visibility = 'private' AND s.owner_type = ? AND s.owner_id = ?))";
+
+impl VisibilityScope {
+    /// The owner half of [`MEMORY_SCOPE_M`]'s binds: `(owner_type,
+    /// owner_id)`, or two `NULL`s for a caller with no owner key.
+    pub fn memory_owner_binds(&self) -> [SqlValue; 2] {
+        match (&self.owner_type, &self.owner_id) {
+            (Some(t), Some(id)) => [SqlValue::Text(t.clone()), SqlValue::Text(id.clone())],
+            _ => [SqlValue::Null, SqlValue::Null],
+        }
+    }
+}
+
+/// The visibility half of [`MEMORY_SCOPE_M`] on `memory` alias `m`, with
+/// `?N` placeholders for the graph's numbered statements (the organization
+/// is bound by the join itself).
+fn push_memory_visibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, scope: &VisibilityScope) {
+    let [ot, oid] = scope.memory_owner_binds();
+    bind.push(ot);
+    let ot_idx = bind.len();
+    bind.push(oid);
+    let oid_idx = bind.len();
+    sql.push_str(&format!(
+        " AND (m.visibility = 'org' OR (m.visibility = 'private' AND m.owner_type = ?{ot_idx} AND m.owner_id = ?{oid_idx}))"
+    ));
+}
+
 /// Filter applied to edges and neighbor nodes in bounded adjacency queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeFilter {
@@ -898,7 +947,7 @@ fn push_visibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, alias: &str, 
         sql.push_str(&format!(" OR ({p}visibility = 'team' AND {p}team_id IN ({}))", placeholders.join(",")));
     }
     sql.push(')');
-    push_memory_note_eligibility_sql(sql, bind, alias, p);
+    push_memory_note_eligibility_sql(sql, bind, alias, p, scope);
 }
 
 /// Append the C2c rule (`docs/graph.md`, "What the join enforces until #2799"):
@@ -907,8 +956,9 @@ fn push_visibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, alias: &str, 
 /// The graph columns above stay a **pre-filter** — this clause is ANDed on, so
 /// every read is strictly narrower than before and nothing hidden becomes
 /// visible. Eligibility is the memory domain's own node-read rule: the note
-/// exists in this organization, is not superseded, carries no delete tag, and
-/// has not expired. Supersession and expiry are unconditional by owner ruling
+/// exists in this organization, is not superseded, carries no delete tag, has
+/// not expired, and is visible to the caller by [`MEMORY_SCOPE_M`]'s rule.
+/// Supersession and expiry are unconditional by owner ruling
 /// (2026-11-30: a graph traversal never returns a superseded or expired note),
 /// which is why no `include_superseded` / `include_expired` input exists.
 ///
@@ -916,7 +966,13 @@ fn push_visibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, alias: &str, 
 /// `valid_from` / `valid_to` cannot be bracketed here until a slice adds one.
 ///
 /// `memory.id` is UNIQUE, so the join is one index lookup per candidate row.
-fn push_memory_note_eligibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, alias: &str, p: String) {
+fn push_memory_note_eligibility_sql(
+    sql: &mut String,
+    bind: &mut Vec<SqlValue>,
+    alias: &str,
+    p: String,
+    scope: &VisibilityScope,
+) {
     // Inside the subquery an unqualified `org_id` would bind to `memory`, not to
     // the node row, because the empty alias leaves `graph_nodes` unqualified.
     // Name the outer table explicitly in that case.
@@ -947,8 +1003,12 @@ fn push_memory_note_eligibility_sql(sql: &mut String, bind: &mut Vec<SqlValue>, 
               WHEN json_valid(m.tags, 3) \
               THEN EXISTS (SELECT 1 FROM json_each(m.tags) WHERE json_each.value = ?{tag_idx}) \
               ELSE 1 END) = 0 \
-         AND (m.expires_at IS NULL OR m.expires_at > ?{now_idx})))"
+         AND (m.expires_at IS NULL OR m.expires_at > ?{now_idx})"
     ));
+    // The note's own scope decides too: a graph node's visibility is a copy
+    // made when the node was ensured, and the note row is the authority.
+    push_memory_visibility_sql(sql, bind, scope);
+    sql.push_str("))");
 }
 
 /// Append edge temporal, state, and optional kind filters for alias `e` and node alias `n`.
@@ -2550,5 +2610,27 @@ impl GraphRepo for WriteTx<'_> {
     fn record_event(&mut self, channel: &str, payload: Value, originator: &str) -> UaResult<Option<i64>> {
         let ev = ledger::append(self, EventInput::new(DEFAULT_ORG, channel, payload).by(originator))?;
         Ok(ev.map(|e| e.seq))
+    }
+}
+
+#[cfg(test)]
+mod memory_scope_tests {
+    use super::*;
+
+    /// The graph join's numbered predicate is [`MEMORY_SCOPE_M`]'s visibility
+    /// half, so the two cannot drift.
+    #[test]
+    fn the_graph_join_uses_the_memory_scope_rule() {
+        let mut sql = String::new();
+        let mut bind = vec![SqlValue::Null; 3];
+        let scope = VisibilityScope::for_principal("agent", "a-1", vec![]);
+        push_memory_visibility_sql(&mut sql, &mut bind, &scope);
+        assert_eq!(bind[3..], [SqlValue::Text("agent".into()), SqlValue::Text("a-1".into())]);
+        let anonymous = sql.replace("?4", "?").replace("?5", "?");
+        let rule = MEMORY_SCOPE_M.split_once(" AND ").unwrap().1;
+        let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert_eq!(norm(anonymous.trim_start_matches(" AND ")), norm(rule));
+        assert_eq!(norm(&MEMORY_SCOPE_S.replace("s.", "m.")), norm(MEMORY_SCOPE_M));
+        assert_eq!(VisibilityScope::org_only().memory_owner_binds(), [SqlValue::Null, SqlValue::Null]);
     }
 }

@@ -122,6 +122,7 @@ const RESOLVER_ALLOWED: &[(&str, usize)] = &[("ua-server/src/auth.rs", 2)];
 /// expression so a site can never accidentally pass `caller.org_id` instead of
 /// the affected row's organization.
 const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
+    ("ua-memory/src/scope.rs", "org", 1),
     ("ua-tools/src/families/vault/ingest.rs", "m.org", 1),
     ("ua-tools/src/families/node_queue/mod.rs", "org", 1),
     ("ua-tools/src/families/managed_secrets.rs", "org", 2),
@@ -319,8 +320,6 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/continuity/merged.rs", 2),
     ("ua-tools/src/families/continuity/queue.rs", 4),
     ("ua-tools/src/families/continuity/workflow.rs", 5),
-    ("ua-tools/src/families/cycles.rs", 1),
-    ("ua-tools/src/families/delegation.rs", 6),
     ("ua-tools/src/families/dispatch/credential.rs", 3),
     ("ua-tools/src/families/dispatch/mod.rs", 1),
     ("ua-tools/src/families/evidence.rs", 2),
@@ -343,7 +342,6 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/node_queue/relay.rs", 1),
     ("ua-tools/src/families/nodes.rs", 4),
     ("ua-tools/src/families/notify.rs", 4),
-    ("ua-tools/src/families/plans.rs", 1),
     ("ua-tools/src/families/relay/mod.rs", 10),
     ("ua-tools/src/families/routines.rs", 1),
     ("ua-tools/src/families/sessions_lifecycle.rs", 1),
@@ -678,6 +676,9 @@ fn converted_and_unlisted_files_cannot_write_default_org_events() {
     for path in [
         "crates/ua-tools/src/families/managed_secrets.rs",
         "crates/ua-tools/src/families/github/credentials.rs",
+        "crates/ua-tools/src/families/plans.rs",
+        "crates/ua-tools/src/families/cycles.rs",
+        "crates/ua-tools/src/families/delegation.rs",
         "crates/ua-tools/src/families/brand_new_family.rs",
         "crates/ua-tools/src/families/tasks/new_sub.rs",
         "crates/ua-memory/src/new_mod.rs",

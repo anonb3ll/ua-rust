@@ -21,24 +21,25 @@
 //! Outbound safety: `apps.connections.open` goes only to `https://slack.com`
 //! through the guarded web client; the socket URL must be `wss` on
 //! `slack.com` or a subdomain, the default port and no user info
-//! ([`ua_tools::families::slack::socket_url`]), every address it resolves to
-//! must be public, and TLS is rustls with the platform verifier. Messages are
+//! ([`ua_tools::families::slack::socket_url`]); the dial is
+//! [`ua_ingress::socket::connect`] under [`policy::SLACK_SOCKET`], which
+//! checks the URL again, refuses it when any address it resolves to is not
+//! public, and runs TLS with rustls and the platform verifier. Messages are
 //! capped at 1 MiB and envelope payloads at 64 KiB; connects, the handshake
 //! and idle connections time out; reconnects back off exponentially with
 //! jitter, capped at a minute. An app token Slack refuses (`invalid_auth` and
 //! the like) stops the transport with one log line.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use secrecy::SecretString;
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
+use ua_ingress::policy;
 use ua_tools::families::slack::{self, OpenError, SocketState};
 
 use crate::AppState;
@@ -47,7 +48,8 @@ use crate::slack_api::{Admitted, EventRequest, Replay, admit_and_run, command_re
 /// Largest WebSocket message read; envelope payloads are further capped at
 /// [`slack::MAX_BODY_BYTES`].
 const MAX_MESSAGE: usize = 1024 * 1024;
-/// Connect, TLS and WebSocket handshake, each.
+/// The WebSocket handshake (resolve, connect and TLS are bounded by
+/// [`policy::SLACK_SOCKET`]'s connect timeout, the same 15 seconds each).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The connection's liveness timings.
@@ -230,53 +232,19 @@ pub async fn run(state: AppState, token: SecretString, ct: CancellationToken) {
     slack::set_socket_state(SocketState::Stopped);
 }
 
-/// A byte stream the WebSocket runs over: plain TCP (test hook only) or TLS.
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
-
-/// TCP (and, for `wss`, TLS) to the socket URL's host. Every resolved
-/// address of a `wss` host must be public.
-async fn connect(url: &url::Url) -> Result<Box<dyn Io>, String> {
-    let host = url.host_str().ok_or("no host")?.to_string();
-    let port = url.port_or_known_default().ok_or("no port")?;
-    let lookup = tokio::net::lookup_host((host.as_str(), port));
-    let addrs: Vec<SocketAddr> = tokio::time::timeout(CONNECT_TIMEOUT, lookup)
-        .await
-        .map_err(|_| "resolve timed out".to_string())?
-        .map_err(|_| "could not resolve the socket host".to_string())?
-        .collect();
-    if addrs.is_empty() {
-        return Err("the socket host resolved to no address".into());
-    }
-    let tls = url.scheme() == "wss";
-    if tls && let Some(bad) = addrs.iter().find_map(|a| ua_tools::families::web::non_public_reason(a.ip())) {
-        return Err(format!("the socket host resolves to a non-public address ({bad})"));
-    }
-    let tcp = tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(&addrs[..]))
-        .await
-        .map_err(|_| "connect timed out".to_string())?
-        .map_err(|e| format!("connect failed: {}", e.kind()))?;
-    if !tls {
-        return Ok(Box::new(tcp));
-    }
-    use rustls_platform_verifier::ConfigVerifierExt;
-    let config =
-        rustls::ClientConfig::with_platform_verifier().map_err(|_| "TLS setup failed".to_string())?;
-    let name =
-        rustls::pki_types::ServerName::try_from(host).map_err(|_| "bad TLS server name".to_string())?;
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, connector.connect(name, tcp))
-        .await
-        .map_err(|_| "TLS handshake timed out".to_string())?
-        .map_err(|_| "TLS handshake failed".to_string())?;
-    Ok(Box::new(stream))
-}
-
 /// One connection, from connect to `disconnect`, close, a dead peer or
 /// shutdown.
 async fn session(state: AppState, url: url::Url, ct: CancellationToken, t: Timings) -> Result<End, String> {
     let state = &state;
-    let io = connect(&url).await?;
+    // The dial: every resolved address checked against the policy, then TLS
+    // with the platform verifier. Plain `ws` to loopback passes only under
+    // the test hook (`slack_socket_test_api`).
+    let policy = if state.hub.cfg().slack_socket_test_api.is_some() {
+        policy::SLACK_SOCKET.loopback_test_hook()
+    } else {
+        policy::SLACK_SOCKET
+    };
+    let io = ua_ingress::socket::connect(&policy, &url).await.map_err(|e| e.to_string())?;
     let config =
         WebSocketConfig::default().max_message_size(Some(MAX_MESSAGE)).max_frame_size(Some(MAX_MESSAGE));
     let handshake = tokio_tungstenite::client_async_with_config(url.as_str(), io, Some(config));

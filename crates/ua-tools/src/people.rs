@@ -19,9 +19,24 @@ use crate::Hub;
 /// Run the once-only bootstrap for the hub's configured `human_identities`
 /// (`ua_org::people::bootstrap`) in one write transaction, and log what it
 /// did: each label bootstrapped now, and each conflict it would not adopt.
+///
+/// In the same transaction, each new membership re-owns the default
+/// organization's agent notes written under its name to its user
+/// (`ua_memory::scope::reown_for_user`, `docs/memory.md` Owners): `ua-org`
+/// cannot reach the memory domain, so the step runs here. It moves the
+/// owner, never `owner_verified`.
 pub fn bootstrap(hub: &Hub) -> UaResult<BootstrapReport> {
     let cfg = hub.cfg().clone();
-    let report = hub.db().write(|tx| ua_org::people::bootstrap(tx, &cfg))?;
+    let report = hub.db().write(|tx| {
+        let report = ua_org::people::bootstrap(tx, &cfg)?;
+        for (label, user_id) in &report.created {
+            let n = ua_memory::scope::reown_for_user(tx, ua_core::DEFAULT_ORG, user_id)?;
+            if n > 0 {
+                tracing::info!(identity = %label, %user_id, notes = n, "re-owned memory notes to a bootstrapped person");
+            }
+        }
+        Ok(report)
+    })?;
     for (label, user_id) in &report.created {
         tracing::info!(identity = %label, %user_id, "bootstrapped a hub owner in the default organization");
     }
