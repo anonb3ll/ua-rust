@@ -43,11 +43,14 @@
 //! `opentelemetry-otlp` with a built-in client feature, `posthog`, `ureq`, or
 //! a renamed `reqwest`), this guard also enforces a two-way dependency
 //! ratchet over every non-`ua-ingress` crate's `Cargo.toml`
-//! ([`ALLOWED_EGRESS_DEPS`]) and over the resolved workspace dependency graph
-//! ([`ALLOWED_TRANSITIVE_EGRESS`]).
+//! ([`ALLOWED_EGRESS_DEPS`]) and over the `--all-features` resolved workspace
+//! dependency graph ([`ALLOWED_TRANSITIVE_EGRESS`]). Both checks match an
+//! explicit list of egress crate names and cloud-SDK prefixes (a new vendor
+//! SDK whose own transport uses none of those crates needs a line added; the
+//! transitive walk catches any SDK that pulls in a listed transport).
 //!
-//! It reads source, manifests, and offline `cargo metadata` only, so it runs
-//! the same under `--no-default-features`.
+//! It reads source, manifests, and offline `cargo metadata --all-features`
+//! only, so it runs the same under `--no-default-features`.
 
 #[path = "../../ua-core/tests/support/mod.rs"]
 mod support;
@@ -601,8 +604,14 @@ const ALLOWED_EGRESS_DEPS: &[AllowedEgressDep] = &[
 ];
 
 /// Transitive third-party egress transport paths currently permitted in
-/// non-`ua-ingress` workspace crates (two-way ratchet over `cargo metadata`).
+/// non-`ua-ingress` workspace crates (two-way ratchet over
+/// `cargo metadata --all-features`).
 const ALLOWED_TRANSITIVE_EGRESS: &[(&str, &str, &str)] = &[
+    (
+        "ua-memory",
+        "ureq",
+        "build-time ONNX Runtime binary download via fastembed/ort-download-binaries-rustls-tls under the optional embeddings feature (ort -> ureq); not a runtime network path",
+    ),
     (
         "ua-server",
         "reqwest",
@@ -900,11 +909,11 @@ fn egress_dependency_reason(spec: &DepSpec) -> Option<String> {
 /// two-way against `allowed`.
 fn check_manifest_dependencies(workspace_root: &Path, allowed: &[AllowedEgressDep]) -> Vec<String> {
     let root_manifest = workspace_root.join("Cargo.toml");
-    let ws_deps = std::fs::read_to_string(&root_manifest)
-        .ok()
-        .and_then(|s| s.parse::<toml::Value>().ok())
-        .map(|v| parse_workspace_deps(&v))
-        .unwrap_or_default();
+    let root_raw = std::fs::read_to_string(&root_manifest)
+        .unwrap_or_else(|e| panic!("read {}: {e}", root_manifest.display()));
+    let root_toml: toml::Value =
+        root_raw.parse().unwrap_or_else(|e| panic!("parse {}: {e}", root_manifest.display()));
+    let ws_deps = parse_workspace_deps(&root_toml);
 
     let crates_dir = workspace_root.join("crates");
     let mut manifests = Vec::new();
@@ -997,10 +1006,10 @@ fn transitive_egress_dependencies_stay_within_the_allow_list() {
     let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
     let manifest = workspace_root.join("Cargo.toml");
     let out = Command::new(cargo)
-        .args(["metadata", "--format-version", "1", "--offline", "--manifest-path"])
+        .args(["metadata", "--format-version", "1", "--offline", "--all-features", "--manifest-path"])
         .arg(&manifest)
         .output()
-        .expect("run cargo metadata --offline");
+        .expect("run cargo metadata --offline --all-features");
     assert!(out.status.success(), "cargo metadata failed: {}", String::from_utf8_lossy(&out.stderr));
     let meta: serde_json::Value = serde_json::from_slice(&out.stdout).expect("cargo metadata JSON");
 

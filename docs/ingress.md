@@ -543,10 +543,13 @@ enforces two two-way dependency ratchets over every workspace crate except
   client features, `hyper` with `client`, `tonic` with `transport`/`channel`,
   or `fastembed` with `hf-hub`) outside `ALLOWED_EGRESS_DEPS`.
 - **Resolved-graph ratchet (`transitive_egress_dependencies_stay_within_the_allow_list`)**:
-  walks `cargo metadata --offline` across third-party normal/build dependencies
-  so an unknown vendor SDK that transitively pulls in `reqwest`, `ureq`,
-  `tonic`, `tokio-tungstenite`, or another HTTP client fails with the exact
-  dependency chain.
+  walks `cargo metadata --offline --all-features` across third-party
+  normal/build dependencies (covering optional shipped features such as
+  `embeddings`) so an unknown vendor SDK that transitively pulls in `reqwest`,
+  `ureq`, `tonic`, `tokio-tungstenite`, or another listed HTTP transport fails
+  with the exact dependency chain. Both lists use explicit crate names plus
+  cloud-SDK prefixes, so a new SDK with a custom non-listed transport needs a
+  line added.
 
 Future OpenTelemetry OTLP export must keep `default-features = false` (no
 built-in HTTP/gRPC client feature), stay opt-in and default-off with redacted
