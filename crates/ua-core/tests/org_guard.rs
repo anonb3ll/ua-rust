@@ -128,6 +128,7 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-tools/src/families/managed_secrets.rs", "&org", 2),
     ("ua-tools/src/families/github/credentials.rs", "&org", 2),
     ("ua-tools/src/families/harness_config/mod.rs", "org", 1),
+    ("ua-tools/src/families/plans.rs", "org", 1),
     ("ua-tools/src/families/routines.rs", "&org", 5),
 ];
 
@@ -342,7 +343,7 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/node_queue/relay.rs", 1),
     ("ua-tools/src/families/nodes.rs", 4),
     ("ua-tools/src/families/notify.rs", 4),
-    ("ua-tools/src/families/plans.rs", 11),
+    ("ua-tools/src/families/plans.rs", 1),
     ("ua-tools/src/families/relay/mod.rs", 10),
     ("ua-tools/src/families/routines.rs", 1),
     ("ua-tools/src/families/sessions_lifecycle.rs", 1),
