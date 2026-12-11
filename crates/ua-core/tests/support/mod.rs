@@ -114,20 +114,74 @@ pub fn test_spans(src: &str) -> Vec<(usize, usize)> {
     let mut m = mask(src);
     let mut spans = Vec::new();
     while let Some(at) = m.find("#[cfg(test)]") {
-        let after = at + "#[cfg(test)]".len();
-        // The item ends at its matching brace, or at `;` when it has none.
-        let brace = m[after..].find('{').map(|n| after + n);
-        let semi = m[after..].find(';').map(|n| after + n);
-        let end = match (brace, semi) {
-            (Some(b), Some(s)) if s < b => s + 1,
-            (Some(b), _) => close_brace(&m, b),
-            (None, Some(s)) => s + 1,
-            (None, None) => m.len(),
-        };
+        let end = item_end(&m, at + "#[cfg(test)]".len());
         blank_range(&mut m, at, end);
         spans.push((at, end));
     }
     spans
+}
+
+/// Where the item, variant, field, match arm or statement that starts at
+/// `from` (just past its attribute) ends, in masked text.
+///
+/// Walking at bracket depth zero, the item ends:
+/// - after a `;` (`mod x;`, a statement, a unit struct);
+/// - after a `,` outside generics and `where` clauses (an enum variant, a
+///   struct field, a match arm);
+/// - after the `}` that closes its body (a fn, mod, impl, struct, or an arm
+///   whose body is a block);
+/// - before an unmatched `}`, `)` or `]` (the last variant, field or arm of
+///   its enclosing block, written without a trailing comma).
+///
+/// A span that ends early leaves test code visible, so a guard flags it
+/// loudly; a span that ends late would hide production code. Every rule is
+/// chosen to fail the first way. Generic angle brackets are only counted
+/// when written the way rustfmt writes them (`Vec<u8>`, `::<T>`, `>>`), so a
+/// comparison (`a < b`) never opens one; and `;` ends the item whatever the
+/// angle count.
+pub fn item_end(m: &str, from: usize) -> usize {
+    let b = m.as_bytes();
+    let mut depth = 0usize;
+    let mut angle = 0usize;
+    // In a `where` clause, `,` separates bounds rather than ending the item.
+    let mut in_where = false;
+    let mut i = from;
+    while i < b.len() {
+        let prev = if i > 0 { b[i - 1] } else { b' ' };
+        match b[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return i;
+                }
+                depth -= 1;
+                if depth == 0 && b[i] == b'}' {
+                    return i + 1;
+                }
+            }
+            b'<' if depth == 0 && (prev.is_ascii_alphanumeric() || prev == b'_' || prev == b':') => {
+                angle += 1
+            }
+            b'>' if depth == 0
+                && angle > 0
+                && !(prev.is_ascii_whitespace() || prev == b'-' || prev == b'=') =>
+            {
+                angle -= 1
+            }
+            b'w' if depth == 0
+                && m[i..].starts_with("where")
+                && !(prev.is_ascii_alphanumeric() || prev == b'_')
+                && !b.get(i + 5).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') =>
+            {
+                in_where = true
+            }
+            b';' if depth == 0 => return i + 1,
+            b',' if depth == 0 && angle == 0 && !in_where => return i + 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    b.len()
 }
 
 /// Blank `from..to` byte for byte (newlines kept), so later offsets hold.
