@@ -244,13 +244,14 @@ struct Ev {
     data: Value,
 }
 
-fn item_events(c: &Connection, item_id: Option<&str>) -> UaResult<Vec<Ev>> {
+fn item_events(c: &Connection, org: &str, item_id: Option<&str>) -> UaResult<Vec<Ev>> {
     let Some(id) = item_id else { return Ok(Vec::new()) };
     let mut stmt = c.prepare(
-        "SELECT payload FROM event_log WHERE channel = 'agent.node' AND json_extract(payload, '$.item_id') = ?1 \
+        "SELECT payload FROM event_log WHERE org_id = ?2 AND channel = 'agent.node' \
+         AND json_extract(payload, '$.item_id') = ?1 \
          AND json_extract(payload, '$.kind') IN ('acp_event', 'cancel_relayed') ORDER BY seq",
     )?;
-    let rows: Vec<String> = stmt.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let rows: Vec<String> = stmt.query_map(params![id, org], |r| r.get(0))?.collect::<Result<_, _>>()?;
     Ok(rows
         .iter()
         .filter_map(|p| serde_json::from_str::<Value>(p).ok())
@@ -459,8 +460,8 @@ fn compute(c: &Connection, row: &Row) -> UaResult<Row> {
     let org = row.org_id.as_str();
     let complete = row.complete_item_id.as_deref().map(|id| load_item(c, org, id)).transpose()?.flatten();
     let cancel = row.cancel_item_id.as_deref().map(|id| load_item(c, org, id)).transpose()?.flatten();
-    let complete_evs = item_events(c, row.complete_item_id.as_deref())?;
-    let cancel_evs = item_events(c, row.cancel_item_id.as_deref())?;
+    let complete_evs = item_events(c, org, row.complete_item_id.as_deref())?;
+    let cancel_evs = item_events(c, org, row.cancel_item_id.as_deref())?;
     let node = load_node(c, org, &row.node)?;
     let (launch, progress) = launch_and_progress(complete.as_ref(), &complete_evs, run);
     let mut checks = Map::new();
@@ -506,7 +507,7 @@ pub(crate) fn evaluate_tx(tx: &mut WriteTx<'_>, cfg: &Config, org: &str, node: &
         && let Some(item) = load_item(tx, org, id)?
         && item.status == "claimed"
         && !item.cancel_requested
-        && !of_run(&item_events(tx, Some(id))?, "acceptance_progress", &row.run_id).is_empty()
+        && !of_run(&item_events(tx, org, Some(id))?, "acceptance_progress", &row.run_id).is_empty()
     {
         cancel_item(tx, org, id, ACTOR, "device acceptance: cancel the running job")?;
     }

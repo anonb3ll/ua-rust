@@ -676,20 +676,29 @@ fn first_text(p: &Value, keys: &[&str], default_key: &str) -> String {
     p[default_key].as_str().unwrap_or("error").to_string()
 }
 
-fn extract_from_lifecycle(conn: &Connection, session_id: &str, task_id: Option<i64>) -> Vec<Value> {
-    let events = ledger::query(
-        conn,
-        &ledger::EventQuery {
-            channel_prefix: Some("agent.lifecycle.".into()),
-            limit: Some(200),
-            ..Default::default()
-        },
-    )
-    .unwrap_or_default();
+fn extract_from_lifecycle(
+    conn: &Connection,
+    reader: &EventReader,
+    org: &str,
+    session_id: &str,
+    task_id: Option<i64>,
+) -> Vec<Value> {
+    let events = reader
+        .query(
+            conn,
+            &ledger::EventQuery {
+                channel_prefix: Some("agent.lifecycle.".into()),
+                limit: Some(200),
+                ..Default::default()
+            },
+        )
+        .map(|p| p.events)
+        .unwrap_or_default();
     let related = |e: &ua_store::Event| {
-        e.episode_id.as_deref() == Some(session_id)
-            || e.payload["session_id"].as_str() == Some(session_id)
-            || task_id.is_some_and(|t| e.payload["task_id"].as_i64() == Some(t))
+        e.org_id == org
+            && (e.episode_id.as_deref() == Some(session_id)
+                || e.payload["session_id"].as_str() == Some(session_id)
+                || task_id.is_some_and(|t| e.payload["task_id"].as_i64() == Some(t)))
     };
     let mut pending: std::collections::BTreeMap<String, (Value, String)> = Default::default();
     let mut out = Vec::new();
@@ -890,6 +899,7 @@ async fn propose_session_learnings(ctx: ToolCtx, a: ProposeArgs) -> UaResult<Val
     let rel = proposal_relpath(&inbox, &sid);
     let (rel2, inbox2, sid2) = (rel.clone(), inbox.clone(), sid.clone());
     let org = ctx.caller.org_id.clone();
+    let reader = EventReader::new(ctx.hub.cfg(), &ctx.caller);
 
     // Candidate extraction reads only; the write comes after.
     let (session, project, candidates) = ctx
@@ -914,7 +924,7 @@ async fn propose_session_learnings(ctx: ToolCtx, a: ProposeArgs) -> UaResult<Val
                     .flatten()
                 })
                 .unwrap_or_else(|| "(none)".into());
-            let mut extracted = extract_from_lifecycle(conn, &sid2, task_id);
+            let mut extracted = extract_from_lifecycle(conn, &reader, &org, &sid2, task_id);
             extracted.extend(extract_from_summary(session["summary"].as_str().unwrap_or("")));
             let mut base = vec![format!("session:{sid2}")];
             if let Some(t) = task_id {
