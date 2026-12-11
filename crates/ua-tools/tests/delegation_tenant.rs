@@ -835,36 +835,57 @@ async fn organization_b_text_and_labels_never_reach_the_default_ledger() {
         .unwrap();
     h.ok(&from, "delegate_cancel", json!({ "id": d3, "reason": B_REASON })).await;
 
-    let rows: Vec<(String, String, Option<String>)> = h
+    let rows: Vec<(String, String, String, String, Option<String>)> = h
         .hub
         .db()
         .read(|c| {
-            Ok(c.prepare("SELECT channel, payload, originator FROM event_log ORDER BY seq")?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            Ok(c.prepare("SELECT ulid, org_id, channel, payload, originator FROM event_log ORDER BY seq")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
                 .collect::<Result<_, _>>()?)
         })
         .unwrap();
-    let delegation_events = rows.iter().filter(|(c, _, _)| c.starts_with("agent.delegation.")).count();
-    assert!(delegation_events >= 10, "the writes were ledgered: {delegation_events}");
-    for (channel, payload, originator) in &rows {
-        for s in [B_OBJECTIVE, B_FROM, B_TO, B_PROJECT, B_DEADLINE, B_REASON, B_RESULT] {
-            assert!(!payload.contains(s), "{s:?} reached a default ledger payload ({channel}): {payload}");
-            assert!(!originator.as_deref().unwrap_or_default().contains(s), "{s:?} is an originator");
-        }
-        if channel.starts_with("agent.delegation.") {
-            assert_eq!(originator.as_deref(), Some("system"), "{channel}");
+    let delegation_rows: Vec<&(String, String, String, String, Option<String>)> = rows
+        .iter()
+        .filter(|(_, _, ch, _, _)| ch.starts_with("agent.delegation.") || ch == "agent.task.created")
+        .collect();
+    assert!(delegation_rows.len() >= 13, "the writes were ledgered: {}", delegation_rows.len());
+
+    // Zero org-B rows or text ever land in the default organization's ledger.
+    for (_, org, channel, payload, originator) in &rows {
+        if org == DEFAULT_ORG {
+            for s in [B_OBJECTIVE, B_FROM, B_TO, B_PROJECT, B_DEADLINE, B_REASON, B_RESULT] {
+                assert!(
+                    !payload.contains(s),
+                    "{s:?} reached a default ledger payload ({channel}): {payload}"
+                );
+                assert!(!originator.as_deref().unwrap_or_default().contains(s), "{s:?} is an originator");
+            }
         }
     }
-    // Ids, statuses and generations remain.
+    // Every org-B delegation and delegate-created task event lands in ORG_B
+    // with its real acting originator and unredacted payload.
+    assert!(
+        delegation_rows.iter().all(|(_, org, _, _, _)| org == ORG_B),
+        "all org-B delegation/task events must land in {ORG_B}: {delegation_rows:?}"
+    );
+    assert!(
+        delegation_rows.iter().all(|(_, _, _, _, orig)| orig.as_deref() != Some("system")),
+        "org-B events keep their real acting originator: {delegation_rows:?}"
+    );
+    let combined_b: String =
+        delegation_rows.iter().map(|(_, _, _, p, _)| p.as_str()).collect::<Vec<_>>().join("\n");
+    for s in [B_FROM, B_TO, B_PROJECT, B_DEADLINE, B_REASON, B_RESULT, "- src/report.rs"] {
+        assert!(combined_b.contains(s), "{s:?} should be preserved in org-B's own ledger:\n{combined_b}");
+    }
     assert_eq!(
         h.count(&format!(
-            "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.delegation.completed' \
+            "SELECT COUNT(*) FROM event_log WHERE org_id = '{ORG_B}' AND channel = 'agent.delegation.completed' \
              AND json_extract(payload, '$.delegation_id') = {d} AND json_extract(payload, '$.status') = 'completed'"
         )),
         1
     );
 
-    // The default organization's events keep their text and originator.
+    // The default organization's events land in DEFAULT_ORG with their text and originator.
     let a = agent_named("lead-1", DEFAULT_ORG);
     let da =
         h.ok(&a, "delegate", json!({ "task_spec": SPEC, "to_agent": "builder-1" })).await["delegation_id"]
@@ -872,18 +893,49 @@ async fn organization_b_text_and_labels_never_reach_the_default_ledger() {
             .unwrap();
     let p = h
         .text(&format!(
-            "SELECT payload || '|' || originator FROM event_log WHERE channel = 'agent.delegation.created' \
+            "SELECT org_id || '|' || payload || '|' || originator FROM event_log WHERE channel = 'agent.delegation.created' \
              AND json_extract(payload, '$.delegation_id') = {da}"
         ))
         .unwrap();
-    assert!(p.contains("\"to_agent\":\"builder-1\"") && p.ends_with("|lead-1"), "{p}");
+    assert!(
+        p.starts_with(&format!("{DEFAULT_ORG}|"))
+            && p.contains("\"to_agent\":\"builder-1\"")
+            && p.ends_with("|lead-1"),
+        "{p}"
+    );
     let p = h
         .text(&format!(
-            "SELECT payload FROM event_log WHERE channel = 'agent.task.created' \
+            "SELECT org_id || '|' || payload FROM event_log WHERE channel = 'agent.task.created' \
              AND json_extract(payload, '$.task_id') = (SELECT task_id FROM delegations WHERE id = {da})"
         ))
         .unwrap();
-    assert!(p.contains("Add a CSV export to the report page."), "{p}");
+    assert!(
+        p.starts_with(&format!("{DEFAULT_ORG}|")) && p.contains("Add a CSV export to the report page."),
+        "{p}"
+    );
+
+    // Cross-org read isolation through event_log_query and platform_object_get.
+    let q_b = h
+        .ok(&from, "event_log_query", json!({ "channels": ["agent.delegation.created"], "limit": 50 }))
+        .await;
+    let q_b_events = q_b["events"].as_array().unwrap();
+    assert_eq!(q_b_events.len(), 3, "{q_b}");
+    assert!(q_b_events.iter().all(|e| e["payload"]["delegation_id"] != da), "{q_b}");
+
+    let q_a =
+        h.ok(&a, "event_log_query", json!({ "channels": ["agent.delegation.created"], "limit": 50 })).await;
+    let q_a_events = q_a["events"].as_array().unwrap();
+    assert_eq!(q_a_events.len(), 1, "{q_a}");
+    assert_eq!(q_a_events[0]["payload"]["delegation_id"], da);
+
+    let b_ulid = &delegation_rows[0].0;
+    let got_b = h.ok(&from, "platform_object_get", json!({ "kind": "evidence_event", "id": b_ulid })).await;
+    assert_eq!(got_b["evidence_event"]["ulid"], b_ulid.as_str(), "{got_b}");
+    let miss_a = h
+        .call(&a, "platform_object_get", json!({ "kind": "evidence_event", "id": b_ulid }))
+        .await
+        .unwrap_err();
+    assert_eq!(miss_a.code(), "not_found");
 }
 
 /// Owner decision: a delegation targets only a registered agent of the
