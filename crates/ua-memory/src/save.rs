@@ -183,6 +183,19 @@ impl Prepared {
         if tags.is_some() || salience.is_some() {
             assert_privileged(caller, tags.as_deref().unwrap_or(&[]), salience)?;
         }
+        // Non-human callers may never create a note carrying reserved `meta:*`
+        // system markers (such as `meta:deleted`, `meta:deleted-by-human`, or
+        // `meta:superseded-by-human`). On updates, adding any new `meta:*` tag
+        // not already on the stored note is refused in `update()`.
+        if a.id.is_none()
+            && !ua_org::authz::human(caller)
+            && let Some(bad) = tags.as_deref().unwrap_or(&[]).iter().find(|t| t.starts_with("meta:"))
+        {
+            return Err(UaError::denied(
+                "human_only",
+                format!("reserved system tag {bad:?} cannot be set by a non-human caller"),
+            ));
+        }
         Ok(Self {
             content: a.content,
             title: a.title,
@@ -552,7 +565,17 @@ fn update(tx: &mut WriteTx<'_>, caller: &Caller, p: Prepared, id: &str, ts: &str
     };
     let mut final_tags = p.tags.clone().unwrap_or_else(|| old.tags.clone());
     if !human {
-        // Non-human callers cannot strip system `meta:*` markers on update.
+        // Non-human callers may neither add new `meta:*` system markers (e.g.
+        // forging `meta:superseded-by-human` or `meta:deleted` on a peer's
+        // note via `append=true`) nor strip existing `meta:*` markers on update.
+        if let Some(req_tags) = &p.tags
+            && let Some(bad) = req_tags.iter().find(|t| t.starts_with("meta:") && !old.tags.contains(t))
+        {
+            return Err(UaError::denied(
+                "human_only",
+                format!("reserved system tag {bad:?} cannot be added by a non-human caller"),
+            ));
+        }
         for t in &old.tags {
             if t.starts_with("meta:") && !final_tags.contains(t) {
                 final_tags.push(t.clone());

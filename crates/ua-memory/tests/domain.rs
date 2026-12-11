@@ -549,6 +549,102 @@ async fn human_supersede_overwrite_and_salience_restore_guards() {
     let got_a2 = search::get(&db, &cfg, ua_core::DEFAULT_ORG, get_req(&note_a)).await.unwrap();
     assert_eq!(got_a2["tags"], json!(["pref"]));
 
+    // 3b. Non-human callers CANNOT forge `meta:*` markers on create or on a
+    //     peer's note via `append=true`, and existing `meta:*` tags are
+    //     preserved when a non-human omits them on update.
+    for forged in [
+        vec!["meta:superseded-by-human".to_string()],
+        vec!["meta:deleted".to_string(), "meta:deleted-by-human".to_string()],
+    ] {
+        let e_create = save::save(
+            &db,
+            &cfg,
+            &b2,
+            SaveRequest {
+                content: "Forged create.".into(),
+                tags: Some(forged.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e_create.reason_code(), Some("human_only"), "create {forged:?}: {e_create:?}");
+
+        let e_peer_append = save::save(
+            &db,
+            &cfg,
+            &b2,
+            SaveRequest {
+                id: Some(note_a.clone()),
+                append: true,
+                content: "Peer tries to forge meta tag.".into(),
+                tags: Some(forged.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e_peer_append.reason_code(), Some("human_only"), "append {forged:?}: {e_peer_append:?}");
+    }
+    // Owner can still edit `note_a` (peer forgery did not lock it or soft-delete it).
+    save::save(
+        &db,
+        &cfg,
+        &b1,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            content: "Owner edit still works.".into(),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    // Existing `meta:*` tags (e.g. `meta:index`) are preserved when a non-human
+    // updates with a tag list that omits them.
+    let idx_note = save::save(
+        &db,
+        &cfg,
+        &b1,
+        SaveRequest {
+            content: "Indexed note.".into(),
+            tags: Some(vec!["pref".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let idx_w = idx_note.clone();
+    db.write(move |tx| {
+        tx.execute(
+            "UPDATE memory SET tags = '[\"meta:index\",\"pref\"]' WHERE id = ?1",
+            rusqlite::params![idx_w],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    save::save(
+        &db,
+        &cfg,
+        &b1,
+        SaveRequest {
+            id: Some(idx_note.clone()),
+            content: "Updated indexed note.".into(),
+            tags: Some(vec!["other".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let got_idx = search::get(&db, &cfg, ua_core::DEFAULT_ORG, get_req(&idx_note)).await.unwrap();
+    assert_eq!(
+        got_idx["tags"],
+        json!(["meta:index", "other"]),
+        "existing meta:* tag must be preserved on non-human update"
+    );
+
     // 4. High-salience (> 0.8) note owned by builder-1: restoring either a
     //    superseded or soft-deleted high-salience note stays `human_only`, and
     //    an agent cannot strip `broadcast` via `tags: []`.
