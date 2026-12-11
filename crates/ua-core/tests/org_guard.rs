@@ -150,6 +150,7 @@ const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/audit/mod.rs", 1),
     ("ua-tools/src/families/mcp/gateway.rs", 1),
     ("ua-tools/src/families/mcp/mod.rs", 3),
+    ("ua-tools/src/families/nodes.rs", 1),
     ("ua-tools/src/families/provider_accounts.rs", 1),
     ("ua-tools/src/families/slack.rs", 10),
     ("ua-tools/src/families/tokens.rs", 1),

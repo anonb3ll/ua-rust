@@ -969,10 +969,20 @@ async fn agent_labels_are_one_namespace_and_the_hub_can_recover_one() {
     assert_eq!(keys, ["agent", "changed", "hub_recovery", "org_id", "retired"], "{out}");
     assert_eq!(out["org_id"], ORG_B);
     assert_eq!(
-        h.text(&format!("SELECT org_id || ':' || state FROM agent_lifecycle WHERE agent = '{B_SQUAT}'")),
-        "org-b:retired"
+        h.text(&format!(
+            "SELECT org_id || ':' || state || ':' || actor || ':' || COALESCE(imposed_by, '') \
+             FROM agent_lifecycle WHERE agent = '{B_SQUAT}'"
+        )),
+        "org-b:retired:system:system",
+        "cross-org hub recovery must record system, never the default-org operator label, in org B's row"
     );
     assert_eq!(h.text("SELECT status FROM agent_tokens WHERE token_hash = 'squat-hash'"), "revoked");
+    // Idempotent second cross-org retire must not emit a duplicate hub_recovery event.
+    let again = h
+        .manage(&fleet, "agent_retire", json!({ "agent": B_SQUAT, "reason": "second", "any_org": true }))
+        .await
+        .unwrap();
+    assert_eq!(again["changed"], false, "{again}");
     let out = h
         .manage(&fleet, "agent_forget", json!({ "agent": B_SQUAT, "reason": B_REASON, "any_org": true }))
         .await
@@ -997,6 +1007,92 @@ async fn agent_labels_are_one_namespace_and_the_hub_can_recover_one() {
     for l in lifecycle {
         assert!(l.contains(" system ") && !l.contains(B_SQUAT) && !l.contains(B_REASON), "{l}");
     }
+    // Default org gets an `agent.governance.hub_recovery` audit event for each
+    // mutating cross-org recovery (retire + forget, not the idempotent re-retire),
+    // naming the default-org operator, target org, verb, and target event_ulid,
+    // with zero B content.
+    let lifecycle_ulids: Vec<String> = h
+        .hub
+        .db()
+        .read(|c| {
+            let mut stmt =
+                c.prepare("SELECT ulid FROM event_log WHERE channel = 'agent.lifecycle' ORDER BY seq")?;
+            let rows = stmt.query_map([], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(lifecycle_ulids.len(), 2, "{lifecycle_ulids:?}");
+    let hub_recovery: Vec<(String, Option<String>, String)> = h
+        .hub
+        .db()
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT org_id, originator, payload FROM event_log \
+                 WHERE channel = 'agent.governance.hub_recovery' ORDER BY seq",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    assert_eq!(hub_recovery.len(), 2, "{hub_recovery:?}");
+    for ((org_id, originator, payload), (verb, target_ulid)) in
+        hub_recovery.iter().zip([("retire", &lifecycle_ulids[0]), ("forget", &lifecycle_ulids[1])])
+    {
+        assert_eq!(org_id, DEFAULT_ORG);
+        assert_eq!(originator.as_deref(), Some("fleet-bot"));
+        let v: Value = serde_json::from_str(payload).unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, ["actor", "kind", "target_event_ulid", "target_org_id", "verb"], "{payload}");
+        assert_eq!(v["kind"], "hub_recovery");
+        assert_eq!(v["verb"], *verb);
+        assert_eq!(v["actor"], "fleet-bot");
+        assert_eq!(v["target_org_id"], ORG_B);
+        assert_eq!(v["target_event_ulid"], target_ulid.as_str());
+        assert!(!payload.contains(B_SQUAT) && !payload.contains(B_REASON), "{payload}");
+    }
+
+    // Same-org retire with any_org=true must NOT emit agent.governance.hub_recovery
+    // and keeps the operator's own label as actor/imposed_by.
+    let same = h
+        .manage(
+            &fleet,
+            "agent_retire",
+            json!({ "agent": B_SQUAT, "reason": "local retire", "any_org": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same["actor"], "fleet-bot", "{same}");
+    assert_eq!(same["imposed_by"], "fleet-bot", "{same}");
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.governance.hub_recovery'"),
+        2,
+        "same-org agent_retire must not emit hub_recovery"
+    );
+
+    // Cross-org hub recovery where the default-org operator shares a label
+    // with org B's stale squatted agent row MUST still set actor=system and
+    // imposed_by=system on org B's lifecycle row (the cross_org branch wins
+    // over `!who.eq_ignore_ascii_case(&label)`).
+    h.sql(&format!(
+        "INSERT INTO agents (org_id, label, created_at, updated_at) VALUES ('{ORG_B}', 'fleet-bot', 't0', 't0');"
+    ))
+    .unwrap();
+    let same_label_retire = h
+        .manage(&fleet, "agent_retire", json!({ "agent": "fleet-bot", "reason": "squat", "any_org": true }))
+        .await
+        .unwrap();
+    assert_eq!(same_label_retire["org_id"], ORG_B, "{same_label_retire}");
+    assert_eq!(same_label_retire["hub_recovery"], true, "{same_label_retire}");
+    assert_eq!(
+        h.text(
+            "SELECT org_id || ':' || state || ':' || actor || ':' || COALESCE(imposed_by, '') \
+             FROM agent_lifecycle WHERE agent = 'fleet-bot'"
+        ),
+        "org-b:retired:system:system",
+        "cross-org retire with matching operator label must still stamp system/system"
+    );
 }
 
 // --- lifted carve-outs ----------------------------------------------------------------------------

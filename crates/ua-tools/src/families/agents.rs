@@ -406,6 +406,24 @@ pub fn require_new_label_clean(c: &Connection, reserved: &Reserved, label: &str)
     Ok(())
 }
 
+/// Like [`emit`], returning the appended event's ULID when an event was written.
+pub(crate) fn emit_ulid(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    channel: &str,
+    payload: Value,
+    by: &str,
+    dedupe: Option<String>,
+) -> UaResult<Option<String>> {
+    let default = org == ua_core::DEFAULT_ORG;
+    let by = if default { by } else { "system" };
+    let mut ev = EventInput::new(ua_core::DEFAULT_ORG, channel, payload).by(by.to_string());
+    if let Some(d) = dedupe.filter(|_| default) {
+        ev = ev.dedupe(d);
+    }
+    Ok(ledger::append(tx, ev)?.map(|e| e.ulid))
+}
+
 /// Append an agents-family event about a row of organization `org`.
 ///
 /// ORG-EVENT-DEFAULT: the ledger row stays in the default organization until
@@ -422,13 +440,7 @@ pub(crate) fn emit(
     by: &str,
     dedupe: Option<String>,
 ) -> UaResult<()> {
-    let default = org == ua_core::DEFAULT_ORG;
-    let by = if default { by } else { "system" };
-    let mut ev = EventInput::new(ua_core::DEFAULT_ORG, channel, payload).by(by.to_string());
-    if let Some(d) = dedupe.filter(|_| default) {
-        ev = ev.dedupe(d);
-    }
-    ledger::append(tx, ev)?;
+    emit_ulid(tx, org, channel, payload, by, dedupe)?;
     Ok(())
 }
 
