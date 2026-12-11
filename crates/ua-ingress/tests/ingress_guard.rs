@@ -68,9 +68,10 @@ const BASELINE: &[(&str, &str, usize)] = &[
     // loopback link host (2). (The registration rate limit's loopback peer
     // check is gone: `proxy::is_trusted` asks `addr::in_network`.)
     ("ua-server", "inline_address_check", 4),
-    // `slack_socket.rs::connect`: `TcpStream::connect`, the rustls
-    // `TlsConnector`, the `tokio-tungstenite` client handshake.
-    ("ua-server", "direct_dial", 3),
+    // `slack_socket.rs::session`: the `tokio-tungstenite` client handshake,
+    // over the stream `ua_ingress::socket::connect` dialled (the TCP connect
+    // and the rustls `TlsConnector` moved there).
+    ("ua-server", "direct_dial", 1),
     // `ops/doctor.rs`: is the bind address loopback.
     ("ua-cli", "inline_address_check", 1),
     // `mcp::scope::{classify, classify_v4}` and `relay::gates::{v4_kind,
@@ -587,7 +588,7 @@ const ALLOWED_EGRESS_DEPS: &[AllowedEgressDep] = &[
         workspace_crate: "ua-server",
         dep_crate: "tokio-tungstenite",
         manifest: "crates/ua-server/Cargo.toml",
-        reason: "slack-socket feature (tracked under direct_dial baseline 3 in slack_socket.rs)",
+        reason: "slack-socket feature: the WebSocket handshake over a ua_ingress::socket stream (direct_dial baseline 1 in slack_socket.rs)",
     },
     AllowedEgressDep {
         workspace_crate: "ua-tools",
@@ -620,12 +621,12 @@ const ALLOWED_TRANSITIVE_EGRESS: &[(&str, &str, &str)] = &[
     (
         "ua-server",
         "tokio-tungstenite",
-        "direct slack-socket dependency (tracked under direct_dial baseline 3)",
+        "direct slack-socket dependency (the handshake; direct_dial baseline 1)",
     ),
     (
         "ua-server",
         "tungstenite",
-        "transitive dependency of slack-socket's tokio-tungstenite (tracked under direct_dial baseline 3)",
+        "transitive dependency of slack-socket's tokio-tungstenite (direct_dial baseline 1)",
     ),
     (
         "ua-tools",

@@ -17,7 +17,7 @@ same range tables:
 
 | Class | Functions | Used by |
 |---|---|---|
-| `Class::Public` | `non_public_reason`, `is_public` | `ua_tools::families::web::non_public_reason` (a re-export): the web tools, Zulip, the relay's GitHub client, GitHub REST, Slack replies and Socket Mode; outbound policies with `Addresses::Public`, `PublicOrLoopback` or `OperatorConfigured` |
+| `Class::Public` | `non_public_reason`, `is_public` | `ua_tools::families::web::non_public_reason` (a re-export): the web tools, Zulip, the relay's GitHub client, GitHub REST and Slack replies; outbound policies (and the Socket Mode dial, `socket::connect`) with `Addresses::Public`, `PublicOrLoopback` or `OperatorConfigured` |
 | `Class::GlobalUnicastOnly` | `non_global_unicast_reason`, `is_global_unicast` | `ua_server::oauth::cimd::is_public_ip` (a re-export); outbound policies with `Addresses::GlobalUnicastOnly` |
 
 Refused in both classes:
@@ -472,10 +472,10 @@ sweep reports it as abandoned, exactly as before; nothing becomes
 `finished`. The old tables stay, unread and unwritten, until a later
 release drops them; the ratchet's `delivery_table` count stays 4 meanwhile.
 
-The Socket Mode connector (`slack_socket.rs::connect`) has not moved into
-this crate: it checks resolved addresses only for `wss`, and plain `ws` is
-the tests' loopback hook, so moving it without changing behaviour needs its
-own slice. It stays counted as `direct_dial` 3.
+The Socket Mode connector dials through this crate: see
+[WebSocket dials](#websocket-dials). Only the WebSocket client handshake
+stays in `slack_socket.rs` (`direct_dial` 1), over the stream
+`ua_ingress::socket::connect` returns.
 
 ## The ratchet
 
@@ -514,7 +514,7 @@ category is caught, and that the lookalikes above are not. Baselines:
 
 | Crate | Category | Count | Sites |
 |---|---|---|---|
-| `ua-server` | `direct_dial` | 3 | `slack_socket.rs::connect`: `TcpStream::connect`, the rustls `TlsConnector`, the WebSocket client handshake |
+| `ua-server` | `direct_dial` | 1 | `slack_socket.rs::session`: the WebSocket client handshake, over the stream `ua_ingress::socket::connect` dialled (the TCP connect and the rustls `TlsConnector` moved into `ua-ingress`) |
 | `ua-server` | `inline_address_check` | 5 | loopback checks in `oauth/register.rs` (3) and `login.rs` (2) |
 | `ua-cli` | `inline_address_check` | 1 | `ops/doctor.rs`, the bind address |
 | `ua-tools` | `client_builder` | 1 | `mcp/gateway` (`web::http_client`, the GitHub REST client, the Obsidian client and the notify client were removed when their consumers moved onto `Outbound`) |
@@ -556,12 +556,40 @@ built-in HTTP/gRPC client feature), stay opt-in and default-off with redacted
 telemetry, and inject `ua_ingress::Outbound` as its transport so every outbound
 endpoint passes `ua_ingress::Policy`.
 
+## WebSocket dials
+
+`ua_ingress::socket::connect(policy, url)` dials the byte stream a
+WebSocket client handshake runs over. It takes only a WebSocket policy
+(`Schemes::WssOnly`, or `WsOrWss` under the loopback test hook); a
+WebSocket policy in turn builds no `Outbound` HTTP client. In order:
+
+1. The URL is checked against the policy (`Policy::check_url`): scheme,
+   no credentials, the default port when the policy says so, and the host
+   (`Hosts::DomainsAndSubdomains` admits a listed name and any name under
+   it; an IP literal is refused unless the hosts are `Any`).
+2. The host is resolved once, within the policy's connect timeout. One
+   resolved address outside the policy's class refuses the whole dial,
+   before any connection, so a mixed answer cannot be raced into a
+   connection to the bad address.
+3. TCP connects to the checked addresses only, within the connect
+   timeout.
+4. For `wss`, TLS runs with rustls (ring) and the platform's certificate
+   verifier, within the connect timeout again. Plain `ws` passes step 1
+   only under the loopback test hook, so a build without test
+   configuration never skips TLS or dials a non-public address.
+
+The only consumer is Slack Socket Mode (`slack.socket`). Before this crate
+dialled it, `slack_socket.rs` checked resolved addresses only for `wss`
+and let plain `ws` through unchecked; under the test hook a `ws` dial is
+now checked as `PublicOrLoopback`.
+
 ## Consumers
 
 | Consumer | Policy |
 |---|---|
 | Slack slash-command replies (`slack::post_reply`) | `slack.response_url`: https to `hooks.slack.com` on the default port, public addresses, no redirects, 64 KiB cap, 10 s for everything |
 | Slack Socket Mode `apps.connections.open` (`slack::open_socket_url`) | `slack.web_api`: https to `slack.com` on the default port, public addresses, no redirects, 16 KiB cap (refused past it), 15 s |
+| The Slack Socket Mode WebSocket (`slack_socket.rs`, through `socket::connect`) | `slack.socket`: `wss` to `slack.com` or a name under it, on the default port, public addresses, 15 s each to resolve, connect and finish TLS; builds no HTTP client |
 | `web_fetch` | `web.page`: http or https, any host and port, public addresses, 5 redirects with https to http followed, 2 MB cap (cut), 20 s a request, 45 s in all |
 | `web_search` (DuckDuckGo, Brave, Tavily) | `web.search`: as `web.page`, but a redirect from https to http is refused |
 | Zulip (`zulip_send_message`, `zulip_fetch_messages`) | `zulip.api`: https to the configured site, public addresses, no redirects, 4 MiB cap (each call reads less), 20 s |
@@ -575,7 +603,8 @@ endpoint passes `ua_ingress::Policy`.
 The loopback test hooks (`fetch_allow_loopback`, `slack_socket_test_api`,
 neither settable from TOML or the environment) apply
 `Policy::loopback_test_hook`: loopback admitted besides public addresses,
-plain http, any host and port; everything else unchanged. A policy whose
+plain http (plain `ws` for `slack.socket`), any host and port; everything
+else unchanged. A policy whose
 class already admits loopback keeps its class: `OperatorConfigured` stays
 operator-configured, and `LoopbackOnly` (the Obsidian policy) stays
 loopback-only, so the hook never lets an unverified-certificate policy
@@ -588,8 +617,8 @@ reach a public address.
    notify and OAuth CIMD consumers have moved).
 2. One inbound-delivery table, with a cut-over for GitHub deliveries
    (done: [Inbound deliveries](#inbound-deliveries)).
-3. Slack's signed HTTP routes and Socket Mode onto it (the replay keys and
-   delivery ids are done: [Slack](#slack); the Socket Mode connector is
-   still to move).
+3. Slack's signed HTTP routes and Socket Mode onto it (done: the replay
+   keys and delivery ids, [Slack](#slack); the Socket Mode dial,
+   [WebSocket dials](#websocket-dials)).
 4. GitHub REST and the MCP gateway.
 5. Retire the old delivery tables one release later.
