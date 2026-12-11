@@ -1200,6 +1200,205 @@ mod spawn {
         assert_eq!(c["termination"], "already_gone", "{c}");
         assert_eq!(c["cessation"], "confirmed");
     }
+
+    #[tokio::test]
+    async fn run_logs_and_quota_tails_redact_credentials_shapes_and_pem_keys() {
+        let h = H::with(|c| {
+            c.session_credentials_enabled = true;
+            // Script emits the minted uas_ credential, a split GitHub token, a
+            // Bearer token, a multi-line PEM private key, normal lines, and a
+            // quota-matching stderr line carrying a secret.
+            let script = r#"
+printf 'start-ok\n'
+printf 'cred=%s\n' "$UA_AGENT_BEARER_TOKEN"
+printf 'gh=ghp_'
+printf '1234567890abcdefghijklmnopqrstuvwxyzABCD\n'
+printf 'Authorization: Bearer AbCdEfGhIjKlMnOpQrStUvWxYz012345\n'
+printf 'keep-placeholder: Bearer <token>\n'
+printf '%s\n' '-----BEGIN RSA PRIVATE KEY-----'
+printf '%s\n' 'MIIEowIBAAKCAQEAt0pS3cr3tK3yB0dyLineOne'
+printf '%s\n' 'MIIEowIBAAKCAQEAt0pS3cr3tK3yB0dyLineTwo'
+printf '%s\n' '-----END RSA PRIVATE KEY-----'
+printf 'after-pem-ok\n'
+printf 'rate limit exceeded with Bearer ZxCvBnMlKjHgFdSaQwErTyUiOp987654\n' >&2
+exit 1
+"#;
+            let mut hcfg = harness(&["/bin/sh", "-c", script], 10);
+            hcfg.pass_agent_token = true;
+            hcfg.provider_account = Some("leaky-acct".into());
+            hcfg.quota_patterns = vec!["rate limit exceeded".into()];
+            c.harnesses.insert("leaky".into(), hcfg);
+        });
+        h.ok(
+            &human(),
+            "provider_account_register",
+            json!({ "provider": "openai", "label": "leaky-acct", "billing": "api" }),
+        )
+        .await;
+        let tid = h.task().await;
+        let rid = h.dispatch(tid, Some("leaky")).await["run_id"].as_str().unwrap().to_string();
+        let r = h.wait_for(&rid, |r| r["terminal"] == true).await;
+        assert_eq!(r["run_state"], "failed", "{r}");
+        assert_eq!(r["exit"]["output_truncated"], false, "redaction must not falsely mark truncated: {r}");
+
+        let log = h.log(&r);
+        assert!(log.contains("start-ok"), "{log}");
+        assert!(log.contains("after-pem-ok"), "{log}");
+        assert!(log.contains("keep-placeholder: Bearer <token>"), "{log}");
+        assert!(log.contains("[REDACTED_SECRET]"), "{log}");
+        assert!(log.contains("[REDACTED_PRIVATE_KEY]"), "{log}");
+        assert!(!log.contains("uas_"), "minted session credential leaked to run log: {log}");
+        assert!(!log.contains("ghp_1234567890"), "GitHub token leaked to run log: {log}");
+        assert!(!log.contains("AbCdEfGhIjKlMnOp"), "Bearer token leaked to run log: {log}");
+        assert!(!log.contains("ZxCvBnMlKjHgFdSa"), "stderr Bearer token leaked to run log: {log}");
+        assert!(!log.contains("t0pS3cr3tK3yB0dy"), "PEM key body leaked to run log: {log}");
+
+        // The stderr quota_signal persisted in the rate_limited_observed
+        // ledger event must also be redacted.
+        let ev_payload =
+            h.scalar("SELECT payload FROM event_log WHERE payload LIKE '%rate_limited_observed%'");
+        let ev_json: Value = serde_json::from_str(ev_payload.as_str().unwrap()).unwrap();
+        let quota_line = ev_json["signal"]["line"].as_str().unwrap_or("");
+        assert!(quota_line.contains("rate limit exceeded"), "{ev_json}");
+        assert!(quota_line.contains("[REDACTED_SECRET]"), "{ev_json}");
+        assert!(
+            !ev_payload.as_str().unwrap().contains("ZxCvBnMlKjHgFdSa"),
+            "stderr secret leaked to ledger: {ev_json}"
+        );
+
+        // Direct unit check for exact allowlisted secret + single-line PEM.
+        let custom = secrecy::SecretString::from("my-custom-allowlisted-secret-99".to_string());
+        let mut in_pem = false;
+        let scrubbed = executor::redact_log_text(
+            "val=my-custom-allowlisted-secret-99\n-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----\nstill-ok\n",
+            &[custom],
+            &mut in_pem,
+        );
+        assert!(!in_pem);
+        assert!(!scrubbed.contains("my-custom-allowlisted-secret-99"), "{scrubbed}");
+        assert!(!scrubbed.contains("abc"), "{scrubbed}");
+        assert!(scrubbed.contains("val=[REDACTED_SECRET]"), "{scrubbed}");
+        assert!(scrubbed.contains("[REDACTED_PRIVATE_KEY]"), "{scrubbed}");
+        assert!(scrubbed.contains("still-ok"), "{scrubbed}");
+
+        // Unterminated PEM header fails safe: subsequent lines stay redacted.
+        let mut unterminated = false;
+        let p1 = executor::redact_log_text(
+            "-----BEGIN RSA PRIVATE KEY-----\nsecret-body-line\n\nstill-body\n",
+            &[],
+            &mut unterminated,
+        );
+        assert!(unterminated, "unterminated PEM header must keep in_pem=true");
+        assert!(!p1.contains("secret-body-line") && !p1.contains("still-body"), "{p1}");
+        assert!(p1.contains("[REDACTED_PRIVATE_KEY]"), "{p1}");
+
+        // Assert the drain overlap comfortably exceeds a minted uas_ credential length.
+        let minted_sample = format!("uas_{}", "a".repeat(64));
+        assert!(
+            executor::DRAIN_OVERLAP_BYTES > minted_sample.len() + 128,
+            "DRAIN_OVERLAP_BYTES must exceed minted token length with margin"
+        );
+    }
+
+    #[tokio::test]
+    async fn long_newline_free_line_redacts_secrets_straddling_forced_flush_boundary() {
+        // Construct a single >64 KiB line with NO newline until EOF, placing a
+        // ghp_ token directly across the first (DRAIN_MAX_LINE_BYTES -
+        // DRAIN_OVERLAP_BYTES) cut (32256) and a `Bearer <token>` directly
+        // across a second forced-flush cut (~64512).
+        let h = H::with(|c| {
+            let pairs1 = (executor::DRAIN_MAX_LINE_BYTES - executor::DRAIN_OVERLAP_BYTES - 10) / 2;
+            let pairs2 = (executor::DRAIN_MAX_LINE_BYTES - executor::DRAIN_OVERLAP_BYTES - 60) / 2;
+            let script = format!(
+                r#"awk 'BEGIN {{ for (i = 0; i < {pairs1}; i++) printf "x "; printf "ghp_%s ", "9876543210abcdefghijklmnopqrstuvwxyzABCD"; for (i = 0; i < {pairs2}; i++) printf "y "; printf "Bearer %s ", "QwErTyUiOpAsDfGhJkLzXcVbNm1234567890"; for (i = 0; i < 300; i++) printf "z "; printf "tail-ok" }}'"#
+            );
+            c.harnesses.insert("longline".into(), harness(&["/bin/sh", "-c", &script], 10));
+        });
+        let tid = h.task().await;
+        let rid = h.dispatch(tid, Some("longline")).await["run_id"].as_str().unwrap().to_string();
+        let r = h.wait_for(&rid, |r| r["terminal"] == true).await;
+        assert_eq!(r["run_state"], "finished", "{r}");
+
+        let log = h.log(&r);
+        assert!(
+            log.contains("tail-ok"),
+            "trailing text after forced flush should survive: len={}",
+            log.len()
+        );
+        assert!(log.contains("[REDACTED_SECRET]"), "tokens straddling 32 KiB cut must be redacted");
+        assert!(
+            !log.contains("ghp_9876543210") && !log.contains("9876543210abcdef"),
+            "ghp_ token straddling forced-flush boundary leaked into run log"
+        );
+        assert!(!log.contains("QwErTyUiOpAsDfGh"), "Bearer token in >32 KiB single line leaked into run log");
+    }
+
+    #[tokio::test]
+    async fn reaper_prunes_expired_run_logs_and_spares_live_recent_symlinks_and_other_files() {
+        use std::time::{Duration, SystemTime};
+
+        let h = H::with(|c| {
+            c.dispatch_log_retention_days = 7;
+        });
+        let runs_dir = h.hub.cfg().home.join("runs");
+        std::fs::create_dir_all(&runs_dir).unwrap();
+
+        let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * 86_400);
+        let one_day_ago = SystemTime::now() - Duration::from_secs(86_400);
+
+        let write_aged = |path: &std::path::Path, content: &str, mtime: SystemTime| {
+            std::fs::write(path, content).unwrap();
+            std::fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(mtime).unwrap();
+        };
+
+        // 1. Expired finished run log -> must be pruned.
+        let expired = runs_dir.join("dr-expired-finished.log");
+        write_aged(&expired, "old log\n", ten_days_ago);
+
+        // 2. Recent finished run log -> must be kept.
+        let recent = runs_dir.join("dr-recent-finished.log");
+        write_aged(&recent, "fresh log\n", one_day_ago);
+
+        // 3. Expired log belonging to a currently-running run -> must be kept.
+        let tid = h.task().await;
+        let live_rid = h.dispatch(tid, Some("sleep")).await["run_id"].as_str().unwrap().to_string();
+        let live_log = runs_dir.join(format!("{live_rid}.log"));
+        assert!(live_log.exists());
+        std::fs::OpenOptions::new().write(true).open(&live_log).unwrap().set_modified(ten_days_ago).unwrap();
+
+        // 4. Symlink named *.log pointing outside runs/ -> must be skipped, target untouched.
+        let outside = h.dir.path().join("outside-target.log");
+        write_aged(&outside, "do not touch\n", ten_days_ago);
+        let link = runs_dir.join("dr-symlink.log");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        // 5. Non-.log file older than cutoff -> must be kept.
+        let other = runs_dir.join("notes.txt");
+        write_aged(&other, "keep me\n", ten_days_ago);
+
+        let swept = reap_expired_leases(&h.hub).unwrap();
+        assert_eq!(swept["pruned_logs"], json!(1), "{swept}");
+        assert!(!expired.exists(), "expired finished log should be pruned");
+        assert!(recent.exists(), "recent log should remain");
+        assert!(live_log.exists(), "live run log must never be pruned");
+        assert!(link.symlink_metadata().is_ok(), "symlink should not be removed");
+        assert!(outside.exists(), "symlink target must never be removed");
+        assert!(other.exists(), "non-.log file must not be pruned");
+
+        // Clean up the live sleep run.
+        let _ = h.ok(&human(), "dispatch_cancel", json!({ "run_id": live_rid })).await;
+        h.wait_for(&live_rid, |r| r["exit"]["signal"].is_i64()).await;
+
+        // With dispatch_log_retention_days = 0, pruning is disabled.
+        let mut disabled_cfg = h.hub.cfg().clone();
+        disabled_cfg.dispatch_log_retention_days = 0;
+        let disabled_hub = Hub::new(disabled_cfg, h.hub.db().clone());
+        let expired2 = runs_dir.join("dr-expired-disabled.log");
+        write_aged(&expired2, "keep when disabled\n", ten_days_ago);
+        let swept2 = reap_expired_leases(&disabled_hub).unwrap();
+        assert_eq!(swept2["pruned_logs"], json!(0), "{swept2}");
+        assert!(expired2.exists(), "retention_days=0 must not prune logs");
+    }
 }
 
 /// A local harness is a process on the hub, the default organization's:

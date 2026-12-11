@@ -34,12 +34,12 @@
 //!   group is empty. Anything short of that proof is reported as `not_ours`
 //!   (cessation unknown) and nothing is signalled.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
@@ -241,6 +241,54 @@ pub(crate) fn launch_vars(spec: &LaunchSpec) -> Vec<(&'static str, String)> {
 /// Where a run's log lives.
 pub fn log_path(cfg: &Config, run_id: &str) -> PathBuf {
     cfg.home.join("runs").join(format!("{run_id}.log"))
+}
+
+/// Prune finished run logs under `$home/runs` older than
+/// `cfg.dispatch_log_retention_days` (0 disables pruning).
+///
+/// Only regular `*.log` files are eligible; symlinks, subdirectories, other
+/// files, and logs belonging to runs in `active_run_ids` or the in-process
+/// live registry are never removed.
+pub fn prune_run_logs(cfg: &Config, active_run_ids: &HashSet<String>) -> usize {
+    if cfg.dispatch_log_retention_days == 0 {
+        return 0;
+    }
+    let dir = cfg.home.join("runs");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let max_age = Duration::from_secs(cfg.dispatch_log_retention_days.saturating_mul(86_400));
+    let cutoff = SystemTime::now().checked_sub(max_age).unwrap_or(SystemTime::UNIX_EPOCH);
+    let live_in_proc: HashSet<String> = LIVE.lock().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    let mut pruned = 0usize;
+    for entry in entries.flatten() {
+        // `file_type()` does not follow symlinks.
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(run_id) = name.strip_suffix(".log") else {
+            continue;
+        };
+        if active_run_ids.contains(run_id) || live_in_proc.contains(run_id) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if modified <= cutoff && std::fs::remove_file(entry.path()).is_ok() {
+            pruned += 1;
+        }
+    }
+    pruned
 }
 
 // ---------------------------------------------------------------------------
@@ -674,6 +722,7 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
     };
     let vars = launch_vars(&spec);
     let env = child_env(std::env::vars(), &spec.harness, &binding, &vars);
+    let redactor = Arc::new(LogRedactor::from_launch(&binding, &spec.harness, &env));
     drop(binding);
     let argv = render_argv(&spec.harness.argv, &vars);
     let stdin_text = spec.harness.stdin.as_deref().map(|t| render_one(t, &vars));
@@ -830,7 +879,7 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
     });
     let hub2 = hub.clone();
     SUPERVISORS.spawn(async move {
-        supervise(hub2, spec, child, stdout, stderr, file, pid, kill).await;
+        supervise(hub2, spec, child, stdout, stderr, file, pid, kill, redactor).await;
     });
     Ok(reply)
 }
@@ -888,9 +937,94 @@ struct LogSink {
     written: u64,
     total: u64,
     cap: u64,
+    truncated: bool,
 }
 
 type Sink = Arc<tokio::sync::Mutex<LogSink>>;
+
+/// Secrets scrubbed from run logs and quota tails before hitting disk or DB.
+struct LogRedactor {
+    exact: Vec<SecretString>,
+}
+
+static BEARER_RX: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)\bBearer\s+(?P<val>[A-Za-z0-9._\-+/=]{16,})").expect("bearer regex compiles")
+});
+
+impl LogRedactor {
+    fn from_launch(binding: &Binding, harness: &HarnessConfig, env: &BTreeMap<String, String>) -> Self {
+        let mut exact: Vec<SecretString> = Vec::new();
+        if let Some(tok) = &binding.session_credential
+            && !tok.expose_secret().is_empty()
+        {
+            exact.push(tok.clone());
+        }
+        for (k, v) in env {
+            if harness.env_allowlist.iter().any(|n| n == k) && looks_secret(k) && v.len() >= 8 {
+                exact.push(SecretString::from(v.clone()));
+            }
+        }
+        exact.sort_by_key(|a| std::cmp::Reverse(a.expose_secret().len()));
+        Self { exact }
+    }
+
+    fn redact(&self, text: &str, in_pem: &mut bool) -> String {
+        redact_log_text(text, &self.exact, in_pem)
+    }
+}
+
+/// Scrub exact run secrets, PEM private key blocks, `Bearer` tokens, and
+/// `audit::rules::redact_secrets` credential shapes from one chunk of run log
+/// text. `in_pem` persists across line-buffered calls on the same stream: an
+/// unterminated `-----BEGIN ... PRIVATE KEY-----` header fails safe by leaving
+/// `in_pem = true` (over-redacting subsequent lines until a matching
+/// `-----END ... PRIVATE KEY-----` line arrives) rather than risking key-body
+/// leakage.
+pub fn redact_log_text(text: &str, exact_secrets: &[SecretString], in_pem: &mut bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        };
+        let trimmed = body.trim();
+        if *in_pem {
+            if trimmed.contains("-----END ") && trimmed.contains("PRIVATE KEY-----") {
+                *in_pem = false;
+            }
+            continue;
+        }
+        if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
+            *in_pem = !trimmed.contains("-----END ");
+            out.push_str("[REDACTED_PRIVATE_KEY]");
+            out.push_str(nl);
+            continue;
+        }
+        let mut scrubbed = body.to_string();
+        for secret in exact_secrets {
+            let needle = secret.expose_secret();
+            if !needle.is_empty() && scrubbed.contains(needle) {
+                scrubbed = scrubbed.replace(needle, "[REDACTED_SECRET]");
+            }
+        }
+        scrubbed = crate::families::audit::rules::redact_secrets(&scrubbed).0;
+        let current = scrubbed.clone();
+        scrubbed = BEARER_RX
+            .replace_all(&current, |caps: &regex::Captures<'_>| {
+                let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                let val = caps.name("val").map(|m| m.as_str()).unwrap_or("");
+                if crate::families::audit::rules::is_placeholder(val, whole) {
+                    whole.to_string()
+                } else {
+                    "Bearer [REDACTED_SECRET]".to_string()
+                }
+            })
+            .into_owned();
+        out.push_str(&scrubbed);
+        out.push_str(nl);
+    }
+    out
+}
 
 /// The last bytes of one stream, kept apart from the combined log.
 struct Tail {
@@ -921,24 +1055,135 @@ impl Tail {
 /// kept for the quota check.
 const STDERR_TAIL_BYTES: usize = 8 * 1024;
 const STDOUT_TAIL_BYTES: usize = 64 * 1024;
+/// Maximum bytes buffered on a newline-free stream before flushing a prefix.
+pub const DRAIN_MAX_LINE_BYTES: usize = 32 * 1024;
+/// Minimum tail kept across newline-free flushes so secrets straddling buffer
+/// boundaries are still matched whole. Must comfortably exceed the longest
+/// minted session credential (`uas_` + base64url) and vendor token shapes.
+pub const DRAIN_OVERLAP_BYTES: usize = 512;
 
-async fn drain<R: AsyncRead + Unpin>(mut r: R, sink: Sink, tail: Option<Arc<Mutex<Tail>>>) {
+const _: () = assert!(DRAIN_OVERLAP_BYTES >= 256);
+const _: () = assert!(DRAIN_MAX_LINE_BYTES >= DRAIN_OVERLAP_BYTES * 8);
+
+fn utf8_floor_boundary(buf: &[u8], idx: usize) -> usize {
+    let mut i = idx.min(buf.len());
+    while i > 0 && (buf[i] & 0xC0) == 0x80 {
+        i -= 1;
+    }
+    i
+}
+
+/// True for bytes that can appear inside a credential token, key=value
+/// assignment, or URL credential so a forced newline-free flush does not slice
+/// a secret in half.
+fn is_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=' | b':' | b'@' | b'"' | b'\'')
+}
+
+/// Choose a split point `<= buf.len() - DRAIN_OVERLAP_BYTES` on a forced
+/// newline-free flush that lands on a non-token boundary (and before any
+/// immediately preceding `Bearer`/`Basic` prefix) so neither a token nor a
+/// `Bearer <token>` / `Basic <token>` pair is cut in half. Falls back to the
+/// UTF-8 floor boundary if no delimiter exists within the buffer.
+fn forced_flush_split(buf: &[u8]) -> usize {
+    let target = utf8_floor_boundary(buf, buf.len().saturating_sub(DRAIN_OVERLAP_BYTES));
+    if target == 0 {
+        return 0;
+    }
+    let mut split = target;
+    while split > 0 && is_token_byte(buf[split - 1]) {
+        split -= 1;
+    }
+    if split == 0 {
+        // The entire prefix is one uninterrupted run of token bytes; fall back
+        // to the bounded UTF-8 split so memory cannot grow unboundedly.
+        return target;
+    }
+    // If the word immediately before the delimiter is `Bearer` or `Basic`
+    // (case-insensitive), keep it with the following token in the held-back tail.
+    let mut before_ws = split;
+    while before_ws > 0 && matches!(buf[before_ws - 1], b' ' | b'\t') {
+        before_ws -= 1;
+    }
+    let mut word_start = before_ws;
+    while word_start > 0 && is_token_byte(buf[word_start - 1]) {
+        word_start -= 1;
+    }
+    let prev_word = &buf[word_start..before_ws];
+    if (prev_word.eq_ignore_ascii_case(b"bearer") || prev_word.eq_ignore_ascii_case(b"basic"))
+        && word_start > 0
+    {
+        split = word_start;
+    }
+    utf8_floor_boundary(buf, split)
+}
+
+async fn write_redacted(
+    bytes: &[u8],
+    sink: &Sink,
+    tail: &Option<Arc<Mutex<Tail>>>,
+    redactor: &LogRedactor,
+    in_pem: &mut bool,
+) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let scrubbed = redactor.redact(&text, in_pem);
+    let out = scrubbed.as_bytes();
+    if let Some(t) = tail {
+        t.lock().unwrap_or_else(|e| e.into_inner()).push(out);
+    }
+    let mut s = sink.lock().await;
+    s.total += out.len() as u64;
+    if s.written < s.cap {
+        let take = (s.cap - s.written).min(out.len() as u64) as usize;
+        if take < out.len() {
+            s.truncated = true;
+        }
+        if s.file.write_all(&out[..take]).await.is_err() {
+            return false;
+        }
+        s.written += take as u64;
+    } else if !out.is_empty() {
+        s.truncated = true;
+    }
+    true
+}
+
+async fn drain<R: AsyncRead + Unpin>(
+    mut r: R,
+    sink: Sink,
+    tail: Option<Arc<Mutex<Tail>>>,
+    redactor: Arc<LogRedactor>,
+) {
     let mut chunk = [0u8; 8192];
+    let mut pending: Vec<u8> = Vec::new();
+    let mut in_pem = false;
     loop {
         match r.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if let Some(t) = &tail {
-                    t.lock().unwrap_or_else(|e| e.into_inner()).push(&chunk[..n]);
+            Ok(0) | Err(_) => {
+                if !pending.is_empty() {
+                    let _ = write_redacted(&pending, &sink, &tail, &redactor, &mut in_pem).await;
                 }
-                let mut s = sink.lock().await;
-                s.total += n as u64;
-                if s.written < s.cap {
-                    let take = (s.cap - s.written).min(n as u64) as usize;
-                    if s.file.write_all(&chunk[..take]).await.is_err() {
+                break;
+            }
+            Ok(n) => {
+                pending.extend_from_slice(&chunk[..n]);
+                if let Some(last_nl) = pending.iter().rposition(|&b| b == b'\n') {
+                    let ready: Vec<u8> = pending.drain(..=last_nl).collect();
+                    if !write_redacted(&ready, &sink, &tail, &redactor, &mut in_pem).await {
                         break;
                     }
-                    s.written += take as u64;
+                } else if pending.len() >= DRAIN_MAX_LINE_BYTES {
+                    let keep_from = forced_flush_split(&pending);
+                    if keep_from > 0 {
+                        let ready: Vec<u8> = pending.drain(..keep_from).collect();
+                        if !write_redacted(&ready, &sink, &tail, &redactor, &mut in_pem).await {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -955,21 +1200,23 @@ async fn supervise(
     file: tokio::fs::File,
     pid: Option<u32>,
     kill: Arc<Notify>,
+    redactor: Arc<LogRedactor>,
 ) {
     let sink: Sink = Arc::new(tokio::sync::Mutex::new(LogSink {
         file,
         written: 0,
         total: 0,
         cap: spec.harness.output_cap_bytes,
+        truncated: false,
     }));
     let err_tail = Tail::shared(STDERR_TAIL_BYTES);
     let out_tail = spec.harness.quota_json_errors.then(|| Tail::shared(STDOUT_TAIL_BYTES));
     let mut readers = Vec::new();
     if let Some(o) = stdout {
-        readers.push(tokio::spawn(drain(o, sink.clone(), out_tail.clone())));
+        readers.push(tokio::spawn(drain(o, sink.clone(), out_tail.clone(), redactor.clone())));
     }
     if let Some(e) = stderr {
-        readers.push(tokio::spawn(drain(e, sink.clone(), Some(err_tail.clone()))));
+        readers.push(tokio::spawn(drain(e, sink.clone(), Some(err_tail.clone()), redactor)));
     }
 
     let lease = hub.cfg().dispatch_lease_seconds.max(1);
@@ -1034,10 +1281,10 @@ async fn supervise(
     // owns the run now.
     let still_ours = live_remove(&spec.run_id, spec.fence);
 
-    let (written, total) = {
+    let (total, truncated) = {
         let mut s = sink.lock().await;
         let _ = s.file.flush().await;
-        (s.written, s.total)
+        (s.total, s.truncated)
     };
     let (code, signal) = match status {
         Some(st) => split_status(st),
@@ -1048,7 +1295,7 @@ async fn supervise(
         exit_signal: signal,
         timed_out,
         output_bytes: i64::try_from(total).unwrap_or(i64::MAX),
-        output_truncated: total > written,
+        output_truncated: truncated,
     };
     let mut quota_signal = None;
     let source = if hub_shutdown { "hub_shutdown" } else { "supervisor" };

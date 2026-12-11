@@ -173,10 +173,12 @@ autonomy_max_cost_cents = 1000.0
 # Extra non-secret hub environment variable names passed to the validation command.
 # cycle_validation_env = []
 
-# Dispatch supervisor lease lifetime (seconds) and reaper sweep interval
-# (unset = 1/3 of dispatch_lease_seconds; 0 = off).
+# Dispatch supervisor lease lifetime (seconds), reaper sweep interval
+# (unset = 1/3 of dispatch_lease_seconds; 0 = off), and finished run-log
+# retention in days (0 = off).
 # dispatch_lease_seconds = 300
 # dispatch_reaper_interval_s = 100
+# dispatch_log_retention_days = 30
 
 # Semantic memory embeddings (docs/memory.md). See [memory] below for backend
 # selection; API keys for openai_compat come exclusively from UA_EMBED_API_KEY
