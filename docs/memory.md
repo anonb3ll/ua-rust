@@ -362,9 +362,18 @@ ALTER TABLE memory ADD COLUMN credential_id TEXT;  -- set for session-grant writ
 -- parity backfill, in the same migration. owner_verified stays 0 for every row:
 -- no historical write carries proof of who made it.
 UPDATE memory SET visibility = 'org';
+-- A person's name is the membership's, not the user's: `users` carries no name
+-- (organization doc, open question 3), and one user may hold different names in
+-- different organizations. So the backfill resolves a note's `author` against
+-- the membership in the note's own organization, and a name that is a membership
+-- in one organization does not re-own a note in another.
 UPDATE memory SET owner_type = 'human',
-                  owner = (SELECT u.id FROM users u WHERE u.label = memory.author COLLATE NOCASE)
- WHERE EXISTS (SELECT 1 FROM users u WHERE u.label = memory.author COLLATE NOCASE);
+                  owner = (SELECT m.user_id FROM org_memberships m
+                            WHERE m.org_id = memory.org_id
+                              AND m.name = memory.author COLLATE NOCASE)
+ WHERE EXISTS (SELECT 1 FROM org_memberships m
+                WHERE m.org_id = memory.org_id
+                  AND m.name = memory.author COLLATE NOCASE);
 UPDATE memory SET owner_type = 'agent', owner = author
  WHERE owner_type IS NULL AND author IS NOT NULL;
 UPDATE memory SET owner_type = 'org', owner = org_id
@@ -411,9 +420,10 @@ historical proof to derive it from: the ledger records the originator label
 but not whether that write was authenticated, and the predecessor's `author`
 was free text. Failing closed costs convenience, not safety: on an upgraded
 hub, `context_pack` injects nothing until an operator attests.
-`ua memory attest-owners --author <label>` is that path — operator-only, one
-`memory.owner_verified` ledger event per note (ids only, never title or
-content), idempotent, and refused for a label that is not a `users` row.
+`ua memory attest-owners --org <org> --author <name>` is that path —
+operator-only, one `memory.owner_verified` ledger event per note (ids only,
+never title or content), idempotent, and refused for a name that is not a
+membership in that organization.
 Nothing else promotes a note to verified.
 
 The column default is the **narrowest** tier, so an insert that forgets
@@ -425,15 +435,24 @@ extended so an `INSERT INTO memory` that omits `visibility`, `owner`,
 **Owners.** `owner` is who the note belongs to; `author` stays the writer
 stamped by `write_author`. They differ for consolidation summaries and
 session-grant writes. The owner backfill above maps a note to a human when its
-author is a `users` label, else to its agent, else to the organization. A
-`users` row can also appear after this part has applied (bootstrap of a newly
-listed hub owner, an import). So **this** PR also owns the human re-own step
-(`owner_type = 'human', owner = users.id` where `owner_type = 'agent'` and
-`owner` equals that user's label, case-insensitively): it is a `MemoryRepo`
-method, `reown_for_user`, which the organization doc's bootstrap and the
-importer call through a hook `ua-memory` registers. Before `memory.scope.v1`
-exists there is no hook and nothing to re-own; the step is idempotent, and it
-runs through `MemoryRepo`, so the authorizer admits it. A consolidation summary of an `org` or
+author is a name held by a membership in the note's organization, else to its
+agent, else to the organization. `users` deliberately carries **no name** — a
+person's name is org-local and lives on `org_memberships.name` — so the mapping
+is per organization by construction: one user with different names in two
+organizations is owned correctly in each, and the same spelling in another
+organization's membership changes nothing.
+
+A membership can also appear after this part has applied (bootstrap of a newly
+listed hub owner, an import). So **this** PR also owns the human re-own step: a
+`MemoryRepo` method `reown_for_user(org_id, user_id, name)` that sets
+`owner_type = 'human', owner = user_id` where `owner_type = 'agent'` and `owner`
+equals `name` case-insensitively **within `org_id`**, which the organization
+doc's bootstrap and the importer call through a hook `ua-memory` registers. The
+organization parameter is not decoration: without it, re-owning a person in one
+organization would rewrite another organization's notes that happen to use the
+same label. Before `memory.scope.v1` exists there is no hook and nothing to
+re-own; the step is idempotent, and it runs through `MemoryRepo`, so the
+authorizer admits it. A consolidation summary of an `org` or
 `team` group is owned by that organization or team (`owner_type = 'org'` or
 `'team'`).
 
@@ -1202,16 +1221,21 @@ Scope
     default saves `private`, and `team` without `team_id`, or with another
     organization's team, is refused.
 13. **Owners.** After migration and bootstrap, a note written by a configured
-    human is owned by that `users` row; a hub owner bootstrapped after
-    `memory.scope.v1` gets their notes re-owned through `reown_for_user`, and so
-    does a user the importer creates; re-running bootstrap or import changes
-    nothing further; the re-own runs through `MemoryRepo` and is not denied by
-    the authorizer; a summary of an `org` group is owned by the organization.
+    human is owned by that membership's user — resolved within the note's
+    organization, since a name is the membership's and `users` carries none; a
+    hub owner bootstrapped after `memory.scope.v1` gets their notes re-owned
+    through `reown_for_user(org_id, user_id, name)`, and so does a user the
+    importer creates; re-owning in one organization leaves another
+    organization's identically labelled notes alone; re-running bootstrap or
+    import changes nothing further; the re-own runs through `MemoryRepo` and is
+    not denied by the authorizer; a summary of an `org` group is owned by the
+    organization.
     **Ownership proof:** every note the migration and the importer write has
     `owner_verified = 0`; a verified human's write has `1`, and an agent's,
     system caller's or anonymous caller's write has `0` even when it supplies a
     human `author`; `reown_for_user` never raises the flag; `attest-owners` is
-    operator-only, refuses a label that is not a `users` row, writes ids only to
+    operator-only, refuses a name that is not a membership in the named
+    organization, writes ids only to
     the ledger, and is idempotent; no tool argument sets the column.
 14. **Visibility changes.** Only the owner widens; widening into a team (v2)
     needs membership; an `org_admin` cannot read, narrow or delete a `private`
