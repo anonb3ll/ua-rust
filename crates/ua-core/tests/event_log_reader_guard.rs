@@ -564,10 +564,46 @@ fn count_event_log_reads_in_literal(text: &str) -> usize {
     count
 }
 
-/// True when a file carries an inner `#![cfg(test)]` attribute outside comments/strings.
+/// True when a file carries a top-level `#![cfg(test)]` inner attribute
+/// (outside comments/strings, before the first item — never inside a nested
+/// `mod { #![cfg(test)] }`).
 fn is_inner_cfg_test_file(src: &str) -> bool {
-    let compact: String = mask(src).chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    compact.contains("#![cfg(test)]")
+    let masked = mask(src);
+    let b = masked.as_bytes();
+    let mut i = 0usize;
+    loop {
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if !masked[i..].starts_with("#![") {
+            return false;
+        }
+        let start = i;
+        let mut depth = 0usize;
+        i += 2; // point at `[`
+        while i < b.len() {
+            match b[i] {
+                b'[' => depth += 1,
+                b']' => {
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            return false;
+        }
+        let compact: String = masked[start..i].chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if compact == "#![cfg(test)]" {
+            return true;
+        }
+    }
 }
 
 /// Collect canonical paths of out-of-line `#[cfg(test)] mod <name>;` files
@@ -861,6 +897,20 @@ fn standalone_test_helper() {
 
     let measured = scan_crates_root(dir.path());
     assert!(measured.is_empty(), "expected zero production hits, saw: {measured:?}");
+
+    // A `#![cfg(test)]` inside a nested inline module must NOT hide a
+    // production reader in the enclosing file.
+    let nested_src = r#"
+mod nested {
+    #![cfg(test)]
+}
+pub fn leak() {
+    let _ = "SELECT * FROM event_log";
+}
+"#;
+    assert!(!is_inner_cfg_test_file(nested_src));
+    let nested_hits = scan_source(nested_src);
+    assert_eq!(nested_hits.len(), 1, "nested #![cfg(test)] must not mask production reads: {nested_hits:?}");
 }
 
 #[test]
