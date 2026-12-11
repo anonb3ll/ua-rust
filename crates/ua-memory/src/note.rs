@@ -45,7 +45,7 @@ pub(crate) const NOTE_COLS: &str = "m.id, m.title, m.content, m.tags, m.author, 
      m.updated_at, m.salience, m.confidence, m.last_accessed, m.access_count, m.source_host, \
      m.superseded_by, m.expires_at, m.feedback_helpful, m.feedback_not_helpful, m.feedback_stale, \
      m.feedback_wrong, m.recalled_count, m.upvoted_count, m.epistemic, m.evidence, m.valid_from, \
-     m.valid_to, m.contradicts, m.seq";
+     m.valid_to, m.contradicts, m.seq, m.org_id, m.visibility, m.owner_type, m.owner_id, m.owner_verified";
 
 /// One stored note.
 #[derive(Debug, Clone)]
@@ -76,6 +76,15 @@ pub(crate) struct Note {
     pub contradicts: Vec<String>,
     /// Insertion order (the `memory` rowid). Search breaks score ties on it.
     pub seq: i64,
+    pub org_id: String,
+    /// `private` or `org` (`memory.scope.v1`).
+    pub visibility: String,
+    /// `human`, `agent`, `org` (or `team` once v2 exists).
+    pub owner_type: Option<String>,
+    /// A key, never a label: `users.id`, the agent id or the organization id.
+    pub owner_id: Option<String>,
+    /// The hub can prove the owner wrote it (or an operator attested it).
+    pub owner_verified: bool,
 }
 
 pub(crate) fn json_list(raw: Option<String>) -> Vec<String> {
@@ -127,6 +136,11 @@ impl Note {
             valid_to: r.get(24)?,
             contradicts: json_list(r.get(25)?),
             seq: r.get(26)?,
+            org_id: r.get(27)?,
+            visibility: r.get(28)?,
+            owner_type: r.get(29)?,
+            owner_id: r.get(30)?,
+            owner_verified: r.get::<_, i64>(31)? != 0,
         })
     }
 
@@ -173,6 +187,10 @@ impl Note {
             "feedback_not_helpful": self.feedback[1],
             "feedback_stale": self.feedback[2],
             "feedback_wrong": self.feedback[3],
+            "visibility": self.visibility,
+            "owner_type": self.owner_type,
+            "owner_id": self.owner_id,
+            "owner_verified": self.owner_verified,
         });
         // Epistemic fields appear only on a labelled note.
         if let Some(e) = &self.epistemic {
@@ -216,6 +234,14 @@ impl Note {
             ["valid_from", self.valid_from],
             ["valid_to", self.valid_to],
             ["contradicts", self.contradicts],
+            // Scope (`memory.scope.v1`). `team_id` is the empty string until
+            // `memory.scope.v2` adds the column, and stays empty for a note
+            // without a team, so a revision changes once, when v1 applies.
+            ["org_id", self.org_id],
+            ["visibility", self.visibility],
+            ["team_id", ""],
+            ["owner_type", self.owner_type],
+            ["owner_id", self.owner_id],
         ]);
         format!("sha256:{}", hex::encode(Sha256::digest(state.to_string().as_bytes())))
     }

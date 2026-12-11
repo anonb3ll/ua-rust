@@ -1415,3 +1415,38 @@ fn the_coverage_check_reads_every_identity_shape_in_the_schema() {
         terms.iter().find(|(w, _)| w == "unique index idx_deliverable_releases_active_destination").unwrap();
     assert!(collate.1.iter().any(|f| f.contains("collate nocase")), "{collate:?}");
 }
+
+/// Scoped recall (task #2847, `docs/memory.md`): every production insert
+/// into `memory` names its organization and its scope columns. The column
+/// default is the narrowest tier and a `private` row needs an owner, so a
+/// writer that forgot them would fail at run time; this fails it at review.
+#[test]
+fn every_insert_into_memory_names_its_scope_columns() {
+    const NEED: [&str; 5] = ["org_id", "visibility", "owner_type", "owner_id", "owner_verified"];
+    let mut found = Vec::new();
+    let mut seen = 0;
+    for (path, src) in &support::sources() {
+        let path = path.display().to_string();
+        let text = support::without_tests_raw(src);
+        for (at, pat) in text.match_indices("INTO memory") {
+            let rest = &text[at + pat.len()..];
+            // `memory_fts`, `memory_versions`, ... are other tables.
+            if rest.starts_with(|c: char| c == '_' || c.is_alphanumeric()) {
+                continue;
+            }
+            seen += 1;
+            let cols: String = rest.chars().take_while(|&c| c != ')').collect();
+            for col in NEED {
+                let named = cols.split(|c: char| !(c == '_' || c.is_alphanumeric())).any(|w| w == col);
+                if !named {
+                    found.push(format!(
+                        "{path}:{}: INSERT INTO memory without {col}",
+                        support::line_of(&text, at)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+    assert!(seen >= 1, "saw no insert into memory: the scan is broken");
+}

@@ -48,7 +48,12 @@ const SQL_BASELINE: &[(&str, &str, usize)] = &[
     ("ua-memory", "src/lifecycle.rs", 5),
     ("ua-memory", "src/maintenance.rs", 8),
     ("ua-memory", "src/note.rs", 10),
-    ("ua-memory", "src/save.rs", 7),
+    // #2847 part A (recorded allowance, CTO ruling 2026-12-11): the memory
+    // domain keeps its own queries in ua-memory; save.rs +1 (the supersede
+    // visibility check), scope.rs 10 (owner resolution, re-own, attest,
+    // backfill). The read-side scope predicate goes to ua-store in part B.
+    ("ua-memory", "src/save.rs", 8),
+    ("ua-memory", "src/scope.rs", 10),
     ("ua-memory", "src/search.rs", 8),
     ("ua-server", "src/compat_api.rs", 1),
     ("ua-server", "src/events.rs", 1),

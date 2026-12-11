@@ -57,8 +57,8 @@ fn old_parts() -> Vec<ua_store::Part> {
 fn add_org(db: &ua_store::Db, id: &str) {
     db.write(|tx| {
         tx.execute(
-            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at)
-             VALUES (?1, ?1, 'Org B', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
+            "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at)
+             VALUES ('org', ?1, ?1, 'Org B', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
             [id],
         )?;
         Ok(())
@@ -426,13 +426,13 @@ async fn versions_vectors_and_pointers_follow_their_note() {
         ),
         format!("UPDATE memory SET superseded_by = '{nb}' WHERE id = '{na}'"),
         format!(
-            "INSERT INTO memory (org_id, id, content, superseded_by, created_at, updated_at) \
-             VALUES ('default', 'pointer00001', 'x', '{nb}', 'x', 'x')"
+            "INSERT INTO memory (visibility, org_id, id, content, superseded_by, created_at, updated_at) \
+             VALUES ('org', 'default', 'pointer00001', 'x', '{nb}', 'x', 'x')"
         ),
         format!("UPDATE memory SET org_id = '{ORG_B}' WHERE id = '{na}'"),
         format!(
-            "INSERT INTO memory (org_id, id, content, created_at, updated_at) \
-             VALUES ('{UNKNOWN}', 'ghost0000001', 'x', 'x', 'x')"
+            "INSERT INTO memory (visibility, org_id, id, content, created_at, updated_at) \
+             VALUES ('org', '{UNKNOWN}', 'ghost0000001', 'x', 'x', 'x')"
         ),
     ] {
         let e = h.sql(&sql).unwrap_err();

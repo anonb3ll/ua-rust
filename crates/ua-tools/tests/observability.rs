@@ -543,8 +543,8 @@ async fn doctor_tells_another_organization_nothing_about_the_hub_filesystem() {
         let hub = Hub::in_memory(cfg).unwrap();
         exec(
             &hub,
-            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) VALUES \
-             ('org-b', 'org-b', 'Org B', '[\"lead\"]', '2026-01-01T00:00:00+00:00')",
+            "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) VALUES \
+             ('org', 'org-b', 'org-b', 'Org B', '[\"lead\"]', '2026-01-01T00:00:00+00:00')",
         );
         let line = |report: &Value, cap: &str| {
             report["checks"].as_array().unwrap().iter().find(|c| c["capability"] == cap).cloned().unwrap()
@@ -594,8 +594,8 @@ async fn doctor_hides_hub_configuration_from_other_organizations() {
         let hub = Hub::in_memory(cfg).unwrap();
         exec(
             &hub,
-            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) VALUES
-             ('org-b', 'org-b', 'Org B', '[\"lead\"]', '2026-01-01T00:00:00+00:00')",
+            "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) VALUES
+             ('org', 'org-b', 'org-b', 'Org B', '[\"lead\"]', '2026-01-01T00:00:00+00:00')",
         );
 
         let report = call(&reg, &hub, &other, "system_doctor", json!({})).await;
@@ -650,8 +650,8 @@ async fn doctor_tells_another_organization_nothing_about_the_hub_host_database_o
         let hub = Hub::open(cfg).unwrap();
         exec(
             &hub,
-            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) VALUES \
-             ('org-b', 'org-b', 'Org B', '[\"lead\"]', '2026-01-01T00:00:00+00:00')",
+            "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) VALUES \
+             ('org', 'org-b', 'org-b', 'Org B', '[\"lead\"]', '2026-01-01T00:00:00+00:00')",
         );
         let b = call(&reg, &hub, &other, "system_doctor", json!({ "refresh": true })).await;
         assert!(b["host"].is_null(), "{b}");
@@ -685,8 +685,8 @@ const ORG_B: &str = "org-b";
 fn add_org_b(hub: &Hub) {
     exec(
         hub,
-        "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) VALUES \
-         ('org-b', 'org-b', 'Org B', '[\"lead\"]', '2026-01-01T00:00:00+00:00')",
+        "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) VALUES \
+         ('org', 'org-b', 'org-b', 'Org B', '[\"lead\"]', '2026-01-01T00:00:00+00:00')",
     );
 }
 
