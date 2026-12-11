@@ -525,6 +525,37 @@ category is caught, and that the lookalikes above are not. Baselines:
 `web::vet_ip` was counted as a classifier when the crate landed; it only
 calls `ua_ingress::addr`, so it no longer counts.
 
+### Dependency-level egress ratchet
+
+A source-spelling ratchet (`Client::builder(`) is defeated by a dependency that
+builds its own HTTP or gRPC client on the caller's behalf (for example
+`opentelemetry-otlp` with `reqwest-blocking-client`, `posthog`, `ureq`, or a
+package-renamed `reqwest`). Beside the source scan, `tests/ingress_guard.rs`
+enforces two two-way dependency ratchets over every workspace crate except
+`ua-ingress`:
+
+- **Manifest ratchet (`non_ingress_crates_do_not_add_egress_capable_dependencies`)**:
+  inspects `Cargo.toml` and `crates/*/Cargo.toml` (`[dependencies]`,
+  `[build-dependencies]`, `[target.*.dependencies]`, `[features]`, `workspace = true`,
+  and `package = "..."` renames) and fails with the crate name and manifest path
+  whenever a non-`ua-ingress` crate adds an egress-capable dependency (such as
+  `reqwest`, `ureq`, `posthog`, `opentelemetry-otlp` with default or built-in
+  client features, `hyper` with `client`, `tonic` with `transport`/`channel`,
+  or `fastembed` with `hf-hub`) outside `ALLOWED_EGRESS_DEPS`.
+- **Resolved-graph ratchet (`transitive_egress_dependencies_stay_within_the_allow_list`)**:
+  walks `cargo metadata --offline --all-features` across third-party
+  normal/build dependencies (covering optional shipped features such as
+  `embeddings`) so an unknown vendor SDK that transitively pulls in `reqwest`,
+  `ureq`, `tonic`, `tokio-tungstenite`, or another listed HTTP transport fails
+  with the exact dependency chain. Both lists use explicit crate names plus
+  cloud-SDK prefixes, so a new SDK with a custom non-listed transport needs a
+  line added.
+
+Future OpenTelemetry OTLP export must keep `default-features = false` (no
+built-in HTTP/gRPC client feature), stay opt-in and default-off with redacted
+telemetry, and inject `ua_ingress::Outbound` as its transport so every outbound
+endpoint passes `ua_ingress::Policy`.
+
 ## Consumers
 
 | Consumer | Policy |
