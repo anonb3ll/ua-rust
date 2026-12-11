@@ -560,6 +560,31 @@ is kept.
 `audit_triage_tasks` runs `security_audit` and files one deduplicated task
 per group of findings; a clean audit files nothing.
 
+## Outbound egress and third-party transports
+
+Every outbound HTTP call from the hub goes through `ua_ingress::Outbound` with
+a named destination `Policy` (`docs/ingress.md`), so destination classes,
+private-network / cloud-metadata blocks, redirects, timeouts, and body caps are
+enforced in one place.
+
+A guard keyed only on source identifiers (`Client::builder(`) is defeated by a
+dependency that opens connections on the caller's behalf — the same class of
+evasion as aliasing a guarded module (`use ua_store::ledger as L`).
+`crates/ua-ingress/tests/ingress_guard.rs` therefore enforces both source and
+dependency ratchets (`ALLOWED_EGRESS_DEPS` over `Cargo.toml` manifests and
+`ALLOWED_TRANSITIVE_EGRESS` over resolved third-party dependencies).
+
+Any vendor SDK, analytics client, or telemetry exporter that brings its own
+HTTP/gRPC transport is a **red-tier egress decision**:
+
+- Preferred path: disable the dependency's built-in client features (for
+  example `opentelemetry-otlp` with `default-features = false`) and inject
+  `ua_ingress::Outbound` behind a named `Policy`.
+- Exception path (only with explicit operator approval): record the dependency
+  in `ALLOWED_EGRESS_DEPS`, name the destination class here in `docs/policy.md`,
+  and state how credentials / bearer tokens are scoped and prevented from
+  reaching loopback, private-network, or metadata endpoints.
+
 ## Config revisions
 
 `config_revision_manage` keeps append-only revisions of the policy file, the

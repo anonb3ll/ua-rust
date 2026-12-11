@@ -38,13 +38,23 @@
 //! (use the crate instead); below it, one was removed (lower the baseline
 //! in the same change). The baseline only ever goes down.
 //!
-//! It reads source only, so it runs the same under `--no-default-features`.
+//! Because a source-spelling ratchet (`Client::builder(`) is defeated by a
+//! dependency that builds its own HTTP client on the caller's behalf (such as
+//! `opentelemetry-otlp` with a built-in client feature, `posthog`, `ureq`, or
+//! a renamed `reqwest`), this guard also enforces a two-way dependency
+//! ratchet over every non-`ua-ingress` crate's `Cargo.toml`
+//! ([`ALLOWED_EGRESS_DEPS`]) and over the resolved workspace dependency graph
+//! ([`ALLOWED_TRANSITIVE_EGRESS`]).
+//!
+//! It reads source, manifests, and offline `cargo metadata` only, so it runs
+//! the same under `--no-default-features`.
 
 #[path = "../../ua-core/tests/support/mod.rs"]
 mod support;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use support::{close_brace, find_all, sources, without_tests, without_tests_raw};
 
@@ -554,4 +564,690 @@ fn relaxed_policies_stay_with_their_one_consumer() {
             assert!(homes.iter().any(|h| shown.ends_with(h)), "{shown} builds a pinned client");
         }
     }
+}
+
+// --- dependency-level egress ratchet (#2971) -----------------------------------------------------
+
+/// Direct egress-capable dependencies permitted in non-`ua-ingress` workspace
+/// crates (two-way ratchet: adding an unlisted one or leaving a removed one
+/// listed fails CI). Sorted by `(crate_name, dep_crate)`.
+#[derive(Debug, Clone, Copy)]
+struct AllowedEgressDep {
+    workspace_crate: &'static str,
+    dep_crate: &'static str,
+    manifest: &'static str,
+    reason: &'static str,
+}
+
+const ALLOWED_EGRESS_DEPS: &[AllowedEgressDep] = &[
+    AllowedEgressDep {
+        workspace_crate: "ua-server",
+        dep_crate: "tokio-tungstenite",
+        manifest: "crates/ua-server/Cargo.toml",
+        reason: "slack-socket feature (tracked under direct_dial baseline 3 in slack_socket.rs)",
+    },
+    AllowedEgressDep {
+        workspace_crate: "ua-tools",
+        dep_crate: "reqwest",
+        manifest: "crates/ua-tools/Cargo.toml",
+        reason: "legacy mcp::gateway client_builder baseline (1); remove once mcp::gateway uses ua_ingress::Outbound",
+    },
+    AllowedEgressDep {
+        workspace_crate: "ua-tools",
+        dep_crate: "rmcp",
+        manifest: "crates/ua-tools/Cargo.toml",
+        reason: "mcp-gateway feature enables transport-streamable-http-client-reqwest; remove once mcp::gateway injects Outbound",
+    },
+];
+
+/// Transitive third-party egress transport paths currently permitted in
+/// non-`ua-ingress` workspace crates (two-way ratchet over `cargo metadata`).
+const ALLOWED_TRANSITIVE_EGRESS: &[(&str, &str, &str)] = &[
+    (
+        "ua-server",
+        "reqwest",
+        "workspace feature unification with ua-tools's rmcp/transport-streamable-http-client-reqwest; ua-server/Cargo.toml requests server features only",
+    ),
+    (
+        "ua-server",
+        "tokio-tungstenite",
+        "direct slack-socket dependency (tracked under direct_dial baseline 3)",
+    ),
+    (
+        "ua-server",
+        "tungstenite",
+        "transitive dependency of slack-socket's tokio-tungstenite (tracked under direct_dial baseline 3)",
+    ),
+    (
+        "ua-tools",
+        "reqwest",
+        "direct legacy mcp::gateway dependency (tracked under client_builder baseline 1)",
+    ),
+];
+
+/// Crates whose presence in `[dependencies]`, `[build-dependencies]`, or
+/// `[target.*.dependencies]` of any non-`ua-ingress` crate always opens a
+/// transport outside `ua_ingress::Outbound`.
+const UNCONDITIONAL_EGRESS_CRATES: &[&str] = &[
+    "attohttpc",
+    "awc",
+    "aws-smithy-http-client",
+    "curl",
+    "hf-hub",
+    "isahc",
+    "minreq",
+    "nyquest",
+    "octocrab",
+    "posthog",
+    "posthog-rs",
+    "reqwest",
+    "reqwest-middleware",
+    "sentry",
+    "sentry-core",
+    "surf",
+    "tokio-tungstenite",
+    "tungstenite",
+    "ureq",
+];
+
+/// Prefix-matched cloud SDK families that ship their own HTTP clients.
+const EGRESS_CRATE_PREFIXES: &[&str] = &["aws-sdk-", "google-cloud-"];
+
+/// Known egress transport crates scanned in the resolved transitive graph.
+const TRANSITIVE_EGRESS_CRATES: &[&str] = &[
+    "attohttpc",
+    "awc",
+    "aws-smithy-http-client",
+    "curl",
+    "hf-hub",
+    "isahc",
+    "minreq",
+    "nyquest",
+    "octocrab",
+    "opentelemetry-otlp",
+    "posthog",
+    "posthog-rs",
+    "reqwest",
+    "reqwest-middleware",
+    "sentry",
+    "sentry-core",
+    "surf",
+    "tokio-tungstenite",
+    "tonic",
+    "tungstenite",
+    "ureq",
+];
+
+#[derive(Debug, Clone)]
+struct DepSpec {
+    key: String,
+    package: String,
+    default_features: bool,
+    features: BTreeSet<String>,
+    via_workspace: bool,
+}
+
+fn str_list(val: Option<&toml::Value>) -> BTreeSet<String> {
+    val.and_then(toml::Value::as_array)
+        .map(|arr| arr.iter().filter_map(toml::Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn parse_workspace_deps(root_toml: &toml::Value) -> BTreeMap<String, DepSpec> {
+    let mut out = BTreeMap::new();
+    let Some(table) =
+        root_toml.get("workspace").and_then(|w| w.get("dependencies")).and_then(toml::Value::as_table)
+    else {
+        return out;
+    };
+    for (key, val) in table {
+        let (package, default_features, features) = match val {
+            toml::Value::Table(t) => (
+                t.get("package").and_then(toml::Value::as_str).unwrap_or(key).to_string(),
+                t.get("default-features").and_then(toml::Value::as_bool).unwrap_or(true),
+                str_list(t.get("features")),
+            ),
+            _ => (key.clone(), true, BTreeSet::new()),
+        };
+        out.insert(
+            key.clone(),
+            DepSpec { key: key.clone(), package, default_features, features, via_workspace: true },
+        );
+    }
+    out
+}
+
+fn collect_dep_table(
+    table: &toml::map::Map<String, toml::Value>,
+    ws_deps: &BTreeMap<String, DepSpec>,
+    out: &mut Vec<DepSpec>,
+) {
+    for (key, val) in table {
+        let spec = match val {
+            toml::Value::Table(t) if t.get("workspace").and_then(toml::Value::as_bool) == Some(true) => {
+                let ws = ws_deps.get(key);
+                let package = ws.map(|w| w.package.clone()).unwrap_or_else(|| key.clone());
+                let ws_default = ws.map(|w| w.default_features).unwrap_or(true);
+                let member_default = t.get("default-features").and_then(toml::Value::as_bool);
+                let default_features = match member_default {
+                    Some(true) => true,
+                    Some(false) => ws_default,
+                    None => ws_default,
+                };
+                let mut features = ws.map(|w| w.features.clone()).unwrap_or_default();
+                features.extend(str_list(t.get("features")));
+                DepSpec { key: key.clone(), package, default_features, features, via_workspace: true }
+            }
+            toml::Value::Table(t) => DepSpec {
+                key: key.clone(),
+                package: t.get("package").and_then(toml::Value::as_str).unwrap_or(key).to_string(),
+                default_features: t.get("default-features").and_then(toml::Value::as_bool).unwrap_or(true),
+                features: str_list(t.get("features")),
+                via_workspace: false,
+            },
+            _ => DepSpec {
+                key: key.clone(),
+                package: key.clone(),
+                default_features: true,
+                features: BTreeSet::new(),
+                via_workspace: false,
+            },
+        };
+        out.push(spec);
+    }
+}
+
+/// Collect normal and build dependencies from a crate's `Cargo.toml` (ignoring
+/// `[dev-dependencies]`), merging any `dep/feature` entries enabled by
+/// `[features]`.
+fn collect_crate_deps(crate_toml: &toml::Value, ws_deps: &BTreeMap<String, DepSpec>) -> Vec<DepSpec> {
+    let mut deps = Vec::new();
+    for section in ["dependencies", "build-dependencies"] {
+        if let Some(t) = crate_toml.get(section).and_then(toml::Value::as_table) {
+            collect_dep_table(t, ws_deps, &mut deps);
+        }
+    }
+    if let Some(targets) = crate_toml.get("target").and_then(toml::Value::as_table) {
+        for cfg_val in targets.values() {
+            for section in ["dependencies", "build-dependencies"] {
+                if let Some(t) = cfg_val.get(section).and_then(toml::Value::as_table) {
+                    collect_dep_table(t, ws_deps, &mut deps);
+                }
+            }
+        }
+    }
+    // Fold `[features]` entries like `"opentelemetry-otlp/reqwest-client"` or
+    // `"fastembed?/hf-hub"` onto the matching dependency key.
+    if let Some(feat_table) = crate_toml.get("features").and_then(toml::Value::as_table) {
+        for val in feat_table.values() {
+            for item in str_list(Some(val)) {
+                let Some((raw_dep, feat)) = item.split_once('/') else { continue };
+                let dep_key = raw_dep.strip_prefix("dep:").unwrap_or(raw_dep).trim_end_matches('?');
+                for d in &mut deps {
+                    if d.key == dep_key {
+                        d.features.insert(feat.to_string());
+                    }
+                }
+            }
+        }
+    }
+    deps
+}
+
+/// If `spec` can open an outbound HTTP/gRPC/WebSocket connection outside
+/// `ua_ingress::Outbound`, return a human-readable explanation of why.
+fn egress_dependency_reason(spec: &DepSpec) -> Option<String> {
+    let name = spec.package.as_str();
+    if UNCONDITIONAL_EGRESS_CRATES.contains(&name)
+        || EGRESS_CRATE_PREFIXES.iter().any(|p| name.starts_with(p))
+    {
+        return Some(format!("`{name}` brings its own outbound client outside ua_ingress::Outbound"));
+    }
+    match name {
+        "opentelemetry-otlp" => {
+            if spec.default_features {
+                return Some(
+                    "`opentelemetry-otlp` enables its built-in gRPC/HTTP transport by default; \
+                     set `default-features = false` and inject `ua_ingress::Outbound`"
+                        .into(),
+                );
+            }
+            let client_feats: Vec<&str> = spec
+                .features
+                .iter()
+                .map(String::as_str)
+                .filter(|f| {
+                    f.contains("reqwest")
+                        || f.contains("hyper")
+                        || f.contains("tonic")
+                        || f.contains("http-client")
+                        || f.contains("grpc")
+                })
+                .collect();
+            if !client_feats.is_empty() {
+                return Some(format!(
+                    "`opentelemetry-otlp` enables built-in client feature(s) {client_feats:?}; \
+                     inject `ua_ingress::Outbound` instead"
+                ));
+            }
+        }
+        "opentelemetry-http" => {
+            let client_feats: Vec<&str> = spec
+                .features
+                .iter()
+                .map(String::as_str)
+                .filter(|f| {
+                    f.contains("reqwest") || f.contains("hyper") || f.contains("isahc") || f.contains("surf")
+                })
+                .collect();
+            if !client_feats.is_empty() {
+                return Some(format!(
+                    "`opentelemetry-http` enables built-in client feature(s) {client_feats:?}; \
+                     inject `ua_ingress::Outbound` instead"
+                ));
+            }
+        }
+        "hyper" | "hyper-util" => {
+            if spec.default_features || spec.features.iter().any(|f| f == "full" || f.contains("client")) {
+                return Some(format!(
+                    "`{name}` enables client transport (default-features={} features={:?}); \
+                     use `ua_ingress::Outbound` for outbound HTTP",
+                    spec.default_features, spec.features
+                ));
+            }
+        }
+        "tonic" => {
+            if spec.default_features
+                || spec.features.iter().any(|f| matches!(f.as_str(), "transport" | "channel"))
+            {
+                return Some(format!(
+                    "`tonic` enables outbound client transport (default-features={} features={:?})",
+                    spec.default_features, spec.features
+                ));
+            }
+        }
+        "fastembed" => {
+            if spec.default_features
+                || spec.features.iter().any(|f| f.contains("hf-hub") || f.contains("online"))
+            {
+                return Some(format!(
+                    "`fastembed` enables runtime model downloads (default-features={} features={:?}); \
+                     keep `default-features = false` without `hf-hub`",
+                    spec.default_features, spec.features
+                ));
+            }
+        }
+        "rmcp" => {
+            let client_feats: Vec<&str> = spec
+                .features
+                .iter()
+                .map(String::as_str)
+                .filter(|f| f.contains("http-client") || f.contains("reqwest"))
+                .collect();
+            if !client_feats.is_empty() {
+                return Some(format!(
+                    "`rmcp` enables HTTP client feature(s) {client_feats:?} outside ua_ingress::Outbound"
+                ));
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Scan `<workspace_root>/Cargo.toml` and `<workspace_root>/crates/*/Cargo.toml`
+/// (skipping `ua-ingress`) for direct egress-capable dependencies and compare
+/// two-way against `allowed`.
+fn check_manifest_dependencies(workspace_root: &Path, allowed: &[AllowedEgressDep]) -> Vec<String> {
+    let root_manifest = workspace_root.join("Cargo.toml");
+    let ws_deps = std::fs::read_to_string(&root_manifest)
+        .ok()
+        .and_then(|s| s.parse::<toml::Value>().ok())
+        .map(|v| parse_workspace_deps(&v))
+        .unwrap_or_default();
+
+    let crates_dir = workspace_root.join("crates");
+    let mut manifests = Vec::new();
+    for entry in std::fs::read_dir(&crates_dir).expect("read crates/") {
+        let path = entry.unwrap().path().join("Cargo.toml");
+        if path.is_file() {
+            manifests.push(path);
+        }
+    }
+    manifests.sort();
+
+    let allowed_map: BTreeMap<(&str, &str), &AllowedEgressDep> =
+        allowed.iter().map(|a| ((a.workspace_crate, a.dep_crate), a)).collect();
+
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut errors = Vec::new();
+    for manifest_path in manifests {
+        let raw = std::fs::read_to_string(&manifest_path).unwrap();
+        let parsed: toml::Value =
+            raw.parse().unwrap_or_else(|e| panic!("parse {}: {e}", manifest_path.display()));
+        let crate_name = parsed
+            .get("package")
+            .and_then(|p| p.get("name"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or_else(|| manifest_path.parent().unwrap().file_name().unwrap().to_str().unwrap())
+            .to_string();
+        if crate_name == "ua-ingress" {
+            continue;
+        }
+        let rel_manifest =
+            manifest_path.strip_prefix(workspace_root).unwrap().to_string_lossy().replace('\\', "/");
+
+        for spec in collect_crate_deps(&parsed, &ws_deps) {
+            let Some(why) = egress_dependency_reason(&spec) else { continue };
+            seen.insert((crate_name.clone(), spec.package.clone()));
+            if !allowed_map.contains_key(&(crate_name.as_str(), spec.package.as_str())) {
+                let alias_note = if spec.key != spec.package {
+                    format!(" (aliased as `{}`)", spec.key)
+                } else {
+                    String::new()
+                };
+                let ws_note = if spec.via_workspace { " (via workspace Cargo.toml)" } else { "" };
+                errors.push(format!(
+                    "UNLISTED egress-capable dependency in crate `{crate_name}` ({rel_manifest}{ws_note}): \
+                     `{}`{alias_note}: {why}. Route outbound calls through `ua_ingress::Outbound`, or \
+                     record a red-tier exception in docs/policy.md and ALLOWED_EGRESS_DEPS",
+                    spec.package
+                ));
+            }
+        }
+    }
+
+    for entry in allowed {
+        if !seen.contains(&(entry.workspace_crate.to_string(), entry.dep_crate.to_string())) {
+            errors.push(format!(
+                "STALE entry in ALLOWED_EGRESS_DEPS: crate `{}` no longer depends on `{}` ({}); \
+                 remove it from ALLOWED_EGRESS_DEPS ({})",
+                entry.workspace_crate, entry.dep_crate, entry.manifest, entry.reason
+            ));
+        }
+    }
+
+    errors
+}
+
+#[test]
+fn non_ingress_crates_do_not_add_egress_capable_dependencies() {
+    let mut prev: Option<(&str, &str)> = None;
+    for entry in ALLOWED_EGRESS_DEPS {
+        assert!(!entry.reason.trim().is_empty(), "{} has empty reason", entry.workspace_crate);
+        let key = (entry.workspace_crate, entry.dep_crate);
+        if let Some(p) = prev {
+            assert!(p < key, "ALLOWED_EGRESS_DEPS must be sorted and unique: {p:?} before {key:?}");
+        }
+        prev = Some(key);
+    }
+
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let errors = check_manifest_dependencies(workspace_root, ALLOWED_EGRESS_DEPS);
+    assert!(
+        errors.is_empty(),
+        "egress-capable dependency drift (see docs/ingress.md and docs/policy.md):\n- {}",
+        errors.join("\n- ")
+    );
+}
+
+#[test]
+fn transitive_egress_dependencies_stay_within_the_allow_list() {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let manifest = workspace_root.join("Cargo.toml");
+    let out = Command::new(cargo)
+        .args(["metadata", "--format-version", "1", "--offline", "--manifest-path"])
+        .arg(&manifest)
+        .output()
+        .expect("run cargo metadata --offline");
+    assert!(out.status.success(), "cargo metadata failed: {}", String::from_utf8_lossy(&out.stderr));
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout).expect("cargo metadata JSON");
+
+    let packages: BTreeMap<&str, (&str, &str)> = meta["packages"]
+        .as_array()
+        .expect("packages")
+        .iter()
+        .map(|p| {
+            (p["id"].as_str().unwrap(), (p["name"].as_str().unwrap(), p["manifest_path"].as_str().unwrap()))
+        })
+        .collect();
+    let ws_members: BTreeSet<&str> = meta["workspace_members"]
+        .as_array()
+        .expect("workspace_members")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    let nodes: BTreeMap<&str, &serde_json::Value> = meta["resolve"]["nodes"]
+        .as_array()
+        .expect("resolve.nodes")
+        .iter()
+        .map(|n| (n["id"].as_str().unwrap(), n))
+        .collect();
+
+    let allowed: BTreeMap<(&str, &str), &str> =
+        ALLOWED_TRANSITIVE_EGRESS.iter().map(|(c, d, r)| ((*c, *d), *r)).collect();
+
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut errors = Vec::new();
+
+    for &wid in &ws_members {
+        let (wname, wmanifest) = packages[wid];
+        if wname == "ua-ingress" {
+            continue;
+        }
+        let rel_manifest = Path::new(wmanifest)
+            .strip_prefix(workspace_root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| wmanifest.to_string());
+
+        // BFS across normal and build third-party dependencies, stopping at
+        // workspace crate boundaries so `ua-ingress` (and other workspace
+        // crates' own dependencies) are not misattributed.
+        let mut visited: BTreeSet<&str> = BTreeSet::from([wid]);
+        let mut queue: VecDeque<(&str, Vec<&str>)> = VecDeque::from([(wid, vec![wname])]);
+        let mut hits: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        while let Some((cur, path)) = queue.pop_front() {
+            let Some(node) = nodes.get(cur) else { continue };
+            let Some(deps) = node["deps"].as_array() else { continue };
+            for dep in deps {
+                let is_prod = dep["dep_kinds"]
+                    .as_array()
+                    .map(|ks| ks.iter().any(|k| k["kind"].is_null() || k["kind"].as_str() == Some("build")))
+                    .unwrap_or(true);
+                if !is_prod {
+                    continue;
+                }
+                let did = dep["pkg"].as_str().unwrap();
+                if ws_members.contains(did) {
+                    continue;
+                }
+                let dname = packages[did].0;
+                let mut next_path = path.clone();
+                next_path.push(dname);
+                if (TRANSITIVE_EGRESS_CRATES.contains(&dname)
+                    || EGRESS_CRATE_PREFIXES.iter().any(|p| dname.starts_with(p)))
+                    && !hits.contains_key(dname)
+                {
+                    hits.insert(dname, next_path.clone());
+                }
+                if visited.insert(did) {
+                    queue.push_back((did, next_path));
+                }
+            }
+        }
+
+        for (dname, chain) in hits {
+            seen.insert((wname.to_string(), dname.to_string()));
+            if !allowed.contains_key(&(wname, dname)) {
+                errors.push(format!(
+                    "UNLISTED transitive egress transport in crate `{wname}` ({rel_manifest}): \
+                     reaches `{dname}` via `{}` outside ua_ingress::Outbound",
+                    chain.join(" -> ")
+                ));
+            }
+        }
+    }
+
+    for &(wname, dname, reason) in ALLOWED_TRANSITIVE_EGRESS {
+        if !seen.contains(&(wname.to_string(), dname.to_string())) {
+            errors.push(format!(
+                "STALE entry in ALLOWED_TRANSITIVE_EGRESS: `{wname}` no longer reaches `{dname}` ({reason}); remove it"
+            ));
+        }
+    }
+
+    assert!(errors.is_empty(), "transitive egress dependency drift:\n- {}", errors.join("\n- "));
+}
+
+#[test]
+fn dependency_guard_catches_egress_sdks_even_without_client_identifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Workspace Cargo.toml declaring a workspace-inherited reqwest dependency.
+    std::fs::write(
+        root.join("Cargo.toml"),
+        r#"[workspace]
+members = ["crates/*"]
+
+[workspace.dependencies]
+reqwest = "0.13"
+"#,
+    )
+    .unwrap();
+
+    // 1. A crate whose Rust source names NO `reqwest` or `Client::builder` at
+    //    all, but adds `opentelemetry-otlp` with a built-in reqwest client and
+    //    `posthog` (the exact PR #305 evasion shape).
+    let demo_src = root.join("crates/ua-demo/src");
+    std::fs::create_dir_all(&demo_src).unwrap();
+    let source_without_client_idents = r#"
+pub fn emit_log(host: &str) {
+    let _ = (host, opentelemetry_otlp::LogExporter::builder());
+    let _ = posthog::capture("event");
+}
+"#;
+    std::fs::write(demo_src.join("telemetry.rs"), source_without_client_idents).unwrap();
+    // Prove the source-only spelling scan sees nothing in this file.
+    assert!(
+        count(source_without_client_idents).is_empty(),
+        "precondition: source file names no client_builder identifiers"
+    );
+
+    std::fs::write(
+        root.join("crates/ua-demo/Cargo.toml"),
+        r#"[package]
+name = "ua-demo"
+version = "0.1.0"
+
+[dependencies]
+opentelemetry-otlp = { version = "0.31", features = ["reqwest-blocking-client", "reqwest-rustls"] }
+posthog = "0.3"
+my_http = { package = "reqwest", version = "0.13" }
+ureq = "3"
+hyper = { version = "1", features = ["client"] }
+"#,
+    )
+    .unwrap();
+
+    // 2. A second crate inheriting `reqwest.workspace = true` and turning on
+    //    `fastembed/hf-hub` via `[features]`, plus default-features `opentelemetry-otlp`.
+    let other_src = root.join("crates/ua-other/src");
+    std::fs::create_dir_all(&other_src).unwrap();
+    std::fs::write(
+        root.join("crates/ua-other/Cargo.toml"),
+        r#"[package]
+name = "ua-other"
+version = "0.1.0"
+
+[features]
+online = ["fastembed/hf-hub"]
+
+[dependencies]
+reqwest.workspace = true
+fastembed = { version = "7.7", default-features = false }
+opentelemetry-otlp = "0.31"
+"#,
+    )
+    .unwrap();
+
+    // 3. A clean crate using `opentelemetry-otlp` with `default-features = false`
+    //    (for an injected `ua_ingress::Outbound` transport), server-only `hyper`,
+    //    offline `fastembed`, and test-only `[dev-dependencies] reqwest`.
+    let clean_src = root.join("crates/ua-clean/src");
+    std::fs::create_dir_all(&clean_src).unwrap();
+    std::fs::write(
+        root.join("crates/ua-clean/Cargo.toml"),
+        r#"[package]
+name = "ua-clean"
+version = "0.1.0"
+
+[dependencies]
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["logs"] }
+hyper = { version = "1", default-features = false, features = ["server"] }
+fastembed = { version = "7.7", default-features = false }
+
+[dev-dependencies]
+reqwest = "0.13"
+"#,
+    )
+    .unwrap();
+
+    // 4. `ua-ingress` itself is exempt.
+    let ingress_src = root.join("crates/ua-ingress/src");
+    std::fs::create_dir_all(&ingress_src).unwrap();
+    std::fs::write(
+        root.join("crates/ua-ingress/Cargo.toml"),
+        r#"[package]
+name = "ua-ingress"
+version = "0.1.0"
+
+[dependencies]
+reqwest = "0.13"
+"#,
+    )
+    .unwrap();
+
+    let errors = check_manifest_dependencies(root, &[]);
+    for (krate, manifest, dep) in [
+        ("ua-demo", "crates/ua-demo/Cargo.toml", "opentelemetry-otlp"),
+        ("ua-demo", "crates/ua-demo/Cargo.toml", "posthog"),
+        ("ua-demo", "crates/ua-demo/Cargo.toml", "reqwest"),
+        ("ua-demo", "crates/ua-demo/Cargo.toml", "ureq"),
+        ("ua-demo", "crates/ua-demo/Cargo.toml", "hyper"),
+        ("ua-other", "crates/ua-other/Cargo.toml", "reqwest"),
+        ("ua-other", "crates/ua-other/Cargo.toml", "fastembed"),
+        ("ua-other", "crates/ua-other/Cargo.toml", "opentelemetry-otlp"),
+    ] {
+        assert!(
+            errors.iter().any(|e| e.contains(krate) && e.contains(manifest) && e.contains(dep)),
+            "expected error naming crate `{krate}`, manifest `{manifest}`, and dep `{dep}`; got:\n{}",
+            errors.join("\n")
+        );
+    }
+    assert!(
+        errors.iter().any(|e| e.contains("aliased as `my_http`")),
+        "expected package rename alias to be reported: {errors:?}"
+    );
+    assert!(
+        !errors.iter().any(|e| e.contains("ua-clean")),
+        "clean crate (default-features=false otlp, server-only hyper, dev-dep reqwest) must pass: {errors:?}"
+    );
+    assert!(!errors.iter().any(|e| e.contains("ua-ingress")), "ua-ingress itself must be exempt: {errors:?}");
+
+    // Two-way ratchet: a stale allow-list entry must fail until removed.
+    let stale_allowed = &[AllowedEgressDep {
+        workspace_crate: "ua-clean",
+        dep_crate: "reqwest",
+        manifest: "crates/ua-clean/Cargo.toml",
+        reason: "removed legacy dep",
+    }];
+    let stale_errors = check_manifest_dependencies(root, stale_allowed);
+    assert!(
+        stale_errors
+            .iter()
+            .any(|e| e.contains("STALE entry") && e.contains("ua-clean") && e.contains("reqwest")),
+        "expected stale allow-list failure: {stale_errors:?}"
+    );
 }

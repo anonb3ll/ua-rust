@@ -26,3 +26,7 @@ url = "2.5"
 # (no C toolchain). No new crate: all of these are already in Cargo.lock.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+toml = "0.8"
