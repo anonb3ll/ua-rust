@@ -346,6 +346,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     stub_family("agent.git"),
     stub_family("agent.github"),
     stub_family("agent.goal"),
+    stub_family("agent.governance"),
     stub_family("agent.graph"),
     stub_family("agent.harness_config"),
     stub_family("agent.journal"),

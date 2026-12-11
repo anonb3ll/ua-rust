@@ -406,14 +406,6 @@ pub fn require_new_label_clean(c: &Connection, reserved: &Reserved, label: &str)
     Ok(())
 }
 
-/// Append an agents-family event about a row of organization `org`.
-///
-/// ORG-EVENT-DEFAULT: the ledger row stays in the default organization until
-/// `org_guard` admits another. So a non-default row's event carries no
-/// caller-supplied text or label (callers pass labels, hosts, paths, models,
-/// external session ids and reasons through [`ledger_text`] /
-/// [`ledger_label`]), its originator is the neutral `system`, and it has no
-/// dedupe key or episode built from a label.
 /// Like [`emit`], returning the appended event's ULID when an event was written.
 pub(crate) fn emit_ulid(
     tx: &mut WriteTx<'_>,
@@ -432,6 +424,14 @@ pub(crate) fn emit_ulid(
     Ok(ledger::append(tx, ev)?.map(|e| e.ulid))
 }
 
+/// Append an agents-family event about a row of organization `org`.
+///
+/// ORG-EVENT-DEFAULT: the ledger row stays in the default organization until
+/// `org_guard` admits another. So a non-default row's event carries no
+/// caller-supplied text or label (callers pass labels, hosts, paths, models,
+/// external session ids and reasons through [`ledger_text`] /
+/// [`ledger_label`]), its originator is the neutral `system`, and it has no
+/// dedupe key or episode built from a label.
 pub(crate) fn emit(
     tx: &mut WriteTx<'_>,
     org: &str,

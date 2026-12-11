@@ -1052,6 +1052,47 @@ async fn agent_labels_are_one_namespace_and_the_hub_can_recover_one() {
         assert_eq!(v["target_event_ulid"], target_ulid.as_str());
         assert!(!payload.contains(B_SQUAT) && !payload.contains(B_REASON), "{payload}");
     }
+
+    // Same-org retire with any_org=true must NOT emit agent.governance.hub_recovery
+    // and keeps the operator's own label as actor/imposed_by.
+    let same = h
+        .manage(
+            &fleet,
+            "agent_retire",
+            json!({ "agent": B_SQUAT, "reason": "local retire", "any_org": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(same["actor"], "fleet-bot", "{same}");
+    assert_eq!(same["imposed_by"], "fleet-bot", "{same}");
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.governance.hub_recovery'"),
+        2,
+        "same-org agent_retire must not emit hub_recovery"
+    );
+
+    // Cross-org hub recovery where the default-org operator shares a label
+    // with org B's stale squatted agent row MUST still set actor=system and
+    // imposed_by=system on org B's lifecycle row (the cross_org branch wins
+    // over `!who.eq_ignore_ascii_case(&label)`).
+    h.sql(&format!(
+        "INSERT INTO agents (org_id, label, created_at, updated_at) VALUES ('{ORG_B}', 'fleet-bot', 't0', 't0');"
+    ))
+    .unwrap();
+    let same_label_retire = h
+        .manage(&fleet, "agent_retire", json!({ "agent": "fleet-bot", "reason": "squat", "any_org": true }))
+        .await
+        .unwrap();
+    assert_eq!(same_label_retire["org_id"], ORG_B, "{same_label_retire}");
+    assert_eq!(same_label_retire["hub_recovery"], true, "{same_label_retire}");
+    assert_eq!(
+        h.text(
+            "SELECT org_id || ':' || state || ':' || actor || ':' || COALESCE(imposed_by, '') \
+             FROM agent_lifecycle WHERE agent = 'fleet-bot'"
+        ),
+        "org-b:retired:system:system",
+        "cross-org retire with matching operator label must still stamp system/system"
+    );
 }
 
 // --- lifted carve-outs ----------------------------------------------------------------------------
