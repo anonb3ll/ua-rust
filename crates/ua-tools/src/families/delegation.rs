@@ -25,7 +25,7 @@ use ua_core::names::{self, NameKind};
 use ua_core::{UaError, UaResult};
 use ua_store::{Procedure, SchemaPart, WriteTx};
 
-use super::plans::{emit, ledger_label, ledger_text, parse_params, row_map, write_identity};
+use super::plans::{emit_for_org, parse_params, row_map, write_identity};
 use crate::approvals;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
@@ -258,26 +258,6 @@ fn legacy_receipt_keys(org: &str, from_agent: &str, key: &str) -> Vec<String> {
         }
     }
     out
-}
-
-/// A delegation event about a delegation of organization `org`, through the
-/// shared [`emit`]. ORG-EVENT-DEFAULT: callers pass another organization's
-/// free text and labels (title, project, lane, agents, reasons, results,
-/// deadline, callback) through [`ledger_text`] / [`ledger_label`], so only
-/// ids, statuses and generations reach the default ledger, and the
-/// originator is the neutral `system`, never the acting agent.
-fn org_emit(
-    tx: &mut WriteTx<'_>,
-    org: &str,
-    caller: &ua_core::Caller,
-    channel: &str,
-    payload: Value,
-) -> UaResult<()> {
-    if org == ua_core::DEFAULT_ORG {
-        return emit(tx, caller, channel, payload);
-    }
-    let neutral = ua_core::Caller { label: "system".into(), ..ua_core::Caller::system() };
-    emit(tx, &neutral, channel, payload)
 }
 
 /// A stored receipt of organization `org`: (request digest, committed result).
@@ -737,20 +717,20 @@ fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
             params![from_agent, to_agent, task_id, task_spec, deadline, callback, ts, org, from_agent_id],
         )?;
         let delegation_id = tx.last_insert_rowid();
-        org_emit(
+        emit_for_org(
             tx,
             &org,
             &caller,
             "agent.task.created",
             json!({
                 "task_id": task_id,
-                "title": ledger_text(&org, &title),
-                "project": ledger_text(&org, &project),
-                "lane": ledger_text(&org, &to_agent),
+                "title": title,
+                "project": project,
+                "lane": to_agent,
                 "via": "delegate",
             }),
         )?;
-        org_emit(
+        emit_for_org(
             tx,
             &org,
             &caller,
@@ -758,10 +738,10 @@ fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
             json!({
                 "delegation_id": delegation_id,
                 "task_id": task_id,
-                "from_agent": ledger_text(&org, &from_agent),
-                "to_agent": ledger_text(&org, &to_agent),
-                "deadline": ledger_label(&org, deadline.as_deref()),
-                "callback": ledger_text(&org, &callback),
+                "from_agent": from_agent,
+                "to_agent": to_agent,
+                "deadline": deadline,
+                "callback": callback,
             }),
         )?;
         let mut result = json!({ "delegation_id": delegation_id, "task_id": task_id, "memory_id": null });
@@ -969,7 +949,7 @@ fn transition(
             if let (Some(p), Value::Object(d)) = (payload.as_object_mut(), detail) {
                 p.extend(d);
             }
-            org_emit(tx, &org, &caller, channel, payload)?;
+            emit_for_org(tx, &org, &caller, channel, payload)?;
         }
         Ok(n > 0)
     })
@@ -996,7 +976,7 @@ fn claim(ctx: &ToolCtx, a: ClaimArgs) -> UaResult<Value> {
         // cannot swap a successor's generation into this response.
         let row = delegation_row(tx, &org, a.id)?;
         if n > 0 {
-            org_emit(
+            emit_for_org(
                 tx,
                 &org,
                 &caller,
@@ -1004,7 +984,7 @@ fn claim(ctx: &ToolCtx, a: ClaimArgs) -> UaResult<Value> {
                 json!({
                     "delegation_id": a.id,
                     "task_id": row["task_id"],
-                    "agent": ledger_text(&org, &agent),
+                    "agent": agent,
                     "claim_generation": row["claim_generation"],
                 }),
             )?;
@@ -1038,15 +1018,8 @@ fn release(ctx: &ToolCtx, a: FencedArgs) -> UaResult<Value> {
         SqlValue::Integer(generation),
     ];
     p.extend(gp);
-    let changed = transition(
-        ctx,
-        a.id,
-        &agent,
-        sql,
-        p,
-        "agent.delegation.released",
-        json!({ "agent": ledger_text(&ctx.caller.org_id, &agent) }),
-    )?;
+    let changed =
+        transition(ctx, a.id, &agent, sql, p, "agent.delegation.released", json!({ "agent": agent }))?;
     Ok(transition_result("released", changed, a.expected_run_id.as_deref()))
 }
 
@@ -1105,8 +1078,8 @@ fn cancel(ctx: &ToolCtx, a: CancelArgs) -> UaResult<Value> {
         p,
         "agent.delegation.cancelled",
         json!({
-            "agent": ledger_text(&ctx.caller.org_id, &agent),
-            "reason": ledger_text(&ctx.caller.org_id, &reason),
+            "agent": agent,
+            "reason": reason,
         }),
     )?;
     Ok(json!({ "cancelled": changed }))
@@ -1155,8 +1128,8 @@ fn finish(
         p,
         channel,
         json!({
-            "agent": ledger_text(&ctx.caller.org_id, &agent),
-            "result": ledger_text(&ctx.caller.org_id, &text),
+            "agent": agent,
+            "result": text,
         }),
     )?;
     Ok(transition_result(key, changed, a.expected_run_id.as_deref()))
@@ -1219,8 +1192,8 @@ fn retry(ctx: &ToolCtx, a: RetryArgs) -> UaResult<Value> {
         p,
         "agent.delegation.retried",
         json!({
-            "agent": ledger_text(&ctx.caller.org_id, &agent),
-            "reason": ledger_text(&ctx.caller.org_id, &reason),
+            "agent": agent,
+            "reason": reason,
         }),
     )?;
     Ok(transition_result("retried", changed, a.expected_run_id.as_deref()))
