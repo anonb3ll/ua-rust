@@ -605,7 +605,8 @@ async fn organization_b_writes_land_in_organization_b() {
     // organization's ledger: the stop reason stays in the payload, as null.
     for needle in [B_REASON, B_CAP, B_AGENT, "Falcon", "Kestrel"] {
         let leaked = h.count(&format!(
-            "SELECT COUNT(*) FROM event_log WHERE payload LIKE '%{needle}%' OR originator LIKE '%{needle}%'"
+            "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' \
+             AND (payload LIKE '%{needle}%' OR originator LIKE '%{needle}%')"
         ));
         assert_eq!(leaked, 0, "{needle:?} reached the default organization's ledger");
     }
