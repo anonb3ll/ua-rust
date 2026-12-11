@@ -352,6 +352,12 @@ pub fn import(db: &Db, source: &Path, opts: &Options) -> anyhow::Result<Report> 
     }
 
     if copied_any {
+        // Imported notes arrive org-visible with no owner: give each one by
+        // the scope backfill's rule (task #2847). Never verified.
+        db.write(|tx| {
+            ua_tools::families::memory::scope::backfill_owners(tx)?;
+            Ok(())
+        })?;
         db.write(|tx| {
             tx.execute_batch(
                 "INSERT INTO memory_fts(memory_fts) VALUES ('rebuild');
@@ -565,6 +571,10 @@ struct Plan<'m> {
     /// Target columns synthesized and appended for `memory_embeddings` and
     /// `memory_chunks` when absent from the source table.
     append_vector_cols: Vec<&'static str>,
+    /// `memory.visibility`, appended as `org` (task #2847): a predecessor
+    /// note was readable by everyone, so it stays so; the column default is
+    /// `private`, which needs an owner. Owners are filled after the copy.
+    append_memory_visibility: bool,
 }
 
 fn target_col_for_source(
@@ -629,10 +639,24 @@ fn plan_table<'m>(src: &Connection, target: &Db, map: &'m TableMap) -> anyhow::R
     if map.kind.writes_default_org() {
         insert_cols.push("org_id".into());
     }
+    let append_memory_visibility = map.kind == Kind::Memory
+        && dst_cols.iter().any(|c| c == "visibility")
+        && !insert_cols.iter().any(|c| c == "visibility");
+    if append_memory_visibility {
+        insert_cols.push("visibility".into());
+    }
     if map.kind == Kind::MessageIndex && !cols.iter().any(|c| c == "event_ulid") {
         bail!("source message_index has no event_ulid column; cannot link messages to the ledger");
     }
-    Ok(Plan { map, cols, unmapped, insert_cols, append_event_seq, append_vector_cols })
+    Ok(Plan {
+        map,
+        cols,
+        unmapped,
+        insert_cols,
+        append_event_seq,
+        append_vector_cols,
+        append_memory_visibility,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1484,6 +1508,9 @@ fn copy_table(
                     }
                     if map.kind.writes_default_org() {
                         vals.push(SqlValue::Text(ua_core::DEFAULT_ORG.into()));
+                    }
+                    if plan.append_memory_visibility {
+                        vals.push(SqlValue::Text("org".into()));
                     }
                     if let (Some(si), Some(ui)) = (seq_idx, ulid_idx)
                         && map.kind == Kind::MessageIndex

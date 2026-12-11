@@ -388,8 +388,8 @@ async fn another_organizations_learning_preview_never_reveals_the_vault() {
         .db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) VALUES \
-                 ('org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) VALUES \
+                 ('org', 'org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             Ok(())
@@ -435,8 +435,8 @@ async fn propose_session_learnings_isolates_lifecycle_events_by_org() {
         .db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) VALUES \
-                 ('org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) VALUES \
+                 ('org', 'org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             Ok(())

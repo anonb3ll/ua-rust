@@ -37,8 +37,10 @@ pub use ua_memory::maintenance::{
 pub(crate) use ua_memory::mark_untrusted;
 pub use ua_memory::models;
 pub use ua_memory::schema::{
-    CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, ORG_SCOPE, SCHEMA, TENANT_PART, VERSIONS_SCHEMA,
+    CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, ORG_SCOPE, SCHEMA, SCOPE_BACKFILL_PART, SCOPE_PART,
+    TENANT_PART, VERSIONS_SCHEMA,
 };
+pub use ua_memory::scope;
 
 use crate::registry::{Registry, ToolCtx, tool};
 
@@ -119,6 +121,13 @@ pub struct SaveArgs {
     /// On update: the `revision` `memory_get` returned. If the note changed
     /// since, nothing is written and the call fails with `conflict`.
     pub expected_revision: Option<String>,
+    /// `private` (the owner only) or `org` (every member of the
+    /// organization). On create, omitted takes the organization's default
+    /// (a replacement takes the visibility of the note it supersedes); on
+    /// update, omitted keeps it. Only the owner widens a note; the owner or
+    /// a verified human narrows it. An anonymous caller writes `org` notes
+    /// only. `team` is not available yet.
+    pub visibility: Option<String>,
 }
 
 // Every conversion below destructures its source in full (no `..`) and
@@ -148,6 +157,7 @@ impl From<SaveArgs> for SaveRequest {
             contradicts,
             evidence_replace,
             expected_revision,
+            visibility,
         } = a;
         Self {
             content,
@@ -170,6 +180,7 @@ impl From<SaveArgs> for SaveRequest {
             contradicts,
             evidence_replace,
             expected_revision,
+            visibility,
         }
     }
 }
@@ -187,7 +198,8 @@ fn register_save(r: &mut Registry) {
              the old text is kept as a tombstone); append=True adds an attributed block instead. Omitted \
              title/tags keep stored values on update. Supports salience, confidence, expires_at, supersedes \
              (create only), contradicts, epistemic/evidence, idempotency_key and expected_revision \
-             (compare-and-set). The broadcast tag and salience above 0.8 are human-only (including updates, \
+             (compare-and-set), and visibility (private or org; omitted takes the organization's default). \
+             The broadcast tag and salience above 0.8 are human-only (including updates, \
              appends, supersedes and restores). Every content or tag change is kept in the note's version \
              history. Returns {id, created, revision}.",
             save,

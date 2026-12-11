@@ -515,8 +515,8 @@ async fn backfill_is_strictly_per_org_and_never_touches_another_orgs_notes() {
         .db()
         .write(|tx| {
             tx.execute(
-                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
-                 VALUES ('org-b', 'org-b', 'Org B', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org', 'org-b', 'org-b', 'Org B', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
                 [],
             )?;
             Ok(())
