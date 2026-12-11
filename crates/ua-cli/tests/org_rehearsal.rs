@@ -23,9 +23,13 @@ const M1: [&str; 5] = [
     "identity.v1.people",
 ];
 /// Post-M1 additive parts (`oauth.v3.grant_approver_user_id`,
-/// `organization.v1.tenant_no_move_partial_predicate`).
-const POST_M1: [&str; 2] =
-    ["oauth.v3.grant_approver_user_id", "organization.v1.tenant_no_move_partial_predicate"];
+/// `organization.v1.tenant_no_move_partial_predicate`,
+/// `mcp_servers.v2.principal_ids`).
+const POST_M1: [&str; 3] = [
+    "oauth.v3.grant_approver_user_id",
+    "organization.v1.tenant_no_move_partial_predicate",
+    "mcp_servers.v2.principal_ids",
+];
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};

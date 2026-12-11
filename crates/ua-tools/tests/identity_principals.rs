@@ -153,8 +153,11 @@ const M1_PARTS: [&str; 5] = [
 ];
 
 /// Additive schema parts registered after M1.
-const POST_M1_PARTS: [&str; 2] =
-    ["oauth.v3.grant_approver_user_id", ua_store::org::NO_MOVE_PARTIAL_PREDICATE_PART.name];
+const POST_M1_PARTS: [&str; 3] = [
+    "oauth.v3.grant_approver_user_id",
+    ua_store::org::NO_MOVE_PARTIAL_PREDICATE_PART.name,
+    ua_tools::families::mcp::SCHEMA_V2_PRINCIPAL_IDS.name,
+];
 
 #[test]
 fn a_fresh_store_gets_the_parts_and_reopening_applies_nothing() {

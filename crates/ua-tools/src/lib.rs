@@ -355,6 +355,10 @@ pub fn schema_parts() -> Vec<Part> {
     // row (task #2949), preventing false `org_id cannot change` aborts on
     // cross-org inserts outside the partial index.
     parts.push(ua_store::org::NO_MOVE_PARTIAL_PREDICATE_PART.into());
+    // Principal-id columns (`*_by_kind`, `*_by_id`) on `mcp_servers` (task
+    // #2974): after `identity.v1.principals` and `organization.v2.people` so
+    // the backfill and agreement triggers can resolve agents, nodes, and users.
+    parts.push(families::mcp::SCHEMA_V2_PRINCIPAL_IDS.into());
     parts
 }
 

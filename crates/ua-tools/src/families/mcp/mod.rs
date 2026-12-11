@@ -96,6 +96,184 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
 ",
 };
 
+/// `mcp_servers.v2.principal_ids` (task #2974): add `(kind, id)` principal-id
+/// columns beside `registered_by`, `reviewed_by`, and `revoked_by` so each
+/// action records the acting principal's immutable id alongside the display
+/// label.
+///
+/// Backfill semantics for existing rows:
+/// - `mcp_servers` is hub-scoped (`default` organization). For each existing
+///   row with a non-NULL label and NULL `*_by_id`, resolve the label inside
+///   `default` across `org_memberships` (`user`), `agents` (`agent`, non-NULL
+///   `agent_id`), and `nodes` (`node`, non-NULL `node_id`).
+/// - Backfill `(kind, id)` ONLY when the label matches **exactly one** live
+///   principal in `default`.
+/// - Leave `(kind, id)` as `(NULL, NULL)` when the stored label is an
+///   unregistered local human, a retired/forgotten principal, belongs only to
+///   another organization, or collides across multiple principal kinds. Never
+///   fabricate or re-badge a label as a principal id.
+///
+/// Triggers enforce that any non-NULL `(kind, id)` pair agrees with a live
+/// `default`-org principal matching the row's label on `INSERT` and on
+/// `UPDATE` of that pair's columns, refusing half-pairs, unknown ids,
+/// cross-org ids, re-badged labels, and same-org label/id mismatches.
+pub const SCHEMA_V2_PRINCIPAL_IDS: SchemaPart = SchemaPart {
+    name: "mcp_servers.v2.principal_ids",
+    sql: "
+ALTER TABLE mcp_servers ADD COLUMN registered_by_kind TEXT CHECK (registered_by_kind IN ('agent','node','user'));
+ALTER TABLE mcp_servers ADD COLUMN registered_by_id TEXT;
+ALTER TABLE mcp_servers ADD COLUMN reviewed_by_kind TEXT CHECK (reviewed_by_kind IN ('agent','node','user'));
+ALTER TABLE mcp_servers ADD COLUMN reviewed_by_id TEXT;
+ALTER TABLE mcp_servers ADD COLUMN revoked_by_kind TEXT CHECK (revoked_by_kind IN ('agent','node','user'));
+ALTER TABLE mcp_servers ADD COLUMN revoked_by_id TEXT;
+
+CREATE INDEX idx_mcp_servers_registered_by_id ON mcp_servers (registered_by_kind, registered_by_id);
+CREATE INDEX idx_mcp_servers_reviewed_by_id ON mcp_servers (reviewed_by_kind, reviewed_by_id);
+CREATE INDEX idx_mcp_servers_revoked_by_id ON mcp_servers (revoked_by_kind, revoked_by_id);
+
+UPDATE mcp_servers
+SET registered_by_kind = CASE
+        WHEN (
+            (SELECT COUNT(*) FROM org_memberships m WHERE m.org_id = 'default' AND m.name = mcp_servers.registered_by COLLATE NOCASE)
+          + (SELECT COUNT(*) FROM agents p WHERE p.org_id = 'default' AND p.agent_id IS NOT NULL AND p.label = mcp_servers.registered_by COLLATE NOCASE)
+          + (SELECT COUNT(*) FROM nodes p WHERE p.org_id = 'default' AND p.node_id IS NOT NULL AND p.node = mcp_servers.registered_by COLLATE NOCASE)
+        ) = 1 THEN
+            CASE
+                WHEN EXISTS (SELECT 1 FROM org_memberships m WHERE m.org_id = 'default' AND m.name = mcp_servers.registered_by COLLATE NOCASE) THEN 'user'
+                WHEN EXISTS (SELECT 1 FROM agents p WHERE p.org_id = 'default' AND p.agent_id IS NOT NULL AND p.label = mcp_servers.registered_by COLLATE NOCASE) THEN 'agent'
+                WHEN EXISTS (SELECT 1 FROM nodes p WHERE p.org_id = 'default' AND p.node_id IS NOT NULL AND p.node = mcp_servers.registered_by COLLATE NOCASE) THEN 'node'
+            END
+        ELSE NULL
+    END,
+    registered_by_id = CASE
+        WHEN (
+            (SELECT COUNT(*) FROM org_memberships m WHERE m.org_id = 'default' AND m.name = mcp_servers.registered_by COLLATE NOCASE)
+          + (SELECT COUNT(*) FROM agents p WHERE p.org_id = 'default' AND p.agent_id IS NOT NULL AND p.label = mcp_servers.registered_by COLLATE NOCASE)
+          + (SELECT COUNT(*) FROM nodes p WHERE p.org_id = 'default' AND p.node_id IS NOT NULL AND p.node = mcp_servers.registered_by COLLATE NOCASE)
+        ) = 1 THEN
+            COALESCE(
+                (SELECT m.user_id FROM org_memberships m WHERE m.org_id = 'default' AND m.name = mcp_servers.registered_by COLLATE NOCASE),
+                (SELECT p.agent_id FROM agents p WHERE p.org_id = 'default' AND p.agent_id IS NOT NULL AND p.label = mcp_servers.registered_by COLLATE NOCASE),
+                (SELECT p.node_id FROM nodes p WHERE p.org_id = 'default' AND p.node_id IS NOT NULL AND p.node = mcp_servers.registered_by COLLATE NOCASE)
+            )
+        ELSE NULL
+    END
+WHERE registered_by IS NOT NULL AND registered_by_id IS NULL;
+
+UPDATE mcp_servers
+SET reviewed_by_kind = CASE
+        WHEN (
+            (SELECT COUNT(*) FROM org_memberships m WHERE m.org_id = 'default' AND m.name = mcp_servers.reviewed_by COLLATE NOCASE)
+          + (SELECT COUNT(*) FROM agents p WHERE p.org_id = 'default' AND p.agent_id IS NOT NULL AND p.label = mcp_servers.reviewed_by COLLATE NOCASE)
+          + (SELECT COUNT(*) FROM nodes p WHERE p.org_id = 'default' AND p.node_id IS NOT NULL AND p.node = mcp_servers.reviewed_by COLLATE NOCASE)
+        ) = 1 THEN
+            CASE
+                WHEN EXISTS (SELECT 1 FROM org_memberships m WHERE m.org_id = 'default' AND m.name = mcp_servers.reviewed_by COLLATE NOCASE) THEN 'user'
+                WHEN EXISTS (SELECT 1 FROM agents p WHERE p.org_id = 'default' AND p.agent_id IS NOT NULL AND p.label = mcp_servers.reviewed_by COLLATE NOCASE) THEN 'agent'
+                WHEN EXISTS (SELECT 1 FROM nodes p WHERE p.org_id = 'default' AND p.node_id IS NOT NULL AND p.node = mcp_servers.reviewed_by COLLATE NOCASE) THEN 'node'
+            END
+        ELSE NULL
+    END,
+    reviewed_by_id = CASE
+        WHEN (
+            (SELECT COUNT(*) FROM org_memberships m WHERE m.org_id = 'default' AND m.name = mcp_servers.reviewed_by COLLATE NOCASE)
+          + (SELECT COUNT(*) FROM agents p WHERE p.org_id = 'default' AND p.agent_id IS NOT NULL AND p.label = mcp_servers.reviewed_by COLLATE NOCASE)
+          + (SELECT COUNT(*) FROM nodes p WHERE p.org_id = 'default' AND p.node_id IS NOT NULL AND p.node = mcp_servers.reviewed_by COLLATE NOCASE)
+        ) = 1 THEN
+            COALESCE(
+                (SELECT m.user_id FROM org_memberships m WHERE m.org_id = 'default' AND m.name = mcp_servers.reviewed_by COLLATE NOCASE),
+                (SELECT p.agent_id FROM agents p WHERE p.org_id = 'default' AND p.agent_id IS NOT NULL AND p.label = mcp_servers.reviewed_by COLLATE NOCASE),
+                (SELECT p.node_id FROM nodes p WHERE p.org_id = 'default' AND p.node_id IS NOT NULL AND p.node = mcp_servers.reviewed_by COLLATE NOCASE)
+            )
+        ELSE NULL
+    END
+WHERE reviewed_by IS NOT NULL AND reviewed_by_id IS NULL;
+
+UPDATE mcp_servers
+SET revoked_by_kind = CASE
+        WHEN (
+            (SELECT COUNT(*) FROM org_memberships m WHERE m.org_id = 'default' AND m.name = mcp_servers.revoked_by COLLATE NOCASE)
+          + (SELECT COUNT(*) FROM agents p WHERE p.org_id = 'default' AND p.agent_id IS NOT NULL AND p.label = mcp_servers.revoked_by COLLATE NOCASE)
+          + (SELECT COUNT(*) FROM nodes p WHERE p.org_id = 'default' AND p.node_id IS NOT NULL AND p.node = mcp_servers.revoked_by COLLATE NOCASE)
+        ) = 1 THEN
+            CASE
+                WHEN EXISTS (SELECT 1 FROM org_memberships m WHERE m.org_id = 'default' AND m.name = mcp_servers.revoked_by COLLATE NOCASE) THEN 'user'
+                WHEN EXISTS (SELECT 1 FROM agents p WHERE p.org_id = 'default' AND p.agent_id IS NOT NULL AND p.label = mcp_servers.revoked_by COLLATE NOCASE) THEN 'agent'
+                WHEN EXISTS (SELECT 1 FROM nodes p WHERE p.org_id = 'default' AND p.node_id IS NOT NULL AND p.node = mcp_servers.revoked_by COLLATE NOCASE) THEN 'node'
+            END
+        ELSE NULL
+    END,
+    revoked_by_id = CASE
+        WHEN (
+            (SELECT COUNT(*) FROM org_memberships m WHERE m.org_id = 'default' AND m.name = mcp_servers.revoked_by COLLATE NOCASE)
+          + (SELECT COUNT(*) FROM agents p WHERE p.org_id = 'default' AND p.agent_id IS NOT NULL AND p.label = mcp_servers.revoked_by COLLATE NOCASE)
+          + (SELECT COUNT(*) FROM nodes p WHERE p.org_id = 'default' AND p.node_id IS NOT NULL AND p.node = mcp_servers.revoked_by COLLATE NOCASE)
+        ) = 1 THEN
+            COALESCE(
+                (SELECT m.user_id FROM org_memberships m WHERE m.org_id = 'default' AND m.name = mcp_servers.revoked_by COLLATE NOCASE),
+                (SELECT p.agent_id FROM agents p WHERE p.org_id = 'default' AND p.agent_id IS NOT NULL AND p.label = mcp_servers.revoked_by COLLATE NOCASE),
+                (SELECT p.node_id FROM nodes p WHERE p.org_id = 'default' AND p.node_id IS NOT NULL AND p.node = mcp_servers.revoked_by COLLATE NOCASE)
+            )
+        ELSE NULL
+    END
+WHERE revoked_by IS NOT NULL AND revoked_by_id IS NULL;
+
+CREATE TRIGGER mcp_servers_registered_by_id_check BEFORE INSERT ON mcp_servers
+WHEN (NEW.registered_by_kind IS NULL) IS NOT (NEW.registered_by_id IS NULL)
+  OR (NEW.registered_by_id IS NOT NULL AND NOT (
+      (NEW.registered_by_kind = 'agent' AND NEW.registered_by_id IS (SELECT p.agent_id FROM agents p WHERE p.org_id = 'default' AND p.label = NEW.registered_by COLLATE NOCASE))
+   OR (NEW.registered_by_kind = 'node' AND NEW.registered_by_id IS (SELECT p.node_id FROM nodes p WHERE p.org_id = 'default' AND p.node = NEW.registered_by COLLATE NOCASE))
+   OR (NEW.registered_by_kind = 'user' AND NEW.registered_by_id IS (SELECT m.user_id FROM org_memberships m WHERE m.org_id = 'default' AND m.name = NEW.registered_by COLLATE NOCASE))
+  ))
+BEGIN SELECT RAISE(ABORT, 'mcp_servers.registered_by_id does not match a default-org principal for registered_by'); END;
+
+CREATE TRIGGER mcp_servers_registered_by_id_check_update BEFORE UPDATE OF registered_by, registered_by_kind, registered_by_id ON mcp_servers
+WHEN (NEW.registered_by_kind IS NULL) IS NOT (NEW.registered_by_id IS NULL)
+  OR (NEW.registered_by_id IS NOT NULL AND NOT (
+      (NEW.registered_by_kind = 'agent' AND NEW.registered_by_id IS (SELECT p.agent_id FROM agents p WHERE p.org_id = 'default' AND p.label = NEW.registered_by COLLATE NOCASE))
+   OR (NEW.registered_by_kind = 'node' AND NEW.registered_by_id IS (SELECT p.node_id FROM nodes p WHERE p.org_id = 'default' AND p.node = NEW.registered_by COLLATE NOCASE))
+   OR (NEW.registered_by_kind = 'user' AND NEW.registered_by_id IS (SELECT m.user_id FROM org_memberships m WHERE m.org_id = 'default' AND m.name = NEW.registered_by COLLATE NOCASE))
+  ))
+BEGIN SELECT RAISE(ABORT, 'mcp_servers.registered_by_id does not match a default-org principal for registered_by'); END;
+
+CREATE TRIGGER mcp_servers_reviewed_by_id_check BEFORE INSERT ON mcp_servers
+WHEN (NEW.reviewed_by_kind IS NULL) IS NOT (NEW.reviewed_by_id IS NULL)
+  OR (NEW.reviewed_by_id IS NOT NULL AND NOT (
+      (NEW.reviewed_by_kind = 'agent' AND NEW.reviewed_by_id IS (SELECT p.agent_id FROM agents p WHERE p.org_id = 'default' AND p.label = NEW.reviewed_by COLLATE NOCASE))
+   OR (NEW.reviewed_by_kind = 'node' AND NEW.reviewed_by_id IS (SELECT p.node_id FROM nodes p WHERE p.org_id = 'default' AND p.node = NEW.reviewed_by COLLATE NOCASE))
+   OR (NEW.reviewed_by_kind = 'user' AND NEW.reviewed_by_id IS (SELECT m.user_id FROM org_memberships m WHERE m.org_id = 'default' AND m.name = NEW.reviewed_by COLLATE NOCASE))
+  ))
+BEGIN SELECT RAISE(ABORT, 'mcp_servers.reviewed_by_id does not match a default-org principal for reviewed_by'); END;
+
+CREATE TRIGGER mcp_servers_reviewed_by_id_check_update BEFORE UPDATE OF reviewed_by, reviewed_by_kind, reviewed_by_id ON mcp_servers
+WHEN (NEW.reviewed_by_kind IS NULL) IS NOT (NEW.reviewed_by_id IS NULL)
+  OR (NEW.reviewed_by_id IS NOT NULL AND NOT (
+      (NEW.reviewed_by_kind = 'agent' AND NEW.reviewed_by_id IS (SELECT p.agent_id FROM agents p WHERE p.org_id = 'default' AND p.label = NEW.reviewed_by COLLATE NOCASE))
+   OR (NEW.reviewed_by_kind = 'node' AND NEW.reviewed_by_id IS (SELECT p.node_id FROM nodes p WHERE p.org_id = 'default' AND p.node = NEW.reviewed_by COLLATE NOCASE))
+   OR (NEW.reviewed_by_kind = 'user' AND NEW.reviewed_by_id IS (SELECT m.user_id FROM org_memberships m WHERE m.org_id = 'default' AND m.name = NEW.reviewed_by COLLATE NOCASE))
+  ))
+BEGIN SELECT RAISE(ABORT, 'mcp_servers.reviewed_by_id does not match a default-org principal for reviewed_by'); END;
+
+CREATE TRIGGER mcp_servers_revoked_by_id_check BEFORE INSERT ON mcp_servers
+WHEN (NEW.revoked_by_kind IS NULL) IS NOT (NEW.revoked_by_id IS NULL)
+  OR (NEW.revoked_by_id IS NOT NULL AND NOT (
+      (NEW.revoked_by_kind = 'agent' AND NEW.revoked_by_id IS (SELECT p.agent_id FROM agents p WHERE p.org_id = 'default' AND p.label = NEW.revoked_by COLLATE NOCASE))
+   OR (NEW.revoked_by_kind = 'node' AND NEW.revoked_by_id IS (SELECT p.node_id FROM nodes p WHERE p.org_id = 'default' AND p.node = NEW.revoked_by COLLATE NOCASE))
+   OR (NEW.revoked_by_kind = 'user' AND NEW.revoked_by_id IS (SELECT m.user_id FROM org_memberships m WHERE m.org_id = 'default' AND m.name = NEW.revoked_by COLLATE NOCASE))
+  ))
+BEGIN SELECT RAISE(ABORT, 'mcp_servers.revoked_by_id does not match a default-org principal for revoked_by'); END;
+
+CREATE TRIGGER mcp_servers_revoked_by_id_check_update BEFORE UPDATE OF revoked_by, revoked_by_kind, revoked_by_id ON mcp_servers
+WHEN (NEW.revoked_by_kind IS NULL) IS NOT (NEW.revoked_by_id IS NULL)
+  OR (NEW.revoked_by_id IS NOT NULL AND NOT (
+      (NEW.revoked_by_kind = 'agent' AND NEW.revoked_by_id IS (SELECT p.agent_id FROM agents p WHERE p.org_id = 'default' AND p.label = NEW.revoked_by COLLATE NOCASE))
+   OR (NEW.revoked_by_kind = 'node' AND NEW.revoked_by_id IS (SELECT p.node_id FROM nodes p WHERE p.org_id = 'default' AND p.node = NEW.revoked_by COLLATE NOCASE))
+   OR (NEW.revoked_by_kind = 'user' AND NEW.revoked_by_id IS (SELECT m.user_id FROM org_memberships m WHERE m.org_id = 'default' AND m.name = NEW.revoked_by COLLATE NOCASE))
+  ))
+BEGIN SELECT RAISE(ABORT, 'mcp_servers.revoked_by_id does not match a default-org principal for revoked_by'); END;
+",
+};
+
 /// Ledger channel of registry changes.
 pub const REGISTRY_CHANNEL: &str = "agent.mcp_server";
 /// The organization whose managed secrets a downstream MCP server's
@@ -955,6 +1133,17 @@ fn require_operator(ctx: &ToolCtx, tool: &str) -> UaResult<()> {
     crate::policy::check_prod_action(ctx.hub.cfg(), &ctx.caller, tool).map_err(|r| r.error)
 }
 
+/// Display label and verified `(kind, id)` principal pair for a `mcp_servers`
+/// write. When the caller carries no principal id (for example an unverified
+/// local human), the pair stays `(None, None)` — never a re-badged label.
+fn caller_actor(caller: &Caller) -> (&str, Option<&'static str>, Option<&str>) {
+    let (kind, id) = match caller.principal() {
+        Some((k, id)) => (Some(k.as_str()), Some(id)),
+        None => (None, None),
+    };
+    (caller.label.as_str(), kind, id)
+}
+
 /// Gate inside a write transaction; `Ok(Err(id))` when pending.
 fn gate(
     tx: &mut ua_store::WriteTx<'_>,
@@ -1074,14 +1263,18 @@ async fn mcp_server_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
                 Err(id) => return Ok(Err(id)),
             };
             let (now, expires) = (ua_core::time::now(), expiry_after(days));
+            let (actor_label, actor_kind, actor_id) = caller_actor(&caller);
             tx.execute(
-                "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, registered_at, \
-                 reviewed_by, reviewed_at, review_expires_at, approval_id) \
-                 VALUES (?1, 'registry', ?2, ?3, ?4, ?5, ?4, ?5, ?6, ?7) \
+                "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, registered_by_kind, \
+                 registered_by_id, registered_at, reviewed_by, reviewed_by_kind, reviewed_by_id, reviewed_at, \
+                 review_expires_at, approval_id) \
+                 VALUES (?1, 'registry', ?2, ?3, ?4, ?5, ?6, ?7, ?4, ?5, ?6, ?7, ?8, ?9) \
                  ON CONFLICT(name) DO UPDATE SET source = 'registry', spec_json = ?2, spec_sha256 = ?3, \
-                 registered_by = ?4, registered_at = ?5, reviewed_by = ?4, reviewed_at = ?5, \
-                 review_expires_at = ?6, revoked_by = NULL, revoked_at = NULL, approval_id = ?7",
-                params![name, spec_json, sha, caller.label, now, expires, approval_id],
+                 registered_by = ?4, registered_by_kind = ?5, registered_by_id = ?6, registered_at = ?7, \
+                 reviewed_by = ?4, reviewed_by_kind = ?5, reviewed_by_id = ?6, reviewed_at = ?7, \
+                 review_expires_at = ?8, revoked_by = NULL, revoked_by_kind = NULL, revoked_by_id = NULL, \
+                 revoked_at = NULL, approval_id = ?9",
+                params![name, spec_json, sha, actor_label, actor_kind, actor_id, now, expires, approval_id],
             )?;
             let mut ev = json!({
                 "op": "registered", "name": name, "spec_sha256": sha, "review_expires_at": expires,
@@ -1178,6 +1371,7 @@ async fn mcp_server_review(ctx: ToolCtx, a: ReviewArgs) -> UaResult<Value> {
                 Err(id) => return Ok(Err(id)),
             };
             let (now, expires) = (ua_core::time::now(), expiry_after(days));
+            let (actor_label, actor_kind, actor_id) = caller_actor(&caller);
             let mut ledger_spec_sha = server.spec_sha256.clone();
             match server.source {
                 Source::Registry => {
@@ -1192,9 +1386,20 @@ async fn mcp_server_review(ctx: ToolCtx, a: ReviewArgs) -> UaResult<Value> {
                         };
                     tx.execute(
                         "UPDATE mcp_servers SET spec_json = COALESCE(?2, spec_json), \
-                         spec_sha256 = COALESCE(?3, spec_sha256), reviewed_by = ?4, reviewed_at = ?5, \
-                         review_expires_at = ?6, approval_id = ?7 WHERE name = ?1",
-                        params![name, pin_json, pin_sha, caller.label, now, expires, approval_id],
+                         spec_sha256 = COALESCE(?3, spec_sha256), reviewed_by = ?4, reviewed_by_kind = ?5, \
+                         reviewed_by_id = ?6, reviewed_at = ?7, review_expires_at = ?8, approval_id = ?9 \
+                         WHERE name = ?1",
+                        params![
+                            name,
+                            pin_json,
+                            pin_sha,
+                            actor_label,
+                            actor_kind,
+                            actor_id,
+                            now,
+                            expires,
+                            approval_id
+                        ],
                     )?;
                 }
                 Source::Config => {
@@ -1203,12 +1408,25 @@ async fn mcp_server_review(ctx: ToolCtx, a: ReviewArgs) -> UaResult<Value> {
                     // `binary_sha256` inside `spec_json`.
                     let spec_json = serde_json::to_string(&reviewed_spec)?;
                     tx.execute(
-                        "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, registered_at, \
-                         reviewed_by, reviewed_at, review_expires_at, approval_id) \
-                         VALUES (?1, 'config', ?2, ?3, ?4, ?5, ?4, ?5, ?6, ?7) \
+                        "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, \
+                         registered_by_kind, registered_by_id, registered_at, reviewed_by, reviewed_by_kind, \
+                         reviewed_by_id, reviewed_at, review_expires_at, approval_id) \
+                         VALUES (?1, 'config', ?2, ?3, ?4, ?5, ?6, ?7, ?4, ?5, ?6, ?7, ?8, ?9) \
                          ON CONFLICT(name) DO UPDATE SET spec_json = ?2, spec_sha256 = ?3, reviewed_by = ?4, \
-                         reviewed_at = ?5, review_expires_at = ?6, revoked_by = NULL, revoked_at = NULL, approval_id = ?7",
-                        params![name, spec_json, server.spec_sha256, caller.label, now, expires, approval_id],
+                         reviewed_by_kind = ?5, reviewed_by_id = ?6, reviewed_at = ?7, review_expires_at = ?8, \
+                         revoked_by = NULL, revoked_by_kind = NULL, revoked_by_id = NULL, revoked_at = NULL, \
+                         approval_id = ?9",
+                        params![
+                            name,
+                            spec_json,
+                            server.spec_sha256,
+                            actor_label,
+                            actor_kind,
+                            actor_id,
+                            now,
+                            expires,
+                            approval_id
+                        ],
                     )?;
                 }
             }
@@ -1268,21 +1486,34 @@ async fn mcp_server_revoke(ctx: ToolCtx, a: NameArgs) -> UaResult<Value> {
                 "mcp_server_revoked",
             )?;
             let now = ua_core::time::now();
+            let (actor_label, actor_kind, actor_id) = caller_actor(&caller);
             match server.source {
                 Source::Registry => {
                     tx.execute(
-                        "UPDATE mcp_servers SET revoked_by = ?2, revoked_at = ?3, approval_id = ?4 WHERE name = ?1",
-                        params![name, caller.label, now, approval_id],
+                        "UPDATE mcp_servers SET revoked_by = ?2, revoked_by_kind = ?3, revoked_by_id = ?4, \
+                         revoked_at = ?5, approval_id = ?6 WHERE name = ?1",
+                        params![name, actor_label, actor_kind, actor_id, now, approval_id],
                     )?;
                 }
                 Source::Config => {
                     let spec_json = serde_json::to_string(&server.spec)?;
                     tx.execute(
-                        "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, registered_at, \
-                         revoked_by, revoked_at, approval_id) VALUES (?1, 'config', ?2, ?3, ?4, ?5, ?4, ?5, ?6) \
+                        "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, \
+                         registered_by_kind, registered_by_id, registered_at, revoked_by, revoked_by_kind, \
+                         revoked_by_id, revoked_at, approval_id) \
+                         VALUES (?1, 'config', ?2, ?3, ?4, ?5, ?6, ?7, ?4, ?5, ?6, ?7, ?8) \
                          ON CONFLICT(name) DO UPDATE SET spec_json = ?2, spec_sha256 = ?3, revoked_by = ?4, \
-                         revoked_at = ?5, approval_id = ?6",
-                        params![name, spec_json, server.spec_sha256, caller.label, now, approval_id],
+                         revoked_by_kind = ?5, revoked_by_id = ?6, revoked_at = ?7, approval_id = ?8",
+                        params![
+                            name,
+                            spec_json,
+                            server.spec_sha256,
+                            actor_label,
+                            actor_kind,
+                            actor_id,
+                            now,
+                            approval_id
+                        ],
                     )?;
                 }
             }

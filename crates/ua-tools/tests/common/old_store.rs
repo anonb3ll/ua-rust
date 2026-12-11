@@ -42,5 +42,6 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_tools::families::tokens::UI_AUTH_USERS_PART.name);
     names.push(ua_tools::families::tokens::OAUTH_GRANT_APPROVER_PART.name);
     names.push(ua_store::org::NO_MOVE_PARTIAL_PREDICATE_PART.name);
+    names.push(ua_tools::families::mcp::SCHEMA_V2_PRINCIPAL_IDS.name);
     names
 }
