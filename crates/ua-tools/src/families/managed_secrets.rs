@@ -56,12 +56,13 @@
 //!   or the approval queue cannot confirm a guessed value offline.
 //!   `managed_secret_list` leaves it (and the size and key id) out for a
 //!   reserved GitHub credential row.
-//! * **Ledger names only.** Events carry the name and consumer, never the
-//!   value or its fingerprint; for another organization's secret even the
-//!   name and consumer are `null` and the originator is `system`
-//!   (`ORG-EVENT-DEFAULT`). `tool_calls` rows never hold arguments, and an
-//!   approval for `managed_secret_set` (when an operator lists it in
-//!   `approval_tools`) binds the fingerprint, not the value.
+//! * **Ledger names only.** Events are written to the secret's own
+//!   organization (`event_log.org_id`) and carry the name and consumer, never
+//!   the value or its fingerprint; until ledger readers (`VISIBLE_EVENT`)
+//!   filter by organization, another organization's name and consumer stay
+//!   `null` (`ledger_text`) and its originator is `system`. `tool_calls` rows
+//!   never hold arguments, and an approval for `managed_secret_set` binds the
+//!   fingerprint, not the value.
 //!
 //! Key rotation: list the new key first and the old one after it. Existing
 //! rows keep decrypting; `managed_secret_list` shows `key_current: false` for
@@ -529,12 +530,10 @@ pub(crate) fn orphan_consumer(
     let names: Vec<String> = bound_secrets(tx, org, consumer)?.into_iter().map(|(n, _)| n).collect();
     tx.execute("DELETE FROM managed_secrets WHERE org_id = ?1 AND consumer = ?2", [org, consumer])?;
     for name in &names {
-        // ORG-EVENT-DEFAULT: another organization's names stay out of the
-        // default organization's ledger.
         ledger::append(
             tx,
             EventInput::new(
-                ua_core::DEFAULT_ORG,
+                org,
                 "managed_secret.deleted",
                 json!({
                     "name": ledger_text(org, name), "consumer": ledger_text(org, consumer),
@@ -547,9 +546,8 @@ pub(crate) fn orphan_consumer(
     Ok(names)
 }
 
-/// A caller-chosen name or label for an event: events stay in the default
-/// organization's ledger (`ORG-EVENT-DEFAULT`), so another organization's
-/// are `null` there.
+/// A caller-chosen name or label for an event: kept `null` for non-default
+/// organizations until ledger readers (`VISIBLE_EVENT`) filter by `org_id`.
 fn ledger_text(org: &str, text: &str) -> Value {
     if org == DEFAULT_ORG { json!(text) } else { Value::Null }
 }
@@ -606,6 +604,20 @@ pub(crate) fn set_payload(name: &str, consumer: &str, fp: Option<&str>, value_by
     json!({ "name": name, "consumer": consumer, "fingerprint": fp, "value_bytes": value_bytes })
 }
 
+/// Whether [`put`] requires a one-time human approval for this write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PutGate {
+    /// Gate replacements only (the default when no policy or `approval_tools`
+    /// rule gates the tool).
+    ReplaceOnly,
+    /// Gate both first writes and replacements (when `approval_tools` or a
+    /// policy `require_approval` rule gates the tool).
+    Always,
+    /// Test helper: bypass the approval gate when seeding rows directly.
+    #[cfg(test)]
+    Bypass,
+}
+
 /// What [`put`] did.
 pub(crate) struct Stored {
     pub(crate) replaced: bool,
@@ -634,11 +646,13 @@ impl NotStored {
 
 /// Store `sealed` as secret `name` of organization `org`, inside the
 /// caller's write transaction. A name already bound to another consumer is
-/// refused. Replacing a value is as consequential as deleting it: unless
-/// the registry already consumed a pass for this call (`registry_gated`),
-/// it needs a one-time human approval of `tool`, bound to the new value's
-/// fingerprint (`Err(NotStored::Pending)`). Writes no event when it
-/// stores: the tool records its own.
+/// refused. Replacing a value is as consequential as deleting it: it always
+/// needs a one-time human approval of `tool`, bound to the new value's
+/// fingerprint (`Err(NotStored::Pending)`). When `gate` is [`PutGate::Always`]
+/// (because `approval_tools` or a policy `require_approval` rule gates `tool`),
+/// first writes also go through that single approval gate inside `put` after
+/// caller authorization and argument validation have succeeded. Writes no event
+/// when it stores: the tool records its own.
 ///
 /// An organization's GitHub webhook secret must be its own: a value another
 /// organization or the hub configuration already uses is refused
@@ -659,7 +673,7 @@ pub(crate) fn put(
     name: &str,
     consumer: &str,
     sealed: &Sealed,
-    registry_gated: bool,
+    gate: PutGate,
 ) -> UaResult<Result<Stored, NotStored>> {
     let prior: Option<String> = tx
         .query_row("SELECT consumer FROM managed_secrets WHERE org_id = ?1 AND name = ?2", [org, name], |r| {
@@ -676,8 +690,14 @@ pub(crate) fn put(
             ),
         ));
     }
+    let needs_gate = match gate {
+        PutGate::Always => true,
+        PutGate::ReplaceOnly => prior.is_some(),
+        #[cfg(test)]
+        PutGate::Bypass => false,
+    };
     let mut approval_id = None;
-    if prior.is_some() && !registry_gated {
+    if needs_gate {
         let payload = set_payload(name, consumer, Some(&sealed.fingerprint), sealed.value_bytes);
         match approvals::gate(tx, cfg, caller, tool, &payload)? {
             GateOutcome::Pass { approval_id: id } => approval_id = Some(id),
@@ -697,14 +717,13 @@ pub(crate) fn put(
         if refusal.reason_code() != Some(gh_credentials::SECRET_IN_USE) {
             return Err(refusal);
         }
-        // ORG-EVENT-DEFAULT: as the credential tools' own events. The
-        // attempted value's keyed fingerprint only. The transaction commits,
-        // so a pass the gate consumed stays consumed: each probe of a
+        // The attempted value's keyed fingerprint only. The transaction
+        // commits, so a pass the gate consumed stays consumed: each probe of a
         // replacement costs a fresh human approval.
         ledger::append(
             tx,
             EventInput::new(
-                ua_core::DEFAULT_ORG,
+                org,
                 "github.credential.refused",
                 json!({
                     "kind": "webhook_secret", "reason": gh_credentials::SECRET_IN_USE,
@@ -880,14 +899,8 @@ impl std::fmt::Debug for SetArgs {
     }
 }
 
-fn set_gate_payload(cfg: &Config, args: &Value) -> Value {
-    let s = |k: &str| args.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-    let value = s("value");
-    let fp = write_key(cfg).ok().map(|k| fingerprint(&k, &value));
-    set_payload(&s("name"), &s("consumer"), fp.as_deref(), value.len())
-}
-
 async fn managed_secret_set(ctx: ToolCtx, a: SetArgs) -> UaResult<Value> {
+    let gate = if crate::registry::registry_gated() { PutGate::Always } else { PutGate::ReplaceOnly };
     let cfg = ctx.hub.cfg().clone();
     let org = ctx.caller.org_id.clone();
     let known = org.clone();
@@ -899,9 +912,6 @@ async fn managed_secret_set(ctx: ToolCtx, a: SetArgs) -> UaResult<Value> {
     let sealed = seal_value(&cfg, &org, &a.name, &a.consumer, &a.value)?;
     drop(a.value);
     let (name, consumer) = (a.name, a.consumer);
-    // With managed_secret_set in approval_tools the registry has already
-    // consumed a pass for this exact payload.
-    let registry_gated = cfg.approval_tools.iter().any(|t| t == "managed_secret_set");
     let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
     let out = ctx
         .hub
@@ -917,17 +927,15 @@ async fn managed_secret_set(ctx: ToolCtx, a: SetArgs) -> UaResult<Value> {
                 &name,
                 &consumer,
                 &sealed,
-                registry_gated,
+                gate,
             )? {
                 Ok(s) => s,
                 Err(not_stored) => return Ok(Err(not_stored)),
             };
-            // ORG-EVENT-DEFAULT: use the secret's organization once callers
-            // can resolve to other organizations and org_guard allows it.
             ledger::append(
                 tx,
                 EventInput::new(
-                    ua_core::DEFAULT_ORG,
+                    &org,
                     "managed_secret.set",
                     json!({
                         "name": ledger_text(&org, &name), "consumer": ledger_text(&org, &consumer),
@@ -1035,12 +1043,10 @@ async fn managed_secret_delete(ctx: ToolCtx, a: DeleteArgs) -> UaResult<Value> {
                     Ok(done) => done,
                     Err(pending) => return Ok(Err(pending)),
                 };
-            // ORG-EVENT-DEFAULT: use the secret's organization once callers
-            // can resolve to other organizations and org_guard allows it.
             ledger::append(
                 tx,
                 EventInput::new(
-                    ua_core::DEFAULT_ORG,
+                    &org,
                     "managed_secret.deleted",
                     json!({
                         "name": ledger_text(&org, &name), "consumer": ledger_text(&org, &consumer),
@@ -1068,9 +1074,8 @@ pub fn register(r: &mut Registry) {
              `github:webhook-secret` and consumers of kind `github` are refused: use github_credential_set.",
             managed_secret_set,
         )
-        .gate_payload(set_gate_payload)
         .secret_args()
-        .handler_may_gate(crate::HandlerGate::Always)
+        .gates_in_handler()
         .family("secrets"),
     );
     r.add(
@@ -1299,7 +1304,7 @@ mod tests {
                     "b-token",
                     "mcp:docs",
                     &sealed,
-                    true,
+                    PutGate::Bypass,
                 )?;
                 assert!(out.is_ok());
                 Ok(())
@@ -1360,5 +1365,104 @@ mod tests {
         assert!(!reserved("github:relay", "relay:github"), "the relay's name and consumer are its own");
         assert!(!reserved("githubish", "mcp:docs"));
         assert!(!reserved("gh", "mcp:github"));
+    }
+
+    #[test]
+    fn non_default_org_secret_events_land_in_row_org_with_null_names_and_system_originator() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_home(dir.path());
+        cfg.managed_secret_key = Some(K1.into());
+        let hub = crate::hub::Hub::in_memory(cfg.clone()).unwrap();
+        let ops = Caller {
+            label: "ops-1".into(),
+            kind: ua_core::ActorKind::Human,
+            profile: ua_core::Profile::Operator,
+            enforce_profile: true,
+            session_key: None,
+            transport: ua_core::identity::Transport::Mcp,
+            org_id: DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                     VALUES ('org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                    [],
+                )?;
+                let sealed_b = seal_value(&cfg, "org-b", "b-secret", "mcp:docs-b", "fake-val-b")?;
+                let res_b = put(
+                    tx,
+                    &cfg,
+                    &ops,
+                    "org-b",
+                    "managed_secret_set",
+                    "b-secret",
+                    "mcp:docs-b",
+                    &sealed_b,
+                    PutGate::Bypass,
+                )?;
+                assert!(res_b.is_ok());
+                let sealed_a = seal_value(&cfg, DEFAULT_ORG, "a-secret", "mcp:docs-a", "fake-val-a")?;
+                let res_a = put(
+                    tx,
+                    &cfg,
+                    &ops,
+                    DEFAULT_ORG,
+                    "managed_secret_set",
+                    "a-secret",
+                    "mcp:docs-a",
+                    &sealed_a,
+                    PutGate::Bypass,
+                )?;
+                assert!(res_a.is_ok());
+                let gone_b = orphan_consumer(tx, "org-b", "mcp:docs-b", "ops-1", 41, "server_revoked")?;
+                assert_eq!(gone_b, ["b-secret"]);
+                let gone_a = orphan_consumer(tx, DEFAULT_ORG, "mcp:docs-a", "ops-1", 42, "server_revoked")?;
+                assert_eq!(gone_a, ["a-secret"]);
+                Ok(())
+            })
+            .unwrap();
+
+        let rows: Vec<(String, String, Option<String>, String)> = hub
+            .db()
+            .read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT org_id, channel, originator, payload FROM event_log \
+                     WHERE channel = 'managed_secret.deleted' ORDER BY seq",
+                )?;
+                let out = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(out)
+            })
+            .unwrap();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+
+        // Org B event: row's own org_id, neutral system originator, null name & consumer.
+        let (org_b, ch_b, orig_b, payload_b) = &rows[0];
+        assert_eq!(org_b, "org-b");
+        assert_eq!(ch_b, "managed_secret.deleted");
+        assert_eq!(orig_b.as_deref(), Some("system"));
+        let pb: Value = serde_json::from_str(payload_b).unwrap();
+        assert_eq!(pb["name"], Value::Null, "{pb}");
+        assert_eq!(pb["consumer"], Value::Null, "{pb}");
+        assert_eq!(pb["approval_id"], 41);
+        assert!(!payload_b.contains("b-secret") && !payload_b.contains("mcp:docs-b"), "{payload_b}");
+
+        // Default org event: default org_id, operator originator, real name & consumer.
+        let (org_a, ch_a, orig_a, payload_a) = &rows[1];
+        assert_eq!(org_a, DEFAULT_ORG);
+        assert_eq!(ch_a, "managed_secret.deleted");
+        assert_eq!(orig_a.as_deref(), Some("ops-1"));
+        let pa: Value = serde_json::from_str(payload_a).unwrap();
+        assert_eq!(pa["name"], "a-secret");
+        assert_eq!(pa["consumer"], "mcp:docs-a");
+        assert_eq!(pa["approval_id"], 42);
+
+        // ledger_text directly matches the same rule used by managed_secret.set.
+        assert_eq!(ledger_text("org-b", "b-secret"), Value::Null);
+        assert_eq!(ledger_text(DEFAULT_ORG, "a-secret"), json!("a-secret"));
     }
 }
