@@ -165,7 +165,10 @@ async fn unauthenticated_requests_fail_closed_immediately_when_second_org_appear
         .hub
         .db()
         .write(|tx| {
-            tx.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE orgs;")?;
+            // Renamed, not dropped: the hub-owner bootstrap's rows reference
+            // `orgs`, and `PRAGMA foreign_keys` is a no-op inside this
+            // transaction, so a DROP would fail on them.
+            tx.execute_batch("ALTER TABLE orgs RENAME TO orgs_unreadable;")?;
             Ok(())
         })
         .unwrap();
