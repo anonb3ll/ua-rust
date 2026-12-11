@@ -364,7 +364,18 @@ async fn task_create(
     let caller = caller(&state, &id, &headers);
     let args = Value::Object(body);
     match state.registry.call(&state.hub, &caller, "task_add", args.clone()).await {
-        Ok(v) => (StatusCode::CREATED, Json(v)).into_response(),
+        Ok(v) => {
+            if let (Some(ph), Some(mut event)) =
+                (&state.posthog, id.posthog_event("task_created", session_key(&headers).as_deref()))
+            {
+                let _ = event.insert_prop("source", "api");
+                let _ = event.insert_prop("priority", args.get("priority").and_then(Value::as_str));
+                let _ = event.insert_prop("has_parent", args.get("parent_id").is_some_and(|p| !p.is_null()));
+                let _ = event.insert_prop("has_notes", args.get("notes").is_some_and(|n| !n.is_null()));
+                ph.capture(event);
+            }
+            (StatusCode::CREATED, Json(v)).into_response()
+        }
         Err(UaError::ApprovalRequired { approval_id, .. }) => pending(approval_id, "task_add", args),
         Err(e) => tool_err(&e),
     }
@@ -453,7 +464,17 @@ async fn action_task(
     args.insert("id".into(), json!(task_id));
     let args = Value::Object(args);
     match state.registry.call(&state.hub, &caller, "task_update", args.clone()).await {
-        Ok(v) => Json(v).into_response(),
+        Ok(v) => {
+            if let (Some(ph), Some(mut event)) =
+                (&state.posthog, id.posthog_event("task_updated", session_key(&headers).as_deref()))
+            {
+                let _ = event.insert_prop("source", "api");
+                let _ = event.insert_prop("new_status", args.get("status").and_then(Value::as_str));
+                let _ = event.insert_prop("task_id", task_id);
+                ph.capture(event);
+            }
+            Json(v).into_response()
+        }
         Err(UaError::ApprovalRequired { approval_id, .. }) => pending(approval_id, "task_update", args),
         Err(e) => tool_err(&e),
     }
@@ -504,6 +525,13 @@ async fn action_approval(
     let args = json!({ "id": approval_id, "decision": decision, "reason": reason });
     match state.registry.call(&state.hub, &caller, "approval_resolve", args.clone()).await {
         Ok(v) => {
+            if let (Some(ph), Some(mut event)) =
+                (&state.posthog, id.posthog_event("approval_resolved", session_key(&headers).as_deref()))
+            {
+                let _ = event.insert_prop("decision", decision);
+                let _ = event.insert_prop("source", "api");
+                ph.capture(event);
+            }
             let mut out = v.get("approval").and_then(Value::as_object).cloned().unwrap_or_default();
             out.insert("ok".into(), json!(true));
             Json(Value::Object(out)).into_response()

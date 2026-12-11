@@ -182,7 +182,18 @@ pub async fn create(ui: Ui, Form(f): Form<CreateForm>) -> Response {
         }
     }
     match outcome("task_add", ui.call("task_add", args).await) {
-        Outcome::Done(v) => redirect(&format!("/ui/tasks/{}", int(&v, "id")), "task_created", None),
+        Outcome::Done(v) => {
+            ui.capture(
+                "task_created",
+                &[
+                    ("source", json!("ui")),
+                    ("priority", json!(non_empty(&f.priority))),
+                    ("has_parent", json!(non_empty(&f.parent_id).is_some())),
+                    ("has_notes", json!(non_empty(&f.notes).is_some())),
+                ],
+            );
+            redirect(&format!("/ui/tasks/{}", int(&v, "id")), "task_created", None)
+        }
         Outcome::Parked(a) => redirect("/ui/work", "parked", Some(a)),
         Outcome::Failed(status, msg) => {
             render(status, build_board(&ui, &BoardQuery::default(), Some(msg)).await)
@@ -481,6 +492,12 @@ pub async fn update(ui: Ui, Path(id): Path<i64>, Form(f): Form<UpdateForm>) -> R
         return redirect(&format!("/ui/tasks/{id}"), "task_updated", None);
     }
     let r = ui.call("task_update", args).await;
+    if r.is_ok() {
+        ui.capture(
+            "task_updated",
+            &[("source", json!("ui")), ("new_status", json!(non_empty(&f.status))), ("task_id", json!(id))],
+        );
+    }
     finish(&ui, id, "task_update", r, "task_updated").await
 }
 

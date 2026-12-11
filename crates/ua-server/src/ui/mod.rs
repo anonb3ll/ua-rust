@@ -121,6 +121,20 @@ impl FromRequestParts<AppState> for Ui {
 }
 
 impl Ui {
+    /// Record a PostHog event for this request's caller. A no-op when
+    /// PostHog is not configured or the caller has no stable principal id.
+    fn capture(&self, name: &str, props: &[(&str, Value)]) {
+        let (Some(ph), Some(mut event)) =
+            (&self.state.posthog, crate::auth::caller_posthog_event(&self.caller, name))
+        else {
+            return;
+        };
+        for (k, v) in props {
+            let _ = event.insert_prop(*k, v.clone());
+        }
+        ph.capture(event);
+    }
+
     /// Call a tool as this request's caller.
     pub async fn call(&self, tool: &str, args: Value) -> UaResult<Value> {
         self.state.registry.call(&self.state.hub, &self.caller, tool, args).await

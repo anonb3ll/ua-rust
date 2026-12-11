@@ -121,18 +121,60 @@ impl ServerHandler for UaMcp {
     }
 }
 
+fn http_config(state: &AppState, ct: CancellationToken) -> StreamableHttpServerConfig {
+    // Same list as the `/api` and `/ui` guard: `allowed_hosts` plus the host of `public_url`.
+    let hosts = crate::guard::effective_allowed_hosts(state.hub.cfg());
+    StreamableHttpServerConfig::default()
+        .with_allowed_hosts(hosts)
+        .with_legacy_session_mode(true)
+        .with_cancellation_token(ct)
+}
+
 /// The Streamable HTTP service mounted at `/mcp`.
 pub fn http_service(
     state: AppState,
     ct: CancellationToken,
 ) -> StreamableHttpService<UaMcp, LocalSessionManager> {
-    // Same list as the `/api` and `/ui` guard: `allowed_hosts` plus the host of `public_url`.
-    let hosts = crate::guard::effective_allowed_hosts(state.hub.cfg());
-    let config = StreamableHttpServerConfig::default()
-        .with_allowed_hosts(hosts)
-        .with_legacy_session_mode(true)
-        .with_cancellation_token(ct);
+    let config = http_config(&state, ct);
     StreamableHttpService::new(move || Ok(UaMcp::new(state.clone())), Default::default(), config)
+}
+
+/// The same service as [`http_service`], with PostHog MCP analytics: every
+/// tool call it handles is captured as `$mcp_tool_call` through the shared
+/// process client. The caller is identified by the hub's `AuthIdentity`
+/// (the stable principal id, never a label or email); a request with none
+/// stays anonymous. Used by [`crate::router`] when a client is configured.
+pub fn http_service_with_analytics(
+    state: AppState,
+    ct: CancellationToken,
+    posthog: Arc<posthog::Client>,
+) -> StreamableHttpService<impl ServerHandler + Clone, LocalSessionManager> {
+    use posthog::mcp::{Identity, McpAnalytics, McpOptionsBuilder};
+
+    let config = http_config(&state, ct);
+    let server = UaMcp::new(state);
+    let options = McpOptionsBuilder::default()
+        .identify(|request| {
+            let id = request.http?.extensions.get::<AuthIdentity>()?;
+            let distinct_id = id.distinct_id()?;
+            let mut identity = Identity::new(distinct_id.to_string())
+                .with_property("org_id", id.org_id.clone())
+                .with_property("actor_kind", format!("{:?}", id.kind).to_lowercase());
+            if let Some((kind, _)) = &id.principal {
+                identity = identity.with_property("principal_kind", kind.as_str().to_string());
+            }
+            Some(identity)
+        })
+        .build();
+    // One wrapped server, cloned per session: the clones share the analytics.
+    let server = match options {
+        Ok(options) => McpAnalytics::new(posthog, options).instrument(server),
+        Err(e) => {
+            tracing::warn!("PostHog MCP identify not enabled: {e}");
+            posthog::mcp::instrument(server, posthog)
+        }
+    };
+    StreamableHttpService::new(move || Ok(server.clone()), Default::default(), config)
 }
 
 /// Serve MCP over stdin/stdout until the client disconnects.

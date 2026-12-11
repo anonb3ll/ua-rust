@@ -119,7 +119,13 @@ pub async fn resolve(ui: Ui, Path(id): Path<i64>, Form(f): Form<ResolveForm>) ->
         args["reason"] = json!(r);
     }
     match outcome("approval_resolve", ui.call("approval_resolve", args).await) {
-        Outcome::Done(_) => redirect("/ui/inbox", flash, None),
+        Outcome::Done(_) => {
+            ui.capture(
+                "approval_resolved",
+                &[("decision", json!(f.decision)), ("source", json!("ui")), ("has_reason", json!(non_empty(&f.reason).is_some()))],
+            );
+            redirect("/ui/inbox", flash, None)
+        }
         Outcome::Parked(a) => redirect("/ui/inbox", "parked", Some(a)),
         Outcome::Failed(status, msg) => render(status, build(&ui, Some(msg)).await),
     }

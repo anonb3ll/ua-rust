@@ -100,6 +100,61 @@ impl AuthIdentity {
             transport: Transport::Tcp,
         }
     }
+
+    /// The PostHog distinct id of this request's caller: the stable id of the
+    /// principal the credential is bound to (`users.id`, an agent or node id),
+    /// never a label, name or email. `None` for an anonymous caller or a
+    /// credential bound to no principal id, which has no stable key: such a
+    /// request is not captured against a person.
+    pub fn distinct_id(&self) -> Option<&str> {
+        self.principal.as_ref().map(|(_, id)| id.as_str()).filter(|id| !id.is_empty())
+    }
+
+    /// A PostHog event for this request's caller, already identified: the
+    /// distinct id is [`Self::distinct_id`], the person properties go in
+    /// `$set` (principal kind, organization and, in the default organization
+    /// only, the name, as the ledger does), and the client's session key, when
+    /// it sent one, is the `$session_id`. `None` when the caller has no stable
+    /// id. Handlers build their events with this and add their own properties.
+    pub fn posthog_event(&self, name: &str, session_key: Option<&str>) -> Option<posthog::Event> {
+        let distinct_id = self.distinct_id()?;
+        let mut event = posthog::Event::new(name, distinct_id);
+        let mut person = serde_json::Map::new();
+        if let Some((kind, _)) = &self.principal {
+            person.insert("principal_kind".into(), kind.as_str().into());
+        }
+        person.insert("org_id".into(), self.org_id.clone().into());
+        person.insert("actor_kind".into(), format!("{:?}", self.kind).to_lowercase().into());
+        if self.org_id == ua_core::DEFAULT_ORG && self.verified {
+            person.insert("name".into(), self.label.clone().into());
+        }
+        let _ = event.insert_prop("$set", serde_json::Value::Object(person));
+        if let Some(session) = session_key {
+            let _ = event.insert_prop("$session_id", session);
+        }
+        Some(event)
+    }
+}
+
+/// Like [`AuthIdentity::posthog_event`], for code that holds the governed
+/// [`ua_core::Caller`] built from the identity (the `/ui` handlers) rather than
+/// the identity itself. Same distinct id (the principal id), same `$set`
+/// person properties minus the name, and the caller's session key as
+/// `$session_id`. `None` when the caller has no stable principal id.
+pub fn caller_posthog_event(caller: &ua_core::Caller, name: &str) -> Option<posthog::Event> {
+    let distinct_id = caller.principal_id.as_deref().filter(|id| !id.is_empty())?;
+    let mut event = posthog::Event::new(name, distinct_id);
+    let mut person = serde_json::Map::new();
+    if let Some(kind) = &caller.principal_kind {
+        person.insert("principal_kind".into(), kind.as_str().into());
+    }
+    person.insert("org_id".into(), caller.org_id.clone().into());
+    person.insert("actor_kind".into(), format!("{:?}", caller.kind).to_lowercase().into());
+    let _ = event.insert_prop("$set", serde_json::Value::Object(person));
+    if let Some(session) = &caller.session_key {
+        let _ = event.insert_prop("$session_id", session.as_str());
+    }
+    Some(event)
 }
 
 /// What a static or managed token resolves to.

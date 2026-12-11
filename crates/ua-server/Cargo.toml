@@ -47,6 +47,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 axum = "0.8.9"
+posthog = { version = "1.3", features = ["mcp"] }
 tower-http = { version = "0.7", features = ["trace"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 futures = "0.3"
@@ -62,6 +63,9 @@ rand.workspace = true
 ulid.workspace = true
 uuid.workspace = true
 base64 = "0.22"
+opentelemetry = { version = "0.31", features = ["logs"] }
+opentelemetry_sdk = { version = "0.31", features = ["logs"] }
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["logs", "http-proto", "reqwest-blocking-client", "reqwest-rustls"] }
 url = "2.5"
 axum-extra = { version = "0.12", features = ["cookie-private"] }
 webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"] }

@@ -17,6 +17,7 @@ pub mod mcp;
 pub mod node_api;
 pub mod oauth;
 pub mod platform_api;
+pub mod posthog_logs;
 pub mod proposals_api;
 pub mod proxy;
 pub mod slack_api;
@@ -51,6 +52,10 @@ pub struct AppState {
     /// MCP tool calls in flight, each run as its own task so a shutdown can
     /// wait for it even when the MCP session it came from is torn down.
     pub calls: TaskTracker,
+    /// The process-wide PostHog client, `None` when `POSTHOG_PROJECT_TOKEN` is
+    /// not configured. Built once in [`serve_http_on`] ([`init_posthog`]);
+    /// call sites capture through `if let Some(ph) = &state.posthog`.
+    pub posthog: Option<Arc<posthog::Client>>,
 }
 
 impl AppState {
@@ -62,8 +67,49 @@ impl AppState {
             auth_policy: Arc::new(auth::AuthPolicyCache::new()),
             shutdown: CancellationToken::new(),
             calls: TaskTracker::new(),
+            posthog: None,
         }
     }
+}
+
+/// Build the one PostHog client for this process from `POSTHOG_PROJECT_TOKEN`
+/// and `POSTHOG_HOST`. A missing token never breaks the hub: it warns outside
+/// production and returns `None`, and every capture is guarded on the option.
+pub async fn init_posthog() -> Option<Arc<posthog::Client>> {
+    let env = |key: &str| std::env::var(key).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    let Some(token) = env("POSTHOG_PROJECT_TOKEN") else {
+        if std::env::var("APP_ENV").as_deref() != Ok("production") {
+            tracing::warn!(
+                "POSTHOG_PROJECT_TOKEN variable required by PostHog is missing or un-configured, this causes events to be silently missed. This error stops appearing once POSTHOG_PROJECT_TOKEN is configured"
+            );
+        }
+        return None;
+    };
+    let host = env("POSTHOG_HOST").unwrap_or_else(|| "https://us.i.posthog.com".to_string());
+    // Error tracking: uncaught panics (in any thread or tokio task, including
+    // request handlers) reach PostHog through the SDK's process-wide panic hook,
+    // which routes through the SDK's global client. The previously installed
+    // hook still runs afterwards. Set up once, here.
+    let panic_options = posthog::ClientOptionsBuilder::default()
+        .api_key(token.clone())
+        .host(host.as_str())
+        .error_tracking(
+            posthog::ErrorTrackingOptionsBuilder::default()
+                .capture_panics(true)
+                .build()
+                .expect("valid PostHog error tracking options"),
+        )
+        .build();
+    match panic_options {
+        Ok(options) => {
+            if let Err(e) = posthog::init_global(options).await {
+                tracing::warn!("PostHog panic capture not enabled: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("PostHog panic capture not enabled: {e}"),
+    }
+    let options = posthog::ClientOptions::from((token.as_str(), host.as_str()));
+    Some(Arc::new(posthog::client(options).await))
 }
 
 pub const INSTRUCTIONS: &str = "Agent-operations hub. One governed tool surface for every agent: tasks, plans, \
@@ -85,7 +131,12 @@ route, no `ua mcp`); MCP clients cannot connect. The JSON API (/api/tools), the 
 pub fn router(state: AppState, ct: CancellationToken) -> Router {
     let state = AppState { shutdown: ct.clone(), ..state };
     #[cfg(feature = "mcp-server")]
-    let app = Router::new().nest_service("/mcp", mcp::http_service(state.clone(), ct));
+    let app = match state.posthog.clone() {
+        Some(ph) => {
+            Router::new().nest_service("/mcp", mcp::http_service_with_analytics(state.clone(), ct, ph))
+        }
+        None => Router::new().nest_service("/mcp", mcp::http_service(state.clone(), ct)),
+    };
     #[cfg(not(feature = "mcp-server"))]
     let app = {
         // Only the MCP service holds the token; `state.shutdown` has a clone.
@@ -158,7 +209,7 @@ pub async fn serve_http(state: AppState, ct: CancellationToken) -> anyhow::Resul
 /// binds. Every listener serves the same router with the peer address as
 /// `ConnectInfo<SocketAddr>`.
 pub async fn serve_http_on(
-    state: AppState,
+    mut state: AppState,
     ct: CancellationToken,
     inherited: listen::Inherited,
 ) -> anyhow::Result<()> {
@@ -212,6 +263,24 @@ pub async fn serve_http_on(
         ),
         Err(why) => tracing::info!("{why}"),
     }
+    // One PostHog client per process, shared through the state the router clones.
+    state.posthog = init_posthog().await;
+    // PostHog Logs: only the lines written through `ph_logs` are exported.
+    let ph_logs = posthog_logs::PostHogLogs::init().await;
+    if let Some(logs) = &ph_logs {
+        logs.info(
+            "hub started",
+            &[
+                ("tool_count", state.registry.len().to_string()),
+                ("mcp_server", MCP_SERVER.to_string()),
+                ("listeners", addrs.len().to_string()),
+                ("socket_activated", socket_activated.to_string()),
+            ],
+        );
+        if !MCP_SERVER {
+            logs.warn("hub built without the mcp-server feature", &[]);
+        }
+    }
     start_slack_socket(&state, &ct);
     let app = router(state.clone(), ct.clone());
     let app_tcp = app.clone().into_make_service_with_connect_info::<std::net::SocketAddr>();
@@ -227,7 +296,23 @@ pub async fn serve_http_on(
         })
         .collect();
     servers.extend(socket_servers(&state, &app, &ct)?);
-    futures::future::try_join_all(servers).await?;
+    let served = futures::future::try_join_all(servers).await;
+    // `capture` is fire-and-forget: deliver queued events before the process exits.
+    if let Some(ph) = &state.posthog {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            ph.flush().await;
+            ph.shutdown().await;
+        })
+        .await;
+    }
+    if let Some(logs) = ph_logs {
+        match &served {
+            Ok(_) => logs.info("hub stopped", &[]),
+            Err(e) => logs.warn("hub stopped with a listener error", &[("error_kind", format!("{:?}", e.kind()))]),
+        }
+        logs.shutdown().await;
+    }
+    served?;
     Ok(())
 }
 

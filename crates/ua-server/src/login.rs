@@ -454,6 +454,22 @@ fn login_event(m: &Membership, method: &str) -> EventInput {
     EventInput::new(ua_core::DEFAULT_ORG, "agent.ui.login", payload)
 }
 
+/// Record a PostHog event for a signed-in person: the distinct id is the
+/// stable `users.id`, the organization is a person property, and the extra
+/// properties carry no name, email or label. A no-op without PostHog.
+fn capture_person(state: &AppState, name: &str, user_id: &str, org_id: &str, props: &[(&str, &str)]) {
+    let Some(ph) = &state.posthog else { return };
+    if user_id.is_empty() {
+        return;
+    }
+    let mut event = posthog::Event::new(name, user_id);
+    let _ = event.insert_prop("$set", json!({ "principal_kind": "user", "org_id": org_id }));
+    for (k, v) in props {
+        let _ = event.insert_prop(*k, *v);
+    }
+    ph.capture(event);
+}
+
 /// A browser-session cookie (no `Max-Age`): the server-side row bounds its
 /// life, and closing the browser drops it.
 fn session_cookie(state: &AppState, raw: String) -> Cookie<'static> {
@@ -967,6 +983,7 @@ async fn passkey_login_finish(
         .await;
     match committed {
         Ok(Fenced::Issued((raw, member))) => {
+            capture_person(&state, "user_logged_in", &member.user_id, &member.org_id, &[("login_method", "passkey")]);
             let next = safe_next(body.next.as_deref());
             with_session(
                 &state,
@@ -1049,6 +1066,7 @@ async fn passkey_register_finish(
     let name: String = body.name.unwrap_or_default().chars().filter(|c| !c.is_control()).take(60).collect();
     let (id, json) = (cred_key(&passkey), serde_json::to_string(&passkey).unwrap_or_default());
     let hub = state.hub.clone();
+    let (sess_user_id, sess_org_id) = (sess.user_id.clone(), sess.org_id.clone());
     let res = state
         .hub
         .db()
@@ -1058,7 +1076,10 @@ async fn passkey_register_finish(
         })
         .await;
     match res {
-        Ok(Fenced::Issued(())) => Json(json!({ "ok": true })).into_response(),
+        Ok(Fenced::Issued(())) => {
+            capture_person(&state, "passkey_registered", &sess_user_id, &sess_org_id, &[]);
+            Json(json!({ "ok": true })).into_response()
+        }
         Ok(Fenced::SourceGone) => json_error(StatusCode::UNAUTHORIZED, "unauthenticated", "sign in first"),
         Err(UaError::Conflict(_)) => {
             json_error(StatusCode::CONFLICT, "duplicate", "that passkey is already registered")
@@ -1188,7 +1209,8 @@ async fn link_consume(
         .write_async(move |tx| consume_login_link(tx, hub.cfg(), &f.token, ua.as_deref()))
         .await;
     match consumed {
-        Ok(Fenced::Issued((raw, _))) => {
+        Ok(Fenced::Issued((raw, member))) => {
+            capture_person(&state, "user_logged_in", &member.user_id, &member.org_id, &[("login_method", "login_link")]);
             with_session(&state, raw, Redirect::to("/login/passkeys").into_response()).await
         }
         Ok(Fenced::SourceGone) => html_page(
@@ -1214,6 +1236,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap, Form(f): Form
         if !csrf_matches(&sess, provided) {
             return json_error(StatusCode::FORBIDDEN, "csrf", "missing or wrong CSRF token");
         }
+        let (sess_user_id, sess_org_id) = (sess.user_id.clone(), sess.org_id.clone());
         let sess = sess.clone();
         let res = state
             .hub
@@ -1245,6 +1268,7 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap, Form(f): Form
         if let Err(e) = res {
             return server_error(e);
         }
+        capture_person(&state, "user_logged_out", &sess_user_id, &sess_org_id, &[]);
     }
     ([(header::SET_COOKIE, clear_cookie(&state))], Redirect::to("/login")).into_response()
 }
@@ -1281,6 +1305,7 @@ async fn switch_org(
         .await;
     match switched {
         Ok(Fenced::Issued(Some((raw, m)))) => {
+            capture_person(&state, "org_switched", &m.user_id, &m.org_id, &[]);
             let body = Json(json!({ "ok": true, "org_id": m.org_id, "identity": m.name })).into_response();
             with_session(&state, raw, body).await
         }
