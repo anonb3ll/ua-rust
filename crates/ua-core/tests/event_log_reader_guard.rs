@@ -403,13 +403,17 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn contains_word(haystack: &str, word: &str) -> bool {
-    haystack.match_indices(word).any(|(pos, _)| {
+fn find_word(haystack: &str, word: &str) -> Option<usize> {
+    haystack.match_indices(word).find_map(|(pos, _)| {
         let before_ok = pos == 0 || !is_ident_byte(haystack.as_bytes()[pos - 1]);
         let after = pos + word.len();
         let after_ok = after == haystack.len() || !is_ident_byte(haystack.as_bytes()[after]);
-        before_ok && after_ok
+        (before_ok && after_ok).then_some(pos)
     })
+}
+
+fn contains_word(haystack: &str, word: &str) -> bool {
+    find_word(haystack, word).is_some()
 }
 
 fn contains_any_word(haystack: &str, words: &[&str]) -> bool {
@@ -504,8 +508,11 @@ fn is_sql_read_bearing(norm: &str, lower: &str) -> bool {
 /// Documented limits:
 /// - Counts per string literal (SQL split across `concat!` / `format!` / `+`
 ///   is not seen).
-/// - Skips DDL (`CREATE`, `ALTER`, `DROP`, `PRAGMA`) and `UPDATE`/`DELETE`
-///   (blocked by append-only triggers).
+/// - Skips non-view DDL (`CREATE TABLE`/`INDEX`/`TRIGGER`, `ALTER`, `DROP`,
+///   `PRAGMA`) and bare `UPDATE event_log` / `DELETE FROM event_log` targets
+///   (blocked by append-only triggers), while still scanning `SELECT`
+///   subqueries inside `INSERT`/`REPLACE`/`UPDATE`/`DELETE`, `UPDATE ... FROM`,
+///   and `CREATE [TEMP|TEMPORARY] VIEW ... AS SELECT`.
 fn count_event_log_reads_in_literal(text: &str) -> usize {
     let clean = strip_sql_strings_and_comments(text);
     let mut count = 0usize;
@@ -515,25 +522,44 @@ fn count_event_log_reads_in_literal(text: &str) -> usize {
             continue;
         }
         let lower = norm.to_ascii_lowercase();
-        let first_word = lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
-        if matches!(first_word, "create" | "alter" | "drop" | "pragma" | "update" | "delete") {
-            continue;
-        }
-        // For `INSERT [OR ...] INTO event_log (...) VALUES (...)`, only scan a
-        // trailing `SELECT` subquery/source so the write target itself is not
-        // counted as a read.
-        let (scan_norm, scan_lower) = if matches!(first_word, "insert" | "replace") {
-            match lower.match_indices("select").find(|(pos, _)| {
-                let before_ok = *pos == 0 || !is_ident_byte(lower.as_bytes()[pos - 1]);
-                let after = pos + "select".len();
-                let after_ok = after == lower.len() || !is_ident_byte(lower.as_bytes()[after]);
-                before_ok && after_ok
-            }) {
-                Some((pos, _)) => (&norm[pos..], &lower[pos..]),
-                None => continue,
+        let mut words =
+            lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').filter(|w| !w.is_empty());
+        let first_word = words.next().unwrap_or("");
+        let (scan_norm, scan_lower) = match first_word {
+            "alter" | "drop" | "pragma" => continue,
+            "create" => {
+                // Keep CREATE TABLE/INDEX/TRIGGER skipped, but scan CREATE [TEMP|TEMPORARY] VIEW ... AS SELECT.
+                let next = match words.next() {
+                    Some("temp" | "temporary") => words.next(),
+                    other => other,
+                };
+                if next != Some("view") {
+                    continue;
+                }
+                match find_word(&lower, "select") {
+                    Some(pos) => (&norm[pos..], &lower[pos..]),
+                    None => continue,
+                }
             }
-        } else {
-            (norm.as_str(), lower.as_str())
+            // For INSERT/REPLACE/DELETE, scan only from the first SELECT subquery
+            // onward so the write target itself (e.g. `INSERT INTO event_log` or
+            // `DELETE FROM event_log`) is not counted as a read.
+            "insert" | "replace" | "delete" => match find_word(&lower, "select") {
+                Some(pos) => (&norm[pos..], &lower[pos..]),
+                None => continue,
+            },
+            // For UPDATE, scan from the earliest SELECT subquery or SQLite
+            // `UPDATE ... FROM` clause so `UPDATE event_log SET ...` stays skipped
+            // while subqueries and `UPDATE ... FROM event_log` are caught.
+            "update" => match (find_word(&lower, "select"), find_word(&lower, "from")) {
+                (Some(a), Some(b)) => {
+                    let pos = a.min(b);
+                    (&norm[pos..], &lower[pos..])
+                }
+                (Some(pos), None) | (None, Some(pos)) => (&norm[pos..], &lower[pos..]),
+                (None, None) => continue,
+            },
+            _ => (norm.as_str(), lower.as_str()),
         };
 
         if !is_sql_read_bearing(scan_norm, scan_lower) {
@@ -828,11 +854,16 @@ fn queries() {
     let _j = "SELECT seq FROM (event_log) WHERE org_id = ?1";
     let _k = "SELECT event_log.seq FROM event_log WHERE event_log.org_id = ?1";
     let _l = "INSERT INTO scratch SELECT seq FROM event_log";
+    let _m = "UPDATE other SET x = (SELECT seq FROM event_log LIMIT 1)";
+    let _n = "UPDATE other SET x = e.seq FROM event_log AS e WHERE other.id = e.id";
+    let _o = "DELETE FROM other WHERE id IN (SELECT seq FROM event_log)";
+    let _p = "CREATE VIEW leaked_events AS SELECT seq, payload FROM event_log";
+    let _q = "CREATE TEMPORARY VIEW IF NOT EXISTS v2 AS WITH c AS (SELECT seq FROM event_log) SELECT * FROM c";
 }
 "##;
     let hits = scan_source(src);
     let total: usize = hits.iter().map(|(_, n)| *n).sum();
-    assert_eq!(total, 13, "expected 13 reads across 12 literals: {hits:?}");
+    assert_eq!(total, 18, "expected 18 reads across 17 literals: {hits:?}");
 }
 
 #[test]
@@ -863,6 +894,8 @@ pub fn benign() {
     let _ddl = "CREATE TABLE IF NOT EXISTS event_log (seq INTEGER PRIMARY KEY)";
     let _ins = "INSERT INTO event_log (ulid, channel, payload) VALUES (?1, ?2, ?3)";
     let _upd = "UPDATE event_log SET payload = '{}' WHERE seq = 1";
+    let _del = "DELETE FROM event_log WHERE seq = 1";
+    let _trig = "CREATE TRIGGER event_log_no_update BEFORE UPDATE ON event_log BEGIN SELECT RAISE(ABORT, 'append-only'); END";
 }
 
 #[cfg(test)]
