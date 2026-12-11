@@ -1375,3 +1375,97 @@ async fn drift_and_list_enforce_sandbox_authz_clean_content_and_hash_yank_classi
         "active v1 must be classified as synced: {d_beta}"
     );
 }
+
+#[tokio::test]
+async fn publish_staging_requires_fs_read_profile_and_workspace_reads_use_openat_nofollow() {
+    let h = Harness::new();
+    let src_root = h.ws().join("src-skills");
+    write_skill_dir(
+        &src_root,
+        "openat-skill",
+        "Published through openat.",
+        &[("references/doc.txt", b"ref")],
+    );
+
+    // 1. An enforced Operator profile lacks `fs_read` and MUST be refused
+    //    `profile_denied` on `publish {name, path}` without creating a staging row.
+    let enforced_op = Caller {
+        label: "ops-bot".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Operator,
+        enforce_profile: true,
+        session_key: Some("s-op".into()),
+        transport: Transport::Mcp,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let e_op = h
+        .reg_call(
+            &enforced_op,
+            "publish",
+            json!({ "name": "openat-skill", "path": "src-skills/openat-skill" }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e_op.reason_code(), Some("profile_denied"), "{e_op:?}");
+    let staged_count: i64 = h
+        .hub
+        .db()
+        .read(|c| Ok(c.query_row("SELECT COUNT(*) FROM skill_publish_staging", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(staged_count, 0, "denied publish must not stage any workspace files");
+
+    // 2. Staging by `SKILL.md` file path and by directory path both succeed via
+    //    `openat` + `capture_package_from_dirfd` + `review_in_memory`.
+    let staged_md = h
+        .reg_call(
+            &ops_bot(),
+            "publish",
+            json!({ "name": "openat-skill", "path": "src-skills/openat-skill/SKILL.md" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(staged_md["status"], "approval_pending", "{staged_md}");
+    assert!(staged_md["staging_id"].as_str().is_some(), "{staged_md}");
+    assert_eq!(staged_md["review"]["status"], "pass", "{staged_md}");
+
+    // 3. Symlink in an intermediate segment or final segment is refused on both
+    //    `publish` and `drift`, and `drift` skips symlinked child dirs/SKILL.md.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::tempdir().unwrap();
+        write_skill_dir(outside.path(), "escaped", "Outside workspace.", &[]);
+        symlink(outside.path(), h.ws().join("mid-link")).unwrap();
+
+        let e_mid_dir = h
+            .reg_call(&ops_bot(), "publish", json!({ "name": "escaped", "path": "mid-link/escaped" }))
+            .await
+            .unwrap_err();
+        assert_eq!(e_mid_dir.code(), "invalid_argument", "{e_mid_dir:?}");
+
+        let e_mid_md = h
+            .reg_call(
+                &ops_bot(),
+                "publish",
+                json!({ "name": "escaped", "path": "mid-link/escaped/SKILL.md" }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e_mid_md.code(), "invalid_argument", "{e_mid_md:?}");
+
+        let e_drift_mid =
+            h.reg_call(&ops_bot(), "drift", json!({ "surface_dir": "mid-link" })).await.unwrap_err();
+        assert_eq!(e_drift_mid.code(), "invalid_argument", "{e_drift_mid:?}");
+
+        let surf = h.ws().join("drift-surf");
+        std::fs::create_dir_all(&surf).unwrap();
+        symlink(outside.path().join("escaped"), surf.join("linked-skill")).unwrap();
+        let d = h.reg_call(&ops_bot(), "drift", json!({ "surface_dir": "drift-surf" })).await.unwrap();
+        assert!(
+            d["unregistered"].as_array().unwrap().is_empty(),
+            "drift must not follow symlinked child skill dirs: {d}"
+        );
+    }
+}

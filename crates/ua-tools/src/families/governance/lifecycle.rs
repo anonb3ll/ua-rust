@@ -691,8 +691,7 @@ fn release_claims(
 ///
 /// The stop list (the answer and `lifecycle.stops_requested`) keeps the
 /// item and run ids of a non-default organization on purpose: they are
-/// hub-generated, the same ids `node_queue::ledger_payload` keeps for that
-/// organization's events, and the operator needs them to follow the stop.
+/// hub-generated ids that the operator needs to follow the stop.
 /// Nothing else of such a row is copied: the details are fixed texts and
 /// reason codes from the cancel path, never its node name, prompt or reason.
 fn stop_node_items(

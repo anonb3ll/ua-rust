@@ -511,7 +511,7 @@ impl Cursor {
 
     async fn can_see(&mut self, event: &Event) -> UaResult<bool> {
         if !EventReader::needs_visibility_check(event) {
-            return Ok(true);
+            return Ok(self.reader.can_see_ordinary(event));
         }
         self.visibility_reads += 1;
         let (reader, seq) = (self.reader.clone(), event.seq);
@@ -1267,5 +1267,114 @@ mod tests {
                 .unwrap_or_else(|| panic!("stream ended without notice on {ch}"));
             assert!(matches!(item, StreamItem::Revoked { reason: "credential_invalid" }), "{ch}: {item:?}");
         }
+    }
+
+    /// Two-org SSE stream isolation (#2964): ordinary-channel events from org-b
+    /// are never emitted to an org-a reader (with zero extra SQLite visibility
+    /// reads), while org-a's own events reach org-a and an unrestricted hub
+    /// admin sees both.
+    #[tokio::test]
+    async fn live_stream_isolates_ordinary_events_by_org_without_extra_visibility_reads() {
+        let state = state();
+        state
+            .hub
+            .db()
+            .write(|tx| {
+                for org in ["org-a", "org-b"] {
+                    tx.execute(
+                        "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                         VALUES (?1, ?1, ?1, 'active', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
+                        [org],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let org_a_op = Caller {
+            label: "ops-a".into(),
+            kind: ActorKind::Human,
+            profile: ua_core::Profile::Operator,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Http,
+            org_id: "org-a".into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        let org_b_op = Caller { label: "ops-b".into(), org_id: "org-b".into(), ..org_a_op.clone() };
+        let hub_admin = Caller::local("local", Transport::Http);
+
+        let stream_a = scoped(&state, "agent.", local_auth(), &org_a_op, 0);
+        let stream_b = scoped(&state, "agent.", local_auth(), &org_b_op, 0);
+        let stream_admin = scoped(&state, "agent.", local_auth(), &hub_admin, 0);
+
+        let seq_b = state
+            .hub
+            .db()
+            .write(|tx| {
+                Ok(ledger::append(
+                    tx,
+                    EventInput::new("org-b", "agent.harness_config.report", json!({ "node": "b-node" })),
+                )?
+                .unwrap()
+                .seq)
+            })
+            .unwrap();
+        let seq_a = state
+            .hub
+            .db()
+            .write(|tx| {
+                Ok(ledger::append(
+                    tx,
+                    EventInput::new("org-a", "agent.harness_config.report", json!({ "node": "a-node" })),
+                )?
+                .unwrap()
+                .seq)
+            })
+            .unwrap();
+        let seq_b2 = state
+            .hub
+            .db()
+            .write(|tx| {
+                Ok(ledger::append(
+                    tx,
+                    EventInput::new("org-b", "agent.harness_config.report", json!({ "node": "b-node-2" })),
+                )?
+                .unwrap()
+                .seq)
+            })
+            .unwrap();
+
+        let (items_a, stream_a) = drain_with(stream_a, seq_a).await;
+        assert_eq!(seqs(&items_a), vec![seq_a], "org-a must see only org-a: {items_a:?}");
+        assert_eq!(stream_a.visibility_reads, 0, "ordinary-channel org check stays in memory");
+
+        let (items_b, stream_b) = drain_with(stream_b, seq_b2).await;
+        assert_eq!(
+            seqs(&items_b),
+            vec![seq_b, seq_b2],
+            "org-b must skip intervening org-a event seq_a={seq_a}: {items_b:?}"
+        );
+        assert_eq!(stream_b.visibility_reads, 0);
+
+        let (items_admin, stream_admin) = drain_with(stream_admin, seq_b2).await;
+        assert_eq!(
+            seqs(&items_admin),
+            vec![seq_b, seq_a, seq_b2],
+            "unrestricted admin sees all orgs: {items_admin:?}"
+        );
+        assert_eq!(stream_admin.visibility_reads, 0);
+
+        // Backfill (`Last-Event-ID` / `since_seq`) must also isolate ordinary
+        // events by org without leaking intervening cross-org rows.
+        let mut backfill_b = scoped(&state, "agent.", local_auth(), &org_b_op, seq_b);
+        backfill_b.backfill(seq_b).await;
+        let (backfill_items_b, _) = drain_with(backfill_b, seq_b2).await;
+        assert_eq!(
+            seqs(&backfill_items_b),
+            vec![seq_b2],
+            "org-b backfill past seq_b must skip org-a seq_a={seq_a}: {backfill_items_b:?}"
+        );
     }
 }

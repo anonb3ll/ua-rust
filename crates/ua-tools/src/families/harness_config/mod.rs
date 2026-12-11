@@ -182,11 +182,9 @@ const DIFF_TIMEOUT: Duration = Duration::from_millis(500);
 
 const MAX_DESCRIPTION: usize = 1024;
 
-fn record(tx: &mut WriteTx<'_>, kind: &str, mut payload: Value, by: &str) -> UaResult<()> {
+fn record(tx: &mut WriteTx<'_>, org: &str, kind: &str, mut payload: Value, by: &str) -> UaResult<()> {
     payload["kind"] = json!(kind);
-    // ORG-EVENT-DEFAULT: use the row's organization once callers can resolve
-    // to other organizations and org_guard allows it.
-    ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, CHANNEL, payload).by(by.to_string()))?;
+    ledger::append(tx, EventInput::new(org, CHANNEL, payload).by(approvals::ledger_originator(org, by)))?;
     Ok(())
 }
 
@@ -281,11 +279,26 @@ fn effective(
         if let Some(why) = policy::description_refusal(&description) {
             findings.insert(0, format!("description {why}"));
         }
+        if !super::audit::rules::check_secrets("skill-description-payload", &description).is_empty()
+            || !super::audit::rules::check_private_key("SKILL.md", &description).is_empty()
+        {
+            findings.push("description: contains credential material".into());
+        }
+        if !super::audit::rules::check_secrets("skill-body-payload", &s.content).is_empty()
+            || !super::audit::rules::check_private_key("SKILL.md", &s.content).is_empty()
+        {
+            findings.push("body: contains credential material".into());
+        }
         for member in &s.files {
             if member.path == "SKILL.md" {
                 continue;
             }
             let lossy = String::from_utf8_lossy(&member.bytes);
+            if member.path.to_ascii_lowercase().ends_with(".md") {
+                for f in policy::front_matter_findings(&lossy, super::skills::FrontMatterOf::Skill) {
+                    findings.push(format!("file {:?}: {f}", member.path));
+                }
+            }
             if !super::audit::rules::check_secrets("skill-package-payload", &lossy).is_empty()
                 || !super::audit::rules::check_private_key(&member.path, &lossy).is_empty()
             {
@@ -620,12 +633,11 @@ pub(crate) fn close_for_node(
         params![node, now, by, org, node_id],
     )?;
     if n > 0 {
-        // ORG-EVENT-DEFAULT: another organization's node name stays out of
-        // the default ledger.
+        // Keep non-default node names redacted until VISIBLE_EVENT filters public channels by org_id.
         let node_ref = super::plans::ledger_text(org, node);
-        let by = if org == ua_core::DEFAULT_ORG { by } else { "system" };
         record(
             tx,
+            org,
             "harness_config_closed",
             json!({ "node": node_ref, "reason": reason, "proposals": n }),
             by,
@@ -996,6 +1008,7 @@ fn commit_report(tx: &mut WriteTx<'_>, hub: &Hub, caller: &Caller, plan: ReportP
             .collect();
         record(
             tx,
+            org,
             "harness_config_report",
             json!({ "node": node, "bundle_version": version, "proposals": summary }),
             agent,
@@ -1157,6 +1170,7 @@ fn commit_applied(
     )?;
     record(
         tx,
+        org,
         "harness_config_applied",
         json!({
             "node": p.node,
@@ -1245,12 +1259,24 @@ fn publish_payload(org: &str, b: &Bundle) -> Value {
         "bundle_sha256": b.sha256(),
         "surfaces": b.surfaces().into_iter().map(|(n, s)| json!({ "surface": n, "path": s.path, "kind": s.kind })).collect::<Vec<_>>(),
         "rules": rules,
-        "skills": b.skills.iter().map(|s| json!({
-            "name": s.name,
-            "description": s.description,
-            "sha256": content_hash(&s.body),
-            "body": s.body,
-        })).collect::<Vec<_>>(),
+        "skills": b.skills.iter().map(|s| {
+            let mut item = json!({
+                "name": s.name,
+                "description": s.description,
+                "sha256": content_hash(&s.body),
+                "body": s.body,
+            });
+            if !s.files.is_empty() {
+                item["files"] = json!(s.files.iter().map(|f| json!({
+                    "path": f.path,
+                    "bytes": f.bytes,
+                    "sha256": f.sha256,
+                    "encoding": f.encoding,
+                    "content": f.content,
+                })).collect::<Vec<_>>());
+            }
+            item
+        }).collect::<Vec<_>>(),
         "mcp_servers": b.mcp_servers.iter().map(|s| json!({
             "name": s.name, "url": s.url, "auth": s.auth, "transport": s.transport,
         })).collect::<Vec<_>>(),
@@ -1314,6 +1340,7 @@ async fn publish(ctx: ToolCtx, a: PublishArgs) -> UaResult<Value> {
             let surfaces: Vec<String> = bundle.surfaces().into_keys().collect();
             record(
                 tx,
+                &org,
                 "harness_config_publish",
                 json!({
                     "version": bundle.version,

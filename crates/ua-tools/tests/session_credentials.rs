@@ -581,3 +581,27 @@ async fn replayed_credentials_are_each_ledgered() {
     assert!(h.verify(&format!("uas_{}", "B".repeat(43))).is_err());
     assert_eq!(h.events("hub.session_credential.refused") - before, 3);
 }
+
+#[tokio::test]
+async fn renamed_agent_credential_survives_old_label_reuse_and_retirement() {
+    let h = H::new();
+    // Register builder-1 via agent_heartbeat so its agent_id is minted and bound into the credential.
+    h.ok(&device(), "agent_heartbeat", json!({})).await;
+    h.register(json!(["acp_session_mcp", "session_settings"])).await;
+    let item = h.running("acp:claude", None).await;
+    let value = h.mint(&item, 1).await.unwrap()["credential"].as_str().unwrap().to_string();
+    assert!(h.verify(&value).is_ok());
+
+    // Rename builder-1 -> builder-renamed, then let a new agent reuse 'builder-1' and retire it.
+    h.sql("UPDATE agents SET label = 'builder-renamed' WHERE label = 'builder-1'");
+    h.ok(&device(), "agent_heartbeat", json!({})).await;
+    h.manage(&human(), "agent_retire", json!({ "agent": "builder-1", "reason": "old label retired" }))
+        .await
+        .unwrap();
+
+    // Credential bound to the renamed agent's id must still authenticate as 'builder-renamed'
+    // instead of lapsing on the stale 'builder-1' label.
+    let v =
+        h.verify(&value).expect("renamed agent's bound credential must not lapse on old label retirement");
+    assert_eq!(v.subject, "builder-renamed");
+}

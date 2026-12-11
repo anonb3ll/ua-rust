@@ -135,12 +135,18 @@ async fn save_append_overwrite_and_version_history() {
     )
     .await;
 
-    // overwrite=True replaces a peer's note but keeps the old text as a tombstone.
-    t.ok(&b2, "memory_save", json!({ "id": id, "content": "Use uv 0.9.", "overwrite": true })).await;
+    // overwrite=True is restricted to the note owner or a verified human
+    // operator: another agent is refused, while a human replaces the note and
+    // keeps the old text as a tombstone.
+    let e_peer_ow =
+        t.err(&b2, "memory_save", json!({ "id": id, "content": "Use uv 0.9.", "overwrite": true })).await;
+    assert_eq!(e_peer_ow.reason_code(), Some("not_owner"), "{e_peer_ow:?}");
+    let op = human();
+    t.ok(&op, "memory_save", json!({ "id": id, "content": "Use uv 0.9.", "overwrite": true })).await;
     let got = t.ok(&b1, "memory_get", json!({ "id": id, "include_versions": true })).await;
     let content = got["content"].as_str().unwrap();
     assert!(content.starts_with("Use uv 0.9."));
-    assert!(content.contains("tombstone · content by builder-1 overwritten by builder-2"), "{content}");
+    assert!(content.contains("tombstone · content by builder-1 overwritten by operator"), "{content}");
     assert!(content.contains("Use uv; pin it."));
     assert_eq!(got["tags"], json!([]));
 

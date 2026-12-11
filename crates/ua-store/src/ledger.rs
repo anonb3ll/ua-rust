@@ -435,12 +435,19 @@ pub struct Event {
     pub dedupe_key: Option<String>,
     pub prev_hash: Option<String>,
     pub entry_hash: Option<String>,
+    /// The row's organization (omitted from wire JSON to preserve event shape;
+    /// used in memory by live event streams to enforce ordinary-channel
+    /// organization isolation without an extra SQLite read).
+    #[serde(skip, default)]
+    pub org_id: String,
 }
 
 const COLUMNS: &str = "seq, ulid, channel, payload, originator, episode_id, causal_parent_id, created_at, \
                        dedupe_key, prev_hash, entry_hash";
+const COLUMNS_WITH_ORG: &str = "seq, ulid, channel, payload, originator, episode_id, causal_parent_id, \
+                                created_at, dedupe_key, prev_hash, entry_hash, org_id";
 
-fn from_row(r: &Row<'_>) -> rusqlite::Result<Event> {
+fn from_row_inner(r: &Row<'_>, org_id: String) -> rusqlite::Result<Event> {
     let payload: String = r.get(3)?;
     Ok(Event {
         seq: r.get(0)?,
@@ -454,7 +461,17 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Event> {
         dedupe_key: r.get(8)?,
         prev_hash: r.get(9)?,
         entry_hash: r.get(10)?,
+        org_id,
     })
+}
+
+fn from_row(r: &Row<'_>) -> rusqlite::Result<Event> {
+    from_row_inner(r, ua_core::DEFAULT_ORG.to_string())
+}
+
+fn from_row_with_org(r: &Row<'_>) -> rusqlite::Result<Event> {
+    let org_id: String = r.get(11)?;
+    from_row_inner(r, org_id)
 }
 
 /// Encode a string the way Python's `json.dumps` does with `ensure_ascii=True`.
@@ -748,6 +765,7 @@ pub fn append(tx: &mut WriteTx<'_>, mut input: EventInput) -> UaResult<Option<Ev
         dedupe_key: input.dedupe_key,
         prev_hash: Some(prev_hash),
         entry_hash: Some(entry_hash),
+        org_id: input.org_id,
     };
     tx.pending.push(event.clone());
     mark_actor_from(tx, seq)?;
@@ -915,7 +933,9 @@ pub fn query_filtered(
 ) -> UaResult<EventPage> {
     let (filters, args) = q.filters(true);
     let limit = q.limit.unwrap_or(100).clamp(1, 1000);
-    let sql = format!("SELECT {COLUMNS} FROM event_log WHERE {filters} AND ({predicate})");
+    let org_cols = has_org_columns(conn)?;
+    let cols = if org_cols { COLUMNS_WITH_ORG } else { COLUMNS };
+    let sql = format!("SELECT {cols} FROM event_log WHERE {filters} AND ({predicate})");
     // With a cursor, page forward: the oldest `limit` rows after it, so a
     // poller never skips rows. A ULID cursor pages in ULID order, because
     // imported history keeps its source ULIDs, which need not follow `seq`.
@@ -929,7 +949,8 @@ pub fn query_filtered(
     };
     let mut stmt = conn.prepare(&sql)?;
     let bindings = args.iter().map(|b| b.as_ref()).chain(values.iter().copied());
-    let events = stmt.query_map(rusqlite::params_from_iter(bindings), from_row)?.collect::<Result<_, _>>()?;
+    let mapper = if org_cols { from_row_with_org } else { from_row };
+    let events = stmt.query_map(rusqlite::params_from_iter(bindings), mapper)?.collect::<Result<_, _>>()?;
     let liveness = if q.with_liveness {
         let (filters, args) = q.filters(false);
         let sql =

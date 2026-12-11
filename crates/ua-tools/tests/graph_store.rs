@@ -701,8 +701,10 @@ async fn a_note_hidden_through_the_memory_tools_leaves_its_node_unreadable() {
         note_node_is_readable(&reg, &hub, &dev, &crafted_node).await,
         "a tag that merely contains the delete token must not hide the note"
     );
-    // A longer tag is a different tag, not a prefix match.
-    let longer = save_note(&reg, &hub, &dev, "longer", json!({ "tags": ["meta:deleted-by-human"] })).await;
+    // A longer tag is a different tag, not a prefix match. `meta:*` markers
+    // are human-only on create (#2950), so a verified human saves it.
+    let human = caller("operator", ActorKind::Human, Profile::Developer, DEFAULT_ORG);
+    let longer = save_note(&reg, &hub, &human, "longer", json!({ "tags": ["meta:deleted-by-human"] })).await;
     let longer_node = seed_memory_note_node(&hub, &longer);
     assert!(
         note_node_is_readable(&reg, &hub, &dev, &longer_node).await,

@@ -1405,3 +1405,134 @@ fn skills_may_carry_license_version_and_plain_metadata_but_rules_text_may_not() 
         refused_on_agents_surface(&format!("---\nname: h\n{key}\n---\nbody\n"), "not allowed");
     }
 }
+
+#[tokio::test]
+async fn multi_file_bundle_skills_enforce_front_matter_secrets_and_approval_visibility() {
+    let make_file = |path: &str, content: &str| {
+        use sha2::{Digest, Sha256};
+        let sha: String = Sha256::digest(content.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        json!({
+            "path": path,
+            "bytes": content.len(),
+            "sha256": sha,
+            "encoding": "utf-8",
+            "content": content,
+        })
+    };
+    let bundle_with_files = |files: Vec<Value>| {
+        json!({
+            "version": "v-multi",
+            "skills": [{
+                "name": "pkg-skill",
+                "description": "multi-file skill",
+                "body": "short summary",
+                "files": files,
+            }],
+        })
+    };
+
+    // 1. Disallowed front-matter in SKILL.md inside files is refused.
+    let bad_fm = "---\nname: pkg-skill\nallowed-tools: Bash\n---\nrun it\n";
+    let e = refusal(bundle_with_files(vec![make_file("SKILL.md", bad_fm)]));
+    assert!(e.contains("allowed-tools"), "{e}");
+
+    // 2. Credential material in SKILL.md inside files, in skill description,
+    //    body/content, and in rules.* is refused.
+    let fake_tok = format!("{}_{}", "ghp", "A".repeat(36));
+    let bad_secret = format!("# Skill\ntoken = {fake_tok}\n");
+    let e = refusal(bundle_with_files(vec![make_file("SKILL.md", &bad_secret)]));
+    assert!(e.contains("credential material"), "{e}");
+    let e = refusal(json!({
+        "version": "v-desc-secret",
+        "skills": [{ "name": "desc-sec", "description": format!("uses {fake_tok}"), "body": "clean" }],
+    }));
+    assert!(e.contains("credential material"), "{e}");
+    assert!(!e.contains(&fake_tok), "token must not leak into error: {e}");
+    let e = refusal(json!({
+        "version": "v-body-secret",
+        "skills": [{ "name": "body-sec", "description": "s", "body": bad_secret }],
+    }));
+    assert!(e.contains("credential material"), "{e}");
+    let e = refusal(json!({
+        "version": "v-content-secret",
+        "skills": [{ "name": "content-sec", "description": "s", "content": bad_secret }],
+    }));
+    assert!(e.contains("credential material"), "{e}");
+    let e = refusal(json!({
+        "version": "v-rules-secret",
+        "rules": { "claude": format!("use token {fake_tok}") },
+    }));
+    assert!(e.contains("credential material"), "{e}");
+    assert!(!e.contains(&fake_tok), "token must not leak into error: {e}");
+
+    // 2b. A stored active bundle containing a secret in rules.* fails closed
+    //     with `unsafe_bundle` on read without leaking the token into errors
+    //     or harness_config_status output.
+    {
+        let h_stored = H::new();
+        h_stored.register().await;
+        let stored_bundle = json!({
+            "version": "v-stored-secret",
+            "rules": { "claude": format!("secret = {fake_tok}") },
+            "skills": [],
+            "mcp_servers": [],
+        });
+        h_stored
+            .hub
+            .db()
+            .write({
+                let bj = stored_bundle.to_string();
+                move |tx| {
+                    tx.execute(
+                        "INSERT INTO harness_config_bundles (org_id, version, published_at, published_by, bundle_json, active) \
+                         VALUES ('default', 'v-stored-secret', '2026-01-01T00:00:00+00:00', 'operator', ?1, 1)",
+                        [bj],
+                    )?;
+                    Ok(())
+                }
+            })
+            .unwrap();
+        let err = h_stored
+            .call(&device(), "node_config", json!({ "action": "get", "node": NODE }))
+            .await
+            .unwrap_err();
+        assert_eq!(reason(&err), "unsafe_bundle", "{err:?}");
+        assert!(!format!("{err:?}").contains(&fake_tok), "token leaked in error: {err:?}");
+        let st = h_stored.call(&human(), "harness_config_status", json!({})).await;
+        assert!(!format!("{st:?}").contains(&fake_tok), "token leaked in status: {st:?}");
+    }
+
+    // 3. Disallowed front-matter in a companion markdown file is refused.
+    let bad_doc = "---\ntools: [Bash]\n---\nnotes\n";
+    let e = refusal(bundle_with_files(vec![
+        make_file("SKILL.md", "# Clean\n"),
+        make_file("docs/guide.md", bad_doc),
+    ]));
+    assert!(e.contains("tools"), "{e}");
+
+    // 4. A clean multi-file skill passes validation and exposes all files in the
+    //    human approval payload for harness_config_publish.
+    let clean_bundle = bundle_with_files(vec![
+        make_file("SKILL.md", "# Clean Skill\n"),
+        make_file("scripts/helper.txt", "safe helper text\n"),
+    ]);
+    let h = H::new();
+    let parked =
+        h.call(&human(), "harness_config_publish", json!({ "bundle": clean_bundle })).await.unwrap_err();
+    let UaError::ApprovalRequired { approval_id, .. } = parked else {
+        panic!("expected approval_required, got {parked:?}");
+    };
+    let payload_str: String = h
+        .hub
+        .db()
+        .read(move |c| {
+            Ok(c.query_row("SELECT payload FROM approvals WHERE id = ?1", [approval_id], |r| r.get(0))?)
+        })
+        .unwrap();
+    let payload: Value = serde_json::from_str(&payload_str).unwrap();
+    let files = payload["skills"][0]["files"].as_array().expect("approval payload must expose skill files");
+    assert_eq!(files.len(), 2, "{payload}");
+    assert_eq!(files[0]["path"], "SKILL.md");
+    assert_eq!(files[1]["path"], "scripts/helper.txt");
+    assert_eq!(files[1]["content"], "safe helper text\n");
+}

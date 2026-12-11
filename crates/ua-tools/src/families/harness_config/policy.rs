@@ -333,14 +333,29 @@ fn check_text(b: &Bundle) -> UaResult<()> {
         if !findings.is_empty() {
             return refuse(format!("rules.{surface} refused: {}", findings.join("; ")));
         }
+        if !check_secrets("harness-rules-payload", text).is_empty()
+            || !check_private_key(surface, text).is_empty()
+        {
+            return refuse(format!("rules.{surface} contains credential material"));
+        }
     }
     for s in &b.skills {
         if let Some(why) = description_refusal(&s.description) {
             return refuse(format!("skill {:?} description {why}", s.name));
         }
+        if !check_secrets("skill-description-payload", &s.description).is_empty()
+            || !check_private_key("SKILL.md", &s.description).is_empty()
+        {
+            return refuse(format!("skill {:?} description contains credential material", s.name));
+        }
         let findings = skill_findings(&s.description, &s.body);
         if !findings.is_empty() {
             return refuse(format!("skill {:?} refused: {}", s.name, findings.join("; ")));
+        }
+        if !check_secrets("skill-body-payload", &s.body).is_empty()
+            || !check_private_key("SKILL.md", &s.body).is_empty()
+        {
+            return refuse(format!("skill {:?} body contains credential material", s.name));
         }
         for f in &s.files {
             validate_package_path(&f.path)?;
@@ -365,9 +380,19 @@ fn check_text(b: &Bundle) -> UaResult<()> {
                     s.name, f.path, *c as u32
                 ));
             }
-            if f.path != "SKILL.md"
-                && (!check_secrets("skill-package-payload", &text).is_empty()
-                    || !check_private_key(&f.path, &text).is_empty())
+            if f.path.to_ascii_lowercase().ends_with(".md") {
+                let findings = front_matter_findings(&text, FrontMatterOf::Skill);
+                if !findings.is_empty() {
+                    return refuse(format!(
+                        "skill {:?} file {:?} refused: {}",
+                        s.name,
+                        f.path,
+                        findings.join("; ")
+                    ));
+                }
+            }
+            if !check_secrets("skill-package-payload", &text).is_empty()
+                || !check_private_key(&f.path, &text).is_empty()
             {
                 return refuse(format!("skill {:?} file {:?} contains credential material", s.name, f.path));
             }

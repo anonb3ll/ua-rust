@@ -816,3 +816,195 @@ async fn non_default_org_workflow_events_are_redacted_and_expired_claim_refuses_
         .unwrap();
     assert_eq!(runs_after, runs_before, "expired claim must not create a workflow_runs row");
 }
+
+#[tokio::test]
+async fn langgraph_authority_binds_principal_id_on_start_and_resume_refuses_unverified_and_parses_lease_offsets()
+ {
+    let h = H::new();
+    let bot_a = agent("bot-a");
+    h.ok(&bot_a, "agent_heartbeat", json!({})).await;
+    let old_id: String = h
+        .hub
+        .db()
+        .read(|c| Ok(c.query_row("SELECT agent_id FROM agents WHERE label = 'bot-a'", [], |r| r.get(0))?))
+        .unwrap();
+    let bot_a_pair = Caller {
+        principal_kind: Some(ua_core::PrincipalKind::Agent),
+        principal_id: Some(old_id.clone()),
+        ..bot_a.clone()
+    };
+    let task = claimed_task(&h, &bot_a_pair).await;
+
+    // Start two paused runs before the rename so we can test both resume
+    // ownership (`check_resume_authority`) and origin-claim lapse
+    // (`origin_lapse`) after label reuse.
+    let digest = "a".repeat(64);
+    let paused = h
+        .ok(&bot_a_pair, "langgraph_progress_note", json!({ "task_id": task, "output_digest": digest }))
+        .await;
+    assert_eq!(paused["outcome"], "approval_interrupted", "{paused}");
+    let run_id = paused["run_id"].as_str().unwrap().to_string();
+    let approval_id = paused["interrupted_by"]["approval_id"].as_i64().unwrap();
+    h.approve(approval_id).await;
+
+    let digest_b = "b".repeat(64);
+    let paused_for_lapse = h
+        .ok(&bot_a_pair, "langgraph_progress_note", json!({ "task_id": task, "output_digest": digest_b }))
+        .await;
+    assert_eq!(paused_for_lapse["outcome"], "approval_interrupted", "{paused_for_lapse}");
+    let lapse_run_id = paused_for_lapse["run_id"].as_str().unwrap().to_string();
+
+    // 1. Unverified (Anonymous) caller is refused with `identity_required` on
+    //    both start and resume, before looking up the task or run.
+    let anon = Caller {
+        label: "bot-a".into(),
+        kind: ActorKind::Anonymous,
+        profile: Profile::Developer,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Mcp,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let e_anon_start = h.err(&anon, "langgraph_run", json!({ "task_id": task, "query": "x" })).await;
+    assert_eq!(e_anon_start.reason_code(), Some("identity_required"), "{e_anon_start:?}");
+    let e_anon_resume = h
+        .err(
+            &anon,
+            "langgraph_progress_note",
+            json!({ "task_id": task, "output_digest": digest, "run_id": run_id }),
+        )
+        .await;
+    assert_eq!(e_anon_resume.reason_code(), Some("identity_required"), "{e_anon_resume:?}");
+
+    // 2. Rename bot-a -> bot-a-renamed (same agent_id), then register a fresh bot-a (new agent_id).
+    h.hub
+        .db()
+        .write({
+            let old_id = old_id.clone();
+            move |tx| {
+                tx.execute("UPDATE agents SET label = 'bot-a-renamed' WHERE agent_id = ?1", [old_id])?;
+                Ok(())
+            }
+        })
+        .unwrap();
+    let fresh_bot_a = Caller { session_key: Some("fresh-session".into()), ..agent("bot-a") };
+    h.ok(&fresh_bot_a, "agent_heartbeat", json!({})).await;
+    let new_id: String = h
+        .hub
+        .db()
+        .read(|c| Ok(c.query_row("SELECT agent_id FROM agents WHERE label = 'bot-a'", [], |r| r.get(0))?))
+        .unwrap();
+    assert_ne!(old_id, new_id);
+
+    // New holder of label "bot-a" must be refused `not_claimant` on start, both
+    // with explicit principal_id and with label-only caller resolved via agents::holder_id.
+    let e_reused_label = h.err(&fresh_bot_a, "langgraph_run", json!({ "task_id": task, "query": "x" })).await;
+    assert_eq!(e_reused_label.reason_code(), Some("not_claimant"), "{e_reused_label:?}");
+    let fresh_with_pair = Caller {
+        principal_kind: Some(ua_core::PrincipalKind::Agent),
+        principal_id: Some(new_id.clone()),
+        ..fresh_bot_a.clone()
+    };
+    let e_reused_pair =
+        h.err(&fresh_with_pair, "langgraph_run", json!({ "task_id": task, "query": "x" })).await;
+    assert_eq!(e_reused_pair.reason_code(), Some("not_claimant"), "{e_reused_pair:?}");
+
+    // New holder of label "bot-a" must ALSO be refused `not_run_owner` when
+    // trying to resume the previous holder's paused run (both label-only and
+    // principal-carrying).
+    let r_reused_label = h
+        .ok(
+            &fresh_bot_a,
+            "langgraph_progress_note",
+            json!({ "task_id": task, "output_digest": digest, "run_id": run_id }),
+        )
+        .await;
+    assert_eq!(r_reused_label["outcome"], "run_denied", "{r_reused_label}");
+    assert_eq!(r_reused_label["code"], "not_run_owner", "{r_reused_label}");
+    let r_reused_pair = h
+        .ok(
+            &fresh_with_pair,
+            "langgraph_progress_note",
+            json!({ "task_id": task, "output_digest": digest, "run_id": run_id }),
+        )
+        .await;
+    assert_eq!(r_reused_pair["outcome"], "run_denied", "{r_reused_pair}");
+    assert_eq!(r_reused_pair["code"], "not_run_owner", "{r_reused_pair}");
+
+    // Renamed original holder (`bot-a-renamed`, same agent_id) retains authority
+    // over both starting new runs on its claim and resuming its paused run.
+    let renamed_a = Caller {
+        label: "bot-a-renamed".into(),
+        principal_kind: Some(ua_core::PrincipalKind::Agent),
+        principal_id: Some(old_id),
+        ..agent("bot-a-renamed")
+    };
+    let resumed = h
+        .ok(
+            &renamed_a,
+            "langgraph_progress_note",
+            json!({ "task_id": task, "output_digest": digest, "run_id": run_id }),
+        )
+        .await;
+    assert_eq!(resumed["outcome"], "run_completed", "{resumed}");
+    assert_eq!(resumed["resumed"], true, "{resumed}");
+
+    let started = h.ok(&renamed_a, "langgraph_run", json!({ "task_id": task, "query": "ok" })).await;
+    assert_eq!(started["outcome"], "approval_interrupted", "{started}");
+
+    // 3. Lease comparison uses timestamp parsing (`tasks::ts_le`), not string ordering:
+    //    formatting `now + 90m` in UTC (`+00:00`) and replacing the offset with `+02:00`
+    //    moves the represented instant 2 hours earlier (`(now + 90m) - 120m = now - 30m`)
+    //    while keeping a lexicographically larger local wall-clock timestamp than `now` in
+    //    UTC; `start_authority` MUST reject it as `stale_authority`.
+    let past_offset = ua_core::time::format_ts(
+        jiff::Timestamp::now().checked_add(jiff::SignedDuration::from_mins(90)).unwrap(),
+    )
+    .replacen("+00:00", "+02:00", 1);
+    h.hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE tasks SET lock_expires_at = ?2 WHERE id = ?1",
+                rusqlite::params![task, past_offset],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let e_offset = h.err(&renamed_a, "langgraph_run", json!({ "task_id": task, "query": "ok" })).await;
+    assert_eq!(e_offset.reason_code(), Some("stale_authority"), "{e_offset:?}");
+
+    // 4. `origin_lapse` compares `claimed_by_id`, not just the `claimed_by` label:
+    //    if the task's claim moves to the fresh `bot-a` (`new_id`, same label string
+    //    `"bot-a"` that was recorded when `lapse_run_id` started) with a live lease,
+    //    `renamed_a` still owns the run (`check_resume_authority` passes) but
+    //    `origin_lapse` MUST reject the resume as `stale_authority`.
+    let future = ua_core::time::format_ts(
+        jiff::Timestamp::now().checked_add(jiff::SignedDuration::from_hours(1)).unwrap(),
+    );
+    h.hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE tasks SET claimed_by = 'bot-a', claimed_by_id = ?2, lock_expires_at = ?3 WHERE id = ?1",
+                rusqlite::params![task, new_id, future],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let r_lapse = h
+        .ok(
+            &renamed_a,
+            "langgraph_progress_note",
+            json!({ "task_id": task, "output_digest": digest_b, "run_id": lapse_run_id }),
+        )
+        .await;
+    assert_eq!(r_lapse["outcome"], "run_denied", "{r_lapse}");
+    assert_eq!(r_lapse["code"], "stale_authority", "{r_lapse}");
+    assert!(
+        r_lapse["reason"].as_str().unwrap_or_default().contains("owner changed"),
+        "expected owner-changed lapse, got {r_lapse}"
+    );
+}

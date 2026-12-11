@@ -350,6 +350,11 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(families::tokens::UI_AUTH_USERS_PART.into());
     parts.push(ua_store::principal_refs::PEOPLE_PART.into());
     parts.push(families::tokens::OAUTH_GRANT_APPROVER_PART.into());
+    // Refresh the `BEFORE INSERT` no-move guards so partial UNIQUE indexes
+    // require `NEW.*` to satisfy the index predicate as well as the existing
+    // row (task #2949), preventing false `org_id cannot change` aborts on
+    // cross-org inserts outside the partial index.
+    parts.push(ua_store::org::NO_MOVE_PARTIAL_PREDICATE_PART.into());
     parts
 }
 

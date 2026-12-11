@@ -8,8 +8,8 @@ use ua_core::{Caller, Config, UaError, UaResult};
 use ua_store::Db;
 
 use super::note::{
-    self, DELETED_BY_HUMAN_TAG, DELETED_TAG, assert_privileged, emit, json_list, json_text, ledger_label,
-    verified,
+    self, DELETED_BY_HUMAN_TAG, DELETED_TAG, SUPERSEDED_BY_HUMAN_TAG, assert_privileged, emit, json_list,
+    json_text, ledger_label, verified,
 };
 
 /// Soft-delete note `id` of the caller's organization as `caller`: its
@@ -157,8 +157,8 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
             };
             tags.sort();
             tags.dedup();
-            // A restored broadcast note is a broadcast again.
-            assert_privileged(&caller, &tags, None)?;
+            // A restored broadcast or high-salience note stays human-only.
+            assert_privileged(&caller, &tags, Some(n.salience))?;
             // Read inside the write, so timestamps follow commit order.
             let ts = clock.now();
             let since = note::last_version(tx, &org, &id)?;
@@ -199,9 +199,10 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
         let Some(was) = n.superseded_by.clone() else {
             return Ok(json!({ "id": id, "restored": false, "was_superseded_by": null }));
         };
-        // Restore reverses a supersede: require the note owner or a verified
-        // human (an anonymous caller cannot un-supersede notes), and re-check
-        // privileged tags because a restored broadcast note is active again.
+        // Restore reverses a supersede: require a verified caller, enforce the
+        // human_only rule when a human superseded the note (matching soft
+        // delete), require the note owner or a verified human, and re-check
+        // privileged tags and salience.
         if !human {
             let Some(actor) = actor.as_deref() else {
                 return Err(UaError::denied(
@@ -209,6 +210,20 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
                     "restoring a superseded memory note requires a verified identity",
                 ));
             };
+            let repl_author = note::fetch(tx, &org, &was)?.and_then(|r| r.author);
+            let human_superseded = n.tags.iter().any(|t| t == SUPERSEDED_BY_HUMAN_TAG)
+                || repl_author.as_deref().is_some_and(|a| humans.iter().any(|h| h == a));
+            if human_superseded {
+                return Err(UaError::denied(
+                    "human_only",
+                    format!(
+                        "memory note {:?} was superseded by a verified human ({:?}); only a verified human \
+                         identity can restore it.",
+                        id,
+                        repl_author.as_deref().unwrap_or_default()
+                    ),
+                ));
+            }
             if n.author.as_deref() != Some(actor) {
                 return Err(UaError::denied(
                     "not_owner",
@@ -216,11 +231,25 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
                 ));
             }
         }
-        assert_privileged(&caller, &n.tags, None)?;
+        assert_privileged(&caller, &n.tags, Some(n.salience))?;
+        let stripped = n.tags.iter().any(|t| t == SUPERSEDED_BY_HUMAN_TAG);
+        let new_tags = if stripped {
+            let mut restored_tags = n.tags.clone();
+            restored_tags.retain(|t| t != SUPERSEDED_BY_HUMAN_TAG);
+            Some(json_text(&restored_tags))
+        } else {
+            None
+        };
+        let since = if stripped { note::last_version(tx, &org, &id)? } else { 0 };
         tx.execute(
-            "UPDATE memory SET superseded_by = NULL, valid_to = NULL WHERE id = ?1 AND org_id = ?2",
-            params![id, org],
+            "UPDATE memory SET superseded_by = NULL, valid_to = NULL, \
+             tags = COALESCE(?1, tags) WHERE id = ?2 AND org_id = ?3",
+            params![new_tags, id, org],
         )?;
+        if stripped {
+            let ts = clock.now();
+            note::stamp_versions(tx, &org, &id, since, &ts)?;
+        }
         emit(
             tx,
             &org,

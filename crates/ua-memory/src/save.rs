@@ -9,8 +9,8 @@ use ua_store::{Db, WriteTx};
 
 use super::embed::{self, BruteForceIndex, VectorIndex, embedder_for_org};
 use super::note::{
-    self, Eligibility, Note, assert_privileged, embed_text, emit, json_opt, json_text, ledger_label,
-    ledger_text, linked_note, text_sha, write_author,
+    self, Eligibility, Note, SUPERSEDED_BY_HUMAN_TAG, assert_privileged, embed_text, emit, json_opt,
+    json_text, ledger_label, ledger_text, linked_note, text_sha, verified, write_author,
 };
 use super::rank;
 use crate::blocking;
@@ -33,7 +33,8 @@ pub struct SaveRequest {
     /// Append an attributed block to an existing note instead of replacing
     /// its content. Safe on a peer's note. Needs `id`.
     pub append: bool,
-    /// Replace a note owned by another author. The replaced content is kept
+    /// Replace or supersede a note owned by another author. Restricted to a
+    /// verified human operator; on in-place update the replaced content is kept
     /// as an attributed tombstone at the end of the new content.
     pub overwrite: bool,
     /// On create: only report similar existing notes, write nothing.
@@ -181,6 +182,19 @@ impl Prepared {
         // is read; tags kept from the stored note are checked again later.
         if tags.is_some() || salience.is_some() {
             assert_privileged(caller, tags.as_deref().unwrap_or(&[]), salience)?;
+        }
+        // Non-human callers may never create a note carrying reserved `meta:*`
+        // system markers (such as `meta:deleted`, `meta:deleted-by-human`, or
+        // `meta:superseded-by-human`). On updates, adding any new `meta:*` tag
+        // not already on the stored note is refused in `update()`.
+        if a.id.is_none()
+            && !ua_org::authz::human(caller)
+            && let Some(bad) = tags.as_deref().unwrap_or(&[]).iter().find(|t| t.starts_with("meta:"))
+        {
+            return Err(UaError::denied(
+                "human_only",
+                format!("reserved system tag {bad:?} cannot be set by a non-human caller"),
+            ));
         }
         Ok(Self {
             content: a.content,
@@ -508,18 +522,30 @@ fn update(tx: &mut WriteTx<'_>, caller: &Caller, p: Prepared, id: &str, ts: &str
         )));
     }
     let author = p.author.as_deref();
+    let verified_actor = verified(caller);
+    let human = ua_org::authz::human(caller);
+    if !human && old.tags.iter().any(|t| t == SUPERSEDED_BY_HUMAN_TAG) {
+        return Err(UaError::denied(
+            "human_only",
+            format!(
+                "memory note {id:?} was superseded by a verified human; only a verified human \
+                 identity can edit or restore it."
+            ),
+        ));
+    }
     let owner = old.author.as_deref();
-    let peer = owner.is_some() && owner != author;
-    // Clobber guard. The message deliberately does not coach the overwrite flag.
-    if !p.append && peer && !p.overwrite {
+    let peer = owner.is_some() && owner != verified_actor;
+    // Clobber guard: only the verified note owner or a verified human operator
+    // with `overwrite=true` may replace an existing note in place.
+    if !p.append && peer && !(p.overwrite && human) {
         return Err(UaError::denied(
             "not_owner",
             format!(
                 "memory note {id:?} is owned by {:?}; you are {}. Pass append=True to add an attributed block \
-                 without destroying it. Replacing another agent's note is refused; leave the note to its owner \
-                 or add to it instead.",
+                 without destroying it. Replacing another agent's note is refused; only the note owner or a \
+                 verified human with overwrite=True may replace it.",
                 owner.unwrap_or_default(),
-                author.unwrap_or("anonymous")
+                verified_actor.unwrap_or("anonymous")
             ),
         ));
     }
@@ -537,14 +563,36 @@ fn update(tx: &mut WriteTx<'_>, caller: &Caller, p: Prepared, id: &str, ts: &str
     } else {
         p.content.clone()
     };
-    let final_tags = p.tags.clone().unwrap_or_else(|| old.tags.clone());
-    // A note that stays tagged broadcast stays human-only even when `tags` was omitted.
-    assert_privileged(caller, &final_tags, None)?;
+    let mut final_tags = p.tags.clone().unwrap_or_else(|| old.tags.clone());
+    if !human {
+        // Non-human callers may neither add new `meta:*` system markers (e.g.
+        // forging `meta:superseded-by-human` or `meta:deleted` on a peer's
+        // note via `append=true`) nor strip existing `meta:*` markers on update.
+        if let Some(req_tags) = &p.tags
+            && let Some(bad) = req_tags.iter().find(|t| t.starts_with("meta:") && !old.tags.contains(t))
+        {
+            return Err(UaError::denied(
+                "human_only",
+                format!("reserved system tag {bad:?} cannot be added by a non-human caller"),
+            ));
+        }
+        for t in &old.tags {
+            if t.starts_with("meta:") && !final_tags.contains(t) {
+                final_tags.push(t.clone());
+            }
+        }
+        final_tags.sort();
+        final_tags.dedup();
+    }
+    // A broadcast or high-salience note stays human-only even when `tags` or
+    // `salience` is omitted or cleared on update.
+    assert_privileged(caller, &old.tags, Some(old.salience))?;
+    assert_privileged(caller, &final_tags, p.salience)?;
 
-    // Epistemic metadata stays with the owner unless the caller overwrites;
+    // Epistemic metadata stays with the owner unless a verified human overwrites;
     // evidence refs may be added by anyone.
     if peer
-        && !p.overwrite
+        && !(p.overwrite && human)
         && (p.epistemic.is_some() || p.valid_from.is_some() || p.contradicts.is_some() || p.evidence_replace)
     {
         return Err(UaError::denied(
@@ -684,6 +732,8 @@ fn create(
 ) -> UaResult<Outcome> {
     let org = caller.org_id.as_str();
     let author = p.author.as_deref();
+    let verified_actor = verified(caller);
+    let human = ua_org::authz::human(caller);
     if p.epistemic.as_deref() == Some("inferred") && p.evidence.is_empty() {
         return Err(UaError::invalid("an inferred note must carry evidence refs"));
     }
@@ -701,18 +751,19 @@ fn create(
                 )));
             }
             let target_owner = target.author.as_deref();
-            if target_owner.is_some() && target_owner != author && !p.overwrite {
+            if target_owner.is_some() && target_owner != verified_actor && !(p.overwrite && human) {
                 return Err(UaError::denied(
                     "not_owner",
                     format!(
                         "memory note {sid:?} is owned by {:?}; you are {}. Superseding another agent's note is \
-                         refused; save yours with contradicts=[...] so its owner can resolve it.",
+                         refused; only the note owner or a verified human with overwrite=True may supersede it, \
+                         or save yours with contradicts=[...] so its owner can resolve it.",
                         target_owner.unwrap_or_default(),
-                        author.unwrap_or("anonymous")
+                        verified_actor.unwrap_or("anonymous")
                     ),
                 ));
             }
-            assert_privileged(caller, &target.tags, None)?;
+            assert_privileged(caller, &target.tags, Some(target.salience))?;
             if contradicts.contains(sid) {
                 return Err(UaError::invalid("pass a note in supersedes or contradicts, not both"));
             }
@@ -763,12 +814,21 @@ fn create(
 
     if let Some(target) = &target {
         // Invalidate, never delete: the old note keeps its content and
-        // memory_restore reverses the pointer.
+        // memory_restore reverses the pointer. When a verified human supersedes
+        // a note, mark it with `SUPERSEDED_BY_HUMAN_TAG` so only a verified
+        // human can un-supersede it.
         let valid_to = supersede_valid_to(target, valid_from.as_deref(), ts)?;
+        let mut target_tags = target.tags.clone();
+        if human {
+            target_tags.push(SUPERSEDED_BY_HUMAN_TAG.into());
+            target_tags.sort();
+            target_tags.dedup();
+        }
+        let since = note::last_version(tx, org, &target.id)?;
         let n = tx.execute(
-            "UPDATE memory SET superseded_by = ?1, valid_to = ?2 \
-             WHERE id = ?3 AND org_id = ?4 AND superseded_by IS NULL",
-            params![id, valid_to, target.id, org],
+            "UPDATE memory SET superseded_by = ?1, valid_to = ?2, tags = ?3 \
+             WHERE id = ?4 AND org_id = ?5 AND superseded_by IS NULL",
+            params![id, valid_to, json_text(&target_tags), target.id, org],
         )?;
         if n != 1 {
             return Err(UaError::conflict(format!(
@@ -776,6 +836,7 @@ fn create(
                 target.id
             )));
         }
+        note::stamp_versions(tx, org, &target.id, since, ts)?;
         emit(
             tx,
             org,

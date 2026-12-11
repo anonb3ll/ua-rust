@@ -801,14 +801,30 @@ fn identity_facts(version: Option<&str>, facts: &Map<String, Value>) -> Map<Stri
 const ACCEPTANCE_FACTS: [&str; 3] = ["code_sha", "backends", "harnesses"];
 
 /// The acceptance facts that differ between `old` and `new`. `code_sha` may
-/// arrive by heartbeat only, so a registration (or heartbeat) without one
-/// leaves it unjudged; `backends` and `harnesses` (every field of each
-/// harness) change only by registering.
-fn moved_acceptance_facts(old: &Map<String, Value>, new: &Map<String, Value>) -> Vec<&'static str> {
+/// arrive by heartbeat only, so an omission without an explicit clear leaves
+/// it unjudged; explicitly clearing a previously recorded `code_sha`, or
+/// reporting a `code_sha` different from `old` or `accepted_sha`, counts as
+/// moved. `backends` and `harnesses` (every field of each harness) change only
+/// by registering.
+fn moved_acceptance_facts(
+    old: &Map<String, Value>,
+    new: &Map<String, Value>,
+    accepted_sha: Option<&str>,
+    cleared_code_sha: bool,
+) -> Vec<&'static str> {
     ACCEPTANCE_FACTS
         .into_iter()
         .filter(|k| match *k {
-            "code_sha" => new.get(*k).is_some_and(|n| old.get(*k).is_some_and(|o| o != n)),
+            "code_sha" => {
+                if cleared_code_sha && (old.get(*k).is_some() || accepted_sha.is_some()) {
+                    true
+                } else {
+                    new.get(*k).is_some_and(|n| {
+                        old.get(*k).is_some_and(|o| o != n)
+                            || accepted_sha.is_some_and(|a| n.as_str() != Some(a))
+                    })
+                }
+            }
             _ => old.get(*k) != new.get(*k),
         })
         .collect()
@@ -989,9 +1005,13 @@ async fn node_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
     let agent = node_agent(&ctx.caller)?;
     let name = validate_node_name(&a.node)?;
     let version = bounded_version(a.version)?;
-    let (facts, dropped) = match raw_facts(a.facts)? {
-        Some(raw) => bound_facts(&raw),
-        None => (Map::new(), Vec::new()),
+    let (mut facts, dropped, raw_had_code_sha) = match raw_facts(a.facts)? {
+        Some(raw) => {
+            let had = raw.contains_key("code_sha");
+            let (f, d) = bound_facts(&raw);
+            (f, d, had)
+        }
+        None => (Map::new(), Vec::new(), false),
     };
     let cap = i64::from(ctx.hub.cfg().node_max_per_agent);
     // The node belongs to the registering caller's organization, for good
@@ -1065,7 +1085,18 @@ async fn node_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
             // A device acceptance vouched for the code and harnesses the node
             // had: a registration that changes them ends it.
             if let Some((_, _, _, old_facts, _, node_id)) = &existing {
-                let moved = moved_acceptance_facts(&load_facts(old_facts), &facts);
+                let old = load_facts(old_facts);
+                let accepted_sha = super::node_queue::acceptance::active_code_sha(tx, &org, &name)?;
+                // `code_sha` may arrive by heartbeat only: an ordinary restart
+                // registration that omits `code_sha` keeps the stored one so a
+                // later heartbeat with a different SHA is still detected.
+                if !raw_had_code_sha
+                    && let Some(prev_sha) = old.get("code_sha")
+                {
+                    facts.insert("code_sha".into(), prev_sha.clone());
+                }
+                let cleared_code_sha = raw_had_code_sha && !facts.contains_key("code_sha");
+                let moved = moved_acceptance_facts(&old, &facts, accepted_sha.as_deref(), cleared_code_sha);
                 if !moved.is_empty() {
                     let why = format!("node_changed ({})", moved.join(", "));
                     super::node_queue::acceptance::void_tx(tx, &org, &name, node_id.as_deref(), &why, false)?;
@@ -1163,7 +1194,9 @@ async fn node_heartbeat(ctx: ToolCtx, a: HeartbeatArgs) -> UaResult<Value> {
                 let old = load_facts(&stored);
                 let (facts, d) = heartbeat_facts(old.clone(), &update);
                 dropped = d;
-                let moved = moved_acceptance_facts(&old, &facts);
+                let accepted_sha = super::node_queue::acceptance::active_code_sha(tx, &org, &name)?;
+                let cleared_code_sha = update.contains_key("code_sha") && !facts.contains_key("code_sha");
+                let moved = moved_acceptance_facts(&old, &facts, accepted_sha.as_deref(), cleared_code_sha);
                 if !moved.is_empty() {
                     let why = format!("node_changed ({})", moved.join(", "));
                     super::node_queue::acceptance::void_tx(tx, &org, &name, node_id.as_deref(), &why, false)?;
@@ -1443,18 +1476,21 @@ fn recovery_answer(out: Value, org: &str) -> Value {
 
 /// Run an operator action on `name` in [`action_org`], shaping another
 /// organization's answer with [`recovery_answer`]. The ledger entry is the
-/// action's own `emit` in the node's organization, so another
-/// organization's node gets the neutral originator and only its ids.
-async fn operator_action<F>(ctx: &ToolCtx, name: String, hub: bool, act: F) -> UaResult<Value>
+/// action's own `emit` in the node's organization; under cross-org hub
+/// recovery (`org != caller_org`) the default-org operator's label is
+/// replaced with `"system"` so it never enters another organization's rows
+/// or ledger payloads.
+async fn operator_action<F>(ctx: &ToolCtx, name: String, who: String, hub: bool, act: F) -> UaResult<Value>
 where
-    F: FnOnce(&mut WriteTx<'_>, &str) -> UaResult<Value> + Send + 'static,
+    F: FnOnce(&mut WriteTx<'_>, &str, &str) -> UaResult<Value> + Send + 'static,
 {
     let caller_org = ctx.caller.org_id.clone();
     ctx.hub
         .db()
         .write_async(move |tx| {
             let org = action_org(tx, &caller_org, &name, hub)?;
-            let out = act(tx, &org)?;
+            let actor = if org == caller_org { who.as_str() } else { "system" };
+            let out = act(tx, &org, actor)?;
             Ok(if org == caller_org { out } else { recovery_answer(out, &org) })
         })
         .await
@@ -1470,7 +1506,10 @@ async fn change_retirement(ctx: ToolCtx, a: RetireArgs, retire: bool) -> UaResul
     let name = validate_node_name(&a.node)?;
     let reason = retire_reason(a.reason.as_deref())?;
     let n = name.clone();
-    operator_action(&ctx, name, hub, move |tx, org| set_retired(tx, org, &n, &who, &reason, retire)).await
+    operator_action(&ctx, name, who, hub, move |tx, org, actor| {
+        set_retired(tx, org, &n, actor, &reason, retire)
+    })
+    .await
 }
 
 /// `coordination_manage(action="node_retire")`.
@@ -1630,7 +1669,7 @@ pub(crate) async fn node_forget(ctx: ToolCtx, a: RetireArgs) -> UaResult<Value> 
     let name = validate_node_name(&a.node)?;
     let reason = retire_reason(a.reason.as_deref())?;
     let n = name.clone();
-    operator_action(&ctx, name, hub, move |tx, org| forget(tx, org, &n, &who, &reason)).await
+    operator_action(&ctx, name, who, hub, move |tx, org, actor| forget(tx, org, &n, actor, &reason)).await
 }
 
 pub fn register(r: &mut Registry) {

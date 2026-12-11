@@ -6,11 +6,13 @@
 //! only source, so it runs the same under `--no-default-features`):
 //!
 //! - `EventInput::new`'s first argument, and `org_id` in an `EventInput { .. }`
-//!   literal, must be `DEFAULT_ORG`. An event carries the organization of
-//!   the row it is about, never the caller's, so `caller.org_id` or any other
-//!   expression fails. The one exception is the vault ingest mark
-//!   ([`EVENT_ORG_ALLOWED`]), whose event names the organization its row was
-//!   just written in;
+//!   literal, must be either `DEFAULT_ORG` (only in the exact-count allowlists
+//!   [`GLOBAL_DEFAULT_EVENT_FILES`] and [`LEGACY_DEFAULT_EVENT_FILES`]) or an
+//!   explicit row-org expression pinned in [`EVENT_ORG_ALLOWED`]. An event
+//!   carries the organization of the row it is about, never `caller.org_id` or
+//!   an arbitrary expression. Every non-method `emit(` / `org_emit(` call is
+//!   counted in the same two-way ratchet, and aliasing `EventInput`, `emit`, or
+//!   `org_emit` with `as` outside tests is forbidden;
 //! - `org_id` in a `Caller { .. }` literal must be `DEFAULT_ORG`; the
 //!   shorthand `Caller { org_id, .. }` fails too. The one exception is the
 //!   HTTP resolver ([`RESOLVER_ALLOWED`]): `caller_for` builds a caller in
@@ -114,19 +116,246 @@ const SYSTEM_FOR_ALLOWED: &[(&str, usize)] = &[("ua-tools/src/families/github/mo
 /// credential resolved to, `id.org_id`.
 const RESOLVER_ALLOWED: &[(&str, usize)] = &[("ua-server/src/auth.rs", 2)];
 
-/// The only places `EventInput::new` may name an organization other than
-/// `DEFAULT_ORG`, as (path suffix, the exact argument, calls allowed there):
-/// the vault ingest mark's `record_mark`. Its row and its event both carry
-/// `m.org`, the caller's organization, and the upsert's `DO UPDATE ... WHERE
-/// vault_ingest_ledger.org_id = excluded.org_id` (a refusal when it touches
-/// nothing) makes `m.org` the affected row's organization, as the rule
-/// requires. Every vault tool is fenced to the default organization
-/// (`require_hub_org`), so the value is `DEFAULT_ORG` today; naming the
-/// caller's organization keeps the row and the event right if that fence is
-/// lifted. Nothing else may name a non-default organization.
+/// The places `EventInput::new` names the affected row's organization rather
+/// than `DEFAULT_ORG`, as `(path suffix, exact org expression, calls allowed)`.
+/// Every converted tenant family joins this list with its exact row-org
+/// expression so a site can never accidentally pass `caller.org_id` instead of
+/// the affected row's organization.
 const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-tools/src/families/vault/ingest.rs", "m.org", 1),
+    ("ua-tools/src/families/node_queue/mod.rs", "org", 1),
+    ("ua-tools/src/families/managed_secrets.rs", "org", 2),
+    ("ua-tools/src/families/managed_secrets.rs", "&org", 2),
+    ("ua-tools/src/families/github/credentials.rs", "&org", 2),
+    ("ua-tools/src/families/harness_config/mod.rs", "org", 1),
     ("ua-tools/src/families/routines.rs", "&org", 5),
+];
+
+/// Hub-global files whose `EventInput::new(DEFAULT_ORG, ...)` sites represent
+/// permanently hub-scoped state (login, OAuth, backup, evidence keys, ledger
+/// markers, bootstrap, hub-only MCP/Slack/Zulip/Vault/Workspace/provider
+/// accounts, CLI tokens, gateway decision log).
+const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
+    ("ua-cli/src/main.rs", 2),
+    ("ua-cli/src/ops/init.rs", 1),
+    ("ua-server/src/login.rs", 9),
+    ("ua-server/src/oauth/authorize.rs", 1),
+    ("ua-server/src/oauth/register.rs", 2),
+    ("ua-server/src/oauth/store.rs", 1),
+    ("ua-server/src/oauth/token.rs", 3),
+    ("ua-store/src/backup.rs", 1),
+    ("ua-store/src/evidence.rs", 5),
+    ("ua-store/src/ledger.rs", 1),
+    ("ua-store/src/people.rs", 1),
+    ("ua-tools/src/config_revisions.rs", 1),
+    ("ua-tools/src/families/audit/mod.rs", 1),
+    ("ua-tools/src/families/mcp/gateway.rs", 1),
+    ("ua-tools/src/families/mcp/mod.rs", 3),
+    ("ua-tools/src/families/provider_accounts.rs", 1),
+    ("ua-tools/src/families/slack.rs", 10),
+    ("ua-tools/src/families/tokens.rs", 1),
+    ("ua-tools/src/families/vault/mod.rs", 1),
+    ("ua-tools/src/families/workspace/mod.rs", 1),
+    ("ua-tools/src/families/zulip.rs", 5),
+    ("ua-tools/src/registry.rs", 1),
+];
+
+/// Free-function and path-qualified emitter names that still hard-code
+/// `DEFAULT_ORG` internally. Every non-method, non-definition call to these
+/// (`emit(` or `org_emit(` whether bare after `use`, `use super::*`, or
+/// path-qualified) counts against [`LEGACY_DEFAULT_EVENT_FILES`] in the same
+/// exact two-way ratchet as `EventInput::new(DEFAULT_ORG, ...)` and
+/// `EventInput { org_id: DEFAULT_ORG, .. }` literals.
+///
+/// Scope note: this scanner matches emitters by name (`EventInput`, `emit`,
+/// `org_emit`). Public helpers with other names that write `DEFAULT_ORG`
+/// events internally (e.g. `approvals::refused`, `ua_deliverables::create`,
+/// `governance::bindings::project_repo_bind`) are out of scope at their call
+/// sites and are instead pinned at their defining files in
+/// [`LEGACY_DEFAULT_EVENT_FILES`].
+///
+/// Rename convention: when converting a file's `emit` or `org_emit` helper to
+/// write the affected row's `org_id`, rename it (e.g. `emit_for_org` or
+/// `append_event`) or inline `EventInput::new(row_org, ...)` so the converted
+/// file leaves [`LEGACY_DEFAULT_EVENT_FILES`] cleanly without tripping this
+/// name-based check.
+const LEGACY_EMIT_CALLEES: &[&str] = &["emit(", "org_emit("];
+
+/// Aliasing `EventInput`, `emit`, or `org_emit` outside tests could hide a
+/// `DEFAULT_ORG` ledger write from the scanner; forbid it.
+const FORBIDDEN_ALIASES: &[&str] = &["EventInput as ", "emit as ", "org_emit as "];
+
+/// Ranges `(start, end)` of `use ...;` statements (single- or multi-line) in
+/// masked source `m`.
+fn use_stmt_ranges(m: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = m[pos..].find("use ") {
+        let at = pos + rel;
+        let word_start = m[..at].chars().next_back().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+        if word_start && let Some(semi) = m[at..].find(';') {
+            out.push((at, at + semi + 1));
+            pos = at + semi + 1;
+        } else {
+            pos = at + 4;
+        }
+    }
+    out
+}
+
+fn in_ranges(ranges: &[(usize, usize)], at: usize) -> bool {
+    ranges.iter().any(|&(s, e)| at >= s && at < e)
+}
+
+/// Detect indirect references to `EventInput`, `EventInput::new`, `emit`, or
+/// `org_emit` that could bypass call-site counting outside `use` statements
+/// and `fn` definitions:
+/// - type aliases ending in `= ...EventInput;`
+/// - UFCS `<...EventInput>::`
+/// - function-value references `EventInput::new` not followed by `(`
+/// - bare or path-qualified `emit` / `org_emit` not followed by `(` or `!`
+fn find_indirections(m: &str) -> Vec<(usize, &'static str)> {
+    let uses = use_stmt_ranges(m);
+    let mut out = Vec::new();
+
+    // 1. Type alias `= EventInput;` or `= foo::EventInput;`
+    for (at, _) in m.match_indices("EventInput;") {
+        let before = m[..at].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == ':');
+        if before.trim_end().ends_with('=') && !in_ranges(&uses, at) {
+            out.push((at, "= EventInput;"));
+        }
+    }
+
+    // 2. UFCS `<EventInput>::` or `<foo::EventInput>::`
+    for (at, _) in m.match_indices("EventInput>::") {
+        let before = m[..at].trim_end_matches(|c: char| c.is_alphanumeric() || c == '_' || c == ':');
+        if before.trim_end().ends_with('<') && !in_ranges(&uses, at) {
+            out.push((at, "<EventInput>::"));
+        }
+    }
+
+    // 3. `EventInput::new` not followed by `(` (e.g. `let mk = EventInput::new;`)
+    for (at, _) in m.match_indices("EventInput::new") {
+        let after = &m[at + "EventInput::new".len()..];
+        let next = after.chars().next();
+        if next.is_none_or(|c| c != '(' && !c.is_alphanumeric() && c != '_') && !in_ranges(&uses, at) {
+            out.push((at, "EventInput::new"));
+        }
+    }
+
+    // 4. `emit` / `org_emit` used as a value (not followed by `(` or `!`, not a
+    //    method `.emit`, not `fn emit`, and outside `use ...;`).
+    for sym in ["emit", "org_emit"] {
+        for (at, _) in m.match_indices(sym) {
+            if in_ranges(&uses, at) {
+                continue;
+            }
+            if let Some(prev) = m[..at].chars().next_back()
+                && (prev == '.' || prev.is_alphanumeric() || prev == '_')
+            {
+                continue;
+            }
+            let after = &m[at + sym.len()..];
+            if let Some(next) = after.chars().next()
+                && (next == '(' || next == '!' || next.is_alphanumeric() || next == '_')
+            {
+                continue;
+            }
+            let before = m[..at].trim_end();
+            if before.strip_suffix("fn").is_some_and(|b| b.is_empty() || b.ends_with(char::is_whitespace)) {
+                continue;
+            }
+            out.push((at, sym));
+        }
+    }
+
+    out
+}
+
+/// Find every non-method, non-definition call to `callee` (e.g. `"emit("` or
+/// `"org_emit("`) in `m`. Matches bare `emit(` and path-qualified
+/// `foo::emit(`, skipping method calls (`.emit(`), identifiers ending in the
+/// name (`can_emit(`), and definitions (`fn emit(`).
+fn find_free_calls<'a>(m: &'a str, callee: &'a str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (at, _) in m.match_indices(callee) {
+        if let Some(prev) = m[..at].chars().next_back()
+            && (prev == '.' || prev.is_alphanumeric() || prev == '_')
+        {
+            continue;
+        }
+        let before = m[..at].trim_end();
+        if before.strip_suffix("fn").is_some_and(|b| b.is_empty() || b.ends_with(char::is_whitespace)) {
+            continue;
+        }
+        out.push(at);
+    }
+    out
+}
+
+/// Tenant-scoped files whose `DEFAULT_ORG` event sites (direct
+/// `EventInput::new(DEFAULT_ORG, ...)`, `EventInput { org_id: DEFAULT_ORG, .. }`
+/// struct literals, and non-method `emit(` / `org_emit(` calls) are still
+/// pending migration to the affected row's organization (task #2954). This
+/// list only shrinks: each family leaves it in the same PR that converts its
+/// ledger writes to `EVENT_ORG_ALLOWED`, so no converted file can regress to
+/// `DEFAULT_ORG` and no stale entry can linger.
+const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
+    ("ua-deliverables/src/files.rs", 4),
+    ("ua-deliverables/src/lib.rs", 2),
+    ("ua-memory/src/lifecycle.rs", 4),
+    ("ua-memory/src/note.rs", 1),
+    ("ua-memory/src/save.rs", 3),
+    ("ua-store/src/graph.rs", 1),
+    ("ua-store/src/org.rs", 1),
+    ("ua-tools/src/approvals.rs", 4),
+    ("ua-tools/src/families/agents.rs", 8),
+    ("ua-tools/src/families/code/index.rs", 1),
+    ("ua-tools/src/families/code/lint.rs", 1),
+    ("ua-tools/src/families/continuity/conversation.rs", 1),
+    ("ua-tools/src/families/continuity/handoff.rs", 7),
+    ("ua-tools/src/families/continuity/merged.rs", 2),
+    ("ua-tools/src/families/continuity/queue.rs", 4),
+    ("ua-tools/src/families/continuity/workflow.rs", 5),
+    ("ua-tools/src/families/cycles.rs", 1),
+    ("ua-tools/src/families/delegation.rs", 6),
+    ("ua-tools/src/families/dispatch/credential.rs", 3),
+    ("ua-tools/src/families/dispatch/mod.rs", 1),
+    ("ua-tools/src/families/evidence.rs", 2),
+    ("ua-tools/src/families/export.rs", 2),
+    ("ua-tools/src/families/github/authz.rs", 4),
+    ("ua-tools/src/families/github/mod.rs", 1),
+    ("ua-tools/src/families/github/poll.rs", 1),
+    ("ua-tools/src/families/github/webhook.rs", 2),
+    ("ua-tools/src/families/governance/bindings.rs", 2),
+    ("ua-tools/src/families/governance/claim_release.rs", 2),
+    ("ua-tools/src/families/governance/holds.rs", 1),
+    ("ua-tools/src/families/governance/lifecycle.rs", 6),
+    ("ua-tools/src/families/governance/proposals.rs", 7),
+    ("ua-tools/src/families/governance/worktrees.rs", 1),
+    ("ua-tools/src/families/graph.rs", 2),
+    ("ua-tools/src/families/messaging.rs", 2),
+    ("ua-tools/src/families/node_queue/claim.rs", 1),
+    ("ua-tools/src/families/node_queue/credentials.rs", 3),
+    ("ua-tools/src/families/node_queue/mod.rs", 1),
+    ("ua-tools/src/families/node_queue/relay.rs", 1),
+    ("ua-tools/src/families/nodes.rs", 4),
+    ("ua-tools/src/families/notify.rs", 4),
+    ("ua-tools/src/families/plans.rs", 11),
+    ("ua-tools/src/families/relay/mod.rs", 10),
+    ("ua-tools/src/families/routines.rs", 1),
+    ("ua-tools/src/families/sessions_lifecycle.rs", 1),
+    ("ua-tools/src/families/skill_registry.rs", 6),
+    ("ua-tools/src/families/skill_sources/mod.rs", 2),
+    ("ua-tools/src/families/tasks/comments.rs", 1),
+    ("ua-tools/src/families/tasks/goals.rs", 5),
+    ("ua-tools/src/families/tasks/graph.rs", 5),
+    ("ua-tools/src/families/tasks/mod.rs", 1),
+    ("ua-tools/src/families/tasks/write.rs", 9),
+    ("ua-tools/src/families/tokens.rs", 2),
+    ("ua-tools/src/families/wake.rs", 2),
+    ("ua-tools/src/families/workflows/engine.rs", 3),
+    ("ua-tools/src/sessions.rs", 1),
 ];
 
 /// The value the resolver's literals may set `org_id` to.
@@ -136,11 +365,47 @@ const RESOLVER_ORG: &str = "id.org_id.clone()";
 const GITHUB_CALLER_FOR_HOME: &str = "ua-tools/src/families/github/";
 
 fn findings(files: &[(PathBuf, String)]) -> Vec<String> {
+    findings_with_default_ratchet(files, false, false)
+}
+
+fn findings_with_default_ratchet(
+    files: &[(PathBuf, String)],
+    enforce_default_allowlist: bool,
+    check_unvisited: bool,
+) -> Vec<String> {
     let mut out = Vec::new();
+    let mut visited_global: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
+    let mut visited_legacy: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
     for (path, src) in files {
         let name = path.display();
         let m = without_tests(src);
         let unix_path = path.to_string_lossy().replace('\\', "/");
+        let global_entry =
+            GLOBAL_DEFAULT_EVENT_FILES.iter().find(|(suffix, _)| unix_path.ends_with(suffix)).copied();
+        let legacy_entry =
+            LEGACY_DEFAULT_EVENT_FILES.iter().find(|(suffix, _)| unix_path.ends_with(suffix)).copied();
+        if let Some((suffix, _)) = global_entry {
+            visited_global.insert(suffix);
+        }
+        if let Some((suffix, _)) = legacy_entry {
+            visited_legacy.insert(suffix);
+        }
+        let allowed_cap = global_entry.map_or(0, |(_, g)| g) + legacy_entry.map_or(0, |(_, l)| l);
+        let mut default_count = 0usize;
+        let mut record_default = |at: usize, what: &str, out: &mut Vec<String>| {
+            if !enforce_default_allowlist {
+                return;
+            }
+            default_count += 1;
+            if default_count > allowed_cap {
+                out.push(format!(
+                    "{name}:{}: {what} writes a DEFAULT_ORG event outside GLOBAL_DEFAULT_EVENT_FILES / \
+                     LEGACY_DEFAULT_EVENT_FILES (allowed {allowed_cap}, saw {default_count}); tenant \
+                     events must write the affected row's org_id",
+                    line_of(&m, at)
+                ));
+            }
+        };
         let mut resolver_left =
             RESOLVER_ALLOWED.iter().find(|(suffix, _)| unix_path.ends_with(suffix)).map_or(0, |(_, n)| *n);
         for ty in ["Caller", "EventInput"] {
@@ -152,30 +417,35 @@ fn findings(files: &[(PathBuf, String)]) -> Vec<String> {
                 }
                 let open = at + ty.len() + 1;
                 let body = &m[open + 1..close_brace(&m, open) - 1];
-                if let Some(v) = org_field(body)
-                    && !is_default_org(v)
-                {
-                    if ty == "Caller" && resolver_left > 0 && v == RESOLVER_ORG {
-                        resolver_left -= 1;
-                        continue;
+                if let Some(v) = org_field(body) {
+                    if !is_default_org(v) {
+                        if ty == "Caller" && resolver_left > 0 && v == RESOLVER_ORG {
+                            resolver_left -= 1;
+                            continue;
+                        }
+                        out.push(format!(
+                            "{name}:{}: {ty} literal sets org_id to `{v}`, not DEFAULT_ORG",
+                            line_of(&m, at)
+                        ));
+                    } else if ty == "EventInput" {
+                        record_default(at, "EventInput literal", &mut out);
                     }
-                    out.push(format!(
-                        "{name}:{}: {ty} literal sets org_id to `{v}`, not DEFAULT_ORG",
-                        line_of(&m, at)
-                    ));
                 }
             }
         }
-        let (mut event_left, event_org) = EVENT_ORG_ALLOWED
+        let mut event_allowed: Vec<(&str, usize)> = EVENT_ORG_ALLOWED
             .iter()
-            .find(|(suffix, _, _)| unix_path.ends_with(suffix))
-            .map_or((0, ""), |(_, v, n)| (*n, *v));
+            .filter(|(suffix, _, _)| unix_path.ends_with(suffix))
+            .map(|(_, expr, n)| (*expr, *n))
+            .collect();
         for at in find_all(&m, "EventInput::new(") {
             let from = at + "EventInput::new(".len();
             let arg = expr_at(&m, from, m.len());
             if !is_default_org(arg) {
-                if event_left > 0 && arg == event_org {
-                    event_left -= 1;
+                if let Some((_, left)) =
+                    event_allowed.iter_mut().find(|(expr, left)| *expr == arg && *left > 0)
+                {
+                    *left -= 1;
                     continue;
                 }
                 out.push(format!(
@@ -183,7 +453,44 @@ fn findings(files: &[(PathBuf, String)]) -> Vec<String> {
                      organization of the affected row)",
                     line_of(&m, at)
                 ));
+            } else {
+                record_default(at, "EventInput::new", &mut out);
             }
+        }
+        for alias in FORBIDDEN_ALIASES {
+            for (at, _) in m.match_indices(alias) {
+                if let Some(prev) = m[..at].chars().next_back()
+                    && (prev.is_alphanumeric() || prev == '_')
+                {
+                    continue;
+                }
+                if enforce_default_allowlist {
+                    out.push(format!(
+                        "{name}:{}: aliasing `{}` outside tests bypasses org_guard",
+                        line_of(&m, at),
+                        alias.trim()
+                    ));
+                }
+            }
+        }
+        if enforce_default_allowlist {
+            for (at, what) in find_indirections(&m) {
+                out.push(format!(
+                    "{name}:{}: indirect reference `{what}` outside tests bypasses org_guard",
+                    line_of(&m, at)
+                ));
+            }
+        }
+        for callee in LEGACY_EMIT_CALLEES {
+            for at in find_free_calls(&m, callee) {
+                record_default(at, callee.trim_end_matches('('), &mut out);
+            }
+        }
+        if enforce_default_allowlist && default_count < allowed_cap {
+            out.push(format!(
+                "{name}: GLOBAL_DEFAULT_EVENT_FILES / LEGACY_DEFAULT_EVENT_FILES allows {allowed_cap} \
+                 DEFAULT_ORG site(s) but only {default_count} remain; shrink or remove the entry"
+            ));
         }
         for (at, _) in m.match_indices(".org_id =") {
             if m[at..].starts_with(".org_id ==") {
@@ -228,6 +535,22 @@ fn findings(files: &[(PathBuf, String)]) -> Vec<String> {
             }
         }
     }
+    if enforce_default_allowlist && check_unvisited {
+        for &(suffix, cap) in GLOBAL_DEFAULT_EVENT_FILES {
+            if cap == 0 || !visited_global.contains(suffix) {
+                out.push(format!(
+                    "GLOBAL_DEFAULT_EVENT_FILES entry {suffix:?} (cap {cap}) matches no file or has zero cap"
+                ));
+            }
+        }
+        for &(suffix, cap) in LEGACY_DEFAULT_EVENT_FILES {
+            if cap == 0 || !visited_legacy.contains(suffix) {
+                out.push(format!(
+                    "LEGACY_DEFAULT_EVENT_FILES entry {suffix:?} (cap {cap}) matches no file or has zero cap"
+                ));
+            }
+        }
+    }
     out
 }
 
@@ -252,7 +575,7 @@ fn non_test_callers_and_events_are_in_the_default_organization() {
         })
         .sum();
     assert!(events > 100, "found only {events} EventInput::new and emit( calls outside tests");
-    let found = findings(&files);
+    let found = findings_with_default_ratchet(&files, true, true);
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
@@ -340,6 +663,89 @@ fn the_vault_ingest_mark_is_the_one_event_in_the_callers_organization() {
         let found = at(path, &format!("fn f() {{ {call} }}"));
         assert_eq!(found.len(), 1, "{path}: {found:?}");
     }
+}
+
+#[test]
+fn converted_and_unlisted_files_cannot_write_default_org_events() {
+    let check_default = |path: &str, src: &str| {
+        findings_with_default_ratchet(&[(PathBuf::from(path), src.to_string())], true, false)
+    };
+    // Converted families (managed_secrets, github/credentials) and brand-new files
+    // must not regress to DEFAULT_ORG via EventInput::new, struct literal, qualified
+    // or bare imported/super-glob emit/org_emit, or EventInput/emit aliasing.
+    for path in [
+        "crates/ua-tools/src/families/managed_secrets.rs",
+        "crates/ua-tools/src/families/github/credentials.rs",
+        "crates/ua-tools/src/families/brand_new_family.rs",
+        "crates/ua-tools/src/families/tasks/new_sub.rs",
+        "crates/ua-memory/src/new_mod.rs",
+    ] {
+        for (kind, snippet) in [
+            ("EventInput::new", "fn f() { EventInput::new(ua_core::DEFAULT_ORG, \"x\", p); }"),
+            (
+                "EventInput literal",
+                "fn f() { let _ = EventInput { org_id: ua_core::DEFAULT_ORG.into(), channel: c, payload: p }; }",
+            ),
+            ("agents::emit", "fn f() { crate::families::agents::emit(tx, org, c, p, by, None); }"),
+            ("tasks::emit", "fn f() { crate::families::tasks::emit(tx, org, c, p, by); }"),
+            ("plans::emit", "fn f() { crate::families::plans::emit(tx, caller, c, p); }"),
+            ("node_queue::emit", "fn f() { super::node_queue::emit(tx, org, c, p, by, None); }"),
+            ("bare imported emit", "use crate::families::tasks::emit; fn f() { emit(tx, org, c, p, by); }"),
+            ("super::* emit", "use super::*; fn f() { emit(tx, org, c, p, by); }"),
+            ("skill_registry::emit", "use super::skill_registry::emit; fn f() { emit(tx, c, p, by); }"),
+            ("note::emit", "fn f() { crate::note::emit(tx, org, c, p, by); }"),
+            ("delegation::org_emit", "fn f() { delegation::org_emit(tx, org, caller, c, p); }"),
+        ] {
+            let found = check_default(path, snippet);
+            assert_eq!(found.len(), 1, "{path} ({kind}): {found:?}");
+            assert!(found[0].contains("DEFAULT_ORG event outside"), "{path} ({kind}): {found:?}");
+        }
+        for (kind, snippet) in [
+            (
+                "EventInput alias",
+                "use ua_store::EventInput as Ev; fn f() { Ev::new(ua_core::DEFAULT_ORG, \"x\", p); }",
+            ),
+            ("emit alias", "use crate::families::tasks::emit as e; fn f() { e(tx, org, c, p, by); }"),
+            (
+                "org_emit alias",
+                "use crate::families::delegation::org_emit as oe; fn f() { oe(tx, org, caller, c, p); }",
+            ),
+            ("type alias EventInput", "type Ev = ua_store::EventInput; fn f() { let _ = Ev::new(x, y, z); }"),
+            (
+                "UFCS <EventInput>::",
+                "fn f() { let _ = <ua_store::EventInput>::new(ua_core::DEFAULT_ORG, \"x\", p); }",
+            ),
+            ("EventInput::new value", "fn f() { let mk = EventInput::new; let _ = mk(d, \"x\", p); }"),
+            ("bare emit value", "use crate::families::tasks::emit; fn f() { let _ = items.map(emit); }"),
+            ("qualified emit value", "fn f() { let e = tasks::emit; e(tx, org, c, p, by); }"),
+            ("org_emit value", "fn f() { let e = delegation::org_emit; e(tx, org, caller, c, p); }"),
+        ] {
+            let found = check_default(path, snippet);
+            assert_eq!(found.len(), 1, "{path} ({kind}): {found:?}");
+            assert!(found[0].contains("bypasses org_guard"), "{path} ({kind}): {found:?}");
+        }
+    }
+    // Method calls like `self.emit(...)` are not legacy ledger emitters.
+    assert!(
+        check_default("crates/ua-tools/src/families/brand_new_family.rs", "fn f() { self.emit(x); }")
+            .is_empty()
+    );
+    // Global files are also two-way exact: spare allowance cannot accumulate.
+    let spare = check_default("crates/ua-tools/src/registry.rs", "fn f() {}");
+    assert_eq!(spare.len(), 1, "{spare:?}");
+    assert!(spare[0].contains("shrink or remove"), "{spare:?}");
+
+    // Converted families may write their pinned row-org expression, not caller.org_id.
+    let ok = check_default(
+        "crates/ua-tools/src/families/managed_secrets.rs",
+        "fn f() { EventInput::new(org, \"a\", p); EventInput::new(&org, \"b\", p); }",
+    );
+    assert!(ok.is_empty(), "{ok:?}");
+    let bad = check_default(
+        "crates/ua-tools/src/families/managed_secrets.rs",
+        "fn f() { EventInput::new(caller.org_id, \"a\", p); }",
+    );
+    assert_eq!(bad.len(), 1, "{bad:?}");
 }
 
 #[test]

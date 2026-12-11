@@ -79,7 +79,8 @@ pub struct SaveArgs {
     /// its content. Safe on a peer's note. Needs `id`.
     #[serde(default)]
     pub append: bool,
-    /// Replace a note owned by another author. The replaced content is kept
+    /// Replace or supersede a note owned by another author. Restricted to a
+    /// verified human operator; on in-place update the replaced content is kept
     /// as an attributed tombstone at the end of the new content.
     #[serde(default)]
     pub overwrite: bool,
@@ -181,12 +182,14 @@ fn register_save(r: &mut Registry) {
     r.add(
         tool(
             "memory_save",
-            "Create a memory note (omit id) or update one (pass id). Replacing a note another author owns is \
-             refused unless overwrite=True (the old text is kept as a tombstone); append=True adds an attributed \
-             block instead. Omitted title/tags keep stored values on update. Supports salience, confidence, \
-             expires_at, supersedes (create only), contradicts, epistemic/evidence, idempotency_key and \
-             expected_revision (compare-and-set). The broadcast tag and salience above 0.8 are human-only. \
-             Every content or tag change is kept in the note's version history. Returns {id, created, revision}.",
+            "Create a memory note (omit id) or update one (pass id). Replacing or superseding a note another \
+             author owns is refused unless a verified human operator passes overwrite=True (on in-place update \
+             the old text is kept as a tombstone); append=True adds an attributed block instead. Omitted \
+             title/tags keep stored values on update. Supports salience, confidence, expires_at, supersedes \
+             (create only), contradicts, epistemic/evidence, idempotency_key and expected_revision \
+             (compare-and-set). The broadcast tag and salience above 0.8 are human-only (including updates, \
+             appends, supersedes and restores). Every content or tag change is kept in the note's version \
+             history. Returns {id, created, revision}.",
             save,
         )
         .family("memory"),
@@ -379,8 +382,9 @@ fn register_lifecycle(r: &mut Registry) {
         tool(
             "memory_restore",
             "Re-promote a superseded note (clears superseded_by), or undo a soft delete in place from the newest \
-             version recorded before the delete. Undeleting needs the owner or a human; a note a human deleted \
-             needs a human. Returns {id, restored, was_superseded_by}.",
+             version recorded before the delete. Both un-superseding and undeleting need the owner or a verified \
+             human; a note superseded or deleted by a human (or a broadcast / salience > 0.8 note) needs a \
+             verified human. Returns {id, restored, was_superseded_by}.",
             restore,
         )
         .family("memory"),
