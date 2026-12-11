@@ -201,6 +201,7 @@ pub(crate) fn plus(t: Timestamp, secs: i64) -> Timestamp {
 /// refuses.
 pub(crate) fn label_refused(hub: &Hub, c: &Connection, org: &str, label: &str) -> bool {
     hub.cfg().revoked_agents.iter().any(|r| r.eq_ignore_ascii_case(label))
+        // A failed read counts the label as a person's, so it is refused.
         || ua_org::people::is_person_label(c, hub.cfg(), org, label).unwrap_or(true)
 }
 

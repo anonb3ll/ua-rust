@@ -2201,15 +2201,22 @@ owner stays `Member`, holding none.
   bootstrap tombstone's (case-insensitively) and that user is a hub owner
   (active, created by the bootstrap, still configured). So a suspended
   user's static token, Slack mapping and CLI label lose human authority, as
-  its Control Center sessions already did; a renamed membership keeps it, as
-  `is_hub_owner` does. The local CLI runs the once-only bootstrap before it
+  its Control Center sessions already did. A renamed membership keeps
+  authority under its bootstrap label, and the new name carries none until
+  M2c reads memberships: the tombstone is the bootstrap's record, and a
+  rename does not mint authority under a name the bootstrap never saw. The
+  local CLI runs the once-only bootstrap before it
   asks (the hub host, from configuration). A Slack mapping whose person is
   not a hub owner maps to nobody (`unmapped_identity`).
 - **A person's name is read from the membership rows**
   (`ua_org::people::is_person_label`): any membership of the organization
   asked about under that name, whatever its role or status, and in the
   default organization also a configured human identity and a bootstrap
-  tombstone's label. It is what keeps people and agents apart, wider than the
+  tombstone's label. A tombstone's label stays a person's for good, whatever
+  its user's status: users are suspended, never deleted, and the check errs
+  toward refusing a machine credential under a person's name (tightening it
+  to a status check would reopen that gap). It is what keeps people and
+  agents apart, wider than the
   configuration list: no OAuth grant subject, configured OAuth client or
   consent-page identity, no node or dispatch session credential, and no
   managed agent token (`human_label_refused`) is ever a person's; a node item
@@ -2228,8 +2235,9 @@ owner stays `Member`, holding none.
   now asks `human_kind`).
 
 Tests: `crates/ua-org/tests/humans.rs` (a credential label is a hub owner's
-only after the bootstrap, while its user is active and configured, and
-whatever its membership is renamed to; a person's name is answered for one
+only after the bootstrap, while its user is active and configured, under its
+bootstrap label whatever its membership is renamed to, and the new name is
+none; a person's name is answered for one
 organization, any role or status, and a same-named membership elsewhere does
 not count); the CLI's `local_caller` unit tests (a label that is no hub owner
 is never human, confirmed or not). The server and tool test harnesses run

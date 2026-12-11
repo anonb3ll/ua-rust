@@ -297,7 +297,8 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
         .unwrap_or(true);
     // A person's name (a configured human identity, a bootstrap tombstone's
     // label or a default-organization membership; slice M2b) is never an
-    // OAuth subject. A failed read refuses.
+    // OAuth subject. `unwrap_or(true)` fails closed, not open: a failed read
+    // counts the subject as a person, and a person is refused below.
     let person = state
         .hub
         .db()
