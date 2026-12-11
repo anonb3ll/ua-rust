@@ -802,13 +802,21 @@ async fn status_calls_a_row_the_resolver_refuses_unusable() {
 #[tokio::test]
 async fn hub_scoped_secret_users_refuse_another_organizations_caller() {
     // A reviewed config server that injects a hub secret. The refusal comes
-    // before anything is spawned, so the command never runs.
+    // before anything is spawned, so the command never runs; pin a tiny temp
+    // file's SHA-256 so the default-organization caller clears the binary-pin
+    // gate and still reaches `secret_unavailable`.
+    let bin_dir = tempfile::tempdir().unwrap();
+    let fake_bin = bin_dir.path().join("fake-mcp-server-not-real");
+    let fake_bytes = b"fake-mcp-server-not-real\n";
+    std::fs::write(&fake_bin, fake_bytes).unwrap();
+    let fake_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(fake_bytes));
     let h = H::with(|c| {
         c.mcp_servers.insert(
             "docs".into(),
             json!({
                 "transport": "stdio",
-                "command": "/nonexistent/fake-mcp-server-not-real",
+                "command": fake_bin.to_string_lossy(),
+                "binary_sha256": fake_sha,
                 "secrets": [{ "secret": "docs-token", "inject": "env:FAKE_TOKEN" }],
                 "tools": { "echo": "read" },
                 "read_profiles": ["developer", "operator"],
@@ -844,7 +852,7 @@ async fn hub_scoped_secret_users_refuse_another_organizations_caller() {
         }
     }
     // The default organization's caller passes the check and fails later,
-    // for the ordinary reason (no secret stored, no such draft).
+    // for the ordinary reason (no such secret, no such draft).
     if cfg!(feature = "mcp-gateway") {
         let e =
             h.err(&dev(agent(DEFAULT_ORG)), "mcp_gateway", json!({ "server": "docs", "tool": "echo" })).await;
