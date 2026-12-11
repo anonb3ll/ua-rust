@@ -220,6 +220,19 @@ fn future(ts: Option<&str>) -> bool {
     ts.and_then(ua_core::time::parse_ts).is_some_and(|t| t > jiff::Timestamp::now())
 }
 
+/// Provider accounts are hub-level configuration and billing state serving
+/// the default organization only; callers of another organization are refused.
+fn require_hub_org(caller: &ua_core::Caller, _args: &Value) -> UaResult<()> {
+    if caller.org_id == ua_core::DEFAULT_ORG {
+        return Ok(());
+    }
+    Err(UaError::denied(
+        "org_unsupported",
+        "provider accounts are hub-wide operator state serving the default organization only; \
+         nothing was read or changed",
+    ))
+}
+
 fn record(tx: &mut WriteTx<'_>, kind: &str, mut payload: Value, by: &str) -> UaResult<()> {
     payload["kind"] = json!(kind);
     ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, CHANNEL, payload).by(by.to_string()))?;
@@ -734,7 +747,11 @@ async fn update_account(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             if let Some(l) = limit.filter(|l| l != &before.rate_limited_until) {
                 set("rate_limited_until", "rate_limited_until = ?2", text(l))?;
             }
-            if clear_error && before.last_error_class.is_some() {
+            if clear_error
+                && (before.last_error_class.is_some()
+                    || before.last_error_at.is_some()
+                    || before.last_error_run.is_some())
+            {
                 tx.execute(
                     "UPDATE provider_accounts SET last_error_class = NULL, last_error_at = NULL, \
                      last_error_run = NULL WHERE label = ?1",
@@ -781,6 +798,7 @@ async fn disable_account(ctx: ToolCtx, a: DisableArgs) -> UaResult<Value> {
 }
 
 async fn list_accounts(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
+    require_hub_org(&ctx.caller, &Value::Null)?;
     let include_disabled = a.include_disabled.unwrap_or(true);
     ctx.hub
         .db()
@@ -846,6 +864,7 @@ fn recent_runs(c: &Connection, label: &str, limit: i64) -> UaResult<Value> {
 }
 
 async fn quota_status(ctx: ToolCtx, a: QuotaArgs) -> UaResult<Value> {
+    require_hub_org(&ctx.caller, &Value::Null)?;
     let limit = a.recent.unwrap_or(DEFAULT_RECENT);
     if !(1..=MAX_RECENT).contains(&limit) {
         return Err(UaError::invalid(format!("recent must be 1-{MAX_RECENT}")));
@@ -906,6 +925,7 @@ pub fn register(r: &mut Registry) {
              failure applies. No secret or secret name is stored. Returns {account}.",
             register_account,
         )
+        .pre_gate(require_hub_org)
         .family("dispatch"),
     );
     r.add(
@@ -916,6 +936,7 @@ pub fn register(r: &mut Registry) {
              (clear_error). Returns {account, changed}.",
             update_account,
         )
+        .pre_gate(require_hub_org)
         .family("dispatch"),
     );
     r.add(
@@ -926,6 +947,7 @@ pub fn register(r: &mut Registry) {
              provider_account_update(enabled=true). Returns {account, changed}.",
             disable_account,
         )
+        .pre_gate(require_hub_org)
         .family("dispatch"),
     );
     r.add(
@@ -936,6 +958,7 @@ pub fn register(r: &mut Registry) {
             list_accounts,
         )
         .read_only()
+        .pre_gate(require_hub_org)
         .family("dispatch"),
     );
     r.add(
@@ -948,6 +971,7 @@ pub fn register(r: &mut Registry) {
             quota_status,
         )
         .read_only()
+        .pre_gate(require_hub_org)
         .family("dispatch"),
     );
 }

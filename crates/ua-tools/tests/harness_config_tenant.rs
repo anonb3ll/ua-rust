@@ -717,12 +717,29 @@ async fn each_organization_serves_and_reads_only_its_own_bundle_and_proposals() 
         "pending"
     );
 
-    // Every event names the default organization (ORG-EVENT-DEFAULT).
+    // Organization B's harness_config events live in B's own org partition with
+    // neutral originator, and nothing of B leaks into the default org's ledger.
+    assert!(
+        h.scalar(
+            "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.harness_config' AND org_id = 'org-b'"
+        ) > 0,
+        "org-b harness_config events must carry org_id = 'org-b'"
+    );
     assert_eq!(
         h.scalar(
-            "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.harness_config' AND org_id <> 'default'"
+            "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.harness_config' AND org_id = 'org-b' \
+             AND originator <> 'system'"
         ),
-        0
+        0,
+        "org-b harness_config events must use neutral originator"
+    );
+    assert_eq!(
+        h.scalar(
+            "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.harness_config' AND org_id = 'default' \
+             AND payload LIKE '%node-b%'"
+        ),
+        0,
+        "org-b node metadata must not appear in default org's ledger"
     );
 }
 

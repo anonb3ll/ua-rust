@@ -127,6 +127,7 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-tools/src/families/managed_secrets.rs", "org", 2),
     ("ua-tools/src/families/managed_secrets.rs", "&org", 2),
     ("ua-tools/src/families/github/credentials.rs", "&org", 2),
+    ("ua-tools/src/families/harness_config/mod.rs", "org", 1),
 ];
 
 /// Hub-global files whose `EventInput::new(DEFAULT_ORG, ...)` sites represent
@@ -332,7 +333,6 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/governance/proposals.rs", 7),
     ("ua-tools/src/families/governance/worktrees.rs", 1),
     ("ua-tools/src/families/graph.rs", 2),
-    ("ua-tools/src/families/harness_config/mod.rs", 1),
     ("ua-tools/src/families/messaging.rs", 2),
     ("ua-tools/src/families/node_queue/claim.rs", 1),
     ("ua-tools/src/families/node_queue/credentials.rs", 3),
