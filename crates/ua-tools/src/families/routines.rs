@@ -365,16 +365,11 @@ fn create_fire(
         params![id, fire_key, at_text, status, task_id, now, reason, win, matched, subject_key, org],
     )?;
     let run_row = tx.last_insert_rowid();
-    // ORG-EVENT-DEFAULT: the event stays in the default organization's
-    // ledger. Another organization's fire key (client text for an api fire,
-    // a schedule time for a cron one) never reaches it, not even as an
-    // unsalted digest, which a guess could confirm: the event names the
-    // hub-generated receipt row instead (`run:<id>`, unique per fire like the
-    // key), and its originator is the neutral `system`.
     let event_key = if org == ua_core::DEFAULT_ORG { fire_key.to_string() } else { format!("run:{run_row}") };
     ledger::append(
         tx,
-        EventInput::new(ua_core::DEFAULT_ORG,
+        EventInput::new(
+            &org,
             "agent.routine.fired",
             json!({ "routine_id": id, "fire_key": event_key, "status": status, "task_id": task_id, "reason": reason }),
         )
@@ -385,14 +380,16 @@ fn create_fire(
 }
 
 /// Open the oldest queued task of each routine once its earlier work is done.
-/// Returns the released `routine_runs` row ids. Runs for every organization;
-/// each receipt is compared only with its own organization's.
+/// Returns the released `routine_runs` row ids. Runs for every active
+/// organization; each receipt is compared only with its own organization's.
 fn release_queued(tx: &mut WriteTx<'_>) -> UaResult<Vec<i64>> {
     let rows: Vec<(i64, String, i64, i64)> = {
         let mut stmt = tx.prepare(
             "SELECT rr.id, rr.org_id, rr.routine_id, rr.task_id FROM routine_runs rr \
              JOIN tasks t ON t.id = rr.task_id AND t.org_id = rr.org_id \
-             WHERE rr.status = 'queued' AND t.status = 'blocked' ORDER BY rr.id",
+             WHERE rr.status = 'queued' AND t.status = 'blocked' \
+               AND EXISTS (SELECT 1 FROM orgs o WHERE o.id = rr.org_id AND o.status = 'active') \
+             ORDER BY rr.id",
         )?;
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?.collect::<Result<_, _>>()?
     };
@@ -422,7 +419,7 @@ fn release_queued(tx: &mut WriteTx<'_>) -> UaResult<Vec<i64>> {
         ledger::append(
             tx,
             EventInput::new(
-                ua_core::DEFAULT_ORG,
+                &org,
                 "agent.routine.released",
                 json!({ "routine_id": routine_id, "task_id": task_id, "status": "open" }),
             )
@@ -434,9 +431,9 @@ fn release_queued(tx: &mut WriteTx<'_>) -> UaResult<Vec<i64>> {
     Ok(released)
 }
 
-/// A routine of `org` by id; another organization's answers as a missing one.
-fn routine_by_id(c: &Connection, org: &str, id: i64) -> UaResult<Option<Map<String, Value>>> {
-    Ok(c.query_row("SELECT * FROM routines WHERE id = ?1 AND org_id = ?2", params![id, org], routine_row)
+/// A routine of `org` by id including `owner_id` (for internal governance checks).
+fn routine_by_id_raw(c: &Connection, org: &str, id: i64) -> UaResult<Option<Map<String, Value>>> {
+    Ok(c.query_row("SELECT * FROM routines WHERE id = ?1 AND org_id = ?2", params![id, org], row_map)
         .optional()?)
 }
 
@@ -463,22 +460,37 @@ fn require_org(c: &Connection, org: &str) -> UaResult<()> {
     Ok(())
 }
 
-/// Whether `caller` may fire or pause a routine owned by `owner`: the owner
-/// itself, verified, or a verified human.
-fn may_operate(caller: &Caller, owner: &str) -> bool {
-    caller.is_human() || (caller.kind == ActorKind::Agent && caller.label == owner)
-}
-
-fn require_operator(caller: &Caller, routine: &Map<String, Value>) -> UaResult<()> {
+/// Whether `caller` may fire or pause `routine` in `org`: a verified human, or
+/// the routine's owner verified by principal id when `owner_id` is stored
+/// (preventing a new agent that reuses a retired/forgotten label from operating
+/// the previous principal's routines). Legacy rows with `owner_id IS NULL`
+/// (including I6 `forget_reuse` rows) fall back to verified-label equality via
+/// [`crate::families::agents::names_agent`], matching `tasks/write.rs` and
+/// `nodes.rs`.
+fn require_operator(
+    c: &Connection,
+    org: &str,
+    caller: &Caller,
+    routine: &Map<String, Value>,
+) -> UaResult<()> {
     let owner = routine["owner"].as_str().unwrap_or_default();
-    if may_operate(caller, owner) {
-        Ok(())
-    } else {
-        Err(UaError::denied(
-            "not_owner",
-            format!("only the routine's owner ({owner:?}), verified, or a verified human may do this"),
-        ))
+    if caller.is_human() {
+        return Ok(());
     }
+    if let Some(caller_label) = ua_org::authz::verified_label(caller) {
+        let owner_id = routine.get("owner_id").and_then(Value::as_str);
+        let caller_id = match caller.principal() {
+            Some((kind, id)) => (kind == ua_core::PrincipalKind::Agent).then(|| id.to_string()),
+            None => crate::families::agents::holder_id(c, org, caller_label)?,
+        };
+        if crate::families::agents::names_agent(owner, owner_id, caller_label, caller_id.as_deref()) {
+            return Ok(());
+        }
+    }
+    Err(UaError::denied(
+        "not_owner",
+        format!("only the routine's owner ({owner:?}), verified, or a verified human may do this"),
+    ))
 }
 
 /// The caller a routine's workflow runs as: its owner, never wider than the
@@ -486,8 +498,8 @@ fn require_operator(caller: &Caller, routine: &Map<String, Value>) -> UaResult<(
 /// authority is carried only when `attended` (the human owner fired it in
 /// person); an unattended run is an agent under the owner's label, so policy
 /// overlays clamp it like any agent.
-fn owner_caller(hub: &Hub, owner: &str, attended: bool) -> Caller {
-    let kind = if attended && hub.cfg().is_human(owner) { ActorKind::Human } else { ActorKind::Agent };
+fn owner_caller(hub: &Hub, owner: &str, as_human: bool) -> Caller {
+    let kind = if as_human { ActorKind::Human } else { ActorKind::Agent };
     Caller {
         label: owner.to_string(),
         kind,
@@ -501,10 +513,17 @@ fn owner_caller(hub: &Hub, owner: &str, attended: bool) -> Caller {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Attended {
+    Unattended,
+    Human,
+    Member,
+}
+
 /// Run the routine's workflow for one created fire and record the outcome.
 /// The run takes the receipt's organization (its routine's), never a
 /// caller's.
-async fn run_fire_workflow(hub: &Hub, run_row: i64, attended: bool) -> Option<Value> {
+async fn run_fire_workflow(hub: &Hub, run_row: i64, attended: Attended) -> Option<Value> {
     let loaded = hub
         .db()
         .read_async(move |c| {
@@ -514,7 +533,7 @@ async fn run_fire_workflow(hub: &Hub, run_row: i64, attended: bool) -> Option<Va
                 })
                 .optional()?;
             Ok(match receipt {
-                Some((id, org)) => routine_by_id(c, &org, id)?,
+                Some((id, org)) => routine_by_id_raw(c, &org, id)?,
                 None => None,
             })
         })
@@ -523,23 +542,28 @@ async fn run_fire_workflow(hub: &Hub, run_row: i64, attended: bool) -> Option<Va
         .flatten()?;
     let workflow = loaded.get("workflow").and_then(Value::as_str)?.to_string();
     let org = org_of(&loaded).to_string();
+    let mark_status = |org: String, status: &'static str| {
+        let hub = hub.clone();
+        async move {
+            let _ = hub
+                .db()
+                .write_async(move |tx| {
+                    tx.execute(
+                        "UPDATE routine_runs SET workflow_status = ?3 WHERE id = ?1 AND org_id = ?2",
+                        params![run_row, org, status],
+                    )?;
+                    Ok(())
+                })
+                .await;
+        }
+    };
     if org != ua_core::DEFAULT_ORG {
         // The owner's caller can only be built in the default organization
         // until the resolver binds others (`org_guard`), and a workflow must
         // never run one organization's routine under another's caller. The
         // fire's task exists in the routine's organization; its workflow is
         // recorded as not run.
-        let o = org.clone();
-        let _ = hub
-            .db()
-            .write_async(move |tx| {
-                tx.execute(
-                    "UPDATE routine_runs SET workflow_status = 'not_run' WHERE id = ?1 AND org_id = ?2",
-                    params![run_row, o],
-                )?;
-                Ok(())
-            })
-            .await;
+        mark_status(org, "not_run").await;
         return Some(json!({
             "routine_id": loaded.get("id"),
             "workflow": workflow,
@@ -549,12 +573,75 @@ async fn run_fire_workflow(hub: &Hub, run_row: i64, attended: bool) -> Option<Va
         }));
     }
     let owner = loaded["owner"].as_str().unwrap_or_default().to_string();
+    let owner_id = loaded.get("owner_id").and_then(Value::as_str).map(str::to_string);
+    let owner_is_human = hub.cfg().is_human(&owner);
+    // Members never act as agents: if the owner is a non-human member (either
+    // firing in person or recorded in `people` without hub-human status), do
+    // not fall back to an `ActorKind::Agent` caller.
+    let member_owner = if attended == Attended::Member {
+        true
+    } else if owner_is_human {
+        false
+    } else {
+        let (o_org, o_owner) = (org.clone(), owner.clone());
+        match hub.db().read_async(move |c| ua_store::people::membership_by_name(c, &o_org, &o_owner)).await {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    };
+    if member_owner {
+        mark_status(org, "not_run").await;
+        return Some(json!({
+            "routine_id": loaded.get("id"),
+            "workflow": workflow,
+            "run_id": null,
+            "status": "not_run",
+            "error": format!("routine workflows do not run for member owner {owner:?}"),
+        }));
+    }
+    let revoked = hub.cfg().revoked_agents.iter().any(|r| r.eq_ignore_ascii_case(&owner));
+    let stopped = if revoked {
+        Some(format!("routine owner {owner:?} is revoked"))
+    } else {
+        let (o_org, o_owner, o_id) = (org.clone(), owner.clone(), owner_id.clone());
+        match hub
+            .db()
+            .read_async(move |c| -> UaResult<Option<String>> {
+                if let Some(s) = crate::families::governance::stopped(c, &o_owner, o_id.as_deref())? {
+                    return Ok(Some(s.refusal(&o_owner)));
+                }
+                if let Some(oid) = o_id.as_deref()
+                    && crate::families::agents::holder_id(c, &o_org, &o_owner)?.as_deref() != Some(oid)
+                {
+                    return Ok(Some(format!(
+                        "routine owner {o_owner:?} is no longer held by the agent that created this routine"
+                    )));
+                }
+                Ok(None)
+            })
+            .await
+        {
+            Ok(res) => res,
+            Err(e) => Some(format!("could not verify routine owner governance: {e}")),
+        }
+    };
+    if let Some(why) = stopped {
+        mark_status(org, "denied").await;
+        return Some(json!({
+            "routine_id": loaded.get("id"),
+            "workflow": workflow,
+            "run_id": null,
+            "status": "denied",
+            "error": why,
+        }));
+    }
     let inputs: Map<String, Value> = loaded
         .get("workflow_inputs")
         .and_then(Value::as_str)
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
-    let caller = owner_caller(hub, &owner, attended);
+    let caller = owner_caller(hub, &owner, attended == Attended::Human && owner_is_human);
     let actor_kind = caller.kind;
     // Mark the fire before its workflow starts, so a hub that stops midway
     // leaves `running` (reconciled as interrupted at the next start), never
@@ -617,19 +704,33 @@ pub async fn reconcile_fires(hub: &Hub) -> UaResult<Value> {
     let (interrupted, stale, rerun) = hub
         .db()
         .write_async(move |tx| {
-            let ids = |tx: &WriteTx<'_>, sql: &str, p: &[&dyn rusqlite::ToSql]| -> UaResult<Vec<i64>> {
-                let mut stmt = tx.prepare(sql)?;
-                Ok(stmt.query_map(p, |r| r.get(0))?.collect::<Result<_, _>>()?)
-            };
-            let interrupted =
-                ids(tx, "SELECT id FROM routine_runs WHERE workflow_status = 'running' ORDER BY id", &[])?;
-            let unstarted = "SELECT rr.id FROM routine_runs rr \
+            let ids =
+                |tx: &WriteTx<'_>, sql: &str, p: &[&dyn rusqlite::ToSql]| -> UaResult<Vec<(i64, String)>> {
+                    let mut stmt = tx.prepare(sql)?;
+                    Ok(stmt.query_map(p, |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?)
+                };
+            let interrupted_rows = ids(
+                tx,
+                "SELECT id, org_id FROM routine_runs WHERE workflow_status = 'running' ORDER BY id",
+                &[],
+            )?;
+            let unstarted = "SELECT rr.id, rr.org_id FROM routine_runs rr \
                  JOIN routines r ON r.id = rr.routine_id AND r.org_id = rr.org_id \
                  WHERE rr.status = 'created' AND rr.workflow_status IS NULL AND r.workflow IS NOT NULL";
-            let stale = ids(tx, &format!("{unstarted} AND rr.created_at < ?1 ORDER BY rr.id"), &[&cutoff])?;
-            let rerun = ids(tx, &format!("{unstarted} AND rr.created_at >= ?1 ORDER BY rr.id"), &[&cutoff])?;
-            for (list, status) in [(&interrupted, "interrupted"), (&stale, "not_run")] {
-                for id in list {
+            let stale_rows =
+                ids(tx, &format!("{unstarted} AND rr.created_at < ?1 ORDER BY rr.id"), &[&cutoff])?;
+            let rerun_rows = ids(
+                tx,
+                &format!(
+                    "{unstarted} AND rr.created_at >= ?1 \
+                     AND EXISTS (SELECT 1 FROM orgs o WHERE o.id = rr.org_id AND o.status = 'active') \
+                     ORDER BY rr.id"
+                ),
+                &[&cutoff],
+            )?;
+            for (list, status) in [(&interrupted_rows, "interrupted"), (&stale_rows, "not_run")] {
+                for (id, row_org) in list {
+                    let org = row_org.clone();
                     tx.execute(
                         "UPDATE routine_runs SET workflow_status = ?2 WHERE id = ?1",
                         params![id, status],
@@ -637,7 +738,7 @@ pub async fn reconcile_fires(hub: &Hub) -> UaResult<Value> {
                     ledger::append(
                         tx,
                         EventInput::new(
-                            ua_core::DEFAULT_ORG,
+                            &org,
                             "agent.routine.fire_reconciled",
                             json!({ "routine_run_id": id, "workflow_status": status }),
                         )
@@ -645,12 +746,15 @@ pub async fn reconcile_fires(hub: &Hub) -> UaResult<Value> {
                     )?;
                 }
             }
+            let interrupted: Vec<i64> = interrupted_rows.into_iter().map(|(id, _)| id).collect();
+            let stale: Vec<i64> = stale_rows.into_iter().map(|(id, _)| id).collect();
+            let rerun: Vec<i64> = rerun_rows.into_iter().map(|(id, _)| id).collect();
             Ok((interrupted, stale, rerun))
         })
         .await?;
     let mut runs = Vec::new();
     for id in &rerun {
-        if let Some(r) = run_fire_workflow(hub, *id, false).await {
+        if let Some(r) = run_fire_workflow(hub, *id, Attended::Unattended).await {
             runs.push(r);
         }
     }
@@ -693,11 +797,15 @@ pub async fn tick(hub: &Hub, now: jiff::Timestamp, force: bool) -> UaResult<Valu
             });
             let mut to_run = release_queued(tx)?;
             result["released"] = json!(to_run.len());
-            // Every organization's due routines; each fire takes its routine's
-            // organization.
+            // Every active organization's due routines; each fire takes its
+            // routine's organization.
             let routines: Vec<Map<String, Value>> = {
-                let mut stmt =
-                    tx.prepare("SELECT * FROM routines WHERE trigger = 'cron' AND paused = 0 ORDER BY id")?;
+                let mut stmt = tx.prepare(
+                    "SELECT r.* FROM routines r \
+                     WHERE r.trigger = 'cron' AND r.paused = 0 \
+                       AND EXISTS (SELECT 1 FROM orgs o WHERE o.id = r.org_id AND o.status = 'active') \
+                     ORDER BY r.id",
+                )?;
                 stmt.query_map([], routine_row)?.collect::<Result<_, _>>()?
             };
             for routine in routines {
@@ -781,7 +889,7 @@ pub async fn tick(hub: &Hub, now: jiff::Timestamp, force: bool) -> UaResult<Valu
     let mut result = result;
     let mut runs = Vec::new();
     for row in to_run {
-        if let Some(r) = run_fire_workflow(hub, row, false).await {
+        if let Some(r) = run_fire_workflow(hub, row, Attended::Unattended).await {
             runs.push(r);
         }
     }
@@ -954,7 +1062,7 @@ async fn routine_add(ctx: ToolCtx, a: AddArgs) -> UaResult<Value> {
             let id = tx.last_insert_rowid();
             ledger::append(
                 tx,
-                EventInput::new(ua_core::DEFAULT_ORG, "agent.routine.added", json!({ "routine_id": id, "trigger": a.trigger }))
+                EventInput::new(&org, "agent.routine.added", json!({ "routine_id": id, "trigger": a.trigger }))
                     .by(crate::approvals::ledger_originator(&org, &owner)),
             )?;
             Ok(json!({ "id": id }))
@@ -1026,8 +1134,8 @@ async fn routine_pause(ctx: ToolCtx, a: PauseArgs) -> UaResult<Value> {
             let org = caller.org_id.as_str();
             require_org(tx, org)?;
             let routine =
-                routine_by_id(tx, org, a.routine_id)?.ok_or_else(|| UaError::not_found("unknown routine"))?;
-            require_operator(&caller, &routine)?;
+                routine_by_id_raw(tx, org, a.routine_id)?.ok_or_else(|| UaError::not_found("unknown routine"))?;
+            require_operator(tx, org, &caller, &routine)?;
             let previous = routine["paused"].as_i64().unwrap_or(0) != 0;
             let now = ua_core::time::now();
             tx.execute(
@@ -1035,13 +1143,15 @@ async fn routine_pause(ctx: ToolCtx, a: PauseArgs) -> UaResult<Value> {
                  cursor_at = CASE WHEN paused = 1 AND ?2 = 0 THEN ?3 ELSE cursor_at END WHERE id = ?1 AND org_id = ?4",
                 params![a.routine_id, a.paused, now, org],
             )?;
+            let org = org.to_string();
             ledger::append(
                 tx,
-                EventInput::new(ua_core::DEFAULT_ORG,
+                EventInput::new(
+                    &org,
                     "agent.routine.paused",
                     json!({ "routine_id": a.routine_id, "paused": a.paused, "previous_paused": previous }),
                 )
-                .by(crate::approvals::ledger_originator(org, &caller.label)),
+                .by(crate::approvals::ledger_originator(&org, &caller.label)),
             )?;
             Ok(json!({ "id": a.routine_id, "paused": i64::from(a.paused), "previous_paused": i64::from(previous) }))
         })
@@ -1072,10 +1182,21 @@ async fn routine_fire(ctx: ToolCtx, a: FireArgs) -> UaResult<Value> {
             let org = caller.org_id.clone();
             require_org(tx, &org)?;
             let routine =
-                routine_by_id(tx, &org, a.routine_id)?.ok_or_else(|| UaError::not_found("unknown routine"))?;
-            require_operator(&caller, &routine)?;
-            // Human authority only when the human owner fires in person.
-            let attended = caller.is_human() && routine["owner"].as_str() == Some(caller.label.as_str());
+                routine_by_id_raw(tx, &org, a.routine_id)?.ok_or_else(|| UaError::not_found("unknown routine"))?;
+            require_operator(tx, &org, &caller, &routine)?;
+            // Human authority only when the human owner fires in person; track
+            // member owners explicitly so workflows never run as an Agent.
+            let attended = if routine["owner"].as_str() == Some(caller.label.as_str()) {
+                if caller.is_human() {
+                    Attended::Human
+                } else if ua_org::authz::person(&caller) {
+                    Attended::Member
+                } else {
+                    Attended::Unattended
+                }
+            } else {
+                Attended::Unattended
+            };
             let key = format!("event:{}", a.idempotency_key);
             let previous: Option<(String, Option<i64>)> = tx
                 .query_row(
