@@ -306,11 +306,11 @@ pub(crate) fn insert_task(tx: &mut WriteTx<'_>, org: &str, t: NewTask, by: &str)
         ],
     )?;
     let id = tx.last_insert_rowid();
-    emit(
+    emit_for_org(
         tx,
         org,
         "agent.task.created",
-        json!({ "task_id": id, "title": ledger_text(org, &t.title), "priority": t.priority, "parent_id": t.parent_id }),
+        json!({ "task_id": id, "title": t.title, "priority": t.priority, "parent_id": t.parent_id }),
         by,
     )?;
     Ok(id)
@@ -424,14 +424,14 @@ pub(crate) fn complete_after_release(
          WHERE org_id = ?1 AND id = ?2",
         params![org, id, ts, updated],
     )?;
-    emit(
+    emit_for_org(
         tx,
         org,
         "agent.task.updated",
         json!({ "task_id": id, "fields": ["status", "completed_at"], "from_status": old_status, "status": "done" }),
         who,
     )?;
-    emit(tx, org, "agent.task.completed", json!({ "task_id": id }), who)?;
+    emit_for_org(tx, org, "agent.task.completed", json!({ "task_id": id }), who)?;
     Ok(())
 }
 
@@ -762,7 +762,7 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             tx.execute(&sql, params_from_iter(s.values.iter()))?;
 
             let by = identity.clone();
-            emit(
+            emit_for_org(
                 tx,
                 &org,
                 "agent.task.updated",
@@ -770,19 +770,19 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
                 &by,
             )?;
             if new_status == "done" && old_status != "done" {
-                emit(tx, &org, "agent.task.completed", json!({ "task_id": id }), &by)?;
+                emit_for_org(tx, &org, "agent.task.completed", json!({ "task_id": id }), &by)?;
             }
             if clear_claim && let Some(holder) = &claimed_by {
-                emit(
+                emit_for_org(
                     tx,
                     &org,
                     "agent.task.claim_released",
-                    json!({ "task_id": id, "claimant": ledger_text(&org, holder), "expired": claim_expired }),
+                    json!({ "task_id": id, "claimant": holder, "expired": claim_expired }),
                     &by,
                 )?;
             }
             if clearing_quarantine {
-                emit(tx, &org, "agent.task.untrusted_cleared", json!({ "task_id": id }), &by)?;
+                emit_for_org(tx, &org, "agent.task.untrusted_cleared", json!({ "task_id": id }), &by)?;
             }
             let reply = task_reply(tx, &org, id)?;
             if let Some(k) = &key {
@@ -817,7 +817,13 @@ async fn delete(ctx: ToolCtx, a: DeleteArgs) -> UaResult<Value> {
             super::goal_links::close_for_deleted_tasks(tx, &org, &subtree)?;
             let n = tx.execute("DELETE FROM tasks WHERE org_id = ?1 AND id = ?2", params![org, a.id])?;
             let children = subtree.len() - 1;
-            emit(tx, &org, "agent.task.deleted", json!({ "task_id": a.id, "subtree": subtree }), &by)?;
+            emit_for_org(
+                tx,
+                &org,
+                "agent.task.deleted",
+                json!({ "task_id": a.id, "subtree": subtree }),
+                &by,
+            )?;
             Ok(json!({
                 "deleted": n > 0,
                 "children_deleted": if n > 0 { children } else { 0 },
@@ -1035,16 +1041,16 @@ async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
             if n == 0 {
                 return Err(UaError::conflict(format!("lost race to claim task {id}")));
             }
-            emit(
+            emit_for_org(
                 tx,
                 &org,
                 "agent.task.claimed",
                 json!({
                     "task_id": id,
-                    "agent": ledger_text(&org, &agent),
+                    "agent": agent,
                     "lock_expires_at": lock_expires,
                     "renewal": renewal,
-                    "replaced_expired_claim": ledger_label(&org, takeover.as_deref()),
+                    "replaced_expired_claim": takeover,
                 }),
                 &agent,
             )?;

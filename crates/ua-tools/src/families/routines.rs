@@ -350,7 +350,7 @@ fn create_fire(
             ],
         )?;
         let task_id = tx.last_insert_rowid();
-        crate::families::tasks::emit(
+        crate::families::tasks::emit_for_org(
             tx,
             &org,
             "agent.task.created",

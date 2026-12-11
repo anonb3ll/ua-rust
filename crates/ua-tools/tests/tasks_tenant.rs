@@ -862,34 +862,118 @@ async fn organization_b_text_and_labels_never_reach_the_default_ledger() {
     .unwrap();
     h.ok(&b, "task_delete", json!({ "id": other })).await;
 
-    let rows: Vec<(String, Option<String>)> = h
+    // Every task/project event for ORG_B lands in ORG_B's own ledger partition
+    // with real originator and payload, never in the default organization's
+    // ledger. Unconverted governance/queue channels in the same sequence still
+    // keep ORG_B text out of the default ledger.
+    let default_rows: Vec<(String, String, Option<String>)> = h
         .hub
         .db()
         .read(|c| {
-            Ok(c.prepare("SELECT payload, originator FROM event_log ORDER BY seq")?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?)
+            Ok(c.prepare(
+                "SELECT channel, payload, originator FROM event_log WHERE org_id = 'default' ORDER BY seq",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?)
         })
         .unwrap();
-    assert!(rows.len() > 10, "the writes were ledgered: {}", rows.len());
-    for (payload, originator) in &rows {
+    const CONVERTED_CHANNELS: &[&str] = &[
+        "agent.task.created",
+        "agent.task.claimed",
+        "agent.task.dependency_added",
+        "agent.task.dependency_removed",
+        "agent.task.commented",
+        "agent.project.built",
+        "agent.task.completed",
+        "agent.task.claim_released",
+        "agent.task.untrusted_cleared",
+        "agent.task.deleted",
+    ];
+    for (channel, payload, originator) in &default_rows {
+        let is_unconverted_queue_park = channel == "agent.task.updated" && payload.contains("\"parked_at\"");
+        assert!(
+            !CONVERTED_CHANNELS.contains(&channel.as_str())
+                && (channel != "agent.task.updated" || is_unconverted_queue_park),
+            "ORG_B converted task/project channel {channel} must not land in default ledger: {payload}"
+        );
         for s in [B_TITLE, B_NOTES, B_BODY, B_REASON, B_AGENT, B_MENTION, B_CHECK] {
-            assert!(!payload.contains(s), "{s:?} reached a default ledger payload: {payload}");
-            assert!(!originator.as_deref().unwrap_or_default().contains(s), "{s:?} is an originator");
+            assert!(!payload.contains(s), "{s:?} reached a default ledger payload ({channel}): {payload}");
+            assert!(!originator.as_deref().unwrap_or_default().contains(s), "{s:?} is a default originator");
         }
     }
-    // Ids and statuses remain.
-    assert!(h.count(&format!(
-        "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.task.created' AND json_extract(payload, '$.task_id') = {id}"
-    )) == 1);
 
-    // The default organization's events keep their text and originator.
+    let org_b_rows: Vec<(String, String, Option<String>, String)> = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.prepare(
+                "SELECT channel, payload, originator, ulid FROM event_log WHERE org_id = 'org-b' ORDER BY seq",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert!(
+        org_b_rows.len() >= 10,
+        "ORG_B task/project events were ledgered under org-b: {}",
+        org_b_rows.len()
+    );
+    for (channel, _, originator, _) in &org_b_rows {
+        assert_eq!(originator.as_deref(), Some(B_AGENT), "{channel} originator under org-b");
+    }
+    for ch in [
+        "agent.task.created",
+        "agent.task.claimed",
+        "agent.task.updated",
+        "agent.task.dependency_added",
+        "agent.task.commented",
+        "agent.project.built",
+        "agent.task.completed",
+        "agent.task.claim_released",
+        "agent.task.deleted",
+    ] {
+        assert!(org_b_rows.iter().any(|(c, _, _, _)| c == ch), "expected {ch} under org-b: {org_b_rows:?}");
+    }
+    let created_payload = org_b_rows
+        .iter()
+        .find(|(c, p, _, _)| c == "agent.task.created" && p.contains(&format!("\"task_id\":{id}")))
+        .map(|(_, p, _, _)| p.as_str())
+        .unwrap();
+    assert!(created_payload.contains(B_TITLE), "{created_payload}");
+    let comment_payload = org_b_rows
+        .iter()
+        .find(|(c, _, _, _)| c == "agent.task.commented")
+        .map(|(_, p, _, _)| p.as_str())
+        .unwrap();
+    assert!(comment_payload.contains(B_MENTION), "{comment_payload}");
+
+    // Visibility through the governed readers: ORG_B sees its own task events
+    // and can fetch them by ulid; DEFAULT_ORG sees none of them.
+    let sample_ulid = org_b_rows[0].3.clone();
+    let b_ev = h
+        .ok(&b, "event_log_query", json!({ "channels": ["agent.task.created", "agent.project.built"] }))
+        .await;
+    assert!(b_ev["events"].as_array().unwrap().len() >= 4, "{b_ev}");
+    let b_obj = h.ok(&b, "platform_object_get", json!({ "kind": "evidence_event", "id": sample_ulid })).await;
+    assert_eq!(b_obj["evidence_event"]["ulid"], sample_ulid, "{b_obj}");
+
     let a = agent(DEFAULT_ORG);
+    let a_ev = h
+        .ok(&a, "event_log_query", json!({ "channels": ["agent.task.created", "agent.project.built"] }))
+        .await;
+    assert!(
+        a_ev["events"].as_array().unwrap().is_empty(),
+        "default org must not see org-b task events: {a_ev}"
+    );
+    let e = h.err(&a, "platform_object_get", json!({ "kind": "evidence_event", "id": sample_ulid })).await;
+    assert_eq!(e.code(), "not_found", "{e:?}");
+
+    // The default organization's events keep their text and originator under default.
     let ida = h.add(&a, json!({ "title": "Default visible title" })).await;
     let p = h
         .text(&format!(
-            "SELECT payload || '|' || originator FROM event_log WHERE channel = 'agent.task.created' \
-             AND json_extract(payload, '$.task_id') = {ida}"
+            "SELECT payload || '|' || originator FROM event_log WHERE org_id = 'default' \
+             AND channel = 'agent.task.created' AND json_extract(payload, '$.task_id') = {ida}"
         ))
         .unwrap();
     assert!(p.contains("Default visible title") && p.ends_with("|builder-1"), "{p}");
