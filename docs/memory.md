@@ -340,9 +340,10 @@ for team visibility fails closed instead of writing a row no membership table
 can authorise. `memory.scope.v2` adds `team_id`, the `'team'` tier and the two
 scope triggers in one part, when `teams` and `team_members` exist. The
 organization setting `memory_default_visibility` already accepts `'team'`; while
-v2 is absent, a default of `team` degrades to `private` through the
-single-team match failing, which is the fallback the table under **Default
-visibility** describes and not a separate rule.
+v2 is absent, a default of `team` resolves to `private` **without reading
+`team_members`** — that query would fail with `no such table` rather than match
+nothing — which is the fallback the table under **Default visibility** describes
+and not a separate rule.
 
 **Columns.** `organization.v1` adds `org_id` to `memory`, `memory_versions` and
 `memory_embeddings`, with the generated existence and immutability triggers;
@@ -585,9 +586,13 @@ including `context_pack` through `session_packet`. A test fails when a tool on
 the session allowlist has no explicit narrowing rule.
 
 **Revisions change once.** `Note::revision` gains `org_id`, `visibility`,
-`team_id`, `owner_type` and `owner`. Every note's revision therefore changes at
-deploy, and a client holding an old revision gets one `expected_revision`
-conflict, after which it re-reads. This is stated in the release notes.
+`team_id`, `owner_type` and `owner`. `team_id` enters the digest as
+`COALESCE(team_id, '')`: the empty string while `memory.scope.v1` is the newest
+part, and the column's value once `memory.scope.v2` adds it — which is still the
+empty string for every note without a team. So a note's revision changes
+**once**, at the deploy that applies v1, and not again when v2 lands. A client
+holding an old revision gets one `expected_revision` conflict, after which it
+re-reads. This is stated in the release notes.
 
 ### 4. Links, consolidation and the contradiction workbench
 
@@ -840,6 +845,15 @@ CREATE TABLE IF NOT EXISTS memory_invalidations (
 
 **Any change invalidates, and invalidation purges.** A trigger on `memory`
 catches every write path, so no tool can forget the hook:
+
+**`team_id` in this trigger is v2's shape.** `memory.scope.v1` does not create the
+column, and SQLite accepts a `CREATE TRIGGER` that names `OLD.team_id` on a table
+without it — then fails every `UPDATE` on that table with `no such column:
+OLD.team_id`. Step 4 depends only on step 3 and may land before v2, so v1 creates
+this trigger with `team_id` removed from both `UPDATE OF` and the `WHEN` list, and
+`memory.scope.v2`'s rebuild recreates it with both, alongside the grouping rule
+("one `org_id`, `visibility`, `team_id`") and `scope_key`. The SQL below is the v2
+form; drop the two `team_id` mentions for v1.
 
 ```sql
 CREATE TRIGGER IF NOT EXISTS memory_consolidation_invalidate
@@ -1156,8 +1170,9 @@ Evidence and embeddings
 
 Scope
 
-8. **Differential isolation.** Inserting another organization's notes, another
-   owner's `private` notes and another team's `team` notes — including ones
+8. **Differential isolation.** Inserting another organization's notes and
+   another owner's `private` notes — and, once v2 lands, another team's `team`
+   notes — including ones
    sharing the query's terms and entities — leaves every corpus query's ids,
    order, raw lexical and semantic scores, counts, explanations and confidence
    fields identical, on every leg including chunks and graph — including when
@@ -1179,9 +1194,13 @@ Scope
 12. **Defaults fail closed.** An `INSERT INTO memory` omitting `visibility`,
     `owner` or `owner_verified` is caught by the insert-walking test; a saved
     note takes its organization's default; a new organization defaults to
-    `private`; `'default'` is `org` after migration; with a `team` default, a
-    caller in two teams saves `private`; `team` without `team_id`, or with
-    another organization's team, is refused.
+    `private`; `'default'` is `org` after migration; a `team` default
+    resolves to `private` in v1 **without reading `team_members`**, since that
+    query would fail with `no such table` rather than match nothing; a `'team'`
+    write is refused by the column `CHECK`; no v1 write path sets
+    `owner_type = 'team'`. Once v2 lands: a caller in two teams with a `team`
+    default saves `private`, and `team` without `team_id`, or with another
+    organization's team, is refused.
 13. **Owners.** After migration and bootstrap, a note written by a configured
     human is owned by that `users` row; a hub owner bootstrapped after
     `memory.scope.v1` gets their notes re-owned through `reown_for_user`, and so
@@ -1194,11 +1213,11 @@ Scope
     human `author`; `reown_for_user` never raises the flag; `attest-owners` is
     operator-only, refuses a label that is not a `users` row, writes ids only to
     the ledger, and is idempotent; no tool argument sets the column.
-14. **Visibility changes.** Only the owner widens, and widening into a team
+14. **Visibility changes.** Only the owner widens; widening into a team (v2)
     needs membership; an `org_admin` cannot read, narrow or delete a `private`
     note they cannot see, and can narrow an `org` note; narrowing invalidates
     the note's consolidations and retires its topical edges; an anonymous
-    caller cannot read or write `private` or `team` notes.
+    caller cannot read or write `private` notes, and (v2) neither `team` notes.
 15. **Supersession.** Superseding an `org` note with a `private` or `team` one
     is refused; a note superseded by one the caller cannot see stays visible to
     that caller with `superseded_by` empty.
