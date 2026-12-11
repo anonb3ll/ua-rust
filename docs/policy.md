@@ -569,3 +569,26 @@ that changes the file and every `rollback` need a one-time approval from a
 human other than the requester; the file is then written atomically
 (temporary file and rename). See the module docs in
 `crates/ua-tools/src/config_revisions.rs`.
+
+## Direct `event_log` reader guard
+
+`org_guard` (`crates/ua-core/tests/org_guard.rs`) ratchets who each ledger row
+is written for. Beside it, `event_log_reader_guard`
+(`crates/ua-core/tests/event_log_reader_guard.rs`) is a two-way allow-list of
+every production `FROM event_log` / `JOIN event_log` SQL read across
+`crates/*/src` (excluding `#[cfg(test)]` items, `#![cfg(test)]` files, and
+out-of-line `#[cfg(test)] mod` files). Adding an unlisted direct read or
+increasing a file's count fails CI until audited and recorded; deleting a
+direct read fails CI until its entry or count is tightened. The same test
+also forbids non-test calls or imports of unfiltered `ledger::query` outside
+`ua-store/src/ledger.rs` (tenant-reachable paths must use `EventReader::query`).
+
+Every entry names one reason from the closed five-value vocabulary:
+
+| Reason | Meaning |
+|---|---|
+| `scoped` | Carries `org_id = ?`, `VISIBLE_EVENT`, or joins from an org-scoped table (`message_index` filtered by `org_id = ?`). |
+| `namespaced` | Keyed by an identifier that cannot cross organizations by construction (for example `ledger_conversation(&org, &cid)` or a verified caller-label throttle in a hub-only family), naming the construction. |
+| `after-auth` | Reads by an unguessable or owning-row identifier only after an authorization check on the owning row, naming the check (for example `build_receipt` -> `run_object(conn, org, run_id)`). |
+| `hub-wide` | Must see hub-wide ledger metadata (for example `MAX(seq)` as a stream cursor anchor before `EventReader` / `event_log_query` filters rows). |
+| `hub-internal` | Store, importer, backup, migration, or CLI path that never takes a tenant caller. |
