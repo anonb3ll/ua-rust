@@ -1155,6 +1155,22 @@ async fn stdio_binary_digest_is_pinned_and_enforced() {
     std::fs::remove_file(&bin).unwrap();
     let e = h.err(&dev(), "mcp_gateway", json!({ "server": "pinned", "tool": "echo" })).await;
     assert_eq!(reason(&e), "binary_unreadable");
+
+    // Ordering proof: a swapped binary refuses BEFORE load_secrets / decryption.
+    // Register a server whose required secret is absent: while the binary matches,
+    // the call reaches load_secrets (`secret_unavailable`); once swapped, it must
+    // refuse earlier with `binary_digest_mismatch` without touching secret storage.
+    let bin2 = copy_fake_binary(dir.path(), "fake-mcp-no-decrypt");
+    let mut no_decrypt = stdio_spec();
+    no_decrypt["command"] = json!(bin2.to_string_lossy());
+    no_decrypt["secrets"] = json!([{ "secret": "absent-token", "inject": "env:FAKE_TOKEN" }]);
+    h.approved(&ops(), "mcp_server_register", json!({ "name": "no_decrypt", "server": no_decrypt })).await;
+    let e = h.err(&dev(), "mcp_gateway", json!({ "server": "no_decrypt", "tool": "echo" })).await;
+    assert_eq!(reason(&e), "secret_unavailable");
+    overwrite_with_canary_script(&bin2, &canary);
+    let e = h.err(&dev(), "mcp_gateway", json!({ "server": "no_decrypt", "tool": "echo" })).await;
+    assert_eq!(reason(&e), "binary_digest_mismatch");
+    assert!(!canary.exists(), "swapped binary must never execute");
 }
 
 async fn unpinned_config_stdio_with_secrets_refuses_until_reviewed_or_pinned() {

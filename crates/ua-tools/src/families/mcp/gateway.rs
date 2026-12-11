@@ -226,7 +226,7 @@ async fn execute(ctx: &ToolCtx, a: GatewayArgs, t: &mut Trace) -> UaResult<Value
     let policy_gated = check_policy(ctx, &policy_name, &gate_args).await?;
     let _slot = try_slot(&server.name)?;
     // Verify stdio binary pinning before decrypting secrets or spending an approval.
-    super::verify_stdio_binary(&server).await?;
+    let verified = super::verify_stdio_binary(&server).await?;
     // Before the approval: a call bound to fail must not spend a pass.
     let (secrets, fingerprints) = load_secrets(ctx, &server).await?;
     let forms = redactor(&secrets);
@@ -241,7 +241,7 @@ async fn execute(ctx: &ToolCtx, a: GatewayArgs, t: &mut Trace) -> UaResult<Value
         t.approval_id = Some(approval(ctx, &gate_tool, gate_args).await?);
     }
     let call = async {
-        let mut session = open(&server, &secrets).await?;
+        let mut session = open(&server, &secrets, verified).await?;
         let params = CallToolRequestParams::new(tool.clone()).with_arguments(arguments);
         let res = session.svc.peer().call_tool(params).await;
         session.close().await;
@@ -309,11 +309,11 @@ async fn list(ctx: &ToolCtx, server: &Server, live: bool, t: &mut Trace) -> UaRe
         t.access = Some(Access::Read);
         check_reader(ctx, server)?;
         let _slot = try_slot(&server.name)?;
-        super::verify_stdio_binary(server).await?;
+        let verified = super::verify_stdio_binary(server).await?;
         let (secrets, _) = load_secrets(ctx, server).await?;
         let forms = redactor(&secrets);
         let fetch = async {
-            let mut session = open(server, &secrets).await?;
+            let mut session = open(server, &secrets, verified).await?;
             let res = list_pages(&session.svc).await;
             session.close().await;
             res.map_err(|e| service_failure(e, &session.too_large, &forms))
@@ -686,15 +686,22 @@ fn install_crypto_provider() {
     });
 }
 
-async fn open(server: &Server, secrets: &[(Inject, SecretString)]) -> UaResult<Session> {
+async fn open(
+    server: &Server,
+    secrets: &[(Inject, SecretString)],
+    verified: super::VerifiedBinary,
+) -> UaResult<Session> {
     match server.spec.transport {
-        TransportKind::Stdio => open_stdio(server, secrets).await,
+        TransportKind::Stdio => open_stdio(server, secrets, verified).await,
         TransportKind::StreamableHttp => open_http(server, secrets).await,
     }
 }
 
-async fn open_stdio(server: &Server, secrets: &[(Inject, SecretString)]) -> UaResult<Session> {
-    // Callers (`execute` and `list`) verify `binary_sha256` before decrypting secrets.
+async fn open_stdio(
+    server: &Server,
+    secrets: &[(Inject, SecretString)],
+    _verified: super::VerifiedBinary,
+) -> UaResult<Session> {
     let spec = &server.spec;
     let mut cmd = tokio::process::Command::new(spec.command.as_deref().unwrap_or(""));
     cmd.args(&spec.args).env_clear();

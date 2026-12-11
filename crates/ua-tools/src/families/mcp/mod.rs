@@ -212,6 +212,12 @@ pub async fn hash_stdio_binary_async(command: String) -> UaResult<String> {
         .map_err(|_| UaError::internal("stdio binary hash task failed"))?
 }
 
+/// Compile-time proof token returned by [`verify_stdio_binary`] and required by
+/// `gateway::open` / `gateway::open_stdio` so no stdio child can ever be spawned
+/// without verifying its binary digest first.
+#[cfg(feature = "mcp-gateway")]
+pub(super) struct VerifiedBinary(());
+
 /// Verify a stdio MCP server's executable digest before decrypting secrets or
 /// spawning a child process (#2899).
 ///
@@ -222,9 +228,9 @@ pub async fn hash_stdio_binary_async(command: String) -> UaResult<String> {
 ///   secrets, refuses with `binary_not_pinned` so secrets are never handed to
 ///   an unpinned binary.
 #[cfg(feature = "mcp-gateway")]
-pub async fn verify_stdio_binary(server: &Server) -> UaResult<()> {
+pub(super) async fn verify_stdio_binary(server: &Server) -> UaResult<VerifiedBinary> {
     if server.spec.transport != TransportKind::Stdio {
-        return Ok(());
+        return Ok(VerifiedBinary(()));
     }
     let command = server.spec.command.as_deref().unwrap_or("");
     let Some(expected) = server.spec.binary_sha256.as_deref() else {
@@ -238,7 +244,7 @@ pub async fn verify_stdio_binary(server: &Server) -> UaResult<()> {
                 ),
             ));
         }
-        return Ok(());
+        return Ok(VerifiedBinary(()));
     };
     let actual = hash_stdio_binary_async(command.to_string()).await?;
     if actual != expected {
@@ -251,7 +257,7 @@ pub async fn verify_stdio_binary(server: &Server) -> UaResult<()> {
             ),
         ));
     }
-    Ok(())
+    Ok(VerifiedBinary(()))
 }
 
 // --- the spec -------------------------------------------------------------------
@@ -1175,22 +1181,21 @@ async fn mcp_server_review(ctx: ToolCtx, a: ReviewArgs) -> UaResult<Value> {
             let mut ledger_spec_sha = server.spec_sha256.clone();
             match server.source {
                 Source::Registry => {
-                    if server.spec.binary_sha256.is_none() && reviewed_spec.binary_sha256.is_some() {
-                        // Legacy registry row without a binary digest: pin it on review.
-                        let spec_json = serde_json::to_string(&reviewed_spec)?;
-                        ledger_spec_sha = reviewed_spec.sha256();
-                        tx.execute(
-                            "UPDATE mcp_servers SET spec_json = ?2, spec_sha256 = ?3, reviewed_by = ?4, \
-                             reviewed_at = ?5, review_expires_at = ?6, approval_id = ?7 WHERE name = ?1",
-                            params![name, spec_json, ledger_spec_sha, caller.label, now, expires, approval_id],
-                        )?;
-                    } else {
-                        tx.execute(
-                            "UPDATE mcp_servers SET reviewed_by = ?2, reviewed_at = ?3, review_expires_at = ?4, \
-                             approval_id = ?5 WHERE name = ?1",
-                            params![name, caller.label, now, expires, approval_id],
-                        )?;
-                    }
+                    let (pin_json, pin_sha) =
+                        if server.spec.binary_sha256.is_none() && reviewed_spec.binary_sha256.is_some() {
+                            // Legacy registry row without a binary digest: pin it on review.
+                            let spec_json = serde_json::to_string(&reviewed_spec)?;
+                            ledger_spec_sha = reviewed_spec.sha256();
+                            (Some(spec_json), Some(ledger_spec_sha.clone()))
+                        } else {
+                            (None, None)
+                        };
+                    tx.execute(
+                        "UPDATE mcp_servers SET spec_json = COALESCE(?2, spec_json), \
+                         spec_sha256 = COALESCE(?3, spec_sha256), reviewed_by = ?4, reviewed_at = ?5, \
+                         review_expires_at = ?6, approval_id = ?7 WHERE name = ?1",
+                        params![name, pin_json, pin_sha, caller.label, now, expires, approval_id],
+                    )?;
                 }
                 Source::Config => {
                     // Keep `spec_sha256` equal to the config spec's hash so `resolve()`
