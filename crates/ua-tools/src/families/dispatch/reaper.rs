@@ -129,11 +129,21 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
             if orphan_alive { failed.push(row) } else { reclaimed.push(row) }
         }
     }
+
+    // 3. Prune expired finished run logs (skipping any live runs).
+    let active_ids: std::collections::HashSet<String> = db
+        .read(|c| runs_where(c, "state IN ('claimed','launched','running')"))?
+        .into_iter()
+        .map(|r| r.run_id)
+        .collect();
+    let pruned_logs = executor::prune_run_logs(hub.cfg(), &active_ids);
+
     Ok(json!({
         "reconciled": reconciled,
         "renewed": renewed,
         "reclaimed": reclaimed,
         "failed": failed,
+        "pruned_logs": pruned_logs,
     }))
 }
 
@@ -148,6 +158,7 @@ pub async fn startup_sweep(hub: &Hub) {
                 reconciled = n("reconciled"),
                 reclaimed = n("reclaimed"),
                 failed = n("failed"),
+                pruned_logs = v["pruned_logs"].as_u64().unwrap_or(0),
                 "dispatch startup sweep"
             );
         }

@@ -11,6 +11,7 @@ A harness is a `[harnesses.<name>]` table in the hub config:
 ```toml
 dispatch_lease_seconds = 300
 # dispatch_reaper_interval_s = 100   # default: a third of the lease; 0 = off
+# dispatch_log_retention_days = 30   # finished run-log retention; 0 = off
 
 [harnesses.coder]
 argv = ["agent-cli", "--print", "{prompt}"]
@@ -408,7 +409,15 @@ mark is ledgered as `agent.routine.fire_reconciled`.
   be the filesystem root or lie inside `$UA_HOME`, which holds the database
   and run logs.
 - Run logs go to `$UA_HOME/runs/<run_id>.log`. The directory is created with
-  mode 0700 and each log with 0600.
+  mode 0700 and each log with 0600. Child stdout and stderr are scrubbed
+  before writing to disk or buffering for quota detection: the run's minted
+  `uas_` credential, any credential-named value inherited through
+  `env_allowlist`, known credential shapes (provider API keys, GitHub/Slack
+  tokens, JWTs, URL passwords, `Bearer` tokens), and PEM private key blocks
+  are replaced with `[REDACTED_SECRET]` or `[REDACTED_PRIVATE_KEY]`. The
+  lease reaper prunes finished `*.log` files older than
+  `dispatch_log_retention_days` (default 30; `0` disables pruning), leaving
+  active runs, symlinks, and other files untouched.
 - A program that cannot be started because it is missing, not executable, or
   given too long an argument list fails the run with `failure_class =
   config`. Retrying would not help.

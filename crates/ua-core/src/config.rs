@@ -384,6 +384,9 @@ pub struct Config {
     /// `dispatch_lease_seconds`; 0 turns the background loop off (the one
     /// sweep at startup still runs).
     pub dispatch_reaper_interval_s: Option<u64>,
+    /// Days to retain finished dispatch run logs under `$home/runs` before the
+    /// lease reaper prunes them. Default 30; 0 disables automatic pruning.
+    pub dispatch_log_retention_days: u64,
     /// Directory of reviewed YAML workflow definitions read by `workflow_list`
     /// and `workflow_run`. Defaults to `$home/workflows`. Definitions are
     /// executable: review a change to this directory like code.
@@ -902,6 +905,7 @@ impl Default for Config {
             harnesses: BTreeMap::new(),
             dispatch_lease_seconds: 300,
             dispatch_reaper_interval_s: None,
+            dispatch_log_retention_days: 30,
             workflow_dir: None,
             routines_enabled: false,
             autonomy_max_time_s: 3600.0,
@@ -1707,9 +1711,12 @@ mod tests {
         assert_eq!(h.output_cap_bytes, 1024 * 1024, "unset fields keep their defaults");
         assert_eq!(cfg.dispatch_lease_seconds, 60);
         assert_eq!(cfg.dispatch_reaper_interval(), 20, "the reaper runs every third of a lease by default");
+        assert_eq!(cfg.dispatch_log_retention_days, 30);
         let off = dir.path().join("off.toml");
-        std::fs::write(&off, "dispatch_reaper_interval_s = 0\n").unwrap();
-        assert_eq!(Config::load_inner(Some(&off), false).unwrap().dispatch_reaper_interval(), 0);
+        std::fs::write(&off, "dispatch_reaper_interval_s = 0\ndispatch_log_retention_days = 0\n").unwrap();
+        let off_cfg = Config::load_inner(Some(&off), false).unwrap();
+        assert_eq!(off_cfg.dispatch_reaper_interval(), 0);
+        assert_eq!(off_cfg.dispatch_log_retention_days, 0);
     }
 
     #[test]
