@@ -17,6 +17,19 @@ use crate::outbound::OutboundError;
 pub enum Schemes {
     HttpsOnly,
     HttpOrHttps,
+    /// A WebSocket over TLS ([`crate::socket::connect`]). A policy with a
+    /// WebSocket scheme builds no HTTP client.
+    WssOnly,
+    /// `ws` or `wss`: [`Schemes::WssOnly`] under the loopback test hook.
+    WsOrWss,
+}
+
+impl Schemes {
+    /// Whether these are WebSocket schemes ([`crate::socket::connect`])
+    /// rather than HTTP ones ([`crate::Outbound`]).
+    pub const fn is_websocket(self) -> bool {
+        matches!(self, Schemes::WssOnly | Schemes::WsOrWss)
+    }
 }
 
 /// Which hosts a policy accepts.
@@ -26,8 +39,28 @@ pub enum Hosts {
     /// lowercased them (a trailing dot is a different name). IP-literal
     /// hosts are refused.
     Exactly(&'static [&'static str]),
+    /// These DNS names and any name under them (`slack.com` admits
+    /// `wss-primary.slack.com`), compared as [`Hosts::Exactly`] compares.
+    /// IP-literal hosts are refused.
+    DomainsAndSubdomains(&'static [&'static str]),
     /// Any DNS name or IP literal; the address check still applies.
     Any,
+}
+
+impl Hosts {
+    /// Whether the DNS name `name` is admitted. An IP-literal host is judged
+    /// by the caller ([`Policy::check_url`]).
+    fn admits(self, name: &str) -> bool {
+        match self {
+            Hosts::Any => true,
+            Hosts::Exactly(names) => names.contains(&name),
+            // `rest` is the labels before the domain with their dot, so
+            // `notslack.com` (no dot) and `.slack.com` (an empty label) fail.
+            Hosts::DomainsAndSubdomains(names) => names.iter().any(|d| {
+                name == *d || name.strip_suffix(d).is_some_and(|rest| rest.len() > 1 && rest.ends_with('.'))
+            }),
+        }
+    }
 }
 
 /// Which addresses a connection may reach, by [`addr::Class`].
@@ -158,6 +191,27 @@ pub const SLACK_WEB_API: Policy = Policy {
     accept_invalid_certs: false,
     max_body_bytes: 16 * 1024,
     connect_timeout: Duration::from_secs(10),
+    request_timeout: Duration::from_secs(15),
+    total_timeout: Duration::from_secs(15),
+};
+
+/// The Slack Socket Mode WebSocket (the one-time URL
+/// `apps.connections.open` answers), dialled by [`crate::socket::connect`]:
+/// `wss` to `slack.com` or a name under it, on the default port, public
+/// addresses only. 15 seconds each to resolve and connect, and for the TLS
+/// handshake. The body cap is the largest WebSocket message the caller reads
+/// (1 MiB); there are no redirects on a WebSocket.
+pub const SLACK_SOCKET: Policy = Policy {
+    name: "slack.socket",
+    schemes: Schemes::WssOnly,
+    hosts: Hosts::DomainsAndSubdomains(&["slack.com"]),
+    default_port_only: true,
+    addresses: Addresses::Public,
+    max_redirects: 0,
+    allow_scheme_downgrade: false,
+    accept_invalid_certs: false,
+    max_body_bytes: 1024 * 1024,
+    connect_timeout: Duration::from_secs(15),
     request_timeout: Duration::from_secs(15),
     total_timeout: Duration::from_secs(15),
 };
@@ -359,12 +413,14 @@ pub const OAUTH_CIMD: Policy = Policy {
 /// Every named policy.
 ///
 /// These are the policies obtainable by name ([`lookup`],
-/// [`crate::Outbound::named`]). None of them is relaxed
+/// [`crate::Outbound::named`]; a WebSocket policy such as [`SLACK_SOCKET`]
+/// is for [`crate::socket::connect`] and builds no HTTP client). None of them is relaxed
 /// ([`Policy::is_relaxed`]); the relaxed ones are in [`RELAXED`], which is
 /// not public, and only [`crate::Outbound::pinned`] builds a client from one.
 pub const POLICIES: &[&Policy] = &[
     &SLACK_RESPONSE_URL,
     &SLACK_WEB_API,
+    &SLACK_SOCKET,
     &WEB_PAGE,
     &WEB_SEARCH,
     &ZULIP_API,
@@ -399,7 +455,8 @@ const MAX_REDIRECTS_CEILING: u8 = 10;
 impl Policy {
     /// The policy under a loopback test hook (`fetch_allow_loopback`, the
     /// Slack test API base): loopback admitted besides public addresses,
-    /// plain http allowed, any host and port. A class that already admits
+    /// plain http (plain `ws` for a WebSocket policy) allowed, any host and
+    /// port. A class that already admits
     /// loopback ([`Addresses::OperatorConfigured`], [`Addresses::LoopbackOnly`])
     /// is kept as it is.
     /// Everything else is unchanged. Only test configuration reaches this;
@@ -410,13 +467,8 @@ impl Policy {
             Addresses::LoopbackOnly => Addresses::LoopbackOnly,
             _ => Addresses::PublicOrLoopback,
         };
-        Policy {
-            schemes: Schemes::HttpOrHttps,
-            hosts: Hosts::Any,
-            default_port_only: false,
-            addresses,
-            ..self
-        }
+        let schemes = if self.schemes.is_websocket() { Schemes::WsOrWss } else { Schemes::HttpOrHttps };
+        Policy { schemes, hosts: Hosts::Any, default_port_only: false, addresses, ..self }
     }
 
     /// Whether the policy relaxes a default: an operator-configured address
@@ -431,6 +483,7 @@ impl Policy {
     /// to any URL the policy admits), on top of [`Policy::validate`].
     pub(crate) fn validate_unpinned(&self) -> Result<(), OutboundError> {
         self.validate()?;
+        self.refuse_websocket()?;
         if self.is_relaxed() {
             return Err(OutboundError::InvalidPolicy {
                 policy: self.name,
@@ -444,10 +497,23 @@ impl Policy {
     /// them under the loopback test hook), on top of [`Policy::validate`].
     pub(crate) fn validate_pinned(&self) -> Result<(), OutboundError> {
         self.validate()?;
+        self.refuse_websocket()?;
         if self.is_relaxed() && !RELAXED.iter().any(|r| **r == *self || r.loopback_test_hook() == *self) {
             return Err(OutboundError::InvalidPolicy {
                 policy: self.name,
                 why: "not one of the relaxed policies ua_ingress defines",
+            });
+        }
+        Ok(())
+    }
+
+    /// Refuse a WebSocket policy for an HTTP client: it is dialled only by
+    /// [`crate::socket::connect`].
+    fn refuse_websocket(&self) -> Result<(), OutboundError> {
+        if self.schemes.is_websocket() {
+            return Err(OutboundError::InvalidPolicy {
+                policy: self.name,
+                why: "a WebSocket policy builds no HTTP client",
             });
         }
         Ok(())
@@ -477,7 +543,7 @@ impl Policy {
         {
             return bad("certificates may go unverified only for loopback, without redirects");
         }
-        if let Hosts::Exactly(names) = self.hosts
+        if let Hosts::Exactly(names) | Hosts::DomainsAndSubdomains(names) = self.hosts
             && (names.is_empty() || names.iter().any(|n| n.is_empty()))
         {
             return bad("the host list is empty");
@@ -493,6 +559,8 @@ impl Policy {
         let scheme_ok = match self.schemes {
             Schemes::HttpsOnly => url.scheme() == "https",
             Schemes::HttpOrHttps => matches!(url.scheme(), "http" | "https"),
+            Schemes::WssOnly => url.scheme() == "wss",
+            Schemes::WsOrWss => matches!(url.scheme(), "ws" | "wss"),
         };
         if !scheme_ok {
             return refused("scheme not allowed");
@@ -506,16 +574,12 @@ impl Policy {
         let ip = match url.host() {
             None => return refused("no host"),
             Some(url::Host::Domain(name)) => {
-                return match self.hosts {
-                    Hosts::Any => Ok(()),
-                    Hosts::Exactly(names) if names.contains(&name) => Ok(()),
-                    Hosts::Exactly(_) => refused("host not allowed"),
-                };
+                return if self.hosts.admits(name) { Ok(()) } else { refused("host not allowed") };
             }
             Some(url::Host::Ipv4(v4)) => IpAddr::V4(v4),
             Some(url::Host::Ipv6(v6)) => IpAddr::V6(v6),
         };
-        if matches!(self.hosts, Hosts::Exactly(_)) {
+        if !matches!(self.hosts, Hosts::Any) {
             return refused("IP-literal host not allowed");
         }
         self.addresses.check(ip).map_err(|reason| OutboundError::AddressRefused {
@@ -548,7 +612,16 @@ mod tests {
             assert_eq!(POLICIES.iter().chain(RELAXED).filter(|q| q.name == p.name).count(), 1, "{}", p.name);
         }
         for p in POLICIES {
-            p.validate_unpinned().unwrap();
+            if p.schemes.is_websocket() {
+                // Named for `socket::connect`, never an HTTP client.
+                assert!(
+                    matches!(p.validate_unpinned(), Err(OutboundError::InvalidPolicy { .. })),
+                    "{}",
+                    p.name
+                );
+            } else {
+                p.validate_unpinned().unwrap();
+            }
         }
     }
 

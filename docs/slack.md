@@ -368,9 +368,11 @@ id or trigger id across both, so one that arrives on each runs once.
    with no user info; otherwise it is refused and the hub retries later. The
    first refusal of each reason is ledgered as `agent.slack.socket.url_refused`
    (reason class only; the URL carries a connection ticket and is not
-   recorded); repeats are only logged, until a connection works again. Every
-   address the host resolves to must be public, and TLS is rustls with the
-   platform's certificate verifier.
+   recorded); repeats are only logged, until a connection works again. The
+   dial is `ua_ingress::socket::connect` under the `slack.socket` policy
+   ([docs/ingress.md](ingress.md#websocket-dials)): it checks the URL again,
+   refuses it when any address the host resolves to is not public, and runs
+   TLS with rustls and the platform's certificate verifier.
 3. Slack sends `hello`, then envelopes (`envelope_id`, `type`, `payload`,
    `accepts_response_payload`). Each is acknowledged by sending
    `{"envelope_id": …}` back, well inside Slack's few seconds:
