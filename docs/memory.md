@@ -97,7 +97,7 @@ result is "as good as or better than a leading memory system" is currently
 |---|---|---|
 | 1. Evidence | — | none |
 | 2. Chunks and embedder | `organization.v1` (the chunk fence reads `memory.org_id`) | `memory.chunks.v1` |
-| 3. Scoped recall | `organization.v3` (team visibility needs `teams`; owner backfill needs `users` from `organization.v2`) | `memory.scope.v1` |
+| 3. Scoped recall | `organization.v2.people` (owner backfill); `teams` wait for `organization.v3` | `memory.scope.v1` (private/org), `memory.scope.v2` (team) |
 | 4. Link store, consolidation, workbench | step 3 | `memory.links.v1`, `memory.consolidation.v1` |
 | 5. Graph leg | step 4 | none |
 | 6. Context pack, distillation | step 3 | `memory.episodes.v1` |
@@ -329,14 +329,28 @@ packaged install path, not for `cargo build`.
 There is no visibility on memory, so recall cannot be constrained by tenant or
 team. This depends on the organization spine and is not faked before it lands.
 
+**Slice split (normative).** Tenant scope and team scope are two parts, because
+the second one has a prerequisite that does not exist yet. `organization.v2.people`
+is applied: `users` and `org_memberships` are there, so ownership can be
+backfilled and `private`/`org` visibility can be enforced today. `teams` are
+`organization.v3`, which is not written, so a `team` tier cannot be enforced and
+will not be pretended: `memory.scope.v1` gives a note exactly two tiers —
+`private` and `org` — and the database refuses `'team'`, so a writer that asks
+for team visibility fails closed instead of writing a row no membership table
+can authorise. `memory.scope.v2` adds `team_id`, the `'team'` tier and the two
+scope triggers in one part, when `teams` and `team_members` exist. The
+organization setting `memory_default_visibility` already accepts `'team'`; while
+v2 is absent, a default of `team` degrades to `private` through the
+single-team match failing, which is the fallback the table under **Default
+visibility** describes and not a separate rule.
+
 **Columns.** `organization.v1` adds `org_id` to `memory`, `memory_versions` and
 `memory_embeddings`, with the generated existence and immutability triggers;
 this part does not touch `org_id`. It adds:
 
 ```sql
 ALTER TABLE memory ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'
-    CHECK (visibility IN ('private','team','org'));
-ALTER TABLE memory ADD COLUMN team_id TEXT;
+    CHECK (visibility IN ('private','org'));
 ALTER TABLE memory ADD COLUMN owner_type TEXT
     CHECK (owner_type IS NULL OR owner_type IN ('human','agent','org','team'));
 ALTER TABLE memory ADD COLUMN owner TEXT;          -- users.id, agent label, org id or team id
@@ -355,6 +369,14 @@ UPDATE memory SET owner_type = 'agent', owner = author
 UPDATE memory SET owner_type = 'org', owner = org_id
  WHERE owner_type IS NULL;
 
+```
+
+**Team scope (`memory.scope.v2`).** When `organization.v3` adds `teams` and
+`team_members`, v2 rebuilds `memory` — SQLite cannot widen a `CHECK` in place,
+and the rebuild follows the pattern `organization.v1.tenant_no_move` set — to
+accept `'team'`, adds `team_id TEXT`, and installs the two scope triggers:
+
+```sql
 CREATE TRIGGER IF NOT EXISTS memory_team_scope_insert
 BEFORE INSERT ON memory
 WHEN (NEW.visibility = 'team') != (NEW.team_id IS NOT NULL)
@@ -368,6 +390,11 @@ WHEN (NEW.visibility = 'team') != (NEW.team_id IS NOT NULL)
       (SELECT org_id FROM teams WHERE id = NEW.team_id))
 BEGIN SELECT RAISE(ABORT, 'team_id must be set exactly for team visibility, in the same org'); END;
 ```
+
+The rebuild carries every column, index and trigger v1 installed, and v2's
+acceptance is the negative form: a `'team'` row whose `team_id` belongs to
+another organization is refused, and widening a note into `team` is refused for
+an owner who is not a member of that team.
 
 **Ownership is not verification.** `owner` says who a note belongs to;
 `owner_verified` says the hub can prove it. Only the write path sets it, from
@@ -420,7 +447,7 @@ keyed by `users.id`:
 
 - `private`: the owner only — for an agent owner, that agent; for a human
   owner, that human;
-- `team`: the human and agent members of `team_id` (`team_members`);
+- `team` (v2, with `team_id`): the human and agent members of `team_id` (`team_members`);
 - `org`: every member of the organization.
 
 `private` and `team` need a verified identity to read or write. An anonymous
