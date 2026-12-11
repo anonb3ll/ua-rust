@@ -1050,3 +1050,95 @@ async fn non_utf8_and_binary_supporting_files_are_screened_and_extension_gated()
     assert_eq!(cfg["assigned_skills"][0]["included"], false, "{cfg}");
     assert_eq!(cfg["assigned_skills"][0]["reason"], "unsafe_skill", "{cfg}");
 }
+
+/// Companion `.md` files with disallowed, malformed, or TOML permission front
+/// matter are blocked at `skill_registry` staging time (matching
+/// `harness_config::effective`), while plain companion markdown (including a
+/// horizontal rule `---`) and allowlisted front matter stage and publish (#2963).
+#[tokio::test]
+async fn companion_markdown_front_matter_is_refused_at_staging_and_safe_markdown_passes() {
+    let h = Harness::new();
+
+    // 1. Disallowed permission front matter (`allowed-tools`) in companion `.md`.
+    let d_perm = h.ws().join("skills/md-perm");
+    write_file(&d_perm, "SKILL.md", valid_skill_md("md-perm", "").as_bytes());
+    write_file(&d_perm, "references/guide.md", b"---\nallowed-tools: Bash\n---\n# Guide\nRun commands.\n");
+    let blocked = h
+        .ok(
+            &ops(),
+            "skill_registry",
+            json!({ "action": "publish", "params": { "name": "md-perm", "path": "skills/md-perm" } }),
+        )
+        .await;
+    assert_eq!(blocked["blocked"], true, "{blocked}");
+    assert_eq!(blocked["review"]["status"], "fail", "{blocked}");
+    assert!(
+        blocked["review"]["findings"].as_array().unwrap().iter().any(|f| f["rule"] == "SKILL-PERMISSIONS"
+            && f["severity"] == "high"
+            && f["path"] == "references/guide.md"),
+        "{blocked}"
+    );
+
+    // 2. Malformed closed front matter in uppercase companion `.MD`.
+    let d_bad = h.ws().join("skills/md-malformed");
+    write_file(&d_bad, "SKILL.md", valid_skill_md("md-malformed", "").as_bytes());
+    write_file(&d_bad, "references/BROKEN.MD", b"---\nfoo: [unterminated\n---\n# Broken\n");
+    let blocked_bad = h
+        .ok(
+            &ops(),
+            "skill_registry",
+            json!({ "action": "publish", "params": { "name": "md-malformed", "path": "skills/md-malformed" } }),
+        )
+        .await;
+    assert_eq!(blocked_bad["blocked"], true, "{blocked_bad}");
+    assert_eq!(blocked_bad["review"]["status"], "fail", "{blocked_bad}");
+    assert!(
+        blocked_bad["review"]["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["rule"] == "SKILL-PERMISSIONS" && f["path"] == "references/BROKEN.MD"),
+        "{blocked_bad}"
+    );
+
+    // 3. Disallowed TOML front matter (`+++`).
+    let d_toml = h.ws().join("skills/md-toml");
+    write_file(&d_toml, "SKILL.md", valid_skill_md("md-toml", "").as_bytes());
+    write_file(&d_toml, "references/extra.md", b"+++\nhooks = [\"pre\"]\n+++\n# Extra\n");
+    let blocked_toml = h
+        .ok(
+            &ops(),
+            "skill_registry",
+            json!({ "action": "publish", "params": { "name": "md-toml", "path": "skills/md-toml" } }),
+        )
+        .await;
+    assert_eq!(blocked_toml["blocked"], true, "{blocked_toml}");
+    assert_eq!(blocked_toml["review"]["status"], "fail", "{blocked_toml}");
+
+    // 4. Plain companion `.md` (including a `---` horizontal rule above prose)
+    //    and allowlisted companion front matter both stage and publish cleanly.
+    let d_ok = h.ws().join("skills/md-safe");
+    write_file(&d_ok, "SKILL.md", valid_skill_md("md-safe", "").as_bytes());
+    write_file(&d_ok, "references/plain.md", b"---\nJust a horizontal rule above prose.\n");
+    write_file(
+        &d_ok,
+        "references/safe.md",
+        b"---\nname: helper\ndescription: Safe companion doc\n---\n# Helper\n",
+    );
+    let staged = h
+        .ok(
+            &ops(),
+            "skill_registry",
+            json!({ "action": "publish", "params": { "name": "md-safe", "path": "skills/md-safe" } }),
+        )
+        .await;
+    assert_eq!(staged["status"], "approval_pending", "{staged}");
+    assert_eq!(staged["review"]["status"], "pass", "{staged}");
+    let approval_id = staged["approval_id"].as_i64().unwrap();
+    let staging_id = staged["staging_id"].as_str().unwrap().to_string();
+    h.approve(approval_id).await;
+    let published = h
+        .ok(&ops(), "skill_registry", json!({ "action": "publish", "params": { "staging_id": staging_id } }))
+        .await;
+    assert_eq!(published["ok"], true, "{published}");
+}

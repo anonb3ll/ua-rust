@@ -1377,4 +1377,116 @@ mod tests {
             "org-b backfill past seq_b must skip org-a seq_a={seq_a}: {backfill_items_b:?}"
         );
     }
+
+    /// Exact `agent.harness_config` channel events (`harness_config_report`,
+    /// `harness_config_applied`, `harness_config_closed`) deliver unredacted
+    /// node names to own-org operators while isolating cross-org operators
+    /// on both live SSE and `Last-Event-ID` backfill (#2963).
+    #[tokio::test]
+    async fn harness_config_channel_events_are_org_isolated_live_and_on_backfill() {
+        let state = state();
+        state
+            .hub
+            .db()
+            .write(|tx| {
+                for org in ["org-a", "org-b"] {
+                    tx.execute(
+                        "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                         VALUES (?1, ?1, ?1, 'active', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
+                        [org],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let org_a_op = Caller {
+            label: "ops-a".into(),
+            kind: ActorKind::Human,
+            profile: ua_core::Profile::Operator,
+            enforce_profile: true,
+            session_key: None,
+            transport: Transport::Http,
+            org_id: "org-a".into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        let org_b_op = Caller { label: "ops-b".into(), org_id: "org-b".into(), ..org_a_op.clone() };
+
+        let stream_a = scoped(&state, "agent.harness_config", local_auth(), &org_a_op, 0);
+        let stream_b = scoped(&state, "agent.harness_config", local_auth(), &org_b_op, 0);
+
+        let seq_a_report = state
+            .hub
+            .db()
+            .write(|tx| {
+                Ok(ledger::append(
+                    tx,
+                    EventInput::new(
+                        "org-a",
+                        "agent.harness_config",
+                        json!({ "kind": "harness_config_report", "node": "org-a-node" }),
+                    ),
+                )?
+                .unwrap()
+                .seq)
+            })
+            .unwrap();
+        let seq_b_applied = state
+            .hub
+            .db()
+            .write(|tx| {
+                Ok(ledger::append(
+                    tx,
+                    EventInput::new(
+                        "org-b",
+                        "agent.harness_config",
+                        json!({ "kind": "harness_config_applied", "node": "org-b-secret-node" }),
+                    ),
+                )?
+                .unwrap()
+                .seq)
+            })
+            .unwrap();
+        let seq_a_closed = state
+            .hub
+            .db()
+            .write(|tx| {
+                Ok(ledger::append(
+                    tx,
+                    EventInput::new(
+                        "org-a",
+                        "agent.harness_config",
+                        json!({ "kind": "harness_config_closed", "node": "org-a-node" }),
+                    ),
+                )?
+                .unwrap()
+                .seq)
+            })
+            .unwrap();
+
+        let nodes_of = |items: &[StreamItem]| -> Vec<String> {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    StreamItem::Event(ev) => ev.payload["node"].as_str().map(str::to_string),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let (items_a, _) = drain_with(stream_a, seq_a_closed).await;
+        assert_eq!(seqs(&items_a), vec![seq_a_report, seq_a_closed], "{items_a:?}");
+        assert_eq!(nodes_of(&items_a), vec!["org-a-node", "org-a-node"], "{items_a:?}");
+
+        let (items_b, _) = drain_with(stream_b, seq_b_applied).await;
+        assert_eq!(seqs(&items_b), vec![seq_b_applied], "{items_b:?}");
+        assert_eq!(nodes_of(&items_b), vec!["org-b-secret-node"], "{items_b:?}");
+
+        let mut backfill_a = scoped(&state, "agent.harness_config", local_auth(), &org_a_op, seq_a_report);
+        backfill_a.backfill(seq_a_report).await;
+        let (bf_items_a, _) = drain_with(backfill_a, seq_a_closed).await;
+        assert_eq!(seqs(&bf_items_a), vec![seq_a_closed], "{bf_items_a:?}");
+        assert_eq!(nodes_of(&bf_items_a), vec!["org-a-node"], "{bf_items_a:?}");
+    }
 }

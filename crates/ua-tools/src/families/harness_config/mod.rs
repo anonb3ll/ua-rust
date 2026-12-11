@@ -633,13 +633,11 @@ pub(crate) fn close_for_node(
         params![node, now, by, org, node_id],
     )?;
     if n > 0 {
-        // Keep non-default node names redacted until VISIBLE_EVENT filters public channels by org_id.
-        let node_ref = super::plans::ledger_text(org, node);
         record(
             tx,
             org,
             "harness_config_closed",
-            json!({ "node": node_ref, "reason": reason, "proposals": n }),
+            json!({ "node": node, "reason": reason, "proposals": n }),
             by,
         )?;
     }

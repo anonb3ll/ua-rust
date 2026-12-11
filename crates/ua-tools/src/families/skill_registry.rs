@@ -1555,6 +1555,10 @@ fn capture_package(dir: &Path, shown: &str) -> UaResult<BTreeMap<String, Package
 ///   containing a NUL byte) are refused immediately.
 /// - Hidden Unicode in any member (scanned via `String::from_utf8_lossy`)
 ///   produces a `high`-severity `SKILL-HIDDEN-TEXT` finding that blocks publish.
+/// - Disallowed, malformed, or non-YAML/TOML front matter in any companion
+///   `.md` member (the same `policy::front_matter_findings` check that
+///   `harness_config::effective` enforces) produces a `high`-severity
+///   `SKILL-PERMISSIONS` finding that blocks publish.
 /// - Every allowlisted binary member produces a `medium`-severity
 ///   `SKILL-BINARY-ASSET` finding carrying its `path`, `bytes`, and `sha256`
 ///   so the human approver reviews it explicitly.
@@ -1582,6 +1586,21 @@ fn audit_supporting_files(members: &BTreeMap<String, PackageMember>) -> UaResult
                 "line": line,
                 "message": format!("hidden Unicode code point U+{:04X} in supporting file {path:?}", ch as u32),
             }));
+        }
+        if path.to_ascii_lowercase().ends_with(".md") {
+            for issue in super::harness_config::policy::front_matter_findings(
+                &lossy,
+                super::skills::FrontMatterOf::Skill,
+            ) {
+                findings.push(json!({
+                    "rule": "SKILL-PERMISSIONS",
+                    "severity": "high",
+                    "file": path,
+                    "path": path,
+                    "line": 1,
+                    "message": format!("supporting file {path:?}: {issue}"),
+                }));
+            }
         }
         if let Some(text) = member.text() {
             text_bytes = text_bytes.saturating_add(text.len());
