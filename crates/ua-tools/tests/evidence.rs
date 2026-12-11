@@ -1443,4 +1443,50 @@ async fn ordinary_channel_events_are_org_isolated_across_query_and_evidence() {
         let by_b = call(&reg, &hub, viewer, "evidence_report", json!({ "agent": "dev-b" })).await;
         assert_eq!(by_b["total_records"], 0, "org-b originator must not match via EXISTS: {by_b}");
     }
+
+    // 3. `evidence_report` `client_asserted` (`sdk.*`) also shares
+    //    `VISIBLE_EVENT`: cross-org `sdk.*` events carrying another org's
+    //    `task_id` must never leak into that org's `client_asserted` list.
+    hub.db()
+        .write(|tx| {
+            ua_store::ledger::append(
+                tx,
+                EventInput::new(
+                    "org-a",
+                    "sdk.own",
+                    json!({ "task_id": task_a_id, "note": "ORG_A_SDK_NOTE" }),
+                )
+                .by("dev-a"),
+            )?;
+            ua_store::ledger::append(
+                tx,
+                EventInput::new(
+                    "org-b",
+                    "sdk.foreign",
+                    json!({ "task_id": task_a_id, "note": "ORG_B_SDK_SECRET" }),
+                )
+                .by("dev-b"),
+            )?;
+            ua_store::ledger::append(
+                tx,
+                EventInput::new(
+                    ua_core::DEFAULT_ORG,
+                    "sdk.default",
+                    json!({ "task_id": task_a_id, "note": "DEFAULT_SDK_SECRET" }),
+                )
+                .by("dev-def"),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    for viewer in [&org_a_dev, &org_a_human_unforced] {
+        let rep = call(&reg, &hub, viewer, "evidence_report", json!({ "task_id": task_a_id })).await;
+        let asserted = &rep["records"][0]["client_asserted"];
+        assert_eq!(asserted["total"], 1, "only org-a sdk event must appear: {asserted}");
+        let s = asserted.to_string();
+        assert!(s.contains("ORG_A_SDK_NOTE"), "{asserted}");
+        assert!(!s.contains("ORG_B_SDK_SECRET"), "org-b sdk event leaked: {asserted}");
+        assert!(!s.contains("DEFAULT_SDK_SECRET"), "default sdk event leaked: {asserted}");
+    }
 }

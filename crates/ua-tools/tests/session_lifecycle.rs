@@ -428,6 +428,109 @@ async fn another_organizations_learning_preview_never_reveals_the_vault() {
     assert_eq!(mine["skipped"], "low_signal", "{mine}");
 }
 
+#[tokio::test]
+async fn propose_session_learnings_isolates_lifecycle_events_by_org() {
+    let e = Env::new();
+    e.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) VALUES \
+                 ('org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let a = agent("builder-a");
+    let b = Caller { org_id: "org-b".into(), ..agent("builder-b") };
+    let sa = e.start(&a, json!({})).await;
+    e.end(&a, &sa, Some("Completed default work.")).await;
+    let sb = e.start(&b, json!({})).await;
+    e.end(&b, &sb, Some("Completed org-b work.")).await;
+
+    // Seed:
+    // 1. Org-B's own fail+succeed pair in org-b's partition (older than 205
+    //    default-org noise rows, so an unfiltered 200-row query would drop it).
+    // 2. A default-org fail+succeed pair referencing org-b's session_id
+    //    (must NEVER leak into org-b's learning proposal).
+    // 3. 205 default-org lifecycle rows to prove they cannot crowd out org-b's
+    //    200-event window.
+    // 4. An org-b fail+succeed pair referencing org-a's session_id (must NEVER
+    //    leak into a hub-admin preview of org-a's session).
+    let (sa_clone, sb_clone) = (sa.clone(), sb.clone());
+    e.hub
+        .db()
+        .write(move |tx| {
+            let append = |tx: &mut ua_store::WriteTx<'_>, org: &str, sid: &str, tool: &str, inner: Value| {
+                ua_store::ledger::append(
+                    tx,
+                    ua_store::EventInput::new(
+                        org,
+                        "agent.lifecycle.tool_end",
+                        json!({
+                            "kind": "tool_end",
+                            "session_id": sid,
+                            "tool": tool,
+                            "payload": inner,
+                        }),
+                    ),
+                )
+            };
+            append(tx, "org-b", &sb_clone, "cargo", json!({ "success": false, "error": "ORG_B_REAL_ERR" }))?;
+            append(tx, "org-b", &sb_clone, "cargo", json!({ "success": true, "fix": "ORG_B_REAL_FIX" }))?;
+            append(tx, "org-b", &sa_clone, "cargo", json!({ "success": false, "error": "ORG_B_FOR_A_ERR" }))?;
+            append(tx, "org-b", &sa_clone, "cargo", json!({ "success": true, "fix": "ORG_B_FOR_A_FIX" }))?;
+            append(
+                tx,
+                ua_core::DEFAULT_ORG,
+                &sb_clone,
+                "cargo",
+                json!({ "success": false, "error": "DEFAULT_SECRET_ERR" }),
+            )?;
+            append(
+                tx,
+                ua_core::DEFAULT_ORG,
+                &sb_clone,
+                "cargo",
+                json!({ "success": true, "fix": "DEFAULT_SECRET_FIX" }),
+            )?;
+            for i in 0..205 {
+                append(
+                    tx,
+                    ua_core::DEFAULT_ORG,
+                    "noise-session",
+                    "noise",
+                    json!({ "success": true, "note": format!("noise-{i}") }),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Org-B preview sees ONLY org-b's own fail+succeed candidate (not crowded
+    // out by 205 default-org events, and never leaking DEFAULT_SECRET_*).
+    let prop_b = e.ok(&b, "propose_session_learnings", json!({ "session_id": sb, "dry_run": true })).await;
+    let body_b = prop_b.to_string();
+    assert!(body_b.contains("ORG_B_REAL_ERR") && body_b.contains("ORG_B_REAL_FIX"), "{prop_b}");
+    assert!(
+        !body_b.contains("DEFAULT_SECRET_ERR") && !body_b.contains("DEFAULT_SECRET_FIX"),
+        "default-org lifecycle events leaked into org-b proposal: {prop_b}"
+    );
+
+    // Unrestricted default-org hub admin previewing a default-org session
+    // must NOT pull in org-b's lifecycle events either.
+    let admin = Caller::local("operator", ua_core::identity::Transport::Mcp);
+    let prop_a =
+        e.ok(&admin, "propose_session_learnings", json!({ "session_id": sa, "dry_run": true })).await;
+    let body_a = prop_a.to_string();
+    assert!(
+        !body_a.contains("ORG_B_FOR_A_ERR") && !body_a.contains("ORG_B_FOR_A_FIX"),
+        "org-b lifecycle events leaked into default-org admin proposal: {prop_a}"
+    );
+}
+
 // --- crew ----------------------------------------------------------------------------------------
 
 #[tokio::test]

@@ -449,10 +449,10 @@ fn build_report(
                      CASE WHEN length(CAST(payload AS BLOB)) <= {CLIENT_PAYLOAD_INLINE} THEN payload END \
                      AS payload FROM event_log WHERE channel >= 'sdk.' AND channel < 'sdk/' \
                      AND json_valid(payload) AND CAST(json_extract(payload, '$.task_id') AS INTEGER) IN ({{ids}}) \
-                     ORDER BY seq"
+                     AND ({VISIBLE_EVENT}) ORDER BY seq"
                 ),
                 &ids,
-                &[],
+                &visibility,
             )?,
             grouped(
                 c,
