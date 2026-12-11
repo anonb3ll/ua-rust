@@ -138,6 +138,121 @@ const MAX_SECRETS: usize = 8;
 pub const DEFAULT_TIMEOUT_S: u64 = 30;
 const MAX_TIMEOUT_S: u64 = 120;
 const MAX_REVIEW_DAYS: u32 = 365;
+/// Maximum executable size hashed for stdio binary pinning (512 MiB).
+const MAX_BINARY_HASH_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Compute the lowercase hex SHA-256 of the executable regular file at `command`.
+///
+/// Opens with `O_NONBLOCK` on Unix and verifies `metadata().is_file()` so a
+/// FIFO, device node, or directory can never block or bypass the check.
+pub fn hash_stdio_binary(command: &str) -> UaResult<String> {
+    use std::io::Read;
+    let path = std::path::Path::new(command);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let mut file = opts.open(path).map_err(|_| {
+        UaError::denied(
+            "binary_unreadable",
+            "the stdio MCP server binary could not be opened for digest verification",
+        )
+    })?;
+    let meta = file.metadata().map_err(|_| {
+        UaError::denied(
+            "binary_unreadable",
+            "the stdio MCP server binary metadata could not be read for digest verification",
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(UaError::denied(
+            "binary_unreadable",
+            "the stdio MCP server command must resolve to a regular executable file",
+        ));
+    }
+    if meta.len() > MAX_BINARY_HASH_BYTES {
+        return Err(UaError::denied(
+            "binary_unreadable",
+            "the stdio MCP server binary exceeds the maximum digest verification size",
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(|_| {
+            UaError::denied(
+                "binary_unreadable",
+                "the stdio MCP server binary could not be read for digest verification",
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_BINARY_HASH_BYTES {
+            return Err(UaError::denied(
+                "binary_unreadable",
+                "the stdio MCP server binary exceeds the maximum digest verification size",
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Async wrapper around [`hash_stdio_binary`] so multi-megabyte executables are
+/// never hashed on a Tokio worker thread or under a SQLite write lock.
+pub async fn hash_stdio_binary_async(command: String) -> UaResult<String> {
+    tokio::task::spawn_blocking(move || hash_stdio_binary(&command))
+        .await
+        .map_err(|_| UaError::internal("stdio binary hash task failed"))?
+}
+
+/// Verify a stdio MCP server's executable digest before decrypting secrets or
+/// spawning a child process (#2899).
+///
+/// - When `spec.binary_sha256` is pinned, the file at `spec.command` must hash
+///   to that exact SHA-256; any mismatch refuses with `binary_digest_mismatch`
+///   and an unreadable/missing/non-regular file refuses with `binary_unreadable`.
+/// - When `spec.binary_sha256` is absent and the server injects managed
+///   secrets, refuses with `binary_not_pinned` so secrets are never handed to
+///   an unpinned binary.
+#[cfg(feature = "mcp-gateway")]
+pub async fn verify_stdio_binary(server: &Server) -> UaResult<()> {
+    if server.spec.transport != TransportKind::Stdio {
+        return Ok(());
+    }
+    let command = server.spec.command.as_deref().unwrap_or("");
+    let Some(expected) = server.spec.binary_sha256.as_deref() else {
+        if !server.spec.secrets.is_empty() {
+            return Err(UaError::denied(
+                "binary_not_pinned",
+                format!(
+                    "MCP server {:?}: stdio server injects secrets without a pinned binary_sha256; \
+                     re-register or run mcp_server_review to pin the binary digest",
+                    server.name
+                ),
+            ));
+        }
+        return Ok(());
+    };
+    let actual = hash_stdio_binary_async(command.to_string()).await?;
+    if actual != expected {
+        return Err(UaError::denied(
+            "binary_digest_mismatch",
+            format!(
+                "MCP server {:?}: stdio binary digest changed since approval (expected {expected}, got {actual}); \
+                 revoke and re-register or update config",
+                server.name
+            ),
+        ));
+    }
+    Ok(())
+}
 
 // --- the spec -------------------------------------------------------------------
 
@@ -198,6 +313,11 @@ pub struct ServerSpec {
     /// stdio: absolute path of the program. Run without a shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// stdio: lowercase hex SHA-256 of the executable file. Computed and
+    /// pinned at registration or review when omitted; verified before every
+    /// spawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_sha256: Option<String>,
     /// stdio: arguments (at most 64, 1024 characters each).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
@@ -454,6 +574,15 @@ impl ServerSpec {
                         "a stdio server needs command: an absolute path to the program",
                     ));
                 }
+                if let Some(raw_digest) = self.binary_sha256.as_deref() {
+                    let norm = raw_digest.trim().to_ascii_lowercase();
+                    if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(UaError::invalid(
+                            "binary_sha256 must be a 64-character hex SHA-256 digest",
+                        ));
+                    }
+                    self.binary_sha256 = Some(norm);
+                }
                 if self.args.len() > MAX_ARGS
                     || self.args.iter().any(|a| a.chars().count() > MAX_ARG_CHARS || a.contains('\0'))
                 {
@@ -489,12 +618,13 @@ impl ServerSpec {
             }
             TransportKind::StreamableHttp => {
                 if self.command.is_some()
+                    || self.binary_sha256.is_some()
                     || !self.args.is_empty()
                     || self.cwd.is_some()
                     || !self.env.is_empty()
                 {
                     return Err(UaError::invalid(
-                        "a streamable_http server takes no command, args, cwd or env",
+                        "a streamable_http server takes no command, binary_sha256, args, cwd or env",
                     ));
                 }
                 let scope = *self.address_scope.get_or_insert(AddressScope::Public);
@@ -632,6 +762,7 @@ impl Server {
             "status": self.status(),
             "transport": self.spec.transport,
             "command": self.spec.command,
+            "binary_sha256": self.spec.binary_sha256,
             "args": self.spec.args,
             "url": self.spec.url,
             "address_scope": self.spec.address_scope,
@@ -756,6 +887,13 @@ pub fn resolve(conn: &Connection, cfg: &Config, name: &str) -> UaResult<Server> 
                 server.review_expires_at = later(server.review_expires_at, row.review_expires_at);
                 server.reviewed_by = row.reviewed_by;
                 server.revoked_at = row.revoked_at;
+                // A reviewed config-declared stdio server pins its binary digest
+                // in the review row's `spec_json` when the config entry omitted it.
+                if server.spec.binary_sha256.is_none()
+                    && let Ok(reviewed_spec) = serde_json::from_str::<ServerSpec>(&row.spec_json)
+                {
+                    server.spec.binary_sha256 = reviewed_spec.binary_sha256;
+                }
             }
         }
         return Ok(server);
@@ -885,8 +1023,25 @@ async fn mcp_server_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
             format!("MCP server {:?} is declared in config; edit the config entry instead", a.name),
         ));
     }
+    if spec.transport == TransportKind::Stdio {
+        let command = spec.command.as_deref().unwrap_or("").to_string();
+        let actual = hash_stdio_binary_async(command).await?;
+        if let Some(expected) = spec.binary_sha256.as_deref()
+            && expected != actual
+        {
+            return Err(UaError::denied(
+                "binary_digest_mismatch",
+                format!(
+                    "MCP server {:?}: supplied binary_sha256 ({expected}) does not match the binary on disk ({actual})",
+                    a.name
+                ),
+            ));
+        }
+        spec.binary_sha256 = Some(actual);
+    }
     let sha = spec.sha256();
     let spec_json = serde_json::to_string(&spec)?;
+    let binary_sha256 = spec.binary_sha256.clone();
     let (hub, caller, name) = (ctx.hub.clone(), ctx.caller.clone(), a.name);
     let out = ctx
         .hub
@@ -901,10 +1056,13 @@ async fn mcp_server_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
                     format!("MCP server {name:?} is already registered; revoke it before registering it again"),
                 ));
             }
-            let payload = json!({
+            let mut payload = json!({
                 "op": "register", "name": name, "server": serde_json::from_str::<Value>(&spec_json)?,
                 "spec_sha256": sha, "review_days": days,
             });
+            if let Some(digest) = &binary_sha256 {
+                payload["binary_sha256"] = json!(digest);
+            }
             let approval_id = match gate(tx, hub.cfg(), &caller, "mcp_server_register", &payload)? {
                 Ok(id) => id,
                 Err(id) => return Ok(Err(id)),
@@ -919,14 +1077,16 @@ async fn mcp_server_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
                  review_expires_at = ?6, revoked_by = NULL, revoked_at = NULL, approval_id = ?7",
                 params![name, spec_json, sha, caller.label, now, expires, approval_id],
             )?;
+            let mut ev = json!({
+                "op": "registered", "name": name, "spec_sha256": sha, "review_expires_at": expires,
+                "approval_id": approval_id,
+            });
+            if let Some(digest) = &binary_sha256 {
+                ev["binary_sha256"] = json!(digest);
+            }
             ledger::append(
                 tx,
-                EventInput::new(ua_core::DEFAULT_ORG,
-                    REGISTRY_CHANNEL,
-                    json!({ "op": "registered", "name": name, "spec_sha256": sha, "review_expires_at": expires,
-                            "approval_id": approval_id }),
-                )
-                .by(caller.label.clone()),
+                EventInput::new(ua_core::DEFAULT_ORG, REGISTRY_CHANNEL, ev).by(caller.label.clone()),
             )?;
             let server = resolve(tx, hub.cfg(), &name)?;
             Ok(Ok(json!({ "server": server.public(tx), "approval_id": approval_id })))
@@ -955,6 +1115,34 @@ async fn mcp_server_review(ctx: ToolCtx, a: ReviewArgs) -> UaResult<Value> {
     require_operator(&ctx, "mcp_server_review")?;
     check_server_name(&a.name)?;
     let days = review_days(ctx.hub.cfg(), a.review_days)?;
+    // Resolve and hash any stdio binary outside the SQLite write transaction so
+    // hashing never stalls concurrent DB writes or blocks a Tokio worker thread.
+    let (pre_cfg, pre_name) = (ctx.hub.cfg().clone(), a.name.clone());
+    let pre_server = ctx.hub.db().read_async(move |c| resolve(c, &pre_cfg, &pre_name)).await?;
+    if pre_server.revoked_at.is_some() {
+        return Err(UaError::denied("server_revoked", format!("MCP server {:?} is revoked", a.name)));
+    }
+    let pre_sha = pre_server.spec_sha256.clone();
+    let pre_pinned = pre_server.spec.binary_sha256.clone();
+    let binary_sha256 = if pre_server.spec.transport == TransportKind::Stdio {
+        let command = pre_server.spec.command.as_deref().unwrap_or("").to_string();
+        let actual = hash_stdio_binary_async(command).await?;
+        if let Some(expected) = pre_server.spec.binary_sha256.as_deref()
+            && expected != actual
+        {
+            return Err(UaError::denied(
+                "binary_digest_mismatch",
+                format!(
+                    "MCP server {:?}: stdio binary digest changed since approval \
+                     (expected {expected}, got {actual}); revoke and re-register or update config",
+                    a.name
+                ),
+            ));
+        }
+        Some(actual)
+    } else {
+        None
+    };
     let (hub, caller, name) = (ctx.hub.clone(), ctx.caller.clone(), a.name);
     let out = ctx
         .hub
@@ -964,22 +1152,51 @@ async fn mcp_server_review(ctx: ToolCtx, a: ReviewArgs) -> UaResult<Value> {
             if server.revoked_at.is_some() {
                 return Err(UaError::denied("server_revoked", format!("MCP server {name:?} is revoked")));
             }
-            let payload = json!({ "op": "review", "name": name, "spec_sha256": server.spec_sha256, "review_days": days });
+            if server.spec_sha256 != pre_sha || server.spec.binary_sha256 != pre_pinned {
+                return Err(UaError::conflict_code(
+                    "server_changed",
+                    format!("MCP server {name:?} changed during review; retry"),
+                ));
+            }
+            let mut reviewed_spec = server.spec.clone();
+            if let Some(digest) = &binary_sha256 {
+                reviewed_spec.binary_sha256 = Some(digest.clone());
+            }
+            let mut payload =
+                json!({ "op": "review", "name": name, "spec_sha256": server.spec_sha256, "review_days": days });
+            if let Some(digest) = &binary_sha256 {
+                payload["binary_sha256"] = json!(digest);
+            }
             let approval_id = match gate(tx, hub.cfg(), &caller, "mcp_server_review", &payload)? {
                 Ok(id) => id,
                 Err(id) => return Ok(Err(id)),
             };
             let (now, expires) = (ua_core::time::now(), expiry_after(days));
+            let mut ledger_spec_sha = server.spec_sha256.clone();
             match server.source {
                 Source::Registry => {
-                    tx.execute(
-                        "UPDATE mcp_servers SET reviewed_by = ?2, reviewed_at = ?3, review_expires_at = ?4, \
-                         approval_id = ?5 WHERE name = ?1",
-                        params![name, caller.label, now, expires, approval_id],
-                    )?;
+                    if server.spec.binary_sha256.is_none() && reviewed_spec.binary_sha256.is_some() {
+                        // Legacy registry row without a binary digest: pin it on review.
+                        let spec_json = serde_json::to_string(&reviewed_spec)?;
+                        ledger_spec_sha = reviewed_spec.sha256();
+                        tx.execute(
+                            "UPDATE mcp_servers SET spec_json = ?2, spec_sha256 = ?3, reviewed_by = ?4, \
+                             reviewed_at = ?5, review_expires_at = ?6, approval_id = ?7 WHERE name = ?1",
+                            params![name, spec_json, ledger_spec_sha, caller.label, now, expires, approval_id],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "UPDATE mcp_servers SET reviewed_by = ?2, reviewed_at = ?3, review_expires_at = ?4, \
+                             approval_id = ?5 WHERE name = ?1",
+                            params![name, caller.label, now, expires, approval_id],
+                        )?;
+                    }
                 }
                 Source::Config => {
-                    let spec_json = serde_json::to_string(&server.spec)?;
+                    // Keep `spec_sha256` equal to the config spec's hash so `resolve()`
+                    // continues matching the config entry, while storing the pinned
+                    // `binary_sha256` inside `spec_json`.
+                    let spec_json = serde_json::to_string(&reviewed_spec)?;
                     tx.execute(
                         "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, registered_at, \
                          reviewed_by, reviewed_at, review_expires_at, approval_id) \
@@ -990,14 +1207,16 @@ async fn mcp_server_review(ctx: ToolCtx, a: ReviewArgs) -> UaResult<Value> {
                     )?;
                 }
             }
+            let mut ev = json!({
+                "op": "reviewed", "name": name, "spec_sha256": ledger_spec_sha,
+                "review_expires_at": expires, "approval_id": approval_id,
+            });
+            if let Some(digest) = &binary_sha256 {
+                ev["binary_sha256"] = json!(digest);
+            }
             ledger::append(
                 tx,
-                EventInput::new(ua_core::DEFAULT_ORG,
-                    REGISTRY_CHANNEL,
-                    json!({ "op": "reviewed", "name": name, "spec_sha256": server.spec_sha256,
-                            "review_expires_at": expires, "approval_id": approval_id }),
-                )
-                .by(caller.label.clone()),
+                EventInput::new(ua_core::DEFAULT_ORG, REGISTRY_CHANNEL, ev).by(caller.label.clone()),
             )?;
             let server = resolve(tx, hub.cfg(), &name)?;
             Ok(Ok(json!({ "server": server.public(tx), "approval_id": approval_id })))
@@ -1190,6 +1409,7 @@ mod tests {
         ServerSpec {
             transport: TransportKind::StreamableHttp,
             command: None,
+            binary_sha256: None,
             args: vec![],
             cwd: None,
             env: BTreeMap::new(),
@@ -1285,7 +1505,16 @@ mod tests {
         s.secrets[0].inject = "env:UA_AGENT_TOKENS".into();
         assert!(norm(s.clone()).is_err(), "hub namespace");
         s.secrets[0].inject = "bearer".into();
-        assert!(norm(s).is_err(), "bearer into a stdio child");
+        assert!(norm(s.clone()).is_err(), "bearer into a stdio child");
+        s.secrets.clear();
+        s.binary_sha256 = Some("AB".repeat(32));
+        let normalized = norm(s.clone()).unwrap();
+        assert_eq!(normalized.binary_sha256.as_deref(), Some("ab".repeat(32).as_str()));
+        s.binary_sha256 = Some("not-hex".into());
+        assert!(norm(s).is_err(), "malformed binary_sha256");
+        let mut h = http("https://docs.example.com/mcp", None);
+        h.binary_sha256 = Some("ab".repeat(32));
+        assert!(norm(h).is_err(), "binary_sha256 on streamable_http");
     }
 
     #[test]
