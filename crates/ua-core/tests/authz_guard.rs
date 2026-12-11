@@ -57,7 +57,7 @@ const BASELINE: &[(&str, &str, usize)] = &[
     ("ua-server", "config_identity_read", 2),
     ("ua-server", "is_human_call", 8),
     ("ua-server", "is_human_def", 1),
-    ("ua-tools", "actor_kind_check", 35),
+    ("ua-tools", "actor_kind_check", 34),
     ("ua-tools", "config_identity_read", 4),
     ("ua-tools", "is_human_call", 24),
     ("ua-tools", "operator_fn_def", 2),
