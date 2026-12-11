@@ -2183,6 +2183,58 @@ only its organization's inbox, and is sent to sign in once its membership is
 removed); `crates/ua-tools/tests/approvals_tenant.rs` (`#2888`: fails on the
 old predicate).
 
+*As built for M2b (the sweep).* No schema. M2b is delivered in two parts:
+this one moves every `is_human` check onto `ua-org` (the ratchet is 0), and
+**M2c** makes `authz` read a membership's role (`Member` replaced by role
+reads, `team_lead`, `member` and `auditor` signing in, the
+`MEMBER_KIND_OUTSIDE_ORG` pin to 0). Until M2c, `ActorKind::Human` stays the
+hub-owner authority every human check reads, and a person who is not a hub
+owner stays `Member`, holding none.
+
+- **`Config::is_human` and `Caller::is_human` are gone.** The human rule is
+  `ua_org::authz::human` (and `human_kind` for an adapter holding only a
+  kind); the adapters reach both through `ua_tools::people`.
+- **Who is human is decided from the user rows when a credential is
+  resolved**, never from the configuration list alone. A bearer token
+  (static or managed), a mapped Slack user and a local CLI `--label` act as a
+  human only while `ua_org::people::hub_owner_label` holds: the label is a
+  bootstrap tombstone's (case-insensitively) and that user is a hub owner
+  (active, created by the bootstrap, still configured). So a suspended
+  user's static token, Slack mapping and CLI label lose human authority, as
+  its Control Center sessions already did; a renamed membership keeps it, as
+  `is_hub_owner` does. The local CLI runs the once-only bootstrap before it
+  asks (the hub host, from configuration). A Slack mapping whose person is
+  not a hub owner maps to nobody (`unmapped_identity`).
+- **A person's name is read from the membership rows**
+  (`ua_org::people::is_person_label`): any membership of the organization
+  asked about under that name, whatever its role or status, and in the
+  default organization also a configured human identity and a bootstrap
+  tombstone's label. It is what keeps people and agents apart, wider than the
+  configuration list: no OAuth grant subject, configured OAuth client or
+  consent-page identity, no node or dispatch session credential, and no
+  managed agent token (`human_label_refused`) is ever a person's; a node item
+  a person queued holds its session for follow-ups; a person is a known
+  identity to `capability`. Each read is for the one organization the row
+  belongs to.
+- **Authority that outlives the request is re-read.** A merge authorization
+  covers a merge only while its authorizer is a hub owner (a suspended user
+  or a label the configuration dropped is `authorizer_not_human`), and a
+  routine's workflow fired in person runs as a human only while its owner
+  is one.
+- The ratchet (`crates/ua-core/tests/authz_guard.rs`): `IS_HUMAN_OUTSIDE_ORG`
+  36 -> 0, no `is_human` row in `BASELINE`, and `ua-core`'s primitive files
+  no longer allowlist an `is_human` definition. `ua-server`'s
+  `actor_kind_check` fell from 4 to 3 (the compatibility API's approval rule
+  now asks `human_kind`).
+
+Tests: `crates/ua-org/tests/humans.rs` (a credential label is a hub owner's
+only after the bootstrap, while its user is active and configured, and
+whatever its membership is renamed to; a person's name is answered for one
+organization, any role or status, and a same-named membership elsewhere does
+not count); the CLI's `local_caller` unit tests (a label that is no hub owner
+is never human, confirmed or not). The server and tool test harnesses run
+the bootstrap as `ua serve` does.
+
 **M3. Membership administration** (no schema). Add, remove, rename and
 role-set a membership; two-person rules (*Credentials for people*); the last
 owner; user suspension by a hub owner; removal revokes. `org_create` exists

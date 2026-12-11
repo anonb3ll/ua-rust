@@ -203,7 +203,12 @@ pub async fn show(
     if !session.hub_owner {
         return error_page(StatusCode::FORBIDDEN, "only a hub owner may authorize an OAuth client");
     }
-    let identities: Vec<&String> = cfg.oauth_identities.iter().filter(|l| !cfg.is_human(l)).collect();
+    let mut identities: Vec<&String> = Vec::new();
+    for l in &cfg.oauth_identities {
+        if !super::is_person_async(&state, l).await {
+            identities.push(l);
+        }
+    }
     if identities.is_empty() {
         return error_page(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -343,7 +348,7 @@ pub async fn decide(
         return redirect_error(&p, &iss, "access_denied", "the operator denied the request");
     }
     let identity = f.identity.unwrap_or_default();
-    if !cfg.oauth_identities.contains(&identity) || cfg.is_human(&identity) {
+    if !cfg.oauth_identities.contains(&identity) || super::is_person_async(&state, &identity).await {
         return error_page(StatusCode::BAD_REQUEST, "that identity may not be used for OAuth grants");
     }
 

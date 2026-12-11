@@ -233,6 +233,10 @@ impl H {
         cfg.github_web_host = Some("github.com".into());
         tweak(&mut cfg);
         let hub = Hub::in_memory(cfg).unwrap();
+        // The hub-owner bootstrap `ua serve` runs (slice M2): since M2b a mapped
+        // Slack user or an authorizer acts as a human only while its label is a
+        // hub owner's.
+        ua_tools::people::bootstrap(&hub).unwrap();
         Self { hub, reg: builtin_registry(), mock, _dir: dir }
     }
 

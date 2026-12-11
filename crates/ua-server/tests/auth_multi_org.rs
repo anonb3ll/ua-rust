@@ -275,6 +275,9 @@ async fn serve_http_refuses_to_bind_when_auth_off_and_second_org_exists() {
         cfg.bind = "127.0.0.1:0".parse().unwrap();
         let hub = Hub::in_memory(cfg).unwrap();
         insert_org(&hub, "org-b", status);
+        // `ua serve` runs the hub-owner bootstrap before serving (slice M2);
+        // a human bearer token acts as one only once it has (slice M2b).
+        ua_tools::people::bootstrap(&hub).unwrap();
 
         let state = AppState::new(hub, Arc::new(builtin_registry()));
         let shutdown = CancellationToken::new();

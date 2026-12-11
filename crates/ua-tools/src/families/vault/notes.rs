@@ -320,7 +320,7 @@ pub(crate) fn write_note(
 }
 
 fn require_human_force(v: &Vault, force: bool) -> UaResult<()> {
-    if force && !v.caller.is_human() {
+    if force && !ua_org::authz::human(&v.caller) {
         return Err(UaError::denied(
             "force_requires_human",
             "force=true overrides a note lock and is reserved for a verified human",

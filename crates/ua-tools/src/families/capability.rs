@@ -61,11 +61,16 @@ pub fn required_tools(notes: &str) -> BTreeSet<String> {
 }
 
 /// Whether `label` is an identity organization `org` knows: a registered
-/// agent or an issued token there, or (in the default organization, whose
-/// configuration the hub's is) a configured profile or a human. Another
-/// organization's agent is not known here, exactly as an unknown label.
+/// agent or an issued token there, a person there
+/// (`ua_org::people::is_person_label`: a membership's name, and in the
+/// default organization a configured human identity or a bootstrap
+/// tombstone's label), or (in the default organization, whose configuration
+/// the hub's is) a configured profile. Another organization's agent or
+/// person is not known here, exactly as an unknown label.
 fn known_label(c: &Connection, cfg: &Config, org: &str, label: &str) -> UaResult<bool> {
-    if org == ua_core::DEFAULT_ORG && (cfg.is_human(label) || cfg.profiles.contains_key(label)) {
+    if (org == ua_core::DEFAULT_ORG && cfg.profiles.contains_key(label))
+        || ua_org::people::is_person_label(c, cfg, org, label)?
+    {
         return Ok(true);
     }
     let known: Option<i64> = c

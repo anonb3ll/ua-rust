@@ -1132,7 +1132,7 @@ async fn send(ctx: ToolCtx, p: SendParams) -> UaResult<Value> {
 // --- status, list, cancel ----------------------------------------------------------------------
 
 fn can_see_text(caller: &Caller, row: &Row) -> bool {
-    caller.is_human() || row.requested_by_caller(caller)
+    ua_org::authz::human(caller) || row.requested_by_caller(caller)
 }
 
 async fn status(ctx: ToolCtx, p: StatusParams) -> UaResult<Value> {
@@ -1154,7 +1154,7 @@ async fn status(ctx: ToolCtx, p: StatusParams) -> UaResult<Value> {
                     .ok_or_else(|| UaError::not_found(format!("no relay draft with approval {a}")))?,
                 _ => return Err(UaError::invalid("give exactly one of draft_id or approval_id")),
             };
-            if !caller.is_human() && !row.requested_by_caller(&caller) {
+            if !ua_org::authz::human(&caller) && !row.requested_by_caller(&caller) {
                 return Err(UaError::not_found(format!("relay draft {}", row.id)));
             }
             // A draft and its approval are in one organization
@@ -1192,7 +1192,7 @@ async fn list(ctx: ToolCtx, p: ListParams) -> UaResult<Value> {
     // by its verified `(kind, id)` pair where the draft recorded one, by
     // label where it did not (slice I7d; the pair, never the id alone, as
     // `Row::requested_by_caller` compares it).
-    let who = (!ctx.caller.is_human()).then(|| ctx.caller.label.clone());
+    let who = (!ua_org::authz::human(&ctx.caller)).then(|| ctx.caller.label.clone());
     let who_pair = who.as_ref().and_then(|_| ctx.caller.principal());
     let who_kind = who_pair.map(|(kind, _)| kind.as_str());
     let who_id = who_pair.map(|(_, id)| id.to_string());
@@ -1223,7 +1223,7 @@ async fn cancel(ctx: ToolCtx, p: CancelParams) -> UaResult<Value> {
         .write_async(move |tx| {
             require_org(tx, &caller.org_id)?;
             let row = load(tx, &caller.org_id, p.draft_id)?;
-            if !caller.is_human() {
+            if !ua_org::authz::human(&caller) {
                 row.owned_by(&caller)?;
             }
             if !matches!(row.status.as_str(), "draft" | "blocked" | "pending_approval") {
@@ -1301,7 +1301,7 @@ async fn cancel(ctx: ToolCtx, p: CancelParams) -> UaResult<Value> {
 /// A human records the outcome of a send that has none: `uncertain`, or
 /// `sending` long after its request must have ended. Never posts anything.
 async fn resolve(ctx: ToolCtx, p: ResolveParams) -> UaResult<Value> {
-    if !ctx.caller.is_human() {
+    if !ua_org::authz::human(&ctx.caller) {
         return Err(UaError::denied(
             "not_human",
             "recording a relay send's outcome needs a verified human who checked the thread",

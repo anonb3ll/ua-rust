@@ -33,7 +33,12 @@ struct Env {
 fn env() -> Env {
     let home = tempfile::tempdir().unwrap();
     let cfg = Config::for_home(home.path());
-    Env { hub: Hub::in_memory(cfg).unwrap(), reg: builtin_registry(), _home: home }
+    // The hub-owner bootstrap `ua serve` runs (slice M2): since M2b a mapped
+    // Slack user or an authorizer acts as a human only while its label is a
+    // hub owner's.
+    let hub = Hub::in_memory(cfg).unwrap();
+    ua_tools::people::bootstrap(&hub).unwrap();
+    Env { hub, reg: builtin_registry(), _home: home }
 }
 
 impl Env {
@@ -366,7 +371,12 @@ fn slack_env() -> Env {
             can_approve: false,
         },
     ];
-    Env { hub: Hub::in_memory(cfg).unwrap(), reg: builtin_registry(), _home: home }
+    // The hub-owner bootstrap `ua serve` runs (slice M2): since M2b a mapped
+    // Slack user or an authorizer acts as a human only while its label is a
+    // hub owner's.
+    let hub = Hub::in_memory(cfg).unwrap();
+    ua_tools::people::bootstrap(&hub).unwrap();
+    Env { hub, reg: builtin_registry(), _home: home }
 }
 
 fn delivery(user: &str, id: &str) -> slack::Delivery {

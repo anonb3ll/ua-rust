@@ -437,9 +437,15 @@ pub fn admit_claimed(
         ReplayKey::Envelope { envelope_id } => record_replay_key(tx, envelope_sha(envelope_id), now)?,
     };
     let kind = d.kind.request();
+    // A mapping counts only while its person is a hub owner (active,
+    // bootstrap-created, still configured; slice M2b): any other mapping maps
+    // to nobody, exactly as an unmapped user.
     let Some(mapping) = cfg.slack_identity(&d.team_id, &d.user_id) else {
         return Ok((Admission::Refused { reason: "unmapped_identity", identity: None }, None));
     };
+    if !ua_org::people::hub_owner_label(tx, cfg, &mapping.identity)? {
+        return Ok((Admission::Refused { reason: "unmapped_identity", identity: None }, None));
+    }
     let identity = mapping.identity.clone();
     match key {
         ReplayKey::Signed { timestamp, .. } => ledger_signature(tx, &sha, timestamp)?,

@@ -532,7 +532,7 @@ impl ServerSpec {
         if caller.kind == ua_core::ActorKind::Anonymous && !self.secrets.is_empty() {
             return false;
         }
-        if caller.is_human() {
+        if ua_org::authz::human(caller) {
             return true;
         }
         if self.read_profiles.is_empty() {

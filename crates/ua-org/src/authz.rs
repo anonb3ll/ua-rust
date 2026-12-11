@@ -90,7 +90,7 @@ pub fn lifecycle_rule(cfg: &Config, caller: &Caller) -> bool {
         ActorKind::Human => cfg.is_lifecycle_operator(&caller.label),
         ActorKind::Agent => {
             cfg.lifecycle_operators.as_ref().is_some_and(|list| list.iter().any(|l| l == &caller.label))
-                && !cfg.is_human(&caller.label)
+                && !cfg.human_identities.iter().any(|h| h == &caller.label)
         }
         // A person who is not a hub owner holds no configured authority
         // (slice M2a): `lifecycle_operators` is hub configuration.
@@ -137,9 +137,20 @@ fn local_trust(caller: &Caller) -> bool {
 }
 
 /// [`Authority::TransitionalHuman`], for code that has no [`Config`] at hand
-/// (it does not read one).
+/// (it does not read one). Every `is_human` check outside this crate came
+/// here in slice M2b (`docs/identity-migration.md`): the kind is decided once,
+/// when the credential is resolved, from the user and membership rows
+/// ([`crate::people::hub_owner_label`] for bearer tokens, Slack and the local
+/// CLI; [`crate::people::session_actor_kind`] for a Control Center session),
+/// and this reads the decision.
 pub fn human(caller: &Caller) -> bool {
-    caller.kind == ActorKind::Human
+    human_kind(caller.kind)
+}
+
+/// [`human`] for an adapter that holds an actor kind rather than a
+/// [`Caller`] (the compatibility API's approval rule).
+pub fn human_kind(kind: ActorKind) -> bool {
+    kind == ActorKind::Human
 }
 
 /// The organization half of every authority check: refuse a caller acting
