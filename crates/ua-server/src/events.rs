@@ -1464,6 +1464,22 @@ mod tests {
                 .seq)
             })
             .unwrap();
+        let seq_b2 = state
+            .hub
+            .db()
+            .write(|tx| {
+                Ok(ledger::append(
+                    tx,
+                    EventInput::new(
+                        "org-b",
+                        "agent.harness_config",
+                        json!({ "kind": "harness_config_closed", "node": "org-b-secret-node" }),
+                    ),
+                )?
+                .unwrap()
+                .seq)
+            })
+            .unwrap();
 
         let nodes_of = |items: &[StreamItem]| -> Vec<String> {
             items
@@ -1479,14 +1495,30 @@ mod tests {
         assert_eq!(seqs(&items_a), vec![seq_a_report, seq_a_closed], "{items_a:?}");
         assert_eq!(nodes_of(&items_a), vec!["org-a-node", "org-a-node"], "{items_a:?}");
 
-        let (items_b, _) = drain_with(stream_b, seq_b_applied).await;
-        assert_eq!(seqs(&items_b), vec![seq_b_applied], "{items_b:?}");
-        assert_eq!(nodes_of(&items_b), vec!["org-b-secret-node"], "{items_b:?}");
+        // Drain org-b past seq_a_closed to seq_b2 so the test proves org-b
+        // never receives org-a's unredacted harness_config_closed event (#2970).
+        let (items_b, _) = drain_with(stream_b, seq_b2).await;
+        assert_eq!(
+            seqs(&items_b),
+            vec![seq_b_applied, seq_b2],
+            "org-b live stream must skip intervening org-a closed event seq_a_closed={seq_a_closed}: {items_b:?}"
+        );
+        assert_eq!(nodes_of(&items_b), vec!["org-b-secret-node", "org-b-secret-node"], "{items_b:?}");
 
         let mut backfill_a = scoped(&state, "agent.harness_config", local_auth(), &org_a_op, seq_a_report);
         backfill_a.backfill(seq_a_report).await;
         let (bf_items_a, _) = drain_with(backfill_a, seq_a_closed).await;
         assert_eq!(seqs(&bf_items_a), vec![seq_a_closed], "{bf_items_a:?}");
         assert_eq!(nodes_of(&bf_items_a), vec!["org-a-node"], "{bf_items_a:?}");
+
+        let mut backfill_b = scoped(&state, "agent.harness_config", local_auth(), &org_b_op, seq_b_applied);
+        backfill_b.backfill(seq_b_applied).await;
+        let (bf_items_b, _) = drain_with(backfill_b, seq_b2).await;
+        assert_eq!(
+            seqs(&bf_items_b),
+            vec![seq_b2],
+            "org-b backfill past seq_b_applied must skip org-a closed event seq_a_closed={seq_a_closed}: {bf_items_b:?}"
+        );
+        assert_eq!(nodes_of(&bf_items_b), vec!["org-b-secret-node"], "{bf_items_b:?}");
     }
 }
