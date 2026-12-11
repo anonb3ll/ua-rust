@@ -3,17 +3,33 @@
 //!
 //! `org_guard` ratchets who a ledger row is *written* for. This guard sits
 //! beside it on the *read* side: every non-test production source file in
-//! `crates/*/src` that directly queries `event_log` (`FROM event_log` or
-//! `JOIN event_log` in a string literal) must appear in [`ALLOWED_READERS`]
-//! with its exact query count, a closed-vocabulary [`ReaderKind`], and a
-//! one-line justification naming the predicate, identifier construction, or
-//! prior authorization check that keeps it safe.
+//! `crates/*/src` that directly reads `event_log` (any SQL-read-bearing string
+//! literal referencing the bare identifier `event_log` at a word boundary,
+//! including comma joins, quoted `"event_log"`, `main.event_log`, and
+//! `(event_log)`) must appear in [`ALLOWED_READERS`] with its exact query
+//! count, one or more closed-vocabulary [`ReaderKind`]s, and a justification
+//! naming the predicate, identifier construction, or prior authorization check
+//! that keeps each read safe.
 //!
 //! Drift fails in **both** directions:
 //! - adding a direct `event_log` read in an unlisted file, or adding another
 //!   read to a listed file, fails CI until audited and recorded;
 //! - removing a direct `event_log` read fails CI until the stale entry or
 //!   count is tightened, so the allow-list never rots.
+//!
+//! A separate `#[test]` ([`no_production_code_calls_unfiltered_ledger_query`])
+//! forbids non-test production calls or imports of unfiltered `ledger::query`,
+//! aliasing the `ledger` module (`ledger as ...` / `ledger::{self as ...}`),
+//! glob imports (`ledger::*`), and any `ledger::query_filtered` call outside
+//! the two-way allow-list [`ALLOWED_QUERY_FILTERED_CALLERS`].
+//!
+//! Documented limits:
+//! - The SQL scan counts per string literal, so SQL assembled across
+//!   concatenated literals (`concat!`, `format!`, or `+`) is not seen.
+//! - Counts are per file; modifying an existing read inside an already-listed
+//!   file still requires diff review.
+//! - `UPDATE event_log` and `DELETE FROM event_log` are out of scope because
+//!   the ledger's append-only SQLite triggers block them.
 //!
 //! See `docs/policy.md` ("Direct `event_log` reader guard") for the closed
 //! vocabulary and update rules.
@@ -63,164 +79,185 @@ impl ReaderKind {
 struct AllowedReader {
     path: &'static str,
     count: usize,
-    kind: ReaderKind,
+    kinds: &'static [ReaderKind],
     reason: &'static str,
 }
 
+impl AllowedReader {
+    fn kinds_display(&self) -> String {
+        self.kinds.iter().map(|k| k.as_str()).collect::<Vec<_>>().join("+")
+    }
+}
+
 /// Exact two-way allow-list of production `crates/*/src` files with direct
-/// `FROM event_log` / `JOIN event_log` SQL queries, sorted by `path`.
+/// `event_log` SQL reads, sorted by `path`.
 const ALLOWED_READERS: &[AllowedReader] = &[
     AllowedReader {
         path: "ua-import/src/lib.rs",
         count: 9,
-        kind: ReaderKind::HubInternal,
+        kinds: &[ReaderKind::HubInternal],
         reason: "offline Python-hub importer; never takes a tenant caller",
     },
     AllowedReader {
         path: "ua-server/src/events.rs",
         count: 1,
-        kind: ReaderKind::HubWide,
+        kinds: &[ReaderKind::HubWide],
         reason: "reads MAX(seq) as the SSE cursor anchor; emitted rows filter through EventReader",
     },
     AllowedReader {
         path: "ua-server/src/ui/activity.rs",
         count: 1,
-        kind: ReaderKind::HubWide,
+        kinds: &[ReaderKind::HubWide],
         reason: "reads MAX(seq) after ui.may(\"event_log_query\") to bound the event_log_query backfill window",
     },
     AllowedReader {
         path: "ua-store/src/attribution.rs",
         count: 3,
-        kind: ReaderKind::HubInternal,
+        kinds: &[ReaderKind::HubInternal],
         reason: "store-level principal attribution index and backfill; no tenant caller",
     },
     AllowedReader {
         path: "ua-store/src/backup.rs",
         count: 2,
-        kind: ReaderKind::HubInternal,
+        kinds: &[ReaderKind::HubInternal],
         reason: "store-level backup and restore chain-tip verification; no tenant caller",
     },
     AllowedReader {
         path: "ua-store/src/evidence_bundle/export.rs",
         count: 3,
-        kind: ReaderKind::HubInternal,
+        kinds: &[ReaderKind::HubInternal],
         reason: "store-level hub evidence bundle export; no tenant caller",
     },
     AllowedReader {
         path: "ua-store/src/evidence_bundle/snapshot.rs",
         count: 4,
-        kind: ReaderKind::HubInternal,
+        kinds: &[ReaderKind::HubInternal],
         reason: "store-level evidence snapshot chain lookup; no tenant caller",
     },
     AllowedReader {
         path: "ua-store/src/identity.rs",
         count: 1,
-        kind: ReaderKind::HubInternal,
+        kinds: &[ReaderKind::HubInternal],
         reason: "store-level identity schema migration backfill; no tenant caller",
     },
     AllowedReader {
         path: "ua-store/src/ledger.rs",
         count: 10,
-        kind: ReaderKind::HubInternal,
+        kinds: &[ReaderKind::HubInternal],
         reason: "ledger primitive implementation; tenant queries pass VISIBLE_EVENT via query_filtered",
     },
     AllowedReader {
         path: "ua-store/src/principal_backfill.rs",
         count: 1,
-        kind: ReaderKind::HubInternal,
+        kinds: &[ReaderKind::HubInternal],
         reason: "store-level principal backfill migration; no tenant caller",
     },
     AllowedReader {
         path: "ua-tools/src/families/continuity/conversation.rs",
         count: 2,
-        kind: ReaderKind::Namespaced,
+        kinds: &[ReaderKind::Namespaced],
         reason: "keyed by ledger_refs / ledger_conversation(&org, &cid) org-namespaced digest and dedupe key",
     },
     AllowedReader {
         path: "ua-tools/src/families/dispatch/tools.rs",
         count: 1,
-        kind: ReaderKind::AfterAuth,
+        kinds: &[ReaderKind::AfterAuth],
         reason: "transitions called only from build_receipt after run_object(conn, org, run_id) authorizes the run",
     },
     AllowedReader {
         path: "ua-tools/src/families/events.rs",
         count: 1,
-        kind: ReaderKind::Scoped,
+        kinds: &[ReaderKind::Scoped],
         reason: "EventReader::includes enforces VISIBLE_EVENT",
     },
     AllowedReader {
         path: "ua-tools/src/families/evidence.rs",
         count: 6,
-        kind: ReaderKind::Scoped,
-        reason: "evidence_report queries enforce VISIBLE_EVENT; evidence_append keys dedupe/budget by verified caller label; chain_integrity reads global tip hash only",
+        kinds: &[ReaderKind::Scoped, ReaderKind::Namespaced, ReaderKind::HubWide],
+        reason: "3 scoped evidence_report queries enforce VISIBLE_EVENT; 2 namespaced evidence_append reads key dedupe/budget by verified caller label; 1 hub-wide chain_integrity read fetches the global tip hash only",
     },
     AllowedReader {
         path: "ua-tools/src/families/export.rs",
         count: 2,
-        kind: ReaderKind::AfterAuth,
+        kinds: &[ReaderKind::AfterAuth, ReaderKind::Scoped],
         reason: "gated by manifest_org_guard (DEFAULT_ORG only); manifest rows apply VISIBLE_EVENT and compare checks caller-owned agent.export.written",
     },
     AllowedReader {
         path: "ua-tools/src/families/messaging.rs",
         count: 3,
-        kind: ReaderKind::Scoped,
+        kinds: &[ReaderKind::Scoped],
         reason: "LEFT JOIN event_log driven by message_index filtered by m.org_id / i.org_id",
     },
     AllowedReader {
         path: "ua-tools/src/families/node_queue/acceptance.rs",
         count: 1,
-        kind: ReaderKind::Scoped,
+        kinds: &[ReaderKind::Scoped],
         reason: "item_events filters org_id = ?2 on event_log",
     },
     AllowedReader {
         path: "ua-tools/src/families/node_queue/relay.rs",
         count: 1,
-        kind: ReaderKind::Scoped,
+        kinds: &[ReaderKind::Scoped],
         reason: "filters org_id = ?1 on event_log",
     },
     AllowedReader {
         path: "ua-tools/src/families/observability.rs",
         count: 3,
-        kind: ReaderKind::Scoped,
+        kinds: &[ReaderKind::Scoped],
         reason: "agent_activity and metrics_snapshot append VISIBLE_EVENT; check_anomalies drops claim rows whose tasks.org_id != org",
     },
     AllowedReader {
         path: "ua-tools/src/families/platform.rs",
         count: 1,
-        kind: ReaderKind::Scoped,
+        kinds: &[ReaderKind::Scoped],
         reason: "platform_object_get enforces VISIBLE_EVENT",
     },
     AllowedReader {
         path: "ua-tools/src/families/relay/mod.rs",
         count: 1,
-        kind: ReaderKind::Namespaced,
+        kinds: &[ReaderKind::Namespaced],
         reason: "throttle counts hourly relay.check/relay.drafted rows for verified caller.label in hub-only relay",
     },
     AllowedReader {
         path: "ua-tools/src/families/routines.rs",
         count: 1,
-        kind: ReaderKind::Scoped,
+        kinds: &[ReaderKind::Scoped],
         reason: "filters org_id = ?4 on event_log",
     },
     AllowedReader {
         path: "ua-tools/src/families/runs.rs",
         count: 1,
-        kind: ReaderKind::AfterAuth,
+        kinds: &[ReaderKind::AfterAuth],
         reason: "events_by called only from attach_links with run ids already fetched under org_id = ?",
     },
     AllowedReader {
         path: "ua-tools/src/families/sessions_lifecycle.rs",
         count: 3,
-        kind: ReaderKind::Scoped,
+        kinds: &[ReaderKind::Scoped],
         reason: "two LEFT JOIN event_log queries driven by message_index filtered by i.org_id = ?, plus session_packet query enforcing VISIBLE_EVENT",
     },
     AllowedReader {
         path: "ua-tools/src/families/zulip.rs",
         count: 1,
-        kind: ReaderKind::Namespaced,
+        kinds: &[ReaderKind::Namespaced],
         reason: "throttle counts hourly agent.zulip.send_checked rows for verified caller.label in hub-only zulip",
     },
 ];
+
+#[derive(Debug, Clone, Copy)]
+struct AllowedQueryFilteredCaller {
+    path: &'static str,
+    count: usize,
+    reason: &'static str,
+}
+
+/// Exact two-way allow-list of production `crates/*/src` files (outside
+/// `ua-store/src/ledger.rs`) permitted to call or import `ledger::query_filtered`.
+const ALLOWED_QUERY_FILTERED_CALLERS: &[AllowedQueryFilteredCaller] = &[AllowedQueryFilteredCaller {
+    path: "ua-tools/src/families/events.rs",
+    count: 1,
+    reason: "EventReader::query passes VISIBLE_EVENT and its bindings",
+}];
 
 /// Extract `(start_line, logical_text)` for every Rust string literal in `src`
 /// (skipping line comments, nested block comments, and char literals).
@@ -366,17 +403,67 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn contains_sql_keyword(lower_norm: &str) -> bool {
-    const KEYWORDS: &[&str] =
-        &["select", "where", "join", "delete", "union", "order by", "group by", "limit", "exists"];
-    KEYWORDS.iter().any(|kw| {
-        lower_norm.match_indices(kw).any(|(pos, _)| {
-            let before_ok = pos == 0 || !is_ident_byte(lower_norm.as_bytes()[pos - 1]);
-            let after = pos + kw.len();
-            let after_ok = after == lower_norm.len() || !is_ident_byte(lower_norm.as_bytes()[after]);
-            before_ok && after_ok
-        })
+fn contains_word(haystack: &str, word: &str) -> bool {
+    haystack.match_indices(word).any(|(pos, _)| {
+        let before_ok = pos == 0 || !is_ident_byte(haystack.as_bytes()[pos - 1]);
+        let after = pos + word.len();
+        let after_ok = after == haystack.len() || !is_ident_byte(haystack.as_bytes()[after]);
+        before_ok && after_ok
     })
+}
+
+fn contains_any_word(haystack: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| contains_word(haystack, w))
+}
+
+/// Blank SQL single-quoted string literals (`'...'`, respecting `''`) and SQL
+/// comments (`-- ...` and `/* ... */`) while keeping SQL identifiers and
+/// quoting (`"event_log"`, `` `event_log` ``, `[event_log]`) intact.
+fn strip_sql_strings_and_comments(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'\'' => {
+                out.push(' ');
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\'' {
+                        if b.get(i + 1) == Some(&b'\'') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                out.push(' ');
+                i += 2;
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                out.push(' ');
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+            }
+            _ => {
+                let ch = text[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
 }
 
 /// Normalize whitespace runs in `s` to single ASCII spaces, preserving ASCII case.
@@ -397,25 +484,81 @@ fn normalize_ws(s: &str) -> String {
     out
 }
 
-/// Count SQL `FROM event_log` / `JOIN event_log` reads inside one string literal.
+/// True when a SQL statement/fragment looks like a read query (not English prose).
+fn is_sql_read_bearing(norm: &str, lower: &str) -> bool {
+    const READ_KEYWORDS: &[&str] = &["select", "union", "exists", "join"];
+    if contains_any_word(lower, READ_KEYWORDS) {
+        return true;
+    }
+    if contains_word(norm, "FROM") {
+        return true;
+    }
+    const CLAUSE_KEYWORDS: &[&str] = &["where", "on", "order by", "group by", "limit", "having", "with"];
+    contains_word(lower, "from") && contains_any_word(lower, CLAUSE_KEYWORDS)
+}
+
+/// Count SQL reads referencing the bare identifier `event_log` (at a word
+/// boundary, optionally double-quoted / backtick-quoted / bracket-quoted,
+/// `main.`-prefixed, parenthesized, or comma-joined) inside one string literal.
+///
+/// Documented limits:
+/// - Counts per string literal (SQL split across `concat!` / `format!` / `+`
+///   is not seen).
+/// - Skips DDL (`CREATE`, `ALTER`, `DROP`, `PRAGMA`) and `UPDATE`/`DELETE`
+///   (blocked by append-only triggers).
 fn count_event_log_reads_in_literal(text: &str) -> usize {
-    let norm = normalize_ws(text);
-    let lower = norm.to_ascii_lowercase();
-    let has_other_sql = contains_sql_keyword(&lower);
+    let clean = strip_sql_strings_and_comments(text);
     let mut count = 0usize;
-    for kw in ["from event_log", "join event_log"] {
-        for (pos, _) in lower.match_indices(kw) {
-            let before_ok = pos == 0 || !is_ident_byte(lower.as_bytes()[pos - 1]);
-            let after = pos + kw.len();
-            let after_ok = after == lower.len() || !is_ident_byte(lower.as_bytes()[after]);
+    for raw_stmt in clean.split(';') {
+        let norm = normalize_ws(raw_stmt.trim());
+        if norm.is_empty() {
+            continue;
+        }
+        let lower = norm.to_ascii_lowercase();
+        let first_word = lower.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or("");
+        if matches!(first_word, "create" | "alter" | "drop" | "pragma" | "update" | "delete") {
+            continue;
+        }
+        // For `INSERT [OR ...] INTO event_log (...) VALUES (...)`, only scan a
+        // trailing `SELECT` subquery/source so the write target itself is not
+        // counted as a read.
+        let (scan_norm, scan_lower) = if matches!(first_word, "insert" | "replace") {
+            match lower.match_indices("select").find(|(pos, _)| {
+                let before_ok = *pos == 0 || !is_ident_byte(lower.as_bytes()[pos - 1]);
+                let after = pos + "select".len();
+                let after_ok = after == lower.len() || !is_ident_byte(lower.as_bytes()[after]);
+                before_ok && after_ok
+            }) {
+                Some((pos, _)) => (&norm[pos..], &lower[pos..]),
+                None => continue,
+            }
+        } else {
+            (norm.as_str(), lower.as_str())
+        };
+
+        if !is_sql_read_bearing(scan_norm, scan_lower) {
+            continue;
+        }
+
+        let bytes = scan_lower.as_bytes();
+        for (pos, _) in scan_lower.match_indices("event_log") {
+            let before_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+            let after = pos + "event_log".len();
+            let after_ok = after == bytes.len() || !is_ident_byte(bytes[after]);
             if !before_ok || !after_ok {
                 continue;
             }
-            let raw_kw = &norm[pos..pos + 4];
-            let uppercase_kw = raw_kw == "FROM" || raw_kw == "JOIN";
-            if uppercase_kw || has_other_sql {
-                count += 1;
+            // Skip column qualifiers like `event_log.seq` or `"event_log"."seq"`:
+            // SQLite requires naming `event_log` in a FROM/JOIN clause as well,
+            // which does not have `.` immediately following the table name.
+            let mut look = after;
+            if matches!(bytes.get(look), Some(b'"' | b'`' | b']')) {
+                look += 1;
             }
+            if bytes.get(look) == Some(&b'.') {
+                continue;
+            }
+            count += 1;
         }
     }
     count
@@ -574,7 +717,7 @@ fn two_way_drift(measured: &BTreeMap<String, (usize, Vec<usize>)>, allowed: &[Al
             Some(entry) if *seen > entry.count => errors.push(format!(
                 "INCREASED direct event_log reads in {path}: allowed {} ({}: {}), saw {seen} at line(s) {lines:?}",
                 entry.count,
-                entry.kind.as_str(),
+                entry.kinds_display(),
                 entry.reason
             )),
             Some(entry) if *seen < entry.count => errors.push(format!(
@@ -600,12 +743,14 @@ fn two_way_drift(measured: &BTreeMap<String, (usize, Vec<usize>)>, allowed: &[Al
 
 #[test]
 fn direct_event_log_readers_match_the_allow_list_both_ways() {
-    // Allow-list invariants: sorted, unique, positive counts, non-empty reasons.
+    // Allow-list invariants: sorted, unique, positive counts, non-empty kinds & reasons.
     let mut prev: Option<&str> = None;
     for entry in ALLOWED_READERS {
         assert!(entry.count > 0, "{} has count 0", entry.path);
         assert!(!entry.reason.trim().is_empty(), "{} has empty reason", entry.path);
-        assert!(!entry.kind.as_str().is_empty(), "{} has invalid ReaderKind", entry.path);
+        assert!(!entry.kinds.is_empty(), "{} has no ReaderKind", entry.path);
+        let unique_kinds: BTreeSet<&str> = entry.kinds.iter().map(|k| k.as_str()).collect();
+        assert_eq!(unique_kinds.len(), entry.kinds.len(), "{} has duplicate ReaderKind", entry.path);
         if let Some(p) = prev {
             assert!(
                 p < entry.path,
@@ -628,7 +773,7 @@ fn direct_event_log_readers_match_the_allow_list_both_ways() {
 }
 
 #[test]
-fn scanner_catches_from_join_multiline_raw_and_lowercase_sql() {
+fn scanner_catches_from_join_comma_quoted_schema_paren_multiline_raw_and_lowercase_sql() {
     let src = r##"
 fn queries() {
     let _a = "SELECT seq FROM event_log WHERE org_id = ?1";
@@ -641,15 +786,21 @@ fn queries() {
                 WHERE seq = ?1"#;
     let _e = "select count(*) from event_log where org_id = ?1";
     let _f = "SELECT a FROM event_log UNION SELECT b FROM event_log";
+    let _g = "SELECT e.seq FROM tasks t, event_log e WHERE e.seq = t.id";
+    let _h = r#"SELECT seq FROM "event_log" WHERE org_id = ?1"#;
+    let _i = "SELECT seq FROM main.event_log WHERE org_id = ?1";
+    let _j = "SELECT seq FROM (event_log) WHERE org_id = ?1";
+    let _k = "SELECT event_log.seq FROM event_log WHERE event_log.org_id = ?1";
+    let _l = "INSERT INTO scratch SELECT seq FROM event_log";
 }
 "##;
     let hits = scan_source(src);
     let total: usize = hits.iter().map(|(_, n)| *n).sum();
-    assert_eq!(total, 7, "expected 7 reads across 6 literals: {hits:?}");
+    assert_eq!(total, 13, "expected 13 reads across 12 literals: {hits:?}");
 }
 
 #[test]
-fn scanner_ignores_comments_prose_and_cfg_test_items() {
+fn scanner_ignores_comments_prose_ddl_pragma_and_cfg_test_items() {
     let dir = tempfile::tempdir().unwrap();
     let crate_src = dir.path().join("demo").join("src");
     std::fs::create_dir_all(&crate_src).unwrap();
@@ -671,6 +822,11 @@ pub fn benign() {
     let _tool = "call event_log_query for rows";
     let _ch = '"';
     let _ok = "SELECT * FROM event_logs";
+    let _pragma = "SELECT 1 FROM pragma_table_info('event_log') WHERE name = 'hash_v'";
+    let _meta = "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'event_log'";
+    let _ddl = "CREATE TABLE IF NOT EXISTS event_log (seq INTEGER PRIMARY KEY)";
+    let _ins = "INSERT INTO event_log (ulid, channel, payload) VALUES (?1, ?2, ?3)";
+    let _upd = "UPDATE event_log SET payload = '{}' WHERE seq = 1";
 }
 
 #[cfg(test)]
@@ -713,19 +869,19 @@ fn two_way_drift_reports_unlisted_rise_and_stale_entries() {
         AllowedReader {
             path: "ua-tools/src/a.rs",
             count: 2,
-            kind: ReaderKind::Scoped,
+            kinds: &[ReaderKind::Scoped],
             reason: "filters org_id = ?1",
         },
         AllowedReader {
             path: "ua-tools/src/b.rs",
             count: 1,
-            kind: ReaderKind::AfterAuth,
+            kinds: &[ReaderKind::AfterAuth],
             reason: "after owning-row check",
         },
         AllowedReader {
             path: "ua-tools/src/gone.rs",
             count: 1,
-            kind: ReaderKind::HubInternal,
+            kinds: &[ReaderKind::HubInternal],
             reason: "removed path",
         },
     ];
@@ -752,11 +908,145 @@ fn two_way_drift_reports_unlisted_rise_and_stale_entries() {
     assert!(shrink[0].contains("STALE count") && shrink[0].contains("ua-tools/src/a.rs"), "{shrink:?}");
 }
 
-/// Production code outside tests must never call or import unfiltered
-/// `ledger::query` (use `EventReader::query`, which enforces `VISIBLE_EVENT`).
-#[test]
-fn no_production_code_calls_unfiltered_ledger_query() {
-    let crates_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok<'a> {
+    Ident(&'a str),
+    ColonColon,
+    LBrace,
+    RBrace,
+    Star,
+    Other(u8),
+}
+
+/// Tokenize comment- and string-masked Rust source into `(byte_offset, Tok)`.
+fn tokenize_masked(masked: &str) -> Vec<(usize, Tok<'_>)> {
+    let b = masked.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == b'_' {
+            let start = i;
+            i += 1;
+            while i < b.len() && is_ident_byte(b[i]) {
+                i += 1;
+            }
+            toks.push((start, Tok::Ident(&masked[start..i])));
+            continue;
+        }
+        if c == b':' && b.get(i + 1) == Some(&b':') {
+            toks.push((i, Tok::ColonColon));
+            i += 2;
+            continue;
+        }
+        match c {
+            b'{' => toks.push((i, Tok::LBrace)),
+            b'}' => toks.push((i, Tok::RBrace)),
+            b'*' => toks.push((i, Tok::Star)),
+            other => toks.push((i, Tok::Other(other))),
+        }
+        i += 1;
+    }
+    toks
+}
+
+/// Scan comment/string/test-masked Rust source in `rel` for forbidden
+/// `ledger` aliases, glob imports, unfiltered `ledger::query` paths/imports,
+/// and return `(violations, query_filtered_hit_lines)`.
+fn scan_ledger_query_tokens(rel: &str, masked: &str) -> (Vec<String>, Vec<usize>) {
+    let toks = tokenize_masked(masked);
+    let mut bad = Vec::new();
+    let mut qf_lines = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        if let (pos, Tok::Ident("ledger")) = &toks[i] {
+            match toks.get(i + 1) {
+                Some((_, Tok::Ident("as"))) => {
+                    bad.push(format!(
+                        "{rel}:{} aliases `ledger` with `as` (defeats ledger::query guard)",
+                        support::line_of(masked, *pos)
+                    ));
+                }
+                Some((_, Tok::ColonColon)) => match toks.get(i + 2) {
+                    Some((qpos, Tok::Ident("query"))) => {
+                        bad.push(format!(
+                            "{rel}:{} references unfiltered `ledger::query`",
+                            support::line_of(masked, *qpos)
+                        ));
+                    }
+                    Some((qpos, Tok::Ident("query_filtered"))) => match toks.get(i + 3) {
+                        Some((_, Tok::Other(b'('))) => {
+                            qf_lines.push(support::line_of(masked, *qpos));
+                        }
+                        _ => {
+                            bad.push(format!(
+                                "{rel}:{} imports or aliases `ledger::query_filtered` (call `ledger::query_filtered(...)` directly only in ALLOWED_QUERY_FILTERED_CALLERS)",
+                                support::line_of(masked, *qpos)
+                            ));
+                        }
+                    },
+                    Some((spos, Tok::Star)) => {
+                        bad.push(format!(
+                            "{rel}:{} glob-imports `ledger::*`",
+                            support::line_of(masked, *spos)
+                        ));
+                    }
+                    Some((_, Tok::LBrace)) => {
+                        let mut depth = 1usize;
+                        let mut j = i + 3;
+                        while j < toks.len() && depth > 0 {
+                            match &toks[j] {
+                                (_, Tok::LBrace) => depth += 1,
+                                (_, Tok::RBrace) => depth -= 1,
+                                (qpos, Tok::Ident("query")) => {
+                                    bad.push(format!(
+                                        "{rel}:{} imports unfiltered `ledger::{{..., query}}`",
+                                        support::line_of(masked, *qpos)
+                                    ));
+                                }
+                                (qpos, Tok::Ident("query_filtered")) => {
+                                    bad.push(format!(
+                                        "{rel}:{} imports `ledger::{{..., query_filtered}}` (must call `ledger::query_filtered(...)` directly only in ALLOWED_QUERY_FILTERED_CALLERS)",
+                                        support::line_of(masked, *qpos)
+                                    ));
+                                }
+                                (spos, Tok::Star) => {
+                                    bad.push(format!(
+                                        "{rel}:{} glob-imports `ledger::{{..., *}}`",
+                                        support::line_of(masked, *spos)
+                                    ));
+                                }
+                                (apos, Tok::Ident("self"))
+                                    if matches!(toks.get(j + 1), Some((_, Tok::Ident("as")))) =>
+                                {
+                                    bad.push(format!(
+                                        "{rel}:{} aliases `ledger` via `ledger::{{self as ...}}`",
+                                        support::line_of(masked, *apos)
+                                    ));
+                                }
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    (bad, qf_lines)
+}
+
+/// Scan `crates_root/*/src` (outside `ua-store/src/ledger.rs` and tests) for
+/// unfiltered `ledger::query` / `ledger as` / `ledger::*` violations and
+/// `ledger::query_filtered` drift against `allowed_qf`.
+fn check_ledger_query_usage(crates_root: &Path, allowed_qf: &[AllowedQueryFilteredCaller]) -> Vec<String> {
     let mut paths = Vec::new();
     for entry in std::fs::read_dir(crates_root).unwrap() {
         let src = entry.unwrap().path().join("src");
@@ -776,6 +1066,7 @@ fn no_production_code_calls_unfiltered_ledger_query() {
     let norm_root = normalize_path(crates_root);
 
     let mut bad = Vec::new();
+    let mut qf_measured: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (path, src) in &loaded {
         if skip_files.contains(path) || is_inner_cfg_test_file(src) {
             continue;
@@ -785,15 +1076,121 @@ fn no_production_code_calls_unfiltered_ledger_query() {
             continue;
         }
         let masked = support::without_tests(src);
-        for pat in ["ledger::query(", "ledger::query as ", "ledger::query;"] {
-            for idx in support::find_all(&masked, pat) {
-                bad.push(format!("{rel}:{} uses unfiltered `{pat}`", support::line_of(&masked, idx)));
-            }
+        let (file_bad, qf_lines) = scan_ledger_query_tokens(&rel, &masked);
+        bad.extend(file_bad);
+        if !qf_lines.is_empty() {
+            qf_measured.insert(rel, qf_lines);
         }
     }
+
+    let allowed_map: BTreeMap<&str, &AllowedQueryFilteredCaller> =
+        allowed_qf.iter().map(|a| (a.path, a)).collect();
+    for (path, lines) in &qf_measured {
+        match allowed_map.get(path.as_str()) {
+            None => bad.push(format!(
+                "UNLISTED ledger::query_filtered caller: {path} at line(s) {lines:?}; \
+                 use EventReader::query or audit and add to ALLOWED_QUERY_FILTERED_CALLERS"
+            )),
+            Some(entry) if lines.len() > entry.count => bad.push(format!(
+                "INCREASED ledger::query_filtered calls in {path}: allowed {} ({}), saw {} at line(s) {lines:?}",
+                entry.count,
+                entry.reason,
+                lines.len()
+            )),
+            Some(entry) if lines.len() < entry.count => bad.push(format!(
+                "STALE count in ALLOWED_QUERY_FILTERED_CALLERS for {path}: allowed {}, saw {} at line(s) {lines:?}",
+                entry.count,
+                lines.len()
+            )),
+            Some(_) => {}
+        }
+    }
+    for entry in allowed_qf {
+        if !qf_measured.contains_key(entry.path) {
+            bad.push(format!(
+                "STALE entry in ALLOWED_QUERY_FILTERED_CALLERS: {} (allowed {}, saw 0)",
+                entry.path, entry.count
+            ));
+        }
+    }
+    bad
+}
+
+/// Production code outside tests must never call or import unfiltered
+/// `ledger::query`, alias `ledger`, glob-import `ledger::*`, or call
+/// `ledger::query_filtered` outside [`ALLOWED_QUERY_FILTERED_CALLERS`].
+#[test]
+fn no_production_code_calls_unfiltered_ledger_query() {
+    let mut prev: Option<&str> = None;
+    for entry in ALLOWED_QUERY_FILTERED_CALLERS {
+        assert!(entry.count > 0, "{} has count 0", entry.path);
+        assert!(!entry.reason.trim().is_empty(), "{} has empty reason", entry.path);
+        if let Some(p) = prev {
+            assert!(p < entry.path, "ALLOWED_QUERY_FILTERED_CALLERS must be sorted and unique");
+        }
+        prev = Some(entry.path);
+    }
+
+    let crates_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let bad = check_ledger_query_usage(crates_root, ALLOWED_QUERY_FILTERED_CALLERS);
     assert!(
         bad.is_empty(),
-        "production code must use EventReader::query instead of unfiltered ledger::query:\n- {}",
+        "production code must use EventReader::query instead of unfiltered ledger::query / unlisted query_filtered:\n- {}",
         bad.join("\n- ")
     );
+}
+
+#[test]
+fn ledger_query_guard_catches_aliases_grouped_imports_whitespace_and_unlisted_query_filtered() {
+    let dir = tempfile::tempdir().unwrap();
+    let crate_src = dir.path().join("demo").join("src");
+    std::fs::create_dir_all(&crate_src).unwrap();
+
+    std::fs::write(
+        crate_src.join("evasions.rs"),
+        r#"
+use ua_store::ledger as L;
+use ua_store::{ledger as L_brace};
+use ua_store::ledger::{self, query};
+use ua_store::ledger::{self as L2};
+use ua_store::ledger::*;
+use ua_store::ledger::{EventQuery, query_filtered};
+use ua_store::ledger::query_filtered as qf;
+
+pub fn bad(c: &rusqlite::Connection, q: &EventQuery) {
+    let _ = L::query(c, q);
+    let _ = ua_store::ledger::query (c, q);
+    let _ = ua_store::ledger::query_filtered(c, q, "1=1", &[]);
+    let _ = query(c, q);
+    let _ = query_filtered(c, q, "1=1", &[]);
+}
+
+#[cfg(test)]
+mod tests {
+    use ua_store::ledger as TestAlias;
+    use ua_store::ledger::{self, query};
+    fn ok() {
+        let _ = TestAlias::query;
+        let _ = query;
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let bad = check_ledger_query_usage(dir.path(), &[]);
+    assert!(bad.iter().any(|m| m.contains("aliases `ledger` with `as`")), "{bad:?}");
+    assert!(bad.iter().any(|m| m.contains("`ledger::{..., query}`")), "{bad:?}");
+    assert!(bad.iter().any(|m| m.contains("`ledger::{self as ...}`")), "{bad:?}");
+    assert!(bad.iter().any(|m| m.contains("`ledger::*`")), "{bad:?}");
+    assert!(bad.iter().any(|m| m.contains("unfiltered `ledger::query`")), "{bad:?}");
+    assert!(bad.iter().any(|m| m.contains("`ledger::{..., query_filtered}`")), "{bad:?}");
+    assert!(bad.iter().any(|m| m.contains("imports or aliases `ledger::query_filtered`")), "{bad:?}");
+    assert!(
+        bad.iter().any(|m| m.contains("UNLISTED ledger::query_filtered caller") && m.contains("evasions.rs")),
+        "{bad:?}"
+    );
+    // Test module usages must not appear in violations.
+    assert!(!bad.iter().any(|m| m.contains("TestAlias")), "{bad:?}");
+    assert!(bad.iter().all(|m| !m.contains(":20") && !m.contains(":21") && !m.contains(":23")), "{bad:?}");
 }

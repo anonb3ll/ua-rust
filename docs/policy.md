@@ -574,21 +574,40 @@ human other than the requester; the file is then written atomically
 
 `org_guard` (`crates/ua-core/tests/org_guard.rs`) ratchets who each ledger row
 is written for. Beside it, `event_log_reader_guard`
-(`crates/ua-core/tests/event_log_reader_guard.rs`) is a two-way allow-list of
-every production `FROM event_log` / `JOIN event_log` SQL read across
-`crates/*/src` (excluding `#[cfg(test)]` items, `#![cfg(test)]` files, and
-out-of-line `#[cfg(test)] mod` files). Adding an unlisted direct read or
-increasing a file's count fails CI until audited and recorded; deleting a
-direct read fails CI until its entry or count is tightened. The same test
-also forbids non-test calls or imports of unfiltered `ledger::query` outside
-`ua-store/src/ledger.rs` (tenant-reachable paths must use `EventReader::query`).
+(`crates/ua-core/tests/event_log_reader_guard.rs`) enforces a two-way
+allow-list of production SQL-read-bearing string literals in `crates/*/src`
+that reference the bare identifier `event_log` at a word boundary — including
+`FROM event_log`, `JOIN event_log`, comma joins (`FROM tasks t, event_log e`),
+quoted `"event_log"`, `main.event_log`, and `(event_log)` — excluding
+`#[cfg(test)]` items, `#![cfg(test)]` files, and out-of-line `#[cfg(test)] mod`
+files. Adding an unlisted direct read or increasing a file's count fails CI
+until audited and recorded; deleting a direct read fails CI until its entry or
+count is tightened.
 
-Every entry names one reason from the closed five-value vocabulary:
+A separate test in the same integration test file
+(`no_production_code_calls_unfiltered_ledger_query`) forbids non-test
+production calls or imports of unfiltered `ledger::query`, `ledger` module
+aliases (`ledger as ...` / `ledger::{self as ...}`), glob imports
+(`ledger::*`), and any `ledger::query_filtered` reference outside its two-way
+allow-list (`ALLOWED_QUERY_FILTERED_CALLERS`, currently `EventReader::query` in
+`ua-tools/src/families/events.rs`).
+
+Limits of the static scan:
+- The SQL scan inspects one string literal at a time, so SQL assembled across
+  concatenated literals (`concat!`, `format!`, or `+`) is out of scope.
+- Counts are tracked per file, so rewriting an existing read inside a listed
+  file still requires diff review.
+- `UPDATE event_log` and `DELETE FROM event_log` are out of scope because the
+  ledger's append-only SQLite triggers refuse them.
+
+Every allow-list entry names one or more reasons from the closed five-value
+vocabulary (mixed files list every kind they rely on, and explain each group in
+`reason`):
 
 | Reason | Meaning |
 |---|---|
 | `scoped` | Carries `org_id = ?`, `VISIBLE_EVENT`, or joins from an org-scoped table (`message_index` filtered by `org_id = ?`). |
 | `namespaced` | Keyed by an identifier that cannot cross organizations by construction (for example `ledger_conversation(&org, &cid)` or a verified caller-label throttle in a hub-only family), naming the construction. |
 | `after-auth` | Reads by an unguessable or owning-row identifier only after an authorization check on the owning row, naming the check (for example `build_receipt` -> `run_object(conn, org, run_id)`). |
-| `hub-wide` | Must see hub-wide ledger metadata (for example `MAX(seq)` as a stream cursor anchor before `EventReader` / `event_log_query` filters rows). |
+| `hub-wide` | Must see hub-wide ledger metadata (for example `MAX(seq)` as a stream cursor anchor before `EventReader` / `event_log_query` filters rows, or the global chain tip hash). |
 | `hub-internal` | Store, importer, backup, migration, or CLI path that never takes a tenant caller. |
