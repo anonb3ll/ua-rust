@@ -1111,21 +1111,13 @@ pub(crate) async fn stop_runs_of_suspended_org(
     let runs: Vec<String> = hub
         .db()
         .read_async(move |c| {
-            let status: Option<String> =
-                c.query_row("SELECT status FROM orgs WHERE id = ?1", [&o], |r| r.get(0)).optional()?;
-            if status.as_deref() != Some("suspended") {
+            if ua_store::org::org_status(c, &o)?.as_deref() != Some("suspended") {
                 return Err(UaError::denied(
                     "organization_active",
                     format!("organization {o:?} is not suspended; its runs are stopped by dispatch_cancel"),
                 ));
             }
-            let mut stmt = c.prepare(
-                "SELECT run_id FROM dispatch_runs WHERE org_id = ?1 \
-                 AND state IN ('claimed','launched','running') AND termination_outcome IS NULL \
-                 ORDER BY created_at, run_id",
-            )?;
-            let rows = stmt.query_map([&o], |r| r.get(0))?.collect::<Result<_, _>>()?;
-            Ok(rows)
+            ua_store::org::live_dispatch_run_ids(c, &o)
         })
         .await?;
     let mut out = Vec::with_capacity(runs.len());
