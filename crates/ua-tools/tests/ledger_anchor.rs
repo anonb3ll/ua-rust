@@ -39,6 +39,9 @@ struct MockAnchorSink {
     store_then_delay_ms: Arc<AtomicUsize>,
     redirect_to: Arc<Mutex<Option<String>>>,
     post_gate: PostGate,
+    reverse_get: Arc<AtomicBool>,
+    page_size: Arc<AtomicUsize>,
+    stuck_cursor: Arc<AtomicBool>,
     stored: Arc<Mutex<Vec<Value>>>,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
     hit_count: Arc<AtomicUsize>,
@@ -53,6 +56,9 @@ impl MockAnchorSink {
         let store_then_delay_ms = Arc::new(AtomicUsize::new(0));
         let redirect_to: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let post_gate: PostGate = Arc::new(Mutex::new(None));
+        let reverse_get = Arc::new(AtomicBool::new(false));
+        let page_size = Arc::new(AtomicUsize::new(0));
+        let stuck_cursor = Arc::new(AtomicBool::new(false));
         let stored: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let requests: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let hit_count = Arc::new(AtomicUsize::new(0));
@@ -62,6 +68,9 @@ impl MockAnchorSink {
         let delay = store_then_delay_ms.clone();
         let redir = redirect_to.clone();
         let gate = post_gate.clone();
+        let rev = reverse_get.clone();
+        let psz = page_size.clone();
+        let stuck = stuck_cursor.clone();
         let st = stored.clone();
         let reqs = requests.clone();
         let hits = hit_count.clone();
@@ -74,6 +83,9 @@ impl MockAnchorSink {
                 let delay = delay.clone();
                 let redir = redir.clone();
                 let gate = gate.clone();
+                let rev = rev.clone();
+                let psz = psz.clone();
+                let stuck = stuck.clone();
                 let st = st.clone();
                 let reqs = reqs.clone();
                 let hits = hits.clone();
@@ -112,9 +124,10 @@ impl MockAnchorSink {
                     let mut parts = first_line.split_whitespace();
                     let method = parts.next().unwrap_or("").to_string();
                     let target = parts.next().unwrap_or("");
+                    let (path, query) = target.split_once('?').unwrap_or((target, ""));
                     // Drop stray connections (e.g. local port probes) unanswered,
                     // just like `tests/notify.rs`.
-                    if target != format!("/anchors/{ANCHOR_PATH_SECRET}") {
+                    if path != format!("/anchors/{ANCHOR_PATH_SECRET}") {
                         return;
                     }
                     hits.fetch_add(1, Ordering::SeqCst);
@@ -165,8 +178,39 @@ impl MockAnchorSink {
                             (code, json!({ "error": "sink down" }).to_string())
                         }
                     } else if method == "GET" {
-                        let anchors = st.lock().unwrap().clone();
-                        (200, json!({ "anchors": anchors }).to_string())
+                        let mut anchors = st.lock().unwrap().clone();
+                        let after_seq: Option<i64> = query.split('&').find_map(|pair| {
+                            pair.strip_prefix("after_seq=").and_then(|v| v.parse::<i64>().ok())
+                        });
+                        if let Some(after) = after_seq {
+                            anchors.retain(|a| a["to_seq"].as_i64().is_some_and(|s| s > after));
+                        }
+                        if rev.load(Ordering::SeqCst) {
+                            anchors.reverse();
+                        }
+                        let limit = psz.load(Ordering::SeqCst);
+                        if limit > 0 {
+                            let has_more = anchors.len() > limit;
+                            let page: Vec<Value> = anchors.into_iter().take(limit).collect();
+                            let next_after_seq = if stuck.load(Ordering::SeqCst) {
+                                Some(after_seq.unwrap_or(0))
+                            } else if has_more {
+                                page.iter().filter_map(|a| a["to_seq"].as_i64()).max()
+                            } else {
+                                None
+                            };
+                            (
+                                200,
+                                json!({
+                                    "anchors": page,
+                                    "next_after_seq": next_after_seq,
+                                    "has_more": has_more || stuck.load(Ordering::SeqCst),
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (200, json!({ "anchors": anchors }).to_string())
+                        }
                     } else {
                         (405, String::new())
                     };
@@ -187,6 +231,9 @@ impl MockAnchorSink {
             store_then_delay_ms,
             redirect_to,
             post_gate,
+            reverse_get,
+            page_size,
+            stuck_cursor,
             stored,
             requests,
             hit_count,
@@ -771,4 +818,111 @@ async fn concurrent_publishers_serialize_via_claim_and_recover_after_lease_expir
     assert!(report.ok, "verify across concurrent + crash-recovered anchors must match: {report:?}");
     assert_eq!(report.status, "match");
     assert_eq!(report.unanchored_tail_events, 0);
+}
+
+#[tokio::test]
+async fn verify_from_sink_paginates_with_after_seq_and_accepts_newest_first_order() {
+    let sink = MockAnchorSink::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_home(dir.path());
+    cfg.ledger_anchor_url = Some(sink.url.clone());
+    cfg.ledger_anchor_max_attempts = 1;
+    let hub = Hub::in_memory(cfg).unwrap();
+
+    // Publish 3 distinct contiguous anchor ranges.
+    for batch in ["p1", "p2", "p3"] {
+        append_sensitive_event(&hub, batch);
+        assert!(matches!(publish_next(&hub).await.unwrap(), AnchorPublishOutcome::Published { .. }));
+    }
+    assert_eq!(sink.stored.lock().unwrap().len(), 3);
+
+    // 1. Paginated sink (1 anchor per GET with `next_after_seq` / `after_seq` query).
+    sink.page_size.store(1, Ordering::SeqCst);
+    let hits_before = sink.hit_count.load(Ordering::SeqCst);
+    let paginated = verify_from_sink(&hub).await.unwrap();
+    let gets_used = sink.hit_count.load(Ordering::SeqCst) - hits_before;
+    assert_eq!(gets_used, 3, "paginated fetch should issue 3 GET requests across 3 single-record pages");
+    assert!(paginated.ok, "paginated verify must match: {paginated:?}");
+    assert_eq!(paginated.status, "match");
+    assert_eq!(paginated.anchors_checked, 3);
+    assert_eq!(paginated.unanchored_tail_events, 0);
+
+    // 2. Non-advancing cursor must fail closed (never loop forever).
+    sink.stuck_cursor.store(true, Ordering::SeqCst);
+    let stuck_err = verify_from_sink(&hub).await.unwrap_err();
+    assert!(
+        stuck_err.to_string().contains("advance") || stuck_err.to_string().contains("pagination"),
+        "expected fail-closed pagination error, got: {stuck_err}"
+    );
+    sink.stuck_cursor.store(false, Ordering::SeqCst);
+
+    // 3. Newest-first sink response verifies cleanly without false `anchor_order_mismatch`.
+    sink.page_size.store(0, Ordering::SeqCst);
+    sink.reverse_get.store(true, Ordering::SeqCst);
+    let newest_first = verify_from_sink(&hub).await.unwrap();
+    assert!(newest_first.ok, "newest-first sink order must verify cleanly: {newest_first:?}");
+    assert_eq!(newest_first.status, "match");
+    assert_eq!(newest_first.anchors_checked, 3);
+    assert!(newest_first.divergences.is_empty(), "{newest_first:?}");
+}
+
+#[tokio::test]
+async fn doctor_reports_degraded_on_db_read_error_and_clears_error_on_up_to_date() {
+    let sink = MockAnchorSink::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("ua.db");
+
+    // 1. Anchor all existing events -> LIVE.
+    let mut cfg = Config::for_home(dir.path());
+    cfg.db_path = Some(db_path.clone());
+    cfg.ledger_anchor_url = Some(sink.url.clone());
+    cfg.ledger_anchor_max_attempts = 1;
+    let hub = Hub::open(cfg).unwrap();
+    append_sensitive_event(&hub, "initial");
+    assert!(matches!(publish_next(&hub).await.unwrap(), AnchorPublishOutcome::Published { .. }));
+    assert_eq!(doctor_row(&hub, &lead_caller(ua_core::DEFAULT_ORG)).await["status"], "LIVE");
+    drop(hub);
+
+    // 2. Break config temporarily (plain http remote + secret) and run publish_next -> records failure (DEGRADED).
+    let mut bad_cfg = Config::for_home(dir.path());
+    bad_cfg.db_path = Some(db_path.clone());
+    bad_cfg.ledger_anchor_url = Some("http://anchor.example.com/anchors".into());
+    bad_cfg.ledger_anchor_secret = Some(SecretString::from(ANCHOR_SECRET));
+    let bad_hub = Hub::open(bad_cfg).unwrap();
+    assert!(publish_next(&bad_hub).await.is_err());
+    drop(bad_hub);
+
+    // 3. Fix config while 0 new events exist. `publish_next` returns UpToDate AND clears the stale error -> LIVE.
+    let mut fixed_cfg = Config::for_home(dir.path());
+    fixed_cfg.db_path = Some(db_path.clone());
+    fixed_cfg.ledger_anchor_url = Some(sink.url.clone());
+    fixed_cfg.ledger_anchor_max_attempts = 1;
+    let fixed_hub = Hub::open(fixed_cfg).unwrap();
+    assert_eq!(
+        doctor_row(&fixed_hub, &lead_caller(ua_core::DEFAULT_ORG)).await["status"],
+        "DEGRADED",
+        "stale error is still visible before next publish_next"
+    );
+    assert!(matches!(publish_next(&fixed_hub).await.unwrap(), AnchorPublishOutcome::UpToDate { .. }));
+    let doc_recovered = doctor_row(&fixed_hub, &lead_caller(ua_core::DEFAULT_ORG)).await;
+    assert_eq!(
+        doc_recovered["status"], "LIVE",
+        "UpToDate after fixing config must clear stale last_error: {doc_recovered}"
+    );
+
+    // 4. Corrupt `ledger_anchor_state` schema so `doctor_facts(c)` returns Err -> doctor MUST report DEGRADED, never LIVE.
+    fixed_hub
+        .db()
+        .write(|tx| {
+            tx.execute_batch(
+                "DROP TABLE ledger_anchor_state; CREATE TABLE ledger_anchor_state (broken INTEGER);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let doc_db_err = doctor_row(&fixed_hub, &lead_caller(ua_core::DEFAULT_ORG)).await;
+    assert_eq!(
+        doc_db_err["status"], "DEGRADED",
+        "database error reading ledger_anchor_state must report DEGRADED, never LIVE: {doc_db_err}"
+    );
 }

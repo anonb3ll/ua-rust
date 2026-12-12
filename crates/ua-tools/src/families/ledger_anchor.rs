@@ -29,13 +29,14 @@ use ua_core::{Config, UaError, UaResult};
 use ua_ingress::addr::is_loopback;
 use ua_ingress::{Outbound, OutboundError, Request, Url, header, policy};
 use ua_store::ledger_anchor::{
-    AnchorClaim, AnchorDoctorFacts, AnchorRecord, AnchorVerifyReport, claim_next_anchor, parse_anchors_json,
+    AnchorClaim, AnchorDoctorFacts, AnchorRecord, AnchorVerifyReport, claim_next_anchor, parse_anchors_page,
     record_anchor_failure, record_published_anchor, verify_anchors,
 };
 
 use crate::Hub;
 
 const MAX_ATTEMPTS_CAP: u32 = 10;
+const MAX_FETCH_PAGES: usize = 10_000;
 const BACKOFF_BASE_MS: u64 = 200;
 const ERROR_CHARS: usize = 300;
 const RECEIPT_CHARS: usize = 200;
@@ -248,8 +249,13 @@ pub async fn publish_next_with_timeout(
         }
     };
 
-    let lease_secs =
-        (i64::from(sink.attempts) * (request_timeout.as_secs().max(1) as i64)).saturating_add(30).max(60);
+    let total_backoff_ms: u64 =
+        (1..sink.attempts).map(|attempt| BACKOFF_BASE_MS << (attempt - 1).min(6)).sum();
+    let backoff_secs = i64::try_from(total_backoff_ms.div_ceil(1000)).unwrap_or(0);
+    let lease_secs = (i64::from(sink.attempts) * (request_timeout.as_secs().max(1) as i64))
+        .saturating_add(backoff_secs)
+        .saturating_add(30)
+        .max(60);
     let claim_expires_at = ua_core::time::format_ts(now_ts + jiff::SignedDuration::from_secs(lease_secs));
     let claim_owner = ulid::Ulid::generate().to_string();
 
@@ -411,27 +417,64 @@ pub async fn publish_next_with_timeout(
 
 /// Fetch anchored range records from the configured off-box sink via `GET`
 /// through `ua_ingress::Outbound`.
+///
+/// Supports both unpaginated sinks (single `GET <url>`) and paginated sinks
+/// returning `{"anchors": [...], "next_after_seq": <int|null>, "has_more": <bool>}`
+/// by requesting subsequent pages with `?after_seq=<cursor>` until exhausted.
+/// Fails closed if pagination does not strictly advance or exceeds
+/// [`MAX_FETCH_PAGES`].
 pub async fn fetch_from_sink(cfg: &Config) -> UaResult<Vec<AnchorRecord>> {
     let sink = configured_sink(cfg)?.ok_or_else(|| {
         UaError::invalid("no off-box ledger anchor URL is configured (UA_LEDGER_ANCHOR_URL)")
     })?;
     let client = sink.client().map_err(|e| UaError::internal(classify_error(&e).0))?;
-    let req = sink.build_request(Request::get(sink.url.clone()))?;
-    let resp = tokio::time::timeout(REQUEST_TIMEOUT, client.send(req))
-        .await
-        .unwrap_or(Err(OutboundError::Timeout))
-        .map_err(|e| UaError::internal(classify_error(&e).0))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(UaError::internal(format!(
-            "anchor sink answered HTTP {} when fetching anchors",
-            status.as_u16()
-        )));
+    let mut all = Vec::new();
+    let mut cursor: Option<i64> = None;
+
+    for _ in 0..MAX_FETCH_PAGES {
+        let mut page_url = sink.url.clone();
+        if let Some(after) = cursor {
+            page_url.query_pairs_mut().append_pair("after_seq", &after.to_string());
+        }
+        let req = sink.build_request(Request::get(page_url))?;
+        let resp = tokio::time::timeout(REQUEST_TIMEOUT, client.send(req))
+            .await
+            .unwrap_or(Err(OutboundError::Timeout))
+            .map_err(|e| UaError::internal(classify_error(&e).0))?;
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(UaError::internal(format!(
+                "anchor sink answered HTTP {} when fetching anchors",
+                status.as_u16()
+            )));
+        }
+        let bytes = resp.bytes().await.map_err(|e| UaError::internal(classify_error(&e).0))?;
+        let body = std::str::from_utf8(&bytes)
+            .map_err(|_| UaError::invalid("anchor sink response is not valid UTF-8"))?;
+        let page = parse_anchors_page(body)?;
+        let next_cursor = match (page.next_after_seq, page.has_more) {
+            (Some(next), _) => Some(next),
+            (None, true) => {
+                let derived = page.anchors.iter().map(|a| a.to_seq).max().ok_or_else(|| {
+                    UaError::internal("anchor sink pagination signaled has_more on an empty page")
+                })?;
+                Some(derived)
+            }
+            (None, false) => None,
+        };
+        all.extend(page.anchors);
+        let Some(next) = next_cursor else {
+            return Ok(all);
+        };
+        if next <= 0 || cursor.is_some_and(|prev| next <= prev) {
+            return Err(UaError::internal(format!(
+                "anchor sink pagination cursor did not advance (after_seq={next})"
+            )));
+        }
+        cursor = Some(next);
     }
-    let bytes = resp.bytes().await.map_err(|e| UaError::internal(classify_error(&e).0))?;
-    let body = std::str::from_utf8(&bytes)
-        .map_err(|_| UaError::invalid("anchor sink response is not valid UTF-8"))?;
-    parse_anchors_json(body)
+
+    Err(UaError::internal(format!("anchor sink pagination exceeded {MAX_FETCH_PAGES} pages")))
 }
 
 /// Fetch anchored records from the configured off-box sink and verify them
@@ -499,6 +542,37 @@ pub fn spawn_anchorer(
             }
         }
     }))
+}
+
+/// Evaluate `ledger_anchor` health when reading anchor facts from SQLite failed.
+///
+/// Unconfigured hubs remain `DORMANT`; configured hubs fail closed as `DEGRADED`
+/// instead of silently falling back to `LIVE`.
+pub fn doctor_read_error(cfg: &Config, detail: &str) -> Value {
+    let finding = |status: &str, msg: String| {
+        json!({
+            "capability": "ledger_anchor",
+            "status": status,
+            "detail": msg,
+            "gate": DOCTOR_GATE,
+        })
+    };
+    let Some(raw) = cfg.ledger_anchor_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return finding(
+            "DORMANT",
+            "no off-box ledger anchor URL is configured; ledger chain is verified locally only".into(),
+        );
+    };
+    let prefix = match Url::parse(raw) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") => {
+            format!("{}://{}; ", url.scheme(), url.host_str().unwrap_or(""))
+        }
+        _ => String::new(),
+    };
+    finding(
+        "DEGRADED",
+        format!("{prefix}could not read ledger anchor state from database: {}", clip(detail, ERROR_CHARS)),
+    )
 }
 
 /// Evaluate `ledger_anchor` health for `system_doctor` with ZERO network calls.

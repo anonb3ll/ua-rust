@@ -958,14 +958,20 @@ ua evidence verify-anchor --anchor-file a.json  # verify offline against JSON/ND
 ua evidence verify-anchor --local               # verify against local ledger_anchors rows only
 ```
 
-`ua evidence verify-anchor` recomputes the canonical SHA-256 entry hash (`hash_v`
-1 or 2) of every local `event_log` row in each anchored `(from_seq, to_seq)`
-range, checks inter-anchor linkage and gaps, and reports `status: "match"` (exit
-`0`), `status: "diverged"` with exact `(from_seq, to_seq)` entries in
-`divergences` (exit `1`), or `status: "no_anchors"` / operational error (exit
-`2`). For `--from-sink`, the sink's `GET <ledger_anchor_url>` may return a JSON
-array of `AnchorRecord`s, `{"anchors": [...]}`, a single `AnchorRecord`, or
-NDJSON.
+`ua evidence verify-anchor` sorts fetched anchors by `(from_seq, to_seq)`
+(so newest-first or unsorted sinks verify without false order mismatches),
+recomputes the canonical SHA-256 entry hash (`hash_v` 1 or 2) of every local
+`event_log` row in each anchored `(from_seq, to_seq)` range, checks
+inter-anchor linkage and gaps, and reports `status: "match"` (exit `0`),
+`status: "diverged"` with exact `(from_seq, to_seq)` entries in `divergences`
+(exit `1`), or `status: "no_anchors"` / operational error (exit `2`). For
+`--from-sink`, `GET <ledger_anchor_url>` may return a JSON array of
+`AnchorRecord`s, `{"anchors": [...]}`, a single `AnchorRecord`, or NDJSON.
+Because each response is capped at 4 MiB under `ledger.anchor`, long-lived
+sinks should paginate by honoring an optional `after_seq=<to_seq>` query
+parameter and returning `{"anchors": [...], "next_after_seq": <int|null>,
+"has_more": <bool>}`; the verifier follows strictly advancing cursors until
+`next_after_seq` is `null`/omitted and `has_more` is `false`/omitted.
 
 ### Non-blocking degradation and `system_doctor` (`ledger_anchor`)
 

@@ -1064,8 +1064,9 @@ struct DbFacts {
     /// ran. Hub-wide counts: default-organization readers only.
     identity_backfill: Option<Vec<ua_store::principal_backfill::Unresolved>>,
     /// Off-box ledger anchor health facts (`ledger_anchor_state` + unanchored
-    /// count/age). Hub-wide: default-organization readers only.
-    ledger_anchor: Option<ua_store::ledger_anchor::AnchorDoctorFacts>,
+    /// count/age), or `Err` when reading anchor state failed. Hub-wide:
+    /// default-organization readers only.
+    ledger_anchor: Option<Result<ua_store::ledger_anchor::AnchorDoctorFacts, String>>,
 }
 
 /// Database facts for `system_doctor`. The memory counts and the fleet are
@@ -1144,7 +1145,8 @@ fn db_facts(c: &Connection, cfg: &Config, org: &str, deep: bool) -> UaResult<DbF
         identity_backfill: (org == ua_core::DEFAULT_ORG)
             .then(|| ua_store::principal_backfill::unresolved(c).ok().flatten())
             .flatten(),
-        ledger_anchor: hub_reader.then(|| ua_store::ledger_anchor::doctor_facts(c).ok()).flatten(),
+        ledger_anchor: hub_reader
+            .then(|| ua_store::ledger_anchor::doctor_facts(c).map_err(|e| e.to_string())),
     })
 }
 
@@ -2261,14 +2263,12 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
         build_features_check(),
         embeddings_check(cfg, &facts),
         ledger_row,
-        hub_resource_check(&ctx.caller, "ledger_anchor", super::ledger_anchor::DOCTOR_GATE, || {
-            let empty = ua_store::ledger_anchor::AnchorDoctorFacts {
-                state: None,
-                local_head_seq: None,
-                unanchored_events: 0,
-                oldest_unanchored_at: None,
-            };
-            super::ledger_anchor::doctor_check(cfg, facts.ledger_anchor.as_ref().unwrap_or(&empty))
+        hub_resource_check(&ctx.caller, "ledger_anchor", super::ledger_anchor::DOCTOR_GATE, || match &facts
+            .ledger_anchor
+        {
+            Some(Ok(anchor_facts)) => super::ledger_anchor::doctor_check(cfg, anchor_facts),
+            Some(Err(err)) => super::ledger_anchor::doctor_read_error(cfg, err),
+            None => super::ledger_anchor::doctor_read_error(cfg, "ledger anchor facts unavailable"),
         }),
         db_row,
         match &facts.schema_compat {
