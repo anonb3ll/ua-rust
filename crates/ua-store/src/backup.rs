@@ -4070,6 +4070,7 @@ mod tests {
             CREATE TABLE passkeys (cred_id TEXT PRIMARY KEY, label TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', passkey TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT);
             CREATE TABLE agent_tokens (
                 id TEXT PRIMARY KEY,
+                org_id TEXT NOT NULL DEFAULT 'default',
                 agent_label TEXT NOT NULL,
                 token_hash TEXT NOT NULL UNIQUE,
                 status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','rotated','revoked','expired')),
@@ -4078,6 +4079,7 @@ mod tests {
             );
             CREATE TABLE approvals (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                org_id TEXT NOT NULL DEFAULT 'default',
                 tool TEXT NOT NULL,
                 payload TEXT NOT NULL DEFAULT '{}',
                 requested_by TEXT,
@@ -4091,6 +4093,7 @@ mod tests {
             );
             CREATE TABLE policy_authorizations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                org_id TEXT NOT NULL DEFAULT 'default',
                 repo TEXT NOT NULL,
                 head_sha TEXT NOT NULL,
                 task_id INTEGER NOT NULL,
@@ -4100,7 +4103,7 @@ mod tests {
                 created_at TEXT NOT NULL,
                 expires_at TEXT NOT NULL
             );
-            CREATE TABLE managed_secrets (name TEXT PRIMARY KEY);
+            CREATE TABLE managed_secrets (org_id TEXT NOT NULL DEFAULT 'default', name TEXT PRIMARY KEY);
             ",
         };
         let dir = tempfile::tempdir().unwrap();
@@ -4113,30 +4116,30 @@ mod tests {
                 [],
             )?;
             tx.execute(
-                "INSERT INTO agent_tokens (id, agent_label, token_hash, status, issued_at) VALUES ('t-active', 'bot-1', 'h1', 'active', '2026-01-01T00:00:00Z')",
+                "INSERT INTO agent_tokens (id, org_id, agent_label, token_hash, status, issued_at) VALUES ('t-active', 'default', 'bot-1', 'h1', 'active', '2026-01-01T00:00:00Z')",
                 [],
             )?;
             tx.execute(
-                "INSERT INTO agent_tokens (id, agent_label, token_hash, status, issued_at, revoked_at) VALUES ('t-revoked', 'bot-2', 'h2', 'revoked', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z')",
+                "INSERT INTO agent_tokens (id, org_id, agent_label, token_hash, status, issued_at, revoked_at) VALUES ('t-revoked', 'default', 'bot-2', 'h2', 'revoked', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z')",
                 [],
             )?;
             tx.execute(
-                "INSERT INTO approvals (tool, status, resolved_by, created_at, updated_at, resolved_at) VALUES ('deploy', 'approved', 'alice', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                "INSERT INTO approvals (org_id, tool, status, resolved_by, created_at, updated_at, resolved_at) VALUES ('default', 'deploy', 'approved', 'alice', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
                 [],
             )?;
             tx.execute(
-                "INSERT INTO approvals (tool, status, created_at, updated_at) VALUES ('deploy', 'pending', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                "INSERT INTO approvals (org_id, tool, status, created_at, updated_at) VALUES ('default', 'deploy', 'pending', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
                 [],
             )?;
             tx.execute(
-                "INSERT INTO approvals (tool, status, resolved_by, created_at, updated_at, resolved_at, consumed_at) VALUES ('deploy', 'consumed', 'alice', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z')",
+                "INSERT INTO approvals (org_id, tool, status, resolved_by, created_at, updated_at, resolved_at, consumed_at) VALUES ('default', 'deploy', 'consumed', 'alice', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z')",
                 [],
             )?;
             tx.execute(
-                "INSERT INTO policy_authorizations (repo, head_sha, task_id, policy_ref, authorized_by, status, created_at, expires_at) VALUES ('org/repo', '0123456789abcdef0123456789abcdef01234567', 1, 'ref', 'alice', 'active', '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z')",
+                "INSERT INTO policy_authorizations (org_id, repo, head_sha, task_id, policy_ref, authorized_by, status, created_at, expires_at) VALUES ('default', 'org/repo', '0123456789abcdef0123456789abcdef01234567', 1, 'ref', 'alice', 'active', '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z')",
                 [],
             )?;
-            tx.execute("INSERT INTO managed_secrets (name) VALUES ('secret-1')", [])?;
+            tx.execute("INSERT INTO managed_secrets (org_id, name) VALUES ('default', 'secret-1')", [])?;
             ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, "seed", json!({})))?;
             Ok(())
         })
