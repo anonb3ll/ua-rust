@@ -606,6 +606,48 @@ fn a_role_is_read_from_the_membership_and_is_never_hub_authority() {
     assert!(failed);
 }
 
+/// Slice M2c: `require_org_role` names the condition that failed. Until
+/// `require_same_org` moves, an admin of an organization other than the
+/// default holds no role authority even over its own organization's rows,
+/// and is refused with `org_mismatch`, never `role_required`. The day the
+/// organization check moves, this test fails here, on purpose: role coverage
+/// for other organizations is then a decision, not an accident.
+#[test]
+fn a_role_refusal_names_its_reason_and_another_organization_has_no_role_authority() {
+    use ua_core::ActorKind;
+    use ua_org::authz::{self, OrgRole};
+    let db = db();
+    bootstrap(&db, &cfg(&["operator"]));
+    user(&db, PERSON_B);
+    member(&db, ORG_B, PERSON_B, "admin-b", "org_admin");
+    member(&db, DEFAULT_ORG, PERSON_B, "member-1", "member");
+    let why = |c: &ua_core::Caller, min: OrgRole, org: &str| {
+        let (c, org) = (c.clone(), org.to_string());
+        read(&db, move |conn| {
+            Ok(authz::require_org_role(conn, &c, min, &org)
+                .err()
+                .map(|e| e.reason_code().map(str::to_string)))
+        })
+    };
+
+    // An active admin of B, over B's own rows: refused by the organization
+    // check, not by its role, and the gate still lets it work in B.
+    let admin_b = session_caller(ORG_B, "admin-b", PERSON_B, ActorKind::Person);
+    for min in [OrgRole::OrgAdmin, OrgRole::Member, OrgRole::Auditor] {
+        assert_eq!(why(&admin_b, min, ORG_B), Some(Some("org_mismatch".into())), "{min:?}");
+    }
+    assert_eq!(why(&admin_b, OrgRole::Member, DEFAULT_ORG), Some(Some("org_mismatch".into())));
+    let admin_b_gate = admin_b.clone();
+    assert!(read(&db, move |c| Ok(authz::membership_gate(c, &admin_b_gate, false))).is_ok());
+
+    // In the default organization the role itself decides.
+    let me = session_caller(DEFAULT_ORG, "member-1", PERSON_B, ActorKind::Person);
+    assert_eq!(why(&me, OrgRole::Member, DEFAULT_ORG), None);
+    assert_eq!(why(&me, OrgRole::OrgAdmin, DEFAULT_ORG), Some(Some("role_required".into())));
+    let renamed = session_caller(DEFAULT_ORG, "someone-else", PERSON_B, ActorKind::Person);
+    assert_eq!(why(&renamed, OrgRole::Member, DEFAULT_ORG), Some(Some("membership_required".into())));
+}
+
 fn set_role_fails(db: &Db) {
     assert!(
         db.read(|c| Ok(c.query_row("SELECT 1 FROM org_memberships", [], |r| r.get::<_, i64>(0))?)).is_err()

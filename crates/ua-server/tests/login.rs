@@ -745,6 +745,66 @@ async fn a_removed_hub_owner_keeps_the_membership_but_no_hub_authority_by_id() {
     assert_eq!((v["kind"].as_str(), v["hub_owner"].as_bool()), (Some("human"), Some(true)));
 }
 
+/// Slice M2c: an auditor's session reaches no write through any adapter a
+/// cookie session can use. Every one of them runs the registry, whose
+/// membership gate answers `role_read_only` before the tool, its profile
+/// check or its approval gate: the tool endpoint, the compat task create and
+/// update, the approval request (which runs the requested tool's checks
+/// first) and the Control Center form. `/mcp` refuses the cookie outright
+/// (`cookie_is_never_accepted_on_mcp`). Reads still work, so the refusals
+/// are the role's, not a dead session's.
+#[tokio::test]
+async fn an_auditor_session_writes_through_no_adapter() {
+    let hub = TestHub::new(two_owners());
+    let auditor = hub.sign_in("operator").await;
+    let control = hub.sign_in("second-owner").await;
+    let id = operator_id_of(&hub, "operator");
+    let mut cfg = two_owners();
+    cfg.human_identities = vec!["second-owner".into()];
+    let hub = hub.restarted(cfg);
+    let (status, v) = cookie_call(&hub, &control, "task_add", json!({ "title": "existing" })).await;
+    assert_eq!(status, 200, "{v}");
+    let task = v["id"].as_i64().unwrap();
+    exec(&hub, &format!("UPDATE org_memberships SET role = 'auditor' WHERE user_id = '{id}'"));
+    let counts = |hub: &TestHub| {
+        (
+            one::<i64>(hub, "SELECT COUNT(*) FROM tasks"),
+            one::<i64>(hub, "SELECT COUNT(*) FROM approvals"),
+            one::<String>(hub, &format!("SELECT title FROM tasks WHERE id = {task}")),
+        )
+    };
+    let before = counts(&hub);
+
+    let (status, v) = cookie_call(&hub, &auditor, "task_list", json!({})).await;
+    assert_eq!(status, 200, "an auditor reads: {v}");
+
+    // The tool endpoint.
+    let (status, v) = cookie_call(&hub, &auditor, "task_add", json!({ "title": "by auditor" })).await;
+    assert_ne!(status, 200, "{v}");
+    assert_eq!(v["reason_code"], "role_read_only", "{v}");
+
+    // The compat API: create, update, and an approval request for a write.
+    let csrf = hub.csrf(&auditor).await;
+    let headers = [("cookie", auditor.as_str()), ("x-csrf-token", csrf.as_str())];
+    for (path, body) in [
+        ("/api/tasks", json!({ "title": "by auditor" })),
+        ("/api/action/task", json!({ "id": task, "title": "renamed by auditor" })),
+        ("/api/approvals/request", json!({ "tool": "task_add", "payload": { "title": "by auditor" } })),
+    ] {
+        let resp = hub.send(post_json(path, &body, &headers)).await;
+        let status = resp.status();
+        let text = text_body(resp).await;
+        assert!(!status.is_success(), "{path}: {status} {text}");
+        assert!(text.contains("role_read_only") || text.contains("auditor reads only"), "{path}: {text}");
+    }
+
+    // The Control Center form.
+    let resp = hub.send(form("/ui/tasks", &[("title", "by auditor"), ("csrf", &csrf)], Some(&auditor))).await;
+    assert!(!resp.status().is_redirection() && !resp.status().is_success(), "{}", resp.status());
+
+    assert_eq!(counts(&hub), before, "nothing was written");
+}
+
 /// A person who is not a hub owner is refused a session under a name an
 /// agent holds: configuration no longer reserves the removed owner's name,
 /// and a session verified as that label would read and act as the agent.

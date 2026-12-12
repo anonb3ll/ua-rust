@@ -284,18 +284,66 @@ pub fn membership_gate(c: &Connection, caller: &Caller, read_only_tool: bool) ->
     }
 }
 
-/// `OrgRole { min }` (slice M2c): the caller is a person session whose
-/// membership, re-read now, is in an active organization and holds a role of
-/// at least `min` ([`OrgRole::satisfies`]), over a row of `target_org`.
-/// Never a hub authority: a role in one organization grants nothing in
-/// another, and nothing outside the organization. Until organizations other
-/// than the default exist for authority ([`require_same_org`]), only the
-/// default organization's memberships can hold it.
-pub fn holds_org_role(c: &Connection, caller: &Caller, min: OrgRole, target_org: &str) -> UaResult<bool> {
-    if require_same_org(caller, target_org).is_err() {
-        return Ok(false);
+/// `OrgRole { min }` (slice M2c), as a refusal that says which condition
+/// failed: the caller is a person session whose membership, re-read now, is
+/// in an active organization and holds a role of at least `min`
+/// ([`OrgRole::satisfies`]), over a row of `target_org`. Never a hub
+/// authority: a role in one organization grants nothing in another, and
+/// nothing outside the organization.
+///
+/// **Until [`require_same_org`] moves, no organization other than the
+/// default has role authority.** That check runs first and refuses with its
+/// own reason, `org_mismatch`, never `role_required`: a caller refused by the
+/// organization check holds the role, and a `role_required` there would tell
+/// whoever lifts the check that role coverage already exists. The other
+/// refusals are `membership_required` (no membership holds the session),
+/// `organization_suspended` and `role_required`. A read error is an error.
+pub fn require_org_role(c: &Connection, caller: &Caller, min: OrgRole, target_org: &str) -> UaResult<()> {
+    require_same_org(caller, target_org)?;
+    let Some(m) = caller_membership(c, caller)? else {
+        return Err(UaError::denied(
+            "membership_required",
+            format!(
+                "{:?} holds no membership that signs in to organization {:?}",
+                caller.label, caller.org_id
+            ),
+        ));
+    };
+    if !m.org_active {
+        return Err(UaError::denied(
+            "organization_suspended",
+            format!("organization {:?} is suspended; no role in it authorizes anything", caller.org_id),
+        ));
     }
-    Ok(caller_membership(c, caller)?.is_some_and(|m| m.org_active && m.role.satisfies(min)))
+    if !m.role.satisfies(min) {
+        return Err(UaError::denied(
+            "role_required",
+            format!(
+                "this needs the {} role or stronger; the membership holds {}",
+                min.as_str(),
+                m.role.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the caller holds `OrgRole { min }` over a row of `target_org`
+/// ([`require_org_role`], which names the reason when it does not). A read
+/// error is an error, never `false`.
+pub fn holds_org_role(c: &Connection, caller: &Caller, min: OrgRole, target_org: &str) -> UaResult<bool> {
+    match require_org_role(c, caller, min, target_org) {
+        Ok(()) => Ok(true),
+        Err(e)
+            if matches!(
+                e.reason_code(),
+                Some("org_mismatch" | "membership_required" | "organization_suspended" | "role_required")
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// [`Authority::LocalTrustReader`]: the local unverified caller and the
