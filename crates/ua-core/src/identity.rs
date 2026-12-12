@@ -20,14 +20,17 @@ pub enum ActorKind {
     /// No verified credential (stdio, or HTTP with auth not enforced).
     Anonymous,
     /// A verified person signed in to an organization membership whose user
-    /// is not a hub owner (slice M2a of `docs/identity-migration.md`): a
-    /// hub owner removed from `human_identities` keeps the membership and
-    /// signs in, but by id holds no hub authority. It is verified as itself
-    /// (a claim of another label is refused) and is never a human, an agent
-    /// or anonymous, so every human, agent or local-trust check refuses it.
-    /// Transitional: M2b reads roles from memberships, and this kind goes
-    /// away with the `is_human` sweep.
-    Member,
+    /// is not a hub owner (slices M2a and M2c of
+    /// `docs/identity-migration.md`). It is verified as itself (a claim of
+    /// another label is refused) and is never a human, an agent or
+    /// anonymous, so no human (hub-owner), agent or local-trust check admits
+    /// it. What it may do inside its organization is its membership's
+    /// **role**, which `ua-org` reads from the membership row on every call
+    /// (`ua_org::authz::membership_gate`, `ua_org::authz::holds_org_role`),
+    /// never from this kind. Serialized as `person`; the M2a name `member`
+    /// still reads back as this kind.
+    #[serde(alias = "member")]
+    Person,
 }
 
 /// Which adapter a call came through.

@@ -2187,7 +2187,7 @@ old predicate).
 this one moves every `is_human` check onto `ua-org` (the ratchet is 0), and
 **M2c** makes `authz` read a membership's role (`Member` replaced by role
 reads, `team_lead`, `member` and `auditor` signing in, the
-`MEMBER_KIND_OUTSIDE_ORG` pin to 0). Until M2c, `ActorKind::Human` stays the
+`MEMBER_KIND_OUTSIDE_ORG` pin to 0; as built below). Until M2c, `ActorKind::Human` stays the
 hub-owner authority every human check reads, and a person who is not a hub
 owner stays `Member`, holding none.
 
@@ -2242,6 +2242,132 @@ organization, any role or status, and a same-named membership elsewhere does
 not count); the CLI's `local_caller` unit tests (a label that is no hub owner
 is never human, confirmed or not). The server and tool test harnesses run
 the bootstrap as `ua serve` does.
+
+*As built for M2c (role reads).* No schema. What a person may do inside its
+organization is its membership's role, read from the membership row on every
+call; it is never carried on the caller and never hub authority.
+
+- **`ActorKind::Member` is now `ActorKind::Person`**: a verified person who is
+  not a hub owner (serialized `person`; the M2a name `member` still reads
+  back). The kind decides nothing outside `ua-org`: an identity arm asks
+  `ua_org::authz::person` or `verified_label` (the node and device-plane
+  agent checks, `write_identity` in plans), and a role decision asks
+  `ua_org::authz`. A hub owner's session stays `ActorKind::Human`; every
+  human check stays hub authority, by id.
+- **Why two kinds, not one.** Folding `Person` into `Human` and telling a
+  hub owner apart by the principal alone would be a privilege escalation:
+  the principal fields are set where a credential becomes a caller and are
+  never deserialized, so a serialized `Caller` of a person who is not a hub
+  owner would read back as `Human`, a hub owner. The kinds also record
+  facts with different lifetimes: `Human` is an **authentication** fact,
+  fixed when the credential resolves; a person's role is an
+  **authorization** fact, re-read on every call. Two kinds keep that
+  difference in the type.
+- **Every role signs in** (`SIGN_IN_ROLES`: `org_owner`, `org_admin`,
+  `team_lead`, `member`, `auditor`). In a **suspended** organization only its
+  `org_owner` and `auditor` members sign in (`SUSPENDED_SIGN_IN_ROLES`), to
+  read only. A stored role this build does not know signs in nowhere.
+- **The role is re-read on every call** through the caller's verified
+  `('user', users.id)` principal (`ua_org::authz::caller_membership`): the
+  membership of that user in the caller's organization, under the caller's
+  own label, with an active user. A session with no such row, or a read that
+  fails, is refused (`membership_required`, or the read error); a caller with
+  no user principal (an agent, the hub, a hub owner signed in by bearer
+  token, Slack or the CLI) is not gated and holds no role.
+- **The membership gate** (`ua_org::authz::membership_gate`, run by the
+  registry before anything else for a person's session): an `auditor` makes
+  only `read_only` calls (`role_read_only`); in a suspended organization an
+  `org_owner` or `auditor` makes only `read_only` calls and every other role
+  nothing (`organization_suspended`). Agents of a suspended organization are
+  refused every tool, as before.
+- **`OrgRole { min }`** (`ua_org::authz::require_org_role`, and
+  `holds_org_role` as a yes or no): a person session whose membership,
+  re-read now, is in an active organization and holds at least `min`, over
+  a row of the caller's organization. Owner, admin, team lead and member are
+  ordered; an `auditor` is outside the order and satisfies only an auditor
+  (read) requirement, which an owner and an admin also satisfy and a team
+  lead or member does not.
+- **Until `require_same_org` moves, no organization other than the default
+  has role authority.** `require_org_role` runs that check first, so an
+  admin of another organization is refused even over its own
+  organization's rows. The refusal says so (`org_mismatch`), never
+  `role_required`: that reason would outlive the condition and tell whoever
+  moves `require_same_org` that role coverage already exists. The other
+  reasons are `membership_required`, `organization_suspended` and
+  `role_required`. A test pins it, and fails the day the check moves.
+
+Role to authority, as built:
+
+| Role | Hub authority | Calls | `OrgRole { min }` it satisfies |
+|---|---|---|---|
+| `org_owner` | none (a hub owner's is by id) | read and write; in a suspended organization read only | every `min` |
+| `org_admin` | none | read and write; nothing in a suspended organization | `org_admin`, `team_lead`, `member`, `auditor` |
+| `team_lead` | none | read and write; nothing in a suspended organization | `team_lead`, `member` |
+| `member` | none | read and write; nothing in a suspended organization | `member` |
+| `auditor` | none | read only; read only in a suspended organization | `auditor` |
+
+`team_lead` holds nothing a `member` does not: teams and approval routing
+(`organization.v3`, `organization.v4`) do not exist yet, so no approval is
+routed to a team and no site asks `team_lead`.
+
+**Unchanged: hub owner.** No authority site moved to a role. Each site that
+asks `ua_org::authz::human` (or `Authority::Operator` /
+`TransitionalHuman`) still needs a hub owner; `docs/organization.md`'s tool
+table names a tenant role for some, and each of those moves in its own
+change with its own architecture read, because each grants a person who is
+not a hub owner something new:
+
+| Sites | Spec role | Why not here |
+|---|---|---|
+| `families/tokens.rs`, human credentials | `org_admin` | token issuance stays off (#2800) |
+| `families/managed_secrets.rs` | `org_admin` | a new grant of secrets to a non-owner |
+| `families/governance/*` (claim release, proposals, operator actions) | `org_admin` | a new grant |
+| `families/node_queue/*`, `families/dispatch` | `org_admin` of the node's organization | a new grant |
+| `families/memory/*` broadcast and salience above 0.8 | `org_admin` | a new grant |
+| `families/routines.rs`, `families/wake.rs` | the owner, or `org_admin` | a new grant |
+| `approvals.rs` | routed by team | no teams yet |
+| team spec commit, `team_up`, proposal apply | `team_lead` / `org_admin` | no teams yet |
+| `families/mcp/*`, `github/authz.rs`, `vault/*`, `zulip.rs`, `relay/*`, `config_revisions.rs` | hub owner | the spec keeps them hub-scoped |
+| `capability.rs` hub boundaries | hub owner | the spec keeps them hub-scoped |
+
+**Order of the grants.** One change per grant, each with its own
+architecture read, in order of rising consequence: every grant widens a
+site from hub-owner-only, so the mechanism is proven first where a wrong
+answer costs least. The order is routines and wake, then memory broadcast,
+then governance, then node queue and dispatch, and managed secrets last, so
+that credentials are reached only after three landings have exercised the
+mechanism. Tokens wait on #2800; approvals and team specs wait for teams.
+
+**Every adapter passes the gate.** `Registry::call` is the one path a tool
+runs by, and every route a Control Center session can use goes through it:
+`/api/tools/{name}`, the compat task, approval and node routes, the inbox,
+platform and proposal routes, and the `/ui` forms. The approval request
+route writes its row itself, but only after `Registry::approval_request`
+has passed the gate **as a write**, whatever the requested tool does: filing
+a request is a row in the queue and a notice to whoever must act, so an
+auditor files none, not even for a read (`role_read_only`), and the rule
+does not depend on the requested tool's classification. `/mcp` refuses a cookie outright.
+
+The ratchet: `PERSON_KIND_OUTSIDE_ORG` (formerly `MEMBER_KIND_OUTSIDE_ORG`)
+3 -> 0, held as an equality; `ua-tools`'s `actor_kind_check` fell from 34 to
+27.
+
+Tests: `crates/ua-org/tests/humans.rs` (every role signs in; a suspended
+organization admits only owners and auditors; a role is re-read from the
+membership and is never hub authority, for every role; an auditor reads
+only; a same-named membership in another organization grants nothing; a
+renamed or removed membership refuses; a read failure refuses);
+`crates/ua-org/src/authz.rs` unit tests (the role order; only a person with a
+user principal is a person session); `crates/ua-tools/tests/role_gate.rs`
+(the registry gate: auditor, suspended organization, a membership that no
+longer holds the session, an auditor filing no approval request even for a
+read); the reason test in `humans.rs` (an admin of
+another organization is refused with `org_mismatch`, and a role refusal in
+the default organization with `role_required`); and
+`crates/ua-server/tests/login.rs` `an_auditor_session_writes_through_no_adapter`
+(an auditor's cookie session is refused a write through the tool endpoint,
+the compat create, update and approval request, and the `/ui` form, and
+nothing is written).
 
 **M3. Membership administration** (no schema). Add, remove, rename and
 role-set a membership; two-person rules (*Credentials for people*); the last

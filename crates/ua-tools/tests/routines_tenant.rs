@@ -1006,7 +1006,7 @@ async fn member_owner_can_pause_and_fire_own_routine_without_running_workflow_as
     let reg = builtin_registry();
     let member = Caller {
         label: "member-1".into(),
-        kind: ActorKind::Member,
+        kind: ActorKind::Person,
         profile: Profile::Coordinator,
         enforce_profile: true,
         session_key: Some("m1".into()),
