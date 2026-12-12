@@ -182,3 +182,4 @@ oauth.v3.grant_approver_user_id
 memory.scope.v1
 memory.scope.v1.backfill
 organization.v1.tenant_no_move_partial_predicate
+dispatch.v5.kill_switch

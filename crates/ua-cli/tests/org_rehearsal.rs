@@ -22,14 +22,13 @@ const M1: [&str; 5] = [
     "organization.v2.tools.ui_auth",
     "identity.v1.people",
 ];
-/// Post-M1 additive parts, in registration order
-/// (`oauth.v3.grant_approver_user_id`, the two `memory.scope.v1` parts,
-/// `organization.v1.tenant_no_move_partial_predicate`).
-const POST_M1: [&str; 4] = [
+/// Post-M1 additive parts, in registration order.
+const POST_M1: [&str; 5] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
     "organization.v1.tenant_no_move_partial_predicate",
+    ua_store::dispatch_halt::DISPATCH_HALT_PART.name,
 ];
 
 use std::os::unix::fs::PermissionsExt;
@@ -682,33 +681,25 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
     let report = ok_json(run(ua(&home).args(["org", "rehearsal-check", "--db"]).arg(&rdir2)));
     assert_eq!(report["pass"], true, "{report:#}");
     assert_eq!(report["fence"]["refuses"], false, "{report:#}");
-    assert_eq!(
-        report["applied_parts"],
-        serde_json::json!([
-            ua_store::principals::STORE_PART_NAME,
-            ua_store::principals::PRINCIPALS_PART_NAME,
-            ua_store::principal_refs::CREDENTIALS_PART_NAME,
-            ua_store::principal_refs::WORK_PART_NAME,
-            MEMORY_IDS,
-            DELIVERABLE_IDS,
-            ua_store::principal_refs::ORGS_PART_NAME,
-            ua_store::principal_refs::MESSAGING_PART_NAME,
-            ua_store::principal_refs::REGISTRY_PART_NAME,
-            I6,
-            ua_store::org::NO_MOVE_PART.name,
-            ua_store::org::NO_MOVE_UPDATE_PART.name,
-            M1[0],
-            M1[1],
-            M1[2],
-            M1[3],
-            M1[4],
-            POST_M1[0],
-            POST_M1[1],
-            POST_M1[2],
-            POST_M1[3]
-        ]),
-        "{report:#}"
-    );
+    let expected_applied: Vec<&str> = [
+        ua_store::principals::STORE_PART_NAME,
+        ua_store::principals::PRINCIPALS_PART_NAME,
+        ua_store::principal_refs::CREDENTIALS_PART_NAME,
+        ua_store::principal_refs::WORK_PART_NAME,
+        MEMORY_IDS,
+        DELIVERABLE_IDS,
+        ua_store::principal_refs::ORGS_PART_NAME,
+        ua_store::principal_refs::MESSAGING_PART_NAME,
+        ua_store::principal_refs::REGISTRY_PART_NAME,
+        I6,
+        ua_store::org::NO_MOVE_PART.name,
+        ua_store::org::NO_MOVE_UPDATE_PART.name,
+    ]
+    .into_iter()
+    .chain(M1.iter().copied())
+    .chain(POST_M1.iter().copied())
+    .collect();
+    assert_eq!(report["applied_parts"], serde_json::json!(expected_applied), "{report:#}");
     // Gate 4 step 4 for I6: the backfill check ran and passed (every
     // principal has an id and one open interval; every NULL reference id is
     // counted; the forget-and-reuse interval names its forget event).
@@ -717,36 +708,32 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
     // Gate 4 step 5, for B0 = a build without the identity parts (and so
     // without M1's and post-M1's): its fence refuses the migrated copy, naming
     // exactly the I4, I5, I6, M1 and post-M1 parts.
+    fn sorted<'a>(parts: &[&'a str]) -> Vec<&'a str> {
+        let mut v: Vec<&'a str> = parts.to_vec();
+        v.sort_unstable();
+        v
+    }
     let b0: Vec<&str> = ua_tools::known_schema_part_names()
         .into_iter()
         .filter(|n| !n.starts_with("identity.v1.") && !M1.contains(n) && !POST_M1.contains(n))
         .collect();
     let fence = ua_store::identity::fence_at(&rdir2.join("ua.db"), &b0).unwrap();
     assert!(fence.refuses);
-    assert_eq!(
-        fence.unknown_parts,
-        [
-            I6,
-            DELIVERABLE_IDS,
-            MEMORY_IDS,
-            ua_store::principal_refs::REGISTRY_PART_NAME,
-            ua_store::principal_refs::ORGS_PART_NAME,
-            ua_store::principal_refs::PEOPLE_PART_NAME,
-            ua_store::principals::PRINCIPALS_PART_NAME,
-            ua_store::principals::STORE_PART_NAME,
-            ua_store::principal_refs::CREDENTIALS_PART_NAME,
-            ua_store::principal_refs::MESSAGING_PART_NAME,
-            ua_store::principal_refs::WORK_PART_NAME,
-            POST_M1[1],
-            POST_M1[2],
-            POST_M1[0],
-            POST_M1[3],
-            M1[2],
-            M1[0],
-            M1[1],
-            M1[3],
-        ]
-    );
+    let mut b0_expected: Vec<&str> = vec![
+        I6,
+        DELIVERABLE_IDS,
+        MEMORY_IDS,
+        ua_store::principal_refs::REGISTRY_PART_NAME,
+        ua_store::principal_refs::ORGS_PART_NAME,
+        ua_store::principals::PRINCIPALS_PART_NAME,
+        ua_store::principals::STORE_PART_NAME,
+        ua_store::principal_refs::CREDENTIALS_PART_NAME,
+        ua_store::principal_refs::MESSAGING_PART_NAME,
+        ua_store::principal_refs::WORK_PART_NAME,
+    ];
+    b0_expected.extend(M1.iter().copied());
+    b0_expected.extend(POST_M1.iter().copied());
+    assert_eq!(fence.unknown_parts, sorted(&b0_expected));
 
     // An I4-only build (I4's parts, no I5 part) also refuses it, naming
     // only the I5, I6, M1 and post-M1 parts; an I5a build, only I5b's, I5c's,
@@ -765,12 +752,12 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
     let later = |n: &&str| {
         i5b.contains(n) || *n == i5c || *n == i5d || *n == I6 || M1.contains(n) || POST_M1.contains(n)
     };
-    // The M1 and post-M1 parts as the fence sorts them: `identity.v1.people`
-    // among the identity parts, the two `memory.scope.v1` ones, then
-    // `oauth.v3.grant_approver_user_id`, and the five `organization.*` ones
-    // after them.
-    let (people, mem, post, m1_org) =
-        (M1[4], [POST_M1[1], POST_M1[2]], POST_M1[0], [POST_M1[3], M1[2], M1[0], M1[1], M1[3]]);
+    let tail_with = |prefix: &[&'static str]| -> Vec<&'static str> {
+        let mut v: Vec<&'static str> = prefix.to_vec();
+        v.extend(M1.iter().copied());
+        v.extend(POST_M1.iter().copied());
+        sorted(&v)
+    };
     let i4_only: Vec<&str> = ua_tools::known_schema_part_names()
         .into_iter()
         .filter(|n| *n != ua_store::principal_refs::CREDENTIALS_PART_NAME && !later(n))
@@ -779,66 +766,42 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
     assert!(fence.refuses);
     assert_eq!(
         fence.unknown_parts,
-        [
+        tail_with(&[
             I6,
             i5b[0],
             i5b[1],
             i5d,
             i5b[2],
-            people,
             ua_store::principal_refs::CREDENTIALS_PART_NAME,
             i5c,
             i5b[3],
-            mem[0],
-            mem[1],
-            post,
-            m1_org[0],
-            m1_org[1],
-            m1_org[2],
-            m1_org[3],
-            m1_org[4]
-        ]
+        ])
     );
     let i5a_only: Vec<&str> = ua_tools::known_schema_part_names().into_iter().filter(|n| !later(n)).collect();
     let fence = ua_store::identity::fence_at(&rdir2.join("ua.db"), &i5a_only).unwrap();
     assert!(fence.refuses);
-    assert_eq!(
-        fence.unknown_parts,
-        [
-            I6, i5b[0], i5b[1], i5d, i5b[2], people, i5c, i5b[3], mem[0], mem[1], post, m1_org[0], m1_org[1],
-            m1_org[2], m1_org[3], m1_org[4]
-        ]
-    );
+    assert_eq!(fence.unknown_parts, tail_with(&[I6, i5b[0], i5b[1], i5d, i5b[2], i5c, i5b[3]]));
     let i5b_only: Vec<&str> = ua_tools::known_schema_part_names()
         .into_iter()
         .filter(|n| *n != i5c && *n != i5d && *n != I6 && !M1.contains(n) && !POST_M1.contains(n))
         .collect();
     let fence = ua_store::identity::fence_at(&rdir2.join("ua.db"), &i5b_only).unwrap();
     assert!(fence.refuses);
-    assert_eq!(
-        fence.unknown_parts,
-        [I6, i5d, people, i5c, mem[0], mem[1], post, m1_org[0], m1_org[1], m1_org[2], m1_org[3], m1_org[4]]
-    );
+    assert_eq!(fence.unknown_parts, tail_with(&[I6, i5d, i5c]));
     let i5c_only: Vec<&str> = ua_tools::known_schema_part_names()
         .into_iter()
         .filter(|n| *n != i5d && *n != I6 && !M1.contains(n) && !POST_M1.contains(n))
         .collect();
     let fence = ua_store::identity::fence_at(&rdir2.join("ua.db"), &i5c_only).unwrap();
     assert!(fence.refuses);
-    assert_eq!(
-        fence.unknown_parts,
-        [I6, i5d, people, mem[0], mem[1], post, m1_org[0], m1_org[1], m1_org[2], m1_org[3], m1_org[4]]
-    );
+    assert_eq!(fence.unknown_parts, tail_with(&[I6, i5d]));
     let i5d_only: Vec<&str> = ua_tools::known_schema_part_names()
         .into_iter()
         .filter(|n| *n != I6 && !M1.contains(n) && !POST_M1.contains(n))
         .collect();
     let fence = ua_store::identity::fence_at(&rdir2.join("ua.db"), &i5d_only).unwrap();
     assert!(fence.refuses);
-    assert_eq!(
-        fence.unknown_parts,
-        [I6, people, mem[0], mem[1], post, m1_org[0], m1_org[1], m1_org[2], m1_org[3], m1_org[4]]
-    );
+    assert_eq!(fence.unknown_parts, tail_with(&[I6]));
     // An I6 build (every part before M1) refuses it naming the M1 and post-M1 parts only.
     let i6_only: Vec<&str> = ua_tools::known_schema_part_names()
         .into_iter()
@@ -846,10 +809,7 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
         .collect();
     let fence = ua_store::identity::fence_at(&rdir2.join("ua.db"), &i6_only).unwrap();
     assert!(fence.refuses);
-    assert_eq!(
-        fence.unknown_parts,
-        [people, mem[0], mem[1], post, m1_org[0], m1_org[1], m1_org[2], m1_org[3], m1_org[4]]
-    );
+    assert_eq!(fence.unknown_parts, tail_with(&[]));
 
     // --fence-only with this build: the fence accepts the copy, so the
     // step-5 check (which needs a refusal) fails, and nothing is written.

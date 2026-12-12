@@ -21,6 +21,7 @@
 
 pub mod credential;
 pub mod executor;
+pub mod halt;
 mod procinfo;
 pub mod reaper;
 pub mod states;
@@ -153,6 +154,7 @@ pub fn schema_parts() -> Vec<SchemaPart> {
 
 pub fn register(r: &mut Registry) {
     tools::register(r);
+    halt::register(r);
 }
 
 // ---------------------------------------------------------------------------
@@ -178,6 +180,7 @@ pub(crate) struct Run {
     pub pid: Option<i64>,
     pub evidence_ref: Option<String>,
     pub failure_reason: Option<String>,
+    pub failure_class: Option<String>,
     pub lease_expires_at: Option<String>,
     pub workdir: Option<String>,
     pub prompt: Option<String>,
@@ -188,7 +191,7 @@ pub(crate) struct Run {
 }
 
 const RUN_COLUMNS: &str = "run_id, task_id, agent_label, harness, state, fence, attempt, termination_outcome, \
-                           pid, evidence_ref, failure_reason, lease_expires_at, workdir, prompt, pgid, \
+                           pid, evidence_ref, failure_reason, failure_class, lease_expires_at, workdir, prompt, pgid, \
                            pid_start_time, supervisor_pid, supervisor_start_time, org_id, agent_id";
 
 fn run_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
@@ -204,15 +207,16 @@ fn run_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Run> {
         pid: r.get(8)?,
         evidence_ref: r.get(9)?,
         failure_reason: r.get(10)?,
-        lease_expires_at: r.get(11)?,
-        workdir: r.get(12)?,
-        prompt: r.get(13)?,
-        pgid: r.get(14)?,
-        pid_start_time: r.get(15)?,
-        supervisor_pid: r.get(16)?,
-        supervisor_start_time: r.get(17)?,
-        org_id: r.get(18)?,
-        agent_id: r.get(19)?,
+        failure_class: r.get(11)?,
+        lease_expires_at: r.get(12)?,
+        workdir: r.get(13)?,
+        prompt: r.get(14)?,
+        pgid: r.get(15)?,
+        pid_start_time: r.get(16)?,
+        supervisor_pid: r.get(17)?,
+        supervisor_start_time: r.get(18)?,
+        org_id: r.get(19)?,
+        agent_id: r.get(20)?,
     })
 }
 
@@ -634,6 +638,7 @@ pub(crate) fn record_exit(
 /// attempt. Refuses with `stale_fence` if the run has moved to a newer fence
 /// (for example after `dispatch_resume`). A run already cancelled at
 /// `expected_fence` with confirmed cessation is reported as `already_finalized`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_cancellation(
     tx: &mut WriteTx<'_>,
@@ -643,6 +648,35 @@ pub(crate) fn finalize_cancellation(
     actor: &str,
     source: &str,
     reason: &str,
+    termination: &str,
+    cessation: &'static str,
+) -> UaResult<Value> {
+    finalize_cancellation_with_class(
+        tx,
+        org,
+        run_id,
+        expected_fence,
+        actor,
+        source,
+        reason,
+        None,
+        termination,
+        cessation,
+    )
+}
+
+/// Commit a cancellation outcome for `expected_fence`, optionally recording a
+/// distinct `failure_class` (such as `"halt"` for the dispatch kill switch).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_cancellation_with_class(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    run_id: &str,
+    expected_fence: i64,
+    actor: &str,
+    source: &str,
+    reason: &str,
+    failure_class: Option<&str>,
     termination: &str,
     cessation: &'static str,
 ) -> UaResult<Value> {
@@ -660,9 +694,11 @@ pub(crate) fn finalize_cancellation(
             "cessation": "confirmed", "already_finalized": true,
         }));
     }
+    let is_halt = failure_class == Some(halt::CLASS_HALT);
     let mut edge = Edge::to("cancelled")
         .locked_ok()
         .set("failure_reason", cap(reason, 200))
+        .set_opt("failure_class", failure_class.map(str::to_string))
         .set("termination_outcome", cessation.to_string())
         .set("ended_at", now());
     if cessation == "confirmed" {
@@ -671,20 +707,24 @@ pub(crate) fn finalize_cancellation(
     if let Err(why) = transition(tx, &run, edge)? {
         return Ok(refusal(why, run_id, json!({ "state": run.state })));
     }
-    let ulid = record_transition(
-        tx,
-        org,
-        run_id,
-        "cancelled",
-        actor,
-        json!({ "termination": termination, "source": source }),
-    )?;
+    let label = if is_halt { "halted" } else { "cancelled" };
+    let mut extra = json!({ "termination": termination, "source": source });
+    if let Some(fc) = failure_class {
+        extra["failure_class"] = json!(fc);
+    }
+    let ulid = record_transition(tx, org, run_id, label, actor, extra)?;
     insert_receipt(tx, org, run_id, source, actor, ulid.as_deref())?;
     settle_task(tx, &run, "cancelled", None)?;
-    credential::revoke_for_run(tx, org, run_id, "cancelled", Some(actor))?;
-    Ok(json!({
+    let revoke_reason = if is_halt { halt::REASON_HALTED } else { "cancelled" };
+    credential::revoke_for_run(tx, org, run_id, revoke_reason, Some(actor))?;
+    let mut out = json!({
         "ok": true, "run_id": run_id, "state": "cancelled", "termination": termination, "cessation": cessation,
-    }))
+    });
+    if is_halt {
+        out["failure_reason"] = json!(cap(reason, 200));
+        out["failure_class"] = json!(halt::CLASS_HALT);
+    }
+    Ok(out)
 }
 
 /// Map a stop attempt to the claim it supports.

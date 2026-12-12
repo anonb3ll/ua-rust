@@ -760,14 +760,21 @@ pub(crate) fn close_linked_run(
         && matches!(run.state.as_str(), "claimed" | "launched" | "running")
     {
         let confirmed = node_confirmed || item.attempts == 0;
-        let out = super::dispatch::finalize_cancellation(
+        let is_halt = super::dispatch::halt::is_halted_run(&run);
+        let cancel_reason = if is_halt {
+            super::dispatch::halt::REASON_HALTED.to_string()
+        } else {
+            format!("node item {status}: {}", reason.unwrap_or(status))
+        };
+        let out = super::dispatch::finalize_cancellation_with_class(
             tx,
             org,
             &run_id,
             run.fence,
             actor,
-            "node_queue",
-            &format!("node item {status}: {}", reason.unwrap_or(status)),
+            if is_halt { "kill_switch" } else { "node_queue" },
+            &cancel_reason,
+            is_halt.then_some(super::dispatch::halt::CLASS_HALT),
             if node_confirmed {
                 "node_receipt"
             } else if confirmed {
@@ -782,14 +789,21 @@ pub(crate) fn close_linked_run(
     // A cancel the hub asked for is confirmed by the node's own receipt.
     if run.state == "cancelled" || run.termination_outcome.is_some() {
         if node_confirmed && matches!(run.termination_outcome.as_deref(), Some("requested" | "unknown")) {
-            let out = super::dispatch::finalize_cancellation(
+            let is_halt = super::dispatch::halt::is_halted_run(&run);
+            let cancel_reason = if is_halt {
+                super::dispatch::halt::REASON_HALTED.to_string()
+            } else {
+                format!("node_receipt:{status}")
+            };
+            let out = super::dispatch::finalize_cancellation_with_class(
                 tx,
                 org,
                 &run_id,
                 run.fence,
                 actor,
-                "node_receipt",
-                &format!("node_receipt:{status}"),
+                if is_halt { "kill_switch" } else { "node_receipt" },
+                &cancel_reason,
+                is_halt.then_some(super::dispatch::halt::CLASS_HALT),
                 "node_receipt",
                 "confirmed",
             )?;
@@ -1082,6 +1096,11 @@ pub(crate) fn insert_item(
     created_by: &str,
 ) -> UaResult<Value> {
     require_org(tx, org)?;
+    // The built-in `acceptance` backend is local-only (no model, no harness,
+    // no external work) so device acceptance probes stay exempt from dispatch halts.
+    if n.backend != "acceptance" {
+        super::dispatch::halt::require_not_halted(tx, org)?;
+    }
     if node.org_id != org {
         return Err(UaError::not_found(format!("node {:?} is not registered", n.node)));
     }
@@ -1221,6 +1240,7 @@ pub(crate) async fn request_dispatch(hub: &Hub, caller: &Caller, n: NewItem) -> 
         .db()
         .write_async(move |tx| {
             require_org(tx, &caller.org_id)?;
+            super::dispatch::halt::require_not_halted(tx, &caller.org_id)?;
             if let Some(k) = &n.launch_key
                 && let Some(prev) = replay(tx, &caller.org_id, k, &who, &n)?
             {
@@ -1335,14 +1355,17 @@ fn close_linked_cancel(tx: &mut WriteTx<'_>, item: &Item, actor: &str) -> UaResu
     if super::dispatch::states::is_terminal(&run.state) && run.state != "cancelled" {
         return Ok(None);
     }
-    Ok(Some(super::dispatch::finalize_cancellation(
+    let is_halt = super::dispatch::halt::is_halted_run(&run)
+        || ua_store::dispatch_halt::active_halt(tx, &item.org_id)?.is_some();
+    Ok(Some(super::dispatch::finalize_cancellation_with_class(
         tx,
         &item.org_id,
         &run_id,
         run.fence,
         actor,
-        "node_queue",
-        "cancelled before the node claimed it",
+        if is_halt { "kill_switch" } else { "node_queue" },
+        if is_halt { super::dispatch::halt::REASON_HALTED } else { "cancelled before the node claimed it" },
+        is_halt.then_some(super::dispatch::halt::CLASS_HALT),
         "already_gone",
         "confirmed",
     )?))

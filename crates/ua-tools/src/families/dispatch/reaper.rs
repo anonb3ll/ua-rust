@@ -27,7 +27,10 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use ua_core::UaResult;
 
-use super::{Outcome, after_seconds, classify_termination, executor, finalize_cancellation, now, runs_where};
+use super::{
+    Outcome, after_seconds, classify_termination, executor, finalize_cancellation_with_class, halt, now,
+    runs_where,
+};
 use crate::hub::Hub;
 
 const ACTOR: &str = "lease-reaper";
@@ -50,15 +53,18 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
             None => executor::terminate(&run),
         };
         let cessation = classify_termination(termination);
+        let is_halt = halt::is_halted_run(&run)
+            || db.read(|c| ua_store::dispatch_halt::active_halt(c, &run.org_id))?.is_some();
         let res = db.write(|tx| {
-            finalize_cancellation(
+            finalize_cancellation_with_class(
                 tx,
                 &run.org_id,
                 &run.run_id,
                 run.fence,
                 ACTOR,
-                "reaper",
-                "reconciled_cancellation",
+                if is_halt { "kill_switch" } else { "reaper" },
+                if is_halt { halt::REASON_HALTED } else { "reconciled_cancellation" },
+                is_halt.then_some(halt::CLASS_HALT),
                 termination,
                 cessation,
             )
@@ -66,16 +72,57 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
         reconciled.push(json!({ "run_id": run.run_id, "termination": termination, "cessation": cessation, "result": res }));
     }
 
-    // 2. Expired leases (load all live runs once so step 3 can reuse the same
-    // set to protect active run logs without a second query).
+    // 2. Active kill switch and expired leases (load all live runs once so step
+    // 3 can reuse the same set to protect active run logs without a second query).
     let all_live = db.read(|c| runs_where(c, "state IN ('claimed','launched','running')"))?;
     let active_ids: std::collections::HashSet<String> = all_live.iter().map(|r| r.run_id.clone()).collect();
     let now_ts = jiff::Timestamp::now();
     let lease = hub.cfg().dispatch_lease_seconds.max(1);
-    let (mut reclaimed, mut renewed, mut failed) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut halted, mut reclaimed, mut renewed, mut failed) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for run in all_live {
+        if run.termination_outcome.is_some() {
+            continue;
+        }
+        // Consult the kill switch first: any live run under an active org or
+        // global halt terminates cleanly with `dispatch_halted` (class `halt`),
+        // never renewed and never reclaimed as `retryable`.
+        if db.read(|c| ua_store::dispatch_halt::active_halt(c, &run.org_id))?.is_some() {
+            let termination = match run.evidence_ref.as_deref().filter(|e| e.starts_with("node:")) {
+                Some(ev) => db
+                    .write(|tx| crate::families::node_queue::cancel_for_run(tx, &run.org_id, ev, ACTOR))?
+                    .unwrap_or("unknown"),
+                None => executor::terminate(&run),
+            };
+            let cessation = classify_termination(termination);
+            let res = db.write(|tx| {
+                finalize_cancellation_with_class(
+                    tx,
+                    &run.org_id,
+                    &run.run_id,
+                    run.fence,
+                    ACTOR,
+                    "kill_switch",
+                    halt::REASON_HALTED,
+                    Some(halt::CLASS_HALT),
+                    termination,
+                    cessation,
+                )
+            })?;
+            if res["ok"] == json!(true) {
+                halted.push(json!({
+                    "run_id": run.run_id,
+                    "task_id": run.task_id,
+                    "state": "cancelled",
+                    "failure_reason": halt::REASON_HALTED,
+                    "failure_class": halt::CLASS_HALT,
+                    "termination": termination,
+                    "cessation": cessation,
+                }));
+            }
+            continue;
+        }
         if run.lease_expires_at.is_none()
-            || run.termination_outcome.is_some()
             || run.evidence_ref.as_deref().is_some_and(|e| e.starts_with("node:"))
         {
             continue;
@@ -137,6 +184,7 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
 
     Ok(json!({
         "reconciled": reconciled,
+        "halted": halted,
         "renewed": renewed,
         "reclaimed": reclaimed,
         "failed": failed,

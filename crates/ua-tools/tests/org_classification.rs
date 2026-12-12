@@ -256,6 +256,11 @@ const HUB: &[&str] = &[
     "mcp_servers",
     "provider_accounts",
     "dispatch_meta",
+    // Persistent per-org and hub-global dispatch kill switch (`dispatch.v5.kill_switch`,
+    // task #2977). Hub-scoped control table: `scope = '*'` has `org_id IS NULL`
+    // (hub-wide stop) and per-org rows have `org_id = scope` checked against `orgs`
+    // by FK and trigger, like `evidence_checkpoint`.
+    "dispatch_halts",
     "github_deliveries",
     "github_delivery_bodies",
     "github_poll_state",
@@ -929,7 +934,7 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         .collect();
     let mut conn = Connection::open_in_memory().unwrap();
     ua_store::schema::apply(&mut conn, &before_m1).unwrap();
-    let pre: &[&str] = &["users", "org_bootstrap", "org_memberships"];
+    let pre: &[&str] = &["users", "org_bootstrap", "org_memberships", "dispatch_halts"];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)
             .into_iter()
