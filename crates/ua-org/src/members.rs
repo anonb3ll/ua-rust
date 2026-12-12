@@ -7,10 +7,12 @@
 //!
 //! Every operation runs in the caller's write transaction and appends one
 //! ledger event naming the ids it changed, the old and new values and the
-//! actor. A membership change is always in the caller's own organization:
-//! nothing that changes a membership takes an organization id from a
-//! request. Only the hub-scoped organization operations, which a hub owner
-//! alone may make, name the organization they change.
+//! actor. A membership change is in the caller's own organization, with one
+//! exception: a hub owner may name another organization to grant `org_owner`
+//! there ([`set_role`]'s owner repair), because a suspension can leave an
+//! organization with no active owner and nobody inside it could grant one.
+//! The hub-scoped organization operations, which a hub owner alone may make,
+//! name the organization they change.
 //!
 //! **Who may administer** ([`administrator`]):
 //!
@@ -42,6 +44,14 @@
 //! owner cannot be suspended (`last_hub_owner`). A removed membership's
 //! sessions in that organization are revoked in the same transaction; a
 //! suspended user's every Control Center credential is.
+//!
+//! **Owner repair** ([`set_role`] with an organization): a hub owner in the
+//! default organization may grant `org_owner` in another organization to an
+//! active user who already holds a membership there, and nothing else. It is
+//! how an organization that [`suspend_user`] reports in
+//! `orgs_without_active_owner` gets an owner back before approvals (M5). The
+//! event goes to that organization's ledger with `"exempt": "hub_owner"` and
+//! `"repair": true`.
 
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -319,17 +329,50 @@ pub fn rename(
 /// Set the role of `user_id`'s membership of the caller's organization.
 /// Granting `team_lead`, `org_admin` or `org_owner` is two-person; the last
 /// owner cannot be demoted.
+///
+/// `org` names another organization only for the owner repair (see the
+/// module docs): the caller must be a hub owner in the default organization
+/// (`hub_owner_required`), the role `org_owner` (`owner_repair_only`), and
+/// the target an active user (`user_suspended`) with a membership there
+/// (`not_found`). `None`, or the caller's own organization, is the ordinary
+/// change.
 pub fn set_role(
     tx: &mut WriteTx<'_>,
     cfg: &Config,
     caller: &Caller,
     user_id: &str,
     role: &str,
+    org: Option<&str>,
 ) -> UaResult<Value> {
-    let org = caller.org_id.clone();
     let admin = administrator(tx, caller)?;
     let role = parse_role(role)?;
+    let org = match org.map(str::trim).filter(|o| !o.is_empty()) {
+        Some(o) if o != caller.org_id => {
+            if admin != Admin::HubOwner {
+                return Err(UaError::denied(
+                    "hub_owner_required",
+                    "only a hub owner changes a membership of another organization; nothing was written",
+                ));
+            }
+            if role != OrgRole::OrgOwner {
+                return Err(UaError::denied(
+                    "owner_repair_only",
+                    "in another organization a hub owner only grants org_owner (the owner repair); every \
+                     other change is that organization's own; nothing was written",
+                ));
+            }
+            o.to_string()
+        }
+        _ => caller.org_id.clone(),
+    };
+    let repair = org != caller.org_id;
     let m = target(tx, cfg, admin, &org, user_id)?;
+    if repair && !m.user_active {
+        return Err(UaError::denied(
+            "user_suspended",
+            "a suspended user cannot be made an owner; reactivate it first; nothing was written",
+        ));
+    }
     if m.role == role.as_str() {
         return Ok(json!({ "action": "set_role", "changed": false, "user_id": user_id, "role": m.role }));
     }
@@ -338,16 +381,20 @@ pub fn set_role(
     }
     store::set_membership_role(tx, &org, user_id, role.as_str())?;
     still_owned(tx, &org, &m)?;
-    let event = json!({
+    let mut event = json!({
         "action": "set_role", "org_id": org, "user_id": user_id, "name": m.name, "old_role": m.role,
         "role": role.as_str(), "by": caller.label, "exempt": admin.exempt(),
     });
+    if repair {
+        event["repair"] = json!(true);
+    }
     store::record(tx, &org, store::MEMBERSHIP_CHANNEL, event.clone(), &caller.label)?;
     Ok(event)
 }
 
-/// Every membership of the caller's organization. A person of it (a session
-/// or a hub owner) reads it; an agent is refused `person_required`.
+/// Every membership of the caller's organization. Any person of it reads it,
+/// whatever its role (a `member` and an auditor see the roster too), and a
+/// hub owner; an agent is refused `person_required`.
 pub fn list(c: &Connection, caller: &Caller) -> UaResult<Vec<store::RosterRow>> {
     if !authz::person(caller) {
         return Err(UaError::denied("person_required", "the membership roster is read by people only"));

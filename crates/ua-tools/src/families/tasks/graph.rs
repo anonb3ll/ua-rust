@@ -23,7 +23,7 @@ use ua_graph::{
 };
 use ua_org::authz::person;
 use ua_store::graph::{GraphRepo, MigrationGraph, VisibilityScope};
-use ua_store::{EventInput, Procedure, WriteTx, ledger};
+use ua_store::{Procedure, WriteTx};
 
 use super::*;
 use crate::registry::{Registry, ToolCtx, tool};
@@ -669,7 +669,7 @@ async fn dep_add(ctx: ToolCtx, a: DepAddArgs) -> UaResult<Value> {
                     params![org, a.task_id, a.depends_on_task_id, by, now()],
                 )?;
                 let id = tx.last_insert_rowid();
-                emit(
+                emit_for_org(
                     tx,
                     &org,
                     "agent.task.dependency_added",
@@ -747,7 +747,7 @@ async fn dep_add(ctx: ToolCtx, a: DepAddArgs) -> UaResult<Value> {
             )?;
             advance_dependency_sequence(tx, dep_id)?;
 
-            emit(
+            emit_for_org(
                 tx,
                 &org,
                 "agent.task.dependency_added",
@@ -789,7 +789,7 @@ async fn dep_remove(ctx: ToolCtx, a: DepRemoveArgs) -> UaResult<Value> {
                     "DELETE FROM task_dependencies WHERE org_id = ?1 AND id = ?2",
                     params![org, a.dependency_id],
                 )?;
-                emit(
+                emit_for_org(
                     tx,
                     &org,
                     "agent.task.dependency_removed",
@@ -849,7 +849,7 @@ async fn dep_remove(ctx: ToolCtx, a: DepRemoveArgs) -> UaResult<Value> {
                     generic: false,
                 },
             )?;
-            emit(
+            emit_for_org(
                 tx,
                 &org,
                 "agent.task.dependency_removed",
@@ -907,17 +907,12 @@ async fn project_build(ctx: ToolCtx, a: ProjectBuildArgs) -> UaResult<Value> {
             {
                 return Err(UaError::conflict(format!("task {id} is claimed by {holder}, not {identity}")));
             }
-            // ORG-EVENT-DEFAULT: as `emit`, another organization's event
-            // carries no label and a neutral originator.
-            let by = if org == ua_core::DEFAULT_ORG { identity.clone() } else { "system".to_string() };
-            let event = ledger::append(
+            let event = emit_for_org(
                 tx,
-                EventInput::new(
-                    ua_core::DEFAULT_ORG,
-                    "agent.project.built",
-                    json!({ "parent_task_id": id, "project_id": id, "identity": ledger_text(&org, &identity) }),
-                )
-                .by(by),
+                &org,
+                "agent.project.built",
+                json!({ "parent_task_id": id, "project_id": id, "identity": identity }),
+                &identity,
             )?;
             Ok(json!({
                 "project_id": id,

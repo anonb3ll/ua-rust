@@ -131,6 +131,7 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-tools/src/families/harness_config/mod.rs", "org", 1),
     ("ua-tools/src/families/plans.rs", "org", 1),
     ("ua-tools/src/families/routines.rs", "&org", 5),
+    ("ua-tools/src/families/tasks/mod.rs", "org", 1),
     // `ua_store::people::record` (slice M3): the caller passes the affected
     // row's organization (the membership's, the created organization's, or
     // the default organization for the hub-global `users` row).
@@ -347,15 +348,10 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-tools/src/families/nodes.rs", 4),
     ("ua-tools/src/families/notify.rs", 4),
     ("ua-tools/src/families/relay/mod.rs", 10),
-    ("ua-tools/src/families/routines.rs", 1),
     ("ua-tools/src/families/sessions_lifecycle.rs", 1),
     ("ua-tools/src/families/skill_registry.rs", 6),
     ("ua-tools/src/families/skill_sources/mod.rs", 2),
-    ("ua-tools/src/families/tasks/comments.rs", 1),
-    ("ua-tools/src/families/tasks/goals.rs", 5),
-    ("ua-tools/src/families/tasks/graph.rs", 5),
     ("ua-tools/src/families/tasks/mod.rs", 1),
-    ("ua-tools/src/families/tasks/write.rs", 9),
     ("ua-tools/src/families/tokens.rs", 2),
     ("ua-tools/src/families/wake.rs", 2),
     ("ua-tools/src/families/workflows/engine.rs", 3),

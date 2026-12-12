@@ -202,6 +202,14 @@ const ACTION_EXCEPTIONS: &[(&str, &str)] = &[(
      are routes::NOT_PORTED and refused",
 )];
 
+/// Whether `name` is registered only with a Cargo feature this build lacks
+/// (`ua_tools::BUILD_FEATURES`; CI also runs `--no-default-features`). Such a
+/// pinned tool is absent here and declared in the builds that have it, where
+/// the pin still checks it.
+fn gated_off(name: &str) -> bool {
+    ua_tools::BUILD_FEATURES.iter().any(|f| !f.enabled && f.tools.contains(&name))
+}
+
 fn read_only_tools() -> BTreeSet<&'static str> {
     builtin_registry().all().filter(|d| d.read_only).map(|d| d.name).collect()
 }
@@ -212,7 +220,7 @@ fn the_read_only_tools_are_pinned() {
     let pinned: BTreeSet<&str> = READ_ONLY.iter().copied().collect();
     assert_eq!(pinned.len(), READ_ONLY.len(), "READ_ONLY lists a tool twice");
     let added: Vec<_> = actual.difference(&pinned).collect();
-    let dropped: Vec<_> = pinned.difference(&actual).collect();
+    let dropped: Vec<_> = pinned.difference(&actual).copied().filter(|n| !gated_off(n)).collect();
     assert!(
         added.is_empty() && dropped.is_empty(),
         "read_only declarations changed: newly read_only {added:?}, no longer read_only (or gone) {dropped:?}. \

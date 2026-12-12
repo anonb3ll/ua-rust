@@ -979,6 +979,7 @@ async fn suspended_orgs_are_skipped_by_tick_and_release_queued() {
         "agent.routine.paused",
         "agent.routine.released",
         "agent.routine.fire_reconciled",
+        "agent.task.created",
     ] {
         assert!(
             h.count(&format!("SELECT COUNT(*) FROM event_log WHERE channel = '{ch}' AND org_id = 'org-b'"))

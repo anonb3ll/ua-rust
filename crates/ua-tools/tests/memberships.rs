@@ -386,6 +386,93 @@ async fn removal_revokes_that_organizations_sessions_and_suspension_every_creden
     assert_eq!(one::<i64>(&hub, "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.user.status'"), 2);
 }
 
+/// The owner repair: suspending B's only owner leaves B with no active owner,
+/// and nobody inside B can grant one. Only a hub owner in the default
+/// organization may grant `org_owner` there, only that role, and only to an
+/// active user who already holds a membership in B; the event lands on B's
+/// ledger marked as a repair and as the hub owner's exemption.
+#[tokio::test]
+async fn a_hub_owner_repairs_an_organization_left_without_an_owner() {
+    let (hub, _home) = hub();
+    let gone = "0190a5b2-0000-7000-8000-0000000d0002";
+    sql(
+        &hub,
+        &format!(
+            "INSERT INTO users (id, created_at) VALUES ('{gone}', '{AT}'); \
+             INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+             VALUES ('{ORG_B}', '{gone}', 'b-owner', 'org_owner', 'operator', '{AT}')"
+        ),
+    );
+    let v = call(&hub, &owner(), "user_suspend", json!({ "user_id": gone })).await.unwrap();
+    assert_eq!(v["orgs_without_active_owner"], json!([ORG_B]));
+
+    let repair = json!({ "user_id": OUTSIDER, "role": "org_owner", "org_id": ORG_B });
+    let p = add(&hub, "p-admin", "org_admin").await;
+    assert_eq!(
+        refused(&hub, &person(DEFAULT_ORG, "p-admin", &p), "org_member_set_role", repair.clone()).await,
+        "hub_owner_required",
+        "an org_admin of the default organization reaches no other organization"
+    );
+    assert_eq!(
+        refused(&hub, &person(ORG_B, "outsider", OUTSIDER), "org_member_set_role", repair.clone()).await,
+        "org_mismatch",
+        "B's own admin still administers nothing while require_same_org binds"
+    );
+    assert_eq!(
+        refused(
+            &hub,
+            &owner(),
+            "org_member_set_role",
+            json!({ "user_id": OUTSIDER, "role": "org_admin", "org_id": ORG_B })
+        )
+        .await,
+        "owner_repair_only"
+    );
+    assert_eq!(
+        refused(
+            &hub,
+            &owner(),
+            "org_member_set_role",
+            json!({ "user_id": gone, "role": "org_owner", "org_id": ORG_B })
+        )
+        .await,
+        "user_suspended"
+    );
+    let op = operator_id(&hub);
+    match call(
+        &hub,
+        &owner(),
+        "org_member_set_role",
+        json!({ "user_id": op, "role": "org_owner", "org_id": ORG_B }),
+    )
+    .await
+    {
+        Ok(v) => panic!("a user with no membership in B was made its owner: {v}"),
+        Err((_, msg)) => assert!(msg.contains("no membership"), "{msg}"),
+    }
+    let b_events = || {
+        one::<i64>(
+            &hub,
+            &format!(
+                "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.org.membership' AND org_id = '{ORG_B}'"
+            ),
+        )
+    };
+    assert_eq!(b_events(), 0, "every refusal wrote nothing");
+
+    let v = call(&hub, &owner(), "org_member_set_role", repair).await.unwrap();
+    assert_eq!((v["org_id"].as_str(), v["role"].as_str()), (Some(ORG_B), Some("org_owner")));
+    assert_eq!((v["repair"].as_bool(), v["exempt"].as_str()), (Some(true), Some("hub_owner")));
+    assert_eq!(
+        one::<String>(
+            &hub,
+            &format!("SELECT role FROM org_memberships WHERE org_id = '{ORG_B}' AND user_id = '{OUTSIDER}'")
+        ),
+        "org_owner"
+    );
+    assert_eq!(b_events(), 1, "the repair is on B's ledger");
+}
+
 #[tokio::test]
 async fn org_create_is_closed_outside_a_rehearsal_store() {
     let (hub, _home) = hub();
