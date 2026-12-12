@@ -332,6 +332,44 @@ queue, and finishes an interrupted `dispatch_cancel` through the run's item.
 `dispatch_resume` refuses node-routed runs: dispatch the task again instead.
 See [nodes](nodes.md).
 
+## Kill switch
+
+`dispatch_kill_switch` (`action`: `status`, `halt`, or `clear`; `scope`:
+`org` (default) or `global`; optional `org_id` for hub operators targeting a
+specific organization; required `reason` on `halt` and `clear`) provides a
+persistent emergency stop backed by the `dispatch_halts` SQLite table
+(`dispatch.v5.kill_switch`) rather than any workspace file an agent could edit.
+
+- **Authority and reachability.** Only a verified human operator
+  (`Authority::Operator`) may engage or clear a kill switch; the global switch
+  and cross-organization targeting require a hub operator in the default
+  organization. Agents, lifecycle operators, and dispatched run credentials
+  (`uas_` / `acp-session`) are refused and cannot disable it. The tool is
+  marked `.never_gated()` so neither `approval_tools` nor a policy
+  `require_approval` rule can park an emergency stop behind the approval queue.
+- **Per-organization and global scope.** An organization switch (`scope = "org"`)
+  stops only that organization; the hub-wide switch (`scope = "global"`,
+  stored under `scope = "*"` with `org_id = NULL`) stops every organization.
+  Every toggle writes `dispatch_halts` and appends `agent.dispatch.kill_switch`
+  to the ledger in the same write transaction with actor, scope, `org_id`, and
+  reason (`default` for global, target `org_id` for per-org). Rows are never
+  deleted (`dispatch_halts_no_delete`); clearing sets `halted = 0`.
+- **Consulted at every step.** While halted, `dispatch_task`, `dispatch_resume`,
+  `dispatch_report_self`, and `node_dispatch` refuse immediately with
+  `dispatch_halted` before parking any approval. `executor::launch` and
+  `launch_stub` halt runs rather than spawning or minting credentials;
+  running supervisors check the switch on lease renewal; `node_claim` refuses
+  queued items and `node_heartbeat` stops renewing leases and relays
+  cancellation for running items.
+- **Terminal halt semantics.** Engaging `halt` immediately stops every live
+  dispatch run and open standalone node item in scope, revoking each run's
+  `uas_` credential with reason `dispatch_halted` and finalizing the run to
+  terminal `state = "cancelled"`, `failure_reason = "dispatch_halted"`,
+  `failure_class = "halt"`. The lease reaper preserves `dispatch_halted` /
+  `halt` during reconciliation and halts any live run it finds under an active
+  switch without ever treating a halt as a crash or reclaiming it as
+  `retryable`.
+
 ## Leases, restarts and orphans
 
 A live supervisor renews its run's lease every third of

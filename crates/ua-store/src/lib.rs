@@ -14,6 +14,7 @@ pub mod agent_sessions;
 pub mod attribution;
 pub mod backup;
 pub mod db;
+pub mod dispatch_halt;
 pub mod evidence;
 pub mod evidence_bundle;
 pub mod graph;

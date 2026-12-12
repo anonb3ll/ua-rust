@@ -369,6 +369,10 @@ pub fn schema_parts() -> Vec<Part> {
     // (`ledger_anchor_state`, task #2979 / #2899 item 1). Hub-scoped
     // bookkeeping tables alongside `ledger_meta`.
     parts.push(ua_store::ledger_anchor::SCHEMA.into());
+    // Persistent per-org and hub-global dispatch kill switch (`dispatch_halts`,
+    // task #2977). Hub-scoped control table with nullable `org_id` (`NULL` for
+    // global `*`, verified `orgs(id)` for per-org).
+    parts.push(ua_store::dispatch_halt::DISPATCH_HALT_PART.into());
     parts
 }
 

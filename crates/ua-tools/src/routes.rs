@@ -437,6 +437,15 @@ pub const MANAGERS: &[Manager] = &[
             ("ancestry", Own),
         ],
     },
+    Manager {
+        tool: "dispatch_kill_switch",
+        norm: Norm::TrimLower,
+        aliases: &[],
+        default_action: None,
+        refused_prefixes: &[],
+        handler_gated: &[],
+        actions: &[("status", Own), ("halt", Own), ("clear", Own)],
+    },
 ];
 
 fn plan_action(a: &str) -> Option<&'static str> {

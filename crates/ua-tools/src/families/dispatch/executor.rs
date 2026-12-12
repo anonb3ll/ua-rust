@@ -638,6 +638,25 @@ pub(crate) async fn launch_stub(hub: &Hub, org: String, run_id: String, actor: S
             let Some(run) = load_run(tx, &org, &run_id)? else {
                 return Ok(refusal("unknown_run", &run_id, json!({})));
             };
+            if let Some(h) = ua_store::dispatch_halt::active_halt(tx, &org)? {
+                super::finalize_cancellation_with_class(
+                    tx,
+                    &org,
+                    &run_id,
+                    run.fence,
+                    &actor,
+                    "kill_switch",
+                    super::halt::REASON_HALTED,
+                    Some(super::halt::CLASS_HALT),
+                    "already_gone",
+                    "confirmed",
+                )?;
+                return Ok(refusal(
+                    super::halt::REASON_HALTED,
+                    &run_id,
+                    json!({ "state": "cancelled", "scope": h.scope_kind(), "halt_reason": h.reason }),
+                ));
+            }
             if let Err(why) = transition(tx, &run, Edge::to("launched"))? {
                 return Ok(refusal(why, &run_id, json!({ "state": run.state })));
             }
@@ -670,6 +689,25 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
             };
             if run.fence != fence {
                 return Ok(Err(refusal("stale_fence", &rid, json!({ "current_fence": run.fence }))));
+            }
+            if let Some(h) = ua_store::dispatch_halt::active_halt(tx, &org)? {
+                super::finalize_cancellation_with_class(
+                    tx,
+                    &org,
+                    &rid,
+                    fence,
+                    &actor,
+                    "kill_switch",
+                    super::halt::REASON_HALTED,
+                    Some(super::halt::CLASS_HALT),
+                    "already_gone",
+                    "confirmed",
+                )?;
+                return Ok(Err(refusal(
+                    super::halt::REASON_HALTED,
+                    &rid,
+                    json!({ "state": "cancelled", "scope": h.scope_kind(), "halt_reason": h.reason }),
+                )));
             }
             if let Err(why) = transition(tx, &run, Edge::to("launched"))? {
                 return Ok(Err(refusal(why, &rid, json!({ "state": run.state }))));
@@ -802,9 +840,12 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
     let persisted = hub
         .db()
         .write_async(move |tx| {
-            let Some(run) = load_run(tx, &org, &rid)? else { return Ok(false) };
+            let Some(run) = load_run(tx, &org, &rid)? else { return Ok(Ok(false)) };
             if run.fence != fence {
-                return Ok(false);
+                return Ok(Ok(false));
+            }
+            if let Some(h) = ua_store::dispatch_halt::active_halt(tx, &org)? {
+                return Ok(Err(h));
             }
             let edge = Edge::to("running")
                 .set("pid", pid_i)
@@ -816,31 +857,38 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
                 .set("log_path", log_s)
                 .set("lease_expires_at", after_seconds(lease));
             if transition(tx, &run, edge)?.is_err() {
-                return Ok(false);
+                return Ok(Ok(false));
             }
             record_transition(tx, &org, &rid, "running", &actor, json!({ "pid": pid }))?;
-            Ok(true)
+            Ok(Ok(true))
         })
         .await?;
-    if !persisted {
+    if !matches!(persisted, Ok(true)) {
+        let active_halt = persisted.err();
         kill_group(pid);
         let _ = child.kill().await;
         live_remove(&spec.run_id, spec.fence);
         let (rid, actor, org) = (spec.run_id.clone(), spec.actor.clone(), spec.org.clone());
+        let halt_active = active_halt.is_some();
         let res = hub
             .db()
             .write_async(move |tx| {
                 let run = load_run(tx, &org, &rid)?;
                 match run {
-                    Some(r) if r.termination_outcome.as_deref() == Some("requested") && r.fence == fence => {
-                        super::finalize_cancellation(
+                    Some(r)
+                        if r.fence == fence
+                            && (halt_active || r.termination_outcome.as_deref() == Some("requested")) =>
+                    {
+                        let is_halt = halt_active || super::halt::is_halted_run(&r);
+                        super::finalize_cancellation_with_class(
                             tx,
                             &org,
                             &rid,
                             fence,
                             &actor,
-                            "launcher",
-                            "cancelled_during_launch",
+                            if is_halt { "kill_switch" } else { "launcher" },
+                            if is_halt { super::halt::REASON_HALTED } else { "cancelled_during_launch" },
+                            is_halt.then_some(super::halt::CLASS_HALT),
                             "killed",
                             "confirmed",
                         )
@@ -850,11 +898,25 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
                 }
             })
             .await?;
-        return Ok(refusal(
-            "cancelled_during_launch",
-            &spec.run_id,
-            json!({ "state": res.get("state").cloned().unwrap_or(Value::Null), "cessation": res.get("cessation").cloned().unwrap_or(Value::Null) }),
-        ));
+        let (code, extra) = match active_halt {
+            Some(h) => (
+                super::halt::REASON_HALTED,
+                json!({
+                    "state": res.get("state").cloned().unwrap_or(Value::Null),
+                    "cessation": res.get("cessation").cloned().unwrap_or(Value::Null),
+                    "scope": h.scope_kind(),
+                    "halt_reason": h.reason,
+                }),
+            ),
+            None => (
+                "cancelled_during_launch",
+                json!({
+                    "state": res.get("state").cloned().unwrap_or(Value::Null),
+                    "cessation": res.get("cessation").cloned().unwrap_or(Value::Null),
+                }),
+            ),
+        };
+        return Ok(refusal(code, &spec.run_id, extra));
     }
 
     if let (Some(text), Some(mut input)) = (stdin_text, child.stdin.take()) {
@@ -1224,6 +1286,7 @@ async fn supervise(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(spec.harness.timeout_s.max(1));
     let mut timed_out = false;
     let mut hub_shutdown = false;
+    let mut kill_switch_halted = false;
     let status = loop {
         tokio::select! {
             st = child.wait() => break st.ok(),
@@ -1245,16 +1308,28 @@ async fn supervise(
             _ = tokio::time::sleep(renew_every) => {
                 let (rid, fence, org) = (spec.run_id.clone(), spec.fence, spec.org.clone());
                 let res = hub.db().write_async(move |tx| {
+                    if ua_store::dispatch_halt::active_halt(tx, &org)?.is_some() {
+                        return Ok(true);
+                    }
                     tx.execute(
                         "UPDATE dispatch_runs SET lease_expires_at = ?3, updated_at = ?4 WHERE run_id = ?1 \
                          AND org_id = ?5 AND fence = ?2 AND state IN ('claimed','launched','running') \
                          AND termination_outcome IS NULL",
                         rusqlite::params![rid, fence, after_seconds(lease), now(), org],
                     )?;
-                    Ok(())
+                    Ok(false)
                 }).await;
-                if let Err(e) = res {
-                    tracing::warn!(error = %e, "could not renew a dispatch lease");
+                match res {
+                    Ok(true) => {
+                        kill_switch_halted = true;
+                        kill_group(pid);
+                        let _ = child.start_kill();
+                        break child.wait().await.ok();
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not renew a dispatch lease");
+                    }
                 }
             }
         }
@@ -1341,6 +1416,20 @@ async fn supervise(
             super::record_exit(tx, &org, &rid, fence, &exit)?;
             if !still_ours {
                 return Ok(json!({ "ok": false, "reason": "not_supervised" }));
+            }
+            if kill_switch_halted {
+                return super::finalize_cancellation_with_class(
+                    tx,
+                    &org,
+                    &rid,
+                    fence,
+                    "dispatch-supervisor",
+                    "kill_switch",
+                    super::halt::REASON_HALTED,
+                    Some(super::halt::CLASS_HALT),
+                    "killed",
+                    "confirmed",
+                );
             }
             super::record_outcome(
                 tx,
@@ -1540,6 +1629,7 @@ mod tests {
             pid: Some(999_999),
             evidence_ref: None,
             failure_reason: None,
+            failure_class: None,
             lease_expires_at: None,
             workdir: None,
             prompt: None,

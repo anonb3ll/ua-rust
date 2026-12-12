@@ -55,6 +55,11 @@ pub struct ToolDef {
     /// True when the tool always needs a one-time human approval, whatever
     /// the configuration says (merges, deletes, restarts).
     pub always_gated: bool,
+    /// True when the tool is an emergency safety control (such as
+    /// `dispatch_kill_switch`) that must never be parked behind an approval
+    /// gate — neither `approval_tools` nor a policy `require_approval` rule
+    /// may block an operator from pulling it.
+    pub never_gated: bool,
     /// True when the handler evaluates the approval gate itself, on a payload
     /// bound to values it resolves (config, task, run), so the registry does
     /// not gate on the bare arguments.
@@ -144,6 +149,15 @@ impl ToolDef {
 
     pub fn always_gated(mut self) -> Self {
         self.always_gated = true;
+        self
+    }
+
+    /// Exempt this tool from every approval gate (`approval_tools` and policy
+    /// `require_approval` rules). Reserved for emergency safety controls that
+    /// must stay immediately reachable even when the queue they halt is busy
+    /// or misconfigured.
+    pub fn never_gated(mut self) -> Self {
+        self.never_gated = true;
         self
     }
 
@@ -258,6 +272,7 @@ where
         input_schema: schema,
         read_only: false,
         always_gated: false,
+        never_gated: false,
         gates_in_handler: false,
         handler_gate_arg: None,
         gate_payload: None,
@@ -593,6 +608,9 @@ impl Registry {
         route: Option<&'a Route>,
         route_policy_gated: bool,
     ) -> GatePlan<'a> {
+        if def.never_gated {
+            return GatePlan { gated: false, bind: None };
+        }
         let listed = |t: &str| crate::routes::listed(cfg, t);
         let door_gated = def.always_gated || policy_gated || listed(name);
         let mut key_gated = false;
