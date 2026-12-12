@@ -160,6 +160,7 @@ const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-store/src/backup.rs", 1),
     ("ua-store/src/evidence.rs", 5),
     ("ua-store/src/ledger.rs", 1),
+    ("ua-store/src/ledger_anchor.rs", 1),
     ("ua-store/src/people.rs", 1),
     ("ua-tools/src/config_revisions.rs", 1),
     ("ua-tools/src/families/audit/mod.rs", 1),
