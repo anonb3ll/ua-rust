@@ -344,7 +344,7 @@ pub fn set_role(
     let admin = administrator(tx, caller)?;
     let role = parse_role(role)?;
     let org = match org.map(str::trim).filter(|o| !o.is_empty()) {
-        Some(o) if o != caller.org_id => {
+        Some(o) if caller.org_id != o => {
             if admin != Admin::HubOwner {
                 return Err(UaError::denied(
                     "hub_owner_required",
