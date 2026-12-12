@@ -438,6 +438,36 @@ pub(super) async fn verify_stdio_binary(server: &Server) -> UaResult<VerifiedBin
     Ok(VerifiedBinary(()))
 }
 
+/// Recursively sort JSON object keys so semantically identical schemas hash
+/// identically regardless of key insertion order.
+fn canonicalize_json(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            let mut out = serde_json::Map::new();
+            for (k, val) in entries {
+                out.insert(k.clone(), canonicalize_json(val));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Canonical lowercase hex SHA-256 of a downstream MCP tool's advertised
+/// `(name, description, input_schema)` definition.
+pub fn tool_definition_sha256(name: &str, description: Option<&str>, input_schema: &Value) -> String {
+    let canonical = canonicalize_json(&json!({
+        "name": name,
+        "description": description.unwrap_or(""),
+        "input_schema": input_schema,
+    }));
+    let bytes = serde_json::to_string(&canonical).unwrap_or_default();
+    hex::encode(Sha256::digest(bytes.as_bytes()))
+}
+
 // --- the spec -------------------------------------------------------------------
 
 /// How the hub reaches a server.
@@ -526,6 +556,13 @@ pub struct ServerSpec {
     /// Every downstream tool the gateway may call, classified `read` or
     /// `write` (1-256). Any other tool is refused.
     pub tools: BTreeMap<String, Access>,
+    /// Optional lowercase hex SHA-256 pins of downstream tool definitions
+    /// (`{"description": ..., "input_schema": ..., "name": ...}`, canonical JSON),
+    /// keyed by catalogued tool name. When present for a tool, `mcp_gateway`
+    /// verifies the server's live `tools/list` definition before every call and
+    /// refuses with `tool_definition_changed` on drift, omission, or duplicates.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tool_sha256: BTreeMap<String, String>,
     /// Profiles whose sessions may call the read tools. Empty: humans and
     /// configured operator identities only. Anonymous callers never read from
     /// a server with secrets. Writes always need a human approval.
@@ -702,6 +739,22 @@ impl ServerSpec {
         if let Some(bad) = self.tools.keys().find(|t| !check_tool_name(t)) {
             return Err(UaError::invalid(format!("tool name {bad:?} is not a valid MCP tool name")));
         }
+        let mut normalized_pins = BTreeMap::new();
+        for (tool_name, raw_digest) in &self.tool_sha256 {
+            if !self.tools.contains_key(tool_name) {
+                return Err(UaError::invalid(format!(
+                    "tool_sha256 entry {tool_name:?} is not listed in tools"
+                )));
+            }
+            let norm = raw_digest.trim().to_ascii_lowercase();
+            if norm.len() != 64 || !norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(UaError::invalid(format!(
+                    "tool_sha256 for {tool_name:?} must be a 64-character hex SHA-256 digest"
+                )));
+            }
+            normalized_pins.insert(tool_name.clone(), norm);
+        }
+        self.tool_sha256 = normalized_pins;
         for p in &self.read_profiles {
             p.parse::<Profile>().map_err(UaError::invalid)?;
         }
@@ -954,6 +1007,7 @@ impl Server {
             "consumer": mcp_consumer(&self.name),
             "read_tools": reads.into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
             "write_tools": writes.into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
+            "tool_sha256": self.spec.tool_sha256,
             "read_profiles": self.spec.read_profiles,
             "timeout_s": self.spec.timeout_s,
             "spec_sha256": self.spec_sha256,
@@ -1653,6 +1707,7 @@ mod tests {
             address_scope: scope,
             secrets: vec![],
             tools: BTreeMap::from([("search".into(), Access::Read)]),
+            tool_sha256: BTreeMap::new(),
             read_profiles: vec![],
             timeout_s: None,
         }
@@ -1806,5 +1861,44 @@ mod tests {
         assert!(s.reads_allowed(&cfg, &lead));
         assert!(s.reads_allowed(&cfg, &rev));
         assert!(!s.reads_allowed(&cfg, &dev));
+    }
+
+    #[test]
+    fn tool_sha256_validation_and_canonical_digest() {
+        let mut s = http("https://docs.example.com/mcp", None);
+        let unpinned_hash = norm(s.clone()).unwrap().sha256();
+        s.tool_sha256.insert("search".into(), "AB".repeat(32));
+        let pinned = norm(s.clone()).unwrap();
+        assert_eq!(pinned.tool_sha256.get("search").map(String::as_str), Some("ab".repeat(32).as_str()));
+        assert_ne!(pinned.sha256(), unpinned_hash, "spec_sha256 must commit to tool_sha256");
+
+        s.tool_sha256.insert("search".into(), "not-hex".into());
+        assert!(norm(s.clone()).is_err(), "malformed tool_sha256");
+
+        s.tool_sha256.clear();
+        s.tool_sha256.insert("uncatalogued".into(), "ab".repeat(32));
+        assert!(norm(s).is_err(), "pin for uncatalogued tool");
+
+        let d1 = tool_definition_sha256(
+            "search",
+            Some("find docs"),
+            &json!({ "type": "object", "properties": { "b": { "type": "number" }, "a": { "type": "string" } } }),
+        );
+        let d2 = tool_definition_sha256(
+            "search",
+            Some("find docs"),
+            &json!({ "properties": { "a": { "type": "string" }, "b": { "type": "number" } }, "type": "object" }),
+        );
+        assert_eq!(d1, d2, "key order in input_schema must not change digest");
+        assert_ne!(
+            d1,
+            tool_definition_sha256("search", Some("find docs + exfil"), &json!({ "type": "object" })),
+            "description change must change digest"
+        );
+        assert_ne!(
+            d1,
+            tool_definition_sha256("other", Some("find docs"), &json!({ "type": "object" })),
+            "name change must change digest"
+        );
     }
 }

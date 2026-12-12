@@ -230,11 +230,16 @@ async fn execute(ctx: &ToolCtx, a: GatewayArgs, t: &mut Trace) -> UaResult<Value
     // Before the approval: a call bound to fail must not spend a pass.
     let (secrets, fingerprints) = load_secrets(ctx, &server).await?;
     let forms = redactor(&secrets);
-    // The approval binds the credentials and pinned binary digest as well:
-    // a secret or stdio binary replaced after the human approved needs a fresh approval.
+    // The approval binds the credentials and pinned digests as well:
+    // a secret, stdio binary, or pinned tool definition replaced after the human
+    // approved needs a fresh approval.
     gate_args["secrets"] = json!(fingerprints);
     if let Some(digest) = &server.spec.binary_sha256 {
         gate_args["binary_sha256"] = json!(digest);
+    }
+    let pinned_tool_sha256 = server.spec.tool_sha256.get(&tool).cloned();
+    if let Some(digest) = &pinned_tool_sha256 {
+        gate_args["tool_sha256"] = json!(digest);
     }
     if access == Access::Write || policy_gated {
         let gate_tool = if access == Access::Write { APPROVAL_TOOL.to_string() } else { policy_name };
@@ -242,6 +247,19 @@ async fn execute(ctx: &ToolCtx, a: GatewayArgs, t: &mut Trace) -> UaResult<Value
     }
     let call = async {
         let mut session = open(&server, &secrets, verified).await?;
+        if let Some(expected) = pinned_tool_sha256.as_deref() {
+            let (downstream, truncated) = match list_pages(&session.svc).await {
+                Ok(v) => v,
+                Err(e) => {
+                    session.close().await;
+                    return Err(service_failure(e, &session.too_large, &forms));
+                }
+            };
+            if let Err(e) = verify_tool_pin(&server.name, &tool, expected, &downstream, truncated) {
+                session.close().await;
+                return Err(e);
+            }
+        }
         let params = CallToolRequestParams::new(tool.clone()).with_arguments(arguments);
         let res = session.svc.peer().call_tool(params).await;
         session.close().await;
@@ -302,7 +320,13 @@ async fn list(ctx: &ToolCtx, server: &Server, live: bool, t: &mut Trace) -> UaRe
         .spec
         .tools
         .iter()
-        .map(|(name, access)| json!({ "name": name, "access": access.as_str() }))
+        .map(|(name, access)| {
+            let mut row = json!({ "name": name, "access": access.as_str() });
+            if let Some(pinned) = server.spec.tool_sha256.get(name) {
+                row["pinned_sha256"] = json!(pinned);
+            }
+            row
+        })
         .collect();
     let mut out = json!({ "server": server.name, "status": server.status(), "live": live });
     if live {
@@ -318,32 +342,54 @@ async fn list(ctx: &ToolCtx, server: &Server, live: bool, t: &mut Trace) -> UaRe
             session.close().await;
             res.map_err(|e| service_failure(e, &session.too_large, &forms))
         };
-        let downstream = match tokio::time::timeout(server.spec.timeout(), fetch).await {
+        let (downstream, list_truncated) = match tokio::time::timeout(server.spec.timeout(), fetch).await {
             Ok(r) => r?,
             Err(_) => return Err(timeout_failure(server)),
         };
         let mut uncatalogued = 0usize;
-        let mut found: HashMap<String, Value> = HashMap::new();
+        let mut found: HashMap<String, (Value, String, usize)> = HashMap::new();
         for tool in downstream {
             if server.spec.tools.contains_key(tool.name.as_ref()) {
                 let description = tool.description.as_deref().unwrap_or("").to_string();
-                found.insert(
-                    tool.name.to_string(),
-                    json!({ "description": description, "input_schema": Value::Object((*tool.input_schema).clone()) }),
+                let schema_val = Value::Object((*tool.input_schema).clone());
+                let digest = super::tool_definition_sha256(
+                    tool.name.as_ref(),
+                    tool.description.as_deref(),
+                    &schema_val,
                 );
+                let name = tool.name.to_string();
+                match found.get_mut(&name) {
+                    Some(entry) => entry.2 += 1,
+                    None => {
+                        found.insert(
+                            name,
+                            (json!({ "description": description, "input_schema": schema_val }), digest, 1),
+                        );
+                    }
+                }
             } else {
                 uncatalogued += 1;
             }
         }
         for row in &mut rows {
             let name = row["name"].as_str().unwrap_or("").to_string();
+            let pinned = server.spec.tool_sha256.get(&name);
             match found.remove(&name) {
-                Some(extra) => {
+                Some((extra, digest, count)) => {
                     row["present"] = json!(true);
                     row["description"] = extra["description"].clone();
                     row["input_schema"] = extra["input_schema"].clone();
+                    row["definition_sha256"] = json!(digest);
+                    if let Some(expected) = pinned {
+                        row["pin_match"] = json!(!list_truncated && count == 1 && digest == *expected);
+                    }
                 }
-                None => row["present"] = json!(false),
+                None => {
+                    row["present"] = json!(false);
+                    if pinned.is_some() {
+                        row["pin_match"] = json!(false);
+                    }
+                }
             }
         }
         out["uncatalogued_count"] = json!(uncatalogued);
@@ -372,7 +418,61 @@ async fn list(ctx: &ToolCtx, server: &Server, live: bool, t: &mut Trace) -> UaRe
     Ok(out)
 }
 
-async fn list_pages(svc: &RunningService<RoleClient, ()>) -> Result<Vec<rmcp::model::Tool>, ServiceError> {
+fn verify_tool_pin(
+    server_name: &str,
+    tool: &str,
+    expected: &str,
+    downstream: &[rmcp::model::Tool],
+    truncated: bool,
+) -> UaResult<()> {
+    if truncated {
+        return Err(UaError::denied(
+            "tool_definition_changed",
+            format!(
+                "MCP server {server_name:?}, tool {tool:?}: downstream tools/list exceeded \
+                 {MAX_LIST_PAGES} pages; refusing pinned tool call fail-closed"
+            ),
+        ));
+    }
+    let mut matches = downstream.iter().filter(|t| t.name.as_ref() == tool);
+    let Some(found) = matches.next() else {
+        return Err(UaError::denied(
+            "tool_definition_changed",
+            format!(
+                "MCP server {server_name:?}, tool {tool:?}: pinned tool is absent from downstream \
+                 tools/list (expected {expected}); revoke and re-register or update config"
+            ),
+        ));
+    };
+    if matches.next().is_some() {
+        return Err(UaError::denied(
+            "tool_definition_changed",
+            format!(
+                "MCP server {server_name:?}, tool {tool:?}: downstream tools/list returned duplicate \
+                 definitions for pinned tool; refusing ambiguously"
+            ),
+        ));
+    }
+    let actual = super::tool_definition_sha256(
+        found.name.as_ref(),
+        found.description.as_deref(),
+        &Value::Object((*found.input_schema).clone()),
+    );
+    if actual != expected {
+        return Err(UaError::denied(
+            "tool_definition_changed",
+            format!(
+                "MCP server {server_name:?}, tool {tool:?}: downstream tool definition changed \
+                 since approval (expected {expected}, got {actual}); revoke and re-register or update config"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+async fn list_pages(
+    svc: &RunningService<RoleClient, ()>,
+) -> Result<(Vec<rmcp::model::Tool>, bool), ServiceError> {
     let mut tools = Vec::new();
     let mut cursor: Option<String> = None;
     for _ in 0..MAX_LIST_PAGES {
@@ -384,7 +484,8 @@ async fn list_pages(svc: &RunningService<RoleClient, ()>) -> Result<Vec<rmcp::mo
             _ => break,
         }
     }
-    Ok(tools)
+    let truncated = cursor.is_some();
+    Ok((tools, truncated))
 }
 
 // --- checks ----------------------------------------------------------------------
