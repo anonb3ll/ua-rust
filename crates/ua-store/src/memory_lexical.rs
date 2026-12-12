@@ -595,6 +595,10 @@ fn build_eligibility_sql(elig: &MemoryEligibility) -> (String, Vec<SqlValue>) {
         sql.push("LOWER(m.source_host) = LOWER(?)".into());
         p.push(SqlValue::Text(h.clone()));
     }
+    if let Some(a) = &elig.author {
+        sql.push("m.author = ?".into());
+        p.push(SqlValue::Text(a.clone()));
+    }
     if !elig.include_expired {
         sql.push("(m.expires_at IS NULL OR m.expires_at > ?)".into());
         p.push(SqlValue::Text(elig.as_of.clone().unwrap_or_else(|| elig.now.clone())));
@@ -1384,5 +1388,32 @@ END;
 
         let after = run(&conn);
         assert_eq!(before, after, "hidden notes shifted scoped BM25 scores");
+    }
+
+    #[test]
+    fn an_author_filter_limits_the_eligible_corpus_to_that_author() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(TEST_MEMORY_PART.sql).unwrap();
+        for (id, author) in [("a1", "alice"), ("b1", "bob"), ("b2", "bob")] {
+            conn.execute(
+                "INSERT INTO memory (id, org_id, visibility, title, content, tags, author) \
+                 VALUES (?1, 'org-a', 'org', 'Amber', 'amber orchid', '[]', ?2)",
+                params![id, author],
+            )
+            .unwrap();
+        }
+        let elig = |author: Option<&str>| MemoryEligibility {
+            org: "org-a".into(),
+            author: author.map(str::to_string),
+            include_expired: true,
+            ..MemoryEligibility::default()
+        };
+        let _snap = ReadSnapshot::open(&conn).unwrap();
+        assert_eq!(EligibleCorpus::for_eligibility(&conn, &elig(None)).unwrap().len(), 3);
+        let alice = EligibleCorpus::for_eligibility(&conn, &elig(Some("alice"))).unwrap();
+        assert_eq!(alice.len(), 1, "another author's notes must not take lexical slots or shift N");
+        let qt = tokenize_query_tokens(&["amber".into()]).unwrap();
+        let pass = score_pass(&conn, &alice, "\"amber\"", &qt, [3.0, 1.0, 2.0], 50, false).unwrap();
+        assert_eq!(pass.hits.iter().map(|h| h.id.as_str()).collect::<Vec<_>>(), ["a1"]);
     }
 }
