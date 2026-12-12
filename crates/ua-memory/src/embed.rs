@@ -513,6 +513,21 @@ pub(crate) fn store_vector(
     Ok(())
 }
 
+/// Chunk vectors of the listed notes (`?4`, a JSON array of ids). Both
+/// `+c.org_id` terms (the filter and the join, which the planner otherwise
+/// carries over to `c`) keep the lookup on the `(note_id, idx)` primary key
+/// instead of scanning every chunk of the organization (see
+/// `maintenance::CHUNK_FRESHNESS_SQL`).
+pub(crate) const CHUNKS_FOR_NOTES_SQL: &str = "SELECT c.note_id, c.embedding, c.content_sha, m.title, m.content \
+     FROM memory_chunks c \
+     JOIN memory m ON m.id = c.note_id AND +c.org_id = m.org_id \
+     WHERE +c.org_id = ?1 AND c.model = ?2 AND c.dim = ?3 AND c.content_sha <> '' \
+       AND c.note_id IN (SELECT value FROM json_each(?4))";
+
+/// Clears one note's chunk rows before they are rewritten. See `store_chunks`.
+pub(crate) const DELETE_NOTE_CHUNKS_SQL: &str =
+    "DELETE FROM memory_chunks WHERE +org_id = ?1 AND note_id = ?2";
+
 /// Store (or replace) the chunk vectors of organization `org`'s note.
 /// Existing chunks for the note are deleted first so shrinking a note below
 /// the chunking threshold removes its old chunks. The `memory_chunks_org_fence`
@@ -525,7 +540,9 @@ pub(crate) fn store_chunks(
     chunks: &[Vec<f32>],
     content_sha: &str,
 ) -> UaResult<usize> {
-    conn.execute("DELETE FROM memory_chunks WHERE org_id = ?1 AND note_id = ?2", params![org, note_id])?;
+    // `+org_id`: use the `(note_id, idx)` primary key, not the org-wide
+    // `idx_memory_chunks_org_model` scan (see `maintenance::CHUNK_FRESHNESS_SQL`).
+    conn.execute(DELETE_NOTE_CHUNKS_SQL, params![org, note_id])?;
     if chunks.is_empty() {
         return Ok(0);
     }
@@ -740,13 +757,7 @@ impl VectorIndex for BruteForceIndex {
         }
 
         {
-            let mut stmt = conn.prepare(
-                "SELECT c.note_id, c.embedding, c.content_sha, m.title, m.content \
-                 FROM memory_chunks c \
-                 JOIN memory m ON m.id = c.note_id AND m.org_id = c.org_id \
-                 WHERE c.org_id = ?1 AND c.model = ?2 AND c.dim = ?3 AND c.content_sha <> '' \
-                   AND c.note_id IN (SELECT value FROM json_each(?4))",
-            )?;
+            let mut stmt = conn.prepare(CHUNKS_FOR_NOTES_SQL)?;
             let rows = stmt.query_map(params![org, model, dim, &ids_json], |r| {
                 Ok((
                     r.get::<_, String>(0)?,

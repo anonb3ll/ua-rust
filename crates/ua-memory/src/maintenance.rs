@@ -165,6 +165,21 @@ const FAILED_NOTE_COOLDOWN_MS: i64 = 15 * 60 * 1000;
 /// every minute.
 const AUTH_BACKOFF_BASE_MS: i64 = 60_000;
 const AUTH_BACKOFF_MAX_MS: i64 = 60 * 60 * 1000;
+/// Per-note chunk freshness: how many chunk rows the note has, and how many
+/// match `(identity, content_sha)`. Run once per live note on every backfill
+/// tick and by `embedding_freshness_counts`.
+///
+/// The unary `+` on `org_id` keeps SQLite off `idx_memory_chunks_org_model`.
+/// Without table statistics the planner prefers that index for
+/// `org_id = ? AND note_id = ?`, which reads every chunk row of the
+/// organization for each note: a full backfill scan became O(notes × chunks)
+/// and kept an idle `ua serve` at a full core. Leading on the
+/// `(note_id, idx)` primary key makes it one short range per note; `org_id`
+/// is still checked on each row.
+pub(crate) const CHUNK_FRESHNESS_SQL: &str = "SELECT COUNT(*), \
+        COALESCE(SUM(CASE WHEN model = ?3 AND content_sha = ?4 THEN 1 ELSE 0 END), 0) \
+     FROM memory_chunks \
+     WHERE +org_id = ?1 AND note_id = ?2";
 const MAX_TRACKED_CURSORS: usize = 4096;
 const MAX_TRACKED_FAILURES: usize = 8192;
 const MAX_TRACKED_AUTH_BACKOFFS: usize = 4096;
@@ -408,12 +423,7 @@ fn next_stale_batch(
          ORDER BY m.seq ASC \
          LIMIT ?4",
     )?;
-    let mut chunk_stmt = conn.prepare(
-        "SELECT COUNT(*), \
-                COALESCE(SUM(CASE WHEN model = ?3 AND content_sha = ?4 THEN 1 ELSE 0 END), 0) \
-         FROM memory_chunks \
-         WHERE org_id = ?1 AND note_id = ?2",
-    )?;
+    let mut chunk_stmt = conn.prepare(CHUNK_FRESHNESS_SQL)?;
 
     while pending.len() < BACKFILL_BATCH {
         let rows: Vec<ScanRow> = page_stmt
@@ -658,12 +668,7 @@ pub fn embedding_freshness_counts(
            AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?2) \
            AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?3)",
     )?;
-    let mut chunk_stmt = conn.prepare(
-        "SELECT COUNT(*), \
-                COALESCE(SUM(CASE WHEN model = ?3 AND content_sha = ?4 THEN 1 ELSE 0 END), 0) \
-         FROM memory_chunks \
-         WHERE org_id = ?1 AND note_id = ?2",
-    )?;
+    let mut chunk_stmt = conn.prepare(CHUNK_FRESHNESS_SQL)?;
     let rows = stmt.query_map(params![org, DELETED_TAG, INDEX_TAG], |r| {
         Ok((
             r.get::<_, String>(0)?,
@@ -788,4 +793,80 @@ pub async fn recall_maintenance(
     };
     out["embeddings"] = backfill;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::Connection;
+
+    use super::CHUNK_FRESHNESS_SQL;
+    use crate::embed::{CHUNKS_FOR_NOTES_SQL, DELETE_NOTE_CHUNKS_SQL};
+    use crate::schema::CHUNKS_SCHEMA;
+
+    /// The query plan for `sql` (every parameter bound to NULL), one detail
+    /// line per step.
+    fn plan(conn: &Connection, sql: &str) -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let nulls = vec![rusqlite::types::Null; stmt.parameter_count()];
+        let rows = stmt.query_map(rusqlite::params_from_iter(nulls), |r| r.get::<_, String>(3)).unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The per-note chunk lookups run once per live note on every backfill
+    /// tick, so each must stay a primary-key range. On an unanalyzed database
+    /// SQLite otherwise picks `idx_memory_chunks_org_model` for
+    /// `org_id = ? AND note_id = ?` and reads every chunk row of the
+    /// organization per note, which kept an idle `ua serve` at a full core.
+    #[test]
+    fn per_note_chunk_lookups_use_the_primary_key() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE orgs (id TEXT PRIMARY KEY); \
+             CREATE TABLE memory (id TEXT PRIMARY KEY, org_id TEXT NOT NULL, seq INTEGER, \
+                                  title TEXT, content TEXT NOT NULL DEFAULT ''); \
+             CREATE TABLE memory_embeddings (note_id TEXT PRIMARY KEY, org_id TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(CHUNKS_SCHEMA.sql).unwrap();
+        // Many chunks in one organization, as on a real hub.
+        conn.execute_batch(
+            "INSERT INTO orgs VALUES ('org-a'); \
+             WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 199) \
+             INSERT INTO memory (id, org_id, seq) SELECT 'note-' || i, 'org-a', i FROM n; \
+             INSERT INTO memory_chunks (org_id, note_id, idx, model, dim, embedding, content_sha) \
+             SELECT 'org-a', m.id, k.i, 'model-a', 2, x'00000000', 'sha' \
+             FROM memory m, (SELECT 0 AS i UNION ALL SELECT 1 UNION ALL SELECT 2) k;",
+        )
+        .unwrap();
+
+        for (name, sql) in [
+            ("chunk freshness", CHUNK_FRESHNESS_SQL),
+            ("chunk delete", DELETE_NOTE_CHUNKS_SQL),
+            ("chunks for notes", CHUNKS_FOR_NOTES_SQL),
+        ] {
+            let p = plan(&conn, sql);
+            assert!(
+                !p.contains("idx_memory_chunks_org_model"),
+                "{name} scans the organization's chunks:\n{p}"
+            );
+            assert!(
+                p.contains("sqlite_autoindex_memory_chunks_1"),
+                "{name} is not a primary-key lookup:\n{p}"
+            );
+        }
+
+        // The hint changes the plan only: same rows as the unhinted filter.
+        let hinted: (i64, i64) = conn
+            .query_row(CHUNK_FRESHNESS_SQL, rusqlite::params!["org-a", "note-7", "model-a", "sha"], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(hinted, (3, 3));
+        let other_org: (i64, i64) = conn
+            .query_row(CHUNK_FRESHNESS_SQL, rusqlite::params!["org-b", "note-7", "model-a", "sha"], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(other_org, (0, 0));
+    }
 }
