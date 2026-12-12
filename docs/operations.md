@@ -943,7 +943,11 @@ the box. Each subsequent range begins immediately after the prior anchor's
 `to_seq` and sets `first_prev_hash` to the prior anchor's `head_hash`, chaining
 ranges together so rewriting an earlier range and re-anchoring is detected.
 If the sink responds with JSON containing `"receipt"` or `"id"`, the hub records
-it in `ledger_anchors.sink_receipt`.
+it in `ledger_anchors.sink_receipt`. Before any `POST`, the publisher takes an
+exclusive write-lock claim on `ledger_anchor_state` and persists the exact
+in-flight record; on a lost reply or timeout, subsequent attempts resend that
+exact range until acknowledged, and a concurrent `ua evidence anchor` / `ua serve`
+tick sees `status: "in_progress"` instead of building an overlapping range.
 
 ### Manual anchoring and verification
 

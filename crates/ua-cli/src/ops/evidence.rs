@@ -530,6 +530,12 @@ pub async fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
                 AnchorPublishOutcome::Published { .. } | AnchorPublishOutcome::UpToDate { .. } => {
                     ExitCode::SUCCESS
                 }
+                AnchorPublishOutcome::InProgress { claim_expires_at } => {
+                    eprintln!(
+                        "another ledger anchor publish is already in progress (claim expires at {claim_expires_at})"
+                    );
+                    ExitCode::from(1)
+                }
                 AnchorPublishOutcome::Failed { .. } => ExitCode::from(1),
                 AnchorPublishOutcome::NotConfigured => {
                     eprintln!("no off-box ledger anchor URL configured (set UA_LEDGER_ANCHOR_URL)");

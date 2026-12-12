@@ -75,6 +75,9 @@ CREATE TABLE IF NOT EXISTS ledger_anchor_state (
     last_http_status INTEGER,
     last_error TEXT,
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    pending_record_json TEXT,
+    claim_owner TEXT,
+    claim_expires_at TEXT,
     updated_at TEXT NOT NULL
 );
 ",
@@ -132,7 +135,28 @@ pub struct AnchorState {
     pub last_http_status: Option<i64>,
     pub last_error: Option<String>,
     pub consecutive_failures: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_record: Option<AnchorRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_expires_at: Option<String>,
     pub updated_at: String,
+}
+
+/// Outcome of claiming the next anchor range to publish inside a `BEGIN IMMEDIATE`
+/// transaction on `ledger_anchor_state`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnchorClaim {
+    /// Claimed the exact [`AnchorRecord`] to POST (either a persisted in-flight
+    /// record being retried verbatim, or a newly built range persisted as
+    /// `pending_record_json` before returning).
+    Claimed(AnchorRecord),
+    /// Another publisher currently holds an unexpired claim lease on
+    /// `ledger_anchor_state`.
+    Busy { claim_owner: String, claim_expires_at: String },
+    /// No pending record and no new hashed events beyond `last_anchored_seq`.
+    UpToDate { last_anchored_seq: i64 },
 }
 
 /// Read-only database facts consumed by `system_doctor` (zero network calls).
@@ -241,10 +265,16 @@ pub fn read_state(conn: &Connection) -> UaResult<Option<AnchorState>> {
     let row = conn
         .query_row(
             "SELECT last_attempt_at, last_success_at, last_anchored_seq, last_head_hash, \
-             last_http_status, last_error, consecutive_failures, updated_at \
+             last_http_status, last_error, consecutive_failures, pending_record_json, \
+             claim_owner, claim_expires_at, updated_at \
              FROM ledger_anchor_state WHERE id = 1",
             [],
             |r| {
+                let pending_raw: Option<String> = r.get(7)?;
+                let pending_record = pending_raw
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|s| serde_json::from_str::<AnchorRecord>(s).ok());
                 Ok(AnchorState {
                     last_attempt_at: r.get(0)?,
                     last_success_at: r.get(1)?,
@@ -253,7 +283,10 @@ pub fn read_state(conn: &Connection) -> UaResult<Option<AnchorState>> {
                     last_http_status: r.get(4)?,
                     last_error: r.get(5)?,
                     consecutive_failures: r.get(6)?,
-                    updated_at: r.get(7)?,
+                    pending_record,
+                    claim_owner: r.get(8)?,
+                    claim_expires_at: r.get(9)?,
+                    updated_at: r.get(10)?,
                 })
             },
         )
@@ -532,14 +565,126 @@ pub fn build_next_anchor(conn: &Connection, anchored_at: &str) -> UaResult<Optio
     }
 }
 
+fn lease_is_active(expires_at: &str, now: &str) -> bool {
+    match (ua_core::time::parse_ts(expires_at), ua_core::time::parse_ts(now)) {
+        (Some(exp), Some(cur)) => exp > cur,
+        _ => expires_at > now,
+    }
+}
+
+/// Atomically claim the next range to publish inside a `BEGIN IMMEDIATE`
+/// [`WriteTx`] on `ledger_anchor_state`.
+///
+/// - If another publisher holds an unexpired claim lease, returns
+///   [`AnchorClaim::Busy`] without building or mutating state so concurrent
+///   processes (`ua evidence anchor` and `ua serve`) never publish overlapping
+///   ranges.
+/// - If `pending_record_json` holds an in-flight record from an earlier
+///   unacknowledged attempt (timeout, 5xx after sink store, or crash),
+///   refreshes the claim lease and returns that **exact** record verbatim so
+///   the sink sees an idempotent retry rather than an overlapping `(k, n+m)`
+///   range.
+/// - Otherwise builds the next contiguous range via [`build_next_anchor`],
+///   persists it to `pending_record_json` alongside the claim lease before
+///   returning, or returns [`AnchorClaim::UpToDate`] when no new hashed events
+///   exist.
+pub fn claim_next_anchor(
+    tx: &mut WriteTx<'_>,
+    claim_owner: &str,
+    now: &str,
+    claim_expires_at: &str,
+) -> UaResult<AnchorClaim> {
+    let state_row: Option<(Option<String>, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT pending_record_json, claim_owner, claim_expires_at \
+             FROM ledger_anchor_state WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    let mut had_state_row = false;
+    if let Some((pending_raw, existing_owner, existing_expires)) = state_row {
+        had_state_row = true;
+        if let (Some(owner), Some(exp)) = (existing_owner, existing_expires)
+            && owner != claim_owner
+            && lease_is_active(&exp, now)
+        {
+            return Ok(AnchorClaim::Busy { claim_owner: owner, claim_expires_at: exp });
+        }
+        if let Some(raw) = pending_raw.as_deref().filter(|s| !s.trim().is_empty()) {
+            let pending: AnchorRecord = serde_json::from_str(raw).map_err(|e| {
+                UaError::internal(format!("corrupt pending_record_json in ledger_anchor_state: {e}"))
+            })?;
+            let already_recorded: Option<StoredAnchor> = tx
+                .query_row(
+                    "SELECT id, from_seq, to_seq, count, first_prev_hash, first_hash, head_hash, anchored_at, \
+                     sink_receipt, created_at FROM ledger_anchors WHERE from_seq = ?1 AND to_seq = ?2",
+                    params![pending.from_seq, pending.to_seq],
+                    row_to_stored_anchor,
+                )
+                .optional()?;
+            if !already_recorded.is_some_and(|a| a.record.same_range_hashes(&pending)) {
+                tx.execute(
+                    "UPDATE ledger_anchor_state \
+                     SET claim_owner = ?1, claim_expires_at = ?2, updated_at = ?3 \
+                     WHERE id = 1",
+                    params![claim_owner, claim_expires_at, now],
+                )?;
+                return Ok(AnchorClaim::Claimed(pending));
+            }
+            // Pending record was already recorded in `ledger_anchors`; clear stale pointer.
+            tx.execute(
+                "UPDATE ledger_anchor_state SET pending_record_json = NULL, updated_at = ?1 WHERE id = 1",
+                params![now],
+            )?;
+        }
+    }
+
+    let Some(next) = build_next_anchor(tx, now)? else {
+        if had_state_row {
+            tx.execute(
+                "UPDATE ledger_anchor_state \
+                 SET pending_record_json = NULL, claim_owner = NULL, claim_expires_at = NULL, updated_at = ?1 \
+                 WHERE id = 1",
+                params![now],
+            )?;
+        }
+        let last_anchored_seq = latest_local_anchor(tx)?.map_or(0, |a| a.record.to_seq);
+        return Ok(AnchorClaim::UpToDate { last_anchored_seq });
+    };
+
+    let pending_json = serde_json::to_string(&next)
+        .map_err(|e| UaError::internal(format!("failed to serialize pending anchor record: {e}")))?;
+    tx.execute(
+        "INSERT INTO ledger_anchor_state \
+         (id, last_attempt_at, last_success_at, last_anchored_seq, last_head_hash, last_http_status, \
+          last_error, consecutive_failures, pending_record_json, claim_owner, claim_expires_at, updated_at) \
+         VALUES (1, NULL, NULL, 0, NULL, NULL, NULL, 0, ?1, ?2, ?3, ?4) \
+         ON CONFLICT(id) DO UPDATE SET \
+           pending_record_json = excluded.pending_record_json, \
+           claim_owner = excluded.claim_owner, \
+           claim_expires_at = excluded.claim_expires_at, \
+           updated_at = excluded.updated_at",
+        params![pending_json, claim_owner, claim_expires_at, now],
+    )?;
+    Ok(AnchorClaim::Claimed(next))
+}
+
 /// Persist a successfully published off-box anchor and update
 /// `ledger_anchor_state` in one transaction.
+///
+/// Clears `pending_record_json` when it matches `record` and releases
+/// `claim_owner`/`claim_expires_at` when `claim_owner` is `None` or matches the
+/// stored owner, so a stale publisher waking after lease expiry can never wipe
+/// a newer publisher's pending range or active claim.
 pub fn record_published_anchor(
     tx: &mut WriteTx<'_>,
     record: &AnchorRecord,
     http_status: Option<u16>,
     sink_receipt: Option<&str>,
     now: &str,
+    claim_owner: Option<&str>,
 ) -> UaResult<i64> {
     let count_i64 = i64::try_from(record.count).unwrap_or(i64::MAX);
     let existing: Option<StoredAnchor> = tx
@@ -579,11 +724,32 @@ pub fn record_published_anchor(
             tx.last_insert_rowid()
         }
     };
+    let current_state: Option<(Option<String>, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT pending_record_json, claim_owner, claim_expires_at \
+             FROM ledger_anchor_state WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (next_pending, next_owner, next_expires) = match current_state {
+        Some((pending_raw, cur_owner, cur_exp)) => {
+            let keep_pending = pending_raw.filter(|raw| {
+                serde_json::from_str::<AnchorRecord>(raw)
+                    .map(|p| !p.same_range_hashes(record))
+                    .unwrap_or(false)
+            });
+            let release_claim = claim_owner.is_none() || cur_owner.as_deref() == claim_owner;
+            let (o, e) = if release_claim { (None, None) } else { (cur_owner, cur_exp) };
+            (keep_pending, o, e)
+        }
+        None => (None, None, None),
+    };
     tx.execute(
         "INSERT INTO ledger_anchor_state \
          (id, last_attempt_at, last_success_at, last_anchored_seq, last_head_hash, last_http_status, \
-          last_error, consecutive_failures, updated_at) \
-         VALUES (1, ?1, ?1, ?2, ?3, ?4, NULL, 0, ?1) \
+          last_error, consecutive_failures, pending_record_json, claim_owner, claim_expires_at, updated_at) \
+         VALUES (1, ?1, ?1, ?2, ?3, ?4, NULL, 0, ?5, ?6, ?7, ?1) \
          ON CONFLICT(id) DO UPDATE SET \
            last_attempt_at = excluded.last_attempt_at, \
            last_success_at = excluded.last_success_at, \
@@ -594,34 +760,54 @@ pub fn record_published_anchor(
            last_http_status = excluded.last_http_status, \
            last_error = NULL, \
            consecutive_failures = 0, \
+           pending_record_json = excluded.pending_record_json, \
+           claim_owner = excluded.claim_owner, \
+           claim_expires_at = excluded.claim_expires_at, \
            updated_at = excluded.updated_at",
-        params![now, record.to_seq, record.head_hash, http_status.map(i64::from)],
+        params![
+            now,
+            record.to_seq,
+            record.head_hash,
+            http_status.map(i64::from),
+            next_pending,
+            next_owner,
+            next_expires,
+        ],
     )?;
     Ok(id)
 }
 
 /// Record a failed anchor delivery attempt in `ledger_anchor_state`.
-/// Preserves `last_success_at` and `last_anchored_seq`; never touches
-/// `event_log` or blocks ledger writes.
+/// Preserves `last_success_at`, `last_anchored_seq`, and `pending_record_json`
+/// (so the next retry resends the exact same in-flight range); releases
+/// `claim_owner`/`claim_expires_at` only if `release_owner` matches the stored
+/// owner. Never touches `event_log` or blocks ledger writes.
 pub fn record_anchor_failure(
     tx: &mut WriteTx<'_>,
     http_status: Option<u16>,
     error: &str,
     now: &str,
+    release_owner: Option<&str>,
 ) -> UaResult<()> {
     let clipped: String = error.chars().take(300).collect();
     tx.execute(
         "INSERT INTO ledger_anchor_state \
          (id, last_attempt_at, last_success_at, last_anchored_seq, last_head_hash, last_http_status, \
-          last_error, consecutive_failures, updated_at) \
-         VALUES (1, ?1, NULL, 0, NULL, ?2, ?3, 1, ?1) \
+          last_error, consecutive_failures, pending_record_json, claim_owner, claim_expires_at, updated_at) \
+         VALUES (1, ?1, NULL, 0, NULL, ?2, ?3, 1, NULL, NULL, NULL, ?1) \
          ON CONFLICT(id) DO UPDATE SET \
            last_attempt_at = excluded.last_attempt_at, \
            last_http_status = excluded.last_http_status, \
            last_error = excluded.last_error, \
            consecutive_failures = ledger_anchor_state.consecutive_failures + 1, \
+           claim_owner = CASE \
+             WHEN ?4 IS NOT NULL AND ledger_anchor_state.claim_owner = ?4 THEN NULL \
+             ELSE ledger_anchor_state.claim_owner END, \
+           claim_expires_at = CASE \
+             WHEN ?4 IS NOT NULL AND ledger_anchor_state.claim_owner = ?4 THEN NULL \
+             ELSE ledger_anchor_state.claim_expires_at END, \
            updated_at = excluded.updated_at",
-        params![now, http_status.map(i64::from), clipped],
+        params![now, http_status.map(i64::from), clipped, release_owner],
     )?;
     Ok(())
 }
@@ -1013,7 +1199,7 @@ mod tests {
         }
 
         db.write(|tx| {
-            record_published_anchor(tx, &a1, Some(201), Some("rcpt-1"), "2026-12-12T00:00:01+00:00")?;
+            record_published_anchor(tx, &a1, Some(201), Some("rcpt-1"), "2026-12-12T00:00:01+00:00", None)?;
             Ok(())
         })
         .unwrap();
@@ -1030,7 +1216,7 @@ mod tests {
         assert_eq!(a2.first_prev_hash, a1.head_hash);
 
         db.write(|tx| {
-            record_published_anchor(tx, &a2, Some(200), Some("rcpt-2"), "2026-12-12T00:02:01+00:00")?;
+            record_published_anchor(tx, &a2, Some(200), Some("rcpt-2"), "2026-12-12T00:02:01+00:00", None)?;
             Ok(())
         })
         .unwrap();
@@ -1063,7 +1249,7 @@ mod tests {
         append_events(&db, 2, "r1");
         let a1 = db.read(|c| build_next_anchor(c, "2026-12-12T00:00:00+00:00")).unwrap().unwrap();
         db.write(|tx| {
-            record_published_anchor(tx, &a1, Some(200), None, "2026-12-12T00:00:01+00:00")?;
+            record_published_anchor(tx, &a1, Some(200), None, "2026-12-12T00:00:01+00:00", None)?;
             Ok(())
         })
         .unwrap();
@@ -1111,7 +1297,7 @@ mod tests {
         append_events(&db3, 2, "clean1");
         let c1 = db3.read(|c| build_next_anchor(c, "2026-12-12T00:00:00+00:00")).unwrap().unwrap();
         db3.write(|tx| {
-            record_published_anchor(tx, &c1, Some(200), None, "2026-12-12T00:00:01+00:00")?;
+            record_published_anchor(tx, &c1, Some(200), None, "2026-12-12T00:00:01+00:00", None)?;
             Ok(())
         })
         .unwrap();

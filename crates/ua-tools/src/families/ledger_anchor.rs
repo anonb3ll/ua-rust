@@ -29,8 +29,8 @@ use ua_core::{Config, UaError, UaResult};
 use ua_ingress::addr::is_loopback;
 use ua_ingress::{Outbound, OutboundError, Request, Url, header, policy};
 use ua_store::ledger_anchor::{
-    AnchorDoctorFacts, AnchorRecord, AnchorVerifyReport, build_next_anchor, latest_local_anchor,
-    parse_anchors_json, record_anchor_failure, record_published_anchor, verify_anchors,
+    AnchorClaim, AnchorDoctorFacts, AnchorRecord, AnchorVerifyReport, claim_next_anchor, parse_anchors_json,
+    record_anchor_failure, record_published_anchor, verify_anchors,
 };
 
 use crate::Hub;
@@ -51,6 +51,9 @@ pub enum AnchorPublishOutcome {
     NotConfigured,
     UpToDate {
         last_anchored_seq: i64,
+    },
+    InProgress {
+        claim_expires_at: String,
     },
     Published {
         anchor_id: i64,
@@ -211,10 +214,25 @@ fn extract_receipt(body: &[u8]) -> Option<String> {
 /// Build and publish the next unanchored ledger range to the configured
 /// off-box sink.
 ///
-/// Failures are recorded in `ledger_anchor_state` so `system_doctor` degrades
-/// immediately without ever blocking or failing ledger writes.
+/// Acquires an exclusive `BEGIN IMMEDIATE` claim on `ledger_anchor_state` and
+/// persists the exact in-flight [`AnchorRecord`] before any HTTP `POST`, so a
+/// lost sink reply or concurrent `ua evidence anchor` / `ua serve` tick never
+/// produces overlapping published ranges. Failures are recorded in
+/// `ledger_anchor_state` without clearing the pending record so `system_doctor`
+/// degrades immediately without ever blocking or failing ledger writes.
 pub async fn publish_next(hub: &Hub) -> UaResult<AnchorPublishOutcome> {
-    let now = hub.cfg().clock.now();
+    publish_next_with_timeout(hub, REQUEST_TIMEOUT).await
+}
+
+/// Same as [`publish_next`] with an explicit per-attempt HTTP timeout (used by
+/// integration tests to exercise timeout-after-store without sleeping 30 s).
+#[doc(hidden)]
+pub async fn publish_next_with_timeout(
+    hub: &Hub,
+    request_timeout: Duration,
+) -> UaResult<AnchorPublishOutcome> {
+    let now_ts = hub.cfg().clock.timestamp();
+    let now = ua_core::time::format_ts(now_ts);
     let sink = match configured_sink(hub.cfg()) {
         Ok(Some(s)) => s,
         Ok(None) => return Ok(AnchorPublishOutcome::NotConfigured),
@@ -222,24 +240,39 @@ pub async fn publish_next(hub: &Hub) -> UaResult<AnchorPublishOutcome> {
             let msg = e.to_string();
             let now_copy = now.clone();
             let msg_copy = msg.clone();
-            let _ =
-                hub.db().write_async(move |tx| record_anchor_failure(tx, None, &msg_copy, &now_copy)).await;
+            let _ = hub
+                .db()
+                .write_async(move |tx| record_anchor_failure(tx, None, &msg_copy, &now_copy, None))
+                .await;
             return Err(e);
         }
     };
 
-    let now_for_build = now.clone();
-    let next = match hub.db().read_async(move |c| build_next_anchor(c, &now_for_build)).await {
-        Ok(Some(rec)) => rec,
-        Ok(None) => {
-            let last_seq =
-                hub.db().read_async(|c| Ok(latest_local_anchor(c)?.map_or(0, |a| a.record.to_seq))).await?;
-            return Ok(AnchorPublishOutcome::UpToDate { last_anchored_seq: last_seq });
+    let lease_secs =
+        (i64::from(sink.attempts) * (request_timeout.as_secs().max(1) as i64)).saturating_add(30).max(60);
+    let claim_expires_at = ua_core::time::format_ts(now_ts + jiff::SignedDuration::from_secs(lease_secs));
+    let claim_owner = ulid::Ulid::generate().to_string();
+
+    let owner_for_claim = claim_owner.clone();
+    let now_for_claim = now.clone();
+    let exp_for_claim = claim_expires_at.clone();
+    let next = match hub
+        .db()
+        .write_async(move |tx| claim_next_anchor(tx, &owner_for_claim, &now_for_claim, &exp_for_claim))
+        .await
+    {
+        Ok(AnchorClaim::Claimed(rec)) => rec,
+        Ok(AnchorClaim::UpToDate { last_anchored_seq }) => {
+            return Ok(AnchorPublishOutcome::UpToDate { last_anchored_seq });
+        }
+        Ok(AnchorClaim::Busy { claim_expires_at, .. }) => {
+            return Ok(AnchorPublishOutcome::InProgress { claim_expires_at });
         }
         Err(e) => {
             let msg = clip(&e.to_string(), ERROR_CHARS);
             let now_copy = now.clone();
-            let _ = hub.db().write_async(move |tx| record_anchor_failure(tx, None, &msg, &now_copy)).await;
+            let _ =
+                hub.db().write_async(move |tx| record_anchor_failure(tx, None, &msg, &now_copy, None)).await;
             return Err(e);
         }
     };
@@ -250,8 +283,13 @@ pub async fn publish_next(hub: &Hub) -> UaResult<AnchorPublishOutcome> {
             let (err_msg, _) = classify_error(&e);
             let now_copy = now.clone();
             let msg_copy = err_msg.clone();
-            let _ =
-                hub.db().write_async(move |tx| record_anchor_failure(tx, None, &msg_copy, &now_copy)).await;
+            let owner_copy = claim_owner.clone();
+            let _ = hub
+                .db()
+                .write_async(move |tx| {
+                    record_anchor_failure(tx, None, &msg_copy, &now_copy, Some(&owner_copy))
+                })
+                .await;
             return Ok(AnchorPublishOutcome::Failed {
                 record: next,
                 attempts: 0,
@@ -261,10 +299,21 @@ pub async fn publish_next(hub: &Hub) -> UaResult<AnchorPublishOutcome> {
         }
     };
 
-    let req = sink
-        .build_request(Request::post(sink.url.clone()))?
-        .json(&next)
-        .map_err(|e| UaError::internal(format!("failed to serialize anchor record: {e}")))?;
+    let req = match sink.build_request(Request::post(sink.url.clone())).and_then(|r| {
+        r.json(&next).map_err(|e| UaError::internal(format!("failed to serialize anchor record: {e}")))
+    }) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = clip(&e.to_string(), ERROR_CHARS);
+            let now_copy = hub.cfg().clock.now();
+            let owner_copy = claim_owner.clone();
+            let _ = hub
+                .db()
+                .write_async(move |tx| record_anchor_failure(tx, None, &msg, &now_copy, Some(&owner_copy)))
+                .await;
+            return Err(e);
+        }
+    };
 
     let mut attempts_run: u32 = 0;
     let mut last_status: Option<u16> = None;
@@ -272,7 +321,7 @@ pub async fn publish_next(hub: &Hub) -> UaResult<AnchorPublishOutcome> {
 
     for attempt in 1..=sink.attempts {
         attempts_run = attempt;
-        let sent = tokio::time::timeout(REQUEST_TIMEOUT, client.send(req.clone()))
+        let sent = tokio::time::timeout(request_timeout, client.send(req.clone()))
             .await
             .unwrap_or(Err(OutboundError::Timeout));
         let retry = match sent {
@@ -285,7 +334,8 @@ pub async fn publish_next(hub: &Hub) -> UaResult<AnchorPublishOutcome> {
                     let rcpt_copy = receipt.clone();
                     let now_copy = hub.cfg().clock.now();
                     let status_code = status.as_u16();
-                    let anchor_id = hub
+                    let owner_copy = claim_owner.clone();
+                    match hub
                         .db()
                         .write_async(move |tx| {
                             record_published_anchor(
@@ -294,15 +344,38 @@ pub async fn publish_next(hub: &Hub) -> UaResult<AnchorPublishOutcome> {
                                 Some(status_code),
                                 rcpt_copy.as_deref(),
                                 &now_copy,
+                                Some(&owner_copy),
                             )
                         })
-                        .await?;
-                    return Ok(AnchorPublishOutcome::Published {
-                        anchor_id,
-                        record: next,
-                        http_status: status_code,
-                        sink_receipt: receipt,
-                    });
+                        .await
+                    {
+                        Ok(anchor_id) => {
+                            return Ok(AnchorPublishOutcome::Published {
+                                anchor_id,
+                                record: next,
+                                http_status: status_code,
+                                sink_receipt: receipt,
+                            });
+                        }
+                        Err(e) => {
+                            let msg = clip(&e.to_string(), ERROR_CHARS);
+                            let now_err = hub.cfg().clock.now();
+                            let owner_err = claim_owner.clone();
+                            let _ = hub
+                                .db()
+                                .write_async(move |tx| {
+                                    record_anchor_failure(
+                                        tx,
+                                        Some(status_code),
+                                        &msg,
+                                        &now_err,
+                                        Some(&owner_err),
+                                    )
+                                })
+                                .await;
+                            return Err(e);
+                        }
+                    }
                 }
                 last_error = format!("anchor sink answered HTTP {}", status.as_u16());
                 status.is_server_error() || status.as_u16() == 429
@@ -321,8 +394,13 @@ pub async fn publish_next(hub: &Hub) -> UaResult<AnchorPublishOutcome> {
 
     let now_copy = hub.cfg().clock.now();
     let err_copy = last_error.clone();
-    let _ =
-        hub.db().write_async(move |tx| record_anchor_failure(tx, last_status, &err_copy, &now_copy)).await;
+    let owner_copy = claim_owner.clone();
+    let _ = hub
+        .db()
+        .write_async(move |tx| {
+            record_anchor_failure(tx, last_status, &err_copy, &now_copy, Some(&owner_copy))
+        })
+        .await;
     Ok(AnchorPublishOutcome::Failed {
         record: next,
         attempts: attempts_run,
@@ -403,6 +481,12 @@ pub fn spawn_anchorer(
                         http_status,
                         error = %error,
                         "off-box ledger anchor push failed; ledger writes remain unblocked"
+                    );
+                }
+                Ok(AnchorPublishOutcome::InProgress { claim_expires_at }) => {
+                    tracing::debug!(
+                        claim_expires_at = %claim_expires_at,
+                        "skipping off-box ledger anchor tick: another publisher holds the claim"
                     );
                 }
                 Ok(AnchorPublishOutcome::UpToDate { .. } | AnchorPublishOutcome::NotConfigured) => {}

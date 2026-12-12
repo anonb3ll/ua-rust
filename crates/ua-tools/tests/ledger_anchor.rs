@@ -5,8 +5,9 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU16, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
 };
+use std::time::Duration;
 
 use secrecy::SecretString;
 use serde_json::{Value, json};
@@ -14,7 +15,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use ua_core::{ActorKind, Caller, Config, Profile, identity::Transport, time::Clock};
 use ua_store::{EventInput, ledger};
-use ua_tools::families::ledger_anchor::{AnchorPublishOutcome, publish_next, verify_from_sink};
+use ua_tools::families::ledger_anchor::{
+    AnchorPublishOutcome, publish_next, publish_next_with_timeout, verify_from_sink,
+};
 use ua_tools::{Hub, builtin_registry};
 
 const ANCHOR_SECRET: &str = "Bearer test-anchor-secret-token";
@@ -27,10 +30,16 @@ struct CapturedRequest {
     raw_body: String,
 }
 
+type PostGate = Arc<Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>>;
+
 struct MockAnchorSink {
     url: String,
     post_status: Arc<AtomicU16>,
+    store_on_error: Arc<AtomicBool>,
+    store_then_delay_ms: Arc<AtomicUsize>,
     redirect_to: Arc<Mutex<Option<String>>>,
+    post_gate: PostGate,
+    stored: Arc<Mutex<Vec<Value>>>,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
     hit_count: Arc<AtomicUsize>,
 }
@@ -40,13 +49,19 @@ impl MockAnchorSink {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let post_status = Arc::new(AtomicU16::new(201));
+        let store_on_error = Arc::new(AtomicBool::new(false));
+        let store_then_delay_ms = Arc::new(AtomicUsize::new(0));
         let redirect_to: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let post_gate: PostGate = Arc::new(Mutex::new(None));
         let stored: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
         let requests: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let hit_count = Arc::new(AtomicUsize::new(0));
 
         let ps = post_status.clone();
+        let soe = store_on_error.clone();
+        let delay = store_then_delay_ms.clone();
         let redir = redirect_to.clone();
+        let gate = post_gate.clone();
         let st = stored.clone();
         let reqs = requests.clone();
         let hits = hit_count.clone();
@@ -55,7 +70,10 @@ impl MockAnchorSink {
             loop {
                 let Ok((mut sock, _)) = listener.accept().await else { return };
                 let ps = ps.clone();
+                let soe = soe.clone();
+                let delay = delay.clone();
                 let redir = redir.clone();
+                let gate = gate.clone();
                 let st = st.clone();
                 let reqs = reqs.clone();
                 let hits = hits.clone();
@@ -118,14 +136,32 @@ impl MockAnchorSink {
                     }
 
                     let (status, resp_body) = if method == "POST" {
+                        let maybe_gate = gate.lock().unwrap().take();
+                        if let Some((entered, release)) = maybe_gate {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
                         let code = ps.load(Ordering::SeqCst);
+                        let d_ms = delay.load(Ordering::SeqCst);
                         if (200..300).contains(&code) {
                             let v: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
-                            let mut guard = st.lock().unwrap();
-                            guard.push(v);
-                            let rcpt = format!("sink-rcpt-{}", guard.len());
+                            let rcpt = {
+                                let mut guard = st.lock().unwrap();
+                                guard.push(v);
+                                format!("sink-rcpt-{}", guard.len())
+                            };
+                            if d_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(d_ms as u64)).await;
+                            }
                             (code, json!({ "receipt": rcpt }).to_string())
                         } else {
+                            if soe.load(Ordering::SeqCst) {
+                                let v: Value = serde_json::from_str(&raw_body).unwrap_or(Value::Null);
+                                st.lock().unwrap().push(v);
+                            }
+                            if d_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(d_ms as u64)).await;
+                            }
                             (code, json!({ "error": "sink down" }).to_string())
                         }
                     } else if method == "GET" {
@@ -147,7 +183,11 @@ impl MockAnchorSink {
         Self {
             url: format!("http://{addr}/anchors/{ANCHOR_PATH_SECRET}"),
             post_status,
+            store_on_error,
+            store_then_delay_ms,
             redirect_to,
+            post_gate,
+            stored,
             requests,
             hit_count,
         }
@@ -526,4 +566,209 @@ async fn ingress_policy_refuses_cloud_metadata_cleartext_secret_and_redirects() 
         0,
         "redirect target must never receive anchor request or secret header"
     );
+}
+
+#[tokio::test]
+async fn lost_reply_after_sink_store_resends_exact_range_and_verifies_match() {
+    let sink = MockAnchorSink::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_home(dir.path());
+    cfg.ledger_anchor_url = Some(sink.url.clone());
+    cfg.ledger_anchor_max_attempts = 1;
+    let hub = Hub::in_memory(cfg).unwrap();
+
+    // Batch 1 arrives. Sink stores the record, then returns 500 (lost/failed reply after store).
+    append_sensitive_event(&hub, "b1-a");
+    append_sensitive_event(&hub, "b1-b");
+    sink.post_status.store(500, Ordering::SeqCst);
+    sink.store_on_error.store(true, Ordering::SeqCst);
+    let first_record = match publish_next(&hub).await.unwrap() {
+        AnchorPublishOutcome::Failed { record, http_status, .. } => {
+            assert_eq!(http_status, Some(500));
+            record
+        }
+        other => panic!("expected Failed on 500-after-store, got {other:?}"),
+    };
+    assert_eq!(sink.stored.lock().unwrap().len(), 1, "sink persisted the first record");
+
+    // More events arrive before the next publish attempt.
+    append_sensitive_event(&hub, "b2-a");
+    append_sensitive_event(&hub, "b2-b");
+
+    // Sink recovers. Next publish MUST resend the exact in-flight range (k, n), not (k, n+m).
+    sink.post_status.store(201, Ordering::SeqCst);
+    sink.store_on_error.store(false, Ordering::SeqCst);
+    let resent = match publish_next(&hub).await.unwrap() {
+        AnchorPublishOutcome::Published { record, .. } => record,
+        other => panic!("expected Published on retry, got {other:?}"),
+    };
+    assert_eq!(resent.from_seq, first_record.from_seq);
+    assert_eq!(resent.to_seq, first_record.to_seq);
+    assert!(resent.same_range_hashes(&first_record), "retry must resend exact range");
+
+    // Verifying immediately after the resend must report match (duplicate deduped, tail unanchored).
+    let mid_verify = verify_from_sink(&hub).await.unwrap();
+    assert!(mid_verify.ok, "verify after resend must match, got {mid_verify:?}");
+    assert_eq!(mid_verify.status, "match");
+    assert_eq!(mid_verify.unanchored_tail_events, 2);
+
+    // Next publish advances cleanly to cover the newly arrived events (n+1, n+m).
+    let next_rec = match publish_next(&hub).await.unwrap() {
+        AnchorPublishOutcome::Published { record, .. } => record,
+        other => panic!("expected Published for batch 2, got {other:?}"),
+    };
+    assert_eq!(next_rec.from_seq, first_record.to_seq + 1);
+    assert_eq!(next_rec.first_prev_hash, first_record.head_hash);
+
+    let final_verify = verify_from_sink(&hub).await.unwrap();
+    assert!(final_verify.ok, "final verify must match, got {final_verify:?}");
+    assert_eq!(final_verify.status, "match");
+    assert_eq!(final_verify.unanchored_tail_events, 0);
+}
+
+#[tokio::test]
+async fn timeout_after_sink_store_resends_exact_range_and_verifies_match() {
+    let sink = MockAnchorSink::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = Config::for_home(dir.path());
+    cfg.ledger_anchor_url = Some(sink.url.clone());
+    cfg.ledger_anchor_max_attempts = 1;
+    let hub = Hub::in_memory(cfg).unwrap();
+
+    // Batch 1 arrives. Sink persists the record, then stalls longer than the HTTP timeout.
+    append_sensitive_event(&hub, "t1-a");
+    append_sensitive_event(&hub, "t1-b");
+    sink.post_status.store(201, Ordering::SeqCst);
+    sink.store_then_delay_ms.store(600, Ordering::SeqCst);
+    let timed_out_rec = match publish_next_with_timeout(&hub, Duration::from_millis(150)).await.unwrap() {
+        AnchorPublishOutcome::Failed { record, http_status, error, .. } => {
+            assert_eq!(http_status, None);
+            assert!(error.contains("timed out"), "{error}");
+            record
+        }
+        other => panic!("expected Failed on timeout-after-store, got {other:?}"),
+    };
+    assert_eq!(sink.stored.lock().unwrap().len(), 1, "sink persisted the timed-out record");
+
+    // More events arrive before the retry tick.
+    append_sensitive_event(&hub, "t2-a");
+    append_sensitive_event(&hub, "t2-b");
+
+    // Sink responds normally again. Next publish MUST resend the exact timed-out range.
+    sink.store_then_delay_ms.store(0, Ordering::SeqCst);
+    let resent = match publish_next(&hub).await.unwrap() {
+        AnchorPublishOutcome::Published { record, .. } => record,
+        other => panic!("expected Published on post-timeout retry, got {other:?}"),
+    };
+    assert!(resent.same_range_hashes(&timed_out_rec), "expected {timed_out_rec:?}, got {resent:?}");
+
+    let mid_verify = verify_from_sink(&hub).await.unwrap();
+    assert!(mid_verify.ok, "verify after post-timeout resend must match: {mid_verify:?}");
+    assert_eq!(mid_verify.status, "match");
+    assert_eq!(mid_verify.unanchored_tail_events, 2);
+
+    // Subsequent publish covers the newly arrived events contiguously.
+    let batch2 = match publish_next(&hub).await.unwrap() {
+        AnchorPublishOutcome::Published { record, .. } => record,
+        other => panic!("expected Published for batch 2, got {other:?}"),
+    };
+    assert_eq!(batch2.from_seq, timed_out_rec.to_seq + 1);
+    assert_eq!(batch2.first_prev_hash, timed_out_rec.head_hash);
+
+    let final_verify = verify_from_sink(&hub).await.unwrap();
+    assert!(final_verify.ok, "final verify must match: {final_verify:?}");
+    assert_eq!(final_verify.status, "match");
+    assert_eq!(final_verify.unanchored_tail_events, 0);
+}
+
+#[tokio::test]
+async fn concurrent_publishers_serialize_via_claim_and_recover_after_lease_expiry() {
+    let sink = MockAnchorSink::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("shared-anchor.db");
+
+    let mut cfg_serve = Config::for_home(dir.path());
+    cfg_serve.db_path = Some(db_path.clone());
+    cfg_serve.ledger_anchor_url = Some(sink.url.clone());
+    cfg_serve.ledger_anchor_max_attempts = 1;
+    let hub_serve = Arc::new(Hub::open(cfg_serve).unwrap());
+
+    let mut cfg_cli = Config::for_home(dir.path());
+    cfg_cli.db_path = Some(db_path.clone());
+    cfg_cli.ledger_anchor_url = Some(sink.url.clone());
+    cfg_cli.ledger_anchor_max_attempts = 1;
+    let hub_cli = Hub::open(cfg_cli).unwrap();
+
+    append_sensitive_event(&hub_serve, "c1-a");
+    append_sensitive_event(&hub_serve, "c1-b");
+
+    // Gate the first POST inside the mock sink so `hub_cli` races against an in-flight `hub_serve`.
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    *sink.post_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+
+    let serve_ref = hub_serve.clone();
+    let serve_task = tokio::spawn(async move { publish_next(&serve_ref).await.unwrap() });
+    entered.notified().await;
+
+    // While `hub_serve` is mid-POST, more events arrive and `hub_cli` tries to publish.
+    append_sensitive_event(&hub_cli, "c2-a");
+    append_sensitive_event(&hub_cli, "c2-b");
+    match publish_next(&hub_cli).await.unwrap() {
+        AnchorPublishOutcome::InProgress { claim_expires_at } => {
+            assert!(!claim_expires_at.is_empty());
+        }
+        other => panic!("expected InProgress while serve holds claim, got {other:?}"),
+    }
+    assert_eq!(sink.hit_count.load(Ordering::SeqCst), 1, "CLI must not POST while serve holds claim");
+
+    // Release `hub_serve`; it records batch 1 cleanly.
+    release.notify_one();
+    let rec1 = match serve_task.await.unwrap() {
+        AnchorPublishOutcome::Published { record, .. } => record,
+        other => panic!("expected Published from serve_task, got {other:?}"),
+    };
+
+    // Now `hub_cli` publishes batch 2 cleanly after batch 1.
+    let rec2 = match publish_next(&hub_cli).await.unwrap() {
+        AnchorPublishOutcome::Published { record, .. } => record,
+        other => panic!("expected Published from CLI after serve released, got {other:?}"),
+    };
+    assert_eq!(rec2.from_seq, rec1.to_seq + 1);
+    assert_eq!(rec2.first_prev_hash, rec1.head_hash);
+
+    // Simulate a crashed publisher leaving an expired claim + pending record (rec3) after sink stored it.
+    append_sensitive_event(&hub_cli, "c3-a");
+    let crashed_rec = match hub_cli
+        .db()
+        .write(|tx| {
+            ua_store::ledger_anchor::claim_next_anchor(
+                tx,
+                "crashed-owner",
+                "2020-01-01T00:00:00+00:00",
+                "2020-01-01T00:05:00+00:00",
+            )
+        })
+        .unwrap()
+    {
+        ua_store::ledger_anchor::AnchorClaim::Claimed(r) => r,
+        other => panic!("expected Claimed for crashed_rec, got {other:?}"),
+    };
+    // Sink already received crashed_rec before the crash, and another event arrives after.
+    sink.stored.lock().unwrap().push(serde_json::to_value(&crashed_rec).unwrap());
+    append_sensitive_event(&hub_cli, "c4-a");
+
+    // Recovery publisher sees the expired claim, takes over, and resends `crashed_rec` verbatim.
+    let recovered = match publish_next(&hub_cli).await.unwrap() {
+        AnchorPublishOutcome::Published { record, .. } => record,
+        other => panic!("expected Published after expired lease takeover, got {other:?}"),
+    };
+    assert!(recovered.same_range_hashes(&crashed_rec));
+
+    // Final publish anchors c4-a and verification passes across the entire history.
+    assert!(matches!(publish_next(&hub_cli).await.unwrap(), AnchorPublishOutcome::Published { .. }));
+    let report = verify_from_sink(&hub_cli).await.unwrap();
+    assert!(report.ok, "verify across concurrent + crash-recovered anchors must match: {report:?}");
+    assert_eq!(report.status, "match");
+    assert_eq!(report.unanchored_tail_events, 0);
 }
