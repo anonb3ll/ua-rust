@@ -1089,12 +1089,71 @@ pub(crate) async fn cancel_run(
     rid: String,
     reason: String,
 ) -> UaResult<Value> {
+    cancel_run_in(hub, org, actor, rid, reason, false).await
+}
+
+/// The live runs of an organization a hub owner has suspended, stopped
+/// (slice M7 of `docs/identity-migration.md`): each is cancelled through the
+/// [`cancel_run`] path with `reason`, so it ends `cancelled` on the hub's
+/// side, terminal and never retried, instead of calling on and being refused
+/// `organization_suspended` until its lease runs out. Suspension is what
+/// refuses every other dispatch write in the organization, so the
+/// organization check is skipped here, and only here: the organization must
+/// be suspended now (else `organization_active`), and each run is still
+/// loaded by `(org, run_id)`. Returns one entry per run.
+pub(crate) async fn stop_runs_of_suspended_org(
+    hub: &Hub,
+    org: &str,
+    actor: &str,
+    reason: &str,
+) -> UaResult<Vec<Value>> {
+    let o = org.to_string();
+    let runs: Vec<String> = hub
+        .db()
+        .read_async(move |c| {
+            if ua_store::org::org_status(c, &o)?.as_deref() != Some("suspended") {
+                return Err(UaError::denied(
+                    "organization_active",
+                    format!("organization {o:?} is not suspended; its runs are stopped by dispatch_cancel"),
+                ));
+            }
+            ua_store::org::live_dispatch_run_ids(c, &o)
+        })
+        .await?;
+    let mut out = Vec::with_capacity(runs.len());
+    for rid in runs {
+        let res =
+            cancel_run_in(hub, org.to_string(), actor.to_string(), rid.clone(), reason.to_string(), true)
+                .await;
+        out.push(match res {
+            Ok(v) => json!({
+                "run_id": rid,
+                "state": v.get("state").cloned().unwrap_or(Value::Null),
+                "cessation": v.get("cessation").cloned().unwrap_or(Value::Null),
+                "refused": v.get("reason").cloned().filter(|_| v["ok"] == json!(false)),
+            }),
+            Err(e) => json!({ "run_id": rid, "error": e.to_string() }),
+        });
+    }
+    Ok(out)
+}
+
+async fn cancel_run_in(
+    hub: &Hub,
+    org: String,
+    actor: String,
+    rid: String,
+    reason: String,
+    suspended_org_stop: bool,
+) -> UaResult<Value> {
     // 1. Record the intent (state unchanged) as a compare-and-swap.
     let (rid2, actor2, reason2, org2) = (rid.clone(), actor.clone(), reason.clone(), org.clone());
     let intent = hub
         .db()
         .write_async(move |tx| {
-            require_org(tx, &org2)?;
+            if !suspended_org_stop {
+                require_org(tx, &org2)?;
+            }
             let Some(run) = load_run(tx, &org2, &rid2)? else {
                 return Ok(Err(refusal("unknown_run", &rid2, json!({}))));
             };

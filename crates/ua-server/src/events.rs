@@ -92,6 +92,9 @@ const AUTH_CHANNELS: &[&str] = &[
     // M3): a stream of that person re-checks now, not at the next tick.
     "agent.org.membership",
     "agent.user.status",
+    // An organization suspended or reactivated (slice M7): its streams
+    // re-check now and close, rather than reading on until the next tick.
+    "agent.org.status",
     "agent.profile.changed",
     "agent.config.revision",
 ];
@@ -1259,6 +1262,7 @@ mod tests {
             "agent.org.settings",
             "agent.org.membership",
             "agent.user.status",
+            "agent.org.status",
         ] {
             let auth = StreamAuth {
                 credential: Credential::Bearer(SecretString::from("not-a-known-token".to_string())),
