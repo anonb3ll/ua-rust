@@ -32,9 +32,11 @@
 //! permission-bearing front matter and hidden text; supporting text files are
 //! screened for hidden Unicode and credential material, executable bits are
 //! never honoured, and nothing executes at publish or install time.
-//! Paths are resolved inside the workspace without following symlinks, and
-//! outputs never carry the hub's filesystem paths. Events: `skill.published`,
-//! `skill.assigned` and `skill.unassigned`, in the same transaction.
+//! Paths are resolved inside the workspace without following symlinks (on
+//! Unix, workspace reads open each segment with `openat` + `O_NOFOLLOW` from
+//! the workspace root fd), and outputs never carry the hub's filesystem paths.
+//! Events: `skill.published`, `skill.assigned` and `skill.unassigned`, in the
+//! same transaction.
 //!
 //! Organizations: every version, assignment and staged publish belongs to
 //! one organization (`org_id`, `skill_registry.v2.tenant_keys` and
@@ -5096,6 +5098,33 @@ mod tests {
             std::fs::read_to_string(trap_backup.join("unknown.txt")).unwrap(),
             "keep me",
             "unverified backup containing unknown files must never be deleted"
+        );
+    }
+
+    #[test]
+    fn stage_refuses_enforced_profile_without_fs_read() {
+        use ua_core::{ActorKind, Caller, Profile, identity::Transport};
+
+        let ws = tempfile::tempdir().unwrap();
+        let cfg = ua_core::Config { workspace: Some(ws.path().to_path_buf()), ..Default::default() };
+        let hub = crate::Hub::in_memory(cfg).unwrap();
+        let caller = Caller {
+            label: "ops-bot".into(),
+            kind: ActorKind::Agent,
+            profile: Profile::Operator,
+            enforce_profile: true,
+            session_key: Some("s-op".into()),
+            transport: Transport::Mcp,
+            org_id: ua_core::DEFAULT_ORG.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        let ctx = ToolCtx { hub, caller };
+        let err = stage(&ctx, "ops-bot", Some("demo-skill".into()), "skills/demo-skill").unwrap_err();
+        assert_eq!(err.reason_code(), Some("profile_denied"), "{err:?}");
+        assert!(
+            err.to_string().contains("reads the workspace"),
+            "expected stage()'s own fs_read guard message, got: {err}"
         );
     }
 }
