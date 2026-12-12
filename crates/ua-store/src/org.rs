@@ -143,6 +143,19 @@ pub fn org_status(conn: &Connection, org_id: &str) -> UaResult<Option<String>> {
     Ok(conn.query_row("SELECT status FROM orgs WHERE id = ?1", [org_id], |r| r.get(0)).optional()?)
 }
 
+/// The ids of organization `org_id`'s live dispatch runs (`claimed`,
+/// `launched` or `running`, no termination recorded), oldest first: what an
+/// organization suspension stops (slice M7 of `docs/identity-migration.md`).
+pub fn live_dispatch_run_ids(conn: &Connection, org_id: &str) -> UaResult<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT run_id FROM dispatch_runs WHERE org_id = ?1 \
+         AND state IN ('claimed','launched','running') AND termination_outcome IS NULL \
+         ORDER BY created_at, run_id",
+    )?;
+    let ids = stmt.query_map([org_id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    Ok(ids)
+}
+
 fn sql_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }

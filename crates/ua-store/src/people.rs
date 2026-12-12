@@ -540,6 +540,10 @@ pub const USER_STATUS_CHANNEL: &str = "agent.user.status";
 /// The ledger channel of one organization created (slice M3, `org_create`).
 pub const ORG_CREATED_CHANNEL: &str = "agent.org.created";
 
+/// The ledger channel of one organization status change (slice M7): a hub
+/// owner suspending or reactivating an `orgs` row.
+pub const ORG_STATUS_CHANNEL: &str = "agent.org.status";
+
 /// One row of an organization's roster.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct RosterRow {
@@ -652,6 +656,27 @@ pub fn set_user_status(tx: &mut WriteTx<'_>, user_id: &str, status: &str) -> UaR
     Ok(tx.execute(
         "UPDATE users SET status = ?2 WHERE id = ?1 AND status IS NOT ?2",
         params![user_id, status],
+    )?)
+}
+
+/// Set `orgs.status` (`active` or `suspended`; slice M7). Returns rows
+/// changed.
+pub fn set_org_status(tx: &mut WriteTx<'_>, org_id: &str, status: &str) -> UaResult<usize> {
+    Ok(tx
+        .execute("UPDATE orgs SET status = ?2 WHERE id = ?1 AND status IS NOT ?2", params![org_id, status])?)
+}
+
+/// What a suspension leaves in place in organization `org_id` (slice M7):
+/// live Control Center sessions and active agent tokens. Kept, not revoked,
+/// so reactivation restores them; the registry refuses their calls while the
+/// organization is suspended. `now` is the hub clock's (`Config::clock`), so a
+/// session's expiry is judged on the same clock the hub uses everywhere else.
+pub fn org_live_credentials(c: &Connection, org_id: &str, now: &str) -> UaResult<(i64, i64)> {
+    Ok(c.query_row(
+        "SELECT (SELECT COUNT(*) FROM ui_sessions WHERE org_id = ?1 AND revoked_at IS NULL AND expires_at > ?2), \
+                (SELECT COUNT(*) FROM agent_tokens WHERE org_id = ?1 AND status = 'active')",
+        params![org_id, now],
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
 }
 
