@@ -227,7 +227,11 @@ async fn execute(ctx: &ToolCtx, a: GatewayArgs, t: &mut Trace) -> UaResult<Value
     let _slot = try_slot(&server.name)?;
     // Verify stdio binary pinning before decrypting secrets or spending an approval.
     let verified = super::verify_stdio_binary(&server).await?;
-    // Before the approval: a call bound to fail must not spend a pass.
+    // Local preflight (binary pin, secrets) runs before the approval so a call
+    // bound to fail locally does not spend a pass. The live `tools/list` check
+    // for `tool_sha256` runs inside the opened session after the approval (and
+    // before `call_tool`), so a post-approval rug-pull refuses without running
+    // and forces a re-pin + fresh approval.
     let (secrets, fingerprints) = load_secrets(ctx, &server).await?;
     let forms = redactor(&secrets);
     // The approval binds the credentials and pinned digests as well:

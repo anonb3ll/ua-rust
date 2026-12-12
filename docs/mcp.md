@@ -117,6 +117,7 @@ the approval queue.
 | `url`, `address_scope` | streamable_http only. See [Address scope](#address-scope). |
 | `secrets` | Managed secrets injected by name: `bearer` (HTTP `Authorization`), `header:<Name>` (another HTTP header) or `env:<NAME>` (a stdio child's environment). Each must be bound to consumer `mcp:<name>`. At most 8. |
 | `tools` | Every downstream tool the gateway may call, classified `read` or `write` by the reviewer. 1-256 entries. Nothing the server says about its own tools (annotations, its tool list) changes this. |
+| `tool_sha256` | Optional map of catalogued tool name to 64-character lowercase hex SHA-256 of its canonical JSON definition `{"description": ..., "input_schema": ..., "name": ...}` (object keys sorted recursively; a missing description hashes as `""`). Obtain digests from `mcp_gateway` with `action: "list", live: true` (`definition_sha256`). Because `tool_sha256` is part of the spec, `spec_sha256` and approvals commit to it; updating a pin requires a spec edit and a fresh human approval. |
 | `read_profiles` | Profiles whose sessions may call the read tools. Empty: operators (verified humans, `human_identities`) only, so a server meant for agents names their profiles. An anonymous caller never reads from a server with `secrets`. |
 | `timeout_s` | One call's budget, connection included: 1-120, default 30. |
 
@@ -196,18 +197,26 @@ name cannot be both declared in config and registered.
 7. The server's secrets decrypt for consumer `mcp:<server>`.
 8. A write, or a call a policy rule sends to approval, needs a one-time human
    approval. A write's approval binds the server, the tool, the exact
-   arguments, the spec hash, any pinned `binary_sha256` and each injected
-   secret's keyed fingerprint (`secrets: {name: fingerprint}`) under the queue
-   name `mcp_gateway_write`, so a credential or stdio binary replaced after
-   the approval needs a new one. The first call parks with an `approval_id`,
-   and the identical call runs once a human approves it. Steps 5-7 come first,
-   so a call that would fail anyway does not spend the approval.
-9. The call runs within the server's timeout.
+   arguments, the spec hash, any pinned `binary_sha256` or `tool_sha256`, and
+   each injected secret's keyed fingerprint (`secrets: {name: fingerprint}`)
+   under the queue name `mcp_gateway_write`, so a credential, stdio binary, or
+   pinned tool definition replaced after the approval needs a new one. The
+   first call parks with an `approval_id`, and the identical call runs once a
+   human approves it. Steps 5-7 come first, so a call that would fail locally
+   does not spend the approval.
+9. The call runs within the server's timeout. When `tool_sha256` pins the tool,
+   the gateway fetches `tools/list` inside the opened session before calling
+   `call_tool` and refuses (`tool_definition_changed`, audited on
+   `agent.mcp_gateway.call`) if the digest differs, the tool is omitted or
+   listed more than once, or the listing exceeds 20 pages; to accept an
+   intentional change, update `tool_sha256` via a spec edit (re-registration or
+   config update) and approve it again.
 
-`action: "list"` returns the catalogued tools and their class. With
-`live: true` it also asks the server for each catalogued tool's description
-and input schema, and counts the uncatalogued tools without naming them.
-`live` counts as a read.
+`action: "list"` returns the catalogued tools, their class, and any configured
+`pinned_sha256`. With `live: true` it also asks the server for each catalogued
+tool's description, input schema, live `definition_sha256`, and (when pinned)
+`pin_match`, and counts the uncatalogued tools without naming them. `live`
+counts as a read.
 
 The result is `{server, tool, access, is_error, content, structured_content?,
 truncated?, untrusted: true, trust}`. `content` keeps text blocks; other block
@@ -273,6 +282,9 @@ with `is_error: true`.
 - The client uses the `initialize` handshake (protocol 2025-11-25). Servers
   that only speak the stateless 2026-07-28 revision are not reached yet.
 - Each call opens a fresh session: a stdio server starts once per call.
+- `tool_sha256` pins what the downstream server advertises in `tools/list`
+  (catching description and schema rug-pulls before `call_tool`), not what the
+  remote implementation actually executes at runtime.
 - Stdio `binary_sha256` pins the executable file at `command` itself, not
   shared libraries or script files passed in `args` to a generic interpreter
   (such as `node` or `python3`), and cannot close a concurrent filesystem
