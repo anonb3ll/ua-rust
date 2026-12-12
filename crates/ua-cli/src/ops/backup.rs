@@ -59,6 +59,9 @@ pub struct RestoreArgs {
     #[arg(long)]
     pub force: bool,
     /// Require the backup file's SHA-256 digest to match this 64-character hex value.
+    /// Record and retrieve this digest outside the backup store: the sibling
+    /// `.sha256.json` manifest is unsigned and must not be trusted from an
+    /// untrusted backup directory.
     #[arg(long)]
     pub expected_sha256: Option<String>,
     /// Allow non-dry-run restore without `--expected-sha256`.
@@ -71,9 +74,11 @@ pub struct RestoreArgs {
     #[arg(long)]
     pub no_safety_backup: bool,
     /// Invalidate active UI sessions, login links, passkey challenges
-    /// (`webauthn_states`), OAuth grants/tokens/codes/requests, and node
-    /// session credentials inside the restore transaction (does not revoke
-    /// `agent_tokens`, static `UA_AGENT_TOKENS`, or `managed_secrets`).
+    /// (`webauthn_states`), OAuth grants/tokens/codes/requests, node session
+    /// credentials, passkeys, `agent_tokens`, unconsumed approved `approvals`
+    /// passes, and active `policy_authorizations` inside the restore
+    /// transaction (static `UA_AGENT_TOKENS`, `ui_keys`, and `managed_secrets`
+    /// ciphertext still require separate rotation).
     #[arg(long)]
     pub revoke_sessions: bool,
 }
@@ -176,6 +181,7 @@ pub fn run_restore(cfg: &Config, args: RestoreArgs) -> anyhow::Result<()> {
             allow_newer: args.allow_newer,
             keep_safety_backup: !args.no_safety_backup,
             revoke_sessions: args.revoke_sessions,
+            revoke_sessions_only: false,
             expected_schema: Some((ua_tools::schema_parts(), ua_tools::optional_schema_parts())),
         },
     )?;
