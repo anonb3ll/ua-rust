@@ -66,6 +66,30 @@ const STATIC_RESOURCES: &[StaticResourceSpec] = &[
         description: "Most recent organizational memory notes visible to the caller.",
         backing_tool: "memory_list",
     },
+    StaticResourceSpec {
+        uri: "ua://plans",
+        name: "active-plans",
+        description: "Active multi-step plans visible in the caller's organization.",
+        backing_tool: "plan_manage",
+    },
+    StaticResourceSpec {
+        uri: "ua://vault/notes",
+        name: "vault-notes",
+        description: "Notes inside the configured vault visible to the caller.",
+        backing_tool: "vault_list",
+    },
+    StaticResourceSpec {
+        uri: "ua://org/chart",
+        name: "org-chart",
+        description: "Organization registry: offices, role grants, agent seats, and service identities.",
+        backing_tool: "org_registry_read",
+    },
+    StaticResourceSpec {
+        uri: "ua://org/members",
+        name: "org-members",
+        description: "Human memberships of the caller's organization (human members and hub owners only).",
+        backing_tool: "org_member_list",
+    },
 ];
 
 const RESOURCE_TEMPLATES: &[ResourceTemplateSpec] = &[
@@ -87,9 +111,21 @@ const RESOURCE_TEMPLATES: &[ResourceTemplateSpec] = &[
         description: "Scoped hybrid search across organizational memory (percent-encoded query).",
         backing_tool: "memory_search",
     },
+    ResourceTemplateSpec {
+        uri_template: "ua://plans/{id}",
+        name: "plan-detail",
+        description: "Full plan metadata, steps, checkpoints, and next actionable step in the caller's organization.",
+        backing_tool: "plan_manage",
+    },
+    ResourceTemplateSpec {
+        uri_template: "ua://vault/notes/{path}",
+        name: "vault-note",
+        description: "Read a note beneath the configured vault root by vault-relative path.",
+        backing_tool: "vault_read",
+    },
 ];
 
-/// Parsed route for a `ua://` MCP resource URI (tasks and memory).
+/// Parsed route for a `ua://` MCP resource URI (tasks, memory, plans, vault, and org).
 #[derive(Debug, PartialEq, Eq)]
 struct ResourceRoute {
     tool: &'static str,
@@ -233,6 +269,13 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceRoute, ErrorData> {
             Ok(ResourceRoute { tool: "task_list", args: json!({ "status": "doing", "fields": "compact" }) })
         }
         "memory/recent" => Ok(ResourceRoute { tool: "memory_list", args: json!({ "limit": 25 }) }),
+        "plans" => Ok(ResourceRoute {
+            tool: "plan_manage",
+            args: json!({ "action": "list", "params": { "status": "active" } }),
+        }),
+        "vault/notes" => Ok(ResourceRoute { tool: "vault_list", args: json!({ "glob": "**/*.md" }) }),
+        "org/chart" => Ok(ResourceRoute { tool: "org_registry_read", args: json!({}) }),
+        "org/members" => Ok(ResourceRoute { tool: "org_member_list", args: json!({}) }),
         _ => {
             if let Some(tail) = rest.strip_prefix("tasks/")
                 && let Some(raw_id) = tail.strip_suffix("/packet")
@@ -264,6 +307,26 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceRoute, ErrorData> {
                     ));
                 }
                 return Ok(ResourceRoute { tool: "memory_get", args: json!({ "id": id }) });
+            }
+            if let Some(raw_id) = rest.strip_prefix("plans/") {
+                let id = percent_decode(raw_id).map_err(|m| ErrorData::invalid_params(m, None))?;
+                if id.is_empty() || id.contains('/') {
+                    return Err(ErrorData::invalid_params(
+                        format!("invalid plan id in resource URI: {uri:?}"),
+                        None,
+                    ));
+                }
+                return Ok(ResourceRoute {
+                    tool: "plan_manage",
+                    args: json!({ "action": "get", "params": { "plan_id": id } }),
+                });
+            }
+            if let Some(raw_path) = rest.strip_prefix("vault/notes/") {
+                let path = percent_decode(raw_path).map_err(|m| ErrorData::invalid_params(m, None))?;
+                if path.trim().is_empty() {
+                    return Err(ErrorData::invalid_params("vault note path must not be empty", None));
+                }
+                return Ok(ResourceRoute { tool: "vault_read", args: json!({ "path": path }) });
             }
             Err(ErrorData::resource_not_found(format!("unknown resource URI: {uri:?}"), None))
         }
@@ -583,6 +646,57 @@ mod tests {
             "skill:a\0b@1",
         ] {
             assert!(parse_prompt_name(bad).is_err(), "expected refusal for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn resource_uri_parser_accepts_plans_vault_and_org_routes() {
+        assert_eq!(
+            parse_resource_uri("ua://plans").unwrap(),
+            ResourceRoute {
+                tool: "plan_manage",
+                args: json!({ "action": "list", "params": { "status": "active" } }),
+            }
+        );
+        assert_eq!(
+            parse_resource_uri("ua://plans/plan-abc").unwrap(),
+            ResourceRoute {
+                tool: "plan_manage",
+                args: json!({ "action": "get", "params": { "plan_id": "plan-abc" } }),
+            }
+        );
+        assert_eq!(
+            parse_resource_uri("ua://vault/notes").unwrap(),
+            ResourceRoute { tool: "vault_list", args: json!({ "glob": "**/*.md" }) }
+        );
+        assert_eq!(
+            parse_resource_uri("ua://vault/notes/Wiki/Architecture.md").unwrap(),
+            ResourceRoute { tool: "vault_read", args: json!({ "path": "Wiki/Architecture.md" }) }
+        );
+        assert_eq!(
+            parse_resource_uri("ua://vault/notes/Wiki%2FDesign%20Doc.md").unwrap(),
+            ResourceRoute { tool: "vault_read", args: json!({ "path": "Wiki/Design Doc.md" }) }
+        );
+        assert_eq!(
+            parse_resource_uri("ua://org/chart").unwrap(),
+            ResourceRoute { tool: "org_registry_read", args: json!({}) }
+        );
+        assert_eq!(
+            parse_resource_uri("ua://org/members").unwrap(),
+            ResourceRoute { tool: "org_member_list", args: json!({}) }
+        );
+        for bad in [
+            "ua://plans/",
+            "ua://plans/a/b",
+            "ua://plans/%00",
+            "ua://plans/%ZZ",
+            "ua://vault/notes/",
+            "ua://vault/notes/%20",
+            "ua://vault/notes/%00",
+            "ua://vault/notes/%ZZ",
+            "ua://org/unknown",
+        ] {
+            assert!(parse_resource_uri(bad).is_err(), "expected refusal for {bad:?}");
         }
     }
 }
