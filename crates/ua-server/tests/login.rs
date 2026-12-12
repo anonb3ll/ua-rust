@@ -1821,6 +1821,39 @@ async fn tenant_admin_sees_own_org_signin_and_failed_signin_telemetry_only() {
         .unwrap();
     assert!(matches!(pk_rev, Fenced::SourceGone));
 
+    //    (a2) Unverified WebAuthn assertion failure on `POST /login/passkey/finish` (`reason: "assertion_refused"`):
+    //         must keep `identity` in payload with `identity_verified: false` and attribute the ledger row
+    //         to `"system"` rather than spoofing the claimed member's actor.
+    let raw_state_id = "uaw_test_assert_fail_org_a";
+    let state_hash = ua_tools::families::tokens::digest(raw_state_id);
+    exec(
+        &hub,
+        &format!(
+            "INSERT INTO webauthn_states (id_hash, kind, label, session_hash, state, expires_at, user_id) \
+             VALUES ('{state_hash}', 'login', 'op-in-a', NULL, '{{\"org_id\":\"{ORG_A}\"}}', '2999-01-01T00:00:00+00:00', '{op_id}');"
+        ),
+    );
+    let assert_fail_resp = hub
+        .send(post_json(
+            "/login/passkey/finish",
+            &serde_json::json!({
+                "state_id": raw_state_id,
+                "credential": {
+                    "id": "Y3JlZA",
+                    "rawId": "Y3JlZA",
+                    "type": "public-key",
+                    "response": {
+                        "authenticatorData": "AAAA",
+                        "clientDataJSON": "e30",
+                        "signature": "AAAA"
+                    }
+                }
+            }),
+            &[],
+        ))
+        .await;
+    assert_eq!(assert_fail_resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+
     //    (b) Failed org switch to ORG_A by a user whose ORG_A membership cannot sign in (`auditor`),
     //        plus a switch attempt to ORG_B where the user holds no membership (must NOT write to ORG_B).
     let fresh_cookie = hub.sign_in("operator").await;
@@ -1897,13 +1930,31 @@ async fn tenant_admin_sees_own_org_signin_and_failed_signin_telemetry_only() {
     assert!(
         list_a.iter().any(|e| e["channel"] == "agent.ui.login_failed"
             && e["payload"]["method"] == "passkey"
-            && e["payload"]["reason"] == "passkey_revoked"),
-        "Org A admin must see ORG_A passkey_revoked login_failed: {ev_a}"
+            && e["payload"]["reason"] == "passkey_revoked"
+            && e["payload"]["identity_verified"] == true
+            && e["originator"] == "op-in-a"),
+        "Org A admin must see ORG_A verified passkey_revoked login_failed: {ev_a}"
     );
+    let unverified_fail = list_a
+        .iter()
+        .find(|e| {
+            e["channel"] == "agent.ui.login_failed"
+                && e["payload"]["method"] == "passkey"
+                && e["payload"]["reason"] == "assertion_refused"
+        })
+        .unwrap_or_else(|| panic!("Org A admin must see ORG_A assertion_refused login_failed: {ev_a}"));
+    assert_eq!(
+        unverified_fail["originator"], "system",
+        "unverified assertion failure must not attribute actor to claimed member: {unverified_fail}"
+    );
+    assert_ne!(unverified_fail["originator"], "op-in-a");
+    assert_eq!(unverified_fail["payload"]["identity"], "op-in-a");
+    assert_eq!(unverified_fail["payload"]["identity_verified"], false);
     assert!(
         list_a.iter().any(|e| e["channel"] == "agent.ui.login_failed"
             && e["payload"]["method"] == "switch"
-            && e["payload"]["reason"] == "membership_ineligible"),
+            && e["payload"]["reason"] == "membership_ineligible"
+            && e["payload"]["identity_verified"] == true),
         "Org A admin must see ORG_A switch membership_ineligible login_failed: {ev_a}"
     );
     assert!(

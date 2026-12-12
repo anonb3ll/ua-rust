@@ -458,27 +458,38 @@ fn login_event(m: &Membership, method: &str) -> EventInput {
 /// A failed sign-in's ledger event, attributed to the target organization on the
 /// same terms as [`login_event`]. Emitted only on bounded single-use ceremony/link
 /// or authenticated-session refusals (never on unauthenticated random probes).
+///
+/// When `identity_verified` is `false` (for example an unverified WebAuthn
+/// assertion failure), the claimed label stays in `payload.identity` with
+/// `identity_verified: false` and the ledger actor is `"system"` rather than
+/// the claimed member, so an unauthenticated caller cannot spoof attribution.
 fn login_failed_event(
     org_id: &str,
     method: &str,
     reason: &str,
     user_id: &str,
     identity: Option<&str>,
+    identity_verified: bool,
 ) -> EventInput {
     let mut payload = json!({
         "method": method,
         "reason": reason,
         "user_id": user_id,
         "org_id": org_id,
+        "identity_verified": identity_verified,
     });
     if let Some(name) = identity {
         payload["identity"] = json!(name);
     }
-    let mut ev = EventInput::new(org_id, "agent.ui.login_failed", payload);
-    if let Some(name) = identity {
-        ev = ev.by(name.to_string());
+    let ev = EventInput::new(org_id, "agent.ui.login_failed", payload);
+    if identity_verified {
+        match identity {
+            Some(name) => ev.by(name.to_string()),
+            None => ev,
+        }
+    } else {
+        ev.by("system")
     }
-    ev
 }
 
 /// A browser-session cookie (no `Max-Age`): the server-side row bounds its
@@ -893,7 +904,7 @@ pub fn commit_passkey_login(
         let identity = ua_store::people::membership_of(tx, p.org_id, p.user_id)?.map(|m| m.name);
         ledger::append(
             tx,
-            login_failed_event(p.org_id, "passkey", "passkey_revoked", p.user_id, identity.as_deref()),
+            login_failed_event(p.org_id, "passkey", "passkey_revoked", p.user_id, identity.as_deref(), true),
         )?;
         return Ok(Fenced::SourceGone);
     }
@@ -901,7 +912,14 @@ pub fn commit_passkey_login(
         let identity = ua_store::people::membership_of(tx, p.org_id, p.user_id)?.map(|m| m.name);
         ledger::append(
             tx,
-            login_failed_event(p.org_id, "passkey", "membership_ineligible", p.user_id, identity.as_deref()),
+            login_failed_event(
+                p.org_id,
+                "passkey",
+                "membership_ineligible",
+                p.user_id,
+                identity.as_deref(),
+                true,
+            ),
         )?;
         return Ok(Fenced::SourceGone);
     };
@@ -1029,7 +1047,14 @@ async fn passkey_login_finish(
                 if ua_store::people::consume_login_ceremony(tx, &id_hash, &user_id, &ua_core::time::now())? {
                     ledger::append(
                         tx,
-                        login_failed_event(&org_id, "passkey", "assertion_refused", &user_id, Some(&label)),
+                        login_failed_event(
+                            &org_id,
+                            "passkey",
+                            "assertion_refused",
+                            &user_id,
+                            Some(&label),
+                            false,
+                        ),
                     )?;
                 } else {
                     ua_store::people::delete_ceremony(tx, &id_hash)?;
@@ -1261,6 +1286,7 @@ pub fn consume_login_link(
                 "membership_ineligible",
                 &user_id,
                 identity.as_deref(),
+                true,
             ),
         )?;
         return Ok(Fenced::SourceGone);
@@ -1397,7 +1423,14 @@ pub fn commit_switch(
         if let Some(m) = ua_store::people::membership_of(tx, target, &now.user_id)? {
             ledger::append(
                 tx,
-                login_failed_event(&m.org_id, "switch", "membership_ineligible", &m.user_id, Some(&m.name)),
+                login_failed_event(
+                    &m.org_id,
+                    "switch",
+                    "membership_ineligible",
+                    &m.user_id,
+                    Some(&m.name),
+                    true,
+                ),
             )?;
         }
         return Ok(Fenced::Issued(None));
