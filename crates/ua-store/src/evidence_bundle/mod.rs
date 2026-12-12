@@ -64,8 +64,31 @@ pub use verify::{
     load_verified_hub_cross_check, verify_bundle_dir, verify_bundle_dir_with_limits,
 };
 
-/// Current bundle manifest format version.
-pub const BUNDLE_FORMAT: &str = "ua.evidence.bundle.v1";
+/// The first bundle format: receipts carry no principal pairs, and
+/// `resolver_is_requester` is decided by the receipt's labels. Still verified.
+pub const BUNDLE_FORMAT_V1: &str = "ua.evidence.bundle.v1";
+
+/// The second bundle format (#2889): a receipt may carry the requester's and
+/// the resolver's verified `(kind, id)` pairs (`requester_pair`,
+/// `resolver_pair`), read from the approval events, and
+/// `resolver_is_requester` is decided by those pairs when both are present.
+pub const BUNDLE_FORMAT_V2: &str = "ua.evidence.bundle.v2";
+
+/// Current bundle manifest format version: what the exporter writes.
+pub const BUNDLE_FORMAT: &str = BUNDLE_FORMAT_V2;
+
+/// Whether this build can verify (and sign) a bundle of manifest `format`.
+pub fn is_known_bundle_format(format: &str) -> bool {
+    format == BUNDLE_FORMAT_V1 || format == BUNDLE_FORMAT_V2
+}
+
+/// Whether a receipt in a bundle of manifest `format` may carry principal
+/// pairs (`requester_pair`, `resolver_pair`) and their provenance
+/// (`requester_pair_source`, `requester_pair_ref`,
+/// `resolver_is_requester_source`).
+pub fn receipts_carry_pairs(format: &str) -> bool {
+    format == BUNDLE_FORMAT_V2
+}
 
 /// Default artifact content mode (hash-only per Decision 2).
 pub const ARTIFACT_CONTENT_HASH_ONLY: &str = "hash_only";
@@ -579,6 +602,42 @@ pub fn revised_event_positions(events: &[BundleLedgerEvent]) -> HashMap<i64, usi
     out
 }
 
+/// The approval id an `agent.approval.requested` payload names: `approval_id`
+/// in this hub's events, or `ref_id` (a decimal string, with `kind:
+/// "approval"`) in events imported from the previous hub. An imported request
+/// records no `requested_by` pair, so its receipt decides by labels; without
+/// this, every imported approval would read as having no request at all and
+/// export would refuse it as `requester_pair_unavailable`.
+pub fn requested_approval_id(payload: &Value) -> Option<i64> {
+    requested_approval_id_and_source(payload).map(|(aid, _)| aid)
+}
+
+/// [`requested_approval_id`] and which key named it:
+/// [`REQUESTED_ID_BY_APPROVAL_ID`] (preferred when a row carries both) or
+/// [`REQUESTED_ID_BY_REF_ID`] (the imported shape).
+pub fn requested_approval_id_and_source(payload: &Value) -> Option<(i64, &'static str)> {
+    if let Some(aid) = payload.get("approval_id").and_then(Value::as_i64) {
+        return Some((aid, REQUESTED_ID_BY_APPROVAL_ID));
+    }
+    if payload.get("kind").and_then(Value::as_str) != Some("approval") {
+        return None;
+    }
+    let raw = payload.get("ref_id").and_then(Value::as_str)?;
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok().map(|aid| (aid, REQUESTED_ID_BY_REF_ID))
+}
+
+/// `requested_id_source` when the requested event names its approval by
+/// `approval_id` (this hub's events).
+pub const REQUESTED_ID_BY_APPROVAL_ID: &str = "approval_id";
+
+/// `requested_id_source` when the requested event names its approval by
+/// `ref_id` with `kind: "approval"` (events imported from the previous hub):
+/// a fallback, so the receipt says so.
+pub const REQUESTED_ID_BY_REF_ID: &str = "ref_id";
+
 /// The hash-verified approval history in a bundle's unredacted rows.
 #[derive(Debug, Clone, Default)]
 pub struct ApprovalHistory {
@@ -599,7 +658,12 @@ impl ApprovalHistory {
                 continue;
             }
             let Ok(p) = parse_strict_json(&ev.payload) else { continue };
-            let Some(aid) = p.get("approval_id").and_then(Value::as_i64) else { continue };
+            let aid = if ev.channel == "agent.approval.requested" {
+                requested_approval_id(&p)
+            } else {
+                p.get("approval_id").and_then(Value::as_i64)
+            };
+            let Some(aid) = aid else { continue };
             match ev.channel.as_str() {
                 "agent.approval.resolved" => h.resolved.entry(aid).or_default().push(idx),
                 "agent.approval.requested" => {
@@ -934,6 +998,111 @@ pub struct ReceiptResolver {
     pub transport: Option<String>,
 }
 
+/// A verified `(kind, id)` principal pair inside an approval receipt
+/// (format [`BUNDLE_FORMAT_V2`]), copied from the approval event that records
+/// it (`requested_by_kind` / `_id`, `resolved_by_kind` / `_id`). The kind is
+/// the principal vocabulary (`agent`, `node`, `user`, ...), not the receipt
+/// actor's `human` / `agent` / `service`. A pair is compared whole, never as
+/// an id alone: the kinds are separate namespaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptPair {
+    pub kind: String,
+    pub id: String,
+}
+
+impl ReceiptPair {
+    /// The pair on an approval event payload for `side` (`requested_by`,
+    /// `resolved_by`), or `None` when it was not recorded: both keys must be
+    /// strings, and an absent or `null` key means not recorded.
+    pub fn from_event(payload: &Value, side: &str) -> Option<Self> {
+        let kind = payload.get(format!("{side}_kind"))?.as_str()?;
+        let id = payload.get(format!("{side}_id"))?.as_str()?;
+        Some(Self { kind: kind.to_string(), id: id.to_string() })
+    }
+}
+
+/// Where a format [`BUNDLE_FORMAT_V2`] receipt's requester pair was read
+/// (`requester_pair_source`): the `agent.approval.requested` event in this
+/// bundle.
+pub const REQUESTER_PAIR_SOURCE_BUNDLE: &str = "bundle";
+
+/// `requester_pair_source` when the requested event is not in the bundle: the
+/// pair (or its absence) comes from that hash-chained ledger event before the
+/// checkpoint, named by `requester_pair_ref`. Hub-asserted.
+pub const REQUESTER_PAIR_SOURCE_LEDGER: &str = "ledger";
+
+/// `resolver_is_requester_source` when both pairs decide it.
+pub const RESOLVER_IS_REQUESTER_BY_PAIR: &str = "pair";
+
+/// `resolver_is_requester_source` when a pair is missing and the two labels
+/// (both in clear) decide it. The resolver's `kind` follows: a same-label
+/// human's denial is reported as `agent`.
+pub const RESOLVER_IS_REQUESTER_BY_LABEL: &str = "label";
+
+/// `resolver_is_requester_source` when a pair is missing and a label is a
+/// [`LABEL_PLACEHOLDER`]: the checkpoint's recorded fact decides it.
+pub const RESOLVER_IS_REQUESTER_BY_SNAPSHOT: &str = "snapshot";
+
+/// The export error code when a receipt's `agent.approval.requested` event is
+/// neither in the bundle nor in the hash-chained ledger before the checkpoint.
+/// Export fails closed rather than decide by labels.
+pub const REQUESTER_PAIR_UNAVAILABLE: &str = "requester_pair_unavailable";
+
+/// The `agent.approval.requested` ledger row a hub-asserted requester pair was
+/// read from (`requester_pair_ref`, format [`BUNDLE_FORMAT_V2`]). The position
+/// uses the bundle's own sequence: `seq` (global) in a `hub` bundle, `org_seq`
+/// (organization-local) in an `org` bundle. `head_hash` is that row's
+/// `entry_hash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptPairRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_seq: Option<i64>,
+    pub head_hash: String,
+}
+
+/// Which rule decides `resolver_is_requester` for a receipt: the
+/// [`RESOLVER_IS_REQUESTER_BY_PAIR`], [`RESOLVER_IS_REQUESTER_BY_LABEL`] or
+/// [`RESOLVER_IS_REQUESTER_BY_SNAPSHOT`] arm of
+/// [`receipt_resolver_is_requester`].
+pub fn receipt_resolver_is_requester_source(
+    requester_pair: Option<&ReceiptPair>,
+    resolver_pair: Option<&ReceiptPair>,
+    requester_label: &str,
+    resolver_label: &str,
+) -> &'static str {
+    if requester_pair.is_some() && resolver_pair.is_some() {
+        RESOLVER_IS_REQUESTER_BY_PAIR
+    } else if requester_label == LABEL_PLACEHOLDER || resolver_label == LABEL_PLACEHOLDER {
+        RESOLVER_IS_REQUESTER_BY_SNAPSHOT
+    } else {
+        RESOLVER_IS_REQUESTER_BY_LABEL
+    }
+}
+
+/// Whether the resolver is the requester, as a receipt decides it: by the
+/// verified pairs when both are recorded (kind and id, never an id alone), by
+/// the labels otherwise. `None` when neither can decide (no pair on one side
+/// and a label that is a [`LABEL_PLACEHOLDER`]): the caller falls back to the
+/// hub's recorded fact.
+pub fn receipt_resolver_is_requester(
+    requester_pair: Option<&ReceiptPair>,
+    resolver_pair: Option<&ReceiptPair>,
+    requester_label: &str,
+    resolver_label: &str,
+) -> Option<bool> {
+    if let (Some(req), Some(res)) = (requester_pair, resolver_pair) {
+        return Some(req == res);
+    }
+    if requester_label == LABEL_PLACEHOLDER || resolver_label == LABEL_PLACEHOLDER {
+        return None;
+    }
+    Some(labels_equal(requester_label, resolver_label))
+}
+
 /// Ledger event pointer inside an approval receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -969,11 +1138,42 @@ pub struct ApprovalReceipt {
     pub policy_digest: Option<String>,
     pub requester: ReceiptActor,
     pub resolver: ReceiptResolver,
-    /// Whether the resolver is the requester. Recomputed from the labels when
-    /// both are in clear; the exporter's word when they are
-    /// [`LABEL_PLACEHOLDER`]s (another organization's labels in a `hub`
-    /// bundle).
+    /// The requester's verified pair, from the `agent.approval.requested`
+    /// event (format [`BUNDLE_FORMAT_V2`] only). Absent when not recorded: a
+    /// pre-upgrade request, a caller with no principal, or another
+    /// organization's approval in a `hub` bundle (its pair is `null` there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_pair: Option<ReceiptPair>,
+    /// The resolver's verified pair, from the `agent.approval.resolved` event
+    /// this receipt binds (format [`BUNDLE_FORMAT_V2`] only). Absent when not
+    /// recorded, as for [`Self::requester_pair`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolver_pair: Option<ReceiptPair>,
+    /// Where [`Self::requester_pair`] (or its absence) was read (format
+    /// [`BUNDLE_FORMAT_V2`], the default organization's approvals only):
+    /// [`REQUESTER_PAIR_SOURCE_BUNDLE`] or [`REQUESTER_PAIR_SOURCE_LEDGER`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_pair_source: Option<String>,
+    /// Which key of the `agent.approval.requested` event named this approval
+    /// (format [`BUNDLE_FORMAT_V2`], the default organization's approvals
+    /// only): [`REQUESTED_ID_BY_APPROVAL_ID`] or the imported
+    /// [`REQUESTED_ID_BY_REF_ID`]. Recomputed by the verifier when the event is
+    /// in the bundle; hub-asserted with a `ledger` source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_id_source: Option<String>,
+    /// The ledger row a [`REQUESTER_PAIR_SOURCE_LEDGER`] pair was read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_pair_ref: Option<ReceiptPairRef>,
+    /// Whether the resolver is the requester. Recomputed from the two pairs
+    /// when both are present, else from the labels when both are in clear;
+    /// the exporter's word when a label is a [`LABEL_PLACEHOLDER`] and a pair
+    /// is missing (another organization's labels in a `hub` bundle).
     pub resolver_is_requester: bool,
+    /// Which rule decided [`Self::resolver_is_requester`] (format
+    /// [`BUNDLE_FORMAT_V2`]): `pair`, `label` or `snapshot`, recomputed by the
+    /// verifier from the pairs and labels present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolver_is_requester_source: Option<String>,
     /// `"approved"`, `"denied"`, or `"revoked"`. Free-text reasons are not
     /// carried: they are not in the ledger and change on a later resolution.
     pub decision: String,
@@ -1000,10 +1200,28 @@ struct ReceiptWithoutId<'a> {
     policy_revision: Option<i64>,
     request_digest: &'a str,
     requester: &'a ReceiptActor,
+    // Left out when absent, so a receipt without pairs (every format v1
+    // receipt) keeps the `receipt_id` it had before pairs existed.
+    #[serde(skip_serializing_if = "is_none_pair")]
+    requester_pair: &'a Option<ReceiptPair>,
     resolver: &'a ReceiptResolver,
+    #[serde(skip_serializing_if = "is_none_pair")]
+    resolver_pair: &'a Option<ReceiptPair>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requested_id_source: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requester_pair_ref: Option<&'a ReceiptPairRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requester_pair_source: Option<&'a str>,
     resolver_is_requester: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolver_is_requester_source: Option<&'a str>,
     run_id: &'a Option<String>,
     tool: &'a str,
+}
+
+fn is_none_pair(v: &&Option<ReceiptPair>) -> bool {
+    v.is_none()
 }
 
 impl ApprovalReceipt {
@@ -1024,8 +1242,14 @@ impl ApprovalReceipt {
             policy_revision: self.policy_revision,
             request_digest: &self.request_digest,
             requester: &self.requester,
+            requester_pair: &self.requester_pair,
             resolver: &self.resolver,
+            resolver_pair: &self.resolver_pair,
+            requester_pair_ref: self.requester_pair_ref.as_ref(),
+            requester_pair_source: self.requester_pair_source.as_deref(),
+            requested_id_source: self.requested_id_source.as_deref(),
             resolver_is_requester: self.resolver_is_requester,
+            resolver_is_requester_source: self.resolver_is_requester_source.as_deref(),
             run_id: &self.run_id,
             tool: &self.tool,
         };

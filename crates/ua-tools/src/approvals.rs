@@ -977,6 +977,25 @@ fn is_requester(row: &ApprovalRow, caller: &Caller) -> bool {
     }
 }
 
+/// Whether the resolver of `row` is its requester, as the evidence receipt
+/// decides it (`docs/evidence-export.md`, The approval receipt): by the
+/// verified `(kind, id)` pairs when the request recorded one and the resolver
+/// has one (kind and id both, never an id alone), else by the labels,
+/// trimmed and ASCII case-insensitive. Two principals that share a label are
+/// not the same resolver; a renamed agent is still its own requester.
+fn resolver_is_requester(
+    row: &ApprovalRow,
+    resolver: &str,
+    resolver_pair: (Option<&str>, Option<&str>),
+) -> bool {
+    match (row.requested_by_kind.as_deref().zip(row.requested_by_id.as_deref()), resolver_pair) {
+        (Some((kind, id)), (Some(resolver_kind), Some(resolver_id))) => {
+            kind == resolver_kind && id == resolver_id
+        }
+        _ => row.requested_by.as_deref().is_some_and(|req| req.trim().eq_ignore_ascii_case(resolver.trim())),
+    }
+}
+
 fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     let cfg = ctx.hub.cfg().clone();
@@ -1036,16 +1055,13 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             }
             other => return Err(UaError::invalid(format!("decision must be approve, deny or revoke, not {other:?}"))),
         };
-        // A requester's own deny or revoke: the pair must match (so the
-        // label's next holder after a forget is not the requester) *and* the
-        // label must be the one the request recorded. The receipt decides
-        // "the requester withdrew it" by comparing labels (export and verify,
-        // `resolver_is_requester`), so a renamed agent withdrawing under its
-        // new name would be exported as a human decision. Until receipts
-        // carry the pairs, that withdrawal is refused and waits for a human:
-        // refuse-only against both the label check before I7c and the pair
-        // check alone.
-        let by_requester = is_requester(&row, &caller) && row.requested_by.as_deref() == Some(resolver.as_str());
+        // A requester's own deny or revoke: matched by the pair when the
+        // request recorded one (so the label's next holder after a forget is
+        // not the requester, and a renamed agent still is), by the label
+        // otherwise. The receipt decides "the requester withdrew it" the
+        // same way, by pair when both events record one (#2889), so a
+        // renamed agent's withdrawal is exported as the agent's.
+        let by_requester = is_requester(&row, &caller);
         if new_status != "approved" && !ua_org::authz::human(&caller) {
             // Deny and revoke stay open to the requester.
             if !by_requester {
@@ -1075,6 +1091,7 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             // the approval is pending, and drops a withdrawn draft's text.
             crate::families::relay::approval_decided(tx, &caller, &row, new_status)?;
         }
+        let self_resolved = resolver_is_requester(&row, &resolver, (kind, id));
         let mut event = json!({
             "approval_id": row.id,
             "tool": row.tool,
@@ -1085,12 +1102,9 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             // and neither may lose it: a cross-organization receipt, whose
             // labels are redacted but whose facts are not, and an export taken
             // after a relay withdrawal overwrote the row's `resolved_by` with
-            // the canceller (#2880). Compared case-insensitively, as the
-            // receipt compares labels.
-            "resolver_is_requester": row
-                .requested_by
-                .as_deref()
-                .is_some_and(|req| req.trim().eq_ignore_ascii_case(resolver.trim())),
+            // the canceller (#2880). Decided as the receipt decides it
+            // ([`resolver_is_requester`]).
+            "resolver_is_requester": self_resolved,
             "transport": transport,
             "payload_sha256": payload_sha256(&row.tool, &row.payload),
         });

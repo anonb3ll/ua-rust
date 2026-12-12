@@ -28,10 +28,11 @@ use ua_store::evidence::{
     key_revoke, latest_signed_checkpoint, verify_checkpoint_with,
 };
 use ua_store::evidence_bundle::{
-    BUNDLE_FORMAT, BundleCheckpointFile, BundleManifest, BundleVerifyTrust, ExportAnchor,
+    BUNDLE_FORMAT, BUNDLE_FORMAT_V1, BundleCheckpointFile, BundleManifest, BundleVerifyTrust, ExportAnchor,
     ExportBundleOptions, MAX_BUNDLE_FILE_BYTES, MAX_BUNDLE_TOTAL_BYTES, PinnedHubHead, PinnedOrgHead,
-    compute_org_window_checkpoint, export_bundle_anchored, load_verified_hub_cross_check,
-    parse_ssh_ed25519_public_key, sha256_hex, snapshot_checkpoint, snapshot_load, verify_bundle_dir,
+    compute_org_window_checkpoint, export_bundle_anchored, is_known_bundle_format,
+    load_verified_hub_cross_check, parse_ssh_ed25519_public_key, sha256_hex, snapshot_checkpoint,
+    snapshot_load, verify_bundle_dir,
 };
 use ua_tools::Hub;
 
@@ -921,11 +922,12 @@ pub fn run_sign_bundle(key_file: &Path, bundle_dir: &Path, out: Option<&Path>) -
     let manifest_bytes = read_bundle_file_for_sign(bundle_dir, "manifest.json", &mut total_read)?;
     let manifest: BundleManifest = serde_json::from_slice(&manifest_bytes)
         .with_context(|| format!("parsing bundle manifest {}", bundle_dir.join("manifest.json").display()))?;
-    if manifest.format != BUNDLE_FORMAT {
+    if !is_known_bundle_format(&manifest.format) {
         anyhow::bail!(
-            "unsupported bundle format {:?} in {} (expected {:?})",
+            "unsupported bundle format {:?} in {} (expected {:?} or {:?})",
             manifest.format,
             bundle_dir.join("manifest.json").display(),
+            BUNDLE_FORMAT_V1,
             BUNDLE_FORMAT
         );
     }

@@ -906,9 +906,11 @@ async fn another_organizations_pair_is_null_in_the_default_ledger() {
 /// renamed directly in the database and a new agent, with its own id,
 /// registers the old label. The new holder of the label is not the requester
 /// (an agent that is not the requester cannot deny), though the label
-/// matches. The renamed agent's own withdrawal under its new name is refused
-/// too: the receipt compares labels to decide that the requester withdrew,
-/// so it would export the withdrawal as a human decision. A human denies it.
+/// matches: two principals sharing a label are not one. The renamed agent
+/// withdraws its own request under its new name (#2889): the pair alone
+/// makes it the requester, the resolved event records
+/// `resolver_is_requester = true`, and the evidence receipt, which now
+/// carries both pairs, exports it as the agent's own withdrawal and verifies.
 #[tokio::test]
 async fn the_requester_is_matched_by_its_principal_through_a_rename() {
     use ua_core::PrincipalKind;
@@ -961,25 +963,132 @@ async fn the_requester_is_matched_by_its_principal_through_a_rename() {
     assert_eq!(reason(&e), "not_human", "{e:?}");
     assert_eq!(h.status(request), "pending");
 
-    // The renamed agent is the requester by its pair, but under a label the
-    // request did not record its withdrawal would read in the receipt as a
-    // human's: refused, and the request stays pending.
-    let e = h
-        .call(&verified(renamed, &x), "approval_resolve", json!({ "id": request, "decision": "deny" }))
-        .await
-        .unwrap_err();
-    assert_eq!(reason(&e), "not_human", "{e:?}");
-    assert_eq!(h.status(request), "pending");
     assert!(h.payloads("agent.approval.resolved").is_empty());
 
-    // A human resolves it, recorded as a human decision.
+    // The renamed agent is the requester by its pair, under a label the
+    // request did not record: it withdraws its own request.
     let out = h
-        .call(&human(DEFAULT_ORG), "approval_resolve", json!({ "id": request, "decision": "deny" }))
+        .call(&verified(renamed, &x), "approval_resolve", json!({ "id": request, "decision": "deny" }))
         .await
         .unwrap();
     assert_eq!(out["approval"]["status"], "denied", "{out}");
     let resolved = h.payloads("agent.approval.resolved");
+    assert_eq!(resolved.len(), 1, "{resolved:?}");
+    assert_eq!(resolved[0]["resolved_by"], renamed, "{:?}", resolved[0]);
+    assert_eq!(resolved[0]["resolved_by_kind"], "agent", "{:?}", resolved[0]);
+    assert_eq!(resolved[0]["resolved_by_id"], x.as_str(), "{:?}", resolved[0]);
+    assert_eq!(resolved[0]["resolver_is_requester"], true, "{:?}", resolved[0]);
+
+    // The evidence receipt decides it by the pairs too: the agent's own
+    // withdrawal, not a human decision, and the bundle verifies.
+    let (receipt, verdict) = export_hub_bundle(&h, request);
+    assert!(verdict.ok, "{verdict:?}");
+    assert_eq!(receipt["requester"]["label"], old, "{receipt}");
+    assert_eq!(receipt["resolver"]["label"], renamed, "{receipt}");
+    assert_eq!(receipt["requester_pair"], json!({ "kind": "agent", "id": x }), "{receipt}");
+    assert_eq!(receipt["resolver_pair"], json!({ "kind": "agent", "id": x }), "{receipt}");
+    assert_eq!(receipt["resolver_is_requester"], true, "{receipt}");
+    assert_eq!(receipt["resolver"]["kind"], "agent", "{receipt}");
+}
+
+/// A pair-first decision is never an id alone, and a person who shares the
+/// requesting agent's label is not matched by pair (people carry none until
+/// memberships exist): its decision falls back to the labels, exactly as
+/// before receipts carried pairs.
+#[tokio::test]
+async fn a_withdrawal_by_a_different_principal_is_not_self_resolution() {
+    use ua_core::PrincipalKind;
+    let h = H::new();
+    let id = seed_agent(&h, DEFAULT_ORG, AGENT);
+    let verified = Caller {
+        principal_kind: Some(PrincipalKind::Agent),
+        principal_id: Some(id.clone()),
+        ..agent(DEFAULT_ORG)
+    };
+    // The operator (another label) denies: not self-resolution.
+    let a = h.pending(&verified, "denied by the operator");
+    h.call(&human(DEFAULT_ORG), "approval_resolve", json!({ "id": a, "decision": "deny" })).await.unwrap();
+    let resolved = h.payloads("agent.approval.resolved");
     assert_eq!(resolved[0]["resolver_is_requester"], false, "{:?}", resolved[0]);
+    let (receipt, verdict) = export_hub_bundle(&h, a);
+    assert!(verdict.ok, "{verdict:?}");
+    assert_eq!(receipt["resolver_is_requester"], false, "{receipt}");
+    assert_eq!(receipt["resolver"]["kind"], "human", "{receipt}");
+    assert!(receipt.get("resolver_pair").is_none(), "a person carries no pair yet: {receipt}");
+
+    // The agent withdraws its own second request: self-resolution by pair.
+    let b = h.pending(&verified, "withdrawn by the agent");
+    h.call(&verified, "approval_resolve", json!({ "id": b, "decision": "deny" })).await.unwrap();
+    let resolved = h.payloads("agent.approval.resolved");
+    assert_eq!(resolved[1]["resolver_is_requester"], true, "{:?}", resolved[1]);
+}
+
+/// Sign a hub checkpoint at the ledger head of `h`, export the bundle, sign
+/// it, verify it, and hand back approval `id`'s receipt (as JSON) and the
+/// verdict.
+fn export_hub_bundle(h: &H, id: i64) -> (Value, ua_store::evidence_bundle::BundleVerdict) {
+    use ed25519_dalek::{Signer, SigningKey};
+    use ua_store::evidence::{
+        Checkpoint, CheckpointClass, TrustAnchor, checkpoint_attach, checkpoint_write, key_add,
+    };
+    use ua_store::evidence_bundle::{
+        BundleManifest, BundleVerifyTrust, ExportBundleOptions, export_bundle, snapshot_checkpoint,
+        verify_bundle_dir,
+    };
+    let sk = SigningKey::from_bytes(&[0x42; 32]);
+    let pk = hex::encode(sk.verifying_key().to_bytes());
+    let sign = |digest_hex: &str| -> String {
+        let bytes: [u8; 32] = hex::decode(digest_hex).unwrap().try_into().unwrap();
+        hex::encode(sk.sign(&bytes).to_bytes())
+    };
+    let cp = format!("cp-approvals-{id}");
+    h.hub
+        .db()
+        .write(|tx| {
+            let now = ua_core::time::now();
+            key_add(tx, "k-approvals", &pk, &now, None)?;
+            let (seq, hash): (i64, String) =
+                tx.query_row("SELECT seq, entry_hash FROM event_log ORDER BY seq DESC LIMIT 1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?;
+            let checkpoint = Checkpoint {
+                checkpoint_id: cp.clone(),
+                class: CheckpointClass::Hub,
+                org_id: None,
+                seq: Some(seq),
+                hash: Some(hash),
+                window: None,
+                global_from_hash: None,
+                global_head_hash: None,
+                org_row_count: None,
+                org_chain_hash: None,
+                key_id: "k-approvals".into(),
+                signed_at: now.clone(),
+            };
+            let d = checkpoint_write(tx, &checkpoint, &now)?;
+            checkpoint_attach(tx, &cp, &sign(&d))?;
+            snapshot_checkpoint(tx, &cp, &now)?;
+            Ok(())
+        })
+        .unwrap();
+    let out = h._dir.path().join(format!("bundle-{id}"));
+    let opts = ExportBundleOptions {
+        checkpoint_id: cp,
+        from_seq: None,
+        from_org_seq: None,
+        exported_at: ua_core::time::now(),
+        host: "approvals-host.example.com".into(),
+        tool_version: "approvals-test".into(),
+    };
+    h.hub.db().read(|c| export_bundle(c, &out, &opts)).unwrap();
+    let m: BundleManifest =
+        serde_json::from_slice(&std::fs::read(out.join("manifest.json")).unwrap()).unwrap();
+    std::fs::write(out.join("manifest.sig"), sign(&m.digest)).unwrap();
+    let trust = BundleVerifyTrust::from_anchor(TrustAnchor { key_id: "k-approvals".into(), public_key: pk });
+    let verdict = verify_bundle_dir(&out, &trust).unwrap();
+    let receipt: Value =
+        serde_json::from_slice(&std::fs::read(out.join(format!("approvals/{id}.json"))).unwrap()).unwrap();
+    (receipt, verdict)
 }
 
 /// Slice I7c, ruling 2 of the I7c read: an approved pass is spent by the
