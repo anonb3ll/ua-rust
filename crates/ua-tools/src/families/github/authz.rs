@@ -213,7 +213,7 @@ fn refuse(tx: &mut WriteTx<'_>, org: &str, caller: &str, r: Refusal, err: UaErro
 
 /// `policy_authorization_record`.
 async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
-    if !ctx.caller.is_human() {
+    if !ua_org::authz::human(&ctx.caller) {
         return Err(UaError::denied(
             "not_human",
             "only a verified human records a policy authorization; an agent asks for an approval instead",
@@ -325,7 +325,7 @@ async fn list(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
 
 /// `policy_authorization_revoke`.
 async fn revoke(ctx: ToolCtx, a: RevokeArgs) -> UaResult<Value> {
-    if !ctx.caller.is_human() {
+    if !ua_org::authz::human(&ctx.caller) {
         return Err(UaError::denied("not_human", "only a verified human revokes a policy authorization"));
     }
     let who = ctx.caller.label.clone();
@@ -455,10 +455,11 @@ pub(crate) fn covering(
             mismatch("the authorizer may not spend its own authorization".into()),
         ));
     }
-    // The authority is the human's: someone no longer configured as a human
-    // identity cannot cover a merge any more.
+    // The authority is the human's: someone who is no longer a hub owner (the
+    // configuration no longer lists them, or their user is suspended; slice
+    // M2b) cannot cover a merge any more.
     let by = str_field(&row, "authorized_by").unwrap_or_default().to_string();
-    if !cfg.is_human(&by) {
+    if !ua_org::people::hub_owner_label(tx, cfg, &by)? {
         let r = base(RefusalReason::NotEligible).detail("authorizer_not_human");
         let err = UaError::denied(
             "authorizer_not_human",

@@ -165,7 +165,10 @@ async fn unauthenticated_requests_fail_closed_immediately_when_second_org_appear
         .hub
         .db()
         .write(|tx| {
-            tx.execute_batch("PRAGMA foreign_keys = OFF; DROP TABLE orgs;")?;
+            // Renamed, not dropped: the hub-owner bootstrap's rows reference
+            // `orgs`, and `PRAGMA foreign_keys` is a no-op inside this
+            // transaction, so a DROP would fail on them.
+            tx.execute_batch("ALTER TABLE orgs RENAME TO orgs_unreadable;")?;
             Ok(())
         })
         .unwrap();
@@ -275,6 +278,9 @@ async fn serve_http_refuses_to_bind_when_auth_off_and_second_org_exists() {
         cfg.bind = "127.0.0.1:0".parse().unwrap();
         let hub = Hub::in_memory(cfg).unwrap();
         insert_org(&hub, "org-b", status);
+        // `ua serve` runs the hub-owner bootstrap before serving (slice M2);
+        // a human bearer token acts as one only once it has (slice M2b).
+        ua_tools::people::bootstrap(&hub).unwrap();
 
         let state = AppState::new(hub, Arc::new(builtin_registry()));
         let shutdown = CancellationToken::new();

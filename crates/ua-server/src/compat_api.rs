@@ -151,10 +151,11 @@ fn may(caller: &Caller, tool: &str) -> bool {
 }
 
 /// The one "is this a human approver" rule for the compatibility API: a
-/// verified identity of kind human. `approval_detail` reports what
-/// `action_approval` will actually allow, so both use this.
-fn is_human(id: &AuthIdentity) -> bool {
-    id.verified && id.kind == ActorKind::Human
+/// verified identity that `ua_org::authz` holds human (slice M2b).
+/// `approval_detail` reports what `action_approval` will actually allow, so
+/// both use this.
+fn human_approver(id: &AuthIdentity) -> bool {
+    id.verified && ua_tools::people::human_kind(id.kind)
 }
 
 /// Normalize an ISO 8601 date or datetime to the stored UTC form. A value
@@ -481,7 +482,7 @@ async fn action_approval(
     if !id.verified {
         return err(StatusCode::UNAUTHORIZED, "authenticated identity required");
     }
-    if !is_human(&id) {
+    if !human_approver(&id) {
         return err(StatusCode::FORBIDDEN, "approval resolution requires a human identity");
     }
     let approval_id = match body.get("id") {
@@ -755,7 +756,7 @@ async fn approval_detail(
         "revoked" => "revoked",
         _ => "none",
     };
-    let human = is_human(&id);
+    let human = human_approver(&id);
     let (may_approve, why) = if row.status != "pending" {
         ("no", format!("approval is {}", row.status))
     } else if !human {

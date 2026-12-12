@@ -130,7 +130,7 @@ fn mint_tx(
         return Ok(Refused("agent_retired"));
     }
     // A revoked label, or a person's (never given an agent credential).
-    if label_refused(hub, &subject) {
+    if label_refused(hub, tx, org, &subject) {
         return Ok(Refused("label_refused"));
     }
     let reserved = agents::Reserved::of(hub.cfg());

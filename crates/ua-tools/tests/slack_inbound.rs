@@ -39,6 +39,9 @@ struct Env {
 fn env() -> Env {
     let home = tempfile::tempdir().unwrap();
     let hub = Hub::in_memory(config(home.path())).unwrap();
+    // The hub-owner bootstrap `ua serve` runs (slice M2): since M2b a mapped
+    // Slack user acts as a human only while its label is a hub owner's.
+    ua_tools::people::bootstrap(&hub).unwrap();
     Env { hub, _home: home }
 }
 
@@ -285,6 +288,7 @@ fn an_upgraded_hub_keeps_every_state_and_still_refuses_what_it_saw() {
         .unwrap();
     }
     let hub = Hub::open(cfg).unwrap();
+    ua_tools::people::bootstrap(&hub).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         // Every state carried as it was; nothing turned into `finished`.

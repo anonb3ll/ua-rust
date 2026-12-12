@@ -129,10 +129,6 @@ impl Caller {
         }
     }
 
-    pub fn is_human(&self) -> bool {
-        self.kind == ActorKind::Human
-    }
-
     /// The verified principal, both halves or neither: a caller with one
     /// half set reads as having none.
     pub fn principal(&self) -> Option<(PrincipalKind, &str)> {

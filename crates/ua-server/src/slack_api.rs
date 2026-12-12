@@ -271,7 +271,9 @@ async fn execute(
 ) {
     let command = parsed["command"].as_str().unwrap_or_default().to_string();
     // `slack_identities` maps only to `human_identities` (checked at load
-    // and again on every lookup), the default organization's.
+    // and on every lookup), the default organization's, and admission
+    // refused any mapping whose person is not a hub owner now
+    // (`ua_org::people::hub_owner_label`, slice M2b).
     let id = AuthIdentity::in_default(identity.clone(), ActorKind::Human, true);
     let caller = caller_for(&state, &id, None, Transport::Slack);
     // Refused, like a static token, while a row of another organization

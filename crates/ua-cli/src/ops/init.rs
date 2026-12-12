@@ -617,7 +617,10 @@ mod tests {
         run_inner(args, None, None, false).unwrap();
 
         let cfg = Config::load_from(&home.join("config.toml")).unwrap();
-        assert!(cfg.is_human("ops-owner"), "init operator must be recorded in human_identities");
+        assert!(
+            cfg.human_identities.iter().any(|h| h == "ops-owner"),
+            "init operator must be recorded in human_identities"
+        );
         assert_eq!(
             cfg.explicit_profile("ops-owner"),
             Some(ua_core::Profile::Operator),

@@ -576,7 +576,7 @@ fn approver(ctx: &ToolCtx, named: Option<&str>) -> UaResult<String> {
     let refusal = "only a verified human operator may approve or reject work proposal items; agents may file \
                    proposals but not decide them";
     let named = named.map(str::trim).filter(|n| !n.is_empty());
-    let Some(v) = verified(&ctx.caller).filter(|_| ctx.caller.is_human()) else {
+    let Some(v) = verified(&ctx.caller).filter(|_| ua_org::authz::human(&ctx.caller)) else {
         return Err(UaError::denied(
             "human_required",
             format!(

@@ -1001,7 +1001,7 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
                 if row.status != "pending" {
                     return Err(UaError::conflict(format!("approval {} is {}, not pending", row.id, row.status)));
                 }
-                if !caller.is_human() {
+                if !ua_org::authz::human(&caller) {
                     return Err(UaError::denied(
                         "not_human",
                         "only a verified human operator can approve (a human bearer token, or `ua call --label <human>` on the hub host)",
@@ -1046,7 +1046,7 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
         // refuse-only against both the label check before I7c and the pair
         // check alone.
         let by_requester = is_requester(&row, &caller) && row.requested_by.as_deref() == Some(resolver.as_str());
-        if new_status != "approved" && !caller.is_human() {
+        if new_status != "approved" && !ua_org::authz::human(&caller) {
             // Deny and revoke stay open to the requester.
             if !by_requester {
                 return Err(UaError::denied("not_human", "only a human or the requester can deny or revoke"));

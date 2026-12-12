@@ -1312,7 +1312,8 @@ pub(crate) async fn session_wake_opt_in(ctx: ToolCtx, a: OptInArgs) -> UaResult<
 
 pub(crate) async fn session_wake_grant(ctx: ToolCtx, a: GrantArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
-    let Some(actor) = verified(&ctx.caller).filter(|_| ctx.caller.is_human()).map(str::to_string) else {
+    let Some(actor) = verified(&ctx.caller).filter(|_| ua_org::authz::human(&ctx.caller)).map(str::to_string)
+    else {
         return Err(UaError::denied(
             "human_required",
             "only a verified human may grant or revoke session wakes; a session may only ask for them",
@@ -1380,7 +1381,7 @@ pub(crate) async fn session_wake_decline(ctx: ToolCtx, a: DeclineArgs) -> UaResu
         .map(|s| s.chars().take(MAX_DECLINE_REASON).collect::<String>());
     // A decline only restricts, so any verified human may make one, as may a
     // lifecycle operator or the session's own agent.
-    let human = ctx.caller.is_human();
+    let human = ua_org::authz::human(&ctx.caller);
     let maintainer = human
         || Authz::new(ctx.hub.cfg()).holds(
             &ctx.caller,

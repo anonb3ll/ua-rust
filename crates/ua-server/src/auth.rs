@@ -237,8 +237,12 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
     }
     let cfg = state.hub.cfg();
     if let Some(TokenIdentity { label, org_id, agent_id, recorded }) = lookup_token(state, token) {
-        // Human identities are hub configuration, the default organization's.
-        let human = org_id == ua_core::DEFAULT_ORG && cfg.is_human(&label);
+        // Only the default organization has hub owners, and a token under a
+        // hub owner's label acts as one only while that user is a hub owner
+        // (active, bootstrap-created, still configured; slice M2b). A failed
+        // read is no hub owner.
+        let human = org_id == ua_core::DEFAULT_ORG
+            && state.hub.db().read(|c| ua_tools::people::hub_owner_label(c, cfg, &label)).unwrap_or(false);
         let kind = if human { ActorKind::Human } else { ActorKind::Agent };
         if !human
             && (retired(state, &label, agent_id.as_deref())
@@ -291,6 +295,15 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
         .db()
         .read(|c| ua_tools::families::tokens::held_outside_default(c, &reserved, &subject))
         .unwrap_or(true);
+    // A person's name (a configured human identity, a bootstrap tombstone's
+    // label or a default-organization membership; slice M2b) is never an
+    // OAuth subject. `unwrap_or(true)` fails closed, not open: a failed read
+    // counts the subject as a person, and a person is refused below.
+    let person = state
+        .hub
+        .db()
+        .read(|c| ua_tools::people::is_person_label(c, cfg, ua_core::DEFAULT_ORG, &subject))
+        .unwrap_or(true);
     (audience_ok
         // The caller below is built in the default organization
         // (`AuthIdentity::in_default`), so this is what stops a grant of
@@ -300,7 +313,7 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
         // the identity in the grant's organization (compare
         // `tokens::list_oauth_sessions`, which scopes the read the same way).
         && access.org_id == ua_core::DEFAULT_ORG
-        && !cfg.is_human(&subject)
+        && !person
         && cfg.explicit_profile(&subject).is_some()
         && !elsewhere
         && !retired(state, &subject, access.subject_id.as_deref())
@@ -556,7 +569,8 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
 /// users.id)`) in the membership's organization, under its name there. Its
 /// kind is decided by the user's id, re-read on every request
 /// ([`login::UiSession::hub_owner`]): a hub owner acts as a human (the
-/// transitional operator authority every `is_human` check reads until M2b);
+/// transitional operator authority every human check reads until M2c reads
+/// roles);
 /// any other person, such as a hub owner removed from `human_identities`
 /// whose membership stays, acts as a member, which no human, agent or
 /// local-trust check admits. The one place a session becomes an identity

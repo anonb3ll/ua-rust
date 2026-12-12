@@ -68,12 +68,18 @@ fn sse_ids(text: &str) -> Vec<i64> {
     text.lines().filter_map(|l| l.strip_prefix("id: ")).filter_map(|s| s.trim().parse().ok()).collect()
 }
 
-/// [`sse_ids`] without the frame of the ledger's stamping-boundary marker,
-/// which the first append of a ledger writes and every default-organization
-/// reader may see (named by its channel on both streams).
+/// [`sse_ids`] without the frames of the ledger's stamping-boundary marker,
+/// which the first append of a ledger writes, and of the hub-owner
+/// bootstrap, which `ua serve` (and so the harness, since slice M2b) records
+/// before serving. Every default-organization reader may see both, so a
+/// replay from the start of the ledger carries them (named by their channels
+/// on both streams).
 fn sse_ids_but_marker(text: &str) -> Vec<i64> {
     text.split("\n\n")
-        .filter(|frame| !frame.contains(ledger::ACTOR_MARKER_CHANNEL))
+        .filter(|frame| {
+            !frame.contains(ledger::ACTOR_MARKER_CHANNEL)
+                && !frame.contains(ua_store::people::BOOTSTRAP_CHANNEL)
+        })
         .flat_map(sse_ids)
         .collect()
 }

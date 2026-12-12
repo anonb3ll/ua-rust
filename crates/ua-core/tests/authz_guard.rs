@@ -4,12 +4,14 @@
 //!
 //! The test scans the non-test source of every workspace crate except
 //! `ua-org` (which owns authz). In `ua-core` it skips only the files that
-//! define the primitives (`Caller::is_human`, `Config::is_human`,
-//! `Config::is_lifecycle_operator`, the identity lists, `Profile`), for the
+//! define the primitives (`Config::is_lifecycle_operator`, the identity
+//! lists, the `Caller` constructors, `Profile`), for the
 //! categories those definitions are; everything else there is counted like
 //! any crate. Per crate it counts:
 //!
-//! - `is_human_def`: definitions of `fn is_human`;
+//! - `is_human_def`: definitions of `fn is_human` (slice M2b deleted
+//!   `Caller::is_human` and `Config::is_human`; the human rule is
+//!   `ua_org::authz::human`, the kind decided from the user rows);
 //! - `is_human_call`: calls of `is_human(` (method or free function);
 //! - `lifecycle_call`: calls of `is_lifecycle_operator(`;
 //! - `operator_fn_def`: definitions of `fn is_operator…`, the ad-hoc operator
@@ -48,18 +50,12 @@ use support::{find_all, sources, without_tests};
 
 /// The checked-in counts: `(crate, category, count)`. A missing entry is 0.
 const BASELINE: &[(&str, &str, usize)] = &[
-    ("ua-cli", "is_human_call", 1),
-    // Slack identity validation inside `Config`, beside the primitive.
-    ("ua-core", "is_human_call", 2),
     ("ua-memory", "actor_kind_check", 1),
     ("ua-memory", "config_identity_read", 1),
-    ("ua-server", "actor_kind_check", 4),
+    ("ua-server", "actor_kind_check", 3),
     ("ua-server", "config_identity_read", 2),
-    ("ua-server", "is_human_call", 8),
-    ("ua-server", "is_human_def", 1),
     ("ua-tools", "actor_kind_check", 34),
     ("ua-tools", "config_identity_read", 4),
-    ("ua-tools", "is_human_call", 24),
     ("ua-tools", "operator_fn_def", 2),
     ("ua-tools", "profile_check", 13),
 ];
@@ -220,10 +216,11 @@ fn inside_profile_match(m: &str, at: usize) -> bool {
 /// Files whose definitions are the primitives themselves: a category found
 /// there is not an ad-hoc check. Only `ua-core` files are listed.
 const PRIMITIVES: &[(&str, &[&str])] = &[
-    // `Caller::is_human` and the `Caller` constructors.
-    ("ua-core/src/identity.rs", &["is_human_def", "actor_kind_check"]),
-    // `Config::is_human`, `is_lifecycle_operator` and the identity lists.
-    ("ua-core/src/config.rs", &["is_human_def", "lifecycle_call", "config_identity_read"]),
+    // The `Caller` constructors.
+    ("ua-core/src/identity.rs", &["actor_kind_check"]),
+    // `is_lifecycle_operator` and the identity lists (and the Slack mapping's
+    // load-time check that it names a configured human identity).
+    ("ua-core/src/config.rs", &["lifecycle_call", "config_identity_read"]),
     // `Profile` itself.
     ("ua-core/src/profiles.rs", &["profile_check"]),
 ];
@@ -253,11 +250,12 @@ fn tally(files: &[(PathBuf, String)]) -> BTreeMap<(String, &'static str), usize>
 }
 
 /// The `is_human` checks left outside `ua-org` (definitions and calls, every
-/// crate): slice M2 of `docs/identity-migration.md` ratchets this to zero.
+/// crate): slice M2 of `docs/identity-migration.md` ratcheted this to zero.
 /// M2a moved the Control Center sign-in onto memberships (`ua-server`'s
-/// `login.rs`, 42 -> 37); M2b sweeps the rest onto `ua_org::authz` and sets
-/// this to 0. Like [`BASELINE`], it only goes down.
-const IS_HUMAN_OUTSIDE_ORG: usize = 36;
+/// `login.rs`, 42 -> 37); M2b moved the rest onto `ua_org::authz` and
+/// `ua_org::people` (36 -> 0). It stays 0: a new check reads a membership
+/// through `ua_org`.
+const IS_HUMAN_OUTSIDE_ORG: usize = 0;
 
 fn baseline() -> BTreeMap<(String, &'static str), usize> {
     BASELINE.iter().map(|(k, c, n)| ((k.to_string(), *c), *n)).collect()
@@ -305,13 +303,10 @@ fn is_human_outside_ua_org_ratchets_to_zero() {
         .filter(|((_, cat), _)| matches!(*cat, "is_human_def" | "is_human_call"))
         .map(|(_, n)| n)
         .sum();
-    assert!(
-        total <= IS_HUMAN_OUTSIDE_ORG,
-        "{total} is_human checks outside ua-org, above {IS_HUMAN_OUTSIDE_ORG}: read a membership through ua_org"
-    );
-    assert!(
-        total >= IS_HUMAN_OUTSIDE_ORG,
-        "{total} is_human checks outside ua-org, below {IS_HUMAN_OUTSIDE_ORG}: lower IS_HUMAN_OUTSIDE_ORG to {total}"
+    // At zero the ratchet is a floor: any new check outside ua-org fails.
+    assert_eq!(
+        total, IS_HUMAN_OUTSIDE_ORG,
+        "{total} is_human checks outside ua-org: read a membership through ua_org"
     );
 }
 
