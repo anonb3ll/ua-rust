@@ -8,6 +8,7 @@ pub mod agents;
 pub mod audit;
 pub mod capability;
 pub mod code;
+pub mod compliance_packs;
 pub mod continuity;
 pub mod core_schema;
 pub mod cycles;

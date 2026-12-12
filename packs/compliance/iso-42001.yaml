@@ -1,0 +1,175 @@
+schema_version: 1
+id: iso-42001
+title: "ISO/IEC 42001:2023 (AIMS Control Areas) Evidence Mapping Pack"
+framework:
+  name: "ISO/IEC 42001:2023 Artificial Intelligence Management System (AIMS)"
+  version: "2023 (public AIMS domain areas; paywalled clause text omitted)"
+  reference_date: "2026-12-12"
+  sources:
+    - "ISO/IEC 42001:2023 public overview and AIMS governance domain areas"
+disclaimer: >-
+  This pack is a technical evidence mapping only. It is not legal advice or an
+  ISO/IEC 42001 conformity certification. Full ISO/IEC 42001:2023 clause and
+  Annex A text is copyrighted and paywalled; clause-level binding requires the
+  organization's licensed copy of the standard.
+controls:
+  - id: AIMS-LOG
+    title: "Event Logging, Traceability, and Tamper-Evident Records"
+    description: >-
+      Maps hash-chained ledger sealing, signing-key lifecycle, principal
+      stamping boundaries, and content-addressed task/deliverable records toward
+      AIMS operational logging and lifecycle traceability objectives.
+    status_note: >-
+      Mapped to public AIMS logging/traceability domain; bind to specific
+      licensed ISO/IEC 42001:2023 clauses during audit preparation.
+    evidence_events:
+      - channel: evidence.checkpoint.written
+        fields: [checkpoint_id, class, key_id, actor]
+        role: "Periodic hash-chain checkpoint creation"
+      - channel: evidence.checkpoint.signed
+        fields: [checkpoint_id, key_id, actor]
+        role: "Offline Ed25519 signature over ledger checkpoint"
+      - channel: evidence.key.added
+        fields: [key_id, algorithm, actor]
+        role: "Signing key registration"
+      - channel: evidence.key.retired
+        fields: [key_id, retired_at, actor]
+        role: "Planned signing key rotation/retirement"
+      - channel: evidence.key.revoked
+        fields: [key_id, revoked_at, actor]
+        role: "Compromised signing key revocation"
+      - channel: identity.actor.stamped_from
+        fields: [from_seq, actor]
+        role: "Principal-ID attribution boundary"
+      - channel: agent.task.created
+        fields: [task_id, priority, parent_id, actor]
+        role: "Governed task creation"
+      - channel: agent.task.completed
+        fields: [task_id, actor]
+        role: "Governed task completion"
+      - channel: agent.deliverable.created
+        fields: [org_id, deliverable_id, task_id, kind, repo, actor]
+        role: "Output deliverable creation"
+      - channel: agent.deliverable.revised
+        fields: [org_id, deliverable_id, task_id, revision_id, rev_no, identity, repo, size_bytes, actor]
+        role: "Output deliverable revision"
+      - channel: agent.deliverable.released
+        fields: [task_id, deliverable_id, revision_id, sha256, approval_id, approver, destination, actor]
+        role: "Approved deliverable release"
+      - channel: agent.deliverable.tampered
+        fields: [task_id, deliverable_id, revision_id, sha256, actor]
+        role: "Artifact integrity tamper detection"
+    bundle_artifacts:
+      - ledger/events.jsonl
+      - ledger/checkpoint.json
+      - evidence/rows.jsonl
+      - manifest.json
+      - manifest.sig
+      - anchor/commit
+    verdict_claims:
+      - integrity
+      - authorship
+      - completeness
+      - anchor
+    query_hint: "ua evidence compliance --pack iso-42001 --bundle <dir>"
+    known_gaps:
+      - "Clause-level citation requires a licensed copy of ISO/IEC 42001:2023."
+      - "Client/model inference telemetry (sdk.*, agent.log.*) is stubbed in bundles."
+      - "Log retention schedules and backup testing records are operator-managed outside the bundle."
+
+  - id: AIMS-OVERSIGHT
+    title: "Human Oversight, Authorization, and Accountability"
+    description: >-
+      Maps human-in-the-loop approval gates, separation of duties, deliverable
+      release sign-offs, and bounded agent/OAuth/session credential lifecycles
+      toward AIMS human oversight and accountability controls.
+    status_note: >-
+      Mapped to public AIMS human-oversight and access-governance domain;
+      clause-level binding requires the licensed standard.
+    evidence_events:
+      - channel: agent.approval.requested
+        fields: [approval_id, tool, requested_by, requested_by_kind, requested_by_id, payload_sha256, actor]
+        role: "Request for human oversight approval"
+      - channel: agent.approval.resolved
+        fields: [approval_id, tool, decision, resolved_by, resolved_by_kind, resolved_by_id, resolver_is_requester, transport, actor]
+        role: "Human approval or denial with separation-of-duties check"
+      - channel: agent.approval.consumed
+        fields: [approval_id, tool, payload_sha256, via, actor]
+        role: "Single-use consumption of human approval"
+      - channel: agent.deliverable.release_authorized
+        fields: [task_id, deliverable_id, revision_id, sha256, approval_id, approver, destination, root_identity, actor]
+        role: "Human sign-off on deliverable release"
+      - channel: agent.deliverable.released
+        fields: [task_id, deliverable_id, revision_id, sha256, approval_id, approver, destination, root_identity, actor]
+        role: "Completion of approved release"
+      - channel: agent.deliverable.release_cancelled
+        fields: [task_id, deliverable_id, revision_id, sha256, approval_id, approver, actor]
+        role: "Human or system cancellation of pending release"
+      - channel: agent.token.issued
+        fields: [agent, token_id, actor]
+        role: "Agent credential issuance"
+      - channel: agent.token.rotated
+        fields: [agent, previous_token_id, new_token_id, actor]
+        role: "Agent credential rotation"
+      - channel: agent.token.revoked
+        fields: [agent, agent_id, count, token_ids, reason, revoked_at, actor]
+        role: "Agent credential revocation"
+      - channel: agent.oauth.sessions_revoked
+        fields: [identity, revoked_sessions, revoked_tokens, reason, actor]
+        role: "OAuth session revocation"
+      - channel: agent.oauth.refresh_reuse
+        fields: [client_id, identity, session_id, revoked_tokens, actor]
+        role: "OAuth token-reuse containment"
+      - channel: agent.oauth.code_reuse
+        fields: [client_id, session_id, actor]
+        role: "OAuth code-replay detection"
+      - channel: hub.session_credential.minted
+        fields: [credential_id, node, agent_label, tools, idle_expires_at, expires_at, actor]
+        role: "Scoped per-run session credential mint"
+      - channel: hub.session_credential.revoked
+        fields: [credential_id, reason, actor]
+        role: "Scoped session credential revocation"
+      - channel: hub.session_credential.refused
+        fields: [check, credential_id, actor]
+        role: "Refused credential scope check"
+    bundle_artifacts:
+      - approvals/*.json
+      - policy/revisions.json
+      - artifacts/index.json
+    verdict_claims:
+      - approvals
+      - separation_of_duties
+      - artifacts
+    query_hint: "ua evidence compliance --pack iso-42001 --bundle <dir>"
+    known_gaps:
+      - "Clause-level citation requires a licensed copy of ISO/IEC 42001:2023."
+      - "Human resolver verified principal pairs remain hub-asserted until M1 user memberships are active."
+      - "Organizational role assignments, training/competence records, and AI risk/impact assessments sit outside software."
+
+  - id: AIMS-CHANGE
+    title: "Configuration, Policy, and Third-Party Tool Governance"
+    description: >-
+      Maps approval-gated changes to governance policies, agent profiles,
+      approval rules, and external MCP server integrations toward AIMS change
+      and supplier/tool-interface controls.
+    status_note: >-
+      Mapped to public AIMS policy/tool-change domain; clause-level binding
+      requires the licensed standard.
+    evidence_events:
+      - channel: agent.config.revision
+        fields: [schema, kind, revision, action, parent_revision, restores_revision, document_sha256, raw_sha256, approval_id, diff, actor]
+        role: "Versioned, approval-gated policy/profile/approval-rule changes and rollbacks"
+      - channel: agent.mcp_server
+        fields: [op, name, spec_sha256, review_expires_at, approval_id, orphaned_secrets, actor]
+        role: "Third-party MCP tool server registration, spec-digest pinning, and review expiry"
+    bundle_artifacts:
+      - policy/revisions.json
+      - approvals/*.json
+    verdict_claims:
+      - approvals
+      - integrity
+    query_hint: "ua evidence compliance --pack iso-42001 --bundle <dir>"
+    known_gaps:
+      - "Clause-level citation requires a licensed copy of ISO/IEC 42001:2023."
+      - "agent.config.revision.diff is HubOnlyText (stubbed in org bundles); runtime policy denials (agent.gateway.decision) and harness-config updates are stubbed."
+      - "Does not cover AI model development lifecycle, training-data quality governance, internal AIMS audits, management review minutes, or CAPA records."
