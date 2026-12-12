@@ -124,10 +124,11 @@ const ALLOWED_READERS: &[AllowedReader] = &[
     },
     AllowedReader {
         path: "ua-store/src/evidence_bundle/export.rs",
-        count: 4,
+        count: 5,
         kinds: &[ReaderKind::HubInternal],
-        reason: "store-level hub evidence bundle export (including the requester pairs of requests \
-                 before an incremental bundle's window, #2889); no tenant caller",
+        reason: "store-level hub evidence bundle export (including the requested rows of requests \
+                 before an incremental bundle's window and their org-local position, #2889); no \
+                 tenant caller",
     },
     AllowedReader {
         path: "ua-store/src/evidence_bundle/snapshot.rs",

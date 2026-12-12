@@ -37,11 +37,12 @@ use super::{
     BundleCheckpointFile, BundleLedgerEvent, BundleManifest, CoveredArtifact, EvidenceRow, LABEL_PLACEHOLDER,
     ManifestCounts, PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL,
     RELEASE_NOT_IN_BUNDLE, RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED,
-    RELEASE_UNRELEASED, ReceiptActor, ReceiptLedgerRef, ReceiptPair, ReceiptResolver, ReleaseEvent,
-    ReleaseState, RowOwner, WithheldReport, bundle_complete_from_genesis, cmp_ts, config_policy_events,
-    derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel, normalize_decision,
-    normalize_ts_utc, receipt_resolver_is_requester, release_events, release_state, revised_event_positions,
-    row_owner,
+    RELEASE_UNRELEASED, REQUESTER_PAIR_SOURCE_BUNDLE, REQUESTER_PAIR_SOURCE_LEDGER,
+    REQUESTER_PAIR_UNAVAILABLE, ReceiptActor, ReceiptLedgerRef, ReceiptPair, ReceiptPairRef, ReceiptResolver,
+    ReleaseEvent, ReleaseState, RowOwner, WithheldReport, bundle_complete_from_genesis, cmp_ts,
+    config_policy_events, derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel,
+    normalize_decision, normalize_ts_utc, receipt_resolver_is_requester,
+    receipt_resolver_is_requester_source, release_events, release_state, revised_event_positions, row_owner,
 };
 
 /// Options for [`export_bundle`].
@@ -1460,8 +1461,8 @@ fn collect_approval_receipts(
     // The requester pairs of requests this bundle does not carry (an
     // incremental bundle that starts after the request), read from the
     // hash-chained ledger rather than the approvals row.
-    let prior_requested_pairs = if approval_event_refs.values().any(|r| r.requested.is_none()) {
-        requested_pairs_up_to(conn, head_seq)?
+    let prior_requested = if approval_event_refs.values().any(|r| r.requested.is_none()) {
+        requested_events_up_to(conn, head_seq)?
     } else {
         HashMap::new()
     };
@@ -1542,14 +1543,52 @@ fn collect_approval_receipts(
         // else from the ledger before the checkpoint). Another
         // organization's pairs are `null` in the default ledger and never
         // reach a receipt.
-        let (requester_pair, resolver_pair) = if row_org == DEFAULT_ORG {
-            let requester_pair = match ev_ref.requested.as_ref() {
-                Some(p) => ReceiptPair::from_event(p, "requested_by"),
-                None => prior_requested_pairs.get(&raw_aid).cloned().flatten(),
+        //
+        // A pair read from the ledger names its row (`requester_pair_ref`).
+        // When the requested event is in neither place, export fails closed
+        // (`requester_pair_unavailable`) instead of deciding by labels; a
+        // requested event that records no pair (a pre-upgrade request) still
+        // decides by labels.
+        let (requester_pair, resolver_pair, requester_pair_source, requester_pair_ref) = if row_org
+            == DEFAULT_ORG
+        {
+            let (requester_pair, source, pair_ref) = match ev_ref.requested.as_ref() {
+                Some(p) => (ReceiptPair::from_event(p, "requested_by"), REQUESTER_PAIR_SOURCE_BUNDLE, None),
+                None => {
+                    let Some(row) = prior_requested.get(&raw_aid) else {
+                        return Err(UaError::conflict_code(
+                            REQUESTER_PAIR_UNAVAILABLE,
+                            format!(
+                                "approval {raw_aid}: its agent.approval.requested event is neither in the \
+                                     bundle nor in the hash-chained ledger before the checkpoint, so the \
+                                     requester pair cannot be read; refusing to decide resolver_is_requester \
+                                     by labels"
+                            ),
+                        ));
+                    };
+                    let pair_ref = match class {
+                        CheckpointClass::Hub => ReceiptPairRef {
+                            seq: Some(row.seq),
+                            org_seq: None,
+                            head_hash: row.entry_hash.clone(),
+                        },
+                        CheckpointClass::Org => ReceiptPairRef {
+                            seq: None,
+                            org_seq: Some(org_seq_of(conn, &row_org, row.seq)?),
+                            head_hash: row.entry_hash.clone(),
+                        },
+                    };
+                    (row.pair.clone(), REQUESTER_PAIR_SOURCE_LEDGER, Some(pair_ref))
+                }
             };
-            (requester_pair, ReceiptPair::from_event(ev_payload, "resolved_by"))
+            (
+                requester_pair,
+                ReceiptPair::from_event(ev_payload, "resolved_by"),
+                Some(source.to_string()),
+                pair_ref,
+            )
         } else {
-            (None, None)
+            (None, None, None, None)
         };
         // By pair when both sides carry one, by label otherwise (the rule of
         // every pre-upgrade receipt); the checkpoint's recorded fact when a
@@ -1563,6 +1602,14 @@ fn collect_approval_receipts(
             Some(same) => same,
             None => snapshot_self_resolved()?,
         };
+        // Which of the three arms decided it, so a label-decided receipt is
+        // visible: its resolver kind follows the labels.
+        let resolver_is_requester_source = receipt_resolver_is_requester_source(
+            requester_pair.as_ref(),
+            resolver_pair.as_ref(),
+            &req_label,
+            &resolver_label,
+        );
 
         // `request_digest`, `run_id` and `attempt` come from the checkpoint's
         // frozen facts: relay strips `approvals.payload` and dispatch links
@@ -1623,7 +1670,10 @@ fn collect_approval_receipts(
             },
             requester_pair,
             resolver_pair,
+            requester_pair_source,
+            requester_pair_ref,
             resolver_is_requester,
+            resolver_is_requester_source: Some(resolver_is_requester_source.to_string()),
             decision,
             decided_at,
             expires_at,
@@ -1641,27 +1691,53 @@ fn collect_approval_receipts(
     Ok(out)
 }
 
-/// The verified requester pair of every approval whose hash-verified
-/// `agent.approval.requested` event is at or before global `head_seq`, keyed
-/// by raw approval id (`None` when that event records no pair). Ledger rows
-/// are append-only, so a re-export of the same checkpoint reads the same
-/// pairs; the `approvals` row's pair columns are never read.
-fn requested_pairs_up_to(conn: &Connection, head_seq: i64) -> UaResult<HashMap<i64, Option<ReceiptPair>>> {
+/// An approval's hash-verified `agent.approval.requested` ledger row: its
+/// global position, `entry_hash` and recorded requester pair (`None` when it
+/// records none).
+struct RequestedRow {
+    seq: i64,
+    entry_hash: String,
+    pair: Option<ReceiptPair>,
+}
+
+/// The `agent.approval.requested` row of every approval whose hash-verified
+/// event is at or before global `head_seq`, keyed by raw approval id (the last
+/// one when an approval has several). Ledger rows are append-only, so a
+/// re-export of the same checkpoint reads the same rows; the `approvals`
+/// row's pair columns are never read.
+fn requested_events_up_to(conn: &Connection, head_seq: i64) -> UaResult<HashMap<i64, RequestedRow>> {
     let mut out = HashMap::new();
     if !table_exists(conn, "event_log")? {
         return Ok(out);
     }
     let mut stmt = conn.prepare(
-        "SELECT payload FROM event_log WHERE channel = 'agent.approval.requested' \
+        "SELECT seq, entry_hash, payload FROM event_log WHERE channel = 'agent.approval.requested' \
          AND entry_hash IS NOT NULL AND seq <= ?1 ORDER BY seq ASC",
     )?;
-    let rows = stmt.query_map([head_seq], |r| r.get::<_, String>(0))?;
+    let rows = stmt.query_map([head_seq], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+    })?;
     for row in rows {
-        let Ok(payload) = parse_strict_json(&row?) else { continue };
+        let (seq, entry_hash, payload) = row?;
+        let Ok(payload) = parse_strict_json(&payload) else { continue };
         let Some(aid) = payload.get("approval_id").and_then(Value::as_i64) else { continue };
-        out.insert(aid, ReceiptPair::from_event(&payload, "requested_by"));
+        out.insert(
+            aid,
+            RequestedRow { seq, entry_hash, pair: ReceiptPair::from_event(&payload, "requested_by") },
+        );
     }
     Ok(out)
+}
+
+/// The organization-local position (`org_seq`) of the global ledger row at
+/// `seq`: the count of `org_id`'s hashed rows up to it, as an `org` bundle
+/// numbers its events.
+fn org_seq_of(conn: &Connection, org_id: &str, seq: i64) -> UaResult<i64> {
+    Ok(conn.query_row(
+        "SELECT COUNT(*) FROM event_log WHERE org_id = ?1 AND entry_hash IS NOT NULL AND seq <= ?2",
+        rusqlite::params![org_id, seq],
+        |r| r.get(0),
+    )?)
 }
 
 fn collect_evidence_rows(

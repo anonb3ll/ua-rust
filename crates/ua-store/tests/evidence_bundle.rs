@@ -3316,7 +3316,11 @@ fn check_seven_is_not_applicable_without_an_approve() {
 
 // --- #2889: receipts carry the principal pairs ----------------------------------------------------
 
-use ua_store::evidence_bundle::{BUNDLE_FORMAT, BUNDLE_FORMAT_V1, BUNDLE_FORMAT_V2, ReceiptPair};
+use ua_store::evidence_bundle::{
+    BUNDLE_FORMAT, BUNDLE_FORMAT_V1, BUNDLE_FORMAT_V2, REQUESTER_PAIR_SOURCE_BUNDLE,
+    REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_UNAVAILABLE, RESOLVER_IS_REQUESTER_BY_LABEL,
+    RESOLVER_IS_REQUESTER_BY_PAIR, RESOLVER_IS_REQUESTER_BY_SNAPSHOT, ReceiptPair, ReceiptPairRef,
+};
 
 /// #2889: a hub bundle with one withdrawal (`deny`) of approval 10, written as
 /// `approval_resolve` writes it: the requested event with the requester's label
@@ -3543,6 +3547,9 @@ fn a_pre_upgrade_v1_bundle_verifies_by_its_labels() {
         edit_receipt(dir, 10, |r| {
             r.requester_pair = None;
             r.resolver_pair = None;
+            r.requester_pair_source = None;
+            r.requester_pair_ref = None;
+            r.resolver_is_requester_source = None;
         });
         let mp = dir.join("manifest.json");
         let mut m: BundleManifest = read_json(&mp);
@@ -3554,12 +3561,27 @@ fn a_pre_upgrade_v1_bundle_verifies_by_its_labels() {
     let v = verify_bundle_dir(&dir, &fixture_anchor_trust(&pk)).unwrap();
     assert!(v.ok, "a v1 bundle with pair-carrying events verifies by its labels: {v:?}");
 
-    // A v1 receipt carrying a pair is refused.
-    for field in ["requester_pair", "resolver_pair"] {
+    // A v1 receipt carrying a pair, or any of the pair provenance fields, is
+    // refused.
+    for field in [
+        "requester_pair",
+        "resolver_pair",
+        "requester_pair_source",
+        "requester_pair_ref",
+        "resolver_is_requester_source",
+    ] {
         let tmp = tempdir().unwrap();
         copy_dir_recursive(&dir, tmp.path());
         edit_receipt(tmp.path(), 10, |r| match field {
             "requester_pair" => r.requester_pair = pair("agent", AGENT_X),
+            "requester_pair_source" => r.requester_pair_source = Some(REQUESTER_PAIR_SOURCE_BUNDLE.into()),
+            "requester_pair_ref" => {
+                r.requester_pair_ref =
+                    Some(ReceiptPairRef { seq: Some(1), org_seq: None, head_hash: "ab".into() })
+            }
+            "resolver_is_requester_source" => {
+                r.resolver_is_requester_source = Some(RESOLVER_IS_REQUESTER_BY_LABEL.into())
+            }
             _ => r.resolver_pair = pair("agent", AGENT_Y),
         });
         remanifest_and_resign(tmp.path(), &sk, false);
@@ -3736,11 +3758,315 @@ fn an_incremental_bundle_reads_the_requester_pair_from_the_ledger() {
     assert_eq!(r.resolver_pair, pair("agent", AGENT_X));
     assert!(r.resolver_is_requester, "{r:?}");
     assert_eq!(r.resolver.kind, "agent");
+    // The receipt names the ledger row the pair came from.
+    assert_eq!(r.requester_pair_source.as_deref(), Some(REQUESTER_PAIR_SOURCE_LEDGER));
+    assert_eq!(
+        r.requester_pair_ref,
+        Some(ReceiptPairRef { seq: Some(requested_seq), org_seq: None, head_hash: from_hash.clone() })
+    );
+    assert_eq!(r.resolver_is_requester_source.as_deref(), Some(RESOLVER_IS_REQUESTER_BY_PAIR));
     let mut trust = fixture_anchor_trust(&pk);
     trust.pinned_hub = Some(PinnedHubHead { seq: requested_seq, hash: from_hash });
     let v = verify_bundle_dir(&dir, &trust).unwrap();
     assert!(v.ok, "{v:?}");
     assert!(v.approvals.basis.contains("requester pair of 1 receipt(s)"), "{v:?}");
+    assert!(v.approvals.basis.contains("requester_pair_source \"ledger\""), "{v:?}");
+
+    // The source and its ref are bound: each edit below is re-signed with a
+    // recomputed receipt id, so only the binding can catch it.
+    let resolved_seq = read_events(&dir)
+        .iter()
+        .find(|e| e.channel == "agent.approval.resolved")
+        .and_then(|e| e.seq)
+        .unwrap();
+    type Edit = Box<dyn Fn(&mut ApprovalReceipt)>;
+    let cases: Vec<(&str, Edit, &str)> = vec![
+        ("ledger source without a ref", Box::new(|r| r.requester_pair_ref = None), "requester_pair_ref"),
+        (
+            "bundle source for a request outside the bundle",
+            Box::new(|r| {
+                r.requester_pair_source = Some(REQUESTER_PAIR_SOURCE_BUNDLE.into());
+                r.requester_pair_ref = None;
+            }),
+            "requester_pair_source",
+        ),
+        ("no source", Box::new(|r| r.requester_pair_source = None), "requester_pair_source"),
+        (
+            "an unknown source",
+            Box::new(|r| r.requester_pair_source = Some("hub".into())),
+            "requester_pair_source",
+        ),
+        (
+            "a ref inside the bundle's window",
+            Box::new(move |r| r.requester_pair_ref.as_mut().unwrap().seq = Some(resolved_seq)),
+            "requester_pair_ref",
+        ),
+        (
+            "a ref after the bundle's head",
+            Box::new(move |r| r.requester_pair_ref.as_mut().unwrap().seq = Some(resolved_seq + 5)),
+            "requester_pair_ref",
+        ),
+        (
+            "a ref in another sequence",
+            Box::new(|r| {
+                let rf = r.requester_pair_ref.as_mut().unwrap();
+                rf.org_seq = rf.seq.take();
+            }),
+            "requester_pair_ref",
+        ),
+    ];
+    for (name, edit, field) in cases {
+        let tmp = tempdir().unwrap();
+        copy_dir_recursive(&dir, tmp.path());
+        edit_receipt(tmp.path(), 10, |r| edit(r));
+        remanifest_and_resign(tmp.path(), &sk, false);
+        let v = verify_bundle_dir(tmp.path(), &trust).unwrap();
+        assert_refused(&v, "receipt_event_mismatch");
+        assert!(v.detail.as_deref().unwrap_or_default().contains(field), "{name}: {v:?}");
+    }
+}
+
+/// Q3: a full bundle carries the requested event, so its receipt's source is
+/// `bundle` with no ref; claiming `ledger` for it (with or without a ref) is
+/// refused.
+#[test]
+fn a_full_bundle_sources_the_requester_pair_from_the_bundle() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust = fixture_anchor_trust(&pk);
+    let out = tempdir().unwrap();
+    let (dir, r, v) = withdrawal_bundle(
+        out.path(),
+        "full",
+        "builder-1",
+        "builder-9",
+        PairSeed::Of("agent", AGENT_X),
+        PairSeed::Of("agent", AGENT_X),
+        true,
+    );
+    assert!(v.ok, "{v:?}");
+    assert_eq!(r.requester_pair_source.as_deref(), Some(REQUESTER_PAIR_SOURCE_BUNDLE));
+    assert!(r.requester_pair_ref.is_none(), "{r:?}");
+    assert!(!v.approvals.basis.contains("requester_pair_source \"ledger\""), "{v:?}");
+    let requested = read_events(&dir).into_iter().find(|e| e.channel == "agent.approval.requested").unwrap();
+    let real_ref = ReceiptPairRef {
+        seq: requested.seq,
+        org_seq: None,
+        head_hash: requested.entry_hash.clone().unwrap(),
+    };
+    for with_ref in [false, true] {
+        let tmp = tempdir().unwrap();
+        copy_dir_recursive(&dir, tmp.path());
+        edit_receipt(tmp.path(), 10, |r| {
+            r.requester_pair_source = Some(REQUESTER_PAIR_SOURCE_LEDGER.into());
+            r.requester_pair_ref = with_ref.then(|| real_ref.clone());
+        });
+        remanifest_and_resign(tmp.path(), &sk, false);
+        let v = verify_bundle_dir(tmp.path(), &trust).unwrap();
+        assert_refused(&v, "receipt_event_mismatch");
+        assert!(
+            v.detail.as_deref().unwrap_or_default().contains("requester_pair_source"),
+            "{with_ref}: {v:?}"
+        );
+    }
+    // A bundle source carrying a ref is refused too.
+    let tmp = tempdir().unwrap();
+    copy_dir_recursive(&dir, tmp.path());
+    edit_receipt(tmp.path(), 10, |r| r.requester_pair_ref = Some(real_ref.clone()));
+    remanifest_and_resign(tmp.path(), &sk, false);
+    let v = verify_bundle_dir(tmp.path(), &trust).unwrap();
+    assert_refused(&v, "receipt_event_mismatch");
+    assert!(v.detail.as_deref().unwrap_or_default().contains("requester_pair_ref"), "{v:?}");
+}
+
+/// Q3: an incremental default-organization `org` bundle names the ledger
+/// row in its own sequence: `org_seq`, never the global `seq`.
+#[test]
+fn an_incremental_org_bundle_names_the_requested_row_by_org_seq() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let (_d, db) = open_test_db();
+    let (s1, requested_hash) = db
+        .write(|tx| {
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            ledger::append(
+                tx,
+                EventInput::new("default", "agent.task.created", json!({ "task_id": 42, "title": null }))
+                    .by("builder-1"),
+            )?;
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) VALUES (10, 'default', 'task_add', \
+                 '{}', 'builder-1', 'denied', 'builder-9', 'mcp', '2026-11-20T00:04:00Z', \
+                 '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                [],
+            )?;
+            let mut requested = json!({ "approval_id": 10, "tool": "task_add", "requested_by": "builder-1",
+                                        "payload_sha256": "ab" });
+            PairSeed::Of("agent", AGENT_X).write(&mut requested, "requested_by");
+            let row = ledger::append(
+                tx,
+                EventInput::new("default", "agent.approval.requested", requested).by("builder-1"),
+            )?
+            .unwrap();
+            let (_, s1) = r7_org_cp(tx, &sk, "default", "cp-def-w1", None)?;
+            Ok((s1, row.entry_hash.unwrap()))
+        })
+        .unwrap();
+    let c2 = db
+        .write(|tx| {
+            let mut resolved = json!({ "approval_id": 10, "tool": "task_add", "decision": "deny",
+                                       "resolved_by": "builder-9", "transport": "mcp", "payload_sha256": "ab",
+                                       "resolver_is_requester": true });
+            PairSeed::Of("agent", AGENT_X).write(&mut resolved, "resolved_by");
+            ledger::append(
+                tx,
+                EventInput::new("default", "agent.approval.resolved", resolved).by("builder-9"),
+            )?;
+            let (c2, _) = r7_org_cp(tx, &sk, "default", "cp-def-w2", Some(&s1.global_head_hash))?;
+            Ok(c2)
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("w2");
+    let mut opts = export_opts(&c2);
+    opts.from_org_seq = Some(s1.org_row_count);
+    db.read(|c| export_bundle(c, &dir, &opts)).unwrap();
+    sign_bundle_offline(&dir, &sk);
+    let r: ApprovalReceipt = read_json(&dir.join("approvals/1.json"));
+    assert_eq!(r.requester_pair, pair("agent", AGENT_X));
+    assert_eq!(r.requester_pair_source.as_deref(), Some(REQUESTER_PAIR_SOURCE_LEDGER));
+    assert_eq!(
+        r.requester_pair_ref,
+        Some(ReceiptPairRef { seq: None, org_seq: Some(s1.org_row_count), head_hash: requested_hash })
+    );
+    let mut trust = fixture_anchor_trust(&pk);
+    trust.pinned_org = Some(PinnedOrgHead {
+        org_id: "default".into(),
+        global_head_hash: s1.global_head_hash.clone(),
+        org_row_count: s1.org_row_count,
+        org_chain_hash: s1.org_chain_hash.clone(),
+    });
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert!(v.approvals.basis.contains("requester pair of 1 receipt(s)"), "{v:?}");
+}
+
+/// Q3 (b): an approval whose requested event is in neither the bundle nor
+/// the ledger before the checkpoint fails the export closed
+/// (`requester_pair_unavailable`) instead of deciding by labels.
+#[test]
+fn an_approval_without_any_requested_event_fails_the_export_closed() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let (_d, db) = open_test_db();
+    let cp = db
+        .write(|tx| {
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) VALUES (10, 'default', 'task_add', \
+                 '{}', 'builder-1', 'denied', 'builder-1', 'mcp', '2026-11-20T00:04:00Z', \
+                 '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                [],
+            )?;
+            let mut resolved = json!({ "approval_id": 10, "tool": "task_add", "decision": "deny",
+                                       "resolved_by": "builder-1", "transport": "mcp",
+                                       "payload_sha256": "ab", "resolver_is_requester": true });
+            PairSeed::Of("agent", AGENT_X).write(&mut resolved, "resolved_by");
+            ledger::append(
+                tx,
+                EventInput::new("default", "agent.approval.resolved", resolved).by("builder-1"),
+            )?;
+            write_hub_cp_at_head(tx, "cp-no-request", &sk, FIXTURE_KEY_ID)
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let err = db.read(|c| export_bundle(c, &out.path().join("hub"), &export_opts(&cp))).unwrap_err();
+    assert_eq!(err.reason_code(), Some(REQUESTER_PAIR_UNAVAILABLE), "{err:?}");
+}
+
+/// Q3 (b): a requested event found in the ledger that records no pair (a
+/// pre-upgrade request) is not "unavailable": the incremental export names
+/// its row and the labels decide.
+#[test]
+fn a_ledger_requested_event_without_a_pair_falls_back_to_labels() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let (_d, db) = open_test_db();
+    let (cp, requested_seq) = seed_withdrawal_hub(
+        &db,
+        &sk,
+        &pk,
+        "builder-1",
+        "builder-1",
+        PairSeed::Absent,
+        PairSeed::Of("agent", AGENT_X),
+        true,
+    );
+    let from_hash: String = db
+        .read(|c| {
+            Ok(c.query_row("SELECT entry_hash FROM event_log WHERE seq = ?1", [requested_seq], |r| r.get(0))?)
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("inc");
+    let mut opts = export_opts(&cp);
+    opts.from_seq = Some(requested_seq);
+    db.read(|c| export_bundle(c, &dir, &opts)).unwrap();
+    sign_bundle_offline(&dir, &sk);
+    let r: ApprovalReceipt = read_json(&dir.join("approvals/10.json"));
+    assert!(r.requester_pair.is_none(), "{r:?}");
+    assert_eq!(r.requester_pair_source.as_deref(), Some(REQUESTER_PAIR_SOURCE_LEDGER));
+    assert_eq!(r.requester_pair_ref.as_ref().and_then(|x| x.seq), Some(requested_seq));
+    assert_eq!(r.resolver_is_requester_source.as_deref(), Some(RESOLVER_IS_REQUESTER_BY_LABEL));
+    let mut trust = fixture_anchor_trust(&pk);
+    trust.pinned_hub = Some(PinnedHubHead { seq: requested_seq, hash: from_hash });
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+}
+
+/// Q4: with both pairs absent, a human whose label equals the requesting
+/// agent's label denies. The labels decide, so the receipt reports the
+/// resolver as the `agent`; `resolver_is_requester_source: "label"` makes
+/// that visible, and the verdict counts the label-decided receipt. The source
+/// is recomputed: `pair` with a pair missing, or `snapshot` with both labels
+/// in clear, is refused.
+#[test]
+fn a_label_decided_receipt_says_so_and_the_verdict_counts_it() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust = fixture_anchor_trust(&pk);
+    let out = tempdir().unwrap();
+    let (dir, r, v) = withdrawal_bundle(
+        out.path(),
+        "same-label-human",
+        "builder-1",
+        "builder-1",
+        PairSeed::Absent,
+        PairSeed::Absent,
+        false,
+    );
+    assert!(v.ok, "{v:?}");
+    assert!(r.requester_pair.is_none() && r.resolver_pair.is_none(), "{r:?}");
+    assert_eq!(r.resolver_is_requester_source.as_deref(), Some(RESOLVER_IS_REQUESTER_BY_LABEL));
+    assert!(r.resolver_is_requester, "{r:?}");
+    assert_eq!(r.resolver.kind, "agent", "{r:?}");
+    assert!(v.approvals.basis.contains("resolver_is_requester decided by label for 1 receipt(s)"), "{v:?}");
+
+    for forged in [RESOLVER_IS_REQUESTER_BY_PAIR, RESOLVER_IS_REQUESTER_BY_SNAPSHOT] {
+        let tmp = tempdir().unwrap();
+        copy_dir_recursive(&dir, tmp.path());
+        edit_receipt(tmp.path(), 10, |r| r.resolver_is_requester_source = Some(forged.into()));
+        remanifest_and_resign(tmp.path(), &sk, false);
+        let v = verify_bundle_dir(tmp.path(), &trust).unwrap();
+        assert_refused(&v, "receipt_event_mismatch");
+        assert!(
+            v.detail.as_deref().unwrap_or_default().contains("resolver_is_requester_source"),
+            "{forged}: {v:?}"
+        );
+    }
+    // A v2 receipt without the source is refused.
+    let tmp = tempdir().unwrap();
+    copy_dir_recursive(&dir, tmp.path());
+    edit_receipt(tmp.path(), 10, |r| r.resolver_is_requester_source = None);
+    remanifest_and_resign(tmp.path(), &sk, false);
+    assert_refused(&verify_bundle_dir(tmp.path(), &trust).unwrap(), "receipt_event_mismatch");
 }
 
 /// Insert a raw `event_log` row (hash_v 2) chained to the current head.
@@ -4556,8 +4882,17 @@ fn policy_in_force_comes_from_config_events_not_receipt_inputs() {
         .collect();
     std::fs::write(&rows_path, kept).unwrap();
     bump_withheld(t.path(), CLASS_FREE_TEXT_PAYLOAD, 1);
+    // An honest exporter reads a stubbed request's pair from the ledger and
+    // names the stub's row.
+    let stub_ref =
+        ReceiptPairRef { seq: evs[i].seq, org_seq: None, head_hash: evs[i].entry_hash.clone().unwrap() };
+    edit_receipt(t.path(), 10, |r| {
+        r.requester_pair_source = Some(REQUESTER_PAIR_SOURCE_LEDGER.into());
+        r.requester_pair_ref = Some(stub_ref);
+    });
     remanifest_and_resign(t.path(), &sk, false);
-    assert!(verify_bundle_dir(t.path(), &trust).unwrap().ok, "control without the request event verifies");
+    let v = verify_bundle_dir(t.path(), &trust).unwrap();
+    assert!(v.ok, "control without the request event verifies: {v:?}");
     edit_receipt(t.path(), 10, |r| r.decided_at = "!".into());
     remanifest_and_resign(t.path(), &sk, false);
     assert_refused(&verify_bundle_dir(t.path(), &trust).unwrap(), "receipt_decided_at_out_of_range");
@@ -5266,6 +5601,15 @@ fn cross_org_stub_of_a_labelled_system_approval_row_is_refused() {
                 "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, created_at, updated_at, resolved_at) \
                  VALUES (12, 'default', 'x', '{}', 'builder-1', 'denied', 'operator', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
                 [],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.approval.requested",
+                    json!({ "approval_id": 12, "tool": "x", "requested_by": "builder-1", "payload_sha256": "ab" }),
+                )
+                .by("builder-1"),
             )?;
             ledger::append(
                 tx,
@@ -11082,6 +11426,20 @@ fn legacy_controls_preserve_valid_and_in_clear_decisions_across_frozen_and_recon
                          VALUES (?1, 'default', 'deploy_prod', ?2, 'builder-1', 'approved', NULL, ?3, \
                          'ui', '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
                         rusqlite::params![aid, &canon, orig_resolver],
+                    )?;
+                    ledger::append(
+                        tx,
+                        EventInput::new(
+                            "default",
+                            "agent.approval.requested",
+                            json!({
+                                "approval_id": aid,
+                                "tool": "deploy_prod",
+                                "requested_by": "builder-1",
+                                "payload_sha256": digest
+                            }),
+                        )
+                        .by("builder-1"),
                     )?;
                     ledger::append(
                         tx,

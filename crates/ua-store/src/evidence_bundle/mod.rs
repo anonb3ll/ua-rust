@@ -83,7 +83,9 @@ pub fn is_known_bundle_format(format: &str) -> bool {
 }
 
 /// Whether a receipt in a bundle of manifest `format` may carry principal
-/// pairs (`requester_pair`, `resolver_pair`).
+/// pairs (`requester_pair`, `resolver_pair`) and their provenance
+/// (`requester_pair_source`, `requester_pair_ref`,
+/// `resolver_is_requester_source`).
 pub fn receipts_carry_pairs(format: &str) -> bool {
     format == BUNDLE_FORMAT_V2
 }
@@ -979,6 +981,67 @@ impl ReceiptPair {
     }
 }
 
+/// Where a format [`BUNDLE_FORMAT_V2`] receipt's requester pair was read
+/// (`requester_pair_source`): the `agent.approval.requested` event in this
+/// bundle.
+pub const REQUESTER_PAIR_SOURCE_BUNDLE: &str = "bundle";
+
+/// `requester_pair_source` when the requested event is not in the bundle: the
+/// pair (or its absence) comes from that hash-chained ledger event before the
+/// checkpoint, named by `requester_pair_ref`. Hub-asserted.
+pub const REQUESTER_PAIR_SOURCE_LEDGER: &str = "ledger";
+
+/// `resolver_is_requester_source` when both pairs decide it.
+pub const RESOLVER_IS_REQUESTER_BY_PAIR: &str = "pair";
+
+/// `resolver_is_requester_source` when a pair is missing and the two labels
+/// (both in clear) decide it. The resolver's `kind` follows: a same-label
+/// human's denial is reported as `agent`.
+pub const RESOLVER_IS_REQUESTER_BY_LABEL: &str = "label";
+
+/// `resolver_is_requester_source` when a pair is missing and a label is a
+/// [`LABEL_PLACEHOLDER`]: the checkpoint's recorded fact decides it.
+pub const RESOLVER_IS_REQUESTER_BY_SNAPSHOT: &str = "snapshot";
+
+/// The export error code when a receipt's `agent.approval.requested` event is
+/// neither in the bundle nor in the hash-chained ledger before the checkpoint.
+/// Export fails closed rather than decide by labels.
+pub const REQUESTER_PAIR_UNAVAILABLE: &str = "requester_pair_unavailable";
+
+/// The `agent.approval.requested` ledger row a hub-asserted requester pair was
+/// read from (`requester_pair_ref`, format [`BUNDLE_FORMAT_V2`]). The position
+/// uses the bundle's own sequence: `seq` (global) in a `hub` bundle, `org_seq`
+/// (organization-local) in an `org` bundle. `head_hash` is that row's
+/// `entry_hash`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptPairRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub org_seq: Option<i64>,
+    pub head_hash: String,
+}
+
+/// Which rule decides `resolver_is_requester` for a receipt: the
+/// [`RESOLVER_IS_REQUESTER_BY_PAIR`], [`RESOLVER_IS_REQUESTER_BY_LABEL`] or
+/// [`RESOLVER_IS_REQUESTER_BY_SNAPSHOT`] arm of
+/// [`receipt_resolver_is_requester`].
+pub fn receipt_resolver_is_requester_source(
+    requester_pair: Option<&ReceiptPair>,
+    resolver_pair: Option<&ReceiptPair>,
+    requester_label: &str,
+    resolver_label: &str,
+) -> &'static str {
+    if requester_pair.is_some() && resolver_pair.is_some() {
+        RESOLVER_IS_REQUESTER_BY_PAIR
+    } else if requester_label == LABEL_PLACEHOLDER || resolver_label == LABEL_PLACEHOLDER {
+        RESOLVER_IS_REQUESTER_BY_SNAPSHOT
+    } else {
+        RESOLVER_IS_REQUESTER_BY_LABEL
+    }
+}
+
 /// Whether the resolver is the requester, as a receipt decides it: by the
 /// verified pairs when both are recorded (kind and id, never an id alone), by
 /// the labels otherwise. `None` when neither can decide (no pair on one side
@@ -1045,11 +1108,24 @@ pub struct ApprovalReceipt {
     /// recorded, as for [`Self::requester_pair`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolver_pair: Option<ReceiptPair>,
+    /// Where [`Self::requester_pair`] (or its absence) was read (format
+    /// [`BUNDLE_FORMAT_V2`], the default organization's approvals only):
+    /// [`REQUESTER_PAIR_SOURCE_BUNDLE`] or [`REQUESTER_PAIR_SOURCE_LEDGER`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_pair_source: Option<String>,
+    /// The ledger row a [`REQUESTER_PAIR_SOURCE_LEDGER`] pair was read from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_pair_ref: Option<ReceiptPairRef>,
     /// Whether the resolver is the requester. Recomputed from the two pairs
     /// when both are present, else from the labels when both are in clear;
     /// the exporter's word when a label is a [`LABEL_PLACEHOLDER`] and a pair
     /// is missing (another organization's labels in a `hub` bundle).
     pub resolver_is_requester: bool,
+    /// Which rule decided [`Self::resolver_is_requester`] (format
+    /// [`BUNDLE_FORMAT_V2`]): `pair`, `label` or `snapshot`, recomputed by the
+    /// verifier from the pairs and labels present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolver_is_requester_source: Option<String>,
     /// `"approved"`, `"denied"`, or `"revoked"`. Free-text reasons are not
     /// carried: they are not in the ledger and change on a later resolution.
     pub decision: String,
@@ -1083,7 +1159,13 @@ struct ReceiptWithoutId<'a> {
     resolver: &'a ReceiptResolver,
     #[serde(skip_serializing_if = "is_none_pair")]
     resolver_pair: &'a Option<ReceiptPair>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requester_pair_ref: Option<&'a ReceiptPairRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requester_pair_source: Option<&'a str>,
     resolver_is_requester: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolver_is_requester_source: Option<&'a str>,
     run_id: &'a Option<String>,
     tool: &'a str,
 }
@@ -1113,7 +1195,10 @@ impl ApprovalReceipt {
             requester_pair: &self.requester_pair,
             resolver: &self.resolver,
             resolver_pair: &self.resolver_pair,
+            requester_pair_ref: self.requester_pair_ref.as_ref(),
+            requester_pair_source: self.requester_pair_source.as_deref(),
             resolver_is_requester: self.resolver_is_requester,
+            resolver_is_requester_source: self.resolver_is_requester_source.as_deref(),
             run_id: &self.run_id,
             tool: &self.tool,
         };
