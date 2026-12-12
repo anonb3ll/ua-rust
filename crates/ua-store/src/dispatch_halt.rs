@@ -93,13 +93,13 @@ pub struct HaltRow {
 
 impl HaltRow {
     /// True when this row is the hub-wide global kill switch.
-    pub fn is_global(&self) -> bool {
+    pub fn is_hub_global(&self) -> bool {
         self.scope == GLOBAL_SCOPE
     }
 
     /// Human-readable scope name (`"global"` or `"org"`).
     pub fn scope_kind(&self) -> &'static str {
-        if self.is_global() { "global" } else { "org" }
+        if self.is_hub_global() { "global" } else { "org" }
     }
 }
 
@@ -280,7 +280,7 @@ mod tests {
             })
             .unwrap();
         assert!(changed);
-        assert!(!row.is_global());
+        assert!(!row.is_hub_global());
         assert!(db.read(|c| active_halt(c, "default")).unwrap().is_none());
         let active = db.read(|c| active_halt(c, "org-b")).unwrap().unwrap();
         assert_eq!(active.scope, "org-b");
@@ -290,10 +290,10 @@ mod tests {
         db.write(|tx| set_halt(tx, None, true, "hub-stop", "op", None, None, "2026-01-01T00:00:02+00:00"))
             .unwrap();
         let g_def = db.read(|c| active_halt(c, "default")).unwrap().unwrap();
-        assert!(g_def.is_global());
+        assert!(g_def.is_hub_global());
         assert_eq!(g_def.reason, "hub-stop");
         let g_b = db.read(|c| active_halt(c, "org-b")).unwrap().unwrap();
-        assert!(g_b.is_global());
+        assert!(g_b.is_hub_global());
 
         // Clearing global leaves org-b still halted.
         let (_, changed) = db
