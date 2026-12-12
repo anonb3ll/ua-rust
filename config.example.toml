@@ -198,6 +198,15 @@ autonomy_max_cost_cents = 1000.0
 # notify_webhook_header = "Authorization"
 # notify_max_attempts = 3
 
+# Off-box ledger anchoring: hashes only, never event content. Leave the URL
+# unset to disable. Keep the sink's secret header value in
+# UA_LEDGER_ANCHOR_SECRET in the hub's environment, never in this file.
+# ledger_anchor_url = "https://anchors.example.com/ua"
+# ledger_anchor_header = "Authorization"
+# ledger_anchor_interval_s = 300
+# ledger_anchor_max_stale_s = 900
+# ledger_anchor_max_attempts = 3
+
 # Managed secrets (managed_secret_set) are encrypted at rest with this key:
 # 32 random bytes as base64 or hex (`openssl rand -base64 32`). Prefer the
 # UA_MANAGED_SECRET_KEY environment variable to keep it out of this file. A
