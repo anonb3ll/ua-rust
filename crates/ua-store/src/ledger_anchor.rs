@@ -22,15 +22,22 @@
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use ua_core::{UaError, UaResult};
 
 use crate::db::WriteTx;
-use crate::ledger::{self, GENESIS_HASH, HASH_V1, HASH_V2};
+use crate::ledger::{self, EventInput, GENESIS_HASH, HASH_V1, HASH_V2};
 use crate::schema::SchemaPart;
 
 /// Wire format version for [`AnchorRecord`].
 pub const ANCHOR_VERSION: u32 = 1;
+
+/// Ledger channel recorded atomically when an operator discards a stuck
+/// `pending_record_json` via [`discard_pending_anchor`].
+pub const CHANNEL_PENDING_DISCARDED: &str = "evidence.anchor.pending_discarded";
+
+const MAX_DISCARD_REASON_CHARS: usize = 500;
 
 /// Schema part name registered in `ua_tools::schema_parts()`.
 pub const SCHEMA_NAME: &str = "ledger.v2.anchors";
@@ -157,6 +164,28 @@ pub enum AnchorClaim {
     Busy { claim_owner: String, claim_expires_at: String },
     /// No pending record and no new hashed events beyond `last_anchored_seq`.
     UpToDate { last_anchored_seq: i64 },
+}
+
+/// Outcome of [`discard_pending_anchor`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DiscardPendingOutcome {
+    /// No `pending_record_json` was stored in `ledger_anchor_state`.
+    NoPending,
+    /// Another publisher currently holds an unexpired claim lease on
+    /// `ledger_anchor_state`; nothing was cleared or ledgered.
+    Busy { claim_owner: String, claim_expires_at: String },
+    /// `pending_record_json` was cleared and `evidence.anchor.pending_discarded`
+    /// was appended to `event_log` in the same transaction.
+    Discarded {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        record: Option<AnchorRecord>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        corrupt_raw_sha256: Option<String>,
+        reason: String,
+        event_seq: i64,
+        event_ulid: String,
+    },
 }
 
 /// Read-only database facts consumed by `system_doctor` (zero network calls).
@@ -813,6 +842,104 @@ pub fn record_anchor_failure(
     Ok(())
 }
 
+/// Explicitly discard a stuck `pending_record_json` in `ledger_anchor_state`
+/// (for example after a permanent 4xx rejection or sink migration) and append
+/// an [`CHANNEL_PENDING_DISCARDED`] ledger event in the same transaction so
+/// the next [`claim_next_anchor`] rebuilds a fresh contiguous range from
+/// `last_anchored_seq + 1` through the new ledger head (including the discard
+/// event itself).
+///
+/// Refuses without mutating anything while an unexpired claim lease is held
+/// ([`DiscardPendingOutcome::Busy`]), and handles even corrupt unparseable
+/// `pending_record_json` by recording its SHA-256 digest in `corrupt_raw_sha256`.
+pub fn discard_pending_anchor(
+    tx: &mut WriteTx<'_>,
+    reason: &str,
+    actor: &str,
+    now: &str,
+) -> UaResult<DiscardPendingOutcome> {
+    let trimmed_reason = reason.trim();
+    if trimmed_reason.is_empty() {
+        return Err(UaError::invalid("reason is required when discarding a pending anchor record"));
+    }
+    if trimmed_reason.chars().count() > MAX_DISCARD_REASON_CHARS {
+        return Err(UaError::invalid(format!(
+            "reason must be at most {MAX_DISCARD_REASON_CHARS} characters"
+        )));
+    }
+    if !table_exists(tx, "ledger_anchor_state")? {
+        return Ok(DiscardPendingOutcome::NoPending);
+    }
+    let state_row: Option<(Option<String>, Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT pending_record_json, claim_owner, claim_expires_at \
+             FROM ledger_anchor_state WHERE id = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((pending_raw, existing_owner, existing_expires)) = state_row else {
+        return Ok(DiscardPendingOutcome::NoPending);
+    };
+    let Some(raw) = pending_raw.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Ok(DiscardPendingOutcome::NoPending);
+    };
+    if let (Some(owner), Some(exp)) = (existing_owner, existing_expires)
+        && lease_is_active(&exp, now)
+    {
+        return Ok(DiscardPendingOutcome::Busy { claim_owner: owner, claim_expires_at: exp });
+    }
+
+    let (record, corrupt_raw_sha256, payload) = match serde_json::from_str::<AnchorRecord>(raw) {
+        Ok(rec) => {
+            let payload = json!({
+                "version": rec.version,
+                "from_seq": rec.from_seq,
+                "to_seq": rec.to_seq,
+                "count": rec.count,
+                "first_prev_hash": rec.first_prev_hash,
+                "first_hash": rec.first_hash,
+                "head_hash": rec.head_hash,
+                "anchored_at": rec.anchored_at,
+                "reason": trimmed_reason,
+                "discarded_at": now,
+            });
+            (Some(rec), None, payload)
+        }
+        Err(_) => {
+            let digest = hex::encode(Sha256::digest(raw.as_bytes()));
+            let payload = json!({
+                "corrupt_raw_sha256": digest,
+                "reason": trimmed_reason,
+                "discarded_at": now,
+            });
+            (None, Some(digest), payload)
+        }
+    };
+
+    tx.execute(
+        "UPDATE ledger_anchor_state \
+         SET pending_record_json = NULL, claim_owner = NULL, claim_expires_at = NULL, \
+             last_error = NULL, consecutive_failures = 0, updated_at = ?1 \
+         WHERE id = 1",
+        params![now],
+    )?;
+
+    let ev = ledger::append(
+        tx,
+        EventInput::new(ua_core::DEFAULT_ORG, CHANNEL_PENDING_DISCARDED, payload).by(actor),
+    )?
+    .ok_or_else(|| UaError::internal("failed to append evidence.anchor.pending_discarded event"))?;
+
+    Ok(DiscardPendingOutcome::Discarded {
+        record,
+        corrupt_raw_sha256,
+        reason: trimmed_reason.to_string(),
+        event_seq: ev.seq,
+        event_ulid: ev.ulid,
+    })
+}
+
 /// One page returned by an off-box anchor sink `GET` endpoint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnchorPage {
@@ -1382,5 +1509,106 @@ mod tests {
         assert_eq!(page, AnchorPage { anchors: vec![rec], next_after_seq: Some(5), has_more: true });
         assert!(parse_anchors_page("{\"anchors\":[],\"next_after_seq\":\"bad\"}").is_err());
         assert!(parse_anchors_page("{\"anchors\":[],\"has_more\":\"yes\"}").is_err());
+    }
+
+    #[test]
+    fn discard_pending_anchor_handles_no_pending_active_lease_corrupt_json_and_rebuild() {
+        let db = test_db();
+        append_events(&db, 2, "seed");
+
+        // 1. Empty/whitespace/oversized reason refused.
+        let err_empty =
+            db.write(|tx| discard_pending_anchor(tx, "   ", "cli", "2026-12-12T00:00:00+00:00")).unwrap_err();
+        assert_eq!(err_empty.code(), "invalid_argument");
+        let long_reason = "x".repeat(MAX_DISCARD_REASON_CHARS + 1);
+        let err_long = db
+            .write(|tx| discard_pending_anchor(tx, &long_reason, "cli", "2026-12-12T00:00:00+00:00"))
+            .unwrap_err();
+        assert_eq!(err_long.code(), "invalid_argument");
+
+        // 2. No pending record -> NoPending with zero ledger writes.
+        let before_seq = db.read(local_ledger_head).unwrap().unwrap().0;
+        let none = db
+            .write(|tx| discard_pending_anchor(tx, "nothing stuck", "cli", "2026-12-12T00:00:00+00:00"))
+            .unwrap();
+        assert_eq!(none, DiscardPendingOutcome::NoPending);
+        assert_eq!(db.read(local_ledger_head).unwrap().unwrap().0, before_seq);
+
+        // 3. Claim a pending record with an active lease -> Busy refuses discard.
+        let claimed = db
+            .write(|tx| {
+                claim_next_anchor(tx, "worker-1", "2026-12-12T00:01:00+00:00", "2026-12-12T00:05:00+00:00")
+            })
+            .unwrap();
+        let AnchorClaim::Claimed(pending_rec) = claimed else {
+            panic!("expected Claimed, got {claimed:?}");
+        };
+        let busy = db
+            .write(|tx| discard_pending_anchor(tx, "operator retry", "cli", "2026-12-12T00:02:00+00:00"))
+            .unwrap();
+        assert_eq!(
+            busy,
+            DiscardPendingOutcome::Busy {
+                claim_owner: "worker-1".into(),
+                claim_expires_at: "2026-12-12T00:05:00+00:00".into(),
+            }
+        );
+        assert_eq!(db.read(read_state).unwrap().unwrap().pending_record, Some(pending_rec.clone()));
+
+        // 4. After lease expiry, discard clears pending_record_json and atomically appends
+        //    `evidence.anchor.pending_discarded`.
+        let discarded = db
+            .write(|tx| {
+                discard_pending_anchor(tx, "sink returned permanent 422", "cli", "2026-12-12T00:06:00+00:00")
+            })
+            .unwrap();
+        let DiscardPendingOutcome::Discarded { record, corrupt_raw_sha256, reason, event_seq, event_ulid } =
+            discarded
+        else {
+            panic!("expected Discarded, got {discarded:?}");
+        };
+        assert_eq!(record, Some(pending_rec.clone()));
+        assert_eq!(corrupt_raw_sha256, None);
+        assert_eq!(reason, "sink returned permanent 422");
+        assert!(event_seq > pending_rec.to_seq);
+        assert!(!event_ulid.is_empty());
+
+        let st = db.read(read_state).unwrap().unwrap();
+        assert_eq!(st.pending_record, None);
+        assert_eq!(st.claim_owner, None);
+        assert_eq!(st.consecutive_failures, 0);
+
+        // Next claim rebuilds from seq 1 through `event_seq` (including the discard event).
+        let rebuilt = db
+            .write(|tx| {
+                claim_next_anchor(tx, "worker-2", "2026-12-12T00:07:00+00:00", "2026-12-12T00:10:00+00:00")
+            })
+            .unwrap();
+        let AnchorClaim::Claimed(next_rec) = rebuilt else {
+            panic!("expected rebuilt Claimed, got {rebuilt:?}");
+        };
+        assert_eq!(next_rec.from_seq, pending_rec.from_seq);
+        assert_eq!(next_rec.to_seq, event_seq);
+
+        // 5. Corrupt unparseable pending_record_json is still cleanly discarded with sha256 recorded.
+        db.write(|tx| {
+            tx.execute(
+                "UPDATE ledger_anchor_state SET pending_record_json = '{not-json', \
+                 claim_owner = NULL, claim_expires_at = NULL WHERE id = 1",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let corrupt = db
+            .write(|tx| {
+                discard_pending_anchor(tx, "recover corrupt pending json", "cli", "2026-12-12T00:11:00+00:00")
+            })
+            .unwrap();
+        let DiscardPendingOutcome::Discarded { record, corrupt_raw_sha256, .. } = corrupt else {
+            panic!("expected Discarded for corrupt json, got {corrupt:?}");
+        };
+        assert_eq!(record, None);
+        assert_eq!(corrupt_raw_sha256, Some(hex::encode(Sha256::digest(b"{not-json"))));
     }
 }
