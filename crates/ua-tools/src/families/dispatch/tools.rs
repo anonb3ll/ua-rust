@@ -11,8 +11,8 @@ use ua_core::{ActorKind, Caller, UaError, UaResult};
 use super::executor::{self, LaunchSpec};
 use super::{
     Edge, Outcome, after_seconds, check_agent_or_operator, check_run_owner, classify_termination,
-    finalize_cancellation, live_run_for_task, load_run, now, record_outcome, record_transition, refusal,
-    run_object, states, transition,
+    finalize_cancellation_with_class, halt, live_run_for_task, load_run, now, record_outcome,
+    record_transition, refusal, run_object, states, transition,
 };
 use crate::approvals::{self, GateOutcome, Refusal, RefusalReason};
 use crate::families::node_queue::require_org;
@@ -214,7 +214,7 @@ pub fn register(r: &mut Registry) {
     );
 }
 
-fn verified(caller: &Caller, tool: &str) -> UaResult<()> {
+pub(super) fn verified(caller: &Caller, tool: &str) -> UaResult<()> {
     if caller.kind == ActorKind::Anonymous {
         return Err(UaError::denied(
             "unauthenticated",
@@ -763,6 +763,7 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
         .db()
         .write_async(move |tx| {
             require_org(tx, &caller.org_id)?;
+            halt::require_not_halted(tx, &caller.org_id)?;
             let task = require_task(tx, &caller.org_id, tid)?;
             let ag_id = agents::holder_id(tx, &caller.org_id, &ag)?;
             check_task_free(tx, &caller.org_id, tid, (&ag, ag_id.as_deref()), None)?;
@@ -1030,6 +1031,7 @@ async fn report_self(ctx: ToolCtx, a: ReportArgs) -> UaResult<Value> {
         .db()
         .write_async(move |tx| {
             require_org(tx, &org)?;
+            halt::require_not_halted(tx, &org)?;
             record_outcome(
                 tx,
                 Outcome {
@@ -1089,6 +1091,28 @@ pub(crate) async fn cancel_run(
     rid: String,
     reason: String,
 ) -> UaResult<Value> {
+    cancel_run_inner(hub, org, actor, rid, reason, false).await
+}
+
+/// Immediately halt one live run under the dispatch kill switch, recording
+/// `failure_reason = "dispatch_halted"` and `failure_class = "halt"`.
+pub(super) async fn halt_run(
+    hub: &Hub,
+    org: String,
+    actor: String,
+    rid: String,
+) -> UaResult<Value> {
+    cancel_run_inner(hub, org, actor, rid, halt::REASON_HALTED.to_string(), true).await
+}
+
+async fn cancel_run_inner(
+    hub: &Hub,
+    org: String,
+    actor: String,
+    rid: String,
+    reason: String,
+    is_halt: bool,
+) -> UaResult<Value> {
     // 1. Record the intent (state unchanged) as a compare-and-swap.
     let (rid2, actor2, reason2, org2) = (rid.clone(), actor.clone(), reason.clone(), org.clone());
     let intent = hub
@@ -1108,28 +1132,36 @@ pub(crate) async fn cancel_run(
                     json!({ "state": run.state, "termination_outcome": run.termination_outcome }),
                 )));
             }
-            let edge = Edge {
-                to: None,
-                sets: vec![
-                    ("termination_outcome", "requested".to_string().into()),
-                    ("cancelled_by", actor2.clone().into()),
-                ],
-                require_unlocked: true,
-            };
+            let mut sets = vec![
+                ("termination_outcome", "requested".to_string().into()),
+                ("cancelled_by", actor2.clone().into()),
+            ];
+            if is_halt {
+                sets.push(("failure_reason", halt::REASON_HALTED.to_string().into()));
+                sets.push(("failure_class", halt::CLASS_HALT.to_string().into()));
+            }
+            let edge = Edge { to: None, sets, require_unlocked: true };
             if let Err(why) = transition(tx, &run, edge)? {
                 return Ok(Err(refusal(why, &rid2, json!({ "state": run.state }))));
             }
+            let label = if is_halt { "halt_requested" } else { "cancel_requested" };
             record_transition(
                 tx,
                 &org2,
                 &rid2,
-                "cancel_requested",
+                label,
                 &actor2,
-                json!({ "reason": reason2, "cancelled_by": actor2, "on_behalf": actor2 != run.agent_label }),
+                json!({
+                    "reason": reason2,
+                    "cancelled_by": actor2,
+                    "on_behalf": actor2 != run.agent_label,
+                    "halt": is_halt,
+                }),
             )?;
             // The intent alone ends the run credential's access, before any
             // stop is attempted.
-            super::credential::revoke_for_run(tx, &org2, &rid2, "cancelled", Some(&actor2))?;
+            let revoke_reason = if is_halt { halt::REASON_HALTED } else { "cancelled" };
+            super::credential::revoke_for_run(tx, &org2, &rid2, revoke_reason, Some(&actor2))?;
             Ok(Ok(run.fence))
         })
         .await?;
@@ -1169,17 +1201,20 @@ pub(crate) async fn cancel_run(
 
     // 3. Commit the outcome.
     let by = actor.clone();
+    let source = if is_halt { "kill_switch" } else { "cancel" };
+    let failure_class = is_halt.then_some(halt::CLASS_HALT);
     let mut out = hub
         .db()
         .write_async(move |tx| {
-            finalize_cancellation(
+            finalize_cancellation_with_class(
                 tx,
                 &org,
                 &rid,
                 intent_fence,
                 &actor,
-                "cancel",
+                source,
                 &reason,
+                failure_class,
                 termination,
                 cessation,
             )
@@ -1233,14 +1268,16 @@ async fn retry_cancellation(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
                     json!({ "state": current.state, "termination_outcome": current.termination_outcome }),
                 ));
             }
-            finalize_cancellation(
+            let is_halt = halt::is_halted_run(&current);
+            finalize_cancellation_with_class(
                 tx,
                 &org,
                 &rid,
                 expected_fence,
                 &actor,
-                "operator",
-                "retry_cancellation",
+                if is_halt { "kill_switch" } else { "operator" },
+                if is_halt { halt::REASON_HALTED } else { "retry_cancellation" },
+                is_halt.then_some(halt::CLASS_HALT),
                 termination,
                 cessation,
             )
@@ -1291,15 +1328,21 @@ async fn confirm_cancellation(ctx: ToolCtx, a: ConfirmArgs) -> UaResult<Value> {
                     json!({ "state": current.state, "termination_outcome": current.termination_outcome }),
                 ));
             }
-            let reason = format!("operator_override:{note}");
-            finalize_cancellation(
+            let is_halt = halt::is_halted_run(&current);
+            let reason = if is_halt {
+                halt::REASON_HALTED.to_string()
+            } else {
+                format!("operator_override:{note}")
+            };
+            finalize_cancellation_with_class(
                 tx,
                 &org,
                 &rid,
                 expected_fence,
                 &actor,
-                "operator",
+                if is_halt { "kill_switch" } else { "operator" },
                 &reason,
+                is_halt.then_some(halt::CLASS_HALT),
                 "operator_confirmed",
                 "confirmed",
             )
@@ -1484,6 +1527,7 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
         .db()
         .write_async(move |tx| {
             require_org(tx, &caller.org_id)?;
+            halt::require_not_halted(tx, &caller.org_id)?;
             let Some(run) = load_run(tx, &caller.org_id, &rid2)? else {
                 return Err(UaError::not_found(format!("unknown dispatch run: {rid2}")));
             };

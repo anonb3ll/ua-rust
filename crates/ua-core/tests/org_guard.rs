@@ -131,6 +131,7 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-tools/src/families/harness_config/mod.rs", "org", 1),
     ("ua-tools/src/families/plans.rs", "org", 1),
     ("ua-tools/src/families/routines.rs", "&org", 5),
+    ("ua-tools/src/families/dispatch/halt.rs", "org", 1),
 ];
 
 /// Hub-global files whose `EventInput::new(DEFAULT_ORG, ...)` sites represent
@@ -151,6 +152,7 @@ const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-store/src/people.rs", 1),
     ("ua-tools/src/config_revisions.rs", 1),
     ("ua-tools/src/families/audit/mod.rs", 1),
+    ("ua-tools/src/families/dispatch/halt.rs", 1),
     ("ua-tools/src/families/mcp/gateway.rs", 1),
     ("ua-tools/src/families/mcp/mod.rs", 3),
     ("ua-tools/src/families/nodes.rs", 1),

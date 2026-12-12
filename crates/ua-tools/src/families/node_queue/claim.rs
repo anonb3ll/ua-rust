@@ -169,6 +169,9 @@ fn bound_refusal(tx: &WriteTx<'_>, org: &str, item_id: &str, attempt: i64) -> Ua
     if item.cancel_requested {
         return Ok(Some("cancel_requested".into()));
     }
+    if item.backend != "acceptance" && ua_store::dispatch_halt::active_halt(tx, org)?.is_some() {
+        return Ok(Some(crate::families::dispatch::halt::REASON_HALTED.into()));
+    }
     if run_gate(tx, &item)?.is_some() {
         return Ok(Some("run_not_live".into()));
     }
@@ -398,13 +401,17 @@ fn claim_once(
     );
     let mut blocked_tasks = std::collections::HashSet::new();
     let mut cursor: (Option<String>, Option<String>) = (None, None);
+    let halted = ua_store::dispatch_halt::active_halt(tx, org)?.is_some();
     let mut chosen = None;
     'pages: loop {
         let candidates = items_where(tx, &page, params![org, node, cursor.0, cursor.1])?;
         let full = candidates.len() >= CLAIM_PAGE;
         for item in candidates {
             cursor = (Some(item.created_at.clone()), Some(item.id.clone()));
-            if !gate.admits(&item) || run_gate(tx, &item)?.is_some() {
+            if (halted && item.backend != "acceptance")
+                || !gate.admits(&item)
+                || run_gate(tx, &item)?.is_some()
+            {
                 continue;
             }
             // A held task keeps its item queued: skipped now, claimable once
@@ -432,7 +439,9 @@ fn claim_once(
         if let Some(op) = op {
             if last {
                 if let Some(e) = load_op(tx, org, &node, &op.id)? {
-                    close_op(tx, org, &node, &e, &op.id, "no_item")?;
+                    let close_reason =
+                        if halted { crate::families::dispatch::halt::REASON_HALTED } else { "no_item" };
+                    close_op(tx, org, &node, &e, &op.id, close_reason)?;
                 }
                 pending = false;
             }
@@ -510,28 +519,39 @@ pub(crate) fn on_heartbeat(
     if let Some(id) = running.and_then(|r| check_item_id(r).ok())
         && let Some(item) = load_item(tx, org, &id)?.filter(|i| i.node == node && i.status == "claimed")
     {
-        let lease = after(item.timeout_s + LEASE_GRACE_S);
-        tx.execute(
-            "UPDATE node_dispatch SET lease_expires_at = ?2, updated_at = ?3 \
-             WHERE id = ?1 AND org_id = ?4 AND status = 'claimed'",
-            params![item.id, lease, now(), org],
-        )?;
-        renew_run(tx, &item, &lease)?;
-        credentials::slide_idle(tx, org, &item.id, node)?;
+        let halted = item.backend != "acceptance" && ua_store::dispatch_halt::active_halt(tx, org)?.is_some();
+        if !halted {
+            let lease = after(item.timeout_s + LEASE_GRACE_S);
+            tx.execute(
+                "UPDATE node_dispatch SET lease_expires_at = ?2, updated_at = ?3 \
+                 WHERE id = ?1 AND org_id = ?4 AND status = 'claimed'",
+                params![item.id, lease, now(), org],
+            )?;
+            renew_run(tx, &item, &lease)?;
+            credentials::slide_idle(tx, org, &item.id, node)?;
+        }
+        let stop_reason = if halted {
+            Some(crate::families::dispatch::halt::REASON_HALTED)
+        } else {
+            run_gate(tx, &item)?
+        };
         if !item.cancel_requested
-            && let Some(why) = run_gate(tx, &item)?
+            && let Some(why) = stop_reason
         {
             tx.execute(
                 "UPDATE node_dispatch SET cancel_requested = 1 WHERE id = ?1 AND org_id = ?2",
                 params![item.id, org],
             )?;
-            credentials::revoke_for_item(tx, org, &item.id, "cancelled", "node-queue")?;
+            let revoke_reason =
+                if halted { crate::families::dispatch::halt::REASON_HALTED } else { "cancelled" };
+            let actor = if halted { "kill-switch" } else { "node-queue" };
+            credentials::revoke_for_item(tx, org, &item.id, revoke_reason, actor)?;
             record(
                 tx,
                 org,
                 "cancel_requested",
-                json!({ "node": node, "item_id": item.id, "actor": "node-queue", "reason": why }),
-                "node-queue",
+                json!({ "node": node, "item_id": item.id, "actor": actor, "reason": why }),
+                actor,
             )?;
         }
         if let Some(p) = progress.map(str::trim).filter(|p| !p.is_empty()) {
