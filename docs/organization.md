@@ -2424,10 +2424,11 @@ the `operator` profile), `dispatch/tools.rs`, `vault_move`, `messaging.rs`,
 `config_revisions.rs`, `nodes.rs`, `node_queue/command.rs`,
 `continuity/mod.rs`, and in `crates/ua-memory` (extracted by #49) the
 `fn is_human` in `note.rs` and its uses in `lifecycle.rs` (delete, restore,
-privileged fields). `ua-core` is the one other exemption: it defines the
-primitives (`Caller::is_human` in `identity.rs`, `Config::is_human` and
-`Config::is_lifecycle_operator` in `config.rs`) and tests them; the guard
-allows those definitions and `ua-core`'s own unit tests, and nothing else.
+privileged fields). `ua-core` is the one other exemption: it defines
+`Config::is_lifecycle_operator` in `config.rs` and tests it; the guard allows
+that definition and `ua-core`'s own unit tests, and nothing else. (As built:
+slice M2b deleted `Caller::is_human` and `Config::is_human`; the guard holds
+the count of `is_human` definitions and calls outside `ua-org` at zero.)
 
 **Tool scope.** Each registered tool declares `scope: Hub | Tenant`, an
 approval authority class, and whether its approvals are `team_routable`. A
