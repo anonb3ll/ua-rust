@@ -1821,9 +1821,11 @@ async fn tenant_admin_sees_own_org_signin_and_failed_signin_telemetry_only() {
         .unwrap();
     assert!(matches!(pk_rev, Fenced::SourceGone));
 
-    //    (a2) Unverified WebAuthn assertion failure on `POST /login/passkey/finish` (`reason: "assertion_refused"`):
-    //         must keep `identity` in payload with `identity_verified: false` and attribute the ledger row
-    //         to `"system"` rather than spoofing the claimed member's actor.
+    //    (a2) Unverified WebAuthn assertion failure on `POST /login/passkey/finish` (`assertion_refused`):
+    //         an unauthenticated caller can obtain a ceremony from `/login/passkey/start` knowing only a
+    //         member's name, so junk assertions must discard the ceremony and write ZERO rows to `event_log`.
+    let before_unverified_count: i64 =
+        one(&hub, "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.ui.login_failed'");
     let raw_state_id = "uaw_test_assert_fail_org_a";
     let state_hash = ua_tools::families::tokens::digest(raw_state_id);
     exec(
@@ -1853,6 +1855,15 @@ async fn tenant_admin_sees_own_org_signin_and_failed_signin_telemetry_only() {
         ))
         .await;
     assert_eq!(assert_fail_resp.status(), axum::http::StatusCode::UNAUTHORIZED);
+    let after_unverified_count: i64 =
+        one(&hub, "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.ui.login_failed'");
+    assert_eq!(
+        before_unverified_count, after_unverified_count,
+        "unverified WebAuthn assertion failure must not append to event_log"
+    );
+    let remaining_ceremony: i64 =
+        one(&hub, &format!("SELECT COUNT(*) FROM webauthn_states WHERE id_hash = '{state_hash}'"));
+    assert_eq!(remaining_ceremony, 0, "unverified assertion failure must still discard the ceremony");
 
     //    (b) Failed org switch to ORG_A by a user whose ORG_A membership cannot sign in (`auditor`),
     //        plus a switch attempt to ORG_B where the user holds no membership (must NOT write to ORG_B).
@@ -1931,30 +1942,18 @@ async fn tenant_admin_sees_own_org_signin_and_failed_signin_telemetry_only() {
         list_a.iter().any(|e| e["channel"] == "agent.ui.login_failed"
             && e["payload"]["method"] == "passkey"
             && e["payload"]["reason"] == "passkey_revoked"
-            && e["payload"]["identity_verified"] == true
             && e["originator"] == "op-in-a"),
         "Org A admin must see ORG_A verified passkey_revoked login_failed: {ev_a}"
     );
-    let unverified_fail = list_a
-        .iter()
-        .find(|e| {
-            e["channel"] == "agent.ui.login_failed"
-                && e["payload"]["method"] == "passkey"
-                && e["payload"]["reason"] == "assertion_refused"
-        })
-        .unwrap_or_else(|| panic!("Org A admin must see ORG_A assertion_refused login_failed: {ev_a}"));
-    assert_eq!(
-        unverified_fail["originator"], "system",
-        "unverified assertion failure must not attribute actor to claimed member: {unverified_fail}"
+    assert!(
+        !list_a.iter().any(|e| e["channel"] == "agent.ui.login_failed"
+            && e["payload"]["reason"] == "assertion_refused"),
+        "unverified assertion_refused must never write a ledger row: {ev_a}"
     );
-    assert_ne!(unverified_fail["originator"], "op-in-a");
-    assert_eq!(unverified_fail["payload"]["identity"], "op-in-a");
-    assert_eq!(unverified_fail["payload"]["identity_verified"], false);
     assert!(
         list_a.iter().any(|e| e["channel"] == "agent.ui.login_failed"
             && e["payload"]["method"] == "switch"
-            && e["payload"]["reason"] == "membership_ineligible"
-            && e["payload"]["identity_verified"] == true),
+            && e["payload"]["reason"] == "membership_ineligible"),
         "Org A admin must see ORG_A switch membership_ineligible login_failed: {ev_a}"
     );
     assert!(

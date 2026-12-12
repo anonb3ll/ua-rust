@@ -457,38 +457,31 @@ fn login_event(m: &Membership, method: &str) -> EventInput {
 
 /// A failed sign-in's ledger event, attributed to the target organization on the
 /// same terms as [`login_event`]. Emitted only on bounded single-use ceremony/link
-/// or authenticated-session refusals (never on unauthenticated random probes).
-///
-/// When `identity_verified` is `false` (for example an unverified WebAuthn
-/// assertion failure), the claimed label stays in `payload.identity` with
-/// `identity_verified: false` and the ledger actor is `"system"` rather than
-/// the claimed member, so an unauthenticated caller cannot spoof attribution.
+/// Emitted only on cryptographically verified or authenticated-session
+/// refusals (after a WebAuthn assertion verifies, after a single-use login
+/// link is consumed, or from an authenticated UI session) — never on
+/// unverified assertions or unauthenticated probes, so an unauthenticated
+/// caller cannot append unbounded rows to a tenant's hash-chained ledger.
 fn login_failed_event(
     org_id: &str,
     method: &str,
     reason: &str,
     user_id: &str,
     identity: Option<&str>,
-    identity_verified: bool,
 ) -> EventInput {
     let mut payload = json!({
         "method": method,
         "reason": reason,
         "user_id": user_id,
         "org_id": org_id,
-        "identity_verified": identity_verified,
     });
     if let Some(name) = identity {
         payload["identity"] = json!(name);
     }
     let ev = EventInput::new(org_id, "agent.ui.login_failed", payload);
-    if identity_verified {
-        match identity {
-            Some(name) => ev.by(name.to_string()),
-            None => ev,
-        }
-    } else {
-        ev.by("system")
+    match identity {
+        Some(name) => ev.by(name.to_string()),
+        None => ev,
     }
 }
 
@@ -904,7 +897,7 @@ pub fn commit_passkey_login(
         let identity = ua_store::people::membership_of(tx, p.org_id, p.user_id)?.map(|m| m.name);
         ledger::append(
             tx,
-            login_failed_event(p.org_id, "passkey", "passkey_revoked", p.user_id, identity.as_deref(), true),
+            login_failed_event(p.org_id, "passkey", "passkey_revoked", p.user_id, identity.as_deref()),
         )?;
         return Ok(Fenced::SourceGone);
     }
@@ -912,14 +905,7 @@ pub fn commit_passkey_login(
         let identity = ua_store::people::membership_of(tx, p.org_id, p.user_id)?.map(|m| m.name);
         ledger::append(
             tx,
-            login_failed_event(
-                p.org_id,
-                "passkey",
-                "membership_ineligible",
-                p.user_id,
-                identity.as_deref(),
-                true,
-            ),
+            login_failed_event(p.org_id, "passkey", "membership_ineligible", p.user_id, identity.as_deref()),
         )?;
         return Ok(Fenced::SourceGone);
     };
@@ -1012,17 +998,30 @@ async fn passkey_login_finish(
     };
     let (ceremony_org_id, decoded_auth) = decode_login_ceremony_state(&ceremony.state);
     // Validate: the assertion, against a credential the ceremony's user
-    // holds now. Every refusal consumes the ceremony once and logs
-    // `agent.ui.login_failed` in the ceremony's organization.
+    // holds now. Unverified assertions discard the ceremony and log via
+    // `tracing` only (no ledger append, so an unauthenticated caller cannot
+    // append unbounded rows to a tenant's hash-chained ledger).
     let verified = match decoded_auth {
         Some(auth_state) => match wa.finish_passkey_authentication(&body.credential, &auth_state) {
             Ok(r) => Some(r),
             Err(e) => {
-                tracing::info!(identity = %ceremony.label, error = %e, "passkey assertion refused");
+                tracing::info!(
+                    identity = %ceremony.label,
+                    org_id = %ceremony_org_id,
+                    error = %e,
+                    "passkey assertion refused"
+                );
                 None
             }
         },
-        None => None,
+        None => {
+            tracing::info!(
+                identity = %ceremony.label,
+                org_id = %ceremony_org_id,
+                "passkey assertion refused (unreadable ceremony state)"
+            );
+            None
+        }
     };
     let keys = match load_passkeys(&state.hub, &ceremony.user_id).await {
         Ok(k) => k,
@@ -1036,32 +1035,7 @@ async fn passkey_login_finish(
         })
     });
     let Some((cred_id, passkey)) = matched else {
-        let id_hash = ceremony.id_hash;
-        let user_id = ceremony.user_id;
-        let label = ceremony.label;
-        let org_id = ceremony_org_id;
-        let _ = state
-            .hub
-            .db()
-            .write_async(move |tx| {
-                if ua_store::people::consume_login_ceremony(tx, &id_hash, &user_id, &ua_core::time::now())? {
-                    ledger::append(
-                        tx,
-                        login_failed_event(
-                            &org_id,
-                            "passkey",
-                            "assertion_refused",
-                            &user_id,
-                            Some(&label),
-                            false,
-                        ),
-                    )?;
-                } else {
-                    ua_store::people::delete_ceremony(tx, &id_hash)?;
-                }
-                Ok(())
-            })
-            .await;
+        discard_state(&state.hub, ceremony.id_hash).await;
         return refused();
     };
     // Commit: the ceremony is consumed, the passkey re-checked and the
@@ -1286,7 +1260,6 @@ pub fn consume_login_link(
                 "membership_ineligible",
                 &user_id,
                 identity.as_deref(),
-                true,
             ),
         )?;
         return Ok(Fenced::SourceGone);
@@ -1423,14 +1396,7 @@ pub fn commit_switch(
         if let Some(m) = ua_store::people::membership_of(tx, target, &now.user_id)? {
             ledger::append(
                 tx,
-                login_failed_event(
-                    &m.org_id,
-                    "switch",
-                    "membership_ineligible",
-                    &m.user_id,
-                    Some(&m.name),
-                    true,
-                ),
+                login_failed_event(&m.org_id, "switch", "membership_ineligible", &m.user_id, Some(&m.name)),
             )?;
         }
         return Ok(Fenced::Issued(None));
