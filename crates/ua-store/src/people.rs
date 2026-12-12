@@ -669,12 +669,13 @@ pub fn set_org_status(tx: &mut WriteTx<'_>, org_id: &str, status: &str) -> UaRes
 /// What a suspension leaves in place in organization `org_id` (slice M7):
 /// live Control Center sessions and active agent tokens. Kept, not revoked,
 /// so reactivation restores them; the registry refuses their calls while the
-/// organization is suspended.
-pub fn org_live_credentials(c: &Connection, org_id: &str) -> UaResult<(i64, i64)> {
+/// organization is suspended. `now` is the hub clock's (`Config::clock`), so a
+/// session's expiry is judged on the same clock the hub uses everywhere else.
+pub fn org_live_credentials(c: &Connection, org_id: &str, now: &str) -> UaResult<(i64, i64)> {
     Ok(c.query_row(
         "SELECT (SELECT COUNT(*) FROM ui_sessions WHERE org_id = ?1 AND revoked_at IS NULL AND expires_at > ?2), \
                 (SELECT COUNT(*) FROM agent_tokens WHERE org_id = ?1 AND status = 'active')",
-        params![org_id, ua_core::time::now()],
+        params![org_id, now],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
 }

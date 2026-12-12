@@ -25,8 +25,16 @@ const B_AUDITOR: &str = "0190a5b2-0000-7000-8000-0000000e0003";
 const B_MEMBER: &str = "0190a5b2-0000-7000-8000-0000000e0004";
 
 fn hub() -> (Hub, tempfile::TempDir) {
+    hub_at(None)
+}
+
+/// A hub whose clock is fixed at `clock` (the wall clock when `None`).
+fn hub_at(clock: Option<&str>) -> (Hub, tempfile::TempDir) {
     let home = tempfile::tempdir().unwrap();
-    let cfg = Config { human_identities: vec!["operator".into()], ..Config::for_home(home.path()) };
+    let mut cfg = Config { human_identities: vec!["operator".into()], ..Config::for_home(home.path()) };
+    if let Some(at) = clock {
+        cfg.clock = ua_core::time::Clock::fixed(at).unwrap();
+    }
     let hub = Hub::in_memory(cfg).unwrap();
     ua_tools::people::bootstrap(&hub).unwrap();
     let mut seed = format!(
@@ -251,4 +259,69 @@ async fn a_suspension_keeps_sessions_and_agent_tokens_for_reactivation() {
     call(&hub, &owner(), "org_reactivate", json!({ "org_id": ORG_B })).await.unwrap();
     assert_eq!(one::<i64>(&hub, "SELECT revoked_at IS NULL FROM ui_sessions WHERE id_hash = 'sess-b'"), 1);
     call(&hub, &person("b-member", B_MEMBER), WRITE.0, WRITE.1()).await.unwrap();
+}
+
+/// The kept-session count is judged on the hub clock (`Config::clock`), not
+/// the process's wall clock: on a clock fixed before `AT`, a session that
+/// expires at `AT` is still live and counts.
+#[tokio::test]
+async fn the_kept_sessions_are_counted_on_the_hub_clock() {
+    let (hub, _home) = hub_at(Some("2025-06-01T00:00:00+00:00"));
+    sql(
+        &hub,
+        &format!(
+            "INSERT INTO ui_sessions (org_id, id_hash, label, csrf, method, created_at, expires_at, user_id) VALUES \
+             ('{ORG_B}', 'sess-b', 'b-member', 'c', 'link', '2025-01-01T00:00:00+00:00', '{LATER}', '{B_MEMBER}'), \
+             ('{ORG_B}', 'sess-at', 'b-admin', 'c', 'link', '2025-01-01T00:00:00+00:00', '{AT}', '{B_ADMIN}');"
+        ),
+    );
+    let v = call(&hub, &owner(), "org_suspend", json!({ "org_id": ORG_B })).await.unwrap();
+    assert_eq!(v["sessions_kept"].as_i64(), Some(2), "both are live on the hub clock: {v}");
+}
+
+/// A run already executing ends when its organization is suspended: it is
+/// cancelled at once with `organization_suspended`, terminal, and is not
+/// retried or revived by reactivation; a finished run is untouched. The hub
+/// owner reads the suspension on B's ledger from the default organization.
+#[tokio::test]
+async fn a_suspension_ends_the_organizations_live_runs_for_good() {
+    let (hub, _home) = hub();
+    sql(
+        &hub,
+        &format!(
+            "INSERT INTO tasks (org_id, id, title, created_at, updated_at) VALUES ('{ORG_B}', 901, 'b work', '{AT}', '{AT}'); \
+             INSERT INTO dispatch_runs (org_id, run_id, task_id, agent_label, state, actor, created_at, updated_at) VALUES \
+             ('{ORG_B}', 'run-b-live-0001', 901, 'builder', 'running', 'lead', '{AT}', '{AT}'), \
+             ('{ORG_B}', 'run-b-done-0001', 901, 'builder', 'finished', 'lead', '{AT}', '{AT}');"
+        ),
+    );
+    let v = call(&hub, &owner(), "org_suspend", json!({ "org_id": ORG_B, "reason": "incident 7" }))
+        .await
+        .unwrap();
+    let stopped = v["runs_stopped"].as_array().unwrap_or_else(|| panic!("no runs_stopped: {v}"));
+    assert_eq!(stopped.len(), 1, "only the live run: {v}");
+    assert_eq!(stopped[0]["run_id"], "run-b-live-0001");
+    let run = |id: &str| {
+        one::<String>(
+            &hub,
+            &format!(
+                "SELECT state || '|' || COALESCE(failure_reason, '') FROM dispatch_runs WHERE run_id = '{id}'"
+            ),
+        )
+    };
+    assert_eq!(run("run-b-live-0001"), "cancelled|organization_suspended: incident 7");
+    assert_eq!(run("run-b-done-0001"), "finished|");
+
+    // A repeat suspension stops nothing; reactivation revives nothing.
+    let again = call(&hub, &owner(), "org_suspend", json!({ "org_id": ORG_B })).await.unwrap();
+    assert_eq!((again["changed"].as_bool(), again.get("runs_stopped")), (Some(false), None));
+    call(&hub, &owner(), "org_reactivate", json!({ "org_id": ORG_B })).await.unwrap();
+    assert_eq!(run("run-b-live-0001"), "cancelled|organization_suspended: incident 7", "not retried");
+
+    // The hub owner, in the default organization, reads B's status events.
+    let q =
+        call(&hub, &owner(), "event_log_query", json!({ "channels": ["agent.org.status"] })).await.unwrap();
+    let orgs: Vec<_> =
+        q["events"].as_array().unwrap().iter().map(|e| e["payload"]["org_id"].clone()).collect();
+    assert_eq!(orgs, vec![json!(ORG_B), json!(ORG_B)], "{q}");
 }

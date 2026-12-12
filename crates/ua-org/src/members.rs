@@ -605,9 +605,13 @@ fn named_org(tx: &WriteTx<'_>, org_id: &str, what: &str) -> UaResult<(String, St
 /// commands, GitHub polls and webhooks, memory backfill). Nothing is
 /// revoked: its sessions and agent tokens stay, refused, so reactivation
 /// restores them, and the event reports how many there are. The default
-/// organization cannot be suspended.
+/// organization cannot be suspended. Its live dispatch runs are stopped
+/// after this commits, by the `org_suspend` tool
+/// (`dispatch::stop_runs_of_suspended_org`), because a run cannot be
+/// cancelled inside this transaction.
 pub fn suspend_org(
     tx: &mut WriteTx<'_>,
+    cfg: &Config,
     caller: &Caller,
     org_id: &str,
     reason: Option<String>,
@@ -619,7 +623,7 @@ pub fn suspend_org(
         return Ok(json!({ "changed": false, "org_id": org, "status": "suspended" }));
     }
     store::set_org_status(tx, &org, "suspended")?;
-    let (sessions, tokens) = store::org_live_credentials(tx, &org)?;
+    let (sessions, tokens) = store::org_live_credentials(tx, &org, &cfg.clock.now())?;
     let event = json!({
         "action": "suspend", "org_id": org, "old_status": status, "status": "suspended", "reason": reason,
         "sessions_kept": sessions, "agent_tokens_kept": tokens, "by": caller.label,

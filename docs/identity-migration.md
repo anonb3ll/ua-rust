@@ -2509,19 +2509,47 @@ including the organization's own owner) and name the organization by id;
 `old_status`, `status`, an optional reason of at most 500 characters, `by`);
 repeating a change writes nothing and answers `changed: false`.
 
+- **Recovery runs from the default organization.** A hub owner lifts a
+  suspension acting in `'default'`. A hub owner whose session is in the
+  suspended organization is refused `organization_suspended` there like every
+  other caller of it, not `hub_owner_required`: the registry refuses before
+  the tool runs. Nobody inside the organization can reactivate it.
+- **Which ledger records what.** The rule is written once here so later
+  slices keep it: a change to **hub-scoped** state (a `users` row, which is
+  global: `user_suspend`, `user_reactivate`) is recorded on the default
+  organization's ledger; a change to **one organization's** state (its
+  memberships, its `orgs.status`, its creation, the owner repair) is recorded
+  on that organization's own ledger, where its owners and auditors read it.
+  A hub owner reads both: as an unrestricted reader, `event_log_query` from
+  the default organization returns another organization's `agent.org.status`
+  events too (pinned in `org_suspension.rs`), and `orgs.status` is the
+  current state.
+
 - **What a suspension does.** Every caller of the organization is refused
   `organization_suspended` from its next call at the registry
   (`require_caller_org`), except that its owners and auditors make
   `read_only` calls (slice M2c, `ua_org::authz::role_permits_call`). Its open
   event streams re-check at once on the event and close, owners and auditors
-  included: they read through tools. The default organization, and an
-  identically named agent in it, are unaffected.
+  included: they read through tools. So a Control Center view that updates
+  only from the stream looks frozen, not refused; it must re-read through a
+  tool (and show the suspension) when its stream closes. The default
+  organization, and an identically named agent in it, are unaffected.
+- **Live runs end.** After the change commits, `org_suspend` cancels every
+  live dispatch run of the organization (`claimed`, `launched` or `running`,
+  no termination recorded) through the `dispatch_cancel` path, with failure
+  reason `organization_suspended` (plus the suspension's reason). The run
+  ends `cancelled` at once: terminal, never retried, its run credential
+  revoked with the intent, instead of calling on and being refused until its
+  lease runs out. The answer lists them as `runs_stopped`. Suspension refuses
+  every other dispatch write in the organization (`node_queue::require_org`),
+  so this one stop skips that check, and only while the organization is
+  suspended (`dispatch::stop_runs_of_suspended_org`). A run the suspension
+  cancelled stays cancelled after reactivation; resuming it is the agent's
+  ordinary `dispatch_resume`.
 - **What it does not do.** Nothing is revoked: the organization's sessions
   and agent tokens stay, refused, so reactivation restores them from their
-  next call. The event reports how many live sessions and active agent
-  tokens were kept. A dispatch run of the organization already executing
-  is not stopped by the suspension (its calls to the hub are refused);
-  cancelling it is a separate step.
+  next call. The event reports how many live sessions (judged on the hub
+  clock, `Config::clock`) and active agent tokens were kept.
 - **Scheduled work** already skipped a suspended organization before M7, each
   where it lives: routines (`routines.rs`, the tick and the release of
   queued tasks), node commands (`node_queue/command.rs`), GitHub polling and
@@ -2534,7 +2562,10 @@ agent, admin and member refused for reads and writes, owner and auditor
 reads only, the default organization's same-named agent working on, both
 changes repeated without effect, one event each on B's ledger; nobody but a
 hub owner, never `'default'`, unknown ids and over-long reasons refused with
-nothing written; sessions and tokens kept and working after reactivation);
+nothing written; sessions and tokens kept and working after reactivation, the
+kept-session count on a fixed hub clock; a live run cancelled terminal with
+`organization_suspended` and not retried, a finished run untouched, and the
+hub owner reading B's event from the default organization);
 `crates/ua-server/src/events.rs` (the channel re-checks a stream).
 
 **M8. [schema] Platform recovery.** `org_recovery_proposals` for the
