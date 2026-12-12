@@ -32,20 +32,32 @@ fn trust(root: &Path, rel: Option<&str>) -> BundleVerifyTrust {
     }
 }
 
+/// Vectors on which the reference stops earlier, at one of its extended
+/// checks (spec §10, §11), with the same exit code. Each entry names the
+/// reference's reason. Keep this list short: a vector belongs here only when
+/// the broken core rule cannot be reached without also breaking an extended
+/// one.
+const EXTENDED_FIRST: &[(&str, &str)] = &[
+    // The egress rule refuses any row in clear whose payload is not strict
+    // JSON (it must be a stub) before receipts are checked.
+    ("resolved-payload-not-json", "forbidden_private_content"),
+];
+
 #[test]
 fn reference_verifier_matches_spec_vectors() {
     let root = vectors_root();
     let expected: Value =
         serde_json::from_slice(&std::fs::read(root.join("expected.json")).unwrap()).unwrap();
     let vectors = expected["vectors"].as_array().unwrap();
-    assert!(vectors.len() >= 40);
+    assert!(vectors.len() >= 65);
     let mut failures = Vec::new();
     for v in vectors {
         let name = v["name"].as_str().unwrap();
         let verdict =
             verify_bundle_dir(&root.join("bundles").join(name), &trust(&root, v["trust"].as_str())).unwrap();
         let exit = v["exit"].as_u64().unwrap() as u8;
-        let reason = v["reason"].as_str();
+        let reason =
+            EXTENDED_FIRST.iter().find(|(n, _)| *n == name).map(|(_, r)| *r).or(v["reason"].as_str());
         if verdict.exit_code != exit || verdict.reason.as_deref() != reason {
             failures.push(format!(
                 "{name}: expected exit {exit} {reason:?}, got exit {} {:?} ({})",

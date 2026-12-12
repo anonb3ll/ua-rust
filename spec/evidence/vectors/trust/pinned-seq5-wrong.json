@@ -1,0 +1,19 @@
+{
+  "git_anchor_keys": [
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA11UHVOCACl0jfu9YJgNXZrmz5aFYaKlAqyiZWHiOOw evidence-anchor"
+  ],
+  "keys": [
+    {
+      "key_id": "k-fixture-1",
+      "public_key": "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12"
+    }
+  ],
+  "signed_checkpoints": [
+    {
+      "checkpoint_id": "cp-pinned-5",
+      "digest": "0000000000000000000000000000000000000000000000000000000000000000",
+      "hash": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+      "seq": 5
+    }
+  ]
+}

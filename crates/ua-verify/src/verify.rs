@@ -1350,7 +1350,15 @@ impl Run<'_> {
             if !ev.hash_verified() || !ev.channel.starts_with("agent.approval.") {
                 continue;
             }
-            let Ok(p) = parse_strict_json(&ev.payload) else { continue };
+            // An unreadable approval row would otherwise drop out of the
+            // history and take its receipt obligation with it (spec §8.3).
+            let Ok(p) = parse_strict_json(&ev.payload) else {
+                return Err(integrity(
+                    "invalid_approval_payload",
+                    format!("{} event's payload is not strict JSON", ev.channel),
+                    Some(json!({ "seq": ev.seq, "org_seq": ev.org_seq })),
+                ));
+            };
             match ev.channel.as_str() {
                 "agent.approval.resolved" => {
                     let Some(aid) = p.get("approval_id").and_then(Value::as_i64) else {

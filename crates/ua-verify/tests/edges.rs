@@ -63,3 +63,15 @@ fn unmanifested_files_are_warned_about_not_counted() {
     assert_eq!((v.exit_code, v.reason.as_deref()), (2, Some("unanchored")));
     assert!(v.warnings.iter().any(|w| w.contains("README.txt")), "{:?}", v.warnings);
 }
+
+#[test]
+fn an_explicit_key_with_another_id_is_refused() {
+    // A trust file cannot express a single explicitly pinned key, so this
+    // §4.3 rule (`key_mismatch`) is exercised here rather than as a vector.
+    let trust = Trust {
+        anchor: Some(ua_verify::TrustKey { key_id: "k-other".into(), public_key: "00".repeat(32) }),
+        ..Trust::default()
+    };
+    let v = verify_bundle(&vector("valid-hub"), &trust);
+    assert_eq!((v.exit_code, v.reason.as_deref()), (1, Some("key_mismatch")));
+}

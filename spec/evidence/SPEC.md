@@ -70,6 +70,15 @@ is not written as `null`. A member that a schema marks nullable is always
 present and is `null` when it has no value. The two are distinct: a digest
 over an object with `"x":null` differs from one over the object without `x`.
 
+A digest is always computed over the object *as parsed to its schema and
+written back out*, never over the bytes of the file. So the member set a
+digest covers is fixed by the schema: every required and nullable member is
+present (a nullable member the file omits is hashed as `null`, a defaulted
+member such as `counts.redacted_events` as its default), and an optional
+member is present only when the file has it. A producer MUST write every
+required and nullable member; a verifier MUST compute digests over this
+materialised form.
+
 ### 1.3 Ledger hash form
 
 Row hashes (§5.2) and the checkpoint digest (§4.2) are computed over a
@@ -169,13 +178,19 @@ them (they are not bound by any digest; §13).
 - **`withheld.json`**: `classes` (object of class name to count), `total`.
 - **`approvals/<id>.json`**: §8.1.
 - **`policy/revisions.json`** (array): `kind`, `revision`, `action`,
-  `actor`, `created_at`, optionally `id`, `document`, `sod_tools`,
+  `actor`, `document_sha256`, `raw_sha256`, `sod_tools` (an array of
+  strings, possibly empty), `created_at`, and optionally `id`, `document`,
   `approval_id`, `event_ulid`.
 - **`artifacts/index.json`** (array): `id`, `revision`, `revision_id`,
-  `sha256`, `size`, `media_type`, `task_id`, `run_id`, `attempt`,
-  `policy_revision`, `approval_id`, `release_status`, `recorded_at`.
-- **`evidence/rows.jsonl`**: `id`, `kind`, `org_id`, `task_id`, `run_id`,
-  `attempt`, `policy_revision`, `approval_id`, `labels`, `created_at`.
+  `sha256`, `size`, `media_type`, `task_id`, `run_id` (nullable), `attempt`
+  (nullable), `policy_revision` (nullable), `approval_id` (nullable),
+  `release_status`, `recorded_at`.
+- **`evidence/rows.jsonl`**: `id`, `kind`, `org_id`, `task_id` (nullable),
+  `run_id` (nullable), `attempt` (nullable), `policy_revision` (nullable),
+  `approval_id` (nullable), `labels` (array of strings), `created_at`.
+- **`producer.json`** (not hashed; read for the report only): `exported_at`,
+  `host`, `tool_version`. A verifier MUST NOT refuse a bundle because
+  `producer.json` does not parse; it SHOULD warn.
 
 A core verifier parses `policy/revisions.json`, `artifacts/index.json` and
 `evidence/rows.jsonl` to these shapes and checks their counts; their
@@ -194,10 +209,15 @@ contents are checked only by the extended checks (§10).
 | `org_id` | nullable; `null` for `hub`, the organization for `org` |
 | `artifact_content` | `hash_only` |
 | `window` | `{start, end}` (§3.6) |
-| `counts` | `events`, `redacted_events` (MAY be absent, meaning 0), `unhashed_legacy_prefix`, `approvals`, `evidence_rows`, `policy_revisions`, `artifacts`, `withheld_total` |
+| `counts` | `events`, `redacted_events`, `unhashed_legacy_prefix`, `approvals`, `evidence_rows`, `policy_revisions`, `artifacts`, `withheld_total` |
 | `files` | object: path to SHA-256 of the file's bytes |
 | `digest` | the manifest digest (§3.3) |
 | `anchor` | optional; the external anchor (§7) |
+
+`counts.redacted_events` is defaulted: bundles written before redaction
+existed omit it, and a verifier MUST read an absent `redacted_events` as 0.
+It is still part of the digest (§3.3): the digest covers `"redacted_events":0`
+whether or not the file spells it out. A producer MUST write it.
 
 ### 3.2 Format and content mode
 
@@ -212,8 +232,10 @@ contents are checked only by the extended checks (§10).
 ### 3.3 Manifest digest
 
 The manifest digest is SHA-256 of the bundle canonical JSON of the manifest
-as parsed to the schema of §3.1, with `digest` removed and `anchor` removed
-when it is absent. `digest` MUST equal it, trimmed and case-insensitively
+as parsed to the schema of §3.1 and written back out (§1.2): every §3.1
+member except `digest`, with `counts.redacted_events` present (0 when the
+file omits it), and `anchor` only when the file has one. The bytes of
+`manifest.json` are not what is hashed. `digest` MUST equal it, trimmed and case-insensitively
 (`manifest_digest_mismatch`).
 
 ### 3.4 File digests and limits
@@ -354,9 +376,10 @@ re-encoded.
 
 ### 5.3 Hash versions
 
-`hash_v` MUST be 1 or 2 (`unsupported_hash_v`). Once a hashed row with
-`hash_v` 2 appears, no later hashed row may use `hash_v` 1
-(`hash_v_downgrade`).
+A hashed row's `hash_v` MUST be 1 or 2 (`unsupported_hash_v`). Once a hashed
+row with `hash_v` 2 appears, no later hashed row may use `hash_v` 1
+(`hash_v_downgrade`). An unhashed row (§5.4) is covered by no hash, so its
+`hash_v` carries no meaning and is not checked.
 
 ### 5.4 Legacy prefix
 
@@ -503,10 +526,11 @@ key the anchor adds nothing and a verifier SHOULD warn.
 `approvals/<id>.json` has `receipt_id`, `approval_id` (equal to `<id>`,
 else `receipt_id_filename_mismatch`), `org_id`, `tool`, `action_digest`,
 `request_digest`, `policy_revision` (nullable), `policy_digest` (nullable),
-`requester` `{label, kind}`, `resolver` `{label, kind, transport}`,
-`resolver_is_requester`, `decision`, `decided_at`, `expires_at`
-(nullable), `ledger` `{seq | org_seq, hash}`, `run_id`, `attempt`,
-`covers` (array of `{id, revision, sha256}`), and in format v2 only the
+`requester` `{label, kind}`, `resolver` `{label, kind, transport
+(nullable)}`, `resolver_is_requester`, `decision`, `decided_at`,
+`expires_at` (nullable), `ledger` `{seq | org_seq, hash}`, `run_id`
+(nullable), `attempt` (nullable), `covers` (array of `{id, revision,
+sha256}`), and in format v2 only the
 optional `requester_pair`, `resolver_pair` (`{kind, id}`),
 `requester_pair_source` (`bundle` | `ledger`), `requester_pair_ref`
 (`{seq | org_seq, head_hash}`), `requested_id_source` (`approval_id` |
@@ -521,9 +545,13 @@ placeholder `[redacted-label]`.
 
 ### 8.3 Binding to the ledger
 
-Let the *resolved events* be the hash-verified `agent.approval.resolved`
-rows. Each MUST carry an integer `approval_id` in its payload
-(`cross_link_missing_receipt`). Only the latest resolved event of each
+Every hash-verified row on an `agent.approval.*` channel MUST have a
+payload that is strict JSON (`invalid_approval_payload`): a verifier MUST
+NOT skip an approval row it cannot read, because skipping a resolution would
+also drop the receipt it obliges. Let the *resolved events* be the
+hash-verified `agent.approval.resolved` rows. Each MUST carry an integer
+`approval_id` in its payload (`cross_link_missing_receipt`). Both rules are
+checked row by row, in ledger order, before any receipt is matched. Only the latest resolved event of each
 approval is bound to a receipt: in a `hub` bundle the one whose
 `approval_id` is the receipt's; in an `org` bundle the one at the receipt's
 `ledger.org_seq`. A receipt with no such event is `cross_link_missing_event`;
@@ -623,7 +651,7 @@ A verifier runs the checks in this order and stops at the first refusal:
 11. Rows (§5, §6.2).
 12. Window (§3.6).
 13. Sequence and chain (§6.1 or §6.3).
-14. Receipts (§8.3, §8.5, §8.6).
+14. Approval rows, then receipts (§8.3, §8.5, §8.6).
 15. Coverage (§8.4).
 16. Separation of duties (§8.7).
 17. Held-back results (§9.2).
@@ -703,7 +731,13 @@ exactly one rule, named by its `rule`, and has been re-sealed (file
 digests, counts, manifest digest, signatures and, where the change needs
 it, the checkpoint) so that no other rule fails first. A conforming core
 verifier MUST produce the documented `exit` and `reason` for every vector.
-Both `ua-verify` and the reference verifier are tested against them.
+Both `ua-verify` and the reference verifier are tested against them. A
+verifier that also runs extended checks (§10) interleaves them with the core
+order, so on a vector whose broken rule cannot be reached without also
+breaking an extended one it MAY report the extended refusal first; the exit
+code MUST still match. The reference does this on one vector,
+`resolved-payload-not-json`, where its egress rule refuses the unreadable
+row in clear (`forbidden_private_content`) before receipts are checked.
 
 ## 13. Relation to `docs/evidence-export.md`
 

@@ -398,4 +398,14 @@ mod tests {
         assert!(same_instant("2026-11-29T12:29:04Z", "2026-11-29T12:29:04+00:00"));
         assert_eq!(normalize_ts_utc("2026-11-29T13:29:04+01:00"), "2026-11-29T12:29:04Z");
     }
+
+    #[test]
+    fn rfc3339_accepts_lowercase_t_and_z() {
+        // §1.5 permits a lowercase `t` and `z`; the parser must agree.
+        for ts in ["2026-11-29t12:29:04z", "2026-11-29t12:29:04Z", "2026-11-29T12:29:04z"] {
+            assert!(is_strict_rfc3339(ts), "{ts}");
+            assert!(same_instant(ts, "2026-11-29T12:29:04+00:00"), "{ts}");
+            assert_eq!(normalize_ts_utc(ts), "2026-11-29T12:29:04Z");
+        }
+    }
 }

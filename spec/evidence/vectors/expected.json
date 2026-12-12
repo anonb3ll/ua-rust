@@ -408,6 +408,118 @@
       "reason": "anchor_key_not_pinned",
       "rule": "§7.5",
       "trust": "trust/no-git-key.json"
+    },
+    {
+      "description": "A hash-verified agent.approval.resolved row whose payload is not JSON; it must not be skipped.",
+      "exit": 1,
+      "name": "resolved-payload-not-json",
+      "reason": "invalid_approval_payload",
+      "rule": "§8.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A hash-verified agent.approval.resolved row that names no approval_id.",
+      "exit": 1,
+      "name": "resolved-no-approval-id",
+      "reason": "cross_link_missing_receipt",
+      "rule": "§8.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "valid-hub with counts.redacted_events omitted; the digest still covers it as 0.",
+      "exit": 0,
+      "name": "valid-hub-redacted-events-absent",
+      "reason": null,
+      "rule": "§3.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A ledger row with a duplicate key.",
+      "exit": 1,
+      "name": "invalid-event-json",
+      "reason": "invalid_event_json",
+      "rule": "§1.4",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "ledger/checkpoint.json carries an unknown member.",
+      "exit": 1,
+      "name": "invalid-checkpoint",
+      "reason": "invalid_checkpoint",
+      "rule": "§2.2",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A policy revision without its required sod_tools.",
+      "exit": 1,
+      "name": "invalid-policy-revisions",
+      "reason": "invalid_policy_revisions",
+      "rule": "§2.2",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A receipt with an unknown member.",
+      "exit": 1,
+      "name": "invalid-receipt-json",
+      "reason": "invalid_receipt_json",
+      "rule": "§8.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "seq 5 has no entry_hash after hashed rows.",
+      "exit": 1,
+      "name": "unhashed-row-after-hashed",
+      "reason": "unhashed_row_after_hashed",
+      "rule": "§5.4",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A receipt for approval 11, which no resolved event names.",
+      "exit": 1,
+      "name": "cross-link-missing-event",
+      "reason": "cross_link_missing_event",
+      "rule": "§8.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "An approve resolved by an agent.",
+      "exit": 1,
+      "name": "receipt-resolver-not-human",
+      "reason": "receipt_resolver_not_human",
+      "rule": "§8.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A default-organization receipt with a placeholder label.",
+      "exit": 1,
+      "name": "receipt-label-placeholder",
+      "reason": "receipt_label_placeholder",
+      "rule": "§8.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "The manifest names organization globex; the checkpoint names acme.",
+      "exit": 1,
+      "name": "manifest-checkpoint-mismatch",
+      "reason": "manifest_checkpoint_mismatch",
+      "rule": "§4.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "valid-hub against a pin at seq 5 with another hash.",
+      "exit": 1,
+      "name": "pinned-checkpoint-mismatch",
+      "reason": "pinned_checkpoint_mismatch",
+      "rule": "§6.1",
+      "trust": "trust/pinned-seq5-wrong.json"
+    },
+    {
+      "description": "The checkpoint carries no signature.",
+      "exit": 2,
+      "name": "unsigned-checkpoint",
+      "reason": "unsigned_checkpoint",
+      "rule": "§4.3",
+      "trust": "trust/trust.json"
     }
   ]
 }

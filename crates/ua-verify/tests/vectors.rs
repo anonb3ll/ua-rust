@@ -55,7 +55,7 @@ fn vectors_match_expected() {
     let root = vectors_root();
     let expected: Expected = parse_strict(&std::fs::read(root.join("expected.json")).unwrap()).unwrap();
     assert_eq!(expected.spec_version, ua_verify::SPEC_VERSION);
-    assert!(expected.vectors.len() >= 40, "the vector set shrank");
+    assert!(expected.vectors.len() >= 65, "the vector set shrank");
     let mut failures = Vec::new();
     for v in &expected.vectors {
         assert!(!v.description.is_empty() && !v.rule.is_empty(), "{} needs a description and rule", v.name);
@@ -440,6 +440,7 @@ fn regenerate_vectors() {
     };
     write_trust("pinned-seq1.json", pin(1, seq1_hash));
     write_trust("pinned-seq20.json", pin(20, json!("ab".repeat(32))));
+    write_trust("pinned-seq5-wrong.json", pin(5, json!("cd".repeat(32))));
 
     let mut specs: Vec<Spec> = Vec::new();
     let new = |name: &str, from: &Path| {
@@ -1048,6 +1049,197 @@ fn regenerate_vectors() {
     s.trust = Some("trust/no-git-key.json");
     copy_dir(&anchored.0, &bundles.join("anchor-key-not-pinned"));
     specs.push(s);
+
+    // --- Review follow-ups: approval rows, defaulted members, parse paths. --
+    let b = new("resolved-payload-not-json", &hub.0);
+    let mut ev = b.events();
+    assert_eq!(ev[8]["channel"], "agent.approval.resolved");
+    ev[8]["payload"] = json!("not json");
+    rechain_from(&mut ev, 8);
+    b.set_events(&ev);
+    b.edit_checkpoint(FIXTURE_SEED, |cp| cp["hash"] = head(&ev));
+    let resolved = ev[8]["entry_hash"].clone();
+    b.edit_receipt(10, |r| r["ledger"]["hash"] = resolved);
+    b.remanifest();
+    specs.push(bad(
+        "resolved-payload-not-json",
+        1,
+        "invalid_approval_payload",
+        "§8.3",
+        "A hash-verified agent.approval.resolved row whose payload is not JSON; it must not be skipped.",
+    ));
+
+    let b = new("resolved-no-approval-id", &hub.0);
+    let mut ev = b.events();
+    let p = ev[8]["payload"].as_str().unwrap().replace("\"approval_id\":10,", "");
+    ev[8]["payload"] = json!(p);
+    rechain_from(&mut ev, 8);
+    b.set_events(&ev);
+    // The evidence row follows its event, so only the approval rule fails.
+    let ulid = ev[8]["ulid"].clone();
+    let rows: Vec<Value> = read_jsonl(&b.p("evidence/rows.jsonl"))
+        .into_iter()
+        .map(|mut r| {
+            if r["id"] == ulid {
+                r["approval_id"] = Value::Null;
+            }
+            r
+        })
+        .collect();
+    write_jsonl(&b.p("evidence/rows.jsonl"), &rows);
+    b.edit_checkpoint(FIXTURE_SEED, |cp| cp["hash"] = head(&ev));
+    let resolved = ev[8]["entry_hash"].clone();
+    b.edit_receipt(10, |r| r["ledger"]["hash"] = resolved);
+    b.remanifest();
+    specs.push(bad(
+        "resolved-no-approval-id",
+        1,
+        "cross_link_missing_receipt",
+        "§8.3",
+        "A hash-verified agent.approval.resolved row that names no approval_id.",
+    ));
+
+    let b = new("valid-hub-redacted-events-absent", &hub.0);
+    b.edit_manifest(|m| {
+        m["counts"].as_object_mut().unwrap().remove("redacted_events");
+    });
+    b.seal(FIXTURE_SEED);
+    specs.push(ok(
+        "valid-hub-redacted-events-absent",
+        "valid-hub with counts.redacted_events omitted; the digest still covers it as 0.",
+        "§3.3",
+    ));
+
+    let b = new("invalid-event-json", &hub.0);
+    let text = std::fs::read_to_string(b.p("ledger/events.jsonl")).unwrap();
+    let mut lines: Vec<String> = text.lines().map(String::from).collect();
+    lines[2] = lines[2].replacen(
+        "{\"causal_parent_id\":null,",
+        "{\"causal_parent_id\":null,\"causal_parent_id\":null,",
+        1,
+    );
+    std::fs::write(b.p("ledger/events.jsonl"), format!("{}\n", lines.join("\n"))).unwrap();
+    b.remanifest();
+    specs.push(bad(
+        "invalid-event-json",
+        1,
+        "invalid_event_json",
+        "§1.4",
+        "A ledger row with a duplicate key.",
+    ));
+
+    let b = new("invalid-checkpoint", &hub.0);
+    b.edit_json("ledger/checkpoint.json", |f| f["extra"] = json!(1));
+    b.remanifest();
+    specs.push(bad(
+        "invalid-checkpoint",
+        1,
+        "invalid_checkpoint",
+        "§2.2",
+        "ledger/checkpoint.json carries an unknown member.",
+    ));
+
+    let b = new("invalid-policy-revisions", &hub.0);
+    b.edit_json("policy/revisions.json", |r| {
+        r[0].as_object_mut().unwrap().remove("sod_tools");
+    });
+    b.remanifest();
+    specs.push(bad(
+        "invalid-policy-revisions",
+        1,
+        "invalid_policy_revisions",
+        "§2.2",
+        "A policy revision without its required sod_tools.",
+    ));
+
+    let b = new("invalid-receipt-json", &hub.0);
+    b.edit_json("approvals/10.json", |r| r["extra"] = json!(1));
+    b.remanifest();
+    specs.push(bad(
+        "invalid-receipt-json",
+        1,
+        "invalid_receipt_json",
+        "§8.1",
+        "A receipt with an unknown member.",
+    ));
+
+    let b = new("unhashed-row-after-hashed", &hub.0);
+    b.edit_events(|ev| ev[4]["entry_hash"] = Value::Null);
+    b.remanifest();
+    specs.push(bad(
+        "unhashed-row-after-hashed",
+        1,
+        "unhashed_row_after_hashed",
+        "§5.4",
+        "seq 5 has no entry_hash after hashed rows.",
+    ));
+
+    let b = new("cross-link-missing-event", &hub.0);
+    std::fs::copy(b.p("approvals/10.json"), b.p("approvals/11.json")).unwrap();
+    b.edit_receipt(11, |r| r["approval_id"] = json!(11));
+    b.remanifest();
+    specs.push(bad(
+        "cross-link-missing-event",
+        1,
+        "cross_link_missing_event",
+        "§8.3",
+        "A receipt for approval 11, which no resolved event names.",
+    ));
+
+    let b = new("receipt-resolver-not-human", &hub.0);
+    b.edit_receipt(10, |r| r["resolver"]["kind"] = json!("agent"));
+    b.remanifest();
+    specs.push(bad(
+        "receipt-resolver-not-human",
+        1,
+        "receipt_resolver_not_human",
+        "§8.3",
+        "An approve resolved by an agent.",
+    ));
+
+    let b = new("receipt-label-placeholder", &hub.0);
+    b.edit_receipt(10, |r| r["resolver"]["label"] = json!("[redacted-label]"));
+    b.remanifest();
+    specs.push(bad(
+        "receipt-label-placeholder",
+        1,
+        "receipt_label_placeholder",
+        "§8.3",
+        "A default-organization receipt with a placeholder label.",
+    ));
+
+    let b = new("manifest-checkpoint-mismatch", &org.0);
+    b.edit_manifest(|m| m["org_id"] = json!("globex"));
+    b.seal(FIXTURE_SEED);
+    specs.push(bad(
+        "manifest-checkpoint-mismatch",
+        1,
+        "manifest_checkpoint_mismatch",
+        "§4.1",
+        "The manifest names organization globex; the checkpoint names acme.",
+    ));
+
+    let mut s = bad(
+        "pinned-checkpoint-mismatch",
+        1,
+        "pinned_checkpoint_mismatch",
+        "§6.1",
+        "valid-hub against a pin at seq 5 with another hash.",
+    );
+    s.trust = Some("trust/pinned-seq5-wrong.json");
+    copy_dir(&hub.0, &bundles.join("pinned-checkpoint-mismatch"));
+    specs.push(s);
+
+    let b = new("unsigned-checkpoint", &hub.0);
+    b.edit_json("ledger/checkpoint.json", |f| f["signature"] = Value::Null);
+    b.remanifest();
+    specs.push(bad(
+        "unsigned-checkpoint",
+        2,
+        "unsigned_checkpoint",
+        "§4.3",
+        "The checkpoint carries no signature.",
+    ));
 
     let vectors: Vec<Value> = specs
         .iter()
