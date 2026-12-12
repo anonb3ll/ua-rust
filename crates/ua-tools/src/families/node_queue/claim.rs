@@ -552,7 +552,7 @@ pub(crate) fn on_heartbeat(
                 tx,
                 org,
                 "cancel_requested",
-                json!({ "node": node, "item_id": item.id, "actor": actor, "reason": why }),
+                json!({ "node": node, "item_id": item.id, "reason": why }),
                 actor,
             )?;
         }
