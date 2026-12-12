@@ -35,7 +35,6 @@ embeddings-dynamic = [
 anyhow.workspace = true
 clap.workspace = true
 ua-core.workspace = true
-ua-ingress.workspace = true
 ua-store.workspace = true
 ua-tools = { workspace = true, default-features = false }
 ua-server = { workspace = true, default-features = false }

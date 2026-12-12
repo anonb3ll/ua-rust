@@ -4998,7 +4998,6 @@ dependencies = [
  "tracing-subscriber",
  "ua-core",
  "ua-import",
- "ua-ingress",
  "ua-server",
  "ua-store",
  "ua-tools",

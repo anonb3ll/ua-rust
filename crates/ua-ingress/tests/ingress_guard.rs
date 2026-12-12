@@ -540,7 +540,7 @@ const EXCEPTION_POLICIES: &[(&str, &str)] = &[
     ("NOTIFY_WEBHOOK", "ua-tools/src/families/notify.rs"),
     ("EMBEDDER_REMOTE", "ua-tools/src/families/memory/remote.rs"),
     ("LEDGER_ANCHOR", "ua-tools/src/families/ledger_anchor.rs"),
-    ("CONNECT_CHECK", "ua-cli/src/connect.rs"),
+    ("CONNECT_CHECK", "ua-tools/src/connect_probe.rs"),
 ];
 
 /// Relaxations that only `ua-ingress` itself may write.

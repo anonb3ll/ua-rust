@@ -36,6 +36,7 @@
 pub mod approvals;
 pub mod ci;
 pub mod config_revisions;
+pub mod connect_probe;
 pub mod families;
 pub mod grant;
 pub mod hub;
