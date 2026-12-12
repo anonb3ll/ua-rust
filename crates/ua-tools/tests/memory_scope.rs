@@ -73,10 +73,21 @@ struct H {
 
 impl H {
     fn new() -> Self {
+        Self::with_clock(None)
+    }
+
+    fn with_fixed_clock(ts: &str) -> Self {
+        Self::with_clock(Some(ua_core::time::Clock::fixed(ts).unwrap()))
+    }
+
+    fn with_clock(clock: Option<ua_core::time::Clock>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::for_home(dir.path());
         cfg.human_identities = vec![HUMAN.into()];
         cfg.embed_model = "scope-lexical-only-model".into();
+        if let Some(c) = clock {
+            cfg.clock = c;
+        }
         let hub = Hub::in_memory(cfg).unwrap();
         ua_tools::people::bootstrap(&hub).unwrap();
         add_org(hub.db(), ORG_B, "org");
@@ -561,4 +572,309 @@ async fn links_to_a_hidden_note_read_as_absent() {
     assert!(!ids(&listed, "items").contains(&target), "superseded for the owner: {listed}");
     let got = h.call(&owner, "memory_get", json!({ "id": hider })).await.unwrap();
     assert_eq!(got["contradicts"], json!([target]), "{got}");
+}
+
+// --- scoped lexical BM25 (task #2975, acceptance items 8 & 29) ---------------------------------
+
+/// Reset access/recall telemetry counters so repeated searches compare
+/// byte-identically without counter drift in `access_count` / `explanation.access`.
+fn reset_access_counters(h: &H) {
+    h.sql(
+        "UPDATE memory SET access_count = 0, last_accessed = NULL, \
+         recalled_count = 0, last_recalled_at = NULL",
+    )
+    .unwrap();
+}
+
+/// Acceptance item 8 (strict differential isolation): inserting >`FTS_LIMIT`
+/// hidden notes (other org + other owner's `private`) that heavily repeat the
+/// query's terms leaves every visible query's ids, order, raw lexical scores,
+/// combined scores, counts, explanations, confidence fields, and `session_packet`
+/// `related_memory` bit-for-bit identical — including stemming (`running`),
+/// non-idempotent Porter stems (`universal`), and diacritics (`café`).
+#[tokio::test]
+async fn differential_isolation_lexical_scores_and_order_are_bit_identical_with_heavy_hidden_noise() {
+    let h = H::with_fixed_clock("2026-03-01T00:00:00+00:00");
+    let reader = h.bound(AGENT, DEFAULT_ORG).await;
+    let other_same_org = h.bound(OTHER, DEFAULT_ORG).await;
+    let other_org = h.bound("builder-org-b", ORG_B).await;
+
+    // Visible corpus with non-trivial IDF and varying field frequencies.
+    let v_orchid = h
+        .save(
+            &reader,
+            json!({
+                "title": "Orchid guide",
+                "content": "Amber orchid shelf by the café window with running universal checks.",
+                "tags": ["orchid"],
+                "visibility": "org"
+            }),
+        )
+        .await;
+    let v_amber = h
+        .save(
+            &reader,
+            json!({
+                "title": "Amber log",
+                "content": "Amber amber resin notes in the shed with universal calibration.",
+                "tags": ["amber"],
+                "visibility": "org"
+            }),
+        )
+        .await;
+    let v_cafe = h
+        .save(
+            &reader,
+            json!({
+                "title": "Café rota",
+                "content": "Running café tests twice daily with orchid telemetry.",
+                "visibility": "private"
+            }),
+        )
+        .await;
+    // Extra visible notes so df < N/2 and BM25 IDF is strongly positive.
+    for i in 0..8 {
+        h.save(
+            &reader,
+            json!({
+                "title": format!("Unrelated ledger {i}"),
+                "content": format!("Routine stone bridge inspection report number {i}."),
+                "visibility": "org"
+            }),
+        )
+        .await;
+    }
+
+    // Create a task so `session_packet` exercises `related_memory` too.
+    let task = h
+        .call(
+            &reader,
+            "task_add",
+            json!({
+                "title": "Review amber orchid café calibration",
+                "notes": "Verify running universal checks for amber orchid."
+            }),
+        )
+        .await
+        .unwrap();
+    let task_id = task["id"].as_i64().unwrap();
+
+    // Record SQLite's whole-index `bm25()` before noise to prove the noise
+    // fixture would move whole-index BM25 significantly (a weak fixture check).
+    let raw_sqlite_bm25 = |h: &H, note_id: &str| -> f64 {
+        let note_id = note_id.to_string();
+        h.hub
+            .db()
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT bm25(memory_fts, 3.0, 1.0, 2.0) \
+                     FROM memory_fts JOIN memory m ON m.seq = memory_fts.rowid \
+                     WHERE memory_fts MATCH '\"amber\" OR \"orchid\"' AND m.id = ?1",
+                    [note_id],
+                    |r| r.get::<_, f64>(0),
+                )?)
+            })
+            .unwrap()
+    };
+    let global_bm25_before = raw_sqlite_bm25(&h, &v_orchid);
+
+    let queries = ["amber orchid", "café running universal", "orchid"];
+    let mut baseline_searches = Vec::new();
+    for q in queries {
+        reset_access_counters(&h);
+        let res = h.call(&reader, "memory_search", json!({ "query": q, "limit": 20 })).await.unwrap();
+        assert!(!res["results"].as_array().unwrap().is_empty(), "query {q} matched nothing: {res}");
+        assert_eq!(res["retrieval"]["lexical_truncated"], json!(false), "{res}");
+        baseline_searches.push((q, res));
+    }
+    let baseline_packet = h.call(&reader, "session_packet", json!({ "task_id": task_id })).await.unwrap();
+    let baseline_related = baseline_packet["memory"].clone();
+    assert!(!baseline_related.as_array().unwrap().is_empty(), "{baseline_packet}");
+
+    // Confirm stemming & diacritics tokenization matched the café/running note.
+    let cafe_ids = ids(&baseline_searches[1].1, "results");
+    assert!(cafe_ids.contains(&v_cafe), "café/running note missed: {:?}", baseline_searches[1].1);
+    assert!(cafe_ids.contains(&v_orchid));
+    assert!(cafe_ids.contains(&v_amber));
+
+    // Insert 260 hidden notes (> FTS_LIMIT = 200): 130 in ORG_B and 130 private
+    // to another agent in DEFAULT_ORG, heavily repeating "orchid", "amber",
+    // "café", "running", and "universal" with long bodies so whole-index N, df,
+    // and avgdl all shift dramatically.
+    let heavy_orchid = "orchid ".repeat(25) + &"long filler prose words ".repeat(15);
+    let heavy_amber = "amber café running universal ".repeat(15);
+    let mut batch = String::new();
+    let now = "2026-01-02T00:00:00+00:00";
+    let other_id = other_same_org.principal_id.as_deref().unwrap();
+    let other_org_id = other_org.principal_id.as_deref().unwrap();
+    for i in 0..130 {
+        batch.push_str(&format!(
+            "INSERT INTO memory (org_id, id, title, content, tags, visibility, owner_type, owner_id, \
+             created_at, updated_at) VALUES \
+             ('{ORG_B}', 'hidorg{i:06}', 'Orchid orchid', '{heavy_orchid}', '[\"orchid\"]', \
+              'org', 'agent', '{other_org_id}', '{now}', '{now}');\n"
+        ));
+        batch.push_str(&format!(
+            "INSERT INTO memory (org_id, id, title, content, tags, visibility, owner_type, owner_id, \
+             created_at, updated_at) VALUES \
+             ('default', 'hidprv{i:06}', 'Amber café', '{heavy_amber}', '[\"amber\"]', \
+              'private', 'agent', '{other_id}', '{now}', '{now}');\n"
+        ));
+    }
+    h.sql(&batch).unwrap();
+
+    // Prove the noise fixture moves SQLite's whole-index bm25() substantially.
+    let global_bm25_after = raw_sqlite_bm25(&h, &v_orchid);
+    assert!(
+        (global_bm25_after - global_bm25_before).abs() > 0.5,
+        "noise fixture must materially shift whole-index bm25: before={global_bm25_before} after={global_bm25_after}"
+    );
+
+    // Every scoped query must be byte-identical to baseline.
+    for (q, before) in &baseline_searches {
+        reset_access_counters(&h);
+        let after = h.call(&reader, "memory_search", json!({ "query": q, "limit": 20 })).await.unwrap();
+        assert_eq!(after, *before, "hidden notes shifted scoped search result for query {q:?}");
+        // Explicitly assert IEEE-754 bit equality on raw lexical scores.
+        let before_bits: Vec<Option<u64>> = before["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["score"].as_f64().map(f64::to_bits))
+            .collect();
+        let after_bits: Vec<Option<u64>> = after["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["score"].as_f64().map(f64::to_bits))
+            .collect();
+        assert_eq!(after_bits, before_bits, "raw lexical score bits shifted for {q:?}");
+    }
+
+    // `session_packet` `memory` (related_memory) must also be bit-identical.
+    let after_packet = h.call(&reader, "session_packet", json!({ "task_id": task_id })).await.unwrap();
+    assert_eq!(after_packet["memory"], baseline_related, "hidden notes shifted session_packet memory");
+}
+
+/// Acceptance item 29 (bounded lexical leg):
+/// 1. >`MAX_QUERY_TERMS` (32) distinct terms scores the first 32 in FTS5 order,
+///    identically on repeat, and reports `lexical_truncated: true`.
+/// 2. >`MAX_LEXICAL_MATCHES` (10,000) eligible matches scores a deterministic
+///    10,000 and reports `lexical_truncated: true`, unaffected by hidden notes.
+/// 3. Hidden notes matching a term never push an under-cap visible scope into
+///    truncation or displace visible matches.
+#[tokio::test]
+async fn bounded_lexical_leg_caps_query_terms_and_eligible_matches_independently_of_hidden_notes() {
+    let h = H::with_fixed_clock("2026-03-01T00:00:00+00:00");
+    let reader = h.bound(AGENT, DEFAULT_ORG).await;
+    let now = "2026-01-01T00:00:00+00:00";
+
+    // Part 1: MAX_QUERY_TERMS = 32.
+    let mut term_note_ids = Vec::new();
+    for i in 1..=40 {
+        let id = h
+            .save(
+                &reader,
+                json!({
+                    "title": format!("Term note {i:02}"),
+                    "content": format!("Unique marker qbound{i:02} appears here."),
+                    "visibility": "org"
+                }),
+            )
+            .await;
+        term_note_ids.push(id);
+    }
+    let query_40 = (1..=40).map(|i| format!("qbound{i:02}")).collect::<Vec<_>>().join(" ");
+    let run1 = h.call(&reader, "memory_search", json!({ "query": query_40, "limit": 50 })).await.unwrap();
+    let run2 = h.call(&reader, "memory_search", json!({ "query": query_40, "limit": 50 })).await.unwrap();
+    assert_eq!(run1["retrieval"]["lexical_truncated"], json!(true), "{run1}");
+    assert_eq!(run1["retrieval"]["lexical"]["matched_count"], json!(32), "{run1}");
+    let got1 = ids(&run1, "results");
+    let got2 = ids(&run2, "results");
+    assert_eq!(got1, got2, "repeat 40-term query must be identical");
+    assert_eq!(got1.len(), 32);
+    for id in &term_note_ids[..32] {
+        assert!(got1.contains(id), "expected first-32 FTS5 term note {id} in results");
+    }
+    for id in &term_note_ids[32..] {
+        assert!(!got1.contains(id), "term past MAX_QUERY_TERMS must not be scored: {id}");
+    }
+    // Exactly 32 distinct terms is NOT truncated.
+    let query_32 = (1..=32).map(|i| format!("qbound{i:02}")).collect::<Vec<_>>().join(" ");
+    let run32 = h.call(&reader, "memory_search", json!({ "query": query_32, "limit": 50 })).await.unwrap();
+    assert_eq!(run32["retrieval"]["lexical_truncated"], json!(false), "{run32}");
+
+    // Part 2: hidden notes (> 10,000 in ORG_B) must NOT truncate an under-cap
+    // visible scope (5 notes in DEFAULT_ORG).
+    let mut visible_rare = Vec::new();
+    for i in 0..5 {
+        visible_rare.push(
+            h.save(
+                &reader,
+                json!({
+                    "title": format!("Visible rare {i}"),
+                    "content": format!("Visible note carrying capshield marker {i}."),
+                    "visibility": "org"
+                }),
+            )
+            .await,
+        );
+    }
+    let mut sql_hidden = String::new();
+    for i in 0..10_050 {
+        sql_hidden.push_str(&format!(
+            "INSERT INTO memory (org_id, id, title, content, tags, visibility, owner_type, owner_id, \
+             created_at, updated_at) VALUES \
+             ('{ORG_B}', 'hcap{i:06}', 'Hidden cap', 'capshield capshield hidden {i}', '[]', \
+              'org', 'org', '{ORG_B}', '{now}', '{now}');\n"
+        ));
+    }
+    h.sql(&sql_hidden).unwrap();
+
+    let under_cap =
+        h.call(&reader, "memory_search", json!({ "query": "capshield", "limit": 20 })).await.unwrap();
+    assert_eq!(under_cap["retrieval"]["lexical_truncated"], json!(false), "{under_cap}");
+    assert_eq!(under_cap["retrieval"]["lexical"]["matched_count"], json!(5), "{under_cap}");
+    for id in &visible_rare {
+        assert!(ids(&under_cap, "results").contains(id));
+    }
+
+    // Part 3: > MAX_LEXICAL_MATCHES (10,050 eligible notes in ORG_B) scores a
+    // deterministic 10,000, reports `lexical_truncated: true`, and excludes a
+    // high-tf match inserted past the 10,000th eligible seq.
+    h.sql(&format!(
+        "INSERT INTO memory (org_id, id, title, content, tags, visibility, owner_type, owner_id, \
+         created_at, updated_at) VALUES \
+         ('{ORG_B}', 'pastcap999', 'capshield capshield capshield', \
+          'capshield capshield capshield capshield capshield', '[\"capshield\"]', \
+          'org', 'org', '{ORG_B}', '{now}', '{now}')"
+    ))
+    .unwrap();
+    let org_b_reader = h.bound("builder-cap-b", ORG_B).await;
+    reset_access_counters(&h);
+    let over1 =
+        h.call(&org_b_reader, "memory_search", json!({ "query": "capshield", "limit": 20 })).await.unwrap();
+    assert_eq!(over1["retrieval"]["lexical_truncated"], json!(true), "{over1}");
+    assert!(
+        !ids(&over1, "results").contains(&"pastcap999".to_string()),
+        "match past MAX_LEXICAL_MATCHES (10,000) must not enter scored set"
+    );
+
+    // Adding more hidden notes in DEFAULT_ORG leaves ORG_B's truncated results
+    // and scores bit-for-bit identical.
+    let mut more_hidden = String::new();
+    for i in 0..50 {
+        more_hidden.push_str(&format!(
+            "INSERT INTO memory (org_id, id, title, content, tags, visibility, owner_type, owner_id, \
+             created_at, updated_at) VALUES \
+             ('default', 'extrahid{i:04}', 'capshield', 'capshield capshield extra {i}', '[]', \
+              'org', 'org', 'default', '{now}', '{now}');\n"
+        ));
+    }
+    h.sql(&more_hidden).unwrap();
+
+    reset_access_counters(&h);
+    let over2 =
+        h.call(&org_b_reader, "memory_search", json!({ "query": "capshield", "limit": 20 })).await.unwrap();
+    assert_eq!(over2, over1, "hidden notes shifted bounded MAX_LEXICAL_MATCHES result");
 }

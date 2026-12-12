@@ -42,15 +42,17 @@ async fn entry() -> Result<i32, String> {
     } else {
         None
     };
-    let report = ua_memory::bench::run(Options {
-        kind: if args.longmemeval { Kind::LongMemEval } else { Kind::Fixture },
-        data: args.data,
-        limit: args.limit,
-        ids: args.ids,
-        embed,
-    })
-    .await
-    .map_err(|e| e.to_string())?;
+    let kind = if args.longmemeval {
+        Kind::LongMemEval
+    } else if args.lexical_latency {
+        Kind::LexicalLatency
+    } else {
+        Kind::Fixture
+    };
+    let report =
+        ua_memory::bench::run(Options { kind, data: args.data, limit: args.limit, ids: args.ids, embed })
+            .await
+            .map_err(|e| e.to_string())?;
     eprintln!("{}", ua_memory::bench::table(&report));
     let body = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())? + "\n";
     if let Some(path) = &args.out {
@@ -68,6 +70,7 @@ async fn entry() -> Result<i32, String> {
 
 struct Args {
     longmemeval: bool,
+    lexical_latency: bool,
     data: Option<PathBuf>,
     out: Option<PathBuf>,
     limit: Option<usize>,
@@ -103,6 +106,7 @@ fn parse_args() -> Result<Args, String> {
 fn parse_args_from(raw_args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut args = Args {
         longmemeval: false,
+        lexical_latency: false,
         data: None,
         out: None,
         limit: None,
@@ -116,6 +120,7 @@ fn parse_args_from(raw_args: impl IntoIterator<Item = String>) -> Result<Args, S
     while let Some(arg) = rest.next() {
         match arg.as_str() {
             "--longmemeval" => args.longmemeval = true,
+            "--lexical-latency" => args.lexical_latency = true,
             "--data" => args.data = Some(PathBuf::from(next_value(&mut rest, "--data")?)),
             "--out" => args.out = Some(PathBuf::from(next_value(&mut rest, "--out")?)),
             "--embed" => args.embed = true,
@@ -136,9 +141,10 @@ fn parse_args_from(raw_args: impl IntoIterator<Item = String>) -> Result<Args, S
             "--ids" => args.ids = Some(read_ids(&next_value(&mut rest, "--ids")?)?),
             "-h" | "--help" => {
                 eprintln!(
-                    "memory-bench [--longmemeval] [--data PATH] [--out PATH] [--limit N] [--ids FILE] \
+                    "memory-bench [--longmemeval | --lexical-latency] [--data PATH] [--out PATH] [--limit N] [--ids FILE] \
                      [--embed] [--models-home PATH] [--model NAME] [--no-chunks]\n\n\
                      Scores the checked-in fixture corpus. --longmemeval scores pinned LongMemEval-S.\n\
+                     --lexical-latency runs the 100,000-note stopword-heavy p95 latency check (<= 100 ms).\n\
                      Without --data it reads the cache and downloads a missing file with curl.\n\
                      --ids FILE scores only those question ids (one per line or comma-separated).\n\
                      --embed runs hybrid retrieval using the fetched local ONNX model (requires --features embeddings).\n\
@@ -150,6 +156,9 @@ fn parse_args_from(raw_args: impl IntoIterator<Item = String>) -> Result<Args, S
             }
             other => return Err(format!("unknown argument {other}; try --help")),
         }
+    }
+    if args.longmemeval && args.lexical_latency {
+        return Err("--longmemeval and --lexical-latency are mutually exclusive".into());
     }
     if (args.limit.is_some() || args.ids.is_some() || args.data.is_some()) && !args.longmemeval {
         return Err("--limit, --ids and --data apply only with --longmemeval".into());
@@ -183,7 +192,13 @@ mod tests {
 
         let lme = parse(&["--longmemeval"]).unwrap();
         assert!(lme.longmemeval);
+        assert!(!lme.lexical_latency);
         assert!(!lme.embed, "--longmemeval alone must not enable --embed");
+
+        let lat = parse(&["--lexical-latency"]).unwrap();
+        assert!(lat.lexical_latency);
+        assert!(!lat.longmemeval);
+        assert!(parse(&["--longmemeval", "--lexical-latency"]).is_err());
     }
 
     #[test]

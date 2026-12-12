@@ -40,6 +40,9 @@ pub enum Kind {
     Fixture,
     /// Pinned LongMemEval-S file. Downloaded on demand when `--data` is omitted.
     LongMemEval,
+    /// 100,000-note stopword-heavy lexical latency check against the 100 ms p95 target
+    /// (`docs/memory.md` §3, acceptance item 29). No network.
+    LexicalLatency,
 }
 
 /// Local ONNX embedder settings for hybrid benchmark runs (`--features
@@ -80,6 +83,10 @@ pub struct Options {
 impl Options {
     pub fn fixture() -> Self {
         Self { kind: Kind::Fixture, data: None, limit: None, ids: None, embed: None }
+    }
+
+    pub fn lexical_latency() -> Self {
+        Self { kind: Kind::LexicalLatency, data: None, limit: None, ids: None, embed: None }
     }
 }
 
@@ -165,6 +172,7 @@ pub async fn run(opts: Options) -> UaResult<Value> {
         Kind::LongMemEval => {
             run_longmemeval(opts.data.as_deref(), opts.limit, opts.ids.as_deref(), opts.embed.as_ref()).await
         }
+        Kind::LexicalLatency => run_lexical_latency(100_000, 20).await,
     }
 }
 
@@ -173,6 +181,7 @@ pub fn table(report: &Value) -> String {
     match report.get("bench").and_then(Value::as_str) {
         Some("fixture") => fixture_table(report),
         Some("longmemeval-s") => longmemeval_table(report),
+        Some("lexical-latency") => lexical_latency_table(report),
         _ => "unrecognised bench report".to_string(),
     }
 }
@@ -1447,6 +1456,101 @@ fn longmemeval_table(report: &Value) -> String {
         report["latency_ms"]["n"].as_u64().unwrap_or(0),
     ));
     lines.join("\n")
+}
+
+/// Target p95 latency (ms) on the 100,000-note stopword-heavy lexical bench
+/// (`docs/memory.md` §3, acceptance item 29).
+pub const LEXICAL_LATENCY_TARGET_MS: f64 = 100.0;
+
+async fn run_lexical_latency(corpus_size: usize, iterations: usize) -> UaResult<Value> {
+    let scratch = Scratch::new("lexical-latency")?;
+    let cfg = bench_config_with_embed(&scratch.dir, None)?;
+    let db_dir = scratch.sub("corpus")?;
+    let db = open_db(&db_dir.join("bench.db"))?;
+    let org = ua_core::DEFAULT_ORG.to_string();
+    db.write_async(move |tx| {
+        ua_store::memory_lexical::seed_synthetic_bench_notes(tx, &org, corpus_size, BENCH_NOW)
+    })
+    .await?;
+    // Flush the 100k-row seed WAL into the main DB file so the latency
+    // measurement captures steady-state search rather than an autocheckpoint
+    // triggered by ingest.
+    let _ = db.checkpoint_truncate()?;
+
+    let scope = crate::scope::ReadScope::org_only(ua_core::DEFAULT_ORG);
+    let query = "the system note for the service and the cluster";
+    // Warm up the pooled readers so temp.memory_fts_vocab is initialized.
+    let mut warmup = Value::Null;
+    for _ in 0..4 {
+        warmup = search::search(
+            &db,
+            &cfg,
+            &scope,
+            SearchRequest { query: query.into(), limit: Some(SEARCH_LIMIT), ..Default::default() },
+        )
+        .await?;
+    }
+    let truncated = warmup["retrieval"]["lexical_truncated"].as_bool().unwrap_or(false);
+    let matched_count = warmup["retrieval"]["lexical"]["matched_count"].as_u64().unwrap_or(0);
+
+    let mut times = Vec::with_capacity(iterations);
+    for _ in 0..iterations {
+        let t0 = std::time::Instant::now();
+        let res = search::search(
+            &db,
+            &cfg,
+            &scope,
+            SearchRequest { query: query.into(), limit: Some(SEARCH_LIMIT), ..Default::default() },
+        )
+        .await?;
+        times.push(t0.elapsed().as_secs_f64() * 1000.0);
+        if res["retrieval"]["lexical_truncated"].as_bool() != Some(truncated) {
+            return Err(UaError::internal("lexical_truncated varied across repeated runs"));
+        }
+    }
+    let mut sorted = times.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let p50 = if sorted.is_empty() { 0.0 } else { round4(sorted[sorted.len() / 2]) };
+    let p95_ms = p95(times);
+    let max_ms = sorted.last().copied().map(round4).unwrap_or(0.0);
+    let ok = p95_ms <= LEXICAL_LATENCY_TARGET_MS;
+    let failures = if ok {
+        Vec::new()
+    } else {
+        vec![json!({
+            "reason": format!(
+                "lexical latency p95 {p95_ms} ms exceeded target {LEXICAL_LATENCY_TARGET_MS} ms"
+            )
+        })]
+    };
+    Ok(json!({
+        "bench": "lexical-latency",
+        "corpus_size": corpus_size,
+        "query": query,
+        "iterations": iterations,
+        "lexical_truncated": truncated,
+        "matched_count": matched_count,
+        "latency_ms": {
+            "p50": p50,
+            "p95": p95_ms,
+            "max": max_ms,
+            "target_p95": LEXICAL_LATENCY_TARGET_MS,
+        },
+        "floor": { "ok": ok, "failures": failures },
+    }))
+}
+
+fn lexical_latency_table(report: &Value) -> String {
+    format!(
+        "lexical-latency ({} notes, {} iters): p50={} ms, p95={} ms (target <= {} ms), max={} ms, truncated={}",
+        report["corpus_size"].as_u64().unwrap_or(0),
+        report["iterations"].as_u64().unwrap_or(0),
+        report["latency_ms"]["p50"].as_f64().unwrap_or(0.0),
+        report["latency_ms"]["p95"].as_f64().unwrap_or(0.0),
+        report["latency_ms"]["target_p95"].as_f64().unwrap_or(0.0),
+        report["latency_ms"]["max"].as_f64().unwrap_or(0.0),
+        report["lexical_truncated"].as_bool().unwrap_or(false),
+    )
 }
 
 #[cfg(test)]

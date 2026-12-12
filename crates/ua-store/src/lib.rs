@@ -22,6 +22,7 @@ pub mod inbox_owed;
 pub mod ledger;
 pub mod ledger_anchor;
 pub mod lock;
+pub mod memory_lexical;
 pub mod org;
 pub mod people;
 pub mod principal_backfill;

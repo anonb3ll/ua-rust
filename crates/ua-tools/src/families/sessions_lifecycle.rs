@@ -145,93 +145,58 @@ fn fts_query(text: &str) -> Option<String> {
 }
 
 /// The live notes `scope` can see related to `text`, best match first, along
-/// with the visible notes each live note superseded. The caller's scope (its
-/// organization, and within it `org` notes plus the `private` notes it owns)
-/// is filtered inside the ranked query and its supersession subquery, so an
-/// invisible note never takes a slot or leaks through supersession lineage.
+/// with the visible notes each live note superseded. Candidate matching and
+/// BM25 scoring run strictly over eligible notes, so a note the caller cannot
+/// see never takes a slot or shifts a visible note's score or order
+/// (`docs/memory.md` §3). The supersession lineage is read under the same
+/// scope (`MEMORY_SCOPE_S`), so an invisible superseded note never leaks
+/// through it either.
 fn related_memory(
     conn: &Connection,
     scope: &ReadScope,
     text: &str,
     limit: usize,
 ) -> (Vec<Value>, Vec<Value>) {
-    let Some(q) = fts_query(text) else { return (Vec::new(), Vec::new()) };
-    let (pred, sp) = (ua_memory::scope::MEMORY_SCOPE_M, scope.binds());
-    let (pred_s, sp_s) = (ua_memory::scope::MEMORY_SCOPE_S, scope.binds());
-    let Ok(mut stmt) = conn.prepare(&format!(
-        "SELECT m.id, m.title, m.content, m.author, m.epistemic, m.confidence, m.evidence, m.valid_from, \
-           (SELECT json_group_array(json_object(\
-               'id', s.id, 'title', s.title, 'author', s.author, \
-               'valid_from', s.valid_from, 'created_at', s.created_at)) \
-            FROM memory s \
-            WHERE s.superseded_by = m.id AND {pred_s} \
-              AND s.id NOT LIKE 'masterindex%' AND s.id NOT LIKE 'tagindex_%') \
-         FROM memory_fts JOIN memory m ON m.seq = memory_fts.rowid \
-         WHERE memory_fts MATCH ? AND {pred} AND m.superseded_by IS NULL \
-         AND m.id NOT LIKE 'masterindex%' AND m.id NOT LIKE 'tagindex_%' \
-         ORDER BY bm25(memory_fts) LIMIT ?"
-    )) else {
+    let toks: Vec<String> = token_set(text).into_iter().take(8).collect();
+    if toks.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let Ok(rows) = ua_memory::search::related_memory_rows(conn, scope, &toks, limit) else {
         return (Vec::new(), Vec::new());
     };
-    let mut p = sp_s;
-    p.push(SqlValue::Text(q));
-    p.extend(sp);
-    p.push(SqlValue::Integer(limit as i64));
+    let live_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    // A failed lineage read yields no lineage, never an unscoped guess.
+    let lineage = ua_memory::search::superseded_lineage_rows(conn, scope, &live_ids).unwrap_or_default();
     let mut memory = Vec::new();
     let mut superseded_decisions = Vec::new();
-    let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(p), |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, Option<String>>(3)?,
-            r.get::<_, Option<String>>(4)?,
-            r.get::<_, Option<f64>>(5)?,
-            r.get::<_, Option<String>>(6)?,
-            r.get::<_, Option<String>>(7)?,
-            r.get::<_, Option<String>>(8)?,
-        ))
-    }) else {
-        return (memory, superseded_decisions);
-    };
-    for item in rows.filter_map(Result::ok) {
-        let (id, title, content, author, epistemic, confidence, evidence, valid_from, sup_raw) = item;
+    for r in rows {
         let mut row = json!({
-            "id": id,
-            "title": title,
-            "snippet": safe_text(&content, SPEC_LIMIT),
-            "author": author,
-            "epistemic": epistemic,
-            "confidence": confidence,
-            "evidence": evidence,
-            "valid_from": valid_from,
-        });
-        let mut sup_entries: Vec<Value> =
-            sup_raw.as_deref().and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok()).unwrap_or_default();
-        sup_entries.sort_by(|a, b| {
-            let ka = (a["created_at"].as_str().unwrap_or(""), a["id"].as_str().unwrap_or(""));
-            let kb = (b["created_at"].as_str().unwrap_or(""), b["id"].as_str().unwrap_or(""));
-            ka.cmp(&kb)
+            "id": r.id,
+            "title": r.title,
+            "snippet": safe_text(&r.content, SPEC_LIMIT),
+            "author": r.author,
+            "epistemic": r.epistemic,
+            "confidence": r.confidence,
+            "evidence": r.evidence,
+            "valid_from": r.valid_from,
         });
         let mut sup_ids = Vec::new();
-        for s in sup_entries {
-            let Some(old_id) = s["id"].as_str().map(str::to_string) else { continue };
-            let old_author = s["author"].as_str().map(str::to_string);
+        for s in lineage.iter().filter(|s| s.superseded_by == r.id) {
             let mut entry = json!({
-                "id": old_id,
-                "title": s["title"],
-                "valid_from": s["valid_from"],
-                "superseded_by": id,
-                "superseded_by_title": title,
+                "id": s.id,
+                "title": s.title,
+                "valid_from": s.valid_from,
+                "superseded_by": r.id,
+                "superseded_by_title": r.title,
             });
-            mark_untrusted(&mut entry, "memory", old_author.as_deref());
-            sup_ids.push(old_id);
+            mark_untrusted(&mut entry, "memory", s.author.as_deref());
+            sup_ids.push(s.id.clone());
             superseded_decisions.push(entry);
         }
         if !sup_ids.is_empty() {
             row["supersedes"] = json!(sup_ids);
         }
-        mark_untrusted(&mut row, "memory", author.as_deref());
+        mark_untrusted(&mut row, "memory", r.author.as_deref());
         memory.push(row);
     }
     (memory, superseded_decisions)
