@@ -218,6 +218,10 @@ mod imp {
             match fs::openat2(root, &rel, flags | OFlags::CLOEXEC, mode, resolve) {
                 Err(Errno::AGAIN) => continue,
                 Err(Errno::NOSYS) | Err(Errno::PERM) => return None,
+                // On Linux `openat2` with `O_DIRECTORY | O_NOFOLLOW` reports
+                // `ENOTDIR` when the final component is a symlink; fall back
+                // to the walk so a symlink is classified as `ELOOP`.
+                Err(Errno::NOTDIR) if flags.contains(OFlags::DIRECTORY) => return None,
                 other => return Some(other.map_err(io::Error::from)),
             }
         }
@@ -326,6 +330,23 @@ mod imp {
             }
         }
 
+        /// Stat the leaf relative to this parent descriptor without following a
+        /// symlink, returning `None` when absent.
+        pub(crate) fn stat_leaf(&self) -> io::Result<Option<Entry>> {
+            match fs::statat(&self.fd, &self.leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => Ok(Some(Entry { kind: kind_of(st.st_mode), len: st.st_size as u64 })),
+                Err(Errno::NOENT) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        }
+
+        /// Atomically rename this leaf into `dst` relative to both verified
+        /// parent directory descriptors (never resolving symlinks along either
+        /// parent path).
+        pub(crate) fn rename_to(&self, dst: &Self) -> io::Result<()> {
+            fs::renameat(&self.fd, &self.leaf, &dst.fd, &dst.leaf).map_err(io::Error::from)
+        }
+
         /// Write `data` to the leaf, appending or replacing its contents in
         /// place (the file keeps its inode and permissions, as
         /// `std::fs::write` does). The leaf is created when missing. Refused:
@@ -416,6 +437,29 @@ mod portable {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e),
             }
+        }
+
+        pub(crate) fn stat_leaf(&self) -> io::Result<Option<Entry>> {
+            match std::fs::symlink_metadata(&self.target) {
+                Ok(m) => {
+                    let kind = if m.file_type().is_symlink() {
+                        Kind::Symlink
+                    } else if m.is_dir() {
+                        Kind::Dir
+                    } else if m.is_file() {
+                        Kind::File
+                    } else {
+                        Kind::Other
+                    };
+                    Ok(Some(Entry { kind, len: m.len() }))
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+
+        pub(crate) fn rename_to(&self, dst: &Self) -> io::Result<()> {
+            std::fs::rename(&self.target, &dst.target)
         }
 
         pub(crate) fn write(&self, data: &[u8], append: bool) -> io::Result<()> {
@@ -590,6 +634,28 @@ mod tests {
         let e = imp::walk_open(&root_fd, &names("a/b/c"), dir, Mode::empty(), true).unwrap_err();
         assert!(is_symlink_refusal(&e), "{e}");
         assert!(!t.outside.join("b/c").exists());
+        t.outside_unchanged();
+    }
+
+    #[test]
+    fn parent_stat_leaf_and_rename_to_stay_beneath_root() {
+        let t = tree();
+        let src = Parent::open(&t.root, &t.root.join("a/b/f.txt"), false).unwrap();
+        assert_eq!(src.stat_leaf().unwrap().map(|e| e.kind), Some(Kind::File));
+
+        let dst = Parent::open(&t.root, &t.root.join("moved/sub/g.txt"), true).unwrap();
+        assert!(dst.stat_leaf().unwrap().is_none());
+        src.rename_to(&dst).unwrap();
+        assert!(src.stat_leaf().unwrap().is_none());
+        assert_eq!(dst.stat_leaf().unwrap().map(|e| e.kind), Some(Kind::File));
+        assert_eq!(std::fs::read_to_string(t.root.join("moved/sub/g.txt")).unwrap(), "inside");
+
+        // Swapping `a` for a symlink out of the root makes Parent::open refuse.
+        t.swap_middle();
+        let e = Parent::open(&t.root, &t.root.join("a/b/f.txt"), false).unwrap_err();
+        assert!(is_symlink_refusal(&e), "{e}");
+        let e = Parent::open(&t.root, &t.root.join("a/b/new.txt"), true).unwrap_err();
+        assert!(is_symlink_refusal(&e), "{e}");
         t.outside_unchanged();
     }
 }

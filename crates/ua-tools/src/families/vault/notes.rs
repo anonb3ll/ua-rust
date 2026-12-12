@@ -1,6 +1,6 @@
 //! `vault_read`, `vault_write`, `vault_move`, `vault_list`, `vault_search`, `vault_links`.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use globset::GlobBuilder;
@@ -12,9 +12,10 @@ use ua_core::{UaError, UaResult};
 use super::links::{self, expand_embeds};
 use super::{
     LOCK_HEAD_BYTES, READ_MAX_BYTES, REVISION_ABSENT, SEARCH_FILE_MAX_BYTES, Vault, WRITE_MAX_BYTES,
-    frontmatter, locked_error, mark_untrusted, note_is_locked, note_revision, read_note, read_text_lossy,
-    record, revision_of, stem, vault, with_note_locks,
+    frontmatter, locked_error, mark_untrusted, note_is_locked_file, note_revision_file, read_note,
+    read_text_lossy, record, revision_of, stem, vault, with_note_locks,
 };
+use crate::families::workspace::beneath::{self, Kind};
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -131,10 +132,19 @@ pub struct LinksArgs {
 
 fn vault_read(v: &Vault, a: ReadArgs) -> UaResult<Value> {
     let p = v.resolve(&a.path)?;
-    if p.is_dir() {
-        return Err(UaError::invalid(format!("{} is a directory; use vault_list", a.path)));
+    match beneath::stat(&v.root, &p) {
+        Ok(entry) if entry.kind == Kind::Dir => {
+            return Err(UaError::invalid(format!("{} is a directory; use vault_list", a.path)));
+        }
+        Ok(entry) if entry.kind == Kind::Symlink => {
+            return Err(beneath::symlink_refused(&a.path));
+        }
+        Err(e) if beneath::is_symlink_refusal(&e) => {
+            return Err(beneath::symlink_refused(&a.path));
+        }
+        _ => {}
     }
-    let raw = read_note(&p, &a.path, READ_MAX_BYTES)?;
+    let raw = read_note(&v.root, &p, &a.path, READ_MAX_BYTES)?;
     let revision = revision_of(&raw);
     let head = &raw[..raw.len().min(LOCK_HEAD_BYTES)];
     let locked = frontmatter::head_is_locked(head, raw.len() > LOCK_HEAD_BYTES);
@@ -196,9 +206,10 @@ pub(crate) fn apply_template(template: &str, target: &Path, content: &str) -> St
     out
 }
 
-/// Count lines the way `vault_read` does (`\n`, a final unterminated line counts).
-fn count_lines(p: &Path) -> Option<usize> {
-    let mut f = std::fs::File::open(p).ok()?;
+/// Count lines in an already-opened note file the way `vault_read` does
+/// (`\n`, a final unterminated line counts).
+fn count_lines_file(f: &mut std::fs::File) -> Option<usize> {
+    f.seek(SeekFrom::Start(0)).ok()?;
     let mut buf = vec![0u8; 1 << 16];
     let (mut n, mut tail) = (0usize, false);
     loop {
@@ -210,6 +221,15 @@ fn count_lines(p: &Path) -> Option<usize> {
         tail = buf[read - 1] != b'\n';
     }
     Some(n + usize::from(tail))
+}
+
+fn count_lines_bytes(data: &[u8]) -> usize {
+    if data.is_empty() {
+        return 0;
+    }
+    let n = data.iter().filter(|b| **b == b'\n').count();
+    let tail = *data.last().unwrap() != b'\n';
+    n + usize::from(tail)
 }
 
 /// What a write did, for the result and the ledger event.
@@ -264,12 +284,46 @@ pub(crate) fn write_note(
     let rel = v.rel(p);
     let append = mode == "append";
     with_note_locks(&[&rel], || {
-        if !force && note_is_locked(p, shown)? {
+        let parent = match beneath::Parent::open(&v.root, p, false) {
+            Ok(par) => Some(par),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(beneath::to_ua(e, shown)),
+        };
+        let mut existing = match &parent {
+            Some(par) => par.open_existing().map_err(|e| {
+                if beneath::is_symlink_refusal(&e) {
+                    beneath::symlink_refused(shown)
+                } else {
+                    UaError::invalid(format!("cannot read note {shown:?}: {e}"))
+                }
+            })?,
+            None => None,
+        };
+        let existing_is_file = match existing.as_ref() {
+            Some(f) => {
+                let meta =
+                    f.metadata().map_err(|e| UaError::invalid(format!("cannot read note {shown:?}: {e}")))?;
+                if !meta.is_file() {
+                    return Err(UaError::invalid(format!(
+                        "cannot write note {shown:?}: destination is not a regular file"
+                    )));
+                }
+                true
+            }
+            None => false,
+        };
+        if !force
+            && let Some(f) = existing.as_mut()
+            && note_is_locked_file(f, shown)?
+        {
             return Err(locked_error(shown));
         }
         let expected = if mode == "create" { Some(REVISION_ABSENT) } else { expected_revision };
         if let Some(exp) = expected {
-            let current = note_revision(p)?;
+            let current = match existing.as_mut() {
+                Some(f) => note_revision_file(f)?,
+                None => REVISION_ABSENT.into(),
+            };
             if current != exp {
                 let msg = if exp == REVISION_ABSENT {
                     format!("note {shown:?} already exists (revision {current}); nothing was written")
@@ -284,38 +338,38 @@ pub(crate) fn write_note(
                 };
                 return Err(UaError::conflict(msg));
             }
-        } else if require_revision && !append && p.is_file() {
+        } else if require_revision && !append && existing_is_file {
             return Err(UaError::conflict(format!(
                 "note {shown:?} exists and this hub requires expected_revision to overwrite; vault_read it and write again with its revision"
             )));
         }
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                UaError::invalid(format!("cannot create the note's directory ({e}); nothing was written"))
-            })?;
-        }
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(append)
-            .truncate(!append)
-            .open(p)
-            .map_err(|e| UaError::invalid(format!("cannot open note {rel:?} ({e}); nothing was written")))?;
-        f.write_all(data).and_then(|_| f.flush()).map_err(|e| {
-            UaError::internal(format!(
-                "write to {rel:?} failed after it began ({e}); the note may be partly written: read it before writing again"
-            ))
+        drop(existing);
+        let parent = match parent {
+            Some(par) => par,
+            None => beneath::Parent::open(&v.root, p, true).map_err(|e| {
+                if beneath::is_symlink_refusal(&e) {
+                    beneath::symlink_refused(shown)
+                } else {
+                    UaError::invalid(format!("cannot create the note's directory ({e}); nothing was written"))
+                }
+            })?,
+        };
+        parent.write(data, append).map_err(|e| {
+            if beneath::is_symlink_refusal(&e) {
+                beneath::symlink_refused(shown)
+            } else {
+                UaError::invalid(format!("cannot write note {rel:?} ({e}); nothing was written"))
+            }
         })?;
-        drop(f);
-        let revision = if append { note_revision(p).ok() } else { Some(revision_of(data)) };
-        Ok(Written {
-            rel: rel.clone(),
-            bytes: data.len(),
-            mode,
-            append,
-            revision,
-            total_lines_after: count_lines(p),
-        })
+        let (revision, total_lines_after) = if append {
+            match parent.open_existing().ok().flatten() {
+                Some(mut f) => (note_revision_file(&mut f).ok(), count_lines_file(&mut f)),
+                None => (None, None),
+            }
+        } else {
+            (Some(revision_of(data)), Some(count_lines_bytes(data)))
+        };
+        Ok(Written { rel: rel.clone(), bytes: data.len(), mode, append, revision, total_lines_after })
     })
 }
 
@@ -353,7 +407,7 @@ fn vault_write(v: &Vault, a: WriteArgs, require_revision: bool) -> UaResult<Writ
     let content = match &a.template {
         Some(t) => {
             let tp = v.resolve(t)?;
-            let raw = read_note(&tp, t, READ_MAX_BYTES)
+            let raw = read_note(&v.root, &tp, t, READ_MAX_BYTES)
                 .map_err(|_| UaError::not_found(format!("template note not found: {t}")))?;
             apply_template(&String::from_utf8_lossy(&raw), &p, &a.content)
         }
@@ -388,28 +442,76 @@ fn vault_move(v: &Vault, a: MoveArgs) -> UaResult<Value> {
     }
     let (src_rel, dst_rel) = (v.rel(&src), v.rel(&dst));
     with_note_locks(&[&src_rel, &dst_rel], || {
-        if !src.is_file() {
+        let src_parent = beneath::Parent::open(&v.root, &src, false).map_err(|e| {
+            if beneath::is_symlink_refusal(&e) {
+                beneath::symlink_refused(&a.source)
+            } else if e.kind() == std::io::ErrorKind::NotFound {
+                UaError::not_found(format!("no such note: {}", a.source))
+            } else {
+                UaError::invalid(format!("cannot move note: {e}"))
+            }
+        })?;
+        let mut src_file = src_parent
+            .open_existing()
+            .map_err(|e| {
+                if beneath::is_symlink_refusal(&e) {
+                    beneath::symlink_refused(&a.source)
+                } else {
+                    UaError::invalid(format!("cannot read source note: {e}"))
+                }
+            })?
+            .ok_or_else(|| UaError::not_found(format!("no such note: {}", a.source)))?;
+        let src_meta =
+            src_file.metadata().map_err(|e| UaError::invalid(format!("cannot read source note: {e}")))?;
+        if !src_meta.is_file() {
             return Err(UaError::not_found(format!("no such note: {}", a.source)));
         }
-        if dst.is_dir() {
-            return Err(UaError::invalid(format!(
-                "destination {:?} is a directory; give a full note path",
-                a.destination
-            )));
-        }
-        if !a.force && note_is_locked(&src, &a.source)? {
+        if !a.force && note_is_locked_file(&mut src_file, &a.source)? {
             return Err(locked_error(&a.source));
         }
-        if !a.force && dst.exists() {
-            return Err(UaError::conflict(format!("destination {:?} already exists", a.destination)));
+        let size = src_meta.len();
+        let revision = note_revision_file(&mut src_file)?;
+        drop(src_file);
+
+        let dst_parent = match beneath::Parent::open(&v.root, &dst, false) {
+            Ok(par) => Some(par),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(beneath::to_ua(e, &a.destination)),
+        };
+        if let Some(dp) = &dst_parent
+            && let Some(entry) = dp.stat_leaf().map_err(|e| beneath::to_ua(e, &a.destination))?
+        {
+            match entry.kind {
+                Kind::Dir => {
+                    return Err(UaError::invalid(format!(
+                        "destination {:?} is a directory; give a full note path",
+                        a.destination
+                    )));
+                }
+                Kind::Symlink => return Err(beneath::symlink_refused(&a.destination)),
+                _ if !a.force => {
+                    return Err(UaError::conflict(format!("destination {:?} already exists", a.destination)));
+                }
+                _ => {}
+            }
         }
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| UaError::invalid(format!("cannot create directory: {e}")))?;
-        }
-        let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
-        let revision = note_revision(&src)?;
-        std::fs::rename(&src, &dst).map_err(|e| UaError::invalid(format!("cannot move note: {e}")))?;
+        let dst_parent = match dst_parent {
+            Some(par) => par,
+            None => beneath::Parent::open(&v.root, &dst, true).map_err(|e| {
+                if beneath::is_symlink_refusal(&e) {
+                    beneath::symlink_refused(&a.destination)
+                } else {
+                    UaError::invalid(format!("cannot create directory: {e}"))
+                }
+            })?,
+        };
+        src_parent.rename_to(&dst_parent).map_err(|e| {
+            if beneath::is_symlink_refusal(&e) {
+                beneath::symlink_refused(&a.destination)
+            } else {
+                UaError::invalid(format!("cannot move note: {e}"))
+            }
+        })?;
         Ok(json!({"source": src_rel, "destination": dst_rel, "bytes_moved": size, "revision": revision}))
     })
 }
@@ -440,10 +542,16 @@ fn vault_list(v: &Vault, a: ListArgs) -> UaResult<Value> {
     let candidates: Vec<std::path::PathBuf> = match &matcher {
         Some((_, true)) => walk_all(v, &dir),
         _ => {
-            let mut es: Vec<_> = std::fs::read_dir(&dir)
-                .map_err(|e| UaError::invalid(format!("cannot list {}: {e}", a.path)))?
-                .filter_map(Result::ok)
-                .map(|e| e.path())
+            let mut es: Vec<_> = beneath::read_dir(&v.root, &dir)
+                .map_err(|e| {
+                    if beneath::is_symlink_refusal(&e) {
+                        beneath::symlink_refused(&a.path)
+                    } else {
+                        UaError::invalid(format!("cannot list {}: {e}", a.path))
+                    }
+                })?
+                .into_iter()
+                .map(|name| dir.join(name))
                 .collect();
             es.sort();
             es
@@ -467,11 +575,14 @@ fn vault_list(v: &Vault, a: ListArgs) -> UaResult<Value> {
             truncated = true;
             break;
         }
-        let is_dir = real.is_dir();
+        let (is_dir, size) = match beneath::stat(&v.root, &real) {
+            Ok(e) => (e.kind == Kind::Dir, e.len),
+            Err(_) => continue,
+        };
         entries.push(json!({
             "name": shown,
             "type": if is_dir { "dir" } else { "file" },
-            "size": if is_dir { Value::Null } else { json!(std::fs::metadata(&real).map(|m| m.len()).unwrap_or(0)) },
+            "size": if is_dir { Value::Null } else { json!(size) },
         }));
     }
     Ok(json!({ "entries": entries, "truncated": truncated }))
@@ -514,7 +625,7 @@ fn vault_search(v: &Vault, a: SearchArgs) -> UaResult<Value> {
     let mut matches = Vec::new();
     let mut truncated = false;
     'notes: for f in v.notes_under(&root) {
-        let Some(text) = read_text_lossy(&f, SEARCH_FILE_MAX_BYTES) else { continue };
+        let Some(text) = read_text_lossy(&v.root, &f, SEARCH_FILE_MAX_BYTES) else { continue };
         for (i, line) in text.lines().enumerate() {
             if rx.is_match(line) {
                 if matches.len() >= cap {
@@ -533,7 +644,7 @@ fn vault_search(v: &Vault, a: SearchArgs) -> UaResult<Value> {
 
 fn vault_links(v: &Vault, a: LinksArgs) -> UaResult<Value> {
     let p = v.resolve(&a.path)?;
-    let raw = read_note(&p, &a.path, READ_MAX_BYTES)?;
+    let raw = read_note(&v.root, &p, &a.path, READ_MAX_BYTES)?;
     let text = String::from_utf8_lossy(&raw);
     let found = links::extract(&text);
     let mut outgoing: Vec<String> = found.iter().map(|l| l.target.clone()).collect();
@@ -551,7 +662,7 @@ fn vault_links(v: &Vault, a: LinksArgs) -> UaResult<Value> {
         if f.canonicalize().ok().as_ref() == Some(&p) {
             continue;
         }
-        let Some(t) = read_text_lossy(&f, SEARCH_FILE_MAX_BYTES) else { continue };
+        let Some(t) = read_text_lossy(&v.root, &f, SEARCH_FILE_MAX_BYTES) else { continue };
         let hit = links::extract(&t).iter().any(|l| {
             let tp = links::target_path(&l.target);
             tp == note_stem
@@ -641,4 +752,81 @@ pub fn register(r: &mut Registry) {
         .family("vault")
         .read_only(),
     );
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use ua_core::{ActorKind, Caller, Profile, identity::Transport};
+
+    use super::*;
+    use crate::families::vault::{note_is_locked, note_revision};
+
+    #[test]
+    fn post_resolution_symlink_swap_is_refused_without_touching_outside() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().canonicalize().unwrap();
+        let outside = outside_dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("Wiki/sub")).unwrap();
+        std::fs::write(root.join("Wiki/sub/note.md"), "inside-initial\n").unwrap();
+        std::fs::write(outside.join("note.md"), "outside-untouched\n").unwrap();
+
+        let v = Vault {
+            root: root.clone(),
+            write_dirs: vec!["Wiki".into()],
+            inbox: "Inbox".into(),
+            caller: Caller {
+                label: "builder-1".into(),
+                kind: ActorKind::Agent,
+                profile: Profile::Developer,
+                enforce_profile: true,
+                session_key: None,
+                transport: Transport::Mcp,
+                org_id: ua_core::DEFAULT_ORG.into(),
+                principal_kind: None,
+                principal_id: None,
+            },
+            operator: true,
+        };
+
+        // Resolve paths while `Wiki/sub` is a genuine directory inside the vault.
+        let resolved_existing = v.resolve_write("Wiki/sub/note.md").unwrap();
+        let resolved_new = v.resolve_write("Wiki/sub/nested/new.md").unwrap();
+
+        // Simulate the TOCTOU race: replace `Wiki/sub` with a symlink pointing outside the vault
+        // AFTER policy resolution and BEFORE open/write/read/move.
+        std::fs::remove_dir_all(root.join("Wiki/sub")).unwrap();
+        symlink(&outside, root.join("Wiki/sub")).unwrap();
+
+        for mode in ["overwrite", "append", "create"] {
+            let err =
+                write_note(&v, "Wiki/sub/note.md", &resolved_existing, b"pwned\n", mode, false, None, false)
+                    .err()
+                    .expect("write_note must refuse swapped directory symlink");
+            assert_eq!(err.reason_code(), Some("symlink_refused"), "mode={mode}: {err:?}");
+        }
+        let err =
+            write_note(&v, "Wiki/sub/nested/new.md", &resolved_new, b"pwned\n", "create", false, None, false)
+                .err()
+                .expect("write_note must refuse mkdir through swapped directory symlink");
+        assert_eq!(err.reason_code(), Some("symlink_refused"), "{err:?}");
+
+        let err = read_note(&v.root, &resolved_existing, "Wiki/sub/note.md", READ_MAX_BYTES).unwrap_err();
+        assert_eq!(err.reason_code(), Some("symlink_refused"), "{err:?}");
+
+        let err = note_is_locked(&v.root, &resolved_existing, "Wiki/sub/note.md").unwrap_err();
+        assert_eq!(err.reason_code(), Some("symlink_refused"), "{err:?}");
+
+        let err = note_revision(&v.root, &resolved_existing).unwrap_err();
+        assert_eq!(err.reason_code(), Some("symlink_refused"), "{err:?}");
+
+        assert_eq!(
+            std::fs::read_to_string(outside.join("note.md")).unwrap(),
+            "outside-untouched\n",
+            "outside file must never be modified by raced vault operations"
+        );
+        assert!(!outside.join("nested").exists(), "no directory may be created outside the vault");
+    }
 }

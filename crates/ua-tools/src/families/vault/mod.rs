@@ -35,7 +35,7 @@ mod promote;
 mod query;
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -43,6 +43,7 @@ use serde_json::{Value, json};
 use ua_core::{Caller, UaError, UaResult};
 use ua_store::{EventInput, SchemaPart, ledger};
 
+use crate::families::workspace::beneath;
 use crate::registry::{Registry, ToolCtx};
 
 /// The inbox ingest ledger: the content hash of each capture as it was
@@ -275,13 +276,10 @@ pub(crate) fn revision_of(data: &[u8]) -> String {
     format!("sha256:{}", sha256_hex(data))
 }
 
-/// Current revision of the note at `p`, or [`REVISION_ABSENT`].
-pub(crate) fn note_revision(p: &Path) -> UaResult<String> {
-    if !p.is_file() {
-        return Ok(REVISION_ABSENT.into());
-    }
+/// Compute `sha256:<hex>` of an already-opened regular note file from offset 0.
+pub(crate) fn note_revision_file(f: &mut std::fs::File) -> UaResult<String> {
     use sha2::{Digest, Sha256};
-    let mut f = std::fs::File::open(p).map_err(|e| UaError::invalid(format!("cannot read note: {e}")))?;
+    f.seek(SeekFrom::Start(0)).map_err(|e| UaError::invalid(format!("cannot read note: {e}")))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 16];
     loop {
@@ -294,45 +292,102 @@ pub(crate) fn note_revision(p: &Path) -> UaResult<String> {
     Ok(format!("sha256:{}", hex::encode(h.finalize())))
 }
 
-/// Read a note whole, refusing one larger than `max`.
-pub(crate) fn read_note(p: &Path, shown: &str, max: u64) -> UaResult<Vec<u8>> {
-    let meta = std::fs::metadata(p).map_err(|_| UaError::not_found(format!("no such note: {shown}")))?;
+/// Current revision of the note at `p` beneath `root`, or [`REVISION_ABSENT`].
+/// Opens relative to `root` without following symlinks (`beneath`).
+pub(crate) fn note_revision(root: &Path, p: &Path) -> UaResult<String> {
+    let mut f = match beneath::open_file(root, p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(REVISION_ABSENT.into()),
+        Err(e) if beneath::is_symlink_refusal(&e) => {
+            return Err(beneath::symlink_refused(&rel_to(root, p)));
+        }
+        Err(e) => return Err(UaError::invalid(format!("cannot read note: {e}"))),
+    };
+    let meta = f.metadata().map_err(|e| UaError::invalid(format!("cannot read note: {e}")))?;
+    if !meta.is_file() {
+        return Ok(REVISION_ABSENT.into());
+    }
+    note_revision_file(&mut f)
+}
+
+/// Read a note whole beneath `root` without following symlinks, refusing one
+/// larger than `max` or a non-regular file.
+pub(crate) fn read_note(root: &Path, p: &Path, shown: &str, max: u64) -> UaResult<Vec<u8>> {
+    let f = beneath::open_file(root, p).map_err(|e| {
+        if beneath::is_symlink_refusal(&e) {
+            beneath::symlink_refused(shown)
+        } else if e.kind() == std::io::ErrorKind::NotFound {
+            UaError::not_found(format!("no such note: {shown}"))
+        } else {
+            UaError::invalid(format!("cannot read {shown:?}: {e}"))
+        }
+    })?;
+    let meta = f.metadata().map_err(|e| UaError::invalid(format!("cannot read {shown:?}: {e}")))?;
     if !meta.is_file() {
         return Err(UaError::not_found(format!("no such note: {shown}")));
     }
     if meta.len() > max {
         return Err(UaError::invalid(format!("note {shown:?} is larger than {max} bytes")));
     }
-    std::fs::read(p).map_err(|e| UaError::invalid(format!("cannot read {shown:?}: {e}")))
+    let mut out = Vec::with_capacity((meta.len() as usize).min(max as usize));
+    f.take(max.saturating_add(1))
+        .read_to_end(&mut out)
+        .map_err(|e| UaError::invalid(format!("cannot read {shown:?}: {e}")))?;
+    if out.len() as u64 > max {
+        return Err(UaError::invalid(format!("note {shown:?} is larger than {max} bytes")));
+    }
+    Ok(out)
 }
 
-/// Read a note as text (invalid UTF-8 replaced), or `None` when unreadable or too large.
-pub(crate) fn read_text_lossy(p: &Path, max: u64) -> Option<String> {
-    let meta = std::fs::metadata(p).ok()?;
+/// Read a note beneath `root` as text (invalid UTF-8 replaced), or `None` when
+/// unreadable, symlink-refused, non-regular, or too large.
+pub(crate) fn read_text_lossy(root: &Path, p: &Path, max: u64) -> Option<String> {
+    let f = beneath::open_file(root, p).ok()?;
+    let meta = f.metadata().ok()?;
     if !meta.is_file() || meta.len() > max {
         return None;
     }
-    std::fs::read(p).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max as usize));
+    f.take(max.saturating_add(1)).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Whether the note at `p` is locked. A missing note is not; one that cannot
-/// be read is refused rather than written past an unverified lock.
-pub(crate) fn note_is_locked(p: &Path, shown: &str) -> UaResult<bool> {
-    let meta = match std::fs::metadata(p) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => return Err(UaError::invalid(format!("cannot read note {shown:?} to check its lock: {e}"))),
-    };
+/// Check whether an already-opened note file carries `locked: true` front matter.
+pub(crate) fn note_is_locked_file(f: &mut std::fs::File, shown: &str) -> UaResult<bool> {
+    let meta = f
+        .metadata()
+        .map_err(|e| UaError::invalid(format!("cannot read note {shown:?} to check its lock: {e}")))?;
     if !meta.is_file() {
         return Err(UaError::invalid(format!(
             "cannot read note {shown:?} to check its lock: not a regular file"
         )));
     }
+    f.seek(SeekFrom::Start(0))
+        .map_err(|e| UaError::invalid(format!("cannot read note {shown:?} to check its lock: {e}")))?;
     let mut head = Vec::with_capacity(LOCK_HEAD_BYTES.min(meta.len() as usize));
-    std::fs::File::open(p)
-        .and_then(|f| f.take(LOCK_HEAD_BYTES as u64).read_to_end(&mut head))
+    f.by_ref()
+        .take(LOCK_HEAD_BYTES as u64)
+        .read_to_end(&mut head)
         .map_err(|e| UaError::invalid(format!("cannot read note {shown:?} to check its lock: {e}")))?;
     Ok(frontmatter::head_is_locked(&head, meta.len() > LOCK_HEAD_BYTES as u64))
+}
+
+/// Whether the note at `p` beneath `root` is locked. A missing note is not;
+/// one that cannot be read or hits a symlink is refused rather than written
+/// past an unverified lock.
+pub(crate) fn note_is_locked(root: &Path, p: &Path, shown: &str) -> UaResult<bool> {
+    let mut f = match beneath::open_file(root, p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if beneath::is_symlink_refusal(&e) => return Err(beneath::symlink_refused(shown)),
+        Err(e) => {
+            return Err(UaError::invalid(format!("cannot read note {shown:?} to check its lock: {e}")));
+        }
+    };
+    note_is_locked_file(&mut f, shown)
 }
 
 /// The refusal for a locked note.

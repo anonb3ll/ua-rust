@@ -85,7 +85,7 @@ fn vault_query(v: &Vault, a: QueryArgs) -> UaResult<Value> {
         if index.contains_key(&s) {
             continue;
         }
-        let Some(content) = read_text_lossy(&f, SEARCH_FILE_MAX_BYTES) else { continue };
+        let Some(content) = read_text_lossy(&v.root, &f, SEARCH_FILE_MAX_BYTES) else { continue };
         let targets = links::extract(&content).into_iter().map(|l| links::target_name(&l.target)).collect();
         let title = H1.captures(&content).map(|c| c[1].trim().to_string()).unwrap_or_else(|| s.clone());
         index.insert(s.clone(), notes.len());

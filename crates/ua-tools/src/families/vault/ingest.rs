@@ -64,7 +64,7 @@ pub struct ToMemoryArgs {
 /// `status` is `new`, `unchanged`, `changed` or `empty`. Read-only.
 pub(crate) fn classify(v: &Vault, conn: &Connection, p: &Path) -> UaResult<Value> {
     let rel = v.rel(p);
-    let data = read_note(p, &rel, READ_MAX_BYTES)?;
+    let data = read_note(&v.root, p, &rel, READ_MAX_BYTES)?;
     let hash = sha256_hex(&data);
     let row: Option<(String, String, String, String)> = conn
         .query_row(
@@ -265,7 +265,7 @@ fn archive_plan(v: &Vault, conn: &Connection, a: ArchivePlanArgs) -> UaResult<Va
     let (mut ready, mut only, mut auth, mut pending) = (0, 0, 0, 0);
     let mut candidates = Vec::new();
     for note in v.notes_under(&root) {
-        let Some(text) = read_text_lossy(&note, READ_MAX_BYTES) else { continue };
+        let Some(text) = read_text_lossy(&v.root, &note, READ_MAX_BYTES) else { continue };
         let meta = frontmatter::metadata(&text);
         let processed = PROCESSED.captures(&text).map(|c| c["target"].trim().to_string());
         // A `superseded:` marker counts in the body or in the front matter.
@@ -351,7 +351,7 @@ async fn to_memory(ctx: ToolCtx, a: ToMemoryArgs) -> UaResult<Value> {
         let mut out = Vec::new();
         for sub in subdirs.iter().filter(|s| !s.trim().is_empty()) {
             for f in top_level_notes(&v2, sub) {
-                let text = read_text_lossy(&f, READ_MAX_BYTES).unwrap_or_default();
+                let text = read_text_lossy(&v2.root, &f, READ_MAX_BYTES).unwrap_or_default();
                 out.push((sub.clone(), v2.rel(&f), super::stem(&f), text.trim().to_string()));
             }
         }

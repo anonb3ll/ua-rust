@@ -218,13 +218,13 @@ fn write_page_and_index(
     line: &str,
 ) -> UaResult<(super::notes::Written, &'static str)> {
     let p = v.resolve_write(rel)?;
-    let current = note_revision(&p)?;
+    let current = note_revision(&v.root, &p)?;
     let written = write_note(v, rel, &p, page.as_bytes(), "overwrite", false, Some(&current), false)?;
     let ip = v.resolve_write(INDEX_REL)?;
     for _ in 0..3 {
-        let revision = note_revision(&ip)?;
-        let text = if ip.is_file() {
-            String::from_utf8_lossy(&read_note(&ip, INDEX_REL, READ_MAX_BYTES)?).into_owned()
+        let revision = note_revision(&v.root, &ip)?;
+        let text = if revision != super::REVISION_ABSENT {
+            String::from_utf8_lossy(&read_note(&v.root, &ip, INDEX_REL, READ_MAX_BYTES)?).into_owned()
         } else {
             String::new()
         };
