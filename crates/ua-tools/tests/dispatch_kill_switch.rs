@@ -304,6 +304,10 @@ async fn org_and_global_scoping_and_atomic_ledger() {
             json!({ "action": "halt", "scope": "global", "reason": "hub maintenance" }),
         )
         .await;
+    assert_eq!(halt_g["ok"], true);
+    assert_eq!(halt_g["partial"], false);
+    assert_eq!(halt_g["runs_halted"], 1);
+    assert_eq!(halt_g["runs_failed"], 0);
     assert_eq!(halt_g["scope"], "global");
     assert_eq!(halt_g["org_id"], Value::Null);
     assert_eq!(halt_g["halted_runs"].as_array().unwrap().len(), 1);
@@ -628,8 +632,16 @@ async fn kill_switch_collects_per_run_halt_errors_and_halts_remaining_runs() {
             json!({ "action": "halt", "scope": "global", "reason": "global stop despite suspended org run" }),
         )
         .await;
-    assert_eq!(out["ok"], true);
+    // Top-level signal must reflect partial failure (`ok: false`, `partial: true`,
+    // `runs_failed: 1`, `runs_halted: 1`) while still showing the committed switch
+    // state (`halted: true`, `changed: true`, `event_ulid` present).
+    assert_eq!(out["ok"], false, "partial halt must not report top-level ok: true: {out}");
+    assert_eq!(out["partial"], true, "{out}");
+    assert_eq!(out["runs_halted"], 1, "{out}");
+    assert_eq!(out["runs_failed"], 1, "{out}");
     assert_eq!(out["halted"], true);
+    assert_eq!(out["changed"], true);
+    assert!(out["event_ulid"].as_str().is_some_and(|s| !s.is_empty()), "{out}");
     assert_eq!(out["scope"], "global");
 
     let halted_runs = out["halted_runs"].as_array().unwrap();

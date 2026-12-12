@@ -296,10 +296,20 @@ async fn toggle(ctx: ToolCtx, a: KillSwitchArgs, halted: bool) -> UaResult<Value
         .await?;
 
     let mut halted_runs = Vec::with_capacity(live_runs.len());
+    let mut runs_halted: usize = 0;
+    let mut runs_failed: usize = 0;
     for (run_org, run_id) in live_runs {
         let entry = match halt_run(&ctx.hub, run_org.clone(), actor.clone(), run_id.clone()).await {
-            Ok(v) => v,
+            Ok(v) => {
+                if v["ok"] == json!(false) && v["reason"] != json!("already_terminal") {
+                    runs_failed += 1;
+                } else {
+                    runs_halted += 1;
+                }
+                v
+            }
             Err(e) => {
+                runs_failed += 1;
                 let mut err_obj = json!({
                     "ok": false,
                     "run_id": run_id,
@@ -317,7 +327,10 @@ async fn toggle(ctx: ToolCtx, a: KillSwitchArgs, halted: bool) -> UaResult<Value
     }
 
     Ok(json!({
-        "ok": true,
+        "ok": runs_failed == 0,
+        "partial": runs_failed > 0,
+        "runs_halted": runs_halted,
+        "runs_failed": runs_failed,
         "action": action_name,
         "scope": row.scope_kind(),
         "org_id": row.org_id,
