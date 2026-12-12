@@ -330,7 +330,18 @@ async fn mcp_task_and_memory_resources_match_tool_authorization_and_visibility()
         .iter()
         .filter_map(|r| r["uri"].as_str())
         .collect();
-    assert_eq!(uris, vec!["ua://tasks/open", "ua://tasks/doing", "ua://memory/recent"]);
+    assert_eq!(
+        uris,
+        vec![
+            "ua://tasks/open",
+            "ua://tasks/doing",
+            "ua://memory/recent",
+            "ua://plans",
+            "ua://vault/notes",
+            "ua://org/chart",
+            "ua://org/members",
+        ]
+    );
 
     let tmpl_list = mcp_rpc(&hub, TOKEN_A1, &sid_a1, 3, "resources/templates/list", json!({})).await;
     let tmpls: Vec<&str> = tmpl_list["result"]["resourceTemplates"]
@@ -339,7 +350,16 @@ async fn mcp_task_and_memory_resources_match_tool_authorization_and_visibility()
         .iter()
         .filter_map(|r| r["uriTemplate"].as_str())
         .collect();
-    assert_eq!(tmpls, vec!["ua://tasks/{id}/packet", "ua://memory/{id}", "ua://memory/search/{query}"]);
+    assert_eq!(
+        tmpls,
+        vec![
+            "ua://tasks/{id}/packet",
+            "ua://memory/{id}",
+            "ua://memory/search/{query}",
+            "ua://plans/{id}",
+            "ua://vault/notes/{path}",
+        ]
+    );
 
     let a_tasks =
         mcp_rpc(&hub, TOKEN_A1, &sid_a1, 4, "resources/read", json!({ "uri": "ua://tasks/open" })).await;
@@ -634,4 +654,218 @@ async fn mcp_org_skill_prompts_enforce_isolation_yanks_profile_and_audit() {
         })
         .unwrap();
     assert!(count >= 4, "expected governed skill_registry audit rows for prompts/list+get, got {count}");
+}
+
+#[tokio::test]
+async fn mcp_plans_vault_and_org_resources_match_tool_authorization_and_visibility() {
+    struct TempVault(std::path::PathBuf);
+    impl Drop for TempVault {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let vault_dir =
+        TempVault(std::env::temp_dir().join(format!("ua-mcp-depth-vault-{}-{nanos}", std::process::id())));
+    std::fs::create_dir_all(vault_dir.0.join("Wiki")).unwrap();
+    std::fs::write(vault_dir.0.join("Wiki/Architecture.md"), "# Architecture\nGoverned MCP door.\n").unwrap();
+
+    let mut cfg = common::config();
+    cfg.oauth_enabled = false;
+    cfg.vault_path = Some(vault_dir.0.clone());
+    cfg.profiles.insert("builder-1".into(), "developer".into());
+    cfg.profiles.insert("restricted-op".into(), "operator".into());
+    cfg.agent_tokens = Some(SecretString::from(format!("builder-1:{TOKEN_A1},restricted-op:{TOKEN_OP}")));
+    let hub = TestHub::new(cfg);
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                 VALUES (?1, ?1, 'Org B', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![ORG_B],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at) \
+                 VALUES (?1, 'orgb-builder', ?2, '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![ORG_B, digest(TOKEN_B1)],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Seed Org A plan and Org B plan.
+    let plan_a = api_ok(
+        &hub,
+        TOKEN_A1,
+        "plan_manage",
+        json!({ "action": "create", "params": { "goal": "Org A Release Plan", "steps": ["Ship MCP resources"] } }),
+    )
+    .await;
+    let plan_a_id = plan_a["plan_id"].as_str().unwrap().to_string();
+    let _plan_b = api_ok(
+        &hub,
+        TOKEN_B1,
+        "plan_manage",
+        json!({ "action": "create", "params": { "goal": "Org B Secret Plan", "steps": ["Private org B step"] } }),
+    )
+    .await;
+
+    let (sid_a1, _) = mcp_open(&hub, TOKEN_A1).await;
+    let (sid_b1, _) = mcp_open(&hub, TOKEN_B1).await;
+    let (sid_op, _) = mcp_open(&hub, TOKEN_OP).await;
+
+    // 1. Plans: Org A lists only Org A plans and reads its plan by URI; Org B reading Org A's plan
+    //    fails with the exact same `not_found` (-32002) error as `tools/call plan_get`.
+    let a_plans = mcp_rpc(&hub, TOKEN_A1, &sid_a1, 2, "resources/read", json!({ "uri": "ua://plans" })).await;
+    let a_plans_text = a_plans["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(a_plans_text.contains("Org A Release Plan"), "{a_plans_text}");
+    assert!(!a_plans_text.contains("Org B Secret Plan"), "cross-org plan leaked: {a_plans_text}");
+
+    let a_plan = mcp_rpc(
+        &hub,
+        TOKEN_A1,
+        &sid_a1,
+        3,
+        "resources/read",
+        json!({ "uri": format!("ua://plans/{plan_a_id}") }),
+    )
+    .await;
+    assert!(
+        a_plan["result"]["contents"][0]["text"].as_str().unwrap().contains("Ship MCP resources"),
+        "{a_plan}"
+    );
+
+    let b_tool_plan_err = mcp_tool_err(
+        &hub,
+        TOKEN_B1,
+        &sid_b1,
+        2,
+        "plan_manage",
+        json!({ "action": "get", "params": { "plan_id": plan_a_id } }),
+    )
+    .await;
+    let b_res_plan_err = mcp_rpc(
+        &hub,
+        TOKEN_B1,
+        &sid_b1,
+        3,
+        "resources/read",
+        json!({ "uri": format!("ua://plans/{plan_a_id}") }),
+    )
+    .await;
+    assert_eq!(b_res_plan_err["error"]["code"], MCP_RESOURCE_NOT_FOUND, "{b_res_plan_err}");
+    assert_eq!(b_res_plan_err["error"]["data"], b_tool_plan_err, "plan resource error drifted from plan_get");
+    assert_eq!(b_tool_plan_err["error"], "not_found");
+
+    // 2. Vault notes: default-org caller lists and reads vault notes by path (raw slash and percent-encoded);
+    //    path traversal fails identically to `vault_read`, and another org fails identically to `vault_list`.
+    let a_vault_list =
+        mcp_rpc(&hub, TOKEN_A1, &sid_a1, 4, "resources/read", json!({ "uri": "ua://vault/notes" })).await;
+    let a_vault_list_text = a_vault_list["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(a_vault_list_text.contains("Wiki/Architecture.md"), "{a_vault_list_text}");
+
+    for uri in ["ua://vault/notes/Wiki/Architecture.md", "ua://vault/notes/Wiki%2FArchitecture.md"] {
+        let note = mcp_rpc(&hub, TOKEN_A1, &sid_a1, 5, "resources/read", json!({ "uri": uri })).await;
+        assert!(
+            note["result"]["contents"][0]["text"].as_str().unwrap().contains("Governed MCP door."),
+            "uri={uri}: {note}"
+        );
+    }
+
+    let trav_tool_err =
+        mcp_tool_err(&hub, TOKEN_A1, &sid_a1, 6, "vault_read", json!({ "path": "../outside.md" })).await;
+    let trav_res_err = mcp_rpc(
+        &hub,
+        TOKEN_A1,
+        &sid_a1,
+        7,
+        "resources/read",
+        json!({ "uri": "ua://vault/notes/..%2Foutside.md" }),
+    )
+    .await;
+    assert_eq!(
+        trav_res_err["error"]["data"], trav_tool_err,
+        "vault traversal resource error drifted from vault_read"
+    );
+
+    let b_vault_tool_err =
+        mcp_tool_err(&hub, TOKEN_B1, &sid_b1, 4, "vault_list", json!({ "glob": "**/*.md" })).await;
+    let b_vault_res_err =
+        mcp_rpc(&hub, TOKEN_B1, &sid_b1, 5, "resources/read", json!({ "uri": "ua://vault/notes" })).await;
+    assert_eq!(
+        b_vault_res_err["error"]["data"], b_vault_tool_err,
+        "cross-org vault_list resource error drifted from vault_list"
+    );
+
+    // 3. Org chart and members: `ua://org/chart` succeeds for Org A and Org B scoped to their own org;
+    //    `ua://org/members` refuses agent caller identically to `tools/call org_member_list`.
+    let a_chart =
+        mcp_rpc(&hub, TOKEN_A1, &sid_a1, 8, "resources/read", json!({ "uri": "ua://org/chart" })).await;
+    assert!(a_chart.get("error").is_none(), "{a_chart}");
+    let a_chart_val: Value =
+        serde_json::from_str(a_chart["result"]["contents"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(a_chart_val.get("offices").is_some(), "{a_chart_val}");
+
+    let a_members_tool_err = mcp_tool_err(&hub, TOKEN_A1, &sid_a1, 9, "org_member_list", json!({})).await;
+    let a_members_res_err =
+        mcp_rpc(&hub, TOKEN_A1, &sid_a1, 10, "resources/read", json!({ "uri": "ua://org/members" })).await;
+    assert_eq!(a_members_res_err["error"]["code"], MCP_INVALID_REQUEST, "{a_members_res_err}");
+    assert_eq!(
+        a_members_res_err["error"]["data"], a_members_tool_err,
+        "org_members resource error drifted from org_member_list"
+    );
+
+    // 4. Profile enforcement: enforced `Profile::Operator` lacks `plan_list`, `plan_get`, `vault_list`,
+    //    `vault_read`, `org_registry_read`, and `org_member_list`, so none appear in listings and
+    //    reads fail with `profile_denied` identically to `tools/call`.
+    let op_res = mcp_rpc(&hub, TOKEN_OP, &sid_op, 2, "resources/list", json!({})).await;
+    let op_uris: Vec<&str> =
+        op_res["result"]["resources"].as_array().unwrap().iter().filter_map(|r| r["uri"].as_str()).collect();
+    for hidden in ["ua://plans", "ua://vault/notes", "ua://org/chart", "ua://org/members"] {
+        assert!(!op_uris.contains(&hidden), "restricted-op should not see {hidden}: {op_uris:?}");
+    }
+    let op_tmpls_resp = mcp_rpc(&hub, TOKEN_OP, &sid_op, 3, "resources/templates/list", json!({})).await;
+    let op_tmpls: Vec<&str> = op_tmpls_resp["result"]["resourceTemplates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["uriTemplate"].as_str())
+        .collect();
+    for hidden in ["ua://plans/{id}", "ua://vault/notes/{path}"] {
+        assert!(!op_tmpls.contains(&hidden), "restricted-op should not see {hidden}: {op_tmpls:?}");
+    }
+
+    let op_plan_tool_err = mcp_tool_err(
+        &hub,
+        TOKEN_OP,
+        &sid_op,
+        4,
+        "plan_manage",
+        json!({ "action": "list", "params": { "status": "active" } }),
+    )
+    .await;
+    let op_plan_res_err =
+        mcp_rpc(&hub, TOKEN_OP, &sid_op, 5, "resources/read", json!({ "uri": "ua://plans" })).await;
+    assert_eq!(op_plan_res_err["error"]["code"], MCP_INVALID_REQUEST, "{op_plan_res_err}");
+    assert_eq!(op_plan_res_err["error"]["data"], op_plan_tool_err);
+    assert_eq!(op_plan_tool_err["reason_code"], "profile_denied", "{op_plan_tool_err}");
+
+    // 5. Governed `tool_calls` audit trail records every new backing tool under `transport = 'mcp'`.
+    for tool in ["plan_manage", "vault_list", "vault_read", "org_registry_read"] {
+        let n: i64 = hub
+            .state
+            .hub
+            .db()
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM tool_calls WHERE caller = 'builder-1' AND transport = 'mcp' AND tool = ?1",
+                    [tool],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert!(n >= 1, "expected governed tool_calls audit row for {tool}, got {n}");
+    }
 }
