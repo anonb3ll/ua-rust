@@ -568,12 +568,13 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
 /// The identity a Control Center session acts as: the person (`('user',
 /// users.id)`) in the membership's organization, under its name there. Its
 /// kind is decided by the user's id, re-read on every request
-/// ([`login::UiSession::hub_owner`]): a hub owner acts as a human (the
-/// transitional operator authority every human check reads until M2c reads
-/// roles);
-/// any other person, such as a hub owner removed from `human_identities`
-/// whose membership stays, acts as a member, which no human, agent or
-/// local-trust check admits. The one place a session becomes an identity
+/// ([`login::UiSession::hub_owner`]): a hub owner acts as a human (hub
+/// authority, which every human check reads); any other person, such as a
+/// hub owner removed from `human_identities` whose membership stays, acts as
+/// a person, which no human, agent or local-trust check admits. What either
+/// may do inside the organization is its membership's role, which the
+/// registry re-reads on every call (slice M2c,
+/// `ua_tools::people::membership_gate`). The one place a session becomes an identity
 /// (the request middleware and the event stream's re-check both use it).
 pub fn session_identity(session: &login::UiSession) -> AuthIdentity {
     AuthIdentity {
