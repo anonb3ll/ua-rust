@@ -561,7 +561,7 @@ Inventory of the paths that read the table today, and the rule for each:
 
 | Path | Today | Rule |
 |---|---|---|
-| `memory_search` | `Filter` | Scope in the same `WHERE` as the FTS match, the vector candidate set, the chunk scan and every graph hop; BM25 from scoped statistics (below; v1 reads whole-index statistics, an accepted exception) |
+| `memory_search` | `Filter` | Scope in the same `WHERE` as the FTS match, the vector candidate set, the chunk scan and every graph hop; BM25 from scoped statistics (below) |
 | `memory_list` | `Filter` | Scoped |
 | `memory_get`, `note_links`, versions | by id, unscoped | Scoped; linked ids, `supersedes`, `superseded_by` and `contradicts` show only visible notes |
 | `memory_save` update / append / overwrite, `linked_note` for `supersedes`/`contradicts` | by id | Scoped; a hidden target is `not_found` |
