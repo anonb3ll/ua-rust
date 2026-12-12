@@ -6,8 +6,11 @@
 //! `org_member_rename`, `org_member_set_role`, `user_suspend`,
 //! `user_reactivate`, `org_create`.
 //!
-//! The organization is the caller's, never an argument. A membership is named
-//! by its user id, never by its name, so a rename cannot redirect a change.
+//! The organization is the caller's, never an argument, except
+//! `org_member_set_role`'s `org_id`: a hub owner granting `org_owner` in an
+//! organization left with no active owner (the owner repair). A membership is
+//! named by its user id, never by its name, so a rename cannot redirect a
+//! change.
 //! Each write is one transaction with one ledger event
 //! (`agent.org.membership`, `agent.user.status` or `agent.org.created`).
 
@@ -58,6 +61,10 @@ struct RoleArgs {
     user_id: String,
     /// `org_owner`, `org_admin`, `team_lead`, `member` or `auditor`.
     role: String,
+    /// Hub owner only: another organization, to grant `org_owner` to a user
+    /// who already holds a membership there (the owner repair). Omit for the
+    /// caller's organization.
+    org_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -107,7 +114,12 @@ async fn rename(ctx: ToolCtx, a: RenameArgs) -> UaResult<Value> {
 
 async fn set_role(ctx: ToolCtx, a: RoleArgs) -> UaResult<Value> {
     let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
-    ctx.hub.db().write_async(move |tx| members::set_role(tx, hub.cfg(), &caller, &a.user_id, &a.role)).await
+    ctx.hub
+        .db()
+        .write_async(move |tx| {
+            members::set_role(tx, hub.cfg(), &caller, &a.user_id, &a.role, a.org_id.as_deref())
+        })
+        .await
 }
 
 async fn suspend(ctx: ToolCtx, a: UserArgs) -> UaResult<Value> {
@@ -137,7 +149,8 @@ pub fn register(r: &mut Registry) {
         tool(
             "org_member_list",
             "List the memberships of the caller's organization: user id, name, role, user status, who added \
-             it and when. People only (a hub owner or a member of the organization); agents are refused.",
+             it and when. Any person of the organization reads it, whatever the role (member and auditor \
+             included), and a hub owner; agents are refused.",
             list,
         )
         .family("org")
@@ -179,7 +192,9 @@ pub fn register(r: &mut Registry) {
             "org_member_set_role",
             "Set the role of a membership (by user id) in the caller's organization. Granting team_lead, \
              org_admin or org_owner is two-person and only a hub owner makes it today; the last owner cannot \
-             be demoted. Returns the ledger event.",
+             be demoted. A hub owner may pass org_id to grant org_owner in another organization to an active \
+             user who already holds a membership there (repairing an organization left with no owner); \
+             nothing else crosses organizations. Returns the ledger event.",
             set_role,
         )
         .family("org"),

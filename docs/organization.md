@@ -175,6 +175,14 @@ person label collides with an agent label; both are compatibility, below, and
 `#2791` moves the name onto the membership (`#2790` supplies the id keys; §10 rows
 13 and 22).
 
+**A hub owner's bootstrap name is reserved hub-wide.** The one exception to
+org-local person names: the label a hub owner was bootstrapped under (its
+`org_bootstrap` tombstone, the label its credentials name) is reserved in
+**every** organization, not only the default one. No other person takes it in
+any organization (`name_reserved`); the hub owner may take its own back. A
+hub owner's credential label therefore never names someone else, wherever
+the name is read.
+
 
 **Compatibility, not the contract.** Until `#2790`, agent labels, node names and
 `users.label` are one hub-wide, case-insensitive namespace (`#129`), and a
@@ -2344,6 +2352,12 @@ instead; that affects their organization only.
   `users` label or listed in `human_identities`; agent tokens are for agents.
 - Granting `team_lead`, `org_admin` or `org_owner` is also two-person, with
   required authority `org_admin` (`org_owner` for granting `org_owner`).
+  **Until approvals record the authority they need (slice M5 of
+  `identity-migration.md`), only a hub owner makes these grants**: a hub
+  owner by user id, acting in the default organization, by bearer token or
+  its own Control Center session. Every other caller, an `org_owner` person
+  session granting in its own organization included, is refused
+  `two_person_required`. That refusal is this rule, not a defect.
 - Exemptions: the bootstrap, and grants or credentials **requested by a hub
   owner**, because a hub owner already controls the hub's configuration and a
   second approver adds nothing. Each is still recorded on the ledger.
