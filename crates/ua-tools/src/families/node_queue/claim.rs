@@ -169,6 +169,8 @@ fn bound_refusal(tx: &WriteTx<'_>, org: &str, item_id: &str, attempt: i64) -> Ua
     if item.cancel_requested {
         return Ok(Some("cancel_requested".into()));
     }
+    // The built-in `acceptance` backend is local-only (no model, no harness,
+    // no external work) so device acceptance probes stay exempt from dispatch halts.
     if item.backend != "acceptance" && ua_store::dispatch_halt::active_halt(tx, org)?.is_some() {
         return Ok(Some(crate::families::dispatch::halt::REASON_HALTED.into()));
     }

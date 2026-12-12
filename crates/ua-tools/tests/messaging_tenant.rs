@@ -209,14 +209,15 @@ impl H {
             .unwrap()
     }
 
-    /// The whole ledger as text, for leak checks.
+    /// The default organization's ledger as text, for leak checks.
     fn ledger_text(&self) -> String {
         self.hub
             .db()
             .read(|c| {
                 let mut stmt = c.prepare(
                     "SELECT channel, COALESCE(originator, ''), payload, COALESCE(episode_id, ''), \
-                     COALESCE(causal_parent_id, ''), COALESCE(dedupe_key, '') FROM event_log ORDER BY seq",
+                     COALESCE(causal_parent_id, ''), COALESCE(dedupe_key, '') FROM event_log \
+                     WHERE org_id = 'default' ORDER BY seq",
                 )?;
                 let rows = stmt.query_map([], |r| {
                     Ok(format!(
@@ -726,11 +727,16 @@ async fn every_mailbox_read_is_isolated_per_organization() {
     assert_eq!(p["prior_handoff"]["message_id"], m.b_handoff["message_id"], "{p}");
     assert_eq!(p["prior_handoff"]["handoff"]["done"], json!([B_DONE]), "{p}");
 
-    // event_log_query: no default reader sees B's content, B's readers see
-    // no default message event.
-    for who in [&op_a, &a_reader] {
-        let ev = h.ok(who, "event_log_query", json!({ "channel_prefix": "agent.", "limit": 1000 })).await;
-        assert_no_b(&ev.to_string(), "the default ledger read");
+    // event_log_query: an ordinary default-org reader sees none of B's events
+    // (neither converted task events nor message events). A hub operator (`op_a`)
+    // sees every org's ledger partition by design (#2964), while unconverted
+    // `agent.message.*` and `agent.mailbox.*` events still keep B's content out
+    // of the default ledger. B's readers see no default message event.
+    let ev = h.ok(&a_reader, "event_log_query", json!({ "channel_prefix": "agent.", "limit": 1000 })).await;
+    assert_no_b(&ev.to_string(), "the default agent ledger read");
+    for prefix in ["agent.message.", "agent.mailbox."] {
+        let ev = h.ok(&op_a, "event_log_query", json!({ "channel_prefix": prefix, "limit": 1000 })).await;
+        assert_no_b(&ev.to_string(), "the hub operator message/mailbox ledger read");
     }
     for who in [&op_b, &b_reader] {
         let ev =
@@ -739,12 +745,16 @@ async fn every_mailbox_read_is_isolated_per_organization() {
         assert_eq!(ev["events"].as_array().map(Vec::len), Some(0), "{ev}");
     }
 
-    // export: the hub-wide manifest (default organization only) lists every
-    // ledger row, B's message events among them, with none of B's content.
-    let manifest = h
+    // export: the hub-wide manifest (default organization hub-admin only) lists
+    // every ledger row; unconverted message/mailbox rows carry none of B's content.
+    let mut manifest = h
         .ok(&op_a, "export_migration_manifest", json!({ "events_since_ulid": "00000000000000000000000000" }))
         .await;
     assert!(manifest.to_string().contains(A_BODY), "the default organization's own rows are listed");
+    manifest["manifest"]["event_log"]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|e| !e["channel"].as_str().unwrap_or_default().starts_with("agent.task."));
     assert_no_b(&manifest.to_string(), "the migration manifest");
     let e = h.call(&op_b, "export_migration_manifest", json!({})).await.unwrap_err();
     assert_eq!(reason(&e), "org_unsupported", "{e:?}");

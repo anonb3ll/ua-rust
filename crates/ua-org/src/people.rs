@@ -19,21 +19,27 @@
 //! - **A session holds a membership.** Its `user_id` must be the member its
 //!   organization and label name (the M1 invariant: this check comes before
 //!   any read of `ui_sessions.user_id`), the user and the organization must
-//!   be active, and the role must be one that signs in ([`SIGN_IN_ROLES`]).
+//!   be active (an owner or auditor of a suspended organization signs in to
+//!   read only), and the role must be one this build knows
+//!   ([`SIGN_IN_ROLES`]: every role, since slice M2c).
 //!   The session also carries the membership's **generation** from when it
 //!   opened ([`membership_generation`]): a counter that every rename and
 //!   every removal and re-add advances, never a timestamp, so a removed or
 //!   renamed membership ends the session on its next request even when the
 //!   change is undone within the same second.
 //! - **Hub authority is the user's, by id** ([`session_actor_kind`]): a
-//!   session acts as a human (the transitional operator authority every
-//!   human check, [`crate::authz::human`], reads until M2c reads roles) only
-//!   while its user is a hub owner. A bearer token, a mapped Slack user and a
-//!   local CLI caller are judged the same way, by [`hub_owner_label`]
-//!   (slice M2b).
-//!   A hub owner removed from the configuration keeps the membership and
-//!   signs in as a [`ActorKind::Member`], which no human, agent or
-//!   local-trust check admits.
+//!   session acts as a human (hub authority: every human check,
+//!   [`crate::authz::human`]) only while its user is a hub owner. A bearer
+//!   token, a mapped Slack user and a local CLI caller are judged the same
+//!   way, by [`hub_owner_label`] (slice M2b). Any other person, such as a
+//!   hub owner removed from the configuration whose membership stays, signs
+//!   in as an [`ActorKind::Person`], which no human, agent or local-trust
+//!   check admits.
+//! - **What a person may do inside its organization is its role**, re-read
+//!   from the membership on every call (slice M2c): the registry's
+//!   [`crate::authz::membership_gate`] (an auditor, and an owner of a
+//!   suspended organization, read only) and [`crate::authz::holds_org_role`].
+//!   A role never grants hub authority.
 //!
 //! The SQL is `ua_store::people`'s; nothing here resolves a person from a
 //! name outside the one organization a caller already names.
@@ -45,14 +51,17 @@ use ua_store::people::{self as store, Bootstrapped};
 
 pub use ua_store::people::Membership;
 
-/// The roles a Control Center session may hold until `authz` reads roles
-/// (slice M2c, after the M2b `is_human` sweep): a signed-in person is a
-/// verified human, and
-/// a verified human holds operator authority today, which the design maps to
-/// `OrgRole { min: OrgAdmin }`. A `team_lead`, `member` or `auditor`
-/// membership therefore does not sign in yet: refused exactly as a missing
-/// membership is.
-pub const SIGN_IN_ROLES: &[&str] = &["org_owner", "org_admin"];
+/// The roles a Control Center session may hold: every role (slice M2c).
+/// Signing in grants no hub authority, which stays a hub owner's by id
+/// ([`session_actor_kind`]); inside the organization a session holds what
+/// its role allows, re-read on every call ([`crate::authz::membership_gate`],
+/// [`crate::authz::holds_org_role`]). A stored role this build does not know
+/// does not sign in.
+pub const SIGN_IN_ROLES: &[&str] = &["org_owner", "org_admin", "team_lead", "member", "auditor"];
+
+/// The roles that still sign in to a **suspended** organization, to read
+/// only (`docs/organization.md`, *Who is a human*).
+pub const SUSPENDED_SIGN_IN_ROLES: &[&str] = &["org_owner", "auditor"];
 
 /// What one run of [`bootstrap`] did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -150,7 +159,11 @@ pub fn is_person_label(c: &Connection, cfg: &Config, org_id: &str, label: &str) 
 }
 
 fn signs_in(m: &Membership) -> bool {
-    m.user_active && m.org_active && SIGN_IN_ROLES.contains(&m.role.as_str())
+    let role = m.role.as_str();
+    m.user_active
+        && SIGN_IN_ROLES.contains(&role)
+        && crate::authz::OrgRole::parse(role).is_some()
+        && (m.org_active || SUSPENDED_SIGN_IN_ROLES.contains(&role))
 }
 
 /// The membership a stored session holds, or `None` (the session does not
@@ -187,12 +200,13 @@ pub fn membership_generation(c: &Connection, org_id: &str, user_id: &str) -> UaR
 
 /// The actor kind a Control Center session acts as, decided by its user's
 /// id ([`is_hub_owner`]) on every request: [`ActorKind::Human`] for a hub
-/// owner, else [`ActorKind::Member`]. Until M2c reads roles, every human
-/// check ([`crate::authz::human`]) is hub (operator) authority, so a person who is not a hub owner,
-/// such as a hub owner removed from the configuration whose membership
-/// stays, is refused at every one of them, by id, whatever its label.
+/// owner, else [`ActorKind::Person`]. Every human check
+/// ([`crate::authz::human`]) is hub authority, so a person who is not a hub
+/// owner, such as a hub owner removed from the configuration whose
+/// membership stays, is refused at every one of them, by id, whatever its
+/// label or role; its role is read separately ([`crate::authz`]).
 pub fn session_actor_kind(hub_owner: bool) -> ActorKind {
-    if hub_owner { ActorKind::Human } else { ActorKind::Member }
+    if hub_owner { ActorKind::Human } else { ActorKind::Person }
 }
 
 /// Whether a person's session runs under the profile the configuration

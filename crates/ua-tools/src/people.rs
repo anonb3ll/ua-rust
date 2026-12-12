@@ -8,11 +8,11 @@
 
 use rusqlite::Connection;
 use ua_core::UaResult;
-pub use ua_org::authz::{human, human_kind};
+pub use ua_org::authz::{CallerMembership, OrgRole, caller_membership, human, human_kind, membership_gate};
 pub use ua_org::people::{
-    BootstrapReport, Membership, SIGN_IN_ROLES, hub_owner_label, hub_owner_member, is_hub_owner,
-    is_person_label, login_member, membership_generation, named_member, person_keeps_configured_profile,
-    session_actor_kind, session_member, sign_in_memberships,
+    BootstrapReport, Membership, SIGN_IN_ROLES, SUSPENDED_SIGN_IN_ROLES, hub_owner_label, hub_owner_member,
+    is_hub_owner, is_person_label, login_member, membership_generation, named_member,
+    person_keeps_configured_profile, session_actor_kind, session_member, sign_in_memberships,
 };
 
 use crate::Hub;
