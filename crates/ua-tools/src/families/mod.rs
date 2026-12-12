@@ -34,6 +34,7 @@ pub mod nodes;
 pub mod notify;
 pub mod observability;
 pub mod org;
+pub mod org_members;
 pub mod plans;
 pub mod platform;
 pub mod provider_accounts;
@@ -129,6 +130,7 @@ pub fn register(r: &mut Registry) {
     notify::register(r);
     observability::register(r);
     org::register(r);
+    org_members::register(r);
     plans::register(r);
     provider_accounts::register(r);
     platform::register(r);

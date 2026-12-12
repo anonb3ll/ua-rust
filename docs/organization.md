@@ -175,6 +175,14 @@ person label collides with an agent label; both are compatibility, below, and
 `#2791` moves the name onto the membership (`#2790` supplies the id keys; §10 rows
 13 and 22).
 
+**A hub owner's bootstrap name is reserved hub-wide.** The one exception to
+org-local person names: the label a hub owner was bootstrapped under (its
+`org_bootstrap` tombstone, the label its credentials name) is reserved in
+**every** organization, not only the default one. No other person takes it in
+any organization (`name_reserved`); the hub owner may take its own back. A
+hub owner's credential label therefore never names someone else, wherever
+the name is read.
+
 
 **Compatibility, not the contract.** Until `#2790`, agent labels, node names and
 `users.label` are one hub-wide, case-insensitive namespace (`#129`), and a
@@ -2344,6 +2352,12 @@ instead; that affects their organization only.
   `users` label or listed in `human_identities`; agent tokens are for agents.
 - Granting `team_lead`, `org_admin` or `org_owner` is also two-person, with
   required authority `org_admin` (`org_owner` for granting `org_owner`).
+  **Until approvals record the authority they need (slice M5 of
+  `identity-migration.md`), only a hub owner makes these grants**: a hub
+  owner by user id, acting in the default organization, by bearer token or
+  its own Control Center session. Every other caller, an `org_owner` person
+  session granting in its own organization included, is refused
+  `two_person_required`. That refusal is this rule, not a defect.
 - Exemptions: the bootstrap, and grants or credentials **requested by a hub
   owner**, because a hub owner already controls the hub's configuration and a
   second approver adds nothing. Each is still recorded on the ledger.
@@ -2424,10 +2438,11 @@ the `operator` profile), `dispatch/tools.rs`, `vault_move`, `messaging.rs`,
 `config_revisions.rs`, `nodes.rs`, `node_queue/command.rs`,
 `continuity/mod.rs`, and in `crates/ua-memory` (extracted by #49) the
 `fn is_human` in `note.rs` and its uses in `lifecycle.rs` (delete, restore,
-privileged fields). `ua-core` is the one other exemption: it defines the
-primitives (`Caller::is_human` in `identity.rs`, `Config::is_human` and
-`Config::is_lifecycle_operator` in `config.rs`) and tests them; the guard
-allows those definitions and `ua-core`'s own unit tests, and nothing else.
+privileged fields). `ua-core` is the one other exemption: it defines
+`Config::is_lifecycle_operator` in `config.rs` and tests it; the guard allows
+that definition and `ua-core`'s own unit tests, and nothing else. (As built:
+slice M2b deleted `Caller::is_human` and `Config::is_human`; the guard holds
+the count of `is_human` definitions and calls outside `ua-org` at zero.)
 
 **Tool scope.** Each registered tool declares `scope: Hub | Tenant`, an
 approval authority class, and whether its approvals are `team_routable`. A
