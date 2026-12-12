@@ -602,6 +602,26 @@ pub fn revised_event_positions(events: &[BundleLedgerEvent]) -> HashMap<i64, usi
     out
 }
 
+/// The approval id an `agent.approval.requested` payload names: `approval_id`
+/// in this hub's events, or `ref_id` (a decimal string, with `kind:
+/// "approval"`) in events imported from the previous hub. An imported request
+/// records no `requested_by` pair, so its receipt decides by labels; without
+/// this, every imported approval would read as having no request at all and
+/// export would refuse it as `requester_pair_unavailable`.
+pub fn requested_approval_id(payload: &Value) -> Option<i64> {
+    if let Some(aid) = payload.get("approval_id").and_then(Value::as_i64) {
+        return Some(aid);
+    }
+    if payload.get("kind").and_then(Value::as_str) != Some("approval") {
+        return None;
+    }
+    let raw = payload.get("ref_id").and_then(Value::as_str)?;
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok()
+}
+
 /// The hash-verified approval history in a bundle's unredacted rows.
 #[derive(Debug, Clone, Default)]
 pub struct ApprovalHistory {
@@ -622,7 +642,12 @@ impl ApprovalHistory {
                 continue;
             }
             let Ok(p) = parse_strict_json(&ev.payload) else { continue };
-            let Some(aid) = p.get("approval_id").and_then(Value::as_i64) else { continue };
+            let aid = if ev.channel == "agent.approval.requested" {
+                requested_approval_id(&p)
+            } else {
+                p.get("approval_id").and_then(Value::as_i64)
+            };
+            let Some(aid) = aid else { continue };
             match ev.channel.as_str() {
                 "agent.approval.resolved" => h.resolved.entry(aid).or_default().push(idx),
                 "agent.approval.requested" => {

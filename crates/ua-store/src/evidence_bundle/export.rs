@@ -42,7 +42,8 @@ use super::{
     ReleaseEvent, ReleaseState, RowOwner, WithheldReport, bundle_complete_from_genesis, cmp_ts,
     config_policy_events, derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel,
     normalize_decision, normalize_ts_utc, receipt_resolver_is_requester,
-    receipt_resolver_is_requester_source, release_events, release_state, revised_event_positions, row_owner,
+    receipt_resolver_is_requester_source, release_events, release_state, requested_approval_id,
+    revised_event_positions, row_owner,
 };
 
 /// Options for [`export_bundle`].
@@ -1720,7 +1721,7 @@ fn requested_events_up_to(conn: &Connection, head_seq: i64) -> UaResult<HashMap<
     for row in rows {
         let (seq, entry_hash, payload) = row?;
         let Ok(payload) = parse_strict_json(&payload) else { continue };
-        let Some(aid) = payload.get("approval_id").and_then(Value::as_i64) else { continue };
+        let Some(aid) = requested_approval_id(&payload) else { continue };
         out.insert(
             aid,
             RequestedRow { seq, entry_hash, pair: ReceiptPair::from_event(&payload, "requested_by") },

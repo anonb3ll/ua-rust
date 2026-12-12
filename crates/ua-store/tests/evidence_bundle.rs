@@ -3983,6 +3983,94 @@ fn an_approval_without_any_requested_event_fails_the_export_closed() {
     assert_eq!(err.reason_code(), Some(REQUESTER_PAIR_UNAVAILABLE), "{err:?}");
 }
 
+/// An `agent.approval.requested` event imported from the previous hub names
+/// its approval as `{"kind": "approval", "ref_id": "<id>"}` with no
+/// `approval_id` and no pair. It is still that approval's request: both a full
+/// and an incremental bundle name it from the ledger (egress redacts that
+/// shape, so even a full bundle holds only its stub), the labels decide, and
+/// neither export fails as `requester_pair_unavailable`.
+#[test]
+fn an_imported_requested_event_keyed_by_ref_id_is_the_approvals_request() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let (_d, db) = open_test_db();
+    let (cp, requested_seq) = db
+        .write(|tx| {
+            key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+            tx.execute(
+                "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, \
+                 resolved_transport, created_at, updated_at, resolved_at) VALUES (10, 'default', 'task_add', \
+                 '{}', 'builder-1', 'denied', 'builder-1', 'mcp', '2026-11-20T00:04:00Z', \
+                 '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+                [],
+            )?;
+            let requested = json!({ "kind": "approval", "ref_id": "10", "summary": "requested: task_add" });
+            let requested_seq = ledger::append(
+                tx,
+                EventInput::new("default", "agent.approval.requested", requested).by("builder-1"),
+            )?
+            .unwrap()
+            .seq;
+            let mut resolved = json!({ "approval_id": 10, "tool": "task_add", "decision": "deny",
+                                       "resolved_by": "builder-1", "transport": "mcp",
+                                       "payload_sha256": "ab", "resolver_is_requester": true });
+            PairSeed::Of("agent", AGENT_X).write(&mut resolved, "resolved_by");
+            ledger::append(
+                tx,
+                EventInput::new("default", "agent.approval.resolved", resolved).by("builder-1"),
+            )?;
+            Ok((write_hub_cp_at_head(tx, "cp-imported-request", &sk, FIXTURE_KEY_ID)?, requested_seq))
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+
+    let full = out.path().join("full");
+    db.read(|c| export_bundle(c, &full, &export_opts(&cp))).unwrap();
+    sign_bundle_offline(&full, &sk);
+    let r: ApprovalReceipt = read_json(&full.join("approvals/10.json"));
+    assert!(r.requester_pair.is_none(), "{r:?}");
+    // Egress keeps the imported shape out of the bundle, so the request is a
+    // hash-only stub there: the receipt names it from the ledger, by the
+    // stub's own position and hash.
+    let stub = read_events(&full).into_iter().find(|e| e.seq == Some(requested_seq)).unwrap();
+    assert!(stub.redacted, "{stub:?}");
+    assert_eq!(r.requester_pair_source.as_deref(), Some(REQUESTER_PAIR_SOURCE_LEDGER));
+    assert_eq!(
+        r.requester_pair_ref,
+        Some(ReceiptPairRef {
+            seq: Some(requested_seq),
+            org_seq: None,
+            head_hash: stub.entry_hash.clone().unwrap()
+        })
+    );
+    assert_eq!(r.resolver_is_requester_source.as_deref(), Some(RESOLVER_IS_REQUESTER_BY_LABEL));
+    assert!(r.resolver_is_requester, "{r:?}");
+    let trust = fixture_anchor_trust(&pk);
+    let v = verify_bundle_dir(&full, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+
+    let from_hash: String = db
+        .read(|c| {
+            Ok(c.query_row("SELECT entry_hash FROM event_log WHERE seq = ?1", [requested_seq], |r| r.get(0))?)
+        })
+        .unwrap();
+    let inc = out.path().join("inc");
+    let mut opts = export_opts(&cp);
+    opts.from_seq = Some(requested_seq);
+    db.read(|c| export_bundle(c, &inc, &opts)).unwrap();
+    sign_bundle_offline(&inc, &sk);
+    let r: ApprovalReceipt = read_json(&inc.join("approvals/10.json"));
+    assert_eq!(r.requester_pair_source.as_deref(), Some(REQUESTER_PAIR_SOURCE_LEDGER));
+    assert_eq!(
+        r.requester_pair_ref,
+        Some(ReceiptPairRef { seq: Some(requested_seq), org_seq: None, head_hash: from_hash.clone() })
+    );
+    assert_eq!(r.resolver_is_requester_source.as_deref(), Some(RESOLVER_IS_REQUESTER_BY_LABEL));
+    let mut trust = fixture_anchor_trust(&pk);
+    trust.pinned_hub = Some(PinnedHubHead { seq: requested_seq, hash: from_hash });
+    let v = verify_bundle_dir(&inc, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+}
+
 /// Q3 (b): a requested event found in the ledger that records no pair (a
 /// pre-upgrade request) is not "unavailable": the incremental export names
 /// its row and the labels decide.
