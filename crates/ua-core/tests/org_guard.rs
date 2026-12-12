@@ -136,6 +136,12 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // row's organization (the membership's, the created organization's, or
     // the default organization for the hub-global `users` row).
     ("ua-store/src/people.rs", "org_id", 1),
+    // Control Center sign-in, failed sign-in, passkey registration, and logout
+    // events (task #2965): attributed to the affected session/membership org.
+    ("ua-server/src/login.rs", "&m.org_id", 1),
+    ("ua-server/src/login.rs", "org_id", 1),
+    ("ua-server/src/login.rs", "&now.org_id", 1),
+    ("ua-server/src/login.rs", "&sess.org_id", 1),
 ];
 
 /// Hub-global files whose `EventInput::new(DEFAULT_ORG, ...)` sites represent
@@ -145,7 +151,7 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
 const GLOBAL_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-cli/src/main.rs", 2),
     ("ua-cli/src/ops/init.rs", 1),
-    ("ua-server/src/login.rs", 9),
+    ("ua-server/src/login.rs", 3),
     ("ua-server/src/oauth/authorize.rs", 1),
     ("ua-server/src/oauth/register.rs", 2),
     ("ua-server/src/oauth/store.rs", 1),

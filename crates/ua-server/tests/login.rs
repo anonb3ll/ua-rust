@@ -1117,6 +1117,7 @@ fn passkey_login(
 ) -> Fenced<(String, ua_tools::people::Membership)> {
     let login = ua_server::login::PasskeyLogin {
         ceremony_hash: ceremony,
+        org_id: ua_core::DEFAULT_ORG,
         user_id: id,
         cred_id: cred,
         passkey: None,
@@ -1712,4 +1713,227 @@ async fn cookie_agent_token_fence_survives_policy_spawned_registry_call() {
     );
     assert_eq!(count(&hub, "agent_tokens"), 1, "missing fence must write zero tokens");
     let _ = std::fs::remove_file(&policy);
+}
+
+#[tokio::test]
+async fn tenant_admin_sees_own_org_signin_and_failed_signin_telemetry_only() {
+    let hub = TestHub::new(config());
+    let first_cookie = hub.sign_in("operator").await;
+    let op_id = operator_id(&hub);
+
+    const ORG_A: &str = "org-a-telemetry";
+    const ORG_B: &str = "org-b-telemetry";
+    add_org(&hub, ORG_A);
+    add_org(&hub, ORG_B);
+    add_member(&hub, ORG_A, &op_id, "op-in-a", "org_owner");
+
+    // Create a second user with an ineligible (auditor) membership in ORG_A for switch-failure testing,
+    // plus an active membership in DEFAULT_ORG to hold an initial session.
+    let csrf_def = hub.csrf(&first_cookie).await;
+
+    // 1. Switch from DEFAULT_ORG -> ORG_A (opens a session in ORG_A).
+    let resp = switch(&hub, &first_cookie, &csrf_def, ORG_A).await;
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let org_a_cookie = session_cookie(&resp).expect("org-a session cookie");
+    let csrf_a = hub.csrf(&org_a_cookie).await;
+
+    // 2. Register a passkey while signed into ORG_A.
+    let sess_a = validated(&hub, &org_a_cookie).await;
+    let reg_res = hub
+        .state
+        .hub
+        .db()
+        .write(|tx| {
+            ua_server::login::commit_passkey_registration(
+                tx,
+                hub.state.hub.cfg(),
+                &sess_a,
+                &ua_server::login::NewPasskey {
+                    cred_id: "cred-org-a-1",
+                    passkey: "{}",
+                    name: Some("org-a-key"),
+                },
+            )
+        })
+        .unwrap();
+    assert!(matches!(reg_res, Fenced::Issued(())));
+
+    // 3. Log out of ORG_A.
+    let resp_out = hub.send(form("/logout", &[("csrf", &csrf_a)], Some(&org_a_cookie))).await;
+    assert_eq!(resp_out.status(), axum::http::StatusCode::SEE_OTHER);
+
+    // 4. Direct org-scoped passkey login into ORG_A (`commit_passkey_login` with `org_id = ORG_A`).
+    exec(
+        &hub,
+        &format!(
+            "INSERT INTO webauthn_states (id_hash, kind, label, session_hash, state, expires_at, user_id) \
+             VALUES ('cer-org-a-ok', 'login', 'op-in-a', NULL, '{{\"org_id\":\"{ORG_A}\"}}', '2999-01-01T00:00:00+00:00', '{op_id}');"
+        ),
+    );
+    let pk_ok = hub
+        .state
+        .hub
+        .db()
+        .write(|tx| {
+            ua_server::login::commit_passkey_login(
+                tx,
+                hub.state.hub.cfg(),
+                &ua_server::login::PasskeyLogin {
+                    ceremony_hash: "cer-org-a-ok",
+                    org_id: ORG_A,
+                    user_id: &op_id,
+                    cred_id: "cred-org-a-1",
+                    passkey: None,
+                    user_agent: None,
+                },
+            )
+        })
+        .unwrap();
+    assert!(matches!(pk_ok, Fenced::Issued((_, ref m)) if m.org_id == ORG_A && m.name == "op-in-a"));
+
+    // 5. Failed passkey login in ORG_A:
+    //    (a) Commit-time passkey revocation refusal (`reason: "passkey_revoked"`).
+    exec(
+        &hub,
+        &format!(
+            "INSERT INTO webauthn_states (id_hash, kind, label, session_hash, state, expires_at, user_id) \
+             VALUES ('cer-org-a-rev', 'login', 'op-in-a', NULL, '{{\"org_id\":\"{ORG_A}\"}}', '2999-01-01T00:00:00+00:00', '{op_id}');"
+        ),
+    );
+    let pk_rev = hub
+        .state
+        .hub
+        .db()
+        .write(|tx| {
+            ua_server::login::commit_passkey_login(
+                tx,
+                hub.state.hub.cfg(),
+                &ua_server::login::PasskeyLogin {
+                    ceremony_hash: "cer-org-a-rev",
+                    org_id: ORG_A,
+                    user_id: &op_id,
+                    cred_id: "cred-missing",
+                    passkey: None,
+                    user_agent: None,
+                },
+            )
+        })
+        .unwrap();
+    assert!(matches!(pk_rev, Fenced::SourceGone));
+
+    //    (b) Failed org switch to ORG_A by a user whose ORG_A membership cannot sign in (`auditor`),
+    //        plus a switch attempt to ORG_B where the user holds no membership (must NOT write to ORG_B).
+    let fresh_cookie = hub.sign_in("operator").await;
+    let fresh_csrf = hub.csrf(&fresh_cookie).await;
+    // Switch to ORG_B (no membership) -> 404, zero events in ORG_B.
+    let bad_b = switch(&hub, &fresh_cookie, &fresh_csrf, ORG_B).await;
+    assert_eq!(bad_b.status(), axum::http::StatusCode::NOT_FOUND);
+
+    // Demote to `member` and suspend ORG_A so the membership cannot sign in during suspension,
+    // then attempt switch to ORG_A.
+    exec(
+        &hub,
+        &format!(
+            "UPDATE org_memberships SET role = 'member' WHERE org_id = '{ORG_A}' AND user_id = '{op_id}'; \
+             UPDATE orgs SET status = 'suspended' WHERE id = '{ORG_A}';"
+        ),
+    );
+    let bad_a = switch(&hub, &fresh_cookie, &fresh_csrf, ORG_A).await;
+    assert_eq!(bad_a.status(), axum::http::StatusCode::NOT_FOUND);
+    exec(&hub, &format!("UPDATE orgs SET status = 'active' WHERE id = '{ORG_A}'"));
+
+    //    (c) Unauthenticated bogus `POST /login/passkey/start` for non-existent org/user writes zero login_failed rows.
+    let before_fail_count: i64 =
+        one(&hub, "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.ui.login_failed'");
+    let probe_start = hub
+        .send(post_json("/login/passkey/start", &serde_json::json!({ "label": "ghost", "org": ORG_B }), &[]))
+        .await;
+    assert_eq!(probe_start.status(), axum::http::StatusCode::BAD_REQUEST);
+    let after_fail_count: i64 =
+        one(&hub, "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.ui.login_failed'");
+    assert_eq!(before_fail_count, after_fail_count, "unauthenticated probe must not flood event_log");
+
+    // Helper: query `event_log_query` as a caller in `org_id`.
+    let query_ui_events = |org_id: &str, label: &str, kind: ua_core::ActorKind| {
+        let caller = ua_core::Caller {
+            label: label.into(),
+            kind,
+            profile: ua_core::Profile::Operator,
+            enforce_profile: false,
+            session_key: Some(format!("{label}-key")),
+            transport: ua_core::identity::Transport::Http,
+            org_id: org_id.into(),
+            principal_kind: None,
+            principal_id: None,
+        };
+        let hub_ref = &hub.state.hub;
+        let reg_ref = &hub.state.registry;
+        async move {
+            reg_ref
+                .call(hub_ref, &caller, "event_log_query", serde_json::json!({ "channels": ["agent.ui.*"] }))
+                .await
+                .unwrap()
+        }
+    };
+
+    // Org A tenant admin sees Org A's logins (switch + passkey), failed logins
+    // (passkey_revoked + switch membership_ineligible), passkey_registered, and logout,
+    // and NEVER sees `from_org_id` or default-org login_link events.
+    let ev_a = query_ui_events(ORG_A, "admin-a", ua_core::ActorKind::Agent).await;
+    let list_a = ev_a["events"].as_array().unwrap();
+    let channels_a: Vec<&str> = list_a.iter().filter_map(|e| e["channel"].as_str()).collect();
+    assert!(
+        list_a.iter().any(|e| e["channel"] == "agent.ui.login"
+            && e["payload"]["method"] == "switch"
+            && e["payload"]["identity"] == "op-in-a"),
+        "Org A admin must see ORG_A switch login: {ev_a}"
+    );
+    assert!(
+        list_a.iter().any(|e| e["channel"] == "agent.ui.login"
+            && e["payload"]["method"] == "passkey"
+            && e["payload"]["identity"] == "op-in-a"),
+        "Org A admin must see ORG_A passkey login: {ev_a}"
+    );
+    assert!(
+        list_a.iter().any(|e| e["channel"] == "agent.ui.login_failed"
+            && e["payload"]["method"] == "passkey"
+            && e["payload"]["reason"] == "passkey_revoked"),
+        "Org A admin must see ORG_A passkey_revoked login_failed: {ev_a}"
+    );
+    assert!(
+        list_a.iter().any(|e| e["channel"] == "agent.ui.login_failed"
+            && e["payload"]["method"] == "switch"
+            && e["payload"]["reason"] == "membership_ineligible"),
+        "Org A admin must see ORG_A switch membership_ineligible login_failed: {ev_a}"
+    );
+    assert!(
+        channels_a.contains(&"agent.ui.passkey_registered"),
+        "Org A admin must see ORG_A passkey_registered: {ev_a}"
+    );
+    assert!(channels_a.contains(&"agent.ui.logout"), "Org A admin must see ORG_A logout: {ev_a}");
+    assert!(!channels_a.contains(&"agent.ui.org_switched"), "org_switched must stay hub-global: {ev_a}");
+    assert!(!ev_a.to_string().contains("from_org_id"), "source org must never leak to ORG_A: {ev_a}");
+    assert!(
+        !channels_a.contains(&"agent.ui.login_link_created"),
+        "default-org link creation must not leak to ORG_A: {ev_a}"
+    );
+
+    // Org B tenant admin sees ZERO of Org A's or default-org's sign-in or failed-sign-in events.
+    let ev_b = query_ui_events(ORG_B, "admin-b", ua_core::ActorKind::Agent).await;
+    assert!(ev_b["events"].as_array().unwrap().is_empty(), "Org B admin must see zero rows: {ev_b}");
+
+    // Hub admin sees everything: default-org login_link + org_switched + Org A logins and failed logins.
+    let ev_hub = query_ui_events(ua_core::DEFAULT_ORG, "operator", ua_core::ActorKind::Human).await;
+    let hub_events = ev_hub["events"].as_array().unwrap();
+    let channels_hub: Vec<&str> = hub_events.iter().filter_map(|e| e["channel"].as_str()).collect();
+    assert!(channels_hub.contains(&"agent.ui.login_link_created"), "{ev_hub}");
+    assert!(channels_hub.contains(&"agent.ui.org_switched"), "{ev_hub}");
+    assert!(
+        hub_events.iter().any(|e| e["channel"] == "agent.ui.login" && e["payload"]["org_id"] == ORG_A),
+        "hub admin must see ORG_A login: {ev_hub}"
+    );
+    assert!(
+        hub_events.iter().any(|e| e["channel"] == "agent.ui.login_failed" && e["payload"]["org_id"] == ORG_A),
+        "hub admin must see ORG_A login_failed: {ev_hub}"
+    );
 }

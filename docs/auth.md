@@ -586,8 +586,13 @@ value.
 `agent.oauth.client_registered`, `agent.oauth.clients_pruned`, `agent.oauth.consent`,
 `agent.oauth.token_issued`, `agent.oauth.token_revoked`,
 `agent.oauth.code_reuse`, `agent.oauth.refresh_reuse`,
-`agent.oauth.sessions_revoked`, `agent.ui.login`, `agent.ui.logout`,
-`agent.ui.login_link_created`, `agent.ui.passkey_registered`,
-`agent.token.issued`, `agent.token.rotated`. None carries a token, code,
-secret or session id; grants are named by their session id (the grant family
-id).
+`agent.oauth.sessions_revoked`, `agent.ui.login`, `agent.ui.login_failed`,
+`agent.ui.logout`, `agent.ui.login_link_created`, `agent.ui.passkey_registered`,
+`agent.ui.org_switched`, `agent.ui.credentials_revoked`, `agent.token.issued`,
+`agent.token.rotated`. Session sign-in, failed sign-in, passkey registration,
+and logout events are attributed to the session or target membership's
+organization so tenant admins can audit their own users without seeing other
+organizations; hub-global events (`agent.ui.login_link_created`,
+`agent.ui.credentials_revoked`, `agent.ui.org_switched`) remain in the default
+organization. None carries a token, code, secret or session id; grants are
+named by their session id (the grant family id).
