@@ -376,7 +376,8 @@ without replaying the whole hub.
 | `requester_pair` | The requester's verified `{kind, id}` (format `v2` only; absent when not recorded) | `requested_by_kind` / `_id` of `agent.approval.requested` when in the bundle; else hub-asserted, read from that ledger event, never from the `approvals` row |
 | `resolver_pair` | The resolver's verified `{kind, id}` (format `v2` only; absent when not recorded) | `resolved_by_kind` / `_id` of the resolved event this receipt binds |
 | `requester_pair_source` | Where `requester_pair` (or its absence) was read: `bundle` or `ledger` (format `v2`, the default organization's approvals only) | `bundle`: the requested event is in the bundle and the pair is bound to it; `ledger`: it is not, and the pair is hub-asserted |
-| `requester_pair_ref` | `{seq, head_hash}` of the `agent.approval.requested` ledger row a `ledger` pair was read from (`org_seq` in place of `seq` in an `org` bundle) | present exactly when the source is `ledger`; must lie before the bundle's window, or name a hash-only stub inside it by its hash |
+| `requester_pair_ref` | `{seq, head_hash}` of the `agent.approval.requested` ledger row a `ledger` pair was read from (`org_seq` in place of `seq` in an `org` bundle: the bundle's own organization's sequence, not a global one) | present exactly when the source is `ledger`; must lie before the bundle's window, or name a hash-only stub the bundle holds inside it by that stub's hash (a different hash is `receipt_event_mismatch`; a position inside the window the bundle holds no event at is `requester_pair_unavailable`) |
+| `requested_id_source` | Which key of the `agent.approval.requested` event named the approval: `approval_id`, or `ref_id` for the imported `{kind: "approval", ref_id}` shape (`approval_id` wins when an event carries both; format `v2`, the default organization's approvals only) | `bundle` source: recomputed from the requested event; `ledger` source: hub-asserted, and must be one of the two |
 | `resolver_is_requester` | Whether the resolver is the requester | recomputed from the two pairs when both are present (kind and id, never an id alone); else from clear labels; else the resolved event's own `resolver_is_requester`, which redaction does not touch and a later withdrawal cannot rewrite |
 | `resolver_is_requester_source` | Which rule decided `resolver_is_requester`: `pair`, `label` or `snapshot` (format `v2`) | recomputed: `pair` iff both pairs are present; `label` when a pair is missing and both labels are in clear; `snapshot` otherwise |
 | `decision` | `approved`, `denied` or `revoked` | the resolved event |
@@ -659,7 +660,18 @@ hub refused that withdrawal so it would wait for a person instead.
   approvals claim names it as hub-asserted. The receipt says which:
   `requester_pair_source` is `bundle` or `ledger`, and a `ledger` pair names
   its row in `requester_pair_ref` (`{seq, head_hash}` in a `hub` bundle,
-  `{org_seq, head_hash}` in an `org` bundle).
+  `{org_seq, head_hash}` in an `org` bundle, where `org_seq` is the bundle's
+  own organization's sequence).
+- A `ledger` ref may point inside the bundle's window only at a hash-only stub
+  (egress redacts some requested events, such as the imported shape). The
+  verifier does not take the stub's hash on trust: chain verification has
+  already recomputed the next event's entry hash over the stub's
+  `entry_hash`, up to the signed checkpoint, so the ref must equal that
+  chain-bound hash.
+- Requested events name their approval by `approval_id`, or, in the imported
+  shape, by `{kind: "approval", ref_id: "<id>"}`. The receipt records which
+  matched in `requested_id_source`, so the fallback is visible rather than
+  implicit.
 - Export fails closed when the requested event is in neither place: an
   approval of the default organization whose `agent.approval.requested` event
   is neither in the bundle nor in the hash-chained ledger before the

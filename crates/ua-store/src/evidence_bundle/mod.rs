@@ -609,8 +609,15 @@ pub fn revised_event_positions(events: &[BundleLedgerEvent]) -> HashMap<i64, usi
 /// this, every imported approval would read as having no request at all and
 /// export would refuse it as `requester_pair_unavailable`.
 pub fn requested_approval_id(payload: &Value) -> Option<i64> {
+    requested_approval_id_and_source(payload).map(|(aid, _)| aid)
+}
+
+/// [`requested_approval_id`] and which key named it:
+/// [`REQUESTED_ID_BY_APPROVAL_ID`] (preferred when a row carries both) or
+/// [`REQUESTED_ID_BY_REF_ID`] (the imported shape).
+pub fn requested_approval_id_and_source(payload: &Value) -> Option<(i64, &'static str)> {
     if let Some(aid) = payload.get("approval_id").and_then(Value::as_i64) {
-        return Some(aid);
+        return Some((aid, REQUESTED_ID_BY_APPROVAL_ID));
     }
     if payload.get("kind").and_then(Value::as_str) != Some("approval") {
         return None;
@@ -619,8 +626,17 @@ pub fn requested_approval_id(payload: &Value) -> Option<i64> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    raw.parse().ok()
+    raw.parse().ok().map(|aid| (aid, REQUESTED_ID_BY_REF_ID))
 }
+
+/// `requested_id_source` when the requested event names its approval by
+/// `approval_id` (this hub's events).
+pub const REQUESTED_ID_BY_APPROVAL_ID: &str = "approval_id";
+
+/// `requested_id_source` when the requested event names its approval by
+/// `ref_id` with `kind: "approval"` (events imported from the previous hub):
+/// a fallback, so the receipt says so.
+pub const REQUESTED_ID_BY_REF_ID: &str = "ref_id";
 
 /// The hash-verified approval history in a bundle's unredacted rows.
 #[derive(Debug, Clone, Default)]
@@ -1138,6 +1154,13 @@ pub struct ApprovalReceipt {
     /// [`REQUESTER_PAIR_SOURCE_BUNDLE`] or [`REQUESTER_PAIR_SOURCE_LEDGER`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester_pair_source: Option<String>,
+    /// Which key of the `agent.approval.requested` event named this approval
+    /// (format [`BUNDLE_FORMAT_V2`], the default organization's approvals
+    /// only): [`REQUESTED_ID_BY_APPROVAL_ID`] or the imported
+    /// [`REQUESTED_ID_BY_REF_ID`]. Recomputed by the verifier when the event is
+    /// in the bundle; hub-asserted with a `ledger` source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_id_source: Option<String>,
     /// The ledger row a [`REQUESTER_PAIR_SOURCE_LEDGER`] pair was read from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester_pair_ref: Option<ReceiptPairRef>,
@@ -1185,6 +1208,8 @@ struct ReceiptWithoutId<'a> {
     #[serde(skip_serializing_if = "is_none_pair")]
     resolver_pair: &'a Option<ReceiptPair>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    requested_id_source: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     requester_pair_ref: Option<&'a ReceiptPairRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     requester_pair_source: Option<&'a str>,
@@ -1222,6 +1247,7 @@ impl ApprovalReceipt {
             resolver_pair: &self.resolver_pair,
             requester_pair_ref: self.requester_pair_ref.as_ref(),
             requester_pair_source: self.requester_pair_source.as_deref(),
+            requested_id_source: self.requested_id_source.as_deref(),
             resolver_is_requester: self.resolver_is_requester,
             resolver_is_requester_source: self.resolver_is_requester_source.as_deref(),
             run_id: &self.run_id,

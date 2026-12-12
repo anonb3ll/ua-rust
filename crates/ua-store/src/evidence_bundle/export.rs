@@ -37,13 +37,13 @@ use super::{
     BundleCheckpointFile, BundleLedgerEvent, BundleManifest, CoveredArtifact, EvidenceRow, LABEL_PLACEHOLDER,
     ManifestCounts, PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL,
     RELEASE_NOT_IN_BUNDLE, RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED,
-    RELEASE_UNRELEASED, REQUESTER_PAIR_SOURCE_BUNDLE, REQUESTER_PAIR_SOURCE_LEDGER,
-    REQUESTER_PAIR_UNAVAILABLE, ReceiptActor, ReceiptLedgerRef, ReceiptPair, ReceiptPairRef, ReceiptResolver,
-    ReleaseEvent, ReleaseState, RowOwner, WithheldReport, bundle_complete_from_genesis, cmp_ts,
-    config_policy_events, derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel,
-    normalize_decision, normalize_ts_utc, receipt_resolver_is_requester,
-    receipt_resolver_is_requester_source, release_events, release_state, requested_approval_id,
-    revised_event_positions, row_owner,
+    RELEASE_UNRELEASED, REQUESTED_ID_BY_APPROVAL_ID, REQUESTER_PAIR_SOURCE_BUNDLE,
+    REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_UNAVAILABLE, ReceiptActor, ReceiptLedgerRef, ReceiptPair,
+    ReceiptPairRef, ReceiptResolver, ReleaseEvent, ReleaseState, RowOwner, WithheldReport,
+    bundle_complete_from_genesis, cmp_ts, config_policy_events, derive_evidence_row,
+    extract_sod_tools_from_doc, is_evidence_channel, normalize_decision, normalize_ts_utc,
+    receipt_resolver_is_requester, receipt_resolver_is_requester_source, release_events, release_state,
+    requested_approval_id_and_source, revised_event_positions, row_owner,
 };
 
 /// Options for [`export_bundle`].
@@ -1550,47 +1550,52 @@ fn collect_approval_receipts(
         // (`requester_pair_unavailable`) instead of deciding by labels; a
         // requested event that records no pair (a pre-upgrade request) still
         // decides by labels.
-        let (requester_pair, resolver_pair, requester_pair_source, requester_pair_ref) = if row_org
-            == DEFAULT_ORG
-        {
-            let (requester_pair, source, pair_ref) = match ev_ref.requested.as_ref() {
-                Some(p) => (ReceiptPair::from_event(p, "requested_by"), REQUESTER_PAIR_SOURCE_BUNDLE, None),
-                None => {
-                    let Some(row) = prior_requested.get(&raw_aid) else {
-                        return Err(UaError::conflict_code(
-                            REQUESTER_PAIR_UNAVAILABLE,
-                            format!(
-                                "approval {raw_aid}: its agent.approval.requested event is neither in the \
+        let (requester_pair, resolver_pair, requester_pair_source, requester_pair_ref, requested_id_source) =
+            if row_org == DEFAULT_ORG {
+                let (requester_pair, source, pair_ref, id_source) = match ev_ref.requested.as_ref() {
+                    Some(p) => (
+                        ReceiptPair::from_event(p, "requested_by"),
+                        REQUESTER_PAIR_SOURCE_BUNDLE,
+                        None,
+                        requested_approval_id_and_source(p).map_or(REQUESTED_ID_BY_APPROVAL_ID, |(_, s)| s),
+                    ),
+                    None => {
+                        let Some(row) = prior_requested.get(&raw_aid) else {
+                            return Err(UaError::conflict_code(
+                                REQUESTER_PAIR_UNAVAILABLE,
+                                format!(
+                                    "approval {raw_aid}: its agent.approval.requested event is neither in the \
                                      bundle nor in the hash-chained ledger before the checkpoint, so the \
                                      requester pair cannot be read; refusing to decide resolver_is_requester \
                                      by labels"
-                            ),
-                        ));
-                    };
-                    let pair_ref = match class {
-                        CheckpointClass::Hub => ReceiptPairRef {
-                            seq: Some(row.seq),
-                            org_seq: None,
-                            head_hash: row.entry_hash.clone(),
-                        },
-                        CheckpointClass::Org => ReceiptPairRef {
-                            seq: None,
-                            org_seq: Some(org_seq_of(conn, &row_org, row.seq)?),
-                            head_hash: row.entry_hash.clone(),
-                        },
-                    };
-                    (row.pair.clone(), REQUESTER_PAIR_SOURCE_LEDGER, Some(pair_ref))
-                }
+                                ),
+                            ));
+                        };
+                        let pair_ref = match class {
+                            CheckpointClass::Hub => ReceiptPairRef {
+                                seq: Some(row.seq),
+                                org_seq: None,
+                                head_hash: row.entry_hash.clone(),
+                            },
+                            CheckpointClass::Org => ReceiptPairRef {
+                                seq: None,
+                                org_seq: Some(org_seq_of(conn, &row_org, row.seq)?),
+                                head_hash: row.entry_hash.clone(),
+                            },
+                        };
+                        (row.pair.clone(), REQUESTER_PAIR_SOURCE_LEDGER, Some(pair_ref), row.id_source)
+                    }
+                };
+                (
+                    requester_pair,
+                    ReceiptPair::from_event(ev_payload, "resolved_by"),
+                    Some(source.to_string()),
+                    pair_ref,
+                    Some(id_source.to_string()),
+                )
+            } else {
+                (None, None, None, None, None)
             };
-            (
-                requester_pair,
-                ReceiptPair::from_event(ev_payload, "resolved_by"),
-                Some(source.to_string()),
-                pair_ref,
-            )
-        } else {
-            (None, None, None, None)
-        };
         // By pair when both sides carry one, by label otherwise (the rule of
         // every pre-upgrade receipt); the checkpoint's recorded fact when a
         // label is redacted and a pair is missing.
@@ -1672,6 +1677,7 @@ fn collect_approval_receipts(
             requester_pair,
             resolver_pair,
             requester_pair_source,
+            requested_id_source,
             requester_pair_ref,
             resolver_is_requester,
             resolver_is_requester_source: Some(resolver_is_requester_source.to_string()),
@@ -1699,6 +1705,8 @@ struct RequestedRow {
     seq: i64,
     entry_hash: String,
     pair: Option<ReceiptPair>,
+    /// Which key named the approval: `approval_id` or the imported `ref_id`.
+    id_source: &'static str,
 }
 
 /// The `agent.approval.requested` row of every approval whose hash-verified
@@ -1721,10 +1729,15 @@ fn requested_events_up_to(conn: &Connection, head_seq: i64) -> UaResult<HashMap<
     for row in rows {
         let (seq, entry_hash, payload) = row?;
         let Ok(payload) = parse_strict_json(&payload) else { continue };
-        let Some(aid) = requested_approval_id(&payload) else { continue };
+        let Some((aid, id_source)) = requested_approval_id_and_source(&payload) else { continue };
         out.insert(
             aid,
-            RequestedRow { seq, entry_hash, pair: ReceiptPair::from_event(&payload, "requested_by") },
+            RequestedRow {
+                seq,
+                entry_hash,
+                pair: ReceiptPair::from_event(&payload, "requested_by"),
+                id_source,
+            },
         );
     }
     Ok(out)

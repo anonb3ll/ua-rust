@@ -3317,9 +3317,10 @@ fn check_seven_is_not_applicable_without_an_approve() {
 // --- #2889: receipts carry the principal pairs ----------------------------------------------------
 
 use ua_store::evidence_bundle::{
-    BUNDLE_FORMAT, BUNDLE_FORMAT_V1, BUNDLE_FORMAT_V2, REQUESTER_PAIR_SOURCE_BUNDLE,
-    REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_UNAVAILABLE, RESOLVER_IS_REQUESTER_BY_LABEL,
-    RESOLVER_IS_REQUESTER_BY_PAIR, RESOLVER_IS_REQUESTER_BY_SNAPSHOT, ReceiptPair, ReceiptPairRef,
+    BUNDLE_FORMAT, BUNDLE_FORMAT_V1, BUNDLE_FORMAT_V2, REQUESTED_ID_BY_APPROVAL_ID, REQUESTED_ID_BY_REF_ID,
+    REQUESTER_PAIR_SOURCE_BUNDLE, REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_UNAVAILABLE,
+    RESOLVER_IS_REQUESTER_BY_LABEL, RESOLVER_IS_REQUESTER_BY_PAIR, RESOLVER_IS_REQUESTER_BY_SNAPSHOT,
+    ReceiptPair, ReceiptPairRef,
 };
 
 /// #2889: a hub bundle with one withdrawal (`deny`) of approval 10, written as
@@ -3549,6 +3550,7 @@ fn a_pre_upgrade_v1_bundle_verifies_by_its_labels() {
             r.resolver_pair = None;
             r.requester_pair_source = None;
             r.requester_pair_ref = None;
+            r.requested_id_source = None;
             r.resolver_is_requester_source = None;
         });
         let mp = dir.join("manifest.json");
@@ -3568,6 +3570,7 @@ fn a_pre_upgrade_v1_bundle_verifies_by_its_labels() {
         "resolver_pair",
         "requester_pair_source",
         "requester_pair_ref",
+        "requested_id_source",
         "resolver_is_requester_source",
     ] {
         let tmp = tempdir().unwrap();
@@ -3582,6 +3585,7 @@ fn a_pre_upgrade_v1_bundle_verifies_by_its_labels() {
             "resolver_is_requester_source" => {
                 r.resolver_is_requester_source = Some(RESOLVER_IS_REQUESTER_BY_LABEL.into())
             }
+            "requested_id_source" => r.requested_id_source = Some(REQUESTED_ID_BY_APPROVAL_ID.into()),
             _ => r.resolver_pair = pair("agent", AGENT_Y),
         });
         remanifest_and_resign(tmp.path(), &sk, false);
@@ -3765,6 +3769,7 @@ fn an_incremental_bundle_reads_the_requester_pair_from_the_ledger() {
         Some(ReceiptPairRef { seq: Some(requested_seq), org_seq: None, head_hash: from_hash.clone() })
     );
     assert_eq!(r.resolver_is_requester_source.as_deref(), Some(RESOLVER_IS_REQUESTER_BY_PAIR));
+    assert_eq!(r.requested_id_source.as_deref(), Some(REQUESTED_ID_BY_APPROVAL_ID));
     let mut trust = fixture_anchor_trust(&pk);
     trust.pinned_hub = Some(PinnedHubHead { seq: requested_seq, hash: from_hash });
     let v = verify_bundle_dir(&dir, &trust).unwrap();
@@ -3814,6 +3819,12 @@ fn an_incremental_bundle_reads_the_requester_pair_from_the_ledger() {
             }),
             "requester_pair_ref",
         ),
+        ("no requested_id_source", Box::new(|r| r.requested_id_source = None), "requested_id_source"),
+        (
+            "an unknown requested_id_source",
+            Box::new(|r| r.requested_id_source = Some("summary".into())),
+            "requested_id_source",
+        ),
     ];
     for (name, edit, field) in cases {
         let tmp = tempdir().unwrap();
@@ -3846,7 +3857,22 @@ fn a_full_bundle_sources_the_requester_pair_from_the_bundle() {
     assert!(v.ok, "{v:?}");
     assert_eq!(r.requester_pair_source.as_deref(), Some(REQUESTER_PAIR_SOURCE_BUNDLE));
     assert!(r.requester_pair_ref.is_none(), "{r:?}");
+    assert_eq!(r.requested_id_source.as_deref(), Some(REQUESTED_ID_BY_APPROVAL_ID));
     assert!(!v.approvals.basis.contains("requester_pair_source \"ledger\""), "{v:?}");
+    // The key the requested event named the approval by is recomputed from
+    // that event: claiming the imported `ref_id` (or none) is refused.
+    for claimed in [Some(REQUESTED_ID_BY_REF_ID), None] {
+        let tmp = tempdir().unwrap();
+        copy_dir_recursive(&dir, tmp.path());
+        edit_receipt(tmp.path(), 10, |r| r.requested_id_source = claimed.map(Into::into));
+        remanifest_and_resign(tmp.path(), &sk, false);
+        let v = verify_bundle_dir(tmp.path(), &trust).unwrap();
+        assert_refused(&v, "receipt_event_mismatch");
+        assert!(
+            v.detail.as_deref().unwrap_or_default().contains("requested_id_source"),
+            "{claimed:?}: {v:?}"
+        );
+    }
     let requested = read_events(&dir).into_iter().find(|e| e.channel == "agent.approval.requested").unwrap();
     let real_ref = ReceiptPairRef {
         seq: requested.seq,
@@ -4043,10 +4069,20 @@ fn an_imported_requested_event_keyed_by_ref_id_is_the_approvals_request() {
         })
     );
     assert_eq!(r.resolver_is_requester_source.as_deref(), Some(RESOLVER_IS_REQUESTER_BY_LABEL));
+    assert_eq!(r.requested_id_source.as_deref(), Some(REQUESTED_ID_BY_REF_ID));
     assert!(r.resolver_is_requester, "{r:?}");
     let trust = fixture_anchor_trust(&pk);
     let v = verify_bundle_dir(&full, &trust).unwrap();
     assert!(v.ok, "{v:?}");
+    // The stub's hash is not taken on trust: a ref whose hash differs from
+    // the stub the bundle holds at that position is refused.
+    let tmp = tempdir().unwrap();
+    copy_dir_recursive(&full, tmp.path());
+    edit_receipt(tmp.path(), 10, |r| r.requester_pair_ref.as_mut().unwrap().head_hash = "00".repeat(32));
+    remanifest_and_resign(tmp.path(), &sk, false);
+    let v = verify_bundle_dir(tmp.path(), &trust).unwrap();
+    assert_refused(&v, "receipt_event_mismatch");
+    assert!(v.detail.as_deref().unwrap_or_default().contains("hash-only stub"), "{v:?}");
 
     let from_hash: String = db
         .read(|c| {
@@ -4059,6 +4095,7 @@ fn an_imported_requested_event_keyed_by_ref_id_is_the_approvals_request() {
     db.read(|c| export_bundle(c, &inc, &opts)).unwrap();
     sign_bundle_offline(&inc, &sk);
     let r: ApprovalReceipt = read_json(&inc.join("approvals/10.json"));
+    assert_eq!(r.requested_id_source.as_deref(), Some(REQUESTED_ID_BY_REF_ID));
     assert_eq!(r.requester_pair_source.as_deref(), Some(REQUESTER_PAIR_SOURCE_LEDGER));
     assert_eq!(
         r.requester_pair_ref,

@@ -49,12 +49,13 @@ use super::{
     BUNDLE_FORMAT_V1, BundleCheckpointFile, BundleLedgerEvent, BundleManifest, CONFIG_REVISION_CHANNEL,
     EvidenceRow, LABEL_PLACEHOLDER, PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL,
     RELEASE_NOT_IN_BUNDLE, RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED,
-    RELEASE_UNRELEASED, REQUESTER_PAIR_SOURCE_BUNDLE, REQUESTER_PAIR_SOURCE_LEDGER, REQUIRED_BUNDLE_FILES,
+    RELEASE_UNRELEASED, REQUESTED_ID_BY_APPROVAL_ID, REQUESTED_ID_BY_REF_ID, REQUESTER_PAIR_SOURCE_BUNDLE,
+    REQUESTER_PAIR_SOURCE_LEDGER, REQUESTER_PAIR_UNAVAILABLE, REQUIRED_BUNDLE_FILES,
     RESOLVER_IS_REQUESTER_BY_LABEL, RESOLVER_IS_REQUESTER_BY_SNAPSHOT, ReceiptPair, ReceiptPairRef,
     ReleaseEvent, ReleaseState, cmp_ts, derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel,
     is_known_bundle_format, labels_equal, normalize_decision, normalize_signature_hex, normalize_ts_utc,
     receipt_resolver_is_requester, receipt_resolver_is_requester_source, receipts_carry_pairs,
-    release_events, release_state,
+    release_events, release_state, requested_approval_id_and_source,
 };
 use crate::evidence::Window;
 use ua_core::DEFAULT_ORG;
@@ -3032,6 +3033,7 @@ fn v2_only_receipt_field(receipt: &ApprovalReceipt) -> Option<&'static str> {
         receipt.resolver_pair.as_ref().map(|_| "resolver_pair"),
         receipt.requester_pair_source.as_ref().map(|_| "requester_pair_source"),
         receipt.requester_pair_ref.as_ref().map(|_| "requester_pair_ref"),
+        receipt.requested_id_source.as_ref().map(|_| "requested_id_source"),
         receipt.resolver_is_requester_source.as_ref().map(|_| "resolver_is_requester_source"),
     ]
     .into_iter()
@@ -3039,16 +3041,25 @@ fn v2_only_receipt_field(receipt: &ApprovalReceipt) -> Option<&'static str> {
     .next()
 }
 
-/// Why a `requester_pair_ref` of a `ledger`-sourced pair is refused, if it is:
-/// it must carry the bundle's own sequence (`seq` in a `hub` bundle,
-/// `org_seq` in an `org` bundle), lie at or before the bundle's head, and,
-/// inside the bundle's event window, name a hash-only stub by its hash (an
-/// event the bundle carries in clear is the `bundle` source).
+/// Why a `requester_pair_ref` of a `ledger`-sourced pair is refused, if it is,
+/// as `(refuse code, detail)`: it must carry the bundle's own sequence (`seq`
+/// in a `hub` bundle, `org_seq` — the bundle organization's own sequence, not
+/// a global one — in an `org` bundle), lie at or before the bundle's head,
+/// and, inside the bundle's event window, name a hash-only stub the bundle
+/// holds by that stub's hash (an event the bundle carries in clear is the
+/// `bundle` source).
+///
+/// The stub's hash is not taken on trust: chain verification has already
+/// recomputed the next event's entry hash over this stub's `entry_hash` as its
+/// `prev_hash`, up to the signed checkpoint, so a stub hash that matches the
+/// ref is bound to the chain. A ref whose hash differs from the stub at its
+/// position is `receipt_event_mismatch`; a ref inside the window naming a
+/// position the bundle holds no event at is `requester_pair_unavailable`.
 fn ledger_pair_ref_violation(
     class: CheckpointClass,
     events: &[BundleLedgerEvent],
     pair_ref: &ReceiptPairRef,
-) -> Option<String> {
+) -> Option<(&'static str, String)> {
     let pos_of = |e: &BundleLedgerEvent| match class {
         CheckpointClass::Hub => e.seq,
         CheckpointClass::Org => e.org_seq,
@@ -3058,23 +3069,45 @@ fn ledger_pair_ref_violation(
         CheckpointClass::Org => (pair_ref.org_seq, pair_ref.seq),
     };
     let field = if class == CheckpointClass::Hub { "seq" } else { "org_seq" };
+    let mismatch = "receipt_event_mismatch";
     let Some(pos) = pos.filter(|_| other.is_none()) else {
-        return Some(format!("requester_pair_ref must carry only {field}, the bundle's own sequence"));
+        return Some((
+            mismatch,
+            format!("requester_pair_ref must carry only {field}, the bundle's own sequence"),
+        ));
     };
     let first = events.iter().filter_map(pos_of).min();
     let last = events.iter().filter_map(pos_of).max();
     if last.is_some_and(|l| pos > l) {
-        return Some(format!("requester_pair_ref {field} {pos} lies after the bundle's head"));
+        return Some((mismatch, format!("requester_pair_ref {field} {pos} lies after the bundle's head")));
     }
     if first.is_some_and(|f| pos >= f) {
-        let stub = events.iter().find(|e| pos_of(e) == Some(pos));
-        let names_stub = stub.is_some_and(|e| {
-            e.redacted && e.entry_hash.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&pair_ref.head_hash))
-        });
-        if !names_stub {
-            return Some(format!(
-                "requester_pair_ref {field} {pos} lies inside the bundle's event window; the \
-                 agent.approval.requested event there must be requester_pair_source \"bundle\""
+        let Some(at) = events.iter().find(|e| pos_of(e) == Some(pos)) else {
+            return Some((
+                REQUESTER_PAIR_UNAVAILABLE,
+                format!(
+                    "requester_pair_ref {field} {pos} lies inside the bundle's event window, but the \
+                     bundle holds no event at that position"
+                ),
+            ));
+        };
+        if !at.redacted {
+            return Some((
+                mismatch,
+                format!(
+                    "requester_pair_ref {field} {pos} lies inside the bundle's event window; the \
+                     agent.approval.requested event there must be requester_pair_source \"bundle\""
+                ),
+            ));
+        }
+        if !at.entry_hash.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&pair_ref.head_hash)) {
+            return Some((
+                mismatch,
+                format!(
+                    "requester_pair_ref {field} {pos} names head_hash {:?}, but the hash-only stub \
+                     the bundle holds there has {:?}",
+                    pair_ref.head_hash, at.entry_hash
+                ),
             ));
         }
     }
@@ -3398,6 +3431,7 @@ fn verify_receipts_and_cross_links(
                     receipt.resolver_pair.as_ref().map(|_| "resolver_pair"),
                     receipt.requester_pair_source.as_ref().map(|_| "requester_pair_source"),
                     receipt.requester_pair_ref.as_ref().map(|_| "requester_pair_ref"),
+                    receipt.requested_id_source.as_ref().map(|_| "requested_id_source"),
                 ]
                 .into_iter()
                 .flatten()
@@ -3443,6 +3477,22 @@ fn verify_receipts_and_cross_links(
                                 "receipt_event_mismatch",
                                 "carries requester_pair_ref with requester_pair_source \"bundle\"".into(),
                                 "requester_pair_ref",
+                            );
+                        }
+                        // Which key named the approval in the requested
+                        // event, recomputed from the event itself.
+                        let ev_id_source = requested_approval_id_and_source(p).map(|(_, s)| s);
+                        if receipt.requested_id_source.as_deref() != ev_id_source {
+                            return refuse_receipt(
+                                verdict,
+                                aid,
+                                "receipt_event_mismatch",
+                                format!(
+                                    "requested_id_source {:?} disagrees with the agent.approval.requested \
+                                     event, which names the approval by {ev_id_source:?}",
+                                    receipt.requested_id_source
+                                ),
+                                "requested_id_source",
                             );
                         }
                         let ev_requester_pair = ReceiptPair::from_event(p, "requested_by");
@@ -3494,13 +3544,26 @@ fn verify_receipts_and_cross_links(
                                 "requester_pair_ref",
                             );
                         };
-                        if let Some(detail) = ledger_pair_ref_violation(class, events, pair_ref) {
+                        if let Some((code, detail)) = ledger_pair_ref_violation(class, events, pair_ref) {
+                            return refuse_receipt(verdict, aid, code, detail, "requester_pair_ref");
+                        }
+                        // The bundle cannot see the requested row here, so
+                        // the key it was found by is the hub's word; it must
+                        // still name one of the two shapes.
+                        if !matches!(
+                            receipt.requested_id_source.as_deref(),
+                            Some(REQUESTED_ID_BY_APPROVAL_ID | REQUESTED_ID_BY_REF_ID)
+                        ) {
                             return refuse_receipt(
                                 verdict,
                                 aid,
                                 "receipt_event_mismatch",
-                                detail,
-                                "requester_pair_ref",
+                                format!(
+                                    "requested_id_source {:?} is not \"approval_id\" or \"ref_id\"; format \
+                                     {BUNDLE_FORMAT:?} requires one",
+                                    receipt.requested_id_source
+                                ),
+                                "requested_id_source",
                             );
                         }
                         requester_pair_asserted += 1;
@@ -4621,4 +4684,49 @@ fn collect_relative_files_safe(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(seq: i64, redacted: bool, hash: &str) -> BundleLedgerEvent {
+        BundleLedgerEvent {
+            seq: Some(seq),
+            org_seq: None,
+            ulid: format!("u{seq}"),
+            channel: if redacted { REDACTED_CHANNEL } else { "agent.approval.requested" }.into(),
+            payload: "{}".into(),
+            originator: None,
+            episode_id: None,
+            causal_parent_id: None,
+            created_at: "2026-11-20T00:00:00Z".into(),
+            dedupe_key: None,
+            prev_hash: None,
+            entry_hash: Some(hash.into()),
+            org_id: DEFAULT_ORG.into(),
+            hash_v: 2,
+            redacted,
+            redacted_class: None,
+        }
+    }
+
+    fn pair_ref(seq: i64, hash: &str) -> ReceiptPairRef {
+        ReceiptPairRef { seq: Some(seq), org_seq: None, head_hash: hash.into() }
+    }
+
+    /// #2889 CTO condition: a ref into the window names a stub the bundle
+    /// holds, by that stub's hash; anything else is refused.
+    #[test]
+    fn a_ref_into_the_window_must_name_a_held_stub_by_its_hash() {
+        let events = [event(5, false, "aa"), event(6, true, "bb"), event(8, false, "dd")];
+        let hub = CheckpointClass::Hub;
+        assert_eq!(ledger_pair_ref_violation(hub, &events, &pair_ref(6, "BB")), None);
+        assert_eq!(ledger_pair_ref_violation(hub, &events, &pair_ref(3, "zz")), None);
+        let code = |r: &ReceiptPairRef| ledger_pair_ref_violation(hub, &events, r).map(|(c, _)| c);
+        assert_eq!(code(&pair_ref(6, "cc")), Some("receipt_event_mismatch"));
+        assert_eq!(code(&pair_ref(5, "aa")), Some("receipt_event_mismatch"));
+        assert_eq!(code(&pair_ref(9, "ee")), Some("receipt_event_mismatch"));
+        assert_eq!(code(&pair_ref(7, "cc")), Some(REQUESTER_PAIR_UNAVAILABLE));
+    }
 }
