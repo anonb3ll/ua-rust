@@ -2437,6 +2437,12 @@ stream re-check its caller at once.
 - **Not here:** `org_memberships.profile` resolution. A person session stays on
   `reviewer`, which sees the `org_*` tools.
 
+`read_only` is security metadata since M2c (an auditor, and an owner of a
+suspended organization, run only `read_only` tools), so
+`crates/ua-tools/tests/read_only_audit.rs` pins the set of `read_only` tools
+and refuses one named for a write or routing actions, apart from listed
+exceptions with their reasons. It checks declarations, not handlers.
+
 Tests: `crates/ua-tools/tests/memberships.rs`, through the registry on a real
 store (a hub owner's changes and their recorded exemption; an `org_admin`
 alone, and the two-person refusals naming their authority; agents, auditors,
