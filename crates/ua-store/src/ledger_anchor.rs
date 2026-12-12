@@ -973,7 +973,7 @@ mod tests {
                     tx,
                     EventInput::new(
                         ua_core::DEFAULT_ORG,
-                        format!("agent.test.{prefix}"),
+                        format!("demo.event.{prefix}"),
                         json!({ "secret_payload": format!("sensitive-{prefix}-{i}"), "idx": i }),
                     )
                     .by("sensitive-actor-label"),
@@ -1002,7 +1002,7 @@ mod tests {
             "secret_payload",
             "sensitive-batch1",
             "sensitive-actor-label",
-            "agent.test",
+            "demo.event",
             "default",
             "org_id",
             "channel",
