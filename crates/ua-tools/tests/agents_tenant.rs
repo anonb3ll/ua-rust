@@ -1044,10 +1044,10 @@ async fn agent_labels_are_one_namespace_and_the_hub_can_recover_one() {
         assert_eq!(originator.as_deref(), Some("fleet-bot"));
         let v: Value = serde_json::from_str(payload).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["actor", "kind", "target_event_ulid", "target_org_id", "verb"], "{payload}");
+        assert_eq!(keys, ["actor_label", "kind", "target_event_ulid", "target_org_id", "verb"], "{payload}");
         assert_eq!(v["kind"], "hub_recovery");
         assert_eq!(v["verb"], *verb);
-        assert_eq!(v["actor"], "fleet-bot");
+        assert_eq!(v["actor_label"], "fleet-bot");
         assert_eq!(v["target_org_id"], ORG_B);
         assert_eq!(v["target_event_ulid"], target_ulid.as_str());
         assert!(!payload.contains(B_SQUAT) && !payload.contains(B_REASON), "{payload}");

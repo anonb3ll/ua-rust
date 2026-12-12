@@ -485,7 +485,6 @@ fn record(tx: &mut WriteTx<'_>, n: NewRevision<'_>) -> UaResult<Value> {
                 "kind": n.kind,
                 "revision": revision,
                 "action": n.action,
-                "actor": n.actor,
                 "parent_revision": parent,
                 "restores_revision": n.restores,
                 "document_sha256": document_sha256,
@@ -662,10 +661,11 @@ async fn gated_write(
 ) -> UaResult<Value> {
     let hub = ctx.hub.clone();
     let caller = ctx.caller.clone();
-    let outcome = blocking(move || {
-        let cfg = hub.cfg().clone();
-        let path = policy_path(&cfg)?;
-        hub.db().write(|tx| {
+    let cfg = hub.cfg().clone();
+    let path = policy_path(&cfg)?;
+    let outcome = hub
+        .db()
+        .write_async(move |tx| {
             let approval_id = match approvals::gate(tx, &cfg, &caller, gate, &payload)? {
                 GateOutcome::Pending { approval_id } => return Ok(Gated::Pending(approval_id)),
                 GateOutcome::Denied { approval_id, reason } => return Ok(Gated::Denied(approval_id, reason)),
@@ -713,8 +713,7 @@ async fn gated_write(
                 }
             }
         })
-    })
-    .await?;
+        .await?;
     match outcome {
         Gated::Done(v) => Ok(v),
         Gated::Pending(approval_id) => Err(UaError::ApprovalRequired { tool: gate.to_string(), approval_id }),
@@ -808,10 +807,10 @@ fn show(ctx: &ToolCtx, kind: &str, revision: i64) -> UaResult<Value> {
     Ok(out)
 }
 
-fn capture(ctx: &ToolCtx, kind: &'static str) -> UaResult<Value> {
+async fn capture(ctx: &ToolCtx, kind: &'static str) -> UaResult<Value> {
     let cfg = ctx.hub.cfg().clone();
     let actor = ctx.caller.label.clone();
-    ctx.hub.db().write(|tx| append_live(tx, &cfg, kind, "capture", &actor))
+    ctx.hub.db().write_async(move |tx| append_live(tx, &cfg, kind, "capture", &actor)).await
 }
 
 /// The file text a commit of `document` produces, or `None` when the commit
@@ -887,12 +886,8 @@ async fn commit(ctx: &ToolCtx, kind: &'static str, document: Value) -> UaResult<
     let (cfg2, doc2) = (cfg.clone(), document.clone());
     let plan = blocking(move || commit_plan(&cfg2, kind, &doc2)).await?;
     let Some(text) = plan else {
-        let c = ctx.clone();
-        return blocking(move || {
-            let cfg = c.hub.cfg().clone();
-            c.hub.db().write(|tx| append_live(tx, &cfg, kind, "commit", &c.caller.label))
-        })
-        .await;
+        let actor = ctx.caller.label.clone();
+        return ctx.hub.db().write_async(move |tx| append_live(tx, &cfg, kind, "commit", &actor)).await;
     };
     validate_text(&text)?;
     let path = policy_path(&cfg)?;
@@ -1057,7 +1052,7 @@ async fn manage(ctx: ToolCtx, a: ManageArgs) -> UaResult<Value> {
             let revision = revision.ok_or_else(|| bad("show requires revision"))?;
             blocking(move || show(&ctx, kind, revision)).await
         }
-        "capture" => blocking(move || capture(&ctx, kind)).await,
+        "capture" => capture(&ctx, kind).await,
         "commit" => {
             let document = document.ok_or_else(|| bad("commit requires document"))?;
             commit(&ctx, kind, document).await

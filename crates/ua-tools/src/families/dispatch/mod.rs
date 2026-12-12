@@ -404,7 +404,7 @@ pub(crate) fn record_transition(
 ) -> UaResult<Option<String>> {
     let Some(run) = load_run(tx, org, run_id)? else { return Ok(None) };
     let mut payload = json!({
-        "actor": actor,
+        "actor_label": actor,
         "run_id": run.run_id,
         "task_id": run.task_id,
         "agent_label": run.agent_label,

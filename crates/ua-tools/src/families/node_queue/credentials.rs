@@ -69,7 +69,7 @@ use ua_store::{EventInput, SchemaPart, WriteTx, ledger};
 use super::{
     LEASE_GRACE_S, check_item_id, device_agent, load_item, load_node, owned_node, require_org, run_gate,
 };
-use crate::families::plans::{ledger_label, ledger_text};
+use crate::families::plans::ledger_text;
 use crate::families::{governance, nodes};
 use crate::grant::{GrantBinding, SessionGrant};
 use crate::hub::Hub;
@@ -273,7 +273,7 @@ fn revoke_where(
             tx,
             &row_org,
             CHANNEL_REVOKED,
-            json!({ "credential_id": id, "kind": kind, "reason": reason, "actor": ledger_label(&row_org, actor) }),
+            json!({ "credential_id": id, "kind": kind, "reason": reason }),
             actor.unwrap_or("system"),
             None,
         )?;

@@ -280,7 +280,12 @@ async fn org_and_global_scoping_and_atomic_ledger() {
     .unwrap();
     assert_eq!(ev_b["scope"], "org");
     assert_eq!(ev_b["org_id"], ORG_B);
-    assert_eq!(ev_b["actor"], "operator");
+    assert!(ev_b.get("actor").is_none(), "unverified caller does not stamp payload.actor: {ev_b}");
+    assert_eq!(
+        h.text("SELECT originator FROM event_log WHERE channel = 'agent.dispatch.kill_switch' AND org_id = 'org-b'")
+            .as_deref(),
+        Some("operator")
+    );
     assert_eq!(ev_b["reason"], "org-b freeze");
     assert_eq!(ev_b["action"], "halt");
 
@@ -323,7 +328,12 @@ async fn org_and_global_scoping_and_atomic_ledger() {
     .unwrap();
     assert_eq!(ev_g["scope"], "global");
     assert_eq!(ev_g["org_id"], Value::Null);
-    assert_eq!(ev_g["actor"], "operator");
+    assert!(ev_g.get("actor").is_none(), "unverified caller does not stamp payload.actor: {ev_g}");
+    assert_eq!(
+        h.text("SELECT originator FROM event_log WHERE channel = 'agent.dispatch.kill_switch' AND org_id = 'default'")
+            .as_deref(),
+        Some("operator")
+    );
     assert_eq!(ev_g["reason"], "hub maintenance");
 
     // Both default and org-b are blocked while global is engaged.

@@ -270,7 +270,6 @@ async fn toggle(ctx: ToolCtx, a: KillSwitchArgs, halted: bool) -> UaResult<Value
                 "org_id": row.org_id,
                 "halted": halted,
                 "changed": changed,
-                "actor": actor_for_tx,
                 "reason": reason_s,
                 "timestamp": ts_for_tx,
             });
