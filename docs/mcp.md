@@ -284,3 +284,24 @@ with `is_error: true`.
   rate limit on `mcp_gateway.<server>.<tool>` never trips.
 - The public relay (`relay_manage`) loads its GitHub token from the same
   store, bound to consumer `relay:github`; see [relay.md](relay.md).
+
+## Hub MCP server: resources
+
+When built with the `mcp-server` feature, the hub's own MCP server (`/mcp`
+Streamable HTTP and `ua mcp` stdio) advertises `tools` and `resources`. Every
+resource read routes strictly through `Registry::call` inside the caller's
+`SessionGrant` scope — never reading SQLite directly — so profile visibility,
+session grants, organization isolation, memory visibility fences, and
+`tool_calls` auditing apply identically to direct tool calls.
+
+Listings (`resources/list`, `resources/templates/list`) include only entries
+whose backing tool is visible to the caller:
+
+| URI / Template | Backing tool | MIME type |
+|---|---|---|
+| `ua://tasks/open` | `task_list` (`status="open"`, `fields="compact"`) | `application/json` |
+| `ua://tasks/doing` | `task_list` (`status="doing"`, `fields="compact"`) | `application/json` |
+| `ua://tasks/{id}/packet` | `session_packet` (`task_id`) | `application/json` |
+| `ua://memory/recent` | `memory_list` (`limit=25`) | `application/json` |
+| `ua://memory/{id}` | `memory_get` (`id`) | `application/json` |
+| `ua://memory/search/{query}` | `memory_search` (`query`) | `application/json` |
