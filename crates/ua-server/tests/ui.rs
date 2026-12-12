@@ -39,6 +39,8 @@ fn config() -> Config {
 
 fn app(cfg: Config) -> (Router, AppState) {
     let hub = Hub::in_memory(cfg).unwrap();
+    // `ua serve` runs the hub-owner bootstrap before serving (slice M2).
+    ua_tools::people::bootstrap(&hub).unwrap();
     let state = AppState::new(hub, Arc::new(builtin_registry()));
     (ua_server::router(state.clone(), CancellationToken::new()), state)
 }

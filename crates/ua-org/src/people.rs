@@ -27,7 +27,10 @@
 //!   change is undone within the same second.
 //! - **Hub authority is the user's, by id** ([`session_actor_kind`]): a
 //!   session acts as a human (the transitional operator authority every
-//!   `is_human` check reads until M2b) only while its user is a hub owner.
+//!   human check, [`crate::authz::human`], reads until M2c reads roles) only
+//!   while its user is a hub owner. A bearer token, a mapped Slack user and a
+//!   local CLI caller are judged the same way, by [`hub_owner_label`]
+//!   (slice M2b).
 //!   A hub owner removed from the configuration keeps the membership and
 //!   signs in as a [`ActorKind::Member`], which no human, agent or
 //!   local-trust check admits.
@@ -43,7 +46,8 @@ use ua_store::people::{self as store, Bootstrapped};
 pub use ua_store::people::Membership;
 
 /// The roles a Control Center session may hold until `authz` reads roles
-/// (the `is_human` sweep, M2b): a signed-in person is a verified human, and
+/// (slice M2c, after the M2b `is_human` sweep): a signed-in person is a
+/// verified human, and
 /// a verified human holds operator authority today, which the design maps to
 /// `OrgRole { min: OrgAdmin }`. A `team_lead`, `member` or `auditor`
 /// membership therefore does not sign in yet: refused exactly as a missing
@@ -100,6 +104,51 @@ pub fn is_hub_owner(c: &Connection, cfg: &Config, user_id: &str) -> UaResult<boo
         .any(|h| h == user_id || h.eq_ignore_ascii_case(&t.label)))
 }
 
+/// Whether a credential presented under `label` acts for a hub owner (slice
+/// M2b): the label is a bootstrap tombstone's (compared case-insensitively,
+/// as the tombstone compares) and that tombstone's user is a hub owner
+/// ([`is_hub_owner`]): active, created by the bootstrap, and still listed by
+/// the configuration. This is what a static or managed bearer token, a
+/// mapped Slack user and a local CLI `--label` caller are judged by, in
+/// place of the configuration list alone: a suspended user, a label the
+/// bootstrap never created (a store that has not started `ua serve` or `ua
+/// login-link` yet) and a label the configuration no longer lists all hold
+/// no human authority. Only the default organization has hub owners; the
+/// caller checks the credential's organization.
+pub fn hub_owner_label(c: &Connection, cfg: &Config, label: &str) -> UaResult<bool> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Ok(false);
+    }
+    let Some(t) = store::tombstones(c)?.into_iter().find(|t| t.label.eq_ignore_ascii_case(label)) else {
+        return Ok(false);
+    };
+    is_hub_owner(c, cfg, &t.user_id)
+}
+
+/// Whether `label` names a **person** in organization `org_id` (slice M2b):
+/// any membership of that organization under that name, whatever its role
+/// or status, and in the default organization also a configured
+/// `human_identities` label and a bootstrap tombstone's label. A person's
+/// name never holds an agent credential, an OAuth grant or an agent's
+/// standing, so every check that keeps the two apart asks this. It grants no
+/// authority ([`hub_owner_label`] and [`crate::authz`] do). It answers for
+/// the one organization the caller names; a membership of another
+/// organization under the same name plays no part.
+pub fn is_person_label(c: &Connection, cfg: &Config, org_id: &str, label: &str) -> UaResult<bool> {
+    let trimmed = label.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    if org_id == DEFAULT_ORG
+        && (cfg.human_identities.iter().any(|h| h.trim() == trimmed)
+            || store::tombstones(c)?.iter().any(|t| t.label.eq_ignore_ascii_case(trimmed)))
+    {
+        return Ok(true);
+    }
+    Ok(store::membership_by_name(c, org_id, trimmed)?.is_some())
+}
+
 fn signs_in(m: &Membership) -> bool {
     m.user_active && m.org_active && SIGN_IN_ROLES.contains(&m.role.as_str())
 }
@@ -138,8 +187,8 @@ pub fn membership_generation(c: &Connection, org_id: &str, user_id: &str) -> UaR
 
 /// The actor kind a Control Center session acts as, decided by its user's
 /// id ([`is_hub_owner`]) on every request: [`ActorKind::Human`] for a hub
-/// owner, else [`ActorKind::Member`]. Until M2b reads roles, every `is_human`
-/// check is hub (operator) authority, so a person who is not a hub owner,
+/// owner, else [`ActorKind::Member`]. Until M2c reads roles, every human
+/// check ([`crate::authz::human`]) is hub (operator) authority, so a person who is not a hub owner,
 /// such as a hub owner removed from the configuration whose membership
 /// stays, is refused at every one of them, by id, whatever its label.
 pub fn session_actor_kind(hub_owner: bool) -> ActorKind {

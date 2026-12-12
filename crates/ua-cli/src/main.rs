@@ -226,9 +226,13 @@ pub(crate) fn issue_agent_token(
 /// The caller for a local CLI invocation.
 ///
 /// Acting as a human (who may approve gated calls) needs all of:
-/// - an explicit `--label` naming a configured human identity (never a
-///   default, and never a label that only came from `UA_AGENT_LABEL`, which
-///   is how agent processes are launched);
+/// - an explicit `--label` naming a hub owner (never a default, and never a
+///   label that only came from `UA_AGENT_LABEL`, which is how agent
+///   processes are launched). Decided from the user rows like a bearer token
+///   (`ua_org::people::hub_owner_label`, slice M2b), after the once-only
+///   bootstrap: a configured label whose user is suspended is no hub owner.
+///   This is the stated hub-host trust of `docs/organization.md` (*Who is a
+///   human*);
 /// - no `UA_AGENT_LABEL` in the environment at all;
 /// - the operator typing the label back on an interactive terminal.
 ///
@@ -236,20 +240,33 @@ pub(crate) fn issue_agent_token(
 /// hub's OS user can read the database file directly, so the real boundary
 /// is the OS account: run agents under a different user than the hub (see
 /// SECURITY.md).
-fn local_caller(cfg: &Config, label: Option<String>) -> Caller {
+fn local_caller(hub: &ua_tools::Hub, label: Option<String>) -> Caller {
     let from_env = std::env::var("UA_AGENT_LABEL").ok();
-    local_caller_with(cfg, label, from_env.as_deref(), confirm_on_tty)
+    local_caller_with(label, from_env.as_deref(), |l| cli_hub_owner(hub, l), confirm_on_tty)
+}
+
+/// Whether `label` is a hub owner's on this hub host: the once-only
+/// bootstrap first (it runs from configuration on the hub host, as `ua serve`
+/// and `ua login-link` run it), then the user rows. Any failure is no hub
+/// owner.
+fn cli_hub_owner(hub: &ua_tools::Hub, label: &str) -> bool {
+    if let Err(e) = ua_tools::people::bootstrap(hub) {
+        tracing::warn!(code = e.code(), "the hub-owner bootstrap failed; the CLI caller is not a human");
+        return false;
+    }
+    let cfg = hub.cfg().clone();
+    hub.db().read(|c| ua_tools::people::hub_owner_label(c, &cfg, label)).unwrap_or(false)
 }
 
 fn local_caller_with(
-    cfg: &Config,
     label: Option<String>,
     agent_env: Option<&str>,
+    hub_owner: impl FnOnce(&str) -> bool,
     confirm: impl FnOnce(&str) -> bool,
 ) -> Caller {
     let explicit = label.is_some() && agent_env.is_none();
     let mut c = Caller::local(label.unwrap_or_else(|| ua_core::identity::LOCAL_LABEL.into()), Transport::Cli);
-    if explicit && cfg.is_human(&c.label) && confirm(&c.label) {
+    if explicit && hub_owner(&c.label) && confirm(&c.label) {
         c.kind = ActorKind::Human;
     }
     c
@@ -752,7 +769,7 @@ async fn run_cmd(
                                 }
                                 Some(s) => serde_json::from_str(s)?,
                             };
-                            let caller = local_caller(&cfg, label);
+                            let caller = local_caller(&hub, label);
                             match registry.call(&hub, &caller, &tool, args).await {
                                 Ok(v) => println!("{}", serde_json::to_string_pretty(&v)?),
                                 Err(e) => {
@@ -1038,31 +1055,33 @@ mod tests {
         }
     }
 
-    fn cfg() -> Config {
-        let mut c = Config::for_home(std::env::temp_dir());
-        c.human_identities = vec!["operator".into()];
-        c
-    }
-
     #[test]
     fn no_label_is_never_human() {
-        let c = local_caller_with(&cfg(), None, None, |_| true);
+        let c = local_caller_with(None, None, |_| true, |_| true);
         assert_eq!(c.kind, ActorKind::Anonymous);
         assert_eq!(c.label, "local");
     }
 
     #[test]
     fn explicit_human_label_is_human_only_when_confirmed() {
-        let c = local_caller_with(&cfg(), Some("operator".into()), None, |l| l == "operator");
+        let c = local_caller_with(Some("operator".into()), None, |l| l == "operator", |l| l == "operator");
         assert_eq!(c.kind, ActorKind::Human);
-        let c = local_caller_with(&cfg(), Some("operator".into()), None, |_| false);
+        let c = local_caller_with(Some("operator".into()), None, |l| l == "operator", |_| false);
         assert_eq!(c.kind, ActorKind::Anonymous, "no terminal confirmation, no human");
+    }
+
+    #[test]
+    fn a_label_that_is_no_hub_owner_is_never_human() {
+        // Slice M2b: a configured label whose user is suspended, or that the
+        // bootstrap never created, is no hub owner, confirmed or not.
+        let c = local_caller_with(Some("operator".into()), None, |_| false, |_| true);
+        assert_eq!(c.kind, ActorKind::Anonymous);
     }
 
     #[test]
     fn an_agent_environment_cannot_claim_a_human_label() {
         // UA_AGENT_LABEL=agent-1 and an explicit --label operator: still not human.
-        let c = local_caller_with(&cfg(), Some("operator".into()), Some("agent-1"), |_| true);
+        let c = local_caller_with(Some("operator".into()), Some("agent-1"), |_| true, |_| true);
         assert_eq!(c.kind, ActorKind::Anonymous);
     }
 
@@ -1104,7 +1123,7 @@ mod tests {
     fn agent_env_label_is_never_human() {
         // `--label` falls back to UA_AGENT_LABEL; a label from there is not
         // an operator's explicit choice.
-        let c = local_caller_with(&cfg(), Some("operator".into()), Some("operator"), |_| true);
+        let c = local_caller_with(Some("operator".into()), Some("operator"), |_| true, |_| true);
         assert_eq!(c.kind, ActorKind::Anonymous);
     }
 }

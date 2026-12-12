@@ -37,6 +37,9 @@ pub struct TestHub {
 impl TestHub {
     pub fn new(cfg: Config) -> Self {
         let hub = Hub::in_memory(cfg).unwrap();
+        // `ua serve` runs the hub-owner bootstrap before serving (slice M2);
+        // a human bearer token acts as one only once it has (slice M2b).
+        ua_tools::people::bootstrap(&hub).unwrap();
         let state = AppState::new(hub, Arc::new(builtin_registry()));
         let app = ua_server::router(state.clone(), CancellationToken::new());
         Self { state, app }
@@ -46,6 +49,9 @@ impl TestHub {
     /// after the operator edited its configuration file.
     pub fn restarted(&self, cfg: Config) -> Self {
         let hub = Hub::new(cfg, self.state.hub.db().clone());
+        // `ua serve` runs the hub-owner bootstrap before serving (slice M2);
+        // a human bearer token acts as one only once it has (slice M2b).
+        ua_tools::people::bootstrap(&hub).unwrap();
         let state = AppState::new(hub, Arc::new(builtin_registry()));
         let app = ua_server::router(state.clone(), CancellationToken::new());
         Self { state, app }

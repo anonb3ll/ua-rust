@@ -1099,7 +1099,10 @@ impl Config {
                     m.user_id
                 );
             }
-            if !self.is_human(label) {
+            // Configuration consistency, not authority: whether the mapped
+            // person acts as a human is decided per delivery from the user
+            // rows (`ua_org::people::hub_owner_label`, slice M2b).
+            if !self.human_identities.iter().any(|h| h == label) {
                 anyhow::bail!(
                     "slack_identities[{i}].identity {label:?} is not in human_identities: a Slack user can be \
                      mapped only to a human identity, never to an agent label"
@@ -1116,7 +1119,7 @@ impl Config {
     pub fn slack_identity(&self, team_id: &str, user_id: &str) -> Option<&SlackIdentity> {
         let mut hits = self.slack_identities.iter().filter(|m| m.team_id == team_id && m.user_id == user_id);
         let first = hits.next()?;
-        (hits.next().is_none() && self.is_human(&first.identity)).then_some(first)
+        (hits.next().is_none() && self.human_identities.iter().any(|h| h == &first.identity)).then_some(first)
     }
 
     /// Refuse a `trusted_proxies` entry that is not an IP address or a CIDR
@@ -1377,10 +1380,6 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect(),
         )
-    }
-
-    pub fn is_human(&self, label: &str) -> bool {
-        self.human_identities.iter().any(|h| h == label)
     }
 
     /// The profile configuration gives `label` explicitly: a `profiles` entry

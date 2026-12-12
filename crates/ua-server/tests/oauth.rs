@@ -897,10 +897,10 @@ async fn a_code_for_an_identity_retired_after_consent_is_refused() {
 fn reconfigured(hub: &TestHub, tweak: impl FnOnce(&mut ua_core::Config)) -> TestHub {
     let mut cfg = hub.state.hub.cfg().clone();
     tweak(&mut cfg);
-    let state = ua_server::AppState::new(
-        ua_tools::Hub::new(cfg, hub.state.hub.db().clone()),
-        hub.state.registry.clone(),
-    );
+    let restarted = ua_tools::Hub::new(cfg, hub.state.hub.db().clone());
+    // `ua serve` runs the hub-owner bootstrap before serving (slice M2).
+    ua_tools::people::bootstrap(&restarted).unwrap();
+    let state = ua_server::AppState::new(restarted, hub.state.registry.clone());
     let app = ua_server::router(state.clone(), tokio_util::sync::CancellationToken::new());
     TestHub { state, app }
 }

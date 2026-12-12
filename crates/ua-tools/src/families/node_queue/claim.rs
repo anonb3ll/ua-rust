@@ -232,8 +232,9 @@ pub(crate) struct ClaimOutcome {
     pub refused: Option<governance::Blocked>,
 }
 
-/// What the node is told to run.
-fn payload(hub: &Hub, item: &Item, lease: &str, attempt: i64, command: Option<Value>) -> Value {
+/// What the node is told to run. `created_by_person`: a person queued the
+/// item directly (no run), so the node holds the session for follow-ups.
+fn payload(item: &Item, lease: &str, attempt: i64, command: Option<Value>, created_by_person: bool) -> Value {
     let mut p = json!({
         "item_id": item.id,
         "node": item.node,
@@ -254,7 +255,7 @@ fn payload(hub: &Hub, item: &Item, lease: &str, attempt: i64, command: Option<Va
         "resume_session_id": Value::Null,
         "resume_source": Value::Null,
         "evidence_ref": evidence_ref(&item.node, &item.id),
-        "hold_for_followups": item.run_id.is_none() && hub.cfg().is_human(&item.created_by),
+        "hold_for_followups": item.run_id.is_none() && created_by_person,
     });
     if let Some(c) = command {
         p["command"] = c;
@@ -465,7 +466,9 @@ fn claim_once(
     run_running(tx, &item, &lease)?;
     let command =
         if item.backend == "command" { Some(command::mint_fence(tx, org, &item.id, attempt)?) } else { None };
-    let snapshot = payload(hub, &item, &lease, attempt, command);
+    // A person's item, read from the membership rows (slice M2b).
+    let created_by_person = ua_org::people::is_person_label(tx, hub.cfg(), org, &item.created_by)?;
+    let snapshot = payload(&item, &lease, attempt, command, created_by_person);
     let mut ev = json!({ "node": node, "item_id": item.id, "attempt": attempt });
     let mut disposition = None;
     if let Some(op) = op {

@@ -130,6 +130,9 @@ impl Env {
         cfg.workspace = Some(ws.clone());
         cfg.human_identities = vec!["operator".into()];
         let hub = Hub::in_memory(cfg).unwrap();
+        // The hub-owner bootstrap `ua serve` runs (slice M2): since M2b a
+        // merge authorization holds only while its authorizer is a hub owner.
+        ua_tools::people::bootstrap(&hub).unwrap();
         let hub = match verifier {
             Some(v) => hub.with_ci_verifier(v),
             None => hub,
