@@ -285,14 +285,17 @@ with `is_error: true`.
 - The public relay (`relay_manage`) loads its GitHub token from the same
   store, bound to consumer `relay:github`; see [relay.md](relay.md).
 
-## Hub MCP server: resources
+## Hub MCP server: resources and prompts
 
 When built with the `mcp-server` feature, the hub's own MCP server (`/mcp`
-Streamable HTTP and `ua mcp` stdio) advertises `tools` and `resources`. Every
-resource read routes strictly through `Registry::call` inside the caller's
-`SessionGrant` scope — never reading SQLite directly — so profile visibility,
-session grants, organization isolation, memory visibility fences, and
-`tool_calls` auditing apply identically to direct tool calls.
+Streamable HTTP and `ua mcp` stdio) advertises `tools`, `resources`, and
+`prompts`. Every resource read and prompt lookup routes strictly through
+`Registry::call` inside the caller's `SessionGrant` scope — never reading
+SQLite directly — so profile visibility, session grants, organization
+isolation, memory visibility fences, skill yank enforcement, and `tool_calls`
+auditing apply identically to direct tool calls.
+
+### Resources
 
 Listings (`resources/list`, `resources/templates/list`) include only entries
 whose backing tool is visible to the caller:
@@ -305,3 +308,22 @@ whose backing tool is visible to the caller:
 | `ua://memory/recent` | `memory_list` (`limit=25`) | `application/json` |
 | `ua://memory/{id}` | `memory_get` (`id`) | `application/json` |
 | `ua://memory/search/{query}` | `memory_search` (`query`) | `application/json` |
+
+### Prompts
+
+Prompts expose reviewed, version-pinned organization skills under the naming
+contract `skill:<name>@<version>` (positive integer version required):
+
+- `prompts/list` checks `visible_to` for `skill_registry` first (returning an
+  empty list when hidden so unauthorized profiles never learn skill names),
+  invokes `skill_registry { action: "list" }` in the caller's organization,
+  and omits yanked versions.
+- `prompts/get` parses `skill:<name>@<version>` (failing closed with
+  `-32602` on unpinned or malformed names) and invokes
+  `skill_registry { action: "get", params: { name, version } }`, returning the
+  hash-verified `SKILL.md` text as a single `user` prompt message. Missing or
+  cross-organization skills fail with `-32002` (`not_found`), yanked versions
+  fail with `conflict` (`reason_code: "yanked"`), and hidden profiles fail with
+  `profile_denied` — matching `tools/call skill_registry` identically.
+- `list_changed` notifications remain deferred until they can be scoped per
+  organization and session grant.
