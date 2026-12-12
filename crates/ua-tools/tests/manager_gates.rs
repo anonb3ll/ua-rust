@@ -635,7 +635,7 @@ fn base_args(tool: &str) -> Value {
     match tool {
         "mcp_gateway" => json!({ "server": "s" }),
         "node_config" => json!({ "node": "n" }),
-        "config_revision_manage" | "oauth_device_manage" => json!({}),
+        "config_revision_manage" | "oauth_device_manage" | "dispatch_kill_switch" => json!({}),
         _ => json!({ "params": {} }),
     }
 }

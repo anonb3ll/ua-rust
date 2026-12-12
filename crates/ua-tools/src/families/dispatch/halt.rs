@@ -157,14 +157,11 @@ pub fn register(r: &mut Registry) {
 }
 
 async fn handle(ctx: ToolCtx, a: KillSwitchArgs) -> UaResult<Value> {
-    let action = a.action.trim();
-    match action {
+    match crate::routes::action_of("dispatch_kill_switch", Some(a.action.as_str()))? {
         "status" => status(ctx, a).await,
         "halt" => toggle(ctx, a, true).await,
         "clear" => toggle(ctx, a, false).await,
-        other => Err(UaError::invalid(format!(
-            "action must be one of \"status\", \"halt\", or \"clear\"; got {other:?}"
-        ))),
+        other => Err(crate::routes::unhandled("dispatch_kill_switch", other)),
     }
 }
 
