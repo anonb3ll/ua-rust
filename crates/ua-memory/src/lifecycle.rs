@@ -72,7 +72,6 @@ pub async fn delete(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRes
             json!({
                 "id": id,
                 "owner": ledger_label(&org, n.author.as_deref()),
-                "actor": ledger_label(&org, Some(&actor)),
                 "by_human": human,
             }),
             &label,
@@ -186,7 +185,6 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
                     "id": id,
                     "was_deleted": true,
                     "restored_version": version,
-                    "actor": ledger_label(&org, Some(&actor)),
                 }),
                 &caller.label,
             )?;
@@ -264,7 +262,7 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
             tx,
             &org,
             "agent.memory.restored",
-            json!({ "id": id, "was_superseded_by": was, "actor": ledger_label(&org, actor.as_deref()) }),
+            json!({ "id": id, "was_superseded_by": was }),
             &caller.label,
         )?;
         Ok(json!({ "id": id, "restored": true, "was_superseded_by": was }))

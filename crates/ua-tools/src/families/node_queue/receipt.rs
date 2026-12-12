@@ -204,7 +204,7 @@ pub(crate) fn cancel_for_run(
             tx,
             org,
             "cancelled",
-            json!({ "node": item.node, "item_id": item.id, "actor": actor, "reason": "dispatch_cancel" }),
+            json!({ "node": item.node, "item_id": item.id, "reason": "dispatch_cancel" }),
             actor,
         )?;
         relay::drop_open_followups(tx, org, &item.id, "item_cancelled")?;
@@ -219,7 +219,7 @@ pub(crate) fn cancel_for_run(
             tx,
             org,
             "cancel_requested",
-            json!({ "node": item.node, "item_id": item.id, "actor": actor, "reason": "dispatch_cancel" }),
+            json!({ "node": item.node, "item_id": item.id, "reason": "dispatch_cancel" }),
             actor,
         )?;
     }
