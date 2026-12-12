@@ -493,7 +493,7 @@ fn findings_with_default_ratchet(
             ));
         }
         for (at, _) in m.match_indices(".org_id =") {
-            if m[at..].starts_with(".org_id ==") {
+            if m[at..].starts_with(".org_id ==") || m[at..].starts_with(".org_id =>") {
                 continue;
             }
             let from = at + ".org_id =".len();
@@ -587,6 +587,10 @@ fn the_guard_catches_a_caller_in_another_organization() {
     assert_eq!(found.len(), 1, "{found:?}");
     assert!(found[0].contains("org_id to `org_id`"), "{found:?}");
     assert_eq!(one("fn f() { c.org_id = other; }").len(), 1);
+    assert!(
+        one("fn f(x: Option<&str>) { match x { Some(o) if o != c.org_id => { let _ = o; } _ => {} } }")
+            .is_empty()
+    );
     assert_eq!(one("fn f() { Caller::system_for(\"org-b\"); }").len(), 1);
     // The GitHub family's one site is allowed, a second call there is not.
     let github = |src: &str| {
