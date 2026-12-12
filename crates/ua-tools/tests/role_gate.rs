@@ -132,3 +132,22 @@ async fn a_membership_that_no_longer_holds_the_session_refuses() {
         Some("membership_required")
     );
 }
+
+/// Filing an approval request is a write: an auditor is refused
+/// `role_read_only` even when the requested tool only reads, and the refusal
+/// does not depend on the requested tool's own classification. A member's
+/// request for the same tool passes the gate (it is simply not gated).
+#[tokio::test]
+async fn an_auditor_files_no_approval_request_even_for_a_read() {
+    let (hub, _home) = hub();
+    let me = person(DEFAULT_ORG, "person-1");
+    let request = |hub: &Hub, me: &Caller| {
+        let (hub, me) = (hub.clone(), me.clone());
+        async move { builtin_registry().approval_request(&hub, &me, "task_list", json!({})).await }
+    };
+    set_role(&hub, DEFAULT_ORG, "member");
+    assert!(request(&hub, &me).await.is_ok(), "a member's request passes the gate");
+    set_role(&hub, DEFAULT_ORG, "auditor");
+    let Err(err) = request(&hub, &me).await else { panic!("an auditor's request is refused") };
+    assert_eq!(err.reason_code(), Some("role_read_only"));
+}

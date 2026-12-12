@@ -2343,8 +2343,10 @@ runs by, and every route a Control Center session can use goes through it:
 `/api/tools/{name}`, the compat task, approval and node routes, the inbox,
 platform and proposal routes, and the `/ui` forms. The approval request
 route writes its row itself, but only after `Registry::approval_request`
-has admitted the requested tool, gate included, so an auditor cannot file a
-request for a tool that changes state. `/mcp` refuses a cookie outright.
+has passed the gate **as a write**, whatever the requested tool does: filing
+a request is a row in the queue and a notice to whoever must act, so an
+auditor files none, not even for a read (`role_read_only`), and the rule
+does not depend on the requested tool's classification. `/mcp` refuses a cookie outright.
 
 The ratchet: `PERSON_KIND_OUTSIDE_ORG` (formerly `MEMBER_KIND_OUTSIDE_ORG`)
 3 -> 0, held as an equality; `ua-tools`'s `actor_kind_check` fell from 34 to
@@ -2358,7 +2360,8 @@ renamed or removed membership refuses; a read failure refuses);
 `crates/ua-org/src/authz.rs` unit tests (the role order; only a person with a
 user principal is a person session); `crates/ua-tools/tests/role_gate.rs`
 (the registry gate: auditor, suspended organization, a membership that no
-longer holds the session); the reason test in `humans.rs` (an admin of
+longer holds the session, an auditor filing no approval request even for a
+read); the reason test in `humans.rs` (an admin of
 another organization is refused with `org_mismatch`, and a role refusal in
 the default organization with `role_required`); and
 `crates/ua-server/tests/login.rs` `an_auditor_session_writes_through_no_adapter`

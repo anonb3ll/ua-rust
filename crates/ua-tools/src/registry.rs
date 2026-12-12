@@ -642,6 +642,12 @@ impl Registry {
         let Some(def) = self.tools.get(name) else {
             return Err(UaError::not_found(format!("unknown tool {name:?}")));
         };
+        // Filing a request is itself a write (a row in the approvals queue
+        // and a notice to whoever must act), whatever the requested tool
+        // does: an auditor's session is refused `role_read_only` here even
+        // for a read-only tool, rather than by a rule that depends on the
+        // requested tool's own classification (slice M2c).
+        require_caller_org(hub, caller, false).await?;
         let Admitted { args, policy_gated, route, route_policy_gated, .. } =
             self.admit(hub, caller, name, args, false).await?;
         pre_gate_check(self, def, route.as_ref(), caller, &args)?;
