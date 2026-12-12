@@ -48,20 +48,6 @@ const HOT_FILES: &[&str] = &[
 /// The sole file authorized to write `ACTOR_KEY` into a ledger event payload.
 const ALLOWED_WRITER: &str = "ua-store/src/ledger.rs";
 
-/// Temporary upper bounds for the non-governance files cleared in parallel by
-/// PR #347 (`#2995`), so `#2887` and `#2995` remain merge-order independent.
-/// Each entry allows `count <= cap` (0 passes once `#2995` has landed); every
-/// other file in the workspace has an implicit cap of 0.
-const TRANSITIONAL_347_CAPS: &[(&str, usize)] = &[
-    ("ua-memory/src/lifecycle.rs", 3),
-    ("ua-memory/src/save.rs", 1),
-    ("ua-tools/src/families/nodes.rs", 4),
-    ("ua-tools/src/families/node_queue/claim.rs", 1),
-    ("ua-tools/src/families/node_queue/command.rs", 1),
-    ("ua-tools/src/families/node_queue/mod.rs", 3),
-    ("ua-tools/src/families/node_queue/receipt.rs", 2),
-];
-
 /// Known cross-module (or direct) ledger-emitting call targets, matched by
 /// trailing path segments.
 const KNOWN_SINK_SUFFIXES: &[&[&str]] = &[
@@ -693,18 +679,14 @@ fn non_client_ledger_writers_do_not_shadow_actor_key() {
         assert!(seen.contains(hot), "vacuity check failed: expected hot file {hot} in scan");
     }
 
-    let caps: BTreeMap<&str, usize> = TRANSITIONAL_347_CAPS.iter().copied().collect();
     let mut failures = Vec::new();
     for (idx, (rel, src)) in parsed_files.iter().enumerate() {
         if rel == ALLOWED_WRITER || skip_cfg_test_files.contains(&all_files[idx]) {
             continue;
         }
         let hits = scan_source(src).unwrap_or_else(|e| panic!("{rel}: {e}"));
-        let cap = caps.get(rel.as_str()).copied().unwrap_or(0);
-        if hits.len() > cap {
-            for h in &hits {
-                failures.push(format!("{rel}:{} — {} (cap {cap}, found {})", h.line, h.detail, hits.len()));
-            }
+        for h in &hits {
+            failures.push(format!("{rel}:{} — {}", h.line, h.detail));
         }
     }
 
