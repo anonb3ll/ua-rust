@@ -150,6 +150,7 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
             ua_tools::families::memory::SCOPE_BACKFILL_PART.name,
             ua_store::org::NO_MOVE_PARTIAL_PREDICATE_PART.name,
             ua_tools::families::mcp::SCHEMA_V2_PRINCIPAL_IDS.name,
+            ua_store::ledger_anchor::SCHEMA.name,
             ua_store::dispatch_halt::DISPATCH_HALT_PART.name,
         ])
         .collect();

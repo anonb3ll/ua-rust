@@ -25,13 +25,15 @@ const M1: [&str; 5] = [
 /// Post-M1 additive parts, in registration order
 /// (`oauth.v3.grant_approver_user_id`, the two `memory.scope.v1` parts,
 /// `organization.v1.tenant_no_move_partial_predicate`,
-/// `mcp_servers.v2.principal_ids`, `dispatch.v5.kill_switch`).
-const POST_M1: [&str; 6] = [
+/// `mcp_servers.v2.principal_ids`, `ledger.v2.anchors`,
+/// `dispatch.v5.kill_switch`).
+const POST_M1: [&str; 7] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
     "organization.v1.tenant_no_move_partial_predicate",
     "mcp_servers.v2.principal_ids",
+    "ledger.v2.anchors",
     ua_store::dispatch_halt::DISPATCH_HALT_PART.name,
 ];
 

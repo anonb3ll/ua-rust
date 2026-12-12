@@ -365,6 +365,10 @@ pub fn schema_parts() -> Vec<Part> {
     // #2974): after `identity.v1.principals` and `organization.v2.people` so
     // the backfill and agreement triggers can resolve agents, nodes, and users.
     parts.push(families::mcp::SCHEMA_V2_PRINCIPAL_IDS.into());
+    // Off-box ledger range anchor log (`ledger_anchors`) and health state
+    // (`ledger_anchor_state`, task #2979 / #2899 item 1). Hub-scoped
+    // bookkeeping tables alongside `ledger_meta`.
+    parts.push(ua_store::ledger_anchor::SCHEMA.into());
     // Persistent per-org and hub-global dispatch kill switch (`dispatch_halts`,
     // task #2977). Hub-scoped control table with nullable `org_id` (`NULL` for
     // global `*`, verified `orgs(id)` for per-org).
