@@ -642,6 +642,12 @@ impl Registry {
         let Some(def) = self.tools.get(name) else {
             return Err(UaError::not_found(format!("unknown tool {name:?}")));
         };
+        // Filing a request is itself a write (a row in the approvals queue
+        // and a notice to whoever must act), whatever the requested tool
+        // does: an auditor's session is refused `role_read_only` here even
+        // for a read-only tool, rather than by a rule that depends on the
+        // requested tool's own classification (slice M2c).
+        require_caller_org(hub, caller, false).await?;
         let Admitted { args, policy_gated, route, route_policy_gated, .. } =
             self.admit(hub, caller, name, args, false).await?;
         pre_gate_check(self, def, route.as_ref(), caller, &args)?;
@@ -796,7 +802,7 @@ impl Registry {
         let Some(def) = self.tools.get(name) else {
             return Err(UaError::not_found(format!("unknown tool {name:?}")));
         };
-        require_caller_org(hub, caller).await?;
+        require_caller_org(hub, caller, def.read_only).await?;
 
         // A hub-internal identity with a narrow grant may make only the calls
         // the grant names, whatever its profile or enforce_profile say.
@@ -1011,29 +1017,41 @@ impl Registry {
 ///
 /// One primary-key read per call of another organization. The default
 /// organization is seeded with the schema and cannot be deleted, so its
-/// callers, every caller today, skip it. It is checked here rather than
-/// only when a credential resolves because the registry is the one path
-/// every caller takes (HTTP and MCP credentials, the hub's own per
-/// organization jobs, stdio, tests), and rather than cached because a
-/// suspension must apply to the next call.
-async fn require_caller_org(hub: &Hub, caller: &Caller) -> UaResult<()> {
-    if caller.org_id == ua_core::DEFAULT_ORG {
+/// callers skip it. It is checked here rather than only when a credential
+/// resolves because the registry is the one path every caller takes (HTTP
+/// and MCP credentials, the hub's own per organization jobs, stdio, tests),
+/// and rather than cached because a suspension must apply to the next call.
+///
+/// A person's Control Center session also passes the membership gate here
+/// (slice M2c, [`ua_org::authz::membership_gate`]): its membership is re-read
+/// on every call, an auditor makes only `read_only` calls, and in a
+/// suspended organization an owner or auditor makes only `read_only` calls
+/// while every other caller is refused as before. A failed read refuses.
+async fn require_caller_org(hub: &Hub, caller: &Caller, read_only: bool) -> UaResult<()> {
+    let person = ua_org::authz::person_user_id(caller).is_some();
+    if caller.org_id == ua_core::DEFAULT_ORG && !person {
         return Ok(());
     }
-    let org = caller.org_id.clone();
-    let status: Option<String> = hub
+    let who = caller.clone();
+    let (status, gate): (Option<String>, UaResult<()>) = hub
         .db()
         .read_async(move |c| {
             use rusqlite::OptionalExtension;
-            Ok(c.query_row("SELECT status FROM orgs WHERE id = ?1", [&org], |r| r.get(0)).optional()?)
+            let status = c
+                .query_row("SELECT status FROM orgs WHERE id = ?1", [&who.org_id], |r| r.get(0))
+                .optional()?;
+            Ok((status, ua_org::authz::membership_gate(c, &who, read_only)))
         })
         .await?;
     match status.as_deref() {
-        Some("active") => Ok(()),
         None => Err(UaError::denied(
             "unknown_organization",
             format!("unknown organization {:?}; nothing ran and nothing was written", caller.org_id),
         )),
+        // A person's session reads its organization through its membership:
+        // the gate decides, suspended or not.
+        Some(_) if person => gate,
+        Some("active") => Ok(()),
         Some(_) => Err(UaError::denied(
             "organization_suspended",
             format!("organization {:?} is suspended; nothing ran and nothing was written", caller.org_id),

@@ -20,7 +20,7 @@ use rmcp::model::{
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
-use ua_core::{ActorKind, Caller, Config, Profile, UaError, identity::Transport};
+use ua_core::{ActorKind, Caller, Config, PrincipalKind, Profile, UaError, identity::Transport};
 use ua_tools::{Hub, Registry, builtin_registry};
 
 const FAKE_FLAG: &str = "--fake-mcp-server";
@@ -1235,6 +1235,387 @@ async fn unpinned_config_stdio_with_secrets_refuses_until_reviewed_or_pinned() {
     assert!(!canary.exists(), "swapped config binary must never be executed");
 }
 
+async fn mcp_servers_records_principal_ids_and_enforces_pair_agreement() {
+    let dir = tempfile::tempdir().unwrap();
+    let bin = copy_fake_binary(dir.path(), "wrapper");
+    let expected = sha256_file(&bin);
+    let spec_for = || {
+        let mut s = stdio_spec();
+        s["command"] = json!(bin.to_string_lossy());
+        s
+    };
+    let mut cfg_spec = spec_for();
+    cfg_spec["review_expires_at"] = json!("2099-01-01");
+    cfg_spec["binary_sha256"] = json!(expected);
+    let h = H::with(|c| {
+        c.human_identities =
+            vec!["human-op".into(), "ops-user".into(), "ops-user-2".into(), "approver".into()];
+        c.mcp_servers.insert("cfg_srv".into(), cfg_spec);
+    });
+
+    // Seed two live default-org user memberships, a live default-org agent, and an org-b agent.
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org-b', 'org-b', 'Org B', '[\"developer\",\"operator\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO agents (org_id, label, agent_id, created_at, updated_at) \
+                 VALUES ('default', 'ops-agent', 'ag_default_ops', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO agents (org_id, label, agent_id, created_at, updated_at) \
+                 VALUES ('org-b', 'ops-agent-b', 'ag_orgb_ops', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO users (id, status, bootstrap, created_at) \
+                 VALUES ('usr_default_ops', 'active', 0, '2026-01-01T00:00:00+00:00'), \
+                        ('usr_default_ops2', 'active', 0, '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                 VALUES ('default', 'usr_default_ops', 'ops-user', 'org_owner', 'system', '2026-01-01T00:00:00+00:00'), \
+                        ('default', 'usr_default_ops2', 'ops-user-2', 'org_admin', 'system', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let user_id_1 = "usr_default_ops".to_string();
+    let user_id_2 = "usr_default_ops2".to_string();
+
+    let verified_user_1 = Caller {
+        label: "ops-user".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        session_key: Some("s-u1".into()),
+        transport: Transport::Ui,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: Some(PrincipalKind::User),
+        principal_id: Some(user_id_1.clone()),
+    };
+    let verified_user_2 = Caller {
+        label: "ops-user-2".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        session_key: Some("s-u2".into()),
+        transport: Transport::Ui,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: Some(PrincipalKind::User),
+        principal_id: Some(user_id_2.clone()),
+    };
+    let local_human = Caller {
+        label: "human-op".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        session_key: Some("s-hum".into()),
+        transport: Transport::Stdio,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let approver = Caller { label: "approver".into(), ..local_human.clone() };
+
+    let approve_and_run = |who: Caller, tool: &'static str, args: Value| {
+        let h_hub = h.hub.clone();
+        let h_reg = &h.reg;
+        let approver = approver.clone();
+        async move {
+            let err = h_reg.call(&h_hub, &who, tool, args.clone()).await.unwrap_err();
+            let UaError::ApprovalRequired { approval_id, .. } = err else {
+                panic!("expected ApprovalRequired for {tool}, got {err:?}");
+            };
+            h_reg
+                .call(
+                    &h_hub,
+                    &approver,
+                    "approval_resolve",
+                    json!({ "id": approval_id, "decision": "approve" }),
+                )
+                .await
+                .unwrap();
+            h_reg.call(&h_hub, &who, tool, args).await.unwrap()
+        }
+    };
+
+    type ActorCols = (
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let cols = |name: &str| -> ActorCols {
+        let name = name.to_string();
+        h.hub
+            .db()
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT registered_by, registered_by_kind, registered_by_id, \
+                            reviewed_by, reviewed_by_kind, reviewed_by_id, \
+                            revoked_by, revoked_by_kind, revoked_by_id \
+                     FROM mcp_servers WHERE name = ?1",
+                    [&name],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap()
+    };
+
+    // 1. Register as verified user 1 -> stores real user_id, never label.
+    approve_and_run(
+        verified_user_1.clone(),
+        "mcp_server_register",
+        json!({ "name": "reg_srv", "server": spec_for() }),
+    )
+    .await;
+    assert_eq!(
+        cols("reg_srv"),
+        (
+            "ops-user".into(),
+            Some("user".into()),
+            Some(user_id_1.clone()),
+            Some("ops-user".into()),
+            Some("user".into()),
+            Some(user_id_1.clone()),
+            None,
+            None,
+            None,
+        )
+    );
+
+    // 2. Review as verified user 2 -> updates reviewed_by* while keeping registered_by*.
+    approve_and_run(
+        verified_user_2.clone(),
+        "mcp_server_review",
+        json!({ "name": "reg_srv", "review_days": 7 }),
+    )
+    .await;
+    assert_eq!(
+        cols("reg_srv"),
+        (
+            "ops-user".into(),
+            Some("user".into()),
+            Some(user_id_1.clone()),
+            Some("ops-user-2".into()),
+            Some("user".into()),
+            Some(user_id_2.clone()),
+            None,
+            None,
+            None,
+        )
+    );
+
+    // 3. Revoke as principal-less local human -> stores display label with (NULL, NULL) pair.
+    approve_and_run(local_human.clone(), "mcp_server_revoke", json!({ "name": "reg_srv" })).await;
+    assert_eq!(
+        cols("reg_srv"),
+        (
+            "ops-user".into(),
+            Some("user".into()),
+            Some(user_id_1.clone()),
+            Some("ops-user-2".into()),
+            Some("user".into()),
+            Some(user_id_2.clone()),
+            Some("human-op".into()),
+            None,
+            None,
+        )
+    );
+
+    // 4. Re-register as verified user 2 -> clears revoked_by_kind/id too.
+    approve_and_run(
+        verified_user_2.clone(),
+        "mcp_server_register",
+        json!({ "name": "reg_srv", "server": spec_for() }),
+    )
+    .await;
+    assert_eq!(
+        cols("reg_srv"),
+        (
+            "ops-user-2".into(),
+            Some("user".into()),
+            Some(user_id_2.clone()),
+            Some("ops-user-2".into()),
+            Some("user".into()),
+            Some(user_id_2.clone()),
+            None,
+            None,
+            None,
+        )
+    );
+
+    // 5. Config server: review as verified user 1, revoke as verified user 2.
+    approve_and_run(
+        verified_user_1.clone(),
+        "mcp_server_review",
+        json!({ "name": "cfg_srv", "review_days": 7 }),
+    )
+    .await;
+    assert_eq!(
+        cols("cfg_srv"),
+        (
+            "ops-user".into(),
+            Some("user".into()),
+            Some(user_id_1.clone()),
+            Some("ops-user".into()),
+            Some("user".into()),
+            Some(user_id_1.clone()),
+            None,
+            None,
+            None,
+        )
+    );
+    approve_and_run(verified_user_2.clone(), "mcp_server_revoke", json!({ "name": "cfg_srv" })).await;
+    assert_eq!(
+        cols("cfg_srv"),
+        (
+            "ops-user".into(),
+            Some("user".into()),
+            Some(user_id_1.clone()),
+            Some("ops-user".into()),
+            Some("user".into()),
+            Some(user_id_1.clone()),
+            Some("ops-user-2".into()),
+            Some("user".into()),
+            Some(user_id_2.clone()),
+        )
+    );
+
+    // Valid default-org agent principal pair is accepted directly by the trigger too.
+    h.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, \
+                 registered_by_kind, registered_by_id, registered_at) \
+                 VALUES ('agent_ok', 'registry', '{}', 's', 'ops-agent', 'agent', 'ag_default_ops', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 6. Trigger enforcement: half-pairs, re-badged labels, cross-org ids, unknown ids, and mismatches fail.
+    for (desc, sql) in [
+        (
+            "half-pair kind only on insert",
+            "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, registered_by_kind, registered_at) \
+             VALUES ('bad1', 'registry', '{}', 's', 'ops-agent', 'agent', '2026-01-01T00:00:00+00:00')",
+        ),
+        (
+            "half-pair id only on insert",
+            "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, registered_by_id, registered_at) \
+             VALUES ('bad2', 'registry', '{}', 's', 'ops-agent', 'ag_default_ops', '2026-01-01T00:00:00+00:00')",
+        ),
+        (
+            "re-badged label as agent id",
+            "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, registered_by_kind, registered_by_id, registered_at) \
+             VALUES ('bad3', 'registry', '{}', 's', 'ops-agent', 'agent', 'ops-agent', '2026-01-01T00:00:00+00:00')",
+        ),
+        (
+            "cross-org agent id",
+            "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, registered_by_kind, registered_by_id, registered_at) \
+             VALUES ('bad4', 'registry', '{}', 's', 'ops-agent-b', 'agent', 'ag_orgb_ops', '2026-01-01T00:00:00+00:00')",
+        ),
+        (
+            "unknown principal id on update",
+            "UPDATE mcp_servers SET reviewed_by = 'ops-agent', reviewed_by_kind = 'agent', reviewed_by_id = 'ag_missing' WHERE name = 'reg_srv'",
+        ),
+        (
+            "same-org kind/label mismatch on update",
+            "UPDATE mcp_servers SET revoked_by = 'ops-agent', revoked_by_kind = 'user', revoked_by_id = 'usr_default_ops' WHERE name = 'reg_srv'",
+        ),
+    ] {
+        let err = h.hub.db().write(|tx| Ok(tx.execute(sql, [])?)).unwrap_err();
+        assert!(err.to_string().contains("does not match a default-org principal"), "{desc}: {err:?}");
+    }
+}
+
+async fn mcp_servers_v2_backfills_unambiguous_principals_and_leaves_others_null() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("ua.db");
+    let pre_parts: Vec<ua_store::Part> = ua_tools::schema_parts()
+        .into_iter()
+        .take_while(|p| p.name != ua_tools::families::mcp::SCHEMA_V2_PRINCIPAL_IDS.name)
+        .collect();
+    {
+        let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+        ua_store::schema::apply(&mut conn, &pre_parts).unwrap();
+        conn.execute_batch(
+            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at)
+             VALUES ('org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00');
+             INSERT INTO agents (org_id, label, agent_id, created_at, updated_at)
+             VALUES ('default', 'live-agent', 'ag_default_live', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'),
+                    ('default', 'ambig-both', 'ag_ambig', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'),
+                    ('org-b', 'orgb-only', 'ag_orgb_only', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+             INSERT INTO users (id, status, bootstrap, created_at)
+             VALUES ('usr_default_live', 'active', 0, '2026-01-01T00:00:00+00:00'),
+                    ('usr_ambig', 'active', 0, '2026-01-01T00:00:00+00:00');
+             INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+             VALUES ('default', 'usr_default_live', 'live-user', 'org_owner', 'system', '2026-01-01T00:00:00+00:00'),
+                    ('default', 'usr_ambig', 'ambig-both', 'org_admin', 'system', '2026-01-01T00:00:00+00:00');
+             INSERT INTO nodes (org_id, node, agent, node_id, registered_at, updated_at)
+             VALUES ('default', 'live-node', 'live-agent', 'nd_default_live', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+             INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, registered_at, reviewed_by, reviewed_at, revoked_by, revoked_at)
+             VALUES ('resolved', 'registry', '{}', 's1', 'live-agent', '2026-01-01T00:00:00+00:00', 'LIVE-USER', '2026-01-01T00:00:00+00:00', 'live-node', '2026-01-01T00:00:00+00:00'),
+                    ('unresolved', 'registry', '{}', 's2', 'local-human', '2026-01-01T00:00:00+00:00', 'ambig-both', '2026-01-01T00:00:00+00:00', 'orgb-only', '2026-01-01T00:00:00+00:00');",
+        )
+        .unwrap();
+    }
+
+    let hub = Hub::open(Config::for_home(dir.path())).unwrap();
+    type Pair = (Option<String>, Option<String>);
+    let read = |name: &str| -> (Pair, Pair, Pair) {
+        let name = name.to_string();
+        hub.db()
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT registered_by_kind, registered_by_id, reviewed_by_kind, reviewed_by_id, \
+                            revoked_by_kind, revoked_by_id FROM mcp_servers WHERE name = ?1",
+                    [&name],
+                    |r| Ok(((r.get(0)?, r.get(1)?), (r.get(2)?, r.get(3)?), (r.get(4)?, r.get(5)?))),
+                )?)
+            })
+            .unwrap()
+    };
+
+    assert_eq!(
+        read("resolved"),
+        (
+            (Some("agent".into()), Some("ag_default_live".into())),
+            (Some("user".into()), Some("usr_default_live".into())),
+            (Some("node".into()), Some("nd_default_live".into())),
+        )
+    );
+    assert_eq!(read("unresolved"), ((None, None), (None, None), (None, None)));
+}
+
 // --- harness -----------------------------------------------------------------------
 
 type Test = fn() -> Pin<Box<dyn Future<Output = ()>>>;
@@ -1269,6 +1650,8 @@ const TESTS: &[(&str, Test)] = tests![
     live_list_scrubs_descriptions_before_truncating,
     stdio_binary_digest_is_pinned_and_enforced,
     unpinned_config_stdio_with_secrets_refuses_until_reviewed_or_pinned,
+    mcp_servers_records_principal_ids_and_enforces_pair_agreement,
+    mcp_servers_v2_backfills_unambiguous_principals_and_leaves_others_null,
 ];
 
 fn main() {

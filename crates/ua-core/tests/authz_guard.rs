@@ -54,7 +54,7 @@ const BASELINE: &[(&str, &str, usize)] = &[
     ("ua-memory", "config_identity_read", 1),
     ("ua-server", "actor_kind_check", 3),
     ("ua-server", "config_identity_read", 2),
-    ("ua-tools", "actor_kind_check", 34),
+    ("ua-tools", "actor_kind_check", 27),
     ("ua-tools", "config_identity_read", 4),
     ("ua-tools", "operator_fn_def", 2),
     ("ua-tools", "profile_check", 13),
@@ -310,29 +310,32 @@ fn is_human_outside_ua_org_ratchets_to_zero() {
     );
 }
 
-/// Uses of `ActorKind::Member` (slice M2a: a person signed in who is not a
-/// hub owner, verified as itself and holding no authority) outside `ua-org`
-/// and the kind's definition in `ua-core`. Each is an identity arm (refused
-/// as a node agent, or verified as its own label), never an authority grant:
-/// a `Member` check that admits anything belongs in `ua_org::authz`. M2b
-/// removes the kind with the `is_human` sweep; like [`IS_HUMAN_OUTSIDE_ORG`]
-/// it only goes down.
-const MEMBER_KIND_OUTSIDE_ORG: usize = 3;
+/// Uses of `ActorKind::Person` (slices M2a and M2c: a person signed in who
+/// is not a hub owner, verified as itself; what it may do is its
+/// membership's role, which `ua_org::authz` reads from the row) outside
+/// `ua-org` and the kind's definition in `ua-core`. Slice M2c took the count
+/// (then of the M2a `ActorKind::Member`) from 3 to 0: an identity arm asks
+/// `ua_org::authz::person` or `verified_label`, and a role decision asks
+/// `ua_org::authz` too. At zero it is a floor, as [`IS_HUMAN_OUTSIDE_ORG`].
+const PERSON_KIND_OUTSIDE_ORG: usize = 0;
 
 #[test]
-fn member_kind_outside_ua_org_only_goes_down() {
+fn person_kind_outside_ua_org_stays_at_zero() {
     let total: usize = sources()
         .iter()
         .filter(|(path, _)| {
             let p = path.to_string_lossy().replace('\\', "/");
             crate_of(path) != "ua-org" && !p.ends_with("ua-core/src/identity.rs")
         })
-        .map(|(_, src)| find_all(&without_tests(src), "ActorKind::Member").count())
+        .map(|(_, src)| {
+            let src = without_tests(src);
+            find_all(&src, "ActorKind::Person").count() + find_all(&src, "ActorKind::Member").count()
+        })
         .sum();
     assert_eq!(
-        total, MEMBER_KIND_OUTSIDE_ORG,
-        "{total} uses of ActorKind::Member outside ua-org (pinned at {MEMBER_KIND_OUTSIDE_ORG}): a new one decides \
-         through ua_org::authz instead; a removed one lowers the pin"
+        total, PERSON_KIND_OUTSIDE_ORG,
+        "{total} uses of ActorKind::Person outside ua-org: decide through ua_org::authz (person, \
+         verified_label, membership_gate, holds_org_role) instead"
     );
 }
 

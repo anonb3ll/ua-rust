@@ -3,16 +3,23 @@
 //!
 //! The design's API is `require(caller, need, target_org)` over
 //! `HubOwner`, `LifecycleOperator`, `OrgRole`, `TeamLead` and `Requester`.
-//! Those need users, memberships and teams (`organization.v2` and later),
-//! which do not exist yet. Until then authority comes from the hub
-//! configuration (`human_identities`, `lifecycle_operators`), so [`Authz`]
+//! Hub authority still comes from the hub configuration and the bootstrap
+//! (`human_identities`, `lifecycle_operators`, hub owners by id), so [`Authz`]
 //! carries the [`Config`], and each authority below names the design
-//! authority that replaces it.
+//! authority that replaces it. A membership's **role** (slice M2c of
+//! `docs/identity-migration.md`) is read from the membership row on every
+//! call, never carried on the [`Caller`]: [`membership_gate`] (what a role may
+//! call at all: an auditor, and an owner of a suspended organization, read
+//! only) and [`holds_org_role`] (`OrgRole { min }`). Teams and approval
+//! routing do not exist yet, so `TeamLead` and `Requester` are not here, and
+//! a `team_lead` holds nothing a `member` does not.
 //!
 //! **A profile never grants authority.** A profile is a permission set: it
 //! decides which tools a session sees. Who may act on another agent's work,
 //! read every mailbox, or see the hub's boundaries comes from identity only.
 
+use rusqlite::Connection;
+use ua_core::names::PrincipalKind;
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, UaError, UaResult};
 
 /// One authority a caller may hold (see the module docs).
@@ -93,8 +100,9 @@ pub fn lifecycle_rule(cfg: &Config, caller: &Caller) -> bool {
                 && !cfg.human_identities.iter().any(|h| h == &caller.label)
         }
         // A person who is not a hub owner holds no configured authority
-        // (slice M2a): `lifecycle_operators` is hub configuration.
-        ActorKind::Anonymous | ActorKind::System | ActorKind::Member => false,
+        // (slice M2a), whatever its role: `lifecycle_operators` is hub
+        // configuration.
+        ActorKind::Anonymous | ActorKind::System | ActorKind::Person => false,
     }
 }
 
@@ -115,19 +123,227 @@ pub fn person_labels(cfg: &Config) -> impl Iterator<Item = &str> {
     cfg.human_identities.iter().map(String::as_str)
 }
 
-/// The caller's verified label: an authenticated agent, human or member
-/// (a person signed in who is not a hub owner, verified as itself; slice
-/// M2a). Anonymous, system and internal callers have none.
+/// The caller's verified label: an authenticated agent, human or person
+/// (a person signed in who is not a hub owner, verified as itself; slices
+/// M2a and M2c). Anonymous, system and internal callers have none.
 pub fn verified_label(caller: &Caller) -> Option<&str> {
-    matches!(caller.kind, ActorKind::Agent | ActorKind::Human | ActorKind::Member)
+    matches!(caller.kind, ActorKind::Agent | ActorKind::Human | ActorKind::Person)
         .then_some(caller.label.as_str())
 }
 
-/// Whether the caller is a verified person (a human, or a member who is not
-/// a hub owner): what a row it owns is owned by (`"human"`, never an agent's
-/// label). It grants no authority; [`human`] is the authority.
+/// Whether the caller is a verified person (a hub owner, or a person who is
+/// not one): what a row it owns is owned by (`"human"`, never an agent's
+/// label). It grants no authority; [`human`] is hub authority and
+/// [`holds_org_role`] a role's.
 pub fn person(caller: &Caller) -> bool {
-    matches!(caller.kind, ActorKind::Human | ActorKind::Member)
+    matches!(caller.kind, ActorKind::Human | ActorKind::Person)
+}
+
+/// A membership's role (`org_memberships.role`; `docs/organization.md`,
+/// *People*). Parsed from the row on every read; a value this build does not
+/// know is no role at all, so it signs in nowhere and holds nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrgRole {
+    OrgOwner,
+    OrgAdmin,
+    TeamLead,
+    Member,
+    Auditor,
+}
+
+impl OrgRole {
+    /// Every role, strongest first.
+    pub const ALL: [OrgRole; 5] =
+        [OrgRole::OrgOwner, OrgRole::OrgAdmin, OrgRole::TeamLead, OrgRole::Member, OrgRole::Auditor];
+
+    /// The role a stored value names, or `None` for any other value.
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.as_str() == s)
+    }
+
+    /// The stored value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OrgRole::OrgOwner => "org_owner",
+            OrgRole::OrgAdmin => "org_admin",
+            OrgRole::TeamLead => "team_lead",
+            OrgRole::Member => "member",
+            OrgRole::Auditor => "auditor",
+        }
+    }
+
+    /// Whether this role satisfies a requirement of at least `min`
+    /// (`OrgRole { min }`). Owner, admin, team lead and member are ordered
+    /// in that sequence. An auditor is outside that order: it satisfies only
+    /// an auditor (read) requirement, which an owner and an admin also
+    /// satisfy and a team lead or member does not (`docs/organization.md`:
+    /// the auditor reads the ledger, approvals and audit exports).
+    pub fn satisfies(self, min: OrgRole) -> bool {
+        use OrgRole::*;
+        match min {
+            Auditor => matches!(self, OrgOwner | OrgAdmin | Auditor),
+            _ => self != Auditor && self.rank() >= min.rank(),
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            OrgRole::OrgOwner => 4,
+            OrgRole::OrgAdmin => 3,
+            OrgRole::TeamLead => 2,
+            OrgRole::Member => 1,
+            OrgRole::Auditor => 0,
+        }
+    }
+}
+
+/// The membership a person caller acts under, read from the row now (slice
+/// M2c): its role and whether its organization is active.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CallerMembership {
+    pub role: OrgRole,
+    pub org_active: bool,
+}
+
+/// The user id a caller's credential names when it is a person's Control
+/// Center session (`('user', users.id)`, set where the credential becomes a
+/// caller and never deserialized), or `None` for every other caller: an
+/// agent, the hub, an anonymous caller, and a person signed in by bearer
+/// token, Slack or the local CLI (hub owners judged by
+/// [`crate::people::hub_owner_label`], holding no membership role here).
+pub fn person_user_id(caller: &Caller) -> Option<&str> {
+    match caller.principal() {
+        Some((PrincipalKind::User, id)) if person(caller) => Some(id),
+        _ => None,
+    }
+}
+
+/// The membership `caller` acts under, re-read from the store: the
+/// membership its user holds in the caller's organization, under the
+/// caller's own label, with an active user and a role this build knows.
+/// `None` when the caller is no person session ([`person_user_id`]) or the
+/// row no longer holds it. A read error is an error, never a role.
+pub fn caller_membership(c: &Connection, caller: &Caller) -> UaResult<Option<CallerMembership>> {
+    let Some(user_id) = person_user_id(caller) else { return Ok(None) };
+    let Some(m) = ua_store::people::membership_of(c, &caller.org_id, user_id)? else { return Ok(None) };
+    if m.name != caller.label || !m.user_active {
+        return Ok(None);
+    }
+    Ok(OrgRole::parse(&m.role).map(|role| CallerMembership { role, org_active: m.org_active }))
+}
+
+/// Whether a membership may make a call at all (slice M2c): what every role
+/// may do before any tool's own rule. An auditor reads only (it "cannot
+/// approve, deny, revoke, write or resolve anything"); in a suspended
+/// organization an owner and an auditor read only and every other role is
+/// refused (`docs/organization.md`, *Who is a human* and *Organizations*).
+/// `read_only_tool` is the tool's declared `read_only`.
+pub fn role_permits_call(m: CallerMembership, read_only_tool: bool) -> UaResult<()> {
+    if !m.org_active {
+        if read_only_tool && matches!(m.role, OrgRole::OrgOwner | OrgRole::Auditor) {
+            return Ok(());
+        }
+        return Err(UaError::denied(
+            "organization_suspended",
+            format!(
+                "the organization is suspended; a {} may not make this call (its owners and auditors \
+                 read only); nothing ran and nothing was written",
+                m.role.as_str()
+            ),
+        ));
+    }
+    if m.role == OrgRole::Auditor && !read_only_tool {
+        return Err(UaError::denied(
+            "role_read_only",
+            "an auditor reads only; this tool changes state; nothing ran and nothing was written",
+        ));
+    }
+    Ok(())
+}
+
+/// The membership gate every call of a person's Control Center session
+/// passes before anything runs (slice M2c; the registry calls it): the
+/// membership is re-read ([`caller_membership`]) and [`role_permits_call`]
+/// applied. A caller that is no person session passes untouched. Fails
+/// closed: a membership that no longer holds the session, or a read error,
+/// refuses.
+pub fn membership_gate(c: &Connection, caller: &Caller, read_only_tool: bool) -> UaResult<()> {
+    if person_user_id(caller).is_none() {
+        return Ok(());
+    }
+    match caller_membership(c, caller)? {
+        Some(m) => role_permits_call(m, read_only_tool),
+        None => Err(UaError::denied(
+            "membership_required",
+            format!(
+                "{:?} holds no membership that signs in to organization {:?}; nothing ran and \
+                 nothing was written",
+                caller.label, caller.org_id
+            ),
+        )),
+    }
+}
+
+/// `OrgRole { min }` (slice M2c), as a refusal that says which condition
+/// failed: the caller is a person session whose membership, re-read now, is
+/// in an active organization and holds a role of at least `min`
+/// ([`OrgRole::satisfies`]), over a row of `target_org`. Never a hub
+/// authority: a role in one organization grants nothing in another, and
+/// nothing outside the organization.
+///
+/// **Until [`require_same_org`] moves, no organization other than the
+/// default has role authority.** That check runs first and refuses with its
+/// own reason, `org_mismatch`, never `role_required`: a caller refused by the
+/// organization check holds the role, and a `role_required` there would tell
+/// whoever lifts the check that role coverage already exists. The other
+/// refusals are `membership_required` (no membership holds the session),
+/// `organization_suspended` and `role_required`. A read error is an error.
+pub fn require_org_role(c: &Connection, caller: &Caller, min: OrgRole, target_org: &str) -> UaResult<()> {
+    require_same_org(caller, target_org)?;
+    let Some(m) = caller_membership(c, caller)? else {
+        return Err(UaError::denied(
+            "membership_required",
+            format!(
+                "{:?} holds no membership that signs in to organization {:?}",
+                caller.label, caller.org_id
+            ),
+        ));
+    };
+    if !m.org_active {
+        return Err(UaError::denied(
+            "organization_suspended",
+            format!("organization {:?} is suspended; no role in it authorizes anything", caller.org_id),
+        ));
+    }
+    if !m.role.satisfies(min) {
+        return Err(UaError::denied(
+            "role_required",
+            format!(
+                "this needs the {} role or stronger; the membership holds {}",
+                min.as_str(),
+                m.role.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the caller holds `OrgRole { min }` over a row of `target_org`
+/// ([`require_org_role`], which names the reason when it does not). A read
+/// error is an error, never `false`.
+pub fn holds_org_role(c: &Connection, caller: &Caller, min: OrgRole, target_org: &str) -> UaResult<bool> {
+    match require_org_role(c, caller, min, target_org) {
+        Ok(()) => Ok(true),
+        Err(e)
+            if matches!(
+                e.reason_code(),
+                Some("org_mismatch" | "membership_required" | "organization_suspended" | "role_required")
+            ) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// [`Authority::LocalTrustReader`]: the local unverified caller and the
@@ -290,7 +506,7 @@ mod tests {
             Authority::LocalTrustReader
         ));
         assert!(holds(&Caller::system(), Authority::LocalTrustReader));
-        for kind in [ActorKind::Agent, ActorKind::Human, ActorKind::Member] {
+        for kind in [ActorKind::Agent, ActorKind::Human, ActorKind::Person] {
             assert!(
                 !holds(&caller("x", kind, Profile::Coordinator), Authority::LocalTrustReader),
                 "{kind:?}"
@@ -364,7 +580,7 @@ mod tests {
             &caller("operator", ActorKind::Human, Profile::Operator),
             Authority::TransitionalHuman
         ));
-        for kind in [ActorKind::Agent, ActorKind::Anonymous, ActorKind::System, ActorKind::Member] {
+        for kind in [ActorKind::Agent, ActorKind::Anonymous, ActorKind::System, ActorKind::Person] {
             assert!(
                 !holds(&caller("operator", kind, Profile::Coordinator), Authority::TransitionalHuman),
                 "{kind:?}"
@@ -391,7 +607,7 @@ mod tests {
         ];
         for label in ["operator", "fleet-bot", "local"] {
             for profile in [Profile::Developer, Profile::Coordinator, Profile::Operator, Profile::Reviewer] {
-                let m = caller(label, ActorKind::Member, profile);
+                let m = caller(label, ActorKind::Person, profile);
                 for cfg in [cfg(), listed.clone()] {
                     for a in all {
                         assert!(!Authz::new(&cfg).holds(&m, &[a], DEFAULT_ORG), "{label} {profile:?} {a:?}");
@@ -438,5 +654,46 @@ mod tests {
         let any = [Authority::Operator, Authority::LifecycleOperator];
         assert!(authz.require(&fleet, &any, DEFAULT_ORG).is_ok());
         assert!(authz.require(&fleet, &[], DEFAULT_ORG).is_err(), "nothing needed is nothing held");
+    }
+
+    /// Slice M2c: the role order, and the auditor outside it. Every stored
+    /// value round-trips; any other value is no role.
+    #[test]
+    fn roles_are_ordered_with_the_auditor_outside_the_order() {
+        use OrgRole::*;
+        for r in OrgRole::ALL {
+            assert_eq!(OrgRole::parse(r.as_str()), Some(r));
+        }
+        for bad in ["hub_owner", "ORG_OWNER", "", "admin"] {
+            assert_eq!(OrgRole::parse(bad), None, "{bad}");
+        }
+        let table = [
+            (OrgOwner, [true, true, true, true, true]),
+            (OrgAdmin, [false, true, true, true, true]),
+            (TeamLead, [false, false, true, true, false]),
+            (Member, [false, false, false, true, false]),
+            (Auditor, [false, false, false, false, true]),
+        ];
+        for (role, row) in table {
+            for (min, want) in OrgRole::ALL.into_iter().zip(row) {
+                assert_eq!(role.satisfies(min), want, "{role:?} for {min:?}");
+            }
+        }
+    }
+
+    /// A role read is never needed for a caller that is no person session,
+    /// and a person session with a principal of another kind is none.
+    #[test]
+    fn only_a_person_with_a_user_principal_is_a_person_session() {
+        let mut c = caller("member-1", ActorKind::Person, Profile::Reviewer);
+        assert_eq!(person_user_id(&c), None, "no principal");
+        c.principal_kind = Some(PrincipalKind::User);
+        c.principal_id = Some("user-1".into());
+        assert_eq!(person_user_id(&c), Some("user-1"));
+        c.kind = ActorKind::Agent;
+        assert_eq!(person_user_id(&c), None, "an agent with a user principal is not a person");
+        c.kind = ActorKind::Human;
+        c.principal_kind = Some(PrincipalKind::Agent);
+        assert_eq!(person_user_id(&c), None);
     }
 }

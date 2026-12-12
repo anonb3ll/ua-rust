@@ -189,6 +189,10 @@ suspended organization refuses everything), a ledger event for a suspension,
 and any effect on `'default'` (the registry check skips it,
 `registry.rs:773`).
 
+*Since then:* M2c built the owner and auditor read-only exception, and M7 the
+`org_suspend` and `org_reactivate` tools with their ledger event;
+`'default'` cannot be suspended (open question 12).
+
 ## 2. Target model
 
 ### Ids
@@ -2187,7 +2191,7 @@ old predicate).
 this one moves every `is_human` check onto `ua-org` (the ratchet is 0), and
 **M2c** makes `authz` read a membership's role (`Member` replaced by role
 reads, `team_lead`, `member` and `auditor` signing in, the
-`MEMBER_KIND_OUTSIDE_ORG` pin to 0). Until M2c, `ActorKind::Human` stays the
+`MEMBER_KIND_OUTSIDE_ORG` pin to 0; as built below). Until M2c, `ActorKind::Human` stays the
 hub-owner authority every human check reads, and a person who is not a hub
 owner stays `Member`, holding none.
 
@@ -2243,12 +2247,233 @@ not count); the CLI's `local_caller` unit tests (a label that is no hub owner
 is never human, confirmed or not). The server and tool test harnesses run
 the bootstrap as `ua serve` does.
 
+*As built for M2c (role reads).* No schema. What a person may do inside its
+organization is its membership's role, read from the membership row on every
+call; it is never carried on the caller and never hub authority.
+
+- **`ActorKind::Member` is now `ActorKind::Person`**: a verified person who is
+  not a hub owner (serialized `person`; the M2a name `member` still reads
+  back). The kind decides nothing outside `ua-org`: an identity arm asks
+  `ua_org::authz::person` or `verified_label` (the node and device-plane
+  agent checks, `write_identity` in plans), and a role decision asks
+  `ua_org::authz`. A hub owner's session stays `ActorKind::Human`; every
+  human check stays hub authority, by id.
+- **Why two kinds, not one.** Folding `Person` into `Human` and telling a
+  hub owner apart by the principal alone would be a privilege escalation:
+  the principal fields are set where a credential becomes a caller and are
+  never deserialized, so a serialized `Caller` of a person who is not a hub
+  owner would read back as `Human`, a hub owner. The kinds also record
+  facts with different lifetimes: `Human` is an **authentication** fact,
+  fixed when the credential resolves; a person's role is an
+  **authorization** fact, re-read on every call. Two kinds keep that
+  difference in the type.
+- **Every role signs in** (`SIGN_IN_ROLES`: `org_owner`, `org_admin`,
+  `team_lead`, `member`, `auditor`). In a **suspended** organization only its
+  `org_owner` and `auditor` members sign in (`SUSPENDED_SIGN_IN_ROLES`), to
+  read only. A stored role this build does not know signs in nowhere.
+- **The role is re-read on every call** through the caller's verified
+  `('user', users.id)` principal (`ua_org::authz::caller_membership`): the
+  membership of that user in the caller's organization, under the caller's
+  own label, with an active user. A session with no such row, or a read that
+  fails, is refused (`membership_required`, or the read error); a caller with
+  no user principal (an agent, the hub, a hub owner signed in by bearer
+  token, Slack or the CLI) is not gated and holds no role.
+- **The membership gate** (`ua_org::authz::membership_gate`, run by the
+  registry before anything else for a person's session): an `auditor` makes
+  only `read_only` calls (`role_read_only`); in a suspended organization an
+  `org_owner` or `auditor` makes only `read_only` calls and every other role
+  nothing (`organization_suspended`). Agents of a suspended organization are
+  refused every tool, as before.
+- **`OrgRole { min }`** (`ua_org::authz::require_org_role`, and
+  `holds_org_role` as a yes or no): a person session whose membership,
+  re-read now, is in an active organization and holds at least `min`, over
+  a row of the caller's organization. Owner, admin, team lead and member are
+  ordered; an `auditor` is outside the order and satisfies only an auditor
+  (read) requirement, which an owner and an admin also satisfy and a team
+  lead or member does not.
+- **Until `require_same_org` moves, no organization other than the default
+  has role authority.** `require_org_role` runs that check first, so an
+  admin of another organization is refused even over its own
+  organization's rows. The refusal says so (`org_mismatch`), never
+  `role_required`: that reason would outlive the condition and tell whoever
+  moves `require_same_org` that role coverage already exists. The other
+  reasons are `membership_required`, `organization_suspended` and
+  `role_required`. A test pins it, and fails the day the check moves.
+
+Role to authority, as built:
+
+| Role | Hub authority | Calls | `OrgRole { min }` it satisfies |
+|---|---|---|---|
+| `org_owner` | none (a hub owner's is by id) | read and write; in a suspended organization read only | every `min` |
+| `org_admin` | none | read and write; nothing in a suspended organization | `org_admin`, `team_lead`, `member`, `auditor` |
+| `team_lead` | none | read and write; nothing in a suspended organization | `team_lead`, `member` |
+| `member` | none | read and write; nothing in a suspended organization | `member` |
+| `auditor` | none | read only; read only in a suspended organization | `auditor` |
+
+`team_lead` holds nothing a `member` does not: teams and approval routing
+(`organization.v3`, `organization.v4`) do not exist yet, so no approval is
+routed to a team and no site asks `team_lead`.
+
+**Unchanged: hub owner.** No authority site moved to a role. Each site that
+asks `ua_org::authz::human` (or `Authority::Operator` /
+`TransitionalHuman`) still needs a hub owner; `docs/organization.md`'s tool
+table names a tenant role for some, and each of those moves in its own
+change with its own architecture read, because each grants a person who is
+not a hub owner something new:
+
+| Sites | Spec role | Why not here |
+|---|---|---|
+| `families/tokens.rs`, human credentials | `org_admin` | token issuance stays off (#2800) |
+| `families/managed_secrets.rs` | `org_admin` | a new grant of secrets to a non-owner |
+| `families/governance/*` (claim release, proposals, operator actions) | `org_admin` | a new grant |
+| `families/node_queue/*`, `families/dispatch` | `org_admin` of the node's organization | a new grant |
+| `families/memory/*` broadcast and salience above 0.8 | `org_admin` | a new grant |
+| `families/routines.rs`, `families/wake.rs` | the owner, or `org_admin` | a new grant |
+| `approvals.rs` | routed by team | no teams yet |
+| team spec commit, `team_up`, proposal apply | `team_lead` / `org_admin` | no teams yet |
+| `families/mcp/*`, `github/authz.rs`, `vault/*`, `zulip.rs`, `relay/*`, `config_revisions.rs` | hub owner | the spec keeps them hub-scoped |
+| `capability.rs` hub boundaries | hub owner | the spec keeps them hub-scoped |
+
+**Order of the grants.** One change per grant, each with its own
+architecture read, in order of rising consequence: every grant widens a
+site from hub-owner-only, so the mechanism is proven first where a wrong
+answer costs least. The order is routines and wake, then memory broadcast,
+then governance, then node queue and dispatch, and managed secrets last, so
+that credentials are reached only after three landings have exercised the
+mechanism. Tokens wait on #2800; approvals and team specs wait for teams.
+
+**Every adapter passes the gate.** `Registry::call` is the one path a tool
+runs by, and every route a Control Center session can use goes through it:
+`/api/tools/{name}`, the compat task, approval and node routes, the inbox,
+platform and proposal routes, and the `/ui` forms. The approval request
+route writes its row itself, but only after `Registry::approval_request`
+has passed the gate **as a write**, whatever the requested tool does: filing
+a request is a row in the queue and a notice to whoever must act, so an
+auditor files none, not even for a read (`role_read_only`), and the rule
+does not depend on the requested tool's classification. `/mcp` refuses a cookie outright.
+
+The ratchet: `PERSON_KIND_OUTSIDE_ORG` (formerly `MEMBER_KIND_OUTSIDE_ORG`)
+3 -> 0, held as an equality; `ua-tools`'s `actor_kind_check` fell from 34 to
+27.
+
+Tests: `crates/ua-org/tests/humans.rs` (every role signs in; a suspended
+organization admits only owners and auditors; a role is re-read from the
+membership and is never hub authority, for every role; an auditor reads
+only; a same-named membership in another organization grants nothing; a
+renamed or removed membership refuses; a read failure refuses);
+`crates/ua-org/src/authz.rs` unit tests (the role order; only a person with a
+user principal is a person session); `crates/ua-tools/tests/role_gate.rs`
+(the registry gate: auditor, suspended organization, a membership that no
+longer holds the session, an auditor filing no approval request even for a
+read); the reason test in `humans.rs` (an admin of
+another organization is refused with `org_mismatch`, and a role refusal in
+the default organization with `role_required`); and
+`crates/ua-server/tests/login.rs` `an_auditor_session_writes_through_no_adapter`
+(an auditor's cookie session is refused a write through the tool endpoint,
+the compat create, update and approval request, and the `/ui` form, and
+nothing is written).
+
 **M3. Membership administration** (no schema). Add, remove, rename and
 role-set a membership; two-person rules (*Credentials for people*); the last
 owner; user suspension by a hub owner; removal revokes. `org_create` exists
 and refuses `enrollment_closed` outside a rehearsal store. Tests:
 `crates/ua-org/tests/memberships.rs` (switching, removal mid-session, last
 owner, enrolment closed). Rollback: revert.
+
+*As built for M3 (membership administration).* No schema. The rules are
+`ua_org::members`, the SQL `ua_store::people`, and the tools (family `org`)
+`org_member_list`, `org_member_add`, `org_member_remove`,
+`org_member_rename`, `org_member_set_role`, `user_suspend`,
+`user_reactivate` and `org_create`. A membership is named by its user id,
+never by its name, and the organization is the caller's (the owner repair
+below is the one exception). Each change
+is one write transaction with one ledger event (`agent.org.membership`,
+`agent.user.status`, `agent.org.created`) naming the ids, the old and new
+values, the actor, and `exempt: "hub_owner"` whenever a hub owner made a
+two-person change alone; both of the first two channels make an open event
+stream re-check its caller at once.
+
+- **Who administers.** A hub owner in the default organization makes every
+  change and is exempt from two-person (*Credentials for people*). A person
+  session needs `org_admin` for a membership below owner and `org_owner` for
+  an owner's (`require_org_role`, so the default organization only while
+  `require_same_org` binds; elsewhere `org_mismatch`). An agent is refused
+  `person_required`; an auditor never gets past the gate.
+- **Two-person before M5.** Granting `team_lead`, `org_admin` or
+  `org_owner`, and adding an existing user who holds another membership or is
+  a hub owner, are refused `two_person_required` unless a hub owner makes
+  them; the refusal names the operation and the required authority
+  (`org_admin`, `org_owner` or `hub_owner`). So an `org_owner` person
+  session cannot grant an elevated role even in its own organization; that is
+  the rule until M5, not a defect (`organization.md`, *Credentials for
+  people*). No request parks in the
+  tool-fingerprint approval queue, which cannot record an authority. An
+  `org_admin` alone adds a new user as `member` or `auditor`, and removes,
+  renames or demotes memberships below owner.
+- **The last owner** is an `org_owner` membership of an **active** user. A
+  removal or demotion counts the owners **after its own write, in the same
+  transaction**, and refuses `last_owner` (rolling back) when none is left,
+  so two concurrent demotions cannot each see the other owner and both
+  commit. Suspending a user is not refused for this; the event reports any
+  organization it leaves without an active owner, because suspension is how
+  a hub owner stops a compromised account.
+- **The owner repair** makes that report actionable. Nobody inside such an
+  organization can grant an owner (an `org_admin` cannot grant `org_owner`,
+  and a hub owner's changes are pinned to the default organization), so
+  `org_member_set_role` takes an optional `org_id` for one case only: a hub
+  owner in the default organization grants `org_owner` in another
+  organization to an active user who already holds a membership there. Any
+  other caller is refused `hub_owner_required`, any other role
+  `owner_repair_only`, a suspended user `user_suspended`, and a user with no
+  membership there is not found. The event goes to that organization's ledger
+  with `exempt: "hub_owner"` and `repair: true`.
+- **The roster** (`org_member_list`) is read by any person of the
+  organization, whatever its role (a `member` and an auditor included), and
+  by a hub owner; an agent is refused `person_required`.
+- **A hub owner's membership** changes only by a hub owner
+  (`hub_owner_required`), so a tenant `org_owner` of the default organization
+  cannot strip a hub owner's sign-in to it.
+- **Names** are valid person names, unique per organization case-insensitively
+  (the schema's `org_memberships_org_name_nocase` index and triggers, checked
+  first in the write path as `name_taken`), never a label an agent holds
+  (`name_taken`), and never another user's bootstrap tombstone label
+  (`name_reserved`, a hub owner's credential label), which is reserved in
+  every organization, not only the default one. The hub owner may take its
+  own back.
+- **Removal revokes** the user's Control Center sessions in that organization
+  only, in the same transaction; its other organizations, login links and
+  passkeys are untouched (a login link signs in only where a membership
+  remains). Approvals the person requested in that organization are left as
+  they are: an approval belongs to its request, and the requester leaving
+  does not undo a decision an approver made. Do not cascade them.
+- **Suspension** (`user_suspend`, hub owner only, the row is global) ends
+  every Control Center credential of the user
+  (`revoke_user_credentials`, passkeys kept); `user_reactivate` restores the
+  row and no credential. The last active hub owner cannot be suspended
+  (`last_hub_owner`).
+- **`org_create`** is hub owner only and refused `enrollment_closed` unless the
+  store carries the rehearsal marker, the same `ledger_meta` marker `ua serve`
+  refuses to serve, so one switch gates both. It inserts the organization and
+  its first `org_owner`, an existing active user re-read in the same
+  transaction, together; the creator gets no membership.
+- **Not here:** `org_memberships.profile` resolution. A person session stays on
+  `reviewer`, which sees the `org_*` tools.
+
+`read_only` is security metadata since M2c (an auditor, and an owner of a
+suspended organization, run only `read_only` tools), so
+`crates/ua-tools/tests/read_only_audit.rs` pins the set of `read_only` tools
+and refuses one named for a write or routing actions, apart from listed
+exceptions with their reasons. It checks declarations, not handlers.
+
+Tests: `crates/ua-tools/tests/memberships.rs`, through the registry on a real
+store (a hub owner's changes and their recorded exemption; an `org_admin`
+alone, and the two-person refusals naming their authority; agents, auditors,
+members and another organization's admin refused; the last active owner,
+including a suspended owner not counting; two concurrent demotions on a
+file-backed store leaving exactly one owner; names; removal revoking only that
+organization's session; suspension; the owner repair and each of its
+refusals; `org_create` closed outside a rehearsal store);
+`crates/ua-server/src/events.rs` (both channels re-check a stream).
 
 **M4. [schema] Flat teams.** `organization.v3.teams`: `teams` and
 `team_members (org_id, team_id, principal_kind, principal_id, role IN
@@ -2273,6 +2498,86 @@ scope, hub owner; `'default'` cannot be suspended (open question 12); the
 owner and auditor read-only exception in `require_caller_org`; scheduled jobs
 skip a suspended organization; ledger events with ids. Tests:
 `crates/ua-tools/tests/org_suspension.rs`, §10 row 10. Rollback: revert.
+
+*As built for M7 (organization suspension).* No schema. `org_suspend` and
+`org_reactivate` (family `org`; `ua_org::members::suspend_org` and
+`reactivate_org`) are a hub owner's (`hub_owner_required` for anyone else,
+including the organization's own owner) and name the organization by id;
+`'default'` is refused `default_organization`, and an unknown id is
+`not_found`. Each change sets `orgs.status` and appends one
+`agent.org.status` event on the changed organization's own ledger (`org_id`,
+`old_status`, `status`, an optional reason of at most 500 characters, `by`);
+repeating a change writes nothing and answers `changed: false`.
+
+- **Recovery runs from the default organization.** A hub owner lifts a
+  suspension acting in `'default'`. A hub owner whose session is in the
+  suspended organization is refused `organization_suspended` there like every
+  other caller of it, not `hub_owner_required`: the registry refuses before
+  the tool runs. Nobody inside the organization can reactivate it.
+- **Which ledger records what.** The rule is written once here so later
+  slices keep it: a change to **hub-scoped** state (a `users` row, which is
+  global: `user_suspend`, `user_reactivate`) is recorded on the default
+  organization's ledger; a change to **one organization's** state (its
+  memberships, its `orgs.status`, its creation, the owner repair) is recorded
+  on that organization's own ledger, where its owners and auditors read it.
+  A hub owner reads both: as an unrestricted reader, `event_log_query` from
+  the default organization returns another organization's `agent.org.status`
+  events too (pinned in `org_suspension.rs`), and `orgs.status` is the
+  current state.
+
+- **What a suspension does.** Every caller of the organization is refused
+  `organization_suspended` from its next call at the registry
+  (`require_caller_org`), except that its owners and auditors make
+  `read_only` calls (slice M2c, `ua_org::authz::role_permits_call`). Its open
+  event streams re-check at once on the event and close, owners and auditors
+  included: they read through tools. So a Control Center view that updates
+  only from the stream looks frozen, not refused; it must re-read through a
+  tool (and show the suspension) when its stream closes. The default
+  organization, and an identically named agent in it, are unaffected.
+- **Live runs end.** After the change commits, `org_suspend` cancels every
+  live dispatch run of the organization (`claimed`, `launched` or `running`,
+  no termination recorded) through the `dispatch_cancel` path, with failure
+  reason `organization_suspended` (plus the suspension's reason). The run
+  ends `cancelled` at once: terminal, never retried, its run credential
+  revoked with the intent, instead of calling on and being refused until its
+  lease runs out. The answer lists them as `runs_stopped`. Suspension refuses
+  every other dispatch write in the organization (`node_queue::require_org`),
+  so this one stop skips that check, and only while the organization is
+  suspended (`dispatch::stop_runs_of_suspended_org`). A run the suspension
+  cancelled stays cancelled after reactivation; resuming it is the agent's
+  ordinary `dispatch_resume`. The stop runs on every `org_suspend` call, a
+  repeat included: it selects live runs only, so a repeat that finds none
+  answers `runs_stopped: []`, and a run that survived the first stop (a
+  failed read, or a run that went live in the window) is ended by calling
+  `org_suspend` again, since `dispatch_cancel` refuses inside a suspended
+  organization. A failure in the stop never fails the call: the suspension
+  has committed, so the answer carries `runs_stopped_error` beside it. The
+  `agent.org.status` event is written before the stop and does not list the
+  runs; each cancellation records its own dispatch event with the
+  `organization_suspended` failure reason, which is what links it to the
+  suspension. A reactivation racing the stop can at worst cancel a run in a
+  just-reactivated organization, which fails safe.
+- **What it does not do.** Nothing is revoked: the organization's sessions
+  and agent tokens stay, refused, so reactivation restores them from their
+  next call. The event reports how many live sessions (judged on the hub
+  clock, `Config::clock`) and active agent tokens were kept.
+- **Scheduled work** already skipped a suspended organization before M7, each
+  where it lives: routines (`routines.rs`, the tick and the release of
+  queued tasks), node commands (`node_queue/command.rs`), GitHub polling and
+  webhook routes (`github/credentials.rs`), and memory backfill
+  (`ua-memory/src/maintenance.rs`). Those tests set `orgs.status` directly;
+  M7's tests drive it through the tools.
+
+Tests: `crates/ua-tools/tests/org_suspension.rs` (a suspended organization's
+agent, admin and member refused for reads and writes, owner and auditor
+reads only, the default organization's same-named agent working on, both
+changes repeated without effect, one event each on B's ledger; nobody but a
+hub owner, never `'default'`, unknown ids and over-long reasons refused with
+nothing written; sessions and tokens kept and working after reactivation, the
+kept-session count on a fixed hub clock; a live run cancelled terminal with
+`organization_suspended` and not retried, a finished run untouched, and the
+hub owner reading B's event from the default organization);
+`crates/ua-server/src/events.rs` (the channel re-checks a stream).
 
 **M8. [schema] Platform recovery.** `org_recovery_proposals` for the
 cooling-off grant; `ua org recover-owner` and `ua org adopt-owner` on the hub
@@ -2310,7 +2615,7 @@ test file is `crates/ua-tools/tests/identity_two_org.rs` unless named.
 | 7 | Approve A's request from B as one human with both memberships | **not-built**: no memberships | M5 |
 | 8 | Forget `agent-1` in A, re-register | partial: built by I7b for what the forget owns (`identity_two_org.rs`, `row_8_*`): the forget acts on the id, revokes every token, OAuth sign-in (by `oauth_grants.org_id`, in B too) and session credential bound to it, including one issued under an earlier name, deletes the agent row (closing its interval), lifecycle row and profile bindings by id; the label registered again gets a new id that no credential, binding or lifecycle row names. Built by I7c in the same test: a delegation to the forgotten id is neither claimed nor completed by the new holder, an approval it requested with its pair is not the new holder's to deny, its approved pass is not the new holder's to spend (`approvals_tenant.rs`), and its retired node is refused to the new holder as `node_owned_elsewhere`. Built by I7d for the registry (`row_8_a_forgotten_agents_grant_and_seat_are_not_its_labels_next_holders`): a role grant and a seat the tools wrote are bound to the forgotten id, so the new holder holds neither until an operator grants them again, which rebinds them. **Not-built, pinned as carry-over:** a legacy grant with no pair stays matched by label until I8d (open question 15) | I8d |
 | 9 | `enforce_auth` off while B active | built (`auth_multi_org.rs:99`, `:271`) | — |
-| 10 | Suspend B, act as B and A | partial: refusal built as `organization_suspended` (`agents_tenant.rs:930`, `nodes_tenant.rs:772`); **owner/auditor reads and the suspend action not-built** | M7 |
+| 10 | Suspend B, act as B and A | built: `org_suspend` / `org_reactivate` (M7), refusal `organization_suspended` with owner and auditor reads (M2c), A unaffected (`org_suspension.rs`; also `agents_tenant.rs:930`, `nodes_tenant.rs:772`) | M7 |
 | 11 | Rename `agent-1` in A | **not-built**: no rename | I10 |
 | 12 | Restore the pre-migration backup | partial: backup and restore exist (`backup.rs:1007`, `:1437`); the drill is **not-built** | I3, I12 |
 | 13 | Person `builder-1` in B; agent and person `builder-1` in A | partial: schema built by M1 (`people.rs`, `people_schema.rs`); authentication built by M2a: the bootstrap creates users, login and switching choose a membership by user id, every request re-validates it, and a person `builder-1` in B never authenticates or resolves as A's agent or person `builder-1` (`humans.rs`, `login.rs`). Authority still reads `is_human` at 37 sites until M2b, and only a hub owner's session (by user id) acts as human there; any other person acts as `member`; membership administration is M3 | M2b, M3 |

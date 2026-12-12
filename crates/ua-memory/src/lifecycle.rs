@@ -88,7 +88,7 @@ pub async fn delete(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRes
 /// names the identities whose deletes only a human may undo.
 pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaResult<Value> {
     let caller = caller.clone();
-    // Only what `Config::is_human` reads, not the whole config.
+    // Only the human identities list, not the whole config.
     let humans = cfg.human_identities.clone();
     let clock = cfg.clock;
     db.write_async(move |tx| {

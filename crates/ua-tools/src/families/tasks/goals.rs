@@ -284,7 +284,13 @@ fn add(tx: &mut ua_store::WriteTx<'_>, org: &str, p: AddParams, who: &str) -> Ua
         params![org, title, statement, p.parent_goal_id, project, who, ts],
     )?;
     let id = tx.last_insert_rowid();
-    emit(tx, org, "agent.goal.created", json!({ "goal_id": id, "parent_goal_id": p.parent_goal_id }), who)?;
+    emit_for_org(
+        tx,
+        org,
+        "agent.goal.created",
+        json!({ "goal_id": id, "parent_goal_id": p.parent_goal_id }),
+        who,
+    )?;
     goal_reply(tx, org, id)
 }
 
@@ -382,7 +388,13 @@ fn link(
         }
     } else {
         goal_links::link(tx, org, p.task_id, p.goal_id, who, actor, caps)?;
-        emit(tx, org, "agent.goal.linked", json!({ "task_id": p.task_id, "goal_id": p.goal_id }), who)?;
+        emit_for_org(
+            tx,
+            org,
+            "agent.goal.linked",
+            json!({ "task_id": p.task_id, "goal_id": p.goal_id }),
+            who,
+        )?;
     }
     let served = goal_links::served_goal_tx(tx, org, p.task_id)?;
     Ok(json!({
@@ -416,7 +428,7 @@ fn unlink(
         Some(_) => {}
     }
     goal_links::unlink(tx, org, p.task_id, actor)?;
-    emit(tx, org, "agent.goal.unlinked", json!({ "task_id": p.task_id, "goal_id": p.goal_id }), who)?;
+    emit_for_org(tx, org, "agent.goal.unlinked", json!({ "task_id": p.task_id, "goal_id": p.goal_id }), who)?;
     Ok(json!({ "task_id": p.task_id, "goal_id": p.goal_id, "edge": EDGE_TASK, "unlinked": true }))
 }
 
@@ -441,7 +453,7 @@ fn edit(tx: &mut ua_store::WriteTx<'_>, org: &str, p: EditParams, who: &str) -> 
     if statement.is_some() {
         fields.push("statement");
     }
-    emit(tx, org, "agent.goal.updated", json!({ "goal_id": p.goal_id, "fields": fields }), who)?;
+    emit_for_org(tx, org, "agent.goal.updated", json!({ "goal_id": p.goal_id, "fields": fields }), who)?;
     goal_reply(tx, org, p.goal_id)
 }
 
@@ -469,11 +481,11 @@ fn set_status(
         params![status, now(), p.goal_id, org],
     )?;
     let channel = if status == "open" { "agent.goal.reopened" } else { "agent.goal.closed" };
-    emit(
+    emit_for_org(
         tx,
         org,
         channel,
-        json!({ "goal_id": p.goal_id, "from": current, "status": status, "reason": ledger_text(org, &reason) }),
+        json!({ "goal_id": p.goal_id, "from": current, "status": status, "reason": reason }),
         who,
     )?;
     goal_reply(tx, org, p.goal_id)

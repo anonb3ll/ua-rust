@@ -293,13 +293,23 @@ async fn another_organization_stays_on_task_goal_links() {
     h.goal_ok(&b, "unlink", json!({ "task_id": tb, "goal_id": gb })).await;
     assert_eq!(h.count("SELECT COUNT(*) FROM task_goal_links"), 0);
     assert_eq!(h.count("SELECT COUNT(*) FROM graph_nodes"), 0);
-    // Organization B's events stay neutral.
+    // Organization B's goal link/unlink events land in organization B's own
+    // ledger partition with the acting originator, never in `default`.
     assert_eq!(
         h.count(
-            "SELECT COUNT(*) FROM event_log WHERE channel IN ('agent.goal.linked', 'agent.goal.unlinked') \
-             AND originator <> 'system'"
+            "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' \
+             AND channel IN ('agent.goal.linked', 'agent.goal.unlinked')"
         ),
         0
+    );
+    assert_eq!(
+        h.count(&format!(
+            "SELECT COUNT(*) FROM event_log WHERE org_id = 'org-b' \
+             AND channel IN ('agent.goal.linked', 'agent.goal.unlinked') \
+             AND originator = '{}'",
+            b.label
+        )),
+        2
     );
 }
 

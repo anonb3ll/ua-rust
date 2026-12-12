@@ -290,8 +290,7 @@ async fn append(ctx: ToolCtx, p: AppendParams) -> UaResult<Value> {
                 thread_revision: revision,
                 created_at: ts,
             })?;
-            let mentions = if org == ua_core::DEFAULT_ORG { json!(mentions) } else { Value::Null };
-            emit(
+            emit_for_org(
                 tx,
                 &org,
                 "agent.task.commented",

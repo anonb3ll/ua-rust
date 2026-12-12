@@ -979,6 +979,7 @@ async fn suspended_orgs_are_skipped_by_tick_and_release_queued() {
         "agent.routine.paused",
         "agent.routine.released",
         "agent.routine.fire_reconciled",
+        "agent.task.created",
     ] {
         assert!(
             h.count(&format!("SELECT COUNT(*) FROM event_log WHERE channel = '{ch}' AND org_id = 'org-b'"))
@@ -1005,7 +1006,7 @@ async fn member_owner_can_pause_and_fire_own_routine_without_running_workflow_as
     let reg = builtin_registry();
     let member = Caller {
         label: "member-1".into(),
-        kind: ActorKind::Member,
+        kind: ActorKind::Person,
         profile: Profile::Coordinator,
         enforce_profile: true,
         session_key: Some("m1".into()),

@@ -250,6 +250,139 @@ async fn an_oversized_packet_is_trimmed_to_the_cap() {
     assert!(p.to_string().len() <= 16_384, "{}", p.to_string().len());
 }
 
+#[tokio::test]
+async fn packet_marks_superseded_decisions_and_enforces_visibility() {
+    let e = Env::new();
+    let bind_agent = |label: &str| {
+        let e = &e;
+        let plain = agent(label);
+        let label = label.to_string();
+        async move {
+            e.ok(&plain, "agent_heartbeat", json!({})).await;
+            let id: String = e
+                .hub
+                .db()
+                .read(move |c| {
+                    Ok(c.query_row("SELECT agent_id FROM agents WHERE label = ?1", [&label], |r| r.get(0))?)
+                })
+                .unwrap();
+            Caller { principal_kind: Some(ua_core::PrincipalKind::Agent), principal_id: Some(id), ..plain }
+        }
+    };
+    let owner = bind_agent("builder-1").await;
+    let peer = bind_agent("builder-2").await;
+    let task = e.ok(&owner, "task_add", json!({ "title": "Release packaging format" })).await["id"]
+        .as_i64()
+        .unwrap();
+
+    // Org-visible decision superseded by a revised org-visible decision.
+    let old_org = e
+        .ok(
+            &owner,
+            "memory_save",
+            json!({
+                "title": "Release packaging format (initial)",
+                "content": "Release packaging format uses tarball archives.",
+                "visibility": "org",
+                "evidence": [format!("task:{task}")],
+            }),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let new_org = e
+        .ok(
+            &owner,
+            "memory_save",
+            json!({
+                "title": "Release packaging format (revised)",
+                "content": "Release packaging format uses deterministic zip bundles.",
+                "visibility": "org",
+                "supersedes": old_org,
+                "evidence": [format!("task:{task}")],
+            }),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Private note owned by `owner`, later superseded by an org-visible note.
+    // `owner` may see the lineage to its private note; `peer` must not.
+    let old_priv = e
+        .ok(
+            &owner,
+            "memory_save",
+            json!({
+                "title": "Private release packaging draft",
+                "content": "Private draft for release packaging format.",
+                "visibility": "private",
+                "evidence": [format!("task:{task}")],
+            }),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let new_from_priv = e
+        .ok(
+            &owner,
+            "memory_save",
+            json!({
+                "title": "Release packaging checklist",
+                "content": "Org-visible release packaging format checklist.",
+                "visibility": "org",
+                "supersedes": old_priv,
+                "evidence": [format!("task:{task}")],
+            }),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Owner sees both org and own-private supersession lineage; superseded notes stay out of `memory`.
+    let p_owner = e.ok(&owner, "session_packet", json!({ "task_id": task })).await;
+    assert_eq!(p_owner["labels"]["source_tiers"]["superseded_decisions"], "T2");
+    let mem_owner = p_owner["memory"].as_array().unwrap();
+    assert!(!mem_owner.iter().any(|m| m["id"] == old_org || m["id"] == old_priv), "{p_owner}");
+    let cur_org = mem_owner.iter().find(|m| m["id"] == new_org).unwrap();
+    assert_eq!(cur_org["supersedes"], json!([old_org]));
+    let cur_priv = mem_owner.iter().find(|m| m["id"] == new_from_priv).unwrap();
+    assert_eq!(cur_priv["supersedes"], json!([old_priv]));
+    let sup_owner = p_owner["superseded_decisions"].as_array().unwrap();
+    let sup_org_entry = sup_owner.iter().find(|s| s["id"] == old_org).unwrap();
+    assert_eq!(sup_org_entry["superseded_by"], new_org);
+    assert_eq!(sup_org_entry["superseded_by_title"], "Release packaging format (revised)");
+    assert_eq!(sup_org_entry["trust"]["level"], "untrusted");
+    assert_eq!(sup_org_entry["trust"]["source"], "memory");
+    let sup_priv_entry = sup_owner.iter().find(|s| s["id"] == old_priv).unwrap();
+    assert_eq!(sup_priv_entry["superseded_by"], new_from_priv);
+
+    // Same-org peer sees org supersession lineage, but never learns of owner's private superseded note.
+    let p_peer = e.ok(&peer, "session_packet", json!({ "task_id": task })).await;
+    let mem_peer = p_peer["memory"].as_array().unwrap();
+    let peer_org = mem_peer.iter().find(|m| m["id"] == new_org).unwrap();
+    assert_eq!(peer_org["supersedes"], json!([old_org]));
+    let peer_from_priv = mem_peer.iter().find(|m| m["id"] == new_from_priv).unwrap();
+    assert!(
+        peer_from_priv.get("supersedes").is_none(),
+        "private superseded note leaked into supersedes for peer: {peer_from_priv}"
+    );
+    let sup_peer = p_peer["superseded_decisions"].as_array().unwrap();
+    assert!(sup_peer.iter().any(|s| s["id"] == old_org), "{p_peer}");
+    assert!(
+        !sup_peer.iter().any(|s| s["id"] == old_priv),
+        "private superseded note leaked into superseded_decisions for peer: {p_peer}"
+    );
+    assert!(!p_peer.to_string().contains(&old_priv), "private note id leaked anywhere in peer packet");
+    assert!(
+        !p_peer.to_string().contains("Private release packaging draft"),
+        "private note title leaked anywhere in peer packet"
+    );
+}
+
 // --- propose_session_learnings -----------------------------------------------------------------
 
 const FIXED: &str = "The import failed with an error on large files; fixed by streaming the upload instead.";

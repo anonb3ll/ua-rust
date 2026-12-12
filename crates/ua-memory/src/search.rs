@@ -28,8 +28,8 @@ use serde_json::{Value, json};
 use ua_core::{Config, UaError, UaResult};
 use ua_store::Db;
 use ua_store::memory_lexical::{
-    self, EligibleCorpus, MemoryEligibility, ReadSnapshot, RelatedMemoryRow, filter_or_tokens_for_kept_terms,
-    score_pass, tokenize_query_tokens,
+    self, EligibleCorpus, MemoryEligibility, ReadSnapshot, RelatedMemoryRow, SupersededMemoryRow,
+    filter_or_tokens_for_kept_terms, score_pass, tokenize_query_tokens,
 };
 
 use super::embed::{self, BruteForceIndex, VectorIndex, embedder_for_org};
@@ -164,6 +164,15 @@ pub fn related_memory_rows(
     limit: usize,
 ) -> UaResult<Vec<RelatedMemoryRow>> {
     memory_lexical::related_memory_scoped(conn, &scope.org, scope.vis.memory_owner_binds(), tokens, limit)
+}
+
+/// The notes `scope` can see that one of `live_ids` superseded, oldest first.
+pub fn superseded_lineage_rows(
+    conn: &Connection,
+    scope: &ReadScope,
+    live_ids: &[String],
+) -> UaResult<Vec<SupersededMemoryRow>> {
+    memory_lexical::superseded_by_scoped(conn, &scope.org, scope.vis.memory_owner_binds(), live_ids)
 }
 
 fn gather(

@@ -1,28 +1,98 @@
 //! MCP adapter on the official `rmcp` SDK.
 //!
-//! Tool listing and calls are implemented by hand (not with the macro
-//! router) so the list is filtered per caller profile and every call goes
-//! through the governed registry.
+//! Tool listing/calls and resource listing/reads are implemented by hand (not
+//! with the macro router) so every list is filtered per caller profile and
+//! session grant, and every read or call goes through the governed
+//! [`ua_tools::Registry::call`] path (never reading SQLite directly or
+//! bypassing organization, role, visibility, or audit checks).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListToolsResult,
-    PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListResourceTemplatesResult,
+    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
+    ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
-use ua_core::Caller;
 use ua_core::identity::Transport;
+use ua_core::{Caller, UaError};
 use ua_tools::ToolDef;
 use ua_tools::grant::{self, SessionGrant};
 
 use crate::AppState;
 use crate::auth::{AuthIdentity, LOCAL_LABEL, caller_for, session_key};
+
+const MIME_JSON: &str = "application/json";
+
+struct StaticResourceSpec {
+    uri: &'static str,
+    name: &'static str,
+    description: &'static str,
+    backing_tool: &'static str,
+}
+
+struct ResourceTemplateSpec {
+    uri_template: &'static str,
+    name: &'static str,
+    description: &'static str,
+    backing_tool: &'static str,
+}
+
+const STATIC_RESOURCES: &[StaticResourceSpec] = &[
+    StaticResourceSpec {
+        uri: "ua://tasks/open",
+        name: "open-tasks",
+        description: "Open tasks visible in the caller's organization (compact view).",
+        backing_tool: "task_list",
+    },
+    StaticResourceSpec {
+        uri: "ua://tasks/doing",
+        name: "doing-tasks",
+        description: "In-progress tasks visible in the caller's organization (compact view).",
+        backing_tool: "task_list",
+    },
+    StaticResourceSpec {
+        uri: "ua://memory/recent",
+        name: "recent-memory",
+        description: "Most recent organizational memory notes visible to the caller.",
+        backing_tool: "memory_list",
+    },
+];
+
+const RESOURCE_TEMPLATES: &[ResourceTemplateSpec] = &[
+    ResourceTemplateSpec {
+        uri_template: "ua://tasks/{id}/packet",
+        name: "task-packet",
+        description: "Scoped cross-harness session packet for a task (goal, workflow, handoffs, memory).",
+        backing_tool: "session_packet",
+    },
+    ResourceTemplateSpec {
+        uri_template: "ua://memory/{id}",
+        name: "memory-note",
+        description: "Full organizational memory note visible to the caller.",
+        backing_tool: "memory_get",
+    },
+    ResourceTemplateSpec {
+        uri_template: "ua://memory/search/{query}",
+        name: "memory-search",
+        description: "Scoped hybrid search across organizational memory (percent-encoded query).",
+        backing_tool: "memory_search",
+    },
+];
+
+/// Parsed route for a `ua://` MCP resource URI (tasks and memory).
+#[derive(Debug, PartialEq, Eq)]
+struct ResourceRoute {
+    tool: &'static str,
+    args: Value,
+}
 
 /// One MCP server instance. For stdio, `fixed_caller` is the local caller.
 #[derive(Clone)]
@@ -62,6 +132,34 @@ impl UaMcp {
         let parts = ctx.extensions.get::<axum::http::request::Parts>();
         parts.and_then(|p| p.extensions.get::<AuthIdentity>()).and_then(|id| id.grant.clone())
     }
+
+    /// Names of tools visible to this request's caller under its profile and grant.
+    async fn visible_tool_names(&self, ctx: &RequestContext<RoleServer>) -> BTreeSet<&'static str> {
+        let caller = self.caller(ctx);
+        let registry = &self.state.registry;
+        grant::scope(self.grant(ctx), async { registry.visible_to(&caller).map(|def| def.name).collect() })
+            .await
+    }
+
+    /// Invoke one governed registry tool under this request's caller and grant.
+    async fn invoke(
+        &self,
+        ctx: &RequestContext<RoleServer>,
+        tool: &str,
+        args: Value,
+    ) -> Result<Value, UaError> {
+        let caller = self.caller(ctx);
+        let (registry, hub, name) = (self.state.registry.clone(), self.state.hub.clone(), tool.to_string());
+        // Its own tracked task: a shutdown waits for the call to finish (up
+        // to its grace period) even if the session awaiting it is dropped.
+        let call =
+            grant::scope(self.grant(ctx), async move { registry.call(&hub, &caller, &name, args).await });
+        self.state
+            .calls
+            .spawn(call)
+            .await
+            .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
+    }
 }
 
 pub fn to_mcp_tool(def: &ToolDef) -> Tool {
@@ -74,9 +172,115 @@ pub fn to_mcp_tool(def: &ToolDef) -> Tool {
     tool
 }
 
+/// Percent-decode a URI component, failing closed on malformed escapes, NUL
+/// bytes, or invalid UTF-8.
+fn percent_decode(input: &str) -> Result<String, &'static str> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("malformed percent-encoding in resource URI");
+            }
+            let hi = hex_val(bytes[i + 1]).ok_or("malformed percent-encoding in resource URI")?;
+            let lo = hex_val(bytes[i + 2]).ok_or("malformed percent-encoding in resource URI")?;
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return Err("NUL byte is not allowed in resource URI");
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if bytes[i] == 0 {
+                return Err("NUL byte is not allowed in resource URI");
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "resource URI is not valid UTF-8")
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Resolve a `ua://` resource URI into its single governed tool call.
+fn parse_resource_uri(uri: &str) -> Result<ResourceRoute, ErrorData> {
+    let rest = uri.strip_prefix("ua://").ok_or_else(|| {
+        ErrorData::resource_not_found(format!("unsupported resource URI scheme: {uri:?}"), None)
+    })?;
+    match rest {
+        "tasks/open" => {
+            Ok(ResourceRoute { tool: "task_list", args: json!({ "status": "open", "fields": "compact" }) })
+        }
+        "tasks/doing" => {
+            Ok(ResourceRoute { tool: "task_list", args: json!({ "status": "doing", "fields": "compact" }) })
+        }
+        "memory/recent" => Ok(ResourceRoute { tool: "memory_list", args: json!({ "limit": 25 }) }),
+        _ => {
+            if let Some(tail) = rest.strip_prefix("tasks/")
+                && let Some(raw_id) = tail.strip_suffix("/packet")
+            {
+                let id: i64 = raw_id.parse().map_err(|_| {
+                    ErrorData::invalid_params(format!("invalid task id in resource URI: {uri:?}"), None)
+                })?;
+                if id <= 0 {
+                    return Err(ErrorData::invalid_params(
+                        format!("task id must be positive in resource URI: {uri:?}"),
+                        None,
+                    ));
+                }
+                return Ok(ResourceRoute { tool: "session_packet", args: json!({ "task_id": id }) });
+            }
+            if let Some(raw_query) = rest.strip_prefix("memory/search/") {
+                let query = percent_decode(raw_query).map_err(|m| ErrorData::invalid_params(m, None))?;
+                if query.trim().is_empty() {
+                    return Err(ErrorData::invalid_params("memory search query must not be empty", None));
+                }
+                return Ok(ResourceRoute { tool: "memory_search", args: json!({ "query": query }) });
+            }
+            if let Some(raw_id) = rest.strip_prefix("memory/") {
+                let id = percent_decode(raw_id).map_err(|m| ErrorData::invalid_params(m, None))?;
+                if id.is_empty() || id.contains('/') {
+                    return Err(ErrorData::invalid_params(
+                        format!("invalid memory id in resource URI: {uri:?}"),
+                        None,
+                    ));
+                }
+                return Ok(ResourceRoute { tool: "memory_get", args: json!({ "id": id }) });
+            }
+            Err(ErrorData::resource_not_found(format!("unknown resource URI: {uri:?}"), None))
+        }
+    }
+}
+
+/// Map a governed [`UaError`] to an MCP JSON-RPC error, preserving `not_found`
+/// as `RESOURCE_NOT_FOUND` (`-32002`) and attaching the exact `UaError::to_json`
+/// payload in `data` so callers observe identical semantics to `tools/call`.
+fn ua_error_to_mcp(err: UaError) -> ErrorData {
+    let code = err.code();
+    let msg = err.to_string();
+    let data = Some(err.to_json());
+    match code {
+        "not_found" => ErrorData::resource_not_found(msg, data),
+        "invalid_argument" => ErrorData::invalid_params(msg, data),
+        "unauthenticated" | "denied" | "conflict" | "approval_required" => {
+            ErrorData::invalid_request(msg, data)
+        }
+        _ => ErrorData::internal_error(msg, data),
+    }
+}
+
 impl ServerHandler for UaMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
             .with_server_info(Implementation::new("ua-rust", env!("CARGO_PKG_VERSION")))
             .with_instructions(crate::INSTRUCTIONS)
     }
@@ -99,25 +303,68 @@ impl ServerHandler for UaMcp {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let caller = self.caller(&ctx);
         let args = request.arguments.map(Value::Object).unwrap_or(Value::Null);
-        let (registry, hub, name) =
-            (self.state.registry.clone(), self.state.hub.clone(), request.name.to_string());
-        // Its own tracked task: a shutdown waits for the call to finish (up
-        // to its grace period) even if the session awaiting it is dropped.
-        let call =
-            grant::scope(self.grant(&ctx), async move { registry.call(&hub, &caller, &name, args).await });
-        let result = self
-            .state
-            .calls
-            .spawn(call)
-            .await
-            .unwrap_or_else(|e| Err(ua_core::UaError::internal(format!("tool call task failed: {e}"))));
+        let result = self.invoke(&ctx, &request.name, args).await;
         Ok(match result {
             Ok(v) => CallToolResult::structured(v),
             Err(e) => CallToolResult::structured_error(e.to_json()),
         }
         .into())
+    }
+
+    async fn list_resources(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ListResourcesResult, ErrorData> {
+        let visible = self.visible_tool_names(&ctx).await;
+        let items = STATIC_RESOURCES
+            .iter()
+            .filter(|spec| visible.contains(spec.backing_tool))
+            .map(|spec| {
+                Resource::new(spec.uri, spec.name)
+                    .with_description(spec.description)
+                    .with_mime_type(MIME_JSON)
+            })
+            .collect();
+        Ok(ListResourcesResult::with_all_items(items))
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        let visible = self.visible_tool_names(&ctx).await;
+        let items = RESOURCE_TEMPLATES
+            .iter()
+            .filter(|spec| visible.contains(spec.backing_tool))
+            .map(|spec| {
+                ResourceTemplate::new(spec.uri_template, spec.name)
+                    .with_description(spec.description)
+                    .with_mime_type(MIME_JSON)
+            })
+            .collect();
+        Ok(ListResourceTemplatesResult::with_all_items(items))
+    }
+
+    async fn read_resource(
+        &self,
+        request: ReadResourceRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ReadResourceResponse, ErrorData> {
+        let uri = request.uri;
+        let route = parse_resource_uri(&uri)?;
+        let value = self.invoke(&ctx, route.tool, route.args).await.map_err(ua_error_to_mcp)?;
+        let text = serde_json::to_string_pretty(&value)
+            .map_err(|e| ErrorData::internal_error(format!("failed to serialize resource: {e}"), None))?;
+        let content = ResourceContents::TextResourceContents {
+            uri,
+            mime_type: Some(MIME_JSON.to_string()),
+            text,
+            meta: None,
+        };
+        Ok(ReadResourceResult::new(vec![content]).into())
     }
 }
 
@@ -140,4 +387,56 @@ pub async fn serve_stdio(state: AppState, label: Option<String>) -> anyhow::Resu
     let server = UaMcp::stdio(state, label).serve(rmcp::transport::stdio()).await?;
     server.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_uri_parser_accepts_known_task_and_memory_routes() {
+        assert_eq!(
+            parse_resource_uri("ua://tasks/open").unwrap(),
+            ResourceRoute { tool: "task_list", args: json!({ "status": "open", "fields": "compact" }) }
+        );
+        assert_eq!(
+            parse_resource_uri("ua://tasks/doing").unwrap(),
+            ResourceRoute { tool: "task_list", args: json!({ "status": "doing", "fields": "compact" }) }
+        );
+        assert_eq!(
+            parse_resource_uri("ua://tasks/42/packet").unwrap(),
+            ResourceRoute { tool: "session_packet", args: json!({ "task_id": 42 }) }
+        );
+        assert_eq!(
+            parse_resource_uri("ua://memory/recent").unwrap(),
+            ResourceRoute { tool: "memory_list", args: json!({ "limit": 25 }) }
+        );
+        assert_eq!(
+            parse_resource_uri("ua://memory/mem-abc").unwrap(),
+            ResourceRoute { tool: "memory_get", args: json!({ "id": "mem-abc" }) }
+        );
+        assert_eq!(
+            parse_resource_uri("ua://memory/search/ledger%20anchor").unwrap(),
+            ResourceRoute { tool: "memory_search", args: json!({ "query": "ledger anchor" }) }
+        );
+    }
+
+    #[test]
+    fn resource_uri_parser_fails_closed_on_bad_scheme_ids_or_escapes() {
+        for bad in [
+            "http://tasks/open",
+            "ua://unknown/thing",
+            "ua://tasks/0/packet",
+            "ua://tasks/-3/packet",
+            "ua://tasks/abc/packet",
+            "ua://memory/",
+            "ua://memory/a/b",
+            "ua://memory/search/",
+            "ua://memory/search/%20",
+            "ua://memory/search/%ZZ",
+            "ua://memory/search/%00",
+        ] {
+            assert!(parse_resource_uri(bad).is_err(), "expected refusal for {bad:?}");
+        }
+    }
 }

@@ -1011,6 +1011,54 @@ pub fn compute_snippets(docs: &[(i64, Option<&str>, &str, String, &str)]) -> UaR
     with_tokenizer(|tok| tok.snippets_for_docs(docs))
 }
 
+/// A note the caller can see that a live note superseded
+/// ([`superseded_by_scoped`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SupersededMemoryRow {
+    pub id: String,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub valid_from: Option<String>,
+    pub superseded_by: String,
+}
+
+/// The notes visible under `scope_org` and `owner_binds` (the binds of
+/// [`crate::graph::MEMORY_SCOPE_S`]) whose `superseded_by` is one of
+/// `live_ids`, oldest first (creation time, then id). An invisible superseded
+/// note never appears, so lineage cannot reveal it.
+pub fn superseded_by_scoped(
+    conn: &Connection,
+    scope_org: &str,
+    owner_binds: [SqlValue; 2],
+    live_ids: &[String],
+) -> UaResult<Vec<SupersededMemoryRow>> {
+    if live_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let marks = vec!["?"; live_ids.len()].join(", ");
+    let sql = format!(
+        "SELECT s.id, s.title, s.author, s.valid_from, s.superseded_by FROM memory s \
+         WHERE s.superseded_by IN ({marks}) AND {pred} \
+         AND s.id NOT LIKE 'masterindex%' AND s.id NOT LIKE 'tagindex_%' \
+         ORDER BY s.created_at, s.id",
+        pred = crate::graph::MEMORY_SCOPE_S,
+    );
+    let mut binds: Vec<SqlValue> = live_ids.iter().map(|id| SqlValue::Text(id.clone())).collect();
+    binds.push(SqlValue::Text(scope_org.to_string()));
+    binds.extend(owner_binds);
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(binds), |r| {
+        Ok(SupersededMemoryRow {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            author: r.get(2)?,
+            valid_from: r.get(3)?,
+            superseded_by: r.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
 /// Scoped BM25 related-memory lookup for `session_packet` (equal column weights
 /// `[1.0, 1.0, 1.0]`, replacing `ORDER BY bm25(memory_fts) LIMIT ?`).
 pub fn related_memory_scoped(

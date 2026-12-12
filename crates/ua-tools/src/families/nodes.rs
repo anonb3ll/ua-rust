@@ -185,15 +185,16 @@ pub(crate) fn validate_node_name(raw: &str) -> UaResult<String> {
 /// The agent label a node call acts for: the verified agent itself. A human
 /// or an unverified caller has no node.
 fn node_agent(caller: &Caller) -> UaResult<String> {
-    match caller.kind {
-        ActorKind::Agent => Ok(caller.label.clone()),
-        ActorKind::Human | ActorKind::Member => Err(UaError::denied(
+    // A person of any kind (a hub owner or not) is never a node's agent.
+    if ua_org::authz::person(caller) {
+        return Err(UaError::denied(
             "agent_identity_required",
             "nodes register and heartbeat under an authenticated agent identity, not a human one",
-        )),
-        ActorKind::System | ActorKind::Anonymous => {
-            Err(UaError::Unauthenticated("a node needs an authenticated agent identity".into()))
-        }
+        ));
+    }
+    match caller.kind {
+        ActorKind::Agent => Ok(caller.label.clone()),
+        _ => Err(UaError::Unauthenticated("a node needs an authenticated agent identity".into())),
     }
 }
 

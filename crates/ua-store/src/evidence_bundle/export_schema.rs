@@ -369,6 +369,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     stub_family("agent.task"),
     stub_family("agent.token"),
     stub_family("agent.ui"),
+    stub_family("agent.user"),
     stub_family("agent.vault"),
     stub_family("agent.wake"),
     stub_family("agent.workflow"),

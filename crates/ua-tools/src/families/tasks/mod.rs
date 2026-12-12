@@ -628,20 +628,28 @@ pub(crate) fn rollup(conn: &Connection, org: &str, root: i64) -> UaResult<Value>
 // Ledger and idempotency
 // ---------------------------------------------------------------------------
 
-/// Append a task event about a row of organization `org`.
-///
-/// ORG-EVENT-DEFAULT: the ledger row stays in the default organization until
-/// `org_guard` admits another. So a non-default task's event carries no free
-/// text and no caller-supplied label (callers pass titles, notes, comment
-/// bodies, reasons and labels through [`ledger_text`] / [`ledger_label`]),
-/// and its originator is the neutral `system`, never the acting agent.
+/// Append a task, comment, dependency, project, or goal event to the affected
+/// row's organization `org`.
+pub(crate) fn emit_for_org(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    channel: &str,
+    payload: Value,
+    by: &str,
+) -> UaResult<Option<ua_store::Event>> {
+    ledger::append(tx, EventInput::new(org, channel, payload).by(by.to_string()))
+}
+
+/// Legacy `DEFAULT_ORG` emitter retained only for unconverted external callers
+/// (`continuity/*`, `github/*`, `governance/lifecycle.rs`, `evidence.rs`) until
+/// their families convert in `#2954`. New code in `tasks/*` uses [`emit_for_org`].
 pub(crate) fn emit(tx: &mut WriteTx<'_>, org: &str, channel: &str, payload: Value, by: &str) -> UaResult<()> {
     let by = if org == ua_core::DEFAULT_ORG { by } else { "system" };
     ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, channel, payload).by(by.to_string()))?;
     Ok(())
 }
 
-pub(crate) use crate::families::plans::{ledger_label, ledger_text};
+pub(crate) use crate::families::plans::ledger_text;
 
 /// The stored key of a client idempotency key. `idempotency_keys` is keyed
 /// by `(org_id, key)` (`idempotency.v2.tenant_keys`) and every read filters
