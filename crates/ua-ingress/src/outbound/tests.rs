@@ -754,8 +754,8 @@ async fn the_loopback_only_policy_reaches_loopback_and_nothing_else() {
 
 #[test]
 fn a_relaxed_policy_builds_no_unpinned_client() {
-    use crate::policy::{GITHUB_ENTERPRISE, NOTIFY_WEBHOOK, OBSIDIAN_LOCAL};
-    for p in [GITHUB_ENTERPRISE, NOTIFY_WEBHOOK, OBSIDIAN_LOCAL] {
+    use crate::policy::{EMBEDDER_REMOTE, GITHUB_ENTERPRISE, LEDGER_ANCHOR, NOTIFY_WEBHOOK, OBSIDIAN_LOCAL};
+    for p in [GITHUB_ENTERPRISE, NOTIFY_WEBHOOK, OBSIDIAN_LOCAL, EMBEDDER_REMOTE, LEDGER_ANCHOR] {
         assert!(matches!(Outbound::new(p), Err(OutboundError::InvalidPolicy { .. })), "{}", p.name);
         assert!(
             matches!(Outbound::new(p.loopback_test_hook()), Err(OutboundError::InvalidPolicy { .. })),

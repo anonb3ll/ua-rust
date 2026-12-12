@@ -112,7 +112,7 @@ pub fn has_hash_v_above(conn: &Connection, max_v: i64) -> UaResult<bool> {
 /// (`organization.v1.store` applied). A ledger without them is one from
 /// before organizations, such as an older backup just restored; the part
 /// adds them on the next open.
-fn has_org_columns(conn: &Connection) -> UaResult<bool> {
+pub(crate) fn has_org_columns(conn: &Connection) -> UaResult<bool> {
     Ok(conn
         .query_row("SELECT 1 FROM pragma_table_info('event_log') WHERE name = 'hash_v'", [], |_| Ok(true))
         .optional()?

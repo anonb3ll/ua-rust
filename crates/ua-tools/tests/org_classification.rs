@@ -267,6 +267,12 @@ const HUB: &[&str] = &[
     // which predates it).
     "schema_procedures",
     "ledger_meta",
+    // Off-box ledger range anchors (`ledger.v2.anchors`, task #2979 / #2899):
+    // hub-wide append-only log of hashes-only range anchors and single-row
+    // operational health state for `system_doctor`. Mirrors the hub-wide
+    // `event_log` chain and holds no tenant rows, labels, or payloads.
+    "ledger_anchors",
+    "ledger_anchor_state",
     // The evidence key store and checkpoint table (`evidence_key_store.v1` and
     // `evidence_key_store.v2.checkpoint_checks`, `docs/evidence-export.md` S2).
     // The key store is hub-wide and holds public keys only. A checkpoint row is
@@ -929,7 +935,8 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         .collect();
     let mut conn = Connection::open_in_memory().unwrap();
     ua_store::schema::apply(&mut conn, &before_m1).unwrap();
-    let pre: &[&str] = &["users", "org_bootstrap", "org_memberships"];
+    let pre: &[&str] =
+        &["users", "org_bootstrap", "org_memberships", "ledger_anchors", "ledger_anchor_state"];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)
             .into_iter()

@@ -20,6 +20,7 @@ pub mod graph;
 pub mod identity;
 pub mod inbox_owed;
 pub mod ledger;
+pub mod ledger_anchor;
 pub mod lock;
 pub mod org;
 pub mod people;
