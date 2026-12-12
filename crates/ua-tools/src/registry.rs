@@ -429,10 +429,32 @@ impl Registry {
         let Some(def) = self.tools.get(name) else {
             return Err(UaError::not_found(format!("unknown tool {name:?}")));
         };
+        let span = tool_call_span(def, caller);
+        let result =
+            self.call_scoped_inner(hub, caller, actor, def, name, args, &span).instrument(span.clone()).await;
+        record_span_outcome(&span, &result);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_scoped_inner(
+        &self,
+        hub: &Hub,
+        caller: &Caller,
+        actor: Option<ua_store::ledger::LedgerActor>,
+        def: &ToolDef,
+        name: &str,
+        args: Value,
+        span: &tracing::Span,
+    ) -> UaResult<Value> {
         let Admitted { caller, args, policy_gated, mut reservation, route, route_policy_gated } =
             self.admit(hub, caller, name, args, true).await?;
         let caller = &caller;
         let routed = route.as_ref().and_then(Route::recorded);
+        span.record("ua.caller.profile", caller.profile.as_str());
+        if let Some(act) = routed.as_deref() {
+            span.record("ua.tool.action", act);
+        }
 
         // A refusal the tool decides on the caller alone comes before any
         // approval is parked, and is recorded as the call's failure.
@@ -456,6 +478,7 @@ impl Registry {
 
         let plan =
             self.gate_plan(hub.cfg(), def, name, &args, policy_gated, route.as_ref(), route_policy_gated);
+        span.record("ua.approval.gated", plan.gated);
         if let Some(bind) = &plan.bind {
             let gate_args = match bind.payload(hub.cfg()) {
                 Ok(p) => p,
@@ -479,13 +502,20 @@ impl Registry {
                 }
             };
             match outcome {
-                GateOutcome::Pass { .. } => {}
+                GateOutcome::Pass { approval_id } => {
+                    span.record("ua.approval.outcome", "pass");
+                    span.record("ua.approval.id", approval_id);
+                }
                 GateOutcome::Pending { approval_id } => {
+                    span.record("ua.approval.outcome", "pending");
+                    span.record("ua.approval.id", approval_id);
                     // A parked call has not run; it does not count against limits.
                     release_reservation(&mut reservation).await;
                     return Err(UaError::ApprovalRequired { tool: gate_tool, approval_id });
                 }
                 GateOutcome::Denied { approval_id, reason } => {
+                    span.record("ua.approval.outcome", "denied");
+                    span.record("ua.approval.id", approval_id);
                     let err = UaError::denied(
                         "approval_denied",
                         format!("approval {approval_id} was denied: {}", reason.unwrap_or_default()),
@@ -498,6 +528,7 @@ impl Registry {
         }
 
         let page = skip_eligible(def, &args, plan.gated, reservation.id());
+        span.record("ua.tool.page_skip", page);
         let ctx = ToolCtx { hub: hub.clone(), caller: caller.clone() };
         let started_at = ua_core::time::now();
         let clock = std::time::Instant::now();
@@ -728,74 +759,106 @@ impl Registry {
         if !def.read_only {
             return Err(UaError::internal(format!("run_read only admits read-only tools, not {name:?}")));
         }
-        let Admitted { caller, args, policy_gated, mut reservation, route, route_policy_gated } =
-            self.admit(hub, caller, name, args, true).await?;
-        let routed = route.as_ref().and_then(Route::recorded);
-        if let Err(e) = pre_gate_check(self, def, route.as_ref(), &caller, &args) {
-            let result: UaResult<T> = Err(e);
+        let span = tool_call_span(def, caller);
+        let span_inner = span.clone();
+        let result = async move {
+            let Admitted { caller, args, policy_gated, mut reservation, route, route_policy_gated } =
+                self.admit(hub, caller, name, args, true).await?;
+            let routed = route.as_ref().and_then(Route::recorded);
+            span_inner.record("ua.caller.profile", caller.profile.as_str());
+            if let Some(act) = routed.as_deref() {
+                span_inner.record("ua.tool.action", act);
+            }
+            if let Err(e) = pre_gate_check(self, def, route.as_ref(), &caller, &args) {
+                let result: UaResult<T> = Err(e);
+                let rec = Recorded { tool: name, action_tool: routed.as_deref() };
+                record_call(
+                    hub,
+                    &caller,
+                    rec,
+                    ua_core::time::now(),
+                    std::time::Duration::ZERO,
+                    &result,
+                    &mut reservation,
+                    false,
+                )
+                .await;
+                return result;
+            }
+            let plan =
+                self.gate_plan(hub.cfg(), def, name, &args, policy_gated, route.as_ref(), route_policy_gated);
+            span_inner.record("ua.approval.gated", plan.gated);
+            if plan.gated {
+                let err = UaError::denied(
+                    "approval_required",
+                    format!("tool {name} requires approval; call {name} directly"),
+                );
+                record_decision_routed(hub, &caller, name, routed.as_deref(), &err, "").await;
+                release_reservation(&mut reservation).await;
+                return Err(err);
+            }
+            if let Err(e) = def.check_args(&args) {
+                let result: UaResult<T> = Err(e);
+                let rec = Recorded { tool: name, action_tool: routed.as_deref() };
+                record_call(
+                    hub,
+                    &caller,
+                    rec,
+                    ua_core::time::now(),
+                    std::time::Duration::ZERO,
+                    &result,
+                    &mut reservation,
+                    false,
+                )
+                .await;
+                return result;
+            }
+            let page = skip_eligible(def, &args, plan.gated, reservation.id());
+            span_inner.record("ua.tool.page_skip", page);
+            let started_at = ua_core::time::now();
+            let clock = std::time::Instant::now();
+            let result = run(caller.clone(), args).await;
             let rec = Recorded { tool: name, action_tool: routed.as_deref() };
-            record_call(
-                hub,
-                &caller,
-                rec,
-                ua_core::time::now(),
-                std::time::Duration::ZERO,
-                &result,
-                &mut reservation,
-                false,
-            )
-            .await;
-            return result;
-        }
-        let plan =
-            self.gate_plan(hub.cfg(), def, name, &args, policy_gated, route.as_ref(), route_policy_gated);
-        if plan.gated {
-            let err = UaError::denied(
-                "approval_required",
-                format!("tool {name} requires approval; call {name} directly"),
-            );
-            record_decision_routed(hub, &caller, name, routed.as_deref(), &err, "").await;
-            release_reservation(&mut reservation).await;
-            return Err(err);
-        }
-        if let Err(e) = def.check_args(&args) {
-            let result: UaResult<T> = Err(e);
-            let rec = Recorded { tool: name, action_tool: routed.as_deref() };
-            record_call(
-                hub,
-                &caller,
-                rec,
-                ua_core::time::now(),
-                std::time::Duration::ZERO,
-                &result,
-                &mut reservation,
-                false,
-            )
-            .await;
-            return result;
-        }
-        let page = skip_eligible(def, &args, plan.gated, reservation.id());
-        let started_at = ua_core::time::now();
-        let clock = std::time::Instant::now();
-        let result = run(caller.clone(), args).await;
-        let rec = Recorded { tool: name, action_tool: routed.as_deref() };
-        match (&result, page) {
-            (Ok(_), true) => {}
-            (Err(e), true) => {
-                let _ = PAGE_READS.try_with(|s| {
-                    s.first_failure
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get_or_insert(e.code().to_string());
-                });
-                record_call(hub, &caller, rec, started_at, clock.elapsed(), &result, &mut reservation, true)
+            match (&result, page) {
+                (Ok(_), true) => {}
+                (Err(e), true) => {
+                    let _ = PAGE_READS.try_with(|s| {
+                        s.first_failure
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get_or_insert(e.code().to_string());
+                    });
+                    record_call(
+                        hub,
+                        &caller,
+                        rec,
+                        started_at,
+                        clock.elapsed(),
+                        &result,
+                        &mut reservation,
+                        true,
+                    )
                     .await;
-            }
-            _ => {
-                record_call(hub, &caller, rec, started_at, clock.elapsed(), &result, &mut reservation, false)
+                }
+                _ => {
+                    record_call(
+                        hub,
+                        &caller,
+                        rec,
+                        started_at,
+                        clock.elapsed(),
+                        &result,
+                        &mut reservation,
+                        false,
+                    )
                     .await
+                }
             }
+            result
         }
+        .instrument(span.clone())
+        .await;
+        record_span_outcome(&span, &result);
         result
     }
 
@@ -1349,6 +1412,75 @@ fn transport_name(caller: &Caller) -> String {
         .unwrap_or_default()
 }
 
+fn actor_kind_name(caller: &Caller) -> String {
+    serde_json::to_value(caller.kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
+
+/// Only emit `gen_ai.agent.name` for automated agents or system callers;
+/// omit human/person/anonymous labels so personal identifiers stay out of
+/// exported traces (`docs/telemetry.md`).
+fn agent_span_name<'a>(caller: &'a Caller, caller_kind: &str) -> Option<&'a str> {
+    matches!(caller_kind, "agent" | "system").then_some(caller.label.as_str())
+}
+
+/// Build the OpenTelemetry GenAI semantic convention `execute_tool` span for a
+/// governed call (`docs/telemetry.md`). Never records arguments, results,
+/// raw error messages, or session keys.
+fn tool_call_span(def: &ToolDef, caller: &Caller) -> tracing::Span {
+    let tool_type = if def.name == "mcp_gateway" { "extension" } else { "function" };
+    let caller_kind = actor_kind_name(caller);
+    let transport = transport_name(caller);
+    tracing::info_span!(
+        "execute_tool",
+        otel.name = %format!("execute_tool {}", def.name),
+        otel.kind = "internal",
+        gen_ai.operation.name = "execute_tool",
+        gen_ai.tool.name = def.name,
+        gen_ai.tool.type = tool_type,
+        gen_ai.agent.id = caller.principal_id.as_deref(),
+        gen_ai.agent.name = agent_span_name(caller, &caller_kind),
+        ua.org.id = %caller.org_id,
+        ua.caller.kind = %caller_kind,
+        ua.caller.profile = caller.profile.as_str(),
+        ua.transport = %transport,
+        ua.tool.family = def.family,
+        ua.tool.action = tracing::field::Empty,
+        ua.tool.read_only = def.read_only,
+        ua.tool.always_gated = def.always_gated,
+        ua.tool.page_skip = tracing::field::Empty,
+        ua.approval.gated = tracing::field::Empty,
+        ua.approval.outcome = tracing::field::Empty,
+        ua.approval.id = tracing::field::Empty,
+        ua.outcome = tracing::field::Empty,
+        ua.error.reason_code = tracing::field::Empty,
+        error.type = tracing::field::Empty,
+    )
+}
+
+/// Record bounded completion attributes (`ua.outcome`, `error.type`,
+/// `ua.error.reason_code`, and handler-parked approval ids) without ever
+/// emitting raw error strings.
+fn record_span_outcome<T>(span: &tracing::Span, result: &UaResult<T>) {
+    match result {
+        Ok(_) => {
+            span.record("ua.outcome", "ok");
+        }
+        Err(e) => {
+            let code = e.code();
+            span.record("ua.outcome", code);
+            span.record("error.type", code);
+            if let Some(rc) = e.reason_code() {
+                span.record("ua.error.reason_code", rc);
+            }
+            if let UaError::ApprovalRequired { approval_id, .. } = e {
+                span.record("ua.approval.gated", true);
+                span.record("ua.approval.outcome", "pending");
+                span.record("ua.approval.id", *approval_id);
+            }
+        }
+    }
+}
+
 /// Insert an in-flight `tool_calls` row (outcome `running`) so policy limits
 /// see calls that have not finished yet. Returns its id.
 fn reserve_call(
@@ -1798,6 +1930,7 @@ mod tests {
     async fn spawned_policy_work_task_inherits_current_tracing_span() {
         use std::sync::Mutex;
         use tracing::Instrument;
+        use tracing_subscriber::registry::LookupSpan;
 
         let dir = tempfile::tempdir().unwrap();
         let policy_path = dir.path().join("policy.yaml");
@@ -1805,13 +1938,15 @@ mod tests {
         let mut cfg = ua_core::Config::for_home(dir.path());
         cfg.policy_file = Some(policy_path);
         let hub = crate::Hub::in_memory(cfg).unwrap();
-        let seen = std::sync::Arc::new(Mutex::new(None::<tracing::span::Id>));
+        let seen = std::sync::Arc::new(Mutex::new(None::<(String, Option<tracing::span::Id>)>));
         let seen_in_handler = seen.clone();
         let mut reg = crate::Registry::default();
         reg.add(crate::tool("span_tool", "records current span id", move |_ctx, _: serde_json::Value| {
             let seen_in_handler = seen_in_handler.clone();
             async move {
-                *seen_in_handler.lock().unwrap() = tracing::Span::current().id();
+                let cur = tracing::Span::current();
+                let name = cur.metadata().map(|m| m.name().to_string()).unwrap_or_default();
+                *seen_in_handler.lock().unwrap() = Some((name, cur.id()));
                 Ok(json!({ "ok": true }))
             }
         }));
@@ -1820,16 +1955,21 @@ mod tests {
             ..ua_core::Caller::local("builder-1", ua_core::identity::Transport::Http)
         };
 
-        let _sub = tracing::subscriber::set_default(tracing_subscriber::registry());
+        let sub = std::sync::Arc::new(tracing_subscriber::registry());
+        let _sub = tracing::subscriber::set_default(sub.clone());
         let outer = tracing::info_span!("policy_work_span");
         let expected_id = outer.id().expect("registry assigns span id");
 
         let out = reg.call(&hub, &caller, "span_tool", json!({})).instrument(outer).await.unwrap();
         assert_eq!(out["ok"], true);
+        let (seen_name, seen_id) = seen.lock().unwrap().clone().expect("handler ran inside a span");
+        assert_eq!(seen_name, "execute_tool");
+        let child_id = seen_id.expect("execute_tool span id");
+        let parent_id = sub.span(&child_id).and_then(|s| s.parent().map(|p| p.id()));
         assert_eq!(
-            *seen.lock().unwrap(),
+            parent_id,
             Some(expected_id),
-            "spawned policy work task must inherit the caller's current tracing span"
+            "spawned policy work task must inherit the caller's outer tracing span through execute_tool"
         );
     }
 }

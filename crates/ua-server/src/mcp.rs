@@ -23,6 +23,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 use ua_core::identity::Transport;
 use ua_core::{Caller, UaError};
 use ua_tools::ToolDef;
@@ -201,7 +202,7 @@ impl UaMcp {
             grant::scope(self.grant(ctx), async move { registry.call(&hub, &caller, &name, args).await });
         self.state
             .calls
-            .spawn(call)
+            .spawn(call.instrument(tracing::Span::current()))
             .await
             .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
     }
