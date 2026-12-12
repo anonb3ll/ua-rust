@@ -1,8 +1,8 @@
 # Operations guide
 
 This guide covers bootstrapping, health checking, backing up, restoring, and
-running `ua` in production, and the release step that folds the changelog
-fragments (section 10). All deployment files under `deploy/` are
+running `ua` in production, the release step that folds the changelog
+fragments (section 10), and publishing a release (section 11). All deployment files under `deploy/` are
 ready-to-adapt templates using placeholder paths and identities.
 
 Run every hub administrative command (`ua init`, `ua doctor`, `ua backup`,
@@ -1031,3 +1031,68 @@ the same section headings (`### Added`, `### Changed` and the rest): the
 fragment check run on every pull request needs them. Open the release pull
 request. Because it deletes every fragment and leaves none behind, the CI
 changelog gate (`scripts/changelog-gate.sh`) accepts its `CHANGELOG.md` edit.
+
+## 11. Releasing
+
+`.github/workflows/release.yml` builds everything a release contains. It runs
+on every `v*` tag push and by hand (`gh workflow run release.yml --ref <ref>`),
+and it publishes nothing unless its `publish` input is true. A tag push cannot
+set an input, so it is always a dry run.
+
+Each run uploads these artifacts to the run:
+
+| Artifact | Contents |
+|---|---|
+| `release-dist` | `ua-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` (built by `binaries.yml`, Linux on glibc 2.35), `ua.cdx.json` (CycloneDX SBOM), `install.sh`, `SHA256SUMS` and `SHA256SUMS.sigstore.json` (keyless cosign signature). These are the release assets. |
+| `attestations` | The SLSA build provenance and SBOM attestation bundles. GitHub also stores them: `gh attestation verify ua-<target>.tar.gz -R <owner>/ua-rust`. |
+| `image-oci-linux-amd64`, `image-oci-linux-arm64` | The `deploy/docker` image per architecture, as OCI archives (dry runs only). |
+| `npm-candidates` | The `sdk/typescript` package tarballs and `manifest.json`, after `npm publish --dry-run`. |
+| `homebrew-formula` | `ua.rb`, rendered from `packaging/homebrew/ua.rb.template` with this run's sums. |
+
+Even a dry run writes the signature and attestations to the public Sigstore
+transparency log and the repository's attestation store. They hold hashes,
+not files.
+
+To publish a release:
+
+1. Fold the changelog and set `[workspace.package] version` in `Cargo.toml`
+   (section 10); land that release pull request.
+2. Tag the merge commit `v<version>` and push the tag. The tag's dry run must
+   pass: the `plan` job warns when the tag and the Cargo version differ, and
+   refuses to publish when they do.
+3. Dispatch on the tag with publishing on:
+   `gh workflow run release.yml --ref v<version> -f publish=true`.
+   That run creates the GitHub release with the `release-dist` files, pushes
+   `ghcr.io/<owner>/ua-rust:<version>` and `:<major>.<minor>` for
+   linux/amd64 and linux/arm64, signs the image and attaches its provenance,
+   and publishes the npm packages.
+
+Maintainer setup, once, before the first publish:
+
+- **Release environment.** The publishing jobs run in the `release`
+  environment. Add required reviewers to it (Settings, Environments) so a
+  `publish=true` run waits for a person.
+- **GHCR visibility.** The first push creates the `ua-rust` package as
+  private. Make it public in the package settings and link it to the
+  repository.
+- **npm.** Create the npm organization that owns the `@unified-agent` scope,
+  store a publish token as the `NPM_TOKEN` secret of the `release`
+  environment, and remove `"private": true` from both
+  `sdk/typescript/packages/*/package.json` (and the matching assertion in
+  `sdk/typescript/scripts/check-candidates.mjs`). Until then `publish-npm`
+  refuses, so the SDK stays unpublished even when the rest is released.
+  npm trusted publishing (OIDC, with provenance) would replace the token but
+  needs `id-token: write` on that job; today only `sign` holds it.
+- **Homebrew tap.** Create a repository named `homebrew-tap` under the same
+  owner and, for each release, copy the `homebrew-formula` artifact to
+  `Formula/ua.rb` there. Users then run `brew install <owner>/tap/ua`.
+
+`install.sh` (also a release asset) installs the latest release for the
+current OS and CPU into `~/.local/bin`, verifies the archive against
+`SHA256SUMS` and, when `cosign` is installed, the signature over
+`SHA256SUMS`; `--require-signature` makes the signature mandatory and
+`--sudo` allows a system directory:
+
+```sh
+curl -fsSL https://github.com/<owner>/ua-rust/releases/latest/download/install.sh | sh
+```

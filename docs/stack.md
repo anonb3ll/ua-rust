@@ -70,7 +70,7 @@ workspace crate today. Treat each as a candidate, not a decision.
 | Git reads | gix | Reads and writes both use the `git` CLI. |
 | Sandboxing | landlock (Linux) | |
 | Provider clients | octocrab, slack-morphism | |
-| Release | dist | |
+| Release | dist | Evaluated and not adopted: `dist` generates and owns its own release workflow, which would not reuse `binaries.yml` (and its macOS link fix), pin actions by commit or gate every publish step on one input. `release.yml` builds with plain cargo through `binaries.yml`; see [operations.md](operations.md#11-releasing). |
 
 ## Cargo features
 
