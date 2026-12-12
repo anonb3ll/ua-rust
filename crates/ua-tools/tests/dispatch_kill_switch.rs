@@ -596,3 +596,74 @@ async fn node_queue_blocks_dispatch_claim_and_relays_cancel_on_heartbeat() {
         "heartbeat must relay cancel for running item while halted: {hb}"
     );
 }
+
+#[tokio::test]
+async fn kill_switch_collects_per_run_halt_errors_and_halts_remaining_runs() {
+    let h = H::new();
+    let task_b = h.task_in(ORG_B).await;
+    let task_def = h.task_in(DEFAULT_ORG).await;
+    let ag_def = agent("agent-1");
+
+    // Seed a live run in Org B with an earlier `created_at` so `live_run_ids_in_scope`
+    // (ordered by `created_at, rowid`) yields Org B's run BEFORE default's run.
+    let run_b_id = "run-b-suspended-0001";
+    h.sql(&format!(
+        "INSERT INTO dispatch_runs (org_id, run_id, task_id, agent_label, state, actor, created_at, updated_at) \
+         VALUES ('{ORG_B}', '{run_b_id}', {task_b}, 'agent-b', 'running', 'lead', \
+                 '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');"
+    ));
+    let run_def =
+        h.gated(&ag_def, "dispatch_task", json!({ "task_id": task_def, "agent": "agent-1" })).await.unwrap();
+    let run_def_id = run_def["run_id"].as_str().unwrap().to_string();
+    assert_eq!(run_def["state"], "launched");
+
+    // Suspend Org B while its run is still live so `halt_run` on `run_b_id` returns
+    // `Err(organization_suspended)` when the global kill switch runs.
+    h.sql("UPDATE orgs SET status = 'suspended' WHERE id = 'org-b'");
+
+    let out = h
+        .ok(
+            &human(),
+            "dispatch_kill_switch",
+            json!({ "action": "halt", "scope": "global", "reason": "global stop despite suspended org run" }),
+        )
+        .await;
+    assert_eq!(out["ok"], true);
+    assert_eq!(out["halted"], true);
+    assert_eq!(out["scope"], "global");
+
+    let halted_runs = out["halted_runs"].as_array().unwrap();
+    assert_eq!(halted_runs.len(), 2, "must report both runs: {out}");
+
+    let b_entry = halted_runs
+        .iter()
+        .find(|r| r["run_id"].as_str() == Some(run_b_id))
+        .expect("errored run must appear in halted_runs");
+    assert_eq!(b_entry["ok"], false, "{b_entry}");
+    assert_eq!(b_entry["org_id"], ORG_B, "{b_entry}");
+    assert_eq!(b_entry["error_code"], "denied", "{b_entry}");
+    assert_eq!(b_entry["reason_code"], "organization_suspended", "{b_entry}");
+    assert!(
+        b_entry["error"].as_str().is_some_and(|s| s.contains("suspended")),
+        "expected suspended error on {b_entry}"
+    );
+
+    let def_entry = halted_runs
+        .iter()
+        .find(|r| r["run_id"].as_str() == Some(run_def_id.as_str()))
+        .expect("remaining run must still be halted and reported");
+    assert_eq!(def_entry["ok"], true, "{def_entry}");
+    assert_eq!(def_entry["state"], "cancelled", "{def_entry}");
+    assert_eq!(def_entry["failure_reason"], "dispatch_halted", "{def_entry}");
+    assert_eq!(def_entry["failure_class"], "halt", "{def_entry}");
+
+    // Confirm in SQLite that the second run was halted immediately instead of staying live.
+    assert_eq!(
+        h.text(&format!("SELECT state FROM dispatch_runs WHERE run_id = '{run_def_id}'")).as_deref(),
+        Some("cancelled")
+    );
+    assert_eq!(
+        h.text(&format!("SELECT failure_reason FROM dispatch_runs WHERE run_id = '{run_def_id}'")).as_deref(),
+        Some("dispatch_halted")
+    );
+}

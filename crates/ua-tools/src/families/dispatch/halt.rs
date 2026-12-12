@@ -297,8 +297,23 @@ async fn toggle(ctx: ToolCtx, a: KillSwitchArgs, halted: bool) -> UaResult<Value
 
     let mut halted_runs = Vec::with_capacity(live_runs.len());
     for (run_org, run_id) in live_runs {
-        let res = halt_run(&ctx.hub, run_org, actor.clone(), run_id).await?;
-        halted_runs.push(res);
+        let entry = match halt_run(&ctx.hub, run_org.clone(), actor.clone(), run_id.clone()).await {
+            Ok(v) => v,
+            Err(e) => {
+                let mut err_obj = json!({
+                    "ok": false,
+                    "run_id": run_id,
+                    "org_id": run_org,
+                    "error": e.to_string(),
+                    "error_code": e.code(),
+                });
+                if let Some(rc) = e.reason_code() {
+                    err_obj["reason_code"] = json!(rc);
+                }
+                err_obj
+            }
+        };
+        halted_runs.push(entry);
     }
 
     Ok(json!({
