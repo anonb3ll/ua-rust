@@ -98,7 +98,7 @@ from it and may lag behind it.
 
 ## Current scorecard
 
-64 checks: 45 pass, 1 fail, 18 not-built.
+64 checks: 46 pass, 1 fail, 17 not-built.
 
 ### 1. Plan and delegate
 
@@ -125,7 +125,7 @@ handoff and the checks still name the commit itself, not the revision.
 | `review.packet-carries-handoff-at-revision` | pass | |
 | `review.packet-cites-decisions-and-constraints` | pass | An unrelated note is left out. |
 | `review.packet-excludes-superseded-decision` | pass | |
-| `review.packet-marks-superseded-decision` | not-built | The session packet drops a superseded decision silently; no context pack cites it as superseded. |
+| `review.packet-marks-superseded-decision` | pass | Current decisions carry `supersedes` and the packet lists visible replaced notes in `superseded_decisions` pointing to their replacement. |
 | `review.superseded-decision-identifiable` | pass | |
 | `review.checks-bound-to-exact-revision` | pass | Bound to the head, self-reported (attested, not verified). |
 | `review.checks-verified-against-ci` | pass | Graded `verified` after the hub asked the CI verifier (scripted here) about the run at the head. |
