@@ -99,18 +99,28 @@ esac
 MIN_GLIBC_MAJOR=2
 MIN_GLIBC_MINOR=39
 
+# This system's glibc version, such as 2.39; empty when unknown.
+glibc_version() {
+  getconf GNU_LIBC_VERSION 2>/dev/null | awk '{ print $2 }' || true
+}
+
+# True when glibc version $1 is known and older than the release builds need.
+glibc_too_old() {
+  major=${1%%.*}
+  minor=${1#*.}
+  minor=${minor%%.*}
+  case "$major$minor" in
+    "" | *[!0-9]*) return 1 ;;
+  esac
+  [ "$major" -lt "$MIN_GLIBC_MAJOR" ] ||
+    { [ "$major" -eq "$MIN_GLIBC_MAJOR" ] && [ "$minor" -lt "$MIN_GLIBC_MINOR" ]; }
+}
+
 # Fails when this glibc is older than the release builds need. Unknown
 # versions pass; the trial run before installing still catches them.
 check_glibc() {
-  glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{ print $2 }') || glibc=""
-  major=${glibc%%.*}
-  minor=${glibc#*.}
-  minor=${minor%%.*}
-  case "$major$minor" in
-    "" | *[!0-9]*) return 0 ;;
-  esac
-  if [ "$major" -lt "$MIN_GLIBC_MAJOR" ] ||
-    { [ "$major" -eq "$MIN_GLIBC_MAJOR" ] && [ "$minor" -lt "$MIN_GLIBC_MINOR" ]; }; then
+  glibc=$(glibc_version)
+  if glibc_too_old "$glibc"; then
     die "this system has glibc $glibc; the release builds need $MIN_GLIBC_MAJOR.$MIN_GLIBC_MINOR or newer (Ubuntu 24.04, Debian 13). Build from source with cargo instead"
   fi
 }
@@ -255,7 +265,12 @@ as_installer chmod 0755 "$staged"
 if ! version_text=$("$staged" --version 2>&1); then
   as_installer rm -f "$staged"
   printf '%s\n' "$version_text" >&2
-  die "the downloaded ua does not run on this machine; nothing was installed"
+  reason=""
+  glibc=$(glibc_version)
+  if glibc_too_old "$glibc"; then
+    reason=" (this system has glibc $glibc; the release builds need $MIN_GLIBC_MAJOR.$MIN_GLIBC_MINOR or newer)"
+  fi
+  die "the downloaded ua does not run on this machine$reason; nothing was installed"
 fi
 as_installer mv -f "$staged" "$DIR/ua"
 

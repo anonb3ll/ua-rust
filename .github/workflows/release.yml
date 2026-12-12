@@ -47,6 +47,12 @@ concurrency:
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
+  # The CI jobs that must have succeeded on the exact commit before it can be
+  # published (the plan job checks them). `check` and `vocab` are the
+  # required contexts of the main branch ruleset; `dispatch-macos` is the
+  # third job CONTRIBUTING names as the merge gate. Edit this list when the
+  # gate changes.
+  RELEASE_REQUIRED_CHECKS: vocab check dispatch-macos
 
 jobs:
   # What this run is: its version, its tag, and whether it may publish.
@@ -92,8 +98,8 @@ jobs:
           fi
           # Publish only what main's merge gate verified: the commit must be
           # on main (a tag can point anywhere, and tags are outside the branch
-          # ruleset) and its own CI run must have passed the jobs the merge
-          # gate requires. A dry run only warns.
+          # ruleset) and its own CI run must have passed every job in
+          # RELEASE_REQUIRED_CHECKS. A dry run only warns.
           refuse() {
             if [ "$publish" = true ]; then echo "::error::$1"; exit 1; fi
             echo "::warning::$1 (dry run continues)"
@@ -103,7 +109,7 @@ jobs:
             identical | behind) ;;
             *) refuse "commit $GITHUB_SHA is not on main (compare: $on_main)" ;;
           esac
-          for job in vocab check dispatch-macos; do
+          for job in $RELEASE_REQUIRED_CHECKS; do
             conclusion=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=$job&filter=latest" \
               --jq '[.check_runs[] | select(.app.slug == "github-actions")] | first
                 | if . == null then "missing" elif .status != "completed" then "still running" else .conclusion end' \
@@ -211,10 +217,11 @@ jobs:
 
   # The image from deploy/docker/Dockerfile, built natively per architecture
   # (an emulated arm64 Rust release build would take hours). A dry run keeps
-  # each as an OCI archive in the run; a publish pushes each by digest and
-  # image-merge joins them under the release tags.
+  # each as an OCI archive in the run, with a read-only token; a publish run
+  # builds in image-push instead.
   image:
     needs: plan
+    if: needs.plan.outputs.publish != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -227,6 +234,50 @@ jobs:
     timeout-minutes: 120
     permissions:
       contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+      - name: Build (OCI archive)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          outputs: type=oci,dest=${{ runner.temp }}/ua-image-linux-${{ matrix.arch }}.oci.tar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-oci-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/ua-image-linux-${{ matrix.arch }}.oci.tar
+          if-no-files-found: error
+          retention-days: 14
+
+  # PUBLISH ONLY: the same build, pushed to ghcr.io by digest per
+  # architecture; image-merge joins them under the release tags.
+  image-push:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    environment: release
+    permissions:
+      contents: read
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -237,27 +288,13 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE }}
-      - name: Log in to ghcr.io
-        if: needs.plan.outputs.publish == 'true'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Build (dry run, OCI archive)
-        if: needs.plan.outputs.publish != 'true'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          file: deploy/docker/Dockerfile
-          platforms: linux/${{ matrix.arch }}
-          labels: ${{ steps.meta.outputs.labels }}
-          provenance: mode=max
-          sbom: true
-          outputs: type=oci,dest=${{ runner.temp }}/ua-image-linux-${{ matrix.arch }}.oci.tar
       - name: Build and push by digest
         id: push
-        if: needs.plan.outputs.publish == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
@@ -268,21 +305,12 @@ jobs:
           sbom: true
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
       - name: Record the digest
-        if: needs.plan.outputs.publish == 'true'
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
         run: |
           mkdir -p "$RUNNER_TEMP/digests"
           touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: needs.plan.outputs.publish != 'true'
-        with:
-          name: image-oci-linux-${{ matrix.arch }}
-          path: ${{ runner.temp }}/ua-image-linux-${{ matrix.arch }}.oci.tar
-          if-no-files-found: error
-          retention-days: 14
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: needs.plan.outputs.publish == 'true'
         with:
           name: image-digest-linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
@@ -291,7 +319,7 @@ jobs:
 
   # PUBLISH ONLY: the multi-arch manifest under the version tags.
   image-merge:
-    needs: [plan, image]
+    needs: [plan, image-push]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -338,8 +366,9 @@ jobs:
   # Checksums, keyless signature, provenance and SBOM attestations. The only
   # job with `id-token: write` (GitHub OIDC for Sigstore and attestations).
   sign:
-    needs: [plan, binaries, sbom, image, image-merge]
-    # image-merge is skipped on a dry run; run when nothing failed.
+    needs: [plan, binaries, sbom, image, image-push, image-merge]
+    # image runs on a dry run, image-push and image-merge on a publish; the
+    # others are skipped. Run when nothing failed.
     if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
     timeout-minutes: 20

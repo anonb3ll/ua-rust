@@ -1061,10 +1061,12 @@ To publish a release:
 2. Wait for main's `ci` run on the merge commit, then tag that commit
    `v<version>` and push the tag. The tag's dry run must pass. The `plan` job
    warns on a dry run, and refuses to publish, when the tag and the Cargo
-   version differ, when the commit is not on `main`, or when that commit's
-   own `vocab`, `check` or `dispatch-macos` job (the merge gate) did not
-   succeed. Tags are outside the branch ruleset, so this is what keeps an
-   unverified commit from being published.
+   version differ, when the commit is not on `main`, or when any CI job named
+   in the workflow's `RELEASE_REQUIRED_CHECKS` (today `vocab`, `check` and
+   `dispatch-macos`: the ruleset's required contexts plus the macOS job) is
+   not `success` on that exact commit. Tags are outside the branch ruleset,
+   so this is what keeps an unverified commit from being published. When the
+   merge gate's required checks change, change that list with it.
 3. Dispatch on the tag with publishing on:
    `gh workflow run release.yml --ref v<version> -f publish=true`.
    That run creates the GitHub release with the `release-dist` files, pushes
