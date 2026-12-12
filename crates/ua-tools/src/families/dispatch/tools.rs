@@ -1108,6 +1108,9 @@ pub(crate) async fn stop_runs_of_suspended_org(
     reason: &str,
 ) -> UaResult<Vec<Value>> {
     let o = org.to_string();
+    // A check-then-act against a concurrent `org_reactivate`: the worst case
+    // is a run cancelled in an organization reactivated a moment later, which
+    // fails safe (the agent resumes it with `dispatch_resume`).
     let runs: Vec<String> = hub
         .db()
         .read_async(move |c| {

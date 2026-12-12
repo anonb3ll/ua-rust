@@ -2545,7 +2545,18 @@ repeating a change writes nothing and answers `changed: false`.
   so this one stop skips that check, and only while the organization is
   suspended (`dispatch::stop_runs_of_suspended_org`). A run the suspension
   cancelled stays cancelled after reactivation; resuming it is the agent's
-  ordinary `dispatch_resume`.
+  ordinary `dispatch_resume`. The stop runs on every `org_suspend` call, a
+  repeat included: it selects live runs only, so a repeat that finds none
+  answers `runs_stopped: []`, and a run that survived the first stop (a
+  failed read, or a run that went live in the window) is ended by calling
+  `org_suspend` again, since `dispatch_cancel` refuses inside a suspended
+  organization. A failure in the stop never fails the call: the suspension
+  has committed, so the answer carries `runs_stopped_error` beside it. The
+  `agent.org.status` event is written before the stop and does not list the
+  runs; each cancellation records its own dispatch event with the
+  `organization_suspended` failure reason, which is what links it to the
+  suspension. A reactivation racing the stop can at worst cancel a run in a
+  just-reactivated organization, which fails safe.
 - **What it does not do.** Nothing is revoked: the organization's sessions
   and agent tokens stay, refused, so reactivation restores them from their
   next call. The event reports how many live sessions (judged on the hub

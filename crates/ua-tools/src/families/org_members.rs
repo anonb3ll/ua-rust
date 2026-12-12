@@ -168,20 +168,28 @@ async fn org_suspend(ctx: ToolCtx, a: OrgStatusArgs) -> UaResult<Value> {
         .await?;
     // A run already executing keeps calling the hub and is refused on every
     // call; stopping it here ends it terminal (`cancelled`, never retried)
-    // rather than letting it spend its lease. A repeat suspension writes
-    // nothing and stops nothing new. Only after the commit: a cancel stops a
-    // process, which a transaction cannot.
-    if event["changed"] != json!(false)
-        && let Some(org) = event["org_id"].as_str().map(str::to_string)
-    {
+    // rather than letting it spend its lease. Only after the commit: a cancel
+    // stops a process, which a transaction cannot. On every call, a repeat
+    // included: the stop is idempotent (it selects live runs only), and
+    // `dispatch_cancel` refuses inside a suspended organization, so a repeat
+    // suspension is how a run that survived the first stop (a failed read, a
+    // run that went live in the window) is ended. A failure here never fails
+    // the call: the suspension has committed, so it is reported as
+    // `runs_stopped_error` beside the committed event.
+    if let Some(org) = event["org_id"].as_str().map(str::to_string) {
         let why = match reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
             Some(r) => format!("{SUSPENDED_RUN_REASON}: {r}"),
             None => SUSPENDED_RUN_REASON.to_string(),
         };
-        let stopped =
-            crate::families::dispatch::stop_runs_of_suspended_org(&ctx.hub, &org, &ctx.caller.label, &why)
-                .await?;
-        event["runs_stopped"] = json!(stopped);
+        match crate::families::dispatch::stop_runs_of_suspended_org(&ctx.hub, &org, &ctx.caller.label, &why)
+            .await
+        {
+            Ok(stopped) => event["runs_stopped"] = json!(stopped),
+            Err(e) => {
+                event["runs_stopped"] = json!([]);
+                event["runs_stopped_error"] = json!(e.to_string());
+            }
+        }
     }
     Ok(event)
 }
@@ -280,7 +288,8 @@ pub fn register(r: &mut Registry) {
             "Suspend an organization (hub owner only, from the default organization; never the default \
              organization itself). Its callers are refused organization_suspended from their next call, \
              except that its owners and auditors make read calls (through tools, not the event stream); \
-             scheduled work skips it, and its live dispatch runs are cancelled (runs_stopped), terminal and \
+             scheduled work skips it, and its live dispatch runs are cancelled (runs_stopped, on every call, a repeat \
+             included, so a repeat ends a run that survived), terminal and \
              never retried. Sessions and agent tokens are kept, not revoked, so org_reactivate restores them. \
              Returns the ledger event.",
             org_suspend,

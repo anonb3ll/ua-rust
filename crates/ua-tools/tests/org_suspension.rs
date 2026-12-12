@@ -312,9 +312,27 @@ async fn a_suspension_ends_the_organizations_live_runs_for_good() {
     assert_eq!(run("run-b-live-0001"), "cancelled|organization_suspended: incident 7");
     assert_eq!(run("run-b-done-0001"), "finished|");
 
-    // A repeat suspension stops nothing; reactivation revives nothing.
+    // A repeat suspension writes nothing and finds nothing left to stop.
     let again = call(&hub, &owner(), "org_suspend", json!({ "org_id": ORG_B })).await.unwrap();
-    assert_eq!((again["changed"].as_bool(), again.get("runs_stopped")), (Some(false), None));
+    assert_eq!((again["changed"].as_bool(), again["runs_stopped"].clone()), (Some(false), json!([])));
+
+    // A run that is live after the first stop (it went live in the window)
+    // is ended by a repeat suspension: dispatch_cancel refuses inside a
+    // suspended organization, so the repeat is the way to stop it.
+    sql(
+        &hub,
+        &format!(
+            "INSERT INTO dispatch_runs (org_id, run_id, task_id, agent_label, state, actor, created_at, updated_at) VALUES \
+             ('{ORG_B}', 'run-b-late-0001', 901, 'builder', 'running', 'lead', '{AT}', '{AT}');"
+        ),
+    );
+    let late = call(&hub, &owner(), "org_suspend", json!({ "org_id": ORG_B })).await.unwrap();
+    assert_eq!(late["changed"].as_bool(), Some(false), "{late}");
+    assert_eq!(late["runs_stopped"][0]["run_id"], "run-b-late-0001", "{late}");
+    assert!(late.get("runs_stopped_error").is_none(), "{late}");
+    assert_eq!(run("run-b-late-0001"), "cancelled|organization_suspended");
+
+    // Reactivation revives nothing.
     call(&hub, &owner(), "org_reactivate", json!({ "org_id": ORG_B })).await.unwrap();
     assert_eq!(run("run-b-live-0001"), "cancelled|organization_suspended: incident 7", "not retried");
 
