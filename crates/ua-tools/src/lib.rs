@@ -361,6 +361,10 @@ pub fn schema_parts() -> Vec<Part> {
     // row (task #2949), preventing false `org_id cannot change` aborts on
     // cross-org inserts outside the partial index.
     parts.push(ua_store::org::NO_MOVE_PARTIAL_PREDICATE_PART.into());
+    // Off-box ledger range anchor log (`ledger_anchors`) and health state
+    // (`ledger_anchor_state`, task #2979 / #2899 item 1). Hub-scoped
+    // bookkeeping tables alongside `ledger_meta`.
+    parts.push(ua_store::ledger_anchor::SCHEMA.into());
     parts
 }
 

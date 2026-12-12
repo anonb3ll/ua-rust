@@ -147,6 +147,12 @@ const ALLOWED_READERS: &[AllowedReader] = &[
         reason: "ledger primitive implementation; tenant queries pass VISIBLE_EVENT via query_filtered",
     },
     AllowedReader {
+        path: "ua-store/src/ledger_anchor.rs",
+        count: 7,
+        kinds: &[ReaderKind::HubInternal],
+        reason: "store-level off-box ledger anchor range builder, verifier, and doctor facts; no tenant caller",
+    },
+    AllowedReader {
         path: "ua-store/src/principal_backfill.rs",
         count: 1,
         kinds: &[ReaderKind::HubInternal],

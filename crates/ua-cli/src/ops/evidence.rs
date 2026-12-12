@@ -184,6 +184,32 @@ pub enum EvidenceCmd {
         #[arg(long = "git-anchor-key")]
         git_anchor_keys: Vec<String>,
     },
+    /// Publish the next hashes-only ledger range anchor `(from_seq, to_seq,
+    /// count, first_prev_hash, first_hash, head_hash)` to the configured
+    /// off-box sink (`UA_LEDGER_ANCHOR_URL`) via `ua-ingress`. Exits 0 on
+    /// published or up_to_date, 1 on delivery failure, 2 when not configured.
+    Anchor,
+    /// Verify the local `event_log` hash chain against anchored range records
+    /// from the configured off-box sink (`--from-sink`, default), an
+    /// out-of-band JSON/NDJSON file (`--anchor-file`), or the locally stored
+    /// `ledger_anchors` log (`--local`). Reports match or divergence with exact
+    /// `(from_seq, to_seq)` ranges. Exits 0 match, 1 diverged, 2 no anchors or
+    /// verification error.
+    VerifyAnchor {
+        /// Fetch anchored records from the configured off-box sink
+        /// (`UA_LEDGER_ANCHOR_URL`) via `ua-ingress` (default when neither
+        /// `--anchor-file` nor `--local` is set).
+        #[arg(long, conflicts_with_all = ["anchor_file", "local"])]
+        from_sink: bool,
+        /// Read anchored records from an out-of-band JSON or NDJSON file
+        /// (makes no network calls).
+        #[arg(long, conflicts_with_all = ["from_sink", "local"])]
+        anchor_file: Option<PathBuf>,
+        /// Verify against the hub's locally recorded `ledger_anchors` rows
+        /// (makes no network calls).
+        #[arg(long, conflicts_with_all = ["from_sink", "anchor_file"])]
+        local: bool,
+    },
 }
 
 #[derive(Debug, Clone, Args)]
@@ -297,7 +323,7 @@ pub struct CheckpointFile {
     pub previous_signed: Option<PreviousCheckpointHead>,
 }
 
-pub fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
+pub async fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
     match args.cmd {
         EvidenceCmd::KeyAdd { key_id, public_key, note } => {
             let key_id = key_id.trim();
@@ -489,6 +515,99 @@ pub fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
                 );
             }
             Ok(ExitCode::from(verdict.exit_code()))
+        }
+        EvidenceCmd::Anchor => {
+            use ua_tools::families::ledger_anchor::{AnchorPublishOutcome, publish_next};
+            let outcome = match publish_next(hub).await {
+                Ok(o) => o,
+                Err(e) => {
+                    eprintln!("cannot anchor ledger: {e}");
+                    return Ok(ExitCode::from(2));
+                }
+            };
+            println!("{}", serde_json::to_string_pretty(&outcome)?);
+            let code = match outcome {
+                AnchorPublishOutcome::Published { .. } | AnchorPublishOutcome::UpToDate { .. } => {
+                    ExitCode::SUCCESS
+                }
+                AnchorPublishOutcome::Failed { .. } => ExitCode::from(1),
+                AnchorPublishOutcome::NotConfigured => {
+                    eprintln!("no off-box ledger anchor URL configured (set UA_LEDGER_ANCHOR_URL)");
+                    ExitCode::from(2)
+                }
+            };
+            Ok(code)
+        }
+        EvidenceCmd::VerifyAnchor { from_sink: _, anchor_file, local } => {
+            use ua_store::ledger_anchor::{list_local_anchors, parse_anchors_json, verify_anchors};
+            use ua_tools::families::ledger_anchor::verify_from_sink;
+            const MAX_ANCHOR_FILE_BYTES: u64 = 16 * 1024 * 1024;
+            let (source, report) = if let Some(path) = anchor_file {
+                reject_if_symlink(&path, "anchor file")?;
+                let meta = std::fs::metadata(&path)
+                    .with_context(|| format!("reading anchor file {}", path.display()))?;
+                if meta.len() > MAX_ANCHOR_FILE_BYTES {
+                    eprintln!(
+                        "cannot verify: anchor file {} exceeds {} bytes",
+                        path.display(),
+                        MAX_ANCHOR_FILE_BYTES
+                    );
+                    return Ok(ExitCode::from(2));
+                }
+                let raw = std::fs::read_to_string(&path)
+                    .with_context(|| format!("reading anchor file {}", path.display()))?;
+                let anchors = match parse_anchors_json(&raw) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        eprintln!("cannot verify: {e}");
+                        return Ok(ExitCode::from(2));
+                    }
+                };
+                let report = hub.db().read(|c| verify_anchors(c, &anchors))?;
+                ("file", report)
+            } else if local {
+                let report = hub.db().read(|c| {
+                    let stored = list_local_anchors(c)?;
+                    let records: Vec<_> = stored.into_iter().map(|s| s.record).collect();
+                    verify_anchors(c, &records)
+                })?;
+                ("local", report)
+            } else {
+                match verify_from_sink(hub).await {
+                    Ok(r) => ("sink", r),
+                    Err(e) => {
+                        eprintln!("cannot verify: {e}");
+                        return Ok(ExitCode::from(2));
+                    }
+                }
+            };
+            let output = json!({
+                "source": source,
+                "status": report.status,
+                "ok": report.ok,
+                "anchors_checked": report.anchors_checked,
+                "ranges_matched": report.ranges_matched,
+                "verified_from_seq": report.verified_from_seq,
+                "verified_to_seq": report.verified_to_seq,
+                "verified_events": report.verified_events,
+                "local_head_seq": report.local_head_seq,
+                "local_head_hash": report.local_head_hash,
+                "unanchored_tail_events": report.unanchored_tail_events,
+                "divergences": report.divergences,
+            });
+            println!("{}", serde_json::to_string_pretty(&output)?);
+            if source == "local" {
+                eprintln!(
+                    "note: verified against local ledger_anchors rows only; use --from-sink or --anchor-file \
+                     for off-box verification"
+                );
+            }
+            let code = match report.status.as_str() {
+                "match" => ExitCode::SUCCESS,
+                "diverged" => ExitCode::from(1),
+                _ => ExitCode::from(2),
+            };
+            Ok(code)
         }
     }
 }

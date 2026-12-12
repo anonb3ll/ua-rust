@@ -2,7 +2,7 @@
 
 This guide covers bootstrapping, health checking, backing up, restoring, and
 running `ua` in production, and the release step that folds the changelog
-fragments (section 9). All deployment files under `deploy/` are
+fragments (section 10). All deployment files under `deploy/` are
 ready-to-adapt templates using placeholder paths and identities.
 
 Run every hub administrative command (`ua init`, `ua doctor`, `ua backup`,
@@ -895,7 +895,110 @@ sessions, even within the same second: a session carries its membership's
 generation (a counter, never a timestamp) and resolves only while it is
 current. `ua restore --revoke-sessions` revokes every session (section 4).
 
-## 9. Cutting a release: fold the changelog fragments
+## 9. Off-box ledger anchoring (`ua evidence anchor`, `ua evidence verify-anchor`, `system_doctor`)
+
+An attacker with local write access to `ua.db` can drop the append-only triggers
+on `event_log`, rewrite rows, and recompute a locally valid hash chain from
+genesis. Off-box ledger anchoring publishes contiguous, hashes-only range
+anchors to an operator-configured HTTP(S) sink outside the hub host so full-chain
+rewrites and range truncations are caught on verification.
+
+### Configuration
+
+Set the sink URL in `config.toml` or environment variables (keep credentials in
+the environment, never committed to a repository):
+
+| Setting | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `ledger_anchor_url` | `UA_LEDGER_ANCHOR_URL` | unset | Operator-configured off-box sink endpoint (`https` required for non-loopback hosts when credentials are set). |
+| `ledger_anchor_header` | `UA_LEDGER_ANCHOR_HEADER` | `Authorization` | Header name carrying `ledger_anchor_secret`. |
+| `ledger_anchor_secret` | `UA_LEDGER_ANCHOR_SECRET` | unset | Secret header value (for example `Bearer <token>`). Never sent over plain `http` to non-loopback hosts. |
+| `ledger_anchor_interval_s` | `UA_LEDGER_ANCHOR_INTERVAL_S` | `300` | Background anchor tick interval in `ua serve` (`0` disables the background loop while keeping `ua evidence anchor` enabled). |
+| `ledger_anchor_max_stale_s` | `UA_LEDGER_ANCHOR_MAX_STALE_S` | `900` | Explicit staleness bound in seconds before `system_doctor` degrades `ledger_anchor` when unanchored hashed events exist. |
+| `ledger_anchor_max_attempts` | `UA_LEDGER_ANCHOR_MAX_ATTEMPTS` | `3` | Retry attempts per push (1–10) on timeout, connection error, HTTP 429, or 5xx. |
+
+All outbound requests route strictly through `ua_ingress::Outbound::pinned` under
+the `ledger.anchor` policy (`Addresses::OperatorConfigured`, `max_redirects = 0`,
+TLS verification on, cleartext credentials refused on non-loopback addresses).
+
+### Wire format (hashes only)
+
+`POST <ledger_anchor_url>` transmits one JSON `AnchorRecord`:
+
+```json
+{
+  "version": 1,
+  "from_seq": 1,
+  "to_seq": 42,
+  "count": 42,
+  "first_prev_hash": "GENESIS",
+  "first_hash": "<64-char sha256 hex>",
+  "head_hash": "<64-char sha256 hex>",
+  "anchored_at": "2026-12-12T00:00:00+00:00"
+}
+```
+
+No event payloads, actor labels, organization ids, or channel names ever leave
+the box. Each subsequent range begins immediately after the prior anchor's
+`to_seq` and sets `first_prev_hash` to the prior anchor's `head_hash`, chaining
+ranges together so rewriting an earlier range and re-anchoring is detected.
+If the sink responds with JSON containing `"receipt"` or `"id"`, the hub records
+it in `ledger_anchors.sink_receipt`.
+
+### Manual anchoring and verification
+
+```sh
+ua evidence anchor                              # push the next unanchored range
+ua evidence verify-anchor                       # GET anchors from sink and verify local chain
+ua evidence verify-anchor --anchor-file a.json  # verify offline against JSON/NDJSON file
+ua evidence verify-anchor --local               # verify against local ledger_anchors rows only
+```
+
+`ua evidence verify-anchor` recomputes the canonical SHA-256 entry hash (`hash_v`
+1 or 2) of every local `event_log` row in each anchored `(from_seq, to_seq)`
+range, checks inter-anchor linkage and gaps, and reports `status: "match"` (exit
+`0`), `status: "diverged"` with exact `(from_seq, to_seq)` entries in
+`divergences` (exit `1`), or `status: "no_anchors"` / operational error (exit
+`2`). For `--from-sink`, the sink's `GET <ledger_anchor_url>` may return a JSON
+array of `AnchorRecord`s, `{"anchors": [...]}`, a single `AnchorRecord`, or
+NDJSON.
+
+### Non-blocking degradation and `system_doctor` (`ledger_anchor`)
+
+An unreachable or failing anchor sink **never** refuses or blocks ledger writes.
+Instead, every attempt updates `ledger_anchor_state`, and `system_doctor`
+evaluates the `ledger_anchor` capability with zero network calls:
+
+- `DORMANT`: `ledger_anchor_url` is unset (or caller belongs to a non-default
+  organization, which receives a neutral dormant line).
+- `MISCONFIGURED`: `ledger_anchor_url` does not parse, is not `http`/`https`, or
+  `ledger_anchor_max_stale_s` is `0`.
+- `DEGRADED`:
+  - plain `http` to a non-loopback host (especially with credentials, which
+    `ua-ingress` refuses);
+  - any failed delivery (`consecutive_failures > 0` or `last_error` set);
+  - hashed events exist while no off-box anchor has ever succeeded; or
+  - unanchored hashed events exist whose oldest event exceeds
+    `ledger_anchor_max_stale_s`.
+- `LIVE`: configured, zero consecutive failures, and either all hashed events
+  are anchored or the oldest unanchored event is within
+  `ledger_anchor_max_stale_s`.
+
+**Recovery when `ledger_anchor` is `DEGRADED`:**
+
+1. Inspect `system_doctor`'s `ledger_anchor` detail (it reports only
+   `scheme://host`, failure count, sanitized error, `last_anchored_seq`, and
+   unanchored count — never credentials or URL paths).
+2. Restore connectivity or credentials to the off-box sink and run
+   `ua evidence anchor` (or wait for the next `ua serve` interval). A successful
+   push resets `consecutive_failures` and `last_error`, returning `ledger_anchor`
+   to `LIVE`.
+3. Run `ua evidence verify-anchor` (or `--anchor-file` from the off-box store)
+   to confirm `status: "match"` across every anchored `(from_seq, to_seq)` range.
+   If `verify-anchor` reports `diverged`, treat the local database as tampered
+   and restore from a verified backup (section 4).
+
+## 10. Cutting a release: fold the changelog fragments
 
 Pull requests do not edit `CHANGELOG.md`; each adds its entries as
 `changelog.d/<task-id>.md` (format: `changelog.d/README.md`). When a release

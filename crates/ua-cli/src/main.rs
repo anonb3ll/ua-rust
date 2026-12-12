@@ -707,6 +707,11 @@ async fn run_cmd(
                             // startup (e.g. after an upgrade or identity change) and periodically
                             // thereafter, strictly per active organization.
                             background.extend(ua_tools::families::memory::spawn_backfill(&hub, ct.clone()));
+                            // Periodically publish hashes-only ledger range anchors to the
+                            // operator-configured off-box sink when configured. Failures degrade
+                            // `system_doctor`'s `ledger_anchor` check without blocking writes.
+                            background
+                                .extend(ua_tools::families::ledger_anchor::spawn_anchorer(&hub, ct.clone()));
                             // Routine fires a previous process left mid-workflow or unstarted.
                             let h = hub.clone();
                             background.push(tokio::spawn(async move {
@@ -840,7 +845,7 @@ async fn run_cmd(
                                 }
                             }
                         },
-                        Cmd::Evidence(args) => return ops::evidence::run(&hub, args),
+                        Cmd::Evidence(args) => return ops::evidence::run(&hub, args).await,
                         Cmd::LoginLink { label } => {
                             // A login link signs a browser in as a human; same bar as acting
                             // as a human from the CLI.

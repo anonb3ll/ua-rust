@@ -310,6 +310,33 @@ pub struct Config {
     pub notify_webhook_secret: Option<SecretString>,
     /// Delivery attempts per notification (1-10) before it is marked failed.
     pub notify_max_attempts: u32,
+    /// Operator-configured off-box ledger anchor sink URL (`UA_LEDGER_ANCHOR_URL`).
+    /// Unset keeps off-box ledger anchoring dormant. Only sequence numbers,
+    /// counts, timestamps, and SHA-256 chain hashes leave the box — never
+    /// event payloads, actor labels, org names, or channel names. Must use
+    /// `https` for any non-loopback destination when `ledger_anchor_secret` or
+    /// URL credentials are set; plain `http` with credentials is allowed only
+    /// on loopback.
+    pub ledger_anchor_url: Option<String>,
+    /// Header name that carries `ledger_anchor_secret` (`UA_LEDGER_ANCHOR_HEADER`).
+    pub ledger_anchor_header: String,
+    /// Header value sent with every off-box ledger anchor request (e.g.
+    /// `Bearer ...`), from `UA_LEDGER_ANCHOR_SECRET`; keep it out of the
+    /// config file. Never sent over plain `http` to a non-loopback address.
+    #[serde(skip_serializing)]
+    pub ledger_anchor_secret: Option<SecretString>,
+    /// Seconds between periodic off-box ledger anchor ticks in `ua serve`
+    /// (`UA_LEDGER_ANCHOR_INTERVAL_S`). `0` disables the background ticker
+    /// while keeping manual `ua evidence anchor` enabled.
+    pub ledger_anchor_interval_s: u64,
+    /// Maximum age in seconds an unanchored hashed ledger event may wait
+    /// before `system_doctor` reports `ledger_anchor` as `DEGRADED`
+    /// (`UA_LEDGER_ANCHOR_MAX_STALE_S`).
+    pub ledger_anchor_max_stale_s: u64,
+    /// Delivery attempts per anchor push (1-10) before recording a failure
+    /// (`UA_LEDGER_ANCHOR_MAX_ATTEMPTS`). Anchor failures never block or
+    /// refuse ledger writes.
+    pub ledger_anchor_max_attempts: u32,
     /// Zulip site, for example `https://chat.example.com`. `zulip_send_message`
     /// and `zulip_fetch_messages` stay off until this, `zulip_email` and
     /// `zulip_api_key` are all set. `http` is accepted only for a loopback host
@@ -888,6 +915,12 @@ impl Default for Config {
             notify_webhook_header: "Authorization".into(),
             notify_webhook_secret: None,
             notify_max_attempts: 3,
+            ledger_anchor_url: None,
+            ledger_anchor_header: "Authorization".into(),
+            ledger_anchor_secret: None,
+            ledger_anchor_interval_s: 300,
+            ledger_anchor_max_stale_s: 900,
+            ledger_anchor_max_attempts: 3,
             zulip_site: None,
             zulip_email: None,
             zulip_api_key: None,
