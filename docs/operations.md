@@ -1035,9 +1035,10 @@ changelog gate (`scripts/changelog-gate.sh`) accepts its `CHANGELOG.md` edit.
 ## 11. Releasing
 
 `.github/workflows/release.yml` builds everything a release contains. It runs
-on every `v*` tag push and by hand (`gh workflow run release.yml --ref <ref>`),
-and it publishes nothing unless its `publish` input is true. A tag push cannot
-set an input, so it is always a dry run.
+on every `v*` tag push, on every push to a `release/**` branch (a rehearsal
+before tagging) and by hand (`gh workflow run release.yml --ref <ref>`), and
+it publishes nothing unless its `publish` input is true. A push cannot set an
+input, so it is always a dry run.
 
 Each run uploads these artifacts to the run:
 

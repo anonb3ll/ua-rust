@@ -11,8 +11,9 @@ name: release
 # the workflow run.
 #
 # Publishing happens only when a maintainer dispatches this workflow on a `v*`
-# tag with the `publish` input set to true. A tag push cannot set an input, so
-# it stays a dry run until someone does that. Every publish step (the GitHub
+# tag with the `publish` input set to true. A push (of a `v*` tag, or of a
+# `release/**` branch to rehearse a release before tagging) cannot set an
+# input, so it stays a dry run until someone does that. Every publish step (the GitHub
 # release, the GHCR image, its signature, the npm packages) checks that input.
 # docs/operations.md, "Releasing", lists the maintainer's steps.
 #
@@ -24,6 +25,7 @@ name: release
 on:
   push:
     tags: ['v*']
+    branches: ['release/**']
   workflow_dispatch:
     inputs:
       publish:
