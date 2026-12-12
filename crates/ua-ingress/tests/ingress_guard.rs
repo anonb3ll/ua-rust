@@ -539,6 +539,7 @@ const EXCEPTION_POLICIES: &[(&str, &str)] = &[
     ("OBSIDIAN_LOCAL", "ua-tools/src/families/vault/obsidian.rs"),
     ("NOTIFY_WEBHOOK", "ua-tools/src/families/notify.rs"),
     ("EMBEDDER_REMOTE", "ua-tools/src/families/memory/remote.rs"),
+    ("LEDGER_ANCHOR", "ua-tools/src/families/ledger_anchor.rs"),
 ];
 
 /// Relaxations that only `ua-ingress` itself may write.

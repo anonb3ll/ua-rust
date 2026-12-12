@@ -335,6 +335,28 @@ pub const NOTIFY_WEBHOOK: Policy = Policy {
     total_timeout: Duration::from_secs(120),
 };
 
+/// The operator's off-box ledger anchor sink (`ledger_anchor_url`): http or
+/// https, any host and port, [`Addresses::OperatorConfigured`] (the sink may
+/// be on a private network or this host), no redirects (secret headers never
+/// follow redirects). [`crate::Outbound`] refuses to send credentials over
+/// plain `http` unless every resolved address and the connected peer are
+/// loopback. 4 MiB body cap supports fetching anchor range history for
+/// `ua evidence verify-anchor`.
+pub const LEDGER_ANCHOR: Policy = Policy {
+    name: "ledger.anchor",
+    schemes: Schemes::HttpOrHttps,
+    hosts: Hosts::Any,
+    default_port_only: false,
+    addresses: Addresses::OperatorConfigured,
+    max_redirects: 0,
+    allow_scheme_downgrade: false,
+    accept_invalid_certs: false,
+    max_body_bytes: 4 * 1024 * 1024,
+    connect_timeout: Duration::from_secs(10),
+    request_timeout: Duration::from_secs(30),
+    total_timeout: Duration::from_secs(30),
+};
+
 /// Loopback-only HTTP embedder endpoint (local Ollama or loopback
 /// OpenAI-compatible server): http or https, loopback addresses only,
 /// no redirects, 16 MiB body cap, 30 seconds for the call.
@@ -435,7 +457,7 @@ pub const POLICIES: &[&Policy] = &[
 /// unverified certificates. Not obtainable by name; a client built from one
 /// is pinned to the one origin it was built for.
 pub(crate) const RELAXED: &[&Policy] =
-    &[&GITHUB_ENTERPRISE, &OBSIDIAN_LOCAL, &NOTIFY_WEBHOOK, &EMBEDDER_REMOTE];
+    &[&GITHUB_ENTERPRISE, &OBSIDIAN_LOCAL, &NOTIFY_WEBHOOK, &EMBEDDER_REMOTE, &LEDGER_ANCHOR];
 
 /// The policy called `name`. An unknown name, or the name of a relaxed
 /// policy, is refused.
@@ -770,7 +792,7 @@ mod tests {
         // The class is only used by policies for operator-set destinations.
         let users: Vec<&str> =
             RELAXED.iter().filter(|p| p.addresses == Addresses::OperatorConfigured).map(|p| p.name).collect();
-        assert_eq!(users, ["github.enterprise", "notify.webhook", "memory.embedder_remote"]);
+        assert_eq!(users, ["github.enterprise", "notify.webhook", "memory.embedder_remote", "ledger.anchor"]);
     }
 
     #[test]

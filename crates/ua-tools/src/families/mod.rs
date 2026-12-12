@@ -25,6 +25,7 @@ pub mod graph_store;
 pub mod harness_config;
 pub mod idempotency;
 pub mod injection;
+pub mod ledger_anchor;
 pub mod managed_secrets;
 pub mod mcp;
 pub mod memory;
