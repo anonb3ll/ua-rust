@@ -443,15 +443,46 @@ fn open_session(
     Ok(raw)
 }
 
-/// The login's ledger event. ORG-EVENT-DEFAULT: the default organization's
-/// event names the person; another organization's carries ids only.
+/// The login's ledger event, attributed to the session's organization (`m.org_id`)
+/// so tenant admins see their own members' sign-ins without seeing other organizations.
 fn login_event(m: &Membership, method: &str) -> EventInput {
-    let mut payload = json!({ "method": method, "user_id": m.user_id, "org_id": m.org_id });
-    if m.org_id == ua_core::DEFAULT_ORG {
-        payload["identity"] = json!(m.name);
-        return EventInput::new(ua_core::DEFAULT_ORG, "agent.ui.login", payload).by(m.name.clone());
+    let payload = json!({
+        "method": method,
+        "identity": m.name,
+        "user_id": m.user_id,
+        "org_id": m.org_id,
+    });
+    EventInput::new(&m.org_id, "agent.ui.login", payload).by(m.name.clone())
+}
+
+/// A failed sign-in's ledger event, attributed to the target organization on the
+/// same terms as [`login_event`]. Emitted only on bounded single-use ceremony/link
+/// Emitted only on cryptographically verified or authenticated-session
+/// refusals (after a WebAuthn assertion verifies, after a single-use login
+/// link is consumed, or from an authenticated UI session) — never on
+/// unverified assertions or unauthenticated probes, so an unauthenticated
+/// caller cannot append unbounded rows to a tenant's hash-chained ledger.
+fn login_failed_event(
+    org_id: &str,
+    method: &str,
+    reason: &str,
+    user_id: &str,
+    identity: Option<&str>,
+) -> EventInput {
+    let mut payload = json!({
+        "method": method,
+        "reason": reason,
+        "user_id": user_id,
+        "org_id": org_id,
+    });
+    if let Some(name) = identity {
+        payload["identity"] = json!(name);
     }
-    EventInput::new(ua_core::DEFAULT_ORG, "agent.ui.login", payload)
+    let ev = EventInput::new(org_id, "agent.ui.login_failed", payload);
+    match identity {
+        Some(name) => ev.by(name.to_string()),
+        None => ev,
+    }
 }
 
 /// A browser-session cookie (no `Max-Age`): the server-side row bounds its
@@ -805,11 +836,36 @@ async fn discard_state(hub: &Hub, id_hash: String) {
     let _ = hub.db().write_async(move |tx| ua_store::people::delete_ceremony(tx, &id_hash)).await;
 }
 
+/// Persisted WebAuthn authentication ceremony state alongside the target
+/// organization id, stored in `webauthn_states.state` without a schema change.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LoginCeremonyState {
+    org_id: String,
+    auth: PasskeyAuthentication,
+}
+
+fn decode_login_ceremony_state(raw: &str) -> (String, Option<PasskeyAuthentication>) {
+    if let Ok(wrapped) = serde_json::from_str::<LoginCeremonyState>(raw) {
+        return (wrapped.org_id, Some(wrapped.auth));
+    }
+    if let Ok(auth) = serde_json::from_str::<PasskeyAuthentication>(raw) {
+        return (ua_core::DEFAULT_ORG.to_string(), Some(auth));
+    }
+    let org_id = serde_json::from_str::<Value>(raw)
+        .ok()
+        .and_then(|v| v.get("org_id").and_then(Value::as_str).map(str::to_string))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| ua_core::DEFAULT_ORG.to_string());
+    (org_id, None)
+}
+
 /// A verified passkey assertion, ready to open a session.
 #[derive(Debug, Clone)]
 pub struct PasskeyLogin<'a> {
     /// The digest of the ceremony's state id.
     pub ceremony_hash: &'a str,
+    /// The organization the ceremony targets.
+    pub org_id: &'a str,
     /// The user the ceremony offered passkeys of.
     pub user_id: &'a str,
     /// `passkeys.cred_id` of the credential that signed the assertion.
@@ -823,9 +879,10 @@ pub struct PasskeyLogin<'a> {
 /// here (its delete must hit one row: a revocation deletes a person's
 /// ceremonies), the credential must still be one of the user's passkeys (a
 /// revocation with `--passkeys` deletes them), and the user must still hold
-/// a default-organization membership that signs in; only then is the
-/// session opened and the login recorded, all in `tx`. Any miss is
-/// [`Fenced::SourceGone`], answered with the generic refusal.
+/// a membership in `p.org_id` that signs in; only then is the session opened
+/// and the login recorded, all in `tx`. Any miss is [`Fenced::SourceGone`],
+/// answered with the generic refusal; when the ceremony itself was consumed,
+/// a bounded `agent.ui.login_failed` event is recorded in `p.org_id`.
 #[doc(hidden)]
 pub fn commit_passkey_login(
     tx: &mut ua_store::WriteTx<'_>,
@@ -837,9 +894,19 @@ pub fn commit_passkey_login(
         return Ok(Fenced::SourceGone);
     }
     if !ua_store::people::passkey_held(tx, p.cred_id, p.user_id)? {
+        let identity = ua_store::people::membership_of(tx, p.org_id, p.user_id)?.map(|m| m.name);
+        ledger::append(
+            tx,
+            login_failed_event(p.org_id, "passkey", "passkey_revoked", p.user_id, identity.as_deref()),
+        )?;
         return Ok(Fenced::SourceGone);
     }
-    let Some(m) = ua_tools::people::login_member(tx, ua_core::DEFAULT_ORG, p.user_id)? else {
+    let Some(m) = ua_tools::people::login_member(tx, p.org_id, p.user_id)? else {
+        let identity = ua_store::people::membership_of(tx, p.org_id, p.user_id)?.map(|m| m.name);
+        ledger::append(
+            tx,
+            login_failed_event(p.org_id, "passkey", "membership_ineligible", p.user_id, identity.as_deref()),
+        )?;
         return Ok(Fenced::SourceGone);
     };
     tx.execute(
@@ -854,27 +921,34 @@ pub fn commit_passkey_login(
 #[derive(Deserialize)]
 struct LoginStart {
     label: String,
+    /// Target organization id. Omitted or blank defaults to the default organization.
+    #[serde(default)]
+    org: Option<String>,
 }
 
 /// Start a passkey sign-in. The name is only a hint to find the person's
-/// passkeys: a membership of the default organization that signs in (M2
-/// signs in to the default organization first; `POST /login/switch` moves
-/// to another). Who signs in is decided by the credential at the finish.
+/// passkeys in `org` (defaulting to the default organization); who signs in is
+/// decided by the credential at the finish. Missing organization, missing
+/// membership, or missing passkeys all return the same generic error so this
+/// route never reveals whether an organization or membership exists.
 async fn passkey_login_start(State(state): State<AppState>, Json(body): Json<LoginStart>) -> Response {
     let label = body.label.trim().to_string();
+    let target_org = body
+        .org
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ua_core::DEFAULT_ORG)
+        .to_string();
     let generic =
         || json_error(StatusCode::BAD_REQUEST, "no_passkey", "no passkey is registered for that identity");
-    let hint = label.clone();
-    let member = match state
-        .hub
-        .db()
-        .read_async(move |c| ua_tools::people::named_member(c, ua_core::DEFAULT_ORG, &hint))
-        .await
-    {
-        Ok(Some(m)) => m,
-        Ok(None) => return generic(),
-        Err(e) => return server_error(e),
-    };
+    let (hint, org_q) = (label.clone(), target_org.clone());
+    let member =
+        match state.hub.db().read_async(move |c| ua_tools::people::named_member(c, &org_q, &hint)).await {
+            Ok(Some(m)) => m,
+            Ok(None) => return generic(),
+            Err(e) => return server_error(e),
+        };
     let wa = match webauthn(&state) {
         Ok(w) => w,
         Err(e) => return json_error(StatusCode::SERVICE_UNAVAILABLE, "passkeys_unavailable", &e),
@@ -889,7 +963,8 @@ async fn passkey_login_start(State(state): State<AppState>, Json(body): Json<Log
         Ok(v) => v,
         Err(e) => return json_error(StatusCode::BAD_REQUEST, "passkey_error", &e.to_string()),
     };
-    match save_state(&state.hub, "login", (&member.name, &member.user_id), None, &auth_state).await {
+    let wrapped = LoginCeremonyState { org_id: member.org_id.clone(), auth: auth_state };
+    match save_state(&state.hub, "login", (&member.name, &member.user_id), None, &wrapped).await {
         Ok(id) => Json(json!({ "ok": true, "state_id": id, "options": options })).into_response(),
         Err(e) => server_error(e),
     }
@@ -921,17 +996,32 @@ async fn passkey_login_finish(
         }
         Err(e) => return server_error(e),
     };
+    let (ceremony_org_id, decoded_auth) = decode_login_ceremony_state(&ceremony.state);
     // Validate: the assertion, against a credential the ceremony's user
-    // holds now. Every refusal uses the ceremony up.
-    let verified = match serde_json::from_str::<PasskeyAuthentication>(&ceremony.state) {
-        Ok(auth_state) => match wa.finish_passkey_authentication(&body.credential, &auth_state) {
+    // holds now. Unverified assertions discard the ceremony and log via
+    // `tracing` only (no ledger append, so an unauthenticated caller cannot
+    // append unbounded rows to a tenant's hash-chained ledger).
+    let verified = match decoded_auth {
+        Some(auth_state) => match wa.finish_passkey_authentication(&body.credential, &auth_state) {
             Ok(r) => Some(r),
             Err(e) => {
-                tracing::info!(identity = %ceremony.label, error = %e, "passkey assertion refused");
+                tracing::info!(
+                    identity = %ceremony.label,
+                    org_id = %ceremony_org_id,
+                    error = %e,
+                    "passkey assertion refused"
+                );
                 None
             }
         },
-        Err(_) => None,
+        None => {
+            tracing::info!(
+                identity = %ceremony.label,
+                org_id = %ceremony_org_id,
+                "passkey assertion refused (unreadable ceremony state)"
+            );
+            None
+        }
     };
     let keys = match load_passkeys(&state.hub, &ceremony.user_id).await {
         Ok(k) => k,
@@ -957,6 +1047,7 @@ async fn passkey_login_finish(
         .write_async(move |tx| {
             let login = PasskeyLogin {
                 ceremony_hash: &ceremony.id_hash,
+                org_id: &ceremony_org_id,
                 user_id: &ceremony.user_id,
                 cred_id: &cred_id,
                 passkey: passkey.as_deref(),
@@ -1097,21 +1188,12 @@ pub fn commit_passkey_registration(
         "INSERT INTO passkeys (cred_id, label, name, passkey, created_at, user_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![k.cred_id, now.label, name, k.passkey, ua_core::time::now(), now.user_id],
     )?;
-    // ORG-EVENT-DEFAULT: another organization's name stays out.
-    let event = if now.org_id == ua_core::DEFAULT_ORG {
-        EventInput::new(
-            ua_core::DEFAULT_ORG,
-            "agent.ui.passkey_registered",
-            json!({ "identity": now.label, "user_id": now.user_id }),
-        )
-        .by(now.label.clone())
-    } else {
-        EventInput::new(
-            ua_core::DEFAULT_ORG,
-            "agent.ui.passkey_registered",
-            json!({ "user_id": now.user_id }),
-        )
-    };
+    let event = EventInput::new(
+        &now.org_id,
+        "agent.ui.passkey_registered",
+        json!({ "identity": now.label, "user_id": now.user_id, "org_id": now.org_id }),
+    )
+    .by(now.label.clone());
     ledger::append(tx, event)?;
     Ok(Fenced::Issued(()))
 }
@@ -1169,6 +1251,17 @@ pub fn consume_login_link(
     }
     let Some(user_id) = user.flatten() else { return Ok(Fenced::SourceGone) };
     let Some(m) = ua_tools::people::login_member(tx, ua_core::DEFAULT_ORG, &user_id)? else {
+        let identity = ua_store::people::membership_of(tx, ua_core::DEFAULT_ORG, &user_id)?.map(|m| m.name);
+        ledger::append(
+            tx,
+            login_failed_event(
+                ua_core::DEFAULT_ORG,
+                "login_link",
+                "membership_ineligible",
+                &user_id,
+                identity.as_deref(),
+            ),
+        )?;
         return Ok(Fenced::SourceGone);
     };
     let raw = open_session(tx, &m, "login_link", user_agent, session_ttl(cfg))?;
@@ -1223,21 +1316,12 @@ async fn logout(State(state): State<AppState>, headers: HeaderMap, Form(f): Form
                     "UPDATE ui_sessions SET revoked_at = ?2 WHERE id_hash = ?1 AND revoked_at IS NULL",
                     params![sess.id_hash, ua_core::time::now()],
                 )?;
-                // ORG-EVENT-DEFAULT: another organization's name stays out.
-                let event = if sess.org_id == ua_core::DEFAULT_ORG {
-                    EventInput::new(
-                        ua_core::DEFAULT_ORG,
-                        "agent.ui.logout",
-                        json!({ "identity": sess.label, "user_id": sess.user_id }),
-                    )
-                    .by(sess.label.clone())
-                } else {
-                    EventInput::new(
-                        ua_core::DEFAULT_ORG,
-                        "agent.ui.logout",
-                        json!({ "user_id": sess.user_id, "org_id": sess.org_id }),
-                    )
-                };
+                let event = EventInput::new(
+                    &sess.org_id,
+                    "agent.ui.logout",
+                    json!({ "identity": sess.label, "user_id": sess.user_id, "org_id": sess.org_id }),
+                )
+                .by(sess.label.clone());
                 ledger::append(tx, event)?;
                 Ok(())
             })
@@ -1309,14 +1393,20 @@ pub fn commit_switch(
 ) -> UaResult<Fenced<Option<(String, Membership)>>> {
     let Some(now) = session_in_tx(tx, cfg, sess)? else { return Ok(Fenced::SourceGone) };
     let Some(m) = ua_tools::people::login_member(tx, target, &now.user_id)? else {
+        if let Some(m) = ua_store::people::membership_of(tx, target, &now.user_id)? {
+            ledger::append(
+                tx,
+                login_failed_event(&m.org_id, "switch", "membership_ineligible", &m.user_id, Some(&m.name)),
+            )?;
+        }
         return Ok(Fenced::Issued(None));
     };
     if ua_store::people::revoke_ui_session(tx, &now.id_hash)? != 1 {
         return Ok(Fenced::SourceGone);
     }
     let raw = open_session(tx, &m, "switch", user_agent, session_ttl(cfg))?;
-    // Ids only: the event is the default organization's, and either side
-    // may be another organization.
+    // Hub-global cross-org transition link (ids only; kept in DEFAULT_ORG so
+    // the destination tenant never learns `from_org_id`).
     ledger::append(
         tx,
         EventInput::new(
@@ -1325,6 +1415,8 @@ pub fn commit_switch(
             json!({ "user_id": m.user_id, "from_org_id": now.org_id, "to_org_id": m.org_id }),
         ),
     )?;
+    // Destination-org sign-in event so the tenant admin sees their member sign in.
+    ledger::append(tx, login_event(&m, "switch"))?;
     Ok(Fenced::Issued(Some((raw, m))))
 }
 
