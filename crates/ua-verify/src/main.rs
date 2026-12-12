@@ -1,0 +1,102 @@
+//! `ua-verify <bundle_dir> [options]`: verify an evidence bundle offline.
+//!
+//! Exit codes follow the spec: `0` verified, `1` refused, `2` cannot verify
+//! (also used for a usage error or an unreadable trust file).
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use ua_verify::{Trust, TrustFile, TrustKey, verify_bundle};
+
+const USAGE: &str = "usage: ua-verify <bundle_dir> [--trust-file PATH] [--anchor-key-id ID --anchor-key HEX] \
+[--revoked-key-id ID]... [--git-anchor-key 'ssh-ed25519 AAAA...']... [--json]";
+
+fn fail(msg: &str) -> ExitCode {
+    eprintln!("ua-verify: {msg}\n{USAGE}");
+    ExitCode::from(2)
+}
+
+fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    let mut dir: Option<PathBuf> = None;
+    let mut trust_file: Option<PathBuf> = None;
+    let mut key_id: Option<String> = None;
+    let mut key: Option<String> = None;
+    let mut revoked = Vec::new();
+    let mut git_keys = Vec::new();
+    let mut json = false;
+    while let Some(a) = args.next() {
+        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+        let r = match a.as_str() {
+            "--trust-file" => value("--trust-file").map(|v| trust_file = Some(v.into())),
+            "--anchor-key-id" => value("--anchor-key-id").map(|v| key_id = Some(v)),
+            "--anchor-key" => value("--anchor-key").map(|v| key = Some(v)),
+            "--revoked-key-id" => value("--revoked-key-id").map(|v| revoked.push(v)),
+            "--git-anchor-key" => value("--git-anchor-key").map(|v| git_keys.push(v)),
+            "--json" => {
+                json = true;
+                Ok(())
+            }
+            "-h" | "--help" => {
+                println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            s if s.starts_with('-') => Err(format!("unknown option {s}")),
+            s if dir.is_none() => {
+                dir = Some(s.into());
+                Ok(())
+            }
+            s => Err(format!("unexpected argument {s}")),
+        };
+        if let Err(e) = r {
+            return fail(&e);
+        }
+    }
+    let Some(dir) = dir else { return fail("missing <bundle_dir>") };
+    let mut trust = match &trust_file {
+        Some(p) => {
+            let parsed = std::fs::read(p)
+                .map_err(|e| format!("cannot read trust file: {e}"))
+                .and_then(|b| {
+                    ua_verify::canonical::parse_strict::<TrustFile>(&b)
+                        .map_err(|e| format!("invalid trust file: {e}"))
+                })
+                .and_then(Trust::from_file);
+            match parsed {
+                Ok(t) => t,
+                Err(e) => return fail(&e),
+            }
+        }
+        None => Trust::default(),
+    };
+    match (key_id, key) {
+        (Some(key_id), Some(public_key)) => trust.anchor = Some(TrustKey { key_id, public_key }),
+        (None, None) => {}
+        _ => return fail("--anchor-key-id and --anchor-key go together"),
+    }
+    trust.revoked_key_ids.extend(revoked);
+    trust.git_anchor_keys.extend(git_keys);
+
+    let verdict = verify_bundle(&dir, &trust);
+    if json {
+        match serde_json::to_string_pretty(&verdict) {
+            Ok(s) => println!("{s}"),
+            Err(e) => return fail(&format!("cannot encode verdict: {e}")),
+        }
+    } else if verdict.ok {
+        println!("verified (exit 0)");
+        for w in &verdict.warnings {
+            println!("warning: {w}");
+        }
+        println!("not checked (extended): {}", verdict.not_checked.join(", "));
+    } else {
+        println!(
+            "{} (exit {}): {}: {}",
+            if verdict.exit_code == 1 { "refused" } else { "cannot verify" },
+            verdict.exit_code,
+            verdict.reason.as_deref().unwrap_or(""),
+            verdict.detail.as_deref().unwrap_or("")
+        );
+    }
+    ExitCode::from(verdict.exit_code)
+}
