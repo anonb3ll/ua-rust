@@ -373,7 +373,9 @@ without replaying the whole hub.
 | `policy_revision`, `policy_digest` | The policy in force when the decision was recorded | the verifier's policy timeline |
 | `requester` | Identity label and kind | label: `agent.approval.requested` when in the bundle; kind hub-asserted |
 | `resolver` | Identity label, kind, and transport (`ui`, `http`, `mcp`, `cli`, `slack`) | label and transport: the resolved event; kind hub-asserted |
-| `resolver_is_requester` | Whether the resolver is the requester | recomputed from clear labels, else the resolved event's own `resolver_is_requester`, which redaction does not touch and a later withdrawal cannot rewrite |
+| `requester_pair` | The requester's verified `{kind, id}` (format `v2` only; absent when not recorded) | `requested_by_kind` / `_id` of `agent.approval.requested` when in the bundle; else hub-asserted, read from that ledger event, never from the `approvals` row |
+| `resolver_pair` | The resolver's verified `{kind, id}` (format `v2` only; absent when not recorded) | `resolved_by_kind` / `_id` of the resolved event this receipt binds |
+| `resolver_is_requester` | Whether the resolver is the requester | recomputed from the two pairs when both are present (kind and id, never an id alone); else from clear labels; else the resolved event's own `resolver_is_requester`, which redaction does not touch and a later withdrawal cannot rewrite |
 | `decision` | `approved`, `denied` or `revoked` | the resolved event |
 | `decided_at`, `expires_at` | Decision time and any one-time window | `decided_at` is exactly the resolved event's time; `expires_at` the event's |
 | `ledger` | `{seq, hash}` (class `hub`) or `{org_seq, hash}` (class `org`) of the event that recorded the decision | the event |
@@ -394,7 +396,17 @@ The receipt's own `kind` fields are hub-asserted and speak their own vocabulary
 (`human`, `agent`, `service`); nothing in the bundle checks them. The *verified*
 pair — agent / node / user / system — is a different fact, recorded in the
 `agent.approval.requested` and `agent.approval.resolved` events, and check 7 is
-what reports it (S5 below).
+what reports it (S5 below). From bundle format `ua.evidence.bundle.v2` (#2889)
+the receipt also carries both pairs, so the receipt's own
+`resolver_is_requester` is decided by them (see "Receipts carry the pairs"
+below).
+
+**The resolver's `kind`.** An approve's resolver is always `human`. A deny or
+revoke whose `resolver_is_requester` is true is the requester withdrawing its
+own request, and its resolver is `agent`; any other is `human`. Because
+`resolver_is_requester` is decided by pair when both pairs are recorded, a
+renamed agent that withdraws its own request under its new name is exported as
+`agent`, and two principals that happen to share a label are not one resolver.
 
 A receipt carries no signature of its own. Its digest is listed in the manifest,
 which the operator's checkpoint signature covers, so a receipt's authorship is
@@ -526,7 +538,8 @@ different from an absent field's "not recorded". A `hub` bundle therefore holds
 no other organization's pair, and check 7 takes case 4 for it — `hub-asserted`,
 naming the side — rather than a comparison it did not make.
 
-**Why the receipt does not change, and no format bump is needed.** Every
+**Why the receipt did not change at first.** (Superseded by format `v2`,
+below; kept as the reasoning for `v1`.) Every
 receipt struct (`ApprovalReceipt`, `ReceiptActor`, `ReceiptResolver`, …) is
 `deny_unknown_fields` (`crates/ua-store/src/evidence_bundle/mod.rs`), so a new
 receipt field is refused by every verifier already deployed; bumping the bundle
@@ -614,6 +627,58 @@ the nulling rule beside `ledger_label`, and teaches check 7 the comparison
 above. No schema part, no migration, no change to the receipt's bytes: the
 verifier reads the pair from events it already binds to.
 
+## Receipts carry the pairs: bundle format `v2` (#2889)
+
+S5 kept the pairs out of the receipt, and that left one decision on labels:
+`resolver_is_requester`, which the exporter derived and the verifier recomputed
+from the receipt's two labels. The hub decides "the resolver is the requester"
+by pair (`approval_resolve`), so a renamed agent withdrawing its own request
+under its new name was exported as a human decision, and until this change the
+hub refused that withdrawal so it would wait for a person instead.
+
+**What changed.**
+
+- The manifest's `format` is now `ua.evidence.bundle.v2`. A `v2` receipt may
+  carry `requester_pair` and `resolver_pair`, each `{kind, id}`, copied from
+  the approval events (`requested_by_kind` / `_id`, `resolved_by_kind` /
+  `_id`) and never from the `approvals` row. A pair the event does not record
+  (absent, or `null` for another organization's approval in a `hub` ledger) is
+  absent from the receipt; another organization's receipt never carries one.
+- Export and verify decide `resolver_is_requester` by the two pairs when both
+  are present, comparing kind and id; otherwise by the labels when both are in
+  clear, exactly as `v1`; otherwise by the resolved event's recorded fact
+  through the checkpoint snapshot, as before. `approval_resolve` writes the
+  event's own `resolver_is_requester` fact by the same rule.
+- The requester pair comes from the `agent.approval.requested` event in the
+  bundle when the bundle carries it. An incremental bundle that starts after
+  the request reads it from that same hash-chained ledger event before the
+  checkpoint; in such a bundle the requester pair is the hub's word and the
+  approvals claim names it as hub-asserted.
+- With the receipt deciding by pair, `approval_resolve` no longer also requires
+  the label the request recorded for a requester's own deny or revoke: the pair
+  alone identifies the requester when the request recorded one.
+
+**What the verifier checks for a `v2` receipt.** `resolver_pair` must equal the
+bound resolved event's pair (both absent counts as equal); `requester_pair`
+must equal the requested event's pair when the bundle carries that event; a
+non-default organization's receipt with a pair is refused; and
+`resolver_is_requester` must equal the recomputation above. A disagreement is
+`receipt_event_mismatch` (exit `1`). An absent pair is "not recorded", never a
+different principal. Pairs live inside the receipt body, so they are covered by
+`receipt_id` and by the manifest digest like every other field.
+
+**Older bundles still verify.** The verifier accepts both
+`ua.evidence.bundle.v1` and `ua.evidence.bundle.v2`. A `v1` bundle is checked
+exactly as before: its receipts must carry no pair (a `v1` receipt with one is
+refused, `receipt_format_mismatch`), and its `resolver_is_requester` is
+recomputed from the labels. A receipt without pairs serializes, and hashes to
+its `receipt_id`, exactly as a `v1` receipt did, so the receipt bytes of a
+pair-less approval do not change; the manifest's `format` does. A verifier
+built before `v2` reports a `v2` bundle as `unsupported_format` (exit `2`,
+cannot verify) once its format-independent checks hold, which is the designed
+path for a format it does not know. `ua evidence sign-bundle` signs either
+format.
+
 ## What `ua evidence verify` checks
 
 Exit codes: `0` verified, `1` refused (with a machine-readable reason and the
@@ -700,9 +765,11 @@ unsupported version). A refusal is never downgraded to a warning.
    bundle without a pinned checkpoint exits `2`.
 6. **Downgrade refusal** — a `hash_v = 1` row after the first `hash_v = 2` row.
 7. **Receipts** — digest matches the manifest, every field the resolved event
-   records matches it (The approval receipt), resolver is a human (by the
-   hub's word), the policy cited is the one in force, `covers` matches the
-   artifact index. Separation of duties runs over **every** approve in the
+   records matches it (The approval receipt), a `v2` receipt's
+   `requester_pair` / `resolver_pair` match the events that record them and
+   its `resolver_is_requester` matches the pairs when both are present (the
+   labels otherwise), resolver is a human (by the hub's word), the policy
+   cited is the one in force, `covers` matches the artifact index. Separation of duties runs over **every** approve in the
    bundle's approval history, not only the latest resolution: a self-approval
    later revoked is still refused. Policy revisions are matched on
    `(kind, revision)` (`kind = "policy"`); in `hub` bundles each revision's

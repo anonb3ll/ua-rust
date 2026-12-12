@@ -46,12 +46,13 @@ use super::egress::{
 use super::export_schema::{CLASS_FREE_TEXT_PAYLOAD, CLASS_UNLISTED_PAYLOAD};
 use super::{
     ARTIFACT_CONTENT_HASH_ONLY, ApprovalHistory, ApprovalReceipt, ArtifactIndexEntry, BUNDLE_FORMAT,
-    BundleCheckpointFile, BundleLedgerEvent, BundleManifest, CONFIG_REVISION_CHANNEL, EvidenceRow,
-    LABEL_PLACEHOLDER, PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL,
+    BUNDLE_FORMAT_V1, BundleCheckpointFile, BundleLedgerEvent, BundleManifest, CONFIG_REVISION_CHANNEL,
+    EvidenceRow, LABEL_PLACEHOLDER, PolicyRevisionRecord, PolicyTimeline, ProducerInfo, REDACTED_CHANNEL,
     RELEASE_NOT_IN_BUNDLE, RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE, RELEASE_RELEASED, RELEASE_REVOKED,
-    RELEASE_UNRELEASED, REQUIRED_BUNDLE_FILES, ReleaseEvent, ReleaseState, cmp_ts, derive_evidence_row,
-    extract_sod_tools_from_doc, is_evidence_channel, labels_equal, normalize_decision,
-    normalize_signature_hex, normalize_ts_utc, release_events, release_state,
+    RELEASE_UNRELEASED, REQUIRED_BUNDLE_FILES, ReceiptPair, ReleaseEvent, ReleaseState, cmp_ts,
+    derive_evidence_row, extract_sod_tools_from_doc, is_evidence_channel, is_known_bundle_format,
+    labels_equal, normalize_decision, normalize_signature_hex, normalize_ts_utc,
+    receipt_resolver_is_requester, receipts_carry_pairs, release_events, release_state,
 };
 use crate::evidence::Window;
 use ua_core::DEFAULT_ORG;
@@ -1076,7 +1077,7 @@ pub fn verify_bundle_dir_with_limits(
     // "cannot verify" only once every check that does not depend on it holds
     // (unknown_field_gate): an unknown field injected into a tampered bundle
     // stays a refusal.
-    if manifest.format != BUNDLE_FORMAT {
+    if !is_known_bundle_format(&manifest.format) {
         if let Err(r) =
             unknown_field_gate(bundle_dir, &manifest, trust, max_file_bytes, &mut total_read, max_total_bytes)
         {
@@ -1084,7 +1085,10 @@ pub fn verify_bundle_dir_with_limits(
         }
         return Ok(verdict.cannot_verify(
             "unsupported_format",
-            format!("unsupported bundle format {:?} (expected {:?})", manifest.format, BUNDLE_FORMAT),
+            format!(
+                "unsupported bundle format {:?} (expected {:?} or {:?})",
+                manifest.format, BUNDLE_FORMAT_V1, BUNDLE_FORMAT
+            ),
             Some(json!({ "field": "format", "value": manifest.format })),
         ));
     }
@@ -1950,6 +1954,7 @@ pub fn verify_bundle_dir_with_limits(
         &mut verdict,
         manifest.class,
         manifest.org_id.as_deref(),
+        receipts_carry_pairs(&manifest.format),
         &events,
         &receipts,
         &policy_revisions,
@@ -3027,6 +3032,7 @@ fn verify_receipts_and_cross_links(
     verdict: &mut BundleVerdict,
     class: CheckpointClass,
     bundle_org_id: Option<&str>,
+    pairs_in_receipts: bool,
     events: &[BundleLedgerEvent],
     receipts: &BTreeMap<i64, ApprovalReceipt>,
     policy_revisions: &[PolicyRevisionRecord],
@@ -3071,6 +3077,9 @@ fn verify_receipts_and_cross_links(
     let mut matched_raw: BTreeSet<i64> = BTreeSet::new();
     let mut receipt_for_raw: HashMap<i64, &ApprovalReceipt> = HashMap::new();
     let mut resolver_asserted = 0usize;
+    // Receipts whose requester pair the bundle cannot bind: the request is
+    // not in this bundle, so the pair is the hub's word.
+    let mut requester_pair_asserted = 0usize;
     // Receipts whose policy citation the bundle cannot prove: an unbound
     // revision, or "none in force" outside a bundle that starts at genesis.
     let mut policy_asserted = 0usize;
@@ -3286,12 +3295,8 @@ fn verify_receipts_and_cross_links(
                 );
             }
         }
-        let requested_label = history
-            .requested
-            .get(&raw_aid)
-            .and_then(|i| history.payloads.get(i))
-            .and_then(|p| p.get("requested_by"))
-            .and_then(Value::as_str);
+        let requested_payload = history.requested.get(&raw_aid).and_then(|i| history.payloads.get(i));
+        let requested_label = requested_payload.and_then(|p| p.get("requested_by")).and_then(Value::as_str);
         if let Some(l) = requested_label
             && !labels_equal(l, &receipt.requester.label)
         {
@@ -3306,20 +3311,98 @@ fn verify_receipts_and_cross_links(
                 "requester.label",
             );
         }
-        if !placeholders {
-            let computed = labels_equal(&receipt.resolver.label, &receipt.requester.label);
-            if computed != receipt.resolver_is_requester {
+        // The verified pairs (#2889). A format v1 receipt carries none: its
+        // `resolver_is_requester` is decided by the labels alone. A v2
+        // receipt's pairs are bound to the events that record them: the
+        // resolver's to the resolved event this receipt binds, the
+        // requester's to the requested event when the bundle carries it
+        // (else the hub's word). An absent pair must match an event that
+        // records none (absent or `null`).
+        if !pairs_in_receipts {
+            if let Some(field) = receipt
+                .requester_pair
+                .as_ref()
+                .map(|_| "requester_pair")
+                .or_else(|| receipt.resolver_pair.as_ref().map(|_| "resolver_pair"))
+            {
+                return refuse_receipt(
+                    verdict,
+                    aid,
+                    "receipt_format_mismatch",
+                    format!("carries {field}, which bundle format {BUNDLE_FORMAT_V1:?} does not define"),
+                    field,
+                );
+            }
+        } else {
+            if receipt.org_id != DEFAULT_ORG
+                && (receipt.requester_pair.is_some() || receipt.resolver_pair.is_some())
+            {
+                return refuse_receipt(
+                    verdict,
+                    aid,
+                    "receipt_event_mismatch",
+                    "carries a principal pair for another organization's approval, which the default \
+                     organization's ledger never records (ORG-EVENT-DEFAULT)"
+                        .into(),
+                    if receipt.requester_pair.is_some() { "requester_pair" } else { "resolver_pair" },
+                );
+            }
+            let ev_resolver_pair = ReceiptPair::from_event(ev_payload, "resolved_by");
+            if receipt.resolver_pair != ev_resolver_pair {
                 return refuse_receipt(
                     verdict,
                     aid,
                     "receipt_event_mismatch",
                     format!(
-                        "resolver_is_requester {} disagrees with the labels (resolver {:?}, requester {:?})",
-                        receipt.resolver_is_requester, receipt.resolver.label, receipt.requester.label
+                        "resolver_pair {:?} disagrees with the ledger event's {ev_resolver_pair:?}",
+                        receipt.resolver_pair
                     ),
-                    "resolver_is_requester",
+                    "resolver_pair",
                 );
             }
+            match requested_payload {
+                Some(p) => {
+                    let ev_requester_pair = ReceiptPair::from_event(p, "requested_by");
+                    if receipt.requester_pair != ev_requester_pair {
+                        return refuse_receipt(
+                            verdict,
+                            aid,
+                            "receipt_event_mismatch",
+                            format!(
+                                "requester_pair {:?} disagrees with the agent.approval.requested event's \
+                                 {ev_requester_pair:?}",
+                                receipt.requester_pair
+                            ),
+                            "requester_pair",
+                        );
+                    }
+                }
+                None if receipt.requester_pair.is_some() => requester_pair_asserted += 1,
+                None => {}
+            }
+        }
+        // By pair when both are present (kind and id, never an id alone), by
+        // the labels when both are in clear; the exporter's word otherwise.
+        let both_pairs = receipt.requester_pair.is_some() && receipt.resolver_pair.is_some();
+        if let Some(computed) = receipt_resolver_is_requester(
+            receipt.requester_pair.as_ref(),
+            receipt.resolver_pair.as_ref(),
+            &receipt.requester.label,
+            &receipt.resolver.label,
+        ) && computed != receipt.resolver_is_requester
+        {
+            let detail = if both_pairs {
+                format!(
+                    "resolver_is_requester {} disagrees with the pairs (resolver {:?}, requester {:?})",
+                    receipt.resolver_is_requester, receipt.resolver_pair, receipt.requester_pair
+                )
+            } else {
+                format!(
+                    "resolver_is_requester {} disagrees with the labels (resolver {:?}, requester {:?})",
+                    receipt.resolver_is_requester, receipt.resolver.label, receipt.requester.label
+                )
+            };
+            return refuse_receipt(verdict, aid, "receipt_event_mismatch", detail, "resolver_is_requester");
         }
         if receipt.decision == "approved"
             && (receipt.resolver.kind != "human" || receipt.resolver.label.trim().is_empty())
@@ -3556,13 +3639,19 @@ fn verify_receipts_and_cross_links(
         // they use a different vocabulary from the events' verified pairs (the
         // receipt says human / agent / service, the pair says agent / node /
         // user / system). The pair comparison is reported by check 7, not here.
-        let base = format!(
+        let mut base = format!(
             "{} receipt(s) bound to hash-verified agent.approval.resolved events (tool, decision, transport, \
              expiry, action digest, decision time{}); hub-asserted: resolver kind, requester kind, \
              request_digest, run_id/attempt",
             receipts.len(),
             if resolver_asserted == 0 { ", resolver label" } else { "" }
         );
+        if requester_pair_asserted > 0 {
+            base.push_str(&format!(
+                ", and the requester pair of {requester_pair_asserted} receipt(s) whose \
+                 agent.approval.requested event is not in this bundle"
+            ));
+        }
         if resolver_asserted > 0 || policy_asserted > 0 {
             ClaimReport::new(
                 ClaimStatus::HubAsserted,

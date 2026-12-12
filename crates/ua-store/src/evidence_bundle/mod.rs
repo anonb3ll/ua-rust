@@ -64,8 +64,29 @@ pub use verify::{
     load_verified_hub_cross_check, verify_bundle_dir, verify_bundle_dir_with_limits,
 };
 
-/// Current bundle manifest format version.
-pub const BUNDLE_FORMAT: &str = "ua.evidence.bundle.v1";
+/// The first bundle format: receipts carry no principal pairs, and
+/// `resolver_is_requester` is decided by the receipt's labels. Still verified.
+pub const BUNDLE_FORMAT_V1: &str = "ua.evidence.bundle.v1";
+
+/// The second bundle format (#2889): a receipt may carry the requester's and
+/// the resolver's verified `(kind, id)` pairs (`requester_pair`,
+/// `resolver_pair`), read from the approval events, and
+/// `resolver_is_requester` is decided by those pairs when both are present.
+pub const BUNDLE_FORMAT_V2: &str = "ua.evidence.bundle.v2";
+
+/// Current bundle manifest format version: what the exporter writes.
+pub const BUNDLE_FORMAT: &str = BUNDLE_FORMAT_V2;
+
+/// Whether this build can verify (and sign) a bundle of manifest `format`.
+pub fn is_known_bundle_format(format: &str) -> bool {
+    format == BUNDLE_FORMAT_V1 || format == BUNDLE_FORMAT_V2
+}
+
+/// Whether a receipt in a bundle of manifest `format` may carry principal
+/// pairs (`requester_pair`, `resolver_pair`).
+pub fn receipts_carry_pairs(format: &str) -> bool {
+    format == BUNDLE_FORMAT_V2
+}
 
 /// Default artifact content mode (hash-only per Decision 2).
 pub const ARTIFACT_CONTENT_HASH_ONLY: &str = "hash_only";
@@ -934,6 +955,50 @@ pub struct ReceiptResolver {
     pub transport: Option<String>,
 }
 
+/// A verified `(kind, id)` principal pair inside an approval receipt
+/// (format [`BUNDLE_FORMAT_V2`]), copied from the approval event that records
+/// it (`requested_by_kind` / `_id`, `resolved_by_kind` / `_id`). The kind is
+/// the principal vocabulary (`agent`, `node`, `user`, ...), not the receipt
+/// actor's `human` / `agent` / `service`. A pair is compared whole, never as
+/// an id alone: the kinds are separate namespaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptPair {
+    pub kind: String,
+    pub id: String,
+}
+
+impl ReceiptPair {
+    /// The pair on an approval event payload for `side` (`requested_by`,
+    /// `resolved_by`), or `None` when it was not recorded: both keys must be
+    /// strings, and an absent or `null` key means not recorded.
+    pub fn from_event(payload: &Value, side: &str) -> Option<Self> {
+        let kind = payload.get(format!("{side}_kind"))?.as_str()?;
+        let id = payload.get(format!("{side}_id"))?.as_str()?;
+        Some(Self { kind: kind.to_string(), id: id.to_string() })
+    }
+}
+
+/// Whether the resolver is the requester, as a receipt decides it: by the
+/// verified pairs when both are recorded (kind and id, never an id alone), by
+/// the labels otherwise. `None` when neither can decide (no pair on one side
+/// and a label that is a [`LABEL_PLACEHOLDER`]): the caller falls back to the
+/// hub's recorded fact.
+pub fn receipt_resolver_is_requester(
+    requester_pair: Option<&ReceiptPair>,
+    resolver_pair: Option<&ReceiptPair>,
+    requester_label: &str,
+    resolver_label: &str,
+) -> Option<bool> {
+    if let (Some(req), Some(res)) = (requester_pair, resolver_pair) {
+        return Some(req == res);
+    }
+    if requester_label == LABEL_PLACEHOLDER || resolver_label == LABEL_PLACEHOLDER {
+        return None;
+    }
+    Some(labels_equal(requester_label, resolver_label))
+}
+
 /// Ledger event pointer inside an approval receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -969,10 +1034,21 @@ pub struct ApprovalReceipt {
     pub policy_digest: Option<String>,
     pub requester: ReceiptActor,
     pub resolver: ReceiptResolver,
-    /// Whether the resolver is the requester. Recomputed from the labels when
-    /// both are in clear; the exporter's word when they are
-    /// [`LABEL_PLACEHOLDER`]s (another organization's labels in a `hub`
-    /// bundle).
+    /// The requester's verified pair, from the `agent.approval.requested`
+    /// event (format [`BUNDLE_FORMAT_V2`] only). Absent when not recorded: a
+    /// pre-upgrade request, a caller with no principal, or another
+    /// organization's approval in a `hub` bundle (its pair is `null` there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_pair: Option<ReceiptPair>,
+    /// The resolver's verified pair, from the `agent.approval.resolved` event
+    /// this receipt binds (format [`BUNDLE_FORMAT_V2`] only). Absent when not
+    /// recorded, as for [`Self::requester_pair`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolver_pair: Option<ReceiptPair>,
+    /// Whether the resolver is the requester. Recomputed from the two pairs
+    /// when both are present, else from the labels when both are in clear;
+    /// the exporter's word when a label is a [`LABEL_PLACEHOLDER`] and a pair
+    /// is missing (another organization's labels in a `hub` bundle).
     pub resolver_is_requester: bool,
     /// `"approved"`, `"denied"`, or `"revoked"`. Free-text reasons are not
     /// carried: they are not in the ledger and change on a later resolution.
@@ -1000,10 +1076,20 @@ struct ReceiptWithoutId<'a> {
     policy_revision: Option<i64>,
     request_digest: &'a str,
     requester: &'a ReceiptActor,
+    // Left out when absent, so a receipt without pairs (every format v1
+    // receipt) keeps the `receipt_id` it had before pairs existed.
+    #[serde(skip_serializing_if = "is_none_pair")]
+    requester_pair: &'a Option<ReceiptPair>,
     resolver: &'a ReceiptResolver,
+    #[serde(skip_serializing_if = "is_none_pair")]
+    resolver_pair: &'a Option<ReceiptPair>,
     resolver_is_requester: bool,
     run_id: &'a Option<String>,
     tool: &'a str,
+}
+
+fn is_none_pair(v: &&Option<ReceiptPair>) -> bool {
+    v.is_none()
 }
 
 impl ApprovalReceipt {
@@ -1024,7 +1110,9 @@ impl ApprovalReceipt {
             policy_revision: self.policy_revision,
             request_digest: &self.request_digest,
             requester: &self.requester,
+            requester_pair: &self.requester_pair,
             resolver: &self.resolver,
+            resolver_pair: &self.resolver_pair,
             resolver_is_requester: self.resolver_is_requester,
             run_id: &self.run_id,
             tool: &self.tool,

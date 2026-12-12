@@ -1589,11 +1589,12 @@ the schema is unchanged and dual-write continues.
     `NULL` pair is *not recorded*, never "a different principal". People
     have no principal until M1, and only a person approves, so the approve
     path stays label-compared today. An agent's deny or revoke of its own
-    request needs the pair *and* the recorded label: the receipt decides
-    "the requester withdrew it" by comparing labels (`resolver_is_requester`
-    in export and verify), so a renamed agent's withdrawal under its new
-    name would export as a human decision. It is refused and waits for a
-    human until receipts carry the pairs (refuse-only).
+    request is matched by the pair alone when the request recorded one, so
+    a renamed agent can withdraw it under its new name: since bundle format
+    `v2` (#2889) the receipt carries both pairs and decides "the requester
+    withdrew it" (`resolver_is_requester`) by pair too, so the withdrawal
+    exports as the agent's. Between #224 and #2889 it also needed the
+    recorded label and was refused, waiting for a human.
   - **Approval passes (ruling 2 of the I7c read).** The gate's match of a
     call to its requester's denial, pass or pending request (`gate_via`,
     `peek`, `stale_pass` and dispatch's stale-pass check) applies the same

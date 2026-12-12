@@ -3314,6 +3314,435 @@ fn check_seven_is_not_applicable_without_an_approve() {
     assert!(v.separation_of_duties.basis.contains("no approve resolution"), "{v:?}");
 }
 
+// --- #2889: receipts carry the principal pairs ----------------------------------------------------
+
+use ua_store::evidence_bundle::{BUNDLE_FORMAT, BUNDLE_FORMAT_V1, BUNDLE_FORMAT_V2, ReceiptPair};
+
+/// #2889: a hub bundle with one withdrawal (`deny`) of approval 10, written as
+/// `approval_resolve` writes it: the requested event with the requester's label
+/// and pair, the resolved event with the resolver's label and pair and the
+/// decision's own `resolver_is_requester` fact. Returns the checkpoint id and
+/// the requested event's `seq` (an incremental export starts after it).
+#[allow(clippy::too_many_arguments)]
+fn seed_withdrawal_hub(
+    db: &Db,
+    sk: &SigningKey,
+    pk: &str,
+    requester: &'static str,
+    resolver: &'static str,
+    requested_pair: PairSeed,
+    resolved_pair: PairSeed,
+    fact: bool,
+) -> (String, i64) {
+    let payload = json!({ "title": "withdrawn request" });
+    let canon = ua_core::canonical::to_string(&payload);
+    let digest = sha256_hex(canon.as_bytes());
+    db.write(|tx| {
+        key_add(tx, FIXTURE_KEY_ID, pk, "2026-11-20T00:00:00Z", None)?;
+        ledger::append(
+            tx,
+            EventInput::new("default", "agent.task.created", json!({ "task_id": 42, "title": null }))
+                .by("builder-1"),
+        )?;
+        tx.execute(
+            "INSERT INTO approvals (id, org_id, tool, payload, requested_by, status, resolved_by, resolved_transport, \
+             created_at, updated_at, resolved_at) VALUES (10, 'default', 'task_add', ?1, ?2, 'denied', ?3, 'mcp', \
+             '2026-11-20T00:04:00Z', '2026-11-20T00:05:00Z', '2026-11-20T00:05:00Z')",
+            params![canon, requester, resolver],
+        )?;
+        let mut requested = json!({ "approval_id": 10, "tool": "task_add", "requested_by": requester,
+                                    "payload_sha256": digest });
+        requested_pair.write(&mut requested, "requested_by");
+        let requested_seq =
+            ledger::append(tx, EventInput::new("default", "agent.approval.requested", requested).by(requester))?
+                .unwrap()
+                .seq;
+        let mut resolved = json!({ "approval_id": 10, "tool": "task_add", "decision": "deny",
+                                   "resolved_by": resolver, "transport": "mcp", "payload_sha256": digest,
+                                   "resolver_is_requester": fact });
+        resolved_pair.write(&mut resolved, "resolved_by");
+        ledger::append(tx, EventInput::new("default", "agent.approval.resolved", resolved).by(resolver))?;
+        let cp = write_hub_cp_at_head(tx, "cp-withdrawal", sk, FIXTURE_KEY_ID)?;
+        Ok((cp, requested_seq))
+    })
+    .unwrap()
+}
+
+fn fixture_anchor_trust(pk: &str) -> BundleVerifyTrust {
+    BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.into() })
+}
+
+/// One full hub bundle of a seeded withdrawal, exported, signed and verified.
+#[allow(clippy::too_many_arguments)]
+fn withdrawal_bundle(
+    out: &Path,
+    name: &str,
+    requester: &'static str,
+    resolver: &'static str,
+    requested_pair: PairSeed,
+    resolved_pair: PairSeed,
+    fact: bool,
+) -> (PathBuf, ApprovalReceipt, ua_store::evidence_bundle::BundleVerdict) {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let (_d, db) = open_test_db();
+    let (cp, _) =
+        seed_withdrawal_hub(&db, &sk, &pk, requester, resolver, requested_pair, resolved_pair, fact);
+    let dir = out.join(name);
+    export_signed(&db, &cp, &dir, &sk);
+    let receipt: ApprovalReceipt = read_json(&dir.join("approvals/10.json"));
+    let v = verify_bundle_dir(&dir, &fixture_anchor_trust(&pk)).unwrap();
+    (dir, receipt, v)
+}
+
+const AGENT_X: &str = "01930000-0000-7000-8000-00000000000a";
+const AGENT_Y: &str = "01930000-0000-7000-8000-00000000000b";
+
+fn pair(kind: &str, id: &str) -> Option<ReceiptPair> {
+    Some(ReceiptPair { kind: kind.into(), id: id.into() })
+}
+
+/// (a) A renamed agent withdraws its own request under its new label. The
+/// labels differ, the pairs are one principal: the receipt carries both pairs,
+/// decides `resolver_is_requester` by them, reports the resolver as the agent,
+/// and verifies.
+#[test]
+fn a_renamed_agents_withdrawal_is_exported_as_the_agents_and_verifies() {
+    let out = tempdir().unwrap();
+    let (dir, r, v) = withdrawal_bundle(
+        out.path(),
+        "renamed",
+        "builder-1",
+        "builder-9",
+        PairSeed::Of("agent", AGENT_X),
+        PairSeed::Of("agent", AGENT_X),
+        true,
+    );
+    assert!(v.ok, "{v:?}");
+    let manifest: BundleManifest = read_json(&dir.join("manifest.json"));
+    assert_eq!(manifest.format, BUNDLE_FORMAT_V2);
+    assert_eq!(BUNDLE_FORMAT, BUNDLE_FORMAT_V2);
+    assert_eq!(r.requester.label, "builder-1");
+    assert_eq!(r.resolver.label, "builder-9");
+    assert_eq!(r.requester_pair, pair("agent", AGENT_X));
+    assert_eq!(r.resolver_pair, pair("agent", AGENT_X));
+    assert!(r.resolver_is_requester, "{r:?}");
+    assert_eq!(r.resolver.kind, "agent", "{r:?}");
+    assert_eq!(r.decision, "denied");
+}
+
+/// (b) Two principals that share a label are not one resolver: by pair the
+/// resolver is not the requester, so the deny is a human's decision, however
+/// the labels compare. The kinds are compared with the ids: the same id under
+/// another kind is another principal.
+#[test]
+fn two_principals_sharing_a_label_are_not_self_resolution() {
+    let out = tempdir().unwrap();
+    for (name, resolver_pair) in [
+        ("shared-label", PairSeed::Of("agent", AGENT_Y)),
+        ("same-id-other-kind", PairSeed::Of("user", AGENT_X)),
+    ] {
+        let (_dir, r, v) = withdrawal_bundle(
+            out.path(),
+            name,
+            "builder-1",
+            "builder-1",
+            PairSeed::Of("agent", AGENT_X),
+            resolver_pair,
+            false,
+        );
+        assert!(v.ok, "{name}: {v:?}");
+        assert!(!r.resolver_is_requester, "{name}: {r:?}");
+        assert_eq!(r.resolver.kind, "human", "{name}: {r:?}");
+        assert!(r.requester_pair.is_some() && r.resolver_pair.is_some(), "{name}: {r:?}");
+    }
+}
+
+/// (e) Only one side records a pair: the labels decide, as for every receipt
+/// before pairs existed. An absent pair is "not recorded", never "a different
+/// principal".
+#[test]
+fn with_one_pair_missing_the_labels_decide() {
+    let out = tempdir().unwrap();
+    for (name, req, res, requested_pair, resolved_pair, same) in [
+        (
+            "requester-pair-only-same-label",
+            "builder-1",
+            "builder-1",
+            PairSeed::Of("agent", AGENT_X),
+            PairSeed::Absent,
+            true,
+        ),
+        (
+            "resolver-pair-only-same-label",
+            "builder-1",
+            "builder-1",
+            PairSeed::Absent,
+            PairSeed::Of("agent", AGENT_X),
+            true,
+        ),
+        (
+            "resolver-pair-only-other-label",
+            "builder-1",
+            "operator",
+            PairSeed::Absent,
+            PairSeed::Of("agent", AGENT_X),
+            false,
+        ),
+        (
+            "null-requester-pair-same-label",
+            "builder-1",
+            "builder-1",
+            PairSeed::Null,
+            PairSeed::Of("agent", AGENT_X),
+            true,
+        ),
+    ] {
+        let (_dir, r, v) = withdrawal_bundle(out.path(), name, req, res, requested_pair, resolved_pair, same);
+        assert!(v.ok, "{name}: {v:?}");
+        assert_eq!(r.resolver_is_requester, same, "{name}: {r:?}");
+        assert_eq!(r.resolver.kind, if same { "agent" } else { "human" }, "{name}: {r:?}");
+        assert!(r.requester_pair.is_none() || r.resolver_pair.is_none(), "{name}: {r:?}");
+    }
+}
+
+/// (c) A pre-upgrade bundle still verifies exactly as before: the checked-in
+/// `good_hub` and `good_org` fixtures are format v1 and carry no pairs. A v1
+/// bundle exported after the events began to carry pairs (#2852) but before
+/// receipts did also verifies by its labels, and a v1 receipt that carries a
+/// pair is refused: v1 does not define one.
+#[test]
+fn a_pre_upgrade_v1_bundle_verifies_by_its_labels() {
+    let trust = fixture_trust();
+    for fixture in ["good_hub", "good_org"] {
+        let dir = fixtures_root().join(fixture);
+        let manifest: BundleManifest = read_json(&dir.join("manifest.json"));
+        assert_eq!(manifest.format, BUNDLE_FORMAT_V1, "{fixture}");
+        let v = verify_bundle_dir(&dir, &trust).unwrap();
+        assert!(v.ok, "{fixture}: {v:?}");
+    }
+    let r: ApprovalReceipt = read_json(&fixtures_root().join("good_hub/approvals/10.json"));
+    assert!(r.requester_pair.is_none() && r.resolver_pair.is_none());
+    // The receipt id of a pair-less receipt is the one v1 computed.
+    assert_eq!(r.compute_receipt_id().unwrap(), r.receipt_id);
+
+    // A v1 bundle whose events carry pairs: the labels decide (they differ,
+    // and v1 never compared pairs), and it verifies.
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let out = tempdir().unwrap();
+    let (dir, _, v) = withdrawal_bundle(
+        out.path(),
+        "v1-with-event-pairs",
+        "builder-1",
+        "operator",
+        PairSeed::Of("agent", AGENT_X),
+        PairSeed::Of("agent", AGENT_Y),
+        false,
+    );
+    assert!(v.ok, "{v:?}");
+    let as_v1 = |dir: &Path| {
+        edit_receipt(dir, 10, |r| {
+            r.requester_pair = None;
+            r.resolver_pair = None;
+        });
+        let mp = dir.join("manifest.json");
+        let mut m: BundleManifest = read_json(&mp);
+        m.format = BUNDLE_FORMAT_V1.into();
+        write_json(&mp, &m);
+        remanifest_and_resign(dir, &sk, false);
+    };
+    as_v1(&dir);
+    let v = verify_bundle_dir(&dir, &fixture_anchor_trust(&pk)).unwrap();
+    assert!(v.ok, "a v1 bundle with pair-carrying events verifies by its labels: {v:?}");
+
+    // A v1 receipt carrying a pair is refused.
+    for field in ["requester_pair", "resolver_pair"] {
+        let tmp = tempdir().unwrap();
+        copy_dir_recursive(&dir, tmp.path());
+        edit_receipt(tmp.path(), 10, |r| match field {
+            "requester_pair" => r.requester_pair = pair("agent", AGENT_X),
+            _ => r.resolver_pair = pair("agent", AGENT_Y),
+        });
+        remanifest_and_resign(tmp.path(), &sk, false);
+        let v = verify_bundle_dir(tmp.path(), &fixture_anchor_trust(&pk)).unwrap();
+        assert_refused(&v, "receipt_format_mismatch");
+        assert!(v.detail.as_deref().unwrap_or_default().contains(field), "{field}: {v:?}");
+    }
+
+    // The renamed agent's withdrawal is the case v1 cannot express: as v1,
+    // its labels differ, so a receipt that says the agent withdrew it is
+    // refused there, and verifies only as v2.
+    let (dir, r, v) = withdrawal_bundle(
+        out.path(),
+        "renamed-as-v1",
+        "builder-1",
+        "builder-9",
+        PairSeed::Of("agent", AGENT_X),
+        PairSeed::Of("agent", AGENT_X),
+        true,
+    );
+    assert!(v.ok && r.resolver_is_requester, "{v:?}");
+    as_v1(&dir);
+    let v = verify_bundle_dir(&dir, &fixture_anchor_trust(&pk)).unwrap();
+    assert_refused(&v, "receipt_event_mismatch");
+}
+
+/// (d) The new receipt fields are bound: a pair edited, swapped, dropped or
+/// added, and a `resolver_is_requester` that disagrees with the pairs, are all
+/// refused, with the receipt id recomputed and the bundle re-signed so only
+/// the binding can catch it. Without the re-sign the receipt id catches it.
+#[test]
+fn tampering_with_a_receipts_pairs_is_refused() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust = fixture_anchor_trust(&pk);
+    let out = tempdir().unwrap();
+    let (good, _, v) = withdrawal_bundle(
+        out.path(),
+        "good",
+        "builder-1",
+        "builder-9",
+        PairSeed::Of("agent", AGENT_X),
+        PairSeed::Of("agent", AGENT_X),
+        true,
+    );
+    assert!(v.ok, "{v:?}");
+    type Edit = Box<dyn Fn(&mut ApprovalReceipt)>;
+    let cases: Vec<(&str, Edit, &str, &str)> = vec![
+        (
+            "resolver id",
+            Box::new(|r| r.resolver_pair = pair("agent", AGENT_Y)),
+            "receipt_event_mismatch",
+            "resolver_pair",
+        ),
+        (
+            "resolver kind",
+            Box::new(|r| r.resolver_pair = pair("node", AGENT_X)),
+            "receipt_event_mismatch",
+            "resolver_pair",
+        ),
+        ("resolver dropped", Box::new(|r| r.resolver_pair = None), "receipt_event_mismatch", "resolver_pair"),
+        (
+            "requester id",
+            Box::new(|r| r.requester_pair = pair("agent", AGENT_Y)),
+            "receipt_event_mismatch",
+            "requester_pair",
+        ),
+        (
+            "requester dropped",
+            Box::new(|r| r.requester_pair = None),
+            "receipt_event_mismatch",
+            "requester_pair",
+        ),
+        (
+            "both pairs moved to another principal",
+            Box::new(|r| {
+                r.requester_pair = pair("agent", AGENT_Y);
+                r.resolver_pair = pair("agent", AGENT_Y);
+            }),
+            "receipt_event_mismatch",
+            "resolver_pair",
+        ),
+        (
+            "flag flipped against the pairs",
+            Box::new(|r| {
+                r.resolver_is_requester = false;
+                r.resolver.kind = "human".into();
+            }),
+            "receipt_event_mismatch",
+            "disagrees with the pairs",
+        ),
+    ];
+    for (name, edit, reason, needle) in &cases {
+        let tmp = tempdir().unwrap();
+        copy_dir_recursive(&good, tmp.path());
+        edit_receipt(tmp.path(), 10, edit);
+        remanifest_and_resign(tmp.path(), &sk, false);
+        let v = verify_bundle_dir(tmp.path(), &trust).unwrap();
+        assert_refused(&v, reason);
+        assert!(v.detail.as_deref().unwrap_or_default().contains(needle), "{name}: {v:?}");
+    }
+
+    // A pair added where the events record none.
+    let (none, _, v) = withdrawal_bundle(
+        out.path(),
+        "no-pairs",
+        "builder-1",
+        "operator",
+        PairSeed::Absent,
+        PairSeed::Absent,
+        false,
+    );
+    assert!(v.ok, "{v:?}");
+    for field in ["requester_pair", "resolver_pair"] {
+        let tmp = tempdir().unwrap();
+        copy_dir_recursive(&none, tmp.path());
+        edit_receipt(tmp.path(), 10, |r| {
+            if field == "requester_pair" {
+                r.requester_pair = pair("agent", AGENT_X);
+            } else {
+                r.resolver_pair = pair("agent", AGENT_X);
+            }
+        });
+        remanifest_and_resign(tmp.path(), &sk, false);
+        let v = verify_bundle_dir(tmp.path(), &trust).unwrap();
+        assert_refused(&v, "receipt_event_mismatch");
+        assert!(v.detail.as_deref().unwrap_or_default().contains(field), "{field}: {v:?}");
+    }
+
+    // Edited without recomputing the receipt id: the id refuses it.
+    let tmp = tempdir().unwrap();
+    copy_dir_recursive(&good, tmp.path());
+    let p = tmp.path().join("approvals/10.json");
+    let mut r: ApprovalReceipt = read_json(&p);
+    r.resolver_pair = pair("agent", AGENT_Y);
+    write_json(&p, &r);
+    remanifest_and_resign(tmp.path(), &sk, false);
+    let v = verify_bundle_dir(tmp.path(), &trust).unwrap();
+    assert_refused(&v, "receipt_id_mismatch");
+}
+
+/// An incremental bundle that starts after the request still carries the
+/// requester pair, read from the ledger's requested event (never the
+/// approvals row), so the renamed agent's withdrawal is the agent's there
+/// too. The bundle cannot bind that pair, and the approvals claim says so.
+#[test]
+fn an_incremental_bundle_reads_the_requester_pair_from_the_ledger() {
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let (_d, db) = open_test_db();
+    let (cp, requested_seq) = seed_withdrawal_hub(
+        &db,
+        &sk,
+        &pk,
+        "builder-1",
+        "builder-9",
+        PairSeed::Of("agent", AGENT_X),
+        PairSeed::Of("agent", AGENT_X),
+        true,
+    );
+    // The approvals row's own pair columns are not consulted (the test
+    // schema has none); the ledger is the only source.
+    let from_hash: String = db
+        .read(|c| {
+            Ok(c.query_row("SELECT entry_hash FROM event_log WHERE seq = ?1", [requested_seq], |r| r.get(0))?)
+        })
+        .unwrap();
+    let out = tempdir().unwrap();
+    let dir = out.path().join("inc");
+    let mut opts = export_opts(&cp);
+    opts.from_seq = Some(requested_seq);
+    db.read(|c| export_bundle(c, &dir, &opts)).unwrap();
+    sign_bundle_offline(&dir, &sk);
+    let r: ApprovalReceipt = read_json(&dir.join("approvals/10.json"));
+    assert_eq!(r.requester_pair, pair("agent", AGENT_X));
+    assert_eq!(r.resolver_pair, pair("agent", AGENT_X));
+    assert!(r.resolver_is_requester, "{r:?}");
+    assert_eq!(r.resolver.kind, "agent");
+    let mut trust = fixture_anchor_trust(&pk);
+    trust.pinned_hub = Some(PinnedHubHead { seq: requested_seq, hash: from_hash });
+    let v = verify_bundle_dir(&dir, &trust).unwrap();
+    assert!(v.ok, "{v:?}");
+    assert!(v.approvals.basis.contains("requester pair of 1 receipt(s)"), "{v:?}");
+}
+
 /// Insert a raw `event_log` row (hash_v 2) chained to the current head.
 fn insert_raw_event(tx: &mut ua_store::WriteTx<'_>, ulid: &str, channel: &str, payload: &str) {
     let prev: String =
