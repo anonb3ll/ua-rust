@@ -1058,9 +1058,13 @@ To publish a release:
 
 1. Fold the changelog and set `[workspace.package] version` in `Cargo.toml`
    (section 10); land that release pull request.
-2. Tag the merge commit `v<version>` and push the tag. The tag's dry run must
-   pass: the `plan` job warns when the tag and the Cargo version differ, and
-   refuses to publish when they do.
+2. Wait for main's `ci` run on the merge commit, then tag that commit
+   `v<version>` and push the tag. The tag's dry run must pass. The `plan` job
+   warns on a dry run, and refuses to publish, when the tag and the Cargo
+   version differ, when the commit is not on `main`, or when that commit's
+   own `vocab`, `check` or `dispatch-macos` job (the merge gate) did not
+   succeed. Tags are outside the branch ruleset, so this is what keeps an
+   unverified commit from being published.
 3. Dispatch on the tag with publishing on:
    `gh workflow run release.yml --ref v<version> -f publish=true`.
    That run creates the GitHub release with the `release-dist` files, pushes

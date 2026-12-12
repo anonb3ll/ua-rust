@@ -52,6 +52,10 @@ jobs:
   # What this run is: its version, its tag, and whether it may publish.
   plan:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read
     outputs:
       publish: ${{ steps.plan.outputs.publish }}
       version: ${{ steps.plan.outputs.version }}
@@ -65,6 +69,7 @@ jobs:
         env:
           # Empty on a tag push (no inputs), "true"/"false" on a dispatch.
           PUBLISH_INPUT: ${{ inputs.publish }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
@@ -85,6 +90,28 @@ jobs:
             fi
             publish=true
           fi
+          # Publish only what main's merge gate verified: the commit must be
+          # on main (a tag can point anywhere, and tags are outside the branch
+          # ruleset) and its own CI run must have passed the jobs the merge
+          # gate requires. A dry run only warns.
+          refuse() {
+            if [ "$publish" = true ]; then echo "::error::$1"; exit 1; fi
+            echo "::warning::$1 (dry run continues)"
+          }
+          on_main=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status 2>/dev/null || echo unknown)
+          case "$on_main" in
+            identical | behind) ;;
+            *) refuse "commit $GITHUB_SHA is not on main (compare: $on_main)" ;;
+          esac
+          for job in vocab check dispatch-macos; do
+            conclusion=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=$job&filter=latest" \
+              --jq '[.check_runs[] | select(.app.slug == "github-actions")] | first
+                | if . == null then "missing" elif .status != "completed" then "still running" else .conclusion end' \
+              2>/dev/null || echo unknown)
+            if [ "$conclusion" != success ]; then
+              refuse "CI job '$job' on $GITHUB_SHA is $conclusion, not success"
+            fi
+          done
           {
             echo "publish=$publish"
             echo "version=$version"
@@ -112,6 +139,7 @@ jobs:
   sbom:
     needs: plan
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -266,6 +294,7 @@ jobs:
     needs: [plan, image]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: release
     permissions:
       contents: read
@@ -313,6 +342,7 @@ jobs:
     # image-merge is skipped on a dry run; run when nothing failed.
     if: ${{ !cancelled() && !failure() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       id-token: write
@@ -441,6 +471,7 @@ jobs:
     needs: [plan, sign]
     if: ${{ !cancelled() && !failure() && needs.plan.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: release
     permissions:
       contents: write
@@ -464,6 +495,7 @@ jobs:
     needs: [plan, sdk, release]
     if: ${{ !cancelled() && !failure() && needs.plan.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: release
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

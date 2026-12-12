@@ -95,6 +95,26 @@ case "$VERSION" in
   *) VERSION="v$VERSION" ;;
 esac
 
+# The release builds link a prebuilt ONNX Runtime that needs glibc 2.39.
+MIN_GLIBC_MAJOR=2
+MIN_GLIBC_MINOR=39
+
+# Fails when this glibc is older than the release builds need. Unknown
+# versions pass; the trial run before installing still catches them.
+check_glibc() {
+  glibc=$(getconf GNU_LIBC_VERSION 2>/dev/null | awk '{ print $2 }') || glibc=""
+  major=${glibc%%.*}
+  minor=${glibc#*.}
+  minor=${minor%%.*}
+  case "$major$minor" in
+    "" | *[!0-9]*) return 0 ;;
+  esac
+  if [ "$major" -lt "$MIN_GLIBC_MAJOR" ] ||
+    { [ "$major" -eq "$MIN_GLIBC_MAJOR" ] && [ "$minor" -lt "$MIN_GLIBC_MINOR" ]; }; then
+    die "this system has glibc $glibc; the release builds need $MIN_GLIBC_MAJOR.$MIN_GLIBC_MINOR or newer (Ubuntu 24.04, Debian 13). Build from source with cargo instead"
+  fi
+}
+
 # The release target triple for this machine.
 detect_target() {
   os=$(uname -s)
@@ -104,6 +124,7 @@ detect_target() {
       if ldd --version 2>&1 | grep -qi musl; then
         die "this is a musl system; the release builds need glibc"
       fi
+      check_glibc
       case "$arch" in
         x86_64 | amd64) echo x86_64-unknown-linux-gnu ;;
         aarch64 | arm64) echo aarch64-unknown-linux-gnu ;;
@@ -176,7 +197,9 @@ else
 fi
 
 tmp=$(mktemp -d 2>/dev/null || mktemp -d -t ua-install)
-trap 'rm -rf "$tmp"' EXIT INT TERM
+trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp"; exit 130' INT
+trap 'rm -rf "$tmp"; exit 143' TERM
 
 say "downloading $archive from $base"
 download "$base/$archive" "$tmp/$archive"
@@ -223,11 +246,20 @@ as_installer mkdir -p "$DIR" 2>/dev/null || die "cannot create $DIR; choose anot
 if [ "$USE_SUDO" = 0 ] && [ ! -w "$DIR" ]; then
   die "$DIR is not writable; choose another --dir, or pass --sudo"
 fi
-as_installer cp "$binary" "$DIR/ua.tmp.$$"
-as_installer chmod 0755 "$DIR/ua.tmp.$$"
-as_installer mv -f "$DIR/ua.tmp.$$" "$DIR/ua"
+# Stage beside the target and run it there before replacing anything, so a
+# binary that cannot run on this machine never lands on PATH and never
+# replaces a working one.
+staged="$DIR/ua.tmp.$$"
+as_installer cp "$binary" "$staged"
+as_installer chmod 0755 "$staged"
+if ! version_text=$("$staged" --version 2>&1); then
+  as_installer rm -f "$staged"
+  printf '%s\n' "$version_text" >&2
+  die "the downloaded ua does not run on this machine; nothing was installed"
+fi
+as_installer mv -f "$staged" "$DIR/ua"
 
-say "installed $("$DIR/ua" --version 2>/dev/null || echo ua) to $DIR/ua"
+say "installed $version_text to $DIR/ua"
 case ":${PATH:-}:" in
   *":$DIR:"*) ;;
   *) say "$DIR is not on your PATH; add it, e.g. export PATH=\"$DIR:\$PATH\"" ;;
