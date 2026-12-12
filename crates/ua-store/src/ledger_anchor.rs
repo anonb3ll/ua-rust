@@ -645,7 +645,8 @@ pub fn claim_next_anchor(
         if had_state_row {
             tx.execute(
                 "UPDATE ledger_anchor_state \
-                 SET pending_record_json = NULL, claim_owner = NULL, claim_expires_at = NULL, updated_at = ?1 \
+                 SET pending_record_json = NULL, claim_owner = NULL, claim_expires_at = NULL, \
+                     last_error = NULL, consecutive_failures = 0, updated_at = ?1 \
                  WHERE id = 1",
                 params![now],
             )?;
@@ -812,27 +813,57 @@ pub fn record_anchor_failure(
     Ok(())
 }
 
-/// Parse anchor records from JSON: accepts a JSON array of [`AnchorRecord`],
-/// an object `{"anchors": [...]}`, a single [`AnchorRecord`] object, or
-/// newline-delimited JSON objects (NDJSON).
-pub fn parse_anchors_json(raw: &str) -> UaResult<Vec<AnchorRecord>> {
+/// One page returned by an off-box anchor sink `GET` endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnchorPage {
+    pub anchors: Vec<AnchorRecord>,
+    /// Optional explicit cursor (`after_seq`) for the next page.
+    pub next_after_seq: Option<i64>,
+    /// Optional boolean flag indicating additional pages follow.
+    pub has_more: bool,
+}
+
+/// Parse one page of anchor records from JSON: accepts a JSON array of
+/// [`AnchorRecord`], an object `{"anchors": [...], "next_after_seq"?: i64,
+/// "has_more"?: bool}`, a single [`AnchorRecord`] object, or newline-delimited
+/// JSON objects (NDJSON).
+pub fn parse_anchors_page(raw: &str) -> UaResult<AnchorPage> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(Vec::new());
+        return Ok(AnchorPage { anchors: Vec::new(), next_after_seq: None, has_more: false });
     }
     if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
         return match value {
-            Value::Array(_) => serde_json::from_value::<Vec<AnchorRecord>>(value)
-                .map_err(|e| UaError::invalid(format!("invalid anchor array: {e}"))),
+            Value::Array(_) => {
+                let anchors = serde_json::from_value::<Vec<AnchorRecord>>(value)
+                    .map_err(|e| UaError::invalid(format!("invalid anchor array: {e}")))?;
+                Ok(AnchorPage { anchors, next_after_seq: None, has_more: false })
+            }
             Value::Object(ref map) if map.contains_key("anchors") => {
                 let arr =
                     map.get("anchors").cloned().ok_or_else(|| UaError::invalid("missing anchors field"))?;
-                serde_json::from_value::<Vec<AnchorRecord>>(arr)
-                    .map_err(|e| UaError::invalid(format!("invalid anchors array: {e}")))
+                let anchors = serde_json::from_value::<Vec<AnchorRecord>>(arr)
+                    .map_err(|e| UaError::invalid(format!("invalid anchors array: {e}")))?;
+                let next_after_seq = match map.get("next_after_seq") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Number(n)) => Some(
+                        n.as_i64()
+                            .ok_or_else(|| UaError::invalid("next_after_seq must be a signed integer"))?,
+                    ),
+                    Some(_) => return Err(UaError::invalid("next_after_seq must be an integer or null")),
+                };
+                let has_more = match map.get("has_more") {
+                    None | Some(Value::Null) => false,
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return Err(UaError::invalid("has_more must be a boolean")),
+                };
+                Ok(AnchorPage { anchors, next_after_seq, has_more })
             }
-            Value::Object(_) => serde_json::from_value::<AnchorRecord>(value)
-                .map(|r| vec![r])
-                .map_err(|e| UaError::invalid(format!("invalid anchor record: {e}"))),
+            Value::Object(_) => {
+                let rec = serde_json::from_value::<AnchorRecord>(value)
+                    .map_err(|e| UaError::invalid(format!("invalid anchor record: {e}")))?;
+                Ok(AnchorPage { anchors: vec![rec], next_after_seq: None, has_more: false })
+            }
             _ => Err(UaError::invalid("anchor input must be a JSON object, array, or NDJSON")),
         };
     }
@@ -847,7 +878,14 @@ pub fn parse_anchors_json(raw: &str) -> UaResult<Vec<AnchorRecord>> {
             .map_err(|e| UaError::invalid(format!("invalid NDJSON anchor on line {}: {e}", idx + 1)))?;
         records.push(rec);
     }
-    Ok(records)
+    Ok(AnchorPage { anchors: records, next_after_seq: None, has_more: false })
+}
+
+/// Parse anchor records from JSON: accepts a JSON array of [`AnchorRecord`],
+/// an object `{"anchors": [...]}`, a single [`AnchorRecord`] object, or
+/// newline-delimited JSON objects (NDJSON).
+pub fn parse_anchors_json(raw: &str) -> UaResult<Vec<AnchorRecord>> {
+    parse_anchors_page(raw).map(|p| p.anchors)
 }
 
 /// Verify one or more off-box [`AnchorRecord`]s against the local `event_log`.
@@ -890,7 +928,14 @@ pub fn verify_anchors(conn: &Connection, anchors: &[AnchorRecord]) -> UaResult<A
     let mut prev_anchor: Option<&AnchorRecord> = None;
     let mut last_verified_v2 = false;
 
-    for anchor in anchors {
+    // Normalize arrival order by `(from_seq, to_seq)` so newest-first or
+    // unsorted sinks do not trigger false `anchor_order_mismatch` failures,
+    // while genuine overlaps, conflicting duplicates, gaps, and chain breaks
+    // remain detected fail-closed.
+    let mut ordered: Vec<&AnchorRecord> = anchors.iter().collect();
+    ordered.sort_by_key(|a| (a.from_seq, a.to_seq));
+
+    for anchor in ordered {
         // Idempotent retry duplicate of the immediately preceding anchor.
         if let Some(prev) = prev_anchor
             && prev.same_range_hashes(anchor)
@@ -1235,10 +1280,10 @@ mod tests {
         assert_eq!(report.unanchored_tail_events, 1);
         assert!(report.divergences.is_empty());
 
-        // Idempotent duplicate of a2 still verifies cleanly.
+        // Idempotent duplicate of a2 and newest-first arrival order still verify cleanly.
         let mut a2_dup = a2.clone();
         a2_dup.anchored_at = "2026-12-12T00:02:05+00:00".into();
-        let dup_report = db.read(|c| verify_anchors(c, &[a1, a2, a2_dup])).unwrap();
+        let dup_report = db.read(|c| verify_anchors(c, &[a2.clone(), a1.clone(), a2_dup])).unwrap();
         assert!(dup_report.ok, "{dup_report:?}");
         assert_eq!(dup_report.anchors_checked, 2);
     }
@@ -1330,6 +1375,12 @@ mod tests {
         assert_eq!(parse_anchors_json(&one).unwrap(), vec![rec.clone()]);
         assert_eq!(parse_anchors_json(&format!("[{one}]")).unwrap(), vec![rec.clone()]);
         assert_eq!(parse_anchors_json(&format!("{{\"anchors\":[{one}]}}")).unwrap(), vec![rec.clone()]);
-        assert_eq!(parse_anchors_json(&format!("{one}\n\n{one}\n")).unwrap(), vec![rec.clone(), rec]);
+        assert_eq!(parse_anchors_json(&format!("{one}\n\n{one}\n")).unwrap(), vec![rec.clone(), rec.clone()]);
+        let page =
+            parse_anchors_page(&format!("{{\"anchors\":[{one}],\"next_after_seq\":5,\"has_more\":true}}"))
+                .unwrap();
+        assert_eq!(page, AnchorPage { anchors: vec![rec], next_after_seq: Some(5), has_more: true });
+        assert!(parse_anchors_page("{\"anchors\":[],\"next_after_seq\":\"bad\"}").is_err());
+        assert!(parse_anchors_page("{\"anchors\":[],\"has_more\":\"yes\"}").is_err());
     }
 }
