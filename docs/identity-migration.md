@@ -189,6 +189,10 @@ suspended organization refuses everything), a ledger event for a suspension,
 and any effect on `'default'` (the registry check skips it,
 `registry.rs:773`).
 
+*Since then:* M2c built the owner and auditor read-only exception, and M7 the
+`org_suspend` and `org_reactivate` tools with their ledger event;
+`'default'` cannot be suspended (open question 12).
+
 ## 2. Target model
 
 ### Ids
@@ -2476,6 +2480,44 @@ owner and auditor read-only exception in `require_caller_org`; scheduled jobs
 skip a suspended organization; ledger events with ids. Tests:
 `crates/ua-tools/tests/org_suspension.rs`, §10 row 10. Rollback: revert.
 
+*As built for M7 (organization suspension).* No schema. `org_suspend` and
+`org_reactivate` (family `org`; `ua_org::members::suspend_org` and
+`reactivate_org`) are a hub owner's (`hub_owner_required` for anyone else,
+including the organization's own owner) and name the organization by id;
+`'default'` is refused `default_organization`, and an unknown id is
+`not_found`. Each change sets `orgs.status` and appends one
+`agent.org.status` event on the changed organization's own ledger (`org_id`,
+`old_status`, `status`, an optional reason of at most 500 characters, `by`);
+repeating a change writes nothing and answers `changed: false`.
+
+- **What a suspension does.** Every caller of the organization is refused
+  `organization_suspended` from its next call at the registry
+  (`require_caller_org`), except that its owners and auditors make
+  `read_only` calls (slice M2c, `ua_org::authz::role_permits_call`). Its open
+  event streams re-check at once on the event and close, owners and auditors
+  included: they read through tools. The default organization, and an
+  identically named agent in it, are unaffected.
+- **What it does not do.** Nothing is revoked: the organization's sessions
+  and agent tokens stay, refused, so reactivation restores them from their
+  next call. The event reports how many live sessions and active agent
+  tokens were kept. A dispatch run of the organization already executing
+  is not stopped by the suspension (its calls to the hub are refused);
+  cancelling it is a separate step.
+- **Scheduled work** already skipped a suspended organization before M7, each
+  where it lives: routines (`routines.rs`, the tick and the release of
+  queued tasks), node commands (`node_queue/command.rs`), GitHub polling and
+  webhook routes (`github/credentials.rs`), and memory backfill
+  (`ua-memory/src/maintenance.rs`). Those tests set `orgs.status` directly;
+  M7's tests drive it through the tools.
+
+Tests: `crates/ua-tools/tests/org_suspension.rs` (a suspended organization's
+agent, admin and member refused for reads and writes, owner and auditor
+reads only, the default organization's same-named agent working on, both
+changes repeated without effect, one event each on B's ledger; nobody but a
+hub owner, never `'default'`, unknown ids and over-long reasons refused with
+nothing written; sessions and tokens kept and working after reactivation);
+`crates/ua-server/src/events.rs` (the channel re-checks a stream).
+
 **M8. [schema] Platform recovery.** `org_recovery_proposals` for the
 cooling-off grant; `ua org recover-owner` and `ua org adopt-owner` on the hub
 host. Tests: `crates/ua-org/tests/recovery.rs` (sole owner cool-off and
@@ -2512,7 +2554,7 @@ test file is `crates/ua-tools/tests/identity_two_org.rs` unless named.
 | 7 | Approve A's request from B as one human with both memberships | **not-built**: no memberships | M5 |
 | 8 | Forget `agent-1` in A, re-register | partial: built by I7b for what the forget owns (`identity_two_org.rs`, `row_8_*`): the forget acts on the id, revokes every token, OAuth sign-in (by `oauth_grants.org_id`, in B too) and session credential bound to it, including one issued under an earlier name, deletes the agent row (closing its interval), lifecycle row and profile bindings by id; the label registered again gets a new id that no credential, binding or lifecycle row names. Built by I7c in the same test: a delegation to the forgotten id is neither claimed nor completed by the new holder, an approval it requested with its pair is not the new holder's to deny, its approved pass is not the new holder's to spend (`approvals_tenant.rs`), and its retired node is refused to the new holder as `node_owned_elsewhere`. Built by I7d for the registry (`row_8_a_forgotten_agents_grant_and_seat_are_not_its_labels_next_holders`): a role grant and a seat the tools wrote are bound to the forgotten id, so the new holder holds neither until an operator grants them again, which rebinds them. **Not-built, pinned as carry-over:** a legacy grant with no pair stays matched by label until I8d (open question 15) | I8d |
 | 9 | `enforce_auth` off while B active | built (`auth_multi_org.rs:99`, `:271`) | — |
-| 10 | Suspend B, act as B and A | partial: refusal built as `organization_suspended` (`agents_tenant.rs:930`, `nodes_tenant.rs:772`); **owner/auditor reads and the suspend action not-built** | M7 |
+| 10 | Suspend B, act as B and A | built: `org_suspend` / `org_reactivate` (M7), refusal `organization_suspended` with owner and auditor reads (M2c), A unaffected (`org_suspension.rs`; also `agents_tenant.rs:930`, `nodes_tenant.rs:772`) | M7 |
 | 11 | Rename `agent-1` in A | **not-built**: no rename | I10 |
 | 12 | Restore the pre-migration backup | partial: backup and restore exist (`backup.rs:1007`, `:1437`); the drill is **not-built** | I3, I12 |
 | 13 | Person `builder-1` in B; agent and person `builder-1` in A | partial: schema built by M1 (`people.rs`, `people_schema.rs`); authentication built by M2a: the bootstrap creates users, login and switching choose a membership by user id, every request re-validates it, and a person `builder-1` in B never authenticates or resolves as A's agent or person `builder-1` (`humans.rs`, `login.rs`). Authority still reads `is_human` at 37 sites until M2b, and only a hub owner's session (by user id) acts as human there; any other person acts as `member`; membership administration is M3 | M2b, M3 |

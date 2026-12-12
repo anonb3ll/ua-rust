@@ -4,12 +4,15 @@
 //!
 //! Tools: `org_member_list`, `org_member_add`, `org_member_remove`,
 //! `org_member_rename`, `org_member_set_role`, `user_suspend`,
-//! `user_reactivate`, `org_create`.
+//! `user_reactivate`, `org_create`; and (slice M7) `org_suspend`,
+//! `org_reactivate`.
 //!
-//! The organization is the caller's, never an argument. A membership is named
-//! by its user id, never by its name, so a rename cannot redirect a change.
-//! Each write is one transaction with one ledger event
-//! (`agent.org.membership`, `agent.user.status` or `agent.org.created`).
+//! A membership's organization is the caller's, never an argument. A
+//! membership is named by its user id, never by its name, so a rename cannot
+//! redirect a change. Only `org_suspend` and `org_reactivate`, hub owner
+//! only, name an organization. Each write is one transaction with one ledger
+//! event (`agent.org.membership`, `agent.user.status`, `agent.org.created`
+//! or `agent.org.status`).
 
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -75,6 +78,15 @@ struct CreateArgs {
     allowed_profiles: Option<Vec<String>>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct OrgStatusArgs {
+    /// The organization's id (not its slug). Never `default`.
+    org_id: String,
+    /// Why, recorded on the ledger event. At most 500 characters.
+    reason: Option<String>,
+}
+
 /// The agents family's label lookup, which `ua-org` cannot reach.
 fn agent_holds(c: &rusqlite::Connection, name: &str) -> UaResult<bool> {
     crate::people::name_held_by_agent(c, name)
@@ -130,6 +142,16 @@ async fn create(ctx: ToolCtx, a: CreateArgs) -> UaResult<Value> {
         allowed_profiles: a.allowed_profiles,
     };
     ctx.hub.db().write_async(move |tx| members::create_org(tx, &caller, input, &agent_holds)).await
+}
+
+async fn org_suspend(ctx: ToolCtx, a: OrgStatusArgs) -> UaResult<Value> {
+    let caller = ctx.caller.clone();
+    ctx.hub.db().write_async(move |tx| members::suspend_org(tx, &caller, &a.org_id, a.reason)).await
+}
+
+async fn org_reactivate(ctx: ToolCtx, a: OrgStatusArgs) -> UaResult<Value> {
+    let caller = ctx.caller.clone();
+    ctx.hub.db().write_async(move |tx| members::reactivate_org(tx, &caller, &a.org_id, a.reason)).await
 }
 
 pub fn register(r: &mut Registry) {
@@ -209,6 +231,26 @@ pub fn register(r: &mut Registry) {
              is closed until #2800: refused enrollment_closed except on a rehearsal store. The creator gets no \
              membership.",
             create,
+        )
+        .family("org"),
+    );
+    r.add(
+        tool(
+            "org_suspend",
+            "Suspend an organization (hub owner only; never the default organization). Its callers are \
+             refused organization_suspended from their next call, except that its owners and auditors make \
+             read calls; scheduled work skips it. Sessions and agent tokens are kept, not revoked, so \
+             org_reactivate restores them. Returns the ledger event.",
+            org_suspend,
+        )
+        .family("org"),
+    );
+    r.add(
+        tool(
+            "org_reactivate",
+            "Reactivate a suspended organization (hub owner only). Its kept sessions and agent tokens work \
+             again from their next call. Returns the ledger event.",
+            org_reactivate,
         )
         .family("org"),
     );

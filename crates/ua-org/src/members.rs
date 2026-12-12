@@ -2,12 +2,15 @@
 //! `docs/organization.md`, *Authority is membership plus an explicit grant*,
 //! *People*, *Credentials for people*): adding, removing, renaming and
 //! re-roling a membership, a hub owner suspending or reactivating a user,
-//! and `org_create` while enrolment is closed.
+//! and `org_create` while enrolment is closed; and (slice M7) a hub owner
+//! suspending or reactivating an organization.
 //!
 //! Every operation runs in the caller's write transaction and appends one
 //! ledger event naming the ids it changed, the old and new values and the
-//! actor. The organization is always the caller's own: nothing here takes an
-//! organization id from a request.
+//! actor. A membership change is always in the caller's own organization:
+//! nothing that changes a membership takes an organization id from a
+//! request. Only the hub-scoped organization operations, which a hub owner
+//! alone may make, name the organization they change.
 //!
 //! **Who may administer** ([`administrator`]):
 //!
@@ -514,5 +517,90 @@ pub fn create_org(
         "owner_user_id": owner, "owner_name": name, "by": caller.label, "rehearsal": true,
     });
     store::record(tx, &id, store::ORG_CREATED_CHANNEL, event.clone(), &caller.label)?;
+    Ok(event)
+}
+
+/// The longest reason a suspension or reactivation records.
+const REASON_MAX: usize = 500;
+
+fn clean_reason(reason: Option<String>) -> UaResult<Option<String>> {
+    let r = reason.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+    if r.as_ref().is_some_and(|r| r.chars().count() > REASON_MAX) {
+        return Err(UaError::invalid(format!("reason must be at most {REASON_MAX} characters")));
+    }
+    Ok(r)
+}
+
+/// The organization a hub-scoped operation names: present, and not the
+/// default organization, which holds the hub's own authority (open question
+/// 12: recovering the hub itself is a restore, not a reactivation).
+fn named_org(tx: &WriteTx<'_>, org_id: &str, what: &str) -> UaResult<(String, String)> {
+    let org = org_id.trim().to_string();
+    if org == DEFAULT_ORG {
+        return Err(UaError::denied(
+            "default_organization",
+            format!(
+                "the default organization holds the hub's own authority; {what} it is refused; nothing was written"
+            ),
+        ));
+    }
+    match ua_store::org::org_status(tx, &org)? {
+        None => Err(UaError::not_found(format!("no organization {org:?}"))),
+        Some(status) => Ok((org, status)),
+    }
+}
+
+/// Suspend an organization (slice M7; a hub owner only, hub scope). Every
+/// caller of it is refused `organization_suspended` from its next call, at
+/// the registry, except that its owners and auditors make read calls
+/// (`ua_org::authz::membership_gate`); its open event streams re-check at
+/// once and close; the hub's scheduled work skips it (routines, node
+/// commands, GitHub polls and webhooks, memory backfill). Nothing is
+/// revoked: its sessions and agent tokens stay, refused, so reactivation
+/// restores them, and the event reports how many there are. The default
+/// organization cannot be suspended.
+pub fn suspend_org(
+    tx: &mut WriteTx<'_>,
+    caller: &Caller,
+    org_id: &str,
+    reason: Option<String>,
+) -> UaResult<Value> {
+    require_hub_owner(caller, "suspending an organization")?;
+    let reason = clean_reason(reason)?;
+    let (org, status) = named_org(tx, org_id, "suspending")?;
+    if status == "suspended" {
+        return Ok(json!({ "changed": false, "org_id": org, "status": "suspended" }));
+    }
+    store::set_org_status(tx, &org, "suspended")?;
+    let (sessions, tokens) = store::org_live_credentials(tx, &org)?;
+    let event = json!({
+        "action": "suspend", "org_id": org, "old_status": status, "status": "suspended", "reason": reason,
+        "sessions_kept": sessions, "agent_tokens_kept": tokens, "by": caller.label,
+    });
+    store::record(tx, &org, store::ORG_STATUS_CHANNEL, event.clone(), &caller.label)?;
+    Ok(event)
+}
+
+/// Reactivate a suspended organization (slice M7; a hub owner only, hub
+/// scope). Its sessions and agent tokens that were kept work again from
+/// their next call.
+pub fn reactivate_org(
+    tx: &mut WriteTx<'_>,
+    caller: &Caller,
+    org_id: &str,
+    reason: Option<String>,
+) -> UaResult<Value> {
+    require_hub_owner(caller, "reactivating an organization")?;
+    let reason = clean_reason(reason)?;
+    let (org, status) = named_org(tx, org_id, "reactivating")?;
+    if status == "active" {
+        return Ok(json!({ "changed": false, "org_id": org, "status": "active" }));
+    }
+    store::set_org_status(tx, &org, "active")?;
+    let event = json!({
+        "action": "reactivate", "org_id": org, "old_status": status, "status": "active", "reason": reason,
+        "by": caller.label,
+    });
+    store::record(tx, &org, store::ORG_STATUS_CHANNEL, event.clone(), &caller.label)?;
     Ok(event)
 }
