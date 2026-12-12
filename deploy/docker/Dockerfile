@@ -16,7 +16,10 @@
 # UA_HOME is /var/lib/ua-rust; the workspace defaults to its sibling
 # /var/lib/ua-rust-workspace, outside UA_HOME, and is a volume of its own.
 
-FROM rust:1.88-bookworm AS builder
+# The toolchain CI builds with (dtolnay/rust-toolchain@stable). Cargo 1.88
+# refuses the workspace: crates/ua-cli turns off `default-features` of a
+# workspace dependency, which older Cargo rejects.
+FROM rust:1.100-bookworm AS builder
 
 ARG UA_FEATURES=embeddings
 WORKDIR /src
