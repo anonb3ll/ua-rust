@@ -285,6 +285,9 @@ with `is_error: true`.
 - `tool_sha256` pins what the downstream server advertises in `tools/list`
   (catching description and schema rug-pulls before `call_tool`), not what the
   remote implementation actually executes at runtime.
+- Pinning is opt-in per catalogued tool: an unpinned tool has no rug-pull
+  protection (`mcp_gateway` `action: "list"` omits `pinned_sha256` for unpinned
+  tools), so any server whose tools can write or execute should pin them.
 - Stdio `binary_sha256` pins the executable file at `command` itself, not
   shared libraries or script files passed in `args` to a generic interpreter
   (such as `node` or `python3`), and cannot close a concurrent filesystem
