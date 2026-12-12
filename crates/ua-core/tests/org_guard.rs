@@ -132,6 +132,10 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-tools/src/families/plans.rs", "org", 1),
     ("ua-tools/src/families/routines.rs", "&org", 5),
     ("ua-tools/src/families/tasks/mod.rs", "org", 1),
+    // `ua_store::people::record` (slice M3): the caller passes the affected
+    // row's organization (the membership's, the created organization's, or
+    // the default organization for the hub-global `users` row).
+    ("ua-store/src/people.rs", "org_id", 1),
 ];
 
 /// Hub-global files whose `EventInput::new(DEFAULT_ORG, ...)` sites represent

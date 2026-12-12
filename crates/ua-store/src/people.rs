@@ -526,3 +526,195 @@ pub fn passkey_held(c: &Connection, cred_id: &str, user_id: &str) -> UaResult<bo
         |r| r.get(0),
     )?)
 }
+
+// ------------------------------------------------- membership administration
+
+/// The ledger channel of one membership change (slice M3): an add, removal,
+/// rename or role change.
+pub const MEMBERSHIP_CHANNEL: &str = "agent.org.membership";
+
+/// The ledger channel of one user status change (slice M3): a hub owner
+/// suspending or reactivating a `users` row.
+pub const USER_STATUS_CHANNEL: &str = "agent.user.status";
+
+/// The ledger channel of one organization created (slice M3, `org_create`).
+pub const ORG_CREATED_CHANNEL: &str = "agent.org.created";
+
+/// One row of an organization's roster.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RosterRow {
+    pub user_id: String,
+    pub name: String,
+    pub role: String,
+    /// `users.status`.
+    pub user_status: String,
+    pub added_by: String,
+    pub added_at: String,
+}
+
+/// Every membership of organization `org_id`, by name. Never reads another
+/// organization.
+pub fn roster(c: &Connection, org_id: &str) -> UaResult<Vec<RosterRow>> {
+    let mut stmt = c.prepare(
+        "SELECT m.user_id, m.name, m.role, u.status, m.added_by, m.added_at \
+         FROM org_memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.org_id = ?1 ORDER BY m.name COLLATE NOCASE",
+    )?;
+    let rows = stmt
+        .query_map([org_id], |r| {
+            Ok(RosterRow {
+                user_id: r.get(0)?,
+                name: r.get(1)?,
+                role: r.get(2)?,
+                user_status: r.get(3)?,
+                added_by: r.get(4)?,
+                added_at: r.get(5)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// `users.status` of user `user_id`, or `None` when no such user exists.
+pub fn user_status(c: &Connection, user_id: &str) -> UaResult<Option<String>> {
+    Ok(c.query_row("SELECT status FROM users WHERE id = ?1", [user_id], |r| r.get(0)).optional()?)
+}
+
+/// How many `org_owner` memberships of `org_id` belong to an **active** user:
+/// an owner whose user is suspended owns nothing (`docs/organization.md`,
+/// *The last owner*).
+pub fn active_owner_count(c: &Connection, org_id: &str) -> UaResult<i64> {
+    Ok(c.query_row(
+        "SELECT COUNT(*) FROM org_memberships m JOIN users u ON u.id = m.user_id \
+         WHERE m.org_id = ?1 AND m.role = 'org_owner' AND u.status = 'active'",
+        [org_id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Insert a new user (`bootstrap = 0`, active) with a hub-minted id and
+/// return the id. A user is never created from a name.
+pub fn insert_user(tx: &mut WriteTx<'_>) -> UaResult<String> {
+    let user_id = mint_user_id().as_str().to_string();
+    tx.execute(
+        "INSERT INTO users (id, status, bootstrap, created_at) VALUES (?1, 'active', 0, ?2)",
+        params![user_id, ua_core::time::now()],
+    )?;
+    Ok(user_id)
+}
+
+/// Insert a membership. The schema's triggers refuse a second membership of
+/// the user, or a name the organization already holds, and open the name's
+/// `principal_names` interval.
+pub fn insert_membership(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    user_id: &str,
+    name: &str,
+    role: &str,
+    added_by: &str,
+) -> UaResult<()> {
+    tx.execute(
+        "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![org_id, user_id, name, role, added_by, ua_core::time::now()],
+    )?;
+    Ok(())
+}
+
+/// Delete user `user_id`'s membership of `org_id`. Returns rows deleted.
+pub fn delete_membership(tx: &mut WriteTx<'_>, org_id: &str, user_id: &str) -> UaResult<usize> {
+    Ok(tx.execute(
+        "DELETE FROM org_memberships WHERE org_id = ?1 AND user_id = ?2",
+        params![org_id, user_id],
+    )?)
+}
+
+/// Rename user `user_id`'s membership of `org_id`. Returns rows changed.
+pub fn rename_membership(tx: &mut WriteTx<'_>, org_id: &str, user_id: &str, name: &str) -> UaResult<usize> {
+    Ok(tx.execute(
+        "UPDATE org_memberships SET name = ?3 WHERE org_id = ?1 AND user_id = ?2",
+        params![org_id, user_id, name],
+    )?)
+}
+
+/// Set the role of user `user_id`'s membership of `org_id`. Returns rows
+/// changed.
+pub fn set_membership_role(tx: &mut WriteTx<'_>, org_id: &str, user_id: &str, role: &str) -> UaResult<usize> {
+    Ok(tx.execute(
+        "UPDATE org_memberships SET role = ?3 WHERE org_id = ?1 AND user_id = ?2",
+        params![org_id, user_id, role],
+    )?)
+}
+
+/// Set `users.status` (`active` or `suspended`). Returns rows changed.
+pub fn set_user_status(tx: &mut WriteTx<'_>, user_id: &str, status: &str) -> UaResult<usize> {
+    Ok(tx.execute(
+        "UPDATE users SET status = ?2 WHERE id = ?1 AND status IS NOT ?2",
+        params![user_id, status],
+    )?)
+}
+
+/// Revoke every live Control Center session user `user_id` holds in
+/// organization `org_id` (a removed membership; slice M3). Sessions in its
+/// other organizations, its login links and its passkeys are untouched: a
+/// login link signs in only to an organization the user still belongs to.
+/// Returns sessions revoked.
+pub fn revoke_membership_sessions(tx: &mut WriteTx<'_>, org_id: &str, user_id: &str) -> UaResult<usize> {
+    Ok(tx.execute(
+        "UPDATE ui_sessions SET revoked_at = ?3 WHERE org_id = ?1 AND user_id = ?2 AND revoked_at IS NULL",
+        params![org_id, user_id, ua_core::time::now()],
+    )?)
+}
+
+/// Insert an organization row (`org_create`, slice M3). `profiles_json`,
+/// the `allowed_profiles` column, is a JSON array; `None` keeps the schema's
+/// default.
+pub fn insert_org(
+    tx: &mut WriteTx<'_>,
+    id: &str,
+    slug: &str,
+    display_name: &str,
+    profiles_json: Option<&str>,
+) -> UaResult<()> {
+    let now = ua_core::time::now();
+    if let Some(p) = profiles_json {
+        tx.execute(
+            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, slug, display_name, p, now],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO orgs (id, slug, display_name, created_at) VALUES (?1, ?2, ?3, ?4)",
+            params![id, slug, display_name, now],
+        )?;
+    }
+    Ok(())
+}
+
+/// A fresh organization id (`org-` and a UUIDv7), minted by the hub for the
+/// row it is about to insert. Never derived from the slug.
+pub fn mint_org_id() -> String {
+    format!("org-{}", uuid::Uuid::now_v7())
+}
+
+/// Whether an organization already holds `id` or `slug`.
+pub fn org_taken(c: &Connection, id: &str, slug: &str) -> UaResult<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM orgs WHERE id = ?1 OR slug = ?2)",
+        params![id, slug],
+        |r| r.get(0),
+    )?)
+}
+
+/// Append one people-administration ledger event (slice M3) in `tx`.
+pub fn record(
+    tx: &mut WriteTx<'_>,
+    org_id: &str,
+    channel: &str,
+    payload: serde_json::Value,
+    by: &str,
+) -> UaResult<()> {
+    ledger::append(tx, EventInput::new(org_id, channel, payload).by(by))?;
+    Ok(())
+}

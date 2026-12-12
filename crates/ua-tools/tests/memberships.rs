@@ -1,0 +1,507 @@
+//! Membership administration (slice M3 of `docs/identity-migration.md`),
+//! through the registry on a real store: who may add, remove, rename and
+//! re-role a membership; two-person changes a hub owner makes alone and an
+//! `org_admin` cannot; the last owner (an active user's), checked inside the
+//! writing transaction, including two concurrent demotions; a hub owner's
+//! membership; names; removal revoking that organization's sessions;
+//! suspension by a hub owner; and `org_create` refused `enrollment_closed`
+//! outside a rehearsal store. Every value is fake.
+
+use serde_json::{Value, json};
+use ua_core::names::PrincipalKind;
+use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, identity::Transport};
+use ua_tools::{Hub, builtin_registry};
+
+const AT: &str = "2026-01-01T00:00:00+00:00";
+const ORG_B: &str = "org-members-b";
+const OUTSIDER: &str = "0190a5b2-0000-7000-8000-0000000d0001";
+
+fn cfg(home: &std::path::Path) -> Config {
+    Config { human_identities: vec!["operator".into()], ..Config::for_home(home) }
+}
+
+fn setup(hub: &Hub) {
+    ua_tools::people::bootstrap(hub).unwrap();
+    sql(
+        hub,
+        &format!(
+            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+             VALUES ('{ORG_B}', '{ORG_B}', 'B', '[\"reviewer\"]', '{AT}'); \
+             INSERT INTO users (id, created_at) VALUES ('{OUTSIDER}', '{AT}'); \
+             INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+             VALUES ('{ORG_B}', '{OUTSIDER}', 'outsider', 'org_admin', 'operator', '{AT}')"
+        ),
+    );
+}
+
+fn hub() -> (Hub, tempfile::TempDir) {
+    let home = tempfile::tempdir().unwrap();
+    let hub = Hub::in_memory(cfg(home.path())).unwrap();
+    setup(&hub);
+    (hub, home)
+}
+
+fn sql(hub: &Hub, text: &str) {
+    let text = text.to_string();
+    hub.db().write(move |tx| Ok(tx.execute_batch(&text)?)).unwrap();
+}
+
+fn one<T: rusqlite::types::FromSql + Send + 'static>(hub: &Hub, text: &str) -> T {
+    let text = text.to_string();
+    hub.db().read(move |c| Ok(c.query_row(&text, [], |r| r.get(0))?)).unwrap()
+}
+
+/// The configured hub owner, signed in by bearer token (no principal).
+fn owner() -> Caller {
+    Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Coordinator,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    }
+}
+
+/// A person's Control Center session for `user` named `label` in `org`.
+fn person(org: &str, label: &str, user: &str) -> Caller {
+    Caller {
+        label: label.into(),
+        kind: ActorKind::Person,
+        org_id: org.into(),
+        transport: Transport::Ui,
+        principal_kind: Some(PrincipalKind::User),
+        principal_id: Some(user.into()),
+        ..owner()
+    }
+}
+
+async fn call(hub: &Hub, caller: &Caller, tool: &str, args: Value) -> Result<Value, (String, String)> {
+    builtin_registry()
+        .call(hub, caller, tool, args)
+        .await
+        .map_err(|e| (e.reason_code().unwrap_or("other").to_string(), e.to_string()))
+}
+
+async fn refused(hub: &Hub, caller: &Caller, tool: &str, args: Value) -> String {
+    match call(hub, caller, tool, args.clone()).await {
+        Ok(v) => panic!("{tool} {args} was not refused: {v}"),
+        Err((code, _)) => code,
+    }
+}
+
+/// Add a new person as `role`, by the hub owner; returns the new user id.
+async fn add(hub: &Hub, name: &str, role: &str) -> String {
+    let v = call(hub, &owner(), "org_member_add", json!({ "name": name, "role": role })).await.unwrap();
+    v["user_id"].as_str().unwrap().to_string()
+}
+
+fn operator_id(hub: &Hub) -> String {
+    one(hub, "SELECT user_id FROM org_bootstrap WHERE label = 'operator'")
+}
+
+#[tokio::test]
+async fn a_hub_owner_administers_and_every_change_is_on_the_ledger_with_its_exemption() {
+    let (hub, _home) = hub();
+    let p = add(&hub, "alice", "member").await;
+    let listed = call(&hub, &owner(), "org_member_list", json!({})).await.unwrap();
+    let names: Vec<&str> =
+        listed["members"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["alice", "operator"]);
+
+    let v =
+        call(&hub, &owner(), "org_member_rename", json!({ "user_id": p, "name": "alice-b" })).await.unwrap();
+    assert_eq!((v["old_name"].as_str(), v["name"].as_str()), (Some("alice"), Some("alice-b")));
+    let v = call(&hub, &owner(), "org_member_set_role", json!({ "user_id": p, "role": "org_admin" }))
+        .await
+        .unwrap();
+    assert_eq!(v["exempt"], "hub_owner", "a two-person grant by a hub owner records the exemption");
+    let v = call(&hub, &owner(), "org_member_remove", json!({ "user_id": p })).await.unwrap();
+    assert_eq!(v["action"], "remove");
+
+    let events: Vec<String> = hub
+        .db()
+        .read(|c| {
+            let mut s = c.prepare(
+                "SELECT payload FROM event_log WHERE channel = 'agent.org.membership' ORDER BY seq",
+            )?;
+            Ok(s.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(events.len(), 4);
+    for e in &events {
+        let e: Value = serde_json::from_str(e).unwrap();
+        assert_eq!(
+            (e["exempt"].as_str(), e["user_id"].as_str()),
+            (Some("hub_owner"), Some(p.as_str())),
+            "{e}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_org_admin_manages_members_alone_and_two_person_changes_name_their_authority() {
+    let (hub, _home) = hub();
+    let admin_id = add(&hub, "admin-1", "member").await;
+    call(&hub, &owner(), "org_member_set_role", json!({ "user_id": admin_id, "role": "org_admin" }))
+        .await
+        .unwrap();
+    let admin = person(DEFAULT_ORG, "admin-1", &admin_id);
+
+    // Alone: a new member or auditor, a rename, a demotion, a removal.
+    let v = call(&hub, &admin, "org_member_add", json!({ "name": "bob", "role": "member" })).await.unwrap();
+    assert!(v["exempt"].is_null(), "{v}");
+    let bob = v["user_id"].as_str().unwrap().to_string();
+    call(&hub, &admin, "org_member_add", json!({ "name": "carol", "role": "auditor" })).await.unwrap();
+    call(&hub, &admin, "org_member_rename", json!({ "user_id": bob, "name": "bobby" })).await.unwrap();
+
+    // Two-person: a grant of an approving role, and an existing user from
+    // another organization. The refusal names the operation and authority.
+    for (args, authority) in [
+        (json!({ "user_id": bob, "role": "team_lead" }), "org_admin"),
+        (json!({ "user_id": bob, "role": "org_admin" }), "org_admin"),
+        (json!({ "user_id": bob, "role": "org_owner" }), "org_owner"),
+    ] {
+        let (code, msg) = call(&hub, &admin, "org_member_set_role", args).await.unwrap_err();
+        assert_eq!(code, "two_person_required", "{msg}");
+        assert!(msg.contains(&format!("required authority {authority}")), "{msg}");
+    }
+    let (code, msg) =
+        call(&hub, &admin, "org_member_add", json!({ "name": "x", "role": "org_admin" })).await.unwrap_err();
+    assert_eq!(code, "two_person_required", "{msg}");
+    let (code, msg) = call(
+        &hub,
+        &admin,
+        "org_member_add",
+        json!({ "name": "outsider", "role": "member", "user_id": OUTSIDER }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code, "two_person_required", "{msg}");
+    assert!(msg.contains("required authority hub_owner"), "{msg}");
+    // A hub owner makes the same addition alone.
+    call(
+        &hub,
+        &owner(),
+        "org_member_add",
+        json!({ "name": "outsider", "role": "member", "user_id": OUTSIDER }),
+    )
+    .await
+    .unwrap();
+
+    // An owner's membership needs an owner; a hub owner's, a hub owner.
+    let owner2 = add(&hub, "owner-2", "org_owner").await;
+    assert_eq!(
+        refused(&hub, &admin, "org_member_remove", json!({ "user_id": owner2 })).await,
+        "role_required"
+    );
+    let op = operator_id(&hub);
+    assert_eq!(
+        refused(&hub, &admin, "org_member_rename", json!({ "user_id": op, "name": "x" })).await,
+        "hub_owner_required"
+    );
+    let owner2_session = person(DEFAULT_ORG, "owner-2", &owner2);
+    assert_eq!(
+        refused(&hub, &owner2_session, "org_member_remove", json!({ "user_id": op })).await,
+        "hub_owner_required",
+        "a tenant owner cannot strip a hub owner's membership"
+    );
+
+    call(&hub, &admin, "org_member_remove", json!({ "user_id": bob })).await.unwrap();
+}
+
+#[tokio::test]
+async fn agents_auditors_members_and_other_organizations_are_refused() {
+    let (hub, _home) = hub();
+    let agent = Caller { kind: ActorKind::Agent, label: "builder-1".into(), ..owner() };
+    assert_eq!(
+        refused(&hub, &agent, "org_member_add", json!({ "name": "z", "role": "member" })).await,
+        "person_required"
+    );
+    assert_eq!(refused(&hub, &agent, "org_member_list", json!({})).await, "person_required");
+
+    let aud = add(&hub, "aud-1", "auditor").await;
+    let auditor = person(DEFAULT_ORG, "aud-1", &aud);
+    assert!(call(&hub, &auditor, "org_member_list", json!({})).await.is_ok(), "an auditor reads the roster");
+    assert_eq!(
+        refused(&hub, &auditor, "org_member_add", json!({ "name": "z", "role": "member" })).await,
+        "role_read_only"
+    );
+
+    let mem = add(&hub, "mem-1", "member").await;
+    let member = person(DEFAULT_ORG, "mem-1", &mem);
+    assert_eq!(
+        refused(&hub, &member, "org_member_add", json!({ "name": "z", "role": "member" })).await,
+        "role_required"
+    );
+
+    // An org_admin of B administers nothing until `require_same_org` moves.
+    let admin_b = person(ORG_B, "outsider", OUTSIDER);
+    assert_eq!(
+        refused(&hub, &admin_b, "org_member_add", json!({ "name": "z", "role": "member" })).await,
+        "org_mismatch"
+    );
+    assert_eq!(
+        one::<i64>(&hub, &format!("SELECT COUNT(*) FROM org_memberships WHERE org_id = '{ORG_B}'")),
+        1
+    );
+}
+
+#[tokio::test]
+async fn the_last_active_owner_cannot_be_removed_or_demoted() {
+    let (hub, _home) = hub();
+    let op = operator_id(&hub);
+    assert_eq!(
+        refused(&hub, &owner(), "org_member_set_role", json!({ "user_id": op, "role": "member" })).await,
+        "last_owner"
+    );
+    assert_eq!(refused(&hub, &owner(), "org_member_remove", json!({ "user_id": op })).await, "last_owner");
+
+    let p = add(&hub, "p-owner", "org_owner").await;
+    call(&hub, &owner(), "org_member_set_role", json!({ "user_id": op, "role": "member" })).await.unwrap();
+    assert_eq!(refused(&hub, &owner(), "org_member_remove", json!({ "user_id": p })).await, "last_owner");
+
+    // A suspended owner owns nothing: with Q suspended, P is the last.
+    let q = add(&hub, "q-owner", "org_owner").await;
+    call(&hub, &owner(), "user_suspend", json!({ "user_id": q })).await.unwrap();
+    assert_eq!(refused(&hub, &owner(), "org_member_remove", json!({ "user_id": p })).await, "last_owner");
+    call(&hub, &owner(), "user_reactivate", json!({ "user_id": q })).await.unwrap();
+    call(&hub, &owner(), "org_member_remove", json!({ "user_id": p })).await.unwrap();
+}
+
+/// Two demotions of the last two owners, at once, on a file-backed store:
+/// each transaction counts the owners after its own write, so exactly one
+/// commits and the other is refused `last_owner`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_concurrent_demotions_leave_exactly_one_owner() {
+    let home = tempfile::tempdir().unwrap();
+    let hub = Hub::open(cfg(home.path())).unwrap();
+    setup(&hub);
+    let op = operator_id(&hub);
+    let p = add(&hub, "p-owner", "org_owner").await;
+    call(&hub, &owner(), "org_member_set_role", json!({ "user_id": op, "role": "member" })).await.unwrap();
+    let q = add(&hub, "q-owner", "org_owner").await;
+
+    let (h1, h2) = (hub.clone(), hub.clone());
+    let a = tokio::spawn(async move {
+        call(&h1, &owner(), "org_member_set_role", json!({ "user_id": p, "role": "member" })).await
+    });
+    let b = tokio::spawn(async move {
+        call(&h2, &owner(), "org_member_set_role", json!({ "user_id": q, "role": "member" })).await
+    });
+    let outcomes = [a.await.unwrap(), b.await.unwrap()];
+    let ok = outcomes.iter().filter(|o| o.is_ok()).count();
+    let last: Vec<&str> = outcomes.iter().filter_map(|o| o.as_ref().err()).map(|(c, _)| c.as_str()).collect();
+    assert_eq!((ok, last), (1, vec!["last_owner"]), "{outcomes:?}");
+    assert_eq!(
+        one::<i64>(
+            &hub,
+            "SELECT COUNT(*) FROM org_memberships WHERE org_id = 'default' AND role = 'org_owner'"
+        ),
+        1
+    );
+}
+
+#[tokio::test]
+async fn names_are_unique_and_never_an_agents_or_a_hub_owners_bootstrap_name() {
+    let (hub, _home) = hub();
+    add(&hub, "dana", "member").await;
+    assert_eq!(
+        refused(&hub, &owner(), "org_member_add", json!({ "name": "DANA", "role": "member" })).await,
+        "name_taken"
+    );
+    assert_eq!(
+        refused(&hub, &owner(), "org_member_add", json!({ "name": "1bad", "role": "member" })).await,
+        "invalid_label"
+    );
+
+    sql(
+        &hub,
+        &format!(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES ('default', 'builder-7', '{AT}', '{AT}', '0190a5b2-0000-7000-8000-0000000d00a1')"
+        ),
+    );
+    assert_eq!(
+        refused(&hub, &owner(), "org_member_add", json!({ "name": "builder-7", "role": "member" })).await,
+        "name_taken"
+    );
+
+    // The hub owner renames its own membership; its bootstrap name stays
+    // reserved for it, and it may take it back.
+    let op = operator_id(&hub);
+    call(&hub, &owner(), "org_member_rename", json!({ "user_id": op, "name": "chief" })).await.unwrap();
+    assert_eq!(
+        refused(&hub, &owner(), "org_member_add", json!({ "name": "Operator", "role": "member" })).await,
+        "name_reserved"
+    );
+    call(&hub, &owner(), "org_member_rename", json!({ "user_id": op, "name": "operator" })).await.unwrap();
+}
+
+#[tokio::test]
+async fn removal_revokes_that_organizations_sessions_and_suspension_every_credential() {
+    let (hub, _home) = hub();
+    call(
+        &hub,
+        &owner(),
+        "org_member_add",
+        json!({ "name": "outsider", "role": "member", "user_id": OUTSIDER }),
+    )
+    .await
+    .unwrap();
+    sql(
+        &hub,
+        &format!(
+            "INSERT INTO ui_sessions (org_id, id_hash, label, csrf, method, created_at, expires_at, user_id) VALUES \
+             ('default', 'sess-a', 'outsider', 'c', 'link', '{AT}', '2999-01-01T00:00:00+00:00', '{OUTSIDER}'), \
+             ('{ORG_B}', 'sess-b', 'outsider', 'c', 'link', '{AT}', '2999-01-01T00:00:00+00:00', '{OUTSIDER}')"
+        ),
+    );
+    let v = call(&hub, &owner(), "org_member_remove", json!({ "user_id": OUTSIDER })).await.unwrap();
+    assert_eq!(v["sessions_revoked"], 1);
+    let live = |id: &str| {
+        one::<i64>(&hub, &format!("SELECT revoked_at IS NULL FROM ui_sessions WHERE id_hash = '{id}'"))
+    };
+    assert_eq!((live("sess-a"), live("sess-b")), (0, 1), "only this organization's session ends");
+
+    // Suspension: a hub owner's, every credential, never the last hub owner.
+    let b_admin = person(ORG_B, "outsider", OUTSIDER);
+    assert_eq!(
+        refused(&hub, &b_admin, "user_suspend", json!({ "user_id": OUTSIDER })).await,
+        "hub_owner_required"
+    );
+    let v = call(&hub, &owner(), "user_suspend", json!({ "user_id": OUTSIDER })).await.unwrap();
+    assert_eq!(v["sessions_revoked"], 1);
+    assert_eq!(live("sess-b"), 0);
+    assert_eq!(
+        one::<String>(&hub, &format!("SELECT status FROM users WHERE id = '{OUTSIDER}'")),
+        "suspended"
+    );
+    let op = operator_id(&hub);
+    assert_eq!(refused(&hub, &owner(), "user_suspend", json!({ "user_id": op })).await, "last_hub_owner");
+    call(&hub, &owner(), "user_reactivate", json!({ "user_id": OUTSIDER })).await.unwrap();
+    assert_eq!(one::<i64>(&hub, "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.user.status'"), 2);
+}
+
+/// The owner repair: suspending B's only owner leaves B with no active owner,
+/// and nobody inside B can grant one. Only a hub owner in the default
+/// organization may grant `org_owner` there, only that role, and only to an
+/// active user who already holds a membership in B; the event lands on B's
+/// ledger marked as a repair and as the hub owner's exemption.
+#[tokio::test]
+async fn a_hub_owner_repairs_an_organization_left_without_an_owner() {
+    let (hub, _home) = hub();
+    let gone = "0190a5b2-0000-7000-8000-0000000d0002";
+    sql(
+        &hub,
+        &format!(
+            "INSERT INTO users (id, created_at) VALUES ('{gone}', '{AT}'); \
+             INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+             VALUES ('{ORG_B}', '{gone}', 'b-owner', 'org_owner', 'operator', '{AT}')"
+        ),
+    );
+    let v = call(&hub, &owner(), "user_suspend", json!({ "user_id": gone })).await.unwrap();
+    assert_eq!(v["orgs_without_active_owner"], json!([ORG_B]));
+
+    let repair = json!({ "user_id": OUTSIDER, "role": "org_owner", "org_id": ORG_B });
+    let p = add(&hub, "p-admin", "org_admin").await;
+    assert_eq!(
+        refused(&hub, &person(DEFAULT_ORG, "p-admin", &p), "org_member_set_role", repair.clone()).await,
+        "hub_owner_required",
+        "an org_admin of the default organization reaches no other organization"
+    );
+    assert_eq!(
+        refused(&hub, &person(ORG_B, "outsider", OUTSIDER), "org_member_set_role", repair.clone()).await,
+        "org_mismatch",
+        "B's own admin still administers nothing while require_same_org binds"
+    );
+    assert_eq!(
+        refused(
+            &hub,
+            &owner(),
+            "org_member_set_role",
+            json!({ "user_id": OUTSIDER, "role": "org_admin", "org_id": ORG_B })
+        )
+        .await,
+        "owner_repair_only"
+    );
+    assert_eq!(
+        refused(
+            &hub,
+            &owner(),
+            "org_member_set_role",
+            json!({ "user_id": gone, "role": "org_owner", "org_id": ORG_B })
+        )
+        .await,
+        "user_suspended"
+    );
+    let op = operator_id(&hub);
+    match call(
+        &hub,
+        &owner(),
+        "org_member_set_role",
+        json!({ "user_id": op, "role": "org_owner", "org_id": ORG_B }),
+    )
+    .await
+    {
+        Ok(v) => panic!("a user with no membership in B was made its owner: {v}"),
+        Err((_, msg)) => assert!(msg.contains("no membership"), "{msg}"),
+    }
+    let b_events = || {
+        one::<i64>(
+            &hub,
+            &format!(
+                "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.org.membership' AND org_id = '{ORG_B}'"
+            ),
+        )
+    };
+    assert_eq!(b_events(), 0, "every refusal wrote nothing");
+
+    let v = call(&hub, &owner(), "org_member_set_role", repair).await.unwrap();
+    assert_eq!((v["org_id"].as_str(), v["role"].as_str()), (Some(ORG_B), Some("org_owner")));
+    assert_eq!((v["repair"].as_bool(), v["exempt"].as_str()), (Some(true), Some("hub_owner")));
+    assert_eq!(
+        one::<String>(
+            &hub,
+            &format!("SELECT role FROM org_memberships WHERE org_id = '{ORG_B}' AND user_id = '{OUTSIDER}'")
+        ),
+        "org_owner"
+    );
+    assert_eq!(b_events(), 1, "the repair is on B's ledger");
+}
+
+#[tokio::test]
+async fn org_create_is_closed_outside_a_rehearsal_store() {
+    let (hub, _home) = hub();
+    let op = operator_id(&hub);
+    let args =
+        json!({ "slug": "acme", "display_name": "Acme", "owner_user_id": op, "owner_name": "acme-owner" });
+    assert_eq!(refused(&hub, &owner(), "org_create", args.clone()).await, "enrollment_closed");
+    let p = add(&hub, "p-admin", "member").await;
+    assert_eq!(
+        refused(&hub, &person(DEFAULT_ORG, "p-admin", &p), "org_create", args.clone()).await,
+        "hub_owner_required"
+    );
+    assert_eq!(one::<i64>(&hub, "SELECT COUNT(*) FROM orgs WHERE slug = 'acme'"), 0);
+
+    // The same marker `ua serve` refuses to serve.
+    hub.db()
+        .write(|tx| {
+            ua_store::identity::mark_rehearsal(tx).map_err(|e| ua_core::UaError::internal(e.to_string()))
+        })
+        .unwrap();
+    let v = call(&hub, &owner(), "org_create", args).await.unwrap();
+    let org = v["org_id"].as_str().unwrap().to_string();
+    assert!(org.starts_with("org-"), "{org}");
+    assert_eq!(
+        one::<String>(
+            &hub,
+            &format!("SELECT role || ':' || name FROM org_memberships WHERE org_id = '{org}'")
+        ),
+        "org_owner:acme-owner",
+        "the named user is the only member; the creator gets none"
+    );
+}
