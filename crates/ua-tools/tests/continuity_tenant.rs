@@ -916,9 +916,11 @@ async fn organization_b_text_and_labels_never_reach_the_default_ledger() {
         .hub
         .db()
         .read(|c| {
-            Ok(c.prepare("SELECT channel, payload, originator FROM event_log ORDER BY seq")?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<Result<_, _>>()?)
+            Ok(c.prepare(
+                "SELECT channel, payload, originator FROM event_log WHERE org_id = 'default' ORDER BY seq",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?)
         })
         .unwrap();
     for channel in ["agent.task.workflow", "agent.task.hold"] {

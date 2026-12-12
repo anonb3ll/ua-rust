@@ -910,21 +910,28 @@ async fn organization_b_text_and_labels_never_reach_the_default_ledger() {
     .unwrap();
     h.coord_ok(&b, "work_proposal_recover", json!({})).await;
 
-    let rows: Vec<(String, String, Option<String>)> = h
+    // Goal and task events for ORG_B now land under org_id = 'org-b' with their
+    // real originator and payload; unconverted work_proposal events stay in
+    // default with ORG_B text, labels, and contract digests redacted.
+    let default_rows: Vec<(String, String, Option<String>)> = h
         .hub
         .db()
         .read(|c| {
-            Ok(c.prepare("SELECT channel, payload, originator FROM event_log ORDER BY seq")?
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                .collect::<Result<_, _>>()?)
+            Ok(c.prepare(
+                "SELECT channel, payload, originator FROM event_log WHERE org_id = 'default' ORDER BY seq",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?)
         })
         .unwrap();
-    let ours: Vec<_> = rows
-        .iter()
-        .filter(|(c, _, _)| c.starts_with("agent.goal.") || c.starts_with("agent.work_proposal."))
-        .collect();
-    assert!(ours.len() >= 9, "the writes were ledgered: {ours:?}");
-    for (channel, payload, originator) in &rows {
+    let wp_rows: Vec<_> =
+        default_rows.iter().filter(|(c, _, _)| c.starts_with("agent.work_proposal.")).collect();
+    assert!(wp_rows.len() >= 3, "work proposal writes were ledgered: {wp_rows:?}");
+    for (channel, payload, originator) in &default_rows {
+        assert!(
+            !channel.starts_with("agent.goal.") && !channel.starts_with("agent.task."),
+            "ORG_B goal/task channel {channel} must not land in default ledger: {payload}"
+        );
         for s in [
             B_GOAL,
             B_GOAL_EDIT,
@@ -941,9 +948,33 @@ async fn organization_b_text_and_labels_never_reach_the_default_ledger() {
             assert!(!originator.as_deref().unwrap_or_default().contains(s), "{s:?} is an originator");
         }
     }
-    for (channel, _, originator) in &ours {
+    for (channel, _, originator) in &wp_rows {
         assert_eq!(originator.as_deref(), Some("system"), "{channel}");
     }
+    // Goal events for ORG_B land under org-b with real originator and reason.
+    let goal_rows: Vec<(String, String, Option<String>)> = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.prepare(
+                "SELECT channel, payload, originator FROM event_log \
+                 WHERE org_id = 'org-b' AND channel LIKE 'agent.goal.%' ORDER BY seq",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<Result<_, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(goal_rows.len(), 6, "all 6 goal events under org-b: {goal_rows:?}");
+    for (channel, _, originator) in &goal_rows {
+        assert_eq!(originator.as_deref(), Some(B_AGENT), "{channel}");
+    }
+    let closed_b =
+        goal_rows.iter().find(|(c, _, _)| c == "agent.goal.closed").map(|(_, p, _)| p.as_str()).unwrap();
+    assert!(closed_b.contains(B_CLOSE), "{closed_b}");
+    let reopened_b =
+        goal_rows.iter().find(|(c, _, _)| c == "agent.goal.reopened").map(|(_, p, _)| p.as_str()).unwrap();
+    assert!(reopened_b.contains(B_REOPEN), "{reopened_b}");
+
     // Review follow-up: B's contract digests (unsalted SHA-256 of its item
     // text, which a guess could confirm) never reach the default ledger;
     // the events keep the field, as null.
@@ -951,7 +982,7 @@ async fn organization_b_text_and_labels_never_reach_the_default_ledger() {
         .text(&format!("SELECT contract_digest FROM work_proposal_items WHERE proposal_id = '{pid}'"))
         .unwrap();
     assert_eq!(b_digest.len(), 64, "{b_digest}");
-    for (channel, payload, _) in &rows {
+    for (channel, payload, _) in &default_rows {
         assert!(!payload.contains(&b_digest), "{channel} carries B's contract digest: {payload}");
     }
     let event = |channel: &str| -> Value {
@@ -969,14 +1000,14 @@ async fn organization_b_text_and_labels_never_reach_the_default_ledger() {
     // Ids and statuses remain.
     assert_eq!(
         h.count(&format!(
-            "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.work_proposal.withdrawn' \
+            "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' AND channel = 'agent.work_proposal.withdrawn' \
              AND json_extract(payload, '$.proposal_id') = '{pid}' AND json_extract(payload, '$.status') = 'withdrawn'"
         )),
         1
     );
     assert_eq!(
         h.count(&format!(
-            "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.goal.closed' \
+            "SELECT COUNT(*) FROM event_log WHERE org_id = 'org-b' AND channel = 'agent.goal.closed' \
              AND json_extract(payload, '$.goal_id') = {g} AND json_extract(payload, '$.status') = 'achieved'"
         )),
         1
