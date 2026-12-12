@@ -98,6 +98,122 @@ jobs:
       - run: cargo nextest run --workspace --no-tests=pass --no-default-features
       - run: cargo test --workspace --doc
 
+  # #2879 pilot, NOT a required check: the nextest passes of `check` split
+  # four ways (`--partition count:K/4`), both feature modes in every shard,
+  # doc tests in shard 4. `check` stays the merge gate and is unchanged; this
+  # runs beside it so the wall time and the coverage can be compared on real
+  # PRs before anyone proposes promoting it (a separate red-tier change to the
+  # ruleset and the landing script). Lint and fmt stay in `check`.
+  check-shard:
+    runs-on: ubuntu-latest
+    strategy:
+      # A failing shard must not cancel its siblings: the pilot measures each
+      # shard's wall time and the gate below reports every failure at once.
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Start the shard clock
+        run: echo "SHARD_START=$(date +%s)" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        id: cache
+        with:
+          # One cache for the four shards (they build the same targets);
+          # only shard 1 writes it back, so they do not race to save.
+          shared-key: check-shard
+          save-if: ${{ matrix.shard == 1 }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      # ingress_guard runs an offline `cargo metadata --all-features`, which
+      # needs every platform's crates on disk; building one shard's tests
+      # does not download target-specific packages (it failed on
+      # `android_system_properties`). `cargo fetch` downloads all of them.
+      - run: cargo fetch
+      # The selected test identities, for the coverage job: each shard's
+      # partition in both feature modes, and from shard 1 the whole set.
+      - name: List this shard's tests
+        run: |
+          mkdir -p shard-lists
+          cargo nextest list --workspace --partition count:${{ matrix.shard }}/4 \
+            --message-format oneline --color never > "shard-lists/default-${{ matrix.shard }}.txt"
+          cargo nextest list --workspace --no-default-features --partition count:${{ matrix.shard }}/4 \
+            --message-format oneline --color never > "shard-lists/lean-${{ matrix.shard }}.txt"
+          if [ "${{ matrix.shard }}" = 1 ]; then
+            cargo nextest list --workspace --message-format oneline --color never > shard-lists/default-all.txt
+            cargo nextest list --workspace --no-default-features --message-format oneline --color never > shard-lists/lean-all.txt
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shard-lists-${{ matrix.shard }}
+          path: shard-lists/
+      - run: cargo nextest run --workspace --no-tests=pass --partition count:${{ matrix.shard }}/4
+      - run: cargo nextest run --workspace --no-tests=pass --no-default-features --partition count:${{ matrix.shard }}/4
+      - if: matrix.shard == 4
+        run: cargo test --workspace --doc
+      # What the pilot is for: whether four shards, cold or warm, beat one
+      # warm `check`. Per-step times are also in the job API.
+      - name: Record wall time and cache state
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - SHARD_START ))
+          {
+            echo "### check-shard ${{ matrix.shard }}/4"
+            echo "- wall: $((elapsed / 60))m $((elapsed % 60))s"
+            echo "- rust-cache hit: ${{ steps.cache.outputs.cache-hit || 'false' }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The four partitions select exactly the tests `check` runs: each mode's
+  # shard lists are disjoint and their union is the whole list. Doc tests are
+  # outside this comparison (`nextest list` does not see them); shard 4 runs
+  # them whole, as `check` does.
+  check-shard-coverage:
+    needs: check-shard
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-lists-*
+          merge-multiple: true
+          path: shard-lists
+      - name: Compare the shard lists with the whole
+        run: |
+          set -euo pipefail
+          cd shard-lists
+          for mode in default lean; do
+            test -s "$mode-all.txt"
+            cat "$mode"-[1-4].txt | sort > "$mode-union.txt"
+            dups=$(uniq -d "$mode-union.txt" | wc -l)
+            if [ "$dups" -ne 0 ]; then
+              echo "::error::$mode: $dups tests are selected by more than one shard"
+              uniq -d "$mode-union.txt" | head -20
+              exit 1
+            fi
+            if ! diff <(sort "$mode-all.txt") "$mode-union.txt" > "$mode-diff.txt"; then
+              echo "::error::$mode: the shards do not select the same tests as the whole run"
+              head -40 "$mode-diff.txt"
+              exit 1
+            fi
+            echo "$mode: $(wc -l < "$mode-all.txt") tests, partitioned exactly"
+          done
+
+  # The one name to promote later: green only when every shard and the
+  # coverage check succeeded. A skipped or cancelled shard is not a pass.
+  check-shards:
+    needs: [check-shard, check-shard-coverage]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every shard and the coverage check succeeded
+        run: |
+          echo "check-shard: ${{ needs.check-shard.result }}"
+          echo "check-shard-coverage: ${{ needs.check-shard-coverage.result }}"
+          test "${{ needs.check-shard.result }}" = success
+          test "${{ needs.check-shard-coverage.result }}" = success
+
   # Local ONNX embeddings (`--features embeddings`, off by default): compile
   # and run unit and integration tests so the feature stays exercised on every PR.
   embeddings:
