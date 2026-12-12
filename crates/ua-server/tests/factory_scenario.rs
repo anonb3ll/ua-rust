@@ -997,20 +997,35 @@ async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
             Ok(format!("the superseded decision {} is not in the packet's memory section", cx.decision_old))
         })(),
     );
-    let marked = packet.to_string().contains(&cx.decision_old)
-        || cited(&cx.decision_new).is_some_and(|m| m.get("supersedes").is_some());
-    card.record(
+    card.check(
         2,
         "review.packet-marks-superseded-decision",
-        if marked {
-            Outcome::Pass("the packet names the superseded decision".into())
-        } else {
-            Outcome::NotBuilt(
-                "the session packet drops a superseded decision silently; no context pack cites it as superseded \
-                 or says what replaced it"
-                    .into(),
-            )
-        },
+        (|| {
+            let current = cited(&cx.decision_new)
+                .ok_or_else(|| format!("the current decision is missing: {}", packet["memory"]))?;
+            let supersedes = current["supersedes"]
+                .as_array()
+                .ok_or_else(|| format!("current decision lacks supersedes lineage: {current}"))?;
+            ensure(
+                supersedes.iter().any(|id| id == cx.decision_old.as_str()),
+                format!("current decision supersedes does not cite {}: {current}", cx.decision_old),
+            )?;
+            let superseded = packet["superseded_decisions"]
+                .as_array()
+                .ok_or_else(|| format!("packet lacks superseded_decisions array: {packet}"))?;
+            let entry = superseded
+                .iter()
+                .find(|m| m["id"] == cx.decision_old.as_str())
+                .ok_or_else(|| format!("superseded_decisions omits {}: {superseded:?}", cx.decision_old))?;
+            ensure(
+                entry["superseded_by"] == cx.decision_new.as_str(),
+                format!("superseded_decisions entry does not point to {}: {entry}", cx.decision_new),
+            )?;
+            Ok(format!(
+                "the packet cites {} as superseding {} and records the lineage in superseded_decisions",
+                cx.decision_new, cx.decision_old
+            ))
+        })(),
     );
     let old = s.ok(&reviewer(), "memory_get", json!({ "id": cx.decision_old })).await;
     let new = s.ok(&reviewer(), "memory_get", json!({ "id": cx.decision_new })).await;
