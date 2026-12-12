@@ -1044,7 +1044,7 @@ Each run uploads these artifacts to the run:
 
 | Artifact | Contents |
 |---|---|
-| `release-dist` | `ua-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` (built by `binaries.yml`, Linux on glibc 2.35), `ua.cdx.json` (CycloneDX SBOM), `install.sh`, `SHA256SUMS` and `SHA256SUMS.sigstore.json` (keyless cosign signature). These are the release assets. |
+| `release-dist` | `ua-<target>.tar.gz` for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin` (built by `binaries.yml`; the Linux builds need glibc 2.39 or newer, as on Ubuntu 24.04 and Debian 13), `ua.cdx.json` (CycloneDX SBOM), `install.sh`, `SHA256SUMS` and `SHA256SUMS.sigstore.json` (keyless cosign signature). These are the release assets. |
 | `attestations` | The SLSA build provenance and SBOM attestation bundles. GitHub also stores them: `gh attestation verify ua-<target>.tar.gz -R <owner>/ua-rust`. |
 | `image-oci-linux-amd64`, `image-oci-linux-arm64` | The `deploy/docker` image per architecture, as OCI archives (dry runs only). |
 | `npm-candidates` | The `sdk/typescript` package tarballs and `manifest.json`, after `npm publish --dry-run`. |

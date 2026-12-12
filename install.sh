@@ -35,7 +35,8 @@ Environment:
   UA_INSTALL_BASE_URL       download the files from this URL instead (testing)
   UA_INSTALL_CERT_IDENTITY  the exact signing identity to accept (testing)
 
-Builds exist for Linux x86_64 and aarch64 (glibc) and macOS on Apple silicon.
+Builds exist for Linux x86_64 and aarch64 (glibc 2.39 or newer) and macOS on
+Apple silicon.
 EOF
 }
 

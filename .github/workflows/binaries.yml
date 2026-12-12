@@ -8,8 +8,11 @@ name: binaries
 # hosts: a release build on an 8 GB hub host starves the hub it is meant to
 # replace. Artifacts are not a release; publishing one is separate.
 #
-# Linux builds run on Ubuntu 22.04 so the binaries need glibc 2.35, not the
-# 2.39 of ubuntu-latest: Debian 12 (2.36) and Ubuntu 22.04 hosts can run them.
+# Linux builds run on Ubuntu 24.04, named rather than ubuntu-latest so the
+# glibc floor does not move silently. The binaries need glibc 2.39 or newer
+# (Ubuntu 24.04, Debian 13): the prebuilt ONNX Runtime that `embeddings`
+# links uses glibc 2.38 symbols (`__isoc23_strtol`) and GCC 13's libstdc++,
+# so an Ubuntu 22.04 build does not link.
 on:
   workflow_dispatch:
     inputs:
@@ -52,9 +55,9 @@ jobs:
             # ort's prebuilt ONNX Runtime objects target macOS 13.4+; linking
             # at rustc's default 11.0 fails on ___isPlatformVersionAtLeast.
             macos_target: '14.0'
-          - os: ubuntu-22.04
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-22.04-arm
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     env:
