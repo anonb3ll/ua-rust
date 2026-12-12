@@ -287,10 +287,8 @@ mod tests {
         assert_eq!(active.reason, "incident-b");
 
         // Engaging global halts default and takes precedence over org-b.
-        db.write(|tx| {
-            set_halt(tx, None, true, "hub-stop", "op", None, None, "2026-01-01T00:00:02+00:00")
-        })
-        .unwrap();
+        db.write(|tx| set_halt(tx, None, true, "hub-stop", "op", None, None, "2026-01-01T00:00:02+00:00"))
+            .unwrap();
         let g_def = db.read(|c| active_halt(c, "default")).unwrap().unwrap();
         assert!(g_def.is_global());
         assert_eq!(g_def.reason, "hub-stop");
@@ -299,9 +297,7 @@ mod tests {
 
         // Clearing global leaves org-b still halted.
         let (_, changed) = db
-            .write(|tx| {
-                set_halt(tx, None, false, "all-clear", "op", None, None, "2026-01-01T00:00:03+00:00")
-            })
+            .write(|tx| set_halt(tx, None, false, "all-clear", "op", None, None, "2026-01-01T00:00:03+00:00"))
             .unwrap();
         assert!(changed);
         assert!(db.read(|c| active_halt(c, "default")).unwrap().is_none());

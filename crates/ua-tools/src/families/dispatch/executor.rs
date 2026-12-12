@@ -1629,6 +1629,7 @@ mod tests {
             pid: Some(999_999),
             evidence_ref: None,
             failure_reason: None,
+            failure_class: None,
             lease_expires_at: None,
             workdir: None,
             prompt: None,

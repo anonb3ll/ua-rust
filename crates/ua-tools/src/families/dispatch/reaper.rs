@@ -78,7 +78,8 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
     let active_ids: std::collections::HashSet<String> = all_live.iter().map(|r| r.run_id.clone()).collect();
     let now_ts = jiff::Timestamp::now();
     let lease = hub.cfg().dispatch_lease_seconds.max(1);
-    let (mut halted, mut reclaimed, mut renewed, mut failed) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut halted, mut reclaimed, mut renewed, mut failed) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for run in all_live {
         if run.termination_outcome.is_some() {
             continue;

@@ -96,9 +96,8 @@ impl H {
 
     async fn task_in(&self, org: &str) -> i64 {
         let who = Caller { org_id: org.into(), ..agent("lead") };
-        let id = self.ok(&who, "task_add", json!({ "title": "Kill switch task" })).await["id"]
-            .as_i64()
-            .unwrap();
+        let id =
+            self.ok(&who, "task_add", json!({ "title": "Kill switch task" })).await["id"].as_i64().unwrap();
         let wt = self.dir.path().join(format!("wt-{org}-{id}"));
         std::fs::create_dir_all(&wt).unwrap();
         self.sql(&format!("UPDATE tasks SET worktree_path = '{}' WHERE id = {id}", wt.display()));
@@ -176,29 +175,22 @@ async fn authority_and_never_gated_safety() {
 
     // Agents, lifecycle operators, and anonymous callers cannot halt or clear.
     let dev = agent("agent-1");
-    let e = h
-        .err(&dev, "dispatch_kill_switch", json!({ "action": "halt", "reason": "attempt" }))
-        .await;
+    let e = h.err(&dev, "dispatch_kill_switch", json!({ "action": "halt", "reason": "attempt" })).await;
     assert_eq!(reason(&e), "profile_denied", "developer profile hides dispatch_kill_switch");
 
     // Even with enforce_profile = false (or coordinator profile), an agent is
     // refused by operator authority.
     let coord_agent = Caller { profile: Profile::Coordinator, enforce_profile: false, ..agent("agent-1") };
-    let e = h
-        .err(&coord_agent, "dispatch_kill_switch", json!({ "action": "halt", "reason": "attempt" }))
-        .await;
+    let e =
+        h.err(&coord_agent, "dispatch_kill_switch", json!({ "action": "halt", "reason": "attempt" })).await;
     assert_eq!(reason(&e), "operator_authorization_required");
 
     let lifecycle = Caller { profile: Profile::Coordinator, enforce_profile: false, ..agent("fleet-bot") };
-    let e = h
-        .err(&lifecycle, "dispatch_kill_switch", json!({ "action": "halt", "reason": "attempt" }))
-        .await;
+    let e = h.err(&lifecycle, "dispatch_kill_switch", json!({ "action": "halt", "reason": "attempt" })).await;
     assert_eq!(reason(&e), "operator_authorization_required");
 
     let anon = Caller { kind: ActorKind::Anonymous, enforce_profile: false, ..agent("anon") };
-    let e = h
-        .err(&anon, "dispatch_kill_switch", json!({ "action": "halt", "reason": "attempt" }))
-        .await;
+    let e = h.err(&anon, "dispatch_kill_switch", json!({ "action": "halt", "reason": "attempt" })).await;
     assert_eq!(reason(&e), "unauthenticated");
 
     // Hub operator engages global halt immediately — no ApprovalRequired even
@@ -270,7 +262,9 @@ async fn org_and_global_scoping_and_atomic_ledger() {
 
     // Verify ledger event landed in org-b (NOT default) with who and why.
     assert_eq!(
-        h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.dispatch.kill_switch' AND org_id = 'org-b'"),
+        h.count(
+            "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.dispatch.kill_switch' AND org_id = 'org-b'"
+        ),
         1
     );
     assert_eq!(
@@ -278,8 +272,10 @@ async fn org_and_global_scoping_and_atomic_ledger() {
         0
     );
     let ev_b: Value = serde_json::from_str(
-        &h.text("SELECT payload FROM event_log WHERE channel = 'agent.dispatch.kill_switch' AND org_id = 'org-b'")
-            .unwrap(),
+        &h.text(
+            "SELECT payload FROM event_log WHERE channel = 'agent.dispatch.kill_switch' AND org_id = 'org-b'",
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(ev_b["scope"], "org");
@@ -289,17 +285,13 @@ async fn org_and_global_scoping_and_atomic_ledger() {
     assert_eq!(ev_b["action"], "halt");
 
     // org-b dispatch is refused with `dispatch_halted` BEFORE parking any approval.
-    let e = h
-        .err(&ag_b, "dispatch_task", json!({ "task_id": task_b, "agent": "agent-b" }))
-        .await;
+    let e = h.err(&ag_b, "dispatch_task", json!({ "task_id": task_b, "agent": "agent-b" })).await;
     assert_eq!(reason(&e), "dispatch_halted");
     assert_eq!(h.count("SELECT COUNT(*) FROM approvals WHERE org_id = 'org-b'"), 0);
 
     // default org is unaffected and dispatches normally (stub run).
-    let run_def = h
-        .gated(&ag_def, "dispatch_task", json!({ "task_id": task_def, "agent": "agent-1" }))
-        .await
-        .unwrap();
+    let run_def =
+        h.gated(&ag_def, "dispatch_task", json!({ "task_id": task_def, "agent": "agent-1" })).await.unwrap();
     assert_eq!(run_def["ok"], true);
     assert_eq!(run_def["state"], "launched");
 
@@ -332,9 +324,7 @@ async fn org_and_global_scoping_and_atomic_ledger() {
 
     // Both default and org-b are blocked while global is engaged.
     let task_def2 = h.task_in(DEFAULT_ORG).await;
-    let e = h
-        .err(&ag_def, "dispatch_task", json!({ "task_id": task_def2, "agent": "agent-1" }))
-        .await;
+    let e = h.err(&ag_def, "dispatch_task", json!({ "task_id": task_def2, "agent": "agent-1" })).await;
     assert_eq!(reason(&e), "dispatch_halted");
 
     // Clearing global lifts default while org-b remains halted.
@@ -350,9 +340,7 @@ async fn org_and_global_scoping_and_atomic_ledger() {
     assert_eq!(st_def["active_orgs"].as_array().unwrap().len(), 1);
     assert_eq!(st_def["active_orgs"][0]["org_id"], ORG_B);
 
-    let e = h
-        .err(&ag_b, "dispatch_task", json!({ "task_id": task_b, "agent": "agent-b" }))
-        .await;
+    let e = h.err(&ag_b, "dispatch_task", json!({ "task_id": task_b, "agent": "agent-b" })).await;
     assert_eq!(reason(&e), "dispatch_halted");
 }
 
@@ -366,11 +354,7 @@ async fn halt_terminates_live_child_revokes_credential_and_blocks_resume_and_sel
     let ag = agent("agent-1");
 
     let run = h
-        .gated(
-            &ag,
-            "dispatch_task",
-            json!({ "task_id": tid, "agent": "agent-1", "harness": "sleep" }),
-        )
+        .gated(&ag, "dispatch_task", json!({ "task_id": tid, "agent": "agent-1", "harness": "sleep" }))
         .await
         .unwrap();
     let run_id = run["run_id"].as_str().unwrap().to_string();
@@ -461,10 +445,7 @@ async fn reaper_never_retries_halted_runs_and_halts_live_runs_under_active_switc
     // Run 1: unfinished halt cancellation (simulates hub crash between intent
     // and finalization). Reaper must preserve `dispatch_halted` / `halt`.
     let tid1 = h.task_in(DEFAULT_ORG).await;
-    let run1 = h
-        .gated(&ag, "dispatch_task", json!({ "task_id": tid1, "agent": "agent-1" }))
-        .await
-        .unwrap();
+    let run1 = h.gated(&ag, "dispatch_task", json!({ "task_id": tid1, "agent": "agent-1" })).await.unwrap();
     let rid1 = run1["run_id"].as_str().unwrap().to_string();
     h.sql(&format!(
         "UPDATE dispatch_runs SET termination_outcome = 'requested', failure_reason = 'dispatch_halted', \
@@ -475,10 +456,7 @@ async fn reaper_never_retries_halted_runs_and_halts_live_runs_under_active_switc
     // in the database. Reaper must halt it (`cancelled`, `dispatch_halted`,
     // `halt`) — NEVER reclaim it as `retryable`.
     let tid2 = h.task_in(DEFAULT_ORG).await;
-    let run2 = h
-        .gated(&ag, "dispatch_task", json!({ "task_id": tid2, "agent": "agent-1" }))
-        .await
-        .unwrap();
+    let run2 = h.gated(&ag, "dispatch_task", json!({ "task_id": tid2, "agent": "agent-1" })).await.unwrap();
     let rid2 = run2["run_id"].as_str().unwrap().to_string();
     h.sql(&format!(
         "UPDATE dispatch_runs SET lease_expires_at = '2020-01-01T00:00:00+00:00' WHERE run_id = '{rid2}'"

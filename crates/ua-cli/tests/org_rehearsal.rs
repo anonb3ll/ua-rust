@@ -752,8 +752,8 @@ fn rehearsal_check_refuses_an_unmarked_store_and_shows_the_i4_refusal_on_the_cop
     let later = |n: &&str| {
         i5b.contains(n) || *n == i5c || *n == i5d || *n == I6 || M1.contains(n) || POST_M1.contains(n)
     };
-    let tail_with = |prefix: &[&str]| {
-        let mut v: Vec<&str> = prefix.to_vec();
+    let tail_with = |prefix: &[&'static str]| -> Vec<&'static str> {
+        let mut v: Vec<&'static str> = prefix.to_vec();
         v.extend(M1.iter().copied());
         v.extend(POST_M1.iter().copied());
         sorted(&v)

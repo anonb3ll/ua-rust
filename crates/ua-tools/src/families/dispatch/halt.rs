@@ -19,9 +19,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{Caller, Config, UaError, UaResult};
 use ua_org::authz::{Authority, Authz};
-use ua_store::dispatch_halt::{
-    self, DISPATCH_HALTED, GLOBAL_SCOPE, HALT_FAILURE_CLASS, HaltRow,
-};
+use ua_store::dispatch_halt::{self, DISPATCH_HALTED, GLOBAL_SCOPE, HALT_FAILURE_CLASS, HaltRow};
 use ua_store::{EventInput, WriteTx, ledger};
 
 use super::tools::{halt_run, verified};
@@ -49,13 +47,7 @@ pub(crate) fn require_not_halted(conn: &Connection, org: &str) -> UaResult<()> {
 pub(crate) fn halted_error(h: &HaltRow) -> UaError {
     UaError::denied(
         DISPATCH_HALTED,
-        format!(
-            "dispatch is halted ({}): {} (by {} at {})",
-            h.scope_kind(),
-            h.reason,
-            h.actor,
-            h.updated_at
-        ),
+        format!("dispatch is halted ({}): {} (by {} at {})", h.scope_kind(), h.reason, h.actor, h.updated_at),
     )
 }
 
@@ -83,7 +75,12 @@ fn append_global_event(tx: &mut WriteTx<'_>, payload: Value, actor: &str) -> UaR
         .map(|e| e.ulid))
 }
 
-fn append_org_event(tx: &mut WriteTx<'_>, org: &str, payload: Value, actor: &str) -> UaResult<Option<String>> {
+fn append_org_event(
+    tx: &mut WriteTx<'_>,
+    org: &str,
+    payload: Value,
+    actor: &str,
+) -> UaResult<Option<String>> {
     Ok(ledger::append(tx, EventInput::new(org, CHANNEL_KILL_SWITCH, payload).by(actor))?.map(|e| e.ulid))
 }
 
@@ -233,10 +230,7 @@ async fn toggle(ctx: ToolCtx, a: KillSwitchArgs, halted: bool) -> UaResult<Value
     require_toggle_authority(ctx.hub.cfg(), &ctx.caller, global, &target_org)?;
 
     let reason = a.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
-        UaError::invalid(format!(
-            "reason is required for action {:?}",
-            if halted { "halt" } else { "clear" }
-        ))
+        UaError::invalid(format!("reason is required for action {:?}", if halted { "halt" } else { "clear" }))
     })?;
     if reason.chars().count() > MAX_REASON_CHARS {
         return Err(UaError::invalid(format!("reason must be at most {MAX_REASON_CHARS} characters")));
@@ -292,7 +286,8 @@ async fn toggle(ctx: ToolCtx, a: KillSwitchArgs, halted: bool) -> UaResult<Value
                 let items = dispatch_halt::open_standalone_node_items_in_scope(tx, scope_org)?;
                 let mut cancelled_items = Vec::with_capacity(items.len());
                 for (item_org, item_id) in items {
-                    let res = node_queue::cancel_item(tx, &item_org, &item_id, &actor_for_tx, DISPATCH_HALTED)?;
+                    let res =
+                        node_queue::cancel_item(tx, &item_org, &item_id, &actor_for_tx, DISPATCH_HALTED)?;
                     cancelled_items.push(res);
                 }
                 (runs, cancelled_items)

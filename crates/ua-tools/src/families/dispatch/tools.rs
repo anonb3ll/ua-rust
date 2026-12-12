@@ -1096,12 +1096,7 @@ pub(crate) async fn cancel_run(
 
 /// Immediately halt one live run under the dispatch kill switch, recording
 /// `failure_reason = "dispatch_halted"` and `failure_class = "halt"`.
-pub(super) async fn halt_run(
-    hub: &Hub,
-    org: String,
-    actor: String,
-    rid: String,
-) -> UaResult<Value> {
+pub(super) async fn halt_run(hub: &Hub, org: String, actor: String, rid: String) -> UaResult<Value> {
     cancel_run_inner(hub, org, actor, rid, halt::REASON_HALTED.to_string(), true).await
 }
 

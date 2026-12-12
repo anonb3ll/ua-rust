@@ -533,11 +533,8 @@ pub(crate) fn on_heartbeat(
             renew_run(tx, &item, &lease)?;
             credentials::slide_idle(tx, org, &item.id, node)?;
         }
-        let stop_reason = if halted {
-            Some(crate::families::dispatch::halt::REASON_HALTED)
-        } else {
-            run_gate(tx, &item)?
-        };
+        let stop_reason =
+            if halted { Some(crate::families::dispatch::halt::REASON_HALTED) } else { run_gate(tx, &item)? };
         if !item.cancel_requested
             && let Some(why) = stop_reason
         {
