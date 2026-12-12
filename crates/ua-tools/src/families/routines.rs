@@ -234,11 +234,12 @@ fn active_task(c: &Connection, org: &str, routine_id: i64) -> UaResult<Option<i6
 /// When the activity window opens: the previous fire or suppression, else creation.
 fn window_start(c: &Connection, routine: &Map<String, Value>) -> UaResult<String> {
     let id = routine["id"].as_i64().unwrap_or_default();
+    let org = org_of(routine)?;
     let prior: Option<String> = c
         .query_row(
             "SELECT created_at FROM routine_runs WHERE routine_id = ?1 AND org_id = ?2 \
              AND status IN ('created','queued','suppressed') ORDER BY id DESC LIMIT 1",
-            params![id, org_of(routine)],
+            params![id, org],
             |r| r.get(0),
         )
         .optional()?;
@@ -253,7 +254,7 @@ fn window_start(c: &Connection, routine: &Map<String, Value>) -> UaResult<String
 fn scope_activity(c: &Connection, routine: &Map<String, Value>, since: &str) -> UaResult<(i64, i64)> {
     let project_scope = i64::from(routine["activity_gate_scope"] == "project");
     let project = routine["project"].as_str().unwrap_or_default();
-    let org = org_of(routine);
+    let org = org_of(routine)?;
     let own = "SELECT task_id FROM routine_runs WHERE task_id IS NOT NULL AND org_id = ?4";
     let own_runs =
         "SELECT workflow_run_id FROM routine_runs WHERE workflow_run_id IS NOT NULL AND org_id = ?4";
@@ -289,7 +290,8 @@ fn create_fire(
     by: &str,
 ) -> UaResult<Fire> {
     let id = routine["id"].as_i64().unwrap_or_default();
-    let org = org_of(routine).to_string();
+    let org = org_of(routine)?.to_string();
+    require_org(tx, &org)?;
     let prior: Option<(String, Option<i64>)> = tx
         .query_row(
             "SELECT status, task_id FROM routine_runs WHERE routine_id = ?1 AND fire_key = ?2 AND org_id = ?3",
@@ -446,8 +448,13 @@ fn routine_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Map<String, Value>> {
 }
 
 /// The organization a stored routine (or receipt) row belongs to.
-fn org_of(row: &Map<String, Value>) -> &str {
-    row.get("org_id").and_then(Value::as_str).unwrap_or_default()
+/// Fails closed when `org_id` is missing or empty so a malformed row never
+/// writes into an unreadable empty organization.
+fn org_of(row: &Map<String, Value>) -> UaResult<&str> {
+    row.get("org_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| UaError::invalid("routine row is missing a non-empty org_id"))
 }
 
 /// Refuse an organization `orgs` does not hold, before anything is written.
@@ -541,7 +548,7 @@ async fn run_fire_workflow(hub: &Hub, run_row: i64, attended: Attended) -> Optio
         .ok()
         .flatten()?;
     let workflow = loaded.get("workflow").and_then(Value::as_str)?.to_string();
-    let org = org_of(&loaded).to_string();
+    let org = org_of(&loaded).ok()?.to_string();
     let mark_status = |org: String, status: &'static str| {
         let hub = hub.clone();
         async move {
@@ -818,6 +825,7 @@ pub async fn tick(hub: &Hub, now: jiff::Timestamp, force: bool) -> UaResult<Valu
             };
             for routine in routines {
                 let id = routine["id"].as_i64().unwrap_or_default();
+                let routine_org = org_of(&routine)?.to_string();
                 let schedule = routine["schedule"].as_str().unwrap_or_default().to_string();
                 let mut cursor = parse_ts(routine["cursor_at"].as_str().unwrap_or_default())?;
                 let catch_up = routine["catch_up"].as_str().unwrap_or("last").to_string();
@@ -840,7 +848,7 @@ pub async fn tick(hub: &Hub, now: jiff::Timestamp, force: bool) -> UaResult<Valu
                                 ua_core::time::now(),
                                 SKIP_CATCH_UP_NONE,
                                 format!("routine:{id}"),
-                                org_of(&routine),
+                                routine_org,
                             ],
                         )?;
                         if n == 1 {
@@ -888,7 +896,7 @@ pub async fn tick(hub: &Hub, now: jiff::Timestamp, force: bool) -> UaResult<Valu
                 }
                 tx.execute(
                     "UPDATE routines SET cursor_at = ?2, updated_at = ?3 WHERE id = ?1 AND org_id = ?4",
-                    params![id, ua_core::time::format_ts(cursor), ua_core::time::now(), org_of(&routine)],
+                    params![id, ua_core::time::format_ts(cursor), ua_core::time::now(), routine_org],
                 )?;
             }
             Ok((result, to_run))
@@ -1302,5 +1310,64 @@ mod tests {
         assert_eq!(ua_core::time::format_ts(next), "2026-01-01T10:15:00+00:00");
         let latest = cron_latest("0 * * * *", parse_ts("2026-01-01T12:30:00+00:00").unwrap(), t).unwrap();
         assert_eq!(latest.map(ua_core::time::format_ts).as_deref(), Some("2026-01-01T12:00:00+00:00"));
+    }
+
+    #[test]
+    fn org_of_refuses_missing_or_blank_org_id() {
+        let missing = Map::new();
+        assert_eq!(org_of(&missing).unwrap_err().code(), "invalid_argument");
+
+        for bad in [Value::Null, json!(""), json!("   "), json!(42)] {
+            let mut row = Map::new();
+            row.insert("org_id".into(), bad);
+            assert_eq!(org_of(&row).unwrap_err().code(), "invalid_argument");
+        }
+
+        let mut ok = Map::new();
+        ok.insert("org_id".into(), json!("acme"));
+        assert_eq!(org_of(&ok).unwrap(), "acme");
+    }
+
+    #[test]
+    fn create_fire_fails_closed_on_missing_or_unknown_org() {
+        let db = ua_store::Db::open_in_memory(&crate::schema_parts()).unwrap();
+        let at = parse_ts("2026-01-01T10:00:00+00:00").unwrap();
+
+        let base_routine = |org: Option<&str>| {
+            let mut m = Map::new();
+            m.insert("id".into(), json!(1));
+            m.insert("title".into(), json!("nightly check"));
+            m.insert("notes".into(), json!(""));
+            m.insert("project".into(), json!("default"));
+            m.insert("domain".into(), json!("general"));
+            m.insert("lane".into(), json!("default"));
+            m.insert("concurrency".into(), json!("skip"));
+            m.insert("activity_gate".into(), json!("none"));
+            if let Some(o) = org {
+                m.insert("org_id".into(), json!(o));
+            }
+            m
+        };
+
+        for (label, org) in [("missing", None), ("empty", Some("")), ("unknown", Some("no-such-org"))] {
+            let routine = base_routine(org);
+            let Err(err) = db.write(|tx| create_fire(tx, &routine, &format!("key-{label}"), at, "routines"))
+            else {
+                panic!("{label}: expected invalid_argument error");
+            };
+            assert_eq!(err.code(), "invalid_argument", "{label}: unexpected error {err:?}");
+        }
+
+        // Zero side effects in tasks, routine_runs, or event_log.
+        let (tasks, runs, events): (i64, i64, i64) = db
+            .read(|c| {
+                Ok((
+                    c.query_row("SELECT COUNT(*) FROM tasks", [], |r| r.get(0))?,
+                    c.query_row("SELECT COUNT(*) FROM routine_runs", [], |r| r.get(0))?,
+                    c.query_row("SELECT COUNT(*) FROM event_log", [], |r| r.get(0))?,
+                ))
+            })
+            .unwrap();
+        assert_eq!((tasks, runs, events), (0, 0, 0));
     }
 }
