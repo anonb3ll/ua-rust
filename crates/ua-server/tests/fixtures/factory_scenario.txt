@@ -20,7 +20,7 @@
 2 review.packet-carries-handoff-at-revision pass
 2 review.packet-cites-decisions-and-constraints pass
 2 review.packet-excludes-superseded-decision pass
-2 review.packet-marks-superseded-decision not-built
+2 review.packet-marks-superseded-decision pass
 2 review.superseded-decision-identifiable pass
 2 review.checks-bound-to-exact-revision pass
 2 review.checks-verified-against-ci pass

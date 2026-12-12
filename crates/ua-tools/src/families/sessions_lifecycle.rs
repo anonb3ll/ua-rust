@@ -144,41 +144,97 @@ fn fts_query(text: &str) -> Option<String> {
     (!toks.is_empty()).then(|| toks.join(" OR "))
 }
 
-/// The live notes `scope` can see related to `text`, best match first. The
-/// caller's scope (its organization, and within it `org` notes plus the
-/// `private` notes it owns) is filtered inside the ranked query, so a note
-/// the caller cannot see never takes one of the `limit` slots.
-fn related_memory(conn: &Connection, scope: &ReadScope, text: &str, limit: usize) -> Vec<Value> {
-    let Some(q) = fts_query(text) else { return Vec::new() };
+/// The live notes `scope` can see related to `text`, best match first, along
+/// with the visible notes each live note superseded. The caller's scope (its
+/// organization, and within it `org` notes plus the `private` notes it owns)
+/// is filtered inside the ranked query and its supersession subquery, so an
+/// invisible note never takes a slot or leaks through supersession lineage.
+fn related_memory(
+    conn: &Connection,
+    scope: &ReadScope,
+    text: &str,
+    limit: usize,
+) -> (Vec<Value>, Vec<Value>) {
+    let Some(q) = fts_query(text) else { return (Vec::new(), Vec::new()) };
     let (pred, sp) = (ua_memory::scope::MEMORY_SCOPE_M, scope.binds());
+    let (pred_s, sp_s) = (ua_memory::scope::MEMORY_SCOPE_S, scope.binds());
     let Ok(mut stmt) = conn.prepare(&format!(
-        "SELECT m.id, m.title, m.content, m.author, m.epistemic, m.confidence, m.evidence, m.valid_from \
+        "SELECT m.id, m.title, m.content, m.author, m.epistemic, m.confidence, m.evidence, m.valid_from, \
+           (SELECT json_group_array(json_object(\
+               'id', s.id, 'title', s.title, 'author', s.author, \
+               'valid_from', s.valid_from, 'created_at', s.created_at)) \
+            FROM memory s \
+            WHERE s.superseded_by = m.id AND {pred_s} \
+              AND s.id NOT LIKE 'masterindex%' AND s.id NOT LIKE 'tagindex_%') \
          FROM memory_fts JOIN memory m ON m.seq = memory_fts.rowid \
          WHERE memory_fts MATCH ? AND {pred} AND m.superseded_by IS NULL \
          AND m.id NOT LIKE 'masterindex%' AND m.id NOT LIKE 'tagindex_%' \
          ORDER BY bm25(memory_fts) LIMIT ?"
     )) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    let mut p = vec![SqlValue::Text(q)];
+    let mut p = sp_s;
+    p.push(SqlValue::Text(q));
     p.extend(sp);
     p.push(SqlValue::Integer(limit as i64));
-    let rows = stmt.query_map(rusqlite::params_from_iter(p), |r| {
-        let author: Option<String> = r.get(3)?;
+    let mut memory = Vec::new();
+    let mut superseded_decisions = Vec::new();
+    let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(p), |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, Option<f64>>(5)?,
+            r.get::<_, Option<String>>(6)?,
+            r.get::<_, Option<String>>(7)?,
+            r.get::<_, Option<String>>(8)?,
+        ))
+    }) else {
+        return (memory, superseded_decisions);
+    };
+    for item in rows.filter_map(Result::ok) {
+        let (id, title, content, author, epistemic, confidence, evidence, valid_from, sup_raw) = item;
         let mut row = json!({
-            "id": r.get::<_, String>(0)?,
-            "title": r.get::<_, Option<String>>(1)?,
-            "snippet": safe_text(&r.get::<_, String>(2)?, SPEC_LIMIT),
+            "id": id,
+            "title": title,
+            "snippet": safe_text(&content, SPEC_LIMIT),
             "author": author,
-            "epistemic": r.get::<_, Option<String>>(4)?,
-            "confidence": r.get::<_, Option<f64>>(5)?,
-            "evidence": r.get::<_, Option<String>>(6)?,
-            "valid_from": r.get::<_, Option<String>>(7)?,
+            "epistemic": epistemic,
+            "confidence": confidence,
+            "evidence": evidence,
+            "valid_from": valid_from,
         });
+        let mut sup_entries: Vec<Value> =
+            sup_raw.as_deref().and_then(|s| serde_json::from_str::<Vec<Value>>(s).ok()).unwrap_or_default();
+        sup_entries.sort_by(|a, b| {
+            let ka = (a["created_at"].as_str().unwrap_or(""), a["id"].as_str().unwrap_or(""));
+            let kb = (b["created_at"].as_str().unwrap_or(""), b["id"].as_str().unwrap_or(""));
+            ka.cmp(&kb)
+        });
+        let mut sup_ids = Vec::new();
+        for s in sup_entries {
+            let Some(old_id) = s["id"].as_str().map(str::to_string) else { continue };
+            let old_author = s["author"].as_str().map(str::to_string);
+            let mut entry = json!({
+                "id": old_id,
+                "title": s["title"],
+                "valid_from": s["valid_from"],
+                "superseded_by": id,
+                "superseded_by_title": title,
+            });
+            mark_untrusted(&mut entry, "memory", old_author.as_deref());
+            sup_ids.push(old_id);
+            superseded_decisions.push(entry);
+        }
+        if !sup_ids.is_empty() {
+            row["supersedes"] = json!(sup_ids);
+        }
         mark_untrusted(&mut row, "memory", author.as_deref());
-        Ok(row)
-    });
-    rows.map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
+        memory.push(row);
+    }
+    (memory, superseded_decisions)
 }
 
 fn build_packet(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResult<Value> {
@@ -301,7 +357,7 @@ fn build_packet(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResult<Va
         event_rows(conn, &reader, sid_str.as_deref(), task_id, Some("agent.lifecycle."), LIFECYCLE_LIMIT);
 
     let scope = ReadScope::for_caller(conn, &ctx.caller)?;
-    let memory = task
+    let (memory, superseded_decisions) = task
         .as_ref()
         .map(|t| related_memory(conn, &scope, t["title"].as_str().unwrap_or(""), MEMORY_LIMIT))
         .unwrap_or_default();
@@ -405,7 +461,7 @@ fn build_packet(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResult<Va
             "source_tiers": {
                 "session": "T1", "task": "T1", "worktree": "T1", "delegations": "T1",
                 "approvals": "T0", "recent_events": "T1", "lifecycle": "T1",
-                "memory": "T2", "experience": "T2", "prior_handoff": "T2",
+                "memory": "T2", "superseded_decisions": "T2", "experience": "T2", "prior_handoff": "T2",
                 "handoff_note": "T2", "workflow": "T2",
             },
         },
@@ -419,6 +475,7 @@ fn build_packet(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResult<Va
         "approvals": approvals,
         "recent_events": recent_events,
         "memory": memory,
+        "superseded_decisions": superseded_decisions,
         "experience": experience,
         "prior_handoff": prior_handoff,
         "lifecycle": lifecycle,
@@ -488,7 +545,15 @@ fn bound_packet(mut packet: Value) -> Value {
         return packet;
     }
     packet["labels"]["truncated"] = json!(true);
-    for key in ["memory", "recent_events", "lifecycle", "experience", "delegations", "approvals"] {
+    for key in [
+        "superseded_decisions",
+        "memory",
+        "recent_events",
+        "lifecycle",
+        "experience",
+        "delegations",
+        "approvals",
+    ] {
         while size(&packet) > PACKET_BYTE_LIMIT {
             match packet[key].as_array_mut() {
                 Some(list) if !list.is_empty() => {
@@ -1494,7 +1559,7 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "session_packet",
-            "Build a bounded resume packet from existing state: the task, worktree, delegations, live approvals tied to the task, recent events, related memory, earlier session summaries, the latest visible handoff, the session's sealed handoff note when visible to the caller, the task's workflow record (stage, capsule, check grades) and lifecycle observations. Never reads a transcript. Labelled historical context (authority: false): instructions and approval state stay authoritative elsewhere. Pass task_id or session_id (or both; they must agree). Capped at 16 KB. Returns {schema: \"ua.session_packet.v1\", labels, generated_at, requested_by, session_id, session, task, worktree, delegations, approvals, recent_events, memory, experience, prior_handoff, handoff_note, workflow, lifecycle, ...}.",
+            "Build a bounded resume packet from existing state: the task, worktree, delegations, live approvals tied to the task, recent events, related memory (with supersedes lineage and a separate superseded_decisions list), earlier session summaries, the latest visible handoff, the session's sealed handoff note when visible to the caller, the task's workflow record (stage, capsule, check grades) and lifecycle observations. Never reads a transcript. Labelled historical context (authority: false): instructions and approval state stay authoritative elsewhere. Pass task_id or session_id (or both; they must agree). Capped at 16 KB. Returns {schema: \"ua.session_packet.v1\", labels, generated_at, requested_by, session_id, session, task, worktree, delegations, approvals, recent_events, memory, superseded_decisions, experience, prior_handoff, handoff_note, workflow, lifecycle, ...}.",
             session_packet,
         )
         .family("sessions")
