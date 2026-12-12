@@ -51,6 +51,13 @@ verifier exists, not `pass`.
 authorization and gives a reason. A `tool_calls` row alone does not count:
 it names no approval or reason and is not hash-chained.
 
+The five `isolation.other-org-*` checks provision a second organization
+beside the default one and drive its rows through the tools. Provisioning is
+a fixture, and the reason is recorded in the test: `org_create` is refused
+`enrollment_closed` outside an identity-migration rehearsal until #2800, so
+these checks prove isolation between two organizations, not that an
+enrolment path exists.
+
 The isolation checks in step 4 follow the document's rule: they capture
 what `builder-3` sees through each surface before the hidden records exist
 and again after (a private message and a typed handoff to `builder-2`,
@@ -98,7 +105,7 @@ from it and may lag behind it.
 
 ## Current scorecard
 
-64 checks: 46 pass, 1 fail, 17 not-built.
+64 checks: 51 pass, 1 fail, 12 not-built.
 
 ### 1. Plan and delegate
 
@@ -161,11 +168,11 @@ back; see [policy](policy.md#approvals-in-the-audit-record).
 
 | Check | Status | Reason |
 | --- | --- | --- |
-| `isolation.other-org-direct-reads` | not-built | Only the default organization can exist. |
-| `isolation.other-org-retrieval-and-explanations` | not-built | As above. |
-| `isolation.other-org-handoffs` | not-built | As above. |
-| `isolation.other-org-streams` | not-built | As above. |
-| `isolation.other-org-exports` | not-built | As above. |
+| `isolation.other-org-direct-reads` | pass | A second organization is provisioned beside the default one with the same labels, and A's answer about B's note is A's answer about an id that exists nowhere, for five note-id tools. |
+| `isolation.other-org-retrieval-and-explanations` | pass | B finds its own note; A's `memory_search`, `memory_list` and ranked `task_list` carry no B row. |
+| `isolation.other-org-handoffs` | pass | `builder-2` exists in both organizations: B's builder-2 receives B's handoff, A's builder-2 does not. |
+| `isolation.other-org-streams` | pass | A's event stream, opened with A's own bearer token and backfilled from zero, carries no B write made while it was open. |
+| `isolation.other-org-exports` | pass | A's `export_data` for memory and tasks carries no B id and no B title. |
 | `isolation.same-org-restricted-memory` | not-built | Memory notes carry no access restriction. |
 | `isolation.same-org-hidden-task` | not-built | Tasks carry no access restriction. |
 | `isolation.same-org-mailbox-direct-read` | pass | |
