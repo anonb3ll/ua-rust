@@ -1,5 +1,6 @@
 //! The `ua` command.
 
+mod connect;
 mod harden;
 mod ops;
 
@@ -111,6 +112,10 @@ enum Cmd {
     /// Initialize `$UA_HOME` with a starter config.toml, optional policy.yaml,
     /// and local harness MCP setup snippets.
     Init(ops::init::InitArgs),
+    /// Configure a coding-agent harness (Claude Code, Codex, Cursor, Gemini,
+    /// Antigravity, Copilot, OpenCode, Hermes) to connect to a ua hub over
+    /// Streamable HTTP `/mcp`, or run a live MCP conformance check (`--check`).
+    Connect(connect::ConnectArgs),
     /// Run read-only health, security, permission, database, and ledger checks.
     Doctor(ops::doctor::DoctorArgs),
     /// Manage evidence signing keys and checkpoint signatures.
@@ -529,6 +534,7 @@ async fn run_cmd(
             ops::init::run(args, explicit_config.as_deref(), allow_newer()?).await?;
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Connect(args) => connect::run(args, explicit_config.as_deref()).await,
         Cmd::Doctor(args) => ops::doctor::run(args, explicit_config.as_deref()),
         // Operations on database files named on the command line: no hub lock
         // on the configured database, no hub open. rehearsal-create reads the
@@ -888,6 +894,7 @@ async fn run_cmd(
                         | Cmd::Config
                         | Cmd::Import { .. }
                         | Cmd::Backup(_)
+                        | Cmd::Connect(_)
                         | Cmd::Restore(_) => unreachable!(),
                     }
                     Ok(ExitCode::SUCCESS)

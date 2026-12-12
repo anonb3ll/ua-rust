@@ -357,6 +357,27 @@ pub const LEDGER_ANCHOR: Policy = Policy {
     total_timeout: Duration::from_secs(30),
 };
 
+/// Operator-invoked MCP conformance check (`ua connect --check`): http or
+/// https to the configured hub `/mcp` endpoint (loopback, private network, or
+/// public host), no redirects (bearer tokens never follow redirects), 2 MiB
+/// body cap, 20 seconds per request. [`crate::Outbound`] refuses to send
+/// credentials over plain `http` unless every resolved address and peer are
+/// loopback.
+pub const CONNECT_CHECK: Policy = Policy {
+    name: "cli.connect_check",
+    schemes: Schemes::HttpOrHttps,
+    hosts: Hosts::Any,
+    default_port_only: false,
+    addresses: Addresses::OperatorConfigured,
+    max_redirects: 0,
+    allow_scheme_downgrade: false,
+    accept_invalid_certs: false,
+    max_body_bytes: 2 * 1024 * 1024,
+    connect_timeout: Duration::from_secs(10),
+    request_timeout: Duration::from_secs(20),
+    total_timeout: Duration::from_secs(20),
+};
+
 /// Loopback-only HTTP embedder endpoint (local Ollama or loopback
 /// OpenAI-compatible server): http or https, loopback addresses only,
 /// no redirects, 16 MiB body cap, 30 seconds for the call.
@@ -457,7 +478,7 @@ pub const POLICIES: &[&Policy] = &[
 /// unverified certificates. Not obtainable by name; a client built from one
 /// is pinned to the one origin it was built for.
 pub(crate) const RELAXED: &[&Policy] =
-    &[&GITHUB_ENTERPRISE, &OBSIDIAN_LOCAL, &NOTIFY_WEBHOOK, &EMBEDDER_REMOTE, &LEDGER_ANCHOR];
+    &[&GITHUB_ENTERPRISE, &OBSIDIAN_LOCAL, &NOTIFY_WEBHOOK, &EMBEDDER_REMOTE, &LEDGER_ANCHOR, &CONNECT_CHECK];
 
 /// The policy called `name`. An unknown name, or the name of a relaxed
 /// policy, is refused.
@@ -792,7 +813,16 @@ mod tests {
         // The class is only used by policies for operator-set destinations.
         let users: Vec<&str> =
             RELAXED.iter().filter(|p| p.addresses == Addresses::OperatorConfigured).map(|p| p.name).collect();
-        assert_eq!(users, ["github.enterprise", "notify.webhook", "memory.embedder_remote", "ledger.anchor"]);
+        assert_eq!(
+            users,
+            [
+                "github.enterprise",
+                "notify.webhook",
+                "memory.embedder_remote",
+                "ledger.anchor",
+                "cli.connect_check"
+            ]
+        );
     }
 
     #[test]

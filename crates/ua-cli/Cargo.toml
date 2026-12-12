@@ -35,12 +35,16 @@ embeddings-dynamic = [
 anyhow.workspace = true
 clap.workspace = true
 ua-core.workspace = true
+ua-ingress.workspace = true
 ua-store.workspace = true
 ua-tools = { workspace = true, default-features = false }
 ua-server = { workspace = true, default-features = false }
 ua-import = { workspace = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+serde-saphyr = "2.2"
+similar = "3.2"
+toml_edit = "0.22"
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

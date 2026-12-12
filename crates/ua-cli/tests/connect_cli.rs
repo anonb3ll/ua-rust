@@ -1,0 +1,400 @@
+//! CLI integration and live MCP conformance tests for `ua connect` (task #3002).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+const UA_BIN: &str = env!("CARGO_BIN_EXE_ua");
+
+const ALL_HARNESSES: &[&str] =
+    &["claude", "codex", "cursor", "gemini", "agy", "copilot", "opencode", "hermes"];
+
+fn ua_cmd(home: &Path, cwd: &Path) -> Command {
+    let mut cmd = Command::new(UA_BIN);
+    cmd.env_clear();
+    if let Some(p) = std::env::var_os("PATH") {
+        cmd.env("PATH", p);
+    }
+    cmd.env("HOME", home);
+    cmd.env("UA_HOME", home.join(".ua-hub"));
+    cmd.current_dir(cwd);
+    cmd
+}
+
+fn parse_json_stdout(out: &Output) -> Value {
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("expected JSON stdout ({e}):\nstdout:\n{stdout}\nstderr:\n{stderr}"))
+}
+
+fn default_user_config_path(home: &Path, harness: &str) -> PathBuf {
+    match harness {
+        "claude" => home.join(".claude.json"),
+        "codex" => home.join(".codex/config.toml"),
+        "cursor" => home.join(".cursor/mcp.json"),
+        "gemini" => home.join(".gemini/settings.json"),
+        "agy" => home.join(".gemini/antigravity/mcp_config.json"),
+        "copilot" => home.join(".copilot/mcp-config.json"),
+        "opencode" => home.join(".config/opencode/opencode.json"),
+        "hermes" => home.join(".hermes/config.yaml"),
+        other => panic!("unknown harness {other}"),
+    }
+}
+
+fn seed_existing_config(path: &Path, harness: &str) -> &'static str {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let content = match harness {
+        "codex" => {
+            "# keep this user comment\nmodel = \"o3\"\n\n[mcp_servers.other]\nurl = \"https://other.example/mcp\"\n"
+        }
+        "hermes" => "theme: dark\nmcp_servers:\n  other:\n    url: https://other.example/mcp\n",
+        "opencode" => {
+            "{\n  \"theme\": \"dark\",\n  \"mcp\": {\n    \"other\": {\n      \"type\": \"remote\",\n      \"url\": \"https://other.example/mcp\"\n    }\n  }\n}\n"
+        }
+        _ => {
+            "{\n  \"theme\": \"dark\",\n  \"mcpServers\": {\n    \"other\": {\n      \"url\": \"https://other.example/mcp\"\n    }\n  }\n}\n"
+        }
+    };
+    fs::write(path, content).unwrap();
+    content
+}
+
+#[test]
+fn all_harnesses_dry_run_write_backup_and_idempotency_in_fixture_dirs() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("project");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    for harness in ALL_HARNESSES {
+        let cfg_path = default_user_config_path(&home, harness);
+        let original = seed_existing_config(&cfg_path, harness);
+
+        // 1. `--dry-run`: shows unified diff, modifies nothing, creates no backup.
+        let dry = ua_cmd(&home, &cwd)
+            .args(["connect", harness, "--url", "http://127.0.0.1:8765", "--dry-run", "--json"])
+            .output()
+            .unwrap();
+        assert!(dry.status.success(), "{harness} dry-run failed: {}", String::from_utf8_lossy(&dry.stderr));
+        let dry_json = parse_json_stdout(&dry);
+        assert_eq!(dry_json["ok"], true, "{harness}: {dry_json}");
+        assert_eq!(dry_json["dry_run"], true, "{harness}: {dry_json}");
+        assert_eq!(dry_json["url"], "http://127.0.0.1:8765/mcp", "{harness}: {dry_json}");
+        assert_eq!(dry_json["files"][0]["changed"], true, "{harness}: {dry_json}");
+        assert_eq!(dry_json["files"][0]["wrote"], false, "{harness}: {dry_json}");
+        assert!(dry_json["files"][0]["backup_path"].is_null(), "{harness}: {dry_json}");
+        let diff = dry_json["files"][0]["diff"].as_str().unwrap_or("");
+        assert!(diff.contains("+") && diff.contains("http://127.0.0.1:8765/mcp"), "{harness} diff: {diff}");
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), original, "{harness} dry-run mutated file");
+
+        // 2. Real write: creates exact backup, merges non-destructively, preserves existing server/settings.
+        let applied = ua_cmd(&home, &cwd)
+            .args(["connect", harness, "--url", "http://127.0.0.1:8765", "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            applied.status.success(),
+            "{harness} apply failed: {}",
+            String::from_utf8_lossy(&applied.stderr)
+        );
+        let app_json = parse_json_stdout(&applied);
+        assert_eq!(app_json["ok"], true, "{harness}: {app_json}");
+        assert_eq!(app_json["files"][0]["changed"], true, "{harness}: {app_json}");
+        assert_eq!(app_json["files"][0]["wrote"], true, "{harness}: {app_json}");
+        let bak_path = PathBuf::from(app_json["files"][0]["backup_path"].as_str().expect("backup_path"));
+        assert!(bak_path.is_file(), "{harness} backup missing: {}", bak_path.display());
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), original, "{harness} backup content mismatch");
+
+        let updated = fs::read_to_string(&cfg_path).unwrap();
+        assert!(updated.contains("http://127.0.0.1:8765/mcp"), "{harness} missing URL:\n{updated}");
+        assert!(updated.contains("UA_TOKEN"), "{harness} missing token env ref:\n{updated}");
+        assert!(updated.contains("other"), "{harness} clobbered existing MCP server:\n{updated}");
+        if *harness == "codex" {
+            assert!(updated.contains("# keep this user comment"), "codex clobbered TOML comment:\n{updated}");
+            assert!(updated.contains("bearer_token_env_var = \"UA_TOKEN\""), "codex config:\n{updated}");
+        } else if *harness == "gemini" {
+            assert!(updated.contains("\"httpUrl\""), "gemini should use httpUrl:\n{updated}");
+        } else if *harness == "agy" {
+            assert!(updated.contains("\"serverUrl\""), "agy should use serverUrl:\n{updated}");
+        }
+
+        // 3. Re-run with identical arguments: idempotent no-op, no second backup.
+        let repeat = ua_cmd(&home, &cwd)
+            .args(["connect", harness, "--url", "http://127.0.0.1:8765", "--json"])
+            .output()
+            .unwrap();
+        assert!(repeat.status.success(), "{harness} repeat failed");
+        let rep_json = parse_json_stdout(&repeat);
+        assert_eq!(
+            rep_json["files"][0]["changed"], false,
+            "{harness} repeat should be unchanged: {rep_json}"
+        );
+        assert_eq!(rep_json["files"][0]["wrote"], false, "{harness} repeat should not write: {rep_json}");
+        assert!(rep_json["files"][0]["backup_path"].is_null(), "{harness} repeat should not backup");
+    }
+}
+
+#[test]
+fn claude_project_scope_hooks_and_oauth_mode_and_user_only_scope_refusal() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    // Seed an existing project hook to verify merge preserves it.
+    let hooks_path = cwd.join(".claude/settings.json");
+    fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+    fs::write(
+        &hooks_path,
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo existing"}]}]}}"#,
+    )
+    .unwrap();
+
+    let out = ua_cmd(&home, &cwd)
+        .args([
+            "connect",
+            "claude",
+            "--scope",
+            "project",
+            "--auth",
+            "oauth",
+            "--hooks",
+            "--url",
+            "https://hub.example/mcp",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "claude project+hooks failed: {}", String::from_utf8_lossy(&out.stderr));
+    let j = parse_json_stdout(&out);
+    assert_eq!(j["auth"], "oauth");
+    assert_eq!(j["files"].as_array().unwrap().len(), 2, "{j}");
+
+    let mcp_text = fs::read_to_string(cwd.join(".mcp.json")).unwrap();
+    let mcp_v: Value = serde_json::from_str(&mcp_text).unwrap();
+    assert_eq!(mcp_v["mcpServers"]["ua"]["url"], "https://hub.example/mcp");
+    assert!(mcp_v["mcpServers"]["ua"].get("headers").is_none(), "oauth mode must omit static auth header");
+
+    let hooks_v: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    let arr = hooks_v["hooks"]["SessionStart"].as_array().unwrap();
+    assert_eq!(arr.len(), 2, "must preserve existing hook and append ua hook: {hooks_v}");
+
+    // Second run with `--hooks` must not duplicate the hook entry.
+    let out2 = ua_cmd(&home, &cwd)
+        .args([
+            "connect",
+            "claude",
+            "--scope",
+            "project",
+            "--auth",
+            "oauth",
+            "--hooks",
+            "--url",
+            "https://hub.example/mcp",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    let j2 = parse_json_stdout(&out2);
+    assert_eq!(j2["files"][0]["changed"], false);
+    assert_eq!(j2["files"][1]["changed"], false);
+
+    // User-only harnesses refuse `--scope project`.
+    for h in ["codex", "agy", "copilot", "hermes"] {
+        let bad = ua_cmd(&home, &cwd)
+            .args(["connect", h, "--scope", "project", "--url", "http://127.0.0.1:8765"])
+            .output()
+            .unwrap();
+        assert!(!bad.status.success(), "{h} should refuse --scope project");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlink_config_target() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    let decoy = dir.path().join("decoy.txt");
+    fs::write(&decoy, "do-not-touch\n").unwrap();
+    let link = cwd.join(".mcp.json");
+    symlink(&decoy, &link).unwrap();
+
+    let out = ua_cmd(&home, &cwd)
+        .args(["connect", "claude", "--scope", "project", "--url", "http://127.0.0.1:8765"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "must refuse symlink config target");
+    assert_eq!(fs::read_to_string(&decoy).unwrap(), "do-not-touch\n");
+}
+
+#[cfg(feature = "mcp-server")]
+#[tokio::test]
+async fn live_mcp_conformance_check_passes_across_all_harnesses_and_proves_ledger_row() {
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+    use ua_core::Config;
+    use ua_server::AppState;
+    use ua_tools::{Hub, builtin_registry};
+
+    let dir = TempDir::new().unwrap();
+    let hub_home = dir.path().join("hub");
+    let home = dir.path().join("user-home");
+    let cwd = dir.path().join("work");
+    fs::create_dir_all(&hub_home).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    // Pick a free loopback port.
+    let probe_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe_listener.local_addr().unwrap();
+    drop(probe_listener);
+
+    let mut cfg = Config::for_home(&hub_home);
+    cfg.bind = addr;
+    cfg.bind_all_loopback = false;
+    cfg.enforce_auth = true;
+    cfg.human_identities = vec!["operator".into()];
+    cfg.profiles.insert("builder-1".into(), "developer".into());
+    cfg.allowed_hosts = vec!["localhost".into(), "127.0.0.1".into(), "::1".into()];
+
+    let hub = Hub::open(cfg).unwrap();
+    let raw_token = "ua-connect-test-token-not-a-real-secret-0123456789abcdef";
+    let token_hash = ua_tools::families::tokens::digest(raw_token);
+    hub.db()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, issued_by) \
+                 VALUES ('default', 'builder-1', ?1, '2026-01-01T00:00:00+00:00', 'cli')",
+                [token_hash],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let ct = CancellationToken::new();
+    let state = AppState::new(hub, Arc::new(builtin_registry()));
+    let server_ct = ct.clone();
+    let server = tokio::spawn(async move {
+        let _ = ua_server::serve_http(state, server_ct).await;
+    });
+
+    // Wait for the HTTP server to start accepting connections on loopback.
+    let mut ready = false;
+    for _ in 0..50 {
+        if ua_server::listen::probe_loopback(addr, Duration::from_millis(50)).is_ok() {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "test hub did not bind {addr} in time");
+
+    let hub_url = format!("http://{addr}/mcp");
+
+    for harness in ALL_HARNESSES {
+        let connect_out = tokio::task::spawn_blocking({
+            let home = home.clone();
+            let cwd = cwd.clone();
+            let hub_url = hub_url.clone();
+            let harness = (*harness).to_string();
+            move || {
+                ua_cmd(&home, &cwd).args(["connect", &harness, "--url", &hub_url, "--json"]).output().unwrap()
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            connect_out.status.success(),
+            "connect {harness} failed: {}",
+            String::from_utf8_lossy(&connect_out.stderr)
+        );
+
+        let check_out = tokio::task::spawn_blocking({
+            let home = home.clone();
+            let cwd = cwd.clone();
+            let harness = (*harness).to_string();
+            move || {
+                ua_cmd(&home, &cwd)
+                    .env("UA_TOKEN", raw_token)
+                    .args(["connect", "--check", &harness, "--json"])
+                    .output()
+                    .unwrap()
+            }
+        })
+        .await
+        .unwrap();
+
+        let stdout = String::from_utf8_lossy(&check_out.stdout);
+        let stderr = String::from_utf8_lossy(&check_out.stderr);
+        assert!(check_out.status.success(), "check {harness} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        // Raw secret must never be echoed in stdout or stderr.
+        assert!(!stdout.contains(raw_token), "token leaked to stdout on {harness}");
+        assert!(!stderr.contains(raw_token), "token leaked to stderr on {harness}");
+
+        let rep = parse_json_stdout(&check_out);
+        assert_eq!(rep["ok"], true, "{harness}: {rep}");
+        assert_eq!(rep["config_valid"], true, "{harness}: {rep}");
+        assert_eq!(rep["url"], hub_url, "{harness}: {rep}");
+        assert!(rep["tools_count"].as_u64().unwrap_or(0) > 10, "{harness}: {rep}");
+        assert_eq!(rep["caller_label"], "builder-1", "{harness}: {rep}");
+        assert_eq!(rep["caller_profile"], "developer", "{harness}: {rep}");
+        assert_eq!(rep["ledger_mode"], "append_and_verify", "{harness}: {rep}");
+        assert_eq!(rep["ledger_row_visible"], true, "{harness}: {rep}");
+        assert!(rep["ledger_event_ulid"].as_str().is_some_and(|s| !s.is_empty()), "{harness}: {rep}");
+        assert!(rep["ledger_event_seq"].as_i64().unwrap_or(0) > 0, "{harness}: {rep}");
+    }
+
+    // Failure case 1: missing token env var -> exit 1, clear error naming UA_TOKEN.
+    let missing_tok = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let cwd = cwd.clone();
+        move || ua_cmd(&home, &cwd).args(["connect", "--check", "claude", "--json"]).output().unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!missing_tok.status.success(), "missing UA_TOKEN must fail");
+    let miss_json = parse_json_stdout(&missing_tok);
+    assert_eq!(miss_json["ok"], false, "{miss_json}");
+    assert!(
+        miss_json["errors"][0].as_str().unwrap_or("").contains("UA_TOKEN"),
+        "expected UA_TOKEN hint: {miss_json}"
+    );
+
+    // Failure case 2: bad bearer token -> exit 1, ok: false.
+    let bad_tok = tokio::task::spawn_blocking({
+        let home = home.clone();
+        let cwd = cwd.clone();
+        move || {
+            ua_cmd(&home, &cwd)
+                .env("UA_TOKEN", "wrong-token-value-0000000000000000000000")
+                .args(["connect", "--check", "claude", "--json"])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!bad_tok.status.success(), "bad bearer token must fail");
+    let bad_json = parse_json_stdout(&bad_tok);
+    assert_eq!(bad_json["ok"], false, "{bad_json}");
+
+    ct.cancel();
+    let _ = server.await;
+}
