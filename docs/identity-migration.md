@@ -2376,6 +2376,76 @@ and refuses `enrollment_closed` outside a rehearsal store. Tests:
 `crates/ua-org/tests/memberships.rs` (switching, removal mid-session, last
 owner, enrolment closed). Rollback: revert.
 
+*As built for M3 (membership administration).* No schema. The rules are
+`ua_org::members`, the SQL `ua_store::people`, and the tools (family `org`)
+`org_member_list`, `org_member_add`, `org_member_remove`,
+`org_member_rename`, `org_member_set_role`, `user_suspend`,
+`user_reactivate` and `org_create`. A membership is named by its user id,
+never by its name, and the organization is always the caller's. Each change
+is one write transaction with one ledger event (`agent.org.membership`,
+`agent.user.status`, `agent.org.created`) naming the ids, the old and new
+values, the actor, and `exempt: "hub_owner"` whenever a hub owner made a
+two-person change alone; both of the first two channels make an open event
+stream re-check its caller at once.
+
+- **Who administers.** A hub owner in the default organization makes every
+  change and is exempt from two-person (*Credentials for people*). A person
+  session needs `org_admin` for a membership below owner and `org_owner` for
+  an owner's (`require_org_role`, so the default organization only while
+  `require_same_org` binds; elsewhere `org_mismatch`). An agent is refused
+  `person_required`; an auditor never gets past the gate.
+- **Two-person before M5.** Granting `team_lead`, `org_admin` or
+  `org_owner`, and adding an existing user who holds another membership or is
+  a hub owner, are refused `two_person_required` unless a hub owner makes
+  them; the refusal names the operation and the required authority
+  (`org_admin`, `org_owner` or `hub_owner`). No request parks in the
+  tool-fingerprint approval queue, which cannot record an authority. An
+  `org_admin` alone adds a new user as `member` or `auditor`, and removes,
+  renames or demotes memberships below owner.
+- **The last owner** is an `org_owner` membership of an **active** user. A
+  removal or demotion counts the owners **after its own write, in the same
+  transaction**, and refuses `last_owner` (rolling back) when none is left,
+  so two concurrent demotions cannot each see the other owner and both
+  commit. Suspending a user is not refused for this; the event reports any
+  organization it leaves without an active owner, because suspension is how
+  a hub owner stops a compromised account.
+- **A hub owner's membership** changes only by a hub owner
+  (`hub_owner_required`), so a tenant `org_owner` of the default organization
+  cannot strip a hub owner's sign-in to it.
+- **Names** are valid person names, unique per organization case-insensitively
+  (the schema's `org_memberships_org_name_nocase` index and triggers, checked
+  first in the write path as `name_taken`), never a label an agent holds
+  (`name_taken`), and never another user's bootstrap tombstone label
+  (`name_reserved`, a hub owner's credential label). The hub owner may take
+  its own back.
+- **Removal revokes** the user's Control Center sessions in that organization
+  only, in the same transaction; its other organizations, login links and
+  passkeys are untouched (a login link signs in only where a membership
+  remains). Approvals the person requested in that organization are left as
+  they are: an approval belongs to its request, and the requester leaving
+  does not undo a decision an approver made. Do not cascade them.
+- **Suspension** (`user_suspend`, hub owner only, the row is global) ends
+  every Control Center credential of the user
+  (`revoke_user_credentials`, passkeys kept); `user_reactivate` restores the
+  row and no credential. The last active hub owner cannot be suspended
+  (`last_hub_owner`).
+- **`org_create`** is hub owner only and refused `enrollment_closed` unless the
+  store carries the rehearsal marker, the same `ledger_meta` marker `ua serve`
+  refuses to serve, so one switch gates both. It inserts the organization and
+  its first `org_owner`, an existing active user re-read in the same
+  transaction, together; the creator gets no membership.
+- **Not here:** `org_memberships.profile` resolution. A person session stays on
+  `reviewer`, which sees the `org_*` tools.
+
+Tests: `crates/ua-tools/tests/memberships.rs`, through the registry on a real
+store (a hub owner's changes and their recorded exemption; an `org_admin`
+alone, and the two-person refusals naming their authority; agents, auditors,
+members and another organization's admin refused; the last active owner,
+including a suspended owner not counting; two concurrent demotions on a
+file-backed store leaving exactly one owner; names; removal revoking only that
+organization's session; suspension; `org_create` closed outside a rehearsal
+store); `crates/ua-server/src/events.rs` (both channels re-check a stream).
+
 **M4. [schema] Flat teams.** `organization.v3.teams`: `teams` and
 `team_members (org_id, team_id, principal_kind, principal_id, role IN
 ('lead','member'))`; no reporting lines, no specs. Tests:

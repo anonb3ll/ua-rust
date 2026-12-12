@@ -5,8 +5,9 @@
 //! seats. The people schema (`users`, `org_memberships`, `org_bootstrap`;
 //! [`schema::PEOPLE_PART`], slice M1 of `docs/identity-migration.md`) is
 //! here too, with [`people`]: the once-only bootstrap, hub owners by id and
-//! the membership a Control Center session holds (slice M2). Membership
-//! administration is M3. Teams and the rest of the design land here later.
+//! the membership a Control Center session holds (slice M2), and
+//! [`members`], membership administration (slice M3). Teams and the rest of
+//! the design land here later.
 //!
 //! The registry reaches SQLite through [`ua_store::org::OrgRead`] and
 //! [`ua_store::org::OrgWrite`]; it does not know about the tool registry. Its
@@ -28,6 +29,7 @@
 //! self-organization, blueprints and skill packages are later slices.
 
 pub mod authz;
+pub mod members;
 pub mod people;
 pub mod registry;
 pub mod schema;

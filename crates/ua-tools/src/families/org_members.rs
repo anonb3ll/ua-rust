@@ -1,0 +1,215 @@
+//! Membership administration tools (slice M3 of `docs/identity-migration.md`).
+//! Argument structs and the call into `ua_org::members`, which holds every
+//! rule (who may, two-person, the last owner, hub owners' memberships).
+//!
+//! Tools: `org_member_list`, `org_member_add`, `org_member_remove`,
+//! `org_member_rename`, `org_member_set_role`, `user_suspend`,
+//! `user_reactivate`, `org_create`.
+//!
+//! The organization is the caller's, never an argument. A membership is named
+//! by its user id, never by its name, so a rename cannot redirect a change.
+//! Each write is one transaction with one ledger event
+//! (`agent.org.membership`, `agent.user.status` or `agent.org.created`).
+
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use ua_core::UaResult;
+use ua_org::members::{self, AddMember, CreateOrg};
+
+use crate::registry::{Registry, ToolCtx, tool};
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ListArgs {}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct AddArgs {
+    /// The person's name in this organization: a letter, then letters,
+    /// digits, '_' or '-'. Unique in the organization, case-insensitively.
+    name: String,
+    /// `org_owner`, `org_admin`, `team_lead`, `member` or `auditor`.
+    role: String,
+    /// An existing user to add. Omit to create a new user.
+    user_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct UserArgs {
+    /// The user whose membership (or user row) changes.
+    user_id: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RenameArgs {
+    /// The user whose membership is renamed.
+    user_id: String,
+    /// The new name in this organization.
+    name: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RoleArgs {
+    /// The user whose membership's role changes.
+    user_id: String,
+    /// `org_owner`, `org_admin`, `team_lead`, `member` or `auditor`.
+    role: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct CreateArgs {
+    /// Lowercase words and digits joined by '-'. Unique on the hub.
+    slug: String,
+    /// Display name. Not an authority.
+    display_name: String,
+    /// The existing, active user who becomes the first org_owner.
+    owner_user_id: String,
+    /// That person's name in the new organization.
+    owner_name: String,
+    /// Profiles sessions of the organization may hold. Omit for the default.
+    allowed_profiles: Option<Vec<String>>,
+}
+
+/// The agents family's label lookup, which `ua-org` cannot reach.
+fn agent_holds(c: &rusqlite::Connection, name: &str) -> UaResult<bool> {
+    crate::people::name_held_by_agent(c, name)
+}
+
+async fn list(ctx: ToolCtx, _: ListArgs) -> UaResult<Value> {
+    let caller = ctx.caller.clone();
+    let rows = ctx.hub.db().read_async(move |c| members::list(c, &caller)).await?;
+    Ok(json!({ "org_id": ctx.caller.org_id, "members": rows }))
+}
+
+async fn add(ctx: ToolCtx, a: AddArgs) -> UaResult<Value> {
+    let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
+    let input = AddMember { name: a.name, role: a.role, user_id: a.user_id };
+    ctx.hub.db().write_async(move |tx| members::add(tx, hub.cfg(), &caller, input, &agent_holds)).await
+}
+
+async fn remove(ctx: ToolCtx, a: UserArgs) -> UaResult<Value> {
+    let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
+    ctx.hub.db().write_async(move |tx| members::remove(tx, hub.cfg(), &caller, &a.user_id)).await
+}
+
+async fn rename(ctx: ToolCtx, a: RenameArgs) -> UaResult<Value> {
+    let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
+    ctx.hub
+        .db()
+        .write_async(move |tx| members::rename(tx, hub.cfg(), &caller, &a.user_id, &a.name, &agent_holds))
+        .await
+}
+
+async fn set_role(ctx: ToolCtx, a: RoleArgs) -> UaResult<Value> {
+    let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
+    ctx.hub.db().write_async(move |tx| members::set_role(tx, hub.cfg(), &caller, &a.user_id, &a.role)).await
+}
+
+async fn suspend(ctx: ToolCtx, a: UserArgs) -> UaResult<Value> {
+    let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
+    ctx.hub.db().write_async(move |tx| members::suspend_user(tx, hub.cfg(), &caller, &a.user_id)).await
+}
+
+async fn reactivate(ctx: ToolCtx, a: UserArgs) -> UaResult<Value> {
+    let caller = ctx.caller.clone();
+    ctx.hub.db().write_async(move |tx| members::reactivate_user(tx, &caller, &a.user_id)).await
+}
+
+async fn create(ctx: ToolCtx, a: CreateArgs) -> UaResult<Value> {
+    let caller = ctx.caller.clone();
+    let input = CreateOrg {
+        slug: a.slug,
+        display_name: a.display_name,
+        owner_user_id: a.owner_user_id,
+        owner_name: a.owner_name,
+        allowed_profiles: a.allowed_profiles,
+    };
+    ctx.hub.db().write_async(move |tx| members::create_org(tx, &caller, input, &agent_holds)).await
+}
+
+pub fn register(r: &mut Registry) {
+    r.add(
+        tool(
+            "org_member_list",
+            "List the memberships of the caller's organization: user id, name, role, user status, who added \
+             it and when. People only (a hub owner or a member of the organization); agents are refused.",
+            list,
+        )
+        .family("org")
+        .read_only(),
+    );
+    r.add(
+        tool(
+            "org_member_add",
+            "Add a person to the caller's organization under a name and a role, as a new user or an existing \
+             one (user_id). A hub owner, or an org_admin for member and auditor. Granting team_lead, org_admin \
+             or org_owner, or adding a user who belongs to another organization or is a hub owner, is \
+             two-person and only a hub owner makes it today. Returns the ledger event.",
+            add,
+        )
+        .family("org"),
+    );
+    r.add(
+        tool(
+            "org_member_remove",
+            "Remove a membership (by user id) from the caller's organization and revoke its sessions there. \
+             The last owner cannot be removed; an owner's membership needs an org_owner, a hub owner's a hub \
+             owner. Returns the ledger event.",
+            remove,
+        )
+        .family("org"),
+    );
+    r.add(
+        tool(
+            "org_member_rename",
+            "Rename a membership (by user id) in the caller's organization. Its sessions end on their next \
+             request. The name must be free in the organization and not an agent's or a hub owner's bootstrap \
+             name. Returns the ledger event.",
+            rename,
+        )
+        .family("org"),
+    );
+    r.add(
+        tool(
+            "org_member_set_role",
+            "Set the role of a membership (by user id) in the caller's organization. Granting team_lead, \
+             org_admin or org_owner is two-person and only a hub owner makes it today; the last owner cannot \
+             be demoted. Returns the ledger event.",
+            set_role,
+        )
+        .family("org"),
+    );
+    r.add(
+        tool(
+            "user_suspend",
+            "Suspend a user hub-wide (hub owner only) and end every Control Center credential it holds. The \
+             last active hub owner cannot be suspended. Reports organizations left without an active owner.",
+            suspend,
+        )
+        .family("org"),
+    );
+    r.add(
+        tool(
+            "user_reactivate",
+            "Reactivate a suspended user (hub owner only). No credential comes back: the person signs in with \
+             a new login link.",
+            reactivate,
+        )
+        .family("org"),
+    );
+    r.add(
+        tool(
+            "org_create",
+            "Create an organization with an existing user as its first org_owner (hub owner only). Enrolment \
+             is closed until #2800: refused enrollment_closed except on a rehearsal store. The creator gets no \
+             membership.",
+            create,
+        )
+        .family("org"),
+    );
+}

@@ -88,6 +88,10 @@ const AUTH_CHANNELS: &[&str] = &[
     "agent.session.ended",
     "agent.lifecycle",
     "agent.org.settings",
+    // A membership removed, renamed or re-roled, or a user suspended (slice
+    // M3): a stream of that person re-checks now, not at the next tick.
+    "agent.org.membership",
+    "agent.user.status",
     "agent.profile.changed",
     "agent.config.revision",
 ];
@@ -1253,6 +1257,8 @@ mod tests {
             "agent.ui.org_switched",
             "agent.lifecycle",
             "agent.org.settings",
+            "agent.org.membership",
+            "agent.user.status",
         ] {
             let auth = StreamAuth {
                 credential: Credential::Bearer(SecretString::from("not-a-known-token".to_string())),
