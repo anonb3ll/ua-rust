@@ -10,7 +10,8 @@
 //! client trusting `readOnlyHint`, a workflow retry) only counts the access
 //! again.
 //!
-//! Retrieval legs: lexical (FTS5 bm25) and semantic (vectors, with the
+//! Retrieval legs: lexical (scoped BM25 over `memory_fts` matches and
+//! eligible-only statistics) and semantic (vectors, with the
 //! `embeddings` feature) are wired and fused. The graph leg reported in
 //! `retrieval.graph` is disabled: memory notes carry only typed revision
 //! links (`supersedes`, `contradicts`, `memory:` evidence refs), not topical
@@ -26,6 +27,10 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use ua_core::{Config, UaError, UaResult};
 use ua_store::Db;
+use ua_store::memory_lexical::{
+    self, EligibleCorpus, MemoryEligibility, ReadSnapshot, RelatedMemoryRow, filter_or_tokens_for_kept_terms,
+    score_pass, tokenize_query_tokens,
+};
 
 use super::embed::{self, BruteForceIndex, VectorIndex, embedder_for_org};
 use super::note::{self, Eligibility, NOTE_COLS, Note, json_list, json_text, mark_untrusted};
@@ -57,13 +62,16 @@ pub struct SearchRequest {
 }
 
 struct LexHit {
+    seq: i64,
     score: f64,
-    snippet: Option<String>,
     and_mode: bool,
 }
 
 struct Gathered {
     lexical: Vec<(String, LexHit)>,
+    lexical_truncated: bool,
+    and_q: String,
+    or_q: String,
     semantic: Vec<(String, f32)>,
     sims: HashMap<String, f32>,
     notes: Vec<Note>,
@@ -72,57 +80,90 @@ struct Gathered {
     seen: HashSet<String>,
 }
 
+struct LexicalLeg {
+    hits: Vec<(String, LexHit)>,
+    truncated: bool,
+    and_q: String,
+    or_q: String,
+    contradictions: Option<HashMap<String, i64>>,
+}
+
 fn lexical_leg(
     conn: &Connection,
     tokens: &[String],
-    filter: &note::Filter,
-) -> UaResult<Vec<(String, LexHit)>> {
+    elig: &Eligibility,
+    collect_contradictions: bool,
+) -> UaResult<LexicalLeg> {
     let (w_title, w_content, w_tags) = rank::BM25_WEIGHTS;
-    let sql = format!(
-        "SELECT m.id, bm25(memory_fts, {w_title}, {w_content}, {w_tags}) AS score, \
-         snippet(memory_fts, 1, '[', ']', ' … ', 20) \
-         FROM memory_fts JOIN memory m ON m.seq = memory_fts.rowid \
-         WHERE memory_fts MATCH ? AND {} ORDER BY score, m.seq LIMIT ?",
-        filter.sql
-    );
-    let run = |query: &str, and_mode: bool| -> UaResult<Vec<(String, LexHit)>> {
-        if query.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut p = vec![SqlValue::Text(query.into())];
-        p.extend(filter.params.iter().cloned());
-        p.push(SqlValue::Integer(rank::FTS_LIMIT as i64));
-        let mut stmt = conn.prepare(&sql)?;
-        // An FTS syntax error yields no matches rather than failing the search.
-        let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(p), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?, r.get::<_, Option<String>>(2)?))
-        }) else {
-            return Ok(Vec::new());
-        };
-        Ok(rows
-            .filter_map(Result::ok)
-            .map(|(id, score, snippet)| (id, LexHit { score, snippet, and_mode }))
-            .collect())
+    let weights = [w_title, w_content, w_tags];
+    let _snap = ReadSnapshot::open(conn)?;
+    let lex_elig = MemoryEligibility {
+        org: elig.scope.org.clone(),
+        owner_binds: elig.scope.vis.memory_owner_binds(),
+        tags: elig.tags.clone(),
+        author: elig.author.clone(),
+        source_host: elig.source_host.clone(),
+        include_expired: elig.include_expired,
+        as_of: elig.as_of.clone(),
+        now: elig.now.clone(),
+        exclude_index_notes: !note::wants_index_notes(&elig.tags),
     };
+    let (corpus, contradictions) = if collect_contradictions {
+        let (c, map) = EligibleCorpus::for_eligibility_with_contradictions(
+            conn,
+            &lex_elig,
+            rank::MAX_COUNTED_CONTRADICTIONS,
+        )?;
+        (c, Some(map))
+    } else {
+        (EligibleCorpus::for_eligibility(conn, &lex_elig)?, None)
+    };
+
     let mut out: Vec<(String, LexHit)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
-    let mut merge = |hits: Vec<(String, LexHit)>, out: &mut Vec<(String, LexHit)>| {
-        for (id, hit) in hits {
-            if out.len() < rank::FTS_LIMIT && seen.insert(id.clone()) {
-                out.push((id, hit));
+    let mut truncated = false;
+    let mut merge = |pass: memory_lexical::ScopedLexPass,
+                     and_mode: bool,
+                     out: &mut Vec<(String, LexHit)>,
+                     truncated: &mut bool| {
+        *truncated |= pass.truncated;
+        for h in pass.hits {
+            if out.len() < rank::FTS_LIMIT && seen.insert(h.id.clone()) {
+                out.push((h.id, LexHit { seq: h.seq, score: h.score, and_mode }));
             }
         }
     };
+
     let and_q = rank::and_query(tokens);
-    merge(run(&and_q, true)?, &mut out);
+    let and_terms = tokenize_query_tokens(tokens)?;
+    let and_pass = score_pass(conn, &corpus, &and_q, &and_terms, weights, rank::FTS_LIMIT, false)?;
+    merge(and_pass, true, &mut out, &mut truncated);
+
+    let mut or_q = String::new();
     if out.len() < rank::FTS_OR_THRESHOLD {
-        let or_q = rank::or_query(tokens);
+        let or_toks = rank::or_tokens(tokens);
+        let or_terms = tokenize_query_tokens(&or_toks)?;
+        truncated |= or_terms.truncated;
+        let kept_or_toks = filter_or_tokens_for_kept_terms(&or_toks, &or_terms)?;
+        or_q = rank::or_query_from_tokens(&kept_or_toks);
         // A single token's OR is the AND already run.
         if !or_q.is_empty() && or_q != and_q {
-            merge(run(&or_q, false)?, &mut out);
+            let or_pass = score_pass(conn, &corpus, &or_q, &or_terms, weights, rank::FTS_LIMIT, false)?;
+            merge(or_pass, false, &mut out, &mut truncated);
         }
     }
-    Ok(out)
+    Ok(LexicalLeg { hits: out, truncated, and_q, or_q, contradictions })
+}
+
+/// Live notes `scope` can see related to `tokens`, ranked by scoped BM25
+/// (equal field weights), for `session_packet`.
+pub fn related_memory_rows(
+    conn: &Connection,
+    scope: &ReadScope,
+    tokens: &[String],
+    limit: usize,
+) -> UaResult<Vec<RelatedMemoryRow>> {
+    memory_lexical::related_memory_scoped(conn, &scope.org, scope.vis.memory_owner_binds(), tokens, limit)
 }
 
 fn gather(
@@ -133,7 +174,15 @@ fn gather(
     model: &str,
 ) -> UaResult<Gathered> {
     let filter = elig.filter();
-    let lexical = lexical_leg(conn, tokens, &filter)?;
+    let reuse_contradictions =
+        elig.tags.is_empty() && elig.author.is_none() && elig.source_host.is_none() && !elig.include_expired;
+    let LexicalLeg {
+        hits: lexical,
+        truncated: lexical_truncated,
+        and_q,
+        or_q,
+        contradictions: precomputed_contradictions,
+    } = lexical_leg(conn, tokens, elig, reuse_contradictions)?;
     let index = BruteForceIndex;
     let semantic = match qvec {
         Some(v) => {
@@ -157,10 +206,13 @@ fn gather(
         }
         None => HashMap::new(),
     };
-    let contradictions = note::open_contradictions(conn, &elig.scope, elig.as_of.as_deref(), &elig.now)?;
+    let contradictions = match precomputed_contradictions {
+        Some(map) => map,
+        None => note::open_contradictions(conn, &elig.scope, elig.as_of.as_deref(), &elig.now)?,
+    };
     let linked: Vec<String> = notes.iter().flat_map(Note::linked_ids).collect();
     let seen = note::visible_ids(conn, &elig.scope, &linked)?;
-    Ok(Gathered { lexical, semantic, sims, notes, contradictions, seen })
+    Ok(Gathered { lexical, lexical_truncated, and_q, or_q, semantic, sims, notes, contradictions, seen })
 }
 
 fn snippet_of(content: &str) -> String {
@@ -209,12 +261,11 @@ struct Candidate {
 /// counters bumped, best effort.
 ///
 /// Both legs filter on the caller's scope (its organization, and within it
-/// `org` notes plus the `private` notes it owns) inside their query, so a
-/// note the caller cannot see never takes a candidate slot, a rank or a
-/// result, and never counts as an open contradiction. The lexical score
-/// is FTS5's bm25 over the one hub-wide `memory_fts` index, whose corpus
-/// statistics count every organization's notes (`docs/organization.md`,
-/// accepted leak candidates).
+/// `org` notes plus the `private` notes it owns) inside their query, and the
+/// lexical leg computes BM25 in Rust from eligible-only statistics
+/// (`docs/memory.md` §3), so a note the caller cannot see never takes a
+/// candidate slot, never shifts a visible note's score or order, and never
+/// counts as an open contradiction.
 pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) -> UaResult<Value> {
     let org = scope.org.as_str();
     let cleaned = a.query.replace('"', " ");
@@ -296,10 +347,7 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
         let fts = lex.get(n.id.as_str());
         let similarity =
             sem.get(n.id.as_str()).copied().or_else(|| g.sims.get(&n.id).copied()).unwrap_or(0.0);
-        let snippet = fts
-            .and_then(|h| h.snippet.clone())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| snippet_of(&n.content));
+        let snippet = snippet_of(&n.content);
         let fts_norm = fts.map(|h| (-h.score).clamp(0.0, 10.0) / 10.0).unwrap_or(0.0);
 
         // Recency dates the claim: valid_from when set, else the last update.
@@ -405,6 +453,26 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
     });
     cands.truncate(limit);
 
+    // Compute FTS5 highlighted snippets only for the final `limit` lexical winners.
+    let snip_reqs: Vec<(i64, Option<&str>, &str, String, &str)> = cands
+        .iter()
+        .filter_map(|c| {
+            let h = lex.get(c.note.id.as_str())?;
+            let q = if h.and_mode { g.and_q.as_str() } else { g.or_q.as_str() };
+            (!q.is_empty()).then(|| {
+                (h.seq, c.note.title.as_deref(), c.note.content.as_str(), json_text(&c.note.tags), q)
+            })
+        })
+        .collect();
+    if !snip_reqs.is_empty() {
+        let snips = memory_lexical::compute_snippets(&snip_reqs)?;
+        for c in &mut cands {
+            if let Some(s) = snips.get(&c.note.seq) {
+                c.item["snippet"] = json!(s);
+            }
+        }
+    }
+
     // Side write: access and recall counters. Best effort; never fails the search.
     let hit_ids: Vec<String> = cands.iter().map(|c| c.note.id.clone()).collect();
     let ts = cfg.clock.now();
@@ -415,7 +483,7 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
                 tx.execute(
                     "UPDATE memory SET access_count = access_count + 1, last_accessed = ?1, \
                      recalled_count = recalled_count + 1, last_recalled_at = ?1 \
-                     WHERE org_id = ?3 AND id IN (SELECT value FROM json_each(?2))",
+                     WHERE +org_id = ?3 AND id IN (SELECT value FROM json_each(?2))",
                     params![ts2, ids, org],
                 )?;
                 Ok(())
@@ -445,6 +513,7 @@ pub async fn search(db: &Db, cfg: &Config, scope: &ReadScope, a: SearchRequest) 
             "version": 1,
             "mode": if has_semantic { "hybrid" } else { "lexical_fallback" },
             "exact_guard": exact_guard,
+            "lexical_truncated": g.lexical_truncated,
             "lexical": { "status": "queried", "matched_count": g.lexical.len() },
             "semantic": {
                 "status": if has_semantic { "available" } else { "unavailable" },
@@ -726,5 +795,14 @@ mod tests {
         assert!(is_identifier_token("é-ü"));
         assert!(is_identifier_token("日本:語"));
         assert!(is_identifier_token("café2"));
+    }
+
+    #[test]
+    fn memory_fts_tokenizer_matches_scoped_lexical_constant() {
+        let expected = format!("tokenize='{}'", ua_store::memory_lexical::MEMORY_FTS_TOKENIZER);
+        assert!(
+            crate::schema::SCHEMA.sql.contains(&expected),
+            "memory_fts tokenizer drifted from ua_store::memory_lexical::MEMORY_FTS_TOKENIZER"
+        );
     }
 }

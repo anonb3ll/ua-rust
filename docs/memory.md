@@ -31,7 +31,7 @@ it.
 | Capability | Where | State |
 |---|---|---|
 | Hybrid retrieval: reciprocal-rank fusion over lexical and semantic legs, with recency as a third rank over their candidates | `rank.rs` (`RRF_K = 60`, `LEG_WEIGHTS`, `competition_ranks`), `search.rs` | Present |
-| BM25 with per-field weights (title 3.0, content 1.0, tags 2.0), computed by FTS5 `bm25()` | `rank.rs::BM25_WEIGHTS`, `search.rs` | Present — but see the side channel in §3 |
+| BM25 with per-field weights (title 3.0, content 1.0, tags 2.0), computed in Rust from scoped statistics over `memory_fts` | `rank.rs::BM25_WEIGHTS`, `ua_store::memory_lexical`, `search.rs` | Present (§3, task #2975) |
 | Semantic leg: one vector per note, scanned by `BruteForceIndex` | `embed.rs`, `memory_embeddings` | Present, **off by default** (below) |
 | Temporal validity and supersession | `memory.valid_from`, `valid_to`, `superseded_by` | Present; the default filter checks `superseded_by` and expiry, and `valid_to` only under `as_of` |
 | Salience prior, recency decay, feedback and votes | `salience`, `upvoted_count`, `RECENCY_HALF_LIFE_DAYS=15`, `DECAY_MONTHS=6`, `W_SALIENCE/W_FEEDBACK/W_VOTE` | Present |
@@ -604,24 +604,10 @@ tokenizer and nothing can drift from the index:
 - **Field lengths** come from `memory_fts_docsize` (per-row column sizes, read
   and decoded in the SQLite implementation of `MemoryRepo`); `N` and the
   average field lengths are aggregated over eligible notes only.
-- **The cap moves after scoring.** Today the lexical leg runs
-  `ORDER BY bm25(...) LIMIT FTS_LIMIT` (200) in SQL (`search.rs`), so global
-  statistics would still decide which visible notes reach the candidate set.
-  The leg now fetches every eligible match (up to `MAX_LEXICAL_MATCHES`, below),
-  scores it in Rust, and only then keeps the top `FTS_LIMIT`.
-
-**v1 exception: whole-index statistics are accepted.** The first release of
-scoped reads (task #2847 part B) puts the scope predicate in the lexical leg's
-`WHERE`, so a hidden note never appears, never takes one of the `FTS_LIMIT`
-slots and never enters a count. It still scores with FTS5's own `bm25()`, in
-`search.rs` and in `session_packet`'s related memory, so `N`, document
-frequency and average field length still count every note in the index. The
-consequence, accepted for v1: a hidden note can change a visible note's raw
-lexical score, and so its lexical order and which visible notes reach the top
-`FTS_LIMIT`. A caller can therefore tell that a term occurs in some note it
-cannot see, but not which note, whose, or what it says. Scoring from scoped
-statistics as described above is task #2975; when it lands this exception is
-removed.
+- **The cap moves after scoring.** The lexical leg fetches every eligible match
+  (up to `MAX_LEXICAL_MATCHES`, below), scores it in Rust from eligible-only
+  statistics, and only then keeps the top `FTS_LIMIT` (200). `session_packet`'s
+  `related_memory` uses the same scoped BM25 engine (`ua_store::memory_lexical`).
 
 **The scan is bounded.** Two constants keep a scoped query's cost independent
 of corpus size; neither is a setting:
@@ -1253,12 +1239,7 @@ Scope
    fields identical, on every leg including chunks and graph — including when
    more than `FTS_LIMIT` hidden notes match the query (the cap applies after
    scoped scoring) — and the lexical leg's term forms equal FTS5's own
-   tokenization for a query with stemming and diacritics. **v1 exception**
-   (§3): until task #2975 scores from scoped statistics, raw lexical scores
-   may differ, and with them lexical order and which visible notes the fused
-   result keeps. No hidden note may appear, take a slot or enter a count, and
-   with the lexical leg held fixed every other leg, count and explanation must
-   be identical.
+   tokenization for a query with stemming and diacritics.
 9. **Every path is scoped.** A connection outside `MemoryRepo` and the
    allowlist is denied a memory read by the authorizer; each tool in the
    inventory returns nothing invisible; an invisible id produces the same

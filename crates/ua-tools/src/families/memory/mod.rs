@@ -304,7 +304,7 @@ fn register_search(r: &mut Registry) {
     r.add(
         tool(
             "memory_search",
-            "Search memory notes. Hybrid ranking: FTS5 bm25 lexical matches (AND of every token, then OR of \
+            "Search memory notes. Hybrid ranking: scoped BM25 lexical matches (AND of every token, then OR of \
              the non-stopwords when AND finds few), cosine similarity over note vectors when embeddings are \
              enabled, and recency, fused with reciprocal rank fusion and a bounded prior from salience, \
              feedback and upvotes. Filters: tags (all), author, source_host, include_expired, as_of. \

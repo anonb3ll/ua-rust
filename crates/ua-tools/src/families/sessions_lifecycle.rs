@@ -144,41 +144,34 @@ fn fts_query(text: &str) -> Option<String> {
     (!toks.is_empty()).then(|| toks.join(" OR "))
 }
 
-/// The live notes `scope` can see related to `text`, best match first. The
-/// caller's scope (its organization, and within it `org` notes plus the
-/// `private` notes it owns) is filtered inside the ranked query, so a note
-/// the caller cannot see never takes one of the `limit` slots.
+/// The live notes `scope` can see related to `text`, best match first. Both
+/// candidate matching and BM25 scoring run strictly over eligible notes so a
+/// note the caller cannot see never takes a slot or shifts a visible note's
+/// score or order (`docs/memory.md` §3).
 fn related_memory(conn: &Connection, scope: &ReadScope, text: &str, limit: usize) -> Vec<Value> {
-    let Some(q) = fts_query(text) else { return Vec::new() };
-    let (pred, sp) = (ua_memory::scope::MEMORY_SCOPE_M, scope.binds());
-    let Ok(mut stmt) = conn.prepare(&format!(
-        "SELECT m.id, m.title, m.content, m.author, m.epistemic, m.confidence, m.evidence, m.valid_from \
-         FROM memory_fts JOIN memory m ON m.seq = memory_fts.rowid \
-         WHERE memory_fts MATCH ? AND {pred} AND m.superseded_by IS NULL \
-         AND m.id NOT LIKE 'masterindex%' AND m.id NOT LIKE 'tagindex_%' \
-         ORDER BY bm25(memory_fts) LIMIT ?"
-    )) else {
+    let toks: Vec<String> = token_set(text).into_iter().take(8).collect();
+    if toks.is_empty() {
+        return Vec::new();
+    }
+    let Ok(rows) = ua_memory::search::related_memory_rows(conn, scope, &toks, limit) else {
         return Vec::new();
     };
-    let mut p = vec![SqlValue::Text(q)];
-    p.extend(sp);
-    p.push(SqlValue::Integer(limit as i64));
-    let rows = stmt.query_map(rusqlite::params_from_iter(p), |r| {
-        let author: Option<String> = r.get(3)?;
-        let mut row = json!({
-            "id": r.get::<_, String>(0)?,
-            "title": r.get::<_, Option<String>>(1)?,
-            "snippet": safe_text(&r.get::<_, String>(2)?, SPEC_LIMIT),
-            "author": author,
-            "epistemic": r.get::<_, Option<String>>(4)?,
-            "confidence": r.get::<_, Option<f64>>(5)?,
-            "evidence": r.get::<_, Option<String>>(6)?,
-            "valid_from": r.get::<_, Option<String>>(7)?,
-        });
-        mark_untrusted(&mut row, "memory", author.as_deref());
-        Ok(row)
-    });
-    rows.map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
+    rows.into_iter()
+        .map(|r| {
+            let mut row = json!({
+                "id": r.id,
+                "title": r.title,
+                "snippet": safe_text(&r.content, SPEC_LIMIT),
+                "author": r.author,
+                "epistemic": r.epistemic,
+                "confidence": r.confidence,
+                "evidence": r.evidence,
+                "valid_from": r.valid_from,
+            });
+            mark_untrusted(&mut row, "memory", r.author.as_deref());
+            row
+        })
+        .collect()
 }
 
 fn build_packet(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResult<Value> {
