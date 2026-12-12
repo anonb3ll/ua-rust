@@ -148,7 +148,7 @@ fn expand(
             if stack.contains(&path) {
                 return format!("\n\n* [Transclusion cycle: {target}] *\n\n");
             }
-            let Some(mut text) = read_text_lossy(&path, READ_MAX_BYTES) else {
+            let Some(mut text) = read_text_lossy(&vault.root, &path, READ_MAX_BYTES) else {
                 return format!("\n\n* [Transclusion: {target} (file too large or unreadable)] *\n\n");
             };
             if vault.is_inbox(&vault.rel(&path)) {

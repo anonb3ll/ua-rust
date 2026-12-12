@@ -41,8 +41,8 @@ struct Page {
     display: String,
 }
 
-fn parse_page(p: &Path) -> Page {
-    let text = read_text_lossy(p, SEARCH_FILE_MAX_BYTES).unwrap_or_default();
+fn parse_page(root: &Path, p: &Path) -> Page {
+    let text = read_text_lossy(root, p, SEARCH_FILE_MAX_BYTES).unwrap_or_default();
     let meta = frontmatter::metadata(&text);
     let body = frontmatter::split(&text).1;
     let title = meta
@@ -84,7 +84,7 @@ fn custodian(v: &Vault, dry_run: bool) -> UaResult<Value> {
                 excluded.push(rel);
                 continue;
             }
-            let page = parse_page(&f);
+            let page = parse_page(&v.root, &f);
             if rel == INDEX {
                 excluded.push(rel);
                 index = Some(page);
@@ -135,7 +135,7 @@ fn custodian(v: &Vault, dry_run: bool) -> UaResult<Value> {
         }
         if p.extension().and_then(|e| e.to_str()) == Some("md")
             && v.rel(p) != HEALTH
-            && let Some(text) = read_text_lossy(p, SEARCH_FILE_MAX_BYTES)
+            && let Some(text) = read_text_lossy(&v.root, p, SEARCH_FILE_MAX_BYTES)
         {
             for l in links::extract(&text) {
                 if !links::target_path(&l.target).contains('/') {

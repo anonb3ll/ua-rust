@@ -622,3 +622,72 @@ async fn obsidian_url_must_be_loopback() {
     assert_eq!(reason(&e), "obsidian_url");
     assert!(!e.to_string().contains("test-key"));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vault_tools_open_beneath_root_and_refuse_hard_links_and_escape_symlinks() {
+    use std::os::unix::fs::symlink;
+    let t = T::new();
+    let a = agent("builder-1");
+    let op = human();
+    let outside = tempfile::tempdir().unwrap();
+    let outside = outside.path().canonicalize().unwrap();
+    std::fs::write(outside.join("secret.md"), "outside-secret").unwrap();
+
+    // Normal nested create, append, conditional replace, read, and move still work.
+    t.ok(
+        &a,
+        "vault_write",
+        json!({"path": "Wiki/deep/nested/note.md", "content": "one\n", "mode": "create"}),
+    )
+    .await;
+    t.ok(
+        &a,
+        "vault_write",
+        json!({"path": "Wiki/deep/nested/note.md", "content": "two\n", "mode": "append"}),
+    )
+    .await;
+    let r = t.ok(&a, "vault_read", json!({"path": "Wiki/deep/nested/note.md"})).await;
+    assert_eq!(r["content"], "one\ntwo");
+    let rev = r["revision"].as_str().unwrap().to_string();
+    t.ok(
+        &a,
+        "vault_write",
+        json!({"path": "Wiki/deep/nested/note.md", "content": "three\n", "expected_revision": rev}),
+    )
+    .await;
+    t.ok(
+        &op,
+        "vault_move",
+        json!({"source": "Wiki/deep/nested/note.md", "destination": "Wiki/moved/final.md"}),
+    )
+    .await;
+    assert_eq!(t.ok(&a, "vault_read", json!({"path": "Wiki/moved/final.md"})).await["content"], "three");
+
+    // An in-root symlink inside Wiki/ still works because the policy gate canonicalizes it first.
+    symlink(t.root.join("Wiki/moved"), t.root.join("Wiki/alias")).unwrap();
+    assert_eq!(t.ok(&a, "vault_read", json!({"path": "Wiki/alias/final.md"})).await["content"], "three");
+
+    // A dangling leaf symlink pointing outside the vault is refused without creating the target.
+    symlink(outside.join("created.md"), t.root.join("Wiki/dangling.md")).unwrap();
+    for mode in ["overwrite", "append", "create"] {
+        let e = t
+            .err(&a, "vault_write", json!({"path": "Wiki/dangling.md", "content": "pwned", "mode": mode}))
+            .await;
+        assert_eq!(e.code(), "denied", "dangling symlink write ({mode}) must be denied: {e:?}");
+    }
+    assert!(!outside.join("created.md").exists(), "nothing written outside vault");
+
+    // A hard link inside the vault pointing to a file outside the vault must NEVER be overwritten in place.
+    std::fs::hard_link(outside.join("secret.md"), t.root.join("Wiki/hard.md")).unwrap();
+    for mode in ["overwrite", "append"] {
+        let e =
+            t.err(&a, "vault_write", json!({"path": "Wiki/hard.md", "content": "pwned", "mode": mode})).await;
+        assert!(e.to_string().contains("hard link") || e.code() == "invalid_argument", "unexpected: {e:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(outside.join("secret.md")).unwrap(),
+        "outside-secret",
+        "hard-linked outside file must remain untouched"
+    );
+}

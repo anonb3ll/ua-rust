@@ -243,12 +243,33 @@ async fn search(ctx: ToolCtx, a: SearchArgs) -> UaResult<Value> {
 }
 
 /// Lock verdict and the plugin's `ifMatch` version (first 6 hex chars of the
-/// sha256 of the note text, one leading BOM dropped) from one read.
-fn lock_and_version(p: &std::path::Path, shown: &str) -> UaResult<Option<(bool, String)>> {
-    if !p.is_file() {
+/// sha256 of the note text, one leading BOM dropped) from one read beneath
+/// `root` without following symlinks.
+fn lock_and_version(
+    root: &std::path::Path,
+    p: &std::path::Path,
+    shown: &str,
+) -> UaResult<Option<(bool, String)>> {
+    use std::io::Read;
+    let f = match crate::families::workspace::beneath::open_file(root, p) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if crate::families::workspace::beneath::is_symlink_refusal(&e) => {
+            return Err(crate::families::workspace::beneath::symlink_refused(shown));
+        }
+        Err(e) => {
+            return Err(UaError::invalid(format!("cannot read note {shown:?} to check its lock: {e}")));
+        }
+    };
+    let meta = f
+        .metadata()
+        .map_err(|e| UaError::invalid(format!("cannot read note {shown:?} to check its lock: {e}")))?;
+    if !meta.is_file() {
         return Ok(None);
     }
-    let raw = std::fs::read(p)
+    let mut raw = Vec::new();
+    let mut f = f;
+    f.read_to_end(&mut raw)
         .map_err(|e| UaError::invalid(format!("cannot read note {shown:?} to check its lock: {e}")))?;
     let head = &raw[..raw.len().min(LOCK_HEAD_BYTES)];
     if frontmatter::head_is_locked(head, raw.len() > LOCK_HEAD_BYTES) {
@@ -296,8 +317,9 @@ async fn append(ctx: ToolCtx, a: AppendArgs) -> UaResult<Value> {
     let v = vault(&ctx)?;
     let p = v.resolve_write(&a.path)?;
     let rel = v.rel(&p);
-    let (p2, rel2, shown) = (p.clone(), rel.clone(), a.path.clone());
-    let version = blocking(move || with_note_locks(&[&rel2], || lock_and_version(&p2, &shown))).await?;
+    let (root2, p2, rel2, shown) = (v.root.clone(), p.clone(), rel.clone(), a.path.clone());
+    let version =
+        blocking(move || with_note_locks(&[&rel2], || lock_and_version(&root2, &p2, &shown))).await?;
     let mut body = json!({
         "operation": "append",
         "targetType": a.target_type,
@@ -316,15 +338,16 @@ async fn append(ctx: ToolCtx, a: AppendArgs) -> UaResult<Value> {
     // The patch was applied; an unreadable reply must not hide that.
     let reply = payload(resp).await.unwrap_or(Value::Null);
     let mut out = json!({"path": rel, "response": reply});
-    let (p3, shown) = (p.clone(), a.path.clone());
-    let locked_after = blocking(move || super::note_is_locked(&p3, &shown)).await.unwrap_or(false);
+    let (root3, p3, shown) = (v.root.clone(), p.clone(), a.path.clone());
+    let locked_after = blocking(move || super::note_is_locked(&root3, &p3, &shown)).await.unwrap_or(false);
     if locked_after {
         out["locked_after_write"] = json!(true);
         out["warning"] = json!(
             "the note became locked while the append was in flight; the appended text may already be in it and was not undone"
         );
     }
-    let revision = blocking(move || super::note_revision(&p)).await.ok();
+    let root4 = v.root.clone();
+    let revision = blocking(move || super::note_revision(&root4, &p)).await.ok();
     record(
         &ctx,
         "agent.vault.written",

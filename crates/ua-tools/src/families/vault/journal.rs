@@ -5,7 +5,6 @@
 //! `Logs/<stream>/YYYY-MM-DD.md`; the digest merges them.
 
 use std::collections::HashSet;
-use std::io::Write;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -16,9 +15,10 @@ use ua_core::{UaError, UaResult};
 
 use super::ingest::classify;
 use super::{
-    READ_MAX_BYTES, Vault, attributed_agent, day_or_today, locked_error, note_is_locked, read_text_lossy,
-    record, sha256_hex, vault, with_note_locks,
+    READ_MAX_BYTES, Vault, attributed_agent, day_or_today, locked_error, note_is_locked_file,
+    read_text_lossy, record, sha256_hex, vault, with_note_locks,
 };
+use crate::families::workspace::beneath;
 use crate::registry::{Registry, ToolCtx, blocking, tool};
 
 /// A journal entry is a pointer to where the detail lives (a task, commit or
@@ -96,28 +96,52 @@ fn journal(v: &Vault, a: JournalArgs) -> UaResult<Value> {
     let p = v.resolve_write(&shown)?;
     let rel = v.rel(&p);
     let created = with_note_locks(&[&rel], || {
-        if note_is_locked(&p, &shown)? {
-            return Err(locked_error(&shown));
-        }
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| UaError::invalid(format!("cannot create Logs/: {e}")))?;
-        }
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&p)
-            .map_err(|e| UaError::invalid(format!("cannot append journal note {rel:?}: {e}")))?;
-        let created = f.metadata().map(|m| m.len() == 0).unwrap_or(false);
+        let parent = match beneath::Parent::open(&v.root, &p, false) {
+            Ok(par) => Some(par),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(beneath::to_ua(e, &shown)),
+        };
+        let mut existing = match &parent {
+            Some(par) => par.open_existing().map_err(|e| {
+                if beneath::is_symlink_refusal(&e) {
+                    beneath::symlink_refused(&shown)
+                } else {
+                    UaError::invalid(format!("cannot read journal note {rel:?}: {e}"))
+                }
+            })?,
+            None => None,
+        };
+        let created = match existing.as_mut() {
+            Some(f) => {
+                if note_is_locked_file(f, &shown)? {
+                    return Err(locked_error(&shown));
+                }
+                f.metadata().map(|m| m.len() == 0).unwrap_or(false)
+            }
+            None => true,
+        };
+        drop(existing);
+        let parent = match parent {
+            Some(par) => par,
+            None => beneath::Parent::open(&v.root, &p, true).map_err(|e| {
+                if beneath::is_symlink_refusal(&e) {
+                    beneath::symlink_refused(&shown)
+                } else {
+                    UaError::invalid(format!("cannot create Logs/: {e}"))
+                }
+            })?,
+        };
         let mut payload = String::new();
         if created {
             payload.push_str(&header);
         }
         payload.push_str(&line);
-        f.write_all(payload.as_bytes()).and_then(|_| f.flush()).map_err(|e| {
-            UaError::internal(format!(
-                "journal append to {rel:?} failed after the write began ({e}); read the note before journaling again"
-            ))
+        parent.write(payload.as_bytes(), true).map_err(|e| {
+            if beneath::is_symlink_refusal(&e) {
+                beneath::symlink_refused(&shown)
+            } else {
+                UaError::invalid(format!("cannot append journal note {rel:?}: {e}"))
+            }
         })?;
         Ok(created)
     })?;
@@ -180,7 +204,7 @@ fn digest(v: &Vault, a: DigestArgs, conn: &rusqlite::Connection) -> UaResult<Val
         if v.readable(&p).is_none() {
             continue;
         }
-        let Some(text) = read_text_lossy(&p, READ_MAX_BYTES) else { continue };
+        let Some(text) = read_text_lossy(&v.root, &p, READ_MAX_BYTES) else { continue };
         let entries = parse_entries(&text);
         counts.insert(source.clone(), json!(entries.len()));
         for mut e in entries {
