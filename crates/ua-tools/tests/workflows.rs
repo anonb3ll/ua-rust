@@ -25,7 +25,12 @@ impl H {
         cfg.human_identities = vec!["operator".into()];
         cfg.profiles.insert("lead-1".into(), "coordinator".into());
         tweak(&mut cfg);
-        Self { hub: Hub::in_memory(cfg).unwrap(), reg: builtin_registry(), _dir: dir }
+        let hub = Hub::in_memory(cfg).unwrap();
+        // The hub-owner bootstrap `ua serve` runs (slice M2): since M2b a
+        // routine fired in person runs as a human only while its owner is a
+        // hub owner.
+        ua_tools::people::bootstrap(&hub).unwrap();
+        Self { hub, reg: builtin_registry(), _dir: dir }
     }
 
     fn new() -> Self {

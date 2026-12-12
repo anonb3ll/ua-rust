@@ -405,3 +405,69 @@ fn a_person_builder_1_in_b_never_resolves_as_as_builder_1() {
     let mine = read(&db, |c| people::sign_in_memberships(c, PERSON_B));
     assert_eq!(mine.iter().map(|m| m.org_id.as_str()).collect::<Vec<_>>(), [ORG_B]);
 }
+
+/// Slice M2b: a credential under a label (a bearer token, a mapped Slack
+/// user, a local CLI `--label`) acts for a hub owner only while the
+/// bootstrap tombstone's user is one: before the bootstrap, after a
+/// suspension and after the configuration drops the label, it does not.
+#[test]
+fn a_credential_label_is_a_hub_owners_only_while_its_user_is_one() {
+    let db = db();
+    let cfg = cfg(&["operator"]);
+    let owner = |cfg: &Config, label: &str| {
+        let (cfg, label) = (cfg.clone(), label.to_string());
+        read(&db, move |c| people::hub_owner_label(c, &cfg, &label))
+    };
+    // Configured but not bootstrapped yet: no user, no hub owner.
+    assert!(!owner(&cfg, "operator"));
+    bootstrap(&db, &cfg);
+    assert!(owner(&cfg, "operator"));
+    assert!(owner(&cfg, "OPERATOR"), "compared case-insensitively, as the tombstone compares");
+    assert!(!owner(&cfg, ""));
+    assert!(!owner(&cfg, "agent-1"), "a label with no tombstone");
+    // Renaming the membership does not move the label's authority.
+    let id = owner_id(&db, "operator");
+    sql(&db, &format!("UPDATE org_memberships SET name = 'chief' WHERE user_id = '{id}'"));
+    assert!(owner(&cfg, "operator"));
+    assert!(!owner(&cfg, "chief"), "a membership's new name is no credential label");
+    // The configuration no longer lists it.
+    assert!(!owner(&self::cfg(&["someone-else"]), "operator"));
+    // A suspended user.
+    sql(&db, &format!("UPDATE users SET status = 'suspended' WHERE id = '{id}'"));
+    assert!(!owner(&cfg, "operator"));
+}
+
+/// Slice M2b: a person's name is any membership's in the organization asked
+/// about, whatever its role or status, and in the default organization also a
+/// configured human identity and a bootstrap tombstone's label. Another
+/// organization's membership under the same name plays no part.
+#[test]
+fn a_person_label_is_answered_for_one_organization() {
+    let db = db();
+    let cfg = cfg(&["operator"]);
+    let person = |cfg: &Config, org: &str, label: &str| {
+        let (cfg, org, label) = (cfg.clone(), org.to_string(), label.to_string());
+        read(&db, move |c| people::is_person_label(c, &cfg, &org, &label))
+    };
+    // A configured human identity, before any bootstrap.
+    assert!(person(&cfg, DEFAULT_ORG, "operator"));
+    assert!(!person(&cfg, ORG_B, "operator"), "configuration names default-organization people only");
+    bootstrap(&db, &cfg);
+    // The tombstone's label stays a person's after the configuration drops it
+    // and after the membership is renamed.
+    let id = owner_id(&db, "operator");
+    sql(&db, &format!("UPDATE org_memberships SET name = 'chief' WHERE user_id = '{id}'"));
+    let dropped = self::cfg(&[]);
+    assert!(person(&dropped, DEFAULT_ORG, "operator"));
+    assert!(person(&dropped, DEFAULT_ORG, "chief"));
+    // A membership in B, of any role, even a suspended user's.
+    user(&db, PERSON_B);
+    member(&db, ORG_B, PERSON_B, "builder-1", "auditor");
+    sql(&db, &format!("UPDATE users SET status = 'suspended' WHERE id = '{PERSON_B}'"));
+    assert!(person(&dropped, ORG_B, "builder-1"));
+    assert!(person(&dropped, ORG_B, "BUILDER-1"));
+    // Same label, other organization: not a person there.
+    assert!(!person(&dropped, DEFAULT_ORG, "builder-1"));
+    assert!(!person(&dropped, ORG_B, "agent-1"));
+    assert!(!person(&dropped, ORG_B, "  "));
+}

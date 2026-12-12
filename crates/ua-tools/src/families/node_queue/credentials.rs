@@ -193,11 +193,16 @@ pub(crate) fn plus(t: Timestamp, secs: i64) -> Timestamp {
     t.checked_add(SignedDuration::from_secs(secs)).unwrap_or(Timestamp::MAX)
 }
 
-/// A label the configuration refuses a session credential: revoked, or a
-/// person's (configured human identities never hold an agent credential).
-/// One definition for the issue-time and present-time checks.
-pub(crate) fn label_refused(hub: &Hub, label: &str) -> bool {
-    hub.cfg().revoked_agents.iter().any(|r| r.eq_ignore_ascii_case(label)) || hub.cfg().is_human(label)
+/// A label refused a session credential in organization `org`: revoked, or
+/// a person's there (a membership's name, and in the default organization a
+/// configured human identity or a bootstrap tombstone's label, never holds an
+/// agent credential: `ua_org::people::is_person_label`, slice M2b). One
+/// definition for the issue-time and present-time checks. A failed read
+/// refuses.
+pub(crate) fn label_refused(hub: &Hub, c: &Connection, org: &str, label: &str) -> bool {
+    hub.cfg().revoked_agents.iter().any(|r| r.eq_ignore_ascii_case(label))
+        // A failed read counts the label as a person's, so it is refused.
+        || ua_org::people::is_person_label(c, hub.cfg(), org, label).unwrap_or(true)
 }
 
 /// The `acp-session` list, narrowed by `label`'s own default profile in its
@@ -498,8 +503,8 @@ fn mint_tx(
     if hub.cfg().revoked_agents.iter().any(|r| r.eq_ignore_ascii_case(&subject)) {
         return Err(refuse("label_refused", "the session's agent label is revoked"));
     }
-    if hub.cfg().is_human(&subject) {
-        return Err(refuse("human_subject", "a session credential is never minted for a human identity"));
+    if ua_org::people::is_person_label(tx, hub.cfg(), org, &subject)? {
+        return Err(refuse("human_subject", "a session credential is never minted for a person"));
     }
     // The item's task is the item's organization's (`insert_item`, and the
     // `node_dispatch_org_parent` trigger).
@@ -821,7 +826,7 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
                 return Ok(Decision::Lapse("agent_retired", id));
             }
             let current = now_held.label;
-            if label_refused(hub, &current) {
+            if label_refused(hub, c, org, &current) {
                 return Ok(Decision::Refuse("label_revoked", Some(id)));
             }
             if crate::families::agents::label_org(c, &reserved, &current)?.is_some_and(|held| held != org) {
@@ -833,7 +838,7 @@ fn decide(c: &Connection, hub: &Hub, token: &str, now: Timestamp) -> UaResult<De
             if governance::is_retired(c, &agent)? {
                 return Ok(Decision::Lapse("agent_retired", id));
             }
-            if label_refused(hub, &agent) {
+            if label_refused(hub, c, org, &agent) {
                 return Ok(Decision::Refuse("label_revoked", Some(id)));
             }
             (agent, node_id.map(|nid| (PrincipalKind::Node, nid)))

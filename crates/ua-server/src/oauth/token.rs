@@ -180,11 +180,17 @@ fn granted_scope(requested: Option<&str>) -> Option<&'static str> {
 }
 
 /// Why a token may not be minted for `subject` of a grant, if it may not:
-/// a human, an identity without an explicit profile (it would run as the
-/// `developer` default), and, for a grant a human approved on the consent
-/// page, an identity no longer in `oauth_identities`.
-fn identity_refusal(cfg: &ua_core::Config, subject: &str, consented: bool) -> Option<&'static str> {
-    if cfg.is_human(subject) {
+/// a person ([`super::is_person`]), an identity without an explicit profile
+/// (it would run as the `developer` default), and, for a grant a human
+/// approved on the consent page, an identity no longer in
+/// `oauth_identities`.
+fn identity_refusal(
+    c: &rusqlite::Connection,
+    cfg: &ua_core::Config,
+    subject: &str,
+    consented: bool,
+) -> Option<&'static str> {
+    if super::is_person(c, cfg, subject) {
         Some("grant identity is not allowed")
     } else if cfg.explicit_profile(subject).is_none() {
         Some("grant identity has no configured profile")
@@ -272,7 +278,7 @@ async fn authorization_code(state: &AppState, client: Client, form: &HashMap<Str
             if !bool::from(computed.as_bytes().ct_eq(challenge.as_bytes())) {
                 return Ok(Outcome::Refused("invalid_grant", "code_verifier does not match the code_challenge".into()));
             }
-            if let Some(why) = identity_refusal(&cfg, &subject, true) {
+            if let Some(why) = identity_refusal(tx, &cfg, &subject, true) {
                 return Ok(Outcome::Refused("invalid_grant", why.into()));
             }
             if retired(tx, &subject)? {
@@ -355,7 +361,7 @@ async fn refresh(state: &AppState, client: Client, form: &HashMap<String, String
             if status != "active" || revoked.is_some() || expires <= ua_core::time::now() {
                 return Ok(Outcome::Refused("invalid_grant", "refresh token is not valid".into()));
             }
-            if let Some(why) = identity_refusal(&cfg, &subject, grant_type == "authorization_code") {
+            if let Some(why) = identity_refusal(tx, &cfg, &subject, grant_type == "authorization_code") {
                 return Ok(Outcome::Refused("invalid_grant", why.into()));
             }
             if retired(tx, &subject)? {
@@ -382,7 +388,7 @@ async fn client_credentials(state: &AppState, client: Client, form: &HashMap<Str
         return token_error("unauthorized_client", "client_credentials is limited to configured clients");
     };
     let cfg = state.hub.cfg().clone();
-    if cfg.is_human(&identity) {
+    if super::is_person_async(state, &identity).await {
         return token_error("unauthorized_client", "a client may not act as a human identity");
     }
     if cfg.explicit_profile(&identity).is_none() {

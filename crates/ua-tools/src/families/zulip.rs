@@ -861,7 +861,7 @@ pub struct ResolveArgs {
 }
 
 async fn zulip_resolve_send(ctx: ToolCtx, a: ResolveArgs) -> UaResult<Value> {
-    if !ctx.caller.is_human() {
+    if !ua_org::authz::human(&ctx.caller) {
         return Err(UaError::denied(
             "not_human",
             "recording a Zulip send's outcome needs a verified human who checked the topic",

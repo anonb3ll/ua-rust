@@ -429,6 +429,9 @@ impl Scenario {
         // The forge is replaced by a scripted CI verifier, as the continuity
         // tests do; every other part of the hub is the real one.
         let hub = Hub::in_memory(cfg).unwrap().with_ci_verifier(Arc::new(ScriptedCi));
+        // `ua serve` runs the hub-owner bootstrap before serving (slice M2);
+        // a human bearer token acts as one only once it has (slice M2b).
+        ua_tools::people::bootstrap(&hub).unwrap();
         let state = AppState::new(hub, Arc::new(builtin_registry()));
         let app = ua_server::router(state.clone(), CancellationToken::new());
         let th = TestHub { state, app };

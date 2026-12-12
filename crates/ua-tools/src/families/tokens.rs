@@ -389,7 +389,7 @@ const MIN_TOKEN_LEN: usize = 32;
 const STATUSES: &[&str] = &["active", "rotated", "revoked", "expired"];
 
 fn require_human_caller(caller: &ua_core::Caller, tool: &str) -> UaResult<()> {
-    if caller.is_human() {
+    if ua_org::authz::human(caller) {
         Ok(())
     } else {
         Err(UaError::denied("human_only", format!("{tool} may only be called by a verified human")))
@@ -533,9 +533,10 @@ fn default_action() -> String {
 
 /// Insert a managed token for `label`, an agent of organization `org`. A
 /// label another organization's agent holds is refused (the token would
-/// authenticate into the wrong organization), and a configured human identity
-/// label is refused (managed agent tokens never mint human credentials),
-/// before anything is written.
+/// authenticate into the wrong organization), and a person's label is
+/// refused (managed agent tokens never mint a person's credential): a
+/// configured human identity (`human_label`) or, read here, a membership's
+/// name in `org` (slice M2b), before anything is written.
 #[allow(clippy::too_many_arguments)]
 fn insert_token(
     tx: &rusqlite::Transaction<'_>,
@@ -551,7 +552,7 @@ fn insert_token(
 ) -> UaResult<(i64, String)> {
     crate::families::agents::require_org(tx, org)?;
     crate::families::agents::require_label_free(tx, reserved, org, label)?;
-    if human_label {
+    if human_label || ua_store::people::membership_by_name(tx, org, label)?.is_some() {
         return Err(UaError::denied(
             "human_label_refused",
             format!(

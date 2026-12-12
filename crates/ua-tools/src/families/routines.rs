@@ -474,7 +474,7 @@ fn require_operator(
     routine: &Map<String, Value>,
 ) -> UaResult<()> {
     let owner = routine["owner"].as_str().unwrap_or_default();
-    if caller.is_human() {
+    if ua_org::authz::human(caller) {
         return Ok(());
     }
     if let Some(caller_label) = ua_org::authz::verified_label(caller) {
@@ -574,7 +574,15 @@ async fn run_fire_workflow(hub: &Hub, run_row: i64, attended: Attended) -> Optio
     }
     let owner = loaded["owner"].as_str().unwrap_or_default().to_string();
     let owner_id = loaded.get("owner_id").and_then(Value::as_str).map(str::to_string);
-    let owner_is_human = hub.cfg().is_human(&owner);
+    // Human authority is a hub owner's, read from the user rows (slice M2b),
+    // never the configuration list alone. A failed read holds none.
+    let owner_is_human = {
+        let (cfg, o_owner) = (hub.cfg().clone(), owner.clone());
+        hub.db()
+            .read_async(move |c| ua_org::people::hub_owner_label(c, &cfg, &o_owner))
+            .await
+            .unwrap_or(false)
+    };
     // Members never act as agents: if the owner is a non-human member (either
     // firing in person or recorded in `people` without hub-human status), do
     // not fall back to an `ActorKind::Agent` caller.
@@ -1187,7 +1195,7 @@ async fn routine_fire(ctx: ToolCtx, a: FireArgs) -> UaResult<Value> {
             // Human authority only when the human owner fires in person; track
             // member owners explicitly so workflows never run as an Agent.
             let attended = if routine["owner"].as_str() == Some(caller.label.as_str()) {
-                if caller.is_human() {
+                if ua_org::authz::human(&caller) {
                     Attended::Human
                 } else if ua_org::authz::person(&caller) {
                     Attended::Member
