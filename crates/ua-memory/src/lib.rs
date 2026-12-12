@@ -23,7 +23,7 @@
 //! `idempotency_key`) and `agents` (the host stamped on a new note). The hub
 //! (`ua_tools::schema_parts`) applies all of them.
 //!
-//! Search fuses a lexical leg (FTS5 bm25), an optional semantic leg (cosine
+//! Search fuses a lexical leg (scoped BM25 over `memory_fts`), an optional semantic leg (cosine
 //! over stored vectors, see [`embed`]) and a recency leg with reciprocal rank
 //! fusion, then applies a bounded prior from salience, feedback confidence
 //! and upvotes. Without the `embeddings` cargo feature the semantic leg is

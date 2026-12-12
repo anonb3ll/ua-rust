@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
+pub use ua_store::memory_lexical::{MAX_LEXICAL_MATCHES, MAX_QUERY_TERMS};
 
 pub const PRIOR_MIN: f64 = 0.8;
 pub const PRIOR_MAX: f64 = 1.2;
@@ -78,8 +79,17 @@ pub(crate) fn or_tokens(tokens: &[String]) -> Vec<String> {
     out
 }
 
+pub(crate) fn or_query_from_tokens(tokens: &[String]) -> String {
+    tokens
+        .iter()
+        .filter(|t| !t.replace('"', "").trim().is_empty())
+        .map(|t| phrase(t))
+        .collect::<Vec<_>>()
+        .join(" OR ")
+}
+
 pub fn or_query(tokens: &[String]) -> String {
-    or_tokens(tokens).iter().map(|t| phrase(t)).collect::<Vec<_>>().join(" OR ")
+    or_query_from_tokens(&or_tokens(tokens))
 }
 
 /// 1-based ranks with ties sharing the best rank ("1224"). `key` sorts

@@ -355,7 +355,7 @@ pub(crate) fn visible_ids(conn: &Connection, scope: &ReadScope, ids: &[String]) 
     let mut p = vec![SqlValue::Text(json_text(ids))];
     p.extend(sp);
     let mut stmt = conn.prepare(&format!(
-        "SELECT m.id FROM memory m WHERE m.id IN (SELECT value FROM json_each(?)) AND {pred}"
+        "SELECT m.id FROM json_each(?) j CROSS JOIN memory m ON m.id = j.value WHERE {pred}"
     ))?;
     let rows = stmt.query_map(rusqlite::params_from_iter(p), |r| r.get::<_, String>(0))?;
     Ok(rows.collect::<Result<_, _>>()?)
@@ -368,7 +368,7 @@ pub(crate) fn fetch_many(conn: &Connection, ids: &[String], filter: &Filter) -> 
         return Ok(Vec::new());
     }
     let sql = format!(
-        "SELECT {NOTE_COLS} FROM memory m WHERE m.id IN (SELECT value FROM json_each(?)) AND {}",
+        "SELECT {NOTE_COLS} FROM json_each(?) j CROSS JOIN memory m ON m.id = j.value WHERE {}",
         filter.sql
     );
     let mut p: Vec<SqlValue> = vec![SqlValue::Text(json_text(ids))];
@@ -544,13 +544,26 @@ impl Eligibility {
         // built on this filter (the FTS leg, the vector scan, listing, a
         // contradiction count) ranks and caps only notes the caller can see.
         let (scope_sql, mut p) = (MEMORY_SCOPE_M, self.scope.binds());
-        let mut sql = vec![
-            scope_sql.to_string(),
-            "NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?)".to_string(),
-        ];
-        p.push(SqlValue::Text(DELETED_TAG.into()));
-        if !wants_index_notes(&self.tags) {
-            sql.push("NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?)".into());
+        let mut sql = vec![scope_sql.to_string()];
+        if wants_index_notes(&self.tags) {
+            sql.push(
+                "(m.tags = '[]' OR (instr(m.tags, '\\u') = 0 AND instr(m.tags, ?) = 0) \
+                 OR NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?))"
+                    .to_string(),
+            );
+            p.push(SqlValue::Text(DELETED_TAG.into()));
+            p.push(SqlValue::Text(DELETED_TAG.into()));
+        } else {
+            sql.push(
+                "(m.tags = '[]' \
+                 OR (instr(m.tags, '\\u') = 0 AND instr(m.tags, ?) = 0 AND instr(m.tags, ?) = 0) \
+                 OR (NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?) \
+                     AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?)))"
+                    .to_string(),
+            );
+            p.push(SqlValue::Text(DELETED_TAG.into()));
+            p.push(SqlValue::Text(INDEX_TAG.into()));
+            p.push(SqlValue::Text(DELETED_TAG.into()));
             p.push(SqlValue::Text(INDEX_TAG.into()));
         }
         // A `superseded_by` naming a note the caller cannot see is treated
