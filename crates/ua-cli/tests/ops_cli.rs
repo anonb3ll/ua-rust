@@ -359,6 +359,8 @@ fn backup_manifest_and_lock_protected_restore_roundtrip() {
     assert!(dry.status.success(), "stderr={}", String::from_utf8_lossy(&dry.stderr));
     let dry_rep = parse_stdout_json(&dry);
     assert_eq!(dry_rep["dry_run"], true);
+    assert_eq!(dry_rep["credential_counts"]["ui_sessions"], 1);
+    assert_eq!(dry_rep["credential_counts"]["agent_tokens"], 1);
 
     drop(shared_lock);
 
@@ -404,7 +406,10 @@ fn backup_manifest_and_lock_protected_restore_roundtrip() {
     let rest_rep = parse_stdout_json(&restored);
     assert_eq!(rest_rep["dry_run"], false);
     assert_eq!(rest_rep["restored_event_seq"], 3);
+    assert_eq!(rest_rep["credential_counts"]["ui_sessions"], 1);
+    assert_eq!(rest_rep["credential_counts"]["agent_tokens"], 1);
     assert_eq!(rest_rep["revoked_sessions"]["ui_sessions"], 1);
+    assert_eq!(rest_rep["revoked_sessions"]["agent_tokens"], 1);
     let safety = Path::new(rest_rep["safety_backup"].as_str().unwrap());
     assert!(safety.is_file());
 
@@ -415,7 +420,9 @@ fn backup_manifest_and_lock_protected_restore_roundtrip() {
         assert_eq!(fs::metadata(safety).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
-    // Verify `ua doctor --json` sees leftover `.pre-restore-*.bak` warning, and passes once pruned.
+    // Verify `ua doctor --json` sees both leftover `.pre-restore-*.bak` and
+    // `auth_lockout` (since `--revoke-sessions` revoked the active agent token),
+    // and passes once the safety backup is pruned and a fresh token is issued.
     let doc_warn = ua_cmd(&home).args(["doctor", "--json", "--strict"]).output().unwrap();
     assert!(!doc_warn.status.success());
     let doc_warn_rep = parse_stdout_json(&doc_warn);
@@ -426,7 +433,17 @@ fn backup_manifest_and_lock_protected_restore_roundtrip() {
             .iter()
             .any(|c| c["name"] == "pre_restore_backups" && c["status"] == "warn")
     );
+    assert!(
+        doc_warn_rep["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "auth_lockout" && c["status"] == "warn")
+    );
     fs::remove_file(safety).unwrap();
+
+    let reissue = ua_cmd(&home).args(["token", "issue", "builder-1"]).output().unwrap();
+    assert!(reissue.status.success(), "stderr={}", String::from_utf8_lossy(&reissue.stderr));
 
     let doc_clean = ua_cmd(&home).args(["doctor", "--json", "--strict"]).output().unwrap();
     assert!(doc_clean.status.success(), "stdout={}", String::from_utf8_lossy(&doc_clean.stdout));

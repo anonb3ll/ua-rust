@@ -38,6 +38,26 @@ const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const SUMMARY_TABLES: [&str; 8] =
     ["event_log", "tasks", "memory", "memory_notes", "approvals", "agent_tokens", "nodes", "skills"];
 
+/// Credential, session, key, and approval-pass tables counted on every restore
+/// (including `--dry-run`) so operators immediately see every credential-bearing
+/// row carried by the restored snapshot.
+const CREDENTIAL_TABLES: [&str; 14] = [
+    "agent_tokens",
+    "approvals",
+    "login_links",
+    "managed_secrets",
+    "oauth_codes",
+    "oauth_grants",
+    "oauth_requests",
+    "oauth_tokens",
+    "passkeys",
+    "policy_authorizations",
+    "session_credentials",
+    "ui_keys",
+    "ui_sessions",
+    "webauthn_states",
+];
+
 /// Read-only health snapshot of a database file and its ledger chain.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct DbHealth {
@@ -123,15 +143,27 @@ pub struct BackupReport {
 pub struct RestoreOptions {
     pub dry_run: bool,
     pub force: bool,
+    /// Expected 64-character hex SHA-256 digest of the backup file. Record and
+    /// retrieve this value outside the backup store; the sibling `.sha256.json`
+    /// manifest is unsigned and must not be trusted from an untrusted backup
+    /// directory.
     pub expected_sha256: Option<String>,
     /// Allow non-dry-run restore without `--expected-sha256`.
     pub allow_unpinned: bool,
     /// Allow restoring a backup that includes `schema_parts` from a newer build.
     pub allow_newer: bool,
     pub keep_safety_backup: bool,
-    /// Invalidate active UI sessions, login links, OAuth grants/tokens/codes/requests,
-    /// and node session credentials in the restore transaction.
+    /// Invalidate active UI sessions, login links, passkey challenges, OAuth
+    /// grants/tokens/codes/requests, node session credentials, passkeys,
+    /// `agent_tokens`, unconsumed approved `approvals` passes, and active
+    /// `policy_authorizations` inside the restore transaction.
     pub revoke_sessions: bool,
+    /// When `revoke_sessions` is true, restrict revocation to transient session
+    /// tables only (leaving `passkeys`, `agent_tokens`, `approvals`, and
+    /// `policy_authorizations` untouched). Intended for unservable
+    /// identity-migration rehearsal copies (`ua org rehearsal create`) whose
+    /// preflight row counts must match the source store.
+    pub revoke_sessions_only: bool,
     /// Optional `(required, optional)` schema parts from the running build.
     pub expected_schema: Option<(Vec<Part>, Vec<Part>)>,
 }
@@ -149,6 +181,10 @@ pub struct RestoreReport {
     pub schema: Option<SchemaCompatibility>,
     pub safety_backup: Option<String>,
     pub safety_backup_sidecars: Vec<String>,
+    /// Row counts per credential/session/approval table present in the backup
+    /// snapshot (measured on the staged backup before installation/revocation,
+    /// so `--dry-run` and real restore report the same inventory).
+    pub credential_counts: BTreeMap<String, u64>,
     pub revoked_sessions: BTreeMap<String, u64>,
     pub restored_event_seq: Option<i64>,
     /// Non-fatal problems met while installing the backup.
@@ -317,6 +353,12 @@ fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
         .map(|o| o.unwrap_or(false))
 }
 
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    conn.query_row("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2", [table, column], |_| Ok(true))
+        .optional()
+        .map(|o| o.unwrap_or(false))
+}
+
 fn table_count(conn: &Connection, table: &str) -> anyhow::Result<Option<u64>> {
     if !table_exists(conn, table)? {
         return Ok(None);
@@ -325,6 +367,16 @@ fn table_count(conn: &Connection, table: &str) -> anyhow::Result<Option<u64>> {
         .query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |r| r.get(0))
         .with_context(|| format!("counting rows in {table}"))?;
     Ok(Some(u64::try_from(count).unwrap_or(0)))
+}
+
+fn collect_credential_counts(conn: &Connection) -> anyhow::Result<BTreeMap<String, u64>> {
+    let mut counts = BTreeMap::new();
+    for table in CREDENTIAL_TABLES {
+        if let Some(n) = table_count(conn, table)? {
+            counts.insert(table.to_string(), n);
+        }
+    }
+    Ok(counts)
 }
 
 fn run_integrity_pragma(conn: &Connection, pragma: &str) -> anyhow::Result<String> {
@@ -1278,6 +1330,7 @@ fn create_safety_backup(existing_dest: &Path) -> anyhow::Result<(PathBuf, Vec<St
 fn revoke_active_sessions(
     tx: &mut crate::db::WriteTx<'_>,
     now: &str,
+    sessions_only: bool,
 ) -> anyhow::Result<BTreeMap<String, u64>> {
     let mut revoked = BTreeMap::new();
     let updates: [(&str, &str, bool); 8] = [
@@ -1315,6 +1368,60 @@ fn revoke_active_sessions(
             }
         }
     }
+    if !sessions_only {
+        if table_exists(tx, "passkeys")? {
+            let n = tx.execute("DELETE FROM passkeys", [])?;
+            if n > 0 {
+                revoked.insert("passkeys".to_string(), n as u64);
+            }
+        }
+        if table_exists(tx, "agent_tokens")? {
+            let n = if table_has_column(tx, "agent_tokens", "revoked_at")? {
+                tx.execute(
+                    "UPDATE agent_tokens SET status = 'revoked', revoked_at = COALESCE(revoked_at, ?1) \
+                     WHERE status = 'active'",
+                    params![now],
+                )?
+            } else {
+                tx.execute("UPDATE agent_tokens SET status = 'revoked' WHERE status = 'active'", [])?
+            };
+            if n > 0 {
+                revoked.insert("agent_tokens".to_string(), n as u64);
+            }
+        }
+        if table_exists(tx, "approvals")? {
+            let has_updated = table_has_column(tx, "approvals", "updated_at")?;
+            let has_reason = table_has_column(tx, "approvals", "reason")?;
+            let n = match (has_updated, has_reason) {
+                (true, true) => tx.execute(
+                    "UPDATE approvals SET status = 'revoked', updated_at = ?1, reason = 'restore' \
+                     WHERE status = 'approved'",
+                    params![now],
+                )?,
+                (true, false) => tx.execute(
+                    "UPDATE approvals SET status = 'revoked', updated_at = ?1 WHERE status = 'approved'",
+                    params![now],
+                )?,
+                (false, true) => tx.execute(
+                    "UPDATE approvals SET status = 'revoked', reason = 'restore' WHERE status = 'approved'",
+                    [],
+                )?,
+                (false, false) => {
+                    tx.execute("UPDATE approvals SET status = 'revoked' WHERE status = 'approved'", [])?
+                }
+            };
+            if n > 0 {
+                revoked.insert("approvals".to_string(), n as u64);
+            }
+        }
+        if table_exists(tx, "policy_authorizations")? {
+            let n = tx
+                .execute("UPDATE policy_authorizations SET status = 'revoked' WHERE status = 'active'", [])?;
+            if n > 0 {
+                revoked.insert("policy_authorizations".to_string(), n as u64);
+            }
+        }
+    }
     Ok(revoked)
 }
 
@@ -1333,12 +1440,20 @@ const REHEARSAL_BACKUP_WARNING: &str = "this backup is of an identity-migration 
 
 type PostCommitHook<'a> = &'a dyn Fn(&Path) -> anyhow::Result<()>;
 
+#[derive(Clone, Copy)]
+enum RevokeMode {
+    None,
+    SessionsOnly,
+    All,
+}
+
 fn post_install_finalize(
     destination: &Path,
     sha256: &str,
     restored_head_seq: Option<i64>,
     restored_head_hash: Option<&str>,
-    revoke_sessions: bool,
+    credential_counts: &BTreeMap<String, u64>,
+    revoke_mode: RevokeMode,
     post_commit_hook: Option<PostCommitHook<'_>>,
 ) -> anyhow::Result<(String, BTreeMap<String, u64>, i64)> {
     let mut rw = Connection::open_with_flags(
@@ -1351,10 +1466,12 @@ fn post_install_finalize(
 
     let now = ua_core::time::now();
     let (revoked_map, event_seq) = crate::db::write_on_connection(&mut rw, |tx| {
-        let revoked_map = if revoke_sessions {
-            revoke_active_sessions(tx, &now).map_err(|e| ua_core::UaError::internal(e.to_string()))?
-        } else {
-            BTreeMap::new()
+        let revoked_map = match revoke_mode {
+            RevokeMode::None => BTreeMap::new(),
+            RevokeMode::SessionsOnly => revoke_active_sessions(tx, &now, true)
+                .map_err(|e| ua_core::UaError::internal(e.to_string()))?,
+            RevokeMode::All => revoke_active_sessions(tx, &now, false)
+                .map_err(|e| ua_core::UaError::internal(e.to_string()))?,
         };
         let ev = ledger::append(
             tx,
@@ -1365,6 +1482,7 @@ fn post_install_finalize(
                     "source_sha256": sha256,
                     "restored_ledger_head_seq": restored_head_seq,
                     "restored_ledger_head_hash": restored_head_hash,
+                    "credential_counts": credential_counts,
                     "revoked_sessions": revoked_map,
                 }),
             )
@@ -1623,7 +1741,15 @@ fn restore_database_with_hooks(
         }
     }
 
-    let (quick_check, ledger_report, schema_compat, restored_head_seq, restored_head_hash, rehearsal_warning) = {
+    let (
+        quick_check,
+        ledger_report,
+        schema_compat,
+        restored_head_seq,
+        restored_head_hash,
+        rehearsal_warning,
+        credential_counts,
+    ) = {
         let conn = open_read_only_immutable(&staged_db)?;
         let check = run_integrity_pragma(&conn, "PRAGMA integrity_check")?;
         if check != "ok" {
@@ -1728,7 +1854,16 @@ fn restore_database_with_hooks(
             Ok(false) => None,
             Err(e) => Some(format!("{REHEARSAL_UNREADABLE_WARNING}: {e:#}")),
         };
-        (check, report, schema_compat, head.as_ref().map(|h| h.0), head.and_then(|h| h.1), rehearsal_warning)
+        let credential_counts = collect_credential_counts(&conn)?;
+        (
+            check,
+            report,
+            schema_compat,
+            head.as_ref().map(|h| h.0),
+            head.and_then(|h| h.1),
+            rehearsal_warning,
+            credential_counts,
+        )
     };
 
     let mut warnings = Vec::new();
@@ -1748,6 +1883,7 @@ fn restore_database_with_hooks(
             schema: schema_compat,
             safety_backup: None,
             safety_backup_sidecars: Vec::new(),
+            credential_counts,
             revoked_sessions: BTreeMap::new(),
             restored_event_seq: None,
             warnings,
@@ -1889,12 +2025,18 @@ fn restore_database_with_hooks(
         }
     }
 
+    let revoke_mode = match (opts.revoke_sessions, opts.revoke_sessions_only) {
+        (false, _) => RevokeMode::None,
+        (true, true) => RevokeMode::SessionsOnly,
+        (true, false) => RevokeMode::All,
+    };
     let (installed_qc, revoked_sessions, event_seq) = match post_install_finalize(
         &abs_dst,
         &sha256,
         restored_head_seq,
         restored_head_hash.as_deref(),
-        opts.revoke_sessions,
+        &credential_counts,
+        revoke_mode,
         post_commit_hook,
     ) {
         Ok(res) => res,
@@ -1925,6 +2067,7 @@ fn restore_database_with_hooks(
         schema: schema_compat,
         safety_backup,
         safety_backup_sidecars,
+        credential_counts,
         revoked_sessions,
         restored_event_seq: Some(event_seq),
         warnings,
@@ -3916,5 +4059,252 @@ mod tests {
         let has_wal_row: i64 =
             sc.query_row("SELECT COUNT(*) FROM items WHERE val = 'hot-frame-row'", [], |r| r.get(0)).unwrap();
         assert_eq!(has_wal_row, 1, "uncheckpointed row missing from safety backup");
+    }
+
+    #[test]
+    fn restore_revoke_sessions_revokes_passkeys_agent_tokens_and_approval_passes() {
+        const CRED_MOCK: SchemaPart = SchemaPart {
+            name: "cred_mock.v1",
+            sql: "
+            CREATE TABLE ui_sessions (id_hash TEXT PRIMARY KEY, revoked_at TEXT);
+            CREATE TABLE passkeys (cred_id TEXT PRIMARY KEY, label TEXT NOT NULL, name TEXT NOT NULL DEFAULT '', passkey TEXT NOT NULL, created_at TEXT NOT NULL, last_used_at TEXT);
+            CREATE TABLE agent_tokens (
+                id TEXT PRIMARY KEY,
+                org_id TEXT NOT NULL DEFAULT 'default',
+                agent_label TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','rotated','revoked','expired')),
+                issued_at TEXT NOT NULL,
+                revoked_at TEXT
+            );
+            CREATE TABLE approvals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                org_id TEXT NOT NULL DEFAULT 'default',
+                tool TEXT NOT NULL,
+                payload TEXT NOT NULL DEFAULT '{}',
+                requested_by TEXT,
+                status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','denied','consumed','revoked','expired')),
+                reason TEXT,
+                resolved_by TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                resolved_at TEXT,
+                consumed_at TEXT
+            );
+            CREATE TABLE policy_authorizations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                org_id TEXT NOT NULL DEFAULT 'default',
+                repo TEXT NOT NULL,
+                head_sha TEXT NOT NULL,
+                task_id INTEGER NOT NULL,
+                policy_ref TEXT NOT NULL,
+                authorized_by TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','consumed','revoked')),
+                created_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+            CREATE TABLE managed_secrets (org_id TEXT NOT NULL DEFAULT 'default', name TEXT PRIMARY KEY);
+            ",
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.db");
+        let db = Db::open(&src, &[LEDGER_SCHEMA, META_SCHEMA, CRED_MOCK]).unwrap();
+        db.write(|tx| {
+            tx.execute("INSERT INTO ui_sessions (id_hash) VALUES ('s1')", [])?;
+            tx.execute(
+                "INSERT INTO passkeys (cred_id, label, passkey, created_at) VALUES ('pk-1', 'alice', '{}', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_tokens (id, org_id, agent_label, token_hash, status, issued_at) VALUES ('t-active', 'default', 'bot-1', 'h1', 'active', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_tokens (id, org_id, agent_label, token_hash, status, issued_at, revoked_at) VALUES ('t-revoked', 'default', 'bot-2', 'h2', 'revoked', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, status, resolved_by, created_at, updated_at, resolved_at) VALUES ('default', 'deploy', 'approved', 'alice', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, status, created_at, updated_at) VALUES ('default', 'deploy', 'pending', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, status, resolved_by, created_at, updated_at, resolved_at, consumed_at) VALUES ('default', 'deploy', 'consumed', 'alice', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO policy_authorizations (org_id, repo, head_sha, task_id, policy_ref, authorized_by, status, created_at, expires_at) VALUES ('default', 'org/repo', '0123456789abcdef0123456789abcdef01234567', 1, 'ref', 'alice', 'active', '2026-01-01T00:00:00Z', '2099-01-01T00:00:00Z')",
+                [],
+            )?;
+            tx.execute("INSERT INTO managed_secrets (org_id, name) VALUES ('default', 'secret-1')", [])?;
+            ledger::append(tx, EventInput::new(ua_core::DEFAULT_ORG, "seed", json!({})))?;
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+
+        let bak = dir.path().join("bak.db");
+        let bak_rep = backup_database(&src, &bak, false).unwrap();
+
+        // Dry-run and real restore report the same per-table credential inventory.
+        let dry_dest = dir.path().join("dry.db");
+        let dry_rep = restore_database(
+            &bak,
+            &dry_dest,
+            RestoreOptions {
+                dry_run: true,
+                expected_sha256: Some(bak_rep.sha256.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(dry_rep.credential_counts.get("ui_sessions"), Some(&1));
+        assert_eq!(dry_rep.credential_counts.get("passkeys"), Some(&1));
+        assert_eq!(dry_rep.credential_counts.get("agent_tokens"), Some(&2));
+        assert_eq!(dry_rep.credential_counts.get("approvals"), Some(&3));
+        assert_eq!(dry_rep.credential_counts.get("policy_authorizations"), Some(&1));
+        assert_eq!(dry_rep.credential_counts.get("managed_secrets"), Some(&1));
+        assert!(dry_rep.revoked_sessions.is_empty());
+
+        let dest = dir.path().join("dest.db");
+        let rep = restore_database(
+            &bak,
+            &dest,
+            RestoreOptions {
+                expected_sha256: Some(bak_rep.sha256.clone()),
+                revoke_sessions: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(rep.credential_counts, dry_rep.credential_counts);
+        assert_eq!(rep.revoked_sessions.get("ui_sessions"), Some(&1));
+        assert_eq!(rep.revoked_sessions.get("passkeys"), Some(&1));
+        assert_eq!(rep.revoked_sessions.get("agent_tokens"), Some(&1));
+        assert_eq!(rep.revoked_sessions.get("approvals"), Some(&1));
+        assert_eq!(rep.revoked_sessions.get("policy_authorizations"), Some(&1));
+
+        let conn = open_read_only(&dest).unwrap();
+        let passkey_count: i64 = conn.query_row("SELECT COUNT(*) FROM passkeys", [], |r| r.get(0)).unwrap();
+        let active_tokens: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_tokens WHERE status = 'active'", [], |r| r.get(0))
+            .unwrap();
+        let revoked_has_ts: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_tokens WHERE id = 't-active' AND status = 'revoked' AND revoked_at IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let approved_passes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM approvals WHERE status = 'approved'", [], |r| r.get(0))
+            .unwrap();
+        let revoked_reason: String = conn
+            .query_row("SELECT reason FROM approvals WHERE status = 'revoked'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(revoked_reason, "restore");
+        let pending_approvals: i64 = conn
+            .query_row("SELECT COUNT(*) FROM approvals WHERE status = 'pending'", [], |r| r.get(0))
+            .unwrap();
+        let consumed_approvals: i64 = conn
+            .query_row("SELECT COUNT(*) FROM approvals WHERE status = 'consumed'", [], |r| r.get(0))
+            .unwrap();
+        let active_policy_auths: i64 = conn
+            .query_row("SELECT COUNT(*) FROM policy_authorizations WHERE status = 'active'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            (
+                passkey_count,
+                active_tokens,
+                revoked_has_ts,
+                approved_passes,
+                pending_approvals,
+                consumed_approvals,
+                active_policy_auths,
+            ),
+            (0, 0, 1, 0, 1, 1, 0)
+        );
+        // The `ops.restored` ledger event records both `credential_counts` and `revoked_sessions`.
+        let payload_str: String = conn
+            .query_row(
+                "SELECT payload FROM event_log WHERE channel = 'ops.restored' ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&payload_str).unwrap();
+        assert_eq!(payload["credential_counts"]["passkeys"], 1);
+        assert_eq!(payload["credential_counts"]["agent_tokens"], 2);
+        assert_eq!(payload["credential_counts"]["approvals"], 3);
+        assert_eq!(payload["revoked_sessions"]["passkeys"], 1);
+        assert_eq!(payload["revoked_sessions"]["agent_tokens"], 1);
+        assert_eq!(payload["revoked_sessions"]["approvals"], 1);
+        assert_eq!(payload["revoked_sessions"]["policy_authorizations"], 1);
+
+        // `revoke_sessions_only: true` (rehearsal mode) revokes transient sessions
+        // while keeping passkeys, agent_tokens, approvals, and policy_authorizations intact.
+        let rehearsal_dest = dir.path().join("rehearsal.db");
+        let rehearsal_rep = restore_database(
+            &bak,
+            &rehearsal_dest,
+            RestoreOptions {
+                expected_sha256: Some(bak_rep.sha256),
+                revoke_sessions: true,
+                revoke_sessions_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rehearsal_rep.revoked_sessions.get("ui_sessions"), Some(&1));
+        assert_eq!(rehearsal_rep.revoked_sessions.get("passkeys"), None);
+        assert_eq!(rehearsal_rep.revoked_sessions.get("agent_tokens"), None);
+        assert_eq!(rehearsal_rep.revoked_sessions.get("approvals"), None);
+        assert_eq!(rehearsal_rep.revoked_sessions.get("policy_authorizations"), None);
+        let rconn = open_read_only(&rehearsal_dest).unwrap();
+        assert_eq!(
+            rconn.query_row::<i64, _, _>("SELECT COUNT(*) FROM passkeys", [], |r| r.get(0)).unwrap(),
+            1
+        );
+        assert_eq!(
+            rconn
+                .query_row::<i64, _, _>(
+                    "SELECT COUNT(*) FROM agent_tokens WHERE status = 'active'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            rconn
+                .query_row::<i64, _, _>("SELECT COUNT(*) FROM approvals WHERE status = 'approved'", [], |r| r
+                    .get(0),)
+                .unwrap(),
+            1
+        );
+
+        // Minimal `agent_tokens` schema without `revoked_at` column still revokes cleanly.
+        let min_bak = tokens_backup(dir.path());
+        let min_dest = dir.path().join("min-tokens-dest.db");
+        let min_rep = restore_database(
+            &min_bak,
+            &min_dest,
+            RestoreOptions { allow_unpinned: true, revoke_sessions: true, ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(min_rep.credential_counts.get("agent_tokens"), Some(&1));
+        assert_eq!(min_rep.revoked_sessions.get("agent_tokens"), Some(&1));
+        let mconn = open_read_only(&min_dest).unwrap();
+        assert_eq!(
+            mconn
+                .query_row::<String, _, _>("SELECT status FROM agent_tokens WHERE id = 'tok-1'", [], |r| r
+                    .get(0))
+                .unwrap(),
+            "revoked"
+        );
     }
 }

@@ -229,10 +229,12 @@ fn rehearsal_create(
             keep_safety_backup: false,
             // The marker is honoured only by builds that know it, so a copy
             // carries no usable UI session, login link, OAuth grant or node
-            // session credential. Revocation changes status columns only, so
-            // the rehearsal's row counts are unaffected. Agent tokens stay
-            // (see LIVE_TOKENS).
+            // session credential. Revocation is limited to transient session
+            // tables (`revoke_sessions_only: true`) so `agent_tokens`,
+            // `passkeys`, and `approvals` keep the source store's row counts
+            // for identity-migration preflight parity (see LIVE_TOKENS).
             revoke_sessions: true,
+            revoke_sessions_only: true,
             expected_schema: Some((ua_tools::schema_parts(), ua_tools::optional_schema_parts())),
         },
     )?;
