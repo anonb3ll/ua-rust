@@ -34,9 +34,11 @@ Every choice below follows [design-principles.md](design-principles.md):
 - **One mechanism per concern (#3):** Budget overrides use the existing
   `approvals` queue and cryptographic approval receipts — never a second
   bypass table or magic flag. Stopping an active run that crosses a `block`
-  budget uses the existing `ua_store::dispatch_halt` mechanism
-  (`crates/ua-store/src/dispatch_halt.rs`, `active_halt`) — never a parallel
-  halt mechanism.
+  budget extends the existing `ua_store::dispatch_halt` module
+  (`crates/ua-store/src/dispatch_halt.rs`) with an additive run-halt schema
+  part (`dispatch.v6.run_halt`) and a dedicated run-scoped query
+  (`active_run_halt`), keeping global/org admission checks (`active_halt`)
+  separate — never inventing a parallel halt subsystem.
 - **Provable history (#4):** Every recorded spend event, budget warning,
   budget refusal, and override grant appends a hash-chained `event_log` row
   carrying `org_id` and a stamped principal `actor: {org_id, kind, id}`.
@@ -371,24 +373,39 @@ same remaining headroom:
 | `task_update(status="doing")` | `crates/ua-tools/src/families/tasks/write.rs` | Checked identically to a new claim when transitioning into `doing` |
 | `dispatch_start` | `crates/ua-tools/src/families/dispatch/executor.rs` | Checked inside the launch transaction beside `active_halt`; refuses launching a new local or remote run under `block` |
 | `node_dispatch` | `crates/ua-tools/src/families/node_queue/mod.rs` | Checked inside the enqueue transaction beside `active_halt`; refuses queueing work under `block` |
-| `cost_record` (in-flight spend on active run) | `crates/ua-cost/` / `crates/ua-tools/` | Under `block`: when an active run (`run_id IS NOT NULL`) crosses `committed >= effective_limit`, atomically raise a run-scoped halt via `ua_store::dispatch_halt` (`active_halt`), emit `agent.budget.run_stop` once, and return `budget_stop: true`; under `warn`: emit `agent.budget.warning` once and return `budget_warnings` |
+| `cost_record` (in-flight spend on active run) | `crates/ua-cost/` / `crates/ua-tools/` | Under `block`: when an active run (`run_id IS NOT NULL`) crosses `committed >= effective_limit`, atomically insert a run-scoped halt in `dispatch_run_halts` (`dispatch.v6.run_halt`, consulted via `active_run_halt`), emit `agent.budget.run_stop` once, and return `budget_stop: true`; under `warn`: emit `agent.budget.warning` once and return `budget_warnings` |
 
 #### In-Flight Hard-Stop Enforcement
 
 A `block` budget stops active work as well as new admissions; `run_stop` is
 **never advisory-only**. Two concrete mechanisms enforce the cap atomically:
 
-1. **Run-scoped halt via `ua_store::dispatch_halt` (`crates/ua-store/src/dispatch_halt.rs`, `active_halt`):**
+1. **Run-scoped halt via `ua_store::dispatch_halt` (`dispatch.v6.run_halt` + `active_run_halt`):**
+   `dispatch_halts` (`dispatch.v5.kill_switch`) has `scope TEXT PRIMARY KEY`,
+   a global/org `CHECK` constraint, and an immutable-scope trigger, so run
+   halts must not be stuffed into `dispatch_halts` or returned by
+   `active_halt(conn, org)` (otherwise `node_queue/claim.rs:174` and
+   admission gates would refuse every other run in that organization).
+   Instead, Slice S3 opens an additive schema part **`dispatch.v6.run_halt`**
+   (pinned in `crates/ua-tools/tests/fixtures/schema_part_names.txt` beside
+   `dispatch.v5.kill_switch`) adding a tenant-scoped `dispatch_run_halts`
+   table `(org_id, run_id, reason, actor, created_at, cleared_at)` and splits
+   the `ua_store::dispatch_halt` query API cleanly:
+   - **Admissions consult global/org halts only:** `dispatch_start`,
+     `node_dispatch`, and `node_queue/claim.rs` continue to call
+     `active_halt(conn, org)` (global `*` or org `<org_id>` only), so a
+     run-scoped budget halt never blocks unrelated runs in the same org.
+   - **Live execution & reaper consult global/org/that-run:**
+     `dispatch/executor.rs`, `dispatch/reaper.rs`, `dispatch/halt.rs`, and
+     in-flight node heartbeat cancellation call a dedicated
+     `active_run_halt(conn, org, run_id)` (checking global `*`, org
+     `<org_id>`, or an uncleared `dispatch_run_halts` row for `run_id`).
    When `cost_record` or a gate evaluation observes `committed >= effective_limit`
    on a `block` budget during an active run, the same `BEGIN IMMEDIATE`
-   transaction raises a run-scoped halt in the existing `ua_store::dispatch_halt`
-   mechanism (extending `active_halt` to evaluate global `*`, org `<org_id>`,
-   and run-scoped halts, and clearing the run-scoped halt when the run reaches
-   a terminal transition) and appends `agent.budget.run_stop` once. Because the
-   dispatch supervisor (`crates/ua-tools/src/families/dispatch/executor.rs`),
-   node queue (`crates/ua-tools/src/families/node_queue/`), and reaper already
-   honour `active_halt` to kill and finalize runs cleanly, no second halt
-   mechanism is invented and an executor-managed run cannot ignore the cap.
+   transaction inserts the `dispatch_run_halts` row and appends
+   `agent.budget.run_stop` once; the row is marked cleared when the run
+   reaches a terminal transition. No parallel halt subsystem is invented,
+   and an executor-managed run cannot ignore the cap.
 2. **Lease-renewal refusal (`budget_exceeded`):**
    `task_claim` lease renewals by the current holder are **refused** with
    `UaError::denied("budget_exceeded", ...)` once `committed >= effective_limit`
@@ -480,7 +497,7 @@ signed evidence bundle with `ua-verify`.
 | **S0** (this doc) | Red tier (policy surface design review) | `docs/cost-ledger.md` design sign-off; zero code, zero schema slot |
 | **S1** | Red tier (schema slot `cost.v1`) | `crates/ua-cost/` crate, additive `cost.v1` migration (`cost_events`, `budget_overrides`, pinned in `tests/fixtures/schema_part_names.txt`), `cost_record`, `cost_rollup`, `agent.cost.recorded` in `crates/ua-store/src/evidence_bundle/export_schema.rs`, two-org isolation (`*_tenant`), sticky-invariant & idempotency tests |
 | **S2** | Red tier (policy surface) | `budgets:` block in `policy.yaml` (`ua-tools/src/policy.rs`), fail-closed parser, `budget_status` and `agent.budget.warning` (including `uncovered_unknown_runs` / `uncovered_unknown_microusd`), `budget_override_request` / `budget_override_revoke` with `Authority::Operator` approval-receipt tests |
-| **S3** | Red tier (claim/dispatch gates) | `BEGIN IMMEDIATE` hard-stop & warn gates in `task_claim`, `task_update`, `dispatch_start`, `node_dispatch`, and `cost_record`; run-scoped halt via `ua_store::dispatch_halt` (`active_halt`) + `budget_exceeded` refusal on lease renewals past a `block` cap; concurrent `BEGIN IMMEDIATE` claim serialization tests |
+| **S3** | Red tier (schema slot `dispatch.v6.run_halt` + claim/dispatch gates) | Additive `dispatch.v6.run_halt` schema part (`dispatch_run_halts`, pinned in `crates/ua-tools/tests/fixtures/schema_part_names.txt`) + `active_run_halt(conn, org, run_id)` query split (admissions consult global/org `active_halt` only; executor/reaper/in-flight heartbeat consult global/org/that-run `active_run_halt`); `BEGIN IMMEDIATE` hard-stop & warn gates in `task_claim`, `task_update`, `dispatch_start`, `node_dispatch`, and `cost_record`; `budget_exceeded` refusal on lease renewals past a `block` cap; concurrent `BEGIN IMMEDIATE` claim serialization tests and regression proof that a run halt does not block other runs in the same org |
 | **S4** | Normal tier | Executor / node-queue usage parsers (Claude Code, Codex, Antigravity) reporting via `cost_record` with sticky `cost_complete` & billing detection; read-only `/api/costs` UI view |
 
 ## 11. Open Decisions for Sign-Off
