@@ -78,11 +78,10 @@ attribution_predicate ua-tools/src/families/runs.rs 1
 attribution_predicate ua-tools/src/families/zulip.rs 1
 attribution_predicate ua-tools/src/policy.rs 2
 
-# caller_label_bind: 18 in 9 files
+# caller_label_bind: 13 in 8 files
 caller_label_bind ua-tools/src/approvals.rs 4
 caller_label_bind ua-tools/src/families/dispatch/tools.rs 1
 caller_label_bind ua-tools/src/families/managed_secrets.rs 1
-caller_label_bind ua-tools/src/families/mcp/mod.rs 5
 caller_label_bind ua-tools/src/families/relay/mod.rs 3
 caller_label_bind ua-tools/src/families/workflows/engine.rs 1
 caller_label_bind ua-tools/src/families/zulip.rs 1
