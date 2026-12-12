@@ -446,3 +446,192 @@ async fn mcp_task_and_memory_resources_match_tool_authorization_and_visibility()
         );
     }
 }
+
+#[tokio::test]
+async fn mcp_org_skill_prompts_enforce_isolation_yanks_profile_and_audit() {
+    let mut cfg = common::config();
+    cfg.profiles.insert("builder-1".into(), "developer".into());
+    cfg.profiles.insert("op-restricted".into(), "operator".into());
+    let hub = TestHub::new(cfg);
+
+    let seed_skill = |org: &str, name: &str, version: i64, content: &str| {
+        let hash = digest(content);
+        let (org, name, content) = (org.to_string(), name.to_string(), content.to_string());
+        hub.state
+            .hub
+            .db()
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO skill_versions \
+                     (org_id, name, version, content_hash, source, content, published_by, published_at) \
+                     VALUES (?1, ?2, ?3, ?4, 'test', ?5, 'operator', '2026-12-12T00:00:00+00:00')",
+                    rusqlite::params![org, name, version, hash, content],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, memory_default_visibility, created_at) \
+                 VALUES (?1, ?1, 'Org B', '[\"developer\",\"operator\"]', 'org', '2026-01-01T00:00:00+00:00')",
+                [ORG_B],
+            )?;
+            let now = "2026-01-01T00:00:00+00:00";
+            for (tok, label, org) in [
+                (TOKEN_A1, "builder-1", ua_core::DEFAULT_ORG),
+                (TOKEN_OP, "op-restricted", ua_core::DEFAULT_ORG),
+                (TOKEN_B1, "orgb-builder", ORG_B),
+            ] {
+                tx.execute(
+                    "INSERT INTO agent_tokens (org_id, token_hash, agent_label, issued_by, issued_at, status) \
+                     VALUES (?1, ?2, ?3, 'test', ?4, 'active')",
+                    rusqlite::params![org, digest(tok), label, now],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Seed Org A skills: `release-check` v1 (live), `release-check` v2 (yanked),
+    // and Org B skill: `orgb-deploy` v1 + `release-check` v1 (independent org copy).
+    let a_v1 = "---\nname: release-check\ndescription: Org A v1\n---\nOrg A release checklist v1.\n";
+    let a_v2 = "---\nname: release-check\ndescription: Org A v2\n---\nOrg A yanked release checklist v2.\n";
+    let b_only = "---\nname: orgb-deploy\ndescription: Org B only\n---\nOrg B confidential deploy guide.\n";
+    let b_same =
+        "---\nname: release-check\ndescription: Org B v1\n---\nOrg B independent release checklist v1.\n";
+    seed_skill(ua_core::DEFAULT_ORG, "release-check", 1, a_v1);
+    seed_skill(ua_core::DEFAULT_ORG, "release-check", 2, a_v2);
+    seed_skill(ORG_B, "orgb-deploy", 1, b_only);
+    seed_skill(ORG_B, "release-check", 1, b_same);
+
+    // Yank Org A `release-check` v2.
+    let a_v2_hash = digest(a_v2);
+    hub.state
+        .hub
+        .db()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO skill_version_yanks (org_id, name, version, content_hash, yanked_by, yanked_at, reason) \
+                 VALUES ('default', 'release-check', 2, ?1, 'operator', '2026-12-12T00:05:00+00:00', 'superseded')",
+                [a_v2_hash],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. `initialize` advertises `prompts` alongside `tools` and `resources`.
+    let (sid_a1, init_a1) = mcp_open(&hub, TOKEN_A1).await;
+    assert!(init_a1["capabilities"]["prompts"].is_object(), "missing prompts capability: {init_a1}");
+
+    // 2. `prompts/list` in Org A lists `skill:release-check@1` only (omits yanked v2 and Org B skills).
+    let list_a = mcp_rpc(&hub, TOKEN_A1, &sid_a1, 2, "prompts/list", json!({})).await;
+    let names_a: Vec<&str> =
+        list_a["result"]["prompts"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+    assert_eq!(names_a, vec!["skill:release-check@1"], "Org A prompts/list wrong: {list_a}");
+
+    // 3. `prompts/get` returns Org A's exact reviewed content for `skill:release-check@1`.
+    let got_a =
+        mcp_rpc(&hub, TOKEN_A1, &sid_a1, 3, "prompts/get", json!({ "name": "skill:release-check@1" })).await;
+    assert!(got_a.get("error").is_none(), "prompts/get failed: {got_a}");
+    assert_eq!(got_a["result"]["messages"][0]["role"], "user");
+    assert_eq!(got_a["result"]["messages"][0]["content"]["text"], a_v1);
+
+    // 4. Yanked version refusal equivalence (`prompts/get` matches `tools/call skill_registry(get)`).
+    let tool_yank_err = mcp_tool_err(
+        &hub,
+        TOKEN_A1,
+        &sid_a1,
+        4,
+        "skill_registry",
+        json!({ "action": "get", "params": { "name": "release-check", "version": 2 } }),
+    )
+    .await;
+    let prompt_yank_err =
+        mcp_rpc(&hub, TOKEN_A1, &sid_a1, 5, "prompts/get", json!({ "name": "skill:release-check@2" })).await;
+    assert_eq!(prompt_yank_err["error"]["code"], MCP_INVALID_REQUEST, "{prompt_yank_err}");
+    assert_eq!(
+        prompt_yank_err["error"]["data"], tool_yank_err,
+        "yanked prompt error drifted from skill_registry(get)"
+    );
+    assert_eq!(tool_yank_err["reason_code"], "yanked", "{tool_yank_err}");
+
+    // 5. Cross-org isolation: Org A cannot see or fetch Org B's `orgb-deploy@1`
+    //    (answers `not_found` `-32002` identically to `skill_registry(get)`),
+    //    and Org B's `skill:release-check@1` resolves to Org B's own content.
+    let tool_cross_err = mcp_tool_err(
+        &hub,
+        TOKEN_A1,
+        &sid_a1,
+        6,
+        "skill_registry",
+        json!({ "action": "get", "params": { "name": "orgb-deploy", "version": 1 } }),
+    )
+    .await;
+    let prompt_cross_err =
+        mcp_rpc(&hub, TOKEN_A1, &sid_a1, 7, "prompts/get", json!({ "name": "skill:orgb-deploy@1" })).await;
+    assert_eq!(prompt_cross_err["error"]["code"], MCP_RESOURCE_NOT_FOUND, "{prompt_cross_err}");
+    assert_eq!(
+        prompt_cross_err["error"]["data"], tool_cross_err,
+        "cross-org prompt error drifted from skill_registry(get)"
+    );
+
+    let (sid_b1, _) = mcp_open(&hub, TOKEN_B1).await;
+    let list_b = mcp_rpc(&hub, TOKEN_B1, &sid_b1, 2, "prompts/list", json!({})).await;
+    let names_b: Vec<&str> =
+        list_b["result"]["prompts"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+    assert_eq!(names_b, vec!["skill:orgb-deploy@1", "skill:release-check@1"], "{list_b}");
+    let got_b =
+        mcp_rpc(&hub, TOKEN_B1, &sid_b1, 3, "prompts/get", json!({ "name": "skill:release-check@1" })).await;
+    assert_eq!(got_b["result"]["messages"][0]["content"]["text"], b_same);
+
+    // 6. Profile enforcement & zero-existence-leak: enforced `Profile::Operator` lacks
+    //    `skill_registry`, so `prompts/list` returns empty and `prompts/get` fails with
+    //    the exact same `profile_denied` payload as `tools/call skill_registry`.
+    let (sid_op, _) = mcp_open(&hub, TOKEN_OP).await;
+    let list_op = mcp_rpc(&hub, TOKEN_OP, &sid_op, 2, "prompts/list", json!({})).await;
+    assert!(list_op["result"]["prompts"].as_array().unwrap().is_empty(), "existence leak for op: {list_op}");
+
+    let op_tool_err = mcp_tool_err(
+        &hub,
+        TOKEN_OP,
+        &sid_op,
+        3,
+        "skill_registry",
+        json!({ "action": "get", "params": { "name": "release-check", "version": 1 } }),
+    )
+    .await;
+    let op_prompt_err =
+        mcp_rpc(&hub, TOKEN_OP, &sid_op, 4, "prompts/get", json!({ "name": "skill:release-check@1" })).await;
+    assert_eq!(op_prompt_err["error"]["code"], MCP_INVALID_REQUEST, "{op_prompt_err}");
+    assert_eq!(
+        op_prompt_err["error"]["data"], op_tool_err,
+        "profile_denied prompt error drifted from skill_registry(get)"
+    );
+    assert_eq!(op_tool_err["reason_code"], "profile_denied", "{op_tool_err}");
+
+    // 7. Malformed/unpinned prompt names fail closed with invalid_params (`-32602`).
+    for bad in ["release-check@1", "skill:release-check", "skill:release-check@0", "skill:bad/name@1"] {
+        let err = mcp_rpc(&hub, TOKEN_A1, &sid_a1, 8, "prompts/get", json!({ "name": bad })).await;
+        assert_eq!(err["error"]["code"], -32602, "bad prompt {bad:?} must be invalid_params: {err}");
+    }
+
+    // 8. Governed `tool_calls` audit trail records `skill_registry` reads from `prompts/get`.
+    let count: i64 = hub
+        .state
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM tool_calls WHERE caller = 'builder-1' AND transport = 'mcp' AND tool = 'skill_registry'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(count >= 4, "expected governed skill_registry audit rows for prompts/list+get, got {count}");
+}

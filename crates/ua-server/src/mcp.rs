@@ -1,18 +1,20 @@
 //! MCP adapter on the official `rmcp` SDK.
 //!
-//! Tool listing/calls and resource listing/reads are implemented by hand (not
-//! with the macro router) so every list is filtered per caller profile and
-//! session grant, and every read or call goes through the governed
-//! [`ua_tools::Registry::call`] path (never reading SQLite directly or
-//! bypassing organization, role, visibility, or audit checks).
+//! Tool listing/calls, resource listing/reads, and prompt listing/gets are
+//! implemented by hand (not with the macro router) so every list is filtered
+//! per caller profile and session grant, and every read, prompt get, or call
+//! goes through the governed [`ua_tools::Registry::call`] path (never reading
+//! SQLite directly or bypassing organization, role, visibility, yank, or audit
+//! checks).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, CallToolResult, Implementation, ListResourceTemplatesResult,
-    ListResourcesResult, ListToolsResult, PaginatedRequestParams, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
+    CallToolRequestParams, CallToolResponse, CallToolResult, GetPromptRequestParams, GetPromptResponse,
+    GetPromptResult, Implementation, ListPromptsResult, ListResourceTemplatesResult, ListResourcesResult,
+    ListToolsResult, PaginatedRequestParams, Prompt, PromptMessage, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate, Role,
     ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
@@ -92,6 +94,13 @@ const RESOURCE_TEMPLATES: &[ResourceTemplateSpec] = &[
 struct ResourceRoute {
     tool: &'static str,
     args: Value,
+}
+
+/// Parsed reference for an org-scoped MCP prompt (`skill:<name>@<version>`).
+#[derive(Debug, PartialEq, Eq)]
+struct SkillPromptRef {
+    name: String,
+    version: i64,
 }
 
 /// One MCP server instance. For stdio, `fixed_caller` is the local caller.
@@ -261,6 +270,45 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceRoute, ErrorData> {
     }
 }
 
+/// Parse a version-pinned MCP prompt name `skill:<name>@<version>`, failing
+/// closed on missing prefix, unpinned version, invalid skill name characters,
+/// or non-positive version numbers.
+fn parse_prompt_name(raw: &str) -> Result<SkillPromptRef, ErrorData> {
+    let rest = raw.strip_prefix("skill:").ok_or_else(|| {
+        ErrorData::invalid_params(
+            format!("unsupported prompt name {raw:?}; expected \"skill:<name>@<version>\""),
+            None,
+        )
+    })?;
+    let Some((name, ver_str)) = rest.rsplit_once('@') else {
+        return Err(ErrorData::invalid_params(
+            format!("prompt name {raw:?} must pin a version (\"skill:<name>@<version>\")"),
+            None,
+        ));
+    };
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('@')
+        || name.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(ErrorData::invalid_params(format!("invalid skill name in prompt {raw:?}"), None));
+    }
+    let version: i64 = ver_str
+        .parse()
+        .map_err(|_| ErrorData::invalid_params(format!("invalid skill version in prompt {raw:?}"), None))?;
+    if version <= 0 {
+        return Err(ErrorData::invalid_params(
+            format!("skill version must be positive in prompt {raw:?}"),
+            None,
+        ));
+    }
+    Ok(SkillPromptRef { name: name.to_string(), version })
+}
+
+fn short_hash(hash: &str) -> &str {
+    &hash[..hash.len().min(12)]
+}
+
 /// Map a governed [`UaError`] to an MCP JSON-RPC error, preserving `not_found`
 /// as `RESOURCE_NOT_FOUND` (`-32002`) and attaching the exact `UaError::to_json`
 /// payload in `data` so callers observe identical semantics to `tools/call`.
@@ -280,9 +328,11 @@ fn ua_error_to_mcp(err: UaError) -> ErrorData {
 
 impl ServerHandler for UaMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
-            .with_server_info(Implementation::new("ua-rust", env!("CARGO_PKG_VERSION")))
-            .with_instructions(crate::INSTRUCTIONS)
+        ServerConfig::new(
+            ServerCapabilities::builder().enable_tools().enable_resources().enable_prompts().build(),
+        )
+        .with_server_info(Implementation::new("ua-rust", env!("CARGO_PKG_VERSION")))
+        .with_instructions(crate::INSTRUCTIONS)
     }
 
     async fn list_tools(
@@ -366,6 +416,74 @@ impl ServerHandler for UaMcp {
         };
         Ok(ReadResourceResult::new(vec![content]).into())
     }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        let visible = self.visible_tool_names(&ctx).await;
+        if !visible.contains("skill_registry") {
+            return Ok(ListPromptsResult::with_all_items(Vec::new()));
+        }
+        let value = self
+            .invoke(&ctx, "skill_registry", json!({ "action": "list", "params": {} }))
+            .await
+            .map_err(ua_error_to_mcp)?;
+        let mut prompts: Vec<Prompt> = value["skills"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["yanked"] != json!(true))
+            .filter_map(|s| {
+                let name = s["name"].as_str()?;
+                let version = s["version"].as_i64().filter(|&v| v > 0)?;
+                let hash = s["content_hash"].as_str().unwrap_or("");
+                let desc = if hash.is_empty() {
+                    format!("Reviewed organization skill {name} v{version}")
+                } else {
+                    format!("Reviewed organization skill {name} v{version} (sha256:{})", short_hash(hash))
+                };
+                Some(
+                    Prompt::new(format!("skill:{name}@{version}"), Some(desc), None)
+                        .with_title(format!("{name} v{version}")),
+                )
+            })
+            .collect();
+        prompts.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(ListPromptsResult::with_all_items(prompts))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        ctx: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        let skill = parse_prompt_name(&request.name)?;
+        if request.arguments.as_ref().is_some_and(|m| !m.is_empty()) {
+            return Err(ErrorData::invalid_params("skill prompts do not accept arguments", None));
+        }
+        let value = self
+            .invoke(
+                &ctx,
+                "skill_registry",
+                json!({ "action": "get", "params": { "name": skill.name, "version": skill.version } }),
+            )
+            .await
+            .map_err(ua_error_to_mcp)?;
+        let content = value["content"]
+            .as_str()
+            .ok_or_else(|| ErrorData::internal_error("skill_registry response missing content", None))?;
+        let version = value["version"].as_i64().unwrap_or(skill.version);
+        let hash = value["content_hash"].as_str().unwrap_or("");
+        let desc = if hash.is_empty() {
+            format!("Reviewed organization skill {} v{}", skill.name, version)
+        } else {
+            format!("Reviewed organization skill {} v{} (sha256:{})", skill.name, version, short_hash(hash))
+        };
+        let msg = PromptMessage::new_text(Role::User, content);
+        Ok(GetPromptResult::new(vec![msg]).with_description(desc).into())
+    }
 }
 
 /// The Streamable HTTP service mounted at `/mcp`.
@@ -437,6 +555,34 @@ mod tests {
             "ua://memory/search/%00",
         ] {
             assert!(parse_resource_uri(bad).is_err(), "expected refusal for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn prompt_name_parser_accepts_pinned_skills_and_rejects_bad_inputs() {
+        assert_eq!(
+            parse_prompt_name("skill:release-check@1").unwrap(),
+            SkillPromptRef { name: "release-check".into(), version: 1 }
+        );
+        assert_eq!(
+            parse_prompt_name("skill:a1@42").unwrap(),
+            SkillPromptRef { name: "a1".into(), version: 42 }
+        );
+        for bad in [
+            "",
+            "release-check@1",
+            "skill:release-check",
+            "skill:@1",
+            "skill:release-check@",
+            "skill:release-check@0",
+            "skill:release-check@-2",
+            "skill:release-check@abc",
+            "skill:a/b@1",
+            "skill:a@b@1",
+            "skill:a b@1",
+            "skill:a\0b@1",
+        ] {
+            assert!(parse_prompt_name(bad).is_err(), "expected refusal for {bad:?}");
         }
     }
 }
