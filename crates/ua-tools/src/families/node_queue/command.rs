@@ -447,7 +447,7 @@ pub(crate) async fn node_command_adopt(ctx: ToolCtx, a: AdoptArgs) -> UaResult<V
                 "command_adopted",
                 json!({
                     "item_id": id, "owner_agent": cmd.owner_agent, "from_session": cmd.owner_session,
-                    "to_session": session, "actor": who,
+                    "to_session": session,
                 }),
                 &who,
             )?;

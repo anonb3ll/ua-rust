@@ -226,9 +226,72 @@ impl Card {
 /// forking it. Single-org behaviour is unchanged while this is the default org.
 const SCENARIO_ORG: &str = ua_core::DEFAULT_ORG;
 
+// --- the second organization (#2792) -----------------------------------------------------
+
+/// The organization the isolation checks below run beside the default one.
+///
+/// Its row is a fixture rather than a product path: `org_create` is refused
+/// `enrollment_closed` outside an identity-migration rehearsal until #2800, so
+/// this provisions B the way an enrolled tenant will exist. What the checks
+/// prove is isolation — that A and B cannot see each other — not enrolment.
+const OTHER_ORG: &str = "org-b";
+
+/// An id neither organization has, to compare a foreign answer against.
+const ABSENT_ID: &str = "abcdef012345";
+
+/// A name no organization holds: the unprovisioned tenant the refusal test
+/// measures against, distinct from `OTHER_ORG` which the checks provision.
+const UNPROVISIONED_ORG: &str = "org-unprovisioned";
+
+/// Text B owns that must never appear in anything A reads.
+const B_NOTE_TITLE: &str = "Wombat rotation plan";
+const B_NOTE_BODY: &str = "Rotate the wombat signing key before the quarter ends.";
+const B_TASK_TITLE: &str = "Wombat rotation task";
+const B_MAIL_BODY: &str = "The wombat rotation is scheduled for Thursday.";
+const B_STREAM_TITLE: &str = "Wombat stream sentinel";
+
+/// How A's answer about B's row is compared with its answer about a row that
+/// does not exist. The ids are normalized out, so the property is that the
+/// answer is the same *shape*: the same code and the same message naming the
+/// id it was asked about.
+fn same_as_absent(
+    got: &Result<Value, UaError>,
+    absent: &Result<Value, UaError>,
+    id: &str,
+) -> Result<(), String> {
+    match (got, absent) {
+        (Err(e), Err(m)) => {
+            ensure(e.code() == m.code(), format!("codes differ: {} / {}", e.code(), m.code()))?;
+            ensure(
+                e.to_string().replace(id, "ID") == m.to_string().replace(ABSENT_ID, "ID"),
+                format!("messages differ: {e} / {m}"),
+            )?;
+            Ok(())
+        }
+        (Ok(g), Ok(m)) => ensure(g == m, format!("answers differ: {g} / {m}")),
+        other => Err(format!("one answered and the other did not: {other:?}")),
+    }
+}
+
+fn provision_other_org(hub: &Hub) {
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org', ?1, ?1, 'Org B', ?2, '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![
+                    OTHER_ORG,
+                    r#"["developer","lead","reviewer","coordinator"]"#
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
 // --- identities -------------------------------------------------------------------------
 
-fn caller(label: &str, kind: ActorKind, profile: Profile, transport: Transport) -> Caller {
+fn caller_in(org: &str, label: &str, kind: ActorKind, profile: Profile, transport: Transport) -> Caller {
     Caller {
         label: label.into(),
         kind,
@@ -236,10 +299,20 @@ fn caller(label: &str, kind: ActorKind, profile: Profile, transport: Transport) 
         enforce_profile: true,
         session_key: Some(format!("{label}-session")),
         transport,
-        org_id: SCENARIO_ORG.into(),
+        org_id: org.into(),
         principal_kind: None,
         principal_id: None,
     }
+}
+
+fn caller(label: &str, kind: ActorKind, profile: Profile, transport: Transport) -> Caller {
+    caller_in(SCENARIO_ORG, label, kind, profile, transport)
+}
+
+/// The same label in the second organization: `builder-1` exists in A and in B,
+/// which is the two-organization case both may choose.
+fn b_caller(label: &str, kind: ActorKind, profile: Profile, transport: Transport) -> Caller {
+    caller_in(OTHER_ORG, label, kind, profile, transport)
 }
 
 /// Plans and delegates, and runs the merge (there is no separate release
@@ -437,6 +510,9 @@ impl Scenario {
         // `ua serve` runs the hub-owner bootstrap before serving (slice M2);
         // a human bearer token acts as one only once it has (slice M2b).
         ua_tools::people::bootstrap(&hub).unwrap();
+        // The second organization (#2792) the isolation checks run beside this
+        // one. Provisioning only; the checks are what make the isolation claim.
+        provision_other_org(&hub);
         let state = AppState::new(hub, Arc::new(builtin_registry()));
         let app = ua_server::router(state.clone(), CancellationToken::new());
         let th = TestHub { state, app };
@@ -1858,13 +1934,193 @@ async fn outsider_view(
 }
 
 async fn check_isolation(s: &Scenario, card: &mut Card) {
-    let other_org = "only the default organization can exist (no second organization can be created or \
-                     authenticated into), so there is no caller in another organization to test";
-    card.not_built(4, "isolation.other-org-direct-reads", other_org);
-    card.not_built(4, "isolation.other-org-retrieval-and-explanations", other_org);
-    card.not_built(4, "isolation.other-org-handoffs", other_org);
-    card.not_built(4, "isolation.other-org-streams", other_org);
-    card.not_built(4, "isolation.other-org-exports", other_org);
+    // --- two organizations on one hub (#2792) ---------------------------------------------
+    // B is provisioned beside A with the same agent labels, and every answer A
+    // gives about B's rows is the answer it gives about a row that does not
+    // exist. Provisioning is the precondition; these five checks are the
+    // isolation claim, driven through the tools rather than read from a doc.
+    let a_lead = lead();
+    let a_builder = builder();
+    let a_reviewer = reviewer();
+    let b_lead = b_caller("lead-1", ActorKind::Agent, Profile::Coordinator, Transport::Mcp);
+    let b_builder = b_caller("builder-1", ActorKind::Agent, Profile::Developer, Transport::Mcp);
+    let b_reviewer = b_caller("builder-2", ActorKind::Agent, Profile::Developer, Transport::Http);
+
+    // B's own records, written through the tools with a B caller, so every row
+    // below is a real one the hub wrote rather than a seeded fixture.
+    let b_note = s
+        .must(
+            &b_builder,
+            "memory_save",
+            json!({ "title": B_NOTE_TITLE, "content": B_NOTE_BODY, "tags": ["wombat"] }),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b_task = s.must(&b_lead, "task_add", json!({ "title": B_TASK_TITLE })).await["id"].as_i64().unwrap();
+
+    // Direct reads: every tool that takes a note id, asked about B's note.
+    let probes = [
+        ("memory_get", json!({ "id": "ID", "count_access": false })),
+        ("memory_delete", json!({ "id": "ID" })),
+        ("memory_feedback", json!({ "id": "ID", "signal": "wrong" })),
+        ("memory_save", json!({ "id": "ID", "content": "replaced" })),
+        ("platform_object_get", json!({ "kind": "memory_note", "id": "ID" })),
+    ];
+    let mut direct = Vec::new();
+    for (tool, args) in probes {
+        let with = |id: &str| {
+            serde_json::from_str::<Value>(&args.to_string().replace("\"ID\"", &format!("\"{id}\""))).unwrap()
+        };
+        direct.push((
+            tool,
+            s.call(&a_builder, tool, with(&b_note)).await,
+            s.call(&a_builder, tool, with(ABSENT_ID)).await,
+        ));
+    }
+    card.check(
+        4,
+        "isolation.other-org-direct-reads",
+        (|| {
+            for (tool, got, absent) in &direct {
+                same_as_absent(got, absent, &b_note).map_err(|e| format!("{tool}: {e}"))?;
+            }
+            Ok(format!(
+                "A's answer about B's note is A's answer about a missing id for {} note-id tools: {}",
+                direct.len(),
+                direct.iter().map(|(t, _, _)| *t).collect::<Vec<_>>().join(", ")
+            ))
+        })(),
+    );
+
+    // Retrieval: B's rows never enter A's search, list, task list or the
+    // explanations they carry, while B still finds its own.
+    let a_search =
+        s.ok(&a_builder, "memory_search", json!({ "query": "wombat rotation", "limit": 50 })).await;
+    let a_list = s.ok(&a_builder, "memory_list", json!({})).await;
+    let a_tasks = s.ok(&a_lead, "task_list", json!({ "status": "all", "limit": 100 })).await;
+    let b_search =
+        s.ok(&b_builder, "memory_search", json!({ "query": "wombat rotation", "limit": 50 })).await;
+    card.check(
+        4,
+        "isolation.other-org-retrieval-and-explanations",
+        (|| {
+            let b = b_search?;
+            let own = b["results"].as_array().cloned().unwrap_or_default();
+            ensure(
+                own.iter().any(|h| h["id"] == b_note.as_str()),
+                format!("B's own search does not find B's note, so the control fails: {b}"),
+            )?;
+            let a = a_search?;
+            let hits = a["results"].as_array().cloned().unwrap_or_default();
+            ensure(
+                hits.iter().all(|h| h["id"] != b_note.as_str() && !h.to_string().contains(B_NOTE_TITLE)),
+                format!("A's search returned B's note or named it: {a}"),
+            )?;
+            let l = a_list?;
+            ensure(
+                l["items"].as_array().is_some_and(|items| items.iter().all(|i| i["id"] != b_note.as_str())),
+                format!("A's list returned B's note: {l}"),
+            )?;
+            let t = a_tasks?;
+            ensure(
+                t["tasks"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().all(|r| r["id"].as_i64() != Some(b_task))),
+                format!("A's task list returned B's task {b_task}: {t}"),
+            )?;
+            Ok(format!(
+                "B finds its own note; A's search ({} hits), list and task list carry no B row",
+                hits.len()
+            ))
+        })(),
+    );
+
+    // Handoffs: the same label in two organizations, one mailbox each.
+    s.must(&b_lead, "message_send", json!({ "act": "inform", "to_agent": "builder-2", "body": B_MAIL_BODY }))
+        .await;
+    let a_inbox = s.ok(&a_reviewer, "message_list", json!({ "limit": 200 })).await;
+    let b_inbox = s.ok(&b_reviewer, "message_list", json!({ "limit": 200 })).await;
+    card.check(
+        4,
+        "isolation.other-org-handoffs",
+        (|| {
+            let b = b_inbox?;
+            ensure(
+                b["messages"].as_array().is_some_and(|m| m.iter().any(|r| r["body"] == B_MAIL_BODY)),
+                format!("B's builder-2 cannot see B's handoff, so the control fails: {b}"),
+            )?;
+            let a = a_inbox?;
+            ensure(
+                a["messages"].as_array().is_some_and(|m| m.iter().all(|r| r["body"] != B_MAIL_BODY)),
+                format!("A's builder-2 sees B's handoff: {a}"),
+            )?;
+            Ok("B's builder-2 has B's handoff; A's builder-2 has no message carrying it".into())
+        })(),
+    );
+
+    // Streams: A's event stream, opened with A's own token, never carries B.
+    let mut req = get("/api/events/stream?channel_prefix=agent.", None, Some(OUTSIDER_TOKEN));
+    req.headers_mut().insert("last-event-id", "0".parse().unwrap());
+    let resp = s.th.send(req).await;
+    let status = resp.status();
+    let stream = if status == StatusCode::OK {
+        s.must(&b_builder, "memory_save", json!({ "title": B_STREAM_TITLE, "content": B_NOTE_BODY })).await;
+        s.must(&a_builder, "task_add", json!({ "title": "Stream sentinel (two-org)" })).await;
+        let own = s.last_seq();
+        Some(read_sse(resp, |t| t.contains(&format!("id: {own}\n"))).await)
+    } else {
+        None
+    };
+    card.check(
+        4,
+        "isolation.other-org-streams",
+        (|| {
+            let text = stream.ok_or_else(|| format!("A's event stream refused: {}", status))?;
+            ensure(
+                !text.contains(B_STREAM_TITLE),
+                format!("A's stream carries B's write ({B_STREAM_TITLE})"),
+            )?;
+            Ok(format!(
+                "A's stream backfills {} bytes and carries no B write made while it was open",
+                text.len()
+            ))
+        })(),
+    );
+
+    // Exports: A's tasks and memory exports carry no B row.
+    let a_memory_export = s
+        .ok(&a_lead, "export_data", json!({ "action": "memory", "params": { "write_to_vault": false } }))
+        .await;
+    let a_tasks_export = s
+        .ok(
+            &a_lead,
+            "export_data",
+            json!({ "action": "tasks", "params": { "format": "json", "write_to_vault": false } }),
+        )
+        .await;
+    card.check(
+        4,
+        "isolation.other-org-exports",
+        (|| {
+            let memory = a_memory_export?;
+            let tasks = a_tasks_export?;
+            for (what, export) in [("memory", &memory), ("tasks", &tasks)] {
+                let content = export["content"].as_str().unwrap_or_default();
+                ensure(
+                    !content.contains(&b_note)
+                        && !content.contains(B_NOTE_TITLE)
+                        && !content.contains(B_TASK_TITLE),
+                    format!("A's {what} export carries a B row: {export}"),
+                )?;
+            }
+            Ok(format!(
+                "A's memory export ({} rows) and tasks export ({} rows) carry no B row",
+                memory["rows"], tasks["rows"]
+            ))
+        })(),
+    );
     card.not_built(
         4,
         "isolation.same-org-restricted-memory",
@@ -2401,8 +2657,10 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
 async fn an_unprovisioned_organization_is_denied_and_serves_nothing() {
     let s = Scenario::new();
 
+    // An id no organization holds. `org-b` itself is provisioned for the
+    // isolation checks, so the refusal is measured against a third name.
     let stranger = Caller {
-        org_id: "org-b".into(),
+        org_id: UNPROVISIONED_ORG.into(),
         ..caller("builder-1", ActorKind::Agent, Profile::Developer, Transport::Mcp)
     };
     let err = s
@@ -2411,7 +2669,7 @@ async fn an_unprovisioned_organization_is_denied_and_serves_nothing() {
         .expect_err("an unknown organization must not be served");
     let text = format!("{err}");
     assert!(text.contains("unknown organization"), "unexpected refusal: {text}");
-    assert!(text.contains("org-b"), "the refusal must name the organization: {text}");
+    assert!(text.contains(UNPROVISIONED_ORG), "the refusal must name the organization: {text}");
 
     // Control: the identical call as the default organization succeeds, so the
     // refusal above is about the organization and not about the call.

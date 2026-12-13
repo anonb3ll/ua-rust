@@ -952,10 +952,11 @@ tick sees `status: "in_progress"` instead of building an overlapping range.
 ### Manual anchoring and verification
 
 ```sh
-ua evidence anchor                              # push the next unanchored range
-ua evidence verify-anchor                       # GET anchors from sink and verify local chain
-ua evidence verify-anchor --anchor-file a.json  # verify offline against JSON/NDJSON file
-ua evidence verify-anchor --local               # verify against local ledger_anchors rows only
+ua evidence anchor                                                  # push the next unanchored range
+ua evidence anchor --discard-pending --reason "<why>"               # clear a permanently rejected pending record and ledger the discard
+ua evidence verify-anchor                                           # GET anchors from sink and verify local chain
+ua evidence verify-anchor --anchor-file a.json                      # verify offline against JSON/NDJSON file
+ua evidence verify-anchor --local                                   # verify against local ledger_anchors rows only
 ```
 
 `ua evidence verify-anchor` sorts fetched anchors by `(from_seq, to_seq)`
@@ -1002,7 +1003,13 @@ evaluates the `ledger_anchor` capability with zero network calls:
 2. Restore connectivity or credentials to the off-box sink and run
    `ua evidence anchor` (or wait for the next `ua serve` interval). A successful
    push resets `consecutive_failures` and `last_error`, returning `ledger_anchor`
-   to `LIVE`.
+   to `LIVE`. If the sink permanently rejected the in-flight pending record
+   (for example HTTP 4xx after a sink migration) and retrying that exact range
+   can never succeed, run `ua evidence anchor --discard-pending --reason "<why>"`
+   once no active claim lease is held: it atomically clears `pending_record_json`
+   and appends `evidence.anchor.pending_discarded` to `event_log`, so the next
+   `ua evidence anchor` rebuilds a single contiguous range from
+   `last_anchored_seq + 1` through the new head (including the discard event).
 3. Run `ua evidence verify-anchor` (or `--anchor-file` from the off-box store)
    to confirm `status: "match"` across every anchored `(from_seq, to_seq)` range.
    If `verify-anchor` reports `diverged`, treat the local database as tampered

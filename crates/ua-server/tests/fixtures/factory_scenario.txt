@@ -40,11 +40,11 @@
 3 release.one-time-approval-binds-revision pass
 3 release.requires-review-at-head pass
 
-4 isolation.other-org-direct-reads not-built
-4 isolation.other-org-retrieval-and-explanations not-built
-4 isolation.other-org-handoffs not-built
-4 isolation.other-org-streams not-built
-4 isolation.other-org-exports not-built
+4 isolation.other-org-direct-reads pass
+4 isolation.other-org-retrieval-and-explanations pass
+4 isolation.other-org-handoffs pass
+4 isolation.other-org-streams pass
+4 isolation.other-org-exports pass
 4 isolation.same-org-restricted-memory not-built
 4 isolation.same-org-hidden-task not-built
 4 isolation.same-org-mailbox-direct-read pass

@@ -1213,10 +1213,10 @@ async fn a_default_operator_recovers_a_name_another_organization_holds() {
         assert_eq!(dedupe, &None);
         let v: Value = serde_json::from_str(payload).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-        assert_eq!(keys, ["actor", "kind", "target_event_ulid", "target_org_id", "verb"], "{payload}");
+        assert_eq!(keys, ["actor_label", "kind", "target_event_ulid", "target_org_id", "verb"], "{payload}");
         assert_eq!(v["kind"], "hub_recovery");
         assert_eq!(v["verb"], expected_verb);
-        assert_eq!(v["actor"], "operator");
+        assert_eq!(v["actor_label"], "operator");
         assert_eq!(v["target_org_id"], ORG_B);
         assert_eq!(v["target_event_ulid"], expected_ulid);
         for secret in [NODE_B, B_DEVICE, B_REASON, ROOT_B] {

@@ -187,9 +187,24 @@ pub enum EvidenceCmd {
     },
     /// Publish the next hashes-only ledger range anchor `(from_seq, to_seq,
     /// count, first_prev_hash, first_hash, head_hash)` to the configured
-    /// off-box sink (`UA_LEDGER_ANCHOR_URL`) via `ua-ingress`. Exits 0 on
-    /// published or up_to_date, 1 on delivery failure, 2 when not configured.
-    Anchor,
+    /// off-box sink (`UA_LEDGER_ANCHOR_URL`) via `ua-ingress`, or explicitly
+    /// discard a stuck pending anchor record (`--discard-pending --reason`).
+    /// Exits 0 on published / up_to_date / discarded / no_pending, 1 on
+    /// delivery failure or active claim lease, 2 when not configured or invalid.
+    Anchor {
+        /// Explicitly discard a stuck `pending_record_json` in
+        /// `ledger_anchor_state` (for example after a permanent 4xx rejection
+        /// or sink migration) and append an `evidence.anchor.pending_discarded`
+        /// ledger event in the same transaction so the next anchor rebuilds
+        /// cleanly from `last_anchored_seq + 1`. Refuses while another
+        /// publisher holds an active claim lease.
+        #[arg(long, requires = "reason")]
+        discard_pending: bool,
+        /// Required with `--discard-pending`: operator reason (1–500 chars)
+        /// recorded in the `evidence.anchor.pending_discarded` ledger event.
+        #[arg(long, requires = "discard_pending")]
+        reason: Option<String>,
+    },
     /// Verify the local `event_log` hash chain against anchored range records
     /// from the configured off-box sink (`--from-sink`, default), an
     /// out-of-band JSON/NDJSON file (`--anchor-file`), or the locally stored
@@ -517,7 +532,32 @@ pub async fn run(hub: &Hub, args: EvidenceArgs) -> anyhow::Result<ExitCode> {
             }
             Ok(ExitCode::from(verdict.exit_code()))
         }
-        EvidenceCmd::Anchor => {
+        EvidenceCmd::Anchor { discard_pending, reason } => {
+            if discard_pending {
+                use ua_store::ledger_anchor::{DiscardPendingOutcome, discard_pending_anchor};
+                let reason = reason.unwrap_or_default();
+                let now = ua_core::time::format_ts(hub.cfg().clock.timestamp());
+                let outcome = match hub.db().write(|tx| discard_pending_anchor(tx, &reason, "cli", &now)) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        eprintln!("cannot discard pending anchor: {e}");
+                        return Ok(ExitCode::from(2));
+                    }
+                };
+                println!("{}", serde_json::to_string_pretty(&outcome)?);
+                let code = match outcome {
+                    DiscardPendingOutcome::Discarded { .. } | DiscardPendingOutcome::NoPending => {
+                        ExitCode::SUCCESS
+                    }
+                    DiscardPendingOutcome::Busy { claim_expires_at, .. } => {
+                        eprintln!(
+                            "another ledger anchor publish is currently in progress (claim expires at {claim_expires_at}); wait for the lease to expire before discarding"
+                        );
+                        ExitCode::from(1)
+                    }
+                };
+                return Ok(code);
+            }
             use ua_tools::families::ledger_anchor::{AnchorPublishOutcome, publish_next};
             let outcome = match publish_next(hub).await {
                 Ok(o) => o,
