@@ -61,10 +61,10 @@ pub struct SearchRequest {
     pub author: Option<String>,
 }
 
-struct LexHit {
-    seq: i64,
-    score: f64,
-    and_mode: bool,
+pub(crate) struct LexHit {
+    pub(crate) seq: i64,
+    pub(crate) score: f64,
+    pub(crate) and_mode: bool,
 }
 
 struct Gathered {
@@ -80,15 +80,18 @@ struct Gathered {
     seen: HashSet<String>,
 }
 
-struct LexicalLeg {
-    hits: Vec<(String, LexHit)>,
-    truncated: bool,
-    and_q: String,
-    or_q: String,
-    contradictions: Option<HashMap<String, i64>>,
+pub(crate) struct LexicalLeg {
+    pub(crate) hits: Vec<(String, LexHit)>,
+    pub(crate) truncated: bool,
+    pub(crate) and_q: String,
+    pub(crate) or_q: String,
+    pub(crate) contradictions: Option<HashMap<String, i64>>,
 }
 
-fn lexical_leg(
+/// The scoped BM25 leg (`docs/memory.md` §3): candidates and statistics come
+/// only from notes `elig` admits. A pure read: it bumps no counter, so
+/// `context_pack` reuses it as is.
+pub(crate) fn lexical_leg(
     conn: &Connection,
     tokens: &[String],
     elig: &Eligibility,
@@ -236,7 +239,7 @@ fn round4(x: f64) -> f64 {
     (x * 10_000.0).round() / 10_000.0
 }
 
-fn round9(x: f64) -> f64 {
+pub(crate) fn round9(x: f64) -> f64 {
     (x * 1e9).round() / 1e9
 }
 

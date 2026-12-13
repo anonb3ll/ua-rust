@@ -119,6 +119,7 @@
  "RESEARCH_ALLOWED_TOOLS": [
   "capability_catalog",
   "check_agent_capability",
+  "context_pack",
   "coordination_manage",
   "dash_list",
   "dash_search",
@@ -182,6 +183,7 @@
   "approval_pending",
   "approval_resolve",
   "check_agent_capability",
+  "context_pack",
   "crew_view",
   "deliverable_release_cancel",
   "dispatch_cancel",
@@ -239,6 +241,7 @@
   "task_list"
  ],
  "REMOTE_ASSISTANT_ALLOWED_TOOLS": [
+  "context_pack",
   "memory_get",
   "memory_list",
   "memory_search",
@@ -249,6 +252,7 @@
   "task_list"
  ],
  "REMOTE_VAULT_CURATOR_ALLOWED_TOOLS": [
+  "context_pack",
   "memory_get",
   "memory_list",
   "memory_search",
