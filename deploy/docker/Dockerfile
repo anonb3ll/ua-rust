@@ -15,6 +15,8 @@
 #
 # UA_HOME is /var/lib/ua-rust; the workspace defaults to its sibling
 # /var/lib/ua-rust-workspace, outside UA_HOME, and is a volume of its own.
+# Verified local embedding models are loaded offline from
+# $UA_HOME/models/<slug>/<revision>/ (never downloaded at runtime).
 
 # The toolchain CI builds with (dtolnay/rust-toolchain@stable). Cargo 1.88
 # refuses the workspace: crates/ua-cli turns off `default-features` of a
@@ -45,9 +47,7 @@ RUN apt-get update \
 COPY --from=builder /src/target/release/ua /usr/local/bin/ua
 
 ENV UA_HOME=/var/lib/ua-rust \
-    UA_BIND=0.0.0.0:8765 \
-    FASTEMBED_CACHE_DIR=/var/lib/ua-rust/models \
-    HF_HOME=/var/lib/ua-rust/models
+    UA_BIND=0.0.0.0:8765
 
 VOLUME ["/var/lib/ua-rust", "/var/lib/ua-rust-workspace"]
 EXPOSE 8765
