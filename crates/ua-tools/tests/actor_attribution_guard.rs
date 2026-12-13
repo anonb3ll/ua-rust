@@ -18,14 +18,61 @@
 //! `Via::Actor`), keep human-readable `"actor"` on tool replies unchanged, and
 //! pass `ua_store::ledger::verify`.
 
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use ua_core::config::HarnessConfig;
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, PrincipalKind, Profile, UaError, identity::Transport};
 use ua_store::attribution::{Attribution, Via, attribute};
-use ua_store::ledger::{self, EventInput};
+use ua_store::ledger::{self, GENESIS_HASH, compute_entry_hash_v2};
 use ua_tools::{Hub, Registry, builtin_registry};
 
 const ORG_B: &str = "org-b";
+
+/// Append a row the way a pre-#2887 hub wrote it: the same hash chain
+/// `ledger::append` builds, but with the string `actor` key those builds put in
+/// the payload. That shape is history, and a writer can no longer supply
+/// `actor` (#3008), so the chain is written directly.
+fn append_legacy_actor_row(
+    tx: &mut ua_store::WriteTx<'_>,
+    org: &str,
+    channel: &str,
+    payload: &Value,
+    originator: &str,
+) -> String {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static NEXT: AtomicI64 = AtomicI64::new(1);
+    let payload_str = ua_core::canonical::to_string(payload);
+    let prev: Option<String> = tx
+        .query_row(
+            "SELECT entry_hash FROM event_log WHERE entry_hash IS NOT NULL ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap();
+    let prev_hash = prev.unwrap_or_else(|| GENESIS_HASH.to_string());
+    let created_at = ua_core::time::now();
+    let ulid = format!("01LEG{:021}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let hash = compute_entry_hash_v2(
+        Some(&prev_hash),
+        &ulid,
+        channel,
+        &payload_str,
+        Some(originator),
+        None,
+        None,
+        &created_at,
+        None,
+        org,
+    );
+    tx.execute(
+        "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash, org_id, hash_v) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2)",
+        rusqlite::params![ulid, channel, payload_str, originator, created_at, prev_hash, hash, org],
+    )
+    .unwrap();
+    hash
+}
 
 struct H {
     hub: Hub,
@@ -569,22 +616,20 @@ async fn dispatch_transition_and_kill_switch_stamp_principal_and_receipt_reads_b
     h.hub
         .db()
         .write(move |tx| {
-            ledger::append(
+            append_legacy_actor_row(
                 tx,
-                EventInput::new(
-                    DEFAULT_ORG,
-                    "agent.dispatch.transition",
-                    json!({
-                        "actor": "legacy-actor",
-                        "run_id": run_id_for_legacy,
-                        "state": "legacy_note",
-                        "fence": 1,
-                        "retry_count": 0,
-                        "timestamp": "2026-11-01T00:00:00Z",
-                    }),
-                )
-                .by("legacy-actor"),
-            )?;
+                DEFAULT_ORG,
+                "agent.dispatch.transition",
+                &json!({
+                    "actor": "legacy-actor",
+                    "run_id": run_id_for_legacy,
+                    "state": "legacy_note",
+                    "fence": 1,
+                    "retry_count": 0,
+                    "timestamp": "2026-11-01T00:00:00Z",
+                }),
+                "legacy-actor",
+            );
             Ok(())
         })
         .unwrap();

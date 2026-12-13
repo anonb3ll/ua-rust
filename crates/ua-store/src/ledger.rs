@@ -30,12 +30,13 @@
 //! an event attributed to someone else, is never given the caller's id. An
 //! event written to another organization's ledger than the caller's carries
 //! `actor: null`, as the approval pairs do (`ORG-EVENT-DEFAULT`). Client
-//! channels ([`is_client_channel`]) are never stamped, and a payload that
-//! already has an `actor` key (a label, on the channels that record one) is
-//! left as it is. A hub payload may not carry an `actor` object of its own:
-//! only the ledger writes one. Attribution covers the writes made **in the
-//! same task** as the call: a task spawned from inside it does not inherit
-//! the scope, and its events carry no actor.
+//! channels ([`is_client_channel`]) are never stamped. A hub-written payload
+//! may not carry an `actor` key of any form — the write is refused
+//! (`actor_reserved`) before anything is recorded, so only the ledger ever
+//! writes one there and no event can shadow or suppress the stamp; a
+//! human-readable label belongs in `actor_label`. Attribution covers the
+//! writes made **in the same task** as the call: a task spawned from inside it
+//! does not inherit the scope, and its events carry no actor.
 //!
 //! The first event a stamping build appends is followed, in the same
 //! transaction, by one hash-chained marker event ([`ACTOR_MARKER_CHANNEL`],
@@ -260,17 +261,24 @@ fn stamp_actor(actor: Option<&LedgerActor>, input: &mut EventInput) -> UaResult<
     let Some(obj) = input.payload.as_object_mut() else {
         return Ok(());
     };
-    if !client && obj.get(ACTOR_KEY).is_some_and(Value::is_object) {
+    // A writer never supplies `actor` on a hub-written channel, in any form: the
+    // ledger stamps the caller's verified principal there, and a pre-existing key
+    // of any type would suppress that stamp. The static guard in
+    // `tests/actor_key_guard.rs` catches literal keys; this catches every other
+    // shape, including one assembled at runtime. A human-readable label belongs in
+    // `actor_label`, which the ledger leaves alone.
+    if !client && obj.contains_key(ACTOR_KEY) {
         return Err(UaError::invalid_code(
             "actor_reserved",
-            "an event payload's `actor` object is written by the ledger from the caller's verified \
-             principal, never by the event's writer; the event was not recorded",
+            "an event payload's `actor` field is written by the ledger from the caller's verified \
+             principal, never by the event's writer; a label belongs in `actor_label` and the event \
+             was not recorded",
         ));
     }
     let Some(actor) = actor else {
         return Ok(());
     };
-    if client || obj.contains_key(ACTOR_KEY) || input.originator.as_deref() != Some(actor.label.as_str()) {
+    if client || input.originator.as_deref() != Some(actor.label.as_str()) {
         return Ok(());
     }
     obj.insert(ACTOR_KEY.to_string(), actor.payload_for(&input.org_id));

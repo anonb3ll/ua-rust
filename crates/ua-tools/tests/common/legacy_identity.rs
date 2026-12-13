@@ -32,7 +32,7 @@ use std::path::Path;
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::json;
-use ua_store::{Db, EventInput, Part};
+use ua_store::{Db, Part};
 
 /// The agent every clean reference names.
 pub const AGENT: &str = "reviewer-1";
@@ -214,14 +214,40 @@ pub fn build(path: &Path, parts: &[Part]) -> anyhow::Result<Built> {
     let mut built = Built::default();
     db.write(|tx| {
         // The forget comes first, so the reused row below is a later registration.
-        ua_store::ledger::append(
-            tx,
-            EventInput::new(
-                ua_core::DEFAULT_ORG,
+        // It is a pre-#2887 row: its payload carries the string `actor` those
+        // builds wrote, which the stamping writer now refuses (`#3008`), so the
+        // chain is written directly the way such a row came to exist.
+        let payload = json!({
+            "kind": "lifecycle.forgotten", "agent": REUSED, "reason": "fixture", "actor": "operator"
+        });
+        let payload_str = ua_core::canonical::to_string(&payload);
+        let ulid = "01LEGFX00000000000000001";
+        let created_at = ua_core::time::now();
+        let entry_hash = ua_store::ledger::compute_entry_hash_v2(
+            Some(ua_store::ledger::GENESIS_HASH),
+            ulid,
+            "agent.lifecycle",
+            &payload_str,
+            Some("operator"),
+            None,
+            None,
+            &created_at,
+            None,
+            ua_core::DEFAULT_ORG,
+        );
+        tx.execute(
+            "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash, org_id, hash_v) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2)",
+            rusqlite::params![
+                ulid,
                 "agent.lifecycle",
-                json!({ "kind": "lifecycle.forgotten", "agent": REUSED, "reason": "fixture", "actor": "operator" }),
-            )
-            .by("operator"),
+                payload_str,
+                "operator",
+                created_at,
+                ua_store::ledger::GENESIS_HASH,
+                entry_hash,
+                ua_core::DEFAULT_ORG
+            ],
         )?;
         fill(tx, &mut built)?;
         Ok(())
