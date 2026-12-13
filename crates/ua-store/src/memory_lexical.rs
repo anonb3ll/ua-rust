@@ -1148,21 +1148,31 @@ pub fn evidence_linked_ids_scoped(
         return Ok(Vec::new());
     }
     let (filter_sql, mut p) = build_eligibility_sql(elig);
-    let author_sql = if elig.author.is_some() { " AND m.author = ?" } else { "" };
     let sql = format!(
-        "SELECT m.id FROM memory m WHERE {filter_sql}{author_sql} \
+        "SELECT m.id, m.author FROM memory m WHERE {filter_sql} \
          AND m.evidence IS NOT NULL AND json_valid(m.evidence) \
          AND EXISTS (SELECT 1 FROM json_each(m.evidence) e WHERE e.value = ?) \
-         ORDER BY COALESCE(m.salience, 0.5) DESC, m.id ASC LIMIT ?"
+         ORDER BY COALESCE(m.salience, 0.5) DESC, m.id ASC"
     );
-    if let Some(a) = &elig.author {
-        p.push(SqlValue::Text(a.clone()));
-    }
     p.push(SqlValue::Text(evidence_ref.to_string()));
-    p.push(SqlValue::Integer(limit));
     let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(p.iter()), |r| r.get::<_, String>(0))?;
-    Ok(rows.collect::<Result<_, _>>()?)
+    let mut rows = stmt.query(rusqlite::params_from_iter(p.iter()))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        // An `author` filter applies in Rust, as `EligibleCorpus` applies it,
+        // so the SQL never keys on a principal's label.
+        if let Some(want) = elig.author.as_deref() {
+            match row.get_ref(1)? {
+                rusqlite::types::ValueRef::Text(got) if got == want.as_bytes() => {}
+                _ => continue,
+            }
+        }
+        out.push(row.get::<_, String>(0)?);
+        if out.len() as i64 >= limit {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// Bulk-insert `count` synthetic notes in a single transaction for the
