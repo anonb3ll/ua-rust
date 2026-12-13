@@ -1,0 +1,764 @@
+# ua evidence bundle specification
+
+- **Version:** 1.0
+- **Status:** published. It describes the bundles the reference exporter
+  writes today (`ua evidence export-bundle`), bundle formats
+  `ua.evidence.bundle.v1` and `ua.evidence.bundle.v2`, checkpoint format
+  `ua.evidence.checkpoint.v1`.
+- **Test vectors:** [`vectors/`](vectors/README.md).
+- **Independent verifier:** `crates/ua-verify`, built from this document
+  alone (§11).
+
+An evidence bundle is a directory an organization hands to an auditor. It
+holds a signed slice of the hub's tamper-evident ledger, the approval
+receipts bound to it, and indexes of the policy and artifacts the ledger
+cites. This document defines the bundle and the checks a verifier runs on
+it, precisely enough that someone who does not trust the hub, its code or
+its operator can verify a bundle with tools they wrote themselves.
+
+What a bundle proves, and what it does not, is stated claim by claim in
+§9.3. In short: a verified bundle shows that its rows are the ones a pinned
+key signed, unchanged and in order, and that each approval receipt agrees
+with the ledger event that recorded the decision. It does not show that the
+hub recorded everything that happened, or that a time inside it is true.
+
+## 1. Conventions and encodings
+
+### 1.1 Terms
+
+The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are to be read as
+described in RFC 2119 and RFC 8174 when, and only when, they appear in
+capitals.
+
+- **Producer:** the software that writes a bundle (the reference exporter).
+- **Verifier:** the software that checks one. A verifier that implements
+  the core checks of this document is a *core verifier* (§11).
+- **Trust:** what the verifier holds out of band, never read from the
+  bundle: pinned checkpoint keys, revoked key ids, pinned checkpoints and
+  pinned git anchor keys (§4.4).
+- **Refuse** (exit `1`): the bundle is shown to be wrong. **Cannot verify**
+  (exit `2`): the verifier cannot establish a claim (a missing key, an
+  unknown format) but has not shown the bundle wrong. **Verified** (exit
+  `0`): every core check passed.
+- **Hex:** lowercase hexadecimal unless a rule says otherwise. A value
+  compared *case-insensitively* matches in either case; one compared
+  *trimmed* has leading and trailing ASCII whitespace removed first.
+- **SHA-256(x):** the SHA-256 digest of the bytes `x`, written as 64 hex
+  characters.
+
+### 1.2 Bundle canonical JSON
+
+Every JSON file in a bundle except `producer.json` is written in *bundle
+canonical JSON*, and every digest over a bundle object (the manifest digest,
+`receipt_id`) is SHA-256 of that object's bundle canonical JSON:
+
+1. Object members are sorted by key, comparing the keys' UTF-8 bytes.
+2. No whitespace between tokens.
+3. Numbers are integers, written in decimal without a sign for
+   non-negative values and without leading zeros. A producer MUST NOT write
+   a floating-point number; a digest over an object holding one is
+   undefined and a verifier MUST NOT compute it.
+4. Strings use standard JSON escaping: `"` and `\` are escaped, control
+   characters below U+0020 are written as `\b`, `\f`, `\n`, `\r`, `\t` or
+   `\u00XX` (lowercase hex), and every other character, including non-ASCII,
+   is written as its UTF-8 bytes. `/` is not escaped.
+5. A JSON-lines file (`*.jsonl`) holds one canonical object per line, each
+   line ending in `\n`.
+
+A member that a schema marks optional is *absent* when it has no value; it
+is not written as `null`. A member that a schema marks nullable is always
+present and is `null` when it has no value. The two are distinct: a digest
+over an object with `"x":null` differs from one over the object without `x`.
+
+A digest is always computed over the object *as parsed to its schema and
+written back out*, never over the bytes of the file. So the member set a
+digest covers is fixed by the schema: every required and nullable member is
+present (a nullable member the file omits is hashed as `null`, a defaulted
+member such as `counts.redacted_events` as its default), and an optional
+member is present only when the file has it. A producer MUST write every
+required and nullable member; a verifier MUST compute digests over this
+materialised form.
+
+### 1.3 Ledger hash form
+
+Row hashes (§5.2) and the checkpoint digest (§4.2) are computed over a
+different encoding, the *ledger hash form*, which is what Python's
+`json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)`
+writes:
+
+1. Members sorted by key; no whitespace; integers in decimal; `null` for a
+   missing value.
+2. Strings escape `"` as `\"`, `\` as `\\`, and U+0008, U+0009, U+000A,
+   U+000C, U+000D as `\b`, `\t`, `\n`, `\f`, `\r`. Every other character
+   below U+0020 or above U+007E is written as `\uXXXX` (four lowercase hex
+   digits); a character above U+FFFF is written as its UTF-16 surrogate
+   pair, two `\uXXXX` escapes. The output is pure ASCII.
+
+The member set of each hashed object is fixed by §4.2 and §5.2. A verifier
+MUST build the object from exactly those members, in that order, and MUST
+NOT hash the bytes of the file it read.
+
+### 1.4 Strict JSON
+
+A verifier MUST parse every bundle file as *strict JSON*: an object with two
+members of the same key, or any non-whitespace text after the value, is
+invalid. Every file-level object below refuses members its schema does not
+define (§2.2), with the exceptions §2.2 lists. A file that fails to parse is
+refused with the reason given for it in §9.1.
+
+### 1.5 Timestamps
+
+A *strict RFC 3339 timestamp* is `YYYY-MM-DDTHH:MM:SS`, an optional `.`
+followed by 1 to 9 digits, then `Z` or `+HH:MM` / `-HH:MM`, and nothing
+else (`T` and `Z` MAY be lowercase); it MUST name a valid instant. Two
+timestamps are *the same instant* when they parse to the same point in time,
+whatever their offsets. To *normalize* a timestamp is to write that instant
+in UTC as `YYYY-MM-DDTHH:MM:SSZ`, with a fraction only when it is non-zero
+and without trailing zeros; a value that does not parse normalizes to
+itself.
+
+Producers write ledger times with a `+00:00` offset and bundle times with
+`Z`. The encodings never rewrite a time, so a verifier compares times only
+where this document says so, and then as instants or normalized text.
+
+## 2. Bundle layout
+
+### 2.1 Files
+
+A bundle is a directory. Paths below are relative to it and use `/`.
+
+| Path | Required | Content |
+|---|---|---|
+| `manifest.json` | yes | The manifest (§3). Not listed in itself. |
+| `manifest.sig` | for authorship | Ed25519 signature over the manifest digest, hex (§4.3). Not listed. |
+| `producer.json` | no | Who wrote the bundle. Not listed, not hashed, never evidence. |
+| `ledger/events.jsonl` | yes | The ledger rows, in sequence order (§5). |
+| `ledger/checkpoint.json` | yes | The signed checkpoint the rows end at (§4). |
+| `policy/revisions.json` | yes | The policy revisions the rows cite. |
+| `artifacts/index.json` | yes | Hash-only index of the artifacts the rows cite. |
+| `evidence/rows.jsonl` | yes | One summary row per evidence-bearing ledger event. |
+| `withheld.json` | yes | Counts of what the producer withheld, by class. |
+| `approvals/<id>.json` | per approval | One receipt per resolved approval in clear (§8). |
+| `anchor/commit` | with an anchor | The raw git commit object of the anchor (§7). |
+
+Rules:
+
+1. A bundle MUST NOT contain a symlink, or any entry that is not a regular
+   file or a directory, at any depth. A verifier MUST walk the directory
+   without following links and refuse such an entry
+   (`symlink_not_allowed`, `invalid_file_type`).
+2. `manifest.files` lists every bundle file except `manifest.json`,
+   `manifest.sig` and `producer.json`. Each key MUST be a relative path of
+   non-empty segments, none `.` or `..`, with no leading `/` and no `\`
+   (`invalid_manifest_path`).
+3. `manifest.files` MUST list each required file (`missing_required_file`),
+   and MUST NOT list any path other than the required files,
+   `approvals/<id>.json` where `<id>` is a positive integer in canonical
+   decimal (no sign, no leading zero), and `anchor/commit` when the manifest
+   carries an anchor (`unexpected_bundle_file`). When an anchor's class is
+   unknown (§7.1), files the verifier cannot attribute are digest-checked
+   and otherwise ignored.
+4. A file present on disk but not listed is not evidence. A verifier MUST
+   ignore it and SHOULD warn.
+
+### 2.2 File schemas
+
+Every object below refuses unknown members, except the `checkpoint` object
+inside `ledger/checkpoint.json` and every `window` object, which ignore
+them (they are not bound by any digest; §13).
+
+- **`ledger/events.jsonl`** rows: `seq` (integer, hub bundles) or `org_seq`
+  (integer, org bundles), `ulid`, `channel`, `payload` (a string, itself
+  usually JSON), `originator` (nullable), `episode_id` (nullable),
+  `causal_parent_id` (nullable), `created_at`, `dedupe_key` (nullable),
+  `prev_hash` (nullable), `entry_hash` (nullable), `org_id`, `hash_v`
+  (integer), and optionally `redacted` (`true` only) and `redacted_class`.
+- **`ledger/checkpoint.json`**: `format`, `checkpoint` (§4.1), `digest`,
+  `signature` (nullable hex).
+- **`withheld.json`**: `classes` (object of class name to count), `total`.
+- **`approvals/<id>.json`**: §8.1.
+- **`policy/revisions.json`** (array): `kind`, `revision`, `action`,
+  `actor`, `document_sha256`, `raw_sha256`, `sod_tools` (an array of
+  strings, possibly empty), `created_at`, and optionally `id`, `document`,
+  `approval_id`, `event_ulid`.
+- **`artifacts/index.json`** (array): `id`, `revision`, `revision_id`,
+  `sha256`, `size`, `media_type`, `task_id`, `run_id` (nullable), `attempt`
+  (nullable), `policy_revision` (nullable), `approval_id` (nullable),
+  `release_status`, `recorded_at`.
+- **`evidence/rows.jsonl`**: `id`, `kind`, `org_id`, `task_id` (nullable),
+  `run_id` (nullable), `attempt` (nullable), `policy_revision` (nullable),
+  `approval_id` (nullable), `labels` (array of strings), `created_at`.
+- **`producer.json`** (not hashed; read for the report only): `exported_at`,
+  `host`, `tool_version`. A verifier MUST NOT refuse a bundle because
+  `producer.json` does not parse; it SHOULD warn.
+
+A core verifier parses `policy/revisions.json`, `artifacts/index.json` and
+`evidence/rows.jsonl` to these shapes and checks their counts; their
+contents are checked only by the extended checks (§10).
+
+## 3. Manifest
+
+### 3.1 Fields
+
+`manifest.json` is an object with:
+
+| Member | Value |
+|---|---|
+| `format` | `ua.evidence.bundle.v1` or `ua.evidence.bundle.v2` |
+| `class` | `hub` (the global ledger) or `org` (one organization's rows) |
+| `org_id` | nullable; `null` for `hub`, the organization for `org` |
+| `artifact_content` | `hash_only` |
+| `window` | `{start, end}` (§3.6) |
+| `counts` | `events`, `redacted_events`, `unhashed_legacy_prefix`, `approvals`, `evidence_rows`, `policy_revisions`, `artifacts`, `withheld_total` |
+| `files` | object: path to SHA-256 of the file's bytes |
+| `digest` | the manifest digest (§3.3) |
+| `anchor` | optional; the external anchor (§7) |
+
+`counts.redacted_events` is defaulted: bundles written before redaction
+existed omit it, and a verifier MUST read an absent `redacted_events` as 0.
+It is still part of the digest (§3.3): the digest covers `"redacted_events":0`
+whether or not the file spells it out. A producer MUST write it.
+
+### 3.2 Format and content mode
+
+1. A verifier MUST NOT verify a bundle whose `format` it does not know
+   (`unsupported_format`, exit 2) or whose `artifact_content` is not
+   `hash_only` (`unsupported_artifact_content`, exit 2).
+2. Before reporting either, it MUST still run the checks that do not
+   depend on the unknown field (§3.3, §2.1 rule 2, §3.4, §4.2, §4.3) and
+   refuse on the first that fails, so an unknown format never hides a
+   tampered bundle.
+
+### 3.3 Manifest digest
+
+The manifest digest is SHA-256 of the bundle canonical JSON of the manifest
+as parsed to the schema of §3.1 and written back out (§1.2): every §3.1
+member except `digest`, with `counts.redacted_events` present (0 when the
+file omits it), and `anchor` only when the file has one. The bytes of
+`manifest.json` are not what is hashed. `digest` MUST equal it, trimmed and case-insensitively
+(`manifest_digest_mismatch`).
+
+### 3.4 File digests and limits
+
+For every entry of `manifest.files` the file MUST exist
+(`missing_file`), be a regular file (`invalid_file_type`) and hash to the
+listed value, trimmed and case-insensitively (`file_digest_mismatch`). A
+verifier SHOULD bound what it reads; the reference bounds each file at
+64 MiB and the bundle at 256 MiB (`file_too_large`), and a directory at
+depth 16 or 100,000 entries (`bundle_too_large`).
+
+### 3.5 Counts
+
+Each count MUST equal what the bundle holds (`count_mismatch`): `events`
+the rows of `ledger/events.jsonl`; `policy_revisions`, `artifacts` the
+array lengths; `evidence_rows` the lines of `evidence/rows.jsonl`;
+`approvals` the number of receipts; `redacted_events` the redacted rows;
+`unhashed_legacy_prefix` the rows before the first hashed row (§5.4).
+`withheld.json` `total` MUST equal the sum of its `classes` and
+`counts.withheld_total` (`withheld_count_mismatch`).
+
+### 3.6 Window
+
+For a `hub` bundle, `manifest.window` MUST be the first and last row's
+`created_at`; for an `org` bundle, the checkpoint's `window`. Both sides are
+normalized (§1.5) before comparison (`manifest_window_mismatch`). An empty
+`hub` bundle has no window rule (it is refused by §6.1).
+
+## 4. Checkpoint
+
+### 4.1 Fields
+
+`ledger/checkpoint.json` `format` MUST be `ua.evidence.checkpoint.v1`. Its
+`checkpoint` object has `checkpoint_id`, `class`, `org_id`, `seq`, `hash`,
+`window`, `global_from_hash`, `global_head_hash`, `org_row_count`,
+`org_chain_hash`, `key_id` and `signed_at`, every one present and the
+inapplicable ones `null`. A verifier MUST refuse (`invalid_checkpoint_fields`)
+unless:
+
+- `checkpoint_id`, `key_id` and `signed_at` are non-empty;
+- for `hub`: `org_id` is `null`, `seq` is at least 1, `hash` is non-empty,
+  and `window`, `global_from_hash`, `global_head_hash`, `org_row_count` and
+  `org_chain_hash` are `null`;
+- for `org`: `org_id` is non-empty, `seq` and `hash` are `null`, `window`
+  has non-empty `start` and `end`, `global_from_hash` and
+  `global_head_hash` are non-empty, `org_row_count` is at least 0 and
+  `org_chain_hash` is non-empty.
+
+Its `class` and `org_id` MUST equal the manifest's
+(`manifest_checkpoint_mismatch`).
+
+A checkpoint whose `format` is unknown is `unsupported_checkpoint_format`
+(exit 2); the verifier MUST first check `manifest.sig` (§4.3) and refuse if
+it fails.
+
+### 4.2 Checkpoint digest
+
+The checkpoint digest is SHA-256 of the ledger hash form (§1.3) of an object
+holding exactly these members, missing values as `null`:
+
+- `hub`: `class`, `format`, `hash`, `key_id`, `org_id`, `seq`, `signed_at`.
+- `org`: `class`, `format`, `global_from_hash`, `global_head_hash`,
+  `key_id`, `org_chain_hash`, `org_id`, `org_row_count`, `signed_at`,
+  `window` (an object `{end, start}`).
+
+`format` is the string `ua.evidence.checkpoint.v1`, a domain tag.
+`checkpoint_id` is *not* covered. The file's `digest` MUST equal it,
+trimmed and case-insensitively (`checkpoint_digest_mismatch`).
+
+### 4.3 Signatures
+
+Both signatures are Ed25519 (RFC 8032) over the raw 32 bytes of a digest,
+not its hex text, encoded as 128 hex characters (trimmed, case-insensitive). The
+checkpoint signature covers the checkpoint digest; `manifest.sig` covers
+the manifest digest. A verifier MUST verify with the strict rules
+(`verify_strict`: canonical `S`, no small-order keys). The checkpoint's
+`key_id` names the key for both.
+
+In this order:
+
+1. `key_id` revoked by trust: `key_revoked` (exit 2).
+2. No checkpoint `signature`: `unsigned_checkpoint` (exit 2).
+3. No `manifest.sig`: `unsigned_bundle` (exit 2).
+4. A signature that is not 64 bytes of hex: `invalid_checkpoint_signature`
+   or `invalid_manifest_signature` (exit 1).
+5. A single explicitly pinned key whose id is not `key_id`: `key_mismatch`
+   (exit 1). Otherwise a trust file without `key_id`: `unknown_key`
+   (exit 2). No trust at all: `unanchored` (exit 2); the verifier still runs
+   every integrity check.
+6. Checkpoint signature does not verify: `invalid_checkpoint_signature`;
+   then `manifest.sig` does not verify: `invalid_manifest_signature`
+   (exit 1).
+
+A "cannot verify" outcome here is held back (§9.2): the verifier continues,
+so a later refusal still wins.
+
+### 4.4 Trust
+
+Trust is supplied by the auditor, from a source other than the bundle. A
+trust file is a JSON object:
+
+```json
+{
+  "keys": [{"key_id": "k-1", "public_key": "<64 hex: Ed25519 public key>"}],
+  "revoked_key_ids": ["k-0"],
+  "signed_checkpoints": [{"checkpoint_id": "cp-1", "seq": 9, "hash": "<64 hex>", "digest": "<64 hex>"}],
+  "git_anchor_keys": ["ssh-ed25519 AAAA... comment"]
+}
+```
+
+Every member is optional. `signed_checkpoints` pins earlier `hub`
+checkpoints; the one with the highest `seq` is the *pinned hub head* (§6.1).
+Two entries at one `seq` with different hashes cannot both be true, and a
+verifier MUST refuse to proceed (exit 2).
+
+## 5. Rows
+
+### 5.1 Shape
+
+Rows appear in sequence order. A row is *hashed* when `entry_hash` is not
+`null`, and *in clear* when it is not redacted. Only rows that are hashed
+and in clear are *hash-verified*; a claim about a row's content (§8) MAY
+rest only on hash-verified rows.
+
+### 5.2 Row hash
+
+A hashed row in clear MUST have `entry_hash` equal, case-insensitively, to
+SHA-256 of the ledger hash form of:
+
+- `hash_v` 1: `causal_parent_id`, `channel`, `created_at`, `dedupe_key`,
+  `episode_id`, `originator`, `payload`, `prev_hash`, `ulid`;
+- `hash_v` 2: the same plus `org_id`, which MUST be non-empty
+  (`invalid_org_id`),
+
+with `prev_hash` replaced by the string `GENESIS` when it is `null`
+(`row_hash_mismatch`). `payload` is hashed as the string it is, never
+re-encoded.
+
+### 5.3 Hash versions
+
+A hashed row's `hash_v` MUST be 1 or 2 (`unsupported_hash_v`). Once a hashed
+row with `hash_v` 2 appears, no later hashed row may use `hash_v` 1
+(`hash_v_downgrade`). An unhashed row (§5.4) is covered by no hash, so its
+`hash_v` carries no meaning and is not checked.
+
+### 5.4 Legacy prefix
+
+Rows written before the ledger hashed rows MAY open a bundle with
+`entry_hash` `null`. They are the *unhashed legacy prefix*; no claim rests
+on them. An unhashed row after a hashed row is refused
+(`unhashed_row_after_hashed`).
+
+## 6. Sequence and chain
+
+### 6.1 Hub bundles
+
+Every row of a `hub` bundle carries `seq` and no `org_seq`
+(`invalid_sequence_field`).
+
+1. `seq` values are unique (`sequence_duplicate`), ascending
+   (`sequence_out_of_order`) and consecutive (`sequence_gap`).
+2. Each hashed row's `prev_hash` equals the previous row's `entry_hash`
+   (case-insensitive); the first hashed row after an unhashed one has
+   `prev_hash` `GENESIS` (`chain_broken`).
+3. The bundle is not empty, and its last row is the checkpoint head: its
+   `seq` is the checkpoint's `seq` and its `entry_hash` the checkpoint's
+   `hash` (`checkpoint_head_mismatch`).
+4. Completeness (exit codes as given):
+   - If a pinned hub head is past the checkpoint: `shortened_range` (1).
+   - A bundle starting at `seq` 1 is complete from genesis: its first hashed
+     row MUST link to `GENESIS` (`chain_broken`), and a pinned head inside
+     it MUST match the row at that `seq` (`pinned_checkpoint_mismatch`).
+   - A bundle starting at `seq` *n* > 1 is incremental. With a pinned head
+     at *n*−1, the first row's `prev_hash` MUST be its hash (`chain_broken`);
+     at a `seq` inside the bundle, the row there MUST carry its hash
+     (`pinned_checkpoint_mismatch`); before *n*−1, `sequence_gap`. With no
+     pin, or a pin inside the bundle, the bundle cannot be shown complete:
+     `missing_pinned_checkpoint` (exit 2, held back).
+
+A chain from genesis does not show that rows after the checkpoint were not
+dropped: truncation after a signed head is undetectable without a later
+pin.
+
+### 6.2 Redacted stubs
+
+A producer MAY replace a row with a *redacted stub* to withhold its
+content. A stub MUST have `redacted` `true`, `channel` `[redacted]`,
+`payload` `""`, `originator`, `episode_id`, `causal_parent_id` and
+`dedupe_key` `null`, and a `redacted_class` from: `private_message_bodies`,
+`private_records`, `cross_org_events` (only in an `org` bundle for org
+`default`), `unparseable_payload`, `unlisted_payload`, `free_text_payload`,
+`scanner_withheld`. A row in clear MUST NOT carry `redacted_class`. A hashed
+stub's `entry_hash` MUST be 64 hex characters (`invalid_redacted_event` for
+all of these).
+
+A stub keeps `seq`/`org_seq`, `ulid`, `created_at`, `org_id`, `hash_v`,
+`prev_hash` and `entry_hash`. Its hash cannot be recomputed; it is bound
+only by chain linkage (the next row's `prev_hash`). Each stub class count
+MUST be covered by `withheld.json` (`withheld_count_mismatch`). A verdict
+over a bundle with stubs MUST report completeness, receipts and separation
+of duties as `partial` (§9.3).
+
+### 6.3 Org bundles
+
+Every row carries `org_seq`, no `seq` (`org_scope_violation` for a `seq`,
+`invalid_sequence_field` for no `org_seq`), and the bundle's `org_id`
+(`org_scope_violation`). `org_seq` values are unique, ascending and
+consecutive, as in §6.1.
+
+The checkpoint commits to the organization's rows with a running hash.
+Starting from the empty string, for each hashed row in order:
+`acc = SHA-256(acc ‖ entry_hash)`, where `‖` concatenates the two values'
+ASCII hex *text* (not their bytes). `org_row_count` is the number of the
+organization's rows from its genesis to the head; when it is 0 the expected
+`org_chain_hash` is SHA-256 of the empty string.
+
+1. When `global_from_hash` is `GENESIS`, the rows MUST be `org_seq`
+   1..=N in order (`sequence_gap`), N MUST equal `org_row_count`
+   (`org_row_count_mismatch`), and the fold MUST equal `org_chain_hash`,
+   case-insensitively (`org_chain_hash_mismatch`).
+2. Otherwise the bundle is incremental: its last `org_seq` MUST equal
+   `org_row_count` (`org_row_count_mismatch`), and refolding needs the
+   previous checkpoint's `org_chain_hash`, so a core verifier reports
+   `missing_pinned_checkpoint` (exit 2, held back).
+
+An org bundle verified from genesis proves its rows are the ones the
+checkpoint committed to. It does not prove the organization's rows were not
+omitted from the global ledger; that needs the hub cross-check (§10).
+
+## 7. External anchor
+
+An anchor binds the checkpoint into a record the organization controls, so
+the hub's own key is not the only signature. The one class is
+`git_commit_ssh`: a git commit signed with an SSH Ed25519 key, carried raw
+as `anchor/commit`.
+
+### 7.1 Class
+
+`manifest.anchor` MUST be an object with a string `class`
+(`invalid_anchor`, exit 1). An unknown class is `unknown_anchor_class`
+(exit 2): it never verifies, and it is reported after every other check
+(§9.2). A `git_commit_ssh` anchor has exactly `class`, `commit` (40
+lowercase hex), `object_format` (`sha1`; another value is
+`unsupported_anchor_object_format`, exit 2) and `ref` (1 to 255 printable
+ASCII characters, recorded on the producer's word) (`invalid_anchor`).
+
+### 7.2 Commit
+
+`anchor/commit` is at most 64 KiB (`invalid_anchor_commit`). Its git object
+id, SHA-1 over `commit <length>\0` followed by the bytes, MUST equal
+`anchor.commit` (`anchor_commit_mismatch`). It MUST parse as a commit:
+headers, one blank line, message; exactly one `gpgsig` header whose
+continuation lines start with one space; a `gpgsig-sha256` header is
+`unsupported_anchor_object_format` (exit 2); other malformations are
+`invalid_anchor_commit`.
+
+### 7.3 Signature
+
+The `gpgsig` value is an armored SSHSIG (`-----BEGIN SSH SIGNATURE-----`),
+base64 wrapped at 70 columns. No signature is `anchor_unsigned`; a PGP or
+X.509 signature, a non-Ed25519 key or a hash other than `sha512`/`sha256` is
+`unsupported_anchor_signature` (exit 2); a malformed blob is
+`invalid_anchor_signature`. The signature MUST use namespace `git` and
+verify, under the public key it embeds, over the SSHSIG signed data for the
+commit with its `gpgsig` header removed (`anchor_signature_invalid`).
+
+### 7.4 Binding
+
+The commit message's trailer block (its last paragraph, when that paragraph
+is not the subject and every line is a `Token: value` trailer) MUST contain
+`UA-Evidence-Checkpoint: <64 lowercase hex>` exactly once, and the message
+nowhere else; malformations are `invalid_anchor_commit`. The digest MUST be
+the bundle's checkpoint digest (`anchor_not_bound`).
+
+### 7.5 Key
+
+With no git anchor key in trust, the anchor is `anchor_key_not_pinned`
+(exit 2, held back). A signer key not in trust is `anchor_key_mismatch`
+(exit 1). A verified anchor proves that the holder of the pinned git key
+signed a commit naming this checkpoint, at the committer time *they wrote*;
+that time is not independent evidence. When the git key is the checkpoint
+key the anchor adds nothing and a verifier SHOULD warn.
+
+## 8. Receipts
+
+### 8.1 Shape
+
+`approvals/<id>.json` has `receipt_id`, `approval_id` (equal to `<id>`,
+else `receipt_id_filename_mismatch`), `org_id`, `tool`, `action_digest`,
+`request_digest`, `policy_revision` (nullable), `policy_digest` (nullable),
+`requester` `{label, kind}`, `resolver` `{label, kind, transport
+(nullable)}`, `resolver_is_requester`, `decision`, `decided_at`,
+`expires_at` (nullable), `ledger` `{seq | org_seq, hash}`, `run_id`
+(nullable), `attempt` (nullable), `covers` (array of `{id, revision,
+sha256}`), and in format v2 only the
+optional `requester_pair`, `resolver_pair` (`{kind, id}`),
+`requester_pair_source` (`bundle` | `ledger`), `requester_pair_ref`
+(`{seq | org_seq, head_hash}`), `requested_id_source` (`approval_id` |
+`ref_id`) and `resolver_is_requester_source` (`pair` | `label` |
+`snapshot`). A label of another organization in a `hub` bundle is the
+placeholder `[redacted-label]`.
+
+### 8.2 Receipt id
+
+`receipt_id` is SHA-256 of the bundle canonical JSON of the receipt without
+`receipt_id`, absent optional members left out (`receipt_id_mismatch`).
+
+### 8.3 Binding to the ledger
+
+Every hash-verified row on an `agent.approval.*` channel MUST have a
+payload that is strict JSON (`invalid_approval_payload`): a verifier MUST
+NOT skip an approval row it cannot read, because skipping a resolution would
+also drop the receipt it obliges. Let the *resolved events* be the
+hash-verified `agent.approval.resolved` rows. Each MUST carry an integer
+`approval_id` in its payload (`cross_link_missing_receipt`). Both rules are
+checked row by row, in ledger order, before any receipt is matched. Only the latest resolved event of each
+approval is bound to a receipt: in a `hub` bundle the one whose
+`approval_id` is the receipt's; in an `org` bundle the one at the receipt's
+`ledger.org_seq`. A receipt with no such event is `cross_link_missing_event`;
+two receipts binding one event are `cross_link_duplicate_receipt`. Then, for
+the bound event `E` and its payload `P`:
+
+1. An `org` bundle's receipts carry its `org_id` (`org_scope_violation`).
+2. `ledger` names `E`'s position (only `seq` in a hub bundle, only
+   `org_seq` in an org bundle) and `E.entry_hash`
+   (`cross_link_hash_mismatch`).
+3. `action_digest` equals `P.payload_sha256`, else `P.action_digest`
+   (`receipt_action_digest_mismatch`; neither present:
+   `receipt_action_digest_missing`).
+4. `tool`, `decision` (`approve`/`deny`/`revoke` read as
+   `approved`/`denied`/`revoked`), `resolver.transport` and `expires_at`
+   (normalized) equal `P`'s (`receipt_event_mismatch`).
+5. `decided_at` and `E.created_at` are strict RFC 3339 and the same instant
+   (`receipt_decided_at_out_of_range`).
+6. A placeholder label appears only in a `hub` bundle receipt of a
+   non-default organization (`receipt_label_placeholder`).
+7. `resolver.label` equals `P.resolved_by`, and `requester.label` the
+   requested event's `requested_by`, when present; labels compare trimmed
+   and ASCII case-insensitively (`receipt_event_mismatch`).
+8. `decision` `approved` needs `resolver.kind` `human` and a non-empty label
+   (`receipt_resolver_not_human`).
+
+The *requested event* of an approval is the latest hash-verified
+`agent.approval.requested` row naming it by `approval_id`, or by a decimal
+`ref_id` when `kind` is `approval`.
+
+### 8.4 Coverage
+
+Every approval whose latest resolved event is hash-verified MUST have a
+receipt (`cross_link_missing_receipt`).
+
+### 8.5 Format 2 provenance
+
+A format v1 bundle's receipts MUST NOT carry a v2-only member
+(`receipt_format_mismatch`). In format v2 (`receipt_event_mismatch` unless
+stated):
+
+1. A receipt of an organization other than `default` carries no pair,
+   pair source, pair ref or `requested_id_source`.
+2. `resolver_pair` equals `P`'s `resolved_by_kind`/`resolved_by_id`, or is
+   absent when `P` does not record both.
+3. For org `default`: `requester_pair_source` is `bundle` exactly when the
+   requested event is in the bundle; then `requester_pair_ref` is absent,
+   `requested_id_source` names how that event names the approval, and
+   `requester_pair` equals its `requested_by_kind`/`requested_by_id`. With
+   `ledger`, `requester_pair_ref` is present, names only the bundle's own
+   sequence, does not lie past the head, and, inside the bundle's range,
+   names a redacted stub with that `head_hash` (else
+   `requester_pair_unavailable` when no row is there); `requested_id_source`
+   is `approval_id` or `ref_id`.
+4. `resolver_is_requester_source` is `pair` when both pairs are present,
+   else `snapshot` when either label is the placeholder, else `label`.
+
+### 8.6 `resolver_is_requester`
+
+When both pairs are present it MUST equal their equality; otherwise, when
+neither label is the placeholder, the labels' equality
+(`receipt_event_mismatch`).
+
+### 8.7 Separation of duties
+
+No `approve` resolution in clear may be made by its requester
+(`receipt_sod_violation`), for every resolved event of the approval, not
+only the latest: by the events' pairs when both are recorded, else by the
+labels (`resolved_by` against `requested_by`, or the receipt's requester
+label), else, for the latest only, by the receipt's `resolver_is_requester`.
+
+## 9. Verification
+
+### 9.1 Order
+
+A verifier runs the checks in this order and stops at the first refusal:
+
+1. Bundle directory: present (`missing_bundle_dir`, exit 2), no symlink or
+   special file (§2.1).
+2. `manifest.json`: present (`missing_manifest`, exit 2), strict JSON to
+   §3.1 (`invalid_manifest`). `producer.json` is read for the report only.
+3. Format and content mode (§3.2).
+4. Anchor class (§7.1).
+5. Paths and file set (§2.1).
+6. Manifest digest (§3.3), then file digests (§3.4).
+7. Checkpoint: strict JSON (`invalid_checkpoint`), format, fields, scope,
+   digest (§4.1, §4.2).
+8. Signatures (§4.3).
+9. Anchor commit, signature, binding and key (§7.2 to §7.5).
+10. Parse `ledger/events.jsonl` (`invalid_event_json`),
+    `policy/revisions.json` (`invalid_policy_revisions`),
+    `artifacts/index.json` (`invalid_artifacts_index`),
+    `evidence/rows.jsonl` (`invalid_evidence_rows`), `withheld.json`
+    (`invalid_withheld`) and the receipts (`invalid_receipt_filename`,
+    `invalid_receipt_json`, `receipt_id_filename_mismatch`), checking each
+    count as it goes (§3.5).
+11. Rows (§5, §6.2).
+12. Window (§3.6).
+13. Sequence and chain (§6.1 or §6.3).
+14. Approval rows, then receipts (§8.3, §8.5, §8.6).
+15. Coverage (§8.4).
+16. Separation of duties (§8.7).
+17. Held-back results (§9.2).
+
+Two verifiers that follow this order report the same reason for the same
+bundle; the vectors (§12) depend on it.
+
+### 9.2 Exit codes and held-back results
+
+| Exit | Meaning |
+|---|---|
+| `0` | Verified: every core check passed. |
+| `1` | Refused: the bundle is shown wrong. |
+| `2` | Cannot verify: a claim cannot be established. |
+
+`key_revoked`, `unsigned_checkpoint`, `unsigned_bundle`, `unknown_key`,
+`unanchored`, `anchor_key_not_pinned` and `missing_pinned_checkpoint` are
+*held back*: the verifier records the first of them and keeps going. If a
+later check refuses, the result is that refusal (exit 1). If nothing
+refuses, the result is the held-back reason (exit 2), except that
+`unknown_anchor_class` (§7.1), when present, is reported in preference to
+any other. Every other exit-2 reason stops verification at once.
+
+### 9.3 Verdict
+
+A verdict carries `ok`, `exit_code`, `reason`, `detail` and `offending`
+(which file, field or row), `class`, `org_id`, the recomputed
+`bundle_digest`, and one status per claim: `verified`, `refused`,
+`unverified`, `not-applicable` or `partial`.
+
+| Claim | Verified means |
+|---|---|
+| `integrity` | Every listed file is as signed; every hashed row in clear recomputes; the chain links. |
+| `authorship` | Both signatures verify under a pinned, unrevoked key. |
+| `completeness` | Hub: every `seq` from genesis or a pinned head to the checkpoint, once, in order. Org: verified only with the hub cross-check (§10); a core verifier reports `unverified`. |
+| `receipts` | Every receipt agrees with its hash-verified resolved event, and every such event has one. |
+| `separation_of_duties` | No `approve` in clear was made by its requester. Grading the claim further is extended; a core verifier reports `unverified` when there is an approve, `not-applicable` otherwise. |
+| `anchor` | §7.5. |
+
+A core verifier MUST list the extended checks it did not run
+(`not_checked`) and MUST NOT report them verified. Exit 0 from a core
+verifier means the core checks passed, nothing more.
+
+## 10. Extended checks
+
+The reference verifier (`ua evidence verify`) runs further checks a core
+verifier MAY run and MUST NOT claim to have run: policy revision digests,
+`sod_tools`, the policy timeline and each row's citation
+(`policy_revisions`, `policy_citation`); receipt `policy_revision`,
+`policy_digest` and `covers` (`receipt_covers`); the artifact trace and
+release status (`artifact_trace`); rebuilding `evidence/rows.jsonl` from
+the ledger (`evidence_rows`); the egress allow-list and private-content
+backstop over every file (`egress_allow_list`); the cross-check of an org
+bundle against a verified hub bundle (`hub_cross_check`); and an org
+bundle's pinned previous checkpoint (`org_pinned_checkpoint`). They are
+defined by `docs/evidence-export.md` and the reference code, not by this
+version of the spec.
+
+## 11. Conformance and the boundary rule
+
+A *core verifier* implements §1 to §9 and reports results as §9 requires.
+The reference verifier is a core verifier plus §10.
+
+`crates/ua-verify` is a core verifier held to a boundary: it depends on no
+crate of this workspace (so not on `ua-store`, `ua-tools` or `ua-server`),
+only on JSON, hashing, Ed25519, base64, hex and time crates, and no
+workspace crate depends on it. `crates/ua-verify/tests/boundary.rs` asserts
+this with `cargo metadata`. Its source is a reading of this document: where
+it and the reference disagree on a vector, one of them or this document is
+wrong, and the fix lands in all three.
+
+## 12. Test vectors
+
+[`vectors/`](vectors/README.md) holds bundles and the result each must
+produce. `valid-*` bundles verify (exit 0); every other bundle breaks
+exactly one rule, named by its `rule`, and has been re-sealed (file
+digests, counts, manifest digest, signatures and, where the change needs
+it, the checkpoint) so that no other rule fails first. A conforming core
+verifier MUST produce the documented `exit` and `reason` for every vector.
+Both `ua-verify` and the reference verifier are tested against them. A
+verifier that also runs extended checks (§10) interleaves them with the core
+order, so on a vector whose broken rule cannot be reached without also
+breaking an extended one it MAY report the extended refusal first; the exit
+code MUST still match. The reference does this on one vector,
+`resolved-payload-not-json`, where its egress rule refuses the unreadable
+row in clear (`forbidden_private_content`) before receipts are checked.
+
+## 13. Relation to `docs/evidence-export.md`
+
+`docs/evidence-export.md` is the design document the exporter was built
+from. Where it and the code differ, this spec follows the code:
+
+1. An `org` checkpoint at genesis has `global_from_hash` `GENESIS`, not 64
+   zeros.
+2. `ledger/checkpoint.json` is `{format, checkpoint, digest, signature}`
+   with every checkpoint member present (inapplicable ones `null`), not a
+   flat object; `checkpoint_id` is outside the digest; the `checkpoint` and
+   `window` objects ignore unknown members rather than refusing them.
+3. With no trust, a bundle is `unanchored` (exit 2). `valid_in_store_only`
+   is a result of the database checkpoint verifier only; a bundle verifier
+   never reads a database.
+4. An incremental `hub` bundle with no pinned checkpoint is
+   `missing_pinned_checkpoint` (exit 2), as for `org` bundles.
+5. Canonical JSON does not force a timestamp form: ledger times keep
+   `+00:00`, bundle times use `Z`, and comparisons normalize. Bundle files
+   use UTF-8 string escaping while row hashes and the checkpoint digest use
+   the ASCII ledger hash form. Optional receipt members are absent, not
+   `null`.
+6. The org running hash concatenates hex text, and an empty organization's
+   expected `org_chain_hash` is SHA-256 of the empty string.

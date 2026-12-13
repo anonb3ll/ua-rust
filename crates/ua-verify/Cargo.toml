@@ -1,0 +1,27 @@
+[package]
+name = "ua-verify"
+description = "Standalone offline verifier for ua evidence bundles, built only from the open bundle spec."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+
+# The boundary rule (spec/evidence/SPEC.md, "Conformance"): this crate depends
+# on no workspace crate, only on the encoding, hashing, signature and time
+# crates listed here. tests/boundary.rs enforces it with cargo metadata.
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha1.workspace = true
+hex.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+jiff.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
