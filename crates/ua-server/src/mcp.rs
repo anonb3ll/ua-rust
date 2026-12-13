@@ -23,6 +23,7 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 use ua_core::identity::Transport;
 use ua_core::{Caller, UaError};
 use ua_tools::ToolDef;
@@ -199,9 +200,13 @@ impl UaMcp {
         // to its grace period) even if the session awaiting it is dropped.
         let call =
             grant::scope(self.grant(ctx), async move { registry.call(&hub, &caller, &name, args).await });
+        // Propagate the ambient tracing span across the tracked spawn for stdio
+        // and in-process callers (S1). Streamable HTTP `/mcp` session workers
+        // run on a detached rmcp task, so W3C `traceparent` extraction from
+        // `RequestContext`'s `axum::http::request::Parts` belongs in S2.
         self.state
             .calls
-            .spawn(call)
+            .spawn(call.instrument(tracing::Span::current()))
             .await
             .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
     }
