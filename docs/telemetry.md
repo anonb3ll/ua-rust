@@ -50,10 +50,12 @@ Semantic Conventions over OTLP/HTTP-protobuf.
 - **No gRPC (`tonic`) exporter and no unguarded HTTP client.** OTLP/gRPC is out
   of scope because it would bypass `ua_ingress::Outbound` and fail the
   workspace egress dependency ratchet.
-- **No silent activation from ambient environment variables.** Export does not
-  turn itself on merely because an environment variable such as
-  `OTEL_EXPORTER_OTLP_ENDPOINT` happens to be set in a shell or container
-  (see [Section 6](#6-delivery-slices-and-open-questions)).
+- **No silent activation from ambient environment variables.** Export is
+  normatively gated on explicit `[telemetry].enabled = true` (or
+  `UA_TELEMETRY_ENABLED=true`). Setting `OTEL_EXPORTER_OTLP_ENDPOINT` or
+  `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` alone in a shell or container never
+  activates outbound network traffic (see [Section 5](#5-configuration-lifecycle-reload-and-observability)
+  and [Section 6](#6-delivery-slices-and-resolved-decisions)).
 
 ## 2. GenAI semantic conventions mapping
 
@@ -61,29 +63,66 @@ Semantic Conventions over OTLP/HTTP-protobuf.
 
 ```text
 [Upstream agent trace (external)]
-  └── W3C traceparent / tracestate (HTTP request headers)
-        └── HTTP / MCP server span (SpanKind::Server, tower_http / ua-server)
+  ├── HTTP API routes: W3C traceparent / tracestate on HTTP headers
+  │     └── HTTP server span (SpanKind::Server, custom INFO TraceLayer in ua-server)
+  │           └── execute_tool {gen_ai.tool.name} (SpanKind::Internal, ua-tools)
+  │                 └── Downstream handler work (store queries, approvals, guarded egress)
+  └── Streamable HTTP MCP (/mcp): W3C traceparent / tracestate on RequestContext Parts
+        └── MCP request span (SpanKind::Server, UaMcp::invoke in ua-server, S2)
               └── execute_tool {gen_ai.tool.name} (SpanKind::Internal, ua-tools)
                     └── Downstream handler work (store queries, approvals, guarded egress)
 ```
 
-1. **Outer server span (`SpanKind::Server`).** HTTP API and Streamable HTTP MCP
-   requests arrive through `tower_http::trace::TraceLayer` in
-   `crates/ua-server/src/lib.rs`. When the `otel` feature and runtime export
-   are enabled, the server middleware extracts W3C `traceparent` and
-   `tracestate` headers (via OpenTelemetry's `TraceContextPropagator`) and
-   attaches the extracted parent context to the outer request span. Invalid or
-   absent trace headers are ignored and start a fresh root trace.
-2. **MCP task propagation fix.** `UaMcp::call_tool` (as well as
-   `read_resource`, `list_prompts`, and `get_prompt`) dispatches governed calls
-   through `UaMcp::invoke` in `crates/ua-server/src/mcp.rs`, which spawns each
-   call onto `self.state.calls` (`tokio_util::task::TaskTracker::spawn`) so
-   graceful shutdown drains in-flight calls. Currently `calls.spawn(call)`
-   detaches from the caller's active `tracing` span. Instrumenting the spawned
-   future with `.instrument(tracing::Span::current())` (matching the existing
-   `tokio::spawn(scoped.instrument(tracing::Span::current()))` in
-   `crates/ua-tools/src/registry.rs`) preserves parent-child linkage between
-   the outer HTTP/MCP span and the `execute_tool` span.
+1. **Outer HTTP server span (`SpanKind::Server`, S2).** HTTP API requests
+   arrive through `tower_http::trace::TraceLayer` in
+   `crates/ua-server/src/lib.rs`. On `main`, `TraceLayer::new_for_http()` emits
+   a default `DEBUG`-level span that records the raw `uri` including query
+   strings (such as `GET /login/link?token=...` in
+   `crates/ua-server/src/login.rs`), which would both be dropped by the
+   `INFO`-and-above OTel allowlist (§3.3) and violate query-string redaction if
+   raised to `INFO` as-is. In S2, replace the default span maker with a custom
+   `make_span_with` that opens an `INFO`-level span recording **only** the HTTP
+   method and matched route template (`MatchedPath` / path without query
+   string). When the `otel` feature and runtime export are enabled, that
+   middleware extracts W3C `traceparent` and `tracestate` headers (via
+   OpenTelemetry's `TraceContextPropagator`) and attaches the extracted parent
+   context to the outer request span. Invalid or absent trace headers are
+   ignored and start a fresh root trace.
+2. **MCP span propagation (S1 stdio/in-process + S2 Streamable HTTP).**
+   `UaMcp::call_tool` (as well as `read_resource`, `list_prompts`, and
+   `get_prompt`) dispatches governed calls through `UaMcp::invoke` in
+   `crates/ua-server/src/mcp.rs`, which spawns each call onto
+   `self.state.calls` (`tokio_util::task::TaskTracker::spawn`) so graceful
+   shutdown drains in-flight calls.
+   - **Why `Span::current()` alone does not link `/mcp`:** the hub mounts
+     `StreamableHttpService` with `LocalSessionManager` and
+     `with_legacy_session_mode(true)` (`crates/ua-server/src/mcp.rs:553-563`),
+     which makes sessions stateful. `rmcp` spawns each session worker with a
+     bare `tokio::spawn` (uninstrumented), and subsequent `tools/call` POSTs
+     reach `UaMcp::invoke` over the session channel rather than inside the
+     axum HTTP request span. Inside `UaMcp::invoke`, `tracing::Span::current()`
+     is therefore **not** the HTTP request span.
+   - **S1 (ambient span preservation for stdio / in-process callers):**
+     instrumenting `self.state.calls.spawn(call)` with
+     `.instrument(tracing::Span::current())` (matching the existing
+     `tokio::spawn(scoped.instrument(tracing::Span::current()))` in
+     `crates/ua-tools/src/registry.rs`) preserves parent-child linkage for
+     stdio and in-process callers and prevents `calls.spawn` from detaching
+     from any span opened inside `invoke`.
+   - **S2 (Streamable HTTP W3C trace extraction):** `UaMcp::invoke` must
+     extract W3C `traceparent` and `tracestate` directly from the per-request
+     `axum::http::request::Parts` headers that `rmcp` places in
+     `RequestContext.extensions` (the same `Parts` already read at
+     `crates/ua-server/src/mcp.rs:164` for `AuthIdentity` and `session_key`).
+     Do **not** rely on the ambient span for `/mcp`. When `otel` and runtime
+     export are enabled, `UaMcp::invoke` opens an `INFO`-level MCP request span
+     around `invoke`, attaches the extracted remote parent context to that span
+     (via `TraceContextPropagator` and `OpenTelemetrySpanExt::set_parent`), and
+     instruments `self.state.calls.spawn(call)` with that span so
+     `execute_tool` inherits the upstream agent's trace ID. S2 includes a
+     regression test posting `/mcp` `tools/call` with a `traceparent` header
+     under `TraceLayer` and asserting that the `execute_tool` span shares that
+     upstream trace ID rather than starting a new root trace.
 3. **Tool span (`SpanKind::Internal`).** Emitted inside
    `Registry::call_scoped` and `Registry::run_read` in
    `crates/ua-tools/src/registry.rs`. Its OpenTelemetry span name follows the
@@ -97,33 +136,33 @@ Semantic Conventions over OTLP/HTTP-protobuf.
 
 | Attribute | Type | Source / rule |
 |---|---|---|
+| `otel.name` | `string` | `"execute_tool {gen_ai.tool.name}"` (OpenTelemetry span display name). |
+| `otel.kind` | `string` | Constant `"internal"`. |
+| `otel.status_code` | `string` | `"OK"` on `Ok`, `"ERROR"` on `Err(err)`. Mapped cleanly to OpenTelemetry span status via `tracing-opentelemetry` in S2 without adding OpenTelemetry crates to S1. |
+| `otel.status_message` | `string` | `err.code()` on `Err(err)` (never `err.to_string()`). Omitted on `Ok`. |
 | `gen_ai.operation.name` | `string` | Constant `"execute_tool"`. |
 | `gen_ai.tool.name` | `string` | `def.name` (the registered tool name). |
 | `gen_ai.tool.type` | `string` | `"extension"` when `def.name == "mcp_gateway"` (invoking a registered downstream MCP server); `"function"` for all built-in hub tools. |
-| `gen_ai.agent.id` | `string` | `caller.principal_id` (immutable `agents.agent_id` or `nodes.node_id` bound to the verified credential). Omitted when `None`. |
+| `gen_ai.agent.id` | `string` | `caller.principal_id` **only** when `caller.principal_kind` is `Some(PrincipalKind::Agent \| PrincipalKind::Node \| PrincipalKind::System)` (`agents.agent_id`, `nodes.node_id`, or system principal id). **Omitted** when `principal_kind` is `Some(PrincipalKind::User)` or `None` so human/person `users.id` values (for example from Control Center UI sessions) are never exported as `gen_ai.agent.id`. |
 | `gen_ai.agent.name` | `string` | `caller.label` **only** when `caller.kind` is `ActorKind::Agent` or `ActorKind::System`. **Omitted** for `ActorKind::Human`, `ActorKind::Person` (member), and `ActorKind::Anonymous` so personal/human identifiers and unauthenticated local labels are never exported as agent names. |
-| `error.type` | `string` | `err.code()` (stable `UaError::code()` string: `invalid_argument`, `not_found`, `denied`, `approval_required`, `conflict`, `unauthenticated`, `not_implemented`, `internal`). Omitted on `Ok`. |
-
-Span status is set to `Error` when `Registry::call_scoped` or
-`Registry::run_read` returns `Err(err)`, using only `err.code()` as the status
-description (never `err.to_string()`).
+| `error.type` | `string` | Exact `err.code()` (stable `UaError::code()` string: `invalid_argument`, `not_found`, `denied`, `approval_required`, `conflict`, `unauthenticated`, `not_implemented`, `internal`). Omitted on `Ok`. |
 
 ### Hub governance attributes (`ua.*`)
 
 | Attribute | Type | Source / rule |
 |---|---|---|
-| `ua.org.id` | `string` | `caller.org_id` (the organization scope of the call). |
+| `ua.org.id` | `string` | `caller.org_id` (the verified organization scope of the call). Starts unset on span creation and is recorded once `Registry::admit` resolves the caller (or recorded from the incoming verified `caller.org_id` on early refusal inside `admit`). |
 | `ua.caller.kind` | `string` | Serialized `ActorKind` (`agent`, `human`, `system`, `anonymous`, `person`). |
-| `ua.caller.profile` | `string` | Post-overlay `caller.profile` resolved during `Registry::admit` (not the pre-overlay session default). |
+| `ua.caller.profile` | `string` | Post-overlay `caller.profile` resolved during `Registry::admit`. Starts unset (`tracing::field::Empty`) on span creation and is recorded once `admit` resolves the overlay; if a call is refused inside `admit` before overlay resolution completes, `ua.caller.profile` records the pre-overlay session profile on early refusal or remains unset (never an unapplied overlay). |
 | `ua.transport` | `string` | Serialized `Transport` (`stdio`, `http`, `mcp`, `cli`, `ui`, `internal`, `slack`). |
 | `ua.tool.family` | `string` | `def.family` (tool family name). |
 | `ua.tool.action` | `string` | Routed action name for consolidated tools (from `Route::recorded` / action dispatch). Omitted when the tool has no routed action. |
 | `ua.tool.read_only` | `bool` | `def.read_only`. |
 | `ua.tool.always_gated` | `bool` | `def.always_gated`. |
-| `ua.tool.page_skip` | `bool` | `skip_eligible(...)`: `true` when a read-only UI page read skips writing a `tool_calls` row. |
-| `ua.outcome` | `string` | Low-cardinality terminal state: `"ok"`, `"approval_required"`, `"denied"`, or `"error"`. |
+| `ua.tool.page_skip` | `bool` | Optional internal diagnostic (`skip_eligible(...)`): `true` when a read-only UI page read skips writing a `tool_calls` row (allows reconciling OTel span counts against `tool_calls` rows; omitted on early refusal before execution). |
+| `ua.outcome` | `string` | Bounded 4-value terminal enum: `"ok"` (`Ok`), `"approval_required"` (`UaError::ApprovalRequired`), `"denied"` (`UaError::Denied`), or `"error"` (all other `UaError` variants). The exact `UaError::code()` is always carried separately on `error.type`. |
 | `ua.error.reason_code` | `string` | `err.reason_code()` when present (e.g. `approval_denied`, `role_read_only`, `stale_fence`, `tool_deferred`). Omitted when `None`. |
-| `ua.policy.rule` | `string` | Matched policy rule name/id when policy evaluation matches a rule. Omitted when no rule matched. |
+| `ua.policy.rule` | `string` | **Optional.** Matched policy rule name/id when policy evaluation matches a rule. Populated in **S2** once `Registry::admit` returns the matched rule ID; **omitted in S1** and whenever no rule matched. |
 | `ua.approval.gated` | `bool` | `plan.gated` (whether an approval gate applied to the call). |
 | `ua.approval.outcome` | `string` | `"pass"`, `"pending"`, or `"denied"` (from `GateOutcome` or handler-raised `UaError::ApprovalRequired`). Omitted when `ua.approval.gated == false`. |
 | `ua.approval.id` | `int` | Approval row id when an approval gate passed, parked (`pending`), or denied the call. Omitted when no approval row was involved. |
@@ -169,24 +208,33 @@ tests in S1 and S2:
    `managed_secret_set` and `github_credential_set`), and tool results contain
    vault notes, organizational memories, source files, and downstream MCP
    payloads.
-2. **No raw error strings or request metadata leaks.**
+2. **No human identifiers, raw error strings, or request metadata leaks.**
+   - **Non-human principals only on `gen_ai.agent.*`:** `gen_ai.agent.id` is
+     emitted **only** when `caller.principal_kind` is
+     `Some(PrincipalKind::Agent | PrincipalKind::Node | PrincipalKind::System)`
+     — **never** for `PrincipalKind::User` (human/person `users.id` from
+     Control Center UI sessions). Likewise, `gen_ai.agent.name` is emitted
+     **only** for `ActorKind::Agent | ActorKind::System` — never for
+     `ActorKind::Human`, `ActorKind::Person`, or `ActorKind::Anonymous`.
    - Never attach `err.to_string()` or `format!("{err:?}")` to span attributes,
-     status descriptions, or events; only `err.code()` and
+     `otel.status_message`, or events; only `err.code()` and
      `err.reason_code()` are exported.
    - Never attach URL query strings, HTTP `Authorization`, `Cookie`,
      `X-API-Key`, or other credential headers, or raw `caller.session_key`
      values.
-   - HTTP server spans record route templates/paths without query strings.
-3. **Explicit target allowlist plus `CAPPED_TARGETS` guard.**
+   - HTTP server spans record only the HTTP method and matched route template
+     without query strings (preventing leaks such as `/login/link?token=...`).
+3. **Explicit target allowlist for OTel export.**
    The `tracing_opentelemetry` layer is filtered by an explicit target
    allowlist rather than inheriting `UA_LOG`:
    - Allowed targets (at `INFO` and above only): `ua_tools`, `ua_server`,
      `ua_store`, `ua_ingress`, `ua_core`, and `tower_http`.
-   - Composed unconditionally with the existing `CAPPED_TARGETS` filter in
-     `crates/ua-cli/src/main.rs` (`rmcp`, `tungstenite`, `tokio_tungstenite`),
-     so third-party protocol crates that log raw MCP payloads or Slack Socket
-     Mode connection tickets can never enter the OTel pipeline regardless of
-     `UA_LOG` directives.
+   - Because only those targets are admitted, third-party protocol crates that
+     log raw MCP payloads or Slack Socket Mode connection tickets (`rmcp`,
+     `tungstenite`, `tokio_tungstenite`) can never enter the OTel pipeline
+     regardless of `UA_LOG` directives. Meanwhile, the local stderr log layer
+     in `crates/ua-cli/src/main.rs` continues to enforce `CAPPED_TARGETS`
+     (dropping `DEBUG`/`TRACE` from those crates).
 4. **Environment-only collector credentials.**
    Collector authentication headers (`UA_TELEMETRY_OTLP_HEADERS`, falling back
    to `OTEL_EXPORTER_OTLP_HEADERS`) are read from the process environment into
@@ -195,9 +243,12 @@ tests in S1 and S2:
    and never serialized by `ua config`.
 5. **Origin-only endpoint logging.**
    Any log line, warning, `system_doctor` finding, or `ua doctor` line that
-   mentions the configured collector endpoint redacts it through
-   `redact_url_origin` (scheme, host, and port only; path, query string, and
-   userinfo stripped).
+   mentions the configured collector endpoint redacts it through a shared
+   `redact_url_origin` helper (scheme, host, and port only; path, query string,
+   and userinfo stripped). Because `redact_url_origin` is currently private in
+   `crates/ua-tools/src/families/observability.rs`, S2 moves this pure
+   string/URL helper into `ua-core` so `ua-tools`, `ua-server`, and `ua-cli`
+   share one implementation and test vector.
 6. **Self-tracing suppression.**
    The custom OTLP HTTP exporter runs inside OpenTelemetry's context
    suppression guard so exporting a batch of spans never generates nested HTTP
@@ -209,6 +260,25 @@ tests in S1 and S2:
    governed calls. Export failures emit a rate-limited `tracing::warn!` (origin
    and error class only, never header values or payloads) and update an atomic
    health counter surfaced by `system_doctor`.
+8. **Operator-only `[telemetry]` configuration and hub-wide feed.**
+   Even without arguments or results, exported spans reveal the operational
+   shape of every governed call (`ua.org.id`, `gen_ai.agent.name`, tool names,
+   policy rule, approval outcomes and ids, transport, and profile). An
+   agent-writable collector setting would therefore act as a covert
+   exfiltration channel. Accordingly:
+   - The `[telemetry]` configuration sub-table and `UA_TELEMETRY_*` environment
+     variables are **operator-only**: loaded exclusively from the operator's
+     `config.toml` and process environment.
+   - No governed MCP tool, HTTP API endpoint, `config_revisions` agent write
+     path, or per-organization configuration may mutate, enable, or redirect
+     `[telemetry]`.
+   - Enabling or changing `[telemetry]` on a running hub is a **red-tier**
+     operator configuration change.
+   - OpenTelemetry export is a single **hub-operator operational feed** with no
+     per-organization collector split; in a multi-organization hub, the
+     operator's collector receives spans for every organization (tagged with
+     `ua.org.id`). S2 documents this tenant-visibility boundary in
+     [organization.md](organization.md).
 
 ## 4. Egress and SSRF boundary (`ua-ingress`)
 
@@ -239,10 +309,12 @@ OTLP exporter and `Outbound`-backed `HttpClient` therefore live in `ua-server`
 - Already depends on `ua-ingress` and owns the HTTP `TraceLayer` / W3C header
   extraction;
 - Is already depended on by `ua-cli`, so `ua-cli` invokes a small constructor
-  function in `ua-server` to build the reloadable layer and flush handle
-  without `ua-cli` depending on `ua-ingress`; and
+  function in `ua-server` that returns only an **opaque handle** (activate /
+  flush / shutdown) — keeping `ua-cli` independent of `ua-ingress` and
+  preventing `opentelemetry` types from leaking into `ua-cli`'s public surface
+  or pinning its dependency graph; and
 - Avoids growing `ua-tools` (per [design-principles.md](design-principles.md)
-  principle #12).
+  principle #8).
 
 ### `policy::OTLP_EXPORTER` specification
 
@@ -283,11 +355,14 @@ collector (including one on a private network) must use `https://`.
 
 ## 5. Configuration, lifecycle, reload, and observability
 
-### `[telemetry]` configuration schema
+### `[telemetry]` configuration schema (operator-only)
 
 In `crates/ua-core/src/config.rs`, add a `TelemetryConfig` sub-table nested
 under `Config::telemetry` following the `MemoryConfig` pattern
-(`#[serde(default, deny_unknown_fields)]`):
+(`#[serde(default, deny_unknown_fields)]`). `[telemetry]` is **operator-only**:
+loaded exclusively from the operator's `config.toml` and `UA_TELEMETRY_*`
+environment variables, and unreachable/unwritable from any governed MCP tool,
+`config_revisions` agent write path, or per-organization setting:
 
 ```toml
 [telemetry]
@@ -295,17 +370,28 @@ enabled = false
 # otlp_endpoint = "https://otlp.example.com:4318/v1/traces"
 service_name = "ua-rust"
 export_timeout_ms = 5000
-# sample_ratio = 1.0  # see Open Question #2
+sample_ratio = 1.0
 ```
 
-- `enabled: bool` — default `false`.
-- `otlp_endpoint: Option<String>` — collector URL. When a bare origin or base
-  path without `/v1/traces` is provided, normalization appends `/v1/traces` per
-  the OTLP/HTTP signal-endpoint specification while preserving the pinned
-  origin.
+- `enabled: bool` — default `false`. Must be set explicitly (`true` in
+  `config.toml` or `UA_TELEMETRY_ENABLED=true`) to activate export; ambient
+  `OTEL_*` variables alone never turn export on.
+- `otlp_endpoint: Option<String>` — collector URL. Endpoint normalization
+  follows the OTLP/HTTP specification while preserving the pinned origin:
+  - Signal-specific `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` is used **verbatim**
+    (never append `/v1/traces`, so collectors serving traces on a custom path
+    work as configured).
+  - Generic base `OTEL_EXPORTER_OTLP_ENDPOINT` appends `/v1/traces` when it
+    does not already end in `/v1/traces`.
+  - `[telemetry].otlp_endpoint` and `UA_TELEMETRY_OTLP_ENDPOINT` are used
+    verbatim when a non-empty signal path is present, and append `/v1/traces`
+    only when given a bare origin (empty or `/` path).
 - `service_name: String` — default `"ua-rust"`.
 - `export_timeout_ms: u64` — default `5000`, validated within `100..=10_000` so
   it stays within `policy::OTLP_EXPORTER`'s `request_timeout`.
+- `sample_ratio: f64` — default `1.0`, validated within `0.0..=1.0`, backed by
+  `ParentBased(TraceIdRatioBased)` so upstream agent trace sampling decisions
+  are always respected.
 - Collector auth headers are **not** fields of `TelemetryConfig`. Putting
   `otlp_headers` in `config.toml` fails deserialization via
   `deny_unknown_fields`.
@@ -321,17 +407,18 @@ Configuration merges via Figment using an explicit allowlist matching
   maps only the supported keys so unrelated `UA_TELEMETRY_*` variables do not
   collide with `deny_unknown_fields`.
 - Standard `OTEL_*` environment variables act as lowest-priority fallbacks
-  before defaults:
+  before defaults (and never activate export on their own):
 
 **Precedence (highest to lowest):**
 `UA_TELEMETRY_*` > `config.toml` `[telemetry]` > `OTEL_*` > defaults.
 
 | Setting | `UA_TELEMETRY_*` | `config.toml` | `OTEL_*` fallback | Default |
 |---|---|---|---|---|
-| Enable export | `UA_TELEMETRY_ENABLED` | `[telemetry].enabled` | *(none — see Open Question #3)* | `false` |
-| Traces endpoint | `UA_TELEMETRY_OTLP_ENDPOINT` | `[telemetry].otlp_endpoint` | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, then `OTEL_EXPORTER_OTLP_ENDPOINT` | `None` |
+| Enable export | `UA_TELEMETRY_ENABLED` | `[telemetry].enabled` | *(none — explicit opt-in required)* | `false` |
+| Traces endpoint | `UA_TELEMETRY_OTLP_ENDPOINT` | `[telemetry].otlp_endpoint` | `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` (verbatim), then `OTEL_EXPORTER_OTLP_ENDPOINT` (`+/v1/traces`) | `None` |
 | Service name | `UA_TELEMETRY_SERVICE_NAME` | `[telemetry].service_name` | `OTEL_SERVICE_NAME` | `"ua-rust"` |
 | Export timeout (ms) | `UA_TELEMETRY_EXPORT_TIMEOUT_MS` | `[telemetry].export_timeout_ms` | `OTEL_EXPORTER_OTLP_TRACES_TIMEOUT`, then `OTEL_EXPORTER_OTLP_TIMEOUT` | `5000` |
+| Sample ratio | `UA_TELEMETRY_SAMPLE_RATIO` | `[telemetry].sample_ratio` | *(none)* | `1.0` |
 | Collector headers (env-only) | `UA_TELEMETRY_OTLP_HEADERS` | *rejected* | `OTEL_EXPORTER_OTLP_TRACES_HEADERS`, then `OTEL_EXPORTER_OTLP_HEADERS` | `None` |
 
 Header strings follow the W3C/OTel `key=value,key2=value2` syntax (with
@@ -350,24 +437,26 @@ the global subscriber:
    `log_layer(filter, std::io::stderr)`. Without the `otel` feature, the
    subscriber setup is completely unchanged.
 2. **Post-config activation (allowlisted commands only):** after `load_config()`
-   succeeds, activate the OTel layer via `reload::Handle::modify` **only** for
-   subcommands that execute governed tools (`Cmd::Serve`, `Cmd::Mcp { .. }`,
-   and `Cmd::Call { .. }`) and only when `cfg.telemetry.enabled` is `true` and
-   validation passes. Administrative and offline subcommands (`Cmd::Config`,
-   `Cmd::Doctor`, `Cmd::Init`, `Cmd::Backup`, `Cmd::Restore`, `Cmd::Evidence`,
-   `Cmd::Org`, `Cmd::Import`, `Cmd::Tools`, `Cmd::Token`, `Cmd::LoginLink`,
-   `Cmd::LoginRevoke`, `Cmd::Memory`) never initialize an exporter or make
-   network connections.
+   succeeds, activate the OTel layer through the opaque telemetry handle
+   returned by `ua-server` (internally calling `reload::Handle::modify`)
+   **only** for subcommands that execute governed tools (`Cmd::Serve`,
+   `Cmd::Mcp { .. }`, and `Cmd::Call { .. }`) and only when
+   `cfg.telemetry.enabled` is `true` and validation passes. Administrative and
+   offline subcommands (`Cmd::Config`, `Cmd::Doctor`, `Cmd::Init`,
+   `Cmd::Backup`, `Cmd::Restore`, `Cmd::Evidence`, `Cmd::Org`, `Cmd::Import`,
+   `Cmd::Tools`, `Cmd::Token`, `Cmd::LoginLink`, `Cmd::LoginRevoke`,
+   `Cmd::Memory`) never initialize an exporter or make network connections.
 3. **Bounded flush on shutdown:**
    - **`ua serve`:** `serve_until_shutdown` in `crates/ua-cli/src/main.rs`
      drains HTTP, in-flight MCP calls, background loops, and dispatch
      supervisors against `SHUTDOWN_GRACE` (`10s`). Once those complete (or
-     before the WAL checkpoint), flush and shut down the `SdkTracerProvider`
-     within the remaining `SHUTDOWN_GRACE` budget (capped at
+     before the WAL checkpoint), call the opaque handle's bounded flush and
+     shutdown method within the remaining `SHUTDOWN_GRACE` budget (capped at
      `export_timeout_ms`), logging a warning if the flush times out so shutdown
      is never stalled by an unreachable collector.
-   - **`ua mcp` and `ua call`:** flush and shut down the tracer provider before
-     returning the process `ExitCode`, bounded by `export_timeout_ms`.
+   - **`ua mcp` and `ua call`:** call the opaque handle's flush and shutdown
+     method before returning the process `ExitCode`, bounded by
+     `export_timeout_ms`.
 
 ### Build features and doctor observability
 
@@ -400,38 +489,38 @@ the global subscriber:
    - `LIVE`: enabled and active against the origin-redacted endpoint (plus
      `headers_configured: bool`, never header values).
 4. **Offline `ua doctor` (`crates/ua-cli/src/ops/doctor.rs`).**
-   Include a matching static configuration check so operators can verify
-   feature compilation, endpoint origin syntax, and cleartext-secret rules
-   before starting `ua serve`.
+   Include a matching static configuration check (sharing `ua-core`'s
+   `redact_url_origin` helper) so operators can verify feature compilation,
+   endpoint origin syntax, and cleartext-secret rules before starting
+   `ua serve`.
 
-## 6. Delivery slices and open questions
+## 6. Delivery slices and resolved decisions
 
 ### Delivery slices
 
 | Slice | Scope | Dependencies / risk |
 |---|---|---|
-| **S0** *(this PR)* | Design specification (`docs/telemetry.md`) and changelog fragment (`changelog.d/3004.md`). | Docs only; zero overlap with open PRs `#347`–`#352`. |
-| **S1** | Pure `tracing` `execute_tool` span instrumentation in `crates/ua-tools/src/registry.rs` (`call_scoped` and `run_read`) with all standard GenAI and `ua.*` governance attributes, `UaMcp::invoke` `TaskTracker::spawn` `.instrument(Span::current())` fix in `crates/ua-server/src/mcp.rs`, and unit tests capturing emitted spans and enforcing every redaction invariant (no arguments, no results, no raw error strings, no human `gen_ai.agent.name`, no `session_key`). | Zero new dependencies; zero `Cargo.toml` / `ua-ingress` changes; zero overlap with `#347`–`#352`. |
-| **S2** *(red tier)* | `otel` Cargo feature (off by default), `policy::OTLP_EXPORTER` in `ua-ingress` (`RELAXED` + `EXCEPTION_POLICIES`), `Outbound`-backed `opentelemetry_http::HttpClient`, `[telemetry]` config in `ua-core` + `config.example.toml`, `tracing_subscriber::reload::Layer` lifecycle and `SHUTDOWN_GRACE` flush in `ua-cli`, W3C `traceparent`/`tracestate` extraction on outer HTTP/MCP spans in `ua-server`, `BUILD_FEATURES` + `system_doctor` + `ua doctor` checks, and updates to `docs/stack.md` and `docs/operations.md`. | Lands after `#348`–`#350` merge; requires explicit maintainer review for new outbound policy, egress crate boundaries, and Cargo dependencies. |
+| **S0** *(this PR)* | Design specification (`docs/telemetry.md`) and changelog fragment (`changelog.d/3004.md`). | Docs only; no code or dependency changes. |
+| **S1** | Pure `tracing` `execute_tool` span instrumentation in `crates/ua-tools/src/registry.rs` (`call_scoped` and `run_read`) with all S1 GenAI and `ua.*` governance attributes (`otel.status_code`/`otel.status_message`, bounded 4-value `ua.outcome`, post-`admit` `ua.caller.profile` and `ua.org.id`, non-human-only `gen_ai.agent.id` and `gen_ai.agent.name`; optional `ua.policy.rule` deferred to S2), `UaMcp::invoke` `TaskTracker::spawn` `.instrument(Span::current())` propagation for stdio/in-process callers in `crates/ua-server/src/mcp.rs`, and unit tests capturing emitted spans and enforcing every redaction invariant (no arguments, no results, no raw error strings, no `session_key`, and a UI-session / `PrincipalKind::User` caller test confirming neither `gen_ai.agent.id` nor `gen_ai.agent.name` is exported). | Zero new dependencies; zero `Cargo.toml` / `ua-ingress` changes. |
+| **S2** *(red tier)* | `otel` Cargo feature (off by default), `policy::OTLP_EXPORTER` in `ua-ingress` (`RELAXED` + `EXCEPTION_POLICIES`), `Outbound`-backed `opentelemetry_http::HttpClient`, operator-only `[telemetry]` config in `ua-core` + `config.example.toml`, promoting `redact_url_origin` into `ua-core`, opaque activate/flush/shutdown telemetry handle from `ua-server` to `ua-cli` with `tracing_subscriber::reload::Layer` lifecycle and `SHUTDOWN_GRACE` flush, custom `INFO`-level `TraceLayer` `make_span_with` (method + matched route only, no query string) + W3C `traceparent`/`tracestate` extraction on HTTP routes and inside `UaMcp::invoke` from `RequestContext`'s `axum::http::request::Parts`, `ua.policy.rule` emission once `Registry::admit` returns the matched rule ID, `BUILD_FEATURES` + `system_doctor` + `ua doctor` checks, and updates to `docs/stack.md`, `docs/operations.md`, and `docs/organization.md`. | Requires explicit maintainer review for new outbound policy, egress crate boundaries, red-tier operator config, and Cargo dependencies. |
 
-### Open questions for CTO and operator sign-off before S2
+### Resolved design decisions
 
-1. **OTLP logs export in S2 vs S3.** Should S2 export traces only (`execute_tool`
-   and outer HTTP/MCP spans) and defer OTLP log-record export
-   (`opentelemetry-appender-tracing`) to a separate slice S3 so log volume and
-   structured-log redaction are audited independently?
-   *Proposed default:* traces only in S2; defer logs to S3.
-2. **Sampling rate configuration.** Should S2 default to `1.0`
-   (`ParentBased(AlwaysOn)`) with no sampling knob, or expose
-   `[telemetry].sample_ratio` (`0.0..=1.0`, default `1.0`, backed by
-   `ParentBased(TraceIdRatioBased)`) from the start?
-   *Proposed default:* expose `sample_ratio` with default `1.0` and
-   `ParentBased` so upstream trace sampling decisions are always respected.
-3. **Activation rule when `OTEL_EXPORTER_OTLP_ENDPOINT` is set.** Should
-   setting `OTEL_EXPORTER_OTLP_ENDPOINT` alone turn export on (matching generic
-   OTel SDK defaults), or must the operator explicitly set
-   `[telemetry].enabled = true` / `UA_TELEMETRY_ENABLED=true`?
-   *Proposed default:* require explicit `[telemetry].enabled = true` (or
-   `UA_TELEMETRY_ENABLED=true`) so ambient `OTEL_*` variables in a container or
-   workstation shell never silently enable outbound network traffic (aligning
-   with [design-principles.md](design-principles.md) principles #6 and #11).
+The three design questions raised in S0 have been resolved for S2:
+
+1. **Traces only in S2; logs deferred to S3.** S2 exports traces only
+   (`execute_tool`, custom HTTP server spans, and `UaMcp::invoke` spans). OTLP
+   log-record export (`opentelemetry-appender-tracing`) is deferred to a
+   separate slice S3 so log volume and structured-log redaction are audited
+   independently.
+2. **Expose `[telemetry].sample_ratio`, default `1.0`, `ParentBased`.** S2
+   exposes `[telemetry].sample_ratio` (`0.0..=1.0`, default `1.0`, backed by
+   `ParentBased(TraceIdRatioBased)`) so high-volume installations can bound
+   export volume while always honoring upstream agent trace sampling decisions.
+3. **Explicit `[telemetry].enabled = true` is normative.** Setting
+   `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` alone
+   never enables export. An operator must explicitly opt in via
+   `[telemetry].enabled = true` or `UA_TELEMETRY_ENABLED=true` so ambient
+   `OTEL_*` variables in a container or workstation shell never silently enable
+   outbound network traffic (aligning with
+   [design-principles.md](design-principles.md) principles #6 and #11).
