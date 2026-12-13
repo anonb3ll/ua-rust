@@ -1,6 +1,7 @@
 //! HTTP/JSON API.
 //!
 //! - `GET  /healthz`                 liveness, no auth
+//! - `GET  /readyz`                  readiness (shutdown drain + store probe), no auth
 //! - `GET  /api/whoami`              the verified caller and profile
 //! - `GET  /api/tools`               tools visible to the caller
 //! - `POST /api/tools/{name}`        call a tool with a JSON arguments body
@@ -29,6 +30,7 @@ use crate::events::{self, StreamItem};
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
         .route("/api/whoami", get(whoami))
         .route("/api/tools", get(list_tools))
         .route("/api/tools/{name}", post(call_tool))
@@ -37,6 +39,36 @@ pub fn routes() -> Router<AppState> {
 
 async fn healthz(State(state): State<AppState>) -> Json<Value> {
     Json(json!({ "ok": true, "version": env!("CARGO_PKG_VERSION"), "tools": state.registry.len() }))
+}
+
+/// Bounded wait for `/readyz`'s lightweight SQLite probe so readiness checks
+/// return promptly inside container/kubelet probe timeouts without piling up
+/// blocked threads if the store is wedged.
+const READYZ_STORE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+async fn readyz(State(state): State<AppState>) -> Response {
+    if state.shutdown.is_cancelled() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "ready": false, "reason": "draining" })),
+        )
+            .into_response();
+    }
+    let probe =
+        tokio::time::timeout(READYZ_STORE_TIMEOUT, state.hub.db().ping_async(READYZ_STORE_TIMEOUT)).await;
+    match probe {
+        Ok(Ok(())) => Json(json!({
+            "ok": true,
+            "ready": true,
+            "version": env!("CARGO_PKG_VERSION"),
+        }))
+        .into_response(),
+        Ok(Err(_)) | Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "ok": false, "ready": false, "reason": "store_unavailable" })),
+        )
+            .into_response(),
+    }
 }
 
 async fn whoami(

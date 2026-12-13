@@ -1,0 +1,72 @@
+# Composable Docker Compose override: TLS reverse proxy (Caddy) on an isolated
+# edge network for remote access (slice S1, docs/self-host.md §3).
+#
+# Usage:
+#   UA_PUBLIC_HOST=hub.example.com \
+#   UA_PUBLIC_URL=https://hub.example.com \
+#   UA_WEBAUTHN_RP_ID=hub.example.com \
+#   docker compose -f deploy/docker/compose.yaml \
+#     -f deploy/docker/compose.proxy.yaml up -d
+#
+# Notes:
+# - `ua-hub` stays off public host interfaces (the base compose file binds only
+#   loopback 127.0.0.1 / [::1]) and joins the dedicated `ua_edge` network.
+# - `UA_TRUSTED_PROXIES` is pinned to the `ua_edge` bridge subnet (never
+#   loopback `127.0.0.1` / `::1`, which `ua doctor` refuses).
+# - For long-lived SSE (`/api/events/stream`, `/ui/activity/stream`, `/mcp`),
+#   Caddy streams responses without buffering by default; mount a custom
+#   Caddyfile if you use internal PKI, DNS-01 ACME, or custom headers.
+
+services:
+  ua-hub:
+    environment:
+      UA_PUBLIC_URL: ${UA_PUBLIC_URL:-https://hub.example.com}
+      UA_WEBAUTHN_RP_ID: ${UA_WEBAUTHN_RP_ID:-hub.example.com}
+      UA_TRUSTED_PROXIES: ${UA_TRUSTED_PROXIES:-172.28.0.0/24}
+      UA_LOG_FORMAT: ${UA_LOG_FORMAT:-json}
+    networks:
+      - ua_edge
+
+  proxy:
+    image: ${CADDY_IMAGE:-caddy:2.10-alpine}
+    command:
+      - caddy
+      - reverse-proxy
+      - --from
+      - ${UA_PUBLIC_HOST:-hub.example.com}
+      - --to
+      - ua-hub:8765
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+      # Optional custom Caddyfile (replace `command:` when mounting):
+      # - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    networks:
+      - ua_edge
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      - ua-hub
+    restart: unless-stopped
+
+networks:
+  ua_edge:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+volumes:
+  caddy_data:
+  caddy_config:

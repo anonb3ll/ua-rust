@@ -290,21 +290,52 @@ fn capped(target: &str, level: &tracing::Level) -> bool {
         && matches!(*level, tracing::Level::DEBUG | tracing::Level::TRACE)
 }
 
+/// Environment variable selecting the stderr log format (`text` or `json`).
+const LOG_FORMAT_ENV: &str = "UA_LOG_FORMAT";
+
+/// Stderr log output format selected by [`LOG_FORMAT_ENV`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogFormat {
+    Text,
+    Json,
+}
+
+/// Parse `UA_LOG_FORMAT` (`text` or `json`, default `text`). Unrecognized
+/// values fail closed at startup rather than silently falling back to text.
+fn parse_log_format(value: Option<&std::ffi::OsStr>) -> anyhow::Result<LogFormat> {
+    let Some(v) = value else { return Ok(LogFormat::Text) };
+    let Some(s) = v.to_str() else {
+        anyhow::bail!("invalid {LOG_FORMAT_ENV}: expected 'text' or 'json'");
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" | "text" => Ok(LogFormat::Text),
+        "json" => Ok(LogFormat::Json),
+        _ => anyhow::bail!("invalid {LOG_FORMAT_ENV} {s:?}: expected 'text' or 'json'"),
+    }
+}
+
 /// The log layer: `filter` (from UA_LOG), then a cap no directive can lift
 /// (not even a more specific one such as `rmcp::service=debug`): rmcp,
-/// tungstenite and tokio-tungstenite never log below info.
+/// tungstenite and tokio-tungstenite never log below info, in both text and
+/// JSON modes.
 fn log_layer<S, W>(
     filter: tracing_subscriber::EnvFilter,
+    format: LogFormat,
     writer: W,
-) -> impl tracing_subscriber::Layer<S> + Send + Sync + 'static
+) -> Box<dyn tracing_subscriber::Layer<S> + Send + Sync + 'static>
 where
     S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
     W: for<'w> tracing_subscriber::fmt::MakeWriter<'w> + Send + Sync + 'static,
 {
     use tracing_subscriber::Layer;
     use tracing_subscriber::filter::{FilterExt, filter_fn};
-    let cap = filter_fn(|meta| !capped(meta.target(), meta.level()));
-    tracing_subscriber::fmt::layer().with_writer(writer).with_filter(filter.and(cap))
+    let combined = filter.and(filter_fn(|meta| !capped(meta.target(), meta.level())));
+    match format {
+        LogFormat::Text => tracing_subscriber::fmt::layer().with_writer(writer).with_filter(combined).boxed(),
+        LogFormat::Json => {
+            tracing_subscriber::fmt::layer().json().with_writer(writer).with_filter(combined).boxed()
+        }
+    }
 }
 
 /// Ask the operator to type `label` on an interactive terminal.
@@ -488,11 +519,12 @@ Rebuild with default features (or `--features mcp-server`), or call tools with `
 
 async fn run(held: &mut Held, inherited: ua_server::listen::Inherited) -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
+    let log_format = parse_log_format(std::env::var_os(LOG_FORMAT_ENV).as_deref())?;
     let filter = tracing_subscriber::EnvFilter::try_from_env("UA_LOG").unwrap_or_else(|_| "info".into());
     {
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
-        tracing_subscriber::registry().with(log_layer(filter, std::io::stderr)).init();
+        tracing_subscriber::registry().with(log_layer(filter, log_format, std::io::stderr)).init();
     }
     // The long-lived processes that hold the managed-secret key and bearer
     // tokens: hide their memory and environment from same-user children
@@ -979,7 +1011,7 @@ async fn warn_if_locked_out(state: &ua_server::AppState) {
         .unwrap_or(0);
     if issued == 0 {
         tracing::warn!(
-            "enforce_auth is on and no tokens are configured, so every request except /healthz will get 401; \
+            "enforce_auth is on and no tokens are configured, so every request except /healthz and /readyz will get 401; \
              run `ua token issue <label>`"
         );
     }
@@ -1018,7 +1050,7 @@ mod tests {
         for directive in ["trace", "info,tungstenite=trace,tokio_tungstenite=trace", "debug"] {
             let buf = Buf::default();
             let filter = tracing_subscriber::EnvFilter::new(directive);
-            let sub = tracing_subscriber::registry().with(log_layer(filter, buf.clone()));
+            let sub = tracing_subscriber::registry().with(log_layer(filter, LogFormat::Text, buf.clone()));
             tracing::subscriber::with_default(sub, || {
                 tracing::trace!(target: "tungstenite::handshake::client", "GET /link/?ticket=SECRET-TICKET");
                 tracing::debug!(target: "tungstenite::protocol", "SECRET-FRAME");
@@ -1051,7 +1083,7 @@ mod tests {
             let buf = Buf::default();
             let filter = tracing_subscriber::EnvFilter::new(directive);
             use tracing_subscriber::layer::SubscriberExt;
-            let sub = tracing_subscriber::registry().with(log_layer(filter, buf.clone()));
+            let sub = tracing_subscriber::registry().with(log_layer(filter, LogFormat::Text, buf.clone()));
             tracing::subscriber::with_default(sub, || {
                 tracing::debug!(target: "rmcp::service::server", "body uas_secret_debug");
                 tracing::trace!(target: "rmcp::service", "body uas_secret_trace");
@@ -1115,7 +1147,8 @@ mod tests {
         let buf = Buf::default();
         let out = buf.clone();
         let filter = tracing_subscriber::EnvFilter::new("debug,rmcp=trace,rmcp::service=debug");
-        let sub = tracing_subscriber::registry().with(log_layer(filter, move || buf.clone()));
+        let sub =
+            tracing_subscriber::registry().with(log_layer(filter, LogFormat::Text, move || buf.clone()));
         tracing::subscriber::with_default(sub, || {
             tracing::debug!(target: "rmcp::service", "SECRET-REQUEST-BODY");
             tracing::trace!(target: "rmcp", "SECRET-TRACE");
@@ -1137,5 +1170,50 @@ mod tests {
         // an operator's explicit choice.
         let c = local_caller_with(Some("operator".into()), Some("operator"), |_| true, |_| true);
         assert_eq!(c.kind, ActorKind::Anonymous);
+    }
+
+    #[test]
+    fn parse_log_format_accepts_text_and_json_and_fails_closed_on_unknown() {
+        use std::ffi::OsStr;
+        assert_eq!(parse_log_format(None).unwrap(), LogFormat::Text);
+        assert_eq!(parse_log_format(Some(OsStr::new(""))).unwrap(), LogFormat::Text);
+        assert_eq!(parse_log_format(Some(OsStr::new("text"))).unwrap(), LogFormat::Text);
+        assert_eq!(parse_log_format(Some(OsStr::new("TEXT"))).unwrap(), LogFormat::Text);
+        assert_eq!(parse_log_format(Some(OsStr::new("json"))).unwrap(), LogFormat::Json);
+        assert_eq!(parse_log_format(Some(OsStr::new(" JSON "))).unwrap(), LogFormat::Json);
+        for bad in ["xml", "pretty", "compact", "json-pretty"] {
+            let err = parse_log_format(Some(OsStr::new(bad))).unwrap_err().to_string();
+            assert!(err.contains("UA_LOG_FORMAT") && err.contains(bad), "{err}");
+        }
+    }
+
+    #[test]
+    fn json_log_format_emits_valid_json_lines_and_keeps_capped_targets_suppressed() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let buf = Buf::default();
+        let filter = tracing_subscriber::EnvFilter::new(
+            "trace,rmcp=trace,rmcp::service=trace,tungstenite=trace,tokio_tungstenite=trace",
+        );
+        let sub = tracing_subscriber::registry().with(log_layer(filter, LogFormat::Json, buf.clone()));
+        tracing::subscriber::with_default(sub, || {
+            tracing::debug!(target: "rmcp::service", "SECRET-RMCP-DEBUG");
+            tracing::trace!(target: "tungstenite::handshake::client", "SECRET-WS-TICKET");
+            tracing::debug!(target: "tokio_tungstenite::compat", "SECRET-TOKIO-WS");
+            tracing::info!(target: "rmcp::service", "rmcp-json-info");
+            tracing::debug!(target: "ua_server", status = 200u16, "ua-server-json-debug");
+        });
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(!out.contains("SECRET"), "capped targets leaked in JSON logs: {out}");
+        let lines: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 2, "expected 2 JSON log lines: {out}");
+        for line in &lines {
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("invalid JSON log line ({e}): {line:?}"));
+            assert!(parsed.is_object(), "{line}");
+            assert!(parsed.get("level").is_some(), "{line}");
+            assert!(parsed.get("fields").is_some(), "{line}");
+        }
+        assert!(out.contains("rmcp-json-info"), "{out}");
+        assert!(out.contains("ua-server-json-debug"), "{out}");
     }
 }

@@ -412,9 +412,13 @@ impl Db {
     /// fewer than [`OVERFLOW_READERS`] are open; else (or when those opens
     /// fail) wait up to the reader wait for a reader to come back.
     fn reader(&self) -> UaResult<ReaderGuard<'_>> {
+        self.reader_with_wait(self.inner.reader_wait)
+    }
+
+    fn reader_with_wait(&self, wait: Duration) -> UaResult<ReaderGuard<'_>> {
         let inner = &*self.inner;
         let path = inner.path.as_deref().ok_or_else(|| UaError::internal("no reader pool in memory"))?;
-        let deadline = std::time::Instant::now() + inner.reader_wait;
+        let deadline = std::time::Instant::now() + wait;
         // Opening failed once in this call: wait for a reader instead.
         let mut open_failed: Option<rusqlite::Error> = None;
         let mut pool = lock_pool(inner);
@@ -450,13 +454,37 @@ impl Db {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 let why = open_failed.map(|e| format!(" (opening another failed: {e})")).unwrap_or_default();
-                return Err(UaError::internal(format!(
-                    "no database reader came free within {:?}{why}",
-                    inner.reader_wait
-                )));
+                return Err(UaError::internal(format!("no database reader came free within {wait:?}{why}")));
             }
             pool = inner.reader_free.wait_timeout(pool, left).unwrap_or_else(|e| e.into_inner()).0;
         }
+    }
+
+    /// Lightweight read probe (`SELECT 1`) used by readiness checks. For a
+    /// file-backed database, waits at most `wait` for a pooled or overflow
+    /// reader so readiness probes fail fast when the store is wedged.
+    pub fn ping_with_timeout(&self, wait: Duration) -> UaResult<()> {
+        if self.inner.path.is_none() {
+            let conn = self.inner.writer.lock().map_err(|_| UaError::internal("writer lock poisoned"))?;
+            let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
+            return Ok(());
+        }
+        let guard = self.reader_with_wait(wait)?;
+        let _: i64 = guard.query_row("SELECT 1", [], |r| r.get(0))?;
+        Ok(())
+    }
+
+    /// Lightweight read probe (`SELECT 1`) using the default reader wait.
+    pub fn ping(&self) -> UaResult<()> {
+        self.ping_with_timeout(self.inner.reader_wait)
+    }
+
+    /// Async wrapper around [`Db::ping_with_timeout`].
+    pub async fn ping_async(&self, wait: Duration) -> UaResult<()> {
+        let db = self.clone();
+        tokio::task::spawn_blocking(move || db.ping_with_timeout(wait))
+            .await
+            .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
     }
 
     /// Checkpoint the WAL into the main database file and truncate it
@@ -999,5 +1027,24 @@ mod tests {
             ),
             "expected CannotOpen, got {err:?}"
         );
+    }
+
+    #[test]
+    fn ping_succeeds_and_ping_with_timeout_fails_fast_when_readers_exhausted() {
+        let mem = Db::open_in_memory(&[PART]).unwrap();
+        mem.ping().unwrap();
+        mem.ping_with_timeout(Duration::from_millis(50)).unwrap();
+
+        let (_dir, db) = file_db();
+        db.ping().unwrap();
+        let (release, threads) = hold_all(&db);
+        let t0 = Instant::now();
+        let err = db.ping_with_timeout(Duration::from_millis(100)).unwrap_err();
+        let elapsed = t0.elapsed();
+        assert!(err.to_string().contains("no database reader came free"), "{err}");
+        assert!(elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(2), "{elapsed:?}");
+        drop(release);
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        db.ping_with_timeout(Duration::from_millis(200)).unwrap();
     }
 }
