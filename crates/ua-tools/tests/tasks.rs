@@ -684,3 +684,485 @@ async fn unknown_arguments_are_refused() {
     assert_eq!(h.err(&b, "task_update", json!({ "id": 42, "priority": "low" })).await.code(), "not_found");
     assert_eq!(h.err(&b, "task_claim", json!({ "id": 42 })).await.code(), "not_found");
 }
+
+/// `task_list`'s page shaping as it was before page lineage was batched and
+/// compact rows dropped notes as they decode: a `SELECT *` page, then per row
+/// the one-hop-at-a-time ancestor walk, the rollup, and the compact pass. The
+/// listing must still produce this, byte for byte (key order included).
+mod baseline {
+    use rusqlite::types::ValueRef;
+    use rusqlite::{Connection, OptionalExtension, params};
+    use serde_json::{Map, Value, json};
+
+    const RANK: &str = "CASE priority WHEN 'high' THEN 0 WHEN 'med' THEN 1 ELSE 2 END";
+    const STATUSES: [&str; 6] = ["open", "doing", "waiting_review", "blocked", "done", "cancelled"];
+    const ROLLUP_ORDER: [&str; 4] = ["blocked", "doing", "waiting_review", "open"];
+
+    fn row_object(row: &rusqlite::Row<'_>) -> rusqlite::Result<Map<String, Value>> {
+        let stmt = row.as_ref();
+        let mut out = Map::new();
+        for i in 0..stmt.column_count() {
+            let name = stmt.column_name(i)?.to_string();
+            let v = match row.get_ref(i)? {
+                ValueRef::Null => Value::Null,
+                ValueRef::Integer(n) => json!(n),
+                ValueRef::Real(f) => json!(f),
+                ValueRef::Text(t) => Value::String(String::from_utf8_lossy(t).into_owned()),
+                ValueRef::Blob(b) => Value::String(hex::encode(b)),
+            };
+            out.insert(name, v);
+        }
+        Ok(out)
+    }
+
+    fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Map<String, Value>> {
+        let mut m = row_object(row)?;
+        m.remove("org_id");
+        for (t, column) in ua_store::principal_refs::reference_columns(ua_store::principal_refs::WORK_REFS) {
+            if t == "tasks" {
+                m.remove(&column);
+            }
+        }
+        Ok(m)
+    }
+
+    fn has_marker(text: &str, marker: &str) -> bool {
+        let hay = text.to_ascii_lowercase();
+        let needle = marker.to_ascii_lowercase();
+        let bytes = hay.as_bytes();
+        let mut from = 0;
+        while let Some(pos) = hay[from..].find(&needle) {
+            let start = from + pos;
+            let end = start + needle.len();
+            let before = start.checked_sub(1).map(|i| bytes[i]);
+            let after = bytes.get(end).copied();
+            if before != Some(b'`') && after != Some(b'`') {
+                return true;
+            }
+            from = start + 1;
+        }
+        false
+    }
+
+    fn ancestors(conn: &Connection, org: &str, id: i64) -> Vec<i64> {
+        let mut chain = Vec::new();
+        let mut current = id;
+        loop {
+            let parent: Option<i64> = conn
+                .query_row(
+                    "SELECT p.id FROM tasks t JOIN tasks p ON p.id = t.parent_id AND p.org_id = ?1 \
+                     WHERE t.org_id = ?1 AND t.id = ?2",
+                    params![org, current],
+                    |r| r.get(0),
+                )
+                .optional()
+                .unwrap();
+            match parent {
+                Some(p) => {
+                    chain.push(p);
+                    current = p;
+                }
+                None => break,
+            }
+        }
+        chain.reverse();
+        chain
+    }
+
+    fn rollup(conn: &Connection, org: &str, root: i64) -> Value {
+        let mut stmt = conn
+            .prepare(
+                "WITH RECURSIVE subtree(id) AS (
+                    SELECT id FROM tasks WHERE org_id = ?1 AND parent_id = ?2
+                    UNION ALL
+                    SELECT t.id FROM tasks t JOIN subtree s ON t.parent_id = s.id WHERE t.org_id = ?1
+                ) SELECT tasks.id, tasks.title, tasks.status FROM tasks JOIN subtree ON subtree.id = tasks.id
+                  WHERE tasks.org_id = ?1 ORDER BY tasks.id",
+            )
+            .unwrap();
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map(params![org, root], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut counts = Map::new();
+        for s in STATUSES {
+            counts.insert(s.into(), json!(0));
+        }
+        let mut active = Vec::new();
+        for (id, title, status) in &rows {
+            let n = counts.get(status.as_str()).and_then(Value::as_i64).unwrap_or(0);
+            counts.insert(status.clone(), json!(n + 1));
+            if status != "done" && status != "cancelled" {
+                active.push(json!({ "id": id, "status": status, "title": title }));
+            }
+        }
+        let derived = ROLLUP_ORDER
+            .into_iter()
+            .find(|s| counts.get(*s).and_then(Value::as_i64).unwrap_or(0) > 0)
+            .unwrap_or("done");
+        json!({ "complete": active.is_empty(), "derived_status": derived, "active": active, "counts": counts })
+    }
+
+    fn decorate(conn: &Connection, org: &str, row: &mut Map<String, Value>) {
+        let id = row["id"].as_i64().unwrap();
+        let notes = row.get("notes").and_then(Value::as_str).unwrap_or_default().to_string();
+        let level =
+            ["now", "next", "later"].into_iter().find(|l| has_marker(&notes, &format!("[urgency: {l}]")));
+        let rank = match level {
+            Some("now") => 0,
+            Some("later") => 2,
+            _ => 1,
+        };
+        row.insert("urgency".into(), json!(level));
+        row.insert("urgency_rank".into(), json!(rank));
+        row.insert("lineage".into(), json!(ancestors(conn, org, id)));
+        if has_marker(&notes, "[project-spec]") {
+            row.insert("rollup".into(), rollup(conn, org, id));
+        }
+    }
+
+    fn compact(row: &mut Map<String, Value>) {
+        let notes = match row.remove("notes") {
+            Some(Value::String(s)) => s,
+            _ => String::new(),
+        };
+        let status = row.get("status").and_then(Value::as_str).unwrap_or_default().to_string();
+        let review = if status == "done" || status == "cancelled" {
+            false
+        } else {
+            let mut stripped = notes.to_ascii_lowercase();
+            for q in [" when done", " once shipped"] {
+                stripped = stripped.replace(&format!("[waiting-for: review]{q}"), "");
+            }
+            stripped.contains("[waiting-for: review]")
+        };
+        row.insert("notes_chars".into(), json!(notes.chars().count()));
+        row.insert("waiting_for_review".into(), json!(review));
+        row.insert("notes_archived".into(), json!(notes.to_ascii_lowercase().contains("[archived")));
+    }
+
+    /// One `status="all"` page of `org`'s unarchived, unparked tasks after
+    /// `after` (a decoded cursor), as JSON text, with the next cursor.
+    pub fn page(
+        conn: &Connection,
+        org: &str,
+        limit: i64,
+        after: Option<&(i64, String, i64)>,
+        compact_rows: bool,
+    ) -> (String, Option<(i64, String, i64)>, Option<String>) {
+        let cursor_sql = if after.is_some() {
+            format!(
+                " AND ({RANK} > ?2 OR ({RANK} = ?2 AND (created_at > ?3 OR (created_at = ?3 AND id > ?4))))"
+            )
+        } else {
+            String::new()
+        };
+        let sql = format!(
+            "SELECT *, {RANK} AS _page_rank FROM tasks WHERE org_id = ?1 AND archived_at IS NULL \
+             AND parked_at IS NULL{cursor_sql} ORDER BY _page_rank, created_at, id LIMIT {}",
+            limit + 1
+        );
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let mut rows: Vec<Map<String, Value>> = match after {
+            Some((rank, created, id)) => stmt.query_map(params![org, rank, created, id], task_row),
+            None => stmt.query_map(params![org], task_row),
+        }
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+        let truncated = rows.len() as i64 > limit;
+        rows.truncate(limit as usize);
+        let next = if truncated {
+            rows.last().map(|r| {
+                (
+                    r["_page_rank"].as_i64().unwrap(),
+                    r["created_at"].as_str().unwrap().to_string(),
+                    r["id"].as_i64().unwrap(),
+                )
+            })
+        } else {
+            None
+        };
+        let mut tasks = Vec::new();
+        for mut row in rows {
+            row.remove("_page_rank");
+            decorate(conn, org, &mut row);
+            if compact_rows {
+                compact(&mut row);
+            }
+            tasks.push(Value::Object(row));
+        }
+        let cursor = next.as_ref().map(|(r, c, i)| hex::encode(json!([1, r, c, i]).to_string()));
+        let reply = json!({ "tasks": tasks, "truncated": truncated, "next_cursor": cursor, "limit": limit });
+        (reply.to_string(), next, cursor)
+    }
+
+    /// A ranked hit as the old path shaped it: the whole row by id, decorated,
+    /// compacted, then the score and explanation the listing returned.
+    pub fn ranked_row(conn: &Connection, org: &str, hit: &Value, compact_rows: bool) -> String {
+        let id = hit["id"].as_i64().unwrap();
+        let mut row = conn
+            .query_row("SELECT * FROM tasks WHERE org_id = ?1 AND id = ?2", params![org, id], task_row)
+            .unwrap();
+        decorate(conn, org, &mut row);
+        if compact_rows {
+            compact(&mut row);
+        }
+        row.insert("combined_score".into(), hit["combined_score"].clone());
+        row.insert("explanation".into(), hit["explanation"].clone());
+        Value::Object(row).to_string()
+    }
+}
+
+/// Set a column of task `id` directly, for fixtures no tool writes.
+fn set_task(h: &H, id: i64, assignment: &str) {
+    let sql = format!("UPDATE tasks SET {assignment} WHERE id = {id}");
+    h.hub
+        .db()
+        .write(move |tx| {
+            tx.execute_batch(&sql)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// A fixture covering the decorated and compact fields: a lineage three deep
+/// with shared parents, two `[project-spec]` roots (one with a finished
+/// child), urgency markers (one backticked), review markers (live, deferred
+/// and on a finished task), archive markers in either case, Unicode, empty
+/// and NULL notes, and every priority.
+async fn shape_fixture(h: &H) -> Vec<i64> {
+    let b = agent("builder-1");
+    let root = h
+        .add(
+            &b,
+            json!({ "title": "Root plan", "priority": "high",
+                    "notes": "[project-spec] [urgency: now] café ✓ 日本語" }),
+        )
+        .await;
+    let mid = h.add(&b, json!({ "title": "Middle", "parent_id": root, "notes": "x" })).await;
+    set_task(h, mid, "notes = ''");
+    let leaf1 = h
+        .add(&b, json!({ "title": "Leaf one", "parent_id": mid, "notes": "[waiting-for: review] émoji 🚀" }))
+        .await;
+    let leaf2 = h
+        .add(
+            &b,
+            json!({ "title": "Leaf two", "parent_id": mid, "priority": "low",
+                    "notes": "[waiting-for: review] when done\n[archived 2026-01-01]" }),
+        )
+        .await;
+    let leaf3 = h
+        .add(
+            &b,
+            json!({ "title": "Leaf three", "parent_id": mid,
+                    "notes": "quoted `[urgency: later]` and [urgency: later]" }),
+        )
+        .await;
+    let finished = h
+        .add(
+            &b,
+            json!({ "title": "Finished", "parent_id": root, "notes": "[ARCHIVED] [waiting-for: review]" }),
+        )
+        .await;
+    h.ok(&b, "task_update", json!({ "id": finished, "status": "done" })).await;
+    let other =
+        h.add(&b, json!({ "title": "Other project", "notes": "[project-spec]", "priority": "low" })).await;
+    let other_child = h.add(&b, json!({ "title": "Other child", "parent_id": other })).await;
+    set_task(h, other_child, "notes = NULL");
+    let bare = h.add(&b, json!({ "title": "Bare", "priority": "high" })).await;
+    vec![root, mid, leaf1, leaf2, leaf3, finished, other, other_child, bare]
+}
+
+/// Full and compact pages, walked by cursor, match the per-row baseline
+/// exactly: rows, key order, lineage, rollups, marker flags, `truncated` and
+/// `next_cursor`.
+#[tokio::test]
+async fn list_pages_match_the_per_row_baseline() {
+    let h = H::new();
+    let b = agent("builder-1");
+    let all = shape_fixture(&h).await;
+    for compact_rows in [false, true] {
+        let fields = if compact_rows { "compact" } else { "full" };
+        let mut cursor: Option<String> = None;
+        let mut after: Option<(i64, String, i64)> = None;
+        let mut seen = Vec::new();
+        for _ in 0..10 {
+            let mut args = json!({ "status": "all", "limit": 2, "fields": fields });
+            if let Some(c) = &cursor {
+                args["cursor"] = json!(c);
+            }
+            let got = h.ok(&b, "task_list", args).await;
+            let (want, next, want_cursor) = h
+                .hub
+                .db()
+                .read(|c| Ok(baseline::page(c, ua_core::DEFAULT_ORG, 2, after.as_ref(), compact_rows)))
+                .unwrap();
+            assert_eq!(got.to_string(), want, "{fields} page after {cursor:?}");
+            assert_eq!(got["next_cursor"].as_str().map(str::to_string), want_cursor);
+            seen.extend(ids(&got));
+            cursor = want_cursor;
+            after = next;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let mut sorted = seen.clone();
+        sorted.sort();
+        assert_eq!(sorted, all, "{fields}: every task listed once");
+    }
+    // The fixture exercises what it claims to.
+    let compact = h.ok(&b, "task_list", json!({ "status": "all", "fields": "compact" })).await;
+    let full = h.ok(&b, "task_list", json!({ "status": "all" })).await;
+    let row = |id: i64| compact["tasks"].as_array().unwrap().iter().find(|t| t["id"] == id).unwrap().clone();
+    let root_notes = full["tasks"].as_array().unwrap().iter().find(|t| t["id"] == all[0]).unwrap()["notes"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(root_notes.chars().count() < root_notes.len(), "multi-byte notes");
+    assert_eq!(row(all[0])["notes_chars"], root_notes.chars().count());
+    assert_eq!(row(all[0])["rollup"]["counts"]["done"], 1);
+    assert_eq!(row(all[2])["lineage"], json!([all[0], all[1]]));
+    assert_eq!(row(all[2])["waiting_for_review"], true);
+    assert_eq!(row(all[3])["waiting_for_review"], false);
+    assert_eq!(row(all[3])["notes_archived"], true);
+    assert_eq!(row(all[4])["urgency"], "later");
+    assert_eq!(row(all[5])["waiting_for_review"], false);
+    assert_eq!(row(all[5])["notes_archived"], true);
+    assert_eq!(row(all[1])["notes_chars"], 0);
+    assert_eq!(row(all[7])["notes_chars"], 0);
+    assert!(row(all[1]).get("notes").is_none());
+}
+
+/// Ranked hits keep the old shape (full and compact), and tied scores break
+/// by ascending id.
+#[tokio::test]
+async fn ranked_hits_match_the_baseline_and_ties_break_by_id() {
+    let h = H::new();
+    let b = agent("builder-1");
+    let parent = h.add(&b, json!({ "title": "Orbit program", "notes": "[project-spec] orbit" })).await;
+    let mut twins = Vec::new();
+    for _ in 0..3 {
+        twins.push(h.add(&b, json!({ "title": "Relay check", "notes": "orbit", "parent_id": parent })).await);
+    }
+    let older = h.add(&b, json!({ "title": "Relay check", "notes": "orbit", "parent_id": parent })).await;
+    for &t in &twins {
+        set_task(&h, t, "updated_at = '2026-01-01T00:00:00.000000+00:00'");
+    }
+    set_task(&h, older, "updated_at = '2020-01-01T00:00:00.000000+00:00'");
+    for fields in ["full", "compact"] {
+        let got = h.ok(&b, "task_list", json!({ "query": "orbit", "fields": fields })).await;
+        let hits = got["tasks"].as_array().unwrap();
+        let order = ids(&got);
+        // Identical text and revision: one score, ascending ids.
+        let twin_pos: Vec<usize> = twins.iter().map(|t| order.iter().position(|o| o == t).unwrap()).collect();
+        assert!(twin_pos.windows(2).all(|w| w[1] == w[0] + 1), "{fields}: {order:?}");
+        let scores: Vec<&Value> = twin_pos.iter().map(|&i| &hits[i]["combined_score"]).collect();
+        assert!(scores.windows(2).all(|w| w[0] == w[1]), "{fields}: {scores:?}");
+        // The older twin scores lower than the three newer ones.
+        let older_pos = order.iter().position(|o| *o == older).unwrap();
+        assert!(older_pos > twin_pos[2], "{fields}: {order:?}");
+        for hit in hits {
+            let want = h
+                .hub
+                .db()
+                .read(|c| Ok(baseline::ranked_row(c, ua_core::DEFAULT_ORG, hit, fields == "compact")))
+                .unwrap();
+            assert_eq!(hit.to_string(), want, "{fields}");
+        }
+        assert_eq!(got["ranked"], true);
+        assert_eq!(got["truncated"], false);
+    }
+}
+
+/// Counts the statements that read `tasks.parent_id` as they are prepared
+/// on the hub's connection (an in-memory hub reads on its one connection).
+fn count_parent_reads(h: &H) -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+    let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = n.clone();
+    h.hub
+        .db()
+        .read_mut(move |c| {
+            c.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Read { table_name: "tasks", column_name: "parent_id" } = ctx.action {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Authorization::Allow
+            }))?;
+            Ok(())
+        })
+        .unwrap();
+    n
+}
+
+/// A `task_list` call's row count and the `parent_id` reads it prepared,
+/// the fewest over three runs: anything else that touches the connection
+/// meanwhile (a first-use re-prepare, a background write) only adds reads.
+async fn list_reads(h: &H, n: &std::sync::atomic::AtomicUsize, args: Value) -> (usize, usize) {
+    let mut best: Option<(usize, usize)> = None;
+    for _ in 0..3 {
+        n.store(0, std::sync::atomic::Ordering::SeqCst);
+        let v = h.ok(&agent("builder-1"), "task_list", args.clone()).await;
+        let run = (v["tasks"].as_array().unwrap().len(), n.load(std::sync::atomic::Ordering::SeqCst));
+        best = Some(best.map_or(run, |b| if run.1 < b.1 { run } else { b }));
+    }
+    best.unwrap()
+}
+
+/// A page's ancestry is one query, not a walk per row: a 100-row page whose
+/// rows share a parent prepares as many `parent_id` reads as a 5-row page
+/// (the per-row walk prepared two per row, about 200 here; this batched
+/// read measured 4 locally), in list and ranked mode, full and compact.
+#[tokio::test]
+async fn page_lineage_does_not_scale_with_rows() {
+    let h = H::new();
+    let b = agent("builder-1");
+    let big = h.add(&b, json!({ "title": "Big parent" })).await;
+    let small = h.add(&b, json!({ "title": "Small parent" })).await;
+    for i in 0..100 {
+        h.add(&b, json!({ "title": format!("Wide child {i}"), "notes": "comet", "parent_id": big })).await;
+    }
+    for i in 0..5 {
+        h.add(&b, json!({ "title": format!("Narrow child {i}"), "notes": "meteor", "parent_id": small }))
+            .await;
+    }
+    let n = count_parent_reads(&h);
+    // Warm up: the first call after the authorizer is installed can
+    // re-prepare statements the hub had cached.
+    list_reads(&h, &n, json!({ "parent_id": small })).await;
+    for fields in ["full", "compact"] {
+        let (wide_rows, wide) =
+            list_reads(&h, &n, json!({ "parent_id": big, "limit": 100, "fields": fields })).await;
+        let (narrow_rows, narrow) =
+            list_reads(&h, &n, json!({ "parent_id": small, "limit": 100, "fields": fields })).await;
+        assert_eq!((wide_rows, narrow_rows), (100, 5));
+        assert_eq!(wide, narrow, "{fields}: list-mode parent_id reads must not grow with the page");
+        assert!(wide <= 8, "{fields}: {wide} parent_id reads for one page");
+        let (wide_rows, wide) =
+            list_reads(&h, &n, json!({ "query": "comet", "limit": 100, "fields": fields })).await;
+        let (narrow_rows, narrow) =
+            list_reads(&h, &n, json!({ "query": "meteor", "limit": 100, "fields": fields })).await;
+        assert_eq!((wide_rows, narrow_rows), (100, 5));
+        assert_eq!(wide, narrow, "{fields}: ranked parent_id reads must not grow with the hits");
+        assert!(wide <= 8, "{fields}: {wide} parent_id reads for one ranked page");
+    }
+    // Every wide child still carries its lineage.
+    let v = h.ok(&b, "task_list", json!({ "parent_id": big, "limit": 100, "fields": "compact" })).await;
+    assert!(v["tasks"].as_array().unwrap().iter().all(|t| t["lineage"] == json!([big])));
+}
+
+/// A stored parent cycle still fails the page closed, in either shape.
+#[tokio::test]
+async fn a_stored_parent_cycle_fails_the_page() {
+    let h = H::new();
+    let b = agent("builder-1");
+    let a = h.add(&b, json!({ "title": "Loop A" })).await;
+    let c = h.add(&b, json!({ "title": "Loop B", "parent_id": a })).await;
+    set_task(&h, a, &format!("parent_id = {c}"));
+    for fields in ["full", "compact"] {
+        let e = h.err(&b, "task_list", json!({ "status": "all", "fields": fields })).await;
+        assert!(e.to_string().contains("parent cycle"), "{fields}: {e}");
+    }
+}

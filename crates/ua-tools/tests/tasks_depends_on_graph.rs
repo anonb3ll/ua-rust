@@ -955,3 +955,46 @@ fn every_graph_dependency_id_allocator_calls_advance_dependency_sequence() {
     let (caught_rogue, _) = dependency_sequence_guard_violations(&rogue);
     assert_eq!(caught_rogue.len(), 1, "{caught_rogue:?}");
 }
+
+/// Frontier pages on both dependency stores (graph edges in the default
+/// organization, `task_dependencies` in others) carry the batched lineage,
+/// and the compact page lists the same rows, in the same order, with the
+/// same lineage and no notes bodies.
+#[tokio::test]
+async fn frontier_pages_keep_lineage_in_full_and_compact_on_both_stores() {
+    let h = H::new();
+    for org in [DEFAULT_ORG, ORG_B] {
+        let b = agent("builder-1", org);
+        let root =
+            h.ok(&b, "task_add", json!({ "title": "Root", "notes": "plan ✓" })).await["id"].as_i64().unwrap();
+        let first =
+            h.ok(&b, "task_add", json!({ "title": "First", "parent_id": root, "notes": "step" })).await["id"]
+                .as_i64()
+                .unwrap();
+        let second = h.ok(&b, "task_add", json!({ "title": "Second", "parent_id": root })).await["id"]
+            .as_i64()
+            .unwrap();
+        let third = h.ok(&b, "task_add", json!({ "title": "Third", "parent_id": first })).await["id"]
+            .as_i64()
+            .unwrap();
+        h.ok(&b, "dependency_add", json!({ "task_id": second, "depends_on_task_id": first })).await;
+
+        let full = h.ok(&b, "task_list", json!({ "frontier": true })).await;
+        let compact = h.ok(&b, "task_list", json!({ "frontier": true, "fields": "compact" })).await;
+        let rows = |v: &Value| v["tasks"].as_array().unwrap().clone();
+        let ids: Vec<i64> = rows(&full).iter().map(|t| t["id"].as_i64().unwrap()).collect();
+        assert_eq!(ids, vec![root, first, third], "{org}: second waits on first");
+        for (f, c) in rows(&full).iter().zip(rows(&compact)) {
+            assert_eq!(f["id"], c["id"], "{org}");
+            assert_eq!(f["lineage"], c["lineage"], "{org}");
+            assert!(c.get("notes").is_none(), "{org}: {c}");
+            let chars = f["notes"].as_str().map_or(0, |n| n.chars().count());
+            assert_eq!(c["notes_chars"], chars, "{org}");
+        }
+        let lineage = |id: i64| rows(&full).iter().find(|t| t["id"] == id).unwrap()["lineage"].clone();
+        assert_eq!(lineage(root), json!([]), "{org}");
+        assert_eq!(lineage(first), json!([root]), "{org}");
+        assert_eq!(lineage(third), json!([root, first]), "{org}");
+        assert_eq!(full["next_cursor"], compact["next_cursor"], "{org}");
+    }
+}

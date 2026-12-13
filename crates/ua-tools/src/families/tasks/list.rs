@@ -1,6 +1,8 @@
 //! `task_list`, including ranked `query=` search over the `task_fts` index.
 
-use rusqlite::types::Value as Sql;
+use std::collections::HashMap;
+
+use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::{Connection, params_from_iter};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -178,17 +180,36 @@ fn compact(row: &mut Map<String, Value>) {
     row.insert("notes_archived".into(), json!(notes.to_ascii_lowercase().contains("[archived")));
 }
 
-fn shape(
-    conn: &Connection,
-    org: &str,
-    mut row: Map<String, Value>,
-    compact_rows: bool,
-) -> UaResult<Map<String, Value>> {
-    decorate(conn, org, &mut row)?;
+/// Shape one decoded row as far as it goes without the rest of the page:
+/// the notes-derived half of [`decorate`] and, for compact rows, the notes
+/// body dropped here, so a compact page never holds note bodies.
+/// [`decorate_page`] fills in lineage and rollups afterwards.
+fn shape(mut row: Map<String, Value>, compact_rows: bool) -> (Undecorated, Map<String, Value>) {
+    let pending = decorate_notes(&mut row);
     if compact_rows {
         compact(&mut row);
     }
-    Ok(row)
+    (pending, row)
+}
+
+/// A listed row: its page rank (for the cursor) and its shaped object.
+fn page_row(
+    r: &rusqlite::Row<'_>,
+    compact_rows: bool,
+) -> rusqlite::Result<(i64, Undecorated, Map<String, Value>)> {
+    let mut row = task_row(r)?;
+    let rank = row.remove("_page_rank").and_then(|v| v.as_i64()).unwrap_or(2);
+    let (pending, row) = shape(row, compact_rows);
+    Ok((rank, pending, row))
+}
+
+/// Text of a column, or `None` when it holds anything else (as
+/// [`str_field`] reads a decoded row).
+fn text_ref(v: ValueRef<'_>) -> Option<String> {
+    match v {
+        ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
+        _ => None,
+    }
 }
 
 /// `pin`: a session credential's task ([`crate::grant::pinned_task`]); the
@@ -214,6 +235,9 @@ fn list(conn: &Connection, org: &str, a: ListArgs, pin: Option<Option<i64>>) -> 
     if a.query.is_some() && a.cursor.is_some() {
         return Err(UaError::invalid("query (ranked mode) does not support cursor pagination"));
     }
+    // One read snapshot for the page and its decoration: a write landing
+    // between the row query and the lineage query cannot mix two states.
+    let _snapshot = if conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
 
     let mut f = Filter { clauses: Vec::new(), values: Vec::new() };
     // The organization leads every listing and the ranked search's
@@ -346,14 +370,15 @@ fn list(conn: &Connection, org: &str, a: ListArgs, pin: Option<Option<i64>>) -> 
         effective + 1
     );
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows: Vec<Map<String, Value>> =
-        stmt.query_map(params_from_iter(f.values.iter()), task_row)?.collect::<Result<_, _>>()?;
+    let mut rows: Vec<(i64, Undecorated, Map<String, Value>)> = stmt
+        .query_map(params_from_iter(f.values.iter()), |r| page_row(r, compact_rows))?
+        .collect::<Result<_, _>>()?;
     let truncated = rows.len() as i64 > effective;
     rows.truncate(effective as usize);
     let next_cursor = if truncated {
-        rows.last().map(|r| {
+        rows.last().map(|(rank, _, r)| {
             encode_cursor(
-                int_field(r, "_page_rank").unwrap_or(2),
+                *rank,
                 str_field(r, "created_at").unwrap_or_default(),
                 int_field(r, "id").unwrap_or_default(),
             )
@@ -361,11 +386,9 @@ fn list(conn: &Connection, org: &str, a: ListArgs, pin: Option<Option<i64>>) -> 
     } else {
         None
     };
-    let mut tasks = Vec::with_capacity(rows.len());
-    for mut row in rows {
-        row.remove("_page_rank");
-        tasks.push(Value::Object(shape(conn, org, row, compact_rows)?));
-    }
+    let mut page: Vec<(Undecorated, Map<String, Value>)> = rows.into_iter().map(|(_, p, r)| (p, r)).collect();
+    decorate_page(conn, org, &mut page)?;
+    let tasks: Vec<Value> = page.into_iter().map(|(_, r)| Value::Object(r)).collect();
     Ok(json!({ "tasks": tasks, "truncated": truncated, "next_cursor": next_cursor, "limit": effective }))
 }
 
@@ -424,15 +447,28 @@ fn ranked(
         return Ok(empty());
     }
 
+    // Scoring needs only `updated_at`: read it for the candidates, and the
+    // whole row only for the hits that make the page.
+    let candidate_ids: Vec<i64> = hits.iter().map(|h| h.0).collect();
+    let mut stmt = conn.prepare(
+        "SELECT id, updated_at FROM tasks WHERE org_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
+    )?;
+    let updated: HashMap<i64, Option<String>> = stmt
+        .query_map(rusqlite::params![org, json!(candidate_ids).to_string()], |r| {
+            Ok((r.get(0)?, text_ref(r.get_ref(1)?)))
+        })?
+        .collect::<Result<_, _>>()?;
+
     // bm25 is negative; better matches are more negative. Normalize against
     // the best match in this result set so the lexical term spans 0..1.
     let best = hits.iter().map(|h| -h.1).fold(0.0_f64, f64::max);
     let now_ms = ua_core::time::now_ms();
     let mut scored = Vec::with_capacity(hits.len());
     for (id, bm25, snippet) in hits {
-        let Some(row) = task_object(conn, org, id)? else { continue };
+        let Some(updated_at) = updated.get(&id) else { continue };
         let lexical = if best > 0.0 { ((-bm25) / best).clamp(0.0, 1.0) } else { 1.0 };
-        let age_days = str_field(&row, "updated_at")
+        let age_days = updated_at
+            .as_deref()
             .and_then(ua_core::time::parse_ts)
             .map(|t| ((now_ms - t.as_millisecond()).max(0) as f64) / 86_400_000.0)
             .unwrap_or(0.0);
@@ -452,14 +488,29 @@ fn ranked(
             ],
             "snippet": snippet,
         });
-        scored.push((score, id, row, explanation));
+        scored.push((score, id, explanation));
     }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let truncated = fts_truncated || scored.len() as i64 > limit;
     scored.truncate(limit as usize);
-    let mut tasks = Vec::with_capacity(scored.len());
-    for (score, _, row, explanation) in scored {
-        let mut row = shape(conn, org, row, compact_rows)?;
+
+    let hit_ids: Vec<i64> = scored.iter().map(|s| s.1).collect();
+    let mut stmt =
+        conn.prepare("SELECT * FROM tasks WHERE org_id = ?1 AND id IN (SELECT value FROM json_each(?2))")?;
+    let mut rows: HashMap<i64, Map<String, Value>> = stmt
+        .query_map(rusqlite::params![org, json!(hit_ids).to_string()], task_row)?
+        .map(|r| r.map(|row| (int_field(&row, "id").unwrap_or_default(), row)))
+        .collect::<Result<_, _>>()?;
+    let mut page = Vec::with_capacity(scored.len());
+    let mut extras = Vec::with_capacity(scored.len());
+    for (score, id, explanation) in scored {
+        let Some(row) = rows.remove(&id) else { continue };
+        page.push(shape(row, compact_rows));
+        extras.push((score, explanation));
+    }
+    decorate_page(conn, org, &mut page)?;
+    let mut tasks = Vec::with_capacity(page.len());
+    for ((_, mut row), (score, explanation)) in page.into_iter().zip(extras) {
         row.insert("combined_score".into(), json!((score * 1e6).round() / 1e6));
         row.insert("explanation".into(), explanation);
         tasks.push(Value::Object(row));
