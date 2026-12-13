@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tracing::Instrument;
-use ua_core::{ActorKind, Caller, UaError, UaResult};
+use ua_core::{ActorKind, Caller, PrincipalKind, UaError, UaResult};
 use ua_store::tool_calls::ToolCallsWrite;
 use ua_store::{EventInput, ledger};
 
@@ -448,10 +448,9 @@ impl Registry {
         span: &tracing::Span,
     ) -> UaResult<Value> {
         let Admitted { caller, args, policy_gated, mut reservation, route, route_policy_gated } =
-            self.admit(hub, caller, name, args, true).await?;
+            self.admit(hub, caller, name, args, true, Some(span)).await?;
         let caller = &caller;
         let routed = route.as_ref().and_then(Route::recorded);
-        span.record("ua.caller.profile", caller.profile.as_str());
         if let Some(act) = routed.as_deref() {
             span.record("ua.tool.action", act);
         }
@@ -698,7 +697,7 @@ impl Registry {
         // requested tool's own classification (slice M2c).
         require_caller_org(hub, caller, false).await?;
         let Admitted { args, policy_gated, route, route_policy_gated, .. } =
-            self.admit(hub, caller, name, args, false).await?;
+            self.admit(hub, caller, name, args, false, None).await?;
         pre_gate_check(self, def, route.as_ref(), caller, &args)?;
         let plan =
             self.gate_plan(hub.cfg(), def, name, &args, policy_gated, route.as_ref(), route_policy_gated);
@@ -763,9 +762,8 @@ impl Registry {
         let span_inner = span.clone();
         let result = async move {
             let Admitted { caller, args, policy_gated, mut reservation, route, route_policy_gated } =
-                self.admit(hub, caller, name, args, true).await?;
+                self.admit(hub, caller, name, args, true, Some(&span_inner)).await?;
             let routed = route.as_ref().and_then(Route::recorded);
-            span_inner.record("ua.caller.profile", caller.profile.as_str());
             if let Some(act) = routed.as_deref() {
                 span_inner.record("ua.tool.action", act);
             }
@@ -879,11 +877,20 @@ impl Registry {
         name: &str,
         args: Value,
         reserve: bool,
+        span: Option<&tracing::Span>,
     ) -> UaResult<Admitted> {
         let Some(def) = self.tools.get(name) else {
             return Err(UaError::not_found(format!("unknown tool {name:?}")));
         };
-        require_caller_org(hub, caller, def.read_only).await?;
+        if let Err(err) = require_caller_org(hub, caller, def.read_only).await {
+            if let Some(span) = span {
+                span.record("ua.org.id", caller.org_id.as_str());
+            }
+            return Err(err);
+        }
+        if let Some(span) = span {
+            span.record("ua.org.id", caller.org_id.as_str());
+        }
 
         // A hub-internal identity with a narrow grant may make only the calls
         // the grant names, whatever its profile or enforce_profile say.
@@ -938,6 +945,9 @@ impl Registry {
             }
             _ => caller.clone(),
         };
+        if let Some(span) = span {
+            span.record("ua.caller.profile", caller.profile.as_str());
+        }
 
         if caller.enforce_profile {
             // A run credential's tool beyond `acp-session` passes only while
@@ -1416,6 +1426,16 @@ fn actor_kind_name(caller: &Caller) -> String {
     serde_json::to_value(caller.kind).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
+/// Only emit `gen_ai.agent.id` for non-human principals (`Agent`, `Node`, or
+/// `System`); omit `PrincipalKind::User` and absent principals so human/person
+/// `users.id` values stay out of exported traces (`docs/telemetry.md`).
+fn agent_span_id(caller: &Caller) -> Option<&str> {
+    match caller.principal() {
+        Some((PrincipalKind::Agent | PrincipalKind::Node | PrincipalKind::System, id)) => Some(id),
+        Some((PrincipalKind::User, _)) | None => None,
+    }
+}
+
 /// Only emit `gen_ai.agent.name` for automated agents or system callers;
 /// omit human/person/anonymous labels so personal identifiers stay out of
 /// exported traces (`docs/telemetry.md`).
@@ -1434,14 +1454,16 @@ fn tool_call_span(def: &ToolDef, caller: &Caller) -> tracing::Span {
         "execute_tool",
         otel.name = %format!("execute_tool {}", def.name),
         otel.kind = "internal",
+        otel.status_code = tracing::field::Empty,
+        otel.status_message = tracing::field::Empty,
         gen_ai.operation.name = "execute_tool",
         gen_ai.tool.name = def.name,
         gen_ai.tool.type = tool_type,
-        gen_ai.agent.id = caller.principal_id.as_deref(),
+        gen_ai.agent.id = agent_span_id(caller),
         gen_ai.agent.name = agent_span_name(caller, &caller_kind),
-        ua.org.id = %caller.org_id,
+        ua.org.id = tracing::field::Empty,
         ua.caller.kind = %caller_kind,
-        ua.caller.profile = caller.profile.as_str(),
+        ua.caller.profile = tracing::field::Empty,
         ua.transport = %transport,
         ua.tool.family = def.family,
         ua.tool.action = tracing::field::Empty,
@@ -1458,17 +1480,25 @@ fn tool_call_span(def: &ToolDef, caller: &Caller) -> tracing::Span {
 }
 
 /// Record bounded completion attributes (`ua.outcome`, `error.type`,
-/// `ua.error.reason_code`, and handler-parked approval ids) without ever
-/// emitting raw error strings.
+/// `otel.status_code`, `otel.status_message`, `ua.error.reason_code`, and
+/// handler-parked approval ids) without ever emitting raw error strings.
 fn record_span_outcome<T>(span: &tracing::Span, result: &UaResult<T>) {
     match result {
         Ok(_) => {
             span.record("ua.outcome", "ok");
+            span.record("otel.status_code", "OK");
         }
         Err(e) => {
             let code = e.code();
-            span.record("ua.outcome", code);
+            let outcome = match code {
+                "approval_required" => "approval_required",
+                "denied" => "denied",
+                _ => "error",
+            };
+            span.record("ua.outcome", outcome);
             span.record("error.type", code);
+            span.record("otel.status_code", "ERROR");
+            span.record("otel.status_message", code);
             if let Some(rc) = e.reason_code() {
                 span.record("ua.error.reason_code", rc);
             }
@@ -1701,7 +1731,7 @@ mod tests {
         };
 
         // Admit reserves the `'running'` row before ownership transfers to any handler.
-        let admitted = reg.admit(&hub, &caller, "pre_transfer_tool", json!({}), true).await.unwrap();
+        let admitted = reg.admit(&hub, &caller, "pre_transfer_tool", json!({}), true, None).await.unwrap();
         assert_eq!(count_running(), 1);
 
         // Dropping `Admitted` (cancelling before handler launch) deletes the reservation.
@@ -1884,7 +1914,9 @@ mod tests {
             let reg = reg.clone();
             let hub = hub.clone();
             let caller = caller.clone();
-            tokio::spawn(async move { reg.admit(&hub, &caller, "cancel_admit_tool", json!({}), true).await })
+            tokio::spawn(
+                async move { reg.admit(&hub, &caller, "cancel_admit_tool", json!({}), true, None).await },
+            )
         };
         // Give `admit_task` time to finish its reader checks and block on the
         // writer mutex inside `spawn_blocking`, then cancel it while in flight.

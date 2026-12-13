@@ -200,6 +200,10 @@ impl UaMcp {
         // to its grace period) even if the session awaiting it is dropped.
         let call =
             grant::scope(self.grant(ctx), async move { registry.call(&hub, &caller, &name, args).await });
+        // Propagate the ambient tracing span across the tracked spawn for stdio
+        // and in-process callers (S1). Streamable HTTP `/mcp` session workers
+        // run on a detached rmcp task, so W3C `traceparent` extraction from
+        // `RequestContext`'s `axum::http::request::Parts` belongs in S2.
         self.state
             .calls
             .spawn(call.instrument(tracing::Span::current()))
