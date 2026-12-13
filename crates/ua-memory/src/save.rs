@@ -55,7 +55,9 @@ pub struct SaveRequest {
     pub epistemic: Option<String>,
     /// Supporting refs `<kind>:<id>`; kind one of approval, commit,
     /// delegation, event, memory, pr, run, session, task, url, vault. At most
-    /// 20; merged with stored refs on update.
+    /// 20; merged with stored refs on update. Adding a new `task:` ref on
+    /// update is restricted to the note owner or a verified human with
+    /// `overwrite=true`.
     pub evidence: Option<Vec<String>>,
     /// ISO date or datetime the claim became true.
     pub valid_from: Option<String>,
@@ -634,8 +636,9 @@ fn update(
     assert_privileged(caller, &old.tags, Some(old.salience))?;
     assert_privileged(caller, &final_tags, p.salience)?;
 
-    // Epistemic metadata stays with the owner unless a verified human overwrites;
-    // evidence refs may be added by anyone.
+    // Epistemic metadata and new `task:` evidence refs stay with the owner
+    // unless a verified human overwrites; other evidence refs may be added by
+    // anyone.
     if peer
         && !(p.overwrite && human)
         && (p.epistemic.is_some() || p.valid_from.is_some() || p.contradicts.is_some() || p.evidence_replace)
@@ -644,7 +647,20 @@ fn update(
             "not_owner",
             format!(
                 "memory note {id:?} is owned by {:?}; its epistemic, valid_from and contradicts fields and its \
-                 existing evidence stay with its owner. You may add evidence refs or append an attributed block.",
+                 existing evidence stay with its owner. You may add non-task evidence refs or append an \
+                 attributed block.",
+                owner.unwrap_or_default()
+            ),
+        ));
+    }
+    let adding_task_ref = p.evidence.iter().any(|r| is_task_evidence_ref(r) && !old.evidence.contains(r));
+    if peer && !(p.overwrite && human) && adding_task_ref {
+        return Err(UaError::denied(
+            "not_owner",
+            format!(
+                "memory note {id:?} is owned by {:?}; task: evidence refs stay with its owner \
+                 (or a verified human with overwrite=True). You may add non-task evidence refs \
+                 or append an attributed block.",
                 owner.unwrap_or_default()
             ),
         ));
@@ -1022,4 +1038,26 @@ fn create(
     }
     record_idempotency(tx, caller, &p, &result, ts)?;
     Ok(Outcome { result, embed_after: None })
+}
+
+/// True when `r` names a `task:<id>` evidence ref (trimmed and ASCII
+/// case-insensitive on the kind prefix so padded or mixed-case forms cannot
+/// bypass the ownership check).
+fn is_task_evidence_ref(r: &str) -> bool {
+    r.trim().split_once(':').is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("task"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_task_evidence_ref;
+
+    #[test]
+    fn task_evidence_ref_check_matches_trimmed_case_insensitive_prefix() {
+        for yes in ["task:42", "Task:42", "TASK:42", " task:42 ", "\tTaSk:99\n"] {
+            assert!(is_task_evidence_ref(yes), "expected true for {yes:?}");
+        }
+        for no in ["pr:42", "commit:abc", "task", "tasks:42", ""] {
+            assert!(!is_task_evidence_ref(no), "expected false for {no:?}");
+        }
+    }
 }
