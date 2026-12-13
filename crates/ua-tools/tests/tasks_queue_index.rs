@@ -367,7 +367,8 @@ async fn a_populated_database_takes_the_index_on_open_and_rolls_back_by_hand() {
     let mut cfg = Config::for_home(dir.path().join("home"));
     cfg.human_identities = vec!["operator".into()];
     let before: Vec<ua_store::Part> =
-        ua_tools::schema_parts().into_iter().filter(|p| p.name != QUEUE_ORDER.name).collect();
+        ua_tools::schema_parts().into_iter().take_while(|p| p.name != QUEUE_ORDER.name).collect();
+    // The part is registered last, so the build before is the registration prefix.
     assert_eq!(before.len() + 1, ua_tools::schema_parts().len());
     let known_before: Vec<&str> =
         ua_tools::known_schema_part_names().into_iter().filter(|n| *n != QUEUE_ORDER.name).collect();
