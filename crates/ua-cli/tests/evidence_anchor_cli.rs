@@ -174,3 +174,89 @@ async fn cli_anchor_and_verify_anchor_detect_match_and_divergence() {
         "expected divergence naming ({from_seq}, {to_seq}), got {v_tampered_json}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_anchor_discard_pending_unsticks_rejected_record_and_ledgers_event() {
+    let (sink_url, stored) = start_anchor_sink().await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("hub");
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Seed an event and publish anchor 1 cleanly.
+    let add1 = ua_cmd(&home, &sink_url, &["call", "task_add", r#"{"title":"range 1"}"#]);
+    assert!(add1.status.success(), "stderr: {}", String::from_utf8_lossy(&add1.stderr));
+    let pub1 = ua_cmd(&home, &sink_url, &["evidence", "anchor"]);
+    assert!(pub1.status.success(), "stderr: {}", String::from_utf8_lossy(&pub1.stderr));
+    let pub1_json: Value = serde_json::from_slice(&pub1.stdout).unwrap();
+    let first_to_seq = pub1_json["record"]["to_seq"].as_i64().unwrap();
+
+    // Seed a second event and attempt to anchor against an unreachable sink so
+    // `ledger_anchor_state.pending_record_json` is stuck with a pending record.
+    let add2 = ua_cmd(&home, &sink_url, &["call", "task_add", r#"{"title":"stuck pending"}"#]);
+    assert!(add2.status.success(), "stderr: {}", String::from_utf8_lossy(&add2.stderr));
+    let dead_sink = "http://127.0.0.1:1/anchors";
+    let fail_out = ua_cmd(&home, dead_sink, &["evidence", "anchor"]);
+    assert_eq!(fail_out.status.code(), Some(1), "expected delivery failure");
+    let fail_json: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(fail_json["status"], "failed", "{fail_json}");
+    let stuck_to_seq = fail_json["record"]["to_seq"].as_i64().unwrap();
+
+    // Seed another event while the old pending record is stuck.
+    let add3 = ua_cmd(&home, &sink_url, &["call", "task_add", r#"{"title":"after stuck"}"#]);
+    assert!(add3.status.success(), "stderr: {}", String::from_utf8_lossy(&add3.stderr));
+
+    // Discard the stuck pending record explicitly with a reason.
+    let discard = ua_cmd(
+        &home,
+        &sink_url,
+        &["evidence", "anchor", "--discard-pending", "--reason", "sink permanently rejected old batch"],
+    );
+    assert_eq!(
+        discard.status.code(),
+        Some(0),
+        "discard-pending failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&discard.stdout),
+        String::from_utf8_lossy(&discard.stderr)
+    );
+    let discard_json: Value = serde_json::from_slice(&discard.stdout).unwrap();
+    assert_eq!(discard_json["status"], "discarded", "{discard_json}");
+    assert_eq!(discard_json["record"]["to_seq"], stuck_to_seq, "{discard_json}");
+    assert_eq!(discard_json["reason"], "sink permanently rejected old batch", "{discard_json}");
+    let discard_seq = discard_json["event_seq"].as_i64().unwrap();
+    assert!(discard_seq > stuck_to_seq, "{discard_json}");
+
+    // Verify `evidence.anchor.pending_discarded` was appended to `event_log`.
+    let conn = Connection::open(home.join("ua.db")).unwrap();
+    let payload_str: String = conn
+        .query_row(
+            "SELECT payload FROM event_log WHERE seq = ?1 AND channel = 'evidence.anchor.pending_discarded'",
+            [discard_seq],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let payload: Value = serde_json::from_str(&payload_str).unwrap();
+    assert_eq!(payload["to_seq"], stuck_to_seq, "{payload}");
+    assert_eq!(payload["reason"], "sink permanently rejected old batch", "{payload}");
+    drop(conn);
+
+    // Next `ua evidence anchor` rebuilds a single contiguous range from `first_to_seq + 1`
+    // through at least `discard_seq` (including the discard event itself) and verifies cleanly!
+    let pub2 = ua_cmd(&home, &sink_url, &["evidence", "anchor"]);
+    assert_eq!(
+        pub2.status.code(),
+        Some(0),
+        "rebuild anchor failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&pub2.stdout),
+        String::from_utf8_lossy(&pub2.stderr)
+    );
+    let pub2_json: Value = serde_json::from_slice(&pub2.stdout).unwrap();
+    assert_eq!(pub2_json["status"], "published", "{pub2_json}");
+    assert_eq!(pub2_json["record"]["from_seq"], first_to_seq + 1, "{pub2_json}");
+    assert!(pub2_json["record"]["to_seq"].as_i64().unwrap() >= discard_seq, "{pub2_json}");
+    assert_eq!(stored.lock().unwrap().len(), 2);
+
+    let verify = ua_cmd(&home, &sink_url, &["evidence", "verify-anchor", "--from-sink"]);
+    assert_eq!(verify.status.code(), Some(0), "stderr: {}", String::from_utf8_lossy(&verify.stderr));
+    let verify_json: Value = serde_json::from_slice(&verify.stdout).unwrap();
+    assert_eq!(verify_json["status"], "match", "{verify_json}");
+}

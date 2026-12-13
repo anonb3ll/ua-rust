@@ -985,7 +985,6 @@ fn create(
                 "id": target.id,
                 "superseded_by": id,
                 "valid_to": valid_to,
-                "actor": ledger_label(org, author),
             }),
             &caller.label,
         )?;

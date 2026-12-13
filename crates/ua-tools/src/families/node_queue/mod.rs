@@ -1311,13 +1311,7 @@ pub(crate) fn cancel_item(
              WHERE id = ?1 AND org_id = ?3 AND status = 'queued'",
             params![id, ts, org],
         )?;
-        record(
-            tx,
-            org,
-            "cancelled",
-            json!({ "node": item.node, "item_id": id, "actor": actor, "reason": reason }),
-            actor,
-        )?;
+        record(tx, org, "cancelled", json!({ "node": item.node, "item_id": id, "reason": reason }), actor)?;
         relay::drop_open_followups(tx, org, id, "item_cancelled")?;
         credentials::revoke_for_item(tx, org, id, "cancelled", actor)?;
         let run = close_linked_cancel(tx, &item, actor)?;
@@ -1334,7 +1328,7 @@ pub(crate) fn cancel_item(
             tx,
             org,
             "cancel_requested",
-            json!({ "node": item.node, "item_id": id, "actor": actor, "reason": reason }),
+            json!({ "node": item.node, "item_id": id, "reason": reason }),
             actor,
         )?;
     }
@@ -1498,7 +1492,7 @@ pub(crate) async fn node_item_reconcile(ctx: ToolCtx, a: ReconcileArgs) -> UaRes
                 tx,
                 &org,
                 "reconciled",
-                json!({ "node": item.node, "item_id": id, "status": status, "actor": who, "note": note }),
+                json!({ "node": item.node, "item_id": id, "status": status, "note": note }),
                 &who,
             )?;
             Ok(json!({ "item_id": id, "status": status, "reconciled": true, "restartable": true }))
