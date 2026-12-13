@@ -1,10 +1,18 @@
 name: binaries
 
 # Release builds of the `ua` binary for the machines that run a hub or a node
-# (macOS arm64 and Linux x86_64), as downloadable workflow artifacts. Run by
-# hand, or by pushing a `build/**` branch. Building here keeps release builds
-# off the hosts: a release build on an 8 GB hub host starves the hub it is
-# meant to replace. Artifacts are not a release; publishing one is separate.
+# (macOS arm64, Linux x86_64 and Linux aarch64), as downloadable workflow
+# artifacts. Run by hand, by pushing a `build/**` branch, or from release.yml,
+# which calls this workflow for its binaries and then checksums, signs and
+# (only when asked) publishes them. Building here keeps release builds off the
+# hosts: a release build on an 8 GB hub host starves the hub it is meant to
+# replace. Artifacts are not a release; publishing one is separate.
+#
+# Linux builds run on Ubuntu 24.04, named rather than ubuntu-latest so the
+# glibc floor does not move silently. The binaries need glibc 2.39 or newer
+# (Ubuntu 24.04, Debian 13): the prebuilt ONNX Runtime that `embeddings`
+# links uses glibc 2.38 symbols (`__isoc23_strtol`) and GCC 13's libstdc++,
+# so an Ubuntu 22.04 build does not link.
 on:
   workflow_dispatch:
     inputs:
@@ -12,14 +20,28 @@ on:
         description: Extra cargo features for ua-cli (comma separated)
         default: embeddings
         required: false
+  workflow_call:
+    inputs:
+      features:
+        description: Extra cargo features for ua-cli (comma separated)
+        type: string
+        default: embeddings
+        required: false
+      retention-days:
+        description: How long the uploaded artifacts are kept
+        type: number
+        default: 14
+        required: false
   push:
     branches: ['build/**']
 
 permissions:
   contents: read
 
+# Called from release.yml, `github.workflow` is the caller's name, so a hand
+# run of this workflow on the same ref never cancels a release's builds.
 concurrency:
-  group: binaries-${{ github.ref }}
+  group: binaries-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -33,16 +55,20 @@ jobs:
             # ort's prebuilt ONNX Runtime objects target macOS 13.4+; linking
             # at rustc's default 11.0 fails on ___isPlatformVersionAtLeast.
             macos_target: '14.0'
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
     env:
-      FEATURES: ${{ github.event.inputs.features || 'embeddings' }}
+      FEATURES: ${{ inputs.features || 'embeddings' }}
       MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_target }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: binaries-${{ matrix.target }}
       - name: Link clang's compiler-rt on macOS
@@ -68,10 +94,11 @@ jobs:
           echo "$FEATURES" > "$out/FEATURES"
           tar -czf "$out.tar.gz" "$out"
           if command -v sha256sum >/dev/null; then sha256sum "$out.tar.gz"; else shasum -a 256 "$out.tar.gz"; fi > "$out.tar.gz.sha256"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ua-${{ matrix.target }}
           path: |
             ua-${{ matrix.target }}.tar.gz
             ua-${{ matrix.target }}.tar.gz.sha256
-          retention-days: 14
+          if-no-files-found: error
+          retention-days: ${{ inputs.retention-days || 14 }}

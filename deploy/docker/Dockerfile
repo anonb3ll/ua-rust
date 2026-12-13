@@ -16,7 +16,14 @@
 # UA_HOME is /var/lib/ua-rust; the workspace defaults to its sibling
 # /var/lib/ua-rust-workspace, outside UA_HOME, and is a volume of its own.
 
-FROM rust:1.88-bookworm AS builder
+# The toolchain CI builds with (dtolnay/rust-toolchain@stable). Cargo 1.88
+# refuses the workspace: crates/ua-cli turns off `default-features` of a
+# workspace dependency, which older Cargo rejects.
+#
+# Debian 13 (trixie) for both stages: the prebuilt ONNX Runtime the default
+# `embeddings` feature links needs glibc 2.38 and GCC 13's libstdc++, which
+# Debian 12 (bookworm) does not have.
+FROM rust:1.100-trixie AS builder
 
 ARG UA_FEATURES=embeddings
 WORKDIR /src
@@ -24,7 +31,7 @@ COPY . .
 
 RUN cargo build --release --locked -p ua-cli --features "${UA_FEATURES}"
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl tini \

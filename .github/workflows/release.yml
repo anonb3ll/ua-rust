@@ -1,0 +1,550 @@
+name: release
+
+# Builds everything a release contains and, by default, publishes NOTHING.
+#
+# Every run, including the one a `v*` tag push starts, is a dry run: the `ua`
+# binaries (Linux x86_64 and aarch64, macOS aarch64) with SHA-256 checksums, a
+# CycloneDX SBOM, a keyless cosign signature over the checksums, SLSA build
+# provenance, the container image for linux/amd64 and linux/arm64 as OCI
+# archives, the npm candidate tarballs of sdk/typescript (checked with
+# `npm publish --dry-run`) and a rendered Homebrew formula, all uploaded to
+# the workflow run.
+#
+# Publishing happens only when a maintainer dispatches this workflow on a `v*`
+# tag with the `publish` input set to true. A push (of a `v*` tag, or of a
+# `release/**` branch to rehearse a release before tagging) cannot set an
+# input, so it stays a dry run until someone does that. Every publish step (the GitHub
+# release, the GHCR image, its signature, the npm packages) checks that input.
+# docs/operations.md, "Releasing", lists the maintainer's steps.
+#
+# Two things leave the run even in a dry run, and both record hashes, never
+# artifacts: the keyless signature and the provenance and SBOM attestations
+# go to the public Sigstore transparency log, and the attestations are stored
+# on the repository (its Attestations page). That is what proves the signing
+# path works before a real release depends on it.
+on:
+  push:
+    tags: ['v*']
+    branches: ['release/**']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: >-
+          Publish the release (GitHub release, ghcr.io image, npm packages).
+          Only valid when dispatched on a v* tag. Leave false for a dry run.
+        type: boolean
+        default: false
+        required: false
+
+permissions:
+  contents: read
+
+# Never cancel a release run part-way: a cancelled publish can leave an image
+# tag without its GitHub release.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}
+  # The CI jobs that must have succeeded on the exact commit before it can be
+  # published (the plan job checks them). `check` and `vocab` are the
+  # required contexts of the main branch ruleset; `dispatch-macos` is the
+  # third job CONTRIBUTING names as the merge gate. Edit this list when the
+  # gate changes.
+  RELEASE_REQUIRED_CHECKS: vocab check dispatch-macos
+
+jobs:
+  # What this run is: its version, its tag, and whether it may publish.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      publish: ${{ steps.plan.outputs.publish }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Version, tag and publish decision
+        id: plan
+        env:
+          # Empty on a tag push (no inputs), "true"/"false" on a dispatch.
+          PUBLISH_INPUT: ${{ inputs.publish }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          publish=false
+          tag=""
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+            if [ "${tag#v}" != "$version" ]; then
+              msg="tag $tag does not match the workspace version $version in Cargo.toml"
+              if [ "$PUBLISH_INPUT" = true ]; then echo "::error::$msg"; exit 1; fi
+              echo "::warning::$msg (dry run continues)"
+            fi
+          fi
+          if [ "$PUBLISH_INPUT" = true ]; then
+            if [ "$GITHUB_REF_TYPE" != tag ] || [ "${GITHUB_REF_NAME#v}" = "$GITHUB_REF_NAME" ]; then
+              echo "::error::publish=true needs a v* tag: dispatch with --ref <tag>, not a branch"
+              exit 1
+            fi
+            publish=true
+          fi
+          # Publish only what main's merge gate verified: the commit must be
+          # on main (a tag can point anywhere, and tags are outside the branch
+          # ruleset) and its own CI run must have passed every job in
+          # RELEASE_REQUIRED_CHECKS. A dry run only warns.
+          refuse() {
+            if [ "$publish" = true ]; then echo "::error::$1"; exit 1; fi
+            echo "::warning::$1 (dry run continues)"
+          }
+          on_main=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status 2>/dev/null || echo unknown)
+          case "$on_main" in
+            identical | behind) ;;
+            *) refuse "commit $GITHUB_SHA is not on main (compare: $on_main)" ;;
+          esac
+          for job in $RELEASE_REQUIRED_CHECKS; do
+            conclusion=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/check-runs?check_name=$job&filter=latest" \
+              --jq '[.check_runs[] | select(.app.slug == "github-actions")] | first
+                | if . == null then "missing" elif .status != "completed" then "still running" else .conclusion end' \
+              2>/dev/null || echo unknown)
+            if [ "$conclusion" != success ]; then
+              refuse "CI job '$job' on $GITHUB_SHA is $conclusion, not success"
+            fi
+          done
+          {
+            echo "publish=$publish"
+            echo "version=$version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "### release plan"
+            echo "- version: $version"
+            echo "- ref: $GITHUB_REF"
+            echo "- publish: $publish"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # The binaries come from binaries.yml so there is one definition of how
+  # `ua` is built for release.
+  binaries:
+    needs: plan
+    uses: ./.github/workflows/binaries.yml
+    with:
+      features: embeddings
+      retention-days: 30
+
+  # One CycloneDX SBOM for the `ua` binary as released (default features plus
+  # embeddings), over every target's dependencies. It reads Cargo.lock and
+  # `cargo metadata`; nothing is compiled.
+  sbom:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-cyclonedx@0.5.10
+      - name: Generate
+        run: |
+          set -euo pipefail
+          cargo cyclonedx --manifest-path crates/ua-cli/Cargo.toml --format json \
+            --spec-version 1.5 --features embeddings --target all --override-filename ua-sbom
+          mkdir -p sbom
+          mv crates/ua-cli/ua-sbom.json sbom/ua.cdx.json
+          python3 - <<'EOF'
+          import json
+          bom = json.load(open("sbom/ua.cdx.json"))
+          assert bom["bomFormat"] == "CycloneDX", bom.get("bomFormat")
+          assert bom["metadata"]["component"]["name"] == "ua-cli"
+          print(f'CycloneDX {bom["specVersion"]}: {len(bom["components"])} components')
+          EOF
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom/ua.cdx.json
+          if-no-files-found: error
+          retention-days: 30
+
+  # The npm candidates of sdk/typescript, packed and installed outside the
+  # workspace by the SDK's own scripts, then `npm publish --dry-run`. The
+  # real publish is the publish-npm job.
+  sdk:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - name: Pack and check the candidates
+        run: |
+          set -euo pipefail
+          node scripts/pack-candidates.mjs "$GITHUB_WORKSPACE/npm"
+          node scripts/check-candidates.mjs "$GITHUB_WORKSPACE/npm"
+      - name: npm publish --dry-run
+        run: |
+          set -euo pipefail
+          # manifest.json lists the packages in workspace order: protocol
+          # first, because client depends on its exact version.
+          jq -r '.packages[].filename' "$GITHUB_WORKSPACE/npm/manifest.json" | while read -r tarball; do
+            npm publish --dry-run --access public "$GITHUB_WORKSPACE/npm/$tarball"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-candidates
+          path: npm/
+          if-no-files-found: error
+          retention-days: 30
+
+  # The image from deploy/docker/Dockerfile, built natively per architecture
+  # (an emulated arm64 Rust release build would take hours). A dry run keeps
+  # each as an OCI archive in the run, with a read-only token; a publish run
+  # builds in image-push instead.
+  image:
+    needs: plan
+    if: needs.plan.outputs.publish != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+      - name: Build (OCI archive)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          outputs: type=oci,dest=${{ runner.temp }}/ua-image-linux-${{ matrix.arch }}.oci.tar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-oci-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/ua-image-linux-${{ matrix.arch }}.oci.tar
+          if-no-files-found: error
+          retention-days: 14
+
+  # PUBLISH ONLY: the same build, pushed to ghcr.io by digest per
+  # architecture; image-merge joins them under the release tags.
+  image-push:
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push by digest
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: deploy/docker/Dockerfile
+          platforms: linux/${{ matrix.arch }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=max
+          sbom: true
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Record the digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-digest-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # PUBLISH ONLY: the multi-arch manifest under the version tags.
+  image-merge:
+    needs: [plan, image-push]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.merge.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}},value=${{ needs.plan.outputs.tag }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.plan.outputs.tag }}
+      - name: Create the manifest list
+        id: merge
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          args=()
+          while read -r tag; do args+=(-t "$tag"); done < <(jq -r '.tags[]' <<< "$DOCKER_METADATA_OUTPUT_JSON")
+          for digest in *; do args+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${args[@]}"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "pushed $IMAGE:$VERSION @ $digest" >> "$GITHUB_STEP_SUMMARY"
+
+  # Checksums, keyless signature, provenance and SBOM attestations. The only
+  # job with `id-token: write` (GitHub OIDC for Sigstore and attestations).
+  sign:
+    needs: [plan, binaries, sbom, image, image-push, image-merge]
+    # image runs on a dry run, image-push and image-merge on a publish; the
+    # others are skipped. Run when nothing failed.
+    if: ${{ !cancelled() && !failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      packages: write # signing and attesting the image, publish only
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ua-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom
+          path: dist
+      - name: Assemble the release files and SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin; do
+            test -f "ua-$target.tar.gz" || { echo "::error::missing ua-$target.tar.gz"; exit 1; }
+          done
+          # The per-build checksums must survive the hop between jobs.
+          sha256sum -c ./*.tar.gz.sha256
+          rm ./*.tar.gz.sha256
+          cp ../install.sh .
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign SHA256SUMS (keyless)
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS
+          cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            SHA256SUMS
+      - name: Build provenance
+        id: provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - name: SBOM attestation
+        id: sbom-attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/ua-*.tar.gz
+          sbom-path: dist/ua.cdx.json
+      - name: Smoke-test install.sh against these files
+        env:
+          UA_INSTALL_BASE_URL: file://${{ github.workspace }}/dist
+          # The signature of this run, not of a tagged release.
+          UA_INSTALL_CERT_IDENTITY: ${{ github.server_url }}/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+        run: |
+          set -euo pipefail
+          sh install.sh --dir "$RUNNER_TEMP/bin" --require-signature
+          "$RUNNER_TEMP/bin/ua" --version
+      - name: Keep the attestation bundles
+        env:
+          PROVENANCE: ${{ steps.provenance.outputs.bundle-path }}
+          SBOM_ATTESTATION: ${{ steps.sbom-attest.outputs.bundle-path }}
+        run: |
+          mkdir -p attestations
+          cp "$PROVENANCE" attestations/provenance.sigstore.jsonl
+          cp "$SBOM_ATTESTATION" attestations/sbom.sigstore.jsonl
+      - name: Render the Homebrew formula
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          sum() { awk -v f="ua-$1.tar.gz" '$2 == f { print $1 }' dist/SHA256SUMS; }
+          mkdir -p homebrew
+          # The template's header comment is for this repository, not the tap.
+          sed -e '/^#/d' \
+              -e "s/@VERSION@/$VERSION/g" \
+              -e "s/@SHA256_AARCH64_APPLE_DARWIN@/$(sum aarch64-apple-darwin)/" \
+              -e "s/@SHA256_X86_64_UNKNOWN_LINUX_GNU@/$(sum x86_64-unknown-linux-gnu)/" \
+              -e "s/@SHA256_AARCH64_UNKNOWN_LINUX_GNU@/$(sum aarch64-unknown-linux-gnu)/" \
+              packaging/homebrew/ua.rb.template > homebrew/ua.rb
+          if grep -n '@[A-Z0-9_]*@' homebrew/ua.rb; then echo "::error::unfilled placeholder"; exit 1; fi
+      # PUBLISH ONLY: sign the pushed image and attach its provenance.
+      - name: Log in to ghcr.io
+        if: needs.plan.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Sign the image (keyless)
+        if: needs.plan.outputs.publish == 'true'
+        env:
+          DIGEST: ${{ needs.image-merge.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"
+      - name: Image provenance
+        if: needs.plan.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ needs.image-merge.outputs.digest }}
+          push-to-registry: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: attestations
+          path: attestations/
+          if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: homebrew-formula
+          path: homebrew/ua.rb
+          if-no-files-found: error
+          retention-days: 30
+
+  # PUBLISH ONLY: the GitHub release with the signed files.
+  release:
+    needs: [plan, sign]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dist
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "ua $VERSION" --generate-notes
+
+  # PUBLISH ONLY: the npm packages, after the GitHub release exists.
+  publish-npm:
+    needs: [plan, sdk, release]
+    if: ${{ !cancelled() && !failure() && needs.plan.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: release
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-candidates
+          path: npm
+      - name: npm publish
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          test -n "$NODE_AUTH_TOKEN" || { echo "::error::the NPM_TOKEN secret is not set"; exit 1; }
+          jq -r '.packages[].filename' npm/manifest.json | while read -r tarball; do
+            if tar -xOzf "npm/$tarball" package/package.json | jq -e '.private == true' >/dev/null; then
+              echo "::error::$tarball is marked private; publishing the SDK is a maintainer decision (docs/operations.md, Releasing)"
+              exit 1
+            fi
+            npm publish --access public "npm/$tarball"
+          done
