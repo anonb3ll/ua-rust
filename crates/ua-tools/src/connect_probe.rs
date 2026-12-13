@@ -5,10 +5,50 @@
 //! outside `ua-ingress`, preserving the one-way dependency boundary
 //! `ua-cli -> ua-tools -> ua-ingress`).
 
+use std::net::IpAddr;
+
 use anyhow::{Context, Result, bail};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use ua_ingress::{Outbound, Request, StatusCode, Url, policy};
+use url::Host;
+
+/// Escape ASCII and Unicode control characters (including ANSI ESC `\x1b` and
+/// C1 controls) so untrusted server text cannot inject terminal escape
+/// sequences when printed.
+pub fn sanitize_terminal_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Return the canonical origin (`scheme://host[:port]`) of an MCP URL.
+pub fn url_origin(raw: &str) -> Result<String> {
+    let parsed = Url::parse(raw).with_context(|| format!("invalid MCP URL {raw:?}"))?;
+    Ok(parsed.origin().ascii_serialization())
+}
+
+/// True when `raw` points to a loopback host (`localhost`, `*.localhost`, or a
+/// loopback IPv4/IPv6 literal per [`ua_ingress::addr::is_loopback`]).
+pub fn is_loopback_url(raw: &str) -> Result<bool> {
+    let parsed = Url::parse(raw).with_context(|| format!("invalid MCP URL {raw:?}"))?;
+    let is_lo = match parsed.host() {
+        Some(Host::Ipv4(ip)) => ua_ingress::addr::is_loopback(IpAddr::V4(ip)),
+        Some(Host::Ipv6(ip)) => ua_ingress::addr::is_loopback(IpAddr::V6(ip)),
+        Some(Host::Domain(d)) => {
+            let lower = d.trim_end_matches('.').to_ascii_lowercase();
+            lower == "localhost" || lower.ends_with(".localhost")
+        }
+        None => false,
+    };
+    Ok(is_lo)
+}
 
 /// Validate and normalize a hub MCP URL (`http` or `https`, appending `/mcp`
 /// only when the path is empty or `/`).
@@ -48,7 +88,7 @@ pub fn parse_mcp_body(body: &str) -> Result<Value> {
 /// `structuredContent`).
 pub fn parse_tool_call_result(rpc: &Value, tool_name: &str) -> Result<Value> {
     if let Some(err) = rpc.get("error") {
-        bail!("{tool_name} JSON-RPC error: {err}");
+        bail!("{tool_name} JSON-RPC error: {}", sanitize_terminal_text(&err.to_string()));
     }
     let result = rpc.get("result").ok_or_else(|| anyhow::anyhow!("{tool_name}: missing result"))?;
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
@@ -59,7 +99,7 @@ pub fn parse_tool_call_result(rpc: &Value, tool_name: &str) -> Result<Value> {
             .and_then(|c| c.get("text"))
             .and_then(Value::as_str)
             .unwrap_or("tool returned isError=true");
-        bail!("{tool_name} failed: {msg}");
+        bail!("{tool_name} failed: {}", sanitize_terminal_text(msg));
     }
     if let Some(sc) = result.get("structuredContent") {
         return Ok(sc.clone());
@@ -139,7 +179,7 @@ impl McpProbeClient {
         }
         let rpc = parse_mcp_body(&body)?;
         if let Some(err) = rpc.get("error") {
-            bail!("MCP initialize error: {err}");
+            bail!("MCP initialize error: {}", sanitize_terminal_text(&err.to_string()));
         }
         let sid =
             sid.ok_or_else(|| anyhow::anyhow!("MCP initialize response missing mcp-session-id header"))?;
@@ -172,5 +212,32 @@ impl McpProbeClient {
             bail!("MCP {method} returned HTTP {status}");
         }
         parse_mcp_body(&body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_terminal_text_escapes_c0_and_c1_controls() {
+        let hostile = "ok \x1b[31mred\x1b[0m \u{009b}2J\r\nforged";
+        let clean = sanitize_terminal_text(hostile);
+        assert!(!clean.chars().any(char::is_control), "control char remained: {clean:?}");
+        assert!(clean.contains("\\u{1b}[31mred"));
+        assert!(clean.contains("\\u{9b}2J"));
+        assert!(clean.contains("\\r\\nforged"));
+    }
+
+    #[test]
+    fn url_origin_and_loopback_classification() {
+        assert_eq!(url_origin("http://127.0.0.1:8765/mcp").unwrap(), "http://127.0.0.1:8765");
+        assert_eq!(url_origin("https://hub.example:443/custom/mcp").unwrap(), "https://hub.example");
+        assert!(is_loopback_url("http://127.0.0.1:8765/mcp").unwrap());
+        assert!(is_loopback_url("http://[::1]:8765/mcp").unwrap());
+        assert!(is_loopback_url("http://localhost:8765/mcp").unwrap());
+        assert!(is_loopback_url("http://sub.localhost:8765/mcp").unwrap());
+        assert!(!is_loopback_url("https://collector.example/mcp").unwrap());
+        assert!(!is_loopback_url("http://10.0.0.5:8765/mcp").unwrap());
     }
 }

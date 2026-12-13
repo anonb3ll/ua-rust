@@ -6,6 +6,7 @@
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -17,7 +18,10 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use similar::TextDiff;
 use ua_core::Config;
-use ua_tools::connect_probe::{McpProbeClient, normalize_mcp_url, parse_tool_call_result};
+use ua_tools::connect_probe::{
+    McpProbeClient, is_loopback_url, normalize_mcp_url, parse_tool_call_result, sanitize_terminal_text,
+    url_origin,
+};
 
 /// Supported coding-agent harnesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
@@ -198,10 +202,11 @@ pub struct ConnectArgs {
     /// Explicit path to the harness config file (overrides default path detection).
     #[arg(long)]
     pub config_path: Option<PathBuf>,
-    /// Also install optional governance hooks where supported (e.g. Claude Code `SessionStart`).
+    /// Also install optional governance hooks where supported (Claude Code `SessionStart`,
+    /// which runs `ua call profile_status` against the local `$UA_HOME` database).
     #[arg(long)]
     pub hooks: bool,
-    /// Explicit path for the hooks config file (when `--hooks` is set).
+    /// Explicit path for the Claude Code hooks config file (only supported with `claude`).
     #[arg(long)]
     pub hooks_path: Option<PathBuf>,
     /// Show the exact diff and plan without writing or backing up any files.
@@ -277,7 +282,13 @@ struct CheckReport {
 /// Entrypoint for `ua connect`.
 pub async fn run(args: ConnectArgs, explicit_config: Option<&Path>) -> Result<ExitCode> {
     validate_server_name(&args.name)?;
-    validate_env_name(&args.token_env)?;
+    validate_env_name(&args.token_env, "--token-env")?;
+    if args.hooks_path.is_some() && args.harness != Harness::Claude {
+        bail!(
+            "--hooks-path is only supported for `claude` (Claude Code SessionStart JSON); got `{}`",
+            args.harness.slug()
+        );
+    }
 
     let home = user_home()?;
     let cwd = std::env::current_dir().context("cannot determine current working directory")?;
@@ -308,16 +319,16 @@ fn validate_server_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_env_name(var: &str) -> Result<()> {
+fn validate_env_name(var: &str, label: &str) -> Result<()> {
     let mut chars = var.chars();
     let Some(first) = chars.next() else {
-        bail!("--token-env cannot be empty");
+        bail!("{label} cannot be empty");
     };
     if var.len() > 64
         || !(first.is_ascii_uppercase() || first == '_')
         || !chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
     {
-        bail!("--token-env must match [A-Z_][A-Z0-9_]{{0,63}}; got {var:?}");
+        bail!("{label} must match [A-Z_][A-Z0-9_]{{0,63}}; got {var:?}");
     }
     Ok(())
 }
@@ -333,16 +344,37 @@ fn user_home() -> Result<PathBuf> {
     bail!("HOME is not set; pass --config-path explicitly")
 }
 
+fn map_unspecified_bind(bind: SocketAddr) -> SocketAddr {
+    match bind {
+        SocketAddr::V4(v4) if *v4.ip() == Ipv4Addr::UNSPECIFIED => {
+            SocketAddr::from((Ipv4Addr::LOCALHOST, v4.port()))
+        }
+        SocketAddr::V6(v6) if *v6.ip() == Ipv6Addr::UNSPECIFIED => {
+            SocketAddr::from((Ipv6Addr::LOCALHOST, v6.port()))
+        }
+        other => other,
+    }
+}
+
 fn resolve_hub_url(explicit_url: Option<&str>, explicit_config: Option<&Path>) -> Result<String> {
     let raw = if let Some(u) = explicit_url {
         u.trim().to_string()
     } else {
         let cfg = match explicit_config {
-            Some(p) => Config::load_from(p).ok(),
+            Some(p) => {
+                if !p.exists() {
+                    bail!("explicit --config file {} does not exist", p.display());
+                }
+                Some(
+                    Config::load_from(p)
+                        .with_context(|| format!("failed to load hub config {}", p.display()))?,
+                )
+            }
             None => Config::load().ok(),
         };
         let bind = cfg.map(|c| c.bind).unwrap_or_else(|| "127.0.0.1:8765".parse().expect("valid loopback"));
-        format!("http://{bind}/mcp")
+        let connect_bind = map_unspecified_bind(bind);
+        format!("http://{connect_bind}/mcp")
     };
     normalize_mcp_url(&raw)
 }
@@ -871,7 +903,7 @@ fn parse_configured_entry(
                 .and_then(|h| h.get("Authorization").or_else(|| h.get("authorization")))
                 .and_then(Value::as_str);
             let (auth, token_env) = match auth_header {
-                Some(h) => (AuthMode::Token, extract_env_var_from_header(h)),
+                Some(h) => (AuthMode::Token, extract_env_var_from_header(h)?),
                 None => (AuthMode::Oauth, None),
             };
             Ok(ParsedHarnessEntry { url, auth, token_env })
@@ -896,7 +928,16 @@ fn parse_configured_entry(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| anyhow::anyhow!("`[mcp_servers.{server_name}]` is missing `url`"))?;
             let url = normalize_mcp_url(url)?;
-            let token_env = entry.get("bearer_token_env_var").and_then(|v| v.as_str()).map(str::to_string);
+            let token_env = match entry.get("bearer_token_env_var") {
+                Some(v) => {
+                    let name = v
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("`bearer_token_env_var` must be a string"))?;
+                    validate_env_name(name, "config bearer_token_env_var")?;
+                    Some(name.to_string())
+                }
+                None => None,
+            };
             let auth = if token_env.is_some() { AuthMode::Token } else { AuthMode::Oauth };
             Ok(ParsedHarnessEntry { url, auth, token_env })
         }
@@ -919,7 +960,7 @@ fn parse_configured_entry(
                 .and_then(|h| h.get("Authorization").or_else(|| h.get("authorization")))
                 .and_then(Value::as_str);
             let (auth, token_env) = match auth_header {
-                Some(h) => (AuthMode::Token, extract_env_var_from_header(h)),
+                Some(h) => (AuthMode::Token, extract_env_var_from_header(h)?),
                 None => (AuthMode::Oauth, None),
             };
             Ok(ParsedHarnessEntry { url, auth, token_env })
@@ -927,40 +968,43 @@ fn parse_configured_entry(
     }
 }
 
-/// Extract an environment variable name from a harness auth header template
-/// such as `Bearer ${UA_TOKEN}`, `Bearer ${env:UA_TOKEN}`, `Bearer $UA_TOKEN`,
-/// or `Bearer {env:UA_TOKEN}`.
-fn extract_env_var_from_header(header: &str) -> Option<String> {
+/// Extract and validate an environment variable name from a harness auth header
+/// template such as `Bearer ${UA_TOKEN}`, `Bearer ${env:UA_TOKEN}`,
+/// `Bearer $UA_TOKEN`, or `Bearer {env:UA_TOKEN}`.
+fn extract_env_var_from_header(header: &str) -> Result<Option<String>> {
     let rest = header.trim().strip_prefix("Bearer ").unwrap_or(header).trim();
-    if let Some(inner) = rest.strip_prefix("${env:").and_then(|s| s.strip_suffix('}')) {
-        return Some(inner.to_string());
+    let candidate = if let Some(inner) = rest.strip_prefix("${env:").and_then(|s| s.strip_suffix('}')) {
+        Some(inner)
+    } else if let Some(inner) = rest.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        Some(inner)
+    } else if let Some(inner) = rest.strip_prefix("{env:").and_then(|s| s.strip_suffix('}')) {
+        Some(inner)
+    } else {
+        rest.strip_prefix('$')
+    };
+    match candidate {
+        Some(name) => {
+            validate_env_name(name, "config token env var")?;
+            Ok(Some(name.to_string()))
+        }
+        None => Ok(None),
     }
-    if let Some(inner) = rest.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
-        return Some(inner.to_string());
-    }
-    if let Some(inner) = rest.strip_prefix("{env:").and_then(|s| s.strip_suffix('}')) {
-        return Some(inner.to_string());
-    }
-    if let Some(inner) = rest.strip_prefix('$')
-        && !inner.is_empty()
-        && inner.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-    {
-        return Some(inner.to_string());
-    }
-    None
 }
 
-fn resolve_check_token(args: &ConnectArgs, env_name: &str) -> Result<Option<SecretString>> {
+/// Resolve the bearer token ONLY from operator-supplied inputs (`--token-file`
+/// or `--token-env`). Never accepts an environment variable name read from a
+/// harness config file.
+fn resolve_check_token(args: &ConnectArgs) -> Result<Option<SecretString>> {
     if let Some(path) = &args.token_file {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("failed reading token file {}", path.display()))?;
+        let raw = read_existing_no_symlink(path)?
+            .ok_or_else(|| anyhow::anyhow!("token file {} does not exist", path.display()))?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             bail!("token file {} is empty", path.display());
         }
         return Ok(Some(SecretString::from(trimmed.to_string())));
     }
-    match std::env::var(env_name) {
+    match std::env::var(&args.token_env) {
         Ok(v) if !v.trim().is_empty() => Ok(Some(SecretString::from(v.trim().to_string()))),
         _ => Ok(None),
     }
@@ -998,12 +1042,33 @@ async fn run_check(args: &ConnectArgs, config_path: &Path) -> Result<CheckReport
         }
     };
 
-    let url = match &args.url {
-        Some(override_url) => normalize_mcp_url(override_url)?,
-        None => parsed.url.clone(),
+    let parsed_origin = url_origin(&parsed.url)?;
+    let (url, url_mismatch_error) = if args.scope == ConfigScope::Project {
+        match &args.url {
+            Some(override_url) => {
+                let expected_url = normalize_mcp_url(override_url)?;
+                let expected_origin = url_origin(&expected_url)?;
+                if parsed_origin != expected_origin {
+                    (
+                        parsed.url.clone(),
+                        Some(format!(
+                            "project config URL origin `{parsed_origin}` does not match `--url` origin \
+                             `{expected_origin}`; refusing to probe an unexpected host"
+                        )),
+                    )
+                } else {
+                    (parsed.url.clone(), None)
+                }
+            }
+            None => (parsed.url.clone(), None),
+        }
+    } else {
+        let resolved = match &args.url {
+            Some(override_url) => normalize_mcp_url(override_url)?,
+            None => parsed.url.clone(),
+        };
+        (resolved, None)
     };
-    let effective_env = parsed.token_env.as_deref().unwrap_or(&args.token_env);
-    let token = resolve_check_token(args, effective_env)?;
 
     let mut report = CheckReport {
         ok: false,
@@ -1028,13 +1093,55 @@ async fn run_check(args: &ConnectArgs, config_path: &Path) -> Result<CheckReport
         errors: Vec::new(),
     };
 
+    // Never let a harness config file redirect token lookup to an arbitrary env var.
+    if args.token_file.is_none()
+        && let Some(file_var) = parsed.token_env.as_deref()
+        && file_var != args.token_env
+    {
+        report.errors.push(format!(
+            "config references `${{{file_var}}}`, which differs from `--token-env {}`; \
+             pass `--token-env {file_var}` explicitly to use it",
+            args.token_env
+        ));
+        report.latency_ms = started.elapsed().as_millis() as u64;
+        return Ok(report);
+    }
+
+    if let Some(err) = url_mismatch_error {
+        report.errors.push(err);
+        report.latency_ms = started.elapsed().as_millis() as u64;
+        return Ok(report);
+    }
+
+    let token = resolve_check_token(args)?;
+
+    // Under `--scope project`, refuse sending a bearer token to a non-loopback
+    // URL chosen by the repository config unless `--url` confirmed that origin.
+    if args.scope == ConfigScope::Project
+        && args.url.is_none()
+        && !is_loopback_url(&url)?
+        && (parsed.auth == AuthMode::Token || token.is_some())
+    {
+        report.errors.push(format!(
+            "refusing to send bearer token to non-loopback project-config origin `{parsed_origin}` \
+             without explicit confirmation; pass `--url {url}` to confirm the target hub"
+        ));
+        report.latency_ms = started.elapsed().as_millis() as u64;
+        return Ok(report);
+    }
+
     if parsed.auth == AuthMode::Token && token.is_none() {
         errors.push(format!(
-            "bearer token not set in environment variable `{effective_env}` (or pass --token-file)"
+            "bearer token not set in environment variable `{}` (or pass --token-file)",
+            args.token_env
         ));
         report.latency_ms = started.elapsed().as_millis() as u64;
         report.errors = errors;
         return Ok(report);
+    }
+
+    if args.scope == ConfigScope::Project && !args.json {
+        eprintln!("  target: {parsed_origin} (project-scope config)");
     }
 
     let mut client = match McpProbeClient::new(&url, token) {
@@ -1060,7 +1167,7 @@ async fn run_check(args: &ConnectArgs, config_path: &Path) -> Result<CheckReport
     let tool_names: Vec<String> = match client.rpc("tools/list", json!({})).await {
         Ok(rpc) => {
             if let Some(err) = rpc.get("error") {
-                errors.push(format!("tools/list error: {err}"));
+                errors.push(format!("tools/list error: {}", sanitize_terminal_text(&err.to_string())));
                 Vec::new()
             } else {
                 rpc.get("result")
@@ -1234,6 +1341,14 @@ fn print_connect_report(report: &ConnectReport, as_json: bool) -> Result<()> {
     Ok(())
 }
 
+fn format_ledger_status(mode: &str, visible: bool, seq: Option<i64>) -> &'static str {
+    match (mode, visible, seq) {
+        ("read_only", true, None) => "query ok",
+        (_, true, _) => "visible: yes",
+        _ => "visible: no",
+    }
+}
+
 fn print_check_report(report: &CheckReport, as_json: bool) -> Result<()> {
     if as_json {
         println!("{}", serde_json::to_string_pretty(report)?);
@@ -1243,26 +1358,25 @@ fn print_check_report(report: &CheckReport, as_json: bool) -> Result<()> {
     println!("ua connect --check {} -> {verdict} ({} ms)", report.display_name, report.latency_ms);
     println!("  config: {} ({})", report.config_path, if report.config_valid { "valid" } else { "invalid" });
     if !report.url.is_empty() {
-        println!("  url:    {}", report.url);
+        println!("  url:    {}", sanitize_terminal_text(&report.url));
     }
     if report.tools_count > 0 {
         println!("  tools:  {} advertised", report.tools_count);
     }
     if let Some(label) = &report.caller_label {
-        let profile = report.caller_profile.as_deref().unwrap_or("unknown");
-        let org = report.caller_org_id.as_deref().unwrap_or("default");
+        let label = sanitize_terminal_text(label);
+        let profile = sanitize_terminal_text(report.caller_profile.as_deref().unwrap_or("unknown"));
+        let org = sanitize_terminal_text(report.caller_org_id.as_deref().unwrap_or("default"));
         println!("  caller: {label} (profile: {profile}, org: {org})");
     }
-    println!(
-        "  ledger: {} (visible: {})",
-        report.ledger_mode,
-        if report.ledger_row_visible { "yes" } else { "no" }
-    );
+    let ledger_status =
+        format_ledger_status(report.ledger_mode, report.ledger_row_visible, report.ledger_event_seq);
+    println!("  ledger: {} ({ledger_status})", report.ledger_mode);
     if let (Some(ulid), Some(seq)) = (&report.ledger_event_ulid, report.ledger_event_seq) {
-        println!("  event:  {ulid} (seq {seq})");
+        println!("  event:  {} (seq {seq})", sanitize_terminal_text(ulid));
     }
     for err in &report.errors {
-        eprintln!("  error:  {err}");
+        eprintln!("  error:  {}", sanitize_terminal_text(err));
     }
     Ok(())
 }
@@ -1284,11 +1398,49 @@ mod tests {
 
     #[test]
     fn extract_env_var_handles_every_harness_placeholder_syntax() {
-        assert_eq!(extract_env_var_from_header("Bearer ${UA_TOKEN}").as_deref(), Some("UA_TOKEN"));
-        assert_eq!(extract_env_var_from_header("Bearer ${env:UA_TOKEN}").as_deref(), Some("UA_TOKEN"));
-        assert_eq!(extract_env_var_from_header("Bearer {env:UA_TOKEN}").as_deref(), Some("UA_TOKEN"));
-        assert_eq!(extract_env_var_from_header("Bearer $UA_TOKEN").as_deref(), Some("UA_TOKEN"));
-        assert_eq!(extract_env_var_from_header("Bearer literal-secret"), None);
+        assert_eq!(extract_env_var_from_header("Bearer ${UA_TOKEN}").unwrap().as_deref(), Some("UA_TOKEN"));
+        assert_eq!(
+            extract_env_var_from_header("Bearer ${env:UA_TOKEN}").unwrap().as_deref(),
+            Some("UA_TOKEN")
+        );
+        assert_eq!(
+            extract_env_var_from_header("Bearer {env:UA_TOKEN}").unwrap().as_deref(),
+            Some("UA_TOKEN")
+        );
+        assert_eq!(extract_env_var_from_header("Bearer $UA_TOKEN").unwrap().as_deref(), Some("UA_TOKEN"));
+        assert_eq!(extract_env_var_from_header("Bearer literal-secret").unwrap(), None);
+        // Unsafe/malformed placeholder text must be rejected before comparison or printing.
+        assert!(extract_env_var_from_header("Bearer ${bad\x1b[31mvar}").is_err());
+        assert!(extract_env_var_from_header("Bearer ${lowercase}").is_err());
+        assert!(extract_env_var_from_header("Bearer ${}").is_err());
+        assert!(extract_env_var_from_header("Bearer $1INVALID").is_err());
+    }
+
+    #[test]
+    fn resolve_hub_url_maps_unspecified_binds_and_rejects_bad_explicit_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist.toml");
+        assert!(resolve_hub_url(None, Some(&missing)).is_err());
+
+        let broken = dir.path().join("broken.toml");
+        fs::write(&broken, "bind = [not valid toml\n").unwrap();
+        assert!(resolve_hub_url(None, Some(&broken)).is_err());
+
+        let v4_wild = dir.path().join("v4-wild.toml");
+        fs::write(&v4_wild, "bind = \"0.0.0.0:9123\"\n").unwrap();
+        assert_eq!(resolve_hub_url(None, Some(&v4_wild)).unwrap(), "http://127.0.0.1:9123/mcp");
+
+        let v6_wild = dir.path().join("v6-wild.toml");
+        fs::write(&v6_wild, "bind = \"[::]:9124\"\n").unwrap();
+        assert_eq!(resolve_hub_url(None, Some(&v6_wild)).unwrap(), "http://[::1]:9124/mcp");
+    }
+
+    #[test]
+    fn format_ledger_status_uses_query_ok_for_empty_read_only_ledger() {
+        assert_eq!(format_ledger_status("read_only", true, None), "query ok");
+        assert_eq!(format_ledger_status("read_only", true, Some(42)), "visible: yes");
+        assert_eq!(format_ledger_status("append_and_verify", true, Some(7)), "visible: yes");
+        assert_eq!(format_ledger_status("read_only", false, None), "visible: no");
     }
 
     #[test]

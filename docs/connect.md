@@ -24,16 +24,20 @@ ua connect --check claude
 
 ## Supported harnesses
 
-| Harness (`ua connect <harness>`) | Default user config path | Project scope (`--scope project`) | Format | Server key / URL field |
-|---|---|---|---|---|
-| `claude` (`claude-code`) | `~/.claude.json` | `./.mcp.json` | JSON | `mcpServers.<name>.url` (`type: "http"`) |
-| `codex` | `~/.codex/config.toml` | — | TOML | `[mcp_servers.<name>].url` + `bearer_token_env_var` |
-| `cursor` | `~/.cursor/mcp.json` | `./.cursor/mcp.json` | JSON | `mcpServers.<name>.url` |
-| `gemini` (`gemini-cli`) | `~/.gemini/settings.json` | `./.gemini/settings.json` | JSON | `mcpServers.<name>.httpUrl` |
-| `agy` (`antigravity`) | `~/.gemini/antigravity/mcp_config.json` | — | JSON | `mcpServers.<name>.serverUrl` |
-| `copilot` (`copilot-cli`) | `~/.copilot/mcp-config.json` | — | JSON | `mcpServers.<name>.url` (`type: "http"`, `tools: ["*"]`) |
-| `opencode` | `~/.config/opencode/opencode.json` | `./opencode.json` | JSON | `mcp.<name>.url` (`type: "remote"`, `enabled: true`) |
-| `hermes` | `~/.hermes/config.yaml` | — | YAML | `mcp_servers.<name>.url` |
+Close the target harness before running `ua connect` — harnesses such as Claude
+Code and Hermes rewrite their own configuration files while running, which can
+overwrite edits or cause races.
+
+| Harness (`ua connect <harness>`) | Default user config path | Project scope (`--scope project`) | Format | Server key / URL field | Auth placeholder | Placeholder status |
+|---|---|---|---|---|---|---|
+| `claude` (`claude-code`) | `~/.claude.json` | `./.mcp.json` | JSON | `mcpServers.<name>.url` (`type: "http"`) | `${VAR}` | Verified |
+| `codex` | `~/.codex/config.toml` | — | TOML | `[mcp_servers.<name>].url` + `bearer_token_env_var` | `bearer_token_env_var` | Verified |
+| `cursor` | `~/.cursor/mcp.json` | `./.cursor/mcp.json` | JSON | `mcpServers.<name>.url` | `${env:VAR}` | Verified |
+| `gemini` (`gemini-cli`) | `~/.gemini/settings.json` | `./.gemini/settings.json` | JSON | `mcpServers.<name>.httpUrl` | `$VAR` | Verified |
+| `agy` (`antigravity`) | `~/.gemini/antigravity/mcp_config.json` | — | JSON | `mcpServers.<name>.serverUrl` | `${VAR}` | Syntax-checked (`--check` round-trip) |
+| `copilot` (`copilot-cli`) | `~/.copilot/mcp-config.json` | — | JSON | `mcpServers.<name>.url` (`type: "http"`, `tools: ["*"]`) | `${VAR}` | Syntax-checked (`--check` round-trip) |
+| `opencode` | `~/.config/opencode/opencode.json` | `./opencode.json` | JSON | `mcp.<name>.url` (`type: "remote"`, `enabled: true`) | `{env:VAR}` | Verified |
+| `hermes` | `~/.hermes/config.yaml` | — | YAML | `mcp_servers.<name>.url` | `${VAR}` | Syntax-checked (`--check` round-trip) |
 
 ## Safety properties
 
@@ -42,32 +46,62 @@ ua connect --check claude
   `$UA_TOKEN`, `{env:UA_TOKEN}`, or Codex's `bearer_token_env_var`). Use
   `--auth oauth` to omit static auth headers and let the harness use MCP OAuth
   discovery against `/mcp`.
-- **Non-destructive merges with backups:** Existing unrelated config keys,
-  other MCP servers, and Codex TOML comments are preserved. Before modifying an
-  existing file, `ua connect` writes a collision-safe timestamped backup
-  (`<file>.ua-bak.<YYYYMMDDTHHMMSSZ>`) and atomically replaces the target via a
-  sibling temp file. Symlink targets are refused.
+- **Non-destructive merges with backups:** Existing unrelated config keys and
+  other MCP servers are preserved. Before modifying an existing file,
+  `ua connect` writes a collision-safe timestamped backup
+  (`<file>.ua-bak.<YYYYMMDDTHHMMSSZ>`, mode `0600`) and atomically replaces the
+  target via a sibling temp file. Symlink targets (for config files, hook files,
+  and `--token-file`) are refused.
+  - **Formatting and comments:** Codex preserves TOML comments and key ordering
+    via `toml_edit`. JSON configs (`claude`, `cursor`, `gemini`, `agy`,
+    `copilot`, `opencode`) are re-serialized with alphabetized object keys.
+    Hermes (`~/.hermes/config.yaml`) is round-tripped through a YAML 1.2
+    serializer, which strips inline YAML comments (the timestamped backup keeps
+    the original file verbatim).
+  - **Same-name replacement:** Re-running `ua connect` with an existing `--name`
+    rebuilds that server entry (replacing `url`, auth headers, and harness
+    defaults rather than field-merging custom extra keys on that entry). The
+    timestamped backup retains any prior fields.
 - **Diff preview & idempotency:** `--dry-run` prints the unified diff without
   modifying files or creating backups. Re-running with identical settings is a
   no-op (`changed: false`, no duplicate backup).
-- **Optional hooks:** `--hooks` installs a `SessionStart` hook (`ua call
-  profile_status`) for harnesses with a standard hook file (`claude`:
-  `~/.claude/settings.json` or `./.claude/settings.json`).
+- **Optional hooks (`claude` only):** `--hooks` installs a Claude Code
+  `SessionStart` hook (`ua call profile_status`) in `~/.claude/settings.json`
+  (or `./.claude/settings.json` under `--scope project`). That hook executes
+  `profile_status` against the local `$UA_HOME` hub database — not a remote
+  `--url` hub — so omit `--hooks` if you only connect to a remote hub.
+  `--hooks-path` is accepted only for `claude`.
 
 ## Live conformance (`--check`)
 
-`ua connect --check <harness>` reads the configured harness file, resolves the
-bearer token from the configured environment variable (or `--token-file`), and
-executes a real Streamable HTTP `/mcp` session through `ua-ingress`
-(`policy::CONNECT_CHECK`, pinned to the target hub origin, zero redirects,
-refusing cleartext bearer tokens to non-loopback hosts):
+`ua connect --check <harness>` reads the configured harness file and executes a
+real Streamable HTTP `/mcp` session through `ua-ingress` (`policy::CONNECT_CHECK`,
+pinned to the target hub origin, zero redirects, refusing cleartext bearer
+tokens to non-loopback hosts):
+
+- **Operator-controlled credentials only:** `--check` reads the bearer token
+  strictly from the operator's `--token-env` (default `UA_TOKEN`) or
+  `--token-file`. It never reads an environment variable named by the config
+  file; if the file references a different variable (for example `${OTHER_TOKEN}`),
+  `--check` fails before making any network request until you explicitly pass
+  `--token-env OTHER_TOKEN` (or `--token-file`).
+- **Project-scope origin confirmation:** Under `--scope project`, `--check`
+  refuses to send a bearer token to a non-loopback origin from a repository
+  config file unless you confirm that origin with `--url`, and refuses if
+  `--url` has a different origin than the project file.
+
+The live probe verifies four steps:
 
 1. `initialize` + `notifications/initialized` handshake;
 2. `tools/list` verifying a non-empty governed tool catalog;
 3. `tools/call` (`profile_status`) verifying authenticated caller identity;
 4. `tools/call` (`evidence_append` on `sdk.connect.check` + `event_log_query`)
    verifying the appended event ULID is immediately visible in the tamper-evident
-   ledger (or read-only / profile-restricted status for restricted profiles).
+   ledger (or read-only query / profile-restricted status for restricted profiles).
+   Note: `sdk.connect.check` is a live write on the `sdk.*` prefix, which
+   evidence export bundles redact as an `unlisted_payload` stub; bundles whose
+   time window includes a `--check` write will therefore report `partial` for
+   `completeness` and `receipts`.
 
 Pass `--json` for machine-readable output suitable for CI or scripts. Exits `0`
 on pass and `1` on failure.
