@@ -153,6 +153,15 @@ impl H {
         Self::with_model("tenant-lexical-only-model")
     }
 
+    fn single_org() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_home(dir.path());
+        cfg.human_identities = vec!["operator".into()];
+        cfg.embed_model = "tenant-lexical-only-model".into();
+        let hub = Hub::in_memory(cfg).unwrap();
+        Self { hub, reg: builtin_registry(), _dir: dir }
+    }
+
     fn with_model(model: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::for_home(dir.path());
@@ -846,7 +855,7 @@ fn new_memory_rows_carry_their_principals_ids_and_a_disagreeing_id_is_refused() 
 #[tokio::test]
 async fn a_notes_author_id_is_never_resolved_from_its_label() {
     assert_eq!(ua_memory::IDENTITY_REFS, ["memory.author>author_id@agent:passed"]);
-    let h = H::new();
+    let h = H::single_org();
     let (a, person) = (agent(DEFAULT_ORG), human(DEFAULT_ORG));
     h.ok(&a, "agent_heartbeat", json!({})).await;
     h.ok(&person, "agent_heartbeat", json!({})).await;
