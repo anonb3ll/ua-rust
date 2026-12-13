@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use rusqlite::types::{Value as Sql, ValueRef};
+use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, params_from_iter};
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -203,15 +203,6 @@ fn page_row(
     Ok((rank, pending, row))
 }
 
-/// Text of a column, or `None` when it holds anything else (as
-/// [`str_field`] reads a decoded row).
-fn text_ref(v: ValueRef<'_>) -> Option<String> {
-    match v {
-        ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
-        _ => None,
-    }
-}
-
 /// `pin`: a session credential's task ([`crate::grant::pinned_task`]); the
 /// listing then holds that task at most, whatever the other filters say.
 /// Only organization `org`'s tasks are listed or searched.
@@ -343,8 +334,17 @@ fn list(conn: &Connection, org: &str, a: ListArgs, pin: Option<Option<i64>>) -> 
     }
 
     let limit = a.limit.unwrap_or(100);
+    let ranked_limit = limit.clamp(1, 100);
+    // Ranked mode scores its candidates first, then loads whole rows for the
+    // final hits through the same row query as a listed page.
+    let mut hits: Option<RankedHits> = None;
     if let Some(q) = &a.query {
-        return ranked(conn, org, q, &f, limit.clamp(1, 100), compact_rows);
+        let Some(r) = ranked(conn, org, q, &f, ranked_limit)? else {
+            return Ok(
+                json!({ "tasks": [], "truncated": false, "next_cursor": null, "limit": ranked_limit, "ranked": true }),
+            );
+        };
+        hits = Some(r);
     }
 
     if let Some(c) = &a.cursor {
@@ -364,15 +364,29 @@ fn list(conn: &Connection, org: &str, a: ListArgs, pin: Option<Option<i64>>) -> 
     }
     let max = if compact_rows { 100_000 } else { 500 };
     let effective = limit.clamp(1, max);
-    let sql = format!(
-        "SELECT *, {PRIORITY_RANK_SQL} AS _page_rank FROM tasks WHERE {} ORDER BY _page_rank, created_at, id LIMIT {}",
-        f.sql(),
-        effective + 1
-    );
+    let sql = if hits.is_some() {
+        "SELECT * FROM tasks WHERE org_id = ?1 AND id IN (SELECT value FROM json_each(?2))".to_string()
+    } else {
+        format!(
+            "SELECT *, {PRIORITY_RANK_SQL} AS _page_rank FROM tasks WHERE {} ORDER BY _page_rank, created_at, id LIMIT {}",
+            f.sql(),
+            effective + 1
+        )
+    };
+    let values = match &hits {
+        Some(r) => {
+            let ids: Vec<i64> = r.scored.iter().map(|s| s.1).collect();
+            vec![Sql::Text(org.to_string()), Sql::Text(json!(ids).to_string())]
+        }
+        None => f.values.clone(),
+    };
     let mut stmt = conn.prepare(&sql)?;
     let mut rows: Vec<(i64, Undecorated, Map<String, Value>)> = stmt
-        .query_map(params_from_iter(f.values.iter()), |r| page_row(r, compact_rows))?
+        .query_map(params_from_iter(values.iter()), |r| page_row(r, compact_rows))?
         .collect::<Result<_, _>>()?;
+    if let Some(hits) = hits {
+        return ranked_page(conn, org, hits, rows, ranked_limit);
+    }
     let truncated = rows.len() as i64 > effective;
     rows.truncate(effective as usize);
     let next_cursor = if truncated {
@@ -404,28 +418,20 @@ fn fts_or_query(query: &str) -> String {
         .join(" OR ")
 }
 
-/// Ranked search over `f`'s eligible rows, which lead with `org`'s filter.
-/// Accepted residual: bm25's term statistics (document frequencies, average
+/// Ranked search over `f`'s eligible rows, which lead with `org`'s filter:
+/// the best `limit` hits, scored from each candidate's `updated_at` alone
+/// (`None` when nothing matches). Accepted residual: bm25's term statistics (document frequencies, average
 /// length) come from the whole hub-wide `task_fts` index, so another
 /// organization's tasks can shift a score's value, but never which rows
 /// match or are returned.
-fn ranked(
-    conn: &Connection,
-    org: &str,
-    query: &str,
-    f: &Filter,
-    limit: i64,
-    compact_rows: bool,
-) -> UaResult<Value> {
+fn ranked(conn: &Connection, org: &str, query: &str, f: &Filter, limit: i64) -> UaResult<Option<RankedHits>> {
     let cleaned = query.trim();
     if cleaned.is_empty() {
         return Err(UaError::invalid("query must contain at least one search term"));
     }
     let fts = fts_or_query(cleaned);
-    let empty =
-        || json!({ "tasks": [], "truncated": false, "next_cursor": null, "limit": limit, "ranked": true });
     if fts.is_empty() {
-        return Ok(empty());
+        return Ok(None);
     }
     let mut values = f.values.clone();
     values.push(Sql::Text(fts));
@@ -444,20 +450,13 @@ fn ranked(
     let fts_truncated = hits.len() > FTS_CANDIDATE_CAP;
     hits.truncate(FTS_CANDIDATE_CAP);
     if hits.is_empty() {
-        return Ok(empty());
+        return Ok(None);
     }
 
     // Scoring needs only `updated_at`: read it for the candidates, and the
     // whole row only for the hits that make the page.
     let candidate_ids: Vec<i64> = hits.iter().map(|h| h.0).collect();
-    let mut stmt = conn.prepare(
-        "SELECT id, updated_at FROM tasks WHERE org_id = ?1 AND id IN (SELECT value FROM json_each(?2))",
-    )?;
-    let updated: HashMap<i64, Option<String>> = stmt
-        .query_map(rusqlite::params![org, json!(candidate_ids).to_string()], |r| {
-            Ok((r.get(0)?, text_ref(r.get_ref(1)?)))
-        })?
-        .collect::<Result<_, _>>()?;
+    let updated = ua_store::task_reads::task_updated_at(conn, org, &candidate_ids)?;
 
     // bm25 is negative; better matches are more negative. Normalize against
     // the best match in this result set so the lexical term spans 0..1.
@@ -494,18 +493,32 @@ fn ranked(
     let truncated = fts_truncated || scored.len() as i64 > limit;
     scored.truncate(limit as usize);
 
-    let hit_ids: Vec<i64> = scored.iter().map(|s| s.1).collect();
-    let mut stmt =
-        conn.prepare("SELECT * FROM tasks WHERE org_id = ?1 AND id IN (SELECT value FROM json_each(?2))")?;
-    let mut rows: HashMap<i64, Map<String, Value>> = stmt
-        .query_map(rusqlite::params![org, json!(hit_ids).to_string()], task_row)?
-        .map(|r| r.map(|row| (int_field(&row, "id").unwrap_or_default(), row)))
-        .collect::<Result<_, _>>()?;
-    let mut page = Vec::with_capacity(scored.len());
-    let mut extras = Vec::with_capacity(scored.len());
-    for (score, id, explanation) in scored {
-        let Some(row) = rows.remove(&id) else { continue };
-        page.push(shape(row, compact_rows));
+    Ok(Some(RankedHits { scored, truncated }))
+}
+
+/// Ranked mode's scored hits, best first: `(score, id, explanation)`.
+struct RankedHits {
+    scored: Vec<(f64, i64, Value)>,
+    truncated: bool,
+}
+
+/// The ranked reply: `rows` (the hits' whole rows, shaped as they decoded)
+/// put in score order, decorated as one page, with each hit's score and
+/// explanation.
+fn ranked_page(
+    conn: &Connection,
+    org: &str,
+    hits: RankedHits,
+    rows: Vec<(i64, Undecorated, Map<String, Value>)>,
+    limit: i64,
+) -> UaResult<Value> {
+    let mut by_id: HashMap<i64, (Undecorated, Map<String, Value>)> =
+        rows.into_iter().map(|(_, p, r)| (int_field(&r, "id").unwrap_or_default(), (p, r))).collect();
+    let mut page = Vec::with_capacity(hits.scored.len());
+    let mut extras = Vec::with_capacity(hits.scored.len());
+    for (score, id, explanation) in hits.scored {
+        let Some(row) = by_id.remove(&id) else { continue };
+        page.push(row);
         extras.push((score, explanation));
     }
     decorate_page(conn, org, &mut page)?;
@@ -515,7 +528,9 @@ fn ranked(
         row.insert("explanation".into(), explanation);
         tasks.push(Value::Object(row));
     }
-    Ok(json!({ "tasks": tasks, "truncated": truncated, "next_cursor": null, "limit": limit, "ranked": true }))
+    Ok(
+        json!({ "tasks": tasks, "truncated": hits.truncated, "next_cursor": null, "limit": limit, "ranked": true }),
+    )
 }
 
 fn round4(x: f64) -> f64 {

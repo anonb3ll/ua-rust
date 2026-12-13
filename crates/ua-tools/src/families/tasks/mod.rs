@@ -565,20 +565,8 @@ pub(crate) fn ancestors(conn: &Connection, org: &str, id: i64) -> UaResult<Vec<i
     Ok(chain)
 }
 
-/// Every task the rows `ids` reach by following `parent_id` upwards inside
-/// organization `org`, with its stored parent: the rows themselves and all
-/// their ancestors, each once. `UNION` drops a repeated row, so a stored
-/// cycle ends the recursion instead of looping; the walk in
-/// [`page_ancestors`] then reports it.
-const PAGE_ANCESTRY_SQL: &str = "WITH RECURSIVE up(id, parent_id) AS (
-        SELECT id, parent_id FROM tasks
-        WHERE org_id = ?1 AND id IN (SELECT value FROM json_each(?2))
-        UNION
-        SELECT t.id, t.parent_id FROM tasks t JOIN up ON t.id = up.parent_id
-        WHERE t.org_id = ?1
-    ) SELECT id, parent_id FROM up";
-
-/// [`ancestors`] for many rows with one query: each row's ancestor ids
+/// [`ancestors`] for many rows with one query
+/// ([`ua_store::task_reads::task_parent_links`]): each row's ancestor ids
 /// root-first, in the order of `ids`. A page whose rows share a parent reads
 /// that parent once, not once per row. A parent outside `org` (or missing)
 /// ends a chain, as in [`ancestors`]; a stored cycle fails closed on the
@@ -587,10 +575,7 @@ pub(crate) fn page_ancestors(conn: &Connection, org: &str, ids: &[i64]) -> UaRes
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let seeds = json!(ids).to_string();
-    let mut stmt = conn.prepare(PAGE_ANCESTRY_SQL)?;
-    let parent_of: std::collections::HashMap<i64, Option<i64>> =
-        stmt.query_map(params![org, seeds], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+    let parent_of = ua_store::task_reads::task_parent_links(conn, org, ids)?;
     ids.iter()
         .map(|&id| {
             let mut chain = Vec::new();
