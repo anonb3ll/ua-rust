@@ -1424,7 +1424,7 @@ token issuance off until these proofs pass.
   never take a candidate slot or a rank), `memory_list`, `memory_get` (with
   its versions, links and contradiction counts), `memory_delete`,
   `memory_restore`, `memory_feedback`, `memory_prune_candidates`,
-  `recall_maintenance`, the access counters, `export_memory`,
+  `recall_maintenance`, `context_pack`, the access counters, `export_memory`,
   `platform_object_get`, the session packet's related notes and the
   learning proposals' duplicate check, `vault_ingest`'s lookup,
   `state_sync_verify`'s count and dangling-pointer check and

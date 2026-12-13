@@ -18,6 +18,7 @@ requirements.
 | `ua-tools` | Tools. Every tool is registered in the `Registry` and runs only through `Registry::call`. |
 | `ua-server` | Adapters (MCP, HTTP, UI). Adapters build a `Caller` and call the registry; they never run tool code directly. |
 | `ua-cli` | The `ua` binary. |
+| `ua-verify` | The standalone evidence-bundle verifier. Built from `spec/evidence/SPEC.md` alone: it depends on no workspace crate and none depends on it (`ua-verify/tests/boundary.rs`). A change to the bundle format changes the spec, the vectors in `spec/evidence/vectors/`, the reference verifier and this crate together. |
 
 ## Adding a tool family
 

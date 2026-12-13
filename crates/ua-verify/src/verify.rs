@@ -1,0 +1,1995 @@
+//! The core verification procedure (spec/evidence/SPEC.md, section 9), in the
+//! order the spec fixes. The first failing rule decides the result; a "cannot
+//! verify" finding is held back until every later rule has passed, so it
+//! never hides a refusal.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::anchor::{
+    AnchorFailure, GitCommitAnchor, check_git_anchor, parse_manifest_anchor, parse_ssh_ed25519_public_key,
+    ssh_fingerprint,
+};
+use crate::canonical::{
+    GENESIS, RowFields, entry_hash, is_strict_rfc3339, normalize_ts_utc, org_chain_fold, parse_jsonl_strict,
+    parse_strict, parse_strict_json, parse_strict_json_bytes, same_instant, sha256_hex,
+};
+use crate::model::*;
+
+/// Largest single file read.
+pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest total read.
+pub const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_WALK_DEPTH: usize = 16;
+const MAX_WALK_ENTRIES: usize = 100_000;
+
+/// The extended checks (spec §10) this core verifier does not run. A verdict
+/// lists them so an exit `0` is never read as "every check passed".
+pub const NOT_CHECKED: &[&str] = &[
+    "policy_revisions",
+    "policy_citation",
+    "receipt_covers",
+    "artifact_trace",
+    "evidence_rows",
+    "egress_allow_list",
+    "hub_cross_check",
+    "org_pinned_checkpoint",
+];
+
+/// A checkpoint key pinned out of band.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustKey {
+    pub key_id: String,
+    /// 32-byte Ed25519 public key, hex.
+    pub public_key: String,
+}
+
+/// A previously signed `hub` checkpoint held outside the hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinnedCheckpoint {
+    pub checkpoint_id: String,
+    pub seq: i64,
+    pub hash: String,
+    pub digest: String,
+}
+
+/// The trust file (spec §4.4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TrustFile {
+    #[serde(default)]
+    pub keys: Vec<TrustKey>,
+    #[serde(default)]
+    pub revoked_key_ids: Vec<String>,
+    #[serde(default)]
+    pub signed_checkpoints: Vec<PinnedCheckpoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub git_anchor_keys: Vec<String>,
+}
+
+/// A pinned `hub` head: the highest pinned `seq`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedHub {
+    pub seq: i64,
+    pub hash: String,
+}
+
+/// Everything the verifier trusts. None of it comes from the bundle.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Trust {
+    /// One explicitly pinned key; when set, the trust file's keys are not used.
+    pub anchor: Option<TrustKey>,
+    pub keys: Vec<TrustKey>,
+    pub revoked_key_ids: Vec<String>,
+    pub pinned_hub: Option<PinnedHub>,
+    /// OpenSSH `ssh-ed25519 AAAA...` lines.
+    pub git_anchor_keys: Vec<String>,
+}
+
+impl Trust {
+    /// Trust from a trust file. Two pins at one `seq` with different hashes
+    /// cannot both be true, so they are an error (exit 2).
+    pub fn from_file(tf: TrustFile) -> Result<Self, String> {
+        let mut pins: BTreeMap<i64, String> = BTreeMap::new();
+        for p in &tf.signed_checkpoints {
+            match pins.get(&p.seq) {
+                Some(h) if !h.eq_ignore_ascii_case(&p.hash) => {
+                    return Err(format!("conflicting signed_checkpoints at seq {}", p.seq));
+                }
+                Some(_) => {}
+                None => {
+                    pins.insert(p.seq, p.hash.clone());
+                }
+            }
+        }
+        Ok(Self {
+            anchor: None,
+            keys: tf.keys,
+            revoked_key_ids: tf.revoked_key_ids,
+            pinned_hub: pins.into_iter().next_back().map(|(seq, hash)| PinnedHub { seq, hash }),
+            git_anchor_keys: tf.git_anchor_keys,
+        })
+    }
+
+    fn is_revoked(&self, key_id: &str) -> bool {
+        self.revoked_key_ids.iter().any(|k| k.trim() == key_id)
+    }
+
+    fn checkpoint_key(&self, key_id: &str) -> Option<[u8; 32]> {
+        let hex_key = match &self.anchor {
+            Some(a) if a.key_id.trim() == key_id => Some(a.public_key.trim()),
+            Some(_) => None,
+            None => self.keys.iter().find(|k| k.key_id.trim() == key_id).map(|k| k.public_key.trim()),
+        }?;
+        hex::decode(hex_key).ok()?.try_into().ok()
+    }
+}
+
+/// A claim's status (spec §9.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    #[serde(rename = "verified")]
+    Verified,
+    #[serde(rename = "refused")]
+    Refused,
+    #[serde(rename = "unverified")]
+    Unverified,
+    #[serde(rename = "not-applicable")]
+    NotApplicable,
+    #[serde(rename = "partial")]
+    Partial,
+}
+
+/// One claim and why it has its status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Claim {
+    pub status: Status,
+    pub basis: String,
+}
+
+impl Claim {
+    fn new(status: Status, basis: impl Into<String>) -> Self {
+        Self { status, basis: basis.into() }
+    }
+    fn unchecked() -> Self {
+        Self::new(Status::Unverified, "not checked")
+    }
+}
+
+/// What a verified anchor established.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorDetail {
+    pub commit: String,
+    #[serde(rename = "ref")]
+    pub ref_name: String,
+    pub anchored_at: String,
+    pub committer_tz: String,
+    pub signer_key: String,
+    pub key_pinned: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub same_key_as_checkpoint: Option<bool>,
+}
+
+/// The verdict (spec §9.3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Verdict {
+    pub ok: bool,
+    /// `0` verified, `1` refused, `2` cannot verify.
+    pub exit_code: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offending: Option<Value>,
+    /// Always `core`: this verifier runs the core checks only.
+    pub conformance: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class: Option<Class>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_digest: Option<String>,
+    pub integrity: Claim,
+    pub authorship: Claim,
+    pub completeness: Claim,
+    pub receipts: Claim,
+    pub separation_of_duties: Claim,
+    pub anchor: Claim,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub anchor_detail: Option<AnchorDetail>,
+    pub unhashed_legacy_prefix: u64,
+    pub redacted_events: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<Withheld>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub producer: Option<Producer>,
+    pub not_checked: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl Verdict {
+    /// Record the bundle's class and organization, as the manifest states them.
+    fn scope(&mut self, class: Class, org: Option<String>) {
+        let rest = std::mem::replace(self, Verdict::base());
+        *self = Verdict { class: Some(class), org_id: org, ..rest };
+    }
+
+    fn base() -> Self {
+        Self {
+            ok: false,
+            exit_code: 2,
+            reason: None,
+            detail: None,
+            offending: None,
+            conformance: "core".into(),
+            class: None,
+            org_id: None,
+            bundle_digest: None,
+            integrity: Claim::unchecked(),
+            authorship: Claim::unchecked(),
+            completeness: Claim::unchecked(),
+            receipts: Claim::unchecked(),
+            separation_of_duties: Claim::unchecked(),
+            anchor: Claim::unchecked(),
+            anchor_detail: None,
+            unhashed_legacy_prefix: 0,
+            redacted_events: 0,
+            withheld: None,
+            producer: None,
+            not_checked: NOT_CHECKED.iter().map(|s| s.to_string()).collect(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// Which claim a refusal is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum On {
+    Integrity,
+    Authorship,
+    Completeness,
+    Receipts,
+    Sod,
+    Anchor,
+}
+
+/// A rule that stopped verification.
+#[derive(Debug)]
+struct Stop {
+    exit: u8,
+    on: On,
+    reason: String,
+    detail: String,
+    offending: Option<Value>,
+}
+
+fn refuse(on: On, reason: &str, detail: impl Into<String>, offending: Option<Value>) -> Stop {
+    Stop { exit: 1, on, reason: reason.into(), detail: detail.into(), offending }
+}
+
+fn cannot(reason: &str, detail: impl Into<String>, offending: Option<Value>) -> Stop {
+    Stop { exit: 2, on: On::Integrity, reason: reason.into(), detail: detail.into(), offending }
+}
+
+fn integrity(reason: &str, detail: impl Into<String>, offending: Option<Value>) -> Stop {
+    refuse(On::Integrity, reason, detail, offending)
+}
+
+fn anchor_stop(f: AnchorFailure, file: bool) -> Stop {
+    let offending =
+        Some(if file { json!({ "file": ANCHOR_COMMIT_FILE }) } else { json!({ "field": "anchor" }) });
+    match f {
+        AnchorFailure::Refuse(r, d) => refuse(On::Anchor, r, d, offending),
+        AnchorFailure::CannotVerify(r, d) => {
+            Stop { exit: 2, on: On::Anchor, reason: r.into(), detail: d, offending }
+        }
+    }
+}
+
+type Step<T> = Result<T, Stop>;
+
+/// Verify the bundle at `dir` against `trust`. Never panics on bundle input.
+pub fn verify_bundle(dir: &Path, trust: &Trust) -> Verdict {
+    verify_bundle_with_limits(dir, trust, MAX_FILE_BYTES, MAX_TOTAL_BYTES)
+}
+
+/// [`verify_bundle`] with explicit read limits.
+pub fn verify_bundle_with_limits(dir: &Path, trust: &Trust, max_file: u64, max_total: u64) -> Verdict {
+    let mut run = Run { dir, trust, max_file, max_total, total: 0, v: Verdict::base(), deferred: None };
+    match run.go() {
+        Ok(()) => {
+            if let Some(d) = run.deferred.take() {
+                run.finish(d)
+            } else {
+                run.v.ok = true;
+                run.v.exit_code = 0;
+                run.v
+            }
+        }
+        Err(stop) => run.finish(stop),
+    }
+}
+
+struct Run<'a> {
+    dir: &'a Path,
+    trust: &'a Trust,
+    max_file: u64,
+    max_total: u64,
+    total: u64,
+    v: Verdict,
+    /// The first "cannot verify" finding, reported only when nothing refuses.
+    deferred: Option<Stop>,
+}
+
+enum ReadErr {
+    NotFound,
+    Symlink(String),
+    NonRegular(String),
+    TooLarge(String),
+    Io(String),
+}
+
+impl Run<'_> {
+    fn finish(mut self, stop: Stop) -> Verdict {
+        if stop.exit == 1 {
+            let c = Claim::new(Status::Refused, stop.detail.clone());
+            match stop.on {
+                On::Integrity => self.v.integrity = c,
+                On::Authorship => self.v.authorship = c,
+                On::Completeness => self.v.completeness = c,
+                On::Receipts => self.v.receipts = c,
+                On::Sod => self.v.separation_of_duties = c,
+                On::Anchor => self.v.anchor = c,
+            }
+        }
+        self.v.ok = false;
+        self.v.exit_code = stop.exit;
+        self.v.reason = Some(stop.reason);
+        self.v.detail = Some(stop.detail);
+        self.v.offending = stop.offending;
+        self.v
+    }
+
+    fn defer(&mut self, stop: Stop) {
+        if self.deferred.is_none() {
+            self.deferred = Some(stop);
+        }
+    }
+
+    fn read(&mut self, rel: &str, max_file: u64) -> Result<Vec<u8>, ReadErr> {
+        let mut cur = PathBuf::from(self.dir);
+        for seg in rel.split('/') {
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(ReadErr::Symlink(format!("refusing symlink at {rel:?}")));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(ReadErr::NotFound),
+                Err(e) => return Err(ReadErr::Io(format!("stat {rel:?}: {e}"))),
+            }
+        }
+        let meta = std::fs::symlink_metadata(&cur).map_err(|e| ReadErr::Io(format!("stat {rel:?}: {e}")))?;
+        if !meta.file_type().is_file() {
+            return Err(ReadErr::NonRegular(format!("refusing non-regular file {rel:?}")));
+        }
+        if meta.len() > max_file {
+            return Err(ReadErr::TooLarge(format!("file {rel:?} exceeds {max_file} bytes")));
+        }
+        if self.total.saturating_add(meta.len()) > self.max_total {
+            return Err(ReadErr::TooLarge(format!("bundle exceeds {} bytes at {rel:?}", self.max_total)));
+        }
+        let file = std::fs::File::open(&cur).map_err(|e| ReadErr::Io(format!("opening {rel:?}: {e}")))?;
+        let mut buf = Vec::new();
+        file.take(max_file.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| ReadErr::Io(format!("reading {rel:?}: {e}")))?;
+        if buf.len() as u64 > max_file {
+            return Err(ReadErr::TooLarge(format!("file {rel:?} exceeds {max_file} bytes")));
+        }
+        self.total = self.total.saturating_add(buf.len() as u64);
+        if self.total > self.max_total {
+            return Err(ReadErr::TooLarge(format!("bundle exceeds {} bytes at {rel:?}", self.max_total)));
+        }
+        Ok(buf)
+    }
+
+    fn go(&mut self) -> Step<()> {
+        // §9.1 step 1: the directory, walked without following symlinks.
+        let root = std::fs::symlink_metadata(self.dir).map_err(|_| {
+            cannot(
+                "missing_bundle_dir",
+                format!("bundle directory {} does not exist", self.dir.display()),
+                None,
+            )
+        })?;
+        if root.file_type().is_symlink() {
+            return Err(integrity("symlink_not_allowed", "bundle root is a symlink", None));
+        }
+        if !root.file_type().is_dir() {
+            return Err(cannot("missing_bundle_dir", "bundle path is not a directory", None));
+        }
+        let mut disk = BTreeSet::new();
+        let mut seen = 0usize;
+        walk(self.dir, self.dir, 0, &mut seen, &mut disk)?;
+
+        // producer.json: reported, never evidence.
+        let max_file = self.max_file;
+        match self.read("producer.json", max_file) {
+            Ok(b) => match serde_json::from_slice::<Producer>(&b) {
+                Ok(p) => self.v.producer = Some(p),
+                Err(_) => self.v.warnings.push("producer.json is present but unreadable (not hashed)".into()),
+            },
+            Err(ReadErr::NotFound) => {}
+            Err(ReadErr::Symlink(m)) => {
+                return Err(integrity("symlink_not_allowed", m, file("producer.json")));
+            }
+            Err(ReadErr::TooLarge(m)) => return Err(integrity("file_too_large", m, file("producer.json"))),
+            Err(ReadErr::NonRegular(m) | ReadErr::Io(m)) => {
+                self.v.warnings.push(format!("producer.json unreadable ({m})"));
+            }
+        }
+
+        // Step 2: manifest.json.
+        let manifest_bytes = match self.read("manifest.json", max_file) {
+            Ok(b) => b,
+            Err(ReadErr::NotFound) => {
+                return Err(cannot("missing_manifest", "manifest.json not found", file("manifest.json")));
+            }
+            Err(ReadErr::Symlink(m)) => {
+                return Err(integrity("symlink_not_allowed", m, file("manifest.json")));
+            }
+            Err(ReadErr::TooLarge(m)) => return Err(integrity("file_too_large", m, file("manifest.json"))),
+            Err(ReadErr::NonRegular(m)) => {
+                return Err(integrity("invalid_manifest", m, file("manifest.json")));
+            }
+            Err(ReadErr::Io(m)) => return Err(cannot("missing_manifest", m, file("manifest.json"))),
+        };
+        let manifest: Manifest = parse_strict(&manifest_bytes).map_err(|e| {
+            integrity("invalid_manifest", format!("invalid manifest.json: {e}"), file("manifest.json"))
+        })?;
+        self.v.scope(manifest.class, manifest.org_id.clone());
+
+        // Step 3: a format or content mode this verifier does not know.
+        let known_format = manifest.format == BUNDLE_FORMAT_V1 || manifest.format == BUNDLE_FORMAT_V2;
+        if !known_format || manifest.artifact_content != ARTIFACT_CONTENT_HASH_ONLY {
+            self.format_independent_gate(&manifest)?;
+            return Err(if known_format {
+                cannot(
+                    "unsupported_artifact_content",
+                    format!("unsupported artifact_content {:?}", manifest.artifact_content),
+                    Some(json!({ "field": "artifact_content" })),
+                )
+            } else {
+                cannot(
+                    "unsupported_format",
+                    format!("unsupported bundle format {:?}", manifest.format),
+                    Some(json!({ "field": "format" })),
+                )
+            });
+        }
+
+        // Step 4: the anchor's class, before any file rule.
+        let mut anchor_unknown: Option<Stop> = None;
+        let anchor: Option<GitCommitAnchor> = match &manifest.anchor {
+            None => {
+                self.v.anchor = Claim::new(Status::NotApplicable, "no external anchor");
+                None
+            }
+            Some(a) => match parse_manifest_anchor(a) {
+                Ok(a) => Some(a),
+                Err(f @ AnchorFailure::CannotVerify(..)) => {
+                    self.v.anchor = Claim::new(Status::Unverified, f.detail().to_string());
+                    anchor_unknown = Some(anchor_stop(f, false));
+                    None
+                }
+                Err(f) => return Err(anchor_stop(f, false)),
+            },
+        };
+
+        // Step 5: manifest paths and the file set.
+        check_paths(&manifest)?;
+        for rel in manifest.files.keys() {
+            if (anchor.is_some() && rel == ANCHOR_COMMIT_FILE) || is_bundle_file(rel) {
+                continue;
+            }
+            if anchor_unknown.is_some() && !rel.starts_with("approvals/") {
+                self.v.warnings.push(format!("file {rel:?} belongs to an anchor this verifier cannot check"));
+                continue;
+            }
+            return Err(integrity(
+                "unexpected_bundle_file",
+                format!("manifest.files lists {rel:?}, which is not a bundle file"),
+                file(rel),
+            ));
+        }
+        for req in REQUIRED_FILES {
+            if !manifest.files.contains_key(*req) {
+                return Err(integrity(
+                    "missing_required_file",
+                    format!("required file {req:?} is missing from manifest.files"),
+                    file(req),
+                ));
+            }
+        }
+        if anchor.is_some() && !manifest.files.contains_key(ANCHOR_COMMIT_FILE) {
+            return Err(refuse(
+                On::Anchor,
+                "missing_required_file",
+                "manifest.anchor is set but anchor/commit is not listed",
+                file(ANCHOR_COMMIT_FILE),
+            ));
+        }
+        for rel in &disk {
+            if !matches!(rel.as_str(), "manifest.json" | "manifest.sig" | "producer.json")
+                && !manifest.files.contains_key(rel)
+            {
+                self.v.warnings.push(format!("unmanifested file {rel:?} ignored (not evidence)"));
+            }
+        }
+
+        // Step 6: the manifest digest and every file digest.
+        self.v.bundle_digest = manifest.compute_digest().ok();
+        let manifest_digest = check_manifest_digest(&manifest)?;
+        let files = self.read_listed(&manifest)?;
+
+        // Step 7: the checkpoint.
+        let cp_file: CheckpointFile =
+            parse_strict(&files["ledger/checkpoint.json"]).map_err(invalid_checkpoint)?;
+        if cp_file.format != CHECKPOINT_FORMAT {
+            if let Some(stop) = self.signatures(&cp_file.checkpoint.key_id, None, &manifest_digest)? {
+                self.defer(stop);
+            }
+            return Err(cannot(
+                "unsupported_checkpoint_format",
+                format!("unsupported checkpoint format {:?}", cp_file.format),
+                Some(json!({ "file": "ledger/checkpoint.json", "field": "format" })),
+            ));
+        }
+        let cp_digest = check_checkpoint(&cp_file, &manifest)?;
+
+        // Step 8: signatures.
+        let key_id = cp_file.checkpoint.key_id.clone();
+        match self.signatures(&key_id, Some((&cp_file, &cp_digest)), &manifest_digest)? {
+            None => {
+                self.v.authorship = Claim::new(
+                    Status::Verified,
+                    format!("checkpoint and manifest signatures verify under pinned key {key_id:?}"),
+                );
+            }
+            Some(stop) => {
+                self.v.authorship = Claim::new(Status::Unverified, stop.detail.clone());
+                self.defer(stop);
+            }
+        }
+
+        // Step 9: the anchor.
+        if let Some(a) = &anchor {
+            self.check_anchor(a, &files[ANCHOR_COMMIT_FILE], &cp_digest, &key_id)?;
+        }
+
+        // Step 10: parse the remaining files and check their counts.
+        let events: Vec<Event> = parse_jsonl_strict(&files["ledger/events.jsonl"]).map_err(|e| {
+            integrity(
+                "invalid_event_json",
+                format!("invalid ledger/events.jsonl: {e}"),
+                file("ledger/events.jsonl"),
+            )
+        })?;
+        count("events", manifest.counts.events, events.len())?;
+        let revisions: Vec<PolicyRevision> = parse_strict(&files["policy/revisions.json"]).map_err(|e| {
+            integrity(
+                "invalid_policy_revisions",
+                format!("invalid policy/revisions.json: {e}"),
+                file("policy/revisions.json"),
+            )
+        })?;
+        count("policy_revisions", manifest.counts.policy_revisions, revisions.len())?;
+        let artifacts: Vec<ArtifactEntry> = parse_strict(&files["artifacts/index.json"]).map_err(|e| {
+            integrity(
+                "invalid_artifacts_index",
+                format!("invalid artifacts/index.json: {e}"),
+                file("artifacts/index.json"),
+            )
+        })?;
+        count("artifacts", manifest.counts.artifacts, artifacts.len())?;
+        let rows: Vec<EvidenceRow> = parse_jsonl_strict(&files["evidence/rows.jsonl"]).map_err(|e| {
+            integrity(
+                "invalid_evidence_rows",
+                format!("invalid evidence/rows.jsonl: {e}"),
+                file("evidence/rows.jsonl"),
+            )
+        })?;
+        count("evidence_rows", manifest.counts.evidence_rows, rows.len())?;
+        let withheld: Withheld = parse_strict(&files["withheld.json"]).map_err(|e| {
+            integrity("invalid_withheld", format!("invalid withheld.json: {e}"), file("withheld.json"))
+        })?;
+        let sum = withheld.classes.values().try_fold(0u64, |a, &n| a.checked_add(n));
+        if sum != Some(withheld.total) || withheld.total != manifest.counts.withheld_total {
+            return Err(integrity(
+                "withheld_count_mismatch",
+                "withheld.json total disagrees with its class sum or with manifest.counts.withheld_total",
+                file("withheld.json"),
+            ));
+        }
+        self.v.withheld = Some(withheld.clone());
+        let receipts = load_receipts(&files)?;
+        count("approvals", manifest.counts.approvals, receipts.len())?;
+
+        // Step 11: rows.
+        let payload_verified = self.check_rows(&manifest, &events, &withheld)?;
+
+        // Step 12: the manifest window.
+        let expected = match manifest.class {
+            Class::Hub => {
+                events.first().zip(events.last()).map(|(f, l)| (f.created_at.clone(), l.created_at.clone()))
+            }
+            Class::Org => cp_file.checkpoint.window.as_ref().map(|w| (w.start.clone(), w.end.clone())),
+        };
+        if let Some((s, e)) = expected
+            && (normalize_ts_utc(&manifest.window.start) != normalize_ts_utc(&s)
+                || normalize_ts_utc(&manifest.window.end) != normalize_ts_utc(&e))
+        {
+            return Err(integrity(
+                "manifest_window_mismatch",
+                "manifest.window does not match the bundle's ledger window",
+                Some(json!({ "field": "window" })),
+            ));
+        }
+
+        // Step 13: sequence basis and chain.
+        match manifest.class {
+            Class::Hub => self.check_hub_chain(&cp_file.checkpoint, &events)?,
+            Class::Org => self.check_org_chain(&cp_file.checkpoint, &events)?,
+        }
+        let basis = format!(
+            "{payload_verified} row(s) recomputed under their hash_v; {} redacted stub(s) chain-linked only",
+            self.v.redacted_events
+        );
+        self.v.integrity = Claim::new(Status::Verified, basis);
+
+        // Steps 14-16: receipts, cross-links, separation of duties.
+        self.check_receipts(&manifest, &events, &receipts)?;
+
+        if self.v.redacted_events > 0 {
+            for c in [&mut self.v.completeness, &mut self.v.receipts, &mut self.v.separation_of_duties] {
+                if matches!(c.status, Status::Verified | Status::NotApplicable) {
+                    c.status = Status::Partial;
+                    c.basis.push_str("; redacted stubs could hide rows this claim is about");
+                }
+            }
+        }
+        if let Some(stop) = anchor_unknown {
+            self.deferred = Some(stop);
+        }
+        Ok(())
+    }
+
+    /// Step 3's gate: the rules that do not depend on the unknown field. Any
+    /// failure is the refusal the main path gives for it.
+    fn format_independent_gate(&mut self, manifest: &Manifest) -> Step<()> {
+        let manifest_digest = check_manifest_digest(manifest)?;
+        check_paths(manifest)?;
+        let files = self.read_listed(manifest)?;
+        let Some(cp_bytes) = files.get("ledger/checkpoint.json") else {
+            return Err(integrity(
+                "missing_required_file",
+                "required file \"ledger/checkpoint.json\" is missing from manifest.files",
+                file("ledger/checkpoint.json"),
+            ));
+        };
+        let cp_value = parse_strict_json_bytes(cp_bytes).map_err(invalid_checkpoint)?;
+        let Some(cp_format) = cp_value.get("format").and_then(Value::as_str) else {
+            return Err(invalid_checkpoint("missing string field `format`".into()));
+        };
+        if cp_format != CHECKPOINT_FORMAT {
+            let key_id = cp_value
+                .get("checkpoint")
+                .and_then(|c| c.get("key_id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            self.signatures(key_id, None, &manifest_digest)?;
+            return Ok(());
+        }
+        let cp_file: CheckpointFile = parse_strict(cp_bytes).map_err(invalid_checkpoint)?;
+        let cp_digest = check_checkpoint(&cp_file, manifest)?;
+        self.signatures(&cp_file.checkpoint.key_id, Some((&cp_file, &cp_digest)), &manifest_digest)?;
+        Ok(())
+    }
+
+    fn read_listed(&mut self, manifest: &Manifest) -> Step<BTreeMap<String, Vec<u8>>> {
+        let mut out = BTreeMap::new();
+        let max_file = self.max_file;
+        for (rel, expected) in &manifest.files {
+            let bytes = match self.read(rel, max_file) {
+                Ok(b) => b,
+                Err(ReadErr::Symlink(m)) => return Err(integrity("symlink_not_allowed", m, file(rel))),
+                Err(ReadErr::TooLarge(m)) => return Err(integrity("file_too_large", m, file(rel))),
+                Err(ReadErr::NonRegular(m)) => return Err(integrity("invalid_file_type", m, file(rel))),
+                Err(ReadErr::NotFound | ReadErr::Io(_)) => {
+                    return Err(integrity(
+                        "missing_file",
+                        format!("listed file {rel:?} is missing"),
+                        file(rel),
+                    ));
+                }
+            };
+            let actual = sha256_hex(&bytes);
+            if !actual.eq_ignore_ascii_case(expected.trim()) {
+                return Err(integrity(
+                    "file_digest_mismatch",
+                    format!("{rel:?} hashes to {actual}, manifest lists {}", expected.trim()),
+                    file(rel),
+                ));
+            }
+            out.insert(rel.clone(), bytes);
+        }
+        Ok(out)
+    }
+
+    /// Step 8. `Ok(None)` when authorship verifies, `Ok(Some(stop))` for a
+    /// held-back "cannot verify", `Err` for a refusal.
+    fn signatures(
+        &mut self,
+        key_id: &str,
+        checkpoint: Option<(&CheckpointFile, &str)>,
+        manifest_digest: &str,
+    ) -> Step<Option<Stop>> {
+        let sig_file = || file("manifest.sig");
+        let manifest_sig = match self.read("manifest.sig", 4096) {
+            Ok(b) => Some(String::from_utf8(b).map_err(|_| {
+                refuse(On::Authorship, "invalid_manifest_signature", "manifest.sig is not UTF-8", sig_file())
+            })?),
+            Err(ReadErr::NotFound) => None,
+            Err(ReadErr::Symlink(m)) => return Err(integrity("symlink_not_allowed", m, sig_file())),
+            Err(ReadErr::TooLarge(m)) => return Err(integrity("file_too_large", m, sig_file())),
+            Err(ReadErr::NonRegular(m) | ReadErr::Io(m)) => {
+                return Err(refuse(On::Authorship, "invalid_manifest_signature", m, sig_file()));
+            }
+        };
+        let key = json!({ "key_id": key_id });
+        if self.trust.is_revoked(key_id) {
+            return Ok(Some(cannot(
+                "key_revoked",
+                format!("key {key_id:?} is revoked by verifier trust"),
+                Some(key),
+            )));
+        }
+        if checkpoint.is_some_and(|(cp, _)| cp.signature.is_none()) {
+            return Ok(Some(cannot(
+                "unsigned_checkpoint",
+                "ledger/checkpoint.json carries no signature",
+                file("ledger/checkpoint.json"),
+            )));
+        }
+        let Some(manifest_sig) = manifest_sig else {
+            return Ok(Some(cannot("unsigned_bundle", "manifest.sig is missing", sig_file())));
+        };
+        let cp_sig = match checkpoint {
+            Some((cp, _)) => Some(signature_hex(cp.signature.as_deref().unwrap_or("")).map_err(|e| {
+                refuse(
+                    On::Authorship,
+                    "invalid_checkpoint_signature",
+                    format!("checkpoint signature encoding: {e}"),
+                    Some(json!({ "file": "ledger/checkpoint.json", "field": "signature" })),
+                )
+            })?),
+            None => None,
+        };
+        let manifest_sig = signature_hex(&manifest_sig).map_err(|e| {
+            refuse(
+                On::Authorship,
+                "invalid_manifest_signature",
+                format!("manifest.sig encoding: {e}"),
+                sig_file(),
+            )
+        })?;
+        let pk = if let Some(a) = &self.trust.anchor {
+            if a.key_id.trim() != key_id {
+                return Err(refuse(
+                    On::Authorship,
+                    "key_mismatch",
+                    format!("pinned key id {:?} does not match bundle key id {key_id:?}", a.key_id.trim()),
+                    Some(json!({ "expected": a.key_id.trim(), "found": key_id })),
+                ));
+            }
+            a.public_key.trim().to_ascii_lowercase()
+        } else if !self.trust.keys.is_empty() {
+            match self.trust.keys.iter().find(|k| k.key_id.trim() == key_id) {
+                Some(k) => k.public_key.trim().to_ascii_lowercase(),
+                None => {
+                    return Ok(Some(cannot(
+                        "unknown_key",
+                        format!("signing key {key_id:?} is not in verifier trust"),
+                        Some(key),
+                    )));
+                }
+            }
+        } else {
+            return Ok(Some(cannot("unanchored", "no pinned key or trust file: integrity only", Some(key))));
+        };
+        if let (Some((_, cp_digest)), Some(cp_sig)) = (checkpoint, cp_sig.as_deref())
+            && verify_ed25519(&pk, cp_digest, cp_sig).is_err()
+        {
+            return Err(refuse(
+                On::Authorship,
+                "invalid_checkpoint_signature",
+                "checkpoint signature does not verify under the pinned key",
+                Some(json!({ "file": "ledger/checkpoint.json", "key_id": key_id })),
+            ));
+        }
+        if verify_ed25519(&pk, manifest_digest, &manifest_sig).is_err() {
+            return Err(refuse(
+                On::Authorship,
+                "invalid_manifest_signature",
+                "manifest.sig does not verify under the pinned key",
+                Some(json!({ "file": "manifest.sig", "key_id": key_id })),
+            ));
+        }
+        Ok(None)
+    }
+
+    fn check_anchor(
+        &mut self,
+        a: &GitCommitAnchor,
+        commit: &[u8],
+        cp_digest: &str,
+        key_id: &str,
+    ) -> Step<()> {
+        let checked = check_git_anchor(a, commit, cp_digest).map_err(|f| anchor_stop(f, true))?;
+        let mut pinned = Vec::new();
+        for line in &self.trust.git_anchor_keys {
+            pinned.push(parse_ssh_ed25519_public_key(line).map_err(|e| {
+                cannot("invalid_git_anchor_key", format!("invalid pinned git anchor key: {e}"), None)
+            })?);
+        }
+        let fingerprint = ssh_fingerprint(&checked.signer_key);
+        let key_pinned = pinned.contains(&checked.signer_key);
+        let same = self.trust.checkpoint_key(key_id).map(|k| k == checked.signer_key);
+        self.v.anchor_detail = Some(AnchorDetail {
+            commit: a.commit.clone(),
+            ref_name: a.ref_name.clone(),
+            anchored_at: checked.anchored_at.clone(),
+            committer_tz: checked.committer_tz.clone(),
+            signer_key: fingerprint.clone(),
+            key_pinned,
+            same_key_as_checkpoint: same,
+        });
+        if pinned.is_empty() {
+            self.v.anchor = Claim::new(
+                Status::Unverified,
+                format!(
+                    "the commit verifies under the key it embeds ({fingerprint}); no git anchor key is pinned"
+                ),
+            );
+            self.defer(cannot(
+                "anchor_key_not_pinned",
+                "the bundle carries an anchor but no git anchor key is pinned",
+                Some(json!({ "signer_key": fingerprint })),
+            ));
+        } else if !key_pinned {
+            return Err(refuse(
+                On::Anchor,
+                "anchor_key_mismatch",
+                format!("anchor commit is signed by {fingerprint}, not a pinned git anchor key"),
+                Some(json!({ "file": ANCHOR_COMMIT_FILE, "signer_key": fingerprint })),
+            ));
+        } else {
+            let mut basis = format!(
+                "commit {} is signed by pinned key {fingerprint} and names this checkpoint's digest; \
+                 anchored_at {} is the time the signer asserted, not independent evidence",
+                a.commit, checked.anchored_at
+            );
+            if same == Some(true) {
+                basis.push_str(
+                    "; the anchor key is the checkpoint key, so the anchor adds nothing beyond authorship",
+                );
+                self.v.warnings.push("the git anchor key is the checkpoint signing key".into());
+            }
+            self.v.anchor = Claim::new(Status::Verified, basis);
+        }
+        Ok(())
+    }
+
+    /// Step 11: each row's shape, hash form and hash. Returns the number of
+    /// rows whose hash was recomputed.
+    fn check_rows(&mut self, manifest: &Manifest, events: &[Event], withheld: &Withheld) -> Step<u64> {
+        let mut seen_hashed = false;
+        let mut seen_v2 = false;
+        let mut legacy = 0u64;
+        let mut redacted = 0u64;
+        let mut stub_classes: BTreeMap<String, u64> = BTreeMap::new();
+        let mut verified = 0u64;
+        for ev in events {
+            let at = Some(json!({ "seq": ev.seq, "org_seq": ev.org_seq }));
+            if ev.redacted {
+                let cross_org_ok =
+                    manifest.class == Class::Org && manifest.org_id.as_deref() == Some(DEFAULT_ORG);
+                let class_ok = ev
+                    .redacted_class
+                    .as_deref()
+                    .is_some_and(|c| STUB_CLASSES.contains(&c) && (c != "cross_org_events" || cross_org_ok));
+                let stripped = ev.channel == REDACTED_CHANNEL
+                    && ev.payload.is_empty()
+                    && ev.originator.is_none()
+                    && ev.episode_id.is_none()
+                    && ev.causal_parent_id.is_none()
+                    && ev.dedupe_key.is_none();
+                if !class_ok || !stripped {
+                    return Err(integrity(
+                        "invalid_redacted_event",
+                        format!("redacted row at {:?} is not a well-formed stub", ev.pos()),
+                        at,
+                    ));
+                }
+                redacted += 1;
+                if let Some(c) = &ev.redacted_class {
+                    *stub_classes.entry(c.clone()).or_insert(0) += 1;
+                }
+            } else if ev.redacted_class.is_some() {
+                return Err(integrity(
+                    "invalid_redacted_event",
+                    "a row in clear must not set redacted_class",
+                    at,
+                ));
+            }
+            let Some(eh) = ev.entry_hash.as_deref() else {
+                if seen_hashed {
+                    return Err(integrity(
+                        "unhashed_row_after_hashed",
+                        format!("unhashed row at {:?} after hashed rows", ev.pos()),
+                        at,
+                    ));
+                }
+                legacy += 1;
+                continue;
+            };
+            seen_hashed = true;
+            match ev.hash_v {
+                2 => seen_v2 = true,
+                1 if seen_v2 => {
+                    return Err(integrity(
+                        "hash_v_downgrade",
+                        format!("row at {:?} uses hash_v 1 after a hash_v 2 row", ev.pos()),
+                        at,
+                    ));
+                }
+                1 => {}
+                other => {
+                    return Err(integrity("unsupported_hash_v", format!("unsupported hash_v {other}"), at));
+                }
+            }
+            if ev.redacted {
+                if eh.len() != 64 || !eh.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(integrity(
+                        "invalid_redacted_event",
+                        "a stub's entry_hash must be 64 hex",
+                        at,
+                    ));
+                }
+                continue;
+            }
+            let fields = RowFields {
+                prev_hash: ev.prev_hash.as_deref(),
+                ulid: &ev.ulid,
+                channel: &ev.channel,
+                payload: &ev.payload,
+                originator: ev.originator.as_deref(),
+                episode_id: ev.episode_id.as_deref(),
+                causal_parent_id: ev.causal_parent_id.as_deref(),
+                created_at: &ev.created_at,
+                dedupe_key: ev.dedupe_key.as_deref(),
+                org_id: &ev.org_id,
+            };
+            let Some(expected) = entry_hash(ev.hash_v, &fields) else {
+                return Err(integrity("invalid_org_id", "a hash_v 2 row needs a non-empty org_id", at));
+            };
+            if !expected.eq_ignore_ascii_case(eh) {
+                return Err(integrity(
+                    "row_hash_mismatch",
+                    format!("entry_hash mismatch at {:?} under hash_v {}", ev.pos(), ev.hash_v),
+                    at,
+                ));
+            }
+            verified += 1;
+        }
+        count("unhashed_legacy_prefix", manifest.counts.unhashed_legacy_prefix, legacy as usize)?;
+        count("redacted_events", manifest.counts.redacted_events, redacted as usize)?;
+        for (class, n) in &stub_classes {
+            if withheld.classes.get(class).copied().unwrap_or(0) < *n {
+                return Err(integrity(
+                    "withheld_count_mismatch",
+                    format!("{n} stub(s) of class {class:?} are not all counted in withheld.json"),
+                    Some(json!({ "file": "withheld.json", "class": class })),
+                ));
+            }
+        }
+        self.v.unhashed_legacy_prefix = legacy;
+        self.v.redacted_events = redacted;
+        Ok(verified)
+    }
+
+    fn check_hub_chain(&mut self, cp: &Checkpoint, events: &[Event]) -> Step<()> {
+        let cp_seq = cp.seq.unwrap_or_default();
+        let cp_hash = cp.hash.as_deref().unwrap_or_default();
+        if events.is_empty() {
+            return Err(refuse(
+                On::Completeness,
+                "checkpoint_head_mismatch",
+                format!("hub checkpoint names seq {cp_seq} but the bundle has no rows"),
+                Some(json!({ "expected_seq": cp_seq })),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        let mut seqs = Vec::with_capacity(events.len());
+        for (idx, ev) in events.iter().enumerate() {
+            let Some(seq) = ev.seq else {
+                return Err(integrity(
+                    "invalid_sequence_field",
+                    format!("row {idx} has no seq"),
+                    Some(json!({ "index": idx })),
+                ));
+            };
+            if ev.org_seq.is_some() {
+                return Err(integrity(
+                    "invalid_sequence_field",
+                    "a hub row must not carry org_seq",
+                    seq_at(seq),
+                ));
+            }
+            if !seen.insert(seq) {
+                return Err(refuse(
+                    On::Completeness,
+                    "sequence_duplicate",
+                    format!("duplicate seq {seq}"),
+                    seq_at(seq),
+                ));
+            }
+            if let Some(&prev) = seqs.last()
+                && seq < prev
+            {
+                return Err(refuse(
+                    On::Completeness,
+                    "sequence_out_of_order",
+                    format!("seq {seq} after {prev}"),
+                    Some(json!({ "seq": seq, "prev_seq": prev })),
+                ));
+            }
+            seqs.push(seq);
+        }
+        for i in 1..events.len() {
+            let (prev, ev) = (&events[i - 1], &events[i]);
+            let (ps, s) = (seqs[i - 1], seqs[i]);
+            if s != ps + 1 {
+                return Err(refuse(
+                    On::Completeness,
+                    "sequence_gap",
+                    format!("missing seq {} between {ps} and {s}", ps + 1),
+                    Some(json!({ "expected_seq": ps + 1, "found_seq": s })),
+                ));
+            }
+            match prev.entry_hash.as_deref() {
+                Some(peh) => {
+                    if !ev.prev_hash.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(peh)) {
+                        return Err(integrity(
+                            "chain_broken",
+                            format!("prev_hash of seq {s} is not the entry_hash of seq {ps}"),
+                            seq_at(s),
+                        ));
+                    }
+                }
+                None => {
+                    if ev.entry_hash.is_some()
+                        && !ev.prev_hash.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(GENESIS))
+                    {
+                        return Err(integrity(
+                            "chain_broken",
+                            format!("first hashed row seq {s} does not link to GENESIS"),
+                            seq_at(s),
+                        ));
+                    }
+                }
+            }
+        }
+        let first = &events[0];
+        let first_seq = seqs[0];
+        let last = events.last().expect("non-empty");
+        let last_seq = *seqs.last().expect("non-empty");
+        if last_seq != cp_seq || !last.entry_hash.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(cp_hash))
+        {
+            return Err(refuse(
+                On::Completeness,
+                "checkpoint_head_mismatch",
+                format!("the last row (seq {last_seq}) is not the checkpoint head (seq {cp_seq})"),
+                Some(json!({ "expected_seq": cp_seq, "found_seq": last_seq })),
+            ));
+        }
+        let pin = self.trust.pinned_hub.as_ref();
+        if let Some(p) = pin
+            && p.seq > cp_seq
+        {
+            return Err(refuse(
+                On::Completeness,
+                "shortened_range",
+                format!("the bundle ends at seq {cp_seq}, before pinned seq {}", p.seq),
+                Some(json!({ "pinned_seq": p.seq, "checkpoint_seq": cp_seq })),
+            ));
+        }
+        let pin_matches = |p: &PinnedHub| {
+            events
+                .iter()
+                .find(|e| e.seq == Some(p.seq))
+                .and_then(|e| e.entry_hash.as_deref())
+                .is_some_and(|h| h.eq_ignore_ascii_case(&p.hash))
+        };
+        let mismatch = |p: &PinnedHub| {
+            refuse(
+                On::Completeness,
+                "pinned_checkpoint_mismatch",
+                format!("the row at pinned seq {} does not have the pinned hash", p.seq),
+                seq_at(p.seq),
+            )
+        };
+        if first_seq == 1 {
+            if let Some(fh) = events.iter().find(|e| e.entry_hash.is_some())
+                && !fh.prev_hash.as_deref().is_some_and(|p| p.eq_ignore_ascii_case(GENESIS))
+            {
+                return Err(integrity("chain_broken", "the first hashed row does not link to GENESIS", None));
+            }
+            if let Some(p) = pin
+                && !pin_matches(p)
+            {
+                return Err(mismatch(p));
+            }
+            self.v.completeness = Claim::new(
+                Status::Verified,
+                format!(
+                    "every seq 1..={cp_seq} once, in order, chained from GENESIS (truncation after the head is not detectable)"
+                ),
+            );
+        } else if let Some(p) = pin {
+            if p.seq < first_seq - 1 {
+                return Err(refuse(
+                    On::Completeness,
+                    "sequence_gap",
+                    format!(
+                        "missing seq {} between pinned seq {} and the first row {first_seq}",
+                        p.seq + 1,
+                        p.seq
+                    ),
+                    Some(json!({ "expected_seq": p.seq + 1, "found_seq": first_seq })),
+                ));
+            }
+            if p.seq == first_seq - 1 {
+                if !first.prev_hash.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&p.hash)) {
+                    return Err(integrity(
+                        "chain_broken",
+                        format!("the first row does not chain from pinned seq {}", p.seq),
+                        Some(json!({ "seq": first_seq, "pinned_seq": p.seq })),
+                    ));
+                }
+                self.v.completeness = Claim::new(
+                    Status::Verified,
+                    format!(
+                        "every seq {first_seq}..={cp_seq} once, in order, chained from pinned seq {}",
+                        p.seq
+                    ),
+                );
+            } else {
+                if !pin_matches(p) {
+                    return Err(mismatch(p));
+                }
+                self.incremental_hub(first_seq);
+            }
+        } else {
+            self.incremental_hub(first_seq);
+        }
+        Ok(())
+    }
+
+    fn incremental_hub(&mut self, first_seq: i64) {
+        self.v.completeness = Claim::new(
+            Status::Unverified,
+            format!(
+                "the bundle starts at seq {first_seq} with no pinned checkpoint at seq {}",
+                first_seq - 1
+            ),
+        );
+        self.defer(cannot(
+            "missing_pinned_checkpoint",
+            format!("pin the checkpoint at seq {} to verify an incremental hub bundle", first_seq - 1),
+            Some(json!({ "first_seq": first_seq })),
+        ));
+    }
+
+    fn check_org_chain(&mut self, cp: &Checkpoint, events: &[Event]) -> Step<()> {
+        let org = cp.org_id.as_deref().unwrap_or_default();
+        let from = cp.global_from_hash.as_deref().unwrap_or_default();
+        let want_count = cp.org_row_count.unwrap_or_default();
+        let want_chain = cp.org_chain_hash.as_deref().unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        let mut seqs = Vec::with_capacity(events.len());
+        for (idx, ev) in events.iter().enumerate() {
+            if ev.seq.is_some() {
+                return Err(integrity(
+                    "org_scope_violation",
+                    format!("org row {idx} carries a global seq"),
+                    Some(json!({ "index": idx })),
+                ));
+            }
+            let Some(s) = ev.org_seq else {
+                return Err(integrity(
+                    "invalid_sequence_field",
+                    format!("org row {idx} has no org_seq"),
+                    Some(json!({ "index": idx })),
+                ));
+            };
+            if ev.org_id != org {
+                return Err(integrity(
+                    "org_scope_violation",
+                    format!("an org bundle for {org:?} holds a row of {:?}", ev.org_id),
+                    Some(json!({ "org_seq": s, "found_org_id": ev.org_id })),
+                ));
+            }
+            if !seen.insert(s) {
+                return Err(refuse(
+                    On::Completeness,
+                    "sequence_duplicate",
+                    format!("duplicate org_seq {s}"),
+                    Some(json!({ "org_seq": s })),
+                ));
+            }
+            if let Some(&p) = seqs.last()
+                && s < p
+            {
+                return Err(refuse(
+                    On::Completeness,
+                    "sequence_out_of_order",
+                    format!("org_seq {s} after {p}"),
+                    Some(json!({ "org_seq": s, "prev_org_seq": p })),
+                ));
+            }
+            seqs.push(s);
+        }
+        for w in seqs.windows(2) {
+            if w[1] != w[0] + 1 {
+                return Err(refuse(
+                    On::Completeness,
+                    "sequence_gap",
+                    format!("missing org_seq {} between {} and {}", w[0] + 1, w[0], w[1]),
+                    Some(json!({ "expected_org_seq": w[0] + 1, "found_org_seq": w[1] })),
+                ));
+            }
+        }
+        if !from.eq_ignore_ascii_case(GENESIS) {
+            // Incremental org bundle: the fold needs the pinned previous
+            // checkpoint, which the core verifier does not take.
+            if let Some(&l) = seqs.last()
+                && l != want_count
+            {
+                return Err(refuse(
+                    On::Completeness,
+                    "org_row_count_mismatch",
+                    format!("the last org_seq {l} is not the checkpoint's org_row_count {want_count}"),
+                    Some(json!({ "expected_org_row_count": want_count, "last_org_seq": l })),
+                ));
+            }
+            self.v.completeness = Claim::new(
+                Status::Unverified,
+                "an incremental org bundle needs its previous checkpoint pinned",
+            );
+            self.defer(cannot(
+                "missing_pinned_checkpoint",
+                "an incremental org bundle needs the previous checkpoint to refold org_chain_hash",
+                Some(json!({ "global_from_hash": from })),
+            ));
+            return Ok(());
+        }
+        let mut chain = String::new();
+        for (idx, (ev, &s)) in events.iter().zip(&seqs).enumerate() {
+            let want = 1 + idx as i64;
+            if s != want {
+                return Err(refuse(
+                    On::Completeness,
+                    "sequence_gap",
+                    format!("expected org_seq {want}, found {s}"),
+                    Some(json!({ "expected_org_seq": want, "found_org_seq": s })),
+                ));
+            }
+            if let Some(eh) = ev.entry_hash.as_deref() {
+                chain = org_chain_fold(&chain, eh);
+            }
+        }
+        let total = events.len() as i64;
+        if total != want_count {
+            return Err(refuse(
+                On::Completeness,
+                "org_row_count_mismatch",
+                format!("the checkpoint claims org_row_count {want_count}, the bundle covers {total}"),
+                Some(json!({ "expected_org_row_count": want_count, "actual_org_row_count": total })),
+            ));
+        }
+        let fin = if want_count == 0 { sha256_hex(b"") } else { chain };
+        if !fin.eq_ignore_ascii_case(want_chain) {
+            return Err(refuse(
+                On::Completeness,
+                "org_chain_hash_mismatch",
+                format!("refolded org_chain_hash {fin} disagrees with the signed {want_chain}"),
+                Some(json!({ "expected": want_chain, "computed": fin })),
+            ));
+        }
+        self.v.completeness = Claim::new(
+            Status::Unverified,
+            "org rows 1..=N refold to the signed org_chain_hash; completeness against the global chain needs a \
+             hub cross-check (extended)",
+        );
+        Ok(())
+    }
+
+    fn check_receipts(
+        &mut self,
+        manifest: &Manifest,
+        events: &[Event],
+        receipts: &BTreeMap<i64, Receipt>,
+    ) -> Step<()> {
+        let class = manifest.class;
+        let v2 = manifest.format == BUNDLE_FORMAT_V2;
+        // The approval history over hash-verified rows.
+        let mut payloads: HashMap<usize, Value> = HashMap::new();
+        let mut resolved: BTreeMap<i64, Vec<usize>> = BTreeMap::new();
+        let mut requested: BTreeMap<i64, usize> = BTreeMap::new();
+        for (idx, ev) in events.iter().enumerate() {
+            if !ev.hash_verified() || !ev.channel.starts_with("agent.approval.") {
+                continue;
+            }
+            // An unreadable approval row would otherwise drop out of the
+            // history and take its receipt obligation with it (spec §8.3).
+            let Ok(p) = parse_strict_json(&ev.payload) else {
+                return Err(integrity(
+                    "invalid_approval_payload",
+                    format!("{} event's payload is not strict JSON", ev.channel),
+                    Some(json!({ "seq": ev.seq, "org_seq": ev.org_seq })),
+                ));
+            };
+            match ev.channel.as_str() {
+                "agent.approval.resolved" => {
+                    let Some(aid) = p.get("approval_id").and_then(Value::as_i64) else {
+                        return Err(integrity(
+                            "cross_link_missing_receipt",
+                            "agent.approval.resolved carries no approval_id",
+                            Some(json!({ "seq": ev.seq, "org_seq": ev.org_seq })),
+                        ));
+                    };
+                    resolved.entry(aid).or_default().push(idx);
+                }
+                "agent.approval.requested" => {
+                    let Some((aid, _)) = requested_id(&p) else { continue };
+                    requested.insert(aid, idx);
+                }
+                _ => continue,
+            }
+            payloads.insert(idx, p);
+        }
+        let latest: BTreeMap<i64, usize> =
+            resolved.iter().filter_map(|(a, v)| v.last().map(|i| (*a, *i))).collect();
+        let latest_by_org_seq: HashMap<i64, (i64, usize)> =
+            latest.iter().filter_map(|(a, i)| events[*i].org_seq.map(|os| (os, (*a, *i)))).collect();
+
+        let mut matched: BTreeSet<i64> = BTreeSet::new();
+        let mut receipt_for: HashMap<i64, &Receipt> = HashMap::new();
+        for (&aid, r) in receipts {
+            let bad = |reason: &str, detail: String, field: &str| {
+                refuse(
+                    On::Receipts,
+                    reason,
+                    format!("approvals/{aid}.json: {detail}"),
+                    Some(json!({ "approval_id": aid, "field": field })),
+                )
+            };
+            let hit = match class {
+                Class::Hub => latest.get(&aid).map(|i| (aid, *i)),
+                Class::Org => r.ledger.org_seq.and_then(|os| latest_by_org_seq.get(&os).copied()),
+            };
+            let Some((raw, idx)) = hit else {
+                return Err(refuse(
+                    On::Receipts,
+                    "cross_link_missing_event",
+                    format!("approvals/{aid}.json has no agent.approval.resolved event in the bundle"),
+                    Some(json!({ "approval_id": aid })),
+                ));
+            };
+            if !matched.insert(raw) {
+                return Err(bad(
+                    "cross_link_duplicate_receipt",
+                    "binds an event another receipt binds".into(),
+                    "ledger",
+                ));
+            }
+            receipt_for.insert(raw, r);
+            let ev = &events[idx];
+            let p = &payloads[&idx];
+            if let Some(o) = manifest.org_id.as_deref()
+                && r.org_id != o
+            {
+                return Err(refuse(
+                    On::Receipts,
+                    "org_scope_violation",
+                    format!("receipt {aid} carries org_id {:?}, the bundle is {o:?}", r.org_id),
+                    Some(json!({ "approval_id": aid, "org_id": r.org_id })),
+                ));
+            }
+            let rid = r.compute_receipt_id().map_err(|e| bad("receipt_id_mismatch", e, "receipt_id"))?;
+            if !r.receipt_id.eq_ignore_ascii_case(&rid) {
+                return Err(bad("receipt_id_mismatch", format!("receipt_id is not {rid}"), "receipt_id"));
+            }
+            let pointer_ok = match class {
+                Class::Hub => r.ledger.seq == ev.seq && r.ledger.org_seq.is_none(),
+                Class::Org => r.ledger.org_seq == ev.org_seq && r.ledger.seq.is_none(),
+            };
+            let hash_ok = ev.entry_hash.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&r.ledger.hash));
+            if !pointer_ok || !hash_ok {
+                return Err(refuse(
+                    On::Receipts,
+                    "cross_link_hash_mismatch",
+                    format!("approvals/{aid}.json ledger reference does not name its resolved event"),
+                    Some(json!({ "approval_id": aid, "seq": ev.seq, "org_seq": ev.org_seq })),
+                ));
+            }
+            match p.get("payload_sha256").or_else(|| p.get("action_digest")).and_then(Value::as_str) {
+                Some(d) if d.eq_ignore_ascii_case(&r.action_digest) => {}
+                Some(d) => {
+                    return Err(bad(
+                        "receipt_action_digest_mismatch",
+                        format!("action_digest is not the event's {d}"),
+                        "action_digest",
+                    ));
+                }
+                None => {
+                    return Err(bad(
+                        "receipt_action_digest_missing",
+                        "the resolved event carries no payload_sha256 or action_digest".into(),
+                        "action_digest",
+                    ));
+                }
+            }
+            let mismatch = |field: &str, detail: String| bad("receipt_event_mismatch", detail, field);
+            if p.get("tool").and_then(Value::as_str) != Some(r.tool.as_str()) {
+                return Err(mismatch("tool", "tool disagrees with the resolved event".into()));
+            }
+            if p.get("decision").and_then(Value::as_str).map(normalize_decision).as_deref()
+                != Some(r.decision.as_str())
+            {
+                return Err(mismatch("decision", "decision disagrees with the resolved event".into()));
+            }
+            if p.get("transport").and_then(Value::as_str) != r.resolver.transport.as_deref() {
+                return Err(mismatch(
+                    "resolver.transport",
+                    "transport disagrees with the resolved event".into(),
+                ));
+            }
+            let ev_exp = p.get("expires_at").and_then(Value::as_str).map(normalize_ts_utc);
+            if ev_exp != r.expires_at.as_deref().map(normalize_ts_utc) {
+                return Err(mismatch("expires_at", "expires_at disagrees with the resolved event".into()));
+            }
+            if !is_strict_rfc3339(&r.decided_at)
+                || !is_strict_rfc3339(&ev.created_at)
+                || !same_instant(&r.decided_at, &ev.created_at)
+            {
+                return Err(bad(
+                    "receipt_decided_at_out_of_range",
+                    "decided_at must be RFC 3339 and equal the resolved event's created_at".into(),
+                    "decided_at",
+                ));
+            }
+            let placeholder = r.resolver.label == LABEL_PLACEHOLDER || r.requester.label == LABEL_PLACEHOLDER;
+            if placeholder && (class != Class::Hub || r.org_id == DEFAULT_ORG) {
+                return Err(bad(
+                    "receipt_label_placeholder",
+                    "a label placeholder appears outside a hub bundle's non-default organization receipt"
+                        .into(),
+                    "resolver",
+                ));
+            }
+            match p.get("resolved_by") {
+                Some(Value::String(l)) if labels_equal(l, &r.resolver.label) => {}
+                Some(Value::String(_)) => {
+                    return Err(mismatch(
+                        "resolver.label",
+                        "resolver label disagrees with resolved_by".into(),
+                    ));
+                }
+                None | Some(Value::Null) => {}
+                Some(_) => return Err(mismatch("resolver.label", "resolved_by is not a label".into())),
+            }
+            let req_payload = requested.get(&raw).and_then(|i| payloads.get(i));
+            if let Some(l) = req_payload.and_then(|q| q.get("requested_by")).and_then(Value::as_str)
+                && !labels_equal(l, &r.requester.label)
+            {
+                return Err(mismatch(
+                    "requester.label",
+                    "requester label disagrees with requested_by".into(),
+                ));
+            }
+            if !v2 {
+                if let Some(field) = r.v2_only_field() {
+                    return Err(bad(
+                        "receipt_format_mismatch",
+                        format!("carries {field}, which bundle format v1 does not define"),
+                        field,
+                    ));
+                }
+            } else {
+                self.check_v2_receipt(class, events, r, p, req_payload, &bad)?;
+            }
+            if let Some(computed) = resolver_is_requester(r)
+                && computed != r.resolver_is_requester
+            {
+                return Err(mismatch(
+                    "resolver_is_requester",
+                    "resolver_is_requester disagrees with the pairs or labels".into(),
+                ));
+            }
+            if r.decision == "approved" && (r.resolver.kind != "human" || r.resolver.label.trim().is_empty())
+            {
+                return Err(bad(
+                    "receipt_resolver_not_human",
+                    "an approve needs resolver kind \"human\" with a label".into(),
+                    "resolver",
+                ));
+            }
+        }
+        // Step 15: every resolution in clear has a receipt.
+        for (raw, idx) in &latest {
+            if !matched.contains(raw) {
+                let ev = &events[*idx];
+                return Err(refuse(
+                    On::Receipts,
+                    "cross_link_missing_receipt",
+                    format!("approval {raw} has a resolved event but no receipt"),
+                    Some(json!({ "approval_id": raw, "seq": ev.seq, "org_seq": ev.org_seq })),
+                ));
+            }
+        }
+        // Step 16: no approve resolved by its requester, over every approve.
+        let mut approves = 0usize;
+        for (raw, idxs) in &resolved {
+            let r = receipt_for.get(raw).copied();
+            let req = requested.get(raw).map(|i| &payloads[i]);
+            let req_label = req.and_then(|q| q.get("requested_by")).and_then(Value::as_str);
+            let req_pair = req.and_then(|q| ReceiptPair::from_event(q, "requested_by"));
+            for idx in idxs {
+                let p = &payloads[idx];
+                if p.get("decision").and_then(Value::as_str).map(normalize_decision).as_deref()
+                    != Some("approved")
+                {
+                    continue;
+                }
+                approves += 1;
+                let resolver = p.get("resolved_by").and_then(Value::as_str);
+                let requester = req_label
+                    .or_else(|| r.map(|r| r.requester.label.as_str()).filter(|l| *l != LABEL_PLACEHOLDER));
+                let same = match (ReceiptPair::from_event(p, "resolved_by"), &req_pair) {
+                    (Some(a), Some(b)) => a == *b,
+                    _ => match (resolver, requester) {
+                        (Some(a), Some(b)) => labels_equal(a, b),
+                        _ => r.is_some_and(|r| r.resolver_is_requester && idxs.last() == Some(idx)),
+                    },
+                };
+                if same {
+                    let aid = r.map_or(*raw, |r| r.approval_id);
+                    return Err(refuse(
+                        On::Sod,
+                        "receipt_sod_violation",
+                        format!("approval {aid} was approved by its own requester"),
+                        Some(json!({ "approval_id": aid, "field": "resolver" })),
+                    ));
+                }
+            }
+        }
+        self.v.receipts = if receipts.is_empty() {
+            Claim::new(Status::NotApplicable, "no approval resolution in clear in this bundle")
+        } else {
+            Claim::new(
+                Status::Verified,
+                format!(
+                    "{} receipt(s) bound to hash-verified resolved events (id, ledger reference, action digest, tool, \
+                     decision, transport, expiry, decision time, labels{}); policy citation and covers are extended \
+                     checks",
+                    receipts.len(),
+                    if v2 { ", pairs and their sources" } else { "" }
+                ),
+            )
+        };
+        self.v.separation_of_duties = if approves == 0 {
+            Claim::new(Status::NotApplicable, "no approve resolution in clear in this bundle")
+        } else {
+            Claim::new(
+                Status::Unverified,
+                format!(
+                    "{approves} approve(s): none resolved by its requester; grading the claim (bound labels, pairs, \
+                     policy) is an extended check"
+                ),
+            )
+        };
+        Ok(())
+    }
+
+    fn check_v2_receipt(
+        &self,
+        class: Class,
+        events: &[Event],
+        r: &Receipt,
+        p: &Value,
+        req_payload: Option<&Value>,
+        bad: &dyn Fn(&str, String, &str) -> Stop,
+    ) -> Step<()> {
+        let mismatch = |field: &str, detail: &str| bad("receipt_event_mismatch", detail.to_string(), field);
+        let default_org = r.org_id == DEFAULT_ORG;
+        if !default_org
+            && let Some(field) = [
+                r.requester_pair.as_ref().map(|_| "requester_pair"),
+                r.resolver_pair.as_ref().map(|_| "resolver_pair"),
+                r.requester_pair_source.as_ref().map(|_| "requester_pair_source"),
+                r.requester_pair_ref.as_ref().map(|_| "requester_pair_ref"),
+                r.requested_id_source.as_ref().map(|_| "requested_id_source"),
+            ]
+            .into_iter()
+            .flatten()
+            .next()
+        {
+            return Err(mismatch(field, "another organization's receipt carries pair provenance"));
+        }
+        if r.resolver_pair != ReceiptPair::from_event(p, "resolved_by") {
+            return Err(mismatch("resolver_pair", "resolver_pair disagrees with the resolved event"));
+        }
+        if default_org {
+            match (r.requester_pair_source.as_deref(), req_payload) {
+                (Some("bundle"), Some(q)) => {
+                    if r.requester_pair_ref.is_some() {
+                        return Err(mismatch("requester_pair_ref", "a \"bundle\" source carries no ref"));
+                    }
+                    if r.requested_id_source.as_deref() != requested_id(q).map(|(_, s)| s) {
+                        return Err(mismatch(
+                            "requested_id_source",
+                            "requested_id_source disagrees with the event",
+                        ));
+                    }
+                    if r.requester_pair != ReceiptPair::from_event(q, "requested_by") {
+                        return Err(mismatch(
+                            "requester_pair",
+                            "requester_pair disagrees with the requested event",
+                        ));
+                    }
+                }
+                (Some("bundle"), None) => {
+                    return Err(mismatch(
+                        "requester_pair_source",
+                        "source \"bundle\" but no requested event in the bundle",
+                    ));
+                }
+                (Some("ledger"), Some(_)) => {
+                    return Err(mismatch(
+                        "requester_pair_source",
+                        "source \"ledger\" but the requested event is in the bundle",
+                    ));
+                }
+                (Some("ledger"), None) => {
+                    let Some(pr) = r.requester_pair_ref.as_ref() else {
+                        return Err(mismatch(
+                            "requester_pair_ref",
+                            "source \"ledger\" needs a requester_pair_ref",
+                        ));
+                    };
+                    if let Some((code, detail)) = pair_ref_violation(class, events, pr) {
+                        return Err(bad(code, detail, "requester_pair_ref"));
+                    }
+                    if !matches!(r.requested_id_source.as_deref(), Some("approval_id" | "ref_id")) {
+                        return Err(mismatch(
+                            "requested_id_source",
+                            "requested_id_source must be approval_id or ref_id",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(mismatch(
+                        "requester_pair_source",
+                        "requester_pair_source must be bundle or ledger",
+                    ));
+                }
+            }
+        }
+        let expected = if r.requester_pair.is_some() && r.resolver_pair.is_some() {
+            "pair"
+        } else if r.requester.label == LABEL_PLACEHOLDER || r.resolver.label == LABEL_PLACEHOLDER {
+            "snapshot"
+        } else {
+            "label"
+        };
+        if r.resolver_is_requester_source.as_deref() != Some(expected) {
+            return Err(mismatch(
+                "resolver_is_requester_source",
+                "resolver_is_requester_source names the wrong rule",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn file(rel: &str) -> Option<Value> {
+    Some(json!({ "file": rel }))
+}
+
+fn seq_at(seq: i64) -> Option<Value> {
+    Some(json!({ "seq": seq }))
+}
+
+fn invalid_checkpoint(e: String) -> Stop {
+    integrity(
+        "invalid_checkpoint",
+        format!("invalid ledger/checkpoint.json: {e}"),
+        file("ledger/checkpoint.json"),
+    )
+}
+
+fn count(name: &str, manifest: u64, actual: usize) -> Step<()> {
+    if manifest != actual as u64 {
+        return Err(integrity(
+            "count_mismatch",
+            format!("manifest counts.{name} ({manifest}) disagrees with the bundle ({actual})"),
+            Some(json!({ "field": format!("counts.{name}") })),
+        ));
+    }
+    Ok(())
+}
+
+fn check_manifest_digest(m: &Manifest) -> Step<String> {
+    let d =
+        m.compute_digest().map_err(|e| integrity("manifest_canonical_error", e, file("manifest.json")))?;
+    if !m.digest.trim().eq_ignore_ascii_case(&d) {
+        return Err(integrity(
+            "manifest_digest_mismatch",
+            format!("manifest.json claims digest {} but recomputes to {d}", m.digest.trim()),
+            Some(json!({ "file": "manifest.json", "field": "digest" })),
+        ));
+    }
+    Ok(d)
+}
+
+fn check_checkpoint(cp: &CheckpointFile, m: &Manifest) -> Step<String> {
+    cp.checkpoint.validate().map_err(|e| {
+        integrity(
+            "invalid_checkpoint_fields",
+            format!("invalid checkpoint fields: {e}"),
+            file("ledger/checkpoint.json"),
+        )
+    })?;
+    if cp.checkpoint.class != m.class || cp.checkpoint.org_id != m.org_id {
+        return Err(integrity(
+            "manifest_checkpoint_mismatch",
+            "manifest class or org_id does not match the checkpoint",
+            file("ledger/checkpoint.json"),
+        ));
+    }
+    let d = cp.checkpoint.digest();
+    if !cp.digest.trim().eq_ignore_ascii_case(&d) {
+        return Err(integrity(
+            "checkpoint_digest_mismatch",
+            format!("checkpoint claims digest {} but recomputes to {d}", cp.digest.trim()),
+            Some(json!({ "file": "ledger/checkpoint.json", "field": "digest" })),
+        ));
+    }
+    Ok(d)
+}
+
+fn safe_rel(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.starts_with('/')
+        && !rel.contains('\\')
+        && rel.split('/').all(|s| !s.is_empty() && s != "." && s != "..")
+}
+
+fn check_paths(m: &Manifest) -> Step<()> {
+    for rel in m.files.keys() {
+        if !safe_rel(rel) || matches!(rel.as_str(), "manifest.json" | "manifest.sig" | "producer.json") {
+            return Err(integrity(
+                "invalid_manifest_path",
+                format!("illegal path {rel:?} in manifest.files"),
+                file(rel),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A required file, or `approvals/<id>.json` with a positive canonical id.
+fn is_bundle_file(rel: &str) -> bool {
+    REQUIRED_FILES.contains(&rel) || receipt_file_id(rel).is_some()
+}
+
+fn receipt_file_id(rel: &str) -> Option<i64> {
+    let id = rel.strip_prefix("approvals/")?.strip_suffix(".json")?;
+    id.parse::<i64>().ok().filter(|n| *n > 0 && n.to_string() == id)
+}
+
+fn load_receipts(files: &BTreeMap<String, Vec<u8>>) -> Step<BTreeMap<i64, Receipt>> {
+    let mut out = BTreeMap::new();
+    for (rel, bytes) in files {
+        if !rel.starts_with("approvals/") {
+            continue;
+        }
+        let Some(id) = receipt_file_id(rel) else {
+            return Err(integrity(
+                "invalid_receipt_filename",
+                format!("unexpected receipt file {rel:?}"),
+                file(rel),
+            ));
+        };
+        let r: Receipt = parse_strict(bytes).map_err(|e| {
+            integrity("invalid_receipt_json", format!("invalid receipt {rel:?}: {e}"), file(rel))
+        })?;
+        if r.approval_id != id {
+            return Err(integrity(
+                "receipt_id_filename_mismatch",
+                format!("{rel:?} carries approval_id {}", r.approval_id),
+                Some(json!({ "file": rel, "approval_id": r.approval_id })),
+            ));
+        }
+        out.insert(id, r);
+    }
+    Ok(out)
+}
+
+fn walk(root: &Path, dir: &Path, depth: usize, seen: &mut usize, out: &mut BTreeSet<String>) -> Step<()> {
+    if depth > MAX_WALK_DEPTH {
+        return Err(integrity("bundle_too_large", "bundle directory is nested too deep", None));
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return Ok(()) };
+    for entry in entries.flatten() {
+        *seen += 1;
+        if *seen > MAX_WALK_ENTRIES {
+            return Err(integrity("bundle_too_large", "bundle directory has too many entries", None));
+        }
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .map(|r| {
+                r.components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .unwrap_or_else(|_| path.display().to_string());
+        let ft = entry
+            .file_type()
+            .map_err(|e| integrity("invalid_file_type", format!("{rel}: {e}"), file(&rel)))?;
+        if ft.is_symlink() {
+            return Err(integrity("symlink_not_allowed", format!("refusing symlink {rel:?}"), file(&rel)));
+        }
+        if ft.is_dir() {
+            walk(root, &path, depth + 1, seen, out)?;
+        } else if ft.is_file() {
+            out.insert(rel);
+        } else {
+            return Err(integrity(
+                "invalid_file_type",
+                format!("refusing non-regular file {rel:?}"),
+                file(&rel),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A 64-byte Ed25519 signature in hex (trimmed, any case), lowercased.
+fn signature_hex(raw: &str) -> Result<String, String> {
+    let norm = raw.trim().to_ascii_lowercase();
+    let bytes = hex::decode(&norm).map_err(|_| "signature must be hex".to_string())?;
+    if bytes.len() != 64 {
+        return Err(format!("an Ed25519 signature is 64 bytes, got {}", bytes.len()));
+    }
+    Ok(norm)
+}
+
+/// Ed25519 `verify_strict` over the raw 32 digest bytes.
+pub fn verify_ed25519(public_key_hex: &str, digest_hex: &str, signature_hex: &str) -> Result<(), String> {
+    use ed25519_dalek::{Signature, VerifyingKey};
+    let key: [u8; 32] = hex::decode(public_key_hex.trim())
+        .map_err(|_| "public key must be hex")?
+        .try_into()
+        .map_err(|_| "public key must be 32 bytes")?;
+    let digest: [u8; 32] = hex::decode(digest_hex.trim())
+        .map_err(|_| "digest must be hex")?
+        .try_into()
+        .map_err(|_| "digest must be 32 bytes")?;
+    let sig: [u8; 64] = hex::decode(signature_hex.trim())
+        .map_err(|_| "signature must be hex")?
+        .try_into()
+        .map_err(|_| "signature must be 64 bytes")?;
+    let vk = VerifyingKey::from_bytes(&key).map_err(|e| format!("not an Ed25519 public key: {e}"))?;
+    vk.verify_strict(&digest, &Signature::from_bytes(&sig))
+        .map_err(|e| format!("signature does not verify: {e}"))
+}
+
+fn labels_equal(a: &str, b: &str) -> bool {
+    a.trim().eq_ignore_ascii_case(b.trim())
+}
+
+fn normalize_decision(raw: &str) -> String {
+    match raw.trim() {
+        "approve" | "approved" => "approved",
+        "deny" | "denied" => "denied",
+        "revoke" | "revoked" => "revoked",
+        other => other,
+    }
+    .to_string()
+}
+
+/// The approval a requested event names, and by which key.
+fn requested_id(p: &Value) -> Option<(i64, &'static str)> {
+    if let Some(a) = p.get("approval_id").and_then(Value::as_i64) {
+        return Some((a, "approval_id"));
+    }
+    if p.get("kind").and_then(Value::as_str) != Some("approval") {
+        return None;
+    }
+    let raw = p.get("ref_id").and_then(Value::as_str)?;
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse().ok().map(|a| (a, "ref_id"))
+}
+
+/// `resolver_is_requester` as the receipt decides it, or `None` when neither
+/// the pairs nor clear labels can.
+fn resolver_is_requester(r: &Receipt) -> Option<bool> {
+    if let (Some(a), Some(b)) = (&r.requester_pair, &r.resolver_pair) {
+        return Some(a == b);
+    }
+    if r.requester.label == LABEL_PLACEHOLDER || r.resolver.label == LABEL_PLACEHOLDER {
+        return None;
+    }
+    Some(labels_equal(&r.requester.label, &r.resolver.label))
+}
+
+fn pair_ref_violation(class: Class, events: &[Event], pr: &ReceiptPairRef) -> Option<(&'static str, String)> {
+    let pos_of = |e: &Event| match class {
+        Class::Hub => e.seq,
+        Class::Org => e.org_seq,
+    };
+    let (pos, other) = match class {
+        Class::Hub => (pr.seq, pr.org_seq),
+        Class::Org => (pr.org_seq, pr.seq),
+    };
+    let mm = "receipt_event_mismatch";
+    let Some(pos) = pos.filter(|_| other.is_none()) else {
+        return Some((mm, "requester_pair_ref must carry only the bundle's own sequence".into()));
+    };
+    let first = events.iter().filter_map(pos_of).min();
+    let last = events.iter().filter_map(pos_of).max();
+    if last.is_some_and(|l| pos > l) {
+        return Some((mm, format!("requester_pair_ref {pos} lies after the bundle's head")));
+    }
+    if first.is_some_and(|f| pos >= f) {
+        let Some(at) = events.iter().find(|e| pos_of(e) == Some(pos)) else {
+            return Some(("requester_pair_unavailable", format!("no row at requester_pair_ref {pos}")));
+        };
+        if !at.redacted {
+            return Some((
+                mm,
+                format!("the row at requester_pair_ref {pos} is in clear; the source must be bundle"),
+            ));
+        }
+        if !at.entry_hash.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&pr.head_hash)) {
+            return Some((mm, format!("requester_pair_ref {pos} names a hash the stub there does not have")));
+        }
+    }
+    None
+}

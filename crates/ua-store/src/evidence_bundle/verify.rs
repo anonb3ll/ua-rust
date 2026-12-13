@@ -3132,21 +3132,36 @@ fn verify_receipts_and_cross_links(
     withheld: &WithheldReport,
     policy_absence_provable: bool,
 ) -> Result<(), ()> {
-    let history = ApprovalHistory::build(events);
-    for (idx, p) in &history.payloads {
-        if events[*idx].channel == "agent.approval.resolved"
-            && p.get("approval_id").and_then(Value::as_i64).is_none()
-        {
+    // Every hash-verified approval row must be readable, and every resolution
+    // must name its approval: `ApprovalHistory::build` skips a row it cannot
+    // read, which here would let an unreadable resolution go unreceipted.
+    for ev in events {
+        if !super::is_hash_verified(ev) || !ev.channel.starts_with("agent.approval.") {
+            continue;
+        }
+        let at = Some(json!({ "seq": ev.seq, "org_seq": ev.org_seq }));
+        let Ok(p) = parse_strict_json(&ev.payload) else {
+            verdict.integrity =
+                ClaimReport::new(ClaimStatus::Refused, "an approval row's payload is unreadable");
+            verdict.set_refuse(
+                "invalid_approval_payload",
+                format!("{} event's payload is not strict JSON", ev.channel),
+                at,
+            );
+            return Err(());
+        };
+        if ev.channel == "agent.approval.resolved" && p.get("approval_id").and_then(Value::as_i64).is_none() {
             verdict.integrity =
                 ClaimReport::new(ClaimStatus::Refused, "agent.approval.resolved missing approval_id");
             verdict.set_refuse(
                 "cross_link_missing_receipt",
                 "agent.approval.resolved event carries no approval_id",
-                Some(json!({ "seq": events[*idx].seq, "org_seq": events[*idx].org_seq })),
+                at,
             );
             return Err(());
         }
     }
+    let history = ApprovalHistory::build(events);
     // The latest resolution per raw approval id is the one a receipt binds.
     let latest: BTreeMap<i64, usize> =
         history.resolved.iter().filter_map(|(aid, idxs)| idxs.last().map(|i| (*aid, *i))).collect();

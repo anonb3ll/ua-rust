@@ -76,6 +76,17 @@ jobs:
           git diff --no-renames --name-status HEAD^1 HEAD >"$RUNNER_TEMP/pr-files"
           scripts/changelog-gate.sh "$PR_NUMBER" <"$RUNNER_TEMP/pr-files"
 
+  # The release installer runs as `curl ... | sh` on machines we do not know,
+  # so it stays POSIX sh and shellcheck-clean (shellcheck is on the runner).
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck --version
+      - run: shellcheck --shell=sh install.sh
+
   check:
     runs-on: ubuntu-latest
     steps:

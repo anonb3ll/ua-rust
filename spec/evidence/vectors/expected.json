@@ -1,0 +1,525 @@
+{
+  "spec_version": "1.0",
+  "vectors": [
+    {
+      "description": "A complete hub bundle in format v1 (no principal pairs).",
+      "exit": 0,
+      "name": "valid-hub-v1",
+      "reason": null,
+      "rule": "§9",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A complete hub bundle in format v2 with one receipt.",
+      "exit": 0,
+      "name": "valid-hub",
+      "reason": null,
+      "rule": "§9",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "An org bundle from its genesis: org_chain_hash refolds over rows 1..=3.",
+      "exit": 0,
+      "name": "valid-org",
+      "reason": null,
+      "rule": "§6.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "valid-hub plus a git anchor signed by the pinned git key.",
+      "exit": 0,
+      "name": "valid-hub-anchored",
+      "reason": null,
+      "rule": "§7",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "valid-hub with seq 3 replaced by a redacted stub; the chain still links through its entry_hash.",
+      "exit": 0,
+      "name": "valid-hub-redacted",
+      "reason": null,
+      "rule": "§6.2",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A bundle format this verifier does not know.",
+      "exit": 2,
+      "name": "unknown-format",
+      "reason": "unsupported_format",
+      "rule": "§3.2",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "manifest.files lists a file the layout does not define.",
+      "exit": 1,
+      "name": "unexpected-file",
+      "reason": "unexpected_bundle_file",
+      "rule": "§2.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "withheld.json is absent from manifest.files.",
+      "exit": 1,
+      "name": "missing-required-file",
+      "reason": "missing_required_file",
+      "rule": "§2.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "manifest.digest is not the digest of the manifest.",
+      "exit": 1,
+      "name": "manifest-digest",
+      "reason": "manifest_digest_mismatch",
+      "rule": "§3.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "One byte of ledger/events.jsonl changed after sealing.",
+      "exit": 1,
+      "name": "file-digest",
+      "reason": "file_digest_mismatch",
+      "rule": "§3.4",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "manifest.counts.events says 13; the ledger holds 14 rows.",
+      "exit": 1,
+      "name": "count-mismatch",
+      "reason": "count_mismatch",
+      "rule": "§3.5",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "withheld.json total is not the sum of its classes.",
+      "exit": 1,
+      "name": "withheld-total",
+      "reason": "withheld_count_mismatch",
+      "rule": "§3.5",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "manifest.window.start is not the first row's created_at.",
+      "exit": 1,
+      "name": "window",
+      "reason": "manifest_window_mismatch",
+      "rule": "§3.6",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "signed_at changed without recomputing the checkpoint digest.",
+      "exit": 1,
+      "name": "checkpoint-digest",
+      "reason": "checkpoint_digest_mismatch",
+      "rule": "§4.2",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "The checkpoint signature is by another key.",
+      "exit": 1,
+      "name": "checkpoint-signature",
+      "reason": "invalid_checkpoint_signature",
+      "rule": "§4.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "manifest.sig is by another key.",
+      "exit": 1,
+      "name": "manifest-signature",
+      "reason": "invalid_manifest_signature",
+      "rule": "§4.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A well-signed bundle under a key the trust file does not hold.",
+      "exit": 2,
+      "name": "unknown-key",
+      "reason": "unknown_key",
+      "rule": "§4.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "valid-hub, with its signing key revoked by verifier trust.",
+      "exit": 2,
+      "name": "key-revoked",
+      "reason": "key_revoked",
+      "rule": "§4.3",
+      "trust": "trust/revoked.json"
+    },
+    {
+      "description": "manifest.sig is missing.",
+      "exit": 2,
+      "name": "unsigned-bundle",
+      "reason": "unsigned_bundle",
+      "rule": "§4.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "valid-hub verified with no trust at all: integrity only.",
+      "exit": 2,
+      "name": "unanchored",
+      "reason": "unanchored",
+      "rule": "§4.3",
+      "trust": null
+    },
+    {
+      "description": "seq 3's payload changed; its entry_hash no longer recomputes.",
+      "exit": 1,
+      "name": "row-hash",
+      "reason": "row_hash_mismatch",
+      "rule": "§5.2",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "seq 14 is hashed under hash_v 1 after hash_v 2 rows.",
+      "exit": 1,
+      "name": "hash-v-downgrade",
+      "reason": "hash_v_downgrade",
+      "rule": "§5.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "seq 14 names hash_v 3.",
+      "exit": 1,
+      "name": "unsupported-hash-v",
+      "reason": "unsupported_hash_v",
+      "rule": "§5.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A redacted stub that keeps its originator.",
+      "exit": 1,
+      "name": "bad-stub",
+      "reason": "invalid_redacted_event",
+      "rule": "§6.2",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "seq 3 removed from a hub bundle.",
+      "exit": 1,
+      "name": "dropped-event",
+      "reason": "sequence_gap",
+      "rule": "§6.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "seq 2 and seq 3 swapped.",
+      "exit": 1,
+      "name": "reordered",
+      "reason": "sequence_out_of_order",
+      "rule": "§6.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "seq 3 appears twice.",
+      "exit": 1,
+      "name": "duplicate-seq",
+      "reason": "sequence_duplicate",
+      "rule": "§6.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "seq 5's prev_hash is not seq 4's entry_hash; every row rehashes and the checkpoint is re-signed.",
+      "exit": 1,
+      "name": "chain-broken",
+      "reason": "chain_broken",
+      "rule": "§6.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "The checkpoint names seq 15; the bundle ends at seq 14.",
+      "exit": 1,
+      "name": "checkpoint-head",
+      "reason": "checkpoint_head_mismatch",
+      "rule": "§6.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A hub bundle from seq 2 with no pinned checkpoint at seq 1.",
+      "exit": 2,
+      "name": "incremental-hub",
+      "reason": "missing_pinned_checkpoint",
+      "rule": "§6.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "incremental-hub with the seq 1 checkpoint pinned in trust.",
+      "exit": 0,
+      "name": "incremental-hub-pinned",
+      "reason": null,
+      "rule": "§6.1",
+      "trust": "trust/pinned-seq1.json"
+    },
+    {
+      "description": "valid-hub against a pinned checkpoint at seq 20.",
+      "exit": 1,
+      "name": "shortened-range",
+      "reason": "shortened_range",
+      "rule": "§6.1",
+      "trust": "trust/pinned-seq20.json"
+    },
+    {
+      "description": "org_seq 2 removed.",
+      "exit": 1,
+      "name": "org-missing-row",
+      "reason": "sequence_gap",
+      "rule": "§6.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "The signed org_chain_hash is not the fold of the rows.",
+      "exit": 1,
+      "name": "org-chain-hash",
+      "reason": "org_chain_hash_mismatch",
+      "rule": "§6.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "The checkpoint claims 4 rows; the bundle covers 3.",
+      "exit": 1,
+      "name": "org-row-count",
+      "reason": "org_row_count_mismatch",
+      "rule": "§6.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "An acme org bundle holds a globex row (rehashed, refolded, re-signed).",
+      "exit": 1,
+      "name": "org-foreign-row",
+      "reason": "org_scope_violation",
+      "rule": "§6.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "receipt_id is not the digest of the receipt.",
+      "exit": 1,
+      "name": "receipt-id",
+      "reason": "receipt_id_mismatch",
+      "rule": "§8.2",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "action_digest disagrees with the resolved event.",
+      "exit": 1,
+      "name": "receipt-action-digest",
+      "reason": "receipt_action_digest_mismatch",
+      "rule": "§8.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "The receipt's ledger hash names no row.",
+      "exit": 1,
+      "name": "receipt-ledger-hash",
+      "reason": "cross_link_hash_mismatch",
+      "rule": "§8.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "The receipt says denied; the event says approve.",
+      "exit": 1,
+      "name": "receipt-decision",
+      "reason": "receipt_event_mismatch",
+      "rule": "§8.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A resolved approval in clear with no receipt.",
+      "exit": 1,
+      "name": "receipt-missing",
+      "reason": "cross_link_missing_receipt",
+      "rule": "§8.4",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A v1 bundle whose receipt carries v2 fields.",
+      "exit": 1,
+      "name": "receipt-format-mismatch",
+      "reason": "receipt_format_mismatch",
+      "rule": "§8.5",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "requester_pair_source says ledger while the requested event is in the bundle.",
+      "exit": 1,
+      "name": "receipt-pair-source",
+      "reason": "receipt_event_mismatch",
+      "rule": "§8.5",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "resolver_is_requester is true; the labels differ.",
+      "exit": 1,
+      "name": "receipt-resolver-is-requester",
+      "reason": "receipt_event_mismatch",
+      "rule": "§8.6",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "The operator approved its own request; everything else is consistent.",
+      "exit": 1,
+      "name": "sod-self-approval",
+      "reason": "receipt_sod_violation",
+      "rule": "§8.7",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "manifest.anchor.commit is not the id of anchor/commit.",
+      "exit": 1,
+      "name": "anchor-commit-mismatch",
+      "reason": "anchor_commit_mismatch",
+      "rule": "§7.2",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "The commit message changed after signing.",
+      "exit": 1,
+      "name": "anchor-bad-signature",
+      "reason": "anchor_signature_invalid",
+      "rule": "§7.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A well-signed commit naming another checkpoint digest.",
+      "exit": 1,
+      "name": "anchor-not-bound",
+      "reason": "anchor_not_bound",
+      "rule": "§7.4",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A well-formed anchor signed by a git key nobody pinned.",
+      "exit": 1,
+      "name": "anchor-key-mismatch",
+      "reason": "anchor_key_mismatch",
+      "rule": "§7.5",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "An anchor class this verifier does not know.",
+      "exit": 2,
+      "name": "anchor-unknown-class",
+      "reason": "unknown_anchor_class",
+      "rule": "§7.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "valid-hub-anchored verified with no git anchor key pinned.",
+      "exit": 2,
+      "name": "anchor-key-not-pinned",
+      "reason": "anchor_key_not_pinned",
+      "rule": "§7.5",
+      "trust": "trust/no-git-key.json"
+    },
+    {
+      "description": "A hash-verified agent.approval.resolved row whose payload is not JSON; it must not be skipped.",
+      "exit": 1,
+      "name": "resolved-payload-not-json",
+      "reason": "invalid_approval_payload",
+      "rule": "§8.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A hash-verified agent.approval.resolved row that names no approval_id.",
+      "exit": 1,
+      "name": "resolved-no-approval-id",
+      "reason": "cross_link_missing_receipt",
+      "rule": "§8.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "valid-hub with counts.redacted_events omitted; the digest still covers it as 0.",
+      "exit": 0,
+      "name": "valid-hub-redacted-events-absent",
+      "reason": null,
+      "rule": "§3.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A ledger row with a duplicate key.",
+      "exit": 1,
+      "name": "invalid-event-json",
+      "reason": "invalid_event_json",
+      "rule": "§1.4",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "ledger/checkpoint.json carries an unknown member.",
+      "exit": 1,
+      "name": "invalid-checkpoint",
+      "reason": "invalid_checkpoint",
+      "rule": "§2.2",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A policy revision without its required sod_tools.",
+      "exit": 1,
+      "name": "invalid-policy-revisions",
+      "reason": "invalid_policy_revisions",
+      "rule": "§2.2",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A receipt with an unknown member.",
+      "exit": 1,
+      "name": "invalid-receipt-json",
+      "reason": "invalid_receipt_json",
+      "rule": "§8.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "seq 5 has no entry_hash after hashed rows.",
+      "exit": 1,
+      "name": "unhashed-row-after-hashed",
+      "reason": "unhashed_row_after_hashed",
+      "rule": "§5.4",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A receipt for approval 11, which no resolved event names.",
+      "exit": 1,
+      "name": "cross-link-missing-event",
+      "reason": "cross_link_missing_event",
+      "rule": "§8.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "An approve resolved by an agent.",
+      "exit": 1,
+      "name": "receipt-resolver-not-human",
+      "reason": "receipt_resolver_not_human",
+      "rule": "§8.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "A default-organization receipt with a placeholder label.",
+      "exit": 1,
+      "name": "receipt-label-placeholder",
+      "reason": "receipt_label_placeholder",
+      "rule": "§8.3",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "The manifest names organization globex; the checkpoint names acme.",
+      "exit": 1,
+      "name": "manifest-checkpoint-mismatch",
+      "reason": "manifest_checkpoint_mismatch",
+      "rule": "§4.1",
+      "trust": "trust/trust.json"
+    },
+    {
+      "description": "valid-hub against a pin at seq 5 with another hash.",
+      "exit": 1,
+      "name": "pinned-checkpoint-mismatch",
+      "reason": "pinned_checkpoint_mismatch",
+      "rule": "§6.1",
+      "trust": "trust/pinned-seq5-wrong.json"
+    },
+    {
+      "description": "The checkpoint carries no signature.",
+      "exit": 2,
+      "name": "unsigned-checkpoint",
+      "reason": "unsigned_checkpoint",
+      "rule": "§4.3",
+      "trust": "trust/trust.json"
+    }
+  ]
+}

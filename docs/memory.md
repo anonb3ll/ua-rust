@@ -1087,6 +1087,28 @@ id, so the same state and `as_of` produce the same pack. **Pack reads do not
 count as recalls** and do not touch access counters, so `recall_maintenance`'s
 "never recalled" signal stays meaningful.
 
+**Slice P2 (built, task #3011).** `context_pack` exists as a tool with two
+sections: notes carrying `task:<task_id>` (highest salience first), then notes
+the scoped BM25 leg matches for the task's title plus `query` (all-terms
+matches first, then BM25), each tie broken by note id; a note in the first
+section is not repeated in the second. Both sections read through `ua-store`
+repository reads under the eligibility `memory_search` builds: the task section
+through `memory_lexical::evidence_linked_ids_scoped`, the title section through
+`memory_search`'s own lexical leg, so its statistics stay eligible-only. Kept
+notes are loaded by the scoped single-note read; the task title comes from
+`ua_store::task_reads::task_title` in the caller's organization. The semantic leg is
+not used, so a pack does not depend on whether an embedder is available. An
+item costs `ceil(chars(title + "\n\n" + content) / 4)` tokens. The pack is a
+prefix of the ranked candidates: the first item that does not fit ends it, no
+smaller later item takes its place, and an item is never truncated. A first
+item larger than the whole budget leaves the pack empty, and `stopped_at` names
+that item. Each item carries `citation: {note_id, section}`, `why`, its owners
+and the untrusted marker. The task's title is read as it is now, also under
+`as_of`. The pack writes no access or recall counter. Still to build:
+decisions, episodes, contradictions, entity matches, the `session_packet`
+replacement, hook delivery and its marker, `memory_feedback_events` and the MCP
+resource.
+
 **Delivery and fencing.** Delivery is per harness through harness-config
 bundles: a session-start hook where the harness has one, otherwise a rules line
 telling the agent to call `context_pack` first. Hook-injected text sits inside

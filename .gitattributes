@@ -1,0 +1,2 @@
+# Evidence vectors are byte-exact: their digests and signatures cover the bytes.
+spec/evidence/vectors/** -text
