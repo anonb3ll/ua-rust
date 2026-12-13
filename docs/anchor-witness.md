@@ -18,7 +18,7 @@ independently of the customer.
 The **anchor witness** closes that gap. It is both:
 
 1. **The first paid hosted evidence product (D1-compatible)** — a small Cloud
-   Run endpoint operated in GCP (`ua-evidence`) that countersigns customer
+   Run endpoint operated in GCP (`<project-id>`) that countersigns customer
    checkpoint digests and writes immutable WORM receipts into a GCS Bucket Lock
    bucket.
 2. **Self-hostable from the exact same `ua` binary** — the witness HTTP route
@@ -107,13 +107,13 @@ policy.
 ### D-1: 7-year GCS Bucket Lock confirmation
 
 - **Proposal:** Set a `2555`-day (`220752000`-second, ~7-year) retention policy
-  on `ua-evidence-anchors-<project-number>`. This meets or exceeds SOX Section
+  on `<witness-bucket>`. This meets or exceeds SOX Section
   802 (7 years), HIPAA documentation retention (6 years), and the EU AI Act
   Art. 19/26 automatically generated log floor (6 months), and provides a long
   retention window suitable for SOC 2 Type II audit periods (SOC 2 itself does
   not prescribe a fixed multi-year retention floor).
 - **WARNING — Irreversible operation:** Applying GCS Bucket Lock
-  (`gcloud storage buckets update gs://ua-evidence-anchors-<project-number> --lock-retention-policy`)
+  (`gcloud storage buckets update gs://<witness-bucket> --lock-retention-policy`)
   is **permanent and irreversible**. Once locked:
   - The retention period can never be shortened or removed (it may only be
     extended).
@@ -345,7 +345,7 @@ integers only, no floats, canonical RFC 3339 UTC `Z` timestamps):
   "prev_receipt_digest": null,
   "signature": "<128-char lowercase hex Ed25519 signature>",
   "storage": {
-    "bucket": "ua-evidence-anchors-<project-number>",
+    "bucket": "<witness-bucket>",
     "generation": "1765584000123456",
     "object": "v1/<tenant_hash>/4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a.json",
     "provider": "gcs"
@@ -431,10 +431,10 @@ latency). Auditors cross-checking GCS metadata out of band should expect
 
 | Resource | Name / configuration | Security property |
 | --- | --- | --- |
-| GCP project | `ua-evidence` | Dedicated blast-radius isolation from application workloads |
-| GCS bucket | `ua-evidence-anchors-<project-number>` (`us-central1`) | Uniform Bucket-Level Access (UBLA), Public Access Prevention (PAP) enforced, **Object Versioning disabled** (write-once objects; avoids noncurrent-version accumulation and Bucket Lock interactions — confirm flags in `ua-infra` before provisioning), 7-year retention policy (locked manually in S3) |
+| GCP project | `<project-id>` | Dedicated blast-radius isolation from application workloads |
+| GCS bucket | `<witness-bucket>` (`us-central1`) | Uniform Bucket-Level Access (UBLA), Public Access Prevention (PAP) enforced, **Object Versioning disabled** (write-once objects; avoids noncurrent-version accumulation and Bucket Lock interactions — confirm flags in `ua-infra` before provisioning), 7-year retention policy (locked manually in S3) |
 | Cloud Run service | `ua-witness` (`us-central1`) | **`max-instances = 1`** in v1 so per-instance rate limits and 7-year object quotas are exact and bounded (scale-out requires a fail-closed shared counter store per D-3) |
-| Runtime service account | `ua-witness@ua-evidence.iam.gserviceaccount.com` | Granted **`roles/storage.objectCreator` ONLY** on the bucket (plus `roles/cloudkms.signerVerifier` on the witness key if D-2 Option B is selected) |
+| Runtime service account | `<witness-sa>@<project-id>.iam.gserviceaccount.com` | Granted **`roles/storage.objectCreator` ONLY** on the bucket (plus `roles/cloudkms.signerVerifier` on the witness key if D-2 Option B is selected) |
 
 With `roles/storage.objectCreator` ONLY, even a full compromise of the Cloud
 Run witness container **cannot**:
@@ -476,7 +476,7 @@ object.
 
 ### 4.3 Handling `HTTP 412 Precondition Failed` without `objectViewer`
 
-Because `ua-witness@ua-evidence.iam.gserviceaccount.com` intentionally lacks
+Because `<witness-sa>@<project-id>.iam.gserviceaccount.com` intentionally lacks
 `roles/storage.objectViewer`, a retry after a network timeout (where GCS
 committed the object on attempt 1, but the hub never received the HTTP `200`
 response) hits `412 Precondition Failed` on attempt 2. The witness **cannot**
@@ -493,7 +493,7 @@ Three designs exist for handling `412`:
 **Recommendation:** Implement **Approach B** paired with `max-instances = 1` in
 v1 (D-3):
 - Never grant `roles/storage.objectViewer` or `roles/storage.objectAdmin` to
-  `ua-witness@ua-evidence.iam.gserviceaccount.com`.
+  `<witness-sa>@<project-id>.iam.gserviceaccount.com`.
 - Never re-sign a second receipt with a new `witnessed_at` or fabricated
   `generation` on `412` — doing so would create two divergent receipts for one
   WORM object and undermine audit reproducibility.
@@ -547,7 +547,7 @@ v1 (D-3):
   is selected in Slice S3, calls to `https://cloudkms.googleapis.com` use an
   equivalent `Schemes::HttpsOnly` + `Addresses::Public` + `Hosts::Exactly`
   policy. On Cloud Run, obtaining the short-lived OAuth2 access token for
-  `ua-witness@ua-evidence.iam.gserviceaccount.com` uses a pluggable
+  `<witness-sa>@<project-id>.iam.gserviceaccount.com` uses a pluggable
   `GcsTokenProvider` trait (so tests inject static/mock tokens and production
   Cloud Run isolates the GCE metadata token fetch in a dedicated adapter
   explicitly documented in `ingress_guard.rs` if kept in-process, or via an
@@ -733,7 +733,7 @@ emits a warning stating that the witness adds nothing beyond authorship.
   witness is caught by `anchor_not_bound` — asserted `witnessed_at`, and
   recorded the WORM storage coordinates `storage`.
 - **Does not prove offline:** That the referenced GCS object still exists or
-  that Bucket Lock is enforced on `ua-evidence-anchors-<project-number>`. An
+  that Bucket Lock is enforced on `<witness-bucket>`. An
   auditor seeking WORM storage confirmation inspects the GCS bucket policy
   (`retentionPolicy.isLocked == true`) and object metadata (`generation`,
   `timeCreated`, expecting `witnessed_at <= timeCreated` within upload latency)
@@ -795,4 +795,4 @@ Three implementations cover every deployment and test tier:
 | **S0 (this PR)** | Design document (`docs/anchor-witness.md`) and upfront maintainer decision checklist (D-1, D-2, D-3). | Docs-only review; zero code changes. |
 | **S1** | `ReceiptStore` trait (`GcsObjectStore`, `LocalDirReceiptStore`, `MemoryReceiptStore`), `witness` Cargo feature flag (off by default), `POST /v1/anchors/witness` route, auth + 16 KiB body cap + per-tenant rate limiting, Ed25519 countersigning (`WitnessSigner` trait + local seed signer), bounded per-instance receipt cache + `412 -> 200 / 409` handling, and end-to-end local fake-bucket integration tests. | Maintainer confirmation on D-2 / D-3; satisfies `#3001` implementation acceptance criteria. |
 | **S2** | `witness_countersig_ed25519` anchor class in `ua-store`, `spec/evidence/SPEC.md` §7 update, standalone `crates/ua-verify` support + pinned `witness_keys` in `trust.json`, dedicated `evidence_witness_queue` and append-only `evidence_witness_receipt` tables, `ua evidence witness` (`--checkpoint-id`, `--checkpoint-file`, `--discard-pending`, `--import-receipt`) + `ua evidence export --witness-receipt`, and positive/negative test vectors. | Lands after `#349` (`ua-verify` / `spec/evidence/SPEC.md`) merges. |
-| **S3** | Cloud Run deployment in `ua-evidence` (`us-central1`, `max-instances = 1` in v1), Workload Identity Federation (WIF) deploy workflow, witness key provisioning (Cloud KMS `EC_SIGN_ED25519` adapter or Secret Manager seed per D-2), caller entitlement provisioning, staging smoke test, and the maintainer's manual, irreversible GCS Bucket Lock on `ua-evidence-anchors-<project-number>`. | Follow-up deploy task; requires maintainer confirmation on D-1, D-2, and D-3. |
+| **S3** | Cloud Run deployment in `<project-id>` (`us-central1`, `max-instances = 1` in v1), Workload Identity Federation (WIF) deploy workflow, witness key provisioning (Cloud KMS `EC_SIGN_ED25519` adapter or Secret Manager seed per D-2), caller entitlement provisioning, staging smoke test, and the maintainer's manual, irreversible GCS Bucket Lock on `<witness-bucket>`. | Follow-up deploy task; requires maintainer confirmation on D-1, D-2, and D-3. |
