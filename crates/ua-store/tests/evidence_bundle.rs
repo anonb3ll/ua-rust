@@ -12735,3 +12735,195 @@ fn withheld_class_sum_overflow_and_hash_v2_empty_org_id_refuse_without_panicking
     assert_eq!(v.exit_code, 1);
     assert_eq!(v.reason.as_deref(), Some("invalid_org_id"), "{v:?}");
 }
+
+/// Task #2887 mixed-history acceptance test (written before flipping
+/// `export_schema.rs`): a bundle spanning both pre-#2887 legacy string `actor`
+/// rows and post-#2887 stamped `{org_id, kind, id}` `actor` rows on
+/// `agent.config.revision` and `hub.session_credential.revoked` must export all
+/// four rows in clear (zero `unlisted_payload` stubs) and verify offline.
+#[tokio::test]
+async fn mixed_history_bundle_exports_and_verifies_legacy_string_and_stamped_actor_rows() {
+    use ua_core::{ActorKind, Caller, PrincipalKind, Profile, identity::Transport};
+    use ua_store::ledger::{LedgerActor, scope_actor};
+
+    let (sk, pk) = signing_key(FIXTURE_KEY_SEED);
+    let trust =
+        BundleVerifyTrust::from_anchor(TrustAnchor { key_id: FIXTURE_KEY_ID.into(), public_key: pk.clone() });
+    let (_dir, db) = open_test_db();
+
+    let agent_id = "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b";
+    let bound_caller = Caller {
+        label: "builder-1".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Coordinator,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: "default".into(),
+        principal_kind: Some(PrincipalKind::Agent),
+        principal_id: Some(agent_id.into()),
+    };
+    let actor = LedgerActor::of(&bound_caller);
+    assert!(actor.is_some());
+
+    let doc1_canon = ua_core::canonical::to_string(&json!({ "rules": [{ "name": "legacy" }] }));
+    let doc1_sha = sha256_hex(doc1_canon.as_bytes());
+    let doc2_canon = ua_core::canonical::to_string(&json!({ "rules": [{ "name": "stamped" }] }));
+    let doc2_sha = sha256_hex(doc2_canon.as_bytes());
+
+    // 1. Pre-#2887 historical rows carrying string `actor`.
+    let doc1_c = doc1_canon.clone();
+    let doc1_s = doc1_sha.clone();
+    db.write(move |tx| {
+        key_add(tx, FIXTURE_KEY_ID, &pk, "2026-11-20T00:00:00Z", None)?;
+        tx.execute(
+            "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+             VALUES ('policy', 1, 'capture', 'operator', ?1, ?2, ?2, '2026-11-20T00:01:00Z')",
+            params![doc1_c, doc1_s],
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "agent.config.revision",
+                json!({
+                    "schema": 1,
+                    "kind": "policy",
+                    "revision": 1,
+                    "action": "capture",
+                    "actor": "operator",
+                    "parent_revision": null,
+                    "restores_revision": null,
+                    "document_sha256": doc1_s,
+                    "raw_sha256": doc1_s,
+                    "approval_id": null,
+                    "diff": "+ rule-legacy",
+                }),
+            )
+            .by("operator"),
+        )?;
+        ledger::append(
+            tx,
+            EventInput::new(
+                "default",
+                "hub.session_credential.revoked",
+                json!({
+                    "credential_id": "cred-legacy-1",
+                    "reason": "cancelled",
+                    "actor": "builder-1",
+                }),
+            )
+            .by("builder-1"),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 2. Post-#2887 rows written without string `actor`, stamped by `stamp_actor`
+    //    inside `scope_actor` with `{org_id, kind, id}`.
+    let sk_for_cp = sk.clone();
+    let doc2_c = doc2_canon.clone();
+    let doc2_s = doc2_sha.clone();
+    let cp_id = scope_actor(actor, async {
+        db.write_async(move |tx| {
+            tx.execute(
+                "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw_sha256, created_at) \
+                 VALUES ('policy', 2, 'capture', 'builder-1', ?1, ?2, ?2, '2026-11-20T00:02:00Z')",
+                params![doc2_c, doc2_s],
+            )?;
+            ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "agent.config.revision",
+                    json!({
+                        "schema": 1,
+                        "kind": "policy",
+                        "revision": 2,
+                        "action": "capture",
+                        "parent_revision": 1,
+                        "restores_revision": null,
+                        "document_sha256": doc2_s,
+                        "raw_sha256": doc2_s,
+                        "approval_id": null,
+                        "diff": "+ rule-stamped",
+                    }),
+                )
+                .by("builder-1"),
+            )?;
+            let last = ledger::append(
+                tx,
+                EventInput::new(
+                    "default",
+                    "hub.session_credential.revoked",
+                    json!({
+                        "credential_id": "cred-stamped-2",
+                        "kind": "node",
+                        "reason": "cancelled",
+                    }),
+                )
+                .by("builder-1"),
+            )?
+            .unwrap();
+            let cp = Checkpoint {
+                checkpoint_id: "cp-mixed-actor".into(),
+                class: CheckpointClass::Hub,
+                org_id: None,
+                seq: Some(last.seq),
+                hash: last.entry_hash.clone(),
+                window: None,
+                global_from_hash: None,
+                global_head_hash: None,
+                org_row_count: None,
+                org_chain_hash: None,
+                key_id: FIXTURE_KEY_ID.into(),
+                signed_at: "2026-11-25T12:00:00Z".into(),
+            };
+            let d = checkpoint_write(tx, &cp, "2026-11-25T12:00:00Z")?;
+            checkpoint_attach(tx, &cp.checkpoint_id, &sign_hex_digest(&sk_for_cp, &d))?;
+            Ok(cp.checkpoint_id)
+        })
+        .await
+    })
+    .await
+    .unwrap();
+
+    let out = tempdir().unwrap();
+    let bundle_dir = out.path().join("mixed_actor");
+    db.read(|c| export_bundle(c, &bundle_dir, &export_opts(&cp_id))).unwrap();
+    sign_bundle_offline(&bundle_dir, &sk);
+
+    let v = verify_bundle_dir(&bundle_dir, &trust).unwrap();
+    assert!(v.ok, "mixed-history bundle must verify offline: {v:?}");
+    assert_eq!(
+        v.redacted_events.count, 0,
+        "mixed-history bundle must not redact legacy or stamped rows: {v:?}"
+    );
+
+    let raw = std::fs::read_to_string(bundle_dir.join("ledger/events.jsonl")).unwrap();
+    let events: Vec<BundleLedgerEvent> =
+        raw.lines().filter(|l| !l.trim().is_empty()).map(|l| serde_json::from_str(l).unwrap()).collect();
+
+    let rev_rows: Vec<&BundleLedgerEvent> =
+        events.iter().filter(|e| e.channel == "agent.config.revision").collect();
+    assert_eq!(rev_rows.len(), 2, "expected legacy + stamped config revisions: {rev_rows:?}");
+    for r in &rev_rows {
+        assert!(!r.redacted, "agent.config.revision row must export in clear, not stub: {r:?}");
+    }
+    let rev1: Value = serde_json::from_str(&rev_rows[0].payload).unwrap();
+    let rev2: Value = serde_json::from_str(&rev_rows[1].payload).unwrap();
+    assert_eq!(rev1["actor"], json!("operator"));
+    assert_eq!(rev2["actor"], json!({ "org_id": "default", "kind": "agent", "id": agent_id }));
+
+    let cred_rows: Vec<&BundleLedgerEvent> =
+        events.iter().filter(|e| e.channel == "hub.session_credential.revoked").collect();
+    assert_eq!(cred_rows.len(), 2, "expected legacy + stamped credential revocations: {cred_rows:?}");
+    for r in &cred_rows {
+        assert!(!r.redacted, "hub.session_credential.revoked row must export in clear, not stub: {r:?}");
+    }
+    let c1: Value = serde_json::from_str(&cred_rows[0].payload).unwrap();
+    let c2: Value = serde_json::from_str(&cred_rows[1].payload).unwrap();
+    assert_eq!(c1["actor"], json!("builder-1"));
+    assert_eq!(c2["actor"], json!({ "org_id": "default", "kind": "agent", "id": agent_id }));
+    assert_eq!(c2["kind"], json!("node"));
+}
