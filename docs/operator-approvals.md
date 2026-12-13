@@ -1,9 +1,12 @@
 # Operator Approvals Across Slack, Microsoft Teams, and Mobile Push
 
 Status: **S0 design document** (task `#3005`). Implementation slices S1–S4 are
-sequenced below; S3 (direct interactive Approve/Deny buttons in chat) is gated
-on explicit maintainer sign-off for **Decision D-1**, and S2 (mobile push) is
-guided by **Decision D-2**.
+sequenced below; **Tier 1** (notify-and-deep-link to the Control Center) is the
+default and sole path for production, red-tier, and `docs/executor.md` D1
+approvals. **S3** (optional interactive chat buttons, **Tier 2**) is **disabled
+by default**, strictly disallowed for red-tier, production, or D1-governed
+approvals, and gated on an explicit owner amendment to `docs/executor.md` D1
+(**Decision D-1**). **S2** (mobile push) is guided by **Decision D-2**.
 
 ## Purpose
 
@@ -14,10 +17,10 @@ target revision (head/digest) the agent presented.
 
 This document reconciles the hub's existing approval, Slack, notification,
 passkey, and offline-evidence seams with the notify-only notifier baseline
-(`#2724`, `docs/sdk.md:6-8`) and the planned passkey-mandatory approval model
-(`docs/executor.md:854-916`), records the upfront maintainer decisions needed
-before chat-resolution code is written, and defines the security contract and
-delivery slices (S0–S4).
+(`#2724`, `docs/sdk.md:6-8`) and the decided passkey-mandatory approval model
+(`docs/executor.md:32`, §8 `:854-916`), records the upfront maintainer
+decisions needed before any chat-callback code is written, and defines the
+security contract and delivery slices (S0–S4).
 
 ---
 
@@ -36,74 +39,123 @@ delivery slices (S0–S4).
 | Control Center & passkeys | Browser sessions authenticate via WebAuthn passkeys (`/login/passkey/start\|finish`, `/login/passkeys`) with CSRF protection and `Host` checks. Approvals are listed at `/ui/inbox` and resolved at `POST /ui/approvals/{id}/resolve` (transport `ui`), plus JSON routes `GET /api/approvals`, `GET /api/approvals/{id}`, and `POST /api/action/approval`. There is not yet a dedicated `GET /ui/approvals/{id}` deep-link view. | `crates/ua-server/src/login.rs:135-142`; `crates/ua-server/src/ui/mod.rs:46-47`; `crates/ua-server/src/ui/inbox.rs:78-126`; `crates/ua-server/src/compat_api.rs:60-64`; `docs/ui.md:14`, `:96-120` |
 | Offline evidence verification | `export_schema.rs` allow-lists `agent.approval.requested`, `agent.approval.resolved` (with `transport: Label`, `payload_sha256: Hex`, `resolver_is_requester: Bool`, `resolved_by_kind`, `resolved_by_id`, `actor`), and `agent.approval.consumed`. Offline approval receipts bind `action_digest`, `tool`, `decision`, `resolver.transport`, `expires_at`, and `resolver_is_requester` directly to the hash-verified ledger event. | `crates/ua-store/src/evidence_bundle/export_schema.rs:143-181`; `docs/evidence-export.md:362-430` |
 
-### 1.2 Reconciling `#2724` (notify-only baseline) and passkey step-up
+### 1.2 Reconciling `#2724` (notify-only baseline) and decided `docs/executor.md` D1
 
-Two prior design commitments must be reconciled cleanly:
+Two prior design commitments on `main` govern this design:
 
 1. **Notify-only notifier (`#2724` / `docs/sdk.md:6-8`):** When the TypeScript
    SDK moved into `ua-rust`, the legacy approval bot
    (`@unified-agent/approval-client`) was deliberately omitted because the
    hub's approval notifier is intended to be **notify-only**, linking to the
    hub's approval page where the human signs in to decide.
-2. **Passkey step-up (`docs/executor.md:854-916`):** The executor security
-   design specifies that once per-approval WebAuthn step-up is enforced, chat
-   adapters such as Slack `/approve` cannot carry a WebAuthn assertion and
-   reply with a Control Center link instead (`docs/executor.md:902-905`).
+2. **Passkey step-up (`docs/executor.md` D1, decided at `:5-11`, `:32`, §8.1–8.2
+   `:854-905`):** `docs/executor.md` records decided items as decided (`:5-11`).
+   Its **D1** decision (`:32`) specifies that *"Approvals come from the Control
+   Center by default, and every approval needs a **fresh WebAuthn assertion**
+   whose challenge is bound to the approval id and payload hash."* Under §8.1–8.2:
+   - **Approve** requires `POST /api/approvals/{id}/challenge` (session + CSRF
+     starting a single-use passkey ceremony bound server-side to
+     `{approval_id, payload_sha256, human_id, expires_at = now + 120 s}`)
+     followed by `POST /api/approvals/{id}/resolve` carrying the WebAuthn
+     assertion (`human_proof = "passkey_assertion"`).
+   - **A Control Center session without an assertion approves nothing**
+     (`passkey_required`, `docs/executor.md:900-901`); only **Deny** works on a
+     signed-in Control Center session + CSRF token without an assertion
+     (`human_proof = "ui_session"`, `docs/executor.md:889-890`).
+   - **Slack `/approve`** is listed under *"What no longer approves"*
+     (`docs/executor.md:902-905`): chat adapters cannot carry a WebAuthn
+     assertion, so `/approve` replies with a Control Center link and
+     `can_approve` is ignored with a startup warning.
 
 At the same time, operators need low-latency mobile and chat visibility when
 agents park on an approval, without polling `/ui/inbox`.
 
-**Baseline architecture:** **Notify-and-deep-link-to-passkey** is the safe
-default across every channel — Slack, Microsoft Teams, and mobile push (Web
-Push / ntfy / Pushover). It delivers immediate operator value with:
+**Baseline architecture:** **Notify-and-deep-link-to-passkey (Tier 1)** is the
+unconditional default and the **only** path permitted for production, red-tier,
+and `docs/executor.md` D1-governed approvals across every channel — Slack,
+Microsoft Teams, and mobile push (Web Push / ntfy / Pushover). It delivers
+immediate operator value with:
 
 - **Zero trust downgrade:** No chat vendor, workspace admin, or push relay
   gains approval authority.
-- **Zero conflict with `#2724` or passkey step-up:** The operator clicks the
-  notification, lands on `/ui/approvals/{id}`, authenticates with their
-  browser passkey/session (`Transport::Ui`), inspects the exact payload and
-  diff, and decides.
-- **Clean extension point:** If the maintainer opts into direct chat buttons
-  for low-risk tools under Decision D-1, they layer on top of the same
-  digest-bound card format and audit trail without weakening the default.
+- **Zero conflict with `#2724` or `docs/executor.md` D1:** The operator clicks
+  the notification, lands on `/ui/approvals/{id}`, inspects the exact payload
+  and diff, and decides in the Control Center (`Transport::Ui`). Before
+  `docs/executor.md` §8.1 lands, S1's page submits through
+  `POST /ui/approvals/{id}/resolve` (session + CSRF + hidden
+  `expected_payload_sha256`); once §8.1 lands, the **Approve** action moves to
+  `POST /api/approvals/{id}/challenge` + `POST /api/approvals/{id}/resolve` with
+  a fresh WebAuthn assertion (session-only approve fails closed with
+  `passkey_required`), while **Deny** remains session + CSRF.
+- **Strictly gated extension point:** Optional chat-native interactive buttons
+  (**Tier 2 / S3**) remain **disabled by default** and are **strictly
+  disallowed** for red-tier, production, or D1-governed approvals unless the
+  owner explicitly amends `docs/executor.md` D1 for a named lower-risk
+  non-production policy tier (or signs off on policy-allow-listed Deny-only
+  buttons as a narrow relaxation of `docs/executor.md:889-890`).
 
 ---
 
 ## 2. Maintainer Decisions Required Upfront
 
-Before implementation crosses from notify-only (S1–S2) into direct chat
-resolution (S3), two explicit decisions are required.
+Tier 1 (S1–S2) preserves `docs/executor.md` D1 with zero relaxation and can
+proceed without blocking on D-1. Any work on chat-interactive callbacks (S3)
+requires an explicit owner decision on **D-1**; mobile push transport priority
+in S2 is guided by **D-2**.
 
-### Decision D-1: May Slack/Teams interactive buttons directly satisfy an approval?
+### Decision D-1: Should an explicit amendment to `docs/executor.md` D1 allow chat buttons for a lower-risk non-prod tier (or Deny-only)?
+
+`docs/executor.md` D1 (`:32`, §8.2 `:893-905`) is **already decided** on `main`:
+every approval requires a fresh Control Center WebAuthn assertion bound to
+`(approval_id, payload_sha256)`, and chat approvals (including Slack `/approve`)
+are disallowed. Tier 2 below is therefore **not** an open peer option alongside
+D1; it is **disabled by default** and framed explicitly as a **proposal to amend
+`docs/executor.md` D1** (or, for Deny-only buttons, a narrow relaxation of
+`docs/executor.md:889-890`).
 
 | Option | Behavior | Security & audit posture |
 |---|---|---|
-| **Tier 1 (Default — ships first in S1–S2)** | **Notify-and-deep-link only.** Slack cards, Teams Adaptive Cards, and mobile push carry the opaque `approval_id`, `tool`, truncated safe summary (never secret args), `payload_sha256` prefix, and a deep link to `<public_url>/ui/approvals/<id>`. The operator approves or denies in the Control Center with a passkey/session (`transport = "ui"`). | Zero trust downgrade; zero chat-channel resolution authority; 100% aligned with `#2724` (`docs/sdk.md:6-8`) and passkey step-up (`docs/executor.md:854-909`). |
-| **Tier 2 (Opt-in per policy / tool risk tier — gated on maintainer sign-off for S3)** | **Signed interactive Approve/Deny buttons for policy-allow-listed normal-tier tools only.** Buttons are rendered and accepted **only** when (a) the hub policy explicitly allow-lists the tool for chat resolution, (b) the operator's channel identity binding enables it, and (c) the tool is **not** high-risk. **Never permitted** without a browser passkey step-up for: `always_gated` tools (`registry.rs:57`), `config_revision_commit` / `config_revision_rollback` (`config_revisions.rs:71-73`), separation-of-duties release tools (`deliverables/files.rs:309-320`), or red-tier policy/secret/identity mutations. | Preserves passkey-only protection on high-risk actions while allowing one-tap approval on explicitly allow-listed routine gates. Records `transport = "slack"` or `"teams"` on `approvals.resolved_transport`, `agent.approval.resolved`, `tool_calls.transport`, and offline evidence receipts so auditors can distinguish passkey-verified `ui` approvals from chat-resolved approvals. |
+| **Tier 1 (Unconditional default & sole production / red-tier / D1 path — ships in S1–S2)** | **Notify-and-deep-link only.** Slack cards, Teams Adaptive Cards, and mobile push carry the opaque `approval_id`, `tool`, truncated safe summary (never secret args), cosmetic `payload_sha256` prefix, and a deep link to `<public_url>/ui/approvals/<id>`. The operator inspects the full payload and decides in the Control Center (`transport = "ui"`): fresh WebAuthn assertion via `POST /api/approvals/{id}/challenge` + `/resolve` for **Approve** once `docs/executor.md` §8.1 lands (session + CSRF today; **Deny** remains session + CSRF under §8.1). | Zero trust downgrade; zero chat-channel resolution authority; 100% aligned with `#2724` (`docs/sdk.md:6-8`) and decided `docs/executor.md` D1 (`:32`, `:854-909`) with zero relaxation. |
+| **Tier 2 (Disabled by default; strictly disallowed for production / red-tier / D1 approvals — proposal to amend `docs/executor.md` D1 for S3)** | **Signed interactive buttons only if the owner explicitly amends `docs/executor.md` D1.** Rendered and accepted **only** when (a) an explicit D1 amendment names the exempted **lower-risk non-production** policy tier and tools (for example, non-destructive routine workflow gates in dev/staging, or **Deny-only** chat buttons that never authorize execution), (b) hub policy explicitly allow-lists that tool, (c) the operator's channel identity binding enables it, and (d) the tool is **not** production or high-risk. **Hardcoded non-overridable denylist** (always requires Control Center fresh WebAuthn assertion): all `always_gated` tools (`registry.rs:57`), `config_revision_commit` / `config_revision_rollback` (`config_revisions.rs:71-73`), separation-of-duties release tools (`deliverables/files.rs:309-320`), and every production or red-tier policy/secret/identity mutation. | Cannot weaken production, red-tier, or D1-protected approvals. Records `transport = "slack"` or `"teams"` on `approvals.resolved_transport`, `agent.approval.resolved`, `tool_calls.transport`, and offline evidence receipts so auditors can distinguish passkey-verified `ui` approvals from any exempted chat action. |
 
-**Additional D-1 sub-questions to record at sign-off:**
+**Explicit D-1 sign-off items (required before any S3 implementation):**
 
-1. **Interactive Deny:** Because denying an approval fails safe (mirroring
-   `docs/executor.md:889-890`, where deny needs no passkey assertion), should
-   signed interactive **Deny** buttons be permitted under Tier 1/S3 even when
-   **Approve** requires a passkey deep link, or should S1 remain strictly
-   read-only notify + deep-link?
-2. **Interaction with `docs/executor.md:902-905`:** When per-approval WebAuthn
-   step-up lands, does Tier 2 remain available for explicitly allow-listed
-   non-red tools, or does passkey step-up supersede all chat approvals
-   (retiring both `/approve` and interactive Approve buttons)?
+1. **Interactive Deny (`docs/executor.md:889-890`):** Denying a pending
+   approval fails safe and never authorizes execution, which is why
+   `docs/executor.md:889-890` already exempts **Deny** from a WebAuthn
+   assertion. However, `:889-890` still requires a signed-in Control Center
+   **session + CSRF token** (`human_proof = "ui_session"`). Allowing signed
+   interactive **Deny** buttons in Slack/Teams (either as **Deny-only** chat
+   buttons with Approve remaining deep-link-only, or alongside a D1-amended
+   Approve button) relaxes that session + CSRF rule for Deny and requires
+   explicit owner sign-off. If enabled, **Deny must use the same explicit
+   per-tool allow-list** rather than a blanket button on every approval:
+   although Deny fails safe for the gated action, an attacker holding a
+   compromised chat session could otherwise clear a queue of legitimate parked
+   work.
+2. **D1 amendment boundary (`docs/executor.md:32`, `:902-905`):** Because
+   `docs/executor.md` D1 already decides that fresh WebAuthn assertions
+   supersede all chat approvals (retiring Slack `/approve` and disallowing chat
+   Approve buttons), S3 **must not** ship interactive Approve buttons unless the
+   owner explicitly amends `docs/executor.md` D1 in writing to carve out a
+   specific lower-risk non-production tool allow-list. Without that amendment,
+   S3 either does not ship or is restricted to explicitly allow-listed
+   **Deny-only** buttons (if item 1 is signed off).
 
-**Recommendation:** Adopt **Tier 1** as the unconditional default (ship S1–S2
-immediately without blocking on D-1). Require explicit maintainer sign-off
-before starting S3, and if Tier 2 is approved, keep the `always_gated` /
-`config_revision_*` / release-tool denylist hardcoded (non-overridable by
-policy) so a misconfigured policy file cannot weaken red-tier gates.
+**Recommendation:** Adopt **Tier 1** as the unconditional default and the only
+path for production, red-tier, and D1 approvals (ship S1–S2 immediately without
+blocking on D-1). Keep **Tier 2 disabled by default**; do not implement S3
+Approve buttons without a written amendment to `docs/executor.md` D1 naming the
+exempted lower-risk non-production tools, keep the `always_gated` /
+`config_revision_*` / release-tool / production denylist hardcoded and
+non-overridable, and scope any S3 **Deny** button to the same explicit per-tool
+allow-list.
 
 ### Decision D-2: Mobile push transport priority
 
 | Transport | Pros | Cons |
 |---|---|---|
-| **Web Push (VAPID, RFC 8030 / 8291 / 8292)** | Standards-based; built into desktop browsers, Android Chrome/Firefox, and iOS 16.4+ Home Screen PWAs; zero app-store review or native app binary; end-to-end payload encryption (`aes128gcm`) between hub and browser. | Requires HTTPS (`public_url`) and a minimal PWA manifest + service worker served from the hub; browser push relay (Apple/Google/Mozilla) still sees push metadata (timing, endpoint). |
+| **Web Push (VAPID, RFC 8030 / 8291 / 8292)** | Standards-based; built into desktop browsers, Android Chrome/Firefox, and iOS 16.4+ Home Screen PWAs; zero app-store review or native app binary; end-to-end payload encryption (`aes128gcm`) between hub and browser. | Requires HTTPS (`public_url`) and a minimal PWA manifest + service worker served from the hub; browser push relay (Apple/Google/Mozilla) still sees push metadata (timing, endpoint); rotating the VAPID key pair invalidates all existing subscriptions (§3.4). |
 | **ntfy / Pushover webhooks** | Immediately familiar to self-hosters; ntfy can be fully self-hosted on a private network; close to existing `notify.rs` (`NOTIFY_WEBHOOK`); Pushover covers operators who already run it on iOS/Android. | No browser-native encryption for Pushover/hosted ntfy (payload must remain strictly metadata-only); requires the operator to install a third-party client app. |
 | **Native APNs / FCM** | Native mobile UX and rich OS notification actions. | Requires shipping, signing, and maintaining dedicated iOS/Android apps, vendor developer accounts, and app-store distribution. |
 
@@ -129,36 +181,65 @@ approval row with a new `approval_id` and `payload_sha256`, and `stale_pass`
 Every external notification and interactive callback must preserve this exact
 binding end-to-end:
 
-1. **Notification cards & deep links:**
+1. **Notification cards, deep links, and unset `public_url`:**
+   - **When `public_url` (`UA_PUBLIC_URL`) is unset:** `Config.public_url` is
+     `Option<String>` (`crates/ua-core/src/config.rs:224`) and defaults to
+     `None`. Under Tier 1 the deep link *is* the actionable payload, so on a
+     hub where `public_url` is `None` (or empty), the dispatcher **skips**
+     sending operator approval deep-link notifications (never posting cards with
+     dead or loopback links), records a `system_doctor` warning/finding naming
+     `public_url` / `UA_PUBLIC_URL`, and keeps every parked approval resolvable
+     at `/ui/inbox` (and `/ui/approvals/{id}`).
    - Every Slack Block Kit card, Teams Adaptive Card, and ntfy/Pushover/Web Push
      alert carries `(approval_id, tool, payload_sha256_prefix)` and links to
      `<public_url>/ui/approvals/<approval_id>?sha256=<prefix>`.
+   - **Short prefix is cosmetic only:** The 12-hex `payload_sha256_prefix` in a
+     card, push payload, or query string is **cosmetic** — it only gives the
+     operator a visual cue and drives the UI mismatch banner. Cryptographic
+     binding always enforces the **full 64-hex `payload_sha256`**.
    - `GET /ui/approvals/{id}` loads the row scoped to the signed-in caller's
      `org_id` (`approvals::get`, `approvals.rs:850-857`), recomputes
      `payload_sha256(&row.tool, &row.payload)`, displays the full hex digest
      and tool-specific diff (`row.display`), and highlights a mismatch banner
      if the query prefix does not match or if the row is no longer `pending`.
-   - `POST /ui/approvals/{id}/resolve` carries the full `expected_payload_sha256`
-     in a hidden form field so even a browser approval fails closed if the row
-     was somehow replaced or resolved concurrently.
-2. **Interactive callbacks (Tier 2 / S3):**
-   - Each interactive Approve/Deny button encodes a structured action value
-     containing `(org_id, approval_id, payload_sha256, decision)` (and never
-     trusts client-supplied tool names, arguments, or requester labels).
+   - `POST /ui/approvals/{id}/resolve` carries the full 64-hex
+     `expected_payload_sha256` in a hidden form field so browser resolution
+     fails closed on mismatch. Once `docs/executor.md` §8.1 lands, the
+     **Approve** action on `/ui/approvals/{id}` moves to
+     `POST /api/approvals/{id}/challenge` + `POST /api/approvals/{id}/resolve`
+     with a fresh WebAuthn assertion bound server-side to
+     `{approval_id, payload_sha256}` (while **Deny** remains session + CSRF +
+     `expected_payload_sha256`).
+2. **Interactive callbacks (Tier 2 / S3 — disabled by default, gated on D-1):**
+   - Each interactive button encodes a structured action value containing
+     `(org_id, approval_id, payload_sha256, decision)` using the full 64-hex
+     digest (and never trusts client-supplied tool names, arguments, or
+     requester labels).
    - `approval_resolve` (`ResolveArgs`, `approvals.rs:880-890`) gains an
      optional `expected_payload_sha256: Option<String>` field — **mandatory**
-     when called from any chat interactive adapter.
+     when called from any chat interactive adapter. Because a pending approval
+     row's payload is immutable once parked (`gate_via` parks a new row on
+     changed arguments), `expected_payload_sha256` primarily protects against
+     **ID confusion** (wrong hub or organization, database reset/ID reuse, or
+     acting on a stale/misaddressed card or form) rather than in-place payload
+     mutation.
    - Inside the single write transaction (`approvals.rs:1002`), the hub checks:
      - `row.org_id == caller.org_id` (foreign org answers `not_found`, never
        confirming existence);
-     - `row.status == "pending"` — otherwise fails closed with
-       `already_resolved` (`409 Conflict`);
+     - `row.status == "pending"` — otherwise fails closed with HTTP
+       `409 Conflict` (`"error": "conflict"`), preserving the existing
+       `approvals::resolve` error shape and message
+       (`crates/ua-tools/src/approvals.rs:1020-1021`, `:1042-1043`) while
+       attaching `reason_code: "already_resolved"` via `UaError::conflict_code`
+       (`crates/ua-core/src/error.rs:67-69`) so existing callers do not break;
      - `payload_sha256(&row.tool, &row.payload) == expected_payload_sha256` —
-       otherwise fails closed with `approval_mismatch` and writes no state
-       change.
+       otherwise fails closed with `UaError::conflict_code("approval_mismatch", ...)`
+       (HTTP `409 Conflict`, `"error": "conflict"`,
+       `reason_code: "approval_mismatch"`) and writes no state change.
    - Note that the existing slash command `/approve <id>` (`slack.rs:882-891`)
-     accepts only a numeric ID without a digest; interactive cards improve on
-     this by binding the exact `payload_sha256` in the card action payload.
+     accepts only a numeric ID without a digest (and is retired to a Control
+     Center link under `docs/executor.md:902-905`); any S3 interactive card
+     binds the full 64-hex `payload_sha256` in its action payload.
 
 ### 3.2 Slack verification and anti-spoofing
 
@@ -205,10 +286,13 @@ binding end-to-end:
 - **Inbound interactive callbacks (Tier 2 / S3, e.g. `POST /api/teams/messages`):**
   - **JWT verification before any state:** Validate the Bot Framework /
     Microsoft Entra ID bearer JWT (`Authorization: Bearer <token>`):
-    - Enforce `iss` against Microsoft's Bot Framework / Entra issuer set,
-      `aud` equal to the configured Microsoft App ID, `exp`/`nbf` with tight
-      clock skew (at most 300 seconds), and explicit algorithm allow-list
-      (`RS256` only — refuse `none` and symmetric algorithms).
+    - Enforce `iss` against Microsoft's Bot Framework issuer
+      (`https://api.botframework.com`) and official Entra ID tenant issuers
+      (`https://login.microsoftonline.com/<tenant>/v2.0`,
+      `https://sts.windows.net/<tenant>/`), `aud` equal to the configured
+      Microsoft App ID, `exp`/`nbf` with tight clock skew (at most 300
+      seconds), and explicit algorithm allow-list (`RS256` only — refuse `none`
+      and symmetric algorithms).
     - Fetch Microsoft OpenID configuration and JWKS keys strictly via
       `ua_ingress::Outbound` under a dedicated HTTPS public-only policy
       (`ENTRA_JWKS`), pinned to official Microsoft identity hosts
@@ -216,24 +300,39 @@ binding end-to-end:
       untrusted `jku`/`x5u` headers or arbitrary issuer discovery URLs.
     - Cache JWKS in memory with bounded TTL and refresh on unknown `kid`
       (rate-limited to prevent key-miss DoS).
-  - **SSRF defense on `serviceUrl`:** Bot Framework invokes include a
-    `serviceUrl` field telling the bot where to send replies or card updates.
-    **Never blindly POST to an unvalidated `serviceUrl`.** Validate that
-    `serviceUrl` is `https://`, default port, no userinfo/fragment, and its
-    host matches an explicit allow-list of official Teams / Bot Framework
-    regional service domains (e.g., `smba.trafficmanager.net`,
-    `*.botframework.com`), enforced again at connect time by `ua_ingress::Outbound`
-    with `Addresses::Public` and `max_redirects: 0`.
+  - **SSRF defense & claim binding on `serviceUrl`:** Bot Framework invokes
+    include a `serviceUrl` field telling the bot where to send replies or card
+    updates. **Never blindly POST to an unvalidated `serviceUrl`.** Require the
+    verified Bot Framework JWT's `serviceurl` claim to equal the activity's
+    normalized `serviceUrl` (fail closed if missing or mismatched), validate
+    that `serviceUrl` is `https://`, default port, no userinfo/fragment, and
+    check that its host matches an explicit allow-list of official Teams / Bot
+    Framework regional service domains (e.g., `smba.trafficmanager.net`,
+    `*.botframework.com`), enforced again at connect time by
+    `ua_ingress::Outbound` with `Addresses::Public` and `max_redirects: 0`.
   - **Replay & dedupe:** Record the Teams activity ID and invoke hash in
     `ua_ingress::inbound` (`source = "teams"`).
   - **Identity & authority:** Map `(channelData.tenant.id, from.aadObjectId)`
     explicitly to a verified `users.id` + `org_id` membership. Never trust
     `from.name`, display names, or email claims. Re-verify `Authority::Operator`
     / `OrgRole` and `org_active` on every callback.
-  - **Transport recording:** Add `Transport::Teams` (`"teams"`) to
-    `ua_core::identity::Transport` (`crates/ua-core/src/identity.rs:39-50`)
-    with the same trust rule as `Transport::Slack` (never treated as a browser
-    or passkey session). Because `export_schema.rs:166` types `transport` as
+  - **Transport recording & anonymous prod-action guard:** Add
+    `Transport::Teams` (`"teams"`) to `ua_core::identity::Transport`
+    (`crates/ua-core/src/identity.rs:39-50`) with the same trust rule as
+    `Transport::Slack` (never treated as a browser or passkey session).
+    **Required policy site (`crates/ua-tools/src/policy.rs:1092`):**
+    `check_prod_action` currently refuses a prod action for
+    `ActorKind::Anonymous` only when
+    `matches!(caller.transport, Transport::Http | Transport::Mcp | Transport::Slack)`.
+    Because that `matches!` is non-exhaustive, adding `Transport::Teams`
+    without updating `crates/ua-tools/src/policy.rs:1092` compiles cleanly
+    while leaving an anonymous Teams caller able to bypass the refusal that
+    blocks HTTP, MCP, and Slack. Adding `Transport::Teams` **MUST** also cover
+    `Transport::Teams` at `crates/ua-tools/src/policy.rs:1092` — preferably by
+    replacing the partial `matches!` with a compile-time **exhaustive `match`**
+    over `Transport` (e.g., `Transport::is_network()` covering every network
+    transport) plus a unit guard test so no future `Transport` variant can
+    silently bypass it. Because `export_schema.rs:166` types `transport` as
     `FieldType::Label` (`[A-Za-z0-9._:@/+-]`), `"teams"` exports cleanly in
     offline evidence bundles and approval receipts with no breaking schema
     change.
@@ -263,21 +362,38 @@ Rules for mobile push and deep links:
 
 1. **No raw payload fields:** Never include command lines, diffs, message
    bodies, file paths containing user data, or secret-shaped values in push
-   payloads.
+   payloads. As in §3.1, `payload_sha256_prefix` is cosmetic only; the Control
+   Center enforces the full 64-hex digest.
 2. **No bearer or action tokens in URLs:** Deep links are plain Control Center
    paths (`/ui/approvals/{id}?sha256=<prefix>`). Clicking a link on a signed-out
    device redirects to `/login?next=/ui/approvals/{id}%3Fsha256%3D...`
    (`docs/auth.md:23-24`), requiring passkey authentication before any approval
-   details are rendered or any action is taken.
+   details are rendered and a fresh WebAuthn assertion for **Approve** once
+   `docs/executor.md` §8.1 lands.
 3. **Open-redirect guard on `next`:** `/login` already restricts `next` to
-   same-origin relative paths; deep-link validation must preserve that rule so
-   crafted query strings cannot redirect outside the hub.
+   same-origin relative paths (`safe_next`, `crates/ua-server/src/login.rs:612-622`);
+   deep-link validation must preserve that rule so crafted query strings cannot
+   redirect outside the hub.
 4. **Subscription authentication:** Registering or removing a Web Push
    subscription (`POST /api/push/subscriptions`, `DELETE /api/push/subscriptions/{id}`)
    requires a signed-in human browser session (`ua_session` + CSRF token) and
    binds the subscription to `(org_id, user_id)`. Subscriptions are deleted
    immediately when the user's credentials are revoked or membership ends
    (`crates/ua-server/src/login.rs:550-585`).
+5. **Known push-service host pinning & timing trade-off:** Because a Web Push
+   subscription endpoint URL is caller-supplied, `WEB_PUSH` must pin
+   `Hosts::DomainsAndSubdomains` to the known browser push-service domains
+   (FCM, Mozilla Autopush, Apple Web Push, Windows Push Notification Services)
+   alongside `Addresses::Public` — never `Hosts::Any` — so a signed-in user
+   cannot abuse the hub for blind POST amplification against arbitrary public
+   hosts. Push relays (and any endpoint an authorized human registers) still
+   observe approval *timing*; this is an accepted trade-off because push
+   payloads carry zero secret arguments or content.
+6. **VAPID key rotation:** Rotating the hub's VAPID key pair invalidates every
+   existing Web Push subscription. When VAPID keys change, stored subscriptions
+   must be cleared/invalidated and operators must re-subscribe in their
+   browsers; surface a `system_doctor` / Control Center warning on rotation so
+   silent push failure is not mistaken for "no approvals pending".
 
 ---
 
@@ -300,7 +416,7 @@ reserved ranges), and origin-bound `Request::secret_header`
 | Teams Bot Framework replies / card updates | New `TEAMS_BOT_API` | `HttpsOnly`, `DomainsAndSubdomains` pinned to official Teams/Bot Framework service hosts, default port | `Public` | `0` |
 | Teams Workflows / Incoming Webhook | New `TEAMS_WEBHOOK` (pinned via `Outbound::pinned`) | `HttpsOnly`, pinned to operator-configured HTTPS webhook host | `Public` | `0` |
 | Microsoft Entra / Bot Framework JWKS | New `ENTRA_JWKS` | `HttpsOnly`, `Exactly(&["login.botframework.com", "login.microsoftonline.com"])`, default port | `Public` | `0` |
-| Web Push (VAPID) delivery | New `WEB_PUSH` | `HttpsOnly`, `Any` host (validated push service URL), default port | `Public` (strictly blocks loopback, RFC 1918, link-local, cloud metadata) | `0` |
+| Web Push (VAPID) delivery | New `WEB_PUSH` | `HttpsOnly`, `DomainsAndSubdomains` pinned to known browser push services (`fcm.googleapis.com`, `android.googleapis.com`, `updates.push.services.mozilla.com`, `web.push.apple.com`, `notify.windows.com`), default port | `Public` (strictly blocks loopback, RFC 1918, link-local, cloud metadata) | `0` |
 | Pushover API | New `PUSHOVER_API` | `HttpsOnly`, `Exactly(&["api.pushover.net"])`, default port | `Public` | `0` |
 | Self-hosted ntfy / generic webhook | Existing `NOTIFY_WEBHOOK` (`policy.rs:323-336`, `Outbound::pinned`) | `HttpOrHttps`, pinned origin; cleartext secrets refused off loopback | `OperatorConfigured` | `0` |
 
@@ -313,11 +429,15 @@ reserved ranges), and origin-bound `Request::secret_header`
   logs, and never echoed in tool outputs or error strings (matching
   `notify.rs:239-262`).
 - **Safe card summaries:** Slack and Teams notification cards display only
-  `approval_id`, `tool`, requester label, `payload_sha256` prefix, created
-  timestamp, and a bounded safe summary produced through the same
+  `approval_id`, `tool`, requester label, cosmetic `payload_sha256` prefix,
+  created timestamp, and a bounded safe summary produced through the same
   secret-redaction filter as the Control Center UI (`docs/ui.md:79-81`,
   `registry.rs:644-646` `gate_payload` projection). Full arguments and diffs
-  are inspected in the Control Center after passkey sign-in.
+  are inspected in the Control Center after passkey sign-in. For non-default
+  organizations, cards delivered to that organization's **own** configured
+  channels (§4.3) may carry the requester label (tenant-private destination),
+  while hub ledger events for non-default organizations continue to scrub
+  labels under ORG-EVENT-DEFAULT (§4.3 point 4).
 - **Evidence egress allow-list:** Every new ledger channel introduced by S1–S4
   (e.g., `agent.approval.notify.*`, `agent.teams.*`, `agent.push.*`) must be
   explicitly classified in `CHANNEL_RULES`
@@ -350,13 +470,17 @@ enforced by `approvals.rs:8-14` and `notify.rs:22-30,174-179`:
 
 ### 4.4 Rate limiting, idempotency, and fail-open delivery
 
-- **Idempotent dedupe keys:** When `approvals::park` (`approvals.rs:615-651`)
-  creates a new pending approval row, it enqueues notification work keyed by
-  `approval_notify:<org_id>:<approval_id>:<channel>` (with a unique constraint
-  in the outbox). Because `gate_via` (`approvals.rs:589-601`) reuses an
-  existing pending row on agent retries, repeated agent retries never produce
-  duplicate notifications, and worker restarts never re-send already-delivered
-  alerts.
+- **Idempotent enqueueing & at-least-once delivery:** When `approvals::park`
+  (`approvals.rs:615-651`) creates a new pending approval row, it enqueues
+  notification work keyed by `approval_notify:<org_id>:<approval_id>:<channel>`
+  (with a unique constraint in the outbox). Because `gate_via`
+  (`approvals.rs:589-601`) reuses an existing pending row on agent retries,
+  repeated agent retries never enqueue duplicate notifications, and worker
+  restarts skip rows already committed as delivered. Delivery is explicitly
+  **at-least-once**: a crash in the narrow window between external HTTP success
+  and committing the `sent` mark can re-send a notification once on restart,
+  which is safe because alerts are read-only deep links and carry no
+  state-mutating authority.
 - **Rate limiting and coalescing:** Outbound workers enforce per-(org, channel)
   token buckets (respecting Slack's 1 msg/sec per-channel ceiling, Teams
   `Retry-After`, and Pushover/ntfy limits), with bounded retries on network
@@ -364,11 +488,11 @@ enforced by `approvals.rs:8-14` and `notify.rs:22-30,174-179`:
   excess alerts coalesce into a digest link pointing to `/ui/inbox`.
 - **Fail-open delivery:** Notification dispatch runs asynchronously from the
   durable outbox **after** the approval row commits. A Slack, Teams, Web Push,
-  ntfy, or Pushover outage — or an unconfigured channel — **never** blocks
-  `approvals::gate`, `approvals::request`, or operator resolution via
-  `/ui/inbox`, `/ui/approvals/{id}`, or `ua call`. Failed deliveries record
-  status and reason class only and remain inspectable via
-  `notify_delivery_status` / `system_doctor`.
+  ntfy, or Pushover outage — or an unconfigured channel or unset `public_url`
+  (§3.1) — **never** blocks `approvals::gate`, `approvals::request`, or
+  operator resolution via `/ui/inbox`, `/ui/approvals/{id}`, or `ua call`.
+  Failed or skipped deliveries record status and reason class only and remain
+  inspectable via `notify_delivery_status` / `system_doctor`.
 
 ---
 
@@ -376,11 +500,11 @@ enforced by `approvals.rs:8-14` and `notify.rs:22-30,174-179`:
 
 | Slice | Scope | Gate / Risk |
 |---|---|---|
-| **S0 (this PR)** | Design document (`docs/operator-approvals.md`) reconciling `#2724`, `docs/executor.md` §8, existing `approvals.rs` / `slack.rs` / `notify.rs` / `export_schema.rs` seams, and framing Decisions **D-1** and **D-2**. | Docs only. |
-| **S1** | **Notify-and-deep-link baseline (Tier 1):** Add `GET /ui/approvals/{id}` (single-approval Control Center view showing exact `payload_sha256`, redacted payload, and `row.display` diff, plus `expected_payload_sha256` on `POST /ui/approvals/{id}/resolve`). Wire durable approval-parked notifications through the outbox for: (a) Slack Block Kit notify-only cards (`chat.postMessage` via `SLACK_WEB_API` + `UA_SLACK_BOT_TOKEN`, or fallback to existing `notify_webhook_url`), and (b) Microsoft Teams Adaptive Cards (notify-only with `Action.OpenUrl` via `TEAMS_WEBHOOK` / `TEAMS_BOT_API`). Zero chat-resolution authority added. | Normal (egress policy additions reviewed carefully); requires no D-1 sign-off. |
-| **S2** | **Mobile push (guided by D-2):** Add Web Push (VAPID) with minimal hub-served PWA manifest + service worker, `push_subscriptions` table bound to `(org_id, user_id)` with revocation on credential/membership removal, `WEB_PUSH` `ua_ingress` policy, and ntfy/Pushover adapters. Strictly zero-PII/zero-secret push payloads carrying only `approval_id`, `org`, `tool`, `payload_sha256` prefix, and deep-link URL. | Normal (new `ua_ingress` policies + schema part). |
-| **S3** | **Optional direct interactive Approve/Deny buttons (Tier 2 — gated on D-1 sign-off):** Add `POST /api/slack/interactions` + Socket Mode `interactive` envelope support (`slack_socket.rs:467-468`) and `POST /api/teams/messages` (Entra/Bot Framework JWT + `ENTRA_JWKS` + pinned `serviceUrl` + `Transport::Teams`). Require explicit policy allow-list per tool, hard-refuse `always_gated` / `config_revision_*` / deliverable-release tools without passkey step-up, enforce mandatory `expected_payload_sha256` binding (`approval_mismatch` / `already_resolved`), enforce `Authority::Operator` / `OrgRole` and separation of duties, and record `transport = "slack"` / `"teams"` in `approvals.resolved_transport`, `agent.approval.resolved`, and offline evidence receipts. | **Blocked on explicit D-1 maintainer sign-off** (auth boundary + `ua-core` / `ua-server` / `ua-ingress` changes). |
-| **S4** | **Live card reconciliation, multi-org routing & step-up alignment:** Update posted Slack/Teams cards (`chat.update` / Teams activity update) when an approval is approved, denied, revoked, or expired from any transport so operators never act on stale cards; add per-org notification channel bindings for non-default organizations; align Tier 1/Tier 2 behavior with per-approval WebAuthn step-up (`docs/executor.md` §8) when that lands. | Normal / multi-org schema part. |
+| **S0 (this PR)** | Design document (`docs/operator-approvals.md`) reconciling `#2724`, decided `docs/executor.md` D1 (§8), existing `approvals.rs` / `slack.rs` / `notify.rs` / `policy.rs` / `export_schema.rs` seams, and framing Decisions **D-1** and **D-2**. | Docs only. |
+| **S1** | **Notify-and-deep-link baseline (Tier 1):** Add `GET /ui/approvals/{id}` (single-approval Control Center view showing full 64-hex `payload_sha256`, mismatch banner on cosmetic prefix drift, redacted payload, and `row.display` diff, plus hidden full `expected_payload_sha256` on `POST /ui/approvals/{id}/resolve` with `UaError::conflict_code` `already_resolved` / `approval_mismatch`; transitions **Approve** to `POST /api/approvals/{id}/challenge` + `/resolve` fresh WebAuthn assertion when `docs/executor.md` §8.1 lands). Skip deep-link dispatch and emit a `system_doctor` finding when `public_url` is unset (§3.1). Wire durable approval-parked notifications through the outbox for: (a) Slack Block Kit notify-only cards (`chat.postMessage` via `SLACK_WEB_API` + `UA_SLACK_BOT_TOKEN`, or fallback to existing `notify_webhook_url`), and (b) Microsoft Teams Adaptive Cards (notify-only with `Action.OpenUrl` via `TEAMS_WEBHOOK` / `TEAMS_BOT_API`). Zero chat-resolution authority added. | Normal (egress policy additions reviewed carefully); requires no D-1 sign-off. |
+| **S2** | **Mobile push (guided by D-2):** Add Web Push (VAPID) with minimal hub-served PWA manifest + service worker, `push_subscriptions` table bound to `(org_id, user_id)` with revocation on credential/membership removal and subscription invalidation + re-subscribe warning on VAPID rotation, `WEB_PUSH` `ua_ingress` policy pinned to known browser push-service domains, and ntfy/Pushover adapters. Strictly zero-PII/zero-secret push payloads carrying only `approval_id`, `org`, `tool`, cosmetic `payload_sha256` prefix, and deep-link URL. | Normal (new `ua_ingress` policies + schema part). |
+| **S3** | **Optional chat interactive buttons (Tier 2 — disabled by default; strictly disallowed for production / red-tier / D1 approvals; blocked on D-1):** Add `POST /api/slack/interactions` + Socket Mode `interactive` envelope support (`slack_socket.rs:467-468`) and `POST /api/teams/messages` (Entra/Bot Framework JWT with `iss` + `serviceurl` claim equality + `ENTRA_JWKS` + pinned `serviceUrl` + `Transport::Teams` including exhaustive anonymous prod-action guard at `crates/ua-tools/src/policy.rs:1092`). Require explicit policy allow-list per tool (for both Approve, if D1 is amended for a named lower-risk non-prod tier, and Deny), hard-refuse `always_gated` / `config_revision_*` / deliverable-release / production tools without Control Center passkey step-up, enforce mandatory full 64-hex `expected_payload_sha256` binding, enforce `Authority::Operator` / `OrgRole` and separation of duties, and record `transport = "slack"` / `"teams"` in `approvals.resolved_transport`, `agent.approval.resolved`, and offline evidence receipts. | **Blocked on explicit written amendment to `docs/executor.md` D1** (or explicit sign-off for allow-listed Deny-only buttons relaxing `docs/executor.md:889-890`); auth boundary + `ua-core` / `ua-server` / `ua-tools` / `ua-ingress` changes. |
+| **S4** | **Live card reconciliation, multi-org routing & §8.1 step-up alignment:** Update posted Slack/Teams cards (`chat.update` / Teams activity update) when an approval is approved, denied, revoked, or expired from any transport so operators never act on stale cards; add per-org notification channel bindings for non-default organizations; switch `/ui/approvals/{id}` **Approve** to the `POST /api/approvals/{id}/challenge` + `/resolve` fresh WebAuthn assertion flow (`docs/executor.md` §8.1) when that lands. | Normal / multi-org schema part. |
 
 ---
 
@@ -388,24 +512,38 @@ enforced by `approvals.rs:8-14` and `notify.rs:22-30,174-179`:
 
 Each implementation slice (S1–S4) must include focused tests covering:
 
-1. **Exact digest binding:** Resolving with a mismatched `expected_payload_sha256`
-   returns `approval_mismatch` and leaves the row `pending`; resolving an
-   already-decided or expired row returns `already_resolved`.
-2. **High-risk tool refusal (S3):** Attempting chat-button approval for any
-   `always_gated` tool, `config_revision_commit`, `config_revision_rollback`,
-   or `deliverables::RELEASE_TOOL` fails closed regardless of policy file
-   entries.
+1. **Exact digest binding & conflict compatibility:** Resolving with a
+   mismatched full 64-hex `expected_payload_sha256` returns HTTP `409 Conflict`
+   (`"error": "conflict"`, `reason_code: "approval_mismatch"`) and leaves the
+   row `pending`; resolving an already-decided or expired row returns HTTP
+   `409 Conflict` (`"error": "conflict"`, `reason_code: "already_resolved"`)
+   preserving the existing message shape; cosmetic 12-hex query prefix drift
+   renders the UI mismatch banner without weakening full-digest enforcement.
+2. **High-risk tool & anonymous transport refusal (S3):** Attempting
+   chat-button approval for any `always_gated` tool, `config_revision_commit`,
+   `config_revision_rollback`, or `deliverables::RELEASE_TOOL` fails closed
+   regardless of policy file entries; `check_prod_action`
+   (`crates/ua-tools/src/policy.rs:1092`) refuses `ActorKind::Anonymous` on
+   `Transport::Teams` and every other network `Transport` variant via an
+   exhaustive guard test.
 3. **Anti-spoofing & SSRF:** Invalid/stale/replayed Slack signatures and
-   forged/expired/wrong-audience Teams JWTs return `401` before DB writes;
-   attacker-supplied `serviceUrl` or private/loopback/cloud-metadata Web Push
-   endpoints are refused by `ua_ingress::Outbound` and verified by
-   `tests/ingress_guard.rs`.
-4. **Zero-secret push payloads:** Unit tests assert that mobile push payloads
-   contain no tool argument values, diffs, or secret keys.
-5. **Multi-org isolation:** Default-org webhook/Slack/Teams/push destinations
+   forged/expired/wrong-audience/wrong-issuer Teams JWTs — or Teams invokes
+   whose JWT `serviceurl` claim disagrees with `activity.serviceUrl` — return
+   `401` before DB writes; attacker-supplied `serviceUrl`, non-allow-listed Web
+   Push hosts, and private/loopback/cloud-metadata endpoints are refused by
+   `ua_ingress::Outbound` and verified by `tests/ingress_guard.rs`.
+4. **Zero-secret push payloads & VAPID rotation:** Unit tests assert that
+   mobile push payloads contain no tool argument values, diffs, or secret keys,
+   and that rotating VAPID keys invalidates stored subscriptions and surfaces a
+   re-subscribe warning.
+5. **Unset `public_url` behavior (S1):** When `Config.public_url` is `None`,
+   approval deep-link dispatch is skipped without error, `system_doctor` emits
+   a warning/finding naming `public_url` / `UA_PUBLIC_URL`, and the approval
+   remains resolvable at `/ui/inbox`.
+6. **Multi-org isolation:** Default-org webhook/Slack/Teams/push destinations
    never receive non-default-org approval alerts, and foreign-org callbacks
    answer `not_found`.
-6. **Evidence bundle compatibility:** `tests/evidence_bundle.rs`
+7. **Evidence bundle compatibility:** `tests/evidence_bundle.rs`
    (`every_hub_channel_is_classified_for_egress`) passes and offline
    `ua evidence verify --bundle` verifies `agent.approval.resolved` receipts
    carrying `transport = "ui"`, `"slack"`, and `"teams"`.
