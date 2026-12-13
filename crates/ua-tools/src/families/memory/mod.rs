@@ -521,19 +521,8 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
     let task_title = match task_id {
         Some(t) => {
             let org = ctx.caller.org_id.clone();
-            let title: Option<String> = ctx
-                .hub
-                .db()
-                .read_async(move |c| {
-                    use rusqlite::OptionalExtension;
-                    Ok(c.query_row(
-                        "SELECT title FROM tasks WHERE org_id = ?1 AND id = ?2",
-                        rusqlite::params![org, t],
-                        |r| r.get(0),
-                    )
-                    .optional()?)
-                })
-                .await?;
+            let title =
+                ctx.hub.db().read_async(move |c| ua_store::task_reads::task_title(c, &org, t)).await?;
             Some(title.ok_or_else(|| ua_core::UaError::not_found(format!("no task with id {t}")))?)
         }
         None => None,

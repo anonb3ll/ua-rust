@@ -9,13 +9,16 @@
 //!    task's title plus the query (AND pass first, then OR), ties by note id.
 //!    A note already in the task section is not repeated.
 //!
-//! Every candidate passes the one eligibility filter the other readers use
-//! ([`Eligibility::filter`]): the caller's organization, its `org` notes plus
-//! the `private` notes it owns, no deleted, index, superseded or expired
-//! notes, and with `as_of` the notes valid at that instant. The lexical leg
-//! takes its candidates and its BM25 statistics from eligible notes only, so
-//! a note the caller cannot see neither appears nor moves a visible note's
-//! rank.
+//! Every candidate passes the readers' eligibility rule: the caller's
+//! organization, its `org` notes plus the `private` notes it owns, no
+//! deleted, index, superseded or expired notes, and with `as_of` the notes
+//! valid at that instant. Both sections read through `ua-store`'s scoped
+//! repository reads under that one rule ([`store_eligibility`] of the
+//! [`Eligibility`] `memory_search` builds): the task section through
+//! `memory_lexical::evidence_linked_ids_scoped`, the title section through
+//! `memory_search`'s own lexical leg, whose candidates and BM25 statistics
+//! come from eligible notes only. Each kept note is then loaded by the
+//! scoped [`note::fetch`], so a note the caller cannot see is never read.
 //!
 //! **Budget.** An item costs the chunker's estimate of its title and content
 //! ([`crate::chunks::CHARS_PER_TOKEN`] characters per token, rounded up).
@@ -34,18 +37,18 @@
 //! recall counter (`memory_search` does), so `recall_maintenance`'s "never
 //! recalled" signal stays meaningful.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use rusqlite::Connection;
-use rusqlite::types::Value as SqlValue;
 use serde_json::{Value, json};
 use ua_core::{Config, UaError, UaResult};
 use ua_store::Db;
+use ua_store::memory_lexical;
 
 use super::chunks::{CHARS_PER_TOKEN, embed_source};
-use super::note::{self, Eligibility, NOTE_COLS, Note, mark_untrusted};
+use super::note::{self, Eligibility, Note, mark_untrusted};
 use super::scope::ReadScope;
-use super::search::{lexical_leg, round9};
+use super::search::{lexical_leg, round9, store_eligibility};
 
 /// Largest budget accepted, in estimated tokens.
 pub const MAX_BUDGET: i64 = 200_000;
@@ -75,26 +78,22 @@ pub fn estimate_tokens(title: Option<&str>, content: &str) -> usize {
     embed_source(title, content).chars().count().div_ceil(CHARS_PER_TOKEN)
 }
 
+/// A ranked candidate: the note is loaded only when the budget reaches it.
 struct Candidate {
-    note: Note,
+    id: String,
     section: &'static str,
     why: String,
 }
 
-fn task_notes(conn: &Connection, elig: &Eligibility, task_id: i64) -> UaResult<Vec<Note>> {
-    let f = elig.filter();
-    let sql = format!(
-        "SELECT {NOTE_COLS} FROM memory m WHERE {} AND m.evidence IS NOT NULL AND json_valid(m.evidence) \
-         AND EXISTS (SELECT 1 FROM json_each(m.evidence) e WHERE e.value = ?) \
-         ORDER BY COALESCE(m.salience, 0.5) DESC, m.id ASC LIMIT ?",
-        f.sql
-    );
-    let mut p = f.params;
-    p.push(SqlValue::Text(format!("task:{task_id}")));
-    p.push(SqlValue::Integer(TASK_CANDIDATES));
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(p), Note::from_row)?;
-    Ok(rows.collect::<Result<_, _>>()?)
+/// Task-linked note ids, through `ua-store`'s scoped repository read under
+/// the same eligibility.
+fn task_note_ids(conn: &Connection, elig: &Eligibility, task_id: i64) -> UaResult<Vec<String>> {
+    memory_lexical::evidence_linked_ids_scoped(
+        conn,
+        &store_eligibility(elig),
+        &format!("task:{task_id}"),
+        TASK_CANDIDATES,
+    )
 }
 
 /// Query tokens for the title section: the task title's words, then the
@@ -117,35 +116,32 @@ fn candidates(
 ) -> UaResult<Vec<Candidate>> {
     let mut out: Vec<Candidate> = Vec::new();
     if let Some(t) = task_id {
-        for n in task_notes(conn, elig, t)? {
-            out.push(Candidate { note: n, section: "task", why: format!("evidence ref task:{t}") });
+        for id in task_note_ids(conn, elig, t)? {
+            out.push(Candidate { id, section: "task", why: format!("evidence ref task:{t}") });
         }
     }
     if tokens.is_empty() {
         return Ok(out);
     }
-    let taken: HashSet<String> = out.iter().map(|c| c.note.id.clone()).collect();
+    let taken: HashSet<String> = out.iter().map(|c| c.id.clone()).collect();
     let leg = lexical_leg(conn, tokens, elig, false)?;
-    let ids: Vec<String> =
-        leg.hits.iter().map(|(id, _)| id.clone()).filter(|id| !taken.contains(id)).collect();
-    // The same filter again on the fetch: the leg already admitted only
-    // eligible notes, and this keeps the rows it returns under that rule too.
-    let mut notes = note::fetch_many(conn, &ids, &elig.filter())?;
     // The ranking key `memory_search` gives its lexical leg: AND-pass hits
-    // before OR-pass hits, then BM25 (lower is better).
-    let keys: HashMap<&str, (u8, f64)> =
-        leg.hits.iter().map(|(id, h)| (id.as_str(), (u8::from(!h.and_mode), round9(h.score)))).collect();
-    let key = |id: &str| keys.get(id).copied().unwrap_or((2, 0.0));
-    notes.sort_by(|a, b| {
-        let (ka, kb) = (key(&a.id), key(&b.id));
+    // before OR-pass hits, then BM25 (lower is better), then note id.
+    let mut ranked: Vec<(String, (u8, f64))> = leg
+        .hits
+        .iter()
+        .filter(|(id, _)| !taken.contains(id))
+        .map(|(id, h)| (id.clone(), (u8::from(!h.and_mode), round9(h.score))))
+        .collect();
+    ranked.sort_by(|(ia, ka), (ib, kb)| {
         ka.0.cmp(&kb.0)
             .then(ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
-            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| ia.cmp(ib))
     });
-    for (i, n) in notes.into_iter().enumerate() {
-        let mode = if key(&n.id).0 == 0 { "all terms" } else { "some terms" };
+    for (i, (id, key)) in ranked.into_iter().enumerate() {
+        let mode = if key.0 == 0 { "all terms" } else { "some terms" };
         out.push(Candidate {
-            note: n,
+            id,
             section: "title",
             why: format!("title/query match ({mode}), rank {}", i + 1),
         });
@@ -157,34 +153,35 @@ fn build(conn: &Connection, req: &PackRequest, elig: &Eligibility, tokens: &[Str
     let cands = candidates(conn, elig, req.task_id, tokens)?;
     let budget = req.budget as usize;
     let mut used = 0usize;
-    let mut kept: Vec<(Candidate, usize)> = Vec::new();
+    let mut kept: Vec<(Candidate, Note, usize)> = Vec::new();
     let mut stopped_at = Value::Null;
-    let total = cands.len();
-    for c in cands {
-        let cost = estimate_tokens(c.note.title.as_deref(), &c.note.content);
+    let mut total = 0usize;
+    let mut cands = cands.into_iter();
+    for c in cands.by_ref() {
+        // Both sources admitted only eligible notes; the read is scoped too,
+        // so a row the caller cannot see is never loaded.
+        let Some(n) = note::fetch(conn, &elig.scope, &c.id)? else { continue };
+        total += 1;
+        let cost = estimate_tokens(n.title.as_deref(), &n.content);
         if used + cost > budget {
-            stopped_at = json!({
-                "id": c.note.id,
-                "title": c.note.title,
-                "section": c.section,
-                "tokens": cost,
-            });
+            stopped_at = json!({ "id": n.id, "title": n.title, "section": c.section, "tokens": cost });
             break;
         }
         used += cost;
-        kept.push((c, cost));
+        kept.push((c, n, cost));
     }
-    let linked: Vec<String> = kept.iter().flat_map(|(c, _)| c.note.linked_ids()).collect();
+    total += cands.len();
+    let linked: Vec<String> = kept.iter().flat_map(|(_, n, _)| n.linked_ids()).collect();
     let seen = note::visible_ids(conn, &elig.scope, &linked)?;
     let items: Vec<Value> = kept
         .iter()
-        .map(|(c, cost)| {
-            let mut item = c.note.summary_seen(&seen);
-            item["content"] = json!(c.note.content);
+        .map(|(c, n, cost)| {
+            let mut item = n.summary_seen(&seen);
+            item["content"] = json!(n.content);
             item["section"] = json!(c.section);
             item["why"] = json!(c.why);
             item["tokens"] = json!(cost);
-            item["citation"] = json!({ "note_id": c.note.id, "section": c.section });
+            item["citation"] = json!({ "note_id": n.id, "section": c.section });
             mark_untrusted(&mut item);
             item
         })

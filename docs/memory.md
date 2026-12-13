@@ -1091,9 +1091,12 @@ count as recalls** and do not touch access counters, so `recall_maintenance`'s
 sections: notes carrying `task:<task_id>` (highest salience first), then notes
 the scoped BM25 leg matches for the task's title plus `query` (all-terms
 matches first, then BM25), each tie broken by note id; a note in the first
-section is not repeated in the second. Both read through the same eligibility
-filter as `memory_search` and `memory_list`, and the lexical leg is the one
-`memory_search` uses, so its statistics stay eligible-only. The semantic leg is
+section is not repeated in the second. Both sections read through `ua-store`
+repository reads under the eligibility `memory_search` builds: the task section
+through `memory_lexical::evidence_linked_ids_scoped`, the title section through
+`memory_search`'s own lexical leg, so its statistics stay eligible-only. Kept
+notes are loaded by the scoped single-note read; the task title comes from
+`ua_store::task_reads::task_title` in the caller's organization. The semantic leg is
 not used, so a pack does not depend on whether an embedder is available. An
 item costs `ceil(chars(title + "\n\n" + content) / 4)` tokens. The pack is a
 prefix of the ranked candidates: the first item that does not fit ends it, no

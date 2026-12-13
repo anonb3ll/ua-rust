@@ -1132,6 +1132,39 @@ pub fn related_memory_scoped(
     Ok(out)
 }
 
+/// Ids of the notes `elig` admits that carry `evidence_ref` (for example
+/// `task:42`) in their `evidence` list, highest salience first, ties by note
+/// id, at most `limit`, for `context_pack`'s task section
+/// (`docs/memory.md` §6). The eligibility predicate is the one the scoped
+/// lexical corpus uses, so a note the caller cannot see is never returned.
+/// A read only: it writes no counter.
+pub fn evidence_linked_ids_scoped(
+    conn: &Connection,
+    elig: &MemoryEligibility,
+    evidence_ref: &str,
+    limit: i64,
+) -> UaResult<Vec<String>> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let (filter_sql, mut p) = build_eligibility_sql(elig);
+    let author_sql = if elig.author.is_some() { " AND m.author = ?" } else { "" };
+    let sql = format!(
+        "SELECT m.id FROM memory m WHERE {filter_sql}{author_sql} \
+         AND m.evidence IS NOT NULL AND json_valid(m.evidence) \
+         AND EXISTS (SELECT 1 FROM json_each(m.evidence) e WHERE e.value = ?) \
+         ORDER BY COALESCE(m.salience, 0.5) DESC, m.id ASC LIMIT ?"
+    );
+    if let Some(a) = &elig.author {
+        p.push(SqlValue::Text(a.clone()));
+    }
+    p.push(SqlValue::Text(evidence_ref.to_string()));
+    p.push(SqlValue::Integer(limit));
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(p.iter()), |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
 /// Bulk-insert `count` synthetic notes in a single transaction for the
 /// 100,000-note stopword-heavy lexical latency benchmark (`docs/memory.md` §3,
 /// acceptance item 29).

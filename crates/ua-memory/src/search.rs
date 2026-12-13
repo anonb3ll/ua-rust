@@ -88,6 +88,22 @@ pub(crate) struct LexicalLeg {
     pub(crate) contradictions: Option<HashMap<String, i64>>,
 }
 
+/// `elig` as `ua-store`'s structured eligibility: the same predicate, built
+/// inside `ua-store` for the repository reads that take it.
+pub(crate) fn store_eligibility(elig: &Eligibility) -> MemoryEligibility {
+    MemoryEligibility {
+        org: elig.scope.org.clone(),
+        owner_binds: elig.scope.vis.memory_owner_binds(),
+        tags: elig.tags.clone(),
+        author: elig.author.clone(),
+        source_host: elig.source_host.clone(),
+        include_expired: elig.include_expired,
+        as_of: elig.as_of.clone(),
+        now: elig.now.clone(),
+        exclude_index_notes: !note::wants_index_notes(&elig.tags),
+    }
+}
+
 /// The scoped BM25 leg (`docs/memory.md` §3): candidates and statistics come
 /// only from notes `elig` admits. A pure read: it bumps no counter, so
 /// `context_pack` reuses it as is.
@@ -100,17 +116,7 @@ pub(crate) fn lexical_leg(
     let (w_title, w_content, w_tags) = rank::BM25_WEIGHTS;
     let weights = [w_title, w_content, w_tags];
     let _snap = ReadSnapshot::open(conn)?;
-    let lex_elig = MemoryEligibility {
-        org: elig.scope.org.clone(),
-        owner_binds: elig.scope.vis.memory_owner_binds(),
-        tags: elig.tags.clone(),
-        author: elig.author.clone(),
-        source_host: elig.source_host.clone(),
-        include_expired: elig.include_expired,
-        as_of: elig.as_of.clone(),
-        now: elig.now.clone(),
-        exclude_index_notes: !note::wants_index_notes(&elig.tags),
-    };
+    let lex_elig = store_eligibility(elig);
     let (corpus, contradictions) = if collect_contradictions {
         let (c, map) = EligibleCorpus::for_eligibility_with_contradictions(
             conn,
