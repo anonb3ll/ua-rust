@@ -5,10 +5,10 @@
 > begin once the upfront decisions (`D-1`–`D-4`) are confirmed.
 
 This document specifies the production self-hosting deliverables for `ua-rust`:
-a Kubernetes Helm chart, extended Docker Compose profiles, a zero-network
-air-gap bundle with the pinned embedding model included, a FIPS TLS build
-(`rustls` on `aws-lc-rs` FIPS), and the boundary for enterprise identity and
-provisioning (OIDC profiles, SAML 2.0, and SCIM 2.0).
+a Kubernetes Helm chart, composable Docker Compose override files, a
+zero-network air-gap bundle with the pinned embedding model included, a FIPS
+TLS build (`rustls` on `aws-lc-rs` FIPS), and the boundary for enterprise
+identity and provisioning (OIDC profiles, SAML 2.0, and SCIM 2.0).
 
 All deployment templates and examples use neutral placeholders (`hub.example.com`,
 `replace-with-your-bucket`, `operator`, `builder-1`) and preserve the security
@@ -23,7 +23,7 @@ Resolve these four decisions before starting slices `S2`–`S5`:
 
 | ID | Decision | Options | Default recommendation | Blocks |
 |---|---|---|---|---|
-| **D-1** | **FIPS validation scope & Linux target** | **(A)** Ship **FIPS TLS transport** (`rustls` on `aws-lc-rs/fips` CMVP module, glibc Linux target) in Q2 `S4`, with a tracked follow-up slice to migrate non-TLS primitives (`sha2`, `aes-gcm`, `hmac`, `ed25519-dalek`, cookies) before claiming full FIPS 140-3 application mode. **(B)** Block `S4` until every workspace crypto primitive runs inside the CMVP boundary. **(C)** FIPS-compatible (`aws-lc-rs` without CMVP `fips` self-test) only. | **(A)** Ship verified FIPS TLS (`aws-lc-rs/fips` + startup `fips() == true` assertion) on pinned Debian/glibc Linux in `S4`; document the exact CMVP boundary honestly and never claim full FIPS 140-3 mode until the non-TLS primitive migration closes. Avoid static musl for `aws-lc-fips-sys` due to CMVP module build/integrity constraints. | `S4` |
+| **D-1** | **FIPS validation scope & Linux target** | **(A)** Ship **TLS backed by a FIPS 140-3 validated module** (`rustls` on `aws-lc-rs/fips` CMVP module, glibc Linux target) in Q2 `S4`, with a tracked follow-up task to migrate non-TLS primitives (`sha2`, `aes-gcm`, `hmac`, `ed25519-dalek`, cookie AEAD) before claiming full FIPS 140-3 application mode. **(B)** Block `S4` until every workspace crypto primitive runs inside the CMVP boundary. **(C)** FIPS-compatible (`aws-lc-rs` without CMVP `fips` self-test) only. | **(A)** Ship verified FIPS-module TLS (`aws-lc-rs/fips` + startup `fips() == true` assertion) on pinned Debian/glibc Linux in `S4`; document the exact CMVP boundary honestly and never claim full FIPS 140-3 mode until the tracked non-TLS primitive migration closes. Avoid static musl for `aws-lc-fips-sys` due to CMVP module build/integrity constraints. | `S4` |
 | **D-2** | **Helm backup & replication default + encryption responsibility** | **(A)** Litestream continuous WAL sidecar opt-in (`litestream.enabled: false`), scheduled `ua backup --dir` opt-in (`backup.enabled: false`), with chart validation refusing plaintext offsite replication unless the operator explicitly acknowledges bucket SSE-KMS or configures client-side `age` encryption. **(B)** Enable Litestream by default (requires object-storage credentials at install time). | **(A)** Keep both opt-in at chart install so air-gapped or local evaluations start cleanly, provide a hardened `values-prod.yaml` enabling Litestream (with mandatory SSE-KMS / CSE acknowledgement) plus periodic verified `ua backup --dir` snapshots, and require out-of-band backup of `UA_MANAGED_SECRET_KEY`. | `S2` |
 | **D-3** | **SAML 2.0 relying-party architecture** | **(A)** OIDC-first in Q2 (`S5a` building on `#3007`) + native in-hub Rust SAML 2.0 SP (`S5b`) as a dedicated, isolated slice with strict XMLDSig/XSW test corpus. **(B)** OIDC-only inside `ua-server`; support SAML 2.0 strictly via a documented external SAML-to-OIDC broker (Dex / Keycloak) so XML parsing stays out of the hub binary. | **(A)** with `S5a` (Enterprise OIDC) shipping first and `S5b` gated on selecting an audited XMLDSig/SAML Rust crate (or falling back to **(B)** if no crate meets security review criteria). | `S5b` |
 | **D-4** | **Helm chart hosting & release distribution** | **(A)** Publish the Helm chart as an OCI artifact on GHCR alongside the container image (`oci://ghcr.io/<org>/charts/ua-hub`) and include the signed `.tgz` inside the air-gap bundle. **(B)** Host a separate `helm-charts` GitHub Pages repository. | **(A)** OCI chart on GHCR, version-locked with `ua` releases and signed with cosign alongside the container image (`#2999`), plus `.tgz` vendored in the air-gap bundle. | `S2`, `S3` |
@@ -50,7 +50,7 @@ container and operational invariants:
   `/var/lib/ua-rust-workspace` (`deploy/docker/Dockerfile:16-17,34-36,45`,
   `deploy/docker/compose.yaml:30-32`). `ua doctor`'s `workspace_location` check
   fails whenever the workspace (or an `agent_workspaces` root) is inside or
-  contains `$UA_HOME`. Every Compose profile and Helm manifest preserves two
+  contains `$UA_HOME`. Every Compose override and Helm manifest preserves two
   distinct mounts.
 - **Concrete drift to fix in `S1` (`deploy/docker/Dockerfile:42-43`):**
   `Dockerfile` currently sets `FASTEMBED_CACHE_DIR=/var/lib/ua-rust/models` and
@@ -80,8 +80,11 @@ container and operational invariants:
        needing pod IPs in `allowed_hosts`.
     2. Checks `state.shutdown.is_cancelled()` first; returns
        `503 Service Unavailable` (`{"ok":false,"ready":false,"reason":"draining"}`)
-       as soon as shutdown begins so Kubernetes `Service` endpoints stop routing
-       traffic before the `10s` drain completes.
+       as soon as shutdown begins. Note that Kubernetes already marks a
+       terminating pod `NotReady` and removes it from `Service` endpoints upon
+       `SIGTERM` before a periodic probe runs; `/readyz`'s value is exposing the
+       `draining` state immediately to external load balancers and probes *and*
+       continuously gating readiness on SQLite store health below.
     3. Runs a bounded lightweight SQLite read (`SELECT 1` on a pooled reader
        with a short timeout, e.g. `500ms`) and returns `503`
        (`{"ok":false,"ready":false,"reason":"store_unavailable"}`) if the store
@@ -97,6 +100,11 @@ container and operational invariants:
     `CAPPED_TARGETS` filter (`rmcp`, `tungstenite`, `tokio_tungstenite` never
     below `info`, `crates/ua-cli/src/main.rs:280-303`) so credentials in wire
     debug logs cannot leak into JSON log streams.
+  - **No double export with `[telemetry]`:** `docs/telemetry.md` defers OTLP log
+    records to its S3 slice, so enabling both `UA_LOG_FORMAT=json` and
+    `[telemetry]` sends structured JSON logs strictly to stderr (for container
+    log collectors) and traces/spans to the OTLP collector without duplicating
+    log lines.
 
 ---
 
@@ -155,8 +163,9 @@ The Helm chart therefore enforces:
     and initial 133 MB ONNX model SHA-256 verification).
   - `livenessProbe`: `HTTP GET /healthz` (`periodSeconds: 30`, `timeoutSeconds: 5`).
   - `readinessProbe`: `HTTP GET /readyz` (`periodSeconds: 5`, `timeoutSeconds: 2`,
-    `failureThreshold: 2`) so endpoints drop immediately when `SIGTERM` cancels
-    `AppState::shutdown`.
+    `failureThreshold: 2`) — Kubernetes already removes terminating pods from
+    `Service` endpoints before a probe fires, so the probe's value is surfacing
+    the `draining` state *and* gating traffic on the live SQLite store check.
 
 ### 2.2 SecurityContext & filesystem hardening
 
@@ -211,45 +220,66 @@ The chart supports two complementary backup mechanisms (see `D-2`):
    - **Restore runbook invariant (`deploy/litestream/litestream.yml:7-10`,
      `docs/operations.md:213-216`):** Litestream does **not** participate in
      `HubLock` (`ua.db.hub.lock`). To restore:
-     1. Scale the `StatefulSet` to `replicas: 0` and verify the pod has fully
+     1. **Mandatory precondition — verify `UA_MANAGED_SECRET_KEY`:** confirm the
+        original `UA_MANAGED_SECRET_KEY` (`crates/ua-core/src/config.rs:520-525`)
+        is present in the target cluster `Secret` (recovered from KMS / secret
+        manager). Litestream and `ua backup` both replicate `ua.db` only;
+        without the matching key, a "successful" restore silently loses access
+        to the encrypted managed secret store.
+     2. Scale the `StatefulSet` to `replicas: 0` and verify the pod has fully
         terminated (stopping both `ua serve` and the Litestream sidecar).
-     2. Attach a maintenance Job/pod to the PVC, fetch the target replica or
+     3. Attach a maintenance Job/pod to the PVC, fetch the target replica or
         `ua backup` snapshot, and verify it with
         `ua restore --from <path> --dry-run [--expected-sha256 <hex>]`.
-     3. Run `ua restore --from <path> --force --expected-sha256 <hex> --revoke-sessions`.
-     4. Remove the maintenance pod and scale the `StatefulSet` back to `replicas: 1`.
+     4. Run `ua restore --from <path> --force --expected-sha256 <hex> --revoke-sessions`.
+     5. Remove the maintenance pod and scale the `StatefulSet` back to `replicas: 1`.
         Expect Litestream to initialize a new WAL generation cleanly.
 2. **Scheduled verified snapshots (`ua backup --dir`, `docs/operations.md:88-209`):**
    - Produces self-contained, `VACUUM INTO` compacted snapshots + `.sha256.json`
      manifests, optionally encrypted with `age` (`--age-recipient`) and uploaded
      to object storage.
-   - **RWO PVC scheduling constraint:** A separate Kubernetes `CronJob` pod
-     cannot mount an already-attached `ReadWriteOnce` PVC on a different node
-     (and fails completely under `ReadWriteOncePod`). The chart therefore
-     provides two modes:
-     - **Co-located backup runner (recommended with RWO):** a lightweight
-       scheduled sidecar or `CronJob` with strict `podAffinity` to the `ua-hub`
-       pod (on CSI drivers that permit multi-pod RWO on the same node), running
-       `ua backup --dir` under the shared `HubLock` (`docs/operations.md:90-92`).
-     - **Separate backup PVC + `kubectl exec` / sidecar trigger:** writes
-       verified snapshots to a dedicated backup volume or pushes directly to
-       object storage.
+   - **Lock safety (`HubLock` shared):** `ua backup` acquires `HubLock` in
+     **shared** mode (`crates/ua-store/src/lock.rs:29-74`,
+     `docs/operations.md:90-92`), so it is safe to run alongside a live
+     `ua serve` process, but **never** concurrently with `ua restore` or
+     `ua import` (which require `HubLock` exclusively).
+   - **Explicit ordered RWO backup path:** Because a separate Kubernetes
+     `CronJob` pod cannot mount an already-attached `ReadWriteOnce` PVC on a
+     different node (and fails completely under `ReadWriteOncePod`), the chart
+     establishes one ordered default path:
+     1. **Default scheduled path — co-located sidecar or `CronJob` with hard
+        `podAffinity`:** run scheduled `ua backup --dir` either in a co-located
+        backup sidecar container inside the `ua-hub` pod (works on every CSI
+        driver, including `ReadWriteOncePod`) or as a `CronJob` with hard
+        `requiredDuringSchedulingIgnoredDuringExecution` `podAffinity` to the
+        `ua-hub` pod (when the CSI driver permits multi-pod RWO mounts on the
+        same node), writing to a separate backup PVC or pushing straight to
+        object storage.
+     2. **Always-works on-demand / 2 a.m. path — `kubectl exec` into the ready
+        `ua-hub-0` pod:** run `kubectl exec ua-hub-0 -c ua-hub -- ua backup --dir <dest>`
+        directly inside the running pod, where both the `ua` binary and the
+        `/var/lib/ua-rust` PVC are already mounted (and `HubLock` shared lets
+        the backup complete cleanly beside `ua serve`).
 3. **Out-of-band secret backup:** `UA_MANAGED_SECRET_KEY`
    (`crates/ua-core/src/config.rs:520-525`) is never written into `ua.db`; it
    must be backed up separately in the cluster's KMS or secret manager
-   (`docs/operations.md:101-104`).
+   (`docs/operations.md:101-104`) and verified before any restore or air-gap
+   deployment (see §2.3 step 1 and §4.4).
 
 ### 2.4 Ingress, reverse proxy, corporate CAs, and `NetworkPolicy`
 
 - **Proxy & WebAuthn environment:**
   - `UA_PUBLIC_URL=https://hub.example.com` (`crates/ua-core/src/config.rs:224`)
     — automatically adds `hub.example.com` to `effective_allowed_hosts`
-    (`crates/ua-server/src/guard.rs:89-100`).
+    (`crates/ua-server/src/guard.rs:89-100`). Chart validation
+    (`values.schema.json`) fails fast on any non-`https://` `UA_PUBLIC_URL`
+    rather than deferring detection to `ua doctor`.
   - `UA_TRUSTED_PROXIES=<ingress-controller-cidr>`
     (`crates/ua-core/src/config.rs:104,1160-1174`) — set explicitly to the
-    Ingress controller pod/node CIDR, **never** loopback (`127.0.0.1`/`::1`),
-    which `ua doctor`'s `trusted_proxies` check flags
-    (`crates/ua-cli/src/ops/doctor.rs:287-310`).
+    Ingress controller pod/node CIDR, **never** loopback (`127.0.0.1`/`::1` or
+    `127.0.0.0/8`/`::1/128`), which both `values.schema.json` (fail-fast at
+    render/install time) and `ua doctor`'s `trusted_proxies` check
+    (`crates/ua-cli/src/ops/doctor.rs:287-310`) reject.
   - `UA_WEBAUTHN_RP_ID=hub.example.com` (`crates/ua-core/src/config.rs:263-264`,
     defaults to the host of `UA_PUBLIC_URL`).
   - Ingress annotations configure SSE-friendly read timeouts (`proxy-read-timeout`,
@@ -257,24 +287,42 @@ The chart supports two complementary backup mechanisms (see `D-2`):
 - **Custom corporate CA bundle:**
   - `ua-ingress` verifies outbound TLS using `rustls-platform-verifier = "0.7"`
     (`crates/ua-ingress/Cargo.toml:33`, `crates/ua-ingress/src/socket.rs:81`).
-  - The chart supports `tls.extraCaConfigMap` mounted read-only into
-    `/etc/ssl/certs/ca-certificates.crt` (or `SSL_CERT_FILE` / `SSL_CERT_DIR`)
-    so outbound calls to internal OIDC/SAML IdPs, private object stores, or
-    internal anchor witnesses trust corporate root CAs without disabling TLS
-    verification.
+  - Do **not** mount a single-CA ConfigMap directly over
+    `/etc/ssl/certs/ca-certificates.crt` outside an air gap — doing so replaces
+    the system public root CAs and breaks public endpoints (GitHub, Slack,
+    public IdPs). Instead, `tls.extraCaConfigMap` supports the two patterns
+    honored by `rustls-platform-verifier` on Linux:
+    1. **Combined CA bundle (`SSL_CERT_FILE`):** mount a ConfigMap containing
+       system roots plus corporate root CAs (or generated by a non-root init
+       step) and point `SSL_CERT_FILE` at it.
+    2. **Additive CA directory (`SSL_CERT_DIR`):** mount the corporate CA `.pem`
+       into a directory referenced by `SSL_CERT_DIR` alongside the system trust
+       store.
+    This lets outbound calls to internal OIDC/SAML IdPs, private object stores,
+    or internal anchor witnesses trust corporate root CAs without disabling TLS
+    verification or breaking public roots.
 - **`NetworkPolicy` (enabled by default in `values-prod.yaml`):**
   - **Default-deny ingress:** allow TCP `8765` only from the configured Ingress
     controller namespace/pod selector (plus optional Prometheus/probe rules if
     needed).
-  - **Default-deny egress:** allow only explicitly configured destinations:
+  - **Default-deny egress:** standard Kubernetes `NetworkPolicy` egress rules
+    cannot express hostnames — they match only pod/namespace selectors and
+    `ipBlock` CIDRs. External destinations (object storage, enterprise IdP,
+    anchor witness, and optional integrations) must therefore be configured as
+    explicit `ipBlock` CIDRs in `values-prod.yaml`, or enforced via a CNI that
+    supports FQDN egress policies (e.g. Cilium `CiliumNetworkPolicy` or Calico
+    `GlobalNetworkPolicy`):
     - cluster DNS (`53/udp`, `53/tcp` to `kube-dns`),
-    - object storage endpoint (when Litestream or offsite `ua backup` is enabled),
-    - enterprise IdP endpoint (when OIDC/SAML is enabled),
-    - ledger anchor witness (`UA_LEDGER_ANCHOR_URL`, when enabled),
+    - object storage endpoint CIDR/FQDN (when Litestream or offsite `ua backup` is enabled),
+    - enterprise IdP endpoint CIDR/FQDN (when OIDC/SAML is enabled),
+    - ledger anchor witness CIDR/FQDN (`UA_LEDGER_ANCHOR_URL`, when enabled),
     - optional GitHub/Slack/Zulip integrations (off by default).
   - In `values-airgap.yaml`, external internet egress is completely absent.
 - **Structured logging:** sets `UA_LOG_FORMAT=json` and configurable `UA_LOG`
-  (default `info`) for container log collectors and SIEM pipelines.
+  (default `info`) for container log collectors and SIEM pipelines. Because
+  `docs/telemetry.md` defers OTLP log records to its S3 slice, enabling both
+  `UA_LOG_FORMAT=json` and `[telemetry]` does not double-export logs: JSON log
+  lines go to stderr and spans go to the OTLP collector.
 
 ### 2.5 Chart directory layout
 
@@ -284,7 +332,7 @@ deploy/helm/ua-hub/
 ├── values.yaml                  # Minimal hardened defaults
 ├── values-prod.yaml             # Production Ingress, NetworkPolicy, JSON logs, Litestream template
 ├── values-airgap.yaml           # Local registry, pre-mounted models, zero external egress
-├── values.schema.json           # JSON Schema validation (enforces replicaCount == 1, etc.)
+├── values.schema.json           # JSON Schema validation (enforces replicaCount == 1, https UA_PUBLIC_URL, non-loopback UA_TRUSTED_PROXIES)
 └── templates/
     ├── _helpers.tpl
     ├── statefulset.yaml
@@ -299,7 +347,7 @@ deploy/helm/ua-hub/
 
 ---
 
-## 3. Production Docker Compose profiles (`deploy/docker/compose.yaml`)
+## 3. Production Docker Compose overrides (`deploy/docker/compose*.yaml`)
 
 Keep the default `docker compose up` target in `deploy/docker/compose.yaml:1-46`
 unchanged in security posture: minimal, control-plane-only, hardened
@@ -307,14 +355,17 @@ unchanged in security posture: minimal, control-plane-only, hardened
 `UA_ENFORCE_AUTH=true`, and loopback-bound on both `127.0.0.1:8765` and
 `[::1]:8765`.
 
-`S1` adds three opt-in Compose `profiles` (composable, e.g.
-`docker compose --profile litestream --profile proxy up -d`):
+Because Docker Compose `profiles:` are strictly additive — they only decide
+whether a service starts and cannot strip the default bridge network, replace
+`build:`, or alter `networks`/`volumes` on the base `ua-hub` service — `S1`
+ships explicit, composable **override files** applied with `-f` (e.g.
+`docker compose -f deploy/docker/compose.yaml -f deploy/docker/compose.litestream.yaml -f deploy/docker/compose.proxy.yaml up -d`):
 
-| Profile | Purpose | Key additions |
+| Override file | Invocation & purpose | Key overrides / additions |
 |---|---|---|
-| `--profile litestream` | Continuous SQLite WAL replication | Adds a hardened `litestream` service (`10001:10001`, `read_only: true`, `cap_drop: [ALL]`) sharing `ua_data:/var/lib/ua-rust` and mounting `deploy/litestream/litestream.yml` read-only. Replicates to customer S3/MinIO with encryption warning in comments. |
-| `--profile proxy` | TLS termination for remote access | Adds a reverse proxy service (Caddy or nginx) on a dedicated internal Compose network (`ua_edge`), binding host `443`/`80` and forwarding to `ua-hub:8765`. Documents setting `UA_PUBLIC_URL`, `UA_TRUSTED_PROXIES` to the internal proxy subnet (never loopback), `UA_WEBAUTHN_RP_ID`, and `UA_LOG_FORMAT=json`. |
-| `--profile airgap` | Zero-egress offline execution | Uses a pre-loaded local image tag (no online build/pull), attaches `ua-hub` to an `internal: true` Compose network (no default route), mounts pre-verified model files at `/var/lib/ua-rust/models/bge-small-en-v1.5/ea104dacec62c0de699686887e3f920caeb4f3e3:ro` (or uses an air-gap image with them baked in), sets `[memory] embedder = "local"` (`crates/ua-core/src/config.rs:582-608`), and sets `UA_LEDGER_ANCHOR_INTERVAL_S=0` (`crates/ua-core/src/config.rs:328-331`). |
+| `deploy/docker/compose.litestream.yaml` | `-f compose.yaml -f compose.litestream.yaml` — continuous SQLite WAL replication | Adds a hardened `litestream` service (`10001:10001`, `read_only: true`, `cap_drop: [ALL]`) sharing `ua_data:/var/lib/ua-rust` and mounting `deploy/litestream/litestream.yml:ro`. Replicates to customer S3/MinIO with encryption warning in comments. |
+| `deploy/docker/compose.proxy.yaml` | `-f compose.yaml -f compose.proxy.yaml` — TLS termination for remote access | Adds a reverse proxy service (Caddy or nginx) on a dedicated Compose network (`ua_edge`), attaches `ua-hub` to `ua_edge`, binds host `443`/`80`, and forwards to `ua-hub:8765`. Documents setting `UA_PUBLIC_URL`, `UA_TRUSTED_PROXIES` to the internal proxy subnet (never loopback), `UA_WEBAUTHN_RP_ID`, and `UA_LOG_FORMAT=json`. |
+| `deploy/docker/compose.airgap.yaml` | `-f compose.yaml -f compose.airgap.yaml` — zero-egress offline execution | Overrides `ua-hub` directly so the base bridge network and online build are removed: switches to a pre-loaded local image (`pull_policy: never`, removing `build:`), enforces zero egress via `network_mode: none` (strict offline/smoke mode) or replaces `ua-hub`'s network membership with a dedicated `internal: true` network (`ua_airgap`, no default route, never joined to the default bridge) when enclave-local ingress is needed, mounts pre-verified model files at `/var/lib/ua-rust/models/bge-small-en-v1.5/ea104dacec62c0de699686887e3f920caeb4f3e3:ro` (or uses an air-gap image with them baked in), sets `[memory] embedder = "local"` (`crates/ua-core/src/config.rs:582-608`), and sets `UA_LEDGER_ANCHOR_INTERVAL_S=0` (`crates/ua-core/src/config.rs:328-331`). |
 
 ---
 
@@ -403,8 +454,27 @@ ua-airgap-<version>-<arch>/
   at a customer-local witness inside the air-gapped enclave.
 - **Zero-outbound-network runtime invariant:** with `[memory] embedder = "local"`
   (`crates/ua-core/src/config.rs:582-608`), `UA_LEDGER_ANCHOR_INTERVAL_S=0` (or
-  local witness), and no remote telemetry/Slack/GitHub/Zulip configured, `ua
-  serve` performs **zero** outbound network connections at startup or runtime.
+  local witness), and no remote telemetry/Slack/GitHub/Zulip configured,
+  `ua serve` makes **no outbound network connections on its own** at startup or
+  idle runtime. Because agents can still invoke outbound tools at runtime,
+  air-gapped operators should also disable agent-invoked egress paths in
+  policy/config (`web_fetch`, `web_search`, remote MCP gateway servers, and
+  outbound notify webhooks); running under `network_mode: none` (Compose
+  air-gap / `A7`) or default-deny `NetworkPolicy` (Helm `values-airgap.yaml`)
+  enforces zero egress at the network layer regardless.
+- **Air-gap bundle & transfer checklist (mandatory preconditions):**
+  1. Verify `ua-airgap-<version>-<arch>.tar.zst.sha256` and the
+     `.sigstore.json` cosign bundle on a staging host before transfer, then run
+     `sha256sum -c SHA256SUMS` inside the enclave.
+  2. Provision and back up **`UA_MANAGED_SECRET_KEY`** out of band in the
+     enclave's KMS or secret store before first start and before any database
+     restore (`ua.db` backups/replicas do not contain this key; omitting it
+     silently loses decryption of the managed secret store).
+  3. Load container images offline (`docker load` / local registry push) and
+     verify `deploy/docker/compose.airgap.yaml` (`pull_policy: never`,
+     `network_mode: none` or `internal: true` network) or `values-airgap.yaml`.
+  4. Verify pinned model files (and `ORT_DYLIB_PATH` when built with
+     `embeddings-dynamic`) via the preflight checks below.
 - **Preflight checks:**
   - Existing: `ua memory models status --verify --json`
     (`crates/ua-cli/src/ops/memory_models.rs:78-88,108-125`) hashes every pinned
@@ -427,7 +497,8 @@ ua-airgap-<version>-<arch>/
 ### 5.1 Current TLS provider state (`origin/main` `8716146e`)
 
 Today, TLS across the workspace is pinned to `rustls 0.23` with the `ring`
-provider so default builds need no C toolchain:
+provider so default TLS builds need no extra CMake/Go/FIPS toolchain (note
+`rusqlite` `bundled` in the workspace `Cargo.toml` still requires a C compiler):
 
 - **Crate manifests:**
   - `crates/ua-ingress/Cargo.toml:27-33`: `reqwest 0.13` (`rustls-no-provider`),
@@ -454,24 +525,28 @@ provider so default builds need no C toolchain:
    - Extend `crates/ua-ingress/tests/ingress_guard.rs` with a ratchet forbidding
      `rustls::crypto::ring::` or `rustls::crypto::aws_lc_rs::` outside
      `crates/ua-ingress/src/tls.rs`.
-2. **Workspace Cargo features & compile-time exclusivity:**
-   - Add `tls-ring` (included in `default`) and `fips` (off by default) to
-     `ua-ingress`, forwarded through `ua-tools`, `ua-server`, `ua-import`, and
-     `ua-cli`.
-   - `fips` enables `rustls/fips` (which pulls `aws-lc-rs/fips` +
-     `aws-lc-fips-sys` and restricts `rustls` cipher suites, key-exchange groups,
-     and signature algorithms to FIPS-approved sets) and switches `tokio-rustls`
-     from `ring` to `aws_lc_rs`.
-   - Guard against Cargo feature unification errors in `ua-ingress/src/tls.rs`:
-     ```rust
-     #[cfg(all(feature = "tls-ring", feature = "fips"))]
-     compile_error!("features `tls-ring` and `fips` are mutually exclusive; build FIPS with `--no-default-features --features \"...,fips\"`");
-
-     #[cfg(not(any(feature = "tls-ring", feature = "fips")))]
-     compile_error!("enable either `tls-ring` (default) or `fips`");
-     ```
+2. **Workspace Cargo features (`--no-default-features` safe):**
+   - Keep `ring` as the baseline TLS provider whenever `fips` is off
+     (`#[cfg(not(feature = "fips"))]`), and add `fips` (off by default) as the
+     **only** TLS switch on `ua-ingress`, forwarded through `ua-tools`,
+     `ua-server`, `ua-import`, and `ua-cli`.
+   - Do **not** gate `ring` behind a `tls-ring` default feature and do **not**
+     emit a `compile_error!` when `fips` is disabled: CI runs
+     `cargo clippy --workspace --all-targets --no-default-features` and
+     `cargo nextest run --workspace --no-default-features` on every PR
+     (`.github/workflows/ci.yml:92,98,142-153`), so the lean
+     `--no-default-features` build must continue to compile cleanly with `ring`.
+   - Enabling `--features fips` turns on `rustls/fips` (which pulls
+     `aws-lc-rs/fips` + `aws-lc-fips-sys` and restricts `rustls` cipher suites,
+     key-exchange groups, and signature algorithms to FIPS-approved sets) and
+     `tokio-rustls/aws_lc_rs`. Inside `ua-ingress/src/tls.rs`,
+     `#[cfg(feature = "fips")]` unconditionally selects
+     `rustls::crypto::aws_lc_rs::default_provider()` instead of `ring`, so
+     `--features fips` cleanly overrides the baseline provider without breaking
+     `--no-default-features`.
    - `ua-tools` and `ua-server` drop their redundant direct `rustls` `ring`
-     features, relying on `ua-ingress` to select the single active provider.
+     features, relying on `ua-ingress::tls` as the single provider selection
+     seam.
 3. **Fail-closed startup verification:**
    - When compiled with `--features fips`, `ua_ingress::tls::install_crypto_provider()`
      runs at `ua serve` (and outbound-capable CLI) startup, installs
@@ -502,10 +577,12 @@ operators and auditors have an accurate compliance boundary:
 | Passkeys / WebAuthn | ECDSA / RSA / SHA-256 | `webauthn-rs 0.6` (`crates/ua-server/Cargo.toml:65`) | Outside CMVP (transitive crypto) | Audit `cargo tree -e features` under `fips`; confirm whether OpenSSL-FIPS or `aws-lc-rs` backend is required. |
 | Randomness | CSPRNG | `rand 0.9` / OS `getrandom` (`Cargo.toml:42`) | OS CSPRNG | Audit / route key generation through `aws-lc-rs::rand` FIPS DRBG under `fips`. |
 
-**Claim discipline:** Until the follow-up primitive migration is completed and
-verified, `S4` artifacts are documented strictly as **FIPS-validated TLS
-transport (`rustls` on `aws-lc-rs` FIPS)** and must not be marketed as full
-end-to-end FIPS 140-3 application validation.
+**Claim discipline & tracked follow-up:** Until the follow-up primitive
+migration (tracked as a dedicated hub task filed with `S4` covering `sha2`,
+`aes-gcm`, `hmac`, `ed25519-dalek`, cookie AEAD, and key-generation CSPRNG) is
+completed and verified, `S4` artifacts are documented strictly as **TLS whose
+cryptography runs in a FIPS 140-3 validated module (AWS-LC FIPS)** and must not
+be marketed as full end-to-end FIPS 140-3 application validation.
 
 ### 5.4 Build toolchain & CI realities
 
@@ -513,12 +590,12 @@ end-to-end FIPS 140-3 application validation.
   FIPS integrity/delocate step, requiring **CMake**, **Go**, **Clang/GCC**, and
   **Ninja** on supported Linux glibc targets (`x86_64-unknown-linux-gnu`,
   `aarch64-unknown-linux-gnu`).
-- **Isolation from default builds:** Default `cargo build` and developer CI
-  keep `tls-ring` (zero CMake/Go dependency). FIPS builds run in a dedicated
-  pinned builder stage (`deploy/docker/Dockerfile.fips` or `--target
-  fips-builder`) and a dedicated GitHub Actions job (`fips-build`), publishing
-  separate `-fips` release artifacts (`ua-hub:<version>-fips`,
-  `ua-airgap-<version>-<arch>-fips.tar.zst`).
+- **Isolation from default builds:** Default `cargo build`, `--no-default-features`
+  lean builds, and developer CI keep the baseline `ring` provider (zero
+  CMake/Go dependency). FIPS builds run in a dedicated pinned builder stage
+  (`deploy/docker/Dockerfile.fips` or `--target fips-builder`) and a dedicated
+  GitHub Actions job (`fips-build`), publishing separate `-fips` release
+  artifacts (`ua-hub:<version>-fips`, `ua-airgap-<version>-<arch>-fips.tar.zst`).
 - When combining `fips` + local embeddings in release images, pair `--features
   fips,embeddings-dynamic` so `fastembed`'s build script does not pull an
   extra non-FIPS `rustls` download client at build time.
@@ -542,7 +619,8 @@ signature verification, and linking external subjects to `users` and
   the corporate CA mount in §2.4).
 - **Group-to-org-role claim mapping:** maps a configured ID-token/UserInfo
   claim (e.g. `groups` or `roles`) to organization roles (`org_owner`,
-  `org_admin`, `member`, `auditor`).
+  `org_admin`, `team_lead`, `member`, `auditor` — matching
+  `crates/ua-org/src/schema.rs:60`).
   - **Fail-closed:** unmatched users are denied (or assigned the lowest
     explicitly configured default role if opted in); claims **never** grant
     `HubOwner` authority.
@@ -585,13 +663,24 @@ Filed as its own slice when Q2 identity work begins:
 - **Authentication & authority:**
   - Dedicated org-scoped SCIM bearer tokens (distinct prefix, e.g. `uascim_`,
     stored hashed via SHA-256, rejected on `/mcp`, `/api`, and `/ui`).
-  - Issuance, listing, and rotation require `Authority::Operator`
-    (`OrgRole { min: OrgAdmin }`, `crates/ua-org/src/authz.rs:27-40`) and are
-    ledgered in the target organization.
-- **Idempotent identity mapping:**
-  - Users are keyed by `(org_id, externalId)` with deterministic conflict
-    refusal (`409 Conflict`) if an incoming `userName`/email collides with an
-    unlinked account (no silent account takeover).
+  - Issuance, listing, and rotation require org-scoped
+    `OrgRole { min: OrgAdmin }` (or `OrgOwner`) on the target organization via
+    `holds_org_role` (`crates/ua-org/src/authz.rs:10-15`, **not** hub-wide
+    `Authority::Operator`) and are ledgered in the target organization.
+- **Idempotent identity mapping & multi-org isolation:**
+  - Provisioned records are keyed per tenant by `(org_id, externalId)` pointing
+    to a `user_id` and that organization's membership.
+  - Because `users` is global (`crates/ua-org/src/schema.rs`), two separate
+    organizations' SCIM tenants are **isolated by default**: provisioning
+    `(org_a, ext_1)` and `(org_b, ext_2)` creates two distinct `users` rows
+    unless both resolve to the same verified federated identity via `#3007`'s
+    `user_identities` (`UNIQUE(issuer, subject)`). Matching across tenants or
+    linking to an unlinked account by `userName`/email alone is forbidden and
+    returns `409 Conflict` (no silent account takeover).
+  - When a user holds memberships in multiple organizations via verified
+    `(issuer, subject)` linkage, SCIM reads and mutations under `org_a`'s token
+    are strictly scoped to `org_a` and never expose or revoke memberships in
+    unrelated organizations.
   - Group membership mutations sync to the same org-role mapping table used by
     `S5a` (never granting `HubOwner`).
 - **Fail-closed deprovisioning (atomic transaction):**
@@ -616,12 +705,12 @@ Filed as its own slice when Q2 identity work begins:
 | Slice | Scope | Depends on | Primary deliverables |
 |---|---|---|---|
 | **S0** | Design & upfront decisions | — | `docs/self-host.md` (this doc), `changelog.d/3006.md`; confirm `D-1`–`D-4`. |
-| **S1** | Container readiness, JSON logs & Compose profiles | `S0` | `GET /readyz` (`ua-server`), remove dead `FASTEMBED_CACHE_DIR`/`HF_HOME` from `deploy/docker/Dockerfile`, `UA_LOG_FORMAT=json` (`ua-cli`), Compose profiles (`litestream`, `proxy`, `airgap`) in `deploy/docker/compose.yaml`. |
-| **S2** | Kubernetes Helm chart | `S1`, `D-2`, `D-4` | `deploy/helm/ua-hub/` (`StatefulSet` `replicas: 1`, RWO PVC, Litestream sidecar, backup `CronJob`/affinity, Ingress + custom CA, default-deny `NetworkPolicy`, `values.schema.json`), CI validation (`helm lint`, `kubeconform`, `kind` test). |
-| **S3** | Air-gap bundle & offline preflight | `S1`, `S2`, `#2997`, `#2998`, `#2999`, `#3000`, `D-4` | Bundle builder producing `ua-airgap-<version>-<arch>.tar.zst` + SHA-256 + cosign, pinned `bge-small-en-v1.5` model + `embeddings-dynamic` ORT option, `ua doctor --airgap`, `--network=none` smoke test. |
-| **S4** | FIPS TLS build (`aws-lc-rs` FIPS) | `S0`, `D-1` | `tls-ring`/`fips` Cargo features with mutual-exclusion `compile_error!`, centralized `ua_ingress::tls::install_crypto_provider()`, startup `fips() == true` fail-closed check, `ingress_guard` ratchet, FIPS builder image + CI job + `-fips` artifact, follow-up task for non-TLS primitive migration. |
+| **S1** | Container readiness, JSON logs & Compose overrides | `S0` | `GET /readyz` (`ua-server`), remove dead `FASTEMBED_CACHE_DIR`/`HF_HOME` from `deploy/docker/Dockerfile`, `UA_LOG_FORMAT=json` (`ua-cli`), Compose override files (`deploy/docker/compose.{litestream,proxy,airgap}.yaml`). |
+| **S2** | Kubernetes Helm chart | `S1`, `D-2`, `D-4` | `deploy/helm/ua-hub/` (`StatefulSet` `replicas: 1`, RWO PVC, Litestream sidecar, co-located backup sidecar/`CronJob` with hard `podAffinity`, Ingress + combined/additive CA, CIDR/FQDN `NetworkPolicy`, `values.schema.json`), CI validation (`helm lint`, `kubeconform`, `kind` test). |
+| **S3** | Air-gap bundle & offline preflight | `S1`, `S2`, `#2997`, `#2998`, `#2999`, `#3000`, `D-4` | Bundle builder producing `ua-airgap-<version>-<arch>.tar.zst` + SHA-256 + cosign, pinned `bge-small-en-v1.5` model + `embeddings-dynamic` ORT option, `ua doctor --airgap`, `UA_MANAGED_SECRET_KEY` checklist, `--network=none` smoke test. |
+| **S4** | FIPS TLS build (`aws-lc-rs` FIPS) | `S0`, `D-1` | Single `fips` Cargo feature overriding baseline `ring` without breaking `--no-default-features`, centralized `ua_ingress::tls::install_crypto_provider()`, startup `fips() == true` fail-closed check, `ingress_guard` ratchet, FIPS builder image + CI job + `-fips` artifact, tracked follow-up task for non-TLS primitive migration. |
 | **S5** | Enterprise SSO (`S5a` OIDC profiles, `S5b` SAML 2.0) | `#3007`, `D-3` | `S5a`: Okta/Entra/Keycloak/Ping profiles, group-to-org-role claim mapping, per-org forced SSO. `S5b`: native SAML 2.0 SP with XMLDSig/XSW tests & replay cache (or documented broker path per `D-3`). |
-| **S6** | SCIM 2.0 provisioning | `S5a` | `/scim/v2/{Users,Groups}`, org-scoped `Authority::Operator` bearer tokens, idempotent `externalId` sync, atomic fail-closed deprovisioning revoking sessions/OAuth/API tokens + org-scoped ledger events. |
+| **S6** | SCIM 2.0 provisioning | `S5a` | `/scim/v2/{Users,Groups}`, org-scoped bearer tokens managed by `OrgRole { min: OrgAdmin }` / `OrgOwner`, tenant-isolated `(org_id, externalId)` sync aligned with `#3007` `UNIQUE(issuer, subject)`, atomic fail-closed deprovisioning revoking sessions/OAuth/API tokens + org-scoped ledger events. |
 
 ---
 
@@ -630,14 +719,14 @@ Filed as its own slice when Q2 identity work begins:
 | ID | Slice | Requirement | Verification method | Pass invariant |
 |---|---|---|---|---|
 | **A1** | `S1` | `/readyz` drain & DB check | Integration test in `ua-server` / `ua-cli` | Returns `200` when serving; flips immediately to `503` (`draining`) upon `CancellationToken` cancel before `SHUTDOWN_GRACE` (`10s`) finishes; returns `503` if store read fails; works unauthenticated with arbitrary pod-IP `Host`. |
-| **A2** | `S1` | Dockerfile env drift & JSON logs | `docker build` + `UA_LOG_FORMAT=json` smoke test | `FASTEMBED_CACHE_DIR` and `HF_HOME` removed from image env; `UA_LOG_FORMAT=json` emits valid JSON lines on stderr while still suppressing `debug`/`trace` for `rmcp`, `tungstenite`, `tokio_tungstenite`; invalid `UA_LOG_FORMAT` fails startup. |
-| **A3** | `S1` | Docker Compose profiles | `docker compose --profile <p> config` + runtime smoke | Default `compose.yaml` stays loopback-bound (`127.0.0.1` + `[::1]`) with `UA_ENFORCE_AUTH=true`; `litestream`, `proxy`, and `airgap` profiles render cleanly and preserve sibling `/var/lib/ua-rust-workspace`. |
-| **A4** | `S2` | Helm schema & single-writer guard | `helm lint`, `helm template` + `kubeconform`, negative render test | Chart passes `helm lint --strict` and `kubeconform -strict`; setting `replicaCount: 2` fails template rendering; `terminationGracePeriodSeconds >= 30`; container securityContext matches `compose.yaml`. |
-| **A5** | `S2` | K8s StatefulSet + PVC + Litestream lifecycle | `kind` cluster integration test (with local MinIO) | Pod reaches `Ready` via `/readyz`, writes tasks/memory, survives `kubectl rollout restart` without `ServeLock` conflict, replicates WAL to MinIO, and restores cleanly after scaling `StatefulSet` to `0` + `ua restore --dry-run` + `--force`. |
-| **A6** | `S2` | Proxy, corporate CA & `NetworkPolicy` | `kind` test with Ingress + self-signed corporate CA + `NetworkPolicy` | `UA_TRUSTED_PROXIES` accepts Ingress CIDR and rejects spoofed `X-Forwarded-*` from untrusted peers; outbound HTTPS to an internal server signed by mounted custom CA succeeds via `rustls-platform-verifier`; unallowlisted egress is dropped. |
-| **A7** | `S3` | Air-gap bundle integrity & zero-network runtime | `sha256sum -c`, cosign verify, `docker run --network=none` | Bundle checksum and signature verify; container starts with `--network=none`, passes `ua doctor --airgap` and `ua memory models status --verify --json`, and executes semantic memory save + hybrid search using pinned `bge-small-en-v1.5` with zero outbound packets. |
+| **A2** | `S1` | Dockerfile env drift & JSON logs | `docker build` + `UA_LOG_FORMAT=json` smoke test | `FASTEMBED_CACHE_DIR` and `HF_HOME` removed from image env; `UA_LOG_FORMAT=json` emits valid JSON lines on stderr while still suppressing `debug`/`trace` for `rmcp`, `tungstenite`, `tokio_tungstenite` (no OTLP log double-export when `[telemetry]` is on); invalid `UA_LOG_FORMAT` fails startup. |
+| **A3** | `S1` | Docker Compose overrides | `docker compose -f deploy/docker/compose.yaml -f deploy/docker/compose.<variant>.yaml config` + `--network=none` smoke | Default `compose.yaml` stays loopback-bound (`127.0.0.1` + `[::1]`) with `UA_ENFORCE_AUTH=true`; `litestream`, `proxy`, and `airgap` override files merge cleanly, preserve sibling `/var/lib/ua-rust-workspace`, and `compose.airgap.yaml` removes `build:` (`pull_policy: never`) and base bridge egress (`network_mode: none` or `internal: true` only) verified with a `--network=none` smoke run. |
+| **A4** | `S2` | Helm schema & fail-fast guards | `helm lint`, `helm template` + `kubeconform`, negative render tests | Chart passes `helm lint --strict` and `kubeconform -strict`; setting `replicaCount: 2`, a non-`https://` `UA_PUBLIC_URL`, or loopback in `UA_TRUSTED_PROXIES` fails validation/rendering fast; `terminationGracePeriodSeconds >= 30`; container securityContext matches `compose.yaml`. |
+| **A5** | `S2` | K8s StatefulSet + PVC + Litestream lifecycle | `kind` cluster integration test (with local MinIO) | Pod reaches `Ready` via `/readyz`, writes tasks/memory, survives `kubectl rollout restart` without `ServeLock` conflict while Litestream preserves its WAL position across `checkpoint_truncate()`, replicates WAL to MinIO, executes on-demand `kubectl exec ... ua backup --dir`, and restores cleanly (with `UA_MANAGED_SECRET_KEY` verified) after scaling `StatefulSet` to `0` + `ua restore --dry-run` + `--force`. |
+| **A6** | `S2` | Proxy, corporate CA & `NetworkPolicy` | `kind` test with Ingress + self-signed corporate CA + `NetworkPolicy` | `UA_TRUSTED_PROXIES` accepts Ingress CIDR and rejects spoofed `X-Forwarded-*` from untrusted peers; outbound HTTPS to an internal server signed by a combined CA bundle or `SSL_CERT_DIR` CA succeeds via `rustls-platform-verifier` without dropping public roots; unallowlisted egress is dropped. |
+| **A7** | `S3` | Air-gap bundle integrity & zero-network runtime | `sha256sum -c`, cosign verify, `docker run --network=none` | Bundle checksum and signature verify; `UA_MANAGED_SECRET_KEY` precondition documented and tested; container starts with `--network=none`, passes `ua doctor --airgap` and `ua memory models status --verify --json`, and executes semantic memory save + hybrid search using pinned `bge-small-en-v1.5` with zero outbound packets. |
 | **A8** | `S3` | `embeddings-dynamic` reproducible ORT load | Build with `--features embeddings-dynamic` + `ORT_DYLIB_PATH` | `cargo build --offline` completes with zero network access; `ua serve` loads the bundled hash-verified `libonnxruntime.so` and fails closed when `ORT_DYLIB_PATH` is missing or corrupt. |
-| **A9** | `S4` | FIPS TLS compilation, guard & startup check | CI `fips-build` job + `ingress_guard` test | `--no-default-features --features "...,fips"` builds cleanly; enabling both `tls-ring` and `fips` fails with `compile_error!`; `ingress_guard` confirms zero direct `rustls::crypto::ring::` references outside `ua_ingress::tls`; binary asserts `provider.fips() == true` at startup and reports `fips` in `system_doctor`. |
-| **A10** | `S5a` | Enterprise OIDC profiles & group-role mapping | Integration tests against mock OIDC IdP | Group claims map deterministically to org roles; unmatched claims fail closed; claims can never grant `HubOwner`; forced-SSO orgs block non-break-glass local sign-in. |
+| **A9** | `S4` | FIPS TLS compilation, guard & startup check | CI `--no-default-features` + `fips-build` job + `ingress_guard` test | `--no-default-features` continues to build and pass tests cleanly on baseline `ring`; `--features fips` and `--no-default-features --features "...,fips"` build cleanly and replace `ring` with `aws_lc_rs`; `ingress_guard` confirms zero direct `rustls::crypto::ring::` or `rustls::crypto::aws_lc_rs::` references outside `ua_ingress::tls`; FIPS binary asserts `provider.fips() == true` at startup and reports `fips` in `system_doctor`. |
+| **A10** | `S5a` | Enterprise OIDC profiles & group-role mapping | Integration tests against mock OIDC IdP | Group claims map deterministically to org roles (`org_owner`, `org_admin`, `team_lead`, `member`, `auditor`); unmatched claims fail closed; claims can never grant `HubOwner`; forced-SSO orgs block non-break-glass local sign-in. |
 | **A11** | `S5b` | SAML 2.0 SP hardening (if native per `D-3`) | SAML integration & XSW adversarial test suite | Valid signed assertions sign in; XSW, tampered signatures, XXE/DTD payloads, wrong `Audience`/`Recipient`, expired assertions, and replayed `AssertionID`s are all rejected and ledgered. |
-| **A12** | `S6` | SCIM 2.0 provisioning & atomic deprovisioning | Integration tests in `ua-server` / `ua-tools` | Org-scoped `uascim_` token rotated only by `Authority::Operator`, refused on `/mcp` and `/api`; `PATCH active=false` and `DELETE` atomically suspend org membership, revoke UI sessions + OAuth grants/tokens + personal API tokens, terminate open SSE streams with `auth_revoked`, and append org-scoped ledger events. |
+| **A12** | `S6` | SCIM 2.0 provisioning & atomic deprovisioning | Integration tests in `ua-server` / `ua-tools` | Org-scoped `uascim_` token rotated only by `OrgRole { min: OrgAdmin }` / `OrgOwner` on the target org (never hub-wide `Authority::Operator`), refused on `/mcp` and `/api`; multi-org `(org_id, externalId)` tenants stay isolated unless linked via verified `#3007` `UNIQUE(issuer, subject)` and return `409 Conflict` on unlinked email collision; `PATCH active=false` and `DELETE` atomically suspend org membership, revoke UI sessions + OAuth grants/tokens + personal API tokens, terminate open SSE streams with `auth_revoked`, and append org-scoped ledger events. |
