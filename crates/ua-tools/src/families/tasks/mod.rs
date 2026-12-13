@@ -168,6 +168,40 @@ BEGIN SELECT RAISE(ABORT, 'task belongs to another organization'); END;
 ",
 };
 
+/// `tasks.v4.queue_order`: one partial expression index in `task_list`'s
+/// default order, so a live status queue (`org_id = ? AND status = ?`, neither
+/// archived nor parked) reads its first page, and a cursor's next page, in
+/// index order instead of sorting the whole status band in a temporary
+/// B-tree. The third key is the listing's priority rank expression
+/// (`PRIORITY_RANK_SQL` in `list.rs`) written out exactly: SQLite matches an
+/// indexed expression by structure, so a different expression would leave
+/// the index unused (`tests/tasks_queue_index.rs` pins the two together).
+/// The predicates are the two the listing always adds for the live view.
+///
+/// `project`, `priority` and `parent_id` trail the order keys so that those
+/// optional filters, when combined with a status, are checked from the index
+/// entry without reading the row. Without statistics SQLite prefers this
+/// index's order to a sort over the narrower `idx_tasks_org_project` or
+/// `idx_tasks_parent` match, and without the trailing columns a selective
+/// project or parent filter would read a table row for every entry in the
+/// status band. Registered last: it reads no other part's object beyond
+/// `tasks` and its `org_id` and `parked_at` columns.
+pub const QUEUE_ORDER: SchemaPart = SchemaPart {
+    name: "tasks.v4.queue_order",
+    sql: "
+CREATE INDEX IF NOT EXISTS idx_tasks_org_queue ON tasks(
+    org_id,
+    status,
+    CASE priority WHEN 'high' THEN 0 WHEN 'med' THEN 1 ELSE 2 END,
+    created_at,
+    id,
+    project,
+    priority,
+    parent_id
+) WHERE archived_at IS NULL AND parked_at IS NULL;
+",
+};
+
 /// `organization.v1.tools.goals`: `org_id` on `goals` and `task_goal_links`
 /// (existing rows filled with the default organization) and their generated
 /// `*_org_exists` / `*_org_immutable` triggers. No key rebuild: a goal id is a
