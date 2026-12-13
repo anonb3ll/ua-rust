@@ -14,6 +14,7 @@
  "DEVELOPER_DENIED_TOOLS": [
   "approval_resolve",
   "compare_migration_manifests",
+  "compliance_pack_report",
   "config_revision_manage",
   "deliverable_release_cancel",
   "dispatch_confirm_cancellation",
@@ -55,6 +56,7 @@
   "autonomous_cycle_manage",
   "cleanup_stale_worktrees",
   "compare_migration_manifests",
+  "compliance_pack_report",
   "config_revision_manage",
   "coordination_manage",
   "delegate",
@@ -183,6 +185,7 @@
   "approval_pending",
   "approval_resolve",
   "check_agent_capability",
+  "compliance_pack_report",
   "context_pack",
   "crew_view",
   "deliverable_release_cancel",

@@ -36,6 +36,7 @@ const READ_ONLY: &[&str] = &[
     "check_agent_capability",
     "check_anomalies",
     "compare_migration_manifests",
+    "compliance_pack_report",
     "context_pack",
     "crew_view",
     "dash_list",

@@ -1,6 +1,8 @@
-//! Evidence reports and state consistency checks.
+//! Evidence reports, offline compliance mapping reports, and state
+//! consistency checks.
 //!
-//! Tools: `evidence_report`, `evidence_append` and `state_sync_verify`.
+//! Tools: `evidence_report`, `evidence_append`, `state_sync_verify`, and
+//! `compliance_pack_report`.
 //!
 //! `evidence_append` is the canonical writer for client evidence: one ledger
 //! event on an `sdk.` channel, attributed to the verified caller (never to a
@@ -30,6 +32,7 @@
 //! and the result reports `resynced`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -38,8 +41,11 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ua_core::{ActorKind, UaError, UaResult};
+use ua_org::authz::{Authority, Authz};
+use ua_store::evidence_bundle::BundleVerifyTrust;
 use ua_store::{EventInput, ledger};
 
+use crate::families::compliance_packs;
 use crate::families::events::{EventReader, VISIBLE_EVENT};
 use crate::families::injection::mark_untrusted;
 use crate::families::observability::{normalize_since, normalize_until};
@@ -968,9 +974,227 @@ async fn evidence_append(ctx: ToolCtx, a: AppendArgs) -> UaResult<Value> {
 }
 
 // ---------------------------------------------------------------------------
+// Offline compliance mapping reports (`#2998`).
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompliancePackReportArgs {
+    /// Built-in compliance mapping pack id (`soc2` / `soc2-cc6-cc7-cc8`,
+    /// `eu-ai-act` / `eu-ai-act-art12`, or `iso-42001`). Mutually exclusive
+    /// with `pack_path`.
+    pub pack: Option<String>,
+    /// Operator-supplied path to a custom compliance pack YAML file inside the
+    /// hub workspace (symlinks refused, max 256 KiB). Mutually exclusive with
+    /// `pack`.
+    pub pack_path: Option<String>,
+    /// Path to the exported `ua.evidence.bundle` directory inside the hub
+    /// workspace to verify and evaluate offline (symlinks refused).
+    pub bundle_dir: String,
+    /// Optional path to a verifier `TrustFile` JSON inside the hub workspace
+    /// (pinned Ed25519 keys, revoked key ids, and git anchor keys; symlinks
+    /// refused, max 256 KiB).
+    pub trust_file: Option<String>,
+    /// Optional organization id the bundle must match. Defaults to the
+    /// caller's organization; passing a different organization is refused.
+    pub expected_org_id: Option<String>,
+    /// Output format: `json` (default) or `markdown`.
+    pub format: Option<String>,
+}
+
+/// Confine a tool path inside the hub workspace root and refuse symlinks on
+/// any component beneath the root. Confinement runs before any metadata check
+/// so outside paths cannot act as existence or size oracles.
+fn resolve_in_workspace(
+    workspace_root: &std::path::Path,
+    configured_workspace: &std::path::Path,
+    raw_path: &str,
+    symlink_reason: &'static str,
+    kind_label: &str,
+) -> UaResult<(PathBuf, std::fs::Metadata)> {
+    let roots = [workspace_root.to_path_buf()];
+    let resolved = ua_core::safety::resolve_in_root(raw_path, &roots, false)?;
+    let raw = std::path::Path::new(raw_path);
+    let joined = if raw.is_absolute() { raw.to_path_buf() } else { workspace_root.join(raw) };
+    let rel_and_base =
+        joined.strip_prefix(workspace_root).ok().map(|rel| (workspace_root, rel)).or_else(|| {
+            joined.strip_prefix(configured_workspace).ok().map(|rel| (configured_workspace, rel))
+        });
+    if let Some((base, rel)) = rel_and_base {
+        let mut cur = base.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(seg) => {
+                    cur.push(seg);
+                    compliance_packs::reject_if_symlink(&cur, symlink_reason, kind_label)?;
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    cur.pop();
+                }
+                _ => {}
+            }
+        }
+    } else {
+        compliance_packs::reject_if_symlink(&joined, symlink_reason, kind_label)?;
+    }
+    let meta = compliance_packs::reject_if_symlink(&resolved, symlink_reason, kind_label)?;
+    Ok((resolved, meta))
+}
+
+async fn compliance_pack_report(ctx: ToolCtx, a: CompliancePackReportArgs) -> UaResult<Value> {
+    // Reads a local bundle directory and optional trust/pack files inside the
+    // hub workspace; restricted to verified operators in the caller's
+    // organization before touching any path.
+    Authz::new(ctx.hub.cfg()).require(&ctx.caller, &[Authority::Operator], &ctx.caller.org_id)?;
+
+    let expected_org = match a.expected_org_id {
+        None => ctx.caller.org_id.clone(),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(UaError::invalid("expected_org_id must not be empty when provided"));
+            }
+            if trimmed != ctx.caller.org_id {
+                return Err(UaError::denied(
+                    "org_mismatch",
+                    format!(
+                        "expected_org_id {trimmed:?} does not match caller organization {:?}",
+                        ctx.caller.org_id
+                    ),
+                ));
+            }
+            trimmed.to_string()
+        }
+    };
+
+    let want_markdown = match a.format.as_deref().map(str::trim) {
+        None | Some("") | Some("json") => false,
+        Some("markdown") => true,
+        Some(other) => {
+            return Err(UaError::invalid(format!(
+                "unsupported format {other:?}; choose \"json\" or \"markdown\""
+            )));
+        }
+    };
+
+    let pack_source = match (a.pack, a.pack_path) {
+        (Some(id), None) => {
+            let trimmed = id.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(UaError::invalid("pack must not be empty"));
+            }
+            Ok(trimmed)
+        }
+        (None, Some(path)) => {
+            let trimmed = path.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(UaError::invalid("pack_path must not be empty"));
+            }
+            Err(trimmed)
+        }
+        (Some(_), Some(_)) => {
+            return Err(UaError::invalid("pass either pack or pack_path, not both"));
+        }
+        (None, None) => {
+            return Err(UaError::invalid("pass pack (built-in id) or pack_path"));
+        }
+    };
+
+    let bundle_dir = a.bundle_dir.trim().to_string();
+    if bundle_dir.is_empty() {
+        return Err(UaError::invalid("bundle_dir must not be empty"));
+    }
+
+    let trust_path = match a.trust_file {
+        None => None,
+        Some(p) => {
+            let trimmed = p.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(UaError::invalid("trust_file must not be empty when provided"));
+            }
+            Some(trimmed)
+        }
+    };
+
+    let configured_workspace = ctx.hub.cfg().workspace_root();
+
+    tokio::task::spawn_blocking(move || {
+        let workspace_root = configured_workspace
+            .canonicalize()
+            .map_err(|_| UaError::not_found("the workspace root does not exist on this host"))?;
+
+        let pack = match pack_source {
+            Ok(id) => compliance_packs::builtin_pack(&id)?,
+            Err(raw_path) => {
+                let (path, _) = resolve_in_workspace(
+                    &workspace_root,
+                    &configured_workspace,
+                    &raw_path,
+                    "pack_symlink",
+                    "compliance pack",
+                )?;
+                compliance_packs::load_pack_file(&path)?
+            }
+        };
+
+        let (bundle_path, bundle_meta) = resolve_in_workspace(
+            &workspace_root,
+            &configured_workspace,
+            &bundle_dir,
+            "bundle_symlink",
+            "bundle directory",
+        )?;
+        if !bundle_meta.file_type().is_dir() {
+            return Err(UaError::invalid(format!("bundle_dir {} is not a directory", bundle_path.display())));
+        }
+
+        let trust = match trust_path {
+            Some(ref raw_path) => {
+                let (p, _) = resolve_in_workspace(
+                    &workspace_root,
+                    &configured_workspace,
+                    raw_path,
+                    "trust_file_symlink",
+                    "trust file",
+                )?;
+                compliance_packs::load_trust_file(&p)?
+            }
+            None => BundleVerifyTrust::default(),
+        };
+
+        let report =
+            compliance_packs::evaluate_bundle_for_org(&pack, &bundle_path, &trust, Some(&expected_org))?;
+        let report_val = serde_json::to_value(&report)?;
+        if want_markdown {
+            let markdown = compliance_packs::render_markdown(&report);
+            Ok(json!({ "report": report_val, "markdown": markdown }))
+        } else {
+            Ok(json!({ "report": report_val }))
+        }
+    })
+    .await
+    .map_err(|e| UaError::internal(format!("compliance_pack_report task failed: {e}")))?
+}
+
+// ---------------------------------------------------------------------------
 // Registration.
 
 pub fn register(r: &mut Registry) {
+    r.add(
+        tool(
+            "compliance_pack_report",
+            "Read-only operator tool that verifies an exported ua.evidence.bundle directory offline and \
+             evaluates a compliance evidence mapping pack (soc2 / soc2-cc6-cc7-cc8, eu-ai-act / \
+             eu-ai-act-art12, iso-42001, or an operator pack_path) against its verified ledger events, \
+             artifacts, and verifier claims. All filesystem paths (bundle_dir, pack_path, trust_file) \
+             must reside within the hub workspace (symlinks refused), and expected_org_id defaults to \
+             the caller's organization. Mapping only, not legal advice. Returns {report} (and markdown \
+             when format is \"markdown\").",
+            compliance_pack_report,
+        )
+        .family("evidence")
+        .read_only(),
+    );
     r.add(
         tool(
             "evidence_report",
