@@ -771,3 +771,250 @@ async fn human_supersede_overwrite_and_salience_restore_guards() {
     .unwrap_err();
     assert_eq!(e_strip_bc.reason_code(), Some("human_only"), "{e_strip_bc:?}");
 }
+
+/// Adding a new `task:<id>` evidence ref on update is restricted to the note
+/// owner or a verified human with `overwrite=true`, so a peer cannot steer
+/// someone else's note into a task's `context_pack` (#3012).
+#[tokio::test]
+async fn task_evidence_refs_stay_with_note_owner_or_human_overwrite() {
+    use ua_memory::pack::{self, PackRequest};
+    use ua_memory::scope::ReadScope;
+
+    let (db, cfg) = (db(), cfg());
+    let owner = agent("builder-1");
+    let peer = agent("builder-2");
+    let anon = Caller { kind: ActorKind::Anonymous, label: "local".into(), ..agent("local") };
+    let human = Caller { kind: ActorKind::Human, ..agent("operator") };
+    let scope = ReadScope::org_only(ua_core::DEFAULT_ORG);
+
+    let pack_ids = |task_id: i64| {
+        let (db, cfg, scope) = (&db, &cfg, &scope);
+        async move {
+            let p = pack::context_pack(
+                db,
+                cfg,
+                scope,
+                PackRequest { task_id: Some(task_id), budget: 10_000, ..Default::default() },
+            )
+            .await
+            .unwrap();
+            p["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // Owner creates an org-visible note without any task evidence ref.
+    let note_a = save::save(
+        &db,
+        &cfg,
+        &owner,
+        SaveRequest {
+            title: Some("Deploy checklist".into()),
+            content: "Check healthz after rollout.".into(),
+            visibility: Some("org".into()),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 1. Peer agent B trying to add `task:42` via append is refused (`not_owner`),
+    //    and `context_pack(task_id=42)` must NOT return A's note.
+    let err = save::save(
+        &db,
+        &cfg,
+        &peer,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            append: true,
+            content: "Steer into task 42.".into(),
+            evidence: Some(vec!["task:42".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.reason_code(), Some("not_owner"), "{err:?}");
+    assert!(pack_ids(42).await.is_empty(), "peer must not steer note A into task:42 pack");
+
+    // 2. Whitespace and case variants (` task:42 `, `Task:42`) cannot bypass.
+    let err_ws = save::save(
+        &db,
+        &cfg,
+        &peer,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            append: true,
+            content: "Whitespace variant.".into(),
+            evidence: Some(vec![" task:42 ".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_ws.reason_code(), Some("not_owner"), "{err_ws:?}");
+
+    let err_case = save::save(
+        &db,
+        &cfg,
+        &peer,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            append: true,
+            content: "Case variant.".into(),
+            evidence: Some(vec!["Task:42".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err_case.reason_code() == Some("not_owner") || err_case.code() == "invalid_argument",
+        "{err_case:?}"
+    );
+    assert!(pack_ids(42).await.is_empty(), "variants must not steer note A into task:42 pack");
+
+    // 3. Peer agent B with `overwrite=true` (non-human) is still refused (`not_owner`).
+    let err_peer_ow = save::save(
+        &db,
+        &cfg,
+        &peer,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            overwrite: true,
+            content: "Peer overwrite with task ref.".into(),
+            evidence: Some(vec!["task:42".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_peer_ow.reason_code(), Some("not_owner"), "{err_peer_ow:?}");
+
+    // 4. Anonymous caller (even spoofing owner's author) cannot add `task:42`.
+    let err_anon = save::save(
+        &db,
+        &cfg,
+        &anon,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            author: Some("builder-1".into()),
+            append: true,
+            content: "Spoofed append with task ref.".into(),
+            evidence: Some(vec!["task:42".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_anon.reason_code(), Some("not_owner"), "{err_anon:?}");
+
+    // 5. Verified human WITHOUT `overwrite=true` (append) is refused (`not_owner`).
+    let err_human_append = save::save(
+        &db,
+        &cfg,
+        &human,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            append: true,
+            content: "Human append without overwrite.".into(),
+            evidence: Some(vec!["task:42".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_human_append.reason_code(), Some("not_owner"), "{err_human_append:?}");
+
+    // 6. Peer agent B adding a non-task evidence ref (`pr:99`) still succeeds.
+    save::save(
+        &db,
+        &cfg,
+        &peer,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            append: true,
+            content: "Linked PR 99.".into(),
+            evidence: Some(vec!["pr:99".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let got = search::get(&db, &cfg, &scope, get_req(&note_a)).await.unwrap();
+    assert_eq!(got["evidence"], json!(["pr:99"]));
+
+    // 7. Note owner A adding `task:42` succeeds and appears in `context_pack(task_id=42)`.
+    save::save(
+        &db,
+        &cfg,
+        &owner,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            append: true,
+            content: "Owner links task 42.".into(),
+            evidence: Some(vec!["task:42".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pack_ids(42).await, vec![note_a.clone()]);
+
+    // 8. Peer re-submitting already-present `task:42` alongside a non-task ref
+    //    is harmless, while adding a new `task:99` is still refused (`not_owner`).
+    save::save(
+        &db,
+        &cfg,
+        &peer,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            append: true,
+            content: "Peer adds commit ref.".into(),
+            evidence: Some(vec!["task:42".into(), "commit:abc123".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let err_new_task = save::save(
+        &db,
+        &cfg,
+        &peer,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            append: true,
+            content: "Peer tries another task.".into(),
+            evidence: Some(vec!["task:42".into(), "task:99".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err_new_task.reason_code(), Some("not_owner"), "{err_new_task:?}");
+    assert!(pack_ids(99).await.is_empty());
+
+    // 9. Verified human WITH `overwrite=true` adding `task:77` succeeds.
+    save::save(
+        &db,
+        &cfg,
+        &human,
+        SaveRequest {
+            id: Some(note_a.clone()),
+            overwrite: true,
+            content: "Human overwrite links task 77.".into(),
+            evidence: Some(vec!["task:77".into()]),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(pack_ids(77).await, vec![note_a]);
+}

@@ -108,7 +108,9 @@ pub struct SaveArgs {
     pub epistemic: Option<String>,
     /// Supporting refs `<kind>:<id>`; kind one of approval, commit,
     /// delegation, event, memory, pr, run, session, task, url, vault. At most
-    /// 20; merged with stored refs on update.
+    /// 20; merged with stored refs on update. Adding a new `task:` ref on
+    /// update is restricted to the note owner or a verified human with
+    /// `overwrite=true`.
     pub evidence: Option<Vec<String>>,
     /// ISO date or datetime the claim became true.
     pub valid_from: Option<String>,

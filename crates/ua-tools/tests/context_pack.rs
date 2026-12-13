@@ -365,3 +365,101 @@ async fn pack_reads_leave_access_counters_unchanged() {
     h.ok(&a, "memory_search", json!({ "query": "ibisfake" })).await;
     assert_ne!(h.counters(), before);
 }
+
+#[tokio::test]
+async fn peer_cannot_steer_note_into_task_pack_via_task_evidence_ref() {
+    let h = H::new();
+    let owner = h.bound(AGENT, DEFAULT_ORG).await;
+    let peer = h.bound(OTHER, DEFAULT_ORG).await;
+    let human = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Mcp,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    let t = h.task(&owner, "Falconfake release").await;
+    let t2 = h.task(&owner, "Ospreyfake audit").await;
+    let ev = format!("task:{t}");
+    let note = h
+        .save(
+            &owner,
+            json!({
+                "title": "Unrelated note",
+                "content": "quokkafake neutral text",
+                "visibility": "org",
+            }),
+        )
+        .await;
+
+    // Peer cannot attach a new `task:<id>` evidence ref (nor whitespace/case
+    // variants), and the note stays out of the task's context_pack.
+    let e = h
+        .call(
+            &peer,
+            "memory_save",
+            json!({ "id": note, "append": true, "content": "steer", "evidence": [ev] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.reason_code(), Some("not_owner"), "{e:?}");
+    let e_ws = h
+        .call(
+            &peer,
+            "memory_save",
+            json!({ "id": note, "append": true, "content": "steer ws", "evidence": [format!(" task:{t} ")] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e_ws.reason_code(), Some("not_owner"), "{e_ws:?}");
+    let p = h.ok(&owner, "context_pack", json!({ "task_id": t, "budget": 10_000 })).await;
+    assert!(!ids(&p).contains(&note), "peer must not steer note into task pack: {p}");
+
+    // Peer can still add non-task evidence refs.
+    h.ok(
+        &peer,
+        "memory_save",
+        json!({ "id": note, "append": true, "content": "linked PR", "evidence": ["pr:99"] }),
+    )
+    .await;
+
+    // Verified human without overwrite is refused; owner succeeds.
+    let e_human = h
+        .call(
+            &human,
+            "memory_save",
+            json!({ "id": note, "append": true, "content": "human append", "evidence": [format!("task:{t}")] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e_human.reason_code(), Some("not_owner"), "{e_human:?}");
+
+    h.ok(
+        &owner,
+        "memory_save",
+        json!({ "id": note, "append": true, "content": "owner link", "evidence": [format!("task:{t}")] }),
+    )
+    .await;
+    let p = h.ok(&owner, "context_pack", json!({ "task_id": t, "budget": 10_000 })).await;
+    assert_eq!(ids(&p), std::slice::from_ref(&note), "{p}");
+
+    // Verified human with overwrite=true succeeds for a new task ref.
+    h.ok(
+        &human,
+        "memory_save",
+        json!({
+            "id": note,
+            "overwrite": true,
+            "content": "human overwrite link",
+            "evidence": [format!("task:{t2}")],
+        }),
+    )
+    .await;
+    let p2 = h.ok(&owner, "context_pack", json!({ "task_id": t2, "budget": 10_000 })).await;
+    assert_eq!(ids(&p2), [note], "{p2}");
+}
