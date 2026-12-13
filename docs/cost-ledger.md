@@ -393,8 +393,16 @@ A `block` budget stops active work as well as new admissions; `run_stop` is
    the `ua_store::dispatch_halt` query API cleanly:
    - **Admissions consult global/org halts only:** `dispatch_start`,
      `node_dispatch`, and `node_queue/claim.rs` continue to call
-     `active_halt(conn, org)` (global `*` or org `<org_id>` only), so a
-     run-scoped budget halt never blocks unrelated runs in the same org.
+     `active_halt(conn, org)` (global `*` or org `<org_id>` only) for new
+     work and unrelated runs, so a run-scoped budget halt never blocks
+     sibling runs in the same org.
+   - **Queued-but-not-started items for the halted run:** Raising a run
+     halt in `dispatch_run_halts` **cancels all queued-but-not-started
+     items for that `(org_id, run_id)` in the same `BEGIN IMMEDIATE` write
+     transaction** (and `node_queue/claim.rs` / executor launch checks
+     `active_run_halt(conn, org, item.run_id)` for the specific candidate
+     item's `run_id` before transitioning it to running), so a queued item
+     belonging to a halted run can never start after the cap trips.
    - **Live execution & reaper consult global/org/that-run:**
      `dispatch/executor.rs`, `dispatch/reaper.rs`, `dispatch/halt.rs`, and
      in-flight node heartbeat cancellation call a dedicated
@@ -497,7 +505,7 @@ signed evidence bundle with `ua-verify`.
 | **S0** (this doc) | Red tier (policy surface design review) | `docs/cost-ledger.md` design sign-off; zero code, zero schema slot |
 | **S1** | Red tier (schema slot `cost.v1`) | `crates/ua-cost/` crate, additive `cost.v1` migration (`cost_events`, `budget_overrides`, pinned in `tests/fixtures/schema_part_names.txt`), `cost_record`, `cost_rollup`, `agent.cost.recorded` in `crates/ua-store/src/evidence_bundle/export_schema.rs`, two-org isolation (`*_tenant`), sticky-invariant & idempotency tests |
 | **S2** | Red tier (policy surface) | `budgets:` block in `policy.yaml` (`ua-tools/src/policy.rs`), fail-closed parser, `budget_status` and `agent.budget.warning` (including `uncovered_unknown_runs` / `uncovered_unknown_microusd`), `budget_override_request` / `budget_override_revoke` with `Authority::Operator` approval-receipt tests |
-| **S3** | Red tier (schema slot `dispatch.v6.run_halt` + claim/dispatch gates) | Additive `dispatch.v6.run_halt` schema part (`dispatch_run_halts`, pinned in `crates/ua-tools/tests/fixtures/schema_part_names.txt`) + `active_run_halt(conn, org, run_id)` query split (admissions consult global/org `active_halt` only; executor/reaper/in-flight heartbeat consult global/org/that-run `active_run_halt`); `BEGIN IMMEDIATE` hard-stop & warn gates in `task_claim`, `task_update`, `dispatch_start`, `node_dispatch`, and `cost_record`; `budget_exceeded` refusal on lease renewals past a `block` cap; concurrent `BEGIN IMMEDIATE` claim serialization tests and regression proof that a run halt does not block other runs in the same org |
+| **S3** | Red tier (schema slot `dispatch.v6.run_halt` + claim/dispatch gates) | Additive `dispatch.v6.run_halt` schema part (`dispatch_run_halts`, pinned in `crates/ua-tools/tests/fixtures/schema_part_names.txt`) + `active_run_halt(conn, org, run_id)` query split (admissions consult global/org `active_halt` only; raising a run halt cancels that run's queued-but-not-started items in the same `BEGIN IMMEDIATE` transaction and `node_queue/claim.rs` / executor start checks `active_run_halt(conn, org, item.run_id)` for the candidate item; executor/reaper/in-flight heartbeat consult global/org/that-run `active_run_halt`); `BEGIN IMMEDIATE` hard-stop & warn gates in `task_claim`, `task_update`, `dispatch_start`, `node_dispatch`, and `cost_record`; `budget_exceeded` refusal on lease renewals past a `block` cap; concurrent `BEGIN IMMEDIATE` claim serialization tests and named regression test `run_halt_cancels_queued_items_and_blocks_claim_without_blocking_sibling_runs` proving a run halt cancels/blocks that run's queued items without blocking other runs in the same org |
 | **S4** | Normal tier | Executor / node-queue usage parsers (Claude Code, Codex, Antigravity) reporting via `cost_record` with sticky `cost_complete` & billing detection; read-only `/api/costs` UI view |
 
 ## 11. Open Decisions for Sign-Off
