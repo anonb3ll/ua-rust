@@ -20,51 +20,65 @@ controls:
       grants, key lifecycle, policy/profile governance, and separation of duties
       on approvals to exported hub ledger channels.
     status_note: >-
-      Mapped at Trust Services Criterion level (CC6); paywalled Points of Focus
-      text is not reproduced.
+      Mapped at Trust Services Criterion level (CC6); Points of Focus text is
+      not reproduced.
     evidence_events:
       - channel: agent.token.issued
         fields: [agent, token_id, actor]
         role: "Agent credential provisioning"
+        required: false
       - channel: agent.token.rotated
         fields: [agent, previous_token_id, new_token_id, actor]
         role: "Agent credential rotation"
+        required: false
       - channel: agent.token.revoked
         fields: [agent, agent_id, count, token_ids, reason, revoked_at, actor]
         role: "Agent credential revocation"
+        required: false
       - channel: agent.oauth.sessions_revoked
         fields: [identity, revoked_sessions, revoked_tokens, reason, session_id, sessions, actor]
         role: "OAuth session revocation"
+        required: false
       - channel: hub.session_credential.minted
         fields: [credential_id, node, agent_label, tools, idle_expires_at, expires_at, superseded, actor]
         role: "Least-privilege short-lived session credential grant"
+        required: false
       - channel: hub.session_credential.revoked
         fields: [credential_id, reason, actor]
         role: "Session credential revocation"
+        required: false
       - channel: hub.session_credential.refused
         fields: [check, credential_id, actor]
         role: "Refused session credential verification or mint check"
+        required: false
       - channel: agent.session.reaped
         fields: [session_ids, count, actor]
         role: "Expired session reaping"
+        required: false
       - channel: evidence.key.added
         fields: [key_id, algorithm, actor]
         role: "Evidence signing key registration"
+        required: false
       - channel: evidence.key.retired
         fields: [key_id, retired_at, actor]
         role: "Evidence signing key retirement"
+        required: false
       - channel: evidence.key.revoked
         fields: [key_id, revoked_at, actor]
         role: "Evidence signing key revocation"
+        required: false
       - channel: agent.config.revision
         fields: [kind, revision, action, document_sha256, approval_id, actor]
         role: "Policy, profile, and approval-rule access configuration changes"
+        required: true
       - channel: agent.approval.requested
         fields: [approval_id, tool, requested_by, requested_by_kind, requested_by_id, payload_sha256, actor]
         role: "Privileged action request attribution"
+        required: true
       - channel: agent.approval.resolved
         fields: [approval_id, tool, decision, resolved_by, resolved_by_kind, resolved_by_id, resolver_is_requester, transport, actor]
         role: "Independent authorization and separation-of-duties decision"
+        required: true
     bundle_artifacts:
       - policy/revisions.json
       - approvals/*.json
@@ -72,7 +86,7 @@ controls:
       - separation_of_duties
       - authorship
       - approvals
-    query_hint: "ua evidence compliance --pack soc2-cc6-cc7-cc8 --bundle <dir>"
+    query_hint: 'compliance_pack_report(pack="soc2-cc6-cc7-cc8", bundle_dir="<dir>", trust_file="<trust.json>")'
     known_gaps:
       - "Physical access controls are outside software scope."
       - "Runtime policy/RBAC refusals (agent.gateway.decision), passkey/user lifecycle (agent.user.*), org administration (agent.org.*), and profile overlay events (agent.profile.*) are stubbed in bundles and counted in withheld.json."
@@ -86,36 +100,45 @@ controls:
       credentials, checkpoint sealing, key revocation, and external anchoring to
       exported hub ledger channels and verifier claims.
     status_note: >-
-      Mapped at Trust Services Criterion level (CC7); paywalled Points of Focus
-      text is not reproduced.
+      Mapped at Trust Services Criterion level (CC7); Points of Focus text is
+      not reproduced.
     evidence_events:
       - channel: agent.deliverable.tampered
         fields: [task_id, deliverable_id, revision_id, sha256, actor]
         role: "Artifact hash-mismatch tamper signal"
+        required: false
       - channel: agent.oauth.refresh_reuse
         fields: [client_id, identity, session_id, revoked_tokens, actor]
         role: "OAuth refresh-token reuse compromise detection"
+        required: false
       - channel: agent.oauth.code_reuse
         fields: [client_id, session_id, actor]
         role: "OAuth authorization-code replay detection"
+        required: false
       - channel: hub.session_credential.refused
         fields: [check, credential_id, actor]
         role: "Rejected session credential check"
+        required: false
       - channel: agent.session.reaped
         fields: [session_ids, count, actor]
         role: "Automated stale-session cleanup"
+        required: false
       - channel: evidence.checkpoint.written
         fields: [checkpoint_id, class, key_id, actor]
         role: "Hash-chain checkpoint sealing"
+        required: true
       - channel: evidence.checkpoint.signed
         fields: [checkpoint_id, key_id, actor]
         role: "Offline Ed25519 checkpoint signature attachment"
+        required: true
       - channel: evidence.key.revoked
         fields: [key_id, revoked_at, actor]
         role: "Compromised signing key revocation"
+        required: false
       - channel: identity.actor.stamped_from
         fields: [from_seq, actor]
         role: "Ledger principal-stamping boundary marker"
+        required: false
     bundle_artifacts:
       - ledger/checkpoint.json
       - withheld.json
@@ -124,7 +147,7 @@ controls:
       - integrity
       - completeness
       - anchor
-    query_hint: "ua evidence compliance --pack soc2-cc6-cc7-cc8 --bundle <dir>"
+    query_hint: 'compliance_pack_report(pack="soc2-cc6-cc7-cc8", bundle_dir="<dir>", trust_file="<trust.json>")'
     known_gaps:
       - "Incident-response runbooks, alerting SLAs, vulnerability scanning, and SIEM forwarding live outside the evidence bundle."
       - "Dispatch kill-switch halts (agent.dispatch.*) and off-box anchor operational events (evidence.anchor.*) are stubbed in bundles."
@@ -137,45 +160,57 @@ controls:
       approval-bound execution, deliverable revisions and releases, and rollback
       lineage to exported hub ledger channels.
     status_note: >-
-      Mapped at Trust Services Criterion level (CC8); paywalled Points of Focus
-      text is not reproduced.
+      Mapped at Trust Services Criterion level (CC8); Points of Focus text is
+      not reproduced.
     evidence_events:
       - channel: agent.config.revision
         fields: [schema, kind, revision, action, parent_revision, restores_revision, document_sha256, raw_sha256, approval_id, diff, actor]
         role: "Append-only configuration commit, capture, and rollback lineage"
+        required: true
       - channel: agent.mcp_server
         fields: [op, name, spec_sha256, review_expires_at, approval_id, orphaned_secrets, actor]
         role: "Governed external MCP tool server registration and review"
+        required: false
       - channel: agent.approval.requested
         fields: [approval_id, tool, requested_by, payload_sha256, via, actor]
         role: "Change authorization request bound to action digest"
+        required: true
       - channel: agent.approval.resolved
         fields: [approval_id, tool, decision, resolved_by, transport, payload_sha256, expires_at, resolver_is_requester, actor]
         role: "Change approval or denial decision"
+        required: true
       - channel: agent.approval.consumed
         fields: [approval_id, tool, payload_sha256, via, actor]
         role: "Single-use consumption of approved change pass"
+        required: false
       - channel: agent.deliverable.created
         fields: [org_id, deliverable_id, task_id, kind, repo, actor]
         role: "Deliverable artifact creation"
+        required: false
       - channel: agent.deliverable.revised
         fields: [org_id, deliverable_id, task_id, revision_id, rev_no, kind, identity, repo, size_bytes, actor]
         role: "Content-addressed deliverable revision"
+        required: false
       - channel: agent.deliverable.release_authorized
         fields: [task_id, deliverable_id, revision_id, sha256, size_bytes, approval_id, approver, destination, root_identity, actor]
         role: "Deliverable release authorization"
+        required: false
       - channel: agent.deliverable.released
         fields: [task_id, deliverable_id, revision_id, sha256, size_bytes, approval_id, approver, destination, root_identity, actor]
         role: "Deliverable release execution"
+        required: true
       - channel: agent.deliverable.release_cancelled
         fields: [task_id, deliverable_id, revision_id, sha256, approval_id, approver, destination, actor]
         role: "Deliverable release cancellation"
+        required: false
       - channel: agent.task.created
         fields: [task_id, priority, parent_id, actor]
         role: "Change work-item creation"
+        required: false
       - channel: agent.task.completed
         fields: [task_id, actor]
         role: "Change work-item completion"
+        required: false
     bundle_artifacts:
       - approvals/*.json
       - policy/revisions.json
@@ -184,7 +219,7 @@ controls:
       - approvals
       - artifacts
       - separation_of_duties
-    query_hint: "ua evidence compliance --pack soc2-cc6-cc7-cc8 --bundle <dir>"
+    query_hint: 'compliance_pack_report(pack="soc2-cc6-cc7-cc8", bundle_dir="<dir>", trust_file="<trust.json>")'
     known_gaps:
       - "Covers hub-governed changes only; external VCS merge checks and CI test executions are not cryptographically attested inside the bundle."
       - "agent.config.revision.diff is HubOnlyText (exported in clear in hub bundles and stubbed in org bundles)."

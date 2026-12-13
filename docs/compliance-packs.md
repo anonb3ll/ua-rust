@@ -21,27 +21,41 @@
 ## How Pack Evaluation Works
 
 The compliance pack evaluator (`ua_tools::families::compliance_packs`) operates
-entirely offline against an exported `ua.evidence.bundle.v1` directory:
+entirely offline against an exported `ua.evidence.bundle` directory and is
+exposed as the governed read-only operator tool `compliance_pack_report`
+(registered in `ua_tools::families::evidence`):
+
+```text
+compliance_pack_report(pack="soc2-cc6-cc7-cc8", bundle_dir="<dir>", trust_file="<trust.json>", format="markdown")
+```
+
+A standalone `ua evidence compliance` CLI wrapper is a planned follow-up slice.
+
+Evaluation proceeds in four steps:
 
 1. **Verifies the bundle first** via `ua_store::evidence_bundle::verify_bundle_dir`
-   against the caller's trust store (`TrustStore`), preserving all 7 independent
-   `ClaimReport` verdicts (`integrity`, `authorship`, `completeness`,
-   `separation_of_duties`, `approvals`, `artifacts`, `anchor`).
+   against the caller's trust store (`TrustFile` / `BundleVerifyTrust`),
+   preserving all 7 independent `ClaimReport` verdicts (`integrity`,
+   `authorship`, `completeness`, `separation_of_duties`, `approvals`,
+   `artifacts`, `anchor`). Subsequent reads of `manifest.json` and
+   `ledger/events.jsonl` are hash-bound to the verified bundle digest so any
+   concurrent mutation after verification refuses the bundle.
 2. **Validates the pack against `export_schema::CHANNEL_RULES`:** every
    `(channel, field)` cited by a pack control must exist in a
-   `Disposition::Export` allow-list rule in `ua-store`, so packs cannot drift
+   `Disposition::Export` allow-list rule in `ua-store`, and every control must
+   mark at least one primary channel as `required: true`, so packs cannot drift
    from the bundle export schema or cite stubbed channels as clear evidence.
 3. **Evaluates each control** against the bundle's clear `ledger/events.jsonl`
    rows, `approvals/*.json`, `policy/revisions.json`, `artifacts/index.json`,
    `withheld.json`, and verifier claims, producing a structured JSON or Markdown
-   report.
+   report. Each control row retains up to `MAX_SAMPLE_CITATIONS = 10` matching
+   events in `sample_citations` as a **sample**, not an exhaustive listing
+   (`matched_events_total` and `matched_by_channel` hold the full counts).
 4. **Honest coverage classification** (never emits `"compliant"`):
-   - `bundle_refused`: the underlying bundle failed offline verification (`verdict.ok == false`).
-   - `evidenced`: bundle verified, one or more matching clear ledger events were found, and all linked verifier claims are `verified` or `not-applicable` with zero redacted events.
-   - `evidenced_partial`: bundle verified with matching clear events, but one or more linked verifier claims are `partial` / `hub-asserted` / `unverified` or the bundle contains redacted events.
-   - `no_matching_events`: bundle verified, but no clear ledger events in the bundle window matched the control's cited channels.
-
-- **Offline-first, optional analytics sink:** Pack evaluation runs 100% offline against exported bundles with zero cloud dependency. Organizations that export compliance reports to a data warehouse can target the optional `ua_audit` dataset as a downstream reporting sink while keeping local bundles and the hub SQLite ledger authoritative.
+   - `bundle_refused`: the underlying bundle failed offline verification (`verdict.ok == false`) or its hashed files changed between verification and read.
+   - `evidenced`: bundle verified, one or more matching clear ledger events were found, every `required: true` channel on the control matched at least once (`missing_required_channels` is empty), and all linked verifier claims are `verified` or `not-applicable` with zero redacted events.
+   - `evidenced_partial`: bundle verified with matching clear events, but one or more `required: true` channels had zero matches (listed in `missing_required_channels`), one or more linked verifier claims are `partial` / `hub-asserted` / `unverified`, or the bundle contains redacted events.
+   - `no_matching_events`: bundle verified, but no clear ledger events in the bundle window matched the control's cited channels (`missing_required_channels` lists all required channels).
 
 ---
 
@@ -56,8 +70,8 @@ Each pack is a strict YAML document (`#[serde(deny_unknown_fields)]`):
 - `disclaimer`: mandatory non-legal-advice notice rendered at the top of every report
 - `controls`: list of control mappings, each containing:
   - `id`, `title`, `description`, `status_note`
-  - `evidence_events`: list of `{ channel, fields: [...], role }` (every `channel` and `field` verified against `export_schema::CHANNEL_RULES`)
-  - `bundle_artifacts`: bundle files inspected for this control
+  - `evidence_events`: list of `{ channel, fields: [...], role, required: true|false }` (every `channel` and `field` verified against `export_schema::CHANNEL_RULES`; at least one entry per control must set `required: true`)
+  - `bundle_artifacts`: bundle files inspected for this control (any missing files are reported in `missing_artifacts` in both JSON and Markdown)
   - `verdict_claims`: subset of `integrity | authorship | completeness | separation_of_duties | approvals | artifacts | anchor`
-  - `query_hint`: reproducible command hint
+  - `query_hint`: reproducible `compliance_pack_report(...)` invocation hint
   - `known_gaps`: explicit scope boundaries and stubbed-channel caveats

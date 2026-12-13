@@ -1,6 +1,8 @@
-//! Evidence reports and state consistency checks.
+//! Evidence reports, offline compliance mapping reports, and state
+//! consistency checks.
 //!
-//! Tools: `evidence_report`, `evidence_append` and `state_sync_verify`.
+//! Tools: `evidence_report`, `evidence_append`, `state_sync_verify`, and
+//! `compliance_pack_report`.
 //!
 //! `evidence_append` is the canonical writer for client evidence: one ledger
 //! event on an `sdk.` channel, attributed to the verified caller (never to a
@@ -30,6 +32,7 @@
 //! and the result reports `resynced`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -38,8 +41,11 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use ua_core::{ActorKind, UaError, UaResult};
+use ua_org::authz::{Authority, Authz};
+use ua_store::evidence_bundle::BundleVerifyTrust;
 use ua_store::{EventInput, ledger};
 
+use crate::families::compliance_packs;
 use crate::families::events::{EventReader, VISIBLE_EVENT};
 use crate::families::injection::mark_untrusted;
 use crate::families::observability::{normalize_since, normalize_until};
@@ -968,9 +974,130 @@ async fn evidence_append(ctx: ToolCtx, a: AppendArgs) -> UaResult<Value> {
 }
 
 // ---------------------------------------------------------------------------
+// Offline compliance mapping reports (`#2998`).
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CompliancePackReportArgs {
+    /// Built-in compliance mapping pack id (`soc2` / `soc2-cc6-cc7-cc8`,
+    /// `eu-ai-act` / `eu-ai-act-art12`, or `iso-42001`). Mutually exclusive
+    /// with `pack_path`.
+    pub pack: Option<String>,
+    /// Operator-supplied path to a custom compliance pack YAML file on disk
+    /// (symlinks refused, max 256 KiB). Mutually exclusive with `pack`.
+    pub pack_path: Option<String>,
+    /// Path to the exported `ua.evidence.bundle` directory to verify and
+    /// evaluate offline (symlinks refused).
+    pub bundle_dir: String,
+    /// Optional path to a verifier `TrustFile` JSON on disk (pinned Ed25519
+    /// keys, revoked key ids, and git anchor keys; symlinks refused, max 256 KiB).
+    pub trust_file: Option<String>,
+    /// Output format: `json` (default) or `markdown`.
+    pub format: Option<String>,
+}
+
+async fn compliance_pack_report(ctx: ToolCtx, a: CompliancePackReportArgs) -> UaResult<Value> {
+    // Reads a local bundle directory and optional trust/pack files on disk;
+    // restricted to verified operators before touching any path.
+    Authz::new(ctx.hub.cfg()).require(&ctx.caller, &[Authority::Operator], ua_core::DEFAULT_ORG)?;
+
+    let want_markdown = match a.format.as_deref().map(str::trim) {
+        None | Some("") | Some("json") => false,
+        Some("markdown") => true,
+        Some(other) => {
+            return Err(UaError::invalid(format!(
+                "unsupported format {other:?}; choose \"json\" or \"markdown\""
+            )));
+        }
+    };
+
+    let pack_source = match (a.pack, a.pack_path) {
+        (Some(id), None) => {
+            let trimmed = id.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(UaError::invalid("pack must not be empty"));
+            }
+            Ok(trimmed)
+        }
+        (None, Some(path)) => {
+            let trimmed = path.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(UaError::invalid("pack_path must not be empty"));
+            }
+            Err(PathBuf::from(trimmed))
+        }
+        (Some(_), Some(_)) => {
+            return Err(UaError::invalid("pass either pack or pack_path, not both"));
+        }
+        (None, None) => {
+            return Err(UaError::invalid("pass pack (built-in id) or pack_path"));
+        }
+    };
+
+    let bundle_dir = a.bundle_dir.trim();
+    if bundle_dir.is_empty() {
+        return Err(UaError::invalid("bundle_dir must not be empty"));
+    }
+    let bundle_path = PathBuf::from(bundle_dir);
+
+    let trust_path = match a.trust_file {
+        None => None,
+        Some(p) => {
+            let trimmed = p.trim();
+            if trimmed.is_empty() {
+                return Err(UaError::invalid("trust_file must not be empty when provided"));
+            }
+            Some(PathBuf::from(trimmed))
+        }
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let pack = match pack_source {
+            Ok(id) => compliance_packs::builtin_pack(&id)?,
+            Err(path) => compliance_packs::load_pack_file(&path)?,
+        };
+
+        let bundle_meta =
+            compliance_packs::reject_if_symlink(&bundle_path, "bundle_symlink", "bundle directory")?;
+        if !bundle_meta.file_type().is_dir() {
+            return Err(UaError::invalid(format!("bundle_dir {} is not a directory", bundle_path.display())));
+        }
+
+        let trust = match trust_path {
+            Some(ref p) => compliance_packs::load_trust_file(p)?,
+            None => BundleVerifyTrust::default(),
+        };
+
+        let report = compliance_packs::evaluate_bundle(&pack, &bundle_path, &trust)?;
+        let report_val = serde_json::to_value(&report)?;
+        if want_markdown {
+            let markdown = compliance_packs::render_markdown(&report);
+            Ok(json!({ "report": report_val, "markdown": markdown }))
+        } else {
+            Ok(json!({ "report": report_val }))
+        }
+    })
+    .await
+    .map_err(|e| UaError::internal(format!("compliance_pack_report task failed: {e}")))?
+}
+
+// ---------------------------------------------------------------------------
 // Registration.
 
 pub fn register(r: &mut Registry) {
+    r.add(
+        tool(
+            "compliance_pack_report",
+            "Read-only operator tool that verifies an exported ua.evidence.bundle directory offline and \
+             evaluates a compliance evidence mapping pack (soc2 / soc2-cc6-cc7-cc8, eu-ai-act / \
+             eu-ai-act-art12, iso-42001, or an operator pack_path) against its verified ledger events, \
+             artifacts, and verifier claims. Mapping only, not legal advice. Returns {report} (and \
+             markdown when format is \"markdown\").",
+            compliance_pack_report,
+        )
+        .family("evidence")
+        .read_only(),
+    );
     r.add(
         tool(
             "evidence_report",

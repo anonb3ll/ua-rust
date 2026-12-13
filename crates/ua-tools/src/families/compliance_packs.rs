@@ -7,6 +7,9 @@
 //! bundle artifacts, offline verifier claims (`BundleVerdict`), and explicit
 //! known gaps.
 //!
+//! Governed runtime invocation is exposed through the read-only operator tool
+//! `compliance_pack_report` registered in [`crate::families::evidence`].
+//!
 //! All reports carry a non-legal-advice disclaimer and use honest coverage
 //! classifications (`evidenced`, `evidenced_partial`, `no_matching_events`,
 //! `bundle_refused`) — never claiming legal or regulatory compliance.
@@ -14,12 +17,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use ua_core::{UaError, UaResult};
+use ua_store::evidence::{TrustAnchor, TrustFile};
 use ua_store::evidence_bundle::export_schema::{Disposition, rule_for};
-use ua_store::evidence_bundle::verify::{BundleVerdict, BundleVerifyTrust, ClaimStatus, verify_bundle_dir};
-use ua_store::evidence_bundle::{BundleLedgerEvent, BundleManifest};
+use ua_store::evidence_bundle::verify::{
+    BundleVerdict, BundleVerifyTrust, ClaimStatus, MAX_BUNDLE_FILE_BYTES, verify_bundle_dir,
+};
+use ua_store::evidence_bundle::{
+    BundleLedgerEvent, BundleManifest, parse_ssh_ed25519_public_key, sha256_hex,
+};
 
 const SOC2_YAML: &str = include_str!("../../../../packs/compliance/soc2-cc6-cc7-cc8.yaml");
 const EU_AI_ACT_YAML: &str = include_str!("../../../../packs/compliance/eu-ai-act-art12.yaml");
@@ -28,14 +37,19 @@ const ISO_42001_YAML: &str = include_str!("../../../../packs/compliance/iso-4200
 /// Maximum pack YAML size accepted from disk (256 KiB).
 pub const MAX_PACK_BYTES: usize = 256 * 1024;
 
+/// Maximum trust JSON file size accepted from disk (256 KiB).
+pub const MAX_TRUST_FILE_BYTES: usize = 256 * 1024;
+
 /// Maximum sample event citations retained per control row in reports.
-const MAX_SAMPLE_CITATIONS: usize = 10;
+pub const MAX_SAMPLE_CITATIONS: usize = 10;
 
 /// Built-in pack identifiers.
 pub const BUILTIN_PACK_IDS: &[&str] = &["soc2-cc6-cc7-cc8", "eu-ai-act-art12", "iso-42001"];
 
 const VALID_CLAIMS: &[&str] =
     &["integrity", "authorship", "completeness", "separation_of_duties", "approvals", "artifacts", "anchor"];
+
+static BUILTIN_PACKS_CACHE: OnceLock<Vec<CompliancePack>> = OnceLock::new();
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -77,22 +91,26 @@ pub struct EventEvidenceSpec {
     pub channel: String,
     pub fields: Vec<String>,
     pub role: String,
+    #[serde(default)]
+    pub required: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlCoverage {
-    /// Bundle verified, >= 1 matching clear event found, zero redacted events,
-    /// and all linked verifier claims are `verified` or `not-applicable`.
+    /// Bundle verified, >= 1 matching clear event found, every `required: true`
+    /// channel on the control matched at least once, zero redacted events, and
+    /// all linked verifier claims are `verified` or `not-applicable`.
     Evidenced,
-    /// Bundle verified with >= 1 matching clear event, but redacted events
-    /// exist or a linked verifier claim is `partial` / `hub-asserted` /
-    /// `unverified`.
+    /// Bundle verified with >= 1 matching clear event, but at least one
+    /// `required: true` channel had zero matches, redacted events exist, or a
+    /// linked verifier claim is `partial` / `hub-asserted` / `unverified`.
     EvidencedPartial,
     /// Bundle verified, but zero clear events in the bundle window matched
     /// this control's cited channels.
     NoMatchingEvents,
-    /// Underlying evidence bundle failed offline cryptographic verification.
+    /// Underlying evidence bundle failed offline cryptographic verification
+    /// (or its hashed files changed between verification and read).
     BundleRefused,
 }
 
@@ -131,6 +149,7 @@ pub struct ControlReportRow {
     pub status_note: String,
     pub coverage: ControlCoverage,
     pub cited_channels: Vec<String>,
+    pub missing_required_channels: Vec<String>,
     pub matched_events_total: usize,
     pub matched_by_channel: BTreeMap<String, usize>,
     pub sample_citations: Vec<EventCitation>,
@@ -157,12 +176,27 @@ pub struct ComplianceReport {
     pub controls: Vec<ControlReportRow>,
 }
 
+fn cached_builtin_packs() -> UaResult<&'static [CompliancePack]> {
+    if let Some(packs) = BUILTIN_PACKS_CACHE.get() {
+        return Ok(packs.as_slice());
+    }
+    let parsed = vec![
+        parse_and_validate_pack(SOC2_YAML)?,
+        parse_and_validate_pack(EU_AI_ACT_YAML)?,
+        parse_and_validate_pack(ISO_42001_YAML)?,
+    ];
+    Ok(BUILTIN_PACKS_CACHE.get_or_init(|| parsed).as_slice())
+}
+
 /// Load a built-in compliance mapping pack by id (or short alias).
+///
+/// Built-in packs are parsed and validated once per process and cached in a
+/// `OnceLock`.
 pub fn builtin_pack(id: &str) -> UaResult<CompliancePack> {
-    let raw = match id {
-        "soc2" | "soc2-cc6-cc7-cc8" => SOC2_YAML,
-        "eu-ai-act" | "eu-ai-act-art12" => EU_AI_ACT_YAML,
-        "iso-42001" | "iso42001" => ISO_42001_YAML,
+    let idx = match id {
+        "soc2" | "soc2-cc6-cc7-cc8" => 0,
+        "eu-ai-act" | "eu-ai-act-art12" => 1,
+        "iso-42001" | "iso42001" => 2,
         other => {
             return Err(UaError::invalid(format!(
                 "unknown built-in compliance pack {other:?}; choose one of {}",
@@ -170,20 +204,33 @@ pub fn builtin_pack(id: &str) -> UaResult<CompliancePack> {
             )));
         }
     };
-    parse_and_validate_pack(raw)
+    Ok(cached_builtin_packs()?[idx].clone())
 }
 
 /// Load all built-in compliance mapping packs in deterministic order.
 pub fn builtin_packs() -> UaResult<Vec<CompliancePack>> {
-    BUILTIN_PACK_IDS.iter().map(|id| builtin_pack(id)).collect()
+    Ok(cached_builtin_packs()?.to_vec())
+}
+
+/// Refuse `path` when its own directory entry is a symlink.
+pub fn reject_if_symlink(
+    path: &Path,
+    reason_code: &'static str,
+    kind_label: &str,
+) -> UaResult<std::fs::Metadata> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| UaError::invalid(format!("cannot inspect {kind_label} {}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(UaError::denied(reason_code, format!("refusing to read {kind_label} through a symlink")));
+    }
+    Ok(meta)
 }
 
 /// Load and validate a compliance mapping pack from a YAML file on disk.
 pub fn load_pack_file(path: &Path) -> UaResult<CompliancePack> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| UaError::invalid(format!("cannot inspect compliance pack {}: {e}", path.display())))?;
-    if meta.file_type().is_symlink() {
-        return Err(UaError::denied("pack_symlink", "refusing to read compliance pack through a symlink"));
+    let meta = reject_if_symlink(path, "pack_symlink", "compliance pack")?;
+    if !meta.file_type().is_file() {
+        return Err(UaError::invalid(format!("compliance pack {} is not a regular file", path.display())));
     }
     if meta.len() as usize > MAX_PACK_BYTES {
         return Err(UaError::invalid(format!(
@@ -194,6 +241,65 @@ pub fn load_pack_file(path: &Path) -> UaResult<CompliancePack> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| UaError::invalid(format!("cannot read compliance pack {}: {e}", path.display())))?;
     parse_and_validate_pack(&raw)
+}
+
+/// Load a verifier [`TrustFile`] from disk (symlinks refused, 256 KiB cap) and
+/// build a [`BundleVerifyTrust`] for [`evaluate_bundle`].
+pub fn load_trust_file(path: &Path) -> UaResult<BundleVerifyTrust> {
+    let meta = reject_if_symlink(path, "trust_file_symlink", "trust file")?;
+    if !meta.file_type().is_file() {
+        return Err(UaError::invalid(format!("trust file {} is not a regular file", path.display())));
+    }
+    if meta.len() as usize > MAX_TRUST_FILE_BYTES {
+        return Err(UaError::invalid(format!(
+            "trust file exceeds {MAX_TRUST_FILE_BYTES} byte limit ({} bytes)",
+            meta.len()
+        )));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| UaError::invalid(format!("cannot read trust file {}: {e}", path.display())))?;
+    let parsed: TrustFile = serde_json::from_slice(&bytes)
+        .map_err(|e| UaError::invalid(format!("invalid trust file JSON {}: {e}", path.display())))?;
+
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    let mut trust_keys = Vec::with_capacity(parsed.keys.len());
+    for k in parsed.keys {
+        let id = k.key_id.trim().to_string();
+        if id.is_empty() {
+            return Err(UaError::invalid(format!(
+                "trust file {} contains a key with empty key_id",
+                path.display()
+            )));
+        }
+        let pk = k.public_key.trim().to_ascii_lowercase();
+        if pk.len() != 64 || !pk.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(UaError::invalid(format!(
+                "trust file key {id:?} must be a 64-character hex Ed25519 public key"
+            )));
+        }
+        if let Some(prev_pk) = seen.insert(id.clone(), pk.clone())
+            && prev_pk != pk
+        {
+            return Err(UaError::invalid(format!(
+                "trust file {} defines conflicting public keys for key_id {id:?}",
+                path.display()
+            )));
+        }
+        trust_keys.push(TrustAnchor { key_id: id, public_key: pk });
+    }
+
+    let revoked_key_ids: Vec<String> =
+        parsed.revoked_key_ids.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+
+    let mut git_anchor_keys = Vec::with_capacity(parsed.git_anchor_keys.len());
+    for k in parsed.git_anchor_keys {
+        let trimmed = k.trim().to_string();
+        parse_ssh_ed25519_public_key(&trimmed)
+            .map_err(|e| UaError::invalid(format!("invalid git anchor key in trust file: {e}")))?;
+        git_anchor_keys.push(trimmed);
+    }
+
+    Ok(BundleVerifyTrust { trust_keys, revoked_key_ids, git_anchor_keys, ..BundleVerifyTrust::default() })
 }
 
 /// Parse a YAML compliance pack and validate every cited channel, field, and
@@ -237,6 +343,12 @@ pub fn validate_pack(pack: &CompliancePack) -> UaResult<()> {
                 ctrl.id, pack.id
             )));
         }
+        if !ctrl.evidence_events.iter().any(|ev| ev.required) {
+            return Err(UaError::invalid(format!(
+                "control {:?} in pack {:?} must mark at least one evidence_events channel as required: true",
+                ctrl.id, pack.id
+            )));
+        }
         for ev in &ctrl.evidence_events {
             let Some(rule) = rule_for(&ev.channel) else {
                 return Err(UaError::invalid(format!(
@@ -272,17 +384,31 @@ pub fn validate_pack(pack: &CompliancePack) -> UaResult<()> {
 }
 
 /// Evaluate a compliance mapping pack offline against an exported evidence
-/// bundle directory. Always verifies the bundle first via `verify_bundle_dir`.
+/// bundle directory. Always verifies the bundle first via `verify_bundle_dir`,
+/// then binds subsequent reads of `manifest.json` and `ledger/events.jsonl` to
+/// the verified bundle digest so post-verify mutations are refused.
 pub fn evaluate_bundle(
     pack: &CompliancePack,
     bundle_dir: &Path,
     trust: &BundleVerifyTrust,
 ) -> UaResult<ComplianceReport> {
     validate_pack(pack)?;
-    let verdict = verify_bundle_dir(bundle_dir, trust)?;
+    let mut verdict = verify_bundle_dir(bundle_dir, trust)?;
 
-    let manifest = read_manifest(bundle_dir);
-    let events = if verdict.ok { read_events(bundle_dir)? } else { Vec::new() };
+    let (manifest, events) = if verdict.ok {
+        match read_verified_manifest_and_events(bundle_dir, verdict.bundle_digest.as_deref()) {
+            Ok((m, evs)) => (Some(m), evs),
+            Err(reason) => {
+                verdict.ok = false;
+                verdict.exit_code = 1;
+                verdict.reason = Some("bundle_modified_after_verify".to_string());
+                verdict.detail = Some(reason);
+                (None, Vec::new())
+            }
+        }
+    } else {
+        (read_manifest_best_effort(bundle_dir), Vec::new())
+    };
     let mut controls = Vec::with_capacity(pack.controls.len());
 
     for ctrl in &pack.controls {
@@ -331,6 +457,15 @@ pub fn evaluate_bundle(
             }
         }
 
+        let mut seen_missing = BTreeSet::new();
+        let missing_required_channels: Vec<String> = ctrl
+            .evidence_events
+            .iter()
+            .filter(|e| e.required && matched_by_channel.get(&e.channel).copied().unwrap_or(0) == 0)
+            .filter(|e| seen_missing.insert(e.channel.as_str()))
+            .map(|e| e.channel.clone())
+            .collect();
+
         let (present_artifacts, missing_artifacts) =
             check_bundle_artifacts(bundle_dir, &ctrl.bundle_artifacts);
         let linked_claims: Vec<ClaimSummary> =
@@ -344,7 +479,7 @@ pub fn evaluate_bundle(
             let claims_clean = linked_claims
                 .iter()
                 .all(|c| matches!(c.status, ClaimStatus::Verified | ClaimStatus::NotApplicable));
-            if claims_clean && verdict.redacted_events.count == 0 {
+            if claims_clean && verdict.redacted_events.count == 0 && missing_required_channels.is_empty() {
                 ControlCoverage::Evidenced
             } else {
                 ControlCoverage::EvidencedPartial
@@ -357,6 +492,7 @@ pub fn evaluate_bundle(
             status_note: ctrl.status_note.clone(),
             coverage,
             cited_channels,
+            missing_required_channels,
             matched_events_total,
             matched_by_channel,
             sample_citations,
@@ -427,6 +563,16 @@ pub fn render_markdown(report: &ComplianceReport) -> String {
         );
         let _ = writeln!(out, "- **Scope Note:** {}", row.status_note);
         let _ = writeln!(out, "- **Query:** `{}`", row.query_hint);
+        if !row.missing_required_channels.is_empty() {
+            let missing =
+                row.missing_required_channels.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ");
+            let _ = writeln!(out, "- **Missing Required Channels:** {missing}");
+        }
+        if !row.missing_artifacts.is_empty() {
+            let missing =
+                row.missing_artifacts.iter().map(|a| format!("`{a}`")).collect::<Vec<_>>().join(", ");
+            let _ = writeln!(out, "- **Missing Artifacts:** {missing}");
+        }
         if !row.linked_claims.is_empty() {
             let claims = row
                 .linked_claims
@@ -437,7 +583,10 @@ pub fn render_markdown(report: &ComplianceReport) -> String {
             let _ = writeln!(out, "- **Verifier Claims:** {claims}");
         }
         if !row.sample_citations.is_empty() {
-            let _ = writeln!(out, "- **Sample Citations:**");
+            let _ = writeln!(
+                out,
+                "- **Sample Citations (up to {MAX_SAMPLE_CITATIONS} per control, not exhaustive):**"
+            );
             for c in &row.sample_citations {
                 let seq_label = c
                     .seq
@@ -461,26 +610,79 @@ pub fn render_markdown(report: &ComplianceReport) -> String {
     out
 }
 
-fn read_manifest(bundle_dir: &Path) -> Option<BundleManifest> {
-    let raw = std::fs::read_to_string(bundle_dir.join("manifest.json")).ok()?;
-    serde_json::from_str(&raw).ok()
+fn read_bundle_file_no_symlink(bundle_dir: &Path, rel: &str) -> Result<Vec<u8>, String> {
+    let mut cur = bundle_dir.to_path_buf();
+    for seg in rel.split('/') {
+        cur.push(seg);
+        let meta = std::fs::symlink_metadata(&cur)
+            .map_err(|e| format!("cannot inspect bundle entry {rel:?}: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink at bundle entry {rel:?}"));
+        }
+    }
+    let meta =
+        std::fs::symlink_metadata(&cur).map_err(|e| format!("cannot inspect bundle file {rel:?}: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("bundle entry {rel:?} is not a regular file"));
+    }
+    if meta.len() > MAX_BUNDLE_FILE_BYTES {
+        return Err(format!(
+            "bundle file {rel:?} exceeds {MAX_BUNDLE_FILE_BYTES} byte limit ({} bytes)",
+            meta.len()
+        ));
+    }
+    std::fs::read(&cur).map_err(|e| format!("cannot read bundle file {rel:?}: {e}"))
 }
 
-fn read_events(bundle_dir: &Path) -> UaResult<Vec<BundleLedgerEvent>> {
-    let path = bundle_dir.join("ledger/events.jsonl");
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|e| UaError::invalid(format!("cannot read {}: {e}", path.display())))?;
-    let mut out = Vec::new();
-    for (idx, line) in raw.lines().enumerate() {
+fn read_verified_manifest_and_events(
+    bundle_dir: &Path,
+    expected_bundle_digest: Option<&str>,
+) -> Result<(BundleManifest, Vec<BundleLedgerEvent>), String> {
+    let expected_digest = expected_bundle_digest
+        .ok_or_else(|| "verified bundle verdict is missing bundle_digest".to_string())?;
+
+    let manifest_bytes = read_bundle_file_no_symlink(bundle_dir, "manifest.json")?;
+    let manifest: BundleManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("invalid manifest.json after verify: {e}"))?;
+    let recomputed = manifest
+        .recompute_digest()
+        .map_err(|e| format!("cannot recompute manifest digest after verify: {e}"))?;
+    if recomputed != expected_digest || manifest.digest != expected_digest {
+        return Err(format!(
+            "manifest.json digest changed after verification (expected {expected_digest}, got {recomputed})"
+        ));
+    }
+
+    let expected_events_sha = manifest
+        .files
+        .get("ledger/events.jsonl")
+        .ok_or_else(|| "manifest.json is missing ledger/events.jsonl hash".to_string())?;
+    let events_bytes = read_bundle_file_no_symlink(bundle_dir, "ledger/events.jsonl")?;
+    let actual_events_sha = sha256_hex(&events_bytes);
+    if actual_events_sha != *expected_events_sha {
+        return Err(format!(
+            "ledger/events.jsonl digest changed after verification (expected {expected_events_sha}, got {actual_events_sha})"
+        ));
+    }
+
+    let events_text = std::str::from_utf8(&events_bytes)
+        .map_err(|e| format!("ledger/events.jsonl is not valid UTF-8: {e}"))?;
+    let mut events = Vec::new();
+    for (idx, line) in events_text.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let ev: BundleLedgerEvent = serde_json::from_str(trimmed)
-            .map_err(|e| UaError::invalid(format!("invalid event on line {}: {e}", idx + 1)))?;
-        out.push(ev);
+        let ev: BundleLedgerEvent =
+            serde_json::from_str(trimmed).map_err(|e| format!("invalid event on line {}: {e}", idx + 1))?;
+        events.push(ev);
     }
-    Ok(out)
+    Ok((manifest, events))
+}
+
+fn read_manifest_best_effort(bundle_dir: &Path) -> Option<BundleManifest> {
+    let bytes = read_bundle_file_no_symlink(bundle_dir, "manifest.json").ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 fn check_bundle_artifacts(bundle_dir: &Path, specs: &[String]) -> (Vec<String>, Vec<String>) {

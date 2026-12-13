@@ -3,7 +3,7 @@ id: eu-ai-act-art12
 title: "EU AI Act (Article 12 Record-Keeping) Evidence Mapping Pack"
 framework:
   name: "Regulation (EU) 2024/1689 (EU AI Act)"
-  version: "Article 12 (amended by Digital Omnibus Reg. (EU) 2026/1744)"
+  version: "Article 12 (application dates per Reg. (EU) 2026/1744)"
   reference_date: "2026-12-12"
   sources:
     - "Regulation (EU) 2024/1689, Article 12 (Record-keeping)"
@@ -28,45 +28,59 @@ controls:
       - channel: agent.task.created
         fields: [task_id, priority, parent_id, actor]
         role: "Governed task lifecycle start"
+        required: false
       - channel: agent.task.completed
         fields: [task_id, actor]
         role: "Governed task lifecycle completion"
+        required: false
       - channel: hub.session_credential.minted
         fields: [credential_id, item_id, attempt, node, task_id, run_id, agent_label, tools, idle_expires_at, expires_at, actor]
         role: "Bounded execution session grant and scope"
+        required: false
       - channel: hub.session_credential.revoked
         fields: [credential_id, reason, actor]
         role: "Execution session end or revocation"
+        required: false
       - channel: agent.deliverable.created
         fields: [org_id, deliverable_id, task_id, kind, repo, actor]
         role: "Output artifact registration"
+        required: false
       - channel: agent.deliverable.revised
         fields: [org_id, deliverable_id, task_id, revision_id, rev_no, identity, repo, size_bytes, actor]
         role: "Content-addressed output revision"
+        required: false
       - channel: agent.deliverable.released
         fields: [task_id, deliverable_id, revision_id, sha256, approval_id, approver, destination, actor]
         role: "Output artifact release"
+        required: false
       - channel: agent.approval.requested
         fields: [approval_id, tool, requested_by, payload_sha256, actor]
         role: "Governed action request"
+        required: true
       - channel: agent.approval.resolved
         fields: [approval_id, tool, decision, resolved_by, payload_sha256, actor]
         role: "Governed action decision"
+        required: true
       - channel: agent.approval.consumed
         fields: [approval_id, tool, payload_sha256, actor]
         role: "Governed action execution pass consumption"
+        required: false
       - channel: agent.config.revision
         fields: [kind, revision, action, document_sha256, approval_id, actor]
         role: "Governance policy and profile revision log"
+        required: true
       - channel: identity.actor.stamped_from
         fields: [from_seq, actor]
         role: "Principal-ID stamping boundary"
+        required: false
       - channel: evidence.checkpoint.written
         fields: [checkpoint_id, class, key_id, actor]
         role: "Hash-chain checkpoint sealing"
+        required: true
       - channel: evidence.checkpoint.signed
         fields: [checkpoint_id, key_id, actor]
         role: "Ed25519 checkpoint attestation"
+        required: true
     bundle_artifacts:
       - ledger/events.jsonl
       - ledger/checkpoint.json
@@ -77,7 +91,7 @@ controls:
       - integrity
       - authorship
       - completeness
-    query_hint: "ua evidence compliance --pack eu-ai-act-art12 --bundle <dir>"
+    query_hint: 'compliance_pack_report(pack="eu-ai-act-art12", bundle_dir="<dir>", trust_file="<trust.json>")'
     known_gaps:
       - "Does not record raw LLM model weights, prompts, completions, or training/input dataset references (sdk.* client events are stubbed as unlisted_payload)."
       - "agent.task.created events carrying a non-empty free-text title are stubbed as free_text_payload."
@@ -96,27 +110,35 @@ controls:
       - channel: agent.deliverable.tampered
         fields: [task_id, deliverable_id, revision_id, sha256, actor]
         role: "Artifact integrity violation detection"
+        required: false
       - channel: agent.oauth.refresh_reuse
         fields: [client_id, identity, session_id, revoked_tokens, actor]
         role: "OAuth refresh-token replay detection"
+        required: false
       - channel: agent.oauth.code_reuse
         fields: [client_id, session_id, actor]
         role: "OAuth authorization-code replay detection"
+        required: false
       - channel: hub.session_credential.refused
         fields: [check, credential_id, actor]
         role: "Refused credential or scope-violation signal"
+        required: false
       - channel: agent.config.revision
         fields: [kind, revision, action, parent_revision, restores_revision, document_sha256, approval_id, actor]
         role: "Substantial governance policy modification and rollback trail"
+        required: true
       - channel: agent.mcp_server
         fields: [op, name, spec_sha256, review_expires_at, approval_id, actor]
         role: "External tool-surface modification and periodic review"
+        required: false
       - channel: agent.deliverable.release_cancelled
         fields: [task_id, deliverable_id, revision_id, sha256, approval_id, approver, actor]
         role: "Aborted or cancelled artifact release"
+        required: false
       - channel: evidence.key.revoked
         fields: [key_id, revoked_at, actor]
         role: "Signing-key compromise revocation"
+        required: false
     bundle_artifacts:
       - policy/revisions.json
       - artifacts/index.json
@@ -124,7 +146,7 @@ controls:
     verdict_claims:
       - integrity
       - anchor
-    query_hint: "ua evidence compliance --pack eu-ai-act-art12 --bundle <dir>"
+    query_hint: 'compliance_pack_report(pack="eu-ai-act-art12", bundle_dir="<dir>", trust_file="<trust.json>")'
     known_gaps:
       - "Runtime policy denials (agent.gateway.decision), approval refusals (agent.approval.refused), and emergency dispatch kill-switch halts (agent.dispatch.*) are stubbed in bundles and accounted for only in withheld.json."
       - "Post-market monitoring plans and serious-incident regulatory reporting (Article 73) are organizational processes outside software."
@@ -143,24 +165,31 @@ controls:
       - channel: agent.approval.requested
         fields: [approval_id, tool, requested_by, requested_by_kind, requested_by_id, payload_sha256, actor]
         role: "Action submitted for human verification"
+        required: true
       - channel: agent.approval.resolved
         fields: [approval_id, tool, decision, resolved_by, resolved_by_kind, resolved_by_id, resolver_is_requester, transport, expires_at, actor]
         role: "Human verifier identity, transport, decision, and separation of duties"
+        required: true
       - channel: agent.approval.consumed
         fields: [approval_id, tool, payload_sha256, via, actor]
         role: "Verified action execution bound to approval digest"
+        required: false
       - channel: agent.deliverable.release_authorized
         fields: [task_id, deliverable_id, revision_id, sha256, approval_id, approver, destination, root_identity, actor]
         role: "Human-authorized artifact release"
+        required: false
       - channel: agent.deliverable.released
         fields: [task_id, deliverable_id, revision_id, sha256, approval_id, approver, destination, root_identity, actor]
         role: "Verified artifact release completion"
+        required: false
       - channel: hub.session_credential.minted
         fields: [credential_id, run_id, attempt, tools, idle_expires_at, expires_at, actor]
         role: "Per-run period-of-use window"
+        required: false
       - channel: agent.session.reaped
         fields: [session_ids, count, actor]
         role: "Session expiry enforcement"
+        required: false
     bundle_artifacts:
       - approvals/*.json
       - artifacts/index.json
@@ -168,7 +197,7 @@ controls:
       - approvals
       - separation_of_duties
       - artifacts
-    query_hint: "ua evidence compliance --pack eu-ai-act-art12 --bundle <dir>"
+    query_hint: 'compliance_pack_report(pack="eu-ai-act-art12", bundle_dir="<dir>", trust_file="<trust.json>")'
     known_gaps:
       - "Statutory Article 12(3) applies specifically to remote biometric identification; treat this control as a general human-verification mapping."
       - "When human resolver verified principal pairs are absent, separation_of_duties is reported as hub-asserted."
