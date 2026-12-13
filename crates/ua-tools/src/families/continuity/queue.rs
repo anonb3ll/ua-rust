@@ -448,11 +448,11 @@ fn write_parking(
 }
 
 /// A queue event's payload for a task of `org`. ORG-EVENT-DEFAULT: another
-/// organization's reason, approval note, approver, gate reasons and actor
-/// are `null` in the default ledger; ids and counts remain.
+/// organization's reason, approval note, approver and gate reasons are `null`
+/// in the default ledger; ids and counts remain.
 fn scrub(org: &str, mut payload: Value) -> Value {
     if org != ua_core::DEFAULT_ORG {
-        for key in ["reason", "approved_by", "approval_note", "protected", "actor"] {
+        for key in ["reason", "approved_by", "approval_note", "protected"] {
             if let Some(v) = payload.get_mut(key) {
                 *v = Value::Null;
             }
@@ -588,7 +588,7 @@ pub(crate) async fn queue_park(ctx: ToolCtx, a: ParkArgs) -> UaResult<Value> {
                         &org,
                         json!({
                             "task_id": id, "reason": reason, "approved_by": approver, "approval_note": note,
-                            "protected": gated, "folded": folded, "actor": who,
+                            "protected": gated, "folded": folded,
                         }),
                     ),
                     &who,
@@ -653,7 +653,7 @@ pub(crate) async fn queue_fold(ctx: ToolCtx, a: FoldArgs) -> UaResult<Value> {
                     tx,
                     &org,
                     CHANNEL_FOLDED,
-                    scrub(&org, json!({ "task_id": id, "into": into, "reason": reason, "actor": who })),
+                    scrub(&org, json!({ "task_id": id, "into": into, "reason": reason })),
                     &who,
                 )?;
             }
@@ -710,7 +710,7 @@ pub(crate) async fn queue_unpark(ctx: ToolCtx, a: UnparkArgs) -> UaResult<Value>
                     tx,
                     &org,
                     CHANNEL_UNPARKED,
-                    scrub(&org, json!({ "task_id": id, "reason": reason, "restored": restored, "actor": who })),
+                    scrub(&org, json!({ "task_id": id, "reason": reason, "restored": restored })),
                     &who,
                 )?;
             }

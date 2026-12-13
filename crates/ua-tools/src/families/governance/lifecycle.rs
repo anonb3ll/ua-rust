@@ -910,7 +910,7 @@ async fn change(
                         json!({
                             "kind": "hub_recovery",
                             "verb": verb.as_str(),
-                            "actor": who,
+                            "actor_label": who,
                             "target_org_id": org,
                             "target_event_ulid": target_event_ulid,
                         }),
@@ -1028,7 +1028,6 @@ async fn change(
                 "previous": state,
                 "action": verb.as_str(),
                 "reason": ledger_label(&org, (!reason.is_empty()).then_some(reason.as_str())),
-                "actor": ledger_text(&org, target_actor),
                 "imposed_by": ledger_label(&org, imposed_by.as_deref()),
                 "at": at,
             });
@@ -1047,7 +1046,7 @@ async fn change(
                     json!({
                         "kind": "hub_recovery",
                         "verb": verb.as_str(),
-                        "actor": who,
+                        "actor_label": who,
                         "target_org_id": org,
                         "target_event_ulid": target_event_ulid,
                     }),
@@ -1096,7 +1095,6 @@ async fn change(
             json!({
                 "kind": "lifecycle.stops_requested",
                 "agent": ledger_text(&org, &label),
-                "actor": ledger_text(&org, stop_actor),
                 "stops": redact_stops(&org, &stops),
             }),
         );
@@ -1258,7 +1256,6 @@ fn forget(
             "kind": "lifecycle.forgotten",
             "agent": ledger_text(org, &stored),
             "reason": ledger_text(org, reason),
-            "actor": ledger_text(org, who),
             "agent_rows": agents_deleted,
             "profile_bindings": profiles,
             "at": at,

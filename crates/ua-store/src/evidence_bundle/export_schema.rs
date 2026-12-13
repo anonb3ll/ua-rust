@@ -72,6 +72,10 @@ pub enum FieldType {
     /// exactly `{org_id, kind, id}`, an organization label, a principal kind
     /// and an id. `null` is the cross-organization redaction.
     Actor,
+    /// Either the stamped [`FieldType::Actor`] object (post-`#2887` rows) or a
+    /// historical safe [`FieldType::Label`] string (pre-`#2887` rows on
+    /// channels that previously recorded a string `"actor"` in payload).
+    ActorOrLegacyLabel,
 }
 
 /// What a bundle does with a channel's rows.
@@ -106,7 +110,8 @@ const fn stub_exact(channel: &'static str) -> ChannelRule {
 }
 
 use FieldType::{
-    Actor, Bool, Enum, FreeText, Hex, HubOnlyText, Id, IdArray, Int, IntArray, Label, LabelArray, Timestamp,
+    Actor, ActorOrLegacyLabel, Bool, Enum, FreeText, Hex, HubOnlyText, Id, IdArray, Int, IntArray, Label,
+    LabelArray, Timestamp,
 };
 
 /// The revocation reason codes the hub writes on token and OAuth session
@@ -189,7 +194,7 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("kind", Enum(&["policy", "profile", "approval_rule"])),
             ("revision", Int),
             ("action", Enum(&["capture", "commit", "rollback"])),
-            ("actor", Label),
+            ("actor", ActorOrLegacyLabel),
             ("parent_revision", Int),
             ("restores_revision", Int),
             ("document_sha256", Hex),
@@ -293,7 +298,10 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
             ("actor", Actor),
         ],
     ),
-    export("hub.session_credential.revoked", &[("credential_id", Id), ("reason", Label), ("actor", Label)]),
+    export(
+        "hub.session_credential.revoked",
+        &[("credential_id", Id), ("kind", Label), ("reason", Label), ("actor", ActorOrLegacyLabel)],
+    ),
     export("hub.session_credential.refused", &[("check", Label), ("credential_id", Id), ("actor", Actor)]),
     // The ledger's stamping boundary (`ledger::ACTOR_MARKER_CHANNEL`, slice
     // I7e): written once by the hub, originator `system`, never stamped. A
@@ -476,13 +484,18 @@ pub fn check_field(ty: FieldType, v: &Value, class: CheckpointClass) -> FieldChe
             Some(_) => FieldCheck::FreeText,
             None => FieldCheck::Invalid,
         },
-        Actor => ok(v.as_object().is_some_and(|o| {
-            o.len() == 3
-                && o.get("org_id").and_then(Value::as_str).is_some_and(is_safe_label)
-                && o.get("kind").and_then(Value::as_str).is_some_and(|k| ACTOR_KINDS.contains(&k))
-                && o.get("id").and_then(Value::as_str).is_some_and(is_id_str)
-        })),
+        Actor => ok(is_actor_object(v)),
+        ActorOrLegacyLabel => ok(is_actor_object(v) || v.as_str().is_some_and(is_safe_label)),
     }
+}
+
+fn is_actor_object(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| {
+        o.len() == 3
+            && o.get("org_id").and_then(Value::as_str).is_some_and(is_safe_label)
+            && o.get("kind").and_then(Value::as_str).is_some_and(|k| ACTOR_KINDS.contains(&k))
+            && o.get("id").and_then(Value::as_str).is_some_and(is_id_str)
+    })
 }
 
 /// Whether a row's envelope fields (originator, episode, causal parent,
@@ -612,10 +625,12 @@ mod tests {
         assert_eq!(schema_stub_class("agent.config.revision", &rev, ORG), Some(CLASS_FREE_TEXT_PAYLOAD));
     }
 
-    /// Slice I7e: every channel exported in clear declares the ledger's
-    /// stamped `actor` (else a stamped row would be withheld as unlisted),
-    /// typed as exactly `{org_id, kind, id}` or the `null` redaction; the
-    /// two channels that record their actor by label keep the label.
+    /// Slice I7e + `#2887`: every channel exported in clear declares the
+    /// ledger's stamped `actor` (else a stamped row would be withheld as
+    /// unlisted), typed as exactly `{org_id, kind, id}` or the `null`
+    /// redaction; the two channels that historically recorded string `"actor"`
+    /// accept both stamped objects and legacy safe labels (`ActorOrLegacyLabel`)
+    /// so mixed-history bundles verify offline without redacting either era.
     #[test]
     fn the_stamped_actor_is_declared_and_typed_on_every_exported_channel() {
         let actor = json!({"org_id":"default","kind":"agent","id":"0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"});
@@ -624,7 +639,7 @@ mod tests {
             let declared = fields.iter().find(|(k, _)| *k == "actor").map(|(_, t)| *t);
             let expected =
                 if matches!(rule.channel, "agent.config.revision" | "hub.session_credential.revoked") {
-                    Label
+                    ActorOrLegacyLabel
                 } else {
                     Actor
                 };
@@ -645,6 +660,36 @@ mod tests {
                 Some(CLASS_UNLISTED_PAYLOAD),
                 "{bad}"
             );
+        }
+        // Mixed-history channels accept stamped objects, legacy safe labels, and null,
+        // while still rejecting malformed actor shapes and unsafe strings.
+        for (ch, mk) in [
+            (
+                "agent.config.revision",
+                (|a: Value| json!({"kind":"policy","revision":1,"document_sha256":"ab","actor":a}))
+                    as fn(Value) -> Value,
+            ),
+            (
+                "hub.session_credential.revoked",
+                (|a: Value| json!({"credential_id":"cred-1","kind":"node","reason":"cancelled","actor":a}))
+                    as fn(Value) -> Value,
+            ),
+        ] {
+            assert_eq!(schema_stub_class(ch, &mk(actor.clone()), HUB), None, "{ch} stamped");
+            assert_eq!(schema_stub_class(ch, &mk(json!("operator")), HUB), None, "{ch} legacy label");
+            assert_eq!(schema_stub_class(ch, &mk(Value::Null), ORG), None, "{ch} null");
+            for bad in [
+                json!({"org_id":"default","kind":"robot","id":"x1"}),
+                json!({"org_id":"default","kind":"agent","id":"x1","extra":1}),
+                json!("has space"),
+                json!(42),
+            ] {
+                assert_eq!(
+                    schema_stub_class(ch, &mk(bad.clone()), HUB),
+                    Some(CLASS_UNLISTED_PAYLOAD),
+                    "{ch} bad={bad}"
+                );
+            }
         }
     }
 

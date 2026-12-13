@@ -202,17 +202,16 @@ fn live_run_task_ids(c: &Connection, h: &Hold) -> UaResult<Vec<i64>> {
 }
 
 /// Record a hold event about a hold of organization `org`. ORG-EVENT-DEFAULT:
-/// the row stays in the default ledger, so another organization's reason,
-/// actor and per-member outcomes (which carry agent labels) are `null` and
-/// the originator is the neutral `system`; ids and the action remain.
+/// the row stays in the default ledger, so another organization's reason and
+/// per-member outcomes (which carry agent labels) are `null` and the
+/// originator is the neutral `system`; ids and the action remain.
 fn record(tx: &mut WriteTx<'_>, org: &str, who: &str, mut payload: Value) -> UaResult<()> {
     payload["kind"] = json!("task.hold");
-    payload["actor"] = json!(who);
     payload["at"] = json!(now());
     let mut by = who.to_string();
     if org != ua_core::DEFAULT_ORG {
         by = "system".into();
-        for key in ["actor", "reason", "outcomes", "restored"] {
+        for key in ["reason", "outcomes", "restored"] {
             if let Some(v) = payload.get_mut(key) {
                 *v = Value::Null;
             }

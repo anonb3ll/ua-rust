@@ -1731,11 +1731,12 @@ fn transitions(conn: &rusqlite::Connection, run_id: &str) -> UaResult<Vec<Value>
         .into_iter()
         .filter_map(|(ulid, payload)| {
             let p: Value = serde_json::from_str(&payload).ok()?;
+            let actor = p.get("actor_label").or_else(|| p.get("actor").filter(|v| v.is_string()));
             Some(json!({
                 "ulid": ulid,
                 "state": p.get("state"),
                 "timestamp": p.get("timestamp"),
-                "actor": p.get("actor"),
+                "actor": actor,
                 "fence": p.get("fence"),
                 "failure_reason": p.get("failure_reason"),
                 "evidence_ref": p.get("evidence_ref"),

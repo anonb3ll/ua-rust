@@ -164,7 +164,7 @@ pub(crate) async fn task_claim_release(ctx: ToolCtx, a: ReleaseArgs) -> UaResult
             if n != 1 {
                 return Err(UaError::conflict(format!("task {id} changed during the release; refresh and retry")));
             }
-            let released = json!({
+            let mut logged = json!({
                 "kind": "claim.operator_released",
                 "task_id": id,
                 "claimant": holder,
@@ -174,17 +174,17 @@ pub(crate) async fn task_claim_release(ctx: ToolCtx, a: ReleaseArgs) -> UaResult
                 "status_before": status,
                 "status_after": status_after,
                 "reason": reason,
-                "actor": who,
                 "authority": authority,
                 "at": now(),
             });
+            let mut released = logged.clone();
+            released["actor"] = json!(who);
             // ORG-EVENT-DEFAULT: another organization's labels and reason
             // stay out of the default ledger (`tasks::emit`).
-            let mut logged = released.clone();
             let mut by = who.clone();
             if org != ua_core::DEFAULT_ORG {
                 by = "system".into();
-                for key in ["claimant", "previous_claimant", "reason", "actor"] {
+                for key in ["claimant", "previous_claimant", "reason"] {
                     logged[key] = Value::Null;
                 }
             }
@@ -205,7 +205,6 @@ pub(crate) async fn task_claim_release(ctx: ToolCtx, a: ReleaseArgs) -> UaResult
                 )
                 .by(by),
             )?;
-            let mut released = released;
             released["event_ulid"] = json!(event.map(|e| e.ulid));
             Ok(json!({ "task": task_reply(tx, &org, id)?, "released": released }))
         })

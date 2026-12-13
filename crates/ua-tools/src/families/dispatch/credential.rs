@@ -50,7 +50,7 @@ use super::{load_run, states};
 use crate::families::node_queue::credentials::{
     self, CHANNEL_MINTED, CHANNEL_REFUSED, CHANNEL_REVOKED, PREFIX, digest, label_refused, plus, run_ceiling,
 };
-use crate::families::plans::{ledger_label, ledger_text};
+use crate::families::plans::ledger_text;
 use crate::families::{agents, governance};
 use crate::hub::Hub;
 
@@ -224,7 +224,7 @@ pub(crate) fn revoke_for_run(
             tx,
             org,
             CHANNEL_REVOKED,
-            json!({ "credential_id": id, "kind": "dispatch", "reason": reason, "actor": ledger_label(org, actor) }),
+            json!({ "credential_id": id, "kind": "dispatch", "reason": reason }),
             actor.unwrap_or("system"),
             None,
         )?;
