@@ -202,11 +202,14 @@ fn read_raw(path: &Path) -> UaResult<Option<String>> {
     }
 }
 
-/// The parsed mapping and the file text ("" when the file is missing).
+/// The parsed mapping and the file text. A missing configured policy file is
+/// an error rather than a synthetic allow-all default.
 fn read_policy(path: &Path) -> UaResult<(Map<String, Value>, String)> {
-    let Some(raw) = read_raw(path)? else { return Ok((Map::new(), String::new())) };
+    let Some(raw) = read_raw(path)? else {
+        return Err(bad("the configured policy file does not exist"));
+    };
     if raw.trim().is_empty() {
-        return Err(bad("the policy file is empty; delete it to use the empty default policy"));
+        return Ok((Map::new(), raw));
     }
     let data = policy::yaml_to_value(&raw).map_err(bad)?;
     let map = match data {
@@ -223,10 +226,11 @@ fn default_policy_document() -> Map<String, Value> {
     v.as_object().cloned().unwrap_or_default()
 }
 
-/// The mapping a patch starts from: the file, or the default document.
+/// The mapping a patch starts from: the file, or the default document when the
+/// file is empty.
 fn base_mapping(path: &Path) -> UaResult<Map<String, Value>> {
-    let (map, raw) = read_policy(path)?;
-    Ok(if raw.is_empty() { default_policy_document() } else { map })
+    let (map, _) = read_policy(path)?;
+    Ok(if map.is_empty() { default_policy_document() } else { map })
 }
 
 fn approval_rules_of(map: &Map<String, Value>) -> Vec<Value> {
@@ -265,7 +269,7 @@ fn live(cfg: &Config, kind: &str) -> UaResult<Live> {
     let path = policy_path(cfg)?;
     let (map, raw) = read_policy(&path)?;
     let document = match kind {
-        "policy" => Value::Object(if raw.is_empty() { default_policy_document() } else { map }),
+        "policy" => Value::Object(map),
         "profile" => json!({ "code_defaults": cfg.profiles, "overlay": overlay_of(&map) }),
         _ => json!({ "rules": approval_rules_of(&map), "env_gated_tools": env_gated(cfg) }),
     };
@@ -361,10 +365,21 @@ fn dump(map: &Map<String, Value>) -> UaResult<String> {
     Ok(text)
 }
 
-/// The text must load as a policy (same parser the gate uses).
+/// The text must load as a non-empty policy (same parser the gate uses).
+/// An enabled policy with no rules triggers deny-all and cannot be written
+/// through config revisions.
 fn validate_text(text: &str) -> UaResult<()> {
+    if text.trim().is_empty() {
+        return Err(bad("the resulting policy is empty; configure at least one rule or set enabled: false"));
+    }
     refuse_secret_text(text)?;
-    policy::parse_policy(text).map(|_| ()).map_err(|e| bad(format!("the resulting policy is invalid: {e}")))
+    let parsed =
+        policy::parse_policy(text).map_err(|e| bad(format!("the resulting policy is invalid: {e}")))?;
+    if parsed.is_empty() {
+        return Err(bad("refusing to write an empty enabled policy (0 rules triggers deny-all); \
+             configure at least one rule or set enabled: false"));
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -624,22 +639,16 @@ fn replace_file(path: &Path, text: &str) -> UaResult<()> {
     })
 }
 
-fn apply_text(path: &Path, text: Option<&str>) -> UaResult<()> {
-    let res = match text {
-        Some(t) => replace_file(path, t),
-        None => match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(UaError::internal(format!("cannot remove the config file: {e}"))),
-        },
-    };
+fn apply_text(path: &Path, text: &str) -> UaResult<()> {
+    let res = replace_file(path, text);
     policy::invalidate(path);
     res
 }
 
-/// A planned write: new file text, or `None` to delete the file.
+/// A planned write: non-empty policy file text. Config revisions never delete
+/// the policy file.
 struct Plan {
-    text: Option<String>,
+    text: String,
     note: Option<String>,
 }
 
@@ -678,7 +687,7 @@ async fn gated_write(
                 return Err(UaError::conflict("live config changed after approval was requested; request it again"));
             }
             let previous = std::fs::read(&path).ok();
-            apply_text(&path, plan.text.as_deref())?;
+            apply_text(&path, &plan.text)?;
             let recorded = (|| {
                 let l = live(&cfg, kind)?;
                 let mut out = record(
@@ -703,7 +712,7 @@ async fn gated_write(
                 Err(e) => {
                     let restore = match &previous {
                         Some(bytes) => replace_file(&path, &String::from_utf8_lossy(bytes)),
-                        None => apply_text(&path, None),
+                        None => Ok(()),
                     };
                     policy::invalidate(&path);
                     if let Err(re) = restore {
@@ -898,19 +907,24 @@ async fn commit(ctx: &ToolCtx, kind: &'static str, document: Value) -> UaResult<
         "text_sha256": raw_sha(&text),
         "base_sha256": base,
     });
-    gated_write(ctx, COMMIT_GATE, payload, kind, "commit", Plan { text: Some(text), note: None }, None).await
+    gated_write(ctx, COMMIT_GATE, payload, kind, "commit", Plan { text, note: None }, None).await
 }
 
 fn restore_plan(cfg: &Config, kind: &str, target: &Row) -> UaResult<Option<Plan>> {
     let path = policy_path(cfg)?;
     match kind {
         "policy" => {
+            if target.raw.trim().is_empty() {
+                return Err(bad(
+                    "cannot roll back to an empty policy revision; config rollback never deletes or empties the policy file",
+                ));
+            }
+            validate_text(&target.raw)?;
             let current = read_raw(&path)?.unwrap_or_default();
             if current == target.raw {
                 return Ok(None);
             }
-            let text = (!target.raw.is_empty()).then(|| target.raw.clone());
-            Ok(Some(Plan { text, note: None }))
+            Ok(Some(Plan { text: target.raw.clone(), note: None }))
         }
         "profile" => {
             let overlay =
@@ -924,7 +938,9 @@ fn restore_plan(cfg: &Config, kind: &str, target: &Row) -> UaResult<Option<Plan>
             } else {
                 map.insert("profile_defaults".into(), Value::Object(overlay));
             }
-            Ok(Some(Plan { text: Some(dump(&map)?), note: None }))
+            let text = dump(&map)?;
+            validate_text(&text)?;
+            Ok(Some(Plan { text, note: None }))
         }
         _ => {
             let rules = target.document.get("rules").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -950,7 +966,9 @@ fn restore_plan(cfg: &Config, kind: &str, target: &Row) -> UaResult<Option<Plan>
                 .unwrap_or_default();
             kept.extend(rules);
             map.insert("rules".into(), Value::Array(kept));
-            Ok(Some(Plan { text: Some(dump(&map)?), note }))
+            let text = dump(&map)?;
+            validate_text(&text)?;
+            Ok(Some(Plan { text, note }))
         }
     }
 }
@@ -972,9 +990,7 @@ async fn rollback(ctx: &ToolCtx, kind: &'static str, revision: i64) -> UaResult<
         // Already live: nothing to approve, no pass spent.
         return Ok(unchanged(kind, &target, None));
     };
-    if let Some(text) = &plan.text {
-        validate_text(text)?;
-    }
+    validate_text(&plan.text)?;
     let payload = json!({
         "kind": kind,
         "revision": revision,

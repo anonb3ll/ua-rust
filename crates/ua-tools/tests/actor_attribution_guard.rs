@@ -85,7 +85,11 @@ impl H {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::for_home(dir.path().join("home"));
         let policy_path = dir.path().join("policy.yaml");
-        std::fs::write(&policy_path, "rules: []\n").unwrap();
+        std::fs::write(
+            &policy_path,
+            "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+        )
+        .unwrap();
         cfg.policy_file = Some(policy_path);
         cfg.human_identities = vec!["operator".into()];
         cfg.lifecycle_operators = Some(vec!["fleet-bot".into()]);

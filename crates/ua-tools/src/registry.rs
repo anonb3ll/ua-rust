@@ -1767,7 +1767,11 @@ mod tests {
     async fn handler_panic_inside_tokio_marks_reserved_row_internal() {
         let dir = tempfile::tempdir().unwrap();
         let policy_path = dir.path().join("policy.yaml");
-        std::fs::write(&policy_path, "version: 1\nrules: []\n").unwrap();
+        std::fs::write(
+            &policy_path,
+            "version: 1\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+        )
+        .unwrap();
         let mut cfg = ua_core::Config::for_home(dir.path());
         cfg.policy_file = Some(policy_path);
         let hub = crate::Hub::in_memory(cfg).unwrap();
@@ -1809,7 +1813,11 @@ mod tests {
     async fn record_call_update_error_keeps_guard_armed_so_drop_marks_internal() {
         let dir = tempfile::tempdir().unwrap();
         let policy_path = dir.path().join("policy.yaml");
-        std::fs::write(&policy_path, "version: 1\nrules: []\n").unwrap();
+        std::fs::write(
+            &policy_path,
+            "version: 1\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+        )
+        .unwrap();
         let mut cfg = ua_core::Config::for_home(dir.path());
         cfg.policy_file = Some(policy_path);
         let hub = crate::Hub::in_memory(cfg).unwrap();
@@ -1966,7 +1974,11 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let policy_path = dir.path().join("policy.yaml");
-        std::fs::write(&policy_path, "version: 1\nrules: []\n").unwrap();
+        std::fs::write(
+            &policy_path,
+            "version: 1\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+        )
+        .unwrap();
         let mut cfg = ua_core::Config::for_home(dir.path());
         cfg.policy_file = Some(policy_path);
         let hub = crate::Hub::in_memory(cfg).unwrap();

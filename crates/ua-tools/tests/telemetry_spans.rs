@@ -550,8 +550,11 @@ async fn non_gate_errors_map_to_bounded_error_outcome_and_otel_status() {
 async fn admit_refusals_record_post_overlay_profile_and_verified_org_id() {
     let dir = tempfile::tempdir().unwrap();
     let policy_path = dir.path().join("policy.yaml");
-    std::fs::write(&policy_path, "version: 1\nprofile_defaults:\n  builder-1: research\nrules: []\n")
-        .unwrap();
+    std::fs::write(
+        &policy_path,
+        "version: 1\nprofile_defaults:\n  builder-1: research\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+    )
+    .unwrap();
     let mut cfg = Config::for_home(dir.path().join("home"));
     cfg.policy_file = Some(policy_path);
     let hub = Hub::in_memory(cfg).unwrap();
@@ -607,7 +610,11 @@ async fn admit_refusals_record_post_overlay_profile_and_verified_org_id() {
 async fn execute_tool_span_links_to_parent_across_policy_reserved_spawn() {
     let dir = tempfile::tempdir().unwrap();
     let policy_path = dir.path().join("policy.yaml");
-    std::fs::write(&policy_path, "version: 1\nrules: []\n").unwrap();
+    std::fs::write(
+        &policy_path,
+        "version: 1\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+    )
+    .unwrap();
     let mut cfg = Config::for_home(dir.path().join("home"));
     cfg.policy_file = Some(policy_path);
     let hub = Hub::in_memory(cfg).unwrap();

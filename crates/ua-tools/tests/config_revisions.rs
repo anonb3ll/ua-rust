@@ -193,7 +193,10 @@ async fn invalid_documents_are_refused_before_any_approval() {
 #[tokio::test]
 async fn a_pass_is_bound_to_the_file_it_was_reviewed_against() {
     let env = setup(Some(V1));
-    let doc = json!({ "rules": [] });
+    let doc = json!({
+        "version": 1,
+        "rules": [{ "name": "allow_all", "type": "tool", "tool": "*", "action": "allow" }],
+    });
     let err = env.manage(&lead(), json!({ "action": "commit", "document": doc })).await.unwrap_err();
     let UaError::ApprovalRequired { approval_id, .. } = err else { panic!("{err}") };
     env.approve(approval_id).await;
@@ -209,7 +212,11 @@ async fn a_pass_is_bound_to_the_file_it_was_reviewed_against() {
 async fn rollback_restores_a_prior_revision_as_a_new_revision() {
     let env = setup(Some(V1));
     env.ok(json!({ "action": "capture" })).await;
-    env.gated(json!({ "action": "commit", "document": { "rules": [] } }), "config_revision_commit").await;
+    let allow_all = json!({
+        "version": 1,
+        "rules": [{ "name": "allow_all", "type": "tool", "tool": "*", "action": "allow" }],
+    });
+    env.gated(json!({ "action": "commit", "document": allow_all }), "config_revision_commit").await;
     assert!(!env.file().contains("no_verify"));
 
     let out = env.gated(json!({ "action": "rollback", "revision": 1 }), "config_revision_rollback").await;
@@ -233,18 +240,96 @@ async fn rollback_restores_a_prior_revision_as_a_new_revision() {
 }
 
 #[tokio::test]
-async fn rollback_to_an_empty_policy_deletes_the_file() {
-    let env = setup(None);
-    let first = env.ok(json!({ "action": "capture" })).await;
-    assert_eq!(first["revision"], 1);
-    env.gated(
-        json!({ "action": "commit", "document": { "rules": [] , "default_action": "allow" } }),
-        "config_revision_commit",
-    )
-    .await;
-    assert!(env.path.exists());
-    env.gated(json!({ "action": "rollback", "revision": 1 }), "config_revision_rollback").await;
-    assert!(!env.path.exists());
+async fn rollback_refuses_empty_or_zero_rule_legacy_policy_revisions() {
+    use sha2::{Digest, Sha256};
+
+    let env = setup(Some(V1));
+    // Seed two legacy stored revisions:
+    // rev 1: empty raw (pre-#3014 capture of a missing policy file)
+    // rev 2: 0-rule enabled policy (`rules: []`)
+    let empty_doc = json!({ "version": 1, "enabled": true, "default_action": "allow", "rules": [] });
+    let empty_doc_sha = ua_tools::config_revisions::doc_sha(&empty_doc);
+    let empty_raw = "";
+    let empty_raw_sha = hex::encode(Sha256::digest(empty_raw.as_bytes()));
+    let zero_rule_raw = "version: 1\nenabled: true\ndefault_action: allow\nrules: []\n";
+    let zero_rule_raw_sha = hex::encode(Sha256::digest(zero_rule_raw.as_bytes()));
+    let empty_doc_json = serde_json::to_string(&empty_doc).unwrap();
+    env.hub
+        .db()
+        .write(move |tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw, \
+                 raw_sha256, diff, created_at) VALUES ('policy', 1, 'capture', 'lead-1', ?1, ?2, ?3, ?4, '', ?5)",
+                rusqlite::params![empty_doc_json, empty_doc_sha, empty_raw, empty_raw_sha, now],
+            )?;
+            tx.execute(
+                "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw, \
+                 raw_sha256, diff, parent_revision, created_at) \
+                 VALUES ('policy', 2, 'commit', 'lead-1', ?1, ?2, ?3, ?4, '', 1, ?5)",
+                rusqlite::params![empty_doc_json, empty_doc_sha, zero_rule_raw, zero_rule_raw_sha, now],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Rolling back to empty raw must refuse and NEVER delete the policy file.
+    let err = env.manage(&lead(), json!({ "action": "rollback", "revision": 1 })).await.unwrap_err();
+    assert_eq!(err.code(), "invalid_argument", "{err}");
+    assert!(env.path.exists(), "rollback must never delete the policy file");
+    assert_eq!(env.file(), V1);
+
+    // Rolling back to a 0-rule enabled policy must refuse and leave the file intact.
+    let err = env.manage(&lead(), json!({ "action": "rollback", "revision": 2 })).await.unwrap_err();
+    assert_eq!(err.code(), "invalid_argument", "{err}");
+    assert_eq!(env.file(), V1);
+
+    // Committing a 0-rule enabled policy is also refused before approval.
+    let err = env
+        .manage(&lead(), json!({ "action": "commit", "document": { "version": 1, "rules": [] } }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument", "{err}");
+    assert_eq!(env.file(), V1);
+
+    // An approval_rule rollback that would leave 0 rules in an enabled policy is refused.
+    let only_approval = "version: 1\nrules:\n  - {name: gate_status, type: tool, tool: profile_status, action: require_approval}\n";
+    let env2 = setup(Some(only_approval));
+    let empty_approval_doc = json!({ "rules": [], "env_gated_tools": ["event_log_verify"] });
+    let empty_approval_sha = ua_tools::config_revisions::doc_sha(&empty_approval_doc);
+    let empty_approval_raw = format!("{}\n", serde_json::to_string_pretty(&empty_approval_doc).unwrap());
+    let empty_approval_raw_sha = hex::encode(Sha256::digest(empty_approval_raw.as_bytes()));
+    let empty_approval_json = serde_json::to_string(&empty_approval_doc).unwrap();
+    env2.hub
+        .db()
+        .write(move |tx| {
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO config_revisions (kind, revision, action, actor, document, document_sha256, raw, \
+                 raw_sha256, diff, created_at) \
+                 VALUES ('approval_rule', 1, 'capture', 'lead-1', ?1, ?2, ?3, ?4, '', ?5)",
+                rusqlite::params![
+                    empty_approval_json,
+                    empty_approval_sha,
+                    empty_approval_raw,
+                    empty_approval_raw_sha,
+                    now
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let err = env2
+        .manage(&lead(), json!({ "action": "rollback", "kind": "approval_rule", "revision": 1 }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "invalid_argument", "{err}");
+    assert_eq!(env2.file(), only_approval);
+
+    // Explicit `enabled: false` with `rules: []` is not empty (policy disabled) and stays allowed.
+    let disabled = json!({ "version": 1, "enabled": false, "rules": [] });
+    env.gated(json!({ "action": "commit", "document": disabled }), "config_revision_commit").await;
+    assert!(env.file().contains("enabled: false"), "{}", env.file());
 }
 
 #[tokio::test]
