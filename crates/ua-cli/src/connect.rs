@@ -333,6 +333,24 @@ fn validate_env_name(var: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
+/// Validate an environment variable name read from a harness config file
+/// without echoing the raw value (which may be a pasted literal secret).
+fn validate_config_env_name(var: &str, key_path: &str) -> Result<()> {
+    let mut chars = var.chars();
+    let Some(first) = chars.next() else {
+        bail!("{key_path}: literal token not supported (empty env-var placeholder)");
+    };
+    if var.len() > 64
+        || !(first.is_ascii_uppercase() || first == '_')
+        || !chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+    {
+        bail!(
+            "{key_path}: literal token not supported; expected an env-var name matching [A-Z_][A-Z0-9_]{{0,63}}"
+        );
+    }
+    Ok(())
+}
+
 fn user_home() -> Result<PathBuf> {
     if let Some(h) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(h));
@@ -903,7 +921,10 @@ fn parse_configured_entry(
                 .and_then(|h| h.get("Authorization").or_else(|| h.get("authorization")))
                 .and_then(Value::as_str);
             let (auth, token_env) = match auth_header {
-                Some(h) => (AuthMode::Token, extract_env_var_from_header(h)?),
+                Some(h) => {
+                    let key_path = format!("{container}.{server_name}.headers.Authorization");
+                    (AuthMode::Token, extract_env_var_from_header(h, &key_path)?)
+                }
                 None => (AuthMode::Oauth, None),
             };
             Ok(ParsedHarnessEntry { url, auth, token_env })
@@ -933,7 +954,8 @@ fn parse_configured_entry(
                     let name = v
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("`bearer_token_env_var` must be a string"))?;
-                    validate_env_name(name, "config bearer_token_env_var")?;
+                    let key_path = format!("[mcp_servers.{server_name}].bearer_token_env_var");
+                    validate_config_env_name(name, &key_path)?;
                     Some(name.to_string())
                 }
                 None => None,
@@ -960,7 +982,10 @@ fn parse_configured_entry(
                 .and_then(|h| h.get("Authorization").or_else(|| h.get("authorization")))
                 .and_then(Value::as_str);
             let (auth, token_env) = match auth_header {
-                Some(h) => (AuthMode::Token, extract_env_var_from_header(h)?),
+                Some(h) => {
+                    let key_path = format!("mcp_servers.{server_name}.headers.Authorization");
+                    (AuthMode::Token, extract_env_var_from_header(h, &key_path)?)
+                }
                 None => (AuthMode::Oauth, None),
             };
             Ok(ParsedHarnessEntry { url, auth, token_env })
@@ -971,7 +996,10 @@ fn parse_configured_entry(
 /// Extract and validate an environment variable name from a harness auth header
 /// template such as `Bearer ${UA_TOKEN}`, `Bearer ${env:UA_TOKEN}`,
 /// `Bearer $UA_TOKEN`, or `Bearer {env:UA_TOKEN}`.
-fn extract_env_var_from_header(header: &str) -> Result<Option<String>> {
+///
+/// Never echoes raw header or token material in errors; literal tokens and
+/// malformed placeholders fail with `key_path` and `"literal token not supported"`.
+fn extract_env_var_from_header(header: &str, key_path: &str) -> Result<Option<String>> {
     let rest = header.trim().strip_prefix("Bearer ").unwrap_or(header).trim();
     let candidate = if let Some(inner) = rest.strip_prefix("${env:").and_then(|s| s.strip_suffix('}')) {
         Some(inner)
@@ -984,10 +1012,12 @@ fn extract_env_var_from_header(header: &str) -> Result<Option<String>> {
     };
     match candidate {
         Some(name) => {
-            validate_env_name(name, "config token env var")?;
+            validate_config_env_name(name, key_path)?;
             Ok(Some(name.to_string()))
         }
-        None => Ok(None),
+        None => bail!(
+            "{key_path}: literal token not supported; use an env-var placeholder such as `${{UA_TOKEN}}`"
+        ),
     }
 }
 
@@ -1398,22 +1428,36 @@ mod tests {
 
     #[test]
     fn extract_env_var_handles_every_harness_placeholder_syntax() {
-        assert_eq!(extract_env_var_from_header("Bearer ${UA_TOKEN}").unwrap().as_deref(), Some("UA_TOKEN"));
+        let kp = "mcpServers.ua.headers.Authorization";
         assert_eq!(
-            extract_env_var_from_header("Bearer ${env:UA_TOKEN}").unwrap().as_deref(),
+            extract_env_var_from_header("Bearer ${UA_TOKEN}", kp).unwrap().as_deref(),
             Some("UA_TOKEN")
         );
         assert_eq!(
-            extract_env_var_from_header("Bearer {env:UA_TOKEN}").unwrap().as_deref(),
+            extract_env_var_from_header("Bearer ${env:UA_TOKEN}", kp).unwrap().as_deref(),
             Some("UA_TOKEN")
         );
-        assert_eq!(extract_env_var_from_header("Bearer $UA_TOKEN").unwrap().as_deref(), Some("UA_TOKEN"));
-        assert_eq!(extract_env_var_from_header("Bearer literal-secret").unwrap(), None);
-        // Unsafe/malformed placeholder text must be rejected before comparison or printing.
-        assert!(extract_env_var_from_header("Bearer ${bad\x1b[31mvar}").is_err());
-        assert!(extract_env_var_from_header("Bearer ${lowercase}").is_err());
-        assert!(extract_env_var_from_header("Bearer ${}").is_err());
-        assert!(extract_env_var_from_header("Bearer $1INVALID").is_err());
+        assert_eq!(
+            extract_env_var_from_header("Bearer {env:UA_TOKEN}", kp).unwrap().as_deref(),
+            Some("UA_TOKEN")
+        );
+        assert_eq!(extract_env_var_from_header("Bearer $UA_TOKEN", kp).unwrap().as_deref(), Some("UA_TOKEN"));
+        // Literal tokens and unsafe/malformed placeholder text must be rejected WITHOUT echoing token material.
+        for bad in [
+            "Bearer literal-secret-canary",
+            "Bearer $literal-dollar-canary",
+            "Bearer ${bad\x1b[31mvar}",
+            "Bearer ${lowercase_canary}",
+            "Bearer ${}",
+            "Bearer $1INVALID_CANARY",
+        ] {
+            let err = extract_env_var_from_header(bad, kp).unwrap_err().to_string();
+            assert!(
+                err.contains(kp) && err.contains("literal token not supported"),
+                "bad={bad:?}, err={err}"
+            );
+            assert!(!err.contains("canary") && !err.contains("CANARY"), "secret echoed in error: {err}");
+        }
     }
 
     #[test]

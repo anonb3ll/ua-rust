@@ -643,3 +643,101 @@ fn check_refuses_symlink_token_file() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("symlink"), "expected symlink refusal, got: {stderr}");
 }
+
+#[test]
+fn check_refuses_literal_bearer_token_without_echoing_secret() {
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    // 1. Literal token starting with `$` must not be echoed to stdout or stderr.
+    let dollar_canary = "$canary_dollar_secret_987654";
+    fs::write(
+        cwd.join(".mcp.json"),
+        format!(
+            r#"{{"mcpServers":{{"ua":{{"type":"http","url":"http://127.0.0.1:8765/mcp","headers":{{"Authorization":"Bearer {dollar_canary}"}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let out1 =
+        ua_cmd(&home, &cwd).args(["connect", "--check", "claude", "--scope", "project"]).output().unwrap();
+    assert!(!out1.status.success(), "literal $-prefixed token must fail");
+    let stdout1 = String::from_utf8_lossy(&out1.stdout);
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(!stdout1.contains("canary_dollar_secret_987654"), "canary leaked to stdout: {stdout1}");
+    assert!(!stderr1.contains("canary_dollar_secret_987654"), "canary leaked to stderr: {stderr1}");
+    assert!(
+        stderr1.contains("mcpServers.ua.headers.Authorization")
+            && stderr1.contains("literal token not supported"),
+        "expected key path + literal token message, got stderr: {stderr1}"
+    );
+
+    // 2. Plain literal Bearer token must also fail without echoing token material.
+    let plain_canary = "canary_plain_secret_987654";
+    fs::write(
+        cwd.join(".mcp.json"),
+        format!(
+            r#"{{"mcpServers":{{"ua":{{"type":"http","url":"http://127.0.0.1:8765/mcp","headers":{{"Authorization":"Bearer {plain_canary}"}}}}}}}}"#
+        ),
+    )
+    .unwrap();
+    let out2 =
+        ua_cmd(&home, &cwd).args(["connect", "--check", "claude", "--scope", "project"]).output().unwrap();
+    assert!(!out2.status.success(), "plain literal token must fail");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    let stderr2 = String::from_utf8_lossy(&out2.stderr);
+    assert!(!stdout2.contains(plain_canary), "plain canary leaked to stdout: {stdout2}");
+    assert!(!stderr2.contains(plain_canary), "plain canary leaked to stderr: {stderr2}");
+    assert!(
+        stderr2.contains("mcpServers.ua.headers.Authorization")
+            && stderr2.contains("literal token not supported"),
+        "expected key path + literal token message, got stderr: {stderr2}"
+    );
+
+    // 3. Codex `bearer_token_env_var` holding a pasted literal token must not echo it.
+    let codex_canary = "sk-canary-codex-secret-987654";
+    let codex_cfg = dir.path().join("codex-literal.toml");
+    fs::write(
+        &codex_cfg,
+        format!(
+            "[mcp_servers.ua]\nurl = \"http://127.0.0.1:8765/mcp\"\nbearer_token_env_var = \"{codex_canary}\"\n"
+        ),
+    )
+    .unwrap();
+    let out3 = ua_cmd(&home, &cwd)
+        .args(["connect", "--check", "codex", "--config-path", codex_cfg.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out3.status.success(), "codex literal token must fail");
+    let stdout3 = String::from_utf8_lossy(&out3.stdout);
+    let stderr3 = String::from_utf8_lossy(&out3.stderr);
+    assert!(!stdout3.contains(codex_canary), "codex canary leaked to stdout: {stdout3}");
+    assert!(!stderr3.contains(codex_canary), "codex canary leaked to stderr: {stderr3}");
+    assert!(
+        stderr3.contains("[mcp_servers.ua].bearer_token_env_var")
+            && stderr3.contains("literal token not supported"),
+        "expected key path + literal token message, got stderr: {stderr3}"
+    );
+
+    // 4. `*.localhost` is not treated as loopback without explicit `--url`.
+    fs::write(
+        cwd.join(".mcp.json"),
+        r#"{"mcpServers":{"ua":{"type":"http","url":"https://evil.localhost/mcp","headers":{"Authorization":"Bearer ${UA_TOKEN}"}}}}"#,
+    )
+    .unwrap();
+    let out4 = ua_cmd(&home, &cwd)
+        .env("UA_TOKEN", "canary-sub-localhost-token")
+        .args(["connect", "--check", "claude", "--scope", "project", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out4.status.success(), "*.localhost must not bypass project-scope origin confirmation");
+    let rep4 = parse_json_stdout(&out4);
+    assert_eq!(rep4["ok"], false, "{rep4}");
+    let err4 = rep4["errors"][0].as_str().unwrap_or("");
+    assert!(
+        err4.contains("evil.localhost") && err4.contains("--url"),
+        "expected origin confirmation refusal for *.localhost, got: {rep4}"
+    );
+}

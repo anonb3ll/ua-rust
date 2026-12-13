@@ -34,17 +34,17 @@ pub fn url_origin(raw: &str) -> Result<String> {
     Ok(parsed.origin().ascii_serialization())
 }
 
-/// True when `raw` points to a loopback host (`localhost`, `*.localhost`, or a
-/// loopback IPv4/IPv6 literal per [`ua_ingress::addr::is_loopback`]).
+/// True when `raw` points to a loopback host (`localhost` or a loopback
+/// IPv4/IPv6 literal per [`ua_ingress::addr::is_loopback`]).
+///
+/// Subdomains such as `*.localhost` are deliberately excluded because their
+/// resolved address is not verified ahead of an HTTPS connection.
 pub fn is_loopback_url(raw: &str) -> Result<bool> {
     let parsed = Url::parse(raw).with_context(|| format!("invalid MCP URL {raw:?}"))?;
     let is_lo = match parsed.host() {
         Some(Host::Ipv4(ip)) => ua_ingress::addr::is_loopback(IpAddr::V4(ip)),
         Some(Host::Ipv6(ip)) => ua_ingress::addr::is_loopback(IpAddr::V6(ip)),
-        Some(Host::Domain(d)) => {
-            let lower = d.trim_end_matches('.').to_ascii_lowercase();
-            lower == "localhost" || lower.ends_with(".localhost")
-        }
+        Some(Host::Domain(d)) => d.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
         None => false,
     };
     Ok(is_lo)
@@ -236,7 +236,8 @@ mod tests {
         assert!(is_loopback_url("http://127.0.0.1:8765/mcp").unwrap());
         assert!(is_loopback_url("http://[::1]:8765/mcp").unwrap());
         assert!(is_loopback_url("http://localhost:8765/mcp").unwrap());
-        assert!(is_loopback_url("http://sub.localhost:8765/mcp").unwrap());
+        assert!(!is_loopback_url("http://sub.localhost:8765/mcp").unwrap());
+        assert!(!is_loopback_url("https://evil.localhost/mcp").unwrap());
         assert!(!is_loopback_url("https://collector.example/mcp").unwrap());
         assert!(!is_loopback_url("http://10.0.0.5:8765/mcp").unwrap());
     }
