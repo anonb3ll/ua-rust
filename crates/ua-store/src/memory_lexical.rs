@@ -1132,6 +1132,49 @@ pub fn related_memory_scoped(
     Ok(out)
 }
 
+/// Ids of the notes `elig` admits that carry `evidence_ref` (for example
+/// `task:42`) in their `evidence` list, highest salience first, ties by note
+/// id, at most `limit`, for `context_pack`'s task section
+/// (`docs/memory.md` §6). The eligibility predicate is the one the scoped
+/// lexical corpus uses, so a note the caller cannot see is never returned.
+/// A read only: it writes no counter.
+pub fn evidence_linked_ids_scoped(
+    conn: &Connection,
+    elig: &MemoryEligibility,
+    evidence_ref: &str,
+    limit: i64,
+) -> UaResult<Vec<String>> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let (filter_sql, mut p) = build_eligibility_sql(elig);
+    let sql = format!(
+        "SELECT m.id, m.author FROM memory m WHERE {filter_sql} \
+         AND m.evidence IS NOT NULL AND json_valid(m.evidence) \
+         AND EXISTS (SELECT 1 FROM json_each(m.evidence) e WHERE e.value = ?) \
+         ORDER BY COALESCE(m.salience, 0.5) DESC, m.id ASC"
+    );
+    p.push(SqlValue::Text(evidence_ref.to_string()));
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(p.iter()))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        // An `author` filter applies in Rust, as `EligibleCorpus` applies it,
+        // so the SQL never keys on a principal's label.
+        if let Some(want) = elig.author.as_deref() {
+            match row.get_ref(1)? {
+                rusqlite::types::ValueRef::Text(got) if got == want.as_bytes() => {}
+                _ => continue,
+            }
+        }
+        out.push(row.get::<_, String>(0)?);
+        if out.len() as i64 >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// Bulk-insert `count` synthetic notes in a single transaction for the
 /// 100,000-note stopword-heavy lexical latency benchmark (`docs/memory.md` §3,
 /// acceptance item 29).

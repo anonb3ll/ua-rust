@@ -4,13 +4,14 @@
 //! model and eligibility filter (`note`, crate-private), saving ([`save`]), search, listing
 //! and reads ([`search`]) with their rank fusion ([`rank`]) and embeddings
 //! ([`embed`]), delete, restore and feedback ([`lifecycle`]), the
-//! report-only maintenance passes ([`maintenance`]), and the retrieval
+//! report-only maintenance passes ([`maintenance`]), the token-budgeted
+//! context pack ([`pack`]), and the retrieval
 //! benchmark ([`bench`]). It depends on `ua-core`
 //! and `ua-store` only, never on the tool registry.
 //!
 //! The tools (`memory_save`, `memory_search`, `memory_list`, `memory_get`,
 //! `memory_delete`, `memory_restore`, `memory_feedback`,
-//! `memory_prune_candidates` and `recall_maintenance`) are registered by
+//! `memory_prune_candidates`, `recall_maintenance` and `context_pack`) are registered by
 //! `ua-tools` (`families/memory`), which parses their arguments and calls the
 //! functions here. Adapters do not call this crate directly: every memory
 //! operation an agent or a person makes runs through the governed registry.
@@ -36,6 +37,7 @@ pub mod lifecycle;
 pub mod maintenance;
 pub mod models;
 pub(crate) mod note;
+pub mod pack;
 pub mod rank;
 pub mod save;
 pub mod schema;
