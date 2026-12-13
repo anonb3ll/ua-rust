@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use ed25519_dalek::{Signer, SigningKey};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use ua_store::db::Db;
@@ -31,6 +31,53 @@ const FIXTURE_KEY_ID: &str = "k-fixture-1";
 const FIXTURE_KEY_SEED: [u8; 32] = [0x42; 32];
 const UNKNOWN_KEY_ID: &str = "k-unknown-99";
 const UNKNOWN_KEY_SEED: [u8; 32] = [0x99; 32];
+
+/// Append a row the way a pre-#2887 hub wrote it: the same hash chain
+/// `ledger::append` builds, but with the string `actor` key those builds put in
+/// the payload. Such rows are history, and history is imported, never appended
+/// by a writer — the stamping writer now refuses a writer-supplied `actor` — so
+/// this writes the chain directly.
+fn append_legacy_actor_row(
+    tx: &mut ua_store::WriteTx<'_>,
+    org: &str,
+    channel: &str,
+    payload: &Value,
+    originator: &str,
+) -> String {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static NEXT: AtomicI64 = AtomicI64::new(1);
+    let payload_str = ua_core::canonical::to_string(payload);
+    let prev: Option<String> = tx
+        .query_row(
+            "SELECT entry_hash FROM event_log WHERE entry_hash IS NOT NULL ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .unwrap();
+    let prev_hash = prev.unwrap_or_else(|| GENESIS_HASH.to_string());
+    let created_at = ua_core::time::now();
+    let ulid = format!("01LEG{:021}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let hash = compute_entry_hash_v2(
+        Some(&prev_hash),
+        &ulid,
+        channel,
+        &payload_str,
+        Some(originator),
+        None,
+        None,
+        &created_at,
+        None,
+        org,
+    );
+    tx.execute(
+        "INSERT INTO event_log (ulid, channel, payload, originator, created_at, prev_hash, entry_hash, org_id, hash_v) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 2)",
+        params![ulid, channel, payload_str, originator, created_at, prev_hash, hash, org],
+    )
+    .unwrap();
+    hash
+}
 
 fn fixtures_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/evidence_bundles")
@@ -415,19 +462,19 @@ fn populate_sample_db(db: &Db, sk: &SigningKey, key_id: &str) -> (String, String
             )?;
 
             // Ledger events across both default and acme orgs (all hash_v = 2).
-            ledger::append(
+            // The config revision is a pre-#2887 row: its payload carries the
+            // string `actor` those builds wrote, so it is chained in directly.
+            append_legacy_actor_row(
                 tx,
-                EventInput::new(
-                    "default",
-                    "agent.config.revision",
-                    json!({
-                        "schema": 1, "kind": "policy", "revision": 1, "action": "commit", "actor": "operator",
-                        "parent_revision": null, "restores_revision": null, "document_sha256": policy_doc_sha,
-                        "raw_sha256": policy_doc_sha, "approval_id": null, "diff": ""
-                    }),
-                )
-                .by("operator"),
-            )?;
+                "default",
+                "agent.config.revision",
+                &json!({
+                    "schema": 1, "kind": "policy", "revision": 1, "action": "commit", "actor": "operator",
+                    "parent_revision": null, "restores_revision": null, "document_sha256": policy_doc_sha,
+                    "raw_sha256": policy_doc_sha, "approval_id": null, "diff": ""
+                }),
+                "operator",
+            );
             ledger::append(
                 tx,
                 EventInput::new("default", "agent.task.created", json!({ "task_id": 42, "title": null }))
@@ -2675,17 +2722,15 @@ fn seed_release_hub(db: &Db, sk: &SigningKey, pk: &str, seed: &ReleaseSeed) -> S
                 params![doc_canon, doc_sha],
             )?;
             if seed.config_event {
-                ledger::append(
+                append_legacy_actor_row(
                     tx,
-                    EventInput::new(
-                        "default",
-                        "agent.config.revision",
-                        json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit",
-                                "actor": "operator", "document_sha256": doc_sha, "raw_sha256": doc_sha,
-                                "approval_id": null, "diff": "" }),
-                    )
-                    .by("operator"),
-                )?;
+                    "default",
+                    "agent.config.revision",
+                    &json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit",
+                             "actor": "operator", "document_sha256": doc_sha, "raw_sha256": doc_sha,
+                             "approval_id": null, "diff": "" }),
+                    "operator",
+                );
             }
         }
         if seed.second_policy {
@@ -2697,17 +2742,15 @@ fn seed_release_hub(db: &Db, sk: &SigningKey, pk: &str, seed: &ReleaseSeed) -> S
                  VALUES ('policy', 2, 'commit', 'operator', ?1, ?2, ?2, '2026-11-20T00:04:30Z')",
                 params![doc_canon, doc_sha],
             )?;
-            ledger::append(
+            append_legacy_actor_row(
                 tx,
-                EventInput::new(
-                    "default",
-                    "agent.config.revision",
-                    json!({ "schema": 1, "kind": "policy", "revision": 2, "action": "commit",
-                            "actor": "operator", "document_sha256": doc_sha, "raw_sha256": doc_sha,
-                            "approval_id": null, "diff": "" }),
-                )
-                .by("operator"),
-            )?;
+                "default",
+                "agent.config.revision",
+                &json!({ "schema": 1, "kind": "policy", "revision": 2, "action": "commit",
+                         "actor": "operator", "document_sha256": doc_sha, "raw_sha256": doc_sha,
+                         "approval_id": null, "diff": "" }),
+                "operator",
+            );
         }
         tx.execute(
             "INSERT INTO tasks (id, org_id, title, created_at) VALUES (42, 'default', 'Report', '2026-11-20T00:02:00Z')",
@@ -3022,17 +3065,15 @@ fn seed_pair_hub_in_org(
             params![doc_canon, doc_sha],
         )?;
         if bound_policy {
-            ledger::append(
+            append_legacy_actor_row(
                 tx,
-                EventInput::new(
-                    "default",
-                    "agent.config.revision",
-                    json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit",
-                            "actor": "operator", "document_sha256": doc_sha, "raw_sha256": doc_sha,
-                            "approval_id": null, "diff": "" }),
-                )
-                .by("operator"),
-            )?;
+                "default",
+                "agent.config.revision",
+                &json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit",
+                         "actor": "operator", "document_sha256": doc_sha, "raw_sha256": doc_sha,
+                         "approval_id": null, "diff": "" }),
+                "operator",
+            );
         }
         if org != "default" {
             tx.execute(
@@ -6764,17 +6805,15 @@ fn org_bundle_no_policy_proof_needs_every_row_in_clear() {
     let (_, doc_sha) =
         (ua_core::canonical::to_string(&doc), sha256_hex(ua_core::canonical::to_string(&doc).as_bytes()));
     db.write(|tx| {
-        ledger::append(
+        append_legacy_actor_row(
             tx,
-            EventInput::new(
-                "default",
-                "agent.config.revision",
-                json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit", "actor": "operator",
-                        "document_sha256": doc_sha, "raw_sha256": doc_sha, "approval_id": null,
-                        "diff": "+ version: 1\n+ rules: []\n" }),
-            )
-            .by("operator"),
-        )?;
+            "default",
+            "agent.config.revision",
+            &json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit", "actor": "operator",
+                    "document_sha256": doc_sha, "raw_sha256": doc_sha, "approval_id": null,
+                    "diff": "+ version: 1\n+ rules: []\n" }),
+            "operator",
+        );
         Ok(())
     })
     .unwrap();
@@ -8339,16 +8378,14 @@ fn seed_policy_and_artifact(db: &Db, sk: &SigningKey, pk: &str, stub_between: bo
              VALUES ('policy', 1, 'commit', 'operator', ?1, ?2, ?2, '2026-11-20T00:01:00Z')",
             params![d1, s1],
         )?;
-        ledger::append(
+        append_legacy_actor_row(
             tx,
-            EventInput::new(
-                "default",
-                "agent.config.revision",
-                json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit", "actor": "operator",
-                        "document_sha256": s1, "raw_sha256": s1, "approval_id": null, "diff": "" }),
-            )
-            .by("operator"),
-        )?;
+            "default",
+            "agent.config.revision",
+            &json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit", "actor": "operator",
+                    "document_sha256": s1, "raw_sha256": s1, "approval_id": null, "diff": "" }),
+            "operator",
+        );
         if stub_between {
             ledger::append(
                 tx,
@@ -8860,17 +8897,15 @@ fn a_release_hidden_in_a_stub_never_leaves_unreleased_verified() {
                      VALUES ('policy', 1, 'commit', 'operator', ?1, ?2, ?2, '2026-11-20T00:01:00Z')",
                     params![doc_canon, doc_sha],
                 )?;
-                ledger::append(
+                append_legacy_actor_row(
                     tx,
-                    EventInput::new(
-                        "default",
-                        "agent.config.revision",
-                        json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit",
-                                "actor": "operator", "document_sha256": doc_sha, "raw_sha256": doc_sha,
-                                "approval_id": null, "diff": "" }),
-                    )
-                    .by("operator"),
-                )?;
+                    "default",
+                    "agent.config.revision",
+                    &json!({ "schema": 1, "kind": "policy", "revision": 1, "action": "commit",
+                            "actor": "operator", "document_sha256": doc_sha, "raw_sha256": doc_sha,
+                            "approval_id": null, "diff": "" }),
+                    "operator",
+                );
                 tx.execute(
                     "INSERT INTO tasks (id, org_id, title, created_at) VALUES (8, 'default', 't', '2026-11-20T00:02:00Z')",
                     [],
@@ -12781,40 +12816,36 @@ async fn mixed_history_bundle_exports_and_verifies_legacy_string_and_stamped_act
              VALUES ('policy', 1, 'capture', 'operator', ?1, ?2, ?2, '2026-11-20T00:01:00Z')",
             params![doc1_c, doc1_s],
         )?;
-        ledger::append(
+        append_legacy_actor_row(
             tx,
-            EventInput::new(
-                "default",
-                "agent.config.revision",
-                json!({
-                    "schema": 1,
-                    "kind": "policy",
-                    "revision": 1,
-                    "action": "capture",
-                    "actor": "operator",
-                    "parent_revision": null,
-                    "restores_revision": null,
-                    "document_sha256": doc1_s,
-                    "raw_sha256": doc1_s,
-                    "approval_id": null,
-                    "diff": "+ rule-legacy",
-                }),
-            )
-            .by("operator"),
-        )?;
-        ledger::append(
+            "default",
+            "agent.config.revision",
+            &json!({
+                "schema": 1,
+                "kind": "policy",
+                "revision": 1,
+                "action": "capture",
+                "actor": "operator",
+                "parent_revision": null,
+                "restores_revision": null,
+                "document_sha256": doc1_s,
+                "raw_sha256": doc1_s,
+                "approval_id": null,
+                "diff": "+ rule-legacy",
+            }),
+            "operator",
+        );
+        append_legacy_actor_row(
             tx,
-            EventInput::new(
-                "default",
-                "hub.session_credential.revoked",
-                json!({
-                    "credential_id": "cred-legacy-1",
-                    "reason": "cancelled",
-                    "actor": "builder-1",
-                }),
-            )
-            .by("builder-1"),
-        )?;
+            "default",
+            "hub.session_credential.revoked",
+            &json!({
+                "credential_id": "cred-legacy-1",
+                "reason": "cancelled",
+                "actor": "builder-1",
+            }),
+            "builder-1",
+        );
         Ok(())
     })
     .unwrap();

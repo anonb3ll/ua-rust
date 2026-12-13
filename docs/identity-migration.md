@@ -1802,13 +1802,14 @@ the schema is unchanged and dual-write continues.
     (`append_surviving`) is stamped again with the same actor when it is
     re-appended after a rollback.
   - **What is never stamped.** Client channels (`sdk.*`, `agent.log`): their
-    payload is the client's, and an `actor` there is never read as one. A
-    payload that already has an `actor` key keeps it, and a stamped event
-    whose `actor` is a string reads `not_recorded`: a writer cannot
-    attribute an event by naming someone in its payload. A hub writer may
-    not pass an `actor` object of its own; `append` refuses it
-    (`actor_reserved`). The channels whose payload already types `actor` as
-    a string label, and so carry no id yet:
+    payload is the client's, and an `actor` there is never read as one. On a
+    hub-written channel the ledger, not the writer, writes `actor`: `append`
+    refuses a payload carrying `actor` in any form (`actor_reserved`,
+    `#3008`), so no event can shadow or suppress the stamp and a stamped
+    event's `actor` is always the verified principal. A human-readable label
+    goes in `actor_label`, which the ledger leaves alone. The channels whose
+    payload carried `actor` as a string label *before* `#2887` — historical
+    rows, still exported in clear so mixed-history bundles verify — are:
 
     | Channel | Writer | Evidence export (`export_schema.rs`) |
     |---|---|---|

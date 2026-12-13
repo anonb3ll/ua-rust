@@ -1127,7 +1127,7 @@ mod bundle_corpus {
                     ),
                     (
                         "hub.session_credential.revoked",
-                        json!({ "credential_id": "a1b2c3d4e5f60718", "reason": "expired", "actor": null }),
+                        json!({ "credential_id": "a1b2c3d4e5f60718", "reason": "expired" }),
                     ),
                     (
                         "hub.session_credential.refused",

@@ -258,12 +258,19 @@ async fn a_claimed_label_yields_no_actor_id() {
     let client = append_as(&db, &bound, "sdk.note", "builder-1", forged).await.unwrap();
     assert_eq!(payload(&db, client)["actor"]["id"], json!(a), "the client's payload is kept as written");
     assert_eq!(who(&db, client), unknown("not_recorded"));
-    // A payload that already names its actor by label keeps it.
+    // A label belongs in `actor_label`. A writer-supplied `actor` of any type on
+    // a hub channel is refused, so the ledger's own stamp is the only `actor`
+    // a reader can see there (#3008).
+    let err = append_as(&db, &bound, "agent.task.completed", "builder-1", json!({ "actor": "builder-1" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("actor_reserved"), "{err}");
     let labelled =
-        append_as(&db, &bound, "agent.task.completed", "builder-1", json!({ "actor": "builder-1" }))
+        append_as(&db, &bound, "agent.task.completed", "builder-1", json!({ "actor_label": "builder-1" }))
             .await
             .unwrap();
-    assert_eq!(payload(&db, labelled)["actor"], json!("builder-1"));
+    assert_eq!(payload(&db, labelled)["actor_label"], json!("builder-1"));
+    assert_eq!(payload(&db, labelled)["actor"]["id"], json!(a), "the verified principal is stamped");
     // The chain still verifies: the actor sits inside the hashed payload,
     // under the existing hash form.
     let report = db.read(ledger::verify).unwrap();
@@ -389,9 +396,11 @@ async fn moving_the_meta_row_does_not_change_attribution() {
     assert!(!report.ok, "{report:?}");
 }
 
-/// Fix round: on a stamped event, a writer-supplied `actor` **string** is
-/// never attribution. Only the ledger's own `{org_id, kind, id}` object is
-/// read, so naming a principal in the payload attributes nothing.
+/// On a stamped event, a writer-supplied `actor` is never attribution — and
+/// since `#3008` it is never recorded at all on a hub channel: the write is
+/// refused (`actor_reserved`) whatever the type, so only the ledger's own
+/// `{org_id, kind, id}` object can appear there. A client channel keeps the
+/// client's payload as written, where a string names nobody.
 #[tokio::test]
 async fn a_writer_supplied_actor_string_is_never_read_as_attribution() {
     let db = db();
@@ -403,26 +412,29 @@ async fn a_writer_supplied_actor_string_is_never_read_as_attribution() {
     let first = append_as(&db, &bound, "agent.task.completed", "builder-1", json!({})).await.unwrap();
     assert!(db.read(ledger::actor_from_seq).unwrap().is_some_and(|f| f <= first));
 
-    let rows = [
-        // Unverified, naming a live agent as its actor and originator.
-        append_as(&db, &anonymous, "agent.task.completed", "builder-1", json!({ "actor": "builder-1" }))
-            .await,
-        // Unverified, naming its own id as a string.
-        append_as(&db, &anonymous, "agent.task.completed", "builder-1", json!({ "actor": a })).await,
-        // Verified, naming someone else: the key is kept, never replaced.
-        append_as(&db, &bound, "agent.task.completed", "builder-1", json!({ "actor": "builder-2" })).await,
-        // A client channel, verified or not.
-        append_as(&db, &bound, "sdk.note", "builder-1", json!({ "actor": "builder-1" })).await,
-    ];
-    for seq in rows {
-        let seq = seq.unwrap();
-        assert!(payload(&db, seq)["actor"].is_string(), "the writer's string is kept as written");
-        assert_eq!(who(&db, seq), unknown("not_recorded"), "seq {seq}: a string names nobody");
+    // Every writer-supplied `actor` on a hub channel is refused — verified or
+    // not, string or object — so the only `actor` a reader sees there is the
+    // stamp the ledger wrote (#3008).
+    for value in [json!("builder-1"), json!(a), json!("builder-2")] {
+        let err = append_as(&db, &anonymous, "agent.task.completed", "builder-1", json!({ "actor": value }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.reason_code(), Some("actor_reserved"), "{err}");
     }
+    let err = append_as(&db, &bound, "agent.task.completed", "builder-1", json!({ "actor": "builder-2" }))
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("actor_reserved"), "{err}");
+    // A client channel's payload is the client's: its string is kept as written
+    // and never read as attribution.
+    let client =
+        append_as(&db, &bound, "sdk.note", "builder-1", json!({ "actor": "builder-1" })).await.unwrap();
+    assert!(payload(&db, client)["actor"].is_string(), "the writer's string is kept as written");
+    assert_eq!(who(&db, client), unknown("not_recorded"), "a string names nobody");
     // Outside any call, too.
-    let bare = db
+    let bare_err = db
         .write(|tx| {
-            Ok(ledger::append(
+            ledger::append(
                 tx,
                 EventInput::new(
                     ua_core::DEFAULT_ORG,
@@ -430,10 +442,8 @@ async fn a_writer_supplied_actor_string_is_never_read_as_attribution() {
                     json!({ "actor": "builder-2" }),
                 )
                 .by("builder-2"),
-            )?
-            .unwrap()
-            .seq)
+            )
         })
-        .unwrap();
-    assert_eq!(who(&db, bare), unknown("not_recorded"));
+        .unwrap_err();
+    assert_eq!(bare_err.reason_code(), Some("actor_reserved"), "{bare_err}");
 }

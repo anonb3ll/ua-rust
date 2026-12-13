@@ -3,10 +3,12 @@
 //!
 //! `ua_store::ledger::stamp_actor` reserves the top-level `"actor"` key on
 //! every ledger event payload for the verified principal object
-//! `{org_id, kind, id}` from the active `scope_actor` task-local. Because
-//! `stamp_actor` does not overwrite an existing `"actor"` key, any event
-//! writer that inserts a string `"actor"` into a ledger payload silently
-//! defeats principal-ID attribution.
+//! `{org_id, kind, id}` from the active `scope_actor` task-local. Since `#3008`
+//! `append` refuses a payload that already carries `"actor"` in any form
+//! (`actor_reserved`), so the runtime is closed; this guard is the shift-left
+//! half, failing the build at review time for a writer that would have been
+//! refused at run time, and naming the file so the fix is obvious before a
+//! test or a production write discovers it.
 //!
 //! This test parses every non-test `.rs` file under `crates/*/src/` with `syn`
 //! (failing closed on any parse error and skipping `#[cfg(test)]` items,
