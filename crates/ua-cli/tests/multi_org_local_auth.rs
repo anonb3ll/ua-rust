@@ -110,7 +110,7 @@ fn cli_call_and_stdio_mcp_refuse_when_second_org_exists() {
     // `ua mcp` (stdio) must refuse immediately at startup when org-b is active.
     #[cfg(feature = "mcp-server")]
     {
-        let mcp_out = ua_cmd(&home).args(["mcp"]).stdin(Stdio::null()).output().unwrap();
+        let mcp_out = ua_cmd(&home).args(["mcp"]).stdin(std::process::Stdio::null()).output().unwrap();
         assert!(
             !mcp_out.status.success(),
             "expected non-zero exit for `ua mcp` with org-b active; stdout={} stderr={}",
@@ -148,7 +148,7 @@ fn cli_call_and_stdio_mcp_refuse_when_second_org_exists() {
 
     #[cfg(feature = "mcp-server")]
     {
-        let suspended_mcp = ua_cmd(&home).args(["mcp"]).stdin(Stdio::null()).output().unwrap();
+        let suspended_mcp = ua_cmd(&home).args(["mcp"]).stdin(std::process::Stdio::null()).output().unwrap();
         assert!(!suspended_mcp.status.success(), "expected non-zero exit for `ua mcp` with org-b suspended");
     }
 }
