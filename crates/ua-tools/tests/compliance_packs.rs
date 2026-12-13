@@ -16,8 +16,8 @@ use ua_store::evidence_bundle::verify::BundleVerifyTrust;
 use ua_store::evidence_bundle::{BundleManifest, ExportBundleOptions, export_bundle};
 use ua_store::ledger::{self, EventInput};
 use ua_tools::families::compliance_packs::{
-    BUILTIN_PACK_IDS, ControlCoverage, builtin_pack, builtin_packs, evaluate_bundle, parse_and_validate_pack,
-    render_markdown,
+    BUILTIN_PACK_IDS, ControlCoverage, builtin_pack, builtin_packs, evaluate_bundle, evaluate_bundle_for_org,
+    load_pack_file, parse_and_validate_pack, render_markdown,
 };
 use ua_tools::{Hub, builtin_registry};
 
@@ -380,13 +380,20 @@ fn tampered_bundle_marks_every_control_bundle_refused_and_emits_zero_citations()
 #[tokio::test]
 async fn compliance_pack_report_tool_enforces_operator_authz_and_evaluates_bundles() {
     let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
     let mut cfg = Config::for_home(tmp.path().join("home"));
+    cfg.workspace = Some(ws.clone());
     cfg.human_identities = vec!["operator".into()];
     let hub = Hub::in_memory(cfg).unwrap();
     let reg = builtin_registry();
 
-    let good_hub = fixtures_dir().join("good_hub");
-    let trust_path = fixtures_dir().join("trust.json");
+    let good_hub = ws.join("good_hub");
+    copy_dir_all(&fixtures_dir().join("good_hub"), &good_hub);
+    let good_org = ws.join("good_org");
+    copy_dir_all(&fixtures_dir().join("good_org"), &good_org);
+    let trust_path = ws.join("trust.json");
+    std::fs::copy(fixtures_dir().join("trust.json"), &trust_path).unwrap();
 
     let operator = Caller {
         label: "operator".into(),
@@ -444,8 +451,68 @@ async fn compliance_pack_report_tool_enforces_operator_authz_and_evaluates_bundl
     assert!(md.contains("not legal advice"));
     assert!(md.contains("compliance_pack_report("));
 
+    // Relative paths inside the hub workspace also resolve cleanly.
+    let rel_out = reg
+        .call(
+            &hub,
+            &operator,
+            "compliance_pack_report",
+            json!({
+                "pack": "soc2",
+                "bundle_dir": "good_hub",
+                "trust_file": "trust.json",
+                "expected_org_id": DEFAULT_ORG,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rel_out["report"]["bundle_verified"], json!(true));
+
+    // Explicit expected_org_id differing from caller.org_id is refused with org_mismatch.
+    let err_org_arg = reg
+        .call(
+            &hub,
+            &operator,
+            "compliance_pack_report",
+            json!({
+                "pack": "soc2",
+                "bundle_dir": "good_hub",
+                "trust_file": "trust.json",
+                "expected_org_id": "acme",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_org_arg.code(), "denied");
+    assert_eq!(
+        err_org_arg.reason_code(),
+        Some("org_mismatch"),
+        "mismatched expected_org_id must return org_mismatch, got: {err_org_arg}"
+    );
+
+    // Bundle whose manifest.org_id ("acme") differs from caller.org_id ("default") is refused.
+    let err_foreign_bundle = reg
+        .call(
+            &hub,
+            &operator,
+            "compliance_pack_report",
+            json!({
+                "pack": "soc2",
+                "bundle_dir": "good_org",
+                "trust_file": "trust.json",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_foreign_bundle.code(), "denied");
+    assert_eq!(
+        err_foreign_bundle.reason_code(),
+        Some("org_mismatch"),
+        "foreign org bundle must return org_mismatch, got: {err_foreign_bundle}"
+    );
+
     // Tampered bundle through the governed tool returns bundle_verified=false and bundle_refused rows.
-    let tampered = tmp.path().join("tampered_via_tool");
+    let tampered = ws.join("tampered_via_tool");
     copy_dir_all(&good_hub, &tampered);
     let ev_path = tampered.join("ledger/events.jsonl");
     let original = std::fs::read_to_string(&ev_path).unwrap();
@@ -471,10 +538,10 @@ async fn compliance_pack_report_tool_enforces_operator_authz_and_evaluates_bundl
         assert_eq!(row["matched_events_total"], json!(0));
     }
 
-    // Symlink bundle_dir and trust_file are refused.
+    // Symlink bundle_dir and trust_file inside the workspace are refused.
     #[cfg(unix)]
     {
-        let link_bundle = tmp.path().join("bundle_link");
+        let link_bundle = ws.join("bundle_link");
         std::os::unix::fs::symlink(&good_hub, &link_bundle).unwrap();
         let err = reg
             .call(
@@ -491,7 +558,7 @@ async fn compliance_pack_report_tool_enforces_operator_authz_and_evaluates_bundl
             .unwrap_err();
         assert_eq!(err.reason_code(), Some("bundle_symlink"), "expected bundle_symlink, got: {err}");
 
-        let link_trust = tmp.path().join("trust_link.json");
+        let link_trust = ws.join("trust_link.json");
         std::os::unix::fs::symlink(&trust_path, &link_trust).unwrap();
         let err = reg
             .call(
@@ -508,6 +575,272 @@ async fn compliance_pack_report_tool_enforces_operator_authz_and_evaluates_bundl
             .unwrap_err();
         assert_eq!(err.reason_code(), Some("trust_file_symlink"), "expected trust_file_symlink, got: {err}");
     }
+}
+
+#[tokio::test]
+async fn yaml_and_trust_parse_errors_never_echo_file_content_canaries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut cfg = Config::for_home(tmp.path().join("home"));
+    cfg.workspace = Some(ws.clone());
+    cfg.human_identities = vec!["operator".into()];
+    let hub = Hub::in_memory(cfg).unwrap();
+    let reg = builtin_registry();
+
+    let good_hub = ws.join("good_hub");
+    copy_dir_all(&fixtures_dir().join("good_hub"), &good_hub);
+    let trust_path = ws.join("trust.json");
+    std::fs::copy(fixtures_dir().join("trust.json"), &trust_path).unwrap();
+
+    let env_canary_file = ws.join("canary-env.yaml");
+    std::fs::write(&env_canary_file, "UA_HUB_SECRET=probe_canary_4242\nOTHER=x\n").unwrap();
+
+    let unknown_field_canary_file = ws.join("canary-unknown-field.yaml");
+    std::fs::write(&unknown_field_canary_file, "token: probe_canary_5353\n").unwrap();
+
+    let bad_trust_canary_file = ws.join("canary-trust.json");
+    std::fs::write(&bad_trust_canary_file, "\"probe_canary_6464\"").unwrap();
+
+    // Direct load_pack_file checks (red-TDD canary redaction).
+    let err_direct_env = load_pack_file(&env_canary_file).unwrap_err();
+    assert!(
+        !err_direct_env.to_string().contains("probe_canary_4242"),
+        "load_pack_file must never echo env canary in error: {err_direct_env}"
+    );
+    assert!(
+        !err_direct_env.to_string().contains("UA_HUB_SECRET"),
+        "load_pack_file must never echo secret key name in error: {err_direct_env}"
+    );
+
+    let err_direct_unknown = load_pack_file(&unknown_field_canary_file).unwrap_err();
+    assert!(
+        !err_direct_unknown.to_string().contains("probe_canary_5353"),
+        "load_pack_file must never echo unknown-field canary value in error: {err_direct_unknown}"
+    );
+
+    // Governed tool checks via Registry::call.
+    let operator = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: true,
+        session_key: Some("s-op".into()),
+        transport: Transport::Mcp,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    let err_tool_env = reg
+        .call(
+            &hub,
+            &operator,
+            "compliance_pack_report",
+            json!({
+                "pack_path": "canary-env.yaml",
+                "bundle_dir": "good_hub",
+                "trust_file": "trust.json",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        !err_tool_env.to_string().contains("probe_canary_4242"),
+        "compliance_pack_report must never echo env canary in error: {err_tool_env}"
+    );
+    assert!(
+        !err_tool_env.to_string().contains("UA_HUB_SECRET"),
+        "compliance_pack_report must never echo secret key name in error: {err_tool_env}"
+    );
+
+    let err_tool_unknown = reg
+        .call(
+            &hub,
+            &operator,
+            "compliance_pack_report",
+            json!({
+                "pack_path": "canary-unknown-field.yaml",
+                "bundle_dir": "good_hub",
+                "trust_file": "trust.json",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        !err_tool_unknown.to_string().contains("probe_canary_5353"),
+        "compliance_pack_report must never echo unknown-field canary in error: {err_tool_unknown}"
+    );
+
+    let err_tool_trust = reg
+        .call(
+            &hub,
+            &operator,
+            "compliance_pack_report",
+            json!({
+                "pack": "soc2",
+                "bundle_dir": "good_hub",
+                "trust_file": "canary-trust.json",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        !err_tool_trust.to_string().contains("probe_canary_6464"),
+        "compliance_pack_report must never echo trust_file canary in error: {err_tool_trust}"
+    );
+}
+
+#[tokio::test]
+async fn compliance_pack_report_confines_all_paths_to_hub_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+
+    let mut cfg = Config::for_home(tmp.path().join("home"));
+    cfg.workspace = Some(ws.clone());
+    cfg.human_identities = vec!["operator".into()];
+    let hub = Hub::in_memory(cfg).unwrap();
+    let reg = builtin_registry();
+
+    let ws_bundle = ws.join("good_hub");
+    copy_dir_all(&fixtures_dir().join("good_hub"), &ws_bundle);
+    let ws_trust = ws.join("trust.json");
+    std::fs::copy(fixtures_dir().join("trust.json"), &ws_trust).unwrap();
+
+    let outside_bundle = outside.path().join("good_hub");
+    copy_dir_all(&fixtures_dir().join("good_hub"), &outside_bundle);
+    let outside_trust = outside.path().join("trust.json");
+    std::fs::copy(fixtures_dir().join("trust.json"), &outside_trust).unwrap();
+    let outside_pack = outside.path().join("outside-pack.yaml");
+    std::fs::write(&outside_pack, "UA_HUB_SECRET=outside_canary_7777\n").unwrap();
+    let outside_missing = outside.path().join("does-not-exist");
+
+    let operator = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: true,
+        session_key: Some("s-op".into()),
+        transport: Transport::Mcp,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    // Outside bundle_dir is refused with outside_sandbox.
+    let err_bundle = reg
+        .call(
+            &hub,
+            &operator,
+            "compliance_pack_report",
+            json!({
+                "pack": "soc2",
+                "bundle_dir": outside_bundle.to_string_lossy(),
+                "trust_file": "trust.json",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_bundle.code(), "denied");
+    assert_eq!(err_bundle.reason_code(), Some("outside_sandbox"), "got: {err_bundle}");
+
+    // Outside missing path returns the same outside_sandbox refusal (no existence oracle).
+    let err_missing = reg
+        .call(
+            &hub,
+            &operator,
+            "compliance_pack_report",
+            json!({
+                "pack": "soc2",
+                "bundle_dir": outside_missing.to_string_lossy(),
+                "trust_file": "trust.json",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_missing.code(), "denied");
+    assert_eq!(err_missing.reason_code(), Some("outside_sandbox"), "got: {err_missing}");
+
+    // Outside pack_path is refused before reading (never echoes outside_canary_7777).
+    let err_pack = reg
+        .call(
+            &hub,
+            &operator,
+            "compliance_pack_report",
+            json!({
+                "pack_path": outside_pack.to_string_lossy(),
+                "bundle_dir": "good_hub",
+                "trust_file": "trust.json",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_pack.code(), "denied");
+    assert_eq!(err_pack.reason_code(), Some("outside_sandbox"), "got: {err_pack}");
+    assert!(!err_pack.to_string().contains("outside_canary_7777"));
+
+    // Outside trust_file is refused with outside_sandbox.
+    let err_trust = reg
+        .call(
+            &hub,
+            &operator,
+            "compliance_pack_report",
+            json!({
+                "pack": "soc2",
+                "bundle_dir": "good_hub",
+                "trust_file": outside_trust.to_string_lossy(),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_trust.code(), "denied");
+    assert_eq!(err_trust.reason_code(), Some("outside_sandbox"), "got: {err_trust}");
+
+    // Symlink inside workspace escaping to outside directory is refused with outside_sandbox.
+    #[cfg(unix)]
+    {
+        let escape_link = ws.join("escape_pack.yaml");
+        std::os::unix::fs::symlink(&outside_pack, &escape_link).unwrap();
+        let err_escape = reg
+            .call(
+                &hub,
+                &operator,
+                "compliance_pack_report",
+                json!({
+                    "pack_path": "escape_pack.yaml",
+                    "bundle_dir": "good_hub",
+                    "trust_file": "trust.json",
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_escape.code(), "denied");
+        assert_eq!(err_escape.reason_code(), Some("outside_sandbox"), "got: {err_escape}");
+    }
+}
+
+#[test]
+fn evaluate_bundle_for_org_enforces_bundle_org_matching() {
+    let trust = fixture_trust();
+    let pack = builtin_pack("soc2").unwrap();
+    let good_hub = fixtures_dir().join("good_hub");
+    let good_org = fixtures_dir().join("good_org");
+
+    // Org-class bundle ("acme") succeeds when expected_org_id matches "acme".
+    let acme_report = evaluate_bundle_for_org(&pack, &good_org, &trust, Some("acme")).unwrap();
+    assert!(acme_report.bundle_verified, "good_org must verify for org acme: {:?}", acme_report.verdict);
+
+    // Org-class bundle ("acme") is refused when expected_org_id is "default".
+    let err_wrong_org = evaluate_bundle_for_org(&pack, &good_org, &trust, Some(DEFAULT_ORG)).unwrap_err();
+    assert_eq!(err_wrong_org.code(), "denied");
+    assert_eq!(err_wrong_org.reason_code(), Some("org_mismatch"));
+
+    // Hub-class bundle (org_id == None) is refused for non-default organizations.
+    let err_hub_for_acme = evaluate_bundle_for_org(&pack, &good_hub, &trust, Some("acme")).unwrap_err();
+    assert_eq!(err_hub_for_acme.code(), "denied");
+    assert_eq!(err_hub_for_acme.reason_code(), Some("org_mismatch"));
 }
 
 fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) {

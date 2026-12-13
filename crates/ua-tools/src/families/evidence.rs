@@ -983,23 +983,89 @@ pub struct CompliancePackReportArgs {
     /// `eu-ai-act` / `eu-ai-act-art12`, or `iso-42001`). Mutually exclusive
     /// with `pack_path`.
     pub pack: Option<String>,
-    /// Operator-supplied path to a custom compliance pack YAML file on disk
-    /// (symlinks refused, max 256 KiB). Mutually exclusive with `pack`.
+    /// Operator-supplied path to a custom compliance pack YAML file inside the
+    /// hub workspace (symlinks refused, max 256 KiB). Mutually exclusive with
+    /// `pack`.
     pub pack_path: Option<String>,
-    /// Path to the exported `ua.evidence.bundle` directory to verify and
-    /// evaluate offline (symlinks refused).
+    /// Path to the exported `ua.evidence.bundle` directory inside the hub
+    /// workspace to verify and evaluate offline (symlinks refused).
     pub bundle_dir: String,
-    /// Optional path to a verifier `TrustFile` JSON on disk (pinned Ed25519
-    /// keys, revoked key ids, and git anchor keys; symlinks refused, max 256 KiB).
+    /// Optional path to a verifier `TrustFile` JSON inside the hub workspace
+    /// (pinned Ed25519 keys, revoked key ids, and git anchor keys; symlinks
+    /// refused, max 256 KiB).
     pub trust_file: Option<String>,
+    /// Optional organization id the bundle must match. Defaults to the
+    /// caller's organization; passing a different organization is refused.
+    pub expected_org_id: Option<String>,
     /// Output format: `json` (default) or `markdown`.
     pub format: Option<String>,
 }
 
+/// Confine a tool path inside the hub workspace root and refuse symlinks on
+/// any component beneath the root. Confinement runs before any metadata check
+/// so outside paths cannot act as existence or size oracles.
+fn resolve_in_workspace(
+    workspace_root: &std::path::Path,
+    configured_workspace: &std::path::Path,
+    raw_path: &str,
+    symlink_reason: &'static str,
+    kind_label: &str,
+) -> UaResult<(PathBuf, std::fs::Metadata)> {
+    let roots = [workspace_root.to_path_buf()];
+    let resolved = ua_core::safety::resolve_in_root(raw_path, &roots, false)?;
+    let raw = std::path::Path::new(raw_path);
+    let joined = if raw.is_absolute() { raw.to_path_buf() } else { workspace_root.join(raw) };
+    let rel_and_base =
+        joined.strip_prefix(workspace_root).ok().map(|rel| (workspace_root, rel)).or_else(|| {
+            joined.strip_prefix(configured_workspace).ok().map(|rel| (configured_workspace, rel))
+        });
+    if let Some((base, rel)) = rel_and_base {
+        let mut cur = base.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::Normal(seg) => {
+                    cur.push(seg);
+                    compliance_packs::reject_if_symlink(&cur, symlink_reason, kind_label)?;
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    cur.pop();
+                }
+                _ => {}
+            }
+        }
+    } else {
+        compliance_packs::reject_if_symlink(&joined, symlink_reason, kind_label)?;
+    }
+    let meta = compliance_packs::reject_if_symlink(&resolved, symlink_reason, kind_label)?;
+    Ok((resolved, meta))
+}
+
 async fn compliance_pack_report(ctx: ToolCtx, a: CompliancePackReportArgs) -> UaResult<Value> {
-    // Reads a local bundle directory and optional trust/pack files on disk;
-    // restricted to verified operators before touching any path.
-    Authz::new(ctx.hub.cfg()).require(&ctx.caller, &[Authority::Operator], ua_core::DEFAULT_ORG)?;
+    // Reads a local bundle directory and optional trust/pack files inside the
+    // hub workspace; restricted to verified operators in the caller's
+    // organization before touching any path.
+    Authz::new(ctx.hub.cfg()).require(&ctx.caller, &[Authority::Operator], &ctx.caller.org_id)?;
+
+    let expected_org = match a.expected_org_id {
+        None => ctx.caller.org_id.clone(),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(UaError::invalid("expected_org_id must not be empty when provided"));
+            }
+            if trimmed != ctx.caller.org_id {
+                return Err(UaError::denied(
+                    "org_mismatch",
+                    format!(
+                        "expected_org_id {trimmed:?} does not match caller organization {:?}",
+                        ctx.caller.org_id
+                    ),
+                ));
+            }
+            trimmed.to_string()
+        }
+    };
 
     let want_markdown = match a.format.as_deref().map(str::trim) {
         None | Some("") | Some("json") => false,
@@ -1024,7 +1090,7 @@ async fn compliance_pack_report(ctx: ToolCtx, a: CompliancePackReportArgs) -> Ua
             if trimmed.is_empty() {
                 return Err(UaError::invalid("pack_path must not be empty"));
             }
-            Err(PathBuf::from(trimmed))
+            Err(trimmed)
         }
         (Some(_), Some(_)) => {
             return Err(UaError::invalid("pass either pack or pack_path, not both"));
@@ -1034,41 +1100,70 @@ async fn compliance_pack_report(ctx: ToolCtx, a: CompliancePackReportArgs) -> Ua
         }
     };
 
-    let bundle_dir = a.bundle_dir.trim();
+    let bundle_dir = a.bundle_dir.trim().to_string();
     if bundle_dir.is_empty() {
         return Err(UaError::invalid("bundle_dir must not be empty"));
     }
-    let bundle_path = PathBuf::from(bundle_dir);
 
     let trust_path = match a.trust_file {
         None => None,
         Some(p) => {
-            let trimmed = p.trim();
+            let trimmed = p.trim().to_string();
             if trimmed.is_empty() {
                 return Err(UaError::invalid("trust_file must not be empty when provided"));
             }
-            Some(PathBuf::from(trimmed))
+            Some(trimmed)
         }
     };
 
+    let configured_workspace = ctx.hub.cfg().workspace_root();
+
     tokio::task::spawn_blocking(move || {
+        let workspace_root = configured_workspace
+            .canonicalize()
+            .map_err(|_| UaError::not_found("the workspace root does not exist on this host"))?;
+
         let pack = match pack_source {
             Ok(id) => compliance_packs::builtin_pack(&id)?,
-            Err(path) => compliance_packs::load_pack_file(&path)?,
+            Err(raw_path) => {
+                let (path, _) = resolve_in_workspace(
+                    &workspace_root,
+                    &configured_workspace,
+                    &raw_path,
+                    "pack_symlink",
+                    "compliance pack",
+                )?;
+                compliance_packs::load_pack_file(&path)?
+            }
         };
 
-        let bundle_meta =
-            compliance_packs::reject_if_symlink(&bundle_path, "bundle_symlink", "bundle directory")?;
+        let (bundle_path, bundle_meta) = resolve_in_workspace(
+            &workspace_root,
+            &configured_workspace,
+            &bundle_dir,
+            "bundle_symlink",
+            "bundle directory",
+        )?;
         if !bundle_meta.file_type().is_dir() {
             return Err(UaError::invalid(format!("bundle_dir {} is not a directory", bundle_path.display())));
         }
 
         let trust = match trust_path {
-            Some(ref p) => compliance_packs::load_trust_file(p)?,
+            Some(ref raw_path) => {
+                let (p, _) = resolve_in_workspace(
+                    &workspace_root,
+                    &configured_workspace,
+                    raw_path,
+                    "trust_file_symlink",
+                    "trust file",
+                )?;
+                compliance_packs::load_trust_file(&p)?
+            }
             None => BundleVerifyTrust::default(),
         };
 
-        let report = compliance_packs::evaluate_bundle(&pack, &bundle_path, &trust)?;
+        let report =
+            compliance_packs::evaluate_bundle_for_org(&pack, &bundle_path, &trust, Some(&expected_org))?;
         let report_val = serde_json::to_value(&report)?;
         if want_markdown {
             let markdown = compliance_packs::render_markdown(&report);
@@ -1091,8 +1186,10 @@ pub fn register(r: &mut Registry) {
             "Read-only operator tool that verifies an exported ua.evidence.bundle directory offline and \
              evaluates a compliance evidence mapping pack (soc2 / soc2-cc6-cc7-cc8, eu-ai-act / \
              eu-ai-act-art12, iso-42001, or an operator pack_path) against its verified ledger events, \
-             artifacts, and verifier claims. Mapping only, not legal advice. Returns {report} (and \
-             markdown when format is \"markdown\").",
+             artifacts, and verifier claims. All filesystem paths (bundle_dir, pack_path, trust_file) \
+             must reside within the hub workspace (symlinks refused), and expected_org_id defaults to \
+             the caller's organization. Mapping only, not legal advice. Returns {report} (and markdown \
+             when format is \"markdown\").",
             compliance_pack_report,
         )
         .family("evidence")

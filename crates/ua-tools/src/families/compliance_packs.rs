@@ -258,8 +258,9 @@ pub fn load_trust_file(path: &Path) -> UaResult<BundleVerifyTrust> {
     }
     let bytes = std::fs::read(path)
         .map_err(|e| UaError::invalid(format!("cannot read trust file {}: {e}", path.display())))?;
-    let parsed: TrustFile = serde_json::from_slice(&bytes)
-        .map_err(|e| UaError::invalid(format!("invalid trust file JSON {}: {e}", path.display())))?;
+    let parsed: TrustFile = serde_json::from_slice(&bytes).map_err(|e| {
+        UaError::invalid(format!("invalid trust file JSON (line {}, column {})", e.line(), e.column()))
+    })?;
 
     let mut seen: BTreeMap<String, String> = BTreeMap::new();
     let mut trust_keys = Vec::with_capacity(parsed.keys.len());
@@ -304,9 +305,24 @@ pub fn load_trust_file(path: &Path) -> UaResult<BundleVerifyTrust> {
 
 /// Parse a YAML compliance pack and validate every cited channel, field, and
 /// verifier claim against `ua_store::evidence_bundle::export_schema::rule_for`.
+///
+/// YAML snippet rendering is disabled and parse errors are mapped to
+/// line/column coordinates only so arbitrary file contents can never leak
+/// through parse error messages.
 pub fn parse_and_validate_pack(raw: &str) -> UaResult<CompliancePack> {
-    let pack: CompliancePack = serde_saphyr::from_str(raw)
-        .map_err(|e| UaError::invalid(format!("invalid compliance pack YAML: {e}")))?;
+    let mut opts = serde_saphyr::Options::default();
+    opts.with_snippet = false;
+    let pack: CompliancePack = serde_saphyr::from_str_with_options(raw, opts).map_err(|e| {
+        if let Some(loc) = e.location() {
+            UaError::invalid(format!(
+                "invalid compliance pack YAML (line {}, column {})",
+                loc.line(),
+                loc.column()
+            ))
+        } else {
+            UaError::invalid("invalid compliance pack YAML")
+        }
+    })?;
     validate_pack(&pack)?;
     Ok(pack)
 }
@@ -392,6 +408,25 @@ pub fn evaluate_bundle(
     bundle_dir: &Path,
     trust: &BundleVerifyTrust,
 ) -> UaResult<ComplianceReport> {
+    evaluate_bundle_for_org(pack, bundle_dir, trust, None)
+}
+
+/// Evaluate a compliance mapping pack offline against an exported evidence
+/// bundle directory, optionally requiring the bundle to belong to
+/// `expected_org_id`.
+///
+/// When `expected_org_id` is `Some(expected)`:
+/// - An org-class bundle (`manifest.org_id == Some(actual)`) is refused with
+///   `org_mismatch` unless `actual == expected`.
+/// - A hub-class bundle (`manifest.org_id == None`) is permitted only when
+///   `expected == ua_core::DEFAULT_ORG` and refused with `org_mismatch` for
+///   other organizations.
+pub fn evaluate_bundle_for_org(
+    pack: &CompliancePack,
+    bundle_dir: &Path,
+    trust: &BundleVerifyTrust,
+    expected_org_id: Option<&str>,
+) -> UaResult<ComplianceReport> {
     validate_pack(pack)?;
     let mut verdict = verify_bundle_dir(bundle_dir, trust)?;
 
@@ -409,6 +444,27 @@ pub fn evaluate_bundle(
     } else {
         (read_manifest_best_effort(bundle_dir), Vec::new())
     };
+
+    if let Some(expected_org) = expected_org_id {
+        let bundle_org = manifest.as_ref().and_then(|m| m.org_id.as_deref()).or(verdict.org_id.as_deref());
+        match bundle_org {
+            Some(actual_org) if actual_org != expected_org => {
+                return Err(UaError::denied(
+                    "org_mismatch",
+                    format!("bundle belongs to organization {actual_org:?}, expected {expected_org:?}"),
+                ));
+            }
+            None if expected_org != ua_core::DEFAULT_ORG => {
+                return Err(UaError::denied(
+                    "org_mismatch",
+                    format!(
+                        "hub-class bundle has no org_id and cannot be evaluated for organization {expected_org:?}"
+                    ),
+                ));
+            }
+            _ => {}
+        }
+    }
     let mut controls = Vec::with_capacity(pack.controls.len());
 
     for ctrl in &pack.controls {

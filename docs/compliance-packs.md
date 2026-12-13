@@ -29,6 +29,12 @@ exposed as the governed read-only operator tool `compliance_pack_report`
 compliance_pack_report(pack="soc2-cc6-cc7-cc8", bundle_dir="<dir>", trust_file="<trust.json>", format="markdown")
 ```
 
+All filesystem paths passed to the MCP tool (`bundle_dir`, `pack_path`, and
+`trust_file`) must reside within the hub workspace; paths outside the workspace,
+secret-named files, and symlinks are refused before opening. `expected_org_id`
+defaults to the caller's organization, and bundles belonging to a different
+organization are refused (`org_mismatch`).
+
 A standalone `ua evidence compliance` CLI wrapper is a planned follow-up slice.
 
 Evaluation proceeds in four steps:
