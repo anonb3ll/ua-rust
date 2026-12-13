@@ -22,7 +22,8 @@ resolves an upstream `(issuer, subject)` identity to an existing hub person
 
 | Route | Auth | Purpose |
 |---|---|---|
-| `GET /login/oauth/{provider}/start` | Public (rate-limited + table-capped) | Begin a sign-in flow for `provider` (`google`, `github`, or `generic`). Accepts optional `next` (validated via `safe_next`, `crates/ua-server/src/login.rs:622-639`), optional `org` hint, and optional `bootstrap_token` (for CLI-token owner bootstrap). Enforces per-IP rate limits and pending-state row caps before writing, mints PKCE + single-use server-side `state` (+ OIDC `nonce` digest), and redirects to the upstream authorization endpoint (`response_mode=query` for OIDC). |
+| `GET /login/oauth/{provider}/start` | Public (rate-limited + table-capped) | Begin a sign-in flow for `provider` (`google`, `github`, or `generic`). Accepts optional `next` (validated via `safe_next`, `crates/ua-server/src/login.rs:622-639`) and optional `org` hint — **never** accepts a `bootstrap_token` query parameter. Enforces per-IP rate limits and pending-state row caps before writing, mints PKCE + single-use server-side `state` (+ OIDC `nonce` digest), sets `Referrer-Policy: no-referrer` and `Cache-Control: no-store`, and redirects to the upstream authorization endpoint (`response_mode=query` for OIDC). |
+| `POST /login/oauth/{provider}/start` | Public (rate-limited + table-capped, `application/x-www-form-urlencoded`) | Same sign-in start path, accepting an optional `bootstrap_token` form field (for `bootstrap_mode = "cli_token"` owner bootstrap) in the POST body instead of a URL query string so bearer bootstrap tokens never leak into browser history, `Referer` headers, or proxy access logs. Responds `303 See Other` with `Referrer-Policy: no-referrer` and `Cache-Control: no-store`. |
 | `GET /login/oauth/{provider}/callback` | Public (rate-limited) | Consume `state`, exchange the authorization code via `ua_ingress::Outbound`, verify the upstream `(issuer, subject)` identity and verified primary email, resolve `user_identities` strictly by `(issuer, subject)`, and open a generation-fenced `ua_session` cookie (or complete an authenticated link ceremony). `POST` callbacks (`form_post`) are not registered and are refused. |
 | `POST /login/oauth/{provider}/link/start` | Session + CSRF | Initiate linking an upstream identity to the currently signed-in `UiSession` (`session_from_headers` + `csrf_matches`, matching `crates/ua-server/src/login.rs:1074-1080`). |
 | `POST /login/identities/{id}/unlink` | Session + CSRF | Remove a linked `user_identities` row owned by the signed-in person (re-checked via `session_in_tx`, `crates/ua-server/src/login.rs:337-346`). Refuses (`409 Conflict`) removing a person's last durable sign-in credential unless another passkey or another linked federated identity remains — unexpired single-use `login_links` do **not** count as a durable credential. Operators can still force-revoke all credentials via `ua login-revoke`. |
@@ -185,10 +186,18 @@ no active authenticated self-link ceremony applies):
     operator runs `ua auth bootstrap-owner` on the hub host to mint a single-use
     high-entropy token (`32` random bytes, short TTL such as 15 minutes), whose
     SHA-256 digest is stored in `oauth_bootstrap_tokens` (never logged in
-    plaintext). The operator starts sign-in with
-    `/login/oauth/{provider}/start?bootstrap_token=<token>`; `start` hashes the
-    token into `oauth_login_states.bootstrap_token_hash`, and the callback
-    atomically consumes it inside the committing write transaction (`UPDATE
+    plaintext). **The bearer token MUST NEVER travel in a URL query string**
+    (avoiding browser history, `Referer` headers, and reverse-proxy logs): the
+    operator submits it via a POST form (`POST /login/oauth/{provider}/start`
+    with `application/x-www-form-urlencoded` field `bootstrap_token=<token>`,
+    reachable from `/login` when bootstrap is active, or by setting a
+    short-lived `HttpOnly; SameSite=Lax; Secure` bootstrap cookie via `POST`).
+    `GET /login/oauth/{provider}/start` ignores/rejects any `bootstrap_token`
+    query parameter, and every `/login/*` route emits
+    `Referrer-Policy: no-referrer` and `Cache-Control: no-store` and never logs
+    query strings. `POST .../start` hashes the token into
+    `oauth_login_states.bootstrap_token_hash`, and the callback atomically
+    consumes it inside the committing write transaction (`UPDATE
     oauth_bootstrap_tokens SET used_at = ?1 WHERE token_hash = ?2 AND used_at IS
     NULL AND expires_at > ?1`, requiring `rows_affected == 1`). Any caller
     without a valid unused bootstrap token is refused with zero DB writes.
