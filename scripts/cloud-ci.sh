@@ -180,7 +180,9 @@ docs_only_head() { # sha -> 0 only when every changed path is documentation
     [ -n "$base" ] || return 1
     list="$(git -C "$root" diff --name-only "$base" "$sha" 2>/dev/null)" || return 1
     [ -n "$list" ] || return 1
-    if printf '%s\n' "$list" | grep -qvE '^(docs/|[^/]+\.md$)'; then
+    # A here-string, not a pipe: grep -q stops at the first code path, and under
+    # pipefail a writer killed by SIGPIPE would read as "documentation-only".
+    if grep -qvE '^(docs/|[^/]+\.md$)' <<<"$list"; then
         return 1
     fi
     return 0
