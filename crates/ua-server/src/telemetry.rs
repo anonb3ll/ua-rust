@@ -179,7 +179,7 @@ impl Telemetry {
 /// and force its spans past `sample_ratio` (#3041). Call it before `span` is
 /// first entered: a started span keeps the parent it started with.
 pub(crate) fn attach_parent(span: &tracing::Span, headers: &HeaderMap, caller: Option<&AuthIdentity>) {
-    let authenticated = caller.is_some_and(|id| id.kind != ua_core::ActorKind::Anonymous);
+    let authenticated = caller.is_some_and(|id| !ua_tools::people::anonymous_kind(id.kind));
     if authenticated && ua_tools::telemetry::active() {
         let parent = TraceContextPropagator::new().extract(&HeaderExtractor(headers));
         if parent.span().span_context().is_valid() {
