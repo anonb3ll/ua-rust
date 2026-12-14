@@ -677,6 +677,31 @@ fn check_hub_port_hold(cfg: &Config) -> CheckResult {
     check("hub_port_hold", status, detail)
 }
 
+fn check_telemetry(cfg: &Config) -> CheckResult {
+    const COMPILED: bool = cfg!(feature = "otel");
+    if !cfg.telemetry.enabled {
+        return check(
+            "telemetry",
+            Status::Pass,
+            format!("trace export disabled (otel compiled: {COMPILED})"),
+        );
+    }
+    if !COMPILED {
+        return check("telemetry", Status::Fail, "trace export requires the otel build feature");
+    }
+    match ua_tools::telemetry::collector(&cfg.telemetry) {
+        Ok(ua_tools::telemetry::CollectorSettings { endpoint, headers }) => {
+            let origin = ua_core::redact_url_origin(endpoint.as_str());
+            check(
+                "telemetry",
+                Status::Pass,
+                format!("collector: {origin}, headers configured: {}", !headers.is_empty()),
+            )
+        }
+        Err(error) => check("telemetry", Status::Fail, error.to_string()),
+    }
+}
+
 fn check_policy(cfg: &Config) -> CheckResult {
     let Some(path) = &cfg.policy_file else {
         return check("policy_file", Status::Pass, "no policy_file configured (default allow policy)");
@@ -897,6 +922,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
                 None => check("cargo_config", Status::Pass, "no untrusted ancestor cargo config found"),
             });
             checks.push(check_policy(&cfg));
+            checks.push(check_telemetry(&cfg));
             checks.extend(super::posture::checks(&cfg));
 
             match ua_store::backup::check_database(&db_path) {
@@ -999,6 +1025,24 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_doctor_is_static_and_redacts_endpoint() {
+        let mut config = Config::default();
+        assert_eq!(check_telemetry(&config).status, Status::Pass);
+        config.telemetry.enabled = true;
+        assert_eq!(check_telemetry(&config).status, Status::Fail);
+        config.telemetry.otlp_endpoint = Some("https://collector.example.com:4318/custom?key=fixture".into());
+        let report = check_telemetry(&config);
+        if cfg!(feature = "otel") {
+            assert_eq!(report.status, Status::Pass);
+            assert!(report.detail.contains("https://collector.example.com:4318"));
+        } else {
+            assert_eq!(report.status, Status::Fail);
+        }
+        assert!(!report.detail.contains("fixture"));
+        assert!(!report.detail.contains("custom"));
+    }
 
     fn sa(s: &str) -> SocketAddr {
         s.parse().unwrap()

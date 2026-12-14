@@ -898,7 +898,7 @@ pub fn evaluate(
     tool: &str,
     args: &Value,
 ) -> Result<Verdict, Refusal> {
-    evaluate_with(conn, policy, caller, tool, args, policy.default_deny)
+    evaluate_matched(conn, policy, caller, tool, args, false).map(|(verdict, _)| verdict)
 }
 
 /// Evaluate `policy` for the action a consolidated tool's call runs, under
@@ -914,19 +914,20 @@ pub fn evaluate_routed(
     tool: &str,
     args: &Value,
 ) -> Result<Verdict, Refusal> {
-    evaluate_with(conn, policy, caller, tool, args, false)
+    evaluate_matched(conn, policy, caller, tool, args, true).map(|(verdict, _)| verdict)
 }
 
-fn evaluate_with(
+pub(crate) fn evaluate_matched(
     conn: &Connection,
     policy: &Policy,
     caller: &Caller,
     tool: &str,
     args: &Value,
-    default_deny: bool,
-) -> Result<Verdict, Refusal> {
+    routed: bool,
+) -> Result<(Verdict, Option<String>), Refusal> {
+    let default_deny = !routed && policy.default_deny;
     if !policy.enabled {
-        return Ok(Verdict::Allow);
+        return Ok((Verdict::Allow, None));
     }
     if EMPTY_POLICY_DENY_ALL && policy.rules.is_empty() {
         return Err(Refusal::new(
@@ -938,7 +939,7 @@ fn evaluate_with(
     let tool_matched: Vec<&PolicyRule> =
         policy.rules.iter().filter(|r| r.matches_tool(tool) || r.restricts_alias(tool)).collect();
     if tool_matched.is_empty() && !default_deny {
-        return Ok(Verdict::Allow);
+        return Ok((Verdict::Allow, None));
     }
     let mut scope = Scope { agent: scope_agent(caller), claims: Vec::new() };
     if caller.kind != ActorKind::Anonymous && tool_matched.iter().any(|r| bind_needs_claims(&r.bind)) {
@@ -963,7 +964,7 @@ fn evaluate_with(
         ));
     }
     if matching.is_empty() {
-        return Ok(Verdict::Allow);
+        return Ok((Verdict::Allow, None));
     }
 
     let mut deferred: Vec<String> = Vec::new();
@@ -1096,7 +1097,9 @@ fn evaluate_with(
         }
     }
 
-    if deferred.is_empty() { Ok(Verdict::Allow) } else { Ok(Verdict::RequireApproval(deferred)) }
+    let matched = deferred.first().cloned().or_else(|| matching.first().map(|rule| rule.name.clone()));
+    let verdict = if deferred.is_empty() { Verdict::Allow } else { Verdict::RequireApproval(deferred) };
+    Ok((verdict, matched))
 }
 
 // ---------------------------------------------------------------------------

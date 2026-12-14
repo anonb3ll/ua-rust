@@ -45,6 +45,7 @@ pub mod policy;
 pub mod registry;
 pub mod routes;
 pub mod sessions;
+pub mod telemetry;
 
 pub use hub::Hub;
 pub use registry::{ApprovalRequest, HandlerGate, Registry, ToolCtx, ToolDef, tool};
@@ -446,6 +447,13 @@ pub struct BuildFeature {
 /// `readability`, `mcp-gateway` and `mcp-server` are default features;
 /// `embeddings` is off by default.
 pub const BUILD_FEATURES: &[BuildFeature] = &[
+    BuildFeature {
+        key: "otel",
+        feature: "otel",
+        enabled: cfg!(feature = "otel"),
+        tools: &[],
+        without: "no OpenTelemetry OTLP trace export",
+    },
     BuildFeature {
         feature: "code-intel",
         key: "code_intel",

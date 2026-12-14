@@ -11,6 +11,7 @@ categories.workspace = true
 readme.workspace = true
 
 [features]
+otel = ["ua-tools/otel", "dep:opentelemetry", "dep:opentelemetry_sdk", "dep:opentelemetry-http", "dep:opentelemetry-otlp", "dep:tracing-opentelemetry", "dep:tracing-subscriber", "dep:async-trait", "dep:opentelemetry-proto", "dep:prost"]
 # On by default, so `cargo build -p ua-server` still serves MCP and links the
 # same ua-tools extras as before. `--no-default-features` drops all four.
 default = ["code-intel", "readability", "mcp-gateway", "mcp-server", "slack-socket"]
@@ -35,6 +36,15 @@ embeddings = ["ua-tools/embeddings"]
 embeddings-dynamic = ["ua-tools/embeddings-dynamic"]
 
 [dependencies]
+opentelemetry = { version = "0.33", default-features = false, features = ["trace"], optional = true }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "rt-tokio", "experimental_trace_batch_span_processor_with_async_runtime"], optional = true }
+opentelemetry-http = { version = "0.33", default-features = false, optional = true }
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace"], optional = true }
+prost = { version = "0.14", optional = true }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto"], optional = true }
+tracing-opentelemetry = { version = "0.34", default-features = false, optional = true }
+tracing-subscriber = { workspace = true, optional = true }
+async-trait = { version = "0.1", optional = true }
 ua-core.workspace = true
 ua-ingress.workspace = true
 ua-store.workspace = true

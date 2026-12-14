@@ -1427,7 +1427,7 @@ fn build_features_check() -> Value {
     let gate = "cargo features code-intel, readability, mcp-gateway, mcp-server, slack-socket (all default)";
     let off: Vec<String> = crate::BUILD_FEATURES
         .iter()
-        .filter(|f| !f.enabled && f.feature != "embeddings")
+        .filter(|f| !f.enabled && f.feature != "embeddings" && f.feature != "otel")
         .map(|f| format!("{}: {}", f.feature, f.without))
         .collect();
     if off.is_empty() {
@@ -1437,14 +1437,40 @@ fn build_features_check() -> Value {
     }
 }
 
-fn redact_url_origin(raw: &str) -> String {
-    match reqwest::Url::parse(raw) {
-        Ok(u) => {
-            let origin = u.origin().ascii_serialization();
-            if origin == "null" { format!("{}://<redacted>", u.scheme()) } else { origin }
-        }
-        Err(_) => "<invalid URL>".into(),
+const TELEMETRY_GATE: &str = "cargo feature `otel`, [telemetry].enabled";
+
+fn telemetry_check(cfg: &Config) -> Value {
+    let result = |status, detail: String| finding("telemetry", status, detail, TELEMETRY_GATE);
+    if !cfg.telemetry.enabled {
+        return result(DORMANT, format!("trace export disabled (otel compiled: {})", cfg!(feature = "otel")));
     }
+    if !cfg!(feature = "otel") {
+        return result(MISCONFIGURED, "trace export requires the otel build feature".into());
+    }
+    let crate::telemetry::CollectorSettings { endpoint, headers } =
+        match crate::telemetry::collector(&cfg.telemetry) {
+            Ok(settings) => settings,
+            Err(error) => return result(MISCONFIGURED, error.to_string()),
+        };
+    let origin = ua_core::redact_url_origin(endpoint.as_str());
+    let dropped = crate::telemetry::dropped();
+    let queue_drops = crate::telemetry::queue_drops();
+    let (status, detail) = if !crate::telemetry::active() {
+        (MISCONFIGURED, "exporter is not active".to_string())
+    } else if dropped > 0 || queue_drops > 0 {
+        (
+            DEGRADED,
+            format!("exporter dropped {dropped} batches and {queue_drops} queue messages since startup"),
+        )
+    } else {
+        (LIVE, "exporter active".to_string())
+    };
+    let mut row = result(status, format!("{detail} at {origin}"));
+    row["endpoint_origin"] = json!(origin);
+    row["headers_configured"] = json!(!headers.is_empty());
+    row["dropped_batches"] = json!(dropped);
+    row["dropped_queue_messages"] = json!(queue_drops);
+    row
 }
 
 fn embeddings_check(cfg: &Config, facts: &DbFacts) -> Value {
@@ -1461,7 +1487,7 @@ fn embeddings_check(cfg: &Config, facts: &DbFacts) -> Value {
     let stale_note =
         if facts.stale_embedded > 0 { format!(" ({} stale)", facts.stale_embedded) } else { String::new() };
     if mode == "ollama" {
-        let origin = redact_url_origin(&cfg.memory.ollama_url);
+        let origin = ua_core::redact_url_origin(&cfg.memory.ollama_url);
         return match facts.embedder_availability {
             super::memory::doctor::DoctorEmbedderAvailability::Unavailable => finding(
                 "semantic_search",
@@ -1503,7 +1529,7 @@ fn embeddings_check(cfg: &Config, facts: &DbFacts) -> Value {
                 gate,
             );
         };
-        let origin = redact_url_origin(raw_url);
+        let origin = ua_core::redact_url_origin(raw_url);
         if facts.embedder_availability != super::memory::doctor::DoctorEmbedderAvailability::Available {
             return finding(
                 "semantic_search",
@@ -2281,6 +2307,7 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
         hub_resource_check(&ctx.caller, "search_provider", SEARCH_GATE, || search_check(reg)),
         build_features_check(),
         embeddings_check(cfg, &facts),
+        hub_resource_check(&ctx.caller, "telemetry", TELEMETRY_GATE, || telemetry_check(cfg)),
         ledger_row,
         hub_resource_check(&ctx.caller, "ledger_anchor", super::ledger_anchor::DOCTOR_GATE, || match &facts
             .ledger_anchor

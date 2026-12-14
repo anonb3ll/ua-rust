@@ -90,6 +90,17 @@ pub fn is_loopback(ip: IpAddr) -> bool {
     }
 }
 
+/// Recognize loopback URL hosts without DNS. Callers must still check resolved
+/// addresses before sending credentials over cleartext.
+pub fn is_loopback_url(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => is_loopback(ip.into()),
+        Some(url::Host::Ipv6(ip)) => is_loopback(ip.into()),
+        Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
 /// Whether `ip` is inside the network `net`/`prefix` (a prefix longer than
 /// the address family allows is clamped). IPv4-mapped IPv6 addresses
 /// (`::ffff:a.b.c.d`) are compared as the IPv4 address they carry, on both
@@ -285,6 +296,17 @@ mod tests {
 
     fn reason(s: &str) -> Option<&'static str> {
         non_public_reason(s.parse().unwrap_or_else(|_| panic!("{s} is not an address")))
+    }
+
+    #[test]
+    fn loopback_url_check_has_no_dns_fallback() {
+        for url in ["http://localhost:4318", "http://127.4.5.6", "http://[::ffff:127.0.0.1]", "http://[::1]"]
+        {
+            assert!(is_loopback_url(&url::Url::parse(url).unwrap()), "{url}");
+        }
+        for url in ["https://collector.example.com", "http://localhost.example.com", "file:///example"] {
+            assert!(!is_loopback_url(&url::Url::parse(url).unwrap()), "{url}");
+        }
     }
 
     #[test]

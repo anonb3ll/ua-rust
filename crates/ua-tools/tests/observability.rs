@@ -94,6 +94,7 @@ async fn doctor_reports_every_capability_without_secrets() {
     assert_eq!(status("schema"), "LIVE");
     assert_eq!(status("notify_webhook"), "LIVE");
     assert_eq!(status("search_provider"), "DORMANT");
+    assert_eq!(status("telemetry"), "DORMANT");
     assert_eq!(status("http_bind"), "LIVE");
     assert!(["LIVE", "DORMANT"].contains(&status("ledger_chain")));
     // Without the `embeddings` feature: DORMANT. With it and no fetched model
@@ -116,6 +117,7 @@ async fn doctor_reports_every_capability_without_secrets() {
     assert_eq!(features["mcp_gateway"], cfg!(feature = "mcp-gateway"), "{features}");
     assert_eq!(features["mcp_server"], cfg!(feature = "mcp-server"), "{features}");
     assert!(features["embeddings"].is_boolean(), "{features}");
+    assert_eq!(features["otel"], cfg!(feature = "otel"));
     let out: Vec<&str> = report["build"]["compiled_out_tools"]
         .as_array()
         .unwrap()
@@ -570,7 +572,7 @@ async fn doctor_hides_hub_configuration_from_other_organizations() {
     let reg = builtin_registry();
     let own = agent("reviewer-1", Profile::Lead);
     let other = Caller { org_id: "org-b".into(), ..own.clone() };
-    let caps = ["http_bind", "approval_gating", "zulip", "slack", "search_provider"];
+    let caps = ["http_bind", "approval_gating", "zulip", "slack", "search_provider", "telemetry"];
     let lines = |report: &Value| {
         caps.map(|cap| {
             report["checks"].as_array().unwrap().iter().find(|row| row["capability"] == cap).unwrap().clone()
@@ -589,6 +591,9 @@ async fn doctor_hides_hub_configuration_from_other_organizations() {
             cfg.zulip_email = Some("bridge@example.com".into());
             cfg.zulip_api_key = Some(SecretString::from("doctor-fixture-key".to_string()));
             cfg.slack_enabled = true;
+            cfg.telemetry.enabled = true;
+            cfg.telemetry.otlp_endpoint =
+                Some("https://collector.example.com/private-signal?query=fixture".into());
             cfg.slack_signing_secret = Some(SecretString::from("doctor-slack-fixture".to_string()));
         }
         let hub = Hub::in_memory(cfg).unwrap();
@@ -609,12 +614,14 @@ async fn doctor_hides_hub_configuration_from_other_organizations() {
     }
     assert_eq!(org_b[0], org_b[1]);
 
-    let [bind, approval, zulip, slack, search] = &default_org[1];
+    let [bind, approval, zulip, slack, search, telemetry] = &default_org[1];
     assert_eq!(bind["detail"], "listening beyond loopback on port 18765 with auth enforced");
     assert!(approval["detail"].as_str().unwrap().starts_with("2 configured gated tool(s)"));
     assert!(zulip["detail"].as_str().unwrap().starts_with("chat.example.com;"));
     assert!(slack["detail"].as_str().unwrap().starts_with("HTTP routes mounted;"));
     assert_ne!(search["detail"], "not available to this organization");
+    assert_eq!(telemetry["status"], "MISCONFIGURED");
+    assert!(!telemetry.to_string().contains("private-signal"));
     assert_eq!(default_org[0][0]["status"], "MISCONFIGURED");
     assert!(default_org[0][1]["detail"].as_str().unwrap().starts_with("0 configured gated tool(s)"));
     assert_eq!(default_org[0][2]["status"], "DORMANT");

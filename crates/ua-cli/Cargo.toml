@@ -12,6 +12,7 @@ name = "ua"
 path = "src/main.rs"
 
 [features]
+otel = ["ua-server/otel"]
 # On by default, so `ua` with no feature flags is the same binary as before.
 # `--no-default-features` builds it without tree-sitter, dom_smoothie and
 # rmcp. See "Build options" in the README.

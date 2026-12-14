@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+otel = []
 # The five below are on by default, so a build with no feature flags matches a
 # build from before they were optional. `--no-default-features` drops them.
 # `build_features()` reports which are compiled in (system_doctor,

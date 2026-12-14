@@ -286,6 +286,15 @@ autonomy_max_cost_cents = 1000.0
 # [zulip_channels]
 # general = "general"
 
+# Operator-only trace export. Requires a build with the optional otel feature.
+# Set collector credentials through UA_TELEMETRY_OTLP_HEADERS.
+[telemetry]
+enabled = false
+# otlp_endpoint = "https://otlp.example.com:4318/v1/traces"
+service_name = "ua-rust"
+export_timeout_ms = 5000
+sample_ratio = 1.0
+
 # Default profile per identity. Unlisted identities get "developer". Profiles:
 # coordinator, lead, developer, reviewer, operator, research, acp-session,
 # remote-vault-curator, remote-assistant, public (see docs/policy.md).
