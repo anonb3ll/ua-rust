@@ -495,16 +495,15 @@ impl H {
 /// is written (its `('agent', id)` subject pair), and the registry's reads
 /// match a bound row by that id only (`ua_org::holds`; `<id> = ? OR (<id> IS
 /// NULL AND <label> = ?)`). So after the forget the new `agent-3` is an
-/// active identity without an office (its label's seat is the forgotten
-/// agent's), and the grant still names the forgotten id. Granting or seating
-/// the label again rebinds the row to the new holder, and is a change even
-/// with the same role, office and profile.
+/// active identity without an office: forget deletes its seat, including a
+/// legacy unbound seat. The grant still names the forgotten id.
 #[tokio::test]
 async fn row_8_a_forgotten_agents_grant_and_seat_are_not_its_labels_next_holders() {
     const SEATED: &str = "agent-3";
+    const LEGACY: &str = "agent-legacy";
     let h = H::new();
     let op = operator();
-    for label in [AGENT, SEATED] {
+    for label in [AGENT, SEATED, LEGACY] {
         h.ok(&agent(label, ORG_A), "agent_heartbeat", json!({})).await;
     }
     let (x, x3) = (h.agent_id(ORG_A, AGENT), h.agent_id(ORG_A, SEATED));
@@ -522,7 +521,20 @@ async fn row_8_a_forgotten_agents_grant_and_seat_are_not_its_labels_next_holders
     assert_eq!(h.subject("org_seats", SEATED), format!("agent:{x3}"));
     assert_eq!(h.findings(SEATED).await, Vec::<String>::new(), "seated");
 
-    for label in [AGENT, SEATED] {
+    // Model an imported unbound seat and the same label in a different org.
+    h.sql(&format!(
+        "INSERT INTO offices (id, org_id, slug, name, profiles, created_at)
+         VALUES ('office-b', '{ORG_B}', 'platform', 'Platform', '[\"developer\"]', 't0');
+         INSERT INTO org_seats (org_id, label, office_id, profile, agent_kind, created_at)
+         SELECT org_id, upper('{LEGACY}'), office_id, profile, agent_kind, created_at
+         FROM org_seats WHERE org_id = '{ORG_A}' AND label = '{SEATED}';
+         INSERT INTO org_seats (org_id, label, office_id, profile, agent_kind, created_at)
+         VALUES ('{ORG_B}', '{LEGACY}', 'office-b', 'developer', 'local', 't0');"
+    ));
+    assert_eq!(h.subject("org_seats", LEGACY), "unbound");
+    assert!(h.findings(LEGACY).await.is_empty(), "legacy label holds the seat");
+
+    for label in [AGENT, SEATED, LEGACY] {
         for action in ["agent_retire", "agent_forget"] {
             h.manage(&op, action, json!({ "agent": label, "reason": "decommissioned" })).await;
         }
@@ -531,18 +543,21 @@ async fn row_8_a_forgotten_agents_grant_and_seat_are_not_its_labels_next_holders
     let (y, y3) = (h.agent_id(ORG_A, AGENT), h.agent_id(ORG_A, SEATED));
     assert!(y != x && y3 != x3, "new ids");
 
-    // Neither row is the new holder's: both still name the forgotten ids,
-    // and the new agent-3 holds no office.
     assert_eq!(h.subject("org_role_grants", AGENT), format!("agent:{x}"));
-    assert_eq!(h.subject("org_seats", SEATED), format!("agent:{x3}"));
+    for label in [SEATED, LEGACY] {
+        assert_eq!(
+            h.count(&format!(
+                "SELECT COUNT(*) FROM org_seats WHERE org_id = '{ORG_A}' AND label = '{label}'"
+            )),
+            0
+        );
+        assert_eq!(h.findings(label).await, ["active_identity_without_office"]);
+    }
     assert_eq!(
-        h.findings(SEATED).await,
-        ["active_identity_without_office"],
-        "the seat is the forgotten agent's"
+        h.text(&format!("SELECT office_id FROM org_seats WHERE org_id = '{ORG_B}' AND label = '{LEGACY}'")),
+        "office-b"
     );
 
-    // An operator grants and seats the labels again: each row is rebound to
-    // the new holder, and that is a change.
     let regranted = h.approved("org_role_register", grant).await;
     assert_eq!(regranted["changed"], true, "{regranted}");
     let reseated = h.ok(&op, "org_seat_register", seat).await;
