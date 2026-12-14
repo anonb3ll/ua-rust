@@ -32,6 +32,7 @@
 
 pub mod bench;
 pub mod chunks;
+pub mod distill;
 pub mod embed;
 pub mod lifecycle;
 pub mod maintenance;
@@ -61,10 +62,10 @@ pub use note::{Filter, mark_untrusted};
 #[doc(hidden)]
 pub use note::{ledger_label, ledger_originator, ledger_text};
 pub use schema::{
-    CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, FEEDBACK_PART_NAME, FEEDBACK_SCHEMA,
-    FEEDBACK_TENANT_PART, IDENTITY_PART, IDENTITY_PART_NAME, IDENTITY_REFS, ORG_SCOPE, SCHEMA,
-    SCOPE_BACKFILL_PART, SCOPE_BACKFILL_PART_NAME, SCOPE_PART, SCOPE_PART_NAME, TENANT_PART, VERSIONS_SCHEMA,
-    org_parts, schema_parts,
+    CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, EPISODES_PART, EPISODES_PART_NAME,
+    FEEDBACK_PART_NAME, FEEDBACK_SCHEMA, FEEDBACK_TENANT_PART, IDENTITY_PART, IDENTITY_PART_NAME,
+    IDENTITY_REFS, ORG_SCOPE, SCHEMA, SCOPE_BACKFILL_PART, SCOPE_BACKFILL_PART_NAME, SCOPE_PART,
+    SCOPE_PART_NAME, TENANT_PART, VERSIONS_SCHEMA, org_parts, schema_parts,
 };
 
 use ua_core::{UaError, UaResult};

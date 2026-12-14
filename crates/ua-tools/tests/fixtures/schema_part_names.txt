@@ -188,3 +188,4 @@ dispatch.v5.kill_switch
 tasks.v4.queue_order
 memory.feedback.v1
 organization.v1.memory_feedback_events
+memory.episodes.v1

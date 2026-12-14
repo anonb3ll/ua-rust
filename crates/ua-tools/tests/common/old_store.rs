@@ -52,5 +52,6 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_tools::families::tasks::QUEUE_ORDER.name);
     names.push(ua_tools::families::memory::FEEDBACK_SCHEMA.name);
     names.push(ua_tools::families::memory::FEEDBACK_TENANT_PART.name);
+    names.push(ua_tools::families::memory::EPISODES_PART.name);
     names
 }

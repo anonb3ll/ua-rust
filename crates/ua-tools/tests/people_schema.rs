@@ -155,6 +155,7 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
             ua_tools::families::tasks::QUEUE_ORDER.name,
             ua_tools::families::memory::FEEDBACK_SCHEMA.name,
             ua_tools::families::memory::FEEDBACK_TENANT_PART.name,
+            ua_tools::families::memory::EPISODES_PART.name,
         ])
         .collect();
     assert_eq!(applied, expected, "only the M1 and post-M1 parts were pending");

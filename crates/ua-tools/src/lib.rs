@@ -386,6 +386,9 @@ pub fn schema_parts() -> Vec<Part> {
     // run). After the memory scope parts.
     parts.push(families::memory::FEEDBACK_SCHEMA.into());
     parts.push(families::memory::FEEDBACK_TENANT_PART.into());
+    // Episodes (`memory.episodes.v1`, task #3054): the `episode_key` column
+    // and its partial unique index, after the memory scope parts.
+    parts.push(families::memory::EPISODES_PART.into());
     parts
 }
 

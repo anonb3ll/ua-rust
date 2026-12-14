@@ -1143,9 +1143,32 @@ refuses the tier), so there is no team to resolve and `org` is the only reach a
 decision has. Under `as_of`, only confirmations recorded at or before it count.
 The budget's prefix rule runs across the section boundary. Each decision cites
 `section: "decisions"` and says in `why` whether a verified human owns or
-confirmed it. Still to build: episodes, contradictions, entity matches, team
-reach (with `memory.scope.v2`), the `session_packet` replacement, hook delivery
-and its marker, and the MCP resource.
+confirmed it.
+
+**Slice P4a (built, task #3054).** `memory.episodes.v1` adds the
+`episode_key` column and its partial unique index (DDL under *Distillation*),
+registered after the memory feedback parts. `memory_distill` is the tool over
+`ua_memory::distill`: it requires a verified agent caller that owns the named
+session (`agent_sessions.agent` and `agent_id` agree with the caller) or
+dispatch run (`same_agent` semantics), validates size (outcome ≤ 4000
+characters, each list ≤ 50 items of ≤ 1000 characters, rendered note ≤ 16000),
+and writes one episode note through `memory_save`'s write path: title
+`Episode: <episode_key>`, sections `Outcome`, `Decisions`, `Learnings`,
+`Open questions`, evidence `session:<id>` (plus `task:<id>` when the session
+names a task) or `run:<id>`, the caller's owner key and the organization's
+default visibility. The unique index means two concurrent first calls leave
+one note; a repeat call finds the existing note by `episode_key` and updates
+it. `context_pack` gains a fourth section, **episodes**, after decisions: the
+caller's own episode notes updated in the last 14 days (`as_of` when given,
+else the clock), newest first, ties by note id, at most 50 candidates, a note
+already in an earlier section not repeated, the budget's prefix rule across
+the boundary, `citation.section = "episodes"`, `why` naming the episode key
+and update time. It reads through `memory_lexical::episode_refs_scoped` under
+the same eligibility, keyed on the caller's agent owner id and filtered to
+the caller's label in Rust; it writes no access or recall counter. Still to
+build: contradictions, entity matches, team reach (with `memory.scope.v2`),
+the `session_packet` replacement, hook delivery and its marker, and the MCP
+resource.
 
 **Delivery and fencing.** Delivery is per harness through harness-config
 bundles: a session-start hook where the harness has one, otherwise a rules line

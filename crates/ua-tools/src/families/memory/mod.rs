@@ -39,8 +39,8 @@ pub use ua_memory::maintenance::{
 pub(crate) use ua_memory::mark_untrusted;
 pub use ua_memory::models;
 pub use ua_memory::schema::{
-    CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, FEEDBACK_SCHEMA, FEEDBACK_TENANT_PART, ORG_SCOPE,
-    SCHEMA, SCOPE_BACKFILL_PART, SCOPE_PART, TENANT_PART, VERSIONS_SCHEMA,
+    CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, EPISODES_PART, EPISODES_PART_NAME, FEEDBACK_SCHEMA,
+    FEEDBACK_TENANT_PART, ORG_SCOPE, SCHEMA, SCOPE_BACKFILL_PART, SCOPE_PART, TENANT_PART, VERSIONS_SCHEMA,
 };
 pub use ua_memory::scope;
 
@@ -55,6 +55,7 @@ pub fn register(r: &mut Registry) {
     register_save(r);
     register_search(r);
     register_lifecycle(r);
+    register_distill(r);
     register_maintenance(r);
     register_pack(r);
 }
@@ -185,6 +186,7 @@ impl From<SaveArgs> for SaveRequest {
             evidence_replace,
             expected_revision,
             visibility,
+            episode_key: None,
         }
     }
 }
@@ -500,6 +502,138 @@ fn register_maintenance(r: &mut Registry) {
     );
 }
 
+// ── memory_distill ─────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DistillArgs {
+    /// Session in your organization that you own. Pass this or `run_id`.
+    pub session_id: Option<String>,
+    /// Dispatch run in your organization that you own. Pass this or `session_id`.
+    pub run_id: Option<String>,
+    /// What the session or run accomplished. At most 4000 characters.
+    pub outcome: Option<String>,
+    /// Decisions taken. At most 50 items, 1000 characters each.
+    pub decisions: Option<Vec<String>>,
+    /// Lessons learned. At most 50 items, 1000 characters each.
+    pub learnings: Option<Vec<String>>,
+    /// Questions left open. At most 50 items, 1000 characters each.
+    pub open_questions: Option<Vec<String>>,
+}
+
+async fn distill(ctx: ToolCtx, a: DistillArgs) -> UaResult<Value> {
+    let DistillArgs { session_id, run_id, outcome, decisions, learnings, open_questions } = a;
+    if session_id.is_some() == run_id.is_some() {
+        return Err(ua_core::UaError::invalid("pass exactly one of session_id or run_id"));
+    }
+    if ctx.caller.kind != ua_core::ActorKind::Agent {
+        return Err(ua_core::UaError::denied(
+            "agent_only",
+            "memory_distill requires a verified agent caller that owns the session or run",
+        ));
+    }
+    let (episode_key, evidence) = if let Some(sid) = session_id {
+        let sid = sid.trim().to_string();
+        if sid.is_empty() {
+            return Err(ua_core::UaError::invalid("session_id must not be empty"));
+        }
+        let (org, caller) = (ctx.caller.org_id.clone(), ctx.caller.clone());
+        let lookup = sid.clone();
+        let row = ctx
+            .hub
+            .db()
+            .read_async(move |c| {
+                use rusqlite::OptionalExtension;
+                c.query_row(
+                    "SELECT agent, agent_id, task_id FROM agent_sessions WHERE id = ?1 AND org_id = ?2",
+                    rusqlite::params![lookup, org],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<i64>>(2)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(Into::into)
+            })
+            .await?;
+        let Some((agent, agent_id, task_id)) = row else {
+            return Err(ua_core::UaError::not_found(format!("no session with id {sid:?}")));
+        };
+        let caller_id = match caller.principal() {
+            Some((ua_core::PrincipalKind::Agent, id)) => Some(id.to_string()),
+            _ => None,
+        };
+        let owned = agent == caller.label
+            && match (&agent_id, &caller_id) {
+                (Some(a), Some(b)) => a == b,
+                (None, _) => true,
+                (Some(_), None) => false,
+            };
+        if !owned {
+            return Err(ua_core::UaError::denied(
+                "not_owner",
+                format!("session {sid:?} belongs to agent {agent:?}, not {}", caller.label),
+            ));
+        }
+        let mut evidence = vec![format!("session:{sid}")];
+        if let Some(t) = task_id {
+            evidence.push(format!("task:{t}"));
+        }
+        (format!("session:{sid}"), evidence)
+    } else {
+        let rid = run_id.unwrap_or_default().trim().to_string();
+        if rid.is_empty() {
+            return Err(ua_core::UaError::invalid("run_id must not be empty"));
+        }
+        let (org, caller) = (ctx.caller.org_id.clone(), ctx.caller.clone());
+        let lookup = rid.clone();
+        let run = ctx.hub.db().read_async(move |c| super::dispatch::load_run(c, &org, &lookup)).await?;
+        let Some(run) = run else {
+            return Err(ua_core::UaError::not_found(format!("no run with id {rid:?}")));
+        };
+        if !super::dispatch::same_agent(&caller, &run.agent_label, run.agent_id.as_deref()) {
+            return Err(ua_core::UaError::denied(
+                "not_owner",
+                format!("run {rid:?} belongs to agent {:?}, not {}", run.agent_label, caller.label),
+            ));
+        }
+        (format!("run:{rid}"), vec![format!("run:{rid}")])
+    };
+    ua_memory::distill::distill(
+        ctx.hub.db(),
+        ctx.hub.cfg(),
+        &ctx.caller,
+        ua_memory::distill::DistillRequest {
+            episode_key,
+            evidence,
+            outcome,
+            decisions,
+            learnings,
+            open_questions,
+        },
+    )
+    .await
+}
+
+fn register_distill(r: &mut Registry) {
+    r.add(
+        tool(
+            "memory_distill",
+            "Distill a session or run you own into one episode note (docs/memory.md §6). Pass exactly one of \
+             session_id or run_id plus outcome, decisions, learnings and/or open_questions; each field and the \
+             rendered episode are capped. Requires a verified agent caller that owns the session or run. The \
+             episode key is session:<id> or run:<id>; a repeat call updates the same note and two concurrent \
+             first calls leave one. Evidence names the session or run (and the session's task when it has one). \
+             Returns {id, created, revision, episode_key}.",
+            distill,
+        )
+        .family("memory"),
+    );
+}
+
 // ── context_pack ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -531,7 +665,19 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
         None => None,
     };
     let scope = ReadScope::resolve(ctx.hub.db(), &ctx.caller).await?;
-    let req = PackRequest { task_id, task_title, query, budget, as_of };
+    let caller_agent_id = match ctx.caller.principal() {
+        Some((ua_core::PrincipalKind::Agent, id)) => Some(id.to_string()),
+        _ => None,
+    };
+    let req = PackRequest {
+        task_id,
+        task_title,
+        query,
+        budget,
+        as_of,
+        caller_label: Some(ctx.caller.label.clone()),
+        caller_agent_id,
+    };
     ua_memory::pack::context_pack(ctx.hub.db(), ctx.hub.cfg(), &scope, req).await
 }
 
@@ -542,8 +688,9 @@ fn register_pack(r: &mut Registry) {
             "Memory to start a task with, cut to a token budget. Sections, in order: notes carrying the evidence \
              ref task:<task_id> (highest salience first), then notes matching the task's title and the query by \
              scoped BM25 (all-terms matches first), then decisions: org-visible notes tagged decision with \
-             salience >= 0.7 that a verified human owns or marked helpful (highest salience first). A note \
-             appears once, in its first section. Ties break by note id; the same notes, feedback and as_of give \
+             salience >= 0.7 that a verified human owns or marked helpful (highest salience first), then your \
+             own episodes from the last 14 days (newest first). A note appears once, in its first section. \
+             Ties break by note id; the same notes, feedback and as_of give \
              the same pack. Only notes you can read (your organization's org notes and your own private notes; no \
              deleted, superseded or expired notes) are considered. Budget: 4 characters per token over title \
              and content; the pack stops at the first note that does not fit (stopped_at names it) and never \
