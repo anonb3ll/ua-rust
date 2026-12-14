@@ -874,6 +874,12 @@ async fn change(
         &[Authority::Operator, Authority::LifecycleOperator],
         &caller_org,
     );
+    if !maintainer && !ua_org::authz::agent(&ctx.caller) {
+        return Err(UaError::denied(
+            "agent_identity_required",
+            "changing an agent's lifecycle requires its agent identity or a lifecycle operator",
+        ));
+    }
     let (l2, w2, r2, co) = (label.clone(), who.clone(), reason.clone(), caller_org.clone());
     let reserved = agents::Reserved::of(ctx.hub.cfg());
     let out = ctx

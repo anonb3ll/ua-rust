@@ -39,7 +39,7 @@ use std::time::SystemTime;
 use globset::{Glob, GlobMatcher};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
-use ua_core::{ActorKind, Caller, Profile, UaError};
+use ua_core::{Caller, Profile, UaError};
 
 /// Longest rate-limit window.
 pub const MAX_WINDOW_SECONDS: f64 = 3600.0;
@@ -706,18 +706,8 @@ struct Claim {
 /// Server-side context a binding is matched against.
 #[derive(Debug, Clone, Default)]
 struct Scope {
-    agent: String,
+    agent: Option<String>,
     claims: Vec<Claim>,
-}
-
-/// The identity a binding or role sees. Anonymous callers are namespaced so
-/// they can neither match an `agent` bind nor borrow a real agent's claims.
-fn scope_agent(caller: &Caller) -> String {
-    if caller.kind == ActorKind::Anonymous {
-        format!("unverified:{}", caller.label)
-    } else {
-        caller.label.clone()
-    }
 }
 
 fn bind_needs_claims(bind: &BTreeMap<String, String>) -> bool {
@@ -734,7 +724,7 @@ fn binding_matches(bind: &BTreeMap<String, String>, scope: &Scope, unclaimed_mat
     }
     if let Some(agent) = bind.get("agent")
         && agent != "*"
-        && &scope.agent != agent
+        && scope.agent.as_ref() != Some(agent)
     {
         return false;
     }
@@ -799,7 +789,7 @@ struct Principals {
 }
 
 fn principals(caller: &Caller, scope: &Scope) -> Principals {
-    Principals { agent: (!scope.agent.is_empty()).then(|| scope.agent.clone()), profile: caller.profile }
+    Principals { agent: scope.agent.clone(), profile: caller.profile }
 }
 
 /// One `roles` entry: `agent:<label>` names an identity, `profile:<name>` a
@@ -854,7 +844,7 @@ fn age_seconds(ts: &str) -> Option<f64> {
 /// `(org_id, caller, started_at)` instead of scanning the caller's entire
 /// history when `tool` has never been called.
 pub const COOLDOWN_SQL: &str = "SELECT MAX(started_at) FROM tool_calls \
-    WHERE org_id = ?3 AND caller = ?2 AND (tool = ?1 OR action_tool = ?1) AND started_at >= ?4";
+    WHERE org_id = ?3 AND caller = ?2 AND (tool = ?1 OR action_tool = ?1) AND started_at >= ?4 AND caller_user_id IS ?5";
 
 /// Lower-bound RFC 3339 UTC timestamp for a cooldown SQL lookup: `now` minus
 /// `cooldown.ceil() + 1` seconds, so second-precision truncation never drops a
@@ -874,7 +864,7 @@ pub fn recent_calls(
     conn: &Connection,
     org: &str,
     tool: &str,
-    label: &str,
+    (label, user_id): (&str, Option<&str>),
     window: f64,
 ) -> rusqlite::Result<i64> {
     let cutoff_ms = ua_core::time::now_ms() - (window * 1000.0) as i64;
@@ -883,8 +873,8 @@ pub fn recent_calls(
         .unwrap_or_else(|_| ua_core::time::now());
     conn.query_row(
         "SELECT COUNT(*) FROM tool_calls WHERE org_id = ?4 AND caller = ?2 AND (tool = ?1 OR action_tool = ?1) \
-         AND started_at > ?3",
-        params![tool, label, cutoff, org],
+         AND started_at > ?3 AND caller_user_id IS ?5",
+        params![tool, label, cutoff, org, user_id],
         |r| r.get(0),
     )
 }
@@ -941,8 +931,9 @@ pub(crate) fn evaluate_matched(
     if tool_matched.is_empty() && !default_deny {
         return Ok((Verdict::Allow, None));
     }
-    let mut scope = Scope { agent: scope_agent(caller), claims: Vec::new() };
-    if caller.kind != ActorKind::Anonymous && tool_matched.iter().any(|r| bind_needs_claims(&r.bind)) {
+    let mut scope =
+        Scope { agent: ua_org::authz::agent(caller).then(|| caller.label.clone()), claims: Vec::new() };
+    if ua_org::authz::agent(caller) && tool_matched.iter().any(|r| bind_needs_claims(&r.bind)) {
         scope.claims = resolve_claims(conn, &caller.org_id, &caller.label).map_err(|e| unavailable("", e))?;
     }
     let who = principals(caller, &scope);
@@ -1056,9 +1047,17 @@ pub(crate) fn evaluate_matched(
                         // other identity into cooldown. Bound `started_at` so
                         // SQLite seeks `idx_tool_calls_org_caller` instead of
                         // scanning the caller's full history.
-                        .query_row(COOLDOWN_SQL, params![tool, caller.label, caller.org_id, cutoff], |r| {
-                            r.get(0)
-                        })
+                        .query_row(
+                            COOLDOWN_SQL,
+                            params![
+                                tool,
+                                caller.label,
+                                caller.org_id,
+                                cutoff,
+                                ua_org::authz::person_user_id(caller)
+                            ],
+                            |r| r.get(0),
+                        )
                         .optional()
                         .map_err(|e| unavailable(&rule.name, e))?
                         .flatten();
@@ -1083,8 +1082,14 @@ pub(crate) fn evaluate_matched(
     // Rate limits are checked after every deny and before any approval pass.
     for rule in matching.iter().filter(|r| r.kind == RuleKind::RateLimit) {
         let (Some(max_calls), Some(window)) = (rule.max_calls, rule.window_seconds) else { continue };
-        let used = recent_calls(conn, &caller.org_id, tool, &caller.label, window)
-            .map_err(|e| unavailable(&rule.name, e))?;
+        let used = recent_calls(
+            conn,
+            &caller.org_id,
+            tool,
+            (&caller.label, ua_org::authz::person_user_id(caller)),
+            window,
+        )
+        .map_err(|e| unavailable(&rule.name, e))?;
         if used >= max_calls {
             return Err(Refusal::new(
                 "rate_limited",
@@ -1128,7 +1133,7 @@ pub fn prod_action(tool: &str) -> &str {
 pub fn check_prod_action(cfg: &ua_core::Config, caller: &Caller, tool: &str) -> Result<(), Refusal> {
     use ua_core::identity::Transport;
     let action = prod_action(tool);
-    if caller.kind == ActorKind::Anonymous
+    if ua_org::authz::anonymous(caller)
         && matches!(caller.transport, Transport::Http | Transport::Mcp | Transport::Slack)
     {
         return Err(Refusal::new(
@@ -1136,6 +1141,13 @@ pub fn check_prod_action(cfg: &ua_core::Config, caller: &Caller, tool: &str) -> 
             "",
             format!("anonymous callers cannot run prod action {action:?}; authenticate first"),
         ));
+    }
+    if ua_org::authz::ordinary_person(caller) {
+        return if cfg.agent_scopes.is_empty() {
+            Ok(())
+        } else {
+            Err(Refusal::new("scope_denied", "", format!("this caller has no agent scope for {action:?}")))
+        };
     }
     if cfg.revoked_agents.iter().any(|a| a == &caller.label) {
         return Err(Refusal::new(

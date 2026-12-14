@@ -117,16 +117,17 @@ async fn tool_rule_denies_by_glob_and_records_the_rule() {
 #[tokio::test]
 async fn role_rule_is_an_allow_list() {
     let env = setup(
-        "rules:\n  - name: ops_only\n    type: role\n    tool: approval_pending\n    roles: [operator, reviewer-1]\n",
+        "rules:\n  - name: ops_only\n    type: role\n    tool: approval_pending\n    roles: [profile:operator, agent:reviewer-1]\n",
     );
     assert_eq!(env.denied(&dev("builder-1"), "approval_pending", json!({})).await, "role_denied");
     // A profile name or an identity label satisfies the list.
     env.call(&human(), "approval_pending", json!({})).await.unwrap();
     env.call(&dev("reviewer-1"), "approval_pending", json!({})).await.unwrap();
 
-    // An anonymous caller cannot borrow an identity label.
-    let anon = Caller { kind: ActorKind::Anonymous, ..dev("reviewer-1") };
-    assert_eq!(env.denied(&anon, "approval_pending", json!({})).await, "role_denied");
+    for kind in [ActorKind::Anonymous, ActorKind::Human, ActorKind::Person] {
+        let caller = Caller { kind, ..dev("reviewer-1") };
+        assert_eq!(env.denied(&caller, "approval_pending", json!({})).await, "role_denied");
+    }
 }
 
 #[tokio::test]
@@ -241,6 +242,10 @@ async fn bind_scopes_rules_to_agents_and_claims() {
     );
     assert_eq!(env.denied(&dev("builder-1"), "profile_status", json!({})).await, "policy_deny");
     env.call(&dev("builder-2"), "profile_status", json!({})).await.unwrap();
+    for kind in [ActorKind::Human, ActorKind::Person] {
+        let caller = Caller { kind, ..dev("builder-1") };
+        env.call(&caller, "profile_status", json!({})).await.unwrap();
+    }
 
     // Allow bound to a project, under default deny: only a claimant of that
     // project gets through; an unclaimed caller is not treated as inside.
@@ -260,6 +265,10 @@ async fn bind_scopes_rules_to_agents_and_claims() {
         })
         .unwrap();
     env.call(&dev("builder-1"), "profile_status", json!({})).await.unwrap();
+    for kind in [ActorKind::Human, ActorKind::Person] {
+        let caller = Caller { kind, ..dev("builder-1") };
+        assert_eq!(env.denied(&caller, "profile_status", json!({})).await, "default_deny");
+    }
     assert_eq!(env.denied(&dev("builder-2"), "profile_status", json!({})).await, "default_deny");
     assert_eq!(env.denied(&dev("builder-3"), "profile_status", json!({})).await, "default_deny");
 
@@ -303,6 +312,28 @@ async fn episode_rules_fail_closed_and_cooldown_spaces_calls() {
     assert_eq!(env.denied(&dev("builder-1"), "profile_status", json!({})).await, "episode_limited");
     // Cooldowns are per caller: another identity is not held back.
     env.call(&dev("builder-2"), "profile_status", json!({})).await.unwrap();
+}
+
+#[tokio::test]
+async fn same_named_person_and_agent_have_separate_policy_call_budgets() {
+    let env = setup(
+        "rules:\n  - {name: burst, type: rate_limit, tool: profile_status, max_calls: 1, window_seconds: 60}\n",
+    );
+    ua_tools::people::bootstrap(&env.hub).unwrap();
+    let owner = Caller { enforce_profile: false, ..human() };
+    let m =
+        env.call(&owner, "org_member_add", json!({ "name": "builder-1", "role": "member" })).await.unwrap();
+    let agent = dev("builder-1");
+    let person = Caller {
+        kind: ActorKind::Person,
+        principal_kind: Some(ua_core::PrincipalKind::User),
+        principal_id: Some(m["user_id"].as_str().unwrap().to_owned()),
+        ..agent.clone()
+    };
+    env.call(&person, "profile_status", json!({})).await.unwrap();
+    env.call(&agent, "profile_status", json!({})).await.unwrap();
+    assert_eq!(env.denied(&person, "profile_status", json!({})).await, "rate_limited");
+    assert_eq!(env.denied(&agent, "profile_status", json!({})).await, "rate_limited");
 }
 
 #[tokio::test]
@@ -519,7 +550,7 @@ async fn a_revoked_agent_cannot_spend_an_earlier_pass() {
 async fn platform_object_reads_evaluate_the_policy_of_the_kinds_tool() {
     // A role rule on approval_pending binds platform_object_get kind=approval.
     let env = setup(
-        "rules:\n  - name: ops_only\n    type: role\n    tool: approval_pending\n    roles: [operator]\n",
+        "rules:\n  - name: ops_only\n    type: role\n    tool: approval_pending\n    roles: [profile:operator]\n",
     );
     let read = json!({ "kind": "approval", "id": "1" });
     assert_eq!(env.denied(&dev("builder-1"), "approval_pending", json!({})).await, "role_denied");
@@ -583,7 +614,8 @@ async fn cooldown_query_is_time_bounded_and_enforces_window() {
                         "profile_status",
                         "builder-1",
                         ua_core::DEFAULT_ORG,
-                        "2026-01-01T00:00:00+00:00"
+                        "2026-01-01T00:00:00+00:00",
+                        None::<&str>
                     ],
                     |r| r.get::<_, String>(3),
                 )?

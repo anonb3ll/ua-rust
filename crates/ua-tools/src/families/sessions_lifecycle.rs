@@ -354,11 +354,11 @@ fn build_packet(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResult<Va
     };
 
     // Only the reader's organization's mail.
-    let prior_handoff: Value = match task_id {
+    let prior_handoff: Value = match task_id.filter(|_| !ua_org::authz::ordinary_person(&ctx.caller)) {
         Some(t) => conn
             .query_row(
                 &format!(
-                    "SELECT i.message_id, i.sender, i.created_at, {} FROM message_index i \
+                    "SELECT i.message_id, i.sender, i.created_at, {} FROM active_message_index i \
                      LEFT JOIN event_log e ON e.ulid = i.event_ulid \
                      WHERE i.org_id = ?5 AND i.task_id = ?1 AND i.act = 'handoff' \
                        AND (?2 OR i.sender = ?3 OR (i.recipient = ?3 AND \
@@ -1253,6 +1253,7 @@ fn drop_message_ids(path: Option<&Path>) -> Vec<String> {
 }
 
 async fn crew_view(ctx: ToolCtx, a: CrewViewArgs) -> UaResult<Value> {
+    super::messaging::require_mailbox(&ctx.caller)?;
     // A session is its agent's organization's: `needs_session` reads only the
     // caller's organization, so another organization's session answers
     // exactly as a missing one.
@@ -1295,7 +1296,7 @@ async fn crew_view(ctx: ToolCtx, a: CrewViewArgs) -> UaResult<Value> {
                     "SELECT i.event_seq, i.event_ulid, i.created_at, i.message_id, i.act, i.conversation_id, \
                      i.reply_to, i.sender, i.recipient, i.task_id, i.delegation_id, i.target_session, \
                      i.sender_session, i.read_at, i.acked_at, {} \
-                     FROM message_index i LEFT JOIN event_log e ON e.ulid = i.event_ulid \
+                     FROM active_message_index i LEFT JOIN event_log e ON e.ulid = i.event_ulid \
                      WHERE i.org_id = ?7 AND (i.conversation_id = ?1 OR (?2 IS NOT NULL AND i.task_id = ?2) \
                      OR (?3 IS NOT NULL AND i.delegation_id = ?3)) \
                      AND (?5 IS NULL OR i.sender = ?5 OR (i.recipient = ?5 \
@@ -1343,7 +1344,7 @@ async fn crew_view(ctx: ToolCtx, a: CrewViewArgs) -> UaResult<Value> {
                 interventions.extend(query_rows(
                     conn,
                     "SELECT message_id, created_at, sender, recipient, target_session, task_id, delegation_id, \
-                     event_seq FROM message_index \
+                     event_seq FROM active_message_index \
                      WHERE org_id = ?6 AND message_id = ?1 AND conversation_id = ?2 AND recipient = ?3 \
                      AND act = 'request' \
                      AND (?4 IS NULL OR sender = ?4 OR (recipient = ?4 \

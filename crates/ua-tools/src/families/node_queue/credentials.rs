@@ -193,16 +193,11 @@ pub(crate) fn plus(t: Timestamp, secs: i64) -> Timestamp {
     t.checked_add(SignedDuration::from_secs(secs)).unwrap_or(Timestamp::MAX)
 }
 
-/// A label refused a session credential in organization `org`: revoked, or
-/// a person's there (a membership's name, and in the default organization a
-/// configured human identity or a bootstrap tombstone's label, never holds an
-/// agent credential: `ua_org::people::is_person_label`, slice M2b). One
-/// definition for the issue-time and present-time checks. A failed read
-/// refuses.
+/// A label refused a session credential in organization `org`: revoked or
+/// reserved for human credentials. A failed lookup refuses the subject.
 pub(crate) fn label_refused(hub: &Hub, c: &Connection, org: &str, label: &str) -> bool {
     hub.cfg().revoked_agents.iter().any(|r| r.eq_ignore_ascii_case(label))
-        // A failed read counts the label as a person's, so it is refused.
-        || ua_org::people::is_person_label(c, hub.cfg(), org, label).unwrap_or(true)
+        || ua_org::people::reserved_agent_subject(c, hub.cfg(), org, label).unwrap_or(true)
 }
 
 /// The `acp-session` list, narrowed by `label`'s own default profile in its
@@ -503,7 +498,7 @@ fn mint_tx(
     if hub.cfg().revoked_agents.iter().any(|r| r.eq_ignore_ascii_case(&subject)) {
         return Err(refuse("label_refused", "the session's agent label is revoked"));
     }
-    if ua_org::people::is_person_label(tx, hub.cfg(), org, &subject)? {
+    if ua_org::people::reserved_agent_subject(tx, hub.cfg(), org, &subject)? {
         return Err(refuse("human_subject", "a session credential is never minted for a person"));
     }
     // The item's task is the item's organization's (`insert_item`, and the

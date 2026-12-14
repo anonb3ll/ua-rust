@@ -205,7 +205,7 @@ pub async fn show(
     }
     let mut identities: Vec<&String> = Vec::new();
     for l in &cfg.oauth_identities {
-        if !super::is_person_async(&state, l).await {
+        if !super::reserved_subject_async(&state, l).await {
             identities.push(l);
         }
     }
@@ -348,7 +348,7 @@ pub async fn decide(
         return redirect_error(&p, &iss, "access_denied", "the operator denied the request");
     }
     let identity = f.identity.unwrap_or_default();
-    if !cfg.oauth_identities.contains(&identity) || super::is_person_async(&state, &identity).await {
+    if !cfg.oauth_identities.contains(&identity) || super::reserved_subject_async(&state, &identity).await {
         return error_page(StatusCode::BAD_REQUEST, "that identity may not be used for OAuth grants");
     }
 

@@ -101,6 +101,7 @@ fn unrestricted(ctx: &ToolCtx) -> bool {
 /// conversations are a message board), else the verified caller's label.
 /// Reading only: a write still needs a verified caller.
 fn reader(ctx: &ToolCtx, verb: &str) -> UaResult<Option<String>> {
+    super::super::messaging::require_mailbox(&ctx.caller)?;
     let board = Authz::new(ctx.hub.cfg()).holds(
         &ctx.caller,
         &[Authority::LocalTrustReader, Authority::Operator],
@@ -118,12 +119,12 @@ fn reader(ctx: &ToolCtx, verb: &str) -> UaResult<Option<String>> {
 fn visible(conn: &Connection, org: &str, cid: &str, viewer: Option<&str>) -> UaResult<bool> {
     let found: bool = match viewer {
         None => conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM message_index WHERE org_id = ?2 AND conversation_id = ?1)",
+            "SELECT EXISTS(SELECT 1 FROM active_message_index WHERE org_id = ?2 AND conversation_id = ?1)",
             params![cid, org],
             |r| r.get(0),
         )?,
         Some(me) => conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM message_index WHERE org_id = ?3 AND conversation_id = ?1 \
+            "SELECT EXISTS(SELECT 1 FROM active_message_index WHERE org_id = ?3 AND conversation_id = ?1 \
              AND (sender = ?2 OR (recipient = ?2 AND target_session IS NULL)))",
             params![cid, me, org],
             |r| r.get(0),
@@ -192,6 +193,7 @@ pub(crate) const HANDOFF_KEY_PREFIX: &str = "conversation-handoff:";
 
 /// `coordination_manage(action="conversation_handoff")`.
 pub(crate) async fn conversation_handoff(ctx: ToolCtx, a: HandoffArgs) -> UaResult<Value> {
+    super::super::messaging::require_mailbox(&ctx.caller)?;
     let actor = governance::verified_actor(&ctx.caller, "handing off a conversation")?;
     let cid = a.conversation_id.trim().to_string();
     if !is_id_safe(&cid) {

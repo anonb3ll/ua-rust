@@ -131,6 +131,16 @@ pub fn verified_label(caller: &Caller) -> Option<&str> {
         .then_some(caller.label.as_str())
 }
 
+/// Whether the caller authenticated as an agent.
+pub fn agent(caller: &Caller) -> bool {
+    caller.kind == ActorKind::Agent
+}
+
+/// Whether the caller authenticated as an ordinary organization member.
+pub fn ordinary_person(caller: &Caller) -> bool {
+    caller.kind == ActorKind::Person
+}
+
 /// Whether the caller is unauthenticated (`ActorKind::Anonymous`): a stdio MCP
 /// caller, an unconfirmed local `ua call` caller, or an HTTP request made with
 /// `enforce_auth = false`.

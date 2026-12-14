@@ -170,10 +170,11 @@ it presented (*Resolution*), so nothing depends on a name being unique across th
 hub. The name belongs to the membership, not to the global row: `org_memberships`
 carries the org-local person name and its `UNIQUE (org_id, name)` key, while
 `users` keeps the id and display metadata (*People*, *Global keys and table
-rebuilds*). Today the name is still `users.label`, `UNIQUE NOCASE` hub-wide, and a
-person label collides with an agent label; both are compatibility, below, and
-`#2791` moves the name onto the membership (`#2790` supplies the id keys; §10 rows
-13 and 22).
+rebuilds*). Agent mailbox and device addresses still
+identify agents and configured operators. A person's browser session uses
+its membership's user ID for approval requests and the node work it queues.
+During upgrade, legacy approvals and mail with ambiguous historical member
+addresses stay in audit storage. An ambiguous approval needs a fresh request.
 
 **A hub owner's bootstrap name is reserved hub-wide.** The one exception to
 org-local person names: the label a hub owner was bootstrapped under (its
@@ -184,15 +185,14 @@ hub owner's credential label therefore never names someone else, wherever
 the name is read.
 
 
-**Compatibility, not the contract.** Until `#2790`, agent labels, node names and
-`users.label` are one hub-wide, case-insensitive namespace (`#129`), and a
+**Compatibility, not the contract.** Until `#2790`, agent labels and node names still use hub-wide,
+case-insensitive keys (`#129`), and a
 foreign holder is refused (`agent_label_taken`, or the node equivalent). That
 behavior is kept for existing data and the default organization during the
 migration, and it carries two known costs, both closed by `#2790`:
 
 - **Squatting.** One organization can hold a name another needs, including a
-  name it never uses (`#2790` acceptance input), and today one can also hold a
-  *person* name another's agent needs.
+  name it never uses (`#2790` acceptance input).
 - **Existence.** A refusal reveals that a name exists somewhere in the hub,
   which is a cross-organization probe.
 
@@ -2783,7 +2783,7 @@ global key in the tree is classified:
 | Table and key | Class | Reason / action |
 |---|---|---|
 | `agents.label` | Compatibility namespace | One case-insensitive label namespace with users today, kept for existing data (§3). The contract replaces it with org-local agent names and immutable ids (§2–§3, `#2790`). An agent belongs to one organization (`organization.v1.tools.agents`); a label another organization holds is refused `agent_label_taken`, and hub recovery frees one (`agent_retire`, `agent_forget` with `any_org`, by id after `#2790`). `agent_lifecycle.agent` and `session_profiles (identity, session_key)` follow the label. |
-| `users.label` | Compatibility key | The person's *name* is org-local: unique per `(org_id, name)` on the membership, with `users.id` as the hub-level identity (§3, *People*). A person name never collides with an agent label because the resource type differs. Today the name is `users.label`, `UNIQUE NOCASE` hub-wide and cross-type-refused with `agents.label`; `#2791` moves it onto `org_memberships` and removes both. |
+| `users.label` | Compatibility key | The person's *name* is org-local: unique per `(org_id, name)` on the membership, with `users.id` as the hub-level identity (§3, *People*). A person name never collides with an agent label because the resource type differs. The membership name lives on `org_memberships`; the legacy `users.label` is no longer a name key. |
 | `agent_sessions.id`, `agent_tokens.token_hash`, `session_credentials.credential_id` and `.token_sha256`, `session_handoff_notes.id`, `session_wake.session_id`, `session_wake_offers.offer_id` | Global, safe | Hub-generated ULIDs, digests of random secrets, random ids, AUTOINCREMENT ids or a session id; no rebuild (`organization.v1.tools.agents`, `agents.v2.org_scope`). The `*_org_parent` triggers keep every reference in one organization. |
 | `nodes.node` | Compatibility namespace | Node names are registered hub-wide today; the contract is a name local to `(org_id)`, with an immutable `node_id` (§2–§3, #2790). A node belongs to the one organization that registered it (`organization.v1.tools.nodes`). `node_claim_ops (node, op_id)` is led by it. |
 | `provider_accounts.label`, `mcp_servers.name`, `dispatch_meta.key` | Hub table | Hub-scoped configuration and hub salts, managed by hub owners. |

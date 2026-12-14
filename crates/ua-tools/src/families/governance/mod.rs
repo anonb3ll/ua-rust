@@ -144,6 +144,32 @@ CREATE INDEX IF NOT EXISTS idx_work_proposal_items_approving ON work_proposal_it
 ",
 };
 
+pub const PRINCIPAL_IDS_SCHEMA: SchemaPart = SchemaPart {
+    name: "governance.v5.principal_ids",
+    sql: "
+ALTER TABLE task_holds ADD COLUMN created_by_user_id TEXT;
+ALTER TABLE task_holds ADD COLUMN legacy_creator_ambiguous INTEGER NOT NULL DEFAULT 0;
+UPDATE task_holds SET legacy_creator_ambiguous = 1
+WHERE EXISTS (
+    SELECT 1 FROM principal_names AS person
+    WHERE person.org_id = task_holds.org_id AND person.kind = 'user'
+      AND person.label = task_holds.created_by COLLATE NOCASE
+      AND (person.from_at IS NULL OR julianday(person.from_at) <= julianday(task_holds.created_at))
+      AND (person.to_at IS NULL OR julianday(person.to_at) >= julianday(task_holds.created_at))
+);
+ALTER TABLE work_proposals ADD COLUMN proposer_user_id TEXT;
+ALTER TABLE work_proposals ADD COLUMN legacy_proposer_ambiguous INTEGER NOT NULL DEFAULT 0;
+UPDATE work_proposals SET legacy_proposer_ambiguous = 1
+WHERE EXISTS (
+    SELECT 1 FROM principal_names AS person
+    WHERE person.org_id = work_proposals.org_id AND person.kind = 'user'
+      AND person.label = work_proposals.proposer COLLATE NOCASE
+      AND (person.from_at IS NULL OR julianday(person.from_at) <= julianday(work_proposals.created_at))
+      AND (person.to_at IS NULL OR julianday(person.to_at) >= julianday(work_proposals.created_at))
+);
+",
+};
+
 pub fn register(r: &mut Registry) {
     worktrees::register(r);
 }

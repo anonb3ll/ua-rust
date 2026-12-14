@@ -275,7 +275,7 @@ impl Row {
             Some(id) => caller.principal().is_some_and(|(kind, own)| {
                 self.requested_by_kind.as_deref() == Some(kind.as_str()) && own == id
             }),
-            None => self.requested_by == caller.label,
+            None => !ua_org::authz::ordinary_person(caller) && self.requested_by == caller.label,
         }
     }
 
@@ -914,12 +914,7 @@ fn begin_send(
     let approval = approvals::get(tx, &caller.org_id, id)?;
     // The record drops the text once decided; the SHA-256 still binds it.
     let stored_text = approval.payload.get("text").filter(|t| !t.is_null());
-    let same_requester = match approval.requested_by_id.as_deref() {
-        Some(id) => caller.principal().is_some_and(|(kind, own)| {
-            approval.requested_by_kind.as_deref() == Some(kind.as_str()) && own == id
-        }),
-        None => approval.requested_by.as_deref() == Some(caller.label.as_str()),
-    };
+    let same_requester = approvals::is_requester(tx, &approval, caller)?;
     let bound = approval.tool == TOOL
         && same_requester
         && without_text(&approval.payload) == without_text(&payload)
@@ -1203,7 +1198,7 @@ async fn list(ctx: ToolCtx, p: ListParams) -> UaResult<Value> {
             let mut stmt = c.prepare(
                 "SELECT * FROM relay_messages WHERE org_id = ?4 AND (?1 IS NULL OR status = ?1) \
                  AND (?2 IS NULL OR (requested_by_kind = ?6 AND requested_by_id = ?5) \
-                      OR (requested_by_id IS NULL AND requested_by = ?2)) \
+                      OR (requested_by_id IS NULL AND ?6 IS NOT 'user' AND requested_by = ?2)) \
                  ORDER BY id DESC LIMIT ?3",
             )?;
             let rows: Vec<Value> = stmt

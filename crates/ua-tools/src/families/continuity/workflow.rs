@@ -297,8 +297,9 @@ pub(crate) fn require_writer(ctx: &ToolCtx, task: &Map<String, Value>, who: &str
         &ctx.caller,
         &[Authority::Operator, Authority::LifecycleOperator],
         &ctx.caller.org_id,
-    ) || same_label(str_field(task, "claimed_by"), who)
-        || same_label(str_field(task, "next_owner"), who);
+    ) || (!ua_org::authz::person(&ctx.caller)
+        && (same_label(str_field(task, "claimed_by"), who)
+            || same_label(str_field(task, "next_owner"), who)));
     if allowed {
         Ok(())
     } else {
