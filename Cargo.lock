@@ -5142,6 +5142,7 @@ dependencies = [
  "sha2 0.11.1",
  "socket2",
  "subtle",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",

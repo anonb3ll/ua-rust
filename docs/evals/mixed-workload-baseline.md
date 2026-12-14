@@ -1,0 +1,206 @@
+# Mixed-workload baseline
+
+A reproducible measurement of the shared runtime paths, taken before any of
+the conditional changes to them: database admission and doctor, evidence
+bundle export and verification, live event fan-out and vault query. Each of
+those changes goes ahead only if this baseline shows the cost it targets, and
+only against a budget agreed after the baseline is recorded.
+
+There are two parts:
+
+| Part | Where | Gate |
+|---|---|---|
+| Repeatable work bounds on the hot reads | `crates/ua-server/tests/hot_query_work.rs` | Yes: an ordinary test, run by `ci` |
+| Wall-clock load numbers | `crates/ua-server/examples/bench_mixed.rs`, workflow `bench-mixed` | No: a same-host comparison only |
+
+## The workload
+
+`bench_mixed` seeds a disposable file-backed hub database in a temporary
+directory, in a release build, through the registry, the way agents write:
+
+- Two organizations, `default` (60% of seeded rows) and `org-b`.
+- `--tasks` tasks: 70% then closed as `done`, 5% `blocked`, 25% left `open`;
+  20% on the `dispatch-ready` lane; eight projects, three priorities.
+- `--notes` memory notes, about 40 words each, one of six tags, visible to
+  their organization (`visibility: org`).
+- Four callers: in each organization an ordinary agent (`developer`) and a
+  restricted one (`research`, and refused task and note writes by policy).
+  Default-organization callers use static tokens, `org-b` callers managed
+  tokens. Hub configuration speaks only for the default organization, so the
+  restricted default-organization caller gets `research` from `[profiles]`
+  and the `org-b` one from a seeded session binding; every request carries
+  its caller's session key (`X-UA-Session`). The policy's deny rules name the
+  profile (`profile:research`), not agent labels.
+- An active policy file (in the result as `workload.policy_yaml`): the
+  restricted callers' write denials, an approval rule for `task_delete` and a
+  rate limit on `web_search`. With a policy file set, every governed call
+  evaluates it and reserves its `tool_calls` row in one write transaction,
+  which is the serialization the admission change is about.
+
+Each client count in `--clients` then runs on a fresh copy of that seeded
+file, so every tier, and the baseline and candidate builds, start from the
+same data. A phase runs `--warmup` unmeasured seconds and `--duration`
+measured seconds of closed-loop clients plus long-lived stream subscribers:
+
+| Entry point | Operations (`ops` keys in the result) |
+|---|---|
+| Registry dispatch (`Registry::call`, the MCP adapter's path) | `registry.task_list`, `registry.memory_search`, `registry.task_add`, `registry.memory_save`, and the restricted callers' refused `registry.task_add.restricted`, `registry.memory_save.restricted` |
+| Dispatch poll | `dispatch.poll`: `task_list` on the `dispatch-ready` lane, as a headless executor polls |
+| Control Center HTTP API, through the full router in process | `http.tools.task_list`, `http.tools.message_send`, `http.api.tasks`, `http.api.board`, `http.api.task_create` |
+| Live event stream | `/api/events/stream` subscribers, one per client by default (`--sse`) |
+
+Clients alternate organizations; every fourth pair is restricted, so a run
+with 8 or more clients has a quarter restricted callers and a single client
+is an ordinary default-organization caller. Ordinary callers run about 70%
+reads and 30% writes by weight; the mixes are in the result
+(`workload.ordinary_mix`, `workload.restricted_mix`). Messages go to the
+other caller of the same organization, so every message is a row each
+subscriber must pass through the stream's per-event visibility check.
+
+The same `--seed` gives the same data and the same operation sequence per
+client. The default tiers are 10,000 and 100,000 tasks and notes with 1, 8
+and 32 clients.
+
+## What a result records
+
+One JSON file per run (`schema: ua-bench-mixed/1`):
+
+- `meta`: revision, whether the worktree was dirty, build profile, Cargo
+  features, SQLite version, and the host's OS, architecture, CPU count and
+  model, memory and kernel. Nothing names the machine or a person.
+- `workload`: every parameter above, the policy text, the identities.
+- `seed`: registry calls, seeding time, seeding errors by code, and the
+  seeded rows by organization and status (check these match before comparing
+  two runs).
+- `vm_probe`: SQLite VM instructions each focused read takes on the seeded
+  database, one call at a time: `registry.task_list`, `dispatch.poll`,
+  `registry.memory_search`, `http.tools.task_list`, `http.api.tasks`, and the
+  stream visibility check for the recipient and for another organization.
+  Counted on the pooled readers only.
+- `phases[]`, one per client count:
+  - `totals`, `classes` (read, write, denied-write) and `ops`: calls,
+    calls/s, p50/p95/p99/max latency, ok, denied and error counts with codes.
+  - `handler_ms`: the registry's own record of handler time per tool
+    (`tool_calls.duration_ms`, whole milliseconds), p50/p95/p99/max. Client
+    latency minus handler time is the pre-handler gates (profile, policy,
+    reservation) plus the call record.
+  - `sse`: subscribers, open latency, events delivered, mail rows delivered
+    (each needed a visibility read), gaps, revocations, and delivery delay
+    p50/p95/p99/max. Delay is receive time minus the event's ULID timestamp,
+    which is minted inside the write transaction, so it covers commit,
+    broadcast, the visibility check and the response body.
+  - `cpu`: user and system seconds (`getrusage`), cores busy, utilization.
+  - `rss`: the phase's peak RSS (Linux: `VmHWM` after a reset at measure
+    start; elsewhere the process-lifetime `ru_maxrss`).
+  - `wal`: WAL size before, after and peak (sampled every 50 ms), and growth;
+    `db`: main file size before and after; `ledger_events_appended`.
+- `not_captured`: what the run cannot see, and why (below).
+
+### Not captured
+
+- **Admission wait versus execution.** `ua-store` has no hook to time the wait
+  for a reader or the writer apart from the work, and the harness does not
+  change runtime code. `handler_ms` gives the handler's time, its own database
+  waits included. Splitting wait from work needs instrumentation in
+  `crates/ua-store/src/db.rs`, which is the first step of the admission change
+  itself.
+- **Transaction time**, for the same reason.
+- **Writer VM work.** The writer's progress handler is the store's deadline
+  guard and is reinstalled after every exclusive use, so `vm_probe` counts
+  reader work only.
+- **The socket.** HTTP requests and streams run through the router in process
+  (`tower::ServiceExt::oneshot`); hyper's connection handling is outside the
+  measurement.
+- **Embeddings.** The default build has no embedder, so memory search is
+  lexical. A run with the `embeddings` feature must use the same model and
+  provider location on both sides.
+- **Evidence bundles and vault queries** are not in the mixed workload; their
+  decision rows below name the measurement each needs.
+
+## The CI part
+
+`hot_query_work.rs` holds the cheap, repeatable assertions. It counts the
+SQLite VM instructions a hot read takes on a small seeded database, adds rows
+the read has no reason to visit, and asserts the count barely moves (under
+half an instruction per added row; a scan costs several per row):
+
+| Hot read | Added rows it must not visit | Bound by |
+|---|---|---|
+| Task queue list (`task_list`, `status: open`) | another organization's open tasks, this organization's closed tasks | `idx_tasks_org_status` |
+| Dispatch poll (`task_list`, `lane: dispatch-ready`) | the same | `idx_tasks_org_status` (the lane filter applies within the organization's open tasks) |
+| Stream visibility check (`EventReader::includes`) | other agents' mail in both organizations | `event_log.seq`, the unique `message_index.event_ulid` |
+
+A control read (`status: all`), which does walk the closed tasks, proves the
+counter sees the reads. The tests also check what each read returns: only the
+caller's organization's open tasks, only the `dispatch-ready` lane, mail
+visible to its recipient and not to another organization.
+
+## Running it
+
+Locally, a short smoke run in a debug build shows that the harness works; its
+numbers mean nothing:
+
+```sh
+cargo run -p ua-server --example bench_mixed -- \
+    --tasks 200 --notes 200 --clients 2 --duration 3 --warmup 1 --out smoke.json
+```
+
+A real run is a release build on an otherwise idle machine:
+
+```sh
+cargo run --release -p ua-server --example bench_mixed -- \
+    --tasks 10000 --notes 10000 --clients 1,8,32 --duration 60 --out result.json
+cargo run --release -p ua-server --example bench_mixed -- summary result.json
+```
+
+On GitHub Actions, run the `bench-mixed` workflow by hand (Actions, then
+bench-mixed, then Run workflow) on the candidate branch. Inputs: `tiers`
+(default `10000,100000`, one job each), `clients` (default `1,8,32`),
+`duration` (default 60), `warmup` (default 10), and an optional
+`baseline_ref`. The JSON results and markdown summaries are uploaded as the
+`bench-mixed-<tier>` artifact, and the summaries go to the job summary.
+
+## Comparing a baseline and a candidate
+
+Runner hardware varies from job to job, so compare only two runs from the
+same machine. With `baseline_ref` set, each tier job builds both refs and runs
+the baseline and then the candidate on the same runner, then appends
+`bench_mixed compare baseline.json candidate.json`: p95 and calls/s per
+operation, stream delay and peak RSS, with the change in percent. The compare
+output flags a pair whose seed, size or host differs. The baseline ref must
+already contain this harness.
+
+Locally:
+
+```sh
+bench_mixed compare baseline.json candidate.json
+```
+
+Before reading a difference, check that `seed.dataset` and `seed.errors`
+match between the two runs, and repeat a run that looks surprising: one
+runner can be noisy.
+
+## Decision areas
+
+Each conditional change has a criterion; this is the metric that decides it.
+Budgets are agreed after the first baseline run, not before.
+
+| Area | Proceed if | Deciding metric | Where |
+|---|---|---|---|
+| Database admission and doctor | queue time or long diagnostic reads materially raise interactive p95 | read-class p95 and p99 as clients go 1 → 8 → 32, against `handler_ms` for the same tools (the gap is gate and record time); write-class p95; `wal.peak_bytes`. A direct wait-versus-work split needs the `ua-store` instrumentation the change starts with. | `phases[].classes`, `phases[].ops`, `phases[].handler_ms` |
+| Evidence bundle export and verification | supported-size fixtures show material RSS or runtime pressure | peak RSS and wall time of export and verify on tiny, large and near-limit bundles | Not in this harness: a fixture run per bundle size, recording `rss` the same way |
+| Live event fan-out | authorization reads become a significant share of pool work or event delay as subscribers grow | `sse.delay_p95_ms` and `sse.visibility_checked_delivered` per delivered event as subscribers go 1 → 8 → 32; read-class p95 at the same time; `vm_probe` `sse.visibility_check` | `phases[].sse`, `vm_probe` |
+| Vault query | repeat-query profiles on representative vault sizes show a material cost | repeated and cold `vault_query` p95 and cache RSS | Not in this harness: needs a seeded vault directory; add an operation when that change is scoped |
+
+## Baseline numbers
+
+Pending the first Actions run.
+
+| Tier | Clients | calls/s | p95 ms | p99 ms | stream delay p95 ms | peak RSS MiB | WAL growth MiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 1 | | | | | | |
+| 10,000 | 8 | | | | | | |
+| 10,000 | 32 | | | | | | |
+| 100,000 | 1 | | | | | | |
+| 100,000 | 8 | | | | | | |
+| 100,000 | 32 | | | | | | |

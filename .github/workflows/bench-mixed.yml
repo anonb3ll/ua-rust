@@ -1,0 +1,154 @@
+name: bench-mixed
+
+# The mixed-workload baseline (docs/evals/mixed-workload-baseline.md): a fixed
+# workload against a disposable file-backed hub database in a release build.
+#
+# Manual only. Wall-clock numbers compare two builds on the same runner, never
+# across runners, so this is not a required check and never runs on a push or
+# a pull request. The repeatable part (VM-work bounds on the hot reads) is a
+# normal test, crates/ua-server/tests/hot_query_work.rs, which `ci` runs.
+#
+# With `baseline_ref`, each tier job builds and runs that ref first and then
+# the dispatched ref on the same runner, and appends a comparison table to the
+# job summary. The baseline ref must already contain the harness
+# (crates/ua-server/examples/bench_mixed.rs).
+on:
+  workflow_dispatch:
+    inputs:
+      tiers:
+        description: "Task and note counts, comma separated (one job each)"
+        required: true
+        default: "10000,100000"
+      clients:
+        description: "Concurrent client counts, comma separated (run in turn on a copy of the seeded database)"
+        required: true
+        default: "1,8,32"
+      duration:
+        description: "Measured seconds per client count"
+        required: true
+        default: "60"
+      warmup:
+        description: "Unmeasured warm-up seconds per client count"
+        required: true
+        default: "10"
+      baseline_ref:
+        description: "Optional baseline ref (branch, tag or SHA) to run first on the same runner"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-mixed-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      tiers: ${{ steps.tiers.outputs.tiers }}
+    steps:
+      - id: tiers
+        env:
+          TIERS: ${{ inputs.tiers }}
+          CLIENTS: ${{ inputs.clients }}
+          DURATION: ${{ inputs.duration }}
+          WARMUP: ${{ inputs.warmup }}
+        run: |
+          set -euo pipefail
+          [[ $CLIENTS =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "::error::clients must be like 1,8,32"; exit 1; }
+          [[ $DURATION =~ ^[0-9]+$ ]] || { echo "::error::duration must be whole seconds"; exit 1; }
+          [[ $WARMUP =~ ^[0-9]+$ ]] || { echo "::error::warmup must be whole seconds"; exit 1; }
+          [[ ${TIERS// /} =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "::error::tiers must be like 10000,100000"; exit 1; }
+          echo "tiers=$(printf '%s' "${TIERS// /}" | jq -Rc 'split(",") | map(tonumber)')" >> "$GITHUB_OUTPUT"
+
+  bench:
+    needs: plan
+    runs-on: ubuntu-latest
+    # Two release builds, seeding (sequential registry calls) and one phase
+    # per client count, twice with a baseline.
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: ${{ fromJSON(needs.plan.outputs.tiers) }}
+    env:
+      TIER: ${{ matrix.tier }}
+      CLIENTS: ${{ inputs.clients }}
+      DURATION: ${{ inputs.duration }}
+      WARMUP: ${{ inputs.warmup }}
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          path: candidate
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.baseline_ref != ''
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.baseline_ref }}
+          path: baseline
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      # The baseline workspace exists only when a baseline ref is checked out,
+      # so the cache lists it only then.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: inputs.baseline_ref == ''
+        with:
+          shared-key: bench-mixed
+          workspaces: candidate -> target
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: inputs.baseline_ref != ''
+        with:
+          shared-key: bench-mixed
+          workspaces: |
+            candidate -> target
+            baseline -> target
+      - name: Build the baseline harness
+        if: inputs.baseline_ref != ''
+        working-directory: baseline
+        run: |
+          if [ ! -f crates/ua-server/examples/bench_mixed.rs ]; then
+            echo "::error::the baseline ref has no crates/ua-server/examples/bench_mixed.rs"
+            exit 1
+          fi
+          cargo build --release -p ua-server --example bench_mixed
+      - name: Build the candidate harness
+        working-directory: candidate
+        run: cargo build --release -p ua-server --example bench_mixed
+      - name: Run the baseline
+        if: inputs.baseline_ref != ''
+        run: |
+          mkdir -p results
+          baseline/target/release/examples/bench_mixed --tasks "$TIER" --notes "$TIER" --clients "$CLIENTS" \
+            --duration "$DURATION" --warmup "$WARMUP" --label baseline \
+            --revision "$(git -C baseline rev-parse HEAD)" \
+            --out "results/baseline-$TIER.json" --summary-md "results/baseline-$TIER.md"
+      - name: Run the candidate
+        run: |
+          mkdir -p results
+          candidate/target/release/examples/bench_mixed --tasks "$TIER" --notes "$TIER" --clients "$CLIENTS" \
+            --duration "$DURATION" --warmup "$WARMUP" --label candidate \
+            --revision "$(git -C candidate rev-parse HEAD)" \
+            --out "results/candidate-$TIER.json" --summary-md "results/candidate-$TIER.md"
+      - name: Summary
+        if: always()
+        run: |
+          for f in results/baseline-"$TIER".md results/candidate-"$TIER".md; do
+            if [ -f "$f" ]; then
+              echo "#### $(basename "$f" .md)" >> "$GITHUB_STEP_SUMMARY"
+              cat "$f" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+          if [ -f "results/baseline-$TIER.json" ] && [ -f "results/candidate-$TIER.json" ]; then
+            candidate/target/release/examples/bench_mixed compare \
+              "results/baseline-$TIER.json" "results/candidate-$TIER.json" \
+              | tee "results/compare-$TIER.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-mixed-${{ matrix.tier }}
+          path: results/
+          if-no-files-found: warn
