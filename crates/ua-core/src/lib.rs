@@ -15,7 +15,7 @@ pub mod profiles;
 pub mod safety;
 pub mod time;
 
-pub use config::{Config, MemoryConfig, SlackIdentity};
+pub use config::{Config, MemoryConfig, SlackIdentity, TelemetryConfig, redact_url_origin};
 pub use error::{UaError, UaResult};
 pub use identity::{ActorKind, Caller};
 pub use names::{AgentId, NameKind, NodeId, PrincipalKind, UserId};

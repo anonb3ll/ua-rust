@@ -11,6 +11,9 @@ categories.workspace = true
 readme.workspace = true
 
 [dependencies]
+url = "2.5"
+percent-encoding = "2"
+http = "1"
 anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true

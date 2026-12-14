@@ -85,6 +85,10 @@ Checks performed:
 18. `restore_staging`: warns when leftover `.ua.db.restore.*.d` rollback directories remain (indicating a failed rollback requiring inspection).
 19. `registry`: confirms built-in tool registration count.
 
+For builds with `--features otel`, `ua doctor` checks the [trace export
+settings](telemetry.md#5-configuration-lifecycle-reload-and-observability)
+without contacting the collector. Export requires explicit operator opt-in.
+
 ## 3. Online backups (`ua backup`)
 
 `ua backup` acquires a shared hub lock (the same lock `ua serve` holds, so

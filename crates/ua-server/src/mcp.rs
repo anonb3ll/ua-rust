@@ -200,13 +200,20 @@ impl UaMcp {
         // to its grace period) even if the session awaiting it is dropped.
         let call =
             grant::scope(self.grant(ctx), async move { registry.call(&hub, &caller, &name, args).await });
-        // Propagate the ambient tracing span across the tracked spawn for stdio
-        // and in-process callers (S1). Streamable HTTP `/mcp` session workers
-        // run on a detached rmcp task, so W3C `traceparent` extraction from
-        // `RequestContext`'s `axum::http::request::Parts` belongs in S2.
+        let span = tracing::Span::current();
+        #[cfg(feature = "otel")]
+        let span = if ua_tools::telemetry::active() {
+            let request = tracing::info_span!("mcp_request", otel.kind = "server");
+            if let Some(parts) = ctx.extensions.get::<axum::http::request::Parts>() {
+                crate::telemetry::attach_parent(&request, &parts.headers);
+            }
+            request.or_current()
+        } else {
+            span
+        };
         self.state
             .calls
-            .spawn(call.instrument(tracing::Span::current()))
+            .spawn(call.instrument(span))
             .await
             .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
     }

@@ -1,0 +1,328 @@
+//! Operator-owned OTLP transport and subscriber lifecycle.
+
+use std::future::{Future, poll_fn};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use axum::http::{HeaderMap, Request, Response};
+use opentelemetry::Context;
+use opentelemetry::propagation::TextMapPropagator;
+use opentelemetry::trace::{SpanBuilder, TraceContextExt, Tracer, TracerProvider};
+use opentelemetry_http::{Bytes, HeaderExtractor, HttpClient, HttpError};
+use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
+use opentelemetry_sdk::Resource;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
+use opentelemetry_sdk::runtime::{Runtime, RuntimeChannel, Tokio, TrySend, TrySendError};
+use opentelemetry_sdk::trace::span_processor_with_async_runtime::BatchSpanProcessor;
+use opentelemetry_sdk::trace::{
+    BatchConfigBuilder, Sampler, SdkTracer, SdkTracerProvider, Span, SpanData, SpanExporter,
+};
+use prost::Message;
+use secrecy::{ExposeSecret, SecretString};
+use tokio_util::sync::CancellationToken;
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_subscriber::{Layer, Registry, filter::filter_fn, reload};
+use ua_core::{TelemetryConfig, redact_url_origin};
+use ua_ingress::{Outbound, policy};
+use url::Url;
+
+type ExportFilter = tracing_subscriber::filter::FilterFn<fn(&tracing::Metadata<'_>) -> bool>;
+
+pub struct Telemetry {
+    slot: reload::Handle<ExportFilter, Registry>,
+    tracer: ReloadTracer,
+    active: Option<Active>,
+}
+
+struct Active {
+    provider: SdkTracerProvider,
+    timeout: Duration,
+    cancel: CancellationToken,
+}
+
+// Keep the propagation layer installed so OpenTelemetrySpanExt can downcast
+// the subscriber. A reload wrapper around that layer hides its context hook.
+#[derive(Clone)]
+struct ReloadTracer {
+    active: Arc<RwLock<Option<SdkTracer>>>,
+    disabled: SdkTracer,
+}
+
+impl Tracer for ReloadTracer {
+    type Span = Span;
+
+    fn build_with_context(&self, builder: SpanBuilder, parent: &Context) -> Span {
+        let tracer = self.active.read().unwrap().clone();
+        tracer.as_ref().unwrap_or(&self.disabled).build_with_context(builder, parent)
+    }
+}
+
+fn allow_export(meta: &tracing::Metadata<'_>) -> bool {
+    const TARGETS: &[&str] = &["ua_tools", "ua_server", "ua_store", "ua_ingress", "ua_core", "tower_http"];
+    meta.is_span()
+        && *meta.level() <= tracing::Level::INFO
+        && TARGETS.iter().any(|target| {
+            meta.target() == *target
+                || meta.target().strip_prefix(target).is_some_and(|s| s.starts_with("::"))
+        })
+}
+
+pub fn layer() -> (impl Layer<Registry>, Telemetry) {
+    let (gate, slot) = reload::Layer::new(filter_fn((|_| false) as fn(&tracing::Metadata<'_>) -> bool));
+    let disabled = SdkTracerProvider::builder()
+        .with_sampler(Sampler::AlwaysOff)
+        .with_resource(Resource::builder_empty().build())
+        .build()
+        .tracer("ua");
+    let tracer = ReloadTracer { active: Arc::new(RwLock::new(None)), disabled };
+    let layer = tracing_opentelemetry::layer()
+        .with_tracer(tracer.clone())
+        .with_location(false)
+        .with_threads(false)
+        .with_level(false)
+        .with_target(false)
+        .with_tracked_inactivity(false)
+        .with_filter(gate);
+    (layer, Telemetry { slot, tracer, active: None })
+}
+
+impl Telemetry {
+    pub fn activate(&mut self, cfg: &TelemetryConfig) {
+        if !cfg.enabled || self.active.is_some() {
+            return;
+        }
+        match self.start(cfg) {
+            Ok(active) => {
+                self.active = Some(active);
+                ua_tools::telemetry::set_active(true);
+            }
+            Err(error) => {
+                let origin = cfg.otlp_endpoint.as_deref().map(redact_url_origin);
+                tracing::warn!(?origin, error = %error, "trace export unavailable");
+            }
+        }
+    }
+
+    fn start(&self, cfg: &TelemetryConfig) -> anyhow::Result<Active> {
+        let ua_tools::telemetry::CollectorSettings { endpoint, headers } =
+            ua_tools::telemetry::collector(cfg)?;
+        let timeout = Duration::from_millis(cfg.export_timeout_ms);
+        let origin = redact_url_origin(endpoint.as_str());
+        let outbound = Outbound::pinned(policy::OTLP_EXPORTER, &endpoint)
+            .map_err(|_| anyhow::anyhow!("collector refused by outbound policy"))?;
+        let client = Collector { outbound, endpoint, headers };
+        let exporter = opentelemetry_otlp::SpanExporter::builder()
+            .with_http()
+            .with_protocol(Protocol::HttpBinary)
+            .with_endpoint(client.endpoint.as_str())
+            .with_timeout(timeout)
+            .with_http_client(client)
+            .build()
+            .map_err(|_| anyhow::anyhow!("cannot construct OTLP exporter"))?;
+        let health =
+            Arc::new(ExportHealth { origin, started: Instant::now(), next_warning: AtomicU64::new(0) });
+        let exporter = Exporter { exporter, health: health.clone(), timeout };
+        let batch = BatchConfigBuilder::default()
+            .with_max_queue_size(2048)
+            .with_max_export_batch_size(256)
+            .with_scheduled_delay(Duration::from_secs(1))
+            .with_max_concurrent_exports(1)
+            .with_max_export_timeout(timeout + Duration::from_millis(50))
+            .build();
+        let cancel = CancellationToken::new();
+        let runtime = ExportRuntime { health, cancel: cancel.clone() };
+        let processor = BatchSpanProcessor::builder(exporter, runtime).with_batch_config(batch).build();
+        let provider = SdkTracerProvider::builder()
+            .with_span_processor(processor)
+            .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(cfg.sample_ratio))))
+            .with_resource(
+                Resource::builder_empty()
+                    .with_service_name(cfg.service_name.clone())
+                    .with_attribute(opentelemetry::KeyValue::new(
+                        "service.version",
+                        env!("CARGO_PKG_VERSION"),
+                    ))
+                    .build(),
+            )
+            .build();
+        *self.tracer.active.write().unwrap() = Some(provider.tracer("ua"));
+        self.slot.modify(|gate| *gate = filter_fn(allow_export))?;
+        Ok(Active { provider, timeout, cancel })
+    }
+
+    pub async fn shutdown(&mut self, budget: Duration) {
+        let Some(active) = self.active.take() else { return };
+        ua_tools::telemetry::set_active(false);
+        let _ = self.slot.modify(|gate| *gate = filter_fn(|_| false));
+        *self.tracer.active.write().unwrap() = None;
+        // Processor shutdown drains its queue. Its SDK call is synchronous.
+        let timeout = budget.min(active.timeout);
+        let work = tokio::task::spawn_blocking(move || active.provider.shutdown());
+        if !matches!(tokio::time::timeout(timeout, work).await, Ok(Ok(Ok(())))) {
+            active.cancel.cancel();
+            tracing::warn!("trace exporter did not drain before shutdown");
+        }
+    }
+}
+
+pub(crate) fn attach_parent(span: &tracing::Span, headers: &HeaderMap) {
+    if ua_tools::telemetry::active() {
+        let parent = TraceContextPropagator::new().extract(&HeaderExtractor(headers));
+        if parent.span().span_context().is_valid() {
+            let _ = span.set_parent(parent);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ExportHealth {
+    origin: String,
+    started: Instant,
+    next_warning: AtomicU64,
+}
+
+impl ExportHealth {
+    fn warn(&self, class: &'static str) {
+        let now = self.started.elapsed().as_secs();
+        let next = self.next_warning.load(Ordering::Relaxed);
+        if now >= next
+            && self
+                .next_warning
+                .compare_exchange(next, now + 60, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            tracing::warn!(origin = %self.origin, class, "trace export dropped data");
+        }
+    }
+}
+
+// The SDK keeps its queue-overflow counter private. Observe failed channel
+// sends here so the doctor also sees overload without blocking a span close.
+#[derive(Clone)]
+struct ExportRuntime {
+    health: Arc<ExportHealth>,
+    cancel: CancellationToken,
+}
+
+impl Runtime for ExportRuntime {
+    fn spawn<F>(&self, work: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let cancel = self.cancel.clone();
+        Tokio.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                _ = work => {}
+            }
+        });
+    }
+
+    fn delay(&self, duration: Duration) -> impl Future<Output = ()> + Send + 'static {
+        Tokio.delay(duration)
+    }
+}
+
+#[derive(Debug)]
+struct ExportSender<S> {
+    inner: S,
+    health: Arc<ExportHealth>,
+}
+
+impl<S: TrySend> TrySend for ExportSender<S> {
+    type Message = S::Message;
+
+    fn try_send(&self, item: Self::Message) -> Result<(), TrySendError> {
+        self.inner.try_send(item).inspect_err(|_| {
+            ua_tools::telemetry::record_queue_drop();
+            self.health.warn("queue_unavailable");
+        })
+    }
+}
+
+impl RuntimeChannel for ExportRuntime {
+    type Receiver<T: std::fmt::Debug + Send> = <Tokio as RuntimeChannel>::Receiver<T>;
+    type Sender<T: std::fmt::Debug + Send> = ExportSender<<Tokio as RuntimeChannel>::Sender<T>>;
+
+    fn batch_message_channel<T: std::fmt::Debug + Send>(
+        &self,
+        capacity: usize,
+    ) -> (Self::Sender<T>, Self::Receiver<T>) {
+        let (inner, receiver) = Tokio.batch_message_channel(capacity);
+        (ExportSender { inner, health: self.health.clone() }, receiver)
+    }
+}
+
+#[derive(Debug)]
+struct Exporter {
+    exporter: opentelemetry_otlp::SpanExporter,
+    health: Arc<ExportHealth>,
+    timeout: Duration,
+}
+
+impl SpanExporter for Exporter {
+    async fn export(&self, batch: Vec<SpanData>) -> opentelemetry_sdk::error::OTelSdkResult {
+        let mut export = std::pin::pin!(self.exporter.export(batch));
+        let result = tokio::time::timeout(
+            self.timeout,
+            poll_fn(|cx| {
+                // Context guards are thread-local. Attach for each poll, never across an await.
+                let _guard = Context::enter_telemetry_suppressed_scope();
+                tracing::dispatcher::with_default(&tracing::Dispatch::none(), || export.as_mut().poll(cx))
+            }),
+        )
+        .await;
+        let class = match result {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(_)) => "collector_failure",
+            Err(_) => "timeout",
+        };
+        ua_tools::telemetry::record_drop();
+        self.health.warn(class);
+        Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(class.into()))
+    }
+
+    fn set_resource(&mut self, resource: &Resource) {
+        self.exporter.set_resource(resource);
+    }
+}
+
+struct Collector {
+    outbound: Outbound,
+    endpoint: Url,
+    headers: Vec<(String, SecretString)>,
+}
+
+impl std::fmt::Debug for Collector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OTLP collector")
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpClient for Collector {
+    async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError> {
+        // Keep the exact operator-selected URL and header set. The OTLP crate
+        // also consults ambient environment variables when creating requests.
+        let mut outbound = ua_ingress::Request::post(self.endpoint.clone())
+            .body("application/x-protobuf", request.into_body().to_vec())?;
+        for (name, value) in &self.headers {
+            outbound = outbound.secret_header(name, value.expose_secret())?;
+        }
+        let response = self.outbound.send(outbound).await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err("collector returned a non-success status".into());
+        }
+        let bytes = response.bytes().await?;
+        let receipt = ExportTraceServiceResponse::decode(bytes.as_slice())
+            .map_err(|_| "collector returned an invalid trace receipt")?;
+        if receipt.partial_success.is_some_and(|partial| partial.rejected_spans > 0) {
+            return Err("collector rejected spans".into());
+        }
+        Ok(Response::builder().status(status).body(Bytes::new())?)
+    }
+}

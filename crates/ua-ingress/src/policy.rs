@@ -474,11 +474,34 @@ pub const POLICIES: &[&Policy] = &[
     &OAUTH_CIMD,
 ];
 
+/// The operator's pinned OTLP/HTTP trace collector.
+pub const OTLP_EXPORTER: Policy = Policy {
+    name: "telemetry.otlp_exporter",
+    schemes: Schemes::HttpOrHttps,
+    hosts: Hosts::Any,
+    default_port_only: false,
+    addresses: Addresses::OperatorConfigured,
+    max_redirects: 0,
+    allow_scheme_downgrade: false,
+    accept_invalid_certs: false,
+    max_body_bytes: 64 * 1024,
+    connect_timeout: Duration::from_secs(5),
+    request_timeout: Duration::from_secs(10),
+    total_timeout: Duration::from_secs(10),
+};
+
 /// The relaxed policies: an operator-configured address class or
 /// unverified certificates. Not obtainable by name; a client built from one
 /// is pinned to the one origin it was built for.
-pub(crate) const RELAXED: &[&Policy] =
-    &[&GITHUB_ENTERPRISE, &OBSIDIAN_LOCAL, &NOTIFY_WEBHOOK, &EMBEDDER_REMOTE, &LEDGER_ANCHOR, &CONNECT_CHECK];
+pub(crate) const RELAXED: &[&Policy] = &[
+    &GITHUB_ENTERPRISE,
+    &OBSIDIAN_LOCAL,
+    &NOTIFY_WEBHOOK,
+    &EMBEDDER_REMOTE,
+    &LEDGER_ANCHOR,
+    &CONNECT_CHECK,
+    &OTLP_EXPORTER,
+];
 
 /// The policy called `name`. An unknown name, or the name of a relaxed
 /// policy, is refused.
@@ -820,7 +843,8 @@ mod tests {
                 "notify.webhook",
                 "memory.embedder_remote",
                 "ledger.anchor",
-                "cli.connect_check"
+                "cli.connect_check",
+                "telemetry.otlp_exporter"
             ]
         );
     }

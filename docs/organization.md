@@ -3376,6 +3376,12 @@ jobs), and it is not cached so a suspension applies to the next call. Each
 family's own `require_org` stays behind it for paths that write without
 the registry.
 
+The operator's optional [OpenTelemetry collector](telemetry.md) receives a
+hub-wide trace feed, including governed calls from every organization tagged
+with `ua.org.id`. Collector access is an operator responsibility. Organization
+settings cannot change export, and the tenant doctor view hides its endpoint
+and runtime health.
+
 ## The ledger
 
 `event_log` is a single global hash chain. The organization must not fork it,

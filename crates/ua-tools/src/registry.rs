@@ -1015,13 +1015,20 @@ impl Registry {
                 let (c, n, a) = (caller.clone(), name.to_string(), args.clone());
                 let key = route.as_ref().and_then(|r| r.gate_name().map(|k| (k, r.args.clone())));
                 let rec = routed.map(str::to_string);
-                let eval = move |conn: &rusqlite::Connection| -> Result<(Verdict, Verdict), policy::Refusal> {
-                    let door = policy::evaluate(conn, &p, &c, &n, &a)?;
-                    let own = match &key {
-                        Some((k, ka)) => policy::evaluate_routed(conn, &p, &c, k, ka)?,
-                        None => Verdict::Allow,
+                let eval = move |conn: &rusqlite::Connection| {
+                    let (door, door_rule) = policy::evaluate_matched(conn, &p, &c, &n, &a, false)?;
+                    let (own, own_rule) = match &key {
+                        Some((k, ka)) => policy::evaluate_matched(conn, &p, &c, k, ka, true)?,
+                        None => (Verdict::Allow, None),
                     };
-                    Ok((door, own))
+                    let rule = if matches!(door, Verdict::RequireApproval(_))
+                        && !matches!(own, Verdict::RequireApproval(_))
+                    {
+                        door_rule
+                    } else {
+                        own_rule.or(door_rule)
+                    };
+                    Ok::<_, policy::Refusal>((door, own, rule))
                 };
                 let verdict = if reserve {
                     // Construct `ReservationGuard` inside the blocking closure
@@ -1067,12 +1074,18 @@ impl Registry {
                     })
                 });
                 match verdict {
-                    Ok(((door, own), guard)) => {
+                    Ok(((door, own, rule), guard)) => {
+                        if let (Some(span), Some(rule)) = (span, rule) {
+                            span.record("ua.policy.rule", rule.as_str());
+                        }
                         reservation = guard;
                         policy_gated = matches!(door, Verdict::RequireApproval(_));
                         route_policy_gated = matches!(own, Verdict::RequireApproval(_));
                     }
                     Err(refusal) => {
+                        if let Some(span) = span.filter(|_| !refusal.rule.is_empty()) {
+                            span.record("ua.policy.rule", refusal.rule.as_str());
+                        }
                         record_decision_routed(hub, &caller, name, routed, &refusal.error, &refusal.rule)
                             .await;
                         return Err(refusal.error);
@@ -1456,6 +1469,7 @@ fn tool_call_span(def: &ToolDef, caller: &Caller) -> tracing::Span {
         otel.kind = "internal",
         otel.status_code = tracing::field::Empty,
         otel.status_message = tracing::field::Empty,
+        otel.status_description = tracing::field::Empty,
         gen_ai.operation.name = "execute_tool",
         gen_ai.tool.name = def.name,
         gen_ai.tool.type = tool_type,
@@ -1474,6 +1488,7 @@ fn tool_call_span(def: &ToolDef, caller: &Caller) -> tracing::Span {
         ua.approval.outcome = tracing::field::Empty,
         ua.approval.id = tracing::field::Empty,
         ua.outcome = tracing::field::Empty,
+        ua.policy.rule = tracing::field::Empty,
         ua.error.reason_code = tracing::field::Empty,
         error.type = tracing::field::Empty,
     )
@@ -1499,6 +1514,7 @@ fn record_span_outcome<T>(span: &tracing::Span, result: &UaResult<T>) {
             span.record("error.type", code);
             span.record("otel.status_code", "ERROR");
             span.record("otel.status_message", code);
+            span.record("otel.status_description", code);
             if let Some(rc) = e.reason_code() {
                 span.record("ua.error.reason_code", rc);
             }

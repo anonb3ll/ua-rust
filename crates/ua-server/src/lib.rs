@@ -105,7 +105,19 @@ pub fn router(state: AppState, ct: CancellationToken) -> Router {
         .merge(ui::routes(state.clone()))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth::authenticate))
         .layer(axum::middleware::from_fn_with_state(state.clone(), guard::protect))
-        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(
+            |request: &axum::extract::Request| {
+                let route = request
+                    .extensions()
+                    .get::<axum::extract::MatchedPath>()
+                    .map_or("<unmatched>", axum::extract::MatchedPath::as_str);
+                let span = tracing::info_span!(parent: None, "http_request", otel.kind = "server",
+                    http.request.method = %request.method(), http.route = route);
+                #[cfg(feature = "otel")]
+                telemetry::attach_parent(&span, request.headers());
+                span
+            },
+        ))
         .with_state(state)
 }
 
@@ -418,3 +430,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(feature = "otel")]
+pub mod telemetry;
