@@ -1173,12 +1173,31 @@ impl OrgWrite for WriteTx<'_> {
     }
 
     fn delete_agent_seats(&mut self, org_id: &str, label: &str, agent_id: Option<&str>) -> UaResult<usize> {
-        Ok(self.execute(
-            "DELETE FROM org_seats WHERE org_id = ?1 \
-             AND ((principal_kind = 'agent' AND principal_id = ?3) \
-                  OR (principal_id IS NULL AND label = ?2 COLLATE NOCASE))",
-            params![org_id, label, agent_id],
-        )?)
+        let mut deleted = match agent_id {
+            Some(aid) => self.execute(
+                "DELETE FROM org_seats WHERE org_id = ?1 AND principal_kind = 'agent' AND principal_id = ?2",
+                params![org_id, aid],
+            )?,
+            None => 0,
+        };
+        let legacy_rowids: Vec<i64> = {
+            let mut stmt = self
+                .prepare("SELECT rowid, label FROM org_seats WHERE org_id = ?1 AND principal_id IS NULL")?;
+            let rows = stmt.query_map([org_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let (rowid, row_label) = row?;
+                if row_label.eq_ignore_ascii_case(label) {
+                    ids.push(rowid);
+                }
+            }
+            ids
+        };
+        for rowid in legacy_rowids {
+            deleted += self
+                .execute("DELETE FROM org_seats WHERE org_id = ?1 AND rowid = ?2", params![org_id, rowid])?;
+        }
+        Ok(deleted)
     }
 
     fn insert_service(&mut self, org_id: &str, label: &str) -> UaResult<()> {
