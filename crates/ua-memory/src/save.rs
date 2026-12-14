@@ -469,10 +469,21 @@ fn saved_receipt(
         .ok()
         .and_then(|v| v.get("id").and_then(Value::as_str).map(str::to_string));
     let Some(id) = id else { return Ok(None) };
-    let mine = note::fetch(tx, scope, &id)?.is_some_and(|n| {
-        let me = Some(caller.label.as_str());
-        n.author.as_deref() == me || n.updated_by.as_deref() == me
-    });
+    let mine = match note::fetch(tx, scope, &id)? {
+        Some(n) => {
+            if matches!(n.owner_type.as_deref(), Some("human" | "agent")) && n.owner_id.is_some() {
+                scope::caller_owns_note(tx, caller, &n, verified(caller))?
+            } else {
+                let kind_ok = match n.owner_type.as_deref() {
+                    Some("human") => ua_org::authz::person(caller),
+                    _ => !ua_org::authz::person(caller),
+                };
+                let me = Some(caller.label.as_str());
+                kind_ok && (n.author.as_deref() == me || n.updated_by.as_deref() == me)
+            }
+        }
+        None => false,
+    };
     Ok(mine.then_some(raw))
 }
 
@@ -603,7 +614,10 @@ fn update(
         ));
     }
     let owner = old.author.as_deref();
-    let peer = owner.is_some() && owner != verified_actor;
+    let has_owner = owner.is_some()
+        || (matches!(old.owner_type.as_deref(), Some("human" | "agent")) && old.owner_id.is_some());
+    let is_owner = verified_actor.is_some() && scope::caller_owns_note(tx, caller, &old, verified_actor)?;
+    let peer = has_owner && !is_owner;
     // Clobber guard: only the verified note owner or a verified human operator
     // with `overwrite=true` may replace an existing note in place.
     if !p.append && peer && !(p.overwrite && human) {
@@ -903,7 +917,12 @@ fn create(
                 )));
             }
             let target_owner = target.author.as_deref();
-            if target_owner.is_some() && target_owner != verified_actor && !(p.overwrite && human) {
+            let target_has_owner = target_owner.is_some()
+                || (matches!(target.owner_type.as_deref(), Some("human" | "agent"))
+                    && target.owner_id.is_some());
+            let target_is_owner =
+                verified_actor.is_some() && scope::caller_owns_note(tx, caller, &target, verified_actor)?;
+            if target_has_owner && !target_is_owner && !(p.overwrite && human) {
                 return Err(UaError::denied(
                     "not_owner",
                     format!(

@@ -404,9 +404,10 @@ hub; always set `type` explicitly.
 - `tool`: glob, default `*`. It matches tool names and the `tool:action`
   keys of [consolidated tools](#consolidated-tools).
 - `roles`: on kinds other than `role`, a filter; the rule applies only to
-  callers whose label or profile is listed.
+  callers whose authenticated agent label or profile is listed.
 - `bind`: restricts the rule to a scope. Keys: `agent`, `project`, `task`,
-  `company`. Project and task are read from the caller's claimed tasks. A
+  `company`. Agent bindings match authenticated agents. Project and task
+  are read from those agents' active claims. A
   restrictive rule (deny, require_approval, rate limit) still matches when the
   caller has no claim to compare; an allow rule does not.
 - `description`: appended to the refusal message.
@@ -449,6 +450,11 @@ controls decide who may take work and over which tasks. They are
 ledger event in the same write transaction.
 
 ### The claim gate
+
+Task and delegation claims name an agent. `task_claim` and `delegate_claim`
+refuse every person caller, a hub owner included (`agent_claim_required`,
+`agent_identity_required`); an operator moves work through `task_update` and
+the governance tools instead.
 
 One check, `claim_block`, runs inside the write transaction of every path
 that hands out work: `task_claim` (renewals too), `task_update` into

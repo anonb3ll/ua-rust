@@ -285,7 +285,7 @@ fn admit(state: &AppState, caller: &Caller, scope: &EventScope) -> Result<Admiss
     let mut profile = caller.profile;
     if let Some(Ok(p)) = &loaded
         && caller.enforce_profile
-        && caller.kind != ActorKind::Human
+        && ua_tools::people::agent(caller)
     {
         let code_default = ua_tools::sessions::default_profile(&state.hub, &caller.org_id, &caller.label);
         let tools = state.registry.all().map(|t| t.name);

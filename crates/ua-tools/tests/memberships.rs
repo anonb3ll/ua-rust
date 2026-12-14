@@ -306,7 +306,7 @@ async fn two_concurrent_demotions_leave_exactly_one_owner() {
 }
 
 #[tokio::test]
-async fn names_are_unique_and_never_an_agents_or_a_hub_owners_bootstrap_name() {
+async fn person_names_are_org_local_and_hub_owner_bootstrap_names_are_reserved() {
     let (hub, _home) = hub();
     add(&hub, "dana", "member").await;
     assert_eq!(
@@ -318,15 +318,33 @@ async fn names_are_unique_and_never_an_agents_or_a_hub_owners_bootstrap_name() {
         "invalid_label"
     );
 
-    sql(
+    hub.db()
+        .write(|tx| {
+            ua_store::identity::mark_rehearsal(tx).map_err(|e| ua_core::UaError::internal(e.to_string()))
+        })
+        .unwrap();
+    let b = call(
         &hub,
-        &format!(
-            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
-             VALUES ('default', 'builder-7', '{AT}', '{AT}', '0190a5b2-0000-7000-8000-0000000d00a1')"
+        &owner(),
+        "org_create",
+        json!({ "slug": "org-name-test", "display_name": "B", "owner_user_id": OUTSIDER, "owner_name": "builder-1" }),
+    ).await.unwrap();
+    let agent = Caller { label: "builder-1".into(), kind: ActorKind::Agent, ..owner() };
+    call(&hub, &agent, "agent_heartbeat", json!({})).await.unwrap();
+    let a = add(&hub, "builder-1", "member").await;
+    assert_ne!(a, OUTSIDER);
+    assert_eq!(
+        one::<String>(
+            &hub,
+            &format!(
+                "SELECT name FROM org_memberships WHERE org_id = '{}' AND user_id = '{OUTSIDER}'",
+                b["org_id"].as_str().unwrap()
+            )
         ),
+        "builder-1"
     );
     assert_eq!(
-        refused(&hub, &owner(), "org_member_add", json!({ "name": "builder-7", "role": "member" })).await,
+        refused(&hub, &owner(), "org_member_add", json!({ "name": "Builder-1", "role": "member" })).await,
         "name_taken"
     );
 
@@ -339,6 +357,78 @@ async fn names_are_unique_and_never_an_agents_or_a_hub_owners_bootstrap_name() {
         "name_reserved"
     );
     call(&hub, &owner(), "org_member_rename", json!({ "user_id": op, "name": "operator" })).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_person_does_not_read_or_ack_the_same_named_agents_mailbox() {
+    let (hub, _home) = hub();
+    let name = "builder-1";
+    let agent = Caller { label: name.into(), kind: ActorKind::Agent, ..owner() };
+    call(&hub, &agent, "agent_heartbeat", json!({})).await.unwrap();
+    let user = add(&hub, name, "member").await;
+    let person = person(DEFAULT_ORG, name, &user);
+    call(&hub, &owner(), "message_send", json!({ "to_agent": name, "act": "inform", "body": "agent mail" }))
+        .await
+        .unwrap();
+
+    assert_eq!(refused(&hub, &person, "message_list", json!({})).await, "mailbox_identity_required");
+    let args = json!({ "action": "message_inbox" });
+    assert_eq!(
+        refused(&hub, &person, "coordination_manage", args.clone()).await,
+        "mailbox_identity_required"
+    );
+    let inbox = call(&hub, &agent, "coordination_manage", args).await.unwrap();
+    assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        refused(
+            &hub,
+            &person,
+            "coordination_manage",
+            json!({ "action": "agent_pause", "params": { "agent": name, "reason": "identity check" } }),
+        )
+        .await,
+        "agent_identity_required"
+    );
+}
+
+#[tokio::test]
+async fn ambiguous_legacy_mail_stays_in_audit_storage() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = cfg(home.path());
+    let old_parts: Vec<_> = ua_tools::schema_parts()
+        .into_iter()
+        .take_while(|part| part.name != ua_tools::families::messaging::MAILBOX_ADDRESS_SCHEMA.name)
+        .collect();
+    {
+        let db = ua_store::Db::open(&cfg.db_path(), &old_parts).unwrap();
+        db.write(|tx| {
+            let user = ua_store::people::insert_user(tx)?;
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+                 VALUES ('default', ?1, 'builder-1', 'member', 'operator', ?2)",
+                rusqlite::params![user, now],
+            )?;
+            tx.execute(
+                "INSERT INTO message_index (org_id, message_id, recipient, sender, act,
+                 conversation_id, event_ulid, event_seq, created_at)
+                 VALUES ('default', 'legacy-person-mail', 'builder-2', 'builder-1',
+                 'inform', 'legacy-thread', 'legacy-event', 1, ?1)",
+                [&now],
+            )?;
+            tx.execute("UPDATE org_memberships SET name = 'member-1' WHERE user_id = ?1", [&user])?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let hub = Hub::open(cfg).unwrap();
+    let agent = Caller { label: "builder-1".into(), kind: ActorKind::Agent, ..owner() };
+    let list = call(&hub, &agent, "message_list", json!({})).await.unwrap();
+    assert_eq!(list["messages"], json!([]));
+    assert_eq!(
+        one::<i64>(&hub, "SELECT COUNT(*) FROM message_index WHERE message_id = 'legacy-person-mail'"),
+        1
+    );
 }
 
 #[tokio::test]
@@ -504,4 +594,223 @@ async fn org_create_is_closed_outside_a_rehearsal_store() {
         "org_owner:acme-owner",
         "the named user is the only member; the creator gets none"
     );
+}
+
+/// Regression coverage for #3016 CTO review findings #2, #4, #5, #6, #7, #9, #10:
+/// a same-named org member and agent stay isolated across managed agent tokens,
+/// memory ownership, delegations, task holds, work proposals, and session
+/// profiles, while local anonymous callers keep claiming and releasing tasks.
+#[tokio::test]
+async fn same_named_member_and_agent_stay_isolated_across_tools() {
+    let home = tempfile::tempdir().unwrap();
+    let mut c = cfg(home.path());
+    c.profiles.insert("builder-1".into(), "coordinator".into());
+    let hub = Hub::in_memory(c).unwrap();
+    setup(&hub);
+
+    let name = "builder-1";
+    let user = add(&hub, name, "member").await;
+    // Finding #2: a same-named org member does not block managed agent token
+    // issue or rotation; a retired hub-owner tombstone is still refused.
+    call(
+        &hub,
+        &owner(),
+        "agent_token_issue",
+        json!({ "agent_label": name, "value": "uat_builder-token-initial-0000000001" }),
+    )
+    .await
+    .unwrap();
+    call(
+        &hub,
+        &owner(),
+        "agent_token_rotate",
+        json!({ "agent_label": name, "new_value": "uat_builder-token-rotated-0000000002" }),
+    )
+    .await
+    .unwrap();
+    sql(
+        &hub,
+        &format!(
+            "INSERT INTO users (id, created_at, bootstrap) VALUES ('0190a5b2-0000-7000-8000-0000000d9999', '{AT}', 1); \
+             INSERT INTO org_bootstrap (label, user_id, synced_at) \
+             VALUES ('retired-boss', '0190a5b2-0000-7000-8000-0000000d9999', '{AT}')"
+        ),
+    );
+    assert_eq!(
+        refused(
+            &hub,
+            &owner(),
+            "agent_token_issue",
+            json!({ "agent_label": "retired-boss", "value": "uat_retired-boss-token-0000000000001" }),
+        )
+        .await,
+        "human_label_refused"
+    );
+
+    let boot_agent = Caller { label: name.into(), kind: ActorKind::Agent, ..owner() };
+    call(&hub, &boot_agent, "agent_heartbeat", json!({})).await.unwrap();
+    let agent_id: String =
+        one(&hub, "SELECT agent_id FROM agents WHERE org_id = 'default' AND label = 'builder-1'");
+    let agent = Caller {
+        label: name.into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Developer,
+        session_key: Some("shared-session".into()),
+        principal_kind: Some(PrincipalKind::Agent),
+        principal_id: Some(agent_id),
+        ..owner()
+    };
+    let member = Caller {
+        profile: Profile::Reviewer,
+        session_key: Some("shared-session".into()),
+        ..person(DEFAULT_ORG, name, &user)
+    };
+
+    // Finding #4: memory save / supersede / delete / restore stay isolated by owner.
+    let a_note = call(&hub, &agent, "memory_save", json!({ "content": "agent note", "visibility": "org" }))
+        .await
+        .unwrap();
+    let a_note_id = a_note["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        refused(&hub, &member, "memory_save", json!({ "id": a_note_id, "content": "clobber" })).await,
+        "not_owner"
+    );
+    assert_eq!(
+        refused(&hub, &member, "memory_save", json!({ "content": "supersede", "supersedes": a_note_id }))
+            .await,
+        "not_owner"
+    );
+    assert_eq!(refused(&hub, &member, "memory_delete", json!({ "id": a_note_id })).await, "not_owner");
+
+    let p_note = call(&hub, &member, "memory_save", json!({ "content": "person note", "visibility": "org" }))
+        .await
+        .unwrap();
+    let p_note_id = p_note["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        refused(&hub, &agent, "memory_save", json!({ "id": p_note_id, "content": "clobber" })).await,
+        "not_owner"
+    );
+    assert_eq!(
+        refused(&hub, &agent, "memory_save", json!({ "content": "supersede", "supersedes": p_note_id }))
+            .await,
+        "not_owner"
+    );
+    assert_eq!(refused(&hub, &agent, "memory_delete", json!({ "id": p_note_id })).await, "not_owner");
+
+    // Finding #5: same-named person cannot hijack an agent's delegation.
+    let spec = "## Goal\nVerify principal isolation on delegation transitions.\n\n## Scope\ncrates/ua-tools/src/families/delegation.rs\n\n## Definition of Done\n- Calling delegate_claim as a same-named org member returns agent_identity_required and leaves the delegation status pending.\n\n## TDD\n- Write a failing test where a same-named org member calls delegate_claim, then make it return agent_identity_required.\n\n## Boundaries\n- Do not modify other crates or schema migrations.";
+    let del = call(&hub, &owner(), "delegate", json!({ "to_agent": name, "task_spec": spec })).await.unwrap();
+    let del_id = del["delegation_id"].as_i64().unwrap();
+    assert_eq!(
+        refused(&hub, &member, "delegate_claim", json!({ "id": del_id })).await,
+        "agent_identity_required"
+    );
+    assert_eq!(
+        refused(
+            &hub,
+            &member,
+            "delegation_manage",
+            json!({ "action": "complete", "params": { "id": del_id, "result": "spoof" } }),
+        )
+        .await,
+        "agent_identity_required"
+    );
+    assert_eq!(
+        refused(&hub, &member, "delegate_cancel", json!({ "id": del_id })).await,
+        "agent_identity_required"
+    );
+
+    // Finding #6: same-named person cannot release an agent's task hold.
+    let task = call(&hub, &agent, "task_add", json!({ "title": "hold target" })).await.unwrap();
+    let tid = task["id"].as_i64().unwrap();
+    call(
+        &hub,
+        &agent,
+        "coordination_manage",
+        json!({ "action": "task_hold", "params": { "root_task_id": tid, "mode": "pause", "reason": "agent pause" } }),
+    )
+    .await
+    .unwrap();
+    let member_dev = Caller { profile: Profile::Developer, ..member.clone() };
+    assert_eq!(
+        refused(
+            &hub,
+            &member_dev,
+            "coordination_manage",
+            json!({ "action": "task_hold", "params": { "root_task_id": tid, "mode": "resume", "reason": "spoof" } }),
+        )
+        .await,
+        "not_hold_owner"
+    );
+
+    // Finding #7: work proposal withdrawal stays isolated between same-named principals.
+    let item = json!([{ "title": "item 1", "notes": "n", "priority": "med" }]);
+    let a_prop = call(
+        &hub,
+        &agent,
+        "coordination_manage",
+        json!({ "action": "work_proposal_file", "params": { "title": "agent prop", "items": item } }),
+    )
+    .await
+    .unwrap();
+    let a_pid = a_prop["proposal"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        refused(
+            &hub,
+            &member,
+            "coordination_manage",
+            json!({ "action": "work_proposal_withdraw", "params": { "proposal_id": a_pid } }),
+        )
+        .await,
+        "not_proposer"
+    );
+    let p_prop = call(
+        &hub,
+        &member,
+        "coordination_manage",
+        json!({ "action": "work_proposal_file", "params": { "title": "person prop", "items": item } }),
+    )
+    .await
+    .unwrap();
+    let p_pid = p_prop["proposal"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        refused(
+            &hub,
+            &agent,
+            "coordination_manage",
+            json!({ "action": "work_proposal_withdraw", "params": { "proposal_id": p_pid } }),
+        )
+        .await,
+        "not_proposer"
+    );
+
+    // Finding #9: same-named person cannot reset/overwrite agent session profiles
+    // and does not see agent `[profiles]` as its default_profile.
+    call(&hub, &agent, "profile_activate", json!({ "profile": "research" })).await.unwrap();
+    assert_eq!(refused(&hub, &member, "profile_reset", json!({})).await, "profile_not_bindable");
+    assert_eq!(
+        refused(&hub, &member, "profile_activate", json!({ "profile": "research" })).await,
+        "profile_not_bindable"
+    );
+    assert_eq!(
+        ua_tools::sessions::resolve_profile_for(
+            &hub,
+            DEFAULT_ORG,
+            name,
+            agent.principal_id.as_deref(),
+            Some("shared-session"),
+        ),
+        Profile::Research
+    );
+    let st = call(&hub, &member, "profile_status", json!({})).await.unwrap();
+    assert_eq!(st["default_profile"], "reviewer", "must not leak agent [profiles] coordinator default");
+
+    // Finding #10: single-org local anonymous caller can claim and release its own task.
+    let single_home = tempfile::tempdir().unwrap();
+    let single_hub = Hub::in_memory(cfg(single_home.path())).unwrap();
+    let anon = Caller::local("local-stdio", Transport::Stdio);
+    let t = call(&single_hub, &anon, "task_add", json!({ "title": "local claim" })).await.unwrap();
+    let local_tid = t["id"].as_i64().unwrap();
+    call(&single_hub, &anon, "task_claim", json!({ "id": local_tid })).await.unwrap();
+    call(&single_hub, &anon, "task_update", json!({ "id": local_tid, "release_claim": true })).await.unwrap();
 }

@@ -186,17 +186,9 @@ fn still_owned(c: &Connection, org: &str, m: &store::Membership) -> UaResult<()>
 }
 
 /// A valid new person name for `org`, free in it: no other membership holds
-/// it, no agent holds it (`agent_holds`, the agents family's label lookup,
-/// which lives above this crate), and it is no other user's bootstrap
-/// tombstone label (a hub owner's credential label). `except` is the
+/// it, and it is no other user's bootstrap tombstone label. `except` is the
 /// membership being renamed, which may keep or re-case its own name.
-fn free_name(
-    c: &Connection,
-    org: &str,
-    raw: &str,
-    except: Option<&str>,
-    agent_holds: &dyn Fn(&Connection, &str) -> UaResult<bool>,
-) -> UaResult<String> {
+fn free_name(c: &Connection, org: &str, raw: &str, except: Option<&str>) -> UaResult<String> {
     let name = clean_name(NameKind::Person, "name", raw)?;
     if let Some(m) = store::membership_by_name(c, org, &name)?
         && Some(m.user_id.as_str()) != except
@@ -205,9 +197,6 @@ fn free_name(
             "name_taken",
             format!("a membership already holds the name {name:?}"),
         ));
-    }
-    if agent_holds(c, &name)? {
-        return Err(UaError::conflict_code("name_taken", format!("an agent holds the name {name:?}")));
     }
     if store::tombstones(c)?
         .iter()
@@ -234,20 +223,14 @@ pub struct AddMember {
 /// Add a membership to the caller's organization: a new user, or an
 /// existing one (see the module docs for who may, and when it is
 /// two-person).
-pub fn add(
-    tx: &mut WriteTx<'_>,
-    cfg: &Config,
-    caller: &Caller,
-    input: AddMember,
-    agent_holds: &dyn Fn(&Connection, &str) -> UaResult<bool>,
-) -> UaResult<Value> {
+pub fn add(tx: &mut WriteTx<'_>, cfg: &Config, caller: &Caller, input: AddMember) -> UaResult<Value> {
     let org = caller.org_id.clone();
     let admin = administrator(tx, caller)?;
     let role = parse_role(&input.role)?;
     if elevated(role) && admin != Admin::HubOwner {
         return Err(two_person(&format!("granting {}", role.as_str()), grant_authority(role)));
     }
-    let name = free_name(tx, &org, &input.name, None, agent_holds)?;
+    let name = free_name(tx, &org, &input.name, None)?;
     let (user_id, created) = match input.user_id.as_deref().map(str::trim) {
         None => (store::insert_user(tx)?, true),
         Some(id) => {
@@ -308,12 +291,11 @@ pub fn rename(
     caller: &Caller,
     user_id: &str,
     name: &str,
-    agent_holds: &dyn Fn(&Connection, &str) -> UaResult<bool>,
 ) -> UaResult<Value> {
     let org = caller.org_id.clone();
     let admin = administrator(tx, caller)?;
     let m = target(tx, cfg, admin, &org, user_id)?;
-    let name = free_name(tx, &org, name, Some(user_id), agent_holds)?;
+    let name = free_name(tx, &org, name, Some(user_id))?;
     if name == m.name {
         return Ok(json!({ "action": "rename", "changed": false, "user_id": user_id, "name": name }));
     }
@@ -501,12 +483,7 @@ fn slug_ok(s: &str) -> bool {
 /// rehearsal marker (enrolment stays closed until #2800). The organization
 /// and its first `org_owner`, an existing active user, are inserted in one
 /// transaction; the creator gets no membership.
-pub fn create_org(
-    tx: &mut WriteTx<'_>,
-    caller: &Caller,
-    input: CreateOrg,
-    agent_holds: &dyn Fn(&Connection, &str) -> UaResult<bool>,
-) -> UaResult<Value> {
+pub fn create_org(tx: &mut WriteTx<'_>, caller: &Caller, input: CreateOrg) -> UaResult<Value> {
     require_hub_owner(caller, "creating an organization")?;
     let rehearsal = ua_store::identity::is_rehearsal(tx).map_err(|e| UaError::internal(e.to_string()))?;
     if !rehearsal {
@@ -557,7 +534,7 @@ pub fn create_org(
         ));
     }
     store::insert_org(tx, &id, &slug, &display_name, profiles.as_deref())?;
-    let name = free_name(tx, &id, &input.owner_name, None, agent_holds)?;
+    let name = free_name(tx, &id, &input.owner_name, None)?;
     store::insert_membership(tx, &id, &owner, &name, OrgRole::OrgOwner.as_str(), &caller.label)?;
     let event = json!({
         "action": "create", "org_id": id, "slug": slug, "display_name": display_name,

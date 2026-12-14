@@ -10,8 +10,8 @@ use ua_core::{UaError, UaResult};
 use ua_store::WriteTx;
 
 use super::{
-    CHANNEL, Dedupe, Item, check_item_id, clip, device_agent, emit, evidence_ref, load_item, now, owned_node,
-    record, require_org, run_gate, verified_caller,
+    CHANNEL, Dedupe, Item, check_item_id, clip, device_agent, emit, evidence_ref, item_actor, load_item, now,
+    owned_node, record, require_org, run_gate,
 };
 use crate::approvals::{self, GateOutcome};
 use crate::families::audit::rules::redact_secrets;
@@ -448,7 +448,7 @@ fn followup_admission(c: &Connection, item: &Item, mode: &str) -> UaResult<()> {
 }
 
 async fn node_followup(ctx: ToolCtx, a: FollowupArgs) -> UaResult<Value> {
-    let who = verified_caller(&ctx.caller, "sending a follow-up")?;
+    let who = item_actor(&ctx.caller, "sending a follow-up")?;
     let id = check_item_id(&a.item_id)?;
     let mode = a.mode.trim().to_string();
     if !matches!(mode.as_str(), "queue" | "steer") {
@@ -484,7 +484,7 @@ async fn node_followup(ctx: ToolCtx, a: FollowupArgs) -> UaResult<Value> {
                 return Err(UaError::not_found(format!("node item {id} does not exist")));
             };
             if !operator {
-                if !(item.created_by == who || item.agent == who || Authz::new(hub.cfg()).holds(&caller, &[Authority::Operator, Authority::LifecycleOperator], &caller.org_id)) {
+                if !(item.requested_by(&caller) || item.assigned_agent(&caller) || Authz::new(hub.cfg()).holds(&caller, &[Authority::Operator, Authority::LifecycleOperator], &caller.org_id)) {
                     return Err(UaError::denied(
                         "not_item_owner",
                         format!("{who:?} did not request {id}; only its requester or an operator sends follow-ups"),

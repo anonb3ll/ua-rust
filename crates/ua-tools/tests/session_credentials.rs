@@ -373,6 +373,43 @@ async fn fresh(h: &H, item: &str) -> String {
 }
 
 #[tokio::test]
+async fn a_same_named_member_does_not_block_mint_or_verification() {
+    let h = H::new();
+    h.register(json!(["acp_session_mcp", "session_settings"])).await;
+    let item = h.running("acp:claude", None).await;
+    let before = fresh(&h, &item).await;
+    ua_tools::people::bootstrap(&h.hub).unwrap();
+    let membership = h.ok(&human(), "org_member_add", json!({ "name": "builder-1", "role": "member" })).await;
+    assert_eq!(h.verify(&before).unwrap().subject, "builder-1");
+
+    let person = Caller {
+        kind: ActorKind::Person,
+        profile: Profile::Reviewer,
+        enforce_profile: false,
+        principal_kind: Some(ua_core::PrincipalKind::User),
+        principal_id: Some(membership["user_id"].as_str().unwrap().to_owned()),
+        ..device()
+    };
+    h.ok(&device(), "node_items", json!({ "item_id": item })).await;
+    assert_eq!(h.err(&person, "node_items", json!({ "item_id": item })).await.code(), "not_found");
+    let err = h.manage(&person, "node_item_cancel", json!({ "item_id": item })).await.unwrap_err();
+    assert_eq!(reason(&err), "not_item_owner");
+    assert_eq!(h.verify(&before).unwrap().subject, "builder-1");
+
+    let next_item = h.running("acp:claude", None).await;
+    let after = fresh(&h, &next_item).await;
+    assert_eq!(h.verify(&after).unwrap().subject, "builder-1");
+
+    let args =
+        json!({ "node": NODE, "backend": "acp:claude", "prompt": "member work", "cwd": "/srv/work/repo" });
+    let own_item = h.gated(&person, "node_dispatch", args).await["item_id"].as_str().unwrap().to_owned();
+    let own_items = h.ok(&person, "node_items", json!({})).await;
+    assert_eq!(own_items["count"], 1);
+    h.ok(&person, "node_items", json!({ "item_id": own_item })).await;
+    h.manage(&person, "node_item_cancel", json!({ "item_id": own_item })).await.unwrap();
+}
+
+#[tokio::test]
 async fn a_credential_lapses_slides_and_is_revoked() {
     let h = H::new();
     h.register(json!(["acp_session_mcp", "session_settings"])).await;

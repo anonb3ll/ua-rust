@@ -841,7 +841,7 @@ pub(crate) async fn node_acceptance_start(ctx: ToolCtx, a: NodeArgs) -> UaResult
                 )?;
                 // An acceptance item binds no task; it is the node's
                 // organization's.
-                let queued = insert_item(tx, &hub, &org, &n, &node, &who)?;
+                let queued = insert_item(tx, &hub, &org, &n, &node, (&who, None))?;
                 items.push(queued["item_id"].as_str().unwrap_or_default().to_string());
             }
             let ts = now();

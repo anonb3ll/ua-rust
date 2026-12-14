@@ -68,18 +68,16 @@ pub fn routes() -> Router<AppState> {
         .route("/oauth/register", post(register::register))
 }
 
-/// Whether `label` names a person in the default organization (a configured
-/// human identity, a bootstrap tombstone's label or a membership's name:
-/// `ua_org::people::is_person_label`, slice M2b). OAuth grants and clients
-/// never act as one. A failed read answers yes (refused).
-pub(crate) fn is_person(c: &rusqlite::Connection, cfg: &Config, label: &str) -> bool {
-    ua_tools::people::is_person_label(c, cfg, ua_core::DEFAULT_ORG, label).unwrap_or(true)
+/// Whether configuration or a bootstrap tombstone reserves this OAuth
+/// subject for human credentials. A failed read refuses the subject.
+pub(crate) fn reserved_subject(c: &rusqlite::Connection, cfg: &Config, label: &str) -> bool {
+    ua_tools::people::reserved_agent_subject(c, cfg, ua_core::DEFAULT_ORG, label).unwrap_or(true)
 }
 
-/// [`is_person`] off the async runtime.
-pub(crate) async fn is_person_async(state: &AppState, label: &str) -> bool {
+/// [`reserved_subject`] off the async runtime.
+pub(crate) async fn reserved_subject_async(state: &AppState, label: &str) -> bool {
     let (cfg, label) = (state.hub.cfg().clone(), label.to_string());
-    state.hub.db().read_async(move |c| Ok(is_person(c, &cfg, &label))).await.unwrap_or(true)
+    state.hub.db().read_async(move |c| Ok(reserved_subject(c, &cfg, &label))).await.unwrap_or(true)
 }
 
 /// The issuer identifier: the public base URL.

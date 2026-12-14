@@ -230,6 +230,41 @@ fn now() -> String {
 
 // --- schema ------------------------------------------------------------------------------------
 
+#[test]
+fn an_untyped_approval_from_a_membership_name_interval_needs_a_new_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = cfg(dir.path());
+    let old_parts: Vec<_> = ua_tools::schema_parts()
+        .into_iter()
+        .take_while(|p| p.name != approvals::LEGACY_REQUESTER_SCHEMA.name)
+        .collect();
+    {
+        let db = ua_store::Db::open(&cfg.db_path(), &old_parts).unwrap();
+        db.write(|tx| {
+            let id = ua_store::people::insert_user(tx)?;
+            let now = now();
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+                 VALUES ('default', ?1, ?2, 'member', 'operator', ?3)",
+                rusqlite::params![id, AGENT, now],
+            )?;
+            let args = approvals::canonical_payload(&json!({ "title": "old person pass" }));
+            tx.execute(
+                "INSERT INTO approvals (org_id, tool, payload, requested_by, status, created_at, updated_at, resolved_at)
+                 VALUES ('default', ?1, ?2, ?3, 'approved', ?4, ?4, ?4)",
+                rusqlite::params![TOOL, args, AGENT, now],
+            )?;
+            tx.execute("UPDATE org_memberships SET name = 'member-2' WHERE user_id = ?1", [id])?;
+            Ok(())
+        }).unwrap();
+    }
+    let hub = Hub::open(cfg).unwrap();
+    let h = H { hub, reg: builtin_registry(), _dir: dir };
+    let request = h.pending(&agent(DEFAULT_ORG), "old person pass");
+    assert_ne!(request, 1);
+    assert_eq!(h.status(1), "approved");
+}
+
 #[tokio::test]
 async fn a_legacy_database_upgrades_into_the_default_organization() {
     let dir = tempfile::tempdir().unwrap();
@@ -356,8 +391,8 @@ async fn pending_queues_are_isolated_in_both_directions() {
         .db()
         .read(move |c| {
             Ok((
-                approvals::peek(c, &cfg, DEFAULT_ORG, AGENT, None, TOOL, &args)?,
-                approvals::peek(c, &cfg, ORG_B, AGENT, None, TOOL, &args)?,
+                approvals::peek(c, &cfg, DEFAULT_ORG, (AGENT, Some("agent"), None), TOOL, &args)?,
+                approvals::peek(c, &cfg, ORG_B, (AGENT, Some("agent"), None), TOOL, &args)?,
             ))
         })
         .unwrap();
@@ -514,6 +549,7 @@ async fn organization_b_writes_land_in_organization_b() {
 #[tokio::test]
 async fn the_default_organizations_rules_are_unchanged() {
     let h = H::new();
+    ua_tools::people::bootstrap(&h.hub).unwrap();
     let a = h.pending(&agent(DEFAULT_ORG), "alpha");
     // Self-approval is still refused.
     let me = caller("operator", ActorKind::Human, DEFAULT_ORG);
@@ -751,12 +787,20 @@ fn a_stale_pass_is_found_only_in_its_organization() {
                     c,
                     &cfg,
                     DEFAULT_ORG,
-                    (AGENT, None),
+                    (AGENT, Some("agent"), None),
                     "merge",
                     &presented,
                     &["task_id"],
                 )?,
-                approvals::stale_pass(c, &cfg, ORG_B, (AGENT, None), "merge", &presented, &["task_id"])?,
+                approvals::stale_pass(
+                    c,
+                    &cfg,
+                    ORG_B,
+                    (AGENT, Some("agent"), None),
+                    "merge",
+                    &presented,
+                    &["task_id"],
+                )?,
             ))
         })
         .unwrap();
@@ -779,7 +823,9 @@ async fn peek_sees_only_its_organizations_denial_and_pass() {
         let cfg = cfg.clone();
         h.hub
             .db()
-            .read(move |c| approvals::peek(c, &cfg, org, AGENT, None, TOOL, &json!({ "title": title })))
+            .read(move |c| {
+                approvals::peek(c, &cfg, org, (AGENT, Some("agent"), None), TOOL, &json!({ "title": title }))
+            })
             .unwrap()
     };
     assert_eq!(peek(DEFAULT_ORG, "passed call"), Some(RequestState::Approved { approval_id: pass }));
@@ -1141,7 +1187,7 @@ async fn an_approved_pass_is_never_spent_by_the_labels_next_holder_after_a_forge
     let seen = h
         .hub
         .db()
-        .read(move |c| approvals::peek(c, &cfg, DEFAULT_ORG, AGENT, Some(&yy), TOOL, &args))
+        .read(move |c| approvals::peek(c, &cfg, DEFAULT_ORG, (AGENT, Some("agent"), Some(&yy)), TOOL, &args))
         .unwrap();
     assert_eq!(seen, None, "the old pass is not the new holder's");
     let own = match h.gate(&verified(&y), title).unwrap() {
@@ -1182,12 +1228,8 @@ async fn a_person_or_stdio_caller_sharing_an_agents_label_cannot_spend_its_pass(
         principal_id: Some(id.clone()),
         ..agent(DEFAULT_ORG)
     };
-    let sharers = [
-        caller(AGENT, ActorKind::Human, DEFAULT_ORG),
-        Caller::local(AGENT, Transport::Stdio),
-        Caller::local(AGENT, Transport::Cli),
-        agent(DEFAULT_ORG),
-    ];
+    let sharers =
+        [Caller::local(AGENT, Transport::Stdio), Caller::local(AGENT, Transport::Cli), agent(DEFAULT_ORG)];
     let op = human(DEFAULT_ORG);
     let approve = |id: i64| json!({ "id": id, "decision": "approve" });
 
@@ -1223,7 +1265,7 @@ async fn a_person_or_stdio_caller_sharing_an_agents_label_cannot_spend_its_pass(
         let seen = h
             .hub
             .db()
-            .read(move |c| approvals::peek(c, &cfg, DEFAULT_ORG, AGENT, None, TOOL, &args))
+            .read(move |c| approvals::peek(c, &cfg, DEFAULT_ORG, (AGENT, Some("agent"), None), TOOL, &args))
             .unwrap();
         assert!(
             !matches!(seen, Some(RequestState::Denied { approval_id, .. }) if approval_id == denied),
@@ -1258,7 +1300,7 @@ async fn a_person_or_stdio_caller_sharing_an_agents_label_cannot_spend_its_pass(
                     c,
                     &cfg,
                     DEFAULT_ORG,
-                    (AGENT, requester_id.as_deref()),
+                    (AGENT, Some("agent"), requester_id.as_deref()),
                     "merge",
                     &presented,
                     &["task_id"],
@@ -1292,4 +1334,51 @@ async fn a_person_or_stdio_caller_sharing_an_agents_label_cannot_spend_its_pass(
     assert!(
         matches!(h.gate(&Caller::local(AGENT, Transport::Stdio), "a legacy pass").unwrap(), GateOutcome::Pass { approval_id } if approval_id == legacy)
     );
+}
+
+#[tokio::test]
+async fn legacy_approval_rows_and_user_approvals_stay_in_separate_namespaces() {
+    let h = H::new();
+    let agent = agent(DEFAULT_ORG);
+    let id = h
+        .hub
+        .db()
+        .write(|tx| {
+            let id = ua_store::people::insert_user(tx)?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+             VALUES (?1, ?2, ?3, 'member', 'operator', ?4)",
+                rusqlite::params![DEFAULT_ORG, id, AGENT, now()],
+            )?;
+            Ok(id)
+        })
+        .unwrap();
+    let person = Caller {
+        kind: ActorKind::Person,
+        principal_kind: Some(ua_core::PrincipalKind::User),
+        principal_id: Some(id),
+        ..agent.clone()
+    };
+    let pass = h.seed_pass(DEFAULT_ORG, AGENT, "overlapping pass", &now());
+    let pending = h.pending(&agent, "overlapping pending");
+    let op = human(DEFAULT_ORG);
+    let approve = |id| json!({ "id": id, "decision": "approve" });
+    let denied = h.pending(&agent, "overlapping denial");
+    h.call(&op, "approval_resolve", json!({ "id": denied, "decision": "deny" })).await.unwrap();
+    let user_denied = h.pending(&person, "overlapping denial");
+    assert_ne!(user_denied, denied);
+    let unbound_human = Caller { kind: ActorKind::Human, ..agent.clone() };
+    let human_pending = h.pending(&unbound_human, "overlapping pass");
+    assert_ne!(human_pending, pass);
+    assert_eq!(h.pending(&unbound_human, "overlapping pass"), human_pending);
+    let user_pass = h.pending(&person, "overlapping pass");
+    let user_pending = h.pending(&person, "overlapping pending");
+    assert_ne!(user_pass, pass);
+    assert_ne!(user_pass, human_pending);
+    assert_ne!(user_pending, pending);
+    assert_eq!(h.pending(&person, "overlapping pending"), user_pending);
+    assert_eq!(h.pending(&agent, "overlapping pending"), pending);
+    h.call(&op, "approval_resolve", approve(user_pass)).await.unwrap();
+    assert_eq!(h.gate(&agent, "overlapping pass").unwrap(), GateOutcome::Pass { approval_id: pass });
+    assert_eq!(h.gate(&person, "overlapping pass").unwrap(), GateOutcome::Pass { approval_id: user_pass });
 }

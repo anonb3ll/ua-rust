@@ -188,4 +188,9 @@ dispatch.v5.kill_switch
 tasks.v4.queue_order
 memory.feedback.v1
 organization.v1.memory_feedback_events
+tool_calls.v4.user
+approvals.v4.legacy_requester
+messaging.v4.mailbox_address
+node_queue.v4.requester
+governance.v5.principal_ids
 memory.episodes.v1

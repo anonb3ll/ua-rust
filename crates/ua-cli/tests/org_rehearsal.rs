@@ -27,8 +27,10 @@ const M1: [&str; 5] = [
 /// `organization.v1.tenant_no_move_partial_predicate`,
 /// `mcp_servers.v2.principal_ids`, `ledger.v2.anchors`,
 /// `dispatch.v5.kill_switch`, `tasks.v4.queue_order`, `memory.feedback.v1`,
-/// `organization.v1.memory_feedback_events`, `memory.episodes.v1`).
-const POST_M1: [&str; 11] = [
+/// `organization.v1.memory_feedback_events`, `approvals.v4.legacy_requester`,
+/// `messaging.v4.mailbox_address`, `node_queue.v4.requester`,
+/// `governance.v5.principal_ids`, `memory.episodes.v1`).
+const POST_M1: [&str; 15] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
@@ -39,6 +41,10 @@ const POST_M1: [&str; 11] = [
     "tasks.v4.queue_order",
     "memory.feedback.v1",
     "organization.v1.memory_feedback_events",
+    "approvals.v4.legacy_requester",
+    "messaging.v4.mailbox_address",
+    "node_queue.v4.requester",
+    "governance.v5.principal_ids",
     "memory.episodes.v1",
 ];
 

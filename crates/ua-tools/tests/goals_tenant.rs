@@ -45,8 +45,11 @@ const B_ITEM: &str = "Osprey counsel memo";
 const B_NOTES: &str = "Draft the Osprey counsel memo";
 const B_WITHDRAW: &str = "Osprey parked pending counsel";
 
+/// A store from before the goals parts. `governance.v5.principal_ids` (#3016)
+/// reads `work_proposals.org_id`, which those parts add, so it is newer too.
 fn old_parts() -> Vec<ua_store::Part> {
-    ua_tools::schema_parts().into_iter().filter(|p| !PARTS.contains(&p.name)).collect()
+    let later = ua_tools::families::governance::PRINCIPAL_IDS_SCHEMA.name;
+    ua_tools::schema_parts().into_iter().filter(|p| !PARTS.contains(&p.name) && p.name != later).collect()
 }
 
 fn add_org(db: &ua_store::Db, id: &str) {

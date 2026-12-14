@@ -93,11 +93,6 @@ struct OrgStatusArgs {
     reason: Option<String>,
 }
 
-/// The agents family's label lookup, which `ua-org` cannot reach.
-fn agent_holds(c: &rusqlite::Connection, name: &str) -> UaResult<bool> {
-    crate::people::name_held_by_agent(c, name)
-}
-
 async fn list(ctx: ToolCtx, _: ListArgs) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     let rows = ctx.hub.db().read_async(move |c| members::list(c, &caller)).await?;
@@ -107,7 +102,7 @@ async fn list(ctx: ToolCtx, _: ListArgs) -> UaResult<Value> {
 async fn add(ctx: ToolCtx, a: AddArgs) -> UaResult<Value> {
     let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
     let input = AddMember { name: a.name, role: a.role, user_id: a.user_id };
-    ctx.hub.db().write_async(move |tx| members::add(tx, hub.cfg(), &caller, input, &agent_holds)).await
+    ctx.hub.db().write_async(move |tx| members::add(tx, hub.cfg(), &caller, input)).await
 }
 
 async fn remove(ctx: ToolCtx, a: UserArgs) -> UaResult<Value> {
@@ -117,10 +112,7 @@ async fn remove(ctx: ToolCtx, a: UserArgs) -> UaResult<Value> {
 
 async fn rename(ctx: ToolCtx, a: RenameArgs) -> UaResult<Value> {
     let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
-    ctx.hub
-        .db()
-        .write_async(move |tx| members::rename(tx, hub.cfg(), &caller, &a.user_id, &a.name, &agent_holds))
-        .await
+    ctx.hub.db().write_async(move |tx| members::rename(tx, hub.cfg(), &caller, &a.user_id, &a.name)).await
 }
 
 async fn set_role(ctx: ToolCtx, a: RoleArgs) -> UaResult<Value> {
@@ -152,7 +144,7 @@ async fn create(ctx: ToolCtx, a: CreateArgs) -> UaResult<Value> {
         owner_name: a.owner_name,
         allowed_profiles: a.allowed_profiles,
     };
-    ctx.hub.db().write_async(move |tx| members::create_org(tx, &caller, input, &agent_holds)).await
+    ctx.hub.db().write_async(move |tx| members::create_org(tx, &caller, input)).await
 }
 
 /// The prefix of the failure reason a suspension stops a run with.

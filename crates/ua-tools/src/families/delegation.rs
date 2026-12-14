@@ -110,8 +110,16 @@ const REASON_MAX: usize = 500;
 // ---------------------------------------------------------------------------
 // Validation helpers.
 
-/// `agent`, refused unless it is the verified caller.
+/// `agent`, refused unless it is the verified caller and not an ordinary
+/// organization member (whose display name lives in the people namespace and
+/// must never resolve to an agent id).
 fn caller_label(ctx: &ToolCtx, agent: Option<&str>) -> UaResult<String> {
+    if ua_org::authz::ordinary_person(&ctx.caller) {
+        return Err(UaError::denied(
+            "agent_identity_required",
+            "organization members cannot act as an agent on delegations",
+        ));
+    }
     let actor = write_identity(&ctx.caller, agent)?;
     names::legacy_name_ok(NameKind::Agent, "agent", &actor)
 }
@@ -539,6 +547,12 @@ fn case_variants(c: &Connection, org: &str, label: &str) -> UaResult<Vec<String>
 /// registry first, on the arguments of a `delegate` call (see
 /// `crate::routes`), so nothing here gates again.
 fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
+    if ua_org::authz::ordinary_person(&ctx.caller) {
+        return Err(UaError::denied(
+            "agent_identity_required",
+            "organization members cannot file agent delegations",
+        ));
+    }
     let task_spec = a.task_spec.trim().to_string();
     if task_spec.is_empty() {
         return Err(UaError::invalid("task_spec must not be empty"));
@@ -761,11 +775,18 @@ fn create(ctx: &ToolCtx, a: DelegateArgs) -> UaResult<Value> {
 }
 
 fn lookup(ctx: &ToolCtx, a: LookupArgs) -> UaResult<Value> {
+    if ua_org::authz::ordinary_person(&ctx.caller) {
+        return Err(UaError::denied(
+            "agent_identity_required",
+            "organization members cannot look up agent delegation receipts",
+        ));
+    }
     let actor = names::legacy_name_ok(
         NameKind::Agent,
         "from_agent",
         &write_identity(&ctx.caller, a.from_agent.as_deref())?,
     )?;
+    let is_person = ua_org::authz::person(&ctx.caller);
     let key = validate_idempotency_key(&a.idempotency_key)?;
     let org = ctx.caller.org_id.clone();
     let rkey = receipt_key(&org, &actor, &key);
@@ -781,8 +802,9 @@ fn lookup(ctx: &ToolCtx, a: LookupArgs) -> UaResult<Value> {
             let Some(id) = result["delegation_id"].as_i64() else { continue };
             let mine = c
                 .query_row(
-                    "SELECT 1 FROM delegations WHERE org_id = ?1 AND id = ?2 AND from_agent = ?3",
-                    params![org, id, actor],
+                    "SELECT 1 FROM delegations WHERE org_id = ?1 AND id = ?2 AND from_agent = ?3 \
+                     AND (?4 = 0 OR from_agent_id IS NULL)",
+                    params![org, id, actor, i64::from(is_person)],
                     |_| Ok(()),
                 )
                 .optional()?
@@ -935,7 +957,11 @@ fn transition(
     params.push(SqlValue::Text(org.clone()));
     ctx.hub.db().write(move |tx: &mut WriteTx<'_>| {
         crate::families::tasks::require_org(tx, &org)?;
-        let actor = crate::families::agents::holder_id(tx, &org, &agent)?;
+        let actor = if ua_org::authz::person(&caller) {
+            None
+        } else {
+            crate::families::agents::holder_id(tx, &org, &agent)?
+        };
         params.insert(0, actor.map_or(SqlValue::Null, SqlValue::Text));
         let n = tx.execute(&sql, params_from_iter(params))?;
         if n > 0 {
@@ -956,6 +982,9 @@ fn transition(
 }
 
 fn claim(ctx: &ToolCtx, a: ClaimArgs) -> UaResult<Value> {
+    if ua_org::authz::person(&ctx.caller) {
+        return Err(UaError::denied("agent_identity_required", "people cannot claim agent delegations"));
+    }
     let agent = caller_label(ctx, a.agent.as_deref())?;
     let caller = ctx.caller.clone();
     let org = caller.org_id.clone();

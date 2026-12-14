@@ -44,7 +44,7 @@ pub(super) const VISIBLE_EVENT: &str = "(
         AND channel <> 'agent.conversation.handoff'
         AND (org_id = ? OR ?))
     OR (channel GLOB 'agent.message.*' AND org_id = ? AND (? OR EXISTS (
-        SELECT 1 FROM message_index i WHERE i.event_ulid = event_log.ulid
+        SELECT 1 FROM active_message_index i WHERE i.event_ulid = event_log.ulid
           AND i.org_id = event_log.org_id
           AND (i.sender = ? OR (i.recipient = ? AND i.target_session IS NULL))
     )))
@@ -62,7 +62,7 @@ pub(super) const VISIBLE_EVENT: &str = "(
     )))
     OR (channel = 'agent.conversation.handoff' AND org_id = ? AND json_valid(event_log.payload) AND (
         ? OR EXISTS (
-        SELECT 1 FROM message_index i
+        SELECT 1 FROM active_message_index i
           WHERE i.conversation_id = json_extract(event_log.payload, '$.conversation_id')
             AND i.org_id = event_log.org_id
             AND (i.sender = ? OR (i.recipient = ? AND i.target_session IS NULL))
@@ -116,9 +116,11 @@ impl EventReader {
         Self {
             unrestricted,
             note_reader,
-            party: verified(caller).filter(|_| caller.org_id == DEFAULT_ORG).map(str::to_owned),
+            party: verified(caller)
+                .filter(|_| caller.org_id == DEFAULT_ORG && !ua_org::authz::ordinary_person(caller))
+                .map(str::to_owned),
             org: caller.org_id.clone(),
-            own: verified(caller).map(str::to_owned),
+            own: verified(caller).filter(|_| !ua_org::authz::ordinary_person(caller)).map(str::to_owned),
         }
     }
 

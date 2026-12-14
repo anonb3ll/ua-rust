@@ -690,7 +690,7 @@ pub(super) async fn handoff_ground(ctx: ToolCtx, a: GroundArgs) -> UaResult<Valu
     let Some(mid) = clean(Some(&a.message_id)) else {
         return Err(UaError::invalid("message_id is required"));
     };
-    let v = Viewer::of(&ctx);
+    let v = Viewer::of(&ctx)?;
     let me = v.identity.clone();
     let to_agent = clean(a.to_agent.as_deref());
     let q = ListArgs {

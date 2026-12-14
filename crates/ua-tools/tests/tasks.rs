@@ -362,6 +362,28 @@ async fn claims_conflicts_and_expiry() {
 }
 
 #[tokio::test]
+async fn a_same_named_person_is_not_the_agent_claimant() {
+    let h = H::new();
+    let agent = agent("builder-1");
+    h.ok(&agent, "agent_heartbeat", json!({})).await;
+    let task = h.add(&agent, json!({ "title": "Claimed" })).await;
+    h.ok(&agent, "task_claim", json!({ "id": task })).await;
+    for kind in [ActorKind::Human, ActorKind::Person] {
+        let person = Caller { kind, ..reviewer("builder-1") };
+        assert_eq!(
+            h.err(&person, "task_update", json!({ "id": task, "priority": "high" })).await.reason_code(),
+            Some("reviewer_claimed_task")
+        );
+        let person = Caller { enforce_profile: false, ..person };
+        assert_eq!(
+            h.err(&person, "task_claim", json!({ "id": task })).await.reason_code(),
+            Some("agent_claim_required")
+        );
+    }
+    h.ok(&reviewer("builder-1"), "task_update", json!({ "id": task, "priority": "high" })).await;
+}
+
+#[tokio::test]
 async fn reviewer_cannot_update_another_agents_claim() {
     let h = H::new();
     let (b1, st) = (agent("builder-1"), reviewer("reviewer-1"));

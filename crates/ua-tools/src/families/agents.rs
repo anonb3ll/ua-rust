@@ -1315,6 +1315,12 @@ pub struct LifecycleArgs {
 /// The label a call acts as: the verified identity, else the named one, else
 /// the local caller's configured label.
 fn acting_label(caller: &Caller, named: Option<&str>, field: &str) -> UaResult<String> {
+    if ua_org::authz::ordinary_person(caller) {
+        return Err(UaError::denied(
+            "agent_identity_required",
+            "this operation requires an agent or operator identity",
+        ));
+    }
     match verified(caller) {
         Some(label) => Ok(label.to_string()),
         None => {
@@ -1672,6 +1678,7 @@ async fn session_start(ctx: ToolCtx, a: SessionStartArgs) -> UaResult<Value> {
 }
 
 async fn session_end(ctx: ToolCtx, a: SessionEndArgs) -> UaResult<Value> {
+    let _ = acting_label(&ctx.caller, None, "agent")?;
     let status = a.status.as_deref().map(str::trim).unwrap_or("completed").to_string();
     if !matches!(status.as_str(), "completed" | "failed" | "abandoned") {
         return Err(UaError::invalid("status must be completed, failed or abandoned"));
@@ -1963,6 +1970,9 @@ pub(crate) async fn check_session_owed(
     use sha2::{Digest, Sha256};
     use std::collections::BTreeSet;
 
+    if ua_org::authz::ordinary_person(caller) {
+        return Ok(None);
+    }
     let org = caller.org_id.clone();
     let owner = caller.label.clone();
     let sid = session_id.to_string();

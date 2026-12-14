@@ -180,7 +180,7 @@ fn granted_scope(requested: Option<&str>) -> Option<&'static str> {
 }
 
 /// Why a token may not be minted for `subject` of a grant, if it may not:
-/// a person ([`super::is_person`]), an identity without an explicit profile
+/// reserved for human credentials ([`super::reserved_subject`]), an identity without an explicit profile
 /// (it would run as the `developer` default), and, for a grant a human
 /// approved on the consent page, an identity no longer in
 /// `oauth_identities`.
@@ -190,7 +190,7 @@ fn identity_refusal(
     subject: &str,
     consented: bool,
 ) -> Option<&'static str> {
-    if super::is_person(c, cfg, subject) {
+    if super::reserved_subject(c, cfg, subject) {
         Some("grant identity is not allowed")
     } else if cfg.explicit_profile(subject).is_none() {
         Some("grant identity has no configured profile")
@@ -388,7 +388,7 @@ async fn client_credentials(state: &AppState, client: Client, form: &HashMap<Str
         return token_error("unauthorized_client", "client_credentials is limited to configured clients");
     };
     let cfg = state.hub.cfg().clone();
-    if super::is_person_async(state, &identity).await {
+    if super::reserved_subject_async(state, &identity).await {
         return token_error("unauthorized_client", "a client may not act as a human identity");
     }
     if cfg.explicit_profile(&identity).is_none() {

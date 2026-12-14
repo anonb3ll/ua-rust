@@ -180,6 +180,7 @@ pub fn schema_parts() -> Vec<Part> {
     // default organization's), then its organization-led indexes.
     parts.push(families::core_schema::TOOL_CALLS_TENANT_PART.into());
     parts.push(families::core_schema::TOOL_CALLS_ORG_SCOPE.into());
+    parts.push(registry::TOOL_CALLS_USER.into());
     // The organization column and triggers of the memory tables (no key
     // rebuild: a note id is hub-generated and the version and vector keys are
     // led by it), then the version-capture trigger that names its note's
@@ -386,8 +387,16 @@ pub fn schema_parts() -> Vec<Part> {
     // run). After the memory scope parts.
     parts.push(families::memory::FEEDBACK_SCHEMA.into());
     parts.push(families::memory::FEEDBACK_TENANT_PART.into());
+    // Person/agent namespace separation (task #3016): quarantine ambiguous
+    // legacy rows and record user ids on approvals, mailboxes, node items,
+    // task holds, and work proposals. After `identity.v1.people`.
+    parts.push(approvals::LEGACY_REQUESTER_SCHEMA.into());
+    parts.push(families::messaging::MAILBOX_ADDRESS_SCHEMA.into());
+    parts.push(families::node_queue::REQUESTER_SCHEMA.into());
+    parts.push(families::governance::PRINCIPAL_IDS_SCHEMA.into());
     // Episodes (`memory.episodes.v1`, task #3054): the `episode_key` column
-    // and its partial unique index, after the memory scope parts.
+    // and its partial unique index, after the memory scope parts and the
+    // #3016 tail parts.
     parts.push(families::memory::EPISODES_PART.into());
     parts
 }

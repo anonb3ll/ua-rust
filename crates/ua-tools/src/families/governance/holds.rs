@@ -39,7 +39,7 @@ use ua_store::{EventInput, Procedure, SchemaPart, WriteTx, ledger};
 use super::lifecycle::stop_runs;
 use super::{clean_reason, now};
 use crate::families::agents::verified;
-use crate::families::dispatch::{load_run, states};
+use crate::families::dispatch::{load_run, same_agent, states};
 use crate::families::node_queue;
 use crate::families::tasks::{acting_identity, subtree_ids};
 use crate::registry::ToolCtx;
@@ -129,6 +129,8 @@ struct Hold {
     reason: String,
     release_policy: String,
     created_by: String,
+    created_by_user_id: Option<String>,
+    legacy_creator_ambiguous: bool,
     created_at: String,
     released_by: Option<String>,
     released_at: Option<String>,
@@ -136,7 +138,8 @@ struct Hold {
 }
 
 const HOLD_COLS: &str = "h.id, h.root_task_id, h.mode, h.status, h.reason, h.release_policy, h.created_by, \
-     h.created_at, h.released_by, h.released_at, h.cancelling_at, h.org_id";
+     h.created_at, h.released_by, h.released_at, h.cancelling_at, h.org_id, h.created_by_user_id, \
+     h.legacy_creator_ambiguous";
 
 fn hold_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hold> {
     Ok(Hold {
@@ -147,6 +150,8 @@ fn hold_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Hold> {
         reason: r.get(4)?,
         release_policy: r.get(5)?,
         created_by: r.get(6)?,
+        created_by_user_id: r.get(12)?,
+        legacy_creator_ambiguous: r.get::<_, i64>(13)? != 0,
         created_at: r.get(7)?,
         released_by: r.get(8)?,
         released_at: r.get(9)?,
@@ -454,11 +459,26 @@ pub(crate) async fn task_hold_get(ctx: ToolCtx, a: HoldGetArgs) -> UaResult<Valu
 /// Who may release `h`: its creator or an operator, both verified. An
 /// unverified caller's `actor` is attribution only, so naming the creator
 /// grants nothing. Returns whether the releaser is an operator.
-fn release_authority(h: &Hold, who: &str, verified: bool, maintainer: bool) -> UaResult<bool> {
+fn release_authority(
+    h: &Hold,
+    caller: &ua_core::Caller,
+    who: &str,
+    verified: bool,
+    maintainer: bool,
+) -> UaResult<bool> {
     if verified && maintainer {
         return Ok(true);
     }
-    if verified && who == h.created_by {
+    let is_creator = match h.created_by_user_id.as_deref() {
+        Some(uid) => ua_org::authz::person_user_id(caller) == Some(uid),
+        None => {
+            !h.legacy_creator_ambiguous
+                && !ua_org::authz::ordinary_person(caller)
+                && ua_org::authz::person_user_id(caller).is_none()
+                && who == h.created_by
+        }
+    };
+    if verified && is_creator {
         return Ok(false);
     }
     Err(UaError::denied(
@@ -471,6 +491,7 @@ fn release_authority(h: &Hold, who: &str, verified: bool, maintainer: bool) -> U
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create(
     tx: &mut WriteTx<'_>,
     org: &str,
@@ -479,11 +500,12 @@ fn create(
     reason: &str,
     policy: &str,
     who: &str,
+    created_by_user_id: Option<&str>,
 ) -> UaResult<i64> {
     tx.execute(
         "INSERT INTO task_holds (org_id, root_task_id, mode, status, reason, release_policy, created_by, \
-         created_at, cancelling_at) VALUES (?8, ?1, ?2, 'active', ?3, ?4, ?5, ?6, ?7)",
-        params![root, mode, reason, policy, who, now(), (mode == "cancel").then(now), org],
+         created_at, cancelling_at, created_by_user_id) VALUES (?8, ?1, ?2, 'active', ?3, ?4, ?5, ?6, ?7, ?9)",
+        params![root, mode, reason, policy, who, now(), (mode == "cancel").then(now), org, created_by_user_id],
     )?;
     let id = tx.last_insert_rowid();
     for task_id in subtree_ids(tx, org, root)? {
@@ -501,6 +523,7 @@ fn create(
 fn restore_in_tx(
     tx: &mut WriteTx<'_>,
     h: &Hold,
+    caller: &ua_core::Caller,
     who: &str,
     verified: bool,
     maintainer: bool,
@@ -523,8 +546,14 @@ fn restore_in_tx(
             out.push(with("restored", format!("at {at}")));
             continue;
         }
+        let run = match &m.cancelled_run_id {
+            Some(r) => load_run(tx, &h.org, r)?,
+            None => None,
+        };
         let run_agent = m.cancelled_run_agent.clone().unwrap_or_default();
-        if !maintainer && !(verified && who == run_agent) {
+        let own_run =
+            verified && same_agent(caller, &run_agent, run.as_ref().and_then(|r| r.agent_id.as_deref()));
+        if !maintainer && !own_run {
             settled = false;
             out.push(with(
                 "refused",
@@ -534,10 +563,6 @@ fn restore_in_tx(
             ));
             continue;
         }
-        let run = match &m.cancelled_run_id {
-            Some(r) => load_run(tx, &h.org, r)?,
-            None => None,
-        };
         if run.as_ref().is_some_and(|r| states::is_live(&r.state)) {
             settled = false;
             out.push(with("pending", "run still stopping; restore again once it closes".into()));
@@ -594,6 +619,8 @@ pub(crate) async fn task_hold(ctx: ToolCtx, a: HoldArgs) -> UaResult<Value> {
         matches!(verb.as_str(), "pause" | "cancel").then_some("hold a subtree"),
     )?;
     let root = a.root_task_id;
+    let caller = ctx.caller.clone();
+    let creator_uid = ua_org::authz::person_user_id(&caller).map(str::to_string);
     let (v2, w2, r2, o2) = (verb.clone(), who.clone(), reason.clone(), org.clone());
     let out = ctx
         .hub
@@ -643,7 +670,7 @@ pub(crate) async fn task_hold(ctx: ToolCtx, a: HoldArgs) -> UaResult<Value> {
                         )?;
                     }
                     None => {
-                        out.hold_id = create(tx, &org, root, &verb, &reason, &policy, &who)?;
+                        out.hold_id = create(tx, &org, root, &verb, &reason, &policy, &who, creator_uid.as_deref())?;
                         let created = load_hold(tx, &org, out.hold_id)?
                             .ok_or_else(|| UaError::internal(format!("hold #{} vanished", out.hold_id)))?;
                         if policy == "after_active_runs_finish" && live_run_task_ids(tx, &created)?.is_empty()
@@ -679,7 +706,7 @@ pub(crate) async fn task_hold(ctx: ToolCtx, a: HoldArgs) -> UaResult<Value> {
                     return Err(UaError::invalid(format!("task {root} has no active hold")));
                 };
                 out.hold_id = h.id;
-                let op = release_authority(&h, &who, is_verified, maintainer)?;
+                let op = release_authority(&h, &caller, &who, is_verified, maintainer)?;
                 if cancelling(&h) {
                     return Err(UaError::conflict(format!(
                         "hold #{} is still recording its cancel requests; {verb} once that finishes",
@@ -688,7 +715,7 @@ pub(crate) async fn task_hold(ctx: ToolCtx, a: HoldArgs) -> UaResult<Value> {
                 }
                 out.released = true;
                 if verb == "restore" {
-                    let (restored, settled) = restore_in_tx(tx, &h, &who, is_verified, op)?;
+                    let (restored, settled) = restore_in_tx(tx, &h, &caller, &who, is_verified, op)?;
                     out.restored = restored;
                     out.released = settled;
                 }
@@ -750,7 +777,7 @@ async fn request_cancels(
     reason: &str,
 ) -> UaResult<Vec<Value>> {
     let is_verified = verified(&ctx.caller).is_some();
-    type Run = (String, i64, String);
+    type Run = (String, i64, String, Option<String>);
     let org1 = org.to_string();
     let (runs, items): (Vec<Run>, Vec<(node_queue::Item, Option<String>)>) = ctx
         .hub
@@ -764,14 +791,14 @@ async fn request_cancels(
             let mut items = Vec::new();
             for m in &live {
                 let mut stmt = c.prepare(
-                    "SELECT run_id, agent_label FROM dispatch_runs WHERE org_id = ?2 AND task_id = ?1 \
+                    "SELECT run_id, agent_label, agent_id FROM dispatch_runs WHERE org_id = ?2 AND task_id = ?1 \
                      AND state IN ('claimed','launched','running') AND termination_outcome IS NULL",
                 )?;
                 for r in stmt.query_map(params![m.task_id, org1], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
                 })? {
-                    let (run_id, agent) = r?;
-                    runs.push((run_id, m.task_id, agent));
+                    let (run_id, agent, agent_id) = r?;
+                    runs.push((run_id, m.task_id, agent, agent_id));
                 }
                 for item in node_queue::items_where(
                     c,
@@ -789,8 +816,8 @@ async fn request_cancels(
     let mut outcomes = Vec::new();
     let mut flagged: Vec<(String, String, i64)> = Vec::new();
     let why = format!("task hold #{hold_id}: {reason}");
-    for (run_id, task_id, agent) in runs {
-        if !(maintainer || (is_verified && who == agent)) {
+    for (run_id, task_id, agent, agent_id) in runs {
+        if !(maintainer || (is_verified && same_agent(&ctx.caller, &agent, agent_id.as_deref()))) {
             outcomes.push(json!({
                 "task_id": task_id, "path": "dispatch", "ref": run_id, "control": "refused",
                 "detail": "cancelling another agent's run is an operator action",
@@ -805,7 +832,7 @@ async fn request_cancels(
         row["task_id"] = json!(task_id);
         outcomes.push(row);
     }
-    let (who2, why2) = (who.to_string(), why.clone());
+    let (who2, why2, caller2) = (who.to_string(), why.clone(), ctx.caller.clone());
     let mut node_out = ctx
         .hub
         .db()
@@ -815,9 +842,9 @@ async fn request_cancels(
                 let base = json!({ "task_id": item.task_id, "path": "node", "ref": item.id });
                 let allowed = maintainer
                     || (is_verified
-                        && (who2 == item.created_by
-                            || who2 == item.agent
-                            || claimant.as_deref() == Some(&who2)));
+                        && (item.requested_by(&caller2)
+                            || item.assigned_agent(&caller2)
+                            || (!ua_org::authz::person(&caller2) && claimant.as_deref() == Some(&who2))));
                 let mut v = base.clone();
                 if !allowed {
                     v["control"] = json!("refused");

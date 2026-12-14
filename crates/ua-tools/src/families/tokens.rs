@@ -540,8 +540,8 @@ fn default_action() -> String {
 #[allow(clippy::too_many_arguments)]
 fn insert_token(
     tx: &rusqlite::Transaction<'_>,
+    cfg: &ua_core::Config,
     reserved: &crate::families::agents::Reserved,
-    human_label: bool,
     org: &str,
     label: &str,
     hash: &str,
@@ -552,7 +552,7 @@ fn insert_token(
 ) -> UaResult<(i64, String)> {
     crate::families::agents::require_org(tx, org)?;
     crate::families::agents::require_label_free(tx, reserved, org, label)?;
-    if human_label || ua_store::people::membership_by_name(tx, org, label)?.is_some() {
+    if ua_org::people::reserved_agent_subject(tx, cfg, org, label)? {
         return Err(UaError::denied(
             "human_label_refused",
             format!(
@@ -610,7 +610,6 @@ async fn issue(ctx: ToolCtx, a: IssueArgs) -> UaResult<Value> {
     let by = ctx.caller.label.clone();
     let org = ctx.caller.org_id.clone();
     let reserved = crate::families::agents::Reserved::of(ctx.hub.cfg());
-    let human_label = is_human_label(ctx.hub.cfg(), &label);
     let ui_fence = cookie_session_fence(&ctx.caller)?;
     let hub = ctx.hub.clone();
     ctx.hub
@@ -621,8 +620,8 @@ async fn issue(ctx: ToolCtx, a: IssueArgs) -> UaResult<Value> {
             }
             let (id, issued_at) = insert_token(
                 tx,
+                hub.cfg(),
                 &reserved,
-                human_label,
                 &org,
                 &label,
                 &hash,
@@ -663,7 +662,6 @@ async fn rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Value> {
     let by = ctx.caller.label.clone();
     let org = ctx.caller.org_id.clone();
     let reserved = crate::families::agents::Reserved::of(ctx.hub.cfg());
-    let human_label = is_human_label(ctx.hub.cfg(), &label);
     let ui_fence = cookie_session_fence(&ctx.caller)?;
     let hub = ctx.hub.clone();
     ctx.hub
@@ -682,8 +680,8 @@ async fn rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Value> {
                 .optional()?;
             let (id, issued_at) = insert_token(
                 tx,
+                hub.cfg(),
                 &reserved,
-                human_label,
                 &org,
                 &label,
                 &hash,

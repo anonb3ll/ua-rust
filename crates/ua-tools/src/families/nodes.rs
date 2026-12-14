@@ -1228,7 +1228,7 @@ async fn node_heartbeat(ctx: ToolCtx, a: HeartbeatArgs) -> UaResult<Value> {
 async fn node_list(ctx: ToolCtx, _a: NodeListArgs) -> UaResult<Value> {
     // Full facts for the node's own agent and for lifecycle operators; a
     // summary for everyone else, including unverified callers.
-    let viewer = verified(&ctx.caller).map(str::to_string);
+    let viewer = ua_org::authz::agent(&ctx.caller).then(|| ctx.caller.label.clone());
     let operator =
         Authz::new(ctx.hub.cfg()).holds(&ctx.caller, &[Authority::LifecycleOperator], ua_core::DEFAULT_ORG);
     // Only the caller's organization's nodes, whoever asks.
