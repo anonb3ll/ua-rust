@@ -275,6 +275,49 @@ jobs:
       - run: cargo test -p ua-tools --features otel --test telemetry_spans --test observability
       - run: cargo test -p ua-cli --features otel --bin ua telemetry_doctor
 
+  # Minimum Supported Rust Version: build on the exact toolchain declared in
+  # Cargo.toml `[workspace.package].rust-version` so the MSRV cannot silently
+  # rot (#3010).
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Read workspace MSRV from Cargo.toml
+        id: msrv
+        run: |
+          msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
+          if [[ ! "$msrv" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "::error::unexpected workspace rust-version in Cargo.toml: $msrv"
+            exit 1
+          fi
+          if [[ "$msrv" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            toolchain="${msrv}.0"
+          else
+            toolchain="$msrv"
+          fi
+          echo "version=$msrv" >> "$GITHUB_OUTPUT"
+          echo "toolchain=$toolchain" >> "$GITHUB_OUTPUT"
+          echo "Workspace MSRV: $msrv (testing exact toolchain $toolchain)"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: ${{ steps.msrv.outputs.toolchain }}
+      - name: Verify exact MSRV toolchain is active
+        run: |
+          actual=$(rustc --version)
+          expected="rustc ${{ steps.msrv.outputs.toolchain }} "
+          echo "Active: $actual"
+          if [[ "$actual" != "$expected"* ]]; then
+            echo "::error::expected $expected..., got $actual"
+            exit 1
+          fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: msrv-${{ steps.msrv.outputs.toolchain }}
+      - run: cargo check --workspace --all-targets --locked
+      - run: cargo check --workspace --all-targets --no-default-features --locked
+      - run: cargo check -p ua-memory -p ua-tools -p ua-cli --all-targets --features embeddings --locked
+      - run: cargo check -p ua-tools -p ua-server -p ua-cli --all-targets --features otel --locked
+
   # The hub also runs on macOS, where orphan recovery and the stale-worktree
   # sweep read processes through proc_pidinfo instead of /proc, and where the
   # file system ignores letter case.
