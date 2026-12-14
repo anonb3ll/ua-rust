@@ -106,8 +106,10 @@ pub fn router(state: AppState, ct: CancellationToken) -> Router {
         .merge(proposals_api::routes())
         .merge(slack_api::routes(state.hub.cfg()))
         .merge(ui::routes(state.clone()))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), auth::authenticate))
-        .layer(axum::middleware::from_fn_with_state(state.clone(), guard::protect))
+        // The request span sits inside authentication, so it can read the
+        // caller's identity before it starts: only an authenticated caller
+        // continues its own trace (#3041). A request `guard::protect` or
+        // `auth::authenticate` refuses has no request span.
         .layer(tower_http::trace::TraceLayer::new_for_http().make_span_with(
             |request: &axum::extract::Request| {
                 let route = request
@@ -117,10 +119,12 @@ pub fn router(state: AppState, ct: CancellationToken) -> Router {
                 let span = tracing::info_span!(parent: None, "http_request", otel.kind = "server",
                     http.request.method = %request.method(), http.route = route);
                 #[cfg(feature = "otel")]
-                telemetry::attach_parent(&span, request.headers());
+                telemetry::attach_parent(&span, request.headers(), request.extensions().get());
                 span
             },
         ))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), auth::authenticate))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), guard::protect))
         .with_state(state)
 }
 

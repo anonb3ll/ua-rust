@@ -9,8 +9,8 @@
 use rusqlite::Connection;
 use ua_core::UaResult;
 pub use ua_org::authz::{
-    CallerMembership, OrgRole, anonymous, caller_membership, human, human_kind, membership_gate,
-    require_single_org_for_anonymous,
+    CallerMembership, OrgRole, anonymous, anonymous_kind, caller_membership, human, human_kind,
+    membership_gate, require_single_org_for_anonymous,
 };
 pub use ua_org::people::{
     BootstrapReport, Membership, SIGN_IN_ROLES, SUSPENDED_SIGN_IN_ROLES, hub_owner_label, hub_owner_member,

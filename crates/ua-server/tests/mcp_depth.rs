@@ -907,6 +907,28 @@ async fn telemetry_mcp_tools_call_inherits_traceparent() {
     };
     telemetry.activate(&config.telemetry);
     let hub = TestHub::new(config);
+    // #3041: an anonymous request (a public route, no credential) and a
+    // refused one (a wrong token) carry a sampled parent of another trace.
+    // Neither may continue it, so under a root ratio of 0 nothing of that
+    // trace is exported.
+    const UNTRUSTED_PARENT: &str = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    let mut healthz = common::get("/healthz", None, None);
+    healthz.headers_mut().insert("traceparent", UNTRUSTED_PARENT.parse().unwrap());
+    assert_eq!(hub.send(healthz).await.status(), StatusCode::OK);
+    let refused = hub
+        .send(post_json(
+            "/mcp",
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "profile_status", "arguments": {}}}),
+            &[
+                ("authorization", "Bearer wrong-token"),
+                ("accept", "application/json, text/event-stream"),
+                ("host", "localhost"),
+                ("traceparent", UNTRUSTED_PARENT),
+            ],
+        ))
+        .await;
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
     let (session, _) = mcp_open(&hub, TOKEN_A1).await;
     let response = hub
         .send(post_json(
@@ -945,6 +967,11 @@ async fn telemetry_mcp_tools_call_inherits_traceparent() {
                 .flat_map(|scope| scope.spans),
         );
     }
+    let untrusted = hex::decode("0af7651916cd43dd8448eb211c80319c").unwrap();
+    assert!(
+        spans.iter().all(|span| span.trace_id != untrusted),
+        "an anonymous or refused request continued its caller's trace"
+    );
     let trace_id = hex::decode("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
     let parent_id = hex::decode("00f067aa0ba902b7").unwrap();
     let mcp = spans.iter().find(|span| span.name == "mcp_request").expect("MCP request span");
