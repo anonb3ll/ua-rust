@@ -75,7 +75,10 @@ if [[ $edits_changelog -eq 0 ]]; then
 fi
 
 grandfathered="$root/scripts/changelog-grandfathered.txt"
-if [[ -f $grandfathered ]] && sed 's/#.*//' "$grandfathered" | tr -s ' \t' '\n' | grep -qxF "$pr"; then
+listed=
+[[ -f $grandfathered ]] && listed=$(sed 's/#.*//' "$grandfathered" | tr -s ' \t' '\n')
+# A here-string, not a pipe: `grep -q` exits at the first match.
+if grep -qxF "$pr" <<<"$listed"; then
   echo "changelog-gate: PR #$pr edits CHANGELOG.md and is grandfathered in scripts/changelog-grandfathered.txt"
   exit 0
 fi

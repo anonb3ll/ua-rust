@@ -187,7 +187,9 @@ cat "$tmp" >"$changelog"
 for name in "${fragments[@]}"; do
   entries=$(grep -c '^- ' "$fragdir/$name" || true)
   heads=$(grep '^### ' "$fragdir/$name" | sed 's/^### //' | paste -sd, - || true)
-  first=$(grep -v '^[[:space:]]*$' "$fragdir/$name" | head -n1)
+  # One process, no pipe: with `| head -n1`, a writer still going when head
+  # exits takes SIGPIPE, and pipefail stops the fold half done.
+  first=$(awk '/[^[:space:]]/ { print; exit }' "$fragdir/$name")
   [[ $first == "### "* ]] || heads="$default_section${heads:+,$heads}"
   rm -f "$fragdir/$name"
   printf 'folded changelog.d/%s: %s entr%s (%s)\n' "$name" "$entries" \
