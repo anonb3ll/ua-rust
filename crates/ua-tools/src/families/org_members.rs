@@ -93,8 +93,6 @@ struct OrgStatusArgs {
     reason: Option<String>,
 }
 
-/// The agents family's label lookup, which `ua-org` cannot reach.
-
 async fn list(ctx: ToolCtx, _: ListArgs) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     let rows = ctx.hub.db().read_async(move |c| members::list(c, &caller)).await?;

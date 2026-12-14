@@ -560,16 +560,9 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
         // A Control Center session holds one membership (slice M2), re-
         // validated as the session was read: a verified person, in the
         // membership's organization, under its name there, bound to the
-        // user's id. In the default organization it is still refused, like
-        // a static token, while a row of another organization holds its
-        // name. Defence in depth: it cannot fire today, because a hub
-        // owner's name is a configuration-reserved label (`agents::Reserved`),
-        // which `held_outside_default` always answers as the default
-        // organization's. Names are org-local, so a session of another
-        // organization is not compared with other organizations' rows.
-        if session.org_id == ua_core::DEFAULT_ORG && held_outside_default(&state, &session.label).await {
-            return unauthorized(&state, Some("invalid_token"), "session refused");
-        }
+        // user's id. People and agents are separate namespaces, so an agent
+        // registered in another organization under the same name never locks
+        // out a user-bound Control Center session.
         let id = session_identity(&session);
         ui_fence = Some(session.fence());
         req.extensions_mut().insert(session);

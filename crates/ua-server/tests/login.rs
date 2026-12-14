@@ -1987,3 +1987,62 @@ async fn tenant_admin_sees_own_org_signin_and_failed_signin_telemetry_only() {
         "hub admin must see ORG_A login_failed: {ev_hub}"
     );
 }
+
+/// Regression coverage for #3016 CTO review findings #3 and #8:
+/// - A non-default organization registering an agent with the same name as a
+///   non-hub-owner `default`-org member must not lock out that member's
+///   Control Center cookie session (`401 session refused`).
+/// - A policy `profile_defaults` overlay for an agent named `builder-1` must
+///   not demote a same-named `Person` on `/api/events/stream`.
+#[tokio::test]
+async fn cross_org_agent_does_not_lock_out_default_member_or_overlay_sse() {
+    let dir = tempfile::tempdir().unwrap();
+    let policy_path = dir.path().join("policy.yaml");
+    std::fs::write(
+        &policy_path,
+        "profile_defaults:\n  builder-1: public\nrules:\n  - name: unrelated\n    type: tool\n    action: deny\n    tool: unrelated_tool\n",
+    )
+    .unwrap();
+
+    // Sign in as `builder-1` in `default`, then demote it out of
+    // `human_identities` so its live Control Center cookie authenticates as a
+    // non-hub-owner `ActorKind::Person` in `default`.
+    let mut initial = config();
+    initial.human_identities = vec!["builder-1".into(), "second-owner".into()];
+    let hub = TestHub::new(initial);
+    let member_cookie = hub.sign_in("builder-1").await;
+
+    let mut restarted_cfg = config();
+    restarted_cfg.human_identities = vec!["second-owner".into()];
+    restarted_cfg.policy_file = Some(policy_path);
+    let hub = hub.restarted(restarted_cfg);
+
+    // Another organization registers an agent with the same name `builder-1`.
+    add_org(&hub, ORG_B);
+    exec(
+        &hub,
+        &format!(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES ('{ORG_B}', 'builder-1', '{AT}', '{AT}', '0190a5b2-0000-7000-8000-0000000a00b1')"
+        ),
+    );
+
+    // Finding #3: cookie session is user-bound and stays accepted (`200`).
+    let who = hub.send(get("/api/whoami", Some(&member_cookie), None)).await;
+    assert_eq!(who.status(), 200, "cross-org agent must not lock out default member cookie");
+    let body = json_body(who).await;
+    assert_eq!((body["identity"].as_str(), body["kind"].as_str()), (Some("builder-1"), Some("person")));
+
+    // Finding #8: SSE admission must not apply agent `builder-1`'s `public`
+    // policy profile overlay to the same-named `Person` (`reviewer` allows
+    // `event_log_query`, whereas `public` refuses it with 403).
+    let sse =
+        hub.send(get("/api/events/stream?channel_prefix=agent.task.", Some(&member_cookie), None)).await;
+    let status = sse.status();
+    if status != 200 {
+        let err_body = text_body(sse).await;
+        panic!(
+            "agent profile_defaults overlay must not demote same-named person on SSE: status={status} body={err_body}"
+        );
+    }
+}

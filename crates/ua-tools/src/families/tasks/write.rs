@@ -510,7 +510,7 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             // Whether the claim is the caller's: by its id when it records
             // one, else by its label (slice I7c, as in `task_claim`).
             let claimed_by_id = ua_store::principal_ids::task_claimant_id(tx, &org, id)?;
-            let caller_is_agent = ua_org::authz::agent(&caller);
+            let caller_is_agent = !ua_org::authz::person(&caller);
             let identity_id = if caller_is_agent { agents::holder_id(tx, &org, &identity)? } else { None };
             let mine = caller_is_agent && claimed_by.as_deref().is_some_and(|h| {
                 agents::names_agent(h, claimed_by_id.as_deref(), &identity, identity_id.as_deref())

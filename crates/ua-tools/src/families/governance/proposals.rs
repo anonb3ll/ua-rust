@@ -272,6 +272,8 @@ struct Proposal {
     id: String,
     title: String,
     proposer: String,
+    proposer_user_id: Option<String>,
+    legacy_proposer_ambiguous: bool,
     status: String,
     reporting_mode: String,
     created_at: String,
@@ -284,6 +286,8 @@ fn proposal_from(r: &Row<'_>) -> rusqlite::Result<Proposal> {
         id: r.get("id")?,
         title: r.get("title")?,
         proposer: r.get("proposer")?,
+        proposer_user_id: r.get("proposer_user_id")?,
+        legacy_proposer_ambiguous: r.get::<_, i64>("legacy_proposer_ambiguous")? != 0,
         status: r.get("status")?,
         reporting_mode: r.get("reporting_mode")?,
         created_at: r.get("created_at")?,
@@ -467,7 +471,7 @@ pub struct FileArgs {
 pub(crate) async fn work_proposal_file(ctx: ToolCtx, a: FileArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
     let named = a.proposer.as_deref().map(str::trim).filter(|p| !p.is_empty());
-    let who = match verified(&ctx.caller) {
+    let (who, filing_for_self) = match verified(&ctx.caller) {
         Some(v) => {
             // Filing for another identity is operator authority in the
             // caller's organization (the default organization only, today).
@@ -479,12 +483,14 @@ pub(crate) async fn work_proposal_file(ctx: ToolCtx, a: FileArgs) -> UaResult<Va
                         format!("caller {v:?} cannot file a work proposal as {p:?}"),
                     ));
                 }
-                Some(p) => p.to_string(),
-                None => v.to_string(),
+                Some(p) => (p.to_string(), p.eq_ignore_ascii_case(v)),
+                None => (v.to_string(), true),
             }
         }
-        None => named.unwrap_or(ctx.caller.label.as_str()).to_string(),
+        None => (named.unwrap_or(ctx.caller.label.as_str()).to_string(), true),
     };
+    let proposer_user_id =
+        if filing_for_self { ua_org::authz::person_user_id(&ctx.caller).map(str::to_string) } else { None };
     let title = check_title(&a.title, "title")?;
     let mode = a.reporting_mode.unwrap_or_else(|| "final_only".into());
     if !REPORTING_MODES.contains(&mode.as_str()) {
@@ -505,8 +511,8 @@ pub(crate) async fn work_proposal_file(ctx: ToolCtx, a: FileArgs) -> UaResult<Va
             let ts = now();
             tx.execute(
                 "INSERT INTO work_proposals (org_id, id, title, proposer, status, reporting_mode, created_at, \
-                 updated_at) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?6)",
-                params![org, id, title, who, mode, ts],
+                 updated_at, proposer_user_id) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?6, ?7)",
+                params![org, id, title, who, mode, ts, proposer_user_id],
             )?;
             for (i, it) in clean.iter().enumerate() {
                 tx.execute(
@@ -743,6 +749,7 @@ pub struct WithdrawArgs {
 /// `coordination_manage(action="work_proposal_withdraw")`.
 pub(crate) async fn work_proposal_withdraw(ctx: ToolCtx, a: WithdrawArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
+    let caller = ctx.caller.clone();
     let who = crate::families::tasks::acting_identity(&ctx.caller, a.actor.as_deref())?;
     let reason = super::clean_reason(a.reason.as_deref(), None)?;
     let pid = a.proposal_id.trim().to_string();
@@ -751,7 +758,16 @@ pub(crate) async fn work_proposal_withdraw(ctx: ToolCtx, a: WithdrawArgs) -> UaR
         .write_async(move |tx| {
             require_org(tx, &org)?;
             let p = load(tx, &org, &pid)?;
-            if !who.eq_ignore_ascii_case(&p.proposer) {
+            let is_proposer = match p.proposer_user_id.as_deref() {
+                Some(uid) => ua_org::authz::person_user_id(&caller) == Some(uid),
+                None => {
+                    !p.legacy_proposer_ambiguous
+                        && !ua_org::authz::ordinary_person(&caller)
+                        && ua_org::authz::person_user_id(&caller).is_none()
+                        && who.eq_ignore_ascii_case(&p.proposer)
+                }
+            };
+            if !is_proposer {
                 return Err(UaError::denied(
                     "not_proposer",
                     format!("only the proposer {:?} may withdraw work proposal {pid}", p.proposer),

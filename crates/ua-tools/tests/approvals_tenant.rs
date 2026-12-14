@@ -236,7 +236,7 @@ fn an_untyped_approval_from_a_membership_name_interval_needs_a_new_request() {
     let cfg = cfg(dir.path());
     let old_parts: Vec<_> = ua_tools::schema_parts()
         .into_iter()
-        .filter(|p| p.name != approvals::LEGACY_REQUESTER_SCHEMA.name)
+        .take_while(|p| p.name != approvals::LEGACY_REQUESTER_SCHEMA.name)
         .collect();
     {
         let db = ua_store::Db::open(&cfg.db_path(), &old_parts).unwrap();

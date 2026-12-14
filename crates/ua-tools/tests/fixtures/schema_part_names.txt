@@ -186,3 +186,8 @@ mcp_servers.v2.principal_ids
 ledger.v2.anchors
 dispatch.v5.kill_switch
 tasks.v4.queue_order
+tool_calls.v4.user
+approvals.v4.legacy_requester
+messaging.v4.mailbox_address
+node_queue.v4.requester
+governance.v5.principal_ids

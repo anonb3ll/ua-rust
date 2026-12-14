@@ -220,6 +220,32 @@ pub(crate) fn write_owner(
     })
 }
 
+/// Whether `caller` owns `note`.
+///
+/// When `note` carries a principal owner (`owner_type` is `"human"` or
+/// `"agent"` with a non-null `owner_id`), match `(owner_type, owner_id)` via
+/// [`write_owner`]. Otherwise (a legacy or un-id'd row), fall back to `author`
+/// equality while keeping person and agent namespaces separate.
+pub(crate) fn caller_owns_note(
+    c: &Connection,
+    caller: &Caller,
+    note: &super::note::Note,
+    author: Option<&str>,
+) -> UaResult<bool> {
+    if matches!(note.owner_type.as_deref(), Some("human" | "agent")) && note.owner_id.is_some() {
+        let me = write_owner(c, caller, &note.org_id, author)?;
+        return Ok(me.is(note.owner_type.as_deref(), note.owner_id.as_deref()));
+    }
+    let Some(verified_actor) = super::note::verified(caller) else {
+        return Ok(false);
+    };
+    let kind_ok = match note.owner_type.as_deref() {
+        Some("human") => authz::person(caller),
+        _ => !authz::person(caller),
+    };
+    Ok(kind_ok && note.author.as_deref() == Some(verified_actor))
+}
+
 /// Refuse a `private` note this caller could never read back as itself.
 pub(crate) fn check_private_owner(caller: &Caller, owner: &Owner, vis: Visibility) -> UaResult<()> {
     if vis != Visibility::Private {

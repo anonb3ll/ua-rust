@@ -9,7 +9,7 @@
 use rusqlite::Connection;
 use ua_core::UaResult;
 pub use ua_org::authz::{
-    CallerMembership, OrgRole, anonymous, anonymous_kind, caller_membership, human, human_kind,
+    CallerMembership, OrgRole, agent, anonymous, anonymous_kind, caller_membership, human, human_kind,
     membership_gate, require_single_org_for_anonymous,
 };
 pub use ua_org::people::{

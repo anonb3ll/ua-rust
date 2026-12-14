@@ -180,18 +180,29 @@ pub struct ActivateArgs {
 
 fn status(ctx: &ToolCtx) -> Value {
     let c: &Caller = &ctx.caller;
+    let default = if ua_org::authz::ordinary_person(c) {
+        c.profile
+    } else {
+        default_profile(&ctx.hub, &c.org_id, &c.label)
+    };
     json!({
         "profile": c.profile.as_str(),
         "identity": c.label,
         "kind": c.kind,
         "session_scoped": c.session_key.is_some(),
         "enforced": c.enforce_profile,
-        "default_profile": default_profile(&ctx.hub, &c.org_id, &c.label).as_str(),
+        "default_profile": default.as_str(),
         "transport": c.transport,
     })
 }
 
 async fn bind(ctx: ToolCtx, profile: Option<Profile>) -> UaResult<Value> {
+    if ua_org::authz::ordinary_person(&ctx.caller) {
+        return Err(UaError::denied(
+            "profile_not_bindable",
+            "organization members' profiles come from their role and cannot be changed or reset with profile tools",
+        ));
+    }
     let Some(key) = ctx.caller.session_key.clone() else {
         return Err(UaError::invalid("profile changes need a client session; this caller has none"));
     };

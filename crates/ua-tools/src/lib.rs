@@ -352,9 +352,6 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(families::tokens::UI_SESSIONS_TENANT_PART.into());
     parts.push(families::tokens::UI_AUTH_USERS_PART.into());
     parts.push(ua_store::principal_refs::PEOPLE_PART.into());
-    parts.push(approvals::LEGACY_REQUESTER_SCHEMA.into());
-    parts.push(families::messaging::MAILBOX_ADDRESS_SCHEMA.into());
-    parts.push(families::node_queue::REQUESTER_SCHEMA.into());
     parts.push(families::tokens::OAUTH_GRANT_APPROVER_PART.into());
     // Scoped recall (`docs/memory.md`, task #2847): a note's visibility and
     // owner columns, then the parity backfill, which resolves a note's
@@ -383,6 +380,13 @@ pub fn schema_parts() -> Vec<Part> {
     // (`idx_tasks_org_queue`). Index only: it needs `tasks.org_id`
     // (`organization.v1.tools.tasks`) and `tasks.parked_at` (continuity).
     parts.push(families::tasks::QUEUE_ORDER.into());
+    // Person/agent namespace separation (task #3016): quarantine ambiguous
+    // legacy rows and record user ids on approvals, mailboxes, node items,
+    // task holds, and work proposals. After `identity.v1.people`.
+    parts.push(approvals::LEGACY_REQUESTER_SCHEMA.into());
+    parts.push(families::messaging::MAILBOX_ADDRESS_SCHEMA.into());
+    parts.push(families::node_queue::REQUESTER_SCHEMA.into());
+    parts.push(families::governance::PRINCIPAL_IDS_SCHEMA.into());
     parts
 }
 

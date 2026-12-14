@@ -11,7 +11,7 @@ use super::note::{
     self, DELETED_BY_HUMAN_TAG, DELETED_TAG, SUPERSEDED_BY_HUMAN_TAG, assert_privileged, emit, json_list,
     json_text, ledger_label, verified,
 };
-use super::scope::ReadScope;
+use super::scope::{self, ReadScope};
 
 /// Soft-delete note `id` of the caller's organization as `caller`: its
 /// content becomes an attributed tombstone and it is tagged [`DELETED_TAG`].
@@ -34,7 +34,8 @@ pub async fn delete(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRes
         if n.is_deleted() {
             return Ok(json!({ "deleted": false }));
         }
-        if n.author.as_deref() != Some(actor.as_str()) && !human {
+        let is_owner = scope::caller_owns_note(tx, &who, &n, Some(actor.as_str()))?;
+        if !is_owner && !human {
             return Err(UaError::denied(
                 "not_owner",
                 format!(
@@ -126,7 +127,8 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
                     ),
                 ));
             }
-            if n.author.as_deref() != Some(actor.as_str()) && !human {
+            let is_owner = scope::caller_owns_note(tx, &caller, &n, Some(actor.as_str()))?;
+            if !is_owner && !human {
                 return Err(UaError::denied(
                     "not_owner",
                     format!(
@@ -232,7 +234,8 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
                     ),
                 ));
             }
-            if n.author.as_deref() != Some(actor) {
+            let is_owner = scope::caller_owns_note(tx, &caller, &n, Some(actor))?;
+            if !is_owner {
                 return Err(UaError::denied(
                     "not_owner",
                     "only the note owner or a verified human can restore it",

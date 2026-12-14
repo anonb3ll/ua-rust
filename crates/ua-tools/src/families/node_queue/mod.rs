@@ -1412,7 +1412,7 @@ pub struct ItemArgs {
 }
 
 impl Item {
-    fn requested_by(&self, caller: &Caller) -> bool {
+    pub(crate) fn requested_by(&self, caller: &Caller) -> bool {
         match self.created_by_user_id.as_deref() {
             Some(id) => ua_org::authz::person_user_id(caller) == Some(id),
             None => {
@@ -1423,7 +1423,7 @@ impl Item {
         }
     }
 
-    fn assigned_agent(&self, caller: &Caller) -> bool {
+    pub(crate) fn assigned_agent(&self, caller: &Caller) -> bool {
         ua_org::authz::agent(caller) && self.agent == caller.label
     }
 }

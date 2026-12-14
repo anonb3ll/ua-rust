@@ -52,7 +52,7 @@ use support::{find_all, sources, without_tests};
 const BASELINE: &[(&str, &str, usize)] = &[
     ("ua-memory", "actor_kind_check", 1),
     ("ua-memory", "config_identity_read", 1),
-    ("ua-server", "actor_kind_check", 3),
+    ("ua-server", "actor_kind_check", 2),
     ("ua-server", "config_identity_read", 2),
     ("ua-tools", "actor_kind_check", 23),
     ("ua-tools", "config_identity_read", 4),

@@ -172,7 +172,7 @@ pub(super) fn queue_writer(ctx: &ToolCtx, actor: Option<&str>, verb: &str) -> Ua
             ),
         ));
     }
-    Ok(Writer { who, maintainer, agent: ua_org::authz::agent(&ctx.caller) })
+    Ok(Writer { who, maintainer, agent: !ua_org::authz::person(&ctx.caller) })
 }
 
 /// The agents holding a task: its claimant and next owner, when set.
