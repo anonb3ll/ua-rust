@@ -272,6 +272,14 @@ pub fn register(r: &mut Registry) {
 // Shared vocabulary
 // ---------------------------------------------------------------------------
 
+/// The ranked listing's row query: whole rows of the ranked hits. `?1` is the
+/// organization, `?2` a JSON array of task ids. `+org_id` makes the plan one
+/// rowid lookup per id instead of a walk of an `org_id`-prefixed index over the
+/// whole organization (see `ua_store::task_reads::PARENT_LINKS_SQL`, task
+/// #3040).
+pub const TASK_ROWS_BY_IDS_SQL: &str =
+    "SELECT * FROM tasks WHERE +org_id = ?1 AND id IN (SELECT value FROM json_each(?2))";
+
 pub(crate) const STATUSES: [&str; 6] = ["open", "doing", "waiting_review", "blocked", "done", "cancelled"];
 pub(crate) const TERMINAL: [&str; 2] = ["done", "cancelled"];
 pub(crate) const PRIORITIES: [&str; 3] = ["high", "med", "low"];

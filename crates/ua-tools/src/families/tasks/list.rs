@@ -365,7 +365,7 @@ fn list(conn: &Connection, org: &str, a: ListArgs, pin: Option<Option<i64>>) -> 
     let max = if compact_rows { 100_000 } else { 500 };
     let effective = limit.clamp(1, max);
     let sql = if hits.is_some() {
-        "SELECT * FROM tasks WHERE org_id = ?1 AND id IN (SELECT value FROM json_each(?2))".to_string()
+        super::TASK_ROWS_BY_IDS_SQL.to_string()
     } else {
         format!(
             "SELECT *, {PRIORITY_RANK_SQL} AS _page_rank FROM tasks WHERE {} ORDER BY _page_rank, created_at, id LIMIT {}",
