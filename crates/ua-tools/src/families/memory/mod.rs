@@ -526,7 +526,7 @@ async fn distill(ctx: ToolCtx, a: DistillArgs) -> UaResult<Value> {
     if session_id.is_some() == run_id.is_some() {
         return Err(ua_core::UaError::invalid("pass exactly one of session_id or run_id"));
     }
-    if ctx.caller.kind != ua_core::ActorKind::Agent {
+    if ua_org::authz::person(&ctx.caller) || ua_org::authz::verified_label(&ctx.caller).is_none() {
         return Err(ua_core::UaError::denied(
             "agent_only",
             "memory_distill requires a verified agent caller that owns the session or run",
@@ -542,26 +542,12 @@ async fn distill(ctx: ToolCtx, a: DistillArgs) -> UaResult<Value> {
         let row = ctx
             .hub
             .db()
-            .read_async(move |c| {
-                use rusqlite::OptionalExtension;
-                c.query_row(
-                    "SELECT agent, agent_id, task_id FROM agent_sessions WHERE id = ?1 AND org_id = ?2",
-                    rusqlite::params![lookup, org],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, Option<String>>(1)?,
-                            r.get::<_, Option<i64>>(2)?,
-                        ))
-                    },
-                )
-                .optional()
-                .map_err(Into::into)
-            })
+            .read_async(move |c| ua_store::memory_episodes::session_for_distill(c, &org, &lookup))
             .await?;
-        let Some((agent, agent_id, task_id)) = row else {
+        let Some(session) = row else {
             return Err(ua_core::UaError::not_found(format!("no session with id {sid:?}")));
         };
+        let (agent, agent_id, task_id) = (session.agent, session.agent_id, session.task_id);
         let caller_id = match caller.principal() {
             Some((ua_core::PrincipalKind::Agent, id)) => Some(id.to_string()),
             _ => None,

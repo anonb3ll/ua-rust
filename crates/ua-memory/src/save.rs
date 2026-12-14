@@ -990,10 +990,7 @@ fn create(
         ua_store::principal_ids::set_memory_author_id(tx, org, &id, author_id)?;
     }
     if let Some(episode_key) = &p.episode_key {
-        tx.execute(
-            "UPDATE memory SET episode_key = ?1 WHERE org_id = ?2 AND id = ?3",
-            params![episode_key, org, id],
-        )?;
+        ua_store::memory_episodes::set_episode_key(tx, org, &id, episode_key)?;
     }
 
     if let Some(target) = &target {

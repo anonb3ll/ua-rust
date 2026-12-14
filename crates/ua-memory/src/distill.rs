@@ -4,7 +4,6 @@
 //! the same note (the `episode_key` column is unique per organization), and
 //! two concurrent first calls leave one note.
 
-use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use ua_core::{Caller, Config, UaError, UaResult};
 use ua_store::Db;
@@ -105,14 +104,6 @@ fn render(req: &DistillRequest) -> UaResult<(String, String)> {
     Ok((key.to_string(), content))
 }
 
-fn existing_id(conn: &Connection, org: &str, key: &str) -> UaResult<Option<String>> {
-    Ok(conn
-        .query_row("SELECT id FROM memory WHERE org_id = ?1 AND episode_key = ?2", params![org, key], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()?)
-}
-
 /// Write or update the episode note for `req`. The caller owns the session
 /// or run (checked by the tool handler). Returns `{id, created, revision,
 /// episode_key}`.
@@ -123,8 +114,9 @@ pub async fn distill(db: &Db, cfg: &Config, caller: &Caller, req: DistillRequest
     }
     let title = format!("Episode: {key}");
     let org = caller.org_id.clone();
-    let lookup =
-        |org: String, key: String| async move { db.read_async(move |c| existing_id(c, &org, &key)).await };
+    let lookup = |org: String, key: String| async move {
+        db.read_async(move |c| ua_store::memory_episodes::episode_note_id_for_key(c, &org, &key)).await
+    };
     let mut existing = lookup(org.clone(), key.clone()).await?;
     for _ in 0..3 {
         let save_req = match &existing {
