@@ -26,7 +26,11 @@ directory, in a release build, through the registry, the way agents write:
 - Four callers: in each organization an ordinary agent (`developer`) and a
   restricted one (`research`, and refused task and note writes by policy).
   Default-organization callers use static tokens, `org-b` callers managed
-  tokens.
+  tokens. Hub configuration speaks only for the default organization, so the
+  restricted default-organization caller gets `research` from `[profiles]`
+  and the `org-b` one from a seeded session binding; every request carries
+  its caller's session key (`X-UA-Session`). The policy's deny rules name the
+  profile (`profile:research`), not agent labels.
 - An active policy file (in the result as `workload.policy_yaml`): the
   restricted callers' write denials, an approval rule for `task_delete` and a
   rate limit on `web_search`. With a policy file set, every governed call

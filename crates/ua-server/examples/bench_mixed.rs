@@ -141,13 +141,17 @@ impl Identity {
         if self.restricted { Profile::Research } else { Profile::Developer }
     }
 
+    fn session_key(&self) -> String {
+        format!("{}-bench", self.label)
+    }
+
     fn caller(&self) -> Caller {
         Caller {
             label: self.label.into(),
             kind: ActorKind::Agent,
             profile: self.profile(),
             enforce_profile: true,
-            session_key: Some(format!("{}-bench", self.label)),
+            session_key: Some(self.session_key()),
             transport: Transport::Mcp,
             org_id: self.org.into(),
             principal_kind: None,
@@ -208,22 +212,29 @@ fn subscriber_identity(j: usize) -> Identity {
     IDS[j % IDS.len()]
 }
 
+/// Restricted identities hub configuration may name: only the default
+/// organization's (configuration reserves every label it names there).
+fn restricted_default_org() -> impl Iterator<Item = &'static Identity> {
+    IDS.iter().filter(|i| i.restricted && i.org == DEFAULT_ORG)
+}
+
 /// The active policy: restricted callers may not write tasks or notes (a
 /// `tool` deny), deletes need an approval and a rate limit applies to a tool
 /// the workload does not call. With a policy file set, every governed call
 /// evaluates it and reserves its `tool_calls` row in one write transaction.
+///
+/// The deny rules name the profile (`profile:research`), never an agent
+/// label: a label in `roles` or `profile_defaults` is hub configuration,
+/// which reserves it to the default organization, so naming `org-b`'s
+/// restricted identity there would make its managed token resolve to no one.
 fn policy_yaml() -> String {
-    let readers: Vec<String> =
-        IDS.iter().filter(|i| i.restricted).map(|i| format!("\"agent:{}\"", i.label)).collect();
-    let readers = readers.join(", ");
-    let defaults: String =
-        IDS.iter().filter(|i| i.restricted).map(|i| format!("  {}: research\n", i.label)).collect();
+    let defaults: String = restricted_default_org().map(|i| format!("  {}: research\n", i.label)).collect();
     format!(
         "version: 1\nenabled: true\ndefault_action: allow\nprofile_defaults:\n{defaults}rules:\n  \
          - name: bench-restricted-no-task-writes\n    type: tool\n    tool: \"task_add\"\n    action: deny\n    \
-         roles: [research, {readers}]\n    description: Restricted bench callers read only.\n  \
+         roles: [\"profile:research\"]\n    description: Restricted bench callers read only.\n  \
          - name: bench-restricted-no-note-writes\n    type: tool\n    tool: \"memory_save\"\n    action: deny\n    \
-         roles: [research, {readers}]\n  \
+         roles: [\"profile:research\"]\n  \
          - name: bench-deletes-need-approval\n    type: tool\n    tool: \"task_delete\"\n    \
          action: require_approval\n  \
          - name: bench-search-rate\n    type: rate_limit\n    tool: \"web_search\"\n    max_calls: 30\n    \
@@ -559,7 +570,9 @@ fn bench_config(home: &Path, db: &Path, policy: &Path) -> Config {
     let statics: Vec<String> =
         IDS.iter().filter(|i| i.org == DEFAULT_ORG).map(|i| format!("{}:{}", i.label, i.token)).collect();
     cfg.agent_tokens = Some(SecretString::from(statics.join(",")));
-    for id in IDS.iter().filter(|i| i.restricted) {
+    // Only default-organization labels: `org-b`'s restricted identity gets
+    // its profile from a session binding instead (`bind_org_b_profiles`).
+    for id in restricted_default_org() {
         cfg.profiles.insert(id.label.into(), "research".into());
     }
     cfg.policy_file = Some(policy.to_path_buf());
@@ -580,6 +593,7 @@ async fn run(a: &RunArgs) -> anyhow::Result<Value> {
         let hub = Hub::open(cfg.clone())?;
         ua_tools::people::bootstrap(&hub)?;
         add_org_b(&hub)?;
+        bind_org_b_profiles(&hub)?;
         let report = seed(&hub, &registry, a).await?;
         let probe = vm_probe(&hub, &registry).await?;
         hub.db().checkpoint_truncate()?;
@@ -647,6 +661,34 @@ fn add_org_b(hub: &Hub) -> anyhow::Result<()> {
         }
         Ok(())
     })?;
+    Ok(())
+}
+
+/// Bind `org-b`'s restricted identity to `research` for its bench session.
+/// Hub configuration (`[profiles]`, `profile_defaults`) speaks only for the
+/// default organization, so another organization's agent defaults to
+/// `developer`; the session binding is how its HTTP requests and streams
+/// resolve to `research`. Registry calls carry the profile on the caller.
+/// `profile_activate` is not offered to `developer`, so this is SQL, the same
+/// row the tool writes (by label: the managed tokens carry no agent id).
+fn bind_org_b_profiles(hub: &Hub) -> anyhow::Result<()> {
+    let restricted: Vec<Identity> =
+        IDS.iter().filter(|i| i.restricted && i.org != DEFAULT_ORG).copied().collect();
+    let rows: Vec<(String, String)> = restricted.iter().map(|i| (i.label.into(), i.session_key())).collect();
+    hub.db().write(move |tx| {
+        for (label, key) in &rows {
+            tx.execute(
+                "INSERT INTO session_profiles (org_id, identity, session_key, profile, updated_at) \
+                 VALUES (?1, ?2, ?3, 'research', '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![ORG_B, label, key],
+            )?;
+        }
+        Ok(())
+    })?;
+    for id in restricted {
+        let got = ua_tools::sessions::resolve_profile(hub, id.org, id.label, Some(&id.session_key()));
+        anyhow::ensure!(got == Profile::Research, "{}: session profile resolves to {got}", id.label);
+    }
     Ok(())
 }
 
@@ -798,7 +840,12 @@ async fn vm_probe(hub: &Hub, registry: &Arc<Registry>) -> anyhow::Result<Value> 
         for n in 0..3u64 {
             let mut rng = Rng::new(7);
             let before = ops.load(Ordering::Relaxed);
-            let _ = run_op(&ctx, a, op, 0, n, &mut rng).await;
+            // A refused or failed probe measures the error path, not the read.
+            match run_op(&ctx, a, op, 0, n, &mut rng).await {
+                Outcome::Ok => {}
+                Outcome::Denied(code) => anyhow::bail!("vm probe {name}: denied ({code})"),
+                Outcome::Error(code) => anyhow::bail!("vm probe {name}: error ({code})"),
+            }
             best = best.min(ops.load(Ordering::Relaxed) - before);
         }
         out.insert(name.into(), json!(best));
@@ -892,17 +939,17 @@ async fn run_op(ctx: &OpCtx, who: Identity, op: Op, client: usize, n: u64, rng: 
         }
         Op::HttpToolTaskList => {
             let body = json!({ "status": "open", "limit": 20, "fields": "compact" });
-            http(&ctx.app, Method::POST, "/api/tools/task_list", who.token, Some(body)).await
+            http(&ctx.app, Method::POST, "/api/tools/task_list", who, Some(body)).await
         }
-        Op::HttpApiTasks => http(&ctx.app, Method::GET, "/api/tasks", who.token, None).await,
-        Op::HttpApiBoard => http(&ctx.app, Method::GET, "/api/board", who.token, None).await,
+        Op::HttpApiTasks => http(&ctx.app, Method::GET, "/api/tasks", who, None).await,
+        Op::HttpApiBoard => http(&ctx.app, Method::GET, "/api/board", who, None).await,
         Op::HttpTaskCreate => {
             let body = json!({
                 "title": format!("{} http task c{client} n{n}", rng.words(3)),
                 "priority": rng.pick(&PRIORITIES),
                 "project": rng.pick(&PROJECTS),
             });
-            http(&ctx.app, Method::POST, "/api/tasks", who.token, Some(body)).await
+            http(&ctx.app, Method::POST, "/api/tasks", who, Some(body)).await
         }
         Op::HttpMessageSend => {
             let body = json!({
@@ -910,14 +957,20 @@ async fn run_op(ctx: &OpCtx, who: Identity, op: Op, client: usize, n: u64, rng: 
                 "to_agent": who.peer().label,
                 "body": format!("{} (c{client} n{n})", rng.words(12)),
             });
-            http(&ctx.app, Method::POST, "/api/tools/message_send", who.token, Some(body)).await
+            http(&ctx.app, Method::POST, "/api/tools/message_send", who, Some(body)).await
         }
     }
 }
 
-fn request(method: Method, path: &str, token: &str, body: Option<Value>) -> Request<Body> {
-    let b =
-        Request::builder().method(method).uri(path).header(header::AUTHORIZATION, format!("Bearer {token}"));
+/// One HTTP request as `who`: its bearer token and its client session key
+/// (`X-UA-Session`, the key [`Identity::caller`] uses), so a profile bound to
+/// that session governs the request as it does an MCP client's.
+fn request(method: Method, path: &str, who: Identity, body: Option<Value>) -> Request<Body> {
+    let b = Request::builder()
+        .method(method)
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {}", who.token))
+        .header("x-ua-session", who.session_key());
     match body {
         Some(v) => b.header(header::CONTENT_TYPE, "application/json").body(Body::from(v.to_string())),
         None => b.body(Body::empty()),
@@ -925,8 +978,8 @@ fn request(method: Method, path: &str, token: &str, body: Option<Value>) -> Requ
     .expect("request")
 }
 
-async fn http(app: &Router, method: Method, path: &str, token: &str, body: Option<Value>) -> Outcome {
-    let resp = match app.clone().oneshot(request(method, path, token, body)).await {
+async fn http(app: &Router, method: Method, path: &str, who: Identity, body: Option<Value>) -> Outcome {
+    let resp = match app.clone().oneshot(request(method, path, who, body)).await {
         Ok(r) => r,
         Err(e) => match e {},
     };
@@ -972,7 +1025,7 @@ fn now_ms() -> u64 {
 async fn subscriber(app: Router, who: Identity, measure_from_ms: u64, stop: CancellationToken) -> StreamRec {
     let mut rec = StreamRec::default();
     let opened = Instant::now();
-    let resp = match app.oneshot(request(Method::GET, "/api/events/stream", who.token, None)).await {
+    let resp = match app.oneshot(request(Method::GET, "/api/events/stream", who, None)).await {
         Ok(r) => r,
         Err(e) => match e {},
     };
@@ -1037,7 +1090,12 @@ fn rusage() -> Option<(f64, f64, i64)> {
         return None;
     }
     let secs = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
-    Some((secs(ru.ru_utime), secs(ru.ru_stime), ru.ru_maxrss as i64))
+    // `ru_maxrss` is KiB on Linux and bytes on macOS; report KiB on both.
+    #[cfg(target_os = "macos")]
+    let max_rss_kb = ru.ru_maxrss as i64 / 1024;
+    #[cfg(not(target_os = "macos"))]
+    let max_rss_kb = ru.ru_maxrss as i64;
+    Some((secs(ru.ru_utime), secs(ru.ru_stime), max_rss_kb))
 }
 
 #[cfg(not(unix))]
@@ -1258,7 +1316,7 @@ async fn phase(
         Some(kb) => json!({ "peak_kb": kb, "method": "VmHWM after reset at measure start (Linux)" }),
         None => json!({
             "peak_kb": ru_after.map(|r| r.2),
-            "method": "getrusage ru_maxrss: process lifetime peak (KiB on Linux, bytes on macOS)",
+            "method": "getrusage ru_maxrss: process lifetime peak, in KiB",
         }),
     };
 
@@ -1490,11 +1548,18 @@ fn compare_markdown(base: &Value, cand: &Value) -> String {
         num(&cand["workload"]["tasks"]),
         num(&cand["workload"]["notes"]),
     );
-    if base["workload"]["seed"] != cand["workload"]["seed"]
-        || base["workload"]["tasks"] != cand["workload"]["tasks"]
-        || base["meta"]["host"] != cand["meta"]["host"]
+    let differs = |section: &str, key: &str| base[section][key] != cand[section][key];
+    if differs("workload", "seed")
+        || differs("workload", "tasks")
+        || differs("workload", "notes")
+        || differs("workload", "duration_s")
+        || differs("workload", "warmup_s")
+        || differs("meta", "build_profile")
+        || differs("meta", "host")
     {
-        s.push_str("**Not comparable:** the seed, size or host differs.\n\n");
+        s.push_str(
+            "**Not comparable:** the seed, size, duration, warmup, build profile or host differs.\n\n",
+        );
     }
     s.push_str(
         "| clients | operation | base p95 ms | cand p95 ms | delta | base calls/s | cand calls/s | delta |\n\
