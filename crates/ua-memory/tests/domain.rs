@@ -690,7 +690,7 @@ async fn human_supersede_overwrite_and_salience_restore_guards() {
         .to_string();
     let hi_w = hi_id.clone();
     db.write(move |tx| {
-        tx.execute("UPDATE memory SET author = 'builder-1' WHERE id = ?1", rusqlite::params![hi_w])?;
+        tx.execute("UPDATE memory SET author = 'builder-1', owner_type = 'agent', owner_id = NULL, owner_verified = 0 WHERE id = ?1", rusqlite::params![hi_w])?;
         Ok(())
     })
     .unwrap();
@@ -752,7 +752,7 @@ async fn human_supersede_overwrite_and_salience_restore_guards() {
         .to_string();
     let bc_w = bc_id.clone();
     db.write(move |tx| {
-        tx.execute("UPDATE memory SET author = 'builder-1' WHERE id = ?1", rusqlite::params![bc_w])?;
+        tx.execute("UPDATE memory SET author = 'builder-1', owner_type = 'agent', owner_id = NULL, owner_verified = 0 WHERE id = ?1", rusqlite::params![bc_w])?;
         Ok(())
     })
     .unwrap();
