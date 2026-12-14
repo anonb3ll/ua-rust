@@ -256,13 +256,13 @@ async fn generic_assert_retract_authority_and_ledger_linkage() {
     let plan1 = seed_node(&hub, DEFAULT_ORG, NodeKind::Plan, "p1", Visibility::Org, None);
     let task1 = seed_node(&hub, DEFAULT_ORG, NodeKind::Task, "t1", Visibility::Org, None);
 
-    // Anonymous caller cannot write.
+    // Anonymous caller cannot write (refused fail-closed by multi-org admission).
     let anon_err = reg
         .call(&hub, &anon, "graph_edge_assert", json!({ "src_id": n1, "dst_id": n2, "kind": "extends" }))
         .await
         .unwrap_err();
     assert_eq!(anon_err.code(), "denied");
-    assert_eq!(anon_err.reason_code(), Some("unverified_identity"));
+    assert_eq!(anon_err.reason_code(), Some("auth_required_multi_org"));
 
     // Unknown org_id field rejected (deny_unknown_fields).
     let unk_err = reg
