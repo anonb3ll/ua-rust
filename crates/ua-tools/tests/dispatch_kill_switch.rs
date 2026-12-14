@@ -42,6 +42,15 @@ impl H {
         Self::with(|_| {})
     }
 
+    fn single_org() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_home(dir.path().join("home"));
+        cfg.human_identities = vec!["operator".into()];
+        cfg.lifecycle_operators = Some(vec!["fleet-bot".into()]);
+        let hub = Hub::in_memory(cfg).unwrap();
+        Self { hub, reg: builtin_registry(), dir }
+    }
+
     fn with(f: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::for_home(dir.path().join("home"));
@@ -191,6 +200,10 @@ async fn authority_and_never_gated_safety() {
 
     let anon = Caller { kind: ActorKind::Anonymous, enforce_profile: false, ..agent("anon") };
     let e = h.err(&anon, "dispatch_kill_switch", json!({ "action": "halt", "reason": "attempt" })).await;
+    assert_eq!(reason(&e), "auth_required_multi_org");
+    // On a single-org hub, the tool's own gate still refuses anonymous callers `unauthenticated`.
+    let single = H::single_org();
+    let e = single.err(&anon, "dispatch_kill_switch", json!({ "action": "halt", "reason": "attempt" })).await;
     assert_eq!(reason(&e), "unauthenticated");
 
     // Hub operator engages global halt immediately — no ApprovalRequired even

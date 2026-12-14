@@ -803,6 +803,13 @@ async fn run_cmd(
                             }
                         }
                         Cmd::Call { tool, args, label } => {
+                            let caller = local_caller(&hub, label);
+                            if ua_tools::people::anonymous(&caller)
+                                && let Err(e) = ua_server::auth::check_local_auth_policy(&hub)
+                            {
+                                eprintln!("{}", serde_json::to_string_pretty(&e.to_json())?);
+                                return Ok(ExitCode::from(1));
+                            }
                             let args: Value = match args.as_deref() {
                                 None => Value::Null,
                                 Some("-") => {
@@ -812,7 +819,6 @@ async fn run_cmd(
                                 }
                                 Some(s) => serde_json::from_str(s)?,
                             };
-                            let caller = local_caller(&hub, label);
                             match registry.call(&hub, &caller, &tool, args).await {
                                 Ok(v) => println!("{}", serde_json::to_string_pretty(&v)?),
                                 Err(e) => {
