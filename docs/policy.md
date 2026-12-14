@@ -451,6 +451,11 @@ ledger event in the same write transaction.
 
 ### The claim gate
 
+Task and delegation claims name an agent. `task_claim` and `delegate_claim`
+refuse every person caller, a hub owner included (`agent_claim_required`,
+`agent_identity_required`); an operator moves work through `task_update` and
+the governance tools instead.
+
 One check, `claim_block`, runs inside the write transaction of every path
 that hands out work: `task_claim` (renewals too), `task_update` into
 `doing`, `dispatch_task`, `dispatch_resume`, every node enqueue

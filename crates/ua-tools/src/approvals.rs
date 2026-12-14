@@ -682,7 +682,8 @@ fn park(
     let unbound_human = kind == Some("user") && id.is_none();
     let kind = kind.filter(|_| id.is_some());
     tx.execute(
-        "INSERT INTO approvals (org_id, tool, payload, requested_by, status, created_at, updated_at,          requested_by_kind, requested_by_id, requested_by_unbound_human)
+        "INSERT INTO approvals (org_id, tool, payload, requested_by, status, created_at, updated_at, \
+         requested_by_kind, requested_by_id, requested_by_unbound_human) \
          VALUES (?5, ?1, ?2, ?3, 'pending', ?4, ?4, ?6, ?7, ?8)",
         params![tool, canon, caller.label, now, org, kind, id, unbound_human],
     )?;
