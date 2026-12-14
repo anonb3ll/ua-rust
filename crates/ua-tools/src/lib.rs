@@ -380,6 +380,13 @@ pub fn schema_parts() -> Vec<Part> {
     // (`idx_tasks_org_queue`). Index only: it needs `tasks.org_id`
     // (`organization.v1.tools.tasks`) and `tasks.parked_at` (continuity).
     parts.push(families::tasks::QUEUE_ORDER.into());
+    // One row per `memory_feedback` call (`memory_feedback_events`, born
+    // tenant-scoped; `docs/memory.md` §6, task #3050), so `context_pack` can
+    // tell a note a verified human confirmed. Then its generated organization
+    // triggers and no-move guards (`tenant_sql`, since the guard sweep has
+    // run). After the memory scope parts.
+    parts.push(families::memory::FEEDBACK_SCHEMA.into());
+    parts.push(families::memory::FEEDBACK_TENANT_PART.into());
     // Person/agent namespace separation (task #3016): quarantine ambiguous
     // legacy rows and record user ids on approvals, mailboxes, node items,
     // task holds, and work proposals. After `identity.v1.people`.

@@ -535,6 +535,17 @@ async fn a_private_note_is_read_by_its_owner_only_and_is_otherwise_a_missing_not
     assert_eq!(ids(&anon_found, "results"), vec![s_shared], "anon: search");
     let anon_listed = single.call(&anonymous(), "memory_list", json!({})).await.unwrap();
     assert!(!ids(&anon_listed, "items").contains(&s_id), "anon: list");
+    let anon = anonymous();
+    let hidden = single
+        .call(&anon, "platform_object_get", json!({ "kind": "memory_note", "id": s_id }))
+        .await
+        .unwrap_err();
+    let missing = single
+        .call(&anon, "platform_object_get", json!({ "kind": "memory_note", "id": MISSING }))
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), "not_found");
+    assert_eq!(shape(&hidden, &s_id), shape(&missing, MISSING), "anon: platform_object_get");
 
     // Every write path that reads its target first: hidden is not_found.
     let (hr, or) = (&h, &other);
