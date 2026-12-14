@@ -231,7 +231,9 @@ export type CallToolOptions = {
    * hub knows to emit progress at all — most calls finish before any
    * progress would be reported and this is a no-op for them. With a
    * streaming body each event fires as its frame arrives; frames naming a
-   * different ``progressToken`` are ignored.
+   * different ``progressToken`` are ignored. Aborting the call's ``signal``
+   * (even from inside this callback) stops further events and rejects the
+   * call; an error thrown here rejects the call with that same error.
    */
   onProgress?: (event: HubProgressEvent) => void;
 };
@@ -662,7 +664,7 @@ export class HubTransport {
     if (contentType.includes("text/event-stream")) {
       const progressToken = (payload.params?._meta as { progressToken?: unknown } | undefined)
         ?.progressToken;
-      const collector = new SseResponseCollector(progressToken, onProgress);
+      const collector = new SseResponseCollector(progressToken, onProgress, signal);
       let reader: FetchBodyReader | null = null;
       try {
         reader =
@@ -685,7 +687,12 @@ export class HubTransport {
           collector.push(text);
           collector.end();
         } catch (cause) {
-          throw malformedRpc(cause, response.status);
+          throw frameError(cause, response.status);
+        }
+        // An abort from inside onProgress (or one that landed while the body
+        // was buffered) fails the call, as on the streaming path.
+        if (signal?.aborted) {
+          this.mapTransportError(signal.reason ?? abortError(), didTimeout);
         }
       }
       let body: JsonRpcResponse;
@@ -718,10 +725,21 @@ export class HubTransport {
    * every frame is in (the last frame with ``result``/``error`` wins, as in
    * the buffered path).
    *
-   * Each read races the request signal, so the request timeout and the
-   * caller's cancellation still bound the body read even when an injected
-   * reader ignores the signal. The reader is cancelled if the read stops
-   * before end of stream, and its lock is released in every case.
+   * The request signal bounds the body read, so the request timeout and the
+   * caller's cancellation apply even when an injected reader ignores the
+   * signal:
+   *
+   * - The signal is checked before every read, so an abort that has already
+   *   happened (a timeout before the body is read, or ``abort()`` called from
+   *   inside ``onProgress``) wins over chunks or end of stream that are
+   *   already queued in the body.
+   * - A pending read is rejected the moment the signal aborts. One abort
+   *   listener rejects whichever read is in flight, so a long stream holds
+   *   O(1) listeners rather than one per chunk.
+   *
+   * The reader is cancelled if the read stops before end of stream, and its
+   * lock is released in every case. An error thrown by ``onProgress``
+   * propagates to the caller unchanged.
    */
   private async readSseStream(
     reader: FetchBodyReader,
@@ -731,26 +749,30 @@ export class HubTransport {
     status: number,
   ): Promise<void> {
     const decoder = new TextDecoder("utf-8");
-    let onAbort: (() => void) | undefined;
-    const aborted = signal
-      ? new Promise<never>((_, reject) => {
-          onAbort = () => reject(signal.reason ?? abortError());
-          if (signal.aborted) {
-            onAbort();
-          } else {
-            signal.addEventListener("abort", onAbort, { once: true });
-          }
-        })
-      : undefined;
-    aborted?.catch(() => undefined);
+    const throwIfAborted = () => {
+      if (signal?.aborted) {
+        this.mapTransportError(signal.reason ?? abortError(), didTimeout);
+      }
+    };
+    let rejectRead: ((reason: unknown) => void) | undefined;
+    const onAbort = () => rejectRead?.(signal?.reason ?? abortError());
+    signal?.addEventListener("abort", onAbort, { once: true });
     let reachedEnd = false;
     try {
       for (;;) {
+        throwIfAborted();
         let chunk: Awaited<ReturnType<FetchBodyReader["read"]>>;
         try {
-          chunk = aborted ? await Promise.race([reader.read(), aborted]) : await reader.read();
+          chunk = signal
+            ? await new Promise<Awaited<ReturnType<FetchBodyReader["read"]>>>((resolve, reject) => {
+                rejectRead = reject;
+                reader.read().then(resolve, reject);
+              })
+            : await reader.read();
         } catch (cause) {
           this.mapTransportError(cause, didTimeout);
+        } finally {
+          rejectRead = undefined;
         }
         if (chunk.done) {
           reachedEnd = true;
@@ -762,19 +784,19 @@ export class HubTransport {
         try {
           collector.push(decoder.decode(chunk.value, { stream: true }));
         } catch (cause) {
-          throw malformedRpc(cause, status);
+          throw frameError(cause, status);
         }
       }
       try {
         collector.push(decoder.decode());
         collector.end();
       } catch (cause) {
-        throw malformedRpc(cause, status);
+        throw frameError(cause, status);
       }
+      // An abort from inside onProgress for one of the final frames.
+      throwIfAborted();
     } finally {
-      if (signal && onAbort) {
-        signal.removeEventListener("abort", onAbort);
-      }
+      signal?.removeEventListener("abort", onAbort);
       if (!reachedEnd) {
         // Not awaited: a source whose cancel hangs must not stall the caller.
         try {
@@ -818,7 +840,7 @@ export function decodeRpc(
 }
 
 /** A raw SSE frame: a JSON-RPC response (has ``id``) or notification (does not). */
-type JsonRpcFrame = JsonRpcResponse & { method?: string; params?: Record<string, unknown> };
+export type JsonRpcFrame = JsonRpcResponse & { method?: string; params?: Record<string, unknown> };
 
 /**
  * Incremental SSE frame parser, shared by the streaming and buffered read
@@ -835,45 +857,60 @@ type JsonRpcFrame = JsonRpcResponse & { method?: string; params?: Record<string,
  *   no closing blank line still yields that frame.
  * - A frame whose joined data is blank is skipped; any other payload must be
  *   JSON, or ``push``/``end`` throws.
+ * - If ``onFrame`` (or ``JSON.parse``) throws, the lines already consumed
+ *   stay consumed: the next ``push``/``end`` resumes after the failing frame
+ *   instead of emitting earlier frames again.
  *
  * Feeding a body in any chunking yields the same frames as feeding it whole.
  */
 export class SseFrameParser {
   private buffer = "";
+  /** ``buffer`` holds no newline before this index. */
+  private scanned = 0;
   private dataLines: string[] = [];
 
   constructor(private readonly onFrame: (frame: JsonRpcFrame) => void) {}
 
   /** Feed decoded text; emits every frame completed by it. */
   push(text: string): void {
-    if (!text) {
-      return;
-    }
-    // The buffered remainder holds no newline, so only the new text is
-    // scanned; a long line split across many chunks stays linear.
-    let searchFrom = this.buffer.length;
     this.buffer += text;
-    let start = 0;
-    let newline: number;
-    while ((newline = this.buffer.indexOf("\n", searchFrom)) !== -1) {
-      let end = newline;
-      if (end > start && this.buffer.charCodeAt(end - 1) === 13 /* \r */) {
-        end -= 1;
-      }
-      const line = this.buffer.slice(start, end);
-      start = newline + 1;
-      searchFrom = start;
-      this.line(line);
-    }
-    this.buffer = this.buffer.slice(start);
+    this.drain();
   }
 
   /** Signal end of input: process the unterminated last line, flush. */
   end(): void {
+    this.drain();
     const rest = this.buffer;
     this.buffer = "";
+    this.scanned = 0;
     this.line(rest);
     this.flush();
+  }
+
+  /** Process every complete line in the buffer. */
+  private drain(): void {
+    // Only text after ``scanned`` can hold a newline, so a long line split
+    // across many chunks is scanned once and stays linear.
+    let searchFrom = this.scanned;
+    let start = 0;
+    let newline: number;
+    try {
+      while ((newline = this.buffer.indexOf("\n", searchFrom)) !== -1) {
+        let end = newline;
+        if (end > start && this.buffer.charCodeAt(end - 1) === 13 /* \r */) {
+          end -= 1;
+        }
+        const line = this.buffer.slice(start, end);
+        start = newline + 1;
+        searchFrom = start;
+        this.line(line);
+      }
+      searchFrom = this.buffer.length;
+    } finally {
+      // Runs on a throw too, so consumed lines are never processed twice.
+      this.buffer = this.buffer.slice(start);
+      this.scanned = searchFrom - start;
+    }
   }
 
   private line(line: string): void {
@@ -910,7 +947,12 @@ export class SseFrameParser {
  * A progress frame is delivered when its ``progressToken`` equals this
  * request's token. A frame without a ``progressToken`` is still delivered
  * (it arrived on this request's own response stream); a frame naming a
- * different token is dropped.
+ * different token is dropped. Once ``signal`` has aborted no further event is
+ * delivered, even for frames already in the chunk being parsed.
+ *
+ * An error thrown by ``onProgress`` is wrapped in a
+ * {@link ProgressCallbackError} so the read path can rethrow the caller's own
+ * error instead of reporting it as malformed JSON-RPC.
  */
 class SseResponseCollector {
   private readonly parser: SseFrameParser;
@@ -920,6 +962,7 @@ class SseResponseCollector {
   constructor(
     private readonly progressToken: unknown,
     private readonly onProgress?: (event: HubProgressEvent) => void,
+    private readonly signal?: AbortSignal,
   ) {
     this.parser = new SseFrameParser((frame) => this.frame(frame));
   }
@@ -956,13 +999,25 @@ class SseResponseCollector {
       if ("progressToken" in params && params.progressToken !== this.progressToken) {
         return;
       }
-      this.onProgress({
-        progress: typeof params.progress === "number" ? params.progress : 0,
-        total: typeof params.total === "number" ? params.total : null,
-        message: typeof params.message === "string" ? params.message : null,
-      });
+      if (this.signal?.aborted) {
+        return;
+      }
+      try {
+        this.onProgress({
+          progress: typeof params.progress === "number" ? params.progress : 0,
+          total: typeof params.total === "number" ? params.total : null,
+          message: typeof params.message === "string" ? params.message : null,
+        });
+      } catch (error) {
+        throw new ProgressCallbackError(error);
+      }
     }
   }
+}
+
+/** Carries an error thrown by the caller's ``onProgress`` through the parser. */
+class ProgressCallbackError {
+  constructor(readonly error: unknown) {}
 }
 
 /**
@@ -997,6 +1052,15 @@ export function decodeSseRpc(text: string): JsonRpcResponse {
 
 function malformedRpc(cause: unknown, status: number): HubTransportError {
   return new HubTransportError("hub returned malformed JSON-RPC", { cause, status });
+}
+
+/**
+ * Map an error raised while parsing SSE frames: the caller's own
+ * ``onProgress`` error is returned unchanged, anything else is malformed
+ * JSON-RPC.
+ */
+function frameError(cause: unknown, status: number): unknown {
+  return cause instanceof ProgressCallbackError ? cause.error : malformedRpc(cause, status);
 }
 
 /** The reason used when an aborted signal carries none. */

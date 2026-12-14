@@ -75,17 +75,20 @@ export {
   HubTransport,
   KNOWN_HANDSHAKE_PROTOCOL_VERSIONS,
   MCP_PROTOCOL_VERSION,
+  SseFrameParser,
   decodeRpc,
   decodeSseFrames,
   decodeSseRpc,
   unwrapToolResult,
 } from "./hub.js";
 export type {
+  FetchBodyReader,
   FetchLike,
   HubClientCapabilities,
   HubProgressEvent,
   HubServerCapabilities,
   HubTransportOptions,
+  JsonRpcFrame,
 } from "./hub.js";
 export type { CallToolOptions } from "./hub.js";
 

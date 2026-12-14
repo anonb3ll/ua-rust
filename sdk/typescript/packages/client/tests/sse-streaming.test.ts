@@ -505,6 +505,195 @@ describe("SSE progress streaming", () => {
   });
 });
 
+describe("SSE abort and onProgress errors", () => {
+  /** Rejects with the AbortError a bare `controller.abort()` produces. */
+  const isAbort = (err: unknown) => {
+    assert.equal((err as { name?: string }).name, "AbortError");
+    return true;
+  };
+
+  /** A structural reader over fixed chunks, counting reads, cancels and releases. */
+  function countingReader(chunks: string[]) {
+    const queue = chunks.map((c) => encoder.encode(c));
+    const counts = { reads: 0, cancelled: 0, released: 0 };
+    const reader: FetchBodyReader = {
+      read: async () => {
+        counts.reads += 1;
+        const value = queue.shift();
+        return value ? { done: false, value } : { done: true };
+      },
+      cancel: async () => {
+        counts.cancelled += 1;
+      },
+      releaseLock: () => {
+        counts.released += 1;
+      },
+    };
+    return { reader, counts };
+  }
+
+  it("abort() inside onProgress stops delivery and rejects, though more chunks and EOF are queued", { timeout: 5000 }, async () => {
+    const s = pushStream();
+    const controller = new AbortController();
+    const transport = transportWith(
+      hubFetch(async (body) => {
+        const token = tokenOf(body);
+        // Everything is queued before the body is read: two frames in one
+        // chunk, another chunk, the result, and end of stream.
+        s.send(progress(token, 1, "first") + progress(token, 2, "same chunk"));
+        s.send(progress(token, 3, "next chunk"));
+        s.send(result(body.id, { ok: true }));
+        s.close();
+        return streamingResponse(s.stream);
+      }),
+    );
+    const events: HubProgressEvent[] = [];
+    await assert.rejects(
+      transport.callTool(
+        "t",
+        {},
+        {
+          signal: controller.signal,
+          onProgress: (event) => {
+            events.push(event);
+            controller.abort();
+          },
+        },
+      ),
+      isAbort,
+    );
+    assert.deepEqual(events, [{ progress: 1, total: 3, message: "first" }]);
+    assert.equal(s.cancelled.length, 1, "the reader is cancelled");
+    assert.equal(s.stream.locked, false, "the reader lock is released");
+  });
+
+  it("abort() inside onProgress rejects on the buffered path too", async () => {
+    const controller = new AbortController();
+    const transport = transportWith(
+      hubFetch(async (body) =>
+        bufferedResponse(
+          progress(tokenOf(body), 1, "first") +
+            progress(tokenOf(body), 2, "second") +
+            result(body.id, { ok: true }),
+        ),
+      ),
+    );
+    const events: HubProgressEvent[] = [];
+    await assert.rejects(
+      transport.callTool(
+        "t",
+        {},
+        {
+          signal: controller.signal,
+          onProgress: (event) => {
+            events.push(event);
+            controller.abort();
+          },
+        },
+      ),
+      isAbort,
+    );
+    assert.equal(events.length, 1);
+  });
+
+  it("a timeout that fired before the body is read fails the call, though the whole body is queued", { timeout: 5000 }, async () => {
+    let counts!: ReturnType<typeof countingReader>["counts"];
+    const transport = transportWith(
+      hubFetch(async (body) => {
+        // The fake ignores the signal and answers after the timeout.
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        const r = countingReader([progress(tokenOf(body), 1, "late"), result(body.id, { ok: true })]);
+        counts = r.counts;
+        return { ...streamingResponse(new ReadableStream()), body: { getReader: () => r.reader } };
+      }),
+      20,
+    );
+    const rec = progressRecorder();
+    await assert.rejects(
+      () => transport.callTool("t", {}, { onProgress: rec.onProgress }),
+      (err: unknown) => {
+        assert.ok(err instanceof HubTransportError);
+        assert.match(err.message, /timed out after 20ms/);
+        return true;
+      },
+    );
+    assert.deepEqual(rec.events, []);
+    assert.equal(counts.reads, 0, "no chunk is read after the timeout");
+    assert.equal(counts.cancelled, 1);
+    assert.equal(counts.released, 1);
+  });
+
+  it("a caller abort before the body is read fails the call, though the stream has ended", async () => {
+    const s = pushStream();
+    const controller = new AbortController();
+    const transport = transportWith(
+      hubFetch(async (body) => {
+        s.send(progress(tokenOf(body), 1, "queued"));
+        s.send(result(body.id, { ok: true }));
+        s.close();
+        controller.abort();
+        return streamingResponse(s.stream);
+      }),
+    );
+    const rec = progressRecorder();
+    await assert.rejects(
+      transport.callTool("t", {}, { onProgress: rec.onProgress, signal: controller.signal }),
+      isAbort,
+    );
+    assert.deepEqual(rec.events, []);
+    assert.equal(s.stream.locked, false);
+  });
+
+  it("an error thrown by onProgress reaches the caller unchanged and cancels the reader", { timeout: 5000 }, async () => {
+    const boom = new Error("caller bug");
+    const s = pushStream();
+    const transport = transportWith(
+      hubFetch(async (body) => {
+        s.send(progress(tokenOf(body), 1, "first"));
+        s.send(progress(tokenOf(body), 2, "second"));
+        // The stream stays open.
+        return streamingResponse(s.stream);
+      }),
+    );
+    let calls = 0;
+    await assert.rejects(
+      transport.callTool(
+        "t",
+        {},
+        {
+          onProgress: () => {
+            calls += 1;
+            throw boom;
+          },
+        },
+      ),
+      (err: unknown) => {
+        assert.equal(err, boom);
+        return true;
+      },
+    );
+    assert.equal(calls, 1);
+    assert.equal(s.cancelled.length, 1, "the reader is cancelled");
+    assert.equal(s.stream.locked, false, "the reader lock is released");
+
+    const buffered = transportWith(
+      hubFetch(async (body) =>
+        bufferedResponse(progress(tokenOf(body), 1, "x") + result(body.id, { ok: true })),
+      ),
+    );
+    const throwBoom = () => {
+      throw boom;
+    };
+    await assert.rejects(
+      buffered.callTool("t", {}, { onProgress: throwBoom }),
+      (err: unknown) => {
+        assert.equal(err, boom);
+        return true;
+      },
+    );
+  });
+});
+
 describe("SseFrameParser", () => {
   it("yields the same frames as decodeSseFrames for every chunk size", () => {
     const text = [
@@ -527,5 +716,20 @@ describe("SseFrameParser", () => {
       parser.end();
       assert.deepEqual(frames, whole, `chunk size ${size}`);
     }
+  });
+
+  it("resumes after a throwing onFrame without emitting earlier frames again", () => {
+    const a = 'data: {"id":1,"result":"a"}\n\n';
+    const b = 'data: {"id":2,"result":"b"}\n\n';
+    const c = 'data: {"id":3,"result":"c"}\n\n';
+    const seen: unknown[] = [];
+    const parser = new SseFrameParser((f) => {
+      seen.push(f.id);
+      if (f.id === 1) throw new Error("callback failed");
+    });
+    assert.throws(() => parser.push(a + b), /callback failed/);
+    parser.push(c);
+    parser.end();
+    assert.deepEqual(seen, [1, 2, 3]);
   });
 });
