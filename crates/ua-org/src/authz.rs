@@ -144,11 +144,15 @@ pub fn anonymous_kind(kind: ActorKind) -> bool {
     kind == ActorKind::Anonymous
 }
 
-/// Fixed refusal message for unauthenticated local/stdio callers when the
-/// store holds any organization other than [`DEFAULT_ORG`] (or `orgs` cannot
-/// be read). Never leaks store counts or SQLite error details.
-const ANONYMOUS_MULTI_ORG_MSG: &str = "authentication required: unauthenticated local/stdio access is \
-    single-organization only; authenticate over HTTP/MCP with a verified credential";
+/// Fixed denial for unauthenticated local/stdio callers when single-organization
+/// mode cannot be established. Never leaks store counts or SQLite error details.
+pub fn anonymous_multi_org_denial() -> UaError {
+    UaError::denied(
+        "auth_required_multi_org",
+        "authentication required: unauthenticated local/stdio access is single-organization only; \
+         authenticate over HTTP/MCP with a verified credential",
+    )
+}
 
 /// Refuse an unauthenticated caller unless `orgs` holds only [`DEFAULT_ORG`].
 ///
@@ -158,7 +162,7 @@ const ANONYMOUS_MULTI_ORG_MSG: &str = "authentication required: unauthenticated 
 pub fn require_single_org_for_anonymous(c: &Connection) -> UaResult<()> {
     match ua_store::org::org_counts(c) {
         Ok(Some(counts)) if !counts.has_non_default() => Ok(()),
-        _ => Err(UaError::denied("auth_required_multi_org", ANONYMOUS_MULTI_ORG_MSG)),
+        _ => Err(anonymous_multi_org_denial()),
     }
 }
 
