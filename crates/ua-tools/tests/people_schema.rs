@@ -152,6 +152,7 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
             ua_tools::families::mcp::SCHEMA_V2_PRINCIPAL_IDS.name,
             ua_store::ledger_anchor::SCHEMA.name,
             ua_store::dispatch_halt::DISPATCH_HALT_PART.name,
+            ua_tools::families::tasks::QUEUE_ORDER.name,
         ])
         .collect();
     assert_eq!(applied, expected, "only the M1 and post-M1 parts were pending");

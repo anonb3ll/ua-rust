@@ -374,6 +374,10 @@ pub fn schema_parts() -> Vec<Part> {
     // task #2977). Hub-scoped control table with nullable `org_id` (`NULL` for
     // global `*`, verified `orgs(id)` for per-org).
     parts.push(ua_store::dispatch_halt::DISPATCH_HALT_PART.into());
+    // The partial expression index in `task_list`'s default queue order
+    // (`idx_tasks_org_queue`). Index only: it needs `tasks.org_id`
+    // (`organization.v1.tools.tasks`) and `tasks.parked_at` (continuity).
+    parts.push(families::tasks::QUEUE_ORDER.into());
     parts
 }
 
