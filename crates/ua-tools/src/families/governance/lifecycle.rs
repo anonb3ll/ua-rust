@@ -38,7 +38,7 @@
 //! operator actions only, for an agent's own label too.
 //!
 //! **Forget** (`agent_forget`, lifecycle operators only) deletes a retired
-//! agent's row, its lifecycle row and its profile bindings, so the label can
+//! agent's row, its lifecycle row, its profile bindings and its seats, so the label can
 //! be registered again; its sessions, notes and revoked tokens stay as
 //! history in its organization. It first revokes, again, every managed
 //! token, OAuth sign-in and session credential issued for the label since
@@ -106,7 +106,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{UaError, UaResult};
-use ua_store::WriteTx;
+use ua_store::{WriteTx, org::OrgWrite};
 
 use super::{clean_reason, now, verified_actor};
 use crate::families::agents;
@@ -1130,7 +1130,7 @@ async fn change(
 
 /// Forget a retired agent of organization `org`: revoke every credential
 /// issued for it since the retire, then delete its agent row, its lifecycle
-/// row and its profile bindings there, so its label is free again. Its
+/// row, its profile bindings and its seats there, so its label is free again. Its
 /// sessions, handoff notes, wake rows and revoked tokens stay in `org` as
 /// history. Refused unless the agent is retired (a retire already refused
 /// it while it held doing claims), for a label hub configuration names (see
@@ -1141,10 +1141,12 @@ async fn change(
 /// Forget acts on the agent's id `id` (slice I7b): it revokes the
 /// credentials bound to the id ([`revoke_credentials`]), deletes the agent
 /// row holding the id, which closes its `principal_names` interval (the
-/// `agents_name_close` trigger, slice I4), and deletes the lifecycle row
-/// and the profile bindings bound to it; rows of the label whose id is
-/// `NULL` go with them, as before. A later registration of the same label
-/// mints a new id, which no row of the forgotten one names.
+/// `agents_name_close` trigger, slice I4), and deletes the lifecycle row,
+/// profile bindings and ID-bound seats matching that id (unbound legacy seats
+/// with `principal_id IS NULL` stay untouched per slice I7d; unbound
+/// lifecycle and profile rows of the label go with them, as before). A later
+/// registration of the same label mints a new id, which no row of the
+/// forgotten one names.
 #[allow(clippy::too_many_arguments)]
 fn forget(
     tx: &mut WriteTx<'_>,
@@ -1248,6 +1250,10 @@ fn forget(
               OR (principal_id IS NULL AND identity = ?2 COLLATE NOCASE))",
         params![org, stored, id],
     )?;
+    let seats = match id {
+        Some(aid) => tx.delete_agent_seats(org, aid)?,
+        None => 0,
+    };
     let event_ulid = agents::emit_ulid(
         tx,
         org,
@@ -1258,6 +1264,7 @@ fn forget(
             "reason": ledger_text(org, reason),
             "agent_rows": agents_deleted,
             "profile_bindings": profiles,
+            "seats_removed": seats,
             "at": at,
         }),
         who,

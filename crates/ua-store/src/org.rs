@@ -918,6 +918,8 @@ pub trait OrgWrite: OrgRead {
     fn insert_seat(&mut self, row: &NewSeat) -> UaResult<()>;
     /// Move a seat, rewriting its subject pair from `row.principal_id`.
     fn update_seat(&mut self, row: &NewSeat) -> UaResult<()>;
+    /// Remove the agent's ID-bound seats in this organization.
+    fn delete_agent_seats(&mut self, org_id: &str, agent_id: &str) -> UaResult<usize>;
     fn insert_service(&mut self, org_id: &str, label: &str) -> UaResult<()>;
     fn set_allow_remote_embedder(&mut self, org_id: &str, allow: bool) -> UaResult<()>;
     fn record(&mut self, channel: &str, payload: Value, originator: &str) -> UaResult<()>;
@@ -1167,6 +1169,13 @@ impl OrgWrite for WriteTx<'_> {
             return Err(UaError::not_found(format!("no seat for {}", row.label)));
         }
         Ok(())
+    }
+
+    fn delete_agent_seats(&mut self, org_id: &str, agent_id: &str) -> UaResult<usize> {
+        Ok(self.execute(
+            "DELETE FROM org_seats WHERE org_id = ?1 AND principal_kind = 'agent' AND principal_id = ?2",
+            params![org_id, agent_id],
+        )?)
     }
 
     fn insert_service(&mut self, org_id: &str, label: &str) -> UaResult<()> {
