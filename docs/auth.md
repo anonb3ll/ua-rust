@@ -44,10 +44,12 @@ every broadcast, while HTTP requests and auth-channel re-checks bypass the
 cache and any failed check invalidates it immediately). A missing or unreadable
 `orgs` table fails closed the same way.
 
-**Local stdio (`ua mcp`).** `ua mcp` over stdio is a local hub-host caller
-(`Caller::local`) with direct access to the hub database; it does not run the
-HTTP `enforce_auth` / multi-organization check and stays an unverified local
-caller regardless of `enforce_auth` or organization count.
+**Local stdio (`ua mcp`) and CLI (`ua call`).** Unverified local callers
+(`Caller::local`) can use these entry points on a single-organization hub with
+only the `default` organization, regardless of `enforce_auth`. Any additional
+organization, active or suspended, or a missing or unreadable `orgs` table
+causes unverified local access to fail closed. To use the HTTP API or the
+HTTP MCP endpoint on a multi-organization hub, supply a verified credential.
 
 There is no identity to scope a read by, so mailboxes and conversations are
 a **message board**:
@@ -73,10 +75,10 @@ a **message board**:
 
 With `enforce_auth` on, none of this applies to HTTP requests: a caller
 reads its own mailbox, and reading every mailbox or conversation needs a
-verified human. A stdio MCP process or a local CLI call does not
-authenticate, so these rules apply to it whatever `enforce_auth` says. The
-one exception is a CLI `--label` that names a configured human identity and
-is confirmed on an interactive terminal: that caller acts as the human.
+verified human. The message board rules apply to unverified stdio and
+local CLI callers on a single-organization hub. A CLI `--label` that names
+a configured human identity and is confirmed on an interactive terminal
+acts as that human.
 
 A 401 carries an RFC 9728 challenge when OAuth is on:
 

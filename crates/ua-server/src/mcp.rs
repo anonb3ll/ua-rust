@@ -188,8 +188,8 @@ impl UaMcp {
     }
 
     /// Re-check the single-organization policy for a live stdio session so
-    /// listing tools/resources fails closed if a second organization is
-    /// created after startup.
+    /// listing tools, resources or prompts fails closed if a second
+    /// organization is created after startup.
     async fn ensure_stdio_allowed(&self) -> Result<(), ErrorData> {
         if self.fixed_caller.is_none() {
             return Ok(());
@@ -515,6 +515,7 @@ impl ServerHandler for UaMcp {
         _request: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
+        self.ensure_stdio_allowed().await?;
         let visible = self.visible_tool_names(&ctx).await;
         if !visible.contains("skill_registry") {
             return Ok(ListPromptsResult::with_all_items(Vec::new()));

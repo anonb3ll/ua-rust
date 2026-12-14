@@ -344,3 +344,46 @@ async fn serve_stdio_refuses_to_start_when_second_org_exists() {
         }
     }
 }
+
+#[test]
+fn local_auth_policy_returns_the_same_denial_for_multi_org_and_missing_table() {
+    let hub = Hub::in_memory(config()).unwrap();
+    ua_server::auth::check_local_auth_policy(&hub).unwrap();
+
+    let expected = ua_tools::people::anonymous_multi_org_denial().to_json();
+    for status in ["active", "suspended"] {
+        let hub = Hub::in_memory(config()).unwrap();
+        insert_org(&hub, "org-b", status);
+        assert_eq!(ua_server::auth::check_local_auth_policy(&hub).unwrap_err().to_json(), expected);
+    }
+
+    hub.db()
+        .write(|tx| {
+            tx.execute("ALTER TABLE orgs RENAME TO unavailable_orgs", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(ua_server::auth::check_local_auth_policy(&hub).unwrap_err().to_json(), expected);
+}
+
+#[cfg(feature = "mcp-server")]
+#[tokio::test]
+async fn stdio_list_prompts_checks_live_policy_without_skill_registry() {
+    use rmcp::ServerHandler;
+    use rmcp::model::NumberOrString;
+    use rmcp::service::{RequestContext, serve_directly};
+    use ua_server::mcp::UaMcp;
+
+    let hub = Hub::in_memory(config()).unwrap();
+    let state = AppState::new(hub.clone(), Arc::new(ua_tools::Registry::default()));
+    let (transport, _client) = tokio::io::duplex(1024);
+    let service = serve_directly(UaMcp::stdio(state, None), transport, None);
+    let mcp = service.service();
+    let context = || RequestContext::new(NumberOrString::Number(1), service.peer().clone());
+
+    assert!(mcp.list_prompts(None, context()).await.unwrap().prompts.is_empty());
+    insert_org(&hub, "org-b", "active");
+    let err = mcp.list_prompts(None, context()).await.unwrap_err();
+    assert_eq!(err.data.unwrap()["reason_code"], "auth_required_multi_org");
+    service.cancel().await.unwrap();
+}
