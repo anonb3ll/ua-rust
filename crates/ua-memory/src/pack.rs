@@ -1,37 +1,51 @@
-//! `context_pack`, slice P2 (`docs/memory.md` §6): the memory an agent
-//! should start a task with, cut to a token budget.
+//! `context_pack`, slices P2 and P3 (`docs/memory.md` §6): the memory an
+//! agent should start a task with, cut to a token budget.
 //!
-//! Two sections, in this order:
+//! Three sections, in this order:
 //!
 //! 1. **task**: notes carrying the evidence ref `task:<id>`, highest salience
 //!    first, ties by note id;
 //! 2. **title**: notes the scoped BM25 leg of `memory_search` matches for the
 //!    task's title plus the query (AND pass first, then OR), ties by note id.
-//!    A note already in the task section is not repeated.
+//!    Together with the task section it stands for the design's first
+//!    section (notes tied to the task);
+//! 3. **decisions**: notes tagged `decision` with salience at least
+//!    [`DECISION_MIN_SALIENCE`] at `org` visibility, owned by a verified human
+//!    (`owner_type = 'human'`, `owner_verified = 1`) or confirmed by one (a
+//!    `helpful` row in `memory_feedback_events` from a verified human),
+//!    highest salience first, ties by note id. The design's `team` reach waits
+//!    for `memory.scope.v2`: no note can be `team`-visible yet, so there is no
+//!    team to resolve.
+//!
+//! A note already in an earlier section is not repeated in a later one.
 //!
 //! Every candidate passes the readers' eligibility rule: the caller's
 //! organization, its `org` notes plus the `private` notes it owns, no
 //! deleted, index, superseded or expired notes, and with `as_of` the notes
-//! valid at that instant. Both sections read through `ua-store`'s scoped
+//! valid at that instant. Every section reads through `ua-store`'s scoped
 //! repository reads under that one rule ([`store_eligibility`] of the
 //! [`Eligibility`] `memory_search` builds): the task section through
 //! `memory_lexical::evidence_linked_ids_scoped`, the title section through
 //! `memory_search`'s own lexical leg, whose candidates and BM25 statistics
-//! come from eligible notes only. Each kept note is then loaded by the
-//! scoped [`note::fetch`], so a note the caller cannot see is never read.
+//! come from eligible notes only, and the decisions section through
+//! `memory_lexical::decision_refs_scoped` with the `decision` tag added to
+//! the same eligibility. Each kept note is then loaded by the scoped
+//! [`note::fetch`], so a note the caller cannot see is never read.
 //!
 //! **Budget.** An item costs the chunker's estimate of its title and content
 //! ([`crate::chunks::CHARS_PER_TOKEN`] characters per token, rounded up).
-//! The pack is always a prefix of the ranked candidates: the first item that
-//! would exceed what is left of the budget ends the pack, and no later
-//! (smaller) item is taken in its place. A first item larger than the whole
-//! budget is not truncated, because a cut note could drop the sentence that
-//! qualifies the rest; the pack is then empty and `stopped_at` names the note
-//! so the caller can fetch it with `memory_get`.
+//! The pack is always a prefix of the ranked candidates, across section
+//! boundaries: the first item that would exceed what is left of the budget
+//! ends the pack, and no later (smaller) item is taken in its place. A first
+//! item larger than the whole budget is not truncated, because a cut note
+//! could drop the sentence that qualifies the rest; the pack is then empty
+//! and `stopped_at` names the note so the caller can fetch it with
+//! `memory_get`.
 //!
-//! **Determinism.** Same notes, same task title, same query, same budget and
-//! same `as_of` give the same pack. Without `as_of`, the clock decides only
-//! which notes have expired.
+//! **Determinism.** Same notes, same feedback, same task title, same query,
+//! same budget and same `as_of` give the same pack. With `as_of`, only
+//! confirmations recorded at or before it count. Without `as_of`, the clock
+//! decides only which notes have expired.
 //!
 //! **Not a recall.** Building a pack is a read only: it writes no access or
 //! recall counter (`memory_search` does), so `recall_maintenance`'s "never
@@ -54,6 +68,12 @@ use super::search::{lexical_leg, round9, store_eligibility};
 pub const MAX_BUDGET: i64 = 200_000;
 /// Most task-linked candidates considered.
 const TASK_CANDIDATES: i64 = 200;
+/// Most decision candidates considered.
+const DECISION_CANDIDATES: i64 = 200;
+/// The tag that marks a decision note.
+pub const DECISION_TAG: &str = "decision";
+/// Lowest salience a decision needs to enter the pack.
+pub const DECISION_MIN_SALIENCE: f64 = 0.7;
 
 /// What to pack. The `context_pack` tool documents each field for agents.
 #[derive(Debug, Clone, Default)]
@@ -108,6 +128,14 @@ fn title_tokens(title: Option<&str>, query: Option<&str>) -> Vec<String> {
         .collect()
 }
 
+/// Decision candidates, through `ua-store`'s scoped repository read under
+/// the same eligibility with the [`DECISION_TAG`] filter added.
+fn decisions(conn: &Connection, elig: &Eligibility) -> UaResult<Vec<memory_lexical::DecisionRef>> {
+    let mut store = store_eligibility(elig);
+    store.tags.push(DECISION_TAG.to_string());
+    memory_lexical::decision_refs_scoped(conn, &store, DECISION_MIN_SALIENCE, DECISION_CANDIDATES)
+}
+
 fn candidates(
     conn: &Connection,
     elig: &Eligibility,
@@ -120,9 +148,32 @@ fn candidates(
             out.push(Candidate { id, section: "task", why: format!("evidence ref task:{t}") });
         }
     }
-    if tokens.is_empty() {
-        return Ok(out);
+    if !tokens.is_empty() {
+        title_candidates(conn, elig, tokens, &mut out)?;
     }
+    let taken: HashSet<String> = out.iter().map(|c| c.id.clone()).collect();
+    for d in decisions(conn, elig)? {
+        if taken.contains(&d.id) {
+            continue;
+        }
+        let by =
+            if d.human_owned { "owned by a verified human" } else { "confirmed helpful by a verified human" };
+        out.push(Candidate {
+            id: d.id,
+            section: "decisions",
+            why: format!("decision, salience {:.2}, {by}", d.salience),
+        });
+    }
+    Ok(out)
+}
+
+/// The title section, appended to `out`: a note already in `out` is skipped.
+fn title_candidates(
+    conn: &Connection,
+    elig: &Eligibility,
+    tokens: &[String],
+    out: &mut Vec<Candidate>,
+) -> UaResult<()> {
     let taken: HashSet<String> = out.iter().map(|c| c.id.clone()).collect();
     let leg = lexical_leg(conn, tokens, elig, false)?;
     // The ranking key `memory_search` gives its lexical leg: AND-pass hits
@@ -146,7 +197,7 @@ fn candidates(
             why: format!("title/query match ({mode}), rank {}", i + 1),
         });
     }
-    Ok(out)
+    Ok(())
 }
 
 fn build(conn: &Connection, req: &PackRequest, elig: &Eligibility, tokens: &[String]) -> UaResult<Value> {
@@ -204,8 +255,8 @@ fn build(conn: &Connection, req: &PackRequest, elig: &Eligibility, tokens: &[Str
 
 /// Build a context pack for `scope`: returns `{items, budget, tokens_used,
 /// candidates, omitted, stopped_at, token_estimate, task_id, as_of?}`. Each
-/// item is a note summary with its `content`, `section` (`task` or
-/// `title`), `why`, `tokens`, `citation` and the untrusted marker. Writes
+/// item is a note summary with its `content`, `section` (`task`, `title`
+/// or `decisions`), `why`, `tokens`, `citation` and the untrusted marker. Writes
 /// nothing.
 pub async fn context_pack(db: &Db, cfg: &Config, scope: &ReadScope, req: PackRequest) -> UaResult<Value> {
     if !(1..=MAX_BUDGET).contains(&req.budget) {

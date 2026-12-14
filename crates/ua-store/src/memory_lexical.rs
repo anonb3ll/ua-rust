@@ -1175,6 +1175,81 @@ pub fn evidence_linked_ids_scoped(
     Ok(out)
 }
 
+/// A candidate of `context_pack`'s decisions section ([`decision_refs_scoped`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecisionRef {
+    /// The note id.
+    pub id: String,
+    /// The note's salience.
+    pub salience: f64,
+    /// Owned by a verified human (`owner_type = 'human'` and
+    /// `owner_verified = 1`); when `false`, a verified human confirmed it.
+    pub human_owned: bool,
+}
+
+/// The decisions `elig` admits, for `context_pack`'s decisions section
+/// (`docs/memory.md` §6): `org`-visible notes with salience at least
+/// `min_salience`, owned by a verified human or confirmed by one (a `helpful`
+/// row in `memory_feedback_events` with `actor_type = 'human'`, recorded at
+/// or before `elig.as_of` when one is set). Highest salience first, ties by
+/// note id, at most `limit`. The caller puts the `decision` tag in
+/// `elig.tags`, so the tag filter is the eligibility's own.
+///
+/// The eligibility predicate is the one the scoped lexical corpus uses, so a
+/// note the caller cannot see is never returned. `team` visibility is not a
+/// tier yet (`memory.scope.v1` refuses it), so `org` is the only reach a
+/// decision can have. A read only: it writes no counter.
+pub fn decision_refs_scoped(
+    conn: &Connection,
+    elig: &MemoryEligibility,
+    min_salience: f64,
+    limit: i64,
+) -> UaResult<Vec<DecisionRef>> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let (filter_sql, mut p) = build_eligibility_sql(elig);
+    let sql = format!(
+        "SELECT m.id, m.author, COALESCE(m.salience, 0.5), \
+                (m.owner_type = 'human' AND m.owner_verified = 1) \
+         FROM memory m WHERE {filter_sql} \
+         AND m.visibility = 'org' \
+         AND COALESCE(m.salience, 0.5) >= ? \
+         AND ((m.owner_type = 'human' AND m.owner_verified = 1) \
+              OR EXISTS (SELECT 1 FROM memory_feedback_events f \
+                          WHERE f.org_id = m.org_id AND f.note_id = m.id \
+                            AND f.actor_type = 'human' AND f.kind = 'helpful' \
+                            AND (? IS NULL OR f.at <= ?))) \
+         ORDER BY COALESCE(m.salience, 0.5) DESC, m.id ASC"
+    );
+    p.push(SqlValue::Real(min_salience));
+    let as_of = elig.as_of.clone().map_or(SqlValue::Null, SqlValue::Text);
+    p.push(as_of.clone());
+    p.push(as_of);
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(p.iter()))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        // An `author` filter applies in Rust, as `EligibleCorpus` applies it,
+        // so the SQL never keys on a principal's label.
+        if let Some(want) = elig.author.as_deref() {
+            match row.get_ref(1)? {
+                rusqlite::types::ValueRef::Text(got) if got == want.as_bytes() => {}
+                _ => continue,
+            }
+        }
+        out.push(DecisionRef {
+            id: row.get(0)?,
+            salience: row.get(2)?,
+            human_owned: row.get::<_, Option<bool>>(3)?.unwrap_or(false),
+        });
+        if out.len() as i64 >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// Bulk-insert `count` synthetic notes in a single transaction for the
 /// 100,000-note stopword-heavy lexical latency benchmark (`docs/memory.md` §3,
 /// acceptance item 29).

@@ -1,8 +1,11 @@
-//! `context_pack`, slice P2 (task #3011, `docs/memory.md` §6): notes tied to
-//! the task by a `task:<id>` evidence ref, then scoped title matches, cut to
-//! a token budget at 4 characters per token. Every candidate passes the
-//! readers' one eligibility filter, the pack is deterministic for the same
-//! state and `as_of`, and building it counts no access or recall.
+//! `context_pack`, slices P2 (task #3011) and P3 (task #3050),
+//! `docs/memory.md` §6: notes tied to the task by a `task:<id>` evidence ref,
+//! then scoped title matches, then decisions a verified human wrote or
+//! confirmed, cut to a token budget at 4 characters per token. Every
+//! candidate passes the readers' one eligibility filter, the pack is
+//! deterministic for the same state and `as_of`, and building it counts no
+//! access or recall. `memory_feedback` records who gave each signal in
+//! `memory_feedback_events`.
 //!
 //! Every call goes through `builtin_registry().call(..)`. Every value is fake.
 
@@ -16,6 +19,9 @@ const OTHER: &str = "builder-pack-2";
 /// Agent labels are one hub-wide namespace, so org B's agent has its own.
 const AGENT_B: &str = "builder-pack-b1";
 const CLOCK: &str = "2026-06-01T00:00:00+00:00";
+/// The configured human identity (bootstrapped to a membership, so its own
+/// notes are `owner_verified`).
+const HUMAN: &str = "operator";
 
 fn caller(label: &str, org: &str) -> Caller {
     Caller {
@@ -31,6 +37,29 @@ fn caller(label: &str, org: &str) -> Caller {
     }
 }
 
+/// The configured human, verified as itself.
+fn human() -> Caller {
+    Caller {
+        label: HUMAN.into(),
+        kind: ActorKind::Human,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Mcp,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    }
+}
+
+/// A caller with no verified credential.
+fn anonymous() -> Caller {
+    Caller { kind: ActorKind::Anonymous, ..caller("anon-pack-claim", DEFAULT_ORG) }
+}
+
+/// `(org_id, note_id, actor_type, actor, kind, at)` of a feedback row.
+type FeedbackRow = (String, String, String, String, String, String);
+
 /// `(id, access_count, recalled_count, last_accessed, last_recalled_at)`.
 type Counters = (String, i64, i64, Option<String>, Option<String>);
 
@@ -42,12 +71,26 @@ struct H {
 
 impl H {
     fn new() -> Self {
+        Self::build(true)
+    }
+
+    /// The default organization only: an unauthenticated caller may act
+    /// there (a hub with a second organization refuses one).
+    fn single_org() -> Self {
+        Self::build(false)
+    }
+
+    fn build(second_org: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = Config::for_home(dir.path());
         cfg.embed_model = "pack-lexical-only-model".into();
         cfg.clock = ua_core::time::Clock::fixed(CLOCK).unwrap();
+        cfg.human_identities = vec![HUMAN.into()];
         let hub = Hub::in_memory(cfg).unwrap();
         ua_tools::people::bootstrap(&hub).unwrap();
+        if !second_org {
+            return Self { hub, reg: builtin_registry(), _dir: dir };
+        }
         hub.db()
             .write(|tx| {
                 tx.execute(
@@ -113,6 +156,52 @@ impl H {
                 Ok(rows.collect::<Result<_, _>>()?)
             })
             .unwrap()
+    }
+}
+
+impl H {
+    /// Every `memory_feedback_events` row, in insertion order.
+    fn feedback_rows(&self) -> Vec<FeedbackRow> {
+        self.hub
+            .db()
+            .read(|c| {
+                let mut stmt = c.prepare(
+                    "SELECT org_id, note_id, actor_type, actor, kind, at FROM memory_feedback_events ORDER BY seq",
+                )?;
+                let rows = stmt.query_map([], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+                })?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .unwrap()
+    }
+
+    /// Run `sql` with `id` bound as `?1` (test-only state changes the tools
+    /// cannot make, such as an unverified human owner).
+    fn exec(&self, sql: &'static str, id: &str) {
+        let id = id.to_string();
+        self.hub
+            .db()
+            .write(move |tx| {
+                assert_eq!(tx.execute(sql, [&id])?, 1, "{sql}");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// A decision note saved by `who`: tagged `decision`, `org`-visible.
+    async fn decision(&self, who: &Caller, title: &str, salience: f64) -> String {
+        self.save(
+            who,
+            json!({
+                "title": title,
+                "content": format!("{title} decision body"),
+                "tags": ["decision"],
+                "salience": salience,
+                "visibility": "org",
+            }),
+        )
+        .await
     }
 }
 
@@ -462,4 +551,320 @@ async fn peer_cannot_steer_note_into_task_pack_via_task_evidence_ref() {
     .await;
     let p2 = h.ok(&owner, "context_pack", json!({ "task_id": t2, "budget": 10_000 })).await;
     assert_eq!(ids(&p2), [note], "{p2}");
+}
+
+// ── Slice P3: decisions and feedback events (task #3050) ──────────────────
+
+#[tokio::test]
+async fn decisions_follow_the_task_and_title_sections_once_each() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let op = human();
+    let t = h.task(&a, "Pelicanfake schema rollout").await;
+    let ev = format!("task:{t}");
+    let linked = h
+        .save(&a, json!({ "title": "Linked", "content": "gannetfake linked body", "evidence": [ev], "visibility": "org" }))
+        .await;
+    let high = h.decision(&op, "Cormorantfake retention", 0.8).await;
+    let low = h.decision(&op, "Shagfake retention", 0.7).await;
+    // Equal salience breaks by note id.
+    let tie_a = h.decision(&op, "Ternfake retention", 0.75).await;
+    let tie_b = h.decision(&op, "Skuafake retention", 0.75).await;
+    let mut ties = vec![tie_a.clone(), tie_b.clone()];
+    ties.sort();
+    // A decision already in the task section, and one the title matches:
+    // each appears once, in its first section.
+    let in_task = h
+        .save(
+            &op,
+            json!({
+                "title": "Pelicanfake linked decision",
+                "content": "pelicanfake decided body",
+                "tags": ["decision"],
+                "salience": 0.8,
+                "visibility": "org",
+                "evidence": [ev],
+            }),
+        )
+        .await;
+    let in_title = h.decision(&op, "Pelicanfake schema rollout decision", 0.8).await;
+
+    let p = h.ok(&a, "context_pack", json!({ "task_id": t, "budget": 100_000 })).await;
+    let got = ids(&p);
+    let secs = sections(&p);
+    assert_eq!(secs.iter().filter(|s| *s == "task").count(), 2, "{p}");
+    assert_eq!(secs.first().map(String::as_str), Some("task"), "{p}");
+    let first_decision = secs.iter().position(|s| s == "decisions").expect("a decisions section");
+    assert!(secs[first_decision..].iter().all(|s| s == "decisions"), "decisions come last: {p}");
+    assert!(secs[..first_decision].iter().all(|s| s == "task" || s == "title"), "{p}");
+    // The linked decision has the higher salience (0.8 against the default 0.5).
+    assert_eq!(got[..2], [in_task.clone(), linked.clone()], "{p}");
+    assert!(got[2..first_decision].contains(&in_title), "{p}");
+    assert_eq!(got[first_decision..], [high.clone(), ties[0].clone(), ties[1].clone(), low.clone()], "{p}");
+    for id in [&in_task, &in_title] {
+        assert_eq!(got.iter().filter(|g| *g == id).count(), 1, "{id} listed once: {p}");
+    }
+    for item in &p["items"].as_array().unwrap()[first_decision..] {
+        assert_eq!(item["citation"]["section"], "decisions");
+        assert_eq!(item["citation"]["note_id"], item["id"]);
+        assert_eq!(item["trust"]["level"], "untrusted");
+        assert!(item["why"].as_str().unwrap().contains("owned by a verified human"), "{item}");
+        assert!(item["owner_type"].is_string(), "{item}");
+    }
+}
+
+#[tokio::test]
+async fn a_decision_needs_a_verified_human_owner_or_a_verified_human_confirmation() {
+    let h = H::single_org();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let other = h.bound(OTHER, DEFAULT_ORG).await;
+    let op = human();
+    let anon = anonymous();
+
+    let by_human = h.decision(&op, "Avocetfake human", 0.75).await;
+    let by_agent = h.decision(&a, "Avocetfake agent", 0.75).await;
+    // An anonymous note claiming the human's name does not borrow its proof.
+    let by_anon = h
+        .save(
+            &anon,
+            json!({
+                "title": "Avocetfake anon",
+                "content": "avocetfake anonymous body",
+                "tags": ["decision"],
+                "salience": 0.75,
+                "visibility": "org",
+                "author": HUMAN,
+            }),
+        )
+        .await;
+    // A human-owned note whose owner was never proven (as the backfill
+    // leaves one) is no verified human's.
+    let unproven = h.decision(&op, "Avocetfake unproven", 0.75).await;
+    h.exec("UPDATE memory SET owner_verified = 0 WHERE id = ?1", &unproven);
+
+    let pack = |who: Caller| {
+        let h = &h;
+        async move { h.ok(&who, "context_pack", json!({ "query": "zzznomatchfake", "budget": 100_000 })).await }
+    };
+    let p = pack(a.clone()).await;
+    assert_eq!(ids(&p), [by_human.clone()], "{p}");
+
+    // Another agent's upvote does not confirm, nor the anonymous caller's.
+    h.ok(&other, "memory_feedback", json!({ "id": by_agent, "signal": "helpful" })).await;
+    h.ok(&a, "memory_feedback", json!({ "id": by_agent, "signal": "helpful" })).await;
+    h.ok(&anon, "memory_feedback", json!({ "id": by_anon, "signal": "helpful" })).await;
+    let p = pack(a.clone()).await;
+    assert_eq!(ids(&p), [by_human.clone()], "{p}");
+
+    // A verified human's non-helpful signal does not confirm either.
+    h.ok(&op, "memory_feedback", json!({ "id": by_agent, "signal": "stale" })).await;
+    assert_eq!(ids(&pack(a.clone()).await), [by_human.clone()]);
+
+    // A verified human marks it helpful: now it is in, after the
+    // human-owned one (equal salience, so by note id).
+    h.ok(&op, "memory_feedback", json!({ "id": by_agent, "signal": "helpful" })).await;
+    let p = pack(a.clone()).await;
+    let mut want = vec![by_human.clone(), by_agent.clone()];
+    want.sort();
+    assert_eq!(ids(&p), want, "{p}");
+    let item = p["items"].as_array().unwrap().iter().find(|i| i["id"] == by_agent.as_str()).unwrap();
+    assert!(item["why"].as_str().unwrap().contains("confirmed helpful by a verified human"), "{item}");
+    assert_eq!(item["section"], "decisions");
+    for hidden in [&by_anon, &unproven] {
+        assert!(!ids(&p).contains(hidden), "{hidden}: {p}");
+    }
+}
+
+#[tokio::test]
+async fn decision_salience_floor_and_private_visibility() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let op = human();
+    let below = h.decision(&op, "Ploverfake below", 0.69).await;
+    let at_floor = h.decision(&op, "Ploverfake floor", 0.7).await;
+    let private = h
+        .save(
+            &op,
+            json!({
+                "title": "Ploverfake private",
+                "content": "ploverfake private decision",
+                "tags": ["decision"],
+                "salience": 0.9,
+                "visibility": "private",
+            }),
+        )
+        .await;
+    // Untagged, high salience, human-owned: not a decision.
+    let untagged = h
+        .save(&op, json!({ "title": "Ploverfake plain", "content": "plain note", "salience": 0.9, "visibility": "org" }))
+        .await;
+
+    for who in [a.clone(), op.clone()] {
+        let p = h.ok(&who, "context_pack", json!({ "query": "zzznomatchfake", "budget": 100_000 })).await;
+        assert_eq!(ids(&p), [at_floor.clone()], "{p}");
+        for hidden in [&below, &private, &untagged] {
+            assert!(!ids(&p).contains(hidden), "{hidden}: {p}");
+        }
+    }
+    // The owner can still read its private note: it is the tier, not the
+    // scope, that keeps it out.
+    let got = h.ok(&op, "memory_get", json!({ "id": private })).await;
+    assert_eq!(got["id"], private.as_str(), "{got}");
+}
+
+#[tokio::test]
+async fn the_budget_prefix_runs_across_the_section_boundary() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let op = human();
+    let t = h.task(&a, "Unrelated chore").await;
+    let ev = format!("task:{t}");
+    let linked = h
+        .save(&a, json!({ "title": "k", "content": TEN_TOKENS, "evidence": [ev], "visibility": "org" }))
+        .await;
+    let d1 = h
+        .save(
+            &op,
+            json!({ "title": "k", "content": "kestrelfake decision one body text 1x", "tags": ["decision"], "salience": 0.8, "visibility": "org" }),
+        )
+        .await;
+    let d2 = h
+        .save(
+            &op,
+            json!({ "title": "k", "content": "kestrelfake decision two body text 2x", "tags": ["decision"], "salience": 0.75, "visibility": "org" }),
+        )
+        .await;
+
+    let p = h.ok(&a, "context_pack", json!({ "task_id": t, "budget": 30 })).await;
+    assert_eq!(ids(&p), [linked.clone(), d1.clone(), d2.clone()], "{p}");
+    assert_eq!(p["tokens_used"], 30);
+
+    // The second decision does not fit: it ends the pack and is named.
+    let p = h.ok(&a, "context_pack", json!({ "task_id": t, "budget": 25 })).await;
+    assert_eq!(ids(&p), [linked.clone(), d1.clone()], "{p}");
+    assert_eq!(p["stopped_at"]["id"], d2.as_str());
+    assert_eq!(p["stopped_at"]["section"], "decisions");
+
+    // A task note that does not fit ends the pack before any decision, even
+    // a smaller one.
+    let tiny = h
+        .save(&op, json!({ "title": "k", "content": "tiny", "tags": ["decision"], "salience": 0.9, "visibility": "org" }))
+        .await;
+    let p = h.ok(&a, "context_pack", json!({ "task_id": t, "budget": 9 })).await;
+    assert!(ids(&p).is_empty(), "{p}");
+    assert_eq!(p["stopped_at"]["id"], linked.as_str());
+    assert_eq!(p["stopped_at"]["section"], "task");
+    assert!(!p.to_string().contains(tiny.as_str()), "{p}");
+}
+
+#[tokio::test]
+async fn decisions_are_deterministic_and_honour_as_of_for_confirmations() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let op = human();
+    let owned = h.decision(&op, "Curlewfake owned", 0.8).await;
+    let confirmed = h.decision(&a, "Curlewfake confirmed", 0.75).await;
+    h.ok(&op, "memory_feedback", json!({ "id": confirmed, "signal": "helpful" })).await;
+
+    let args = json!({ "query": "zzznomatchfake", "budget": 100_000 });
+    let one = h.ok(&a, "context_pack", args.clone()).await;
+    let two = h.ok(&a, "context_pack", args).await;
+    assert_eq!(one, two);
+    assert_eq!(ids(&one), [owned.clone(), confirmed.clone()], "{one}");
+
+    // The confirmation happened later than the note (the clock is fixed, so
+    // move the row): a pack as of an instant before it leaves the note out,
+    // one after it takes it in, and each repeats exactly.
+    h.exec(
+        "UPDATE memory_feedback_events SET at = '2026-08-01T00:00:00+00:00' WHERE note_id = ?1",
+        &confirmed,
+    );
+    let before =
+        json!({ "query": "zzznomatchfake", "budget": 100_000, "as_of": "2026-07-01T00:00:00+00:00" });
+    let p1 = h.ok(&a, "context_pack", before.clone()).await;
+    assert_eq!(p1, h.ok(&a, "context_pack", before).await);
+    assert_eq!(ids(&p1), [owned.clone()], "{p1}");
+    let after = json!({ "query": "zzznomatchfake", "budget": 100_000, "as_of": "2026-09-01T00:00:00+00:00" });
+    let p2 = h.ok(&a, "context_pack", after.clone()).await;
+    assert_eq!(p2, h.ok(&a, "context_pack", after).await);
+    assert_eq!(ids(&p2), [owned.clone(), confirmed.clone()], "{p2}");
+    // Before any note existed, no decision qualifies.
+    let p3 = h
+        .ok(
+            &a,
+            "context_pack",
+            json!({ "query": "zzznomatchfake", "budget": 100_000, "as_of": "2026-01-01T00:00:00+00:00" }),
+        )
+        .await;
+    assert!(ids(&p3).is_empty(), "{p3}");
+}
+
+#[tokio::test]
+async fn decision_pack_reads_leave_access_counters_unchanged() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let op = human();
+    h.decision(&op, "Dunlinfake owned", 0.8).await;
+    let confirmed = h.decision(&a, "Dunlinfake confirmed", 0.75).await;
+    h.ok(&op, "memory_feedback", json!({ "id": confirmed, "signal": "helpful" })).await;
+
+    let before = h.counters();
+    let events = h.feedback_rows();
+    for _ in 0..3 {
+        let p = h.ok(&a, "context_pack", json!({ "query": "zzznomatchfake", "budget": 100_000 })).await;
+        assert_eq!(ids(&p).len(), 2, "{p}");
+    }
+    assert_eq!(h.counters(), before, "context_pack must not count accesses or recalls");
+    assert_eq!(h.feedback_rows(), events, "context_pack writes no feedback row");
+}
+
+#[tokio::test]
+async fn memory_feedback_records_one_event_per_call_with_the_actor_type() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let b = h.bound(AGENT_B, ORG_B).await;
+    let op = human();
+    let note = h
+        .save(&a, json!({ "title": "Sanderlingfake", "content": "sanderlingfake body", "visibility": "org" }))
+        .await;
+
+    h.ok(&op, "memory_feedback", json!({ "id": note, "signal": "helpful" })).await;
+    h.ok(&a, "memory_feedback", json!({ "id": note, "signal": " Wrong " })).await;
+    let row = |actor_type: &str, actor: &str, kind: &str| -> FeedbackRow {
+        (DEFAULT_ORG.into(), note.clone(), actor_type.into(), actor.into(), kind.into(), CLOCK.into())
+    };
+    assert_eq!(h.feedback_rows(), [row("human", HUMAN, "helpful"), row("agent", AGENT, "wrong")]);
+
+    // A refused call writes nothing: a bad signal, a missing note, another
+    // organization's note.
+    let e = h.call(&op, "memory_feedback", json!({ "id": note, "signal": "great" })).await.unwrap_err();
+    assert_eq!(e.code(), "invalid_argument", "{e}");
+    assert!(
+        h.call(&op, "memory_feedback", json!({ "id": "nosuchnotefake", "signal": "helpful" })).await.is_err()
+    );
+    assert!(h.call(&b, "memory_feedback", json!({ "id": note, "signal": "helpful" })).await.is_err());
+    assert_eq!(h.feedback_rows().len(), 2);
+
+    // The counters moved with the rows, in the same call.
+    let got = h.ok(&op, "memory_get", json!({ "id": note })).await;
+    assert_eq!(got["feedback_helpful"], 1, "{got}");
+
+    // An unauthenticated caller (on a single-organization hub, where one may
+    // act) is no verified human: its row says agent, under its claimed label.
+    let h = H::single_org();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let note =
+        h.save(&a, json!({ "title": "Knotfake", "content": "knotfake body", "visibility": "org" })).await;
+    h.ok(&anonymous(), "memory_feedback", json!({ "id": note, "signal": "helpful" })).await;
+    assert_eq!(
+        h.feedback_rows(),
+        [(
+            DEFAULT_ORG.into(),
+            note,
+            "agent".into(),
+            "anon-pack-claim".into(),
+            "helpful".into(),
+            CLOCK.into()
+        )]
+    );
 }

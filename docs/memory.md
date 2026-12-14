@@ -100,7 +100,7 @@ result is "as good as or better than a leading memory system" is currently
 | 3. Scoped recall | `organization.v2.people` (owner backfill); `teams` wait for `organization.v3` | `memory.scope.v1` (private/org), `memory.scope.v2` (team) |
 | 4. Link store, consolidation, workbench | step 3 | `memory.links.v1`, `memory.consolidation.v1` |
 | 5. Graph leg | step 4 | none |
-| 6. Context pack, distillation | step 3 | `memory.episodes.v1` |
+| 6. Context pack, distillation | step 3 | `memory.feedback.v1` (built), `memory.episodes.v1` |
 
 ### 1. Evidence
 
@@ -1117,10 +1117,35 @@ smaller later item takes its place, and an item is never truncated. A first
 item larger than the whole budget leaves the pack empty, and `stopped_at` names
 that item. Each item carries `citation: {note_id, section}`, `why`, its owners
 and the untrusted marker. The task's title is read as it is now, also under
-`as_of`. The pack writes no access or recall counter. Still to build:
-decisions, episodes, contradictions, entity matches, the `session_packet`
-replacement, hook delivery and its marker, `memory_feedback_events` and the MCP
-resource.
+`as_of`. The pack writes no access or recall counter.
+
+**Slice P3 (built, task #3050).** `memory_feedback_events` exists as schema
+part `memory.feedback.v1` (the DDL above, plus an index led by `org_id` and a
+fence keeping each row in its note's organization), with its generated
+organization triggers and no-move guards in
+`organization.v1.memory_feedback_events`. `memory_feedback` writes one row per
+call through `ua_store::memory_feedback::record`, in the transaction that
+updates the counters: `actor_type` is `human` only when `ua_org::authz::human`
+holds for the caller (every other caller, a signed-in member included, records
+`agent`), `actor` is the caller's label (attribution, never a lookup key),
+`kind` the signal, `at` the clock inside the write. Human-confirmed means a
+`helpful` row (the signal that also counts as an upvote) with
+`actor_type = 'human'`. The pack gains a third section, **decisions**, after
+the task and title sections (which together stand for the first section
+above): notes tagged `decision` with salience ≥ 0.7 at `org` visibility, owned
+by a verified human (`owner_type = 'human'`, `owner_verified = 1`) or
+human-confirmed, highest salience first, ties by note id, a note in an earlier
+section not repeated. It reads through
+`memory_lexical::decision_refs_scoped` under the same eligibility, with the
+`decision` tag added to its tag filter. `team` reach waits for
+`memory.scope.v2`: no note can be `team`-visible yet (`memory.scope.v1`
+refuses the tier), so there is no team to resolve and `org` is the only reach a
+decision has. Under `as_of`, only confirmations recorded at or before it count.
+The budget's prefix rule runs across the section boundary. Each decision cites
+`section: "decisions"` and says in `why` whether a verified human owns or
+confirmed it. Still to build: episodes, contradictions, entity matches, team
+reach (with `memory.scope.v2`), the `session_packet` replacement, hook delivery
+and its marker, and the MCP resource.
 
 **Delivery and fencing.** Delivery is per harness through harness-config
 bundles: a session-start hook where the harness has one, otherwise a rules line

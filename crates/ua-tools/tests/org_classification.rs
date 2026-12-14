@@ -126,6 +126,7 @@ const TENANT: &[&str] = &[
     "memory_versions",
     "memory_embeddings",
     "memory_chunks",
+    "memory_feedback_events",
     // approvals and policy
     "approvals",
     "policy_authorizations",
@@ -947,6 +948,7 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "ledger_anchors",
         "ledger_anchor_state",
         "dispatch_halts",
+        "memory_feedback_events",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)
