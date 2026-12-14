@@ -105,6 +105,12 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
+      # ingress_guard runs an offline `cargo metadata --all-features`, which
+      # needs every platform's crates on disk; a build does not download
+      # target-specific packages, so it passed only while the cache held them
+      # (it failed on `android_system_properties` once Cargo.lock changed,
+      # #3044). `cargo fetch` downloads all of them, as in `check-shard`.
+      - run: cargo fetch
       - run: cargo nextest run --workspace --no-tests=pass
       - run: cargo nextest run --workspace --no-tests=pass --no-default-features
       - run: cargo test --workspace --doc
