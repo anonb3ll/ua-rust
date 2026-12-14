@@ -913,7 +913,7 @@ column change.
 **`memory.sync.links.v1`** (after `memory.links.v1`): feed rows and epoch
 bumps on `memory_links` changes.
 
-**`memory.sync.feedback.v1`** (after `memory.episodes.v1`): a feed row for the
+**`memory.sync.feedback.v1`** (after `memory.feedback.v1`): a feed row for the
 note on each `memory_feedback_events` insert.
 
 **`memory.sync.authz.v1`** (after `organization.v3` and the lifecycle

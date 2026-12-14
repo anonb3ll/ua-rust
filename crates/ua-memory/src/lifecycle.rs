@@ -6,6 +6,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use ua_core::{Caller, Config, UaError, UaResult};
 use ua_store::Db;
+use ua_store::memory_feedback::{self, FeedbackActor, FeedbackEvent};
 
 use super::note::{
     self, DELETED_BY_HUMAN_TAG, DELETED_TAG, SUPERSEDED_BY_HUMAN_TAG, assert_privileged, emit, json_list,
@@ -280,14 +281,21 @@ const SIGNALS: [(&str, &str); 4] = [
 /// Record `signal` (`helpful`, `not_helpful`, `stale` or `wrong`) on note
 /// `id` of the caller's organization. Returns the note's counters and its
 /// `confidence_posterior`.
+///
+/// Besides the counters, writes one `memory_feedback_events` row in the same
+/// transaction (`docs/memory.md` §6): `actor_type` is `human` only for a
+/// verified human caller (`ua_org::authz::human`), `actor` the caller's
+/// label (attribution), `kind` the signal. A `helpful` row from a verified
+/// human is what makes a note "human-confirmed" for `context_pack`.
 pub async fn feedback(db: &Db, cfg: &Config, caller: &Caller, id: String, signal: String) -> UaResult<Value> {
     let signal = signal.trim().to_lowercase();
     let Some((_, column)) = SIGNALS.iter().find(|(s, _)| *s == signal) else {
         return Err(UaError::invalid("signal must be one of helpful, not_helpful, stale, wrong"));
     };
     let column = *column;
-    let (who, label, org, now) =
-        (caller.clone(), caller.label.clone(), caller.org_id.clone(), cfg.clock.now());
+    let actor_type = if ua_org::authz::human(caller) { FeedbackActor::Human } else { FeedbackActor::Agent };
+    let (who, label, org, now, clock) =
+        (caller.clone(), caller.label.clone(), caller.org_id.clone(), cfg.clock.now(), cfg.clock);
     db.write_async(move |tx| {
         note::require_org(tx, &org)?;
         let scope = ReadScope::for_caller(tx, &who)?;
@@ -298,6 +306,12 @@ pub async fn feedback(db: &Db, cfg: &Config, caller: &Caller, id: String, signal
         tx.execute(
             &format!("UPDATE memory SET {column} = {column} + 1{upvote} WHERE id = ?1 AND org_id = ?2"),
             params![id, org],
+        )?;
+        // Read inside the write, so event times follow commit order.
+        let at = clock.now();
+        memory_feedback::record(
+            tx,
+            &FeedbackEvent { org_id: &org, note_id: &id, actor_type, actor: &label, kind: &signal, at: &at },
         )?;
         emit(tx, &org, "agent.memory.feedback", json!({ "id": id, "signal": signal }), &label)?;
         let n = note::require(tx, &scope, &id)?;

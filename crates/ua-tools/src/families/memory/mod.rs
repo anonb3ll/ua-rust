@@ -39,8 +39,8 @@ pub use ua_memory::maintenance::{
 pub(crate) use ua_memory::mark_untrusted;
 pub use ua_memory::models;
 pub use ua_memory::schema::{
-    CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, ORG_SCOPE, SCHEMA, SCOPE_BACKFILL_PART, SCOPE_PART,
-    TENANT_PART, VERSIONS_SCHEMA,
+    CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, FEEDBACK_SCHEMA, FEEDBACK_TENANT_PART, ORG_SCOPE,
+    SCHEMA, SCOPE_BACKFILL_PART, SCOPE_PART, TENANT_PART, VERSIONS_SCHEMA,
 };
 pub use ua_memory::scope;
 
@@ -412,8 +412,9 @@ fn register_lifecycle(r: &mut Registry) {
         tool(
             "memory_feedback",
             "Record helpful / not_helpful / stale / wrong on a memory note. The counts form a Beta posterior that \
-             feeds search ranking; content and updated_at are not touched. Returns the counters and \
-             confidence_posterior.",
+             feeds search ranking; content and updated_at are not touched. Each call also records one feedback \
+             event (human or agent, by the verified caller); a verified human's helpful vote confirms a decision \
+             note for context_pack. Returns the counters and confidence_posterior.",
             feedback,
         )
         .family("memory"),
@@ -540,8 +541,10 @@ fn register_pack(r: &mut Registry) {
             "context_pack",
             "Memory to start a task with, cut to a token budget. Sections, in order: notes carrying the evidence \
              ref task:<task_id> (highest salience first), then notes matching the task's title and the query by \
-             scoped BM25 (all-terms matches first). Ties break by note id; the same notes and as_of give the \
-             same pack. Only notes you can read (your organization's org notes and your own private notes; no \
+             scoped BM25 (all-terms matches first), then decisions: org-visible notes tagged decision with \
+             salience >= 0.7 that a verified human owns or marked helpful (highest salience first). A note \
+             appears once, in its first section. Ties break by note id; the same notes, feedback and as_of give \
+             the same pack. Only notes you can read (your organization's org notes and your own private notes; no \
              deleted, superseded or expired notes) are considered. Budget: 4 characters per token over title \
              and content; the pack stops at the first note that does not fit (stopped_at names it) and never \
              truncates one. Does not count as an access or a recall. Returns {items: [{id, title, content, \

@@ -271,8 +271,58 @@ pub fn org_parts() -> Vec<Part> {
         CHUNKS_SCHEMA.into(),
         CHUNKS_TENANT_PART.into(),
         SCOPE_PART.into(),
+        FEEDBACK_SCHEMA.into(),
+        FEEDBACK_TENANT_PART.into(),
     ]
 }
+
+/// The name of [`FEEDBACK_SCHEMA`].
+pub const FEEDBACK_PART_NAME: &str = "memory.feedback.v1";
+
+/// `memory.feedback.v1` (`docs/memory.md` §6, "Confirmation is recorded"):
+/// one row per `memory_feedback` call, written in the same transaction as
+/// the note's counters, so "confirmed by a verified human" can be evaluated.
+///
+/// - `actor_type` is `human` only for a verified human caller
+///   (`ua_org::authz::human`); every other caller records `agent`.
+/// - `actor` is attribution (the caller's label at the time), never a
+///   lookup key.
+/// - `kind` is the signal (`helpful`, `not_helpful`, `stale`, `wrong`).
+///
+/// Born tenant-scoped (`org_id NOT NULL`), with a fence that keeps a row in
+/// its note's organization; [`FEEDBACK_TENANT_PART`] adds the generated
+/// organization triggers and the no-move guards.
+pub const FEEDBACK_SCHEMA: SchemaPart = SchemaPart {
+    name: FEEDBACK_PART_NAME,
+    sql: "
+CREATE TABLE IF NOT EXISTS memory_feedback_events (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id     TEXT NOT NULL,
+    note_id    TEXT NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+    actor_type TEXT NOT NULL CHECK (actor_type IN ('human','agent')),
+    actor      TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_memory_feedback_events_note
+    ON memory_feedback_events(org_id, note_id, actor_type, kind);
+CREATE TRIGGER IF NOT EXISTS memory_feedback_events_org_fence
+BEFORE INSERT ON memory_feedback_events
+WHEN NEW.org_id IS NOT (SELECT org_id FROM memory WHERE id = NEW.note_id)
+BEGIN SELECT RAISE(ABORT, 'memory_feedback_events org_id differs from its note'); END;
+CREATE TRIGGER IF NOT EXISTS memory_feedback_events_org_fence_update
+BEFORE UPDATE OF note_id ON memory_feedback_events
+WHEN NEW.org_id IS NOT (SELECT org_id FROM memory WHERE id = NEW.note_id)
+BEGIN SELECT RAISE(ABORT, 'memory_feedback_events org_id differs from its note'); END;
+",
+};
+
+/// `organization.v1.memory_feedback_events`: the generated
+/// `memory_feedback_events_org_exists` / `_org_immutable` triggers and the
+/// no-move guards. The table already carries `org_id NOT NULL` from
+/// [`FEEDBACK_SCHEMA`].
+pub const FEEDBACK_TENANT_PART: Procedure =
+    ua_store::org::tenant_part("organization.v1.memory_feedback_events", &["memory_feedback_events"]);
 
 /// The name of [`SCOPE_PART`].
 pub const SCOPE_PART_NAME: &str = "memory.scope.v1";
