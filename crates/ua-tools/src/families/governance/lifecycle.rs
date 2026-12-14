@@ -1141,10 +1141,12 @@ async fn change(
 /// Forget acts on the agent's id `id` (slice I7b): it revokes the
 /// credentials bound to the id ([`revoke_credentials`]), deletes the agent
 /// row holding the id, which closes its `principal_names` interval (the
-/// `agents_name_close` trigger, slice I4), and deletes the lifecycle row
-/// and the profile bindings and seats bound to it; rows of the label whose id is
-/// `NULL` go with them, as before. A later registration of the same label
-/// mints a new id, which no row of the forgotten one names.
+/// `agents_name_close` trigger, slice I4), and deletes the lifecycle row,
+/// profile bindings and ID-bound seats matching that id (unbound legacy seats
+/// with `principal_id IS NULL` stay untouched per slice I7d; unbound
+/// lifecycle and profile rows of the label go with them, as before). A later
+/// registration of the same label mints a new id, which no row of the
+/// forgotten one names.
 #[allow(clippy::too_many_arguments)]
 fn forget(
     tx: &mut WriteTx<'_>,
@@ -1248,7 +1250,10 @@ fn forget(
               OR (principal_id IS NULL AND identity = ?2 COLLATE NOCASE))",
         params![org, stored, id],
     )?;
-    let seats = tx.delete_agent_seats(org, &stored, id)?;
+    let seats = match id {
+        Some(aid) => tx.delete_agent_seats(org, aid)?,
+        None => 0,
+    };
     let event_ulid = agents::emit_ulid(
         tx,
         org,

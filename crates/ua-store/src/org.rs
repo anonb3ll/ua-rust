@@ -918,9 +918,8 @@ pub trait OrgWrite: OrgRead {
     fn insert_seat(&mut self, row: &NewSeat) -> UaResult<()>;
     /// Move a seat, rewriting its subject pair from `row.principal_id`.
     fn update_seat(&mut self, row: &NewSeat) -> UaResult<()>;
-    /// Remove the agent's seats in this organization, including any legacy
-    /// seat still matched by its label.
-    fn delete_agent_seats(&mut self, org_id: &str, label: &str, agent_id: Option<&str>) -> UaResult<usize>;
+    /// Remove the agent's ID-bound seats in this organization.
+    fn delete_agent_seats(&mut self, org_id: &str, agent_id: &str) -> UaResult<usize>;
     fn insert_service(&mut self, org_id: &str, label: &str) -> UaResult<()>;
     fn set_allow_remote_embedder(&mut self, org_id: &str, allow: bool) -> UaResult<()>;
     fn record(&mut self, channel: &str, payload: Value, originator: &str) -> UaResult<()>;
@@ -1172,32 +1171,11 @@ impl OrgWrite for WriteTx<'_> {
         Ok(())
     }
 
-    fn delete_agent_seats(&mut self, org_id: &str, label: &str, agent_id: Option<&str>) -> UaResult<usize> {
-        let mut deleted = match agent_id {
-            Some(aid) => self.execute(
-                "DELETE FROM org_seats WHERE org_id = ?1 AND principal_kind = 'agent' AND principal_id = ?2",
-                params![org_id, aid],
-            )?,
-            None => 0,
-        };
-        let legacy_rowids: Vec<i64> = {
-            let mut stmt = self
-                .prepare("SELECT rowid, label FROM org_seats WHERE org_id = ?1 AND principal_id IS NULL")?;
-            let rows = stmt.query_map([org_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
-            let mut ids = Vec::new();
-            for row in rows {
-                let (rowid, row_label) = row?;
-                if row_label.eq_ignore_ascii_case(label) {
-                    ids.push(rowid);
-                }
-            }
-            ids
-        };
-        for rowid in legacy_rowids {
-            deleted += self
-                .execute("DELETE FROM org_seats WHERE org_id = ?1 AND rowid = ?2", params![org_id, rowid])?;
-        }
-        Ok(deleted)
+    fn delete_agent_seats(&mut self, org_id: &str, agent_id: &str) -> UaResult<usize> {
+        Ok(self.execute(
+            "DELETE FROM org_seats WHERE org_id = ?1 AND principal_kind = 'agent' AND principal_id = ?2",
+            params![org_id, agent_id],
+        )?)
     }
 
     fn insert_service(&mut self, org_id: &str, label: &str) -> UaResult<()> {
