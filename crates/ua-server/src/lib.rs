@@ -29,6 +29,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use futures::FutureExt;
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use ua_tools::{Hub, Registry};
@@ -48,6 +49,7 @@ pub struct AppState {
     /// streams) end on it so a graceful shutdown does not wait on them.
     /// [`router`] sets it to the server's token.
     pub shutdown: CancellationToken,
+    pub(crate) readiness_probe: Arc<Semaphore>,
     /// MCP tool calls in flight, each run as its own task so a shutdown can
     /// wait for it even when the MCP session it came from is torn down.
     pub calls: TaskTracker,
@@ -61,6 +63,7 @@ impl AppState {
             cookie_key: Arc::new(login::CookieKeyCache::new()),
             auth_policy: Arc::new(auth::AuthPolicyCache::new()),
             shutdown: CancellationToken::new(),
+            readiness_probe: Arc::new(Semaphore::new(1)),
             calls: TaskTracker::new(),
         }
     }
