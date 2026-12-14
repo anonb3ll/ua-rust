@@ -28,6 +28,8 @@ use ua_core::{TelemetryConfig, redact_url_origin};
 use ua_ingress::{Outbound, policy};
 use url::Url;
 
+use crate::auth::AuthIdentity;
+
 type ExportFilter = tracing_subscriber::filter::FilterFn<fn(&tracing::Metadata<'_>) -> bool>;
 
 pub struct Telemetry {
@@ -171,8 +173,14 @@ impl Telemetry {
     }
 }
 
-pub(crate) fn attach_parent(span: &tracing::Span, headers: &HeaderMap) {
-    if ua_tools::telemetry::active() {
+/// Continue the caller's W3C trace (`traceparent`, `tracestate`) on `span`,
+/// for an authenticated caller only. An anonymous or rejected request could
+/// otherwise pick a sampled parent, or a trace id under the ratio threshold,
+/// and force its spans past `sample_ratio` (#3041). Call it before `span` is
+/// first entered: a started span keeps the parent it started with.
+pub(crate) fn attach_parent(span: &tracing::Span, headers: &HeaderMap, caller: Option<&AuthIdentity>) {
+    let authenticated = caller.is_some_and(|id| id.kind != ua_core::ActorKind::Anonymous);
+    if authenticated && ua_tools::telemetry::active() {
         let parent = TraceContextPropagator::new().extract(&HeaderExtractor(headers));
         if parent.span().span_context().is_valid() {
             let _ = span.set_parent(parent);

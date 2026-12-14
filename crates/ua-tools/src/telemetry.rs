@@ -33,6 +33,11 @@ pub fn queue_drops() -> u64 {
 pub fn collector(cfg: &ua_core::TelemetryConfig) -> anyhow::Result<CollectorSettings> {
     let endpoint = cfg.endpoint()?;
     let headers = cfg.headers()?;
+    // A configuration check only: `localhost` is accepted by name here. The
+    // send path attaches every header with `ua_ingress::Request::secret_header`,
+    // so over plain `http` each resolved address and the connection's peer
+    // must be loopback, or the export fails with `CleartextSecret` (ua-ingress
+    // test `hostname_resolving_to_non_loopback_over_http_with_secret_is_refused`).
     anyhow::ensure!(
         headers.is_empty() || endpoint.scheme() == "https" || ua_ingress::addr::is_loopback_url(&endpoint),
         "telemetry headers require HTTPS or a loopback collector"
