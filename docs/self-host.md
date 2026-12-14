@@ -367,6 +367,9 @@ ships explicit, composable **override files** applied with `-f` (e.g.
 | `deploy/docker/compose.proxy.yaml` | `-f compose.yaml -f compose.proxy.yaml` — TLS termination for remote access | Adds a reverse proxy service (Caddy or nginx) on a dedicated Compose network (`ua_edge`), attaches `ua-hub` to `ua_edge`, binds host `443`/`80`, and forwards to `ua-hub:8765`. Documents setting `UA_PUBLIC_URL`, `UA_TRUSTED_PROXIES` to the internal proxy subnet (never loopback), `UA_WEBAUTHN_RP_ID`, and `UA_LOG_FORMAT=json`. |
 | `deploy/docker/compose.airgap.yaml` | `-f compose.yaml -f compose.airgap.yaml` — zero-egress offline execution | Overrides `ua-hub` directly so the base bridge network and online build are removed: switches to a pre-loaded local image (`pull_policy: never`, removing `build:`), enforces zero egress via `network_mode: none` (strict offline/smoke mode) or replaces `ua-hub`'s network membership with a dedicated `internal: true` network (`ua_airgap`, no default route, never joined to the default bridge) when enclave-local ingress is needed, mounts pre-verified model files at `/var/lib/ua-rust/models/bge-small-en-v1.5/ea104dacec62c0de699686887e3f920caeb4f3e3:ro` (or uses an air-gap image with them baked in), sets `[memory] embedder = "local"` (`crates/ua-core/src/config.rs:582-608`), and sets `UA_LEDGER_ANCHOR_INTERVAL_S=0` (`crates/ua-core/src/config.rs:328-331`). |
 
+The air-gap override requires Docker Compose 2.24 or later to parse
+`build: !reset null`, which removes the base service's build configuration.
+
 ---
 
 ## 4. Air-gap bundle (zero runtime downloads)

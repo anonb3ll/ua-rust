@@ -42,8 +42,7 @@ async fn healthz(State(state): State<AppState>) -> Json<Value> {
 }
 
 /// Bounded wait for `/readyz`'s lightweight SQLite probe so readiness checks
-/// return promptly inside container/kubelet probe timeouts without piling up
-/// blocked threads if the store is wedged.
+/// return promptly inside container/kubelet probe timeouts.
 const READYZ_STORE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 
 async fn readyz(State(state): State<AppState>) -> Response {
@@ -54,21 +53,32 @@ async fn readyz(State(state): State<AppState>) -> Response {
         )
             .into_response();
     }
-    let probe =
-        tokio::time::timeout(READYZ_STORE_TIMEOUT, state.hub.db().ping_async(READYZ_STORE_TIMEOUT)).await;
-    match probe {
-        Ok(Ok(())) => Json(json!({
+    let Ok(permit) = state.readiness_probe.try_acquire_owned() else {
+        return store_unavailable();
+    };
+    let db = state.hub.db().clone();
+    let probe = tokio::task::spawn_blocking(move || {
+        // The blocking probe can outlive the HTTP request and its timeout.
+        let _permit = permit;
+        db.ping_with_timeout(READYZ_STORE_TIMEOUT)
+    });
+    match tokio::time::timeout(READYZ_STORE_TIMEOUT, probe).await {
+        Ok(Ok(Ok(()))) => Json(json!({
             "ok": true,
             "ready": true,
             "version": env!("CARGO_PKG_VERSION"),
         }))
         .into_response(),
-        Ok(Err(_)) | Err(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "ok": false, "ready": false, "reason": "store_unavailable" })),
-        )
-            .into_response(),
+        _ => store_unavailable(),
     }
+}
+
+fn store_unavailable() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "ok": false, "ready": false, "reason": "store_unavailable" })),
+    )
+        .into_response()
 }
 
 async fn whoami(
