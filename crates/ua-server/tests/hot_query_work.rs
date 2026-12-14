@@ -133,6 +133,15 @@ async fn queue_list_and_dispatch_poll_skip_other_organizations_and_closed_tasks(
     let poll = json!({ "lane": "dispatch-ready", "status": "open", "limit": 5, "fields": "compact" });
     let control = json!({ "status": "all", "limit": 20, "fields": "compact" });
 
+    // Warm every reader first: a connection's first read pays one-time costs
+    // (schema load, statement preparation) that would inflate the baselines
+    // and let a real regression hide under them.
+    for _ in 0..ua_store::db::READERS {
+        for args in [&queue, &poll, &control] {
+            ok(&reg, &hub, &a, "task_list", args.clone()).await;
+        }
+    }
+
     let (queue_before, out) = work(&ops, &reg, &hub, &a, "task_list", &queue).await;
     assert_eq!(rows(&out).len(), 20);
     let (poll_before, _) = work(&ops, &reg, &hub, &a, "task_list", &poll).await;
