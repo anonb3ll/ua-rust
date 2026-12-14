@@ -288,8 +288,12 @@ async fn session_owed_is_admitted_by_policy_before_it_reads_or_writes() {
         .unwrap();
     assert_eq!(recorded, 1, "the denial is recorded once");
 
-    // Permitted control: with the rule gone, the same check reports and ledgers.
-    std::fs::write(&policy, "version: 1\n").unwrap();
+    // Permitted control: with an allow rule instead of deny, the same check reports and ledgers.
+    std::fs::write(
+        &policy,
+        "version: 1\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+    )
+    .unwrap();
     ua_tools::policy::invalidate(&policy);
     let (st, report) =
         post_inbox(&hub, "/api/inbox/session/owed", Some(BUILDER), json!({ "session_id": sid })).await;

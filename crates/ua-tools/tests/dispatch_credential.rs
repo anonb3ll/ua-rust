@@ -827,7 +827,8 @@ async fn a_policy_overlay_that_demotes_the_agent_withholds_the_report() {
     for overlay in ["research", "public"] {
         let dir = tempfile::tempdir().unwrap();
         let policy = dir.path().join("policy.yaml");
-        std::fs::write(&policy, "rules: []\n").unwrap();
+        std::fs::write(&policy, "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n")
+            .unwrap();
         let mut cfg = config(&dir, true);
         cfg.policy_file = Some(policy.clone());
         let h = H { hub: Hub::in_memory(cfg).unwrap(), reg: builtin_registry(), dir };
@@ -838,7 +839,13 @@ async fn a_policy_overlay_that_demotes_the_agent_withholds_the_report() {
 
         // The policy cache is keyed by the file's mtime: let it move.
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        std::fs::write(&policy, format!("profile_defaults:\n  agent-1: {overlay}\nrules: []\n")).unwrap();
+        std::fs::write(
+            &policy,
+            format!(
+                "profile_defaults:\n  agent-1: {overlay}\nrules:\n  - {{name: allow_all, type: tool, tool: \"*\", action: allow}}\n"
+            ),
+        )
+        .unwrap();
         assert!(!overlay.parse::<Profile>().unwrap().allows_tool("dispatch_report_self"));
 
         // The agent's own bearer is refused...
@@ -868,7 +875,8 @@ async fn a_policy_overlay_that_demotes_the_agent_withholds_the_report() {
 
         // Lifting the overlay gives the report back at the next request.
         tokio::time::sleep(Duration::from_millis(1100)).await;
-        std::fs::write(&policy, "rules: []\n").unwrap();
+        std::fs::write(&policy, "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n")
+            .unwrap();
         assert!(h.verify(&live.value).unwrap().grant.tools.contains("dispatch_report_self"), "{overlay}");
         h.finish(&live).await;
     }
@@ -880,7 +888,8 @@ async fn a_policy_overlay_that_demotes_the_agent_withholds_the_report() {
 async fn an_unloadable_policy_withholds_the_report() {
     let dir = tempfile::tempdir().unwrap();
     let policy = dir.path().join("policy.yaml");
-    std::fs::write(&policy, "rules: []\n").unwrap();
+    std::fs::write(&policy, "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n")
+        .unwrap();
     let mut cfg = config(&dir, true);
     cfg.policy_file = Some(policy.clone());
     let h = H { hub: Hub::in_memory(cfg).unwrap(), reg: builtin_registry(), dir };
@@ -891,6 +900,7 @@ async fn an_unloadable_policy_withholds_the_report() {
     assert!(!v.grant.tools.contains("dispatch_report_self"), "{:?}", v.grant.tools);
     assert!(v.grant.tools.contains("task_comment"));
     tokio::time::sleep(Duration::from_millis(1100)).await;
-    std::fs::write(&policy, "rules: []\n").unwrap();
+    std::fs::write(&policy, "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n")
+        .unwrap();
     h.finish(&live).await;
 }

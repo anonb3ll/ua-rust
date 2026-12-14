@@ -49,5 +49,6 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_tools::families::mcp::SCHEMA_V2_PRINCIPAL_IDS.name);
     names.push(ua_store::ledger_anchor::SCHEMA.name);
     names.push(ua_store::dispatch_halt::DISPATCH_HALT_PART.name);
+    names.push(ua_tools::families::tasks::QUEUE_ORDER.name);
     names
 }

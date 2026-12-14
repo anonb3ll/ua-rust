@@ -19,11 +19,13 @@
 //! the call through the approval queue even when the tool is not listed in
 //! `approval_tools`.
 //!
-//! The file is fail-closed: a file that exists but cannot be read or parsed
-//! refuses every governed call with `policy_unavailable` until it is fixed. A
-//! missing file is an empty, allow-everything policy. The parsed policy is
-//! cached per path and reloaded when the file's modification time or size
-//! changes.
+//! The file is fail-closed: when `policy_file` is configured, a file that is
+//! missing or cannot be read or parsed refuses every governed call with
+//! `policy_unavailable` until it is fixed. A configured file that parses
+//! cleanly with no rules while enabled denies all governed calls
+//! (`policy_empty`). Leaving `policy_file` unset uses the built-in default
+//! allow policy. The parsed policy is cached per path and reloaded when the
+//! file's modification time or size changes.
 //!
 //! The file may also carry `profile_defaults`, an identity → profile overlay
 //! that can only lower an identity's configured default (see
@@ -45,6 +47,9 @@ pub const MAX_WINDOW_SECONDS: f64 = 3600.0;
 pub const MAX_CALLS: i64 = 1000;
 /// Keys a `bind` block may use.
 pub const BIND_KEYS: [&str; 4] = ["company", "agent", "project", "task"];
+/// Whether an enabled configured policy file with zero rules denies all
+/// governed calls instead of allowing everything.
+pub const EMPTY_POLICY_DENY_ALL: bool = true;
 
 /// What a rule does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,6 +180,15 @@ pub struct Policy {
     pub profile_defaults: BTreeMap<String, String>,
 }
 
+impl Policy {
+    /// Whether this policy is enabled with no rules (an empty configured
+    /// policy file). Governed calls are denied when [`EMPTY_POLICY_DENY_ALL`]
+    /// is true, and `ua doctor` / `system_doctor` report `MISCONFIGURED`.
+    pub fn is_empty(&self) -> bool {
+        self.enabled && self.rules.is_empty()
+    }
+}
+
 impl Default for Policy {
     fn default() -> Self {
         Self {
@@ -266,7 +280,12 @@ impl<'de> serde::de::Visitor<'de> for StrictVisitor {
 }
 
 /// Parse and validate policy text. Errors name the offending rule.
+/// Empty, whitespace-only, or comment-only YAML parses cleanly into an enabled
+/// policy with zero rules (which fails closed as deny-all at evaluation time).
 pub fn parse_policy(text: &str) -> Result<Policy, String> {
+    if text.trim().is_empty() {
+        return Ok(Policy::default());
+    }
     let data = yaml_to_value(text)?;
     parse_policy_value(&data)
 }
@@ -300,6 +319,9 @@ fn scalar_text(v: &Value) -> Option<String> {
 
 /// Validate a parsed policy mapping.
 pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
+    if data.is_null() {
+        return Ok(Policy::default());
+    }
     let Some(map) = data.as_object() else {
         return Err("the policy file must be a YAML mapping".into());
     };
@@ -541,19 +563,21 @@ struct CacheEntry {
 
 static CACHE: LazyLock<Mutex<HashMap<PathBuf, CacheEntry>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// Load the policy at `path`. A missing file is the empty allow policy; a file
-/// that cannot be read or parsed is an error (callers fail closed). The parse
-/// is cached until the file's modification time or size changes.
+/// Load the policy at `path`. A missing, unreadable, or invalid file returns
+/// an error (callers fail closed with `policy_unavailable`). The parse is
+/// cached until the file's modification time or size changes.
 pub fn load(path: &Path) -> Result<Arc<Policy>, String> {
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) => {
             if let Ok(mut c) = CACHE.lock() {
                 c.remove(path);
             }
-            return Ok(Arc::new(Policy::default()));
+            if e.kind() == std::io::ErrorKind::NotFound {
+                return Err("policy file does not exist".into());
+            }
+            return Err(format!("cannot read the policy file: {e}"));
         }
-        Err(e) => return Err(format!("cannot read the policy file: {e}")),
     };
     let stamp = (meta.modified().ok(), meta.len());
     if let Ok(c) = CACHE.lock()
@@ -564,6 +588,12 @@ pub fn load(path: &Path) -> Result<Arc<Policy>, String> {
     }
     let loaded = match std::fs::read_to_string(path) {
         Ok(text) => parse_policy(&text).map(Arc::new).map_err(|e| format!("invalid policy file: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Ok(mut c) = CACHE.lock() {
+                c.remove(path);
+            }
+            return Err("policy file does not exist".into());
+        }
         Err(e) => Err(format!("cannot read the policy file: {e}")),
     };
     if let Ok(p) = &loaded {
@@ -898,6 +928,13 @@ pub(crate) fn evaluate_matched(
     let default_deny = !routed && policy.default_deny;
     if !policy.enabled {
         return Ok((Verdict::Allow, None));
+    }
+    if EMPTY_POLICY_DENY_ALL && policy.rules.is_empty() {
+        return Err(Refusal::new(
+            "policy_empty",
+            "",
+            format!("tool {tool} denied: configured policy file has no rules (deny-all)"),
+        ));
     }
     let tool_matched: Vec<&PolicyRule> =
         policy.rules.iter().filter(|r| r.matches_tool(tool) || r.restricts_alias(tool)).collect();

@@ -1635,6 +1635,20 @@ async fn mcp_servers_records_principal_ids_and_enforces_pair_agreement() {
         )
     );
 
+    let node = Caller {
+        label: "ops-agent".into(),
+        principal_kind: Some(PrincipalKind::Node),
+        principal_id: Some("node_ops".into()),
+        enforce_profile: false,
+        ..caller("ops-agent", ActorKind::Agent, Profile::Operator)
+    };
+    let stale_user = Caller { label: "old-ops-user".into(), ..verified_user_1.clone() };
+    let args = json!({ "name": "reg_srv", "review_days": 7 });
+    let before = cols("reg_srv");
+    assert_eq!(reason(&h.err(&node, "mcp_server_review", args.clone()).await), "operator_only");
+    assert_eq!(reason(&h.err(&stale_user, "mcp_server_review", args).await), "membership_required");
+    assert_eq!(cols("reg_srv"), before);
+
     // Valid default-org agent principal pair is accepted directly by the trigger too.
     h.hub
         .db()

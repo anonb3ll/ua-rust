@@ -38,7 +38,12 @@
  *   configured via ``HubTransportOptions.capabilities`` — see the caveat on
  *   ``HubClientCapabilities.elicitation`` below before relying on it.
  * - Surfaces ``notifications/progress`` frames via ``CallToolOptions.onProgress``
- *   when a call is made with a progress token.
+ *   when a call is made with a progress token. When the fetch result has a
+ *   readable ``body`` (the global ``fetch`` does), an SSE response is read
+ *   incrementally and each progress frame is delivered as soon as it is
+ *   complete, before the final response arrives; the call itself still
+ *   resolves at end of stream. Injected fetches that only implement
+ *   ``text()`` get the same frames after the whole body is read.
  */
 
 import {
@@ -128,6 +133,17 @@ export type HubServerCapabilities = {
   experimental?: Record<string, Record<string, unknown>>;
 };
 
+/**
+ * The reader half of a readable response body, structurally compatible with
+ * ``ReadableStreamDefaultReader<Uint8Array>``. Only ``read`` is required;
+ * ``cancel`` and ``releaseLock`` are called when present.
+ */
+export type FetchBodyReader = {
+  read(): Promise<{ done: boolean; value?: Uint8Array | undefined }>;
+  cancel?(reason?: unknown): Promise<unknown> | void;
+  releaseLock?(): void;
+};
+
 export type FetchLike = (
   input: string,
   init?: {
@@ -141,7 +157,17 @@ export type FetchLike = (
   status: number;
   headers: { get(name: string): string | null };
   text(): Promise<string>;
-  body?: { cancel?: () => Promise<unknown> | void } | null;
+  /**
+   * Optional readable body. When it offers ``getReader()`` (the global
+   * ``fetch`` does), a ``text/event-stream`` response is read incrementally
+   * and ``notifications/progress`` frames reach ``onProgress`` as they
+   * arrive. Without it the transport falls back to ``text()``, so an
+   * injected fetch that only implements ``text()`` keeps working.
+   */
+  body?: {
+    cancel?: () => Promise<unknown> | void;
+    getReader?: () => FetchBodyReader;
+  } | null;
 }>;
 
 export type HubTransportOptions = {
@@ -203,7 +229,11 @@ export type CallToolOptions = {
    * Receive ``notifications/progress`` frames for this call. Providing this
    * attaches a ``_meta.progressToken`` to the request (the request id) so the
    * hub knows to emit progress at all — most calls finish before any
-   * progress would be reported and this is a no-op for them.
+   * progress would be reported and this is a no-op for them. With a
+   * streaming body each event fires as its frame arrives; frames naming a
+   * different ``progressToken`` are ignored. Aborting the call's ``signal``
+   * (even from inside this callback) stops further events and rejects the
+   * call; an error thrown here rejects the call with that same error.
    */
   onProgress?: (event: HubProgressEvent) => void;
 };
@@ -630,6 +660,49 @@ export class HubTransport {
         { status: response.status },
       );
     }
+    const contentType = response.headers.get("content-type") || "";
+    if (contentType.includes("text/event-stream")) {
+      const progressToken = (payload.params?._meta as { progressToken?: unknown } | undefined)
+        ?.progressToken;
+      const collector = new SseResponseCollector(progressToken, onProgress, signal);
+      let reader: FetchBodyReader | null = null;
+      try {
+        reader =
+          typeof response.body?.getReader === "function" ? response.body.getReader() : null;
+      } catch (cause) {
+        this.mapTransportError(cause, didTimeout);
+      }
+      if (reader) {
+        await this.readSseStream(reader, collector, signal, didTimeout, response.status);
+      } else {
+        // Injected fetches without a readable body: buffer, then parse with
+        // the same rules. Progress still arrives, only after the whole body.
+        let text: string;
+        try {
+          text = await response.text();
+        } catch (cause) {
+          this.mapTransportError(cause, didTimeout);
+        }
+        try {
+          collector.push(text);
+          collector.end();
+        } catch (cause) {
+          throw frameError(cause, response.status);
+        }
+        // An abort from inside onProgress (or one that landed while the body
+        // was buffered) fails the call, as on the streaming path.
+        if (signal?.aborted) {
+          this.mapTransportError(signal.reason ?? abortError(), didTimeout);
+        }
+      }
+      let body: JsonRpcResponse;
+      try {
+        body = collector.response();
+      } catch (cause) {
+        throw malformedRpc(cause, response.status);
+      }
+      return { body, headers: response.headers };
+    }
     let text: string;
     try {
       text = await response.text();
@@ -638,20 +711,106 @@ export class HubTransport {
     }
     let body: JsonRpcResponse;
     try {
-      const contentType = response.headers.get("content-type") || "";
-      if (contentType.includes("text/event-stream")) {
-        const frames = decodeSseFrames(text);
-        body = pickResponseFrame(frames, onProgress);
-      } else {
-        body = decodeRpc(response.headers, text);
-      }
+      body = decodeRpc(response.headers, text);
     } catch (cause) {
-      throw new HubTransportError("hub returned malformed JSON-RPC", {
-        cause,
-        status: response.status,
-      });
+      throw malformedRpc(cause, response.status);
     }
     return { body, headers: response.headers };
+  }
+
+  /**
+   * Read an SSE body chunk by chunk, feeding a streaming UTF-8 decoder and the
+   * incremental frame parser, so progress frames reach ``onProgress`` as they
+   * arrive. Returns at end of stream: the response frame is chosen only once
+   * every frame is in (the last frame with ``result``/``error`` wins, as in
+   * the buffered path).
+   *
+   * The request signal bounds the body read, so the request timeout and the
+   * caller's cancellation apply even when an injected reader ignores the
+   * signal:
+   *
+   * - The signal is checked before every read, so an abort that has already
+   *   happened (a timeout before the body is read, or ``abort()`` called from
+   *   inside ``onProgress``) wins over chunks or end of stream that are
+   *   already queued in the body.
+   * - A pending read is rejected the moment the signal aborts. One abort
+   *   listener rejects whichever read is in flight, so a long stream holds
+   *   O(1) listeners rather than one per chunk.
+   *
+   * The reader is cancelled if the read stops before end of stream, and its
+   * lock is released in every case. An error thrown by ``onProgress``
+   * propagates to the caller unchanged.
+   */
+  private async readSseStream(
+    reader: FetchBodyReader,
+    collector: SseResponseCollector,
+    signal: AbortSignal | undefined,
+    didTimeout: () => boolean,
+    status: number,
+  ): Promise<void> {
+    const decoder = new TextDecoder("utf-8");
+    const throwIfAborted = () => {
+      if (signal?.aborted) {
+        this.mapTransportError(signal.reason ?? abortError(), didTimeout);
+      }
+    };
+    let rejectRead: ((reason: unknown) => void) | undefined;
+    const onAbort = () => rejectRead?.(signal?.reason ?? abortError());
+    signal?.addEventListener("abort", onAbort, { once: true });
+    let reachedEnd = false;
+    try {
+      for (;;) {
+        throwIfAborted();
+        let chunk: Awaited<ReturnType<FetchBodyReader["read"]>>;
+        try {
+          chunk = signal
+            ? await new Promise<Awaited<ReturnType<FetchBodyReader["read"]>>>((resolve, reject) => {
+                rejectRead = reject;
+                reader.read().then(resolve, reject);
+              })
+            : await reader.read();
+        } catch (cause) {
+          this.mapTransportError(cause, didTimeout);
+        } finally {
+          rejectRead = undefined;
+        }
+        if (chunk.done) {
+          reachedEnd = true;
+          break;
+        }
+        if (!chunk.value || chunk.value.byteLength === 0) {
+          continue;
+        }
+        try {
+          collector.push(decoder.decode(chunk.value, { stream: true }));
+        } catch (cause) {
+          throw frameError(cause, status);
+        }
+      }
+      try {
+        collector.push(decoder.decode());
+        collector.end();
+      } catch (cause) {
+        throw frameError(cause, status);
+      }
+      // An abort from inside onProgress for one of the final frames.
+      throwIfAborted();
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+      if (!reachedEnd) {
+        // Not awaited: a source whose cancel hangs must not stall the caller.
+        try {
+          void Promise.resolve(reader.cancel?.(signal?.reason)).catch(() => undefined);
+        } catch {
+          // Best effort.
+        }
+      }
+      try {
+        reader.releaseLock?.();
+      } catch {
+        // Best effort.
+      }
+    }
   }
 
   private rpcResult(message: JsonRpcResponse): unknown {
@@ -681,7 +840,185 @@ export function decodeRpc(
 }
 
 /** A raw SSE frame: a JSON-RPC response (has ``id``) or notification (does not). */
-type JsonRpcFrame = JsonRpcResponse & { method?: string; params?: Record<string, unknown> };
+export type JsonRpcFrame = JsonRpcResponse & { method?: string; params?: Record<string, unknown> };
+
+/**
+ * Incremental SSE frame parser, shared by the streaming and buffered read
+ * paths so both apply the same rules:
+ *
+ * - Lines end at ``\n``; one trailing ``\r`` is dropped, so CRLF works even
+ *   when ``\r`` and ``\n`` arrive in different chunks.
+ * - ``data:`` lines accumulate (one optional space after the colon is
+ *   removed) and are joined with ``\n`` (SSE spec); a blank line ends the
+ *   frame. Comments (``:``) and other fields (``event:``, ``id:``,
+ *   ``retry:``) are ignored.
+ * - At end of input the last line is processed even without a trailing
+ *   newline, and a pending frame is flushed, so a body whose final frame has
+ *   no closing blank line still yields that frame.
+ * - A frame whose joined data is blank is skipped; any other payload must be
+ *   JSON, or ``push``/``end`` throws.
+ * - If ``onFrame`` (or ``JSON.parse``) throws, the lines already consumed
+ *   stay consumed: the next ``push``/``end`` resumes after the failing frame
+ *   instead of emitting earlier frames again.
+ *
+ * Feeding a body in any chunking yields the same frames as feeding it whole.
+ */
+export class SseFrameParser {
+  private buffer = "";
+  /** ``buffer`` holds no newline before this index. */
+  private scanned = 0;
+  private dataLines: string[] = [];
+
+  constructor(private readonly onFrame: (frame: JsonRpcFrame) => void) {}
+
+  /** Feed decoded text; emits every frame completed by it. */
+  push(text: string): void {
+    this.buffer += text;
+    this.drain();
+  }
+
+  /** Signal end of input: process the unterminated last line, flush. */
+  end(): void {
+    this.drain();
+    const rest = this.buffer;
+    this.buffer = "";
+    this.scanned = 0;
+    this.line(rest);
+    this.flush();
+  }
+
+  /** Process every complete line in the buffer. */
+  private drain(): void {
+    // Only text after ``scanned`` can hold a newline, so a long line split
+    // across many chunks is scanned once and stays linear.
+    let searchFrom = this.scanned;
+    let start = 0;
+    let newline: number;
+    try {
+      while ((newline = this.buffer.indexOf("\n", searchFrom)) !== -1) {
+        let end = newline;
+        if (end > start && this.buffer.charCodeAt(end - 1) === 13 /* \r */) {
+          end -= 1;
+        }
+        const line = this.buffer.slice(start, end);
+        start = newline + 1;
+        searchFrom = start;
+        this.line(line);
+      }
+      searchFrom = this.buffer.length;
+    } finally {
+      // Runs on a throw too, so consumed lines are never processed twice.
+      this.buffer = this.buffer.slice(start);
+      this.scanned = searchFrom - start;
+    }
+  }
+
+  private line(line: string): void {
+    if (line.startsWith("data:")) {
+      // Preserve intentional leading space after the colon only when present.
+      this.dataLines.push(line.slice(5).startsWith(" ") ? line.slice(6) : line.slice(5));
+      return;
+    }
+    if (line === "") {
+      this.flush();
+    }
+  }
+
+  private flush(): void {
+    if (this.dataLines.length === 0) {
+      return;
+    }
+    const payload = this.dataLines.join("\n").trim();
+    this.dataLines = [];
+    if (!payload) {
+      return;
+    }
+    this.onFrame(JSON.parse(payload) as JsonRpcFrame);
+  }
+}
+
+/**
+ * Collects the frames of one SSE response: routes matching
+ * ``notifications/progress`` frames to ``onProgress`` the moment each frame
+ * completes, and keeps what is needed to pick the JSON-RPC response once the
+ * body ends. The response is the last frame carrying ``result``/``error``,
+ * falling back to the last frame if none does (the pre-streaming tie-break).
+ *
+ * A progress frame is delivered when its ``progressToken`` equals this
+ * request's token. A frame without a ``progressToken`` is still delivered
+ * (it arrived on this request's own response stream); a frame naming a
+ * different token is dropped. Once ``signal`` has aborted no further event is
+ * delivered, even for frames already in the chunk being parsed.
+ *
+ * An error thrown by ``onProgress`` is wrapped in a
+ * {@link ProgressCallbackError} so the read path can rethrow the caller's own
+ * error instead of reporting it as malformed JSON-RPC.
+ */
+class SseResponseCollector {
+  private readonly parser: SseFrameParser;
+  private lastFrame: JsonRpcFrame | undefined;
+  private lastResponse: JsonRpcFrame | undefined;
+
+  constructor(
+    private readonly progressToken: unknown,
+    private readonly onProgress?: (event: HubProgressEvent) => void,
+    private readonly signal?: AbortSignal,
+  ) {
+    this.parser = new SseFrameParser((frame) => this.frame(frame));
+  }
+
+  push(text: string): void {
+    this.parser.push(text);
+  }
+
+  end(): void {
+    this.parser.end();
+  }
+
+  /** The selected response frame. Call after {@link end}. */
+  response(): JsonRpcResponse {
+    const picked = this.lastResponse ?? this.lastFrame;
+    if (!picked) {
+      throw new HubTransportError("hub returned an SSE response with no data frame");
+    }
+    return picked;
+  }
+
+  private frame(frame: JsonRpcFrame): void {
+    this.lastFrame = frame;
+    if (frame.result !== undefined || frame.error !== undefined) {
+      this.lastResponse = frame;
+    }
+    if (
+      this.onProgress &&
+      frame.id === undefined &&
+      frame.method === "notifications/progress"
+    ) {
+      const params: Record<string, unknown> =
+        frame.params && typeof frame.params === "object" ? frame.params : {};
+      if ("progressToken" in params && params.progressToken !== this.progressToken) {
+        return;
+      }
+      if (this.signal?.aborted) {
+        return;
+      }
+      try {
+        this.onProgress({
+          progress: typeof params.progress === "number" ? params.progress : 0,
+          total: typeof params.total === "number" ? params.total : null,
+          message: typeof params.message === "string" ? params.message : null,
+        });
+      } catch (error) {
+        throw new ProgressCallbackError(error);
+      }
+    }
+  }
+}
+
+/** Carries an error thrown by the caller's ``onProgress`` through the parser. */
+class ProgressCallbackError {
+  constructor(readonly error: unknown) {}
+}
 
 /**
  * Parse every SSE frame in a response body, in order. Multi-line ``data:``
@@ -691,67 +1028,13 @@ type JsonRpcFrame = JsonRpcResponse & { method?: string; params?: Record<string,
  */
 export function decodeSseFrames(text: string): JsonRpcFrame[] {
   const frames: JsonRpcFrame[] = [];
-  let dataLines: string[] = [];
-
-  const flush = () => {
-    if (dataLines.length === 0) {
-      return;
-    }
-    const payload = dataLines.join("\n").trim();
-    dataLines = [];
-    if (!payload) {
-      return;
-    }
-    frames.push(JSON.parse(payload) as JsonRpcFrame);
-  };
-
-  for (const line of text.split(/\r?\n/)) {
-    if (line.startsWith("data:")) {
-      // Preserve intentional leading space after the colon only when present.
-      dataLines.push(line.slice(5).startsWith(" ") ? line.slice(6) : line.slice(5));
-      continue;
-    }
-    if (line === "") {
-      flush();
-    }
-  }
-  flush();
-
+  const parser = new SseFrameParser((frame) => frames.push(frame));
+  parser.push(text);
+  parser.end();
   if (frames.length === 0) {
     throw new HubTransportError("hub returned an SSE response with no data frame");
   }
   return frames;
-}
-
-/**
- * Pick the JSON-RPC response out of a set of frames, routing any
- * ``notifications/progress`` frames to ``onProgress`` along the way. Prefers
- * the last frame carrying a ``result``/``error``; falls back to the last
- * frame if none do (mirrors the pre-progress-aware tie-break exactly).
- */
-function pickResponseFrame(
-  frames: JsonRpcFrame[],
-  onProgress?: (event: HubProgressEvent) => void,
-): JsonRpcResponse {
-  for (const frame of frames) {
-    if (frame.id === undefined && frame.method === "notifications/progress") {
-      if (onProgress) {
-        const params = frame.params ?? {};
-        onProgress({
-          progress: typeof params.progress === "number" ? params.progress : 0,
-          total: typeof params.total === "number" ? params.total : null,
-          message: typeof params.message === "string" ? params.message : null,
-        });
-      }
-    }
-  }
-  for (let i = frames.length - 1; i >= 0; i--) {
-    const frame = frames[i]!;
-    if (frame.result !== undefined || frame.error !== undefined) {
-      return frame;
-    }
-  }
-  return frames[frames.length - 1]!;
 }
 
 /**
@@ -761,7 +1044,30 @@ function pickResponseFrame(
  * notifications matter to the caller.
  */
 export function decodeSseRpc(text: string): JsonRpcResponse {
-  return pickResponseFrame(decodeSseFrames(text));
+  const collector = new SseResponseCollector(undefined);
+  collector.push(text);
+  collector.end();
+  return collector.response();
+}
+
+function malformedRpc(cause: unknown, status: number): HubTransportError {
+  return new HubTransportError("hub returned malformed JSON-RPC", { cause, status });
+}
+
+/**
+ * Map an error raised while parsing SSE frames: the caller's own
+ * ``onProgress`` error is returned unchanged, anything else is malformed
+ * JSON-RPC.
+ */
+function frameError(cause: unknown, status: number): unknown {
+  return cause instanceof ProgressCallbackError ? cause.error : malformedRpc(cause, status);
+}
+
+/** The reason used when an aborted signal carries none. */
+function abortError(): Error {
+  const err = new Error("request aborted");
+  err.name = "AbortError";
+  return err;
 }
 
 /**

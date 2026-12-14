@@ -640,18 +640,20 @@ async fn doctor_hides_hub_configuration_from_other_organizations() {
 async fn doctor_tells_another_organization_nothing_about_the_hub_host_database_or_policy() {
     let dir = tempfile::tempdir().unwrap();
     let policy = dir.path().join("fake-policy.yaml");
-    std::fs::write(&policy, "rules: []\n").unwrap();
+    std::fs::write(&policy, "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n")
+        .unwrap();
+    let empty_policy = dir.path().join("fake-empty-policy.yaml");
+    std::fs::write(&empty_policy, "rules: []\n").unwrap();
+    let missing_policy = dir.path().join("fake-missing-policy.yaml");
     let reg = builtin_registry();
     let other = Caller { org_id: "org-b".into(), ..agent("reviewer-1", Profile::Lead) };
+    let default_caller = agent("reviewer-1", Profile::Lead);
     let line = |report: &Value, cap: &str| {
         report["checks"].as_array().unwrap().iter().find(|c| c["capability"] == cap).cloned().unwrap()
     };
     let mut seen_b = Vec::new();
     let mut seen_default = Vec::new();
-    for (i, path) in [None, Some(dir.path().join("fake-missing-policy.yaml")), Some(policy.clone())]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, path) in [None, Some(policy.clone())].into_iter().enumerate() {
         let mut cfg = Config::for_home(dir.path().join(format!("home-{i}")));
         cfg.policy_file = path;
         let hub = Hub::open(cfg).unwrap();
@@ -678,13 +680,32 @@ async fn doctor_tells_another_organization_nothing_about_the_hub_host_database_o
         }
         seen_b.push((line(&b, "database"), line(&b, "policy_file")));
 
-        let own = call(&reg, &hub, &agent("reviewer-1", Profile::Lead), "system_doctor", json!({})).await;
+        let own = call(&reg, &hub, &default_caller, "system_doctor", json!({})).await;
         assert!(own["database"]["file_bytes"].as_i64().is_some_and(|n| n > 0), "{own}");
         assert!(line(&own, "database")["detail"].as_str().unwrap().contains("journal_mode="), "{own}");
         seen_default.push(line(&own, "policy_file")["status"].clone());
     }
     assert!(seen_b.windows(2).all(|w| w[0] == w[1]), "{seen_b:?}");
-    assert_eq!(seen_default, [json!("DORMANT"), json!("MISCONFIGURED"), json!("LIVE")]);
+    assert_eq!(seen_default, [json!("DORMANT"), json!("LIVE")]);
+
+    // Missing or empty configured policy_file fails closed for governed calls
+    // (including system_doctor) in both org-b and default.
+    for (tag, path, expected_reason) in
+        [("missing", missing_policy, "policy_unavailable"), ("empty", empty_policy, "policy_empty")]
+    {
+        let mut cfg = Config::for_home(dir.path().join(format!("home-{tag}")));
+        cfg.policy_file = Some(path);
+        let hub = Hub::open(cfg).unwrap();
+        exec(
+            &hub,
+            "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) VALUES \
+             ('org', 'org-b', 'org-b', 'Org B', '[\"lead\"]', '2026-01-01T00:00:00+00:00')",
+        );
+        for who in [&other, &default_caller] {
+            let err = reg.call(&hub, who, "system_doctor", json!({})).await.unwrap_err();
+            assert_eq!(err.reason_code(), Some(expected_reason), "{tag}/{}: {err}", who.org_id);
+        }
+    }
 }
 
 const ORG_B: &str = "org-b";

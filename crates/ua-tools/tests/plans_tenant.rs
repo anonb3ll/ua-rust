@@ -556,7 +556,19 @@ async fn organization_b_writes_land_in_organization_b() {
         .unwrap();
     assert_eq!(q_c["events"].as_array().unwrap().len(), 0, "org-c must see no plan events: {q_c}");
 
-    let hub_admin = Caller::local("local", Transport::Http);
+    let anon_err = h
+        .reg
+        .call(
+            &h.hub,
+            &Caller::local("local", Transport::Http),
+            "event_log_query",
+            json!({ "channel_prefix": "agent.plan." }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(anon_err.reason_code(), Some("auth_required_multi_org"), "{anon_err:?}");
+
+    let hub_admin = Caller::system();
     let q_admin = h
         .reg
         .call(&h.hub, &hub_admin, "event_log_query", json!({ "channel_prefix": "agent.plan." }))

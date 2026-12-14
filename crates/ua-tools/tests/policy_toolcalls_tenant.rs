@@ -704,7 +704,18 @@ fn subjects(v: &Value) -> Vec<String> {
 #[tokio::test]
 async fn every_telemetry_reader_sees_only_its_organizations_calls() {
     let h = H::new();
-    let board = Caller::local("observer-1", Transport::Stdio);
+    let anon_err = h
+        .reg
+        .call(
+            &h.hub,
+            &Caller::local("observer-1", Transport::Stdio),
+            "perf_summary",
+            json!({ "since_hours": 24 }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(anon_err.reason_code(), Some("auth_required_multi_org"), "{anon_err:?}");
+    let board = Caller::system();
     let a = agent("shared-1", DEFAULT_ORG, Profile::Coordinator);
     let b = agent("shared-1", ORG_B, Profile::Coordinator);
     let other_b = agent("other-2", ORG_B, Profile::Coordinator);

@@ -1114,17 +1114,23 @@ impl Registry {
     }
 }
 
-/// Refuse a caller whose organization `orgs` does not hold, or holds as
-/// suspended, before anything runs: no handler, no grant or policy
-/// evaluation, no `tool_calls` row and no decision event (an event or row
-/// for an organization that does not exist could not be written anyway).
+/// Refuse an unauthenticated (`ActorKind::Anonymous`) caller whenever `orgs`
+/// holds any organization other than the default (active or suspended) or
+/// cannot be read (`auth_required_multi_org`), and refuse any caller whose
+/// organization `orgs` does not hold or holds as suspended, before anything
+/// runs: no handler, no grant or policy evaluation, no `tool_calls` row and
+/// no decision event (an event or row for an organization that does not exist
+/// could not be written anyway).
 ///
 /// One primary-key read per call of another organization. The default
-/// organization is seeded with the schema and cannot be deleted, so its
-/// callers skip it. It is checked here rather than only when a credential
-/// resolves because the registry is the one path every caller takes (HTTP
-/// and MCP credentials, the hub's own per organization jobs, stdio, tests),
-/// and rather than cached because a suspension must apply to the next call.
+/// organization is seeded with the schema and cannot be deleted, so verified
+/// default-organization non-person callers skip it; anonymous callers still
+/// re-check `orgs` on every call so creating a second organization closes
+/// stdio/CLI/anonymous access immediately with zero window. It is checked here
+/// rather than only when a credential resolves because the registry is the one
+/// path every caller takes (HTTP and MCP credentials, the hub's own per
+/// organization jobs, stdio, CLI, tests), and rather than cached because a
+/// suspension or second organization must apply to the next call.
 ///
 /// A person's Control Center session also passes the membership gate here
 /// (slice M2c, [`ua_org::authz::membership_gate`]): its membership is re-read
@@ -1132,21 +1138,39 @@ impl Registry {
 /// suspended organization an owner or auditor makes only `read_only` calls
 /// while every other caller is refused as before. A failed read refuses.
 async fn require_caller_org(hub: &Hub, caller: &Caller, read_only: bool) -> UaResult<()> {
+    let anon = ua_org::authz::anonymous(caller);
     let person = ua_org::authz::person_user_id(caller).is_some();
-    if caller.org_id == ua_core::DEFAULT_ORG && !person {
+    if caller.org_id == ua_core::DEFAULT_ORG && !person && !anon {
         return Ok(());
     }
     let who = caller.clone();
-    let (status, gate): (Option<String>, UaResult<()>) = hub
+    let read_res = hub
         .db()
         .read_async(move |c| {
+            if anon {
+                ua_org::authz::require_single_org_for_anonymous(c)?;
+            }
+            if who.org_id == ua_core::DEFAULT_ORG && !person {
+                return Ok((Some("active".to_string()), Ok(())));
+            }
             use rusqlite::OptionalExtension;
             let status = c
                 .query_row("SELECT status FROM orgs WHERE id = ?1", [&who.org_id], |r| r.get(0))
                 .optional()?;
             Ok((status, ua_org::authz::membership_gate(c, &who, read_only)))
         })
-        .await?;
+        .await;
+    let (status, gate) = match read_res {
+        Ok(pair) => pair,
+        Err(e) if anon && e.reason_code() != Some("auth_required_multi_org") => {
+            return Err(UaError::denied(
+                "auth_required_multi_org",
+                "authentication required: unauthenticated local/stdio access is \
+                 single-organization only; authenticate over HTTP/MCP with a verified credential",
+            ));
+        }
+        Err(e) => return Err(e),
+    };
     match status.as_deref() {
         None => Err(UaError::denied(
             "unknown_organization",
@@ -1730,6 +1754,7 @@ mod tests {
             |_ctx, _: serde_json::Value| async move { Ok(json!({ "ok": true })) },
         ));
         let caller = ua_core::Caller {
+            kind: ua_core::ActorKind::Agent,
             enforce_profile: false,
             ..ua_core::Caller::local("builder-1", ua_core::identity::Transport::Http)
         };
@@ -1783,7 +1808,11 @@ mod tests {
     async fn handler_panic_inside_tokio_marks_reserved_row_internal() {
         let dir = tempfile::tempdir().unwrap();
         let policy_path = dir.path().join("policy.yaml");
-        std::fs::write(&policy_path, "version: 1\nrules: []\n").unwrap();
+        std::fs::write(
+            &policy_path,
+            "version: 1\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+        )
+        .unwrap();
         let mut cfg = ua_core::Config::for_home(dir.path());
         cfg.policy_file = Some(policy_path);
         let hub = crate::Hub::in_memory(cfg).unwrap();
@@ -1796,6 +1825,7 @@ mod tests {
             },
         ));
         let caller = ua_core::Caller {
+            kind: ua_core::ActorKind::Agent,
             enforce_profile: false,
             ..ua_core::Caller::local("builder-1", ua_core::identity::Transport::Http)
         };
@@ -1825,7 +1855,11 @@ mod tests {
     async fn record_call_update_error_keeps_guard_armed_so_drop_marks_internal() {
         let dir = tempfile::tempdir().unwrap();
         let policy_path = dir.path().join("policy.yaml");
-        std::fs::write(&policy_path, "version: 1\nrules: []\n").unwrap();
+        std::fs::write(
+            &policy_path,
+            "version: 1\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+        )
+        .unwrap();
         let mut cfg = ua_core::Config::for_home(dir.path());
         cfg.policy_file = Some(policy_path);
         let hub = crate::Hub::in_memory(cfg).unwrap();
@@ -1846,6 +1880,7 @@ mod tests {
             Ok(json!({ "ok": true }))
         }));
         let caller = ua_core::Caller {
+            kind: ua_core::ActorKind::Agent,
             enforce_profile: false,
             ..ua_core::Caller::local("builder-1", ua_core::identity::Transport::Http)
         };
@@ -1905,6 +1940,7 @@ mod tests {
             Ok(json!({ "ok": true }))
         }));
         let caller = ua_core::Caller {
+            kind: ua_core::ActorKind::Agent,
             enforce_profile: false,
             ..ua_core::Caller::local("builder-1", ua_core::identity::Transport::Http)
         };
@@ -1982,7 +2018,11 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let policy_path = dir.path().join("policy.yaml");
-        std::fs::write(&policy_path, "version: 1\nrules: []\n").unwrap();
+        std::fs::write(
+            &policy_path,
+            "version: 1\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+        )
+        .unwrap();
         let mut cfg = ua_core::Config::for_home(dir.path());
         cfg.policy_file = Some(policy_path);
         let hub = crate::Hub::in_memory(cfg).unwrap();
@@ -1999,6 +2039,7 @@ mod tests {
             }
         }));
         let caller = ua_core::Caller {
+            kind: ua_core::ActorKind::Agent,
             enforce_profile: false,
             ..ua_core::Caller::local("builder-1", ua_core::identity::Transport::Http)
         };
@@ -2019,6 +2060,141 @@ mod tests {
             Some(expected_id),
             "spawned policy work task must inherit the caller's outer tracing span through execute_tool"
         );
+    }
+
+    #[tokio::test]
+    async fn anonymous_local_callers_refused_fail_closed_when_second_org_exists() {
+        let reg = crate::builtin_registry();
+
+        for enforce_auth in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = ua_core::Config::for_home(dir.path());
+            cfg.enforce_auth = enforce_auth;
+            cfg.human_identities = vec!["operator".into()];
+            let hub = crate::Hub::in_memory(cfg).unwrap();
+
+            // 1. Single-organization parity (`default` only): both Stdio and Cli local callers succeed.
+            for transport in [ua_core::identity::Transport::Stdio, ua_core::identity::Transport::Cli] {
+                let local = ua_core::Caller::local("local", transport);
+                reg.call(&hub, &local, "task_list", json!({})).await.expect("single-org read succeeds");
+                reg.call(&hub, &local, "task_add", json!({ "title": format!("single-org {transport:?}") }))
+                    .await
+                    .expect("single-org write succeeds");
+                let read_ok = reg
+                    .run_read(&hub, &local, "task_list", json!({}), |_c, _a| async {
+                        Ok(json!({ "ok": true }))
+                    })
+                    .await
+                    .expect("single-org run_read succeeds");
+                assert_eq!(read_ok["ok"], true);
+            }
+
+            // 2. Insert a second active organization `org-b`: anonymous callers fail closed immediately.
+            hub.db()
+                .write(|tx| {
+                    tx.execute(
+                        "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at) \
+                         VALUES ('org-b', 'org-b', 'Org B', 'active', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+
+            for transport in [ua_core::identity::Transport::Stdio, ua_core::identity::Transport::Cli] {
+                let local = ua_core::Caller::local("local", transport);
+                for (tool, args) in [("task_list", json!({})), ("task_add", json!({ "title": "blocked" }))] {
+                    let err = reg
+                        .call(&hub, &local, tool, args)
+                        .await
+                        .expect_err("anonymous local caller must be refused with second org active");
+                    assert_eq!(
+                        err.reason_code(),
+                        Some("auth_required_multi_org"),
+                        "enforce_auth={enforce_auth} transport={transport:?} tool={tool}: {err:?}"
+                    );
+                }
+                let rr_err = reg
+                    .run_read(&hub, &local, "task_list", json!({}), |_c, _a| async { Ok(json!({})) })
+                    .await
+                    .expect_err("anonymous run_read must be refused with second org active");
+                assert_eq!(rr_err.reason_code(), Some("auth_required_multi_org"), "{rr_err:?}");
+
+                let ar_err = reg
+                    .approval_request(&hub, &local, "task_add", json!({ "title": "blocked" }))
+                    .await
+                    .expect_err("anonymous approval_request must be refused with second org active");
+                assert_eq!(ar_err.reason_code(), Some("auth_required_multi_org"), "{ar_err:?}");
+            }
+
+            // Authenticated callers in org A and org B (and hub system jobs) still succeed.
+            let authed_a = ua_core::Caller {
+                label: "builder-a".into(),
+                kind: ua_core::ActorKind::Agent,
+                profile: ua_core::Profile::Developer,
+                enforce_profile: true,
+                session_key: Some("s-a".into()),
+                transport: ua_core::identity::Transport::Mcp,
+                org_id: ua_core::DEFAULT_ORG.into(),
+                principal_kind: None,
+                principal_id: None,
+            };
+            let authed_b = ua_core::Caller {
+                label: "builder-b".into(),
+                org_id: "org-b".into(),
+                session_key: Some("s-b".into()),
+                ..authed_a.clone()
+            };
+            let human_a = ua_core::Caller {
+                label: "operator".into(),
+                kind: ua_core::ActorKind::Human,
+                profile: ua_core::Profile::Operator,
+                enforce_profile: false,
+                transport: ua_core::identity::Transport::Cli,
+                ..authed_a.clone()
+            };
+            for caller in [&authed_a, &authed_b, &human_a, &ua_core::Caller::system()] {
+                reg.call(&hub, caller, "task_list", json!({})).await.unwrap_or_else(|e| {
+                    panic!("authenticated caller {} ({}) failed: {e:?}", caller.label, caller.org_id)
+                });
+            }
+
+            // 3. Suspending `org-b` still refuses anonymous local callers (active or suspended).
+            hub.db()
+                .write(|tx| {
+                    tx.execute("UPDATE orgs SET status = 'suspended' WHERE id = 'org-b'", [])?;
+                    Ok(())
+                })
+                .unwrap();
+            let err = reg
+                .call(
+                    &hub,
+                    &ua_core::Caller::local("local", ua_core::identity::Transport::Stdio),
+                    "task_list",
+                    json!({}),
+                )
+                .await
+                .expect_err("anonymous local caller must stay refused when second org is suspended");
+            assert_eq!(err.reason_code(), Some("auth_required_multi_org"), "{err:?}");
+
+            // 4. Missing/unreadable `orgs` table fails closed.
+            hub.db()
+                .write(|tx| {
+                    tx.execute_batch("ALTER TABLE orgs RENAME TO orgs_unreadable;")?;
+                    Ok(())
+                })
+                .unwrap();
+            let err = reg
+                .call(
+                    &hub,
+                    &ua_core::Caller::local("local", ua_core::identity::Transport::Cli),
+                    "task_list",
+                    json!({}),
+                )
+                .await
+                .expect_err("anonymous local caller must fail closed when orgs table is missing");
+            assert_eq!(err.reason_code(), Some("auth_required_multi_org"), "{err:?}");
+        }
     }
 }
 

@@ -220,6 +220,28 @@ fn doctor_checks_permissions_schema_drift_pre_restore_and_non_loopback_flag() {
             .iter()
             .any(|c| c["name"] == "policy_file" && c["status"] == "fail")
     );
+
+    // Empty configured policy_file (0 rules while enabled) fails as MISCONFIGURED (exit 1).
+    fs::write(&policy_path, "rules: []\n").unwrap();
+    let empty_pol = ua_cmd(&home).args(["doctor", "--json"]).output().unwrap();
+    assert!(!empty_pol.status.success());
+    let empty_pol_rep = parse_stdout_json(&empty_pol);
+    assert!(empty_pol_rep["checks"].as_array().unwrap().iter().any(|c| c["name"] == "policy_file"
+        && c["status"] == "fail"
+        && c["detail"].as_str().is_some_and(|d| d.contains("MISCONFIGURED"))));
+
+    // Missing configured policy_file fails closed (exit 1, never Warn).
+    fs::remove_file(&policy_path).unwrap();
+    let missing_pol = ua_cmd(&home).args(["doctor", "--json"]).output().unwrap();
+    assert!(!missing_pol.status.success());
+    let missing_pol_rep = parse_stdout_json(&missing_pol);
+    assert!(
+        missing_pol_rep["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["name"] == "policy_file" && c["status"] == "fail")
+    );
     fs::write(&policy_path, orig_policy).unwrap();
 
     // Rogue unexpected table fails `schema` check (matching `system_doctor`).

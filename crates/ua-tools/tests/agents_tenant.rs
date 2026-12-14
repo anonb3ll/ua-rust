@@ -1686,7 +1686,8 @@ async fn an_unreadable_policy_file_fails_closed_for_new_labels_outside_the_defau
     let p2 = path.clone();
     let h = H::with(move |cfg, dir| {
         let policy = dir.join("policy.yaml");
-        std::fs::write(&policy, "rules: []\n").unwrap();
+        std::fs::write(&policy, "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n")
+            .unwrap();
         *p2.lock().unwrap() = Some(policy.clone());
         cfg.policy_file = Some(policy);
     });
@@ -1717,7 +1718,11 @@ async fn an_unreadable_policy_file_fails_closed_for_new_labels_outside_the_defau
     assert_eq!(reason(&e), "policy_unavailable", "{e:?}");
     assert_eq!(tables(), before, "nothing written");
     // Once the file is fixed, the label check admits B's label again.
-    std::fs::write(&policy, "rules: []\n# fixed\n").unwrap();
+    std::fs::write(
+        &policy,
+        "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n# fixed\n",
+    )
+    .unwrap();
     assert!(!ua_tools::families::agents::Reserved::of(h.hub.cfg()).policy_unreadable());
     h.ok(&b, "agent_heartbeat", json!({})).await;
 }

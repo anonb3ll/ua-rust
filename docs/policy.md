@@ -16,8 +16,9 @@ an edit takes effect on the next call without a restart.
 
 | File state | Effect |
 |---|---|
-| `policy_file` unset, or the file does not exist | No policy: every call the profile allows goes on to the approval gate. |
-| The file exists but cannot be read, is not valid YAML, or fails validation | Every governed call is refused with `policy_unavailable` until the file is fixed. |
+| `policy_file` unset | Built-in default policy: every call the profile allows goes on to the approval gate. |
+| `policy_file` set, but the file is missing, unreadable, not valid YAML, or fails validation | Every governed call in every organization is refused with `policy_unavailable` until the file is fixed. |
+| `policy_file` set and parses cleanly with no rules while enabled (empty, whitespace/comment-only, `{}`, `version: 1`, or `rules: []`) | Every governed call is denied (`policy_empty`, deny-all), and `ua doctor` / `system_doctor` mark it `MISCONFIGURED`. |
 | `enabled: false` | The rules are ignored; calls are allowed. |
 
 ## Where it sits in the call path

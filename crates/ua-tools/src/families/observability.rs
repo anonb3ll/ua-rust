@@ -2110,18 +2110,37 @@ fn policy_check(cfg: &Config) -> Value {
     let gate = "UA_POLICY_FILE";
     match &cfg.policy_file {
         None => finding("policy_file", DORMANT, "no policy file is configured", gate),
-        Some(p) if p.is_file() => {
-            match crate::policy::load(p).map(|p| crate::policy::unknown_action_keys(&p)) {
-                Ok(unknown) if !unknown.is_empty() => finding(
-                    "policy_file",
-                    DEGRADED,
-                    format!("policy file present; rules name no known tool action: {}", unknown.join("; ")),
-                    gate,
-                ),
-                _ => finding("policy_file", LIVE, "policy file present", gate),
+        Some(p) => match crate::policy::load(p) {
+            Err(err) => {
+                let detail = if err.starts_with("policy file does not exist") {
+                    "the configured policy file does not exist"
+                } else if err.starts_with("cannot read the policy file") {
+                    "the configured policy file cannot be read"
+                } else {
+                    "the configured policy file is invalid"
+                };
+                finding("policy_file", MISCONFIGURED, detail, gate)
             }
-        }
-        Some(_) => finding("policy_file", MISCONFIGURED, "the configured policy file does not exist", gate),
+            Ok(policy) if policy.is_empty() => {
+                finding("policy_file", MISCONFIGURED, "configured policy file has no rules (deny-all)", gate)
+            }
+            Ok(policy) => {
+                let unknown = crate::policy::unknown_action_keys(&policy);
+                if !unknown.is_empty() {
+                    finding(
+                        "policy_file",
+                        DEGRADED,
+                        format!(
+                            "policy file present; rules name no known tool action: {}",
+                            unknown.join("; ")
+                        ),
+                        gate,
+                    )
+                } else {
+                    finding("policy_file", LIVE, "policy file present", gate)
+                }
+            }
+        },
     }
 }
 
@@ -2651,5 +2670,79 @@ mod tests {
         assert!(matches!(unreadable_facts.org_counts, Some(Err(_))));
         assert_eq!(hub_auth_check(&cfg, &unreadable_facts)["status"], MISCONFIGURED);
         assert_eq!(bind_check(&cfg, &unreadable_facts)["status"], MISCONFIGURED);
+    }
+
+    #[test]
+    fn policy_check_reports_three_state_ruling_without_leaking_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_string_lossy().to_string();
+
+        // 1. Unset -> DORMANT.
+        let mut cfg = Config::for_home(dir.path());
+        cfg.policy_file = None;
+        let row = policy_check(&cfg);
+        assert_eq!(row["status"], DORMANT, "{row}");
+
+        // 2. Missing -> MISCONFIGURED (and no host path leaked).
+        let missing = dir.path().join("missing.yaml");
+        cfg.policy_file = Some(missing);
+        let row = policy_check(&cfg);
+        assert_eq!(row["status"], MISCONFIGURED, "{row}");
+        assert!(!row.to_string().contains(&dir_str), "leaked host path: {row}");
+
+        // 3. Unreadable (directory path) -> MISCONFIGURED (and no host path leaked).
+        let as_dir = dir.path().join("policy-dir");
+        std::fs::create_dir(&as_dir).unwrap();
+        cfg.policy_file = Some(as_dir);
+        let row = policy_check(&cfg);
+        assert_eq!(row["status"], MISCONFIGURED, "{row}");
+        assert!(!row.to_string().contains(&dir_str), "leaked host path: {row}");
+
+        // 4. Invalid YAML -> MISCONFIGURED (previously swallowed as LIVE!).
+        let invalid = dir.path().join("invalid.yaml");
+        std::fs::write(&invalid, "rules: [broken\n").unwrap();
+        cfg.policy_file = Some(invalid);
+        let row = policy_check(&cfg);
+        assert_eq!(row["status"], MISCONFIGURED, "{row}");
+        assert!(!row.to_string().contains(&dir_str), "leaked host path: {row}");
+
+        // 5. Empty policy variants -> MISCONFIGURED.
+        for (i, empty) in
+            ["", "   \n", "# comment\n", "{}\n", "version: 1\n", "rules: []\n"].iter().enumerate()
+        {
+            let p = dir.path().join(format!("empty-{i}.yaml"));
+            std::fs::write(&p, empty).unwrap();
+            cfg.policy_file = Some(p);
+            let row = policy_check(&cfg);
+            assert_eq!(row["status"], MISCONFIGURED, "{empty:?}: {row}");
+            assert!(row["detail"].as_str().unwrap().contains("no rules"), "{row}");
+            assert!(!row.to_string().contains(&dir_str), "leaked host path: {row}");
+        }
+
+        // 6. Unknown action key -> DEGRADED.
+        let degraded = dir.path().join("degraded.yaml");
+        std::fs::write(
+            &degraded,
+            "rules:\n  - {name: typo, type: tool, tool: \"plan_manage:nonexistent_action\", action: deny}\n",
+        )
+        .unwrap();
+        cfg.policy_file = Some(degraded);
+        let row = policy_check(&cfg);
+        assert_eq!(row["status"], DEGRADED, "{row}");
+
+        // 7. Valid non-empty policy -> LIVE.
+        let valid = dir.path().join("valid.yaml");
+        std::fs::write(&valid, "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n")
+            .unwrap();
+        cfg.policy_file = Some(valid);
+        let row = policy_check(&cfg);
+        assert_eq!(row["status"], LIVE, "{row}");
+
+        // 8. Explicit enabled: false -> LIVE.
+        let disabled = dir.path().join("disabled.yaml");
+        std::fs::write(&disabled, "enabled: false\nrules: []\n").unwrap();
+        cfg.policy_file = Some(disabled);
+        let row = policy_check(&cfg);
+        assert_eq!(row["status"], LIVE, "{row}");
     }
 }

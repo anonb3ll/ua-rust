@@ -73,6 +73,12 @@ impl H {
         Self { hub, reg: builtin_registry(), _dir: dir }
     }
 
+    fn single_org() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = Hub::in_memory(cfg(dir.path())).unwrap();
+        Self { hub, reg: builtin_registry(), _dir: dir }
+    }
+
     fn of(hub: Hub, dir: tempfile::TempDir) -> Self {
         Self { hub, reg: builtin_registry(), _dir: dir }
     }
@@ -449,8 +455,13 @@ async fn the_upgrade_copies_default_links_onto_edges_and_freezes_the_table() {
 /// writes nothing, while organization B (no principal recorded) is unchanged.
 #[tokio::test]
 async fn a_claimed_label_never_records_the_hub() {
-    let h = H::new();
     let local = Caller::local("local-dev", Transport::Cli);
+    // On a multi-org hub, anonymous local callers are refused before reaching the handler.
+    let multi = H::new();
+    let multi_err = multi.goal(&local, "link", json!({ "task_id": 1, "goal_id": 1 })).await.unwrap_err();
+    assert_eq!(multi_err.reason_code(), Some("auth_required_multi_org"), "{multi_err}");
+
+    let h = H::single_org();
     let a = agent(DEFAULT_ORG);
     let g = h.add_goal(&a, "Goal", None).await;
     let t = h.task(&a, "Task").await;

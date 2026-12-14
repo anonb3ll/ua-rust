@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Barrier, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use common::{TestHub, get, json_body, text_body};
@@ -116,7 +117,59 @@ async fn readyz_returns_503_store_unavailable_when_readers_exhausted_without_lea
     assert!(!raw.contains(&dir.0.display().to_string()), "must not leak paths: {raw}");
     assert!(!raw.to_ascii_lowercase().contains("reader"), "must not leak internal errors: {raw}");
 
-    // Once readers are released, /readyz recovers to 200 OK.
-    let recovered = app.clone().oneshot(get("/readyz", None, None)).await.unwrap();
-    assert_eq!(recovered.status(), StatusCode::OK);
+    assert_ready_again(&app).await;
+}
+
+#[tokio::test]
+async fn readyz_rejects_overlapping_probes_after_the_first_request_times_out() {
+    let hub = Hub::in_memory(common::config()).unwrap();
+    let db = hub.db().clone();
+    let app = ua_server::router(AppState::new(hub, Arc::new(builtin_registry())), CancellationToken::new());
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        db.write(|_| {
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            Ok(())
+        })
+        .unwrap();
+    });
+    locked_rx.await.unwrap();
+
+    // The in-memory probe waits on the writer lock until it is released.
+    let first = app.clone().oneshot(get("/readyz", None, None)).await.unwrap();
+    assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_body(first).await, json!({ "ok": false, "ready": false, "reason": "store_unavailable" }));
+
+    let requests = (0..16).map(|_| app.clone().oneshot(get("/readyz", None, None)));
+    let burst = tokio::time::timeout(Duration::from_millis(250), futures::future::join_all(requests)).await;
+
+    drop(release_tx);
+    holder.join().unwrap();
+
+    for response in burst.expect("overlapping probes must fail before the store timeout") {
+        let response = response.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            json_body(response).await,
+            json!({ "ok": false, "ready": false, "reason": "store_unavailable" })
+        );
+    }
+    assert_ready_again(&app).await;
+}
+
+async fn assert_ready_again(app: &Router) {
+    // The first HTTP request may have timed out just before its probe exited.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response = app.clone().oneshot(get("/readyz", None, None)).await.unwrap();
+            if response.status() == StatusCode::OK {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("readiness should recover after the store is released");
 }

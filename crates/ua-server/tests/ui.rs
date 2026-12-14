@@ -978,7 +978,7 @@ async fn an_approval_request_meets_the_same_identity_checks_as_a_call() {
     // The overlay lowers builder-1 to research, which cannot update tasks.
     std::fs::write(
         &policy,
-        "version: 1\nenabled: true\nprofile_defaults:\n  builder-1: research\nrules: []\n",
+        "version: 1\nenabled: true\nprofile_defaults:\n  builder-1: research\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
     )
     .unwrap();
     let mut cfg = config();

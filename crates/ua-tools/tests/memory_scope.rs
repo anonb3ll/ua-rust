@@ -76,6 +76,16 @@ impl H {
         Self::with_clock(None)
     }
 
+    fn single_org() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::for_home(dir.path());
+        cfg.human_identities = vec![HUMAN.into()];
+        cfg.embed_model = "scope-lexical-only-model".into();
+        let hub = Hub::in_memory(cfg).unwrap();
+        ua_tools::people::bootstrap(&hub).unwrap();
+        Self { hub, reg: builtin_registry(), _dir: dir }
+    }
+
     fn with_fixed_clock(ts: &str) -> Self {
         Self::with_clock(Some(ua_core::time::Clock::fixed(ts).unwrap()))
     }
@@ -280,6 +290,12 @@ async fn private_is_written_only_for_an_owner_a_reader_can_match() {
         .call(&anonymous(), "memory_save", json!({ "content": "anon fake", "visibility": "private" }))
         .await
         .unwrap_err();
+    assert_eq!(reason(&e), "auth_required_multi_org", "{e}");
+    let single = H::single_org();
+    let e = single
+        .call(&anonymous(), "memory_save", json!({ "content": "anon fake", "visibility": "private" }))
+        .await
+        .unwrap_err();
     assert_eq!(reason(&e), "verified_identity_required", "{e}");
     let e = h
         .call(&agent(DEFAULT_ORG), "memory_save", json!({ "content": "plain fake", "visibility": "private" }))
@@ -304,12 +320,19 @@ async fn a_private_default_writes_private_notes_and_refuses_an_unmatchable_write
     assert_eq!(reason(&e), "owner_required", "{e}");
     let id = h.save(&agent(ORG_P), json!({ "content": "plain fake", "visibility": "org" })).await;
     assert_eq!(h.scope_of(&id), ("org".into(), Some("agent".into()), None, 0));
-    // The default organization's default stays `org`: an anonymous caller
-    // only claims its author, and writes `org` notes.
-    let id = h.save(&anonymous(), json!({ "content": "anon fake", "author": "claimed-agent" })).await;
-    assert_eq!(h.scope_of(&id), ("org".into(), Some("agent".into()), None, 0));
-    let id = h.save(&anonymous(), json!({ "content": "anon fake" })).await;
-    assert_eq!(h.scope_of(&id), ("org".into(), Some("org".into()), Some(DEFAULT_ORG.into()), 0));
+    // On a multi-org hub, anonymous callers are refused fail-closed; on a
+    // single-org hub, the default organization's default stays `org` and an
+    // anonymous caller only claims its author, writing `org` notes.
+    let e = h
+        .call(&anonymous(), "memory_save", json!({ "content": "anon fake", "author": "claimed-agent" }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "auth_required_multi_org", "{e}");
+    let single = H::single_org();
+    let id = single.save(&anonymous(), json!({ "content": "anon fake", "author": "claimed-agent" })).await;
+    assert_eq!(single.scope_of(&id), ("org".into(), Some("agent".into()), None, 0));
+    let id = single.save(&anonymous(), json!({ "content": "anon fake" })).await;
+    assert_eq!(single.scope_of(&id), ("org".into(), Some("org".into()), Some(DEFAULT_ORG.into()), 0));
 }
 
 #[tokio::test]
@@ -476,7 +499,7 @@ async fn a_private_note_is_read_by_its_owner_only_and_is_otherwise_a_missing_not
     let listed = h.call(&owner, "memory_list", json!({})).await.unwrap();
     assert!(ids(&listed, "items").contains(&id), "{listed}");
 
-    for who in [other.clone(), agent(DEFAULT_ORG), anonymous(), human()] {
+    for who in [other.clone(), agent(DEFAULT_ORG), human()] {
         let l = who.label.clone();
         let hidden = h.call(&who, "memory_get", json!({ "id": id })).await.unwrap_err();
         let missing = h.call(&who, "memory_get", json!({ "id": MISSING })).await.unwrap_err();
@@ -496,6 +519,22 @@ async fn a_private_note_is_read_by_its_owner_only_and_is_otherwise_a_missing_not
             ),
         }
     }
+    // On a multi-org hub, anonymous callers are refused fail-closed before reading.
+    let anon_err = h.call(&anonymous(), "memory_get", json!({ "id": id })).await.unwrap_err();
+    assert_eq!(reason(&anon_err), "auth_required_multi_org", "{anon_err}");
+    // On a single-org hub, anonymous callers still cannot see another caller's private note.
+    let single = H::single_org();
+    let s_owner = single.bound(AGENT, DEFAULT_ORG).await;
+    let s_id = single.save(&s_owner, json!({ "content": "heronfake secret", "visibility": "private" })).await;
+    let s_shared = single.save(&s_owner, json!({ "content": "heronfake shared", "visibility": "org" })).await;
+    let anon_hidden = single.call(&anonymous(), "memory_get", json!({ "id": s_id })).await.unwrap_err();
+    let anon_missing = single.call(&anonymous(), "memory_get", json!({ "id": MISSING })).await.unwrap_err();
+    assert_eq!(shape(&anon_hidden, &s_id), shape(&anon_missing, MISSING), "anon: memory_get is an oracle");
+    let anon_found =
+        single.call(&anonymous(), "memory_search", json!({ "query": "heronfake" })).await.unwrap();
+    assert_eq!(ids(&anon_found, "results"), vec![s_shared], "anon: search");
+    let anon_listed = single.call(&anonymous(), "memory_list", json!({})).await.unwrap();
+    assert!(!ids(&anon_listed, "items").contains(&s_id), "anon: list");
 
     // Every write path that reads its target first: hidden is not_found.
     let (hr, or) = (&h, &other);
