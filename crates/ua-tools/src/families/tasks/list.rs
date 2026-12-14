@@ -1,5 +1,7 @@
 //! `task_list`, including ranked `query=` search over the `task_fts` index.
 
+use std::collections::HashMap;
+
 use rusqlite::types::Value as Sql;
 use rusqlite::{Connection, params_from_iter};
 use schemars::JsonSchema;
@@ -178,17 +180,27 @@ fn compact(row: &mut Map<String, Value>) {
     row.insert("notes_archived".into(), json!(notes.to_ascii_lowercase().contains("[archived")));
 }
 
-fn shape(
-    conn: &Connection,
-    org: &str,
-    mut row: Map<String, Value>,
-    compact_rows: bool,
-) -> UaResult<Map<String, Value>> {
-    decorate(conn, org, &mut row)?;
+/// Shape one decoded row as far as it goes without the rest of the page:
+/// the notes-derived half of [`decorate`] and, for compact rows, the notes
+/// body dropped here, so a compact page never holds note bodies.
+/// [`decorate_page`] fills in lineage and rollups afterwards.
+fn shape(mut row: Map<String, Value>, compact_rows: bool) -> (Undecorated, Map<String, Value>) {
+    let pending = decorate_notes(&mut row);
     if compact_rows {
         compact(&mut row);
     }
-    Ok(row)
+    (pending, row)
+}
+
+/// A listed row: its page rank (for the cursor) and its shaped object.
+fn page_row(
+    r: &rusqlite::Row<'_>,
+    compact_rows: bool,
+) -> rusqlite::Result<(i64, Undecorated, Map<String, Value>)> {
+    let mut row = task_row(r)?;
+    let rank = row.remove("_page_rank").and_then(|v| v.as_i64()).unwrap_or(2);
+    let (pending, row) = shape(row, compact_rows);
+    Ok((rank, pending, row))
 }
 
 /// `pin`: a session credential's task ([`crate::grant::pinned_task`]); the
@@ -214,6 +226,9 @@ fn list(conn: &Connection, org: &str, a: ListArgs, pin: Option<Option<i64>>) -> 
     if a.query.is_some() && a.cursor.is_some() {
         return Err(UaError::invalid("query (ranked mode) does not support cursor pagination"));
     }
+    // One read snapshot for the page and its decoration: a write landing
+    // between the row query and the lineage query cannot mix two states.
+    let _snapshot = if conn.is_autocommit() { Some(conn.unchecked_transaction()?) } else { None };
 
     let mut f = Filter { clauses: Vec::new(), values: Vec::new() };
     // The organization leads every listing and the ranked search's
@@ -319,8 +334,17 @@ fn list(conn: &Connection, org: &str, a: ListArgs, pin: Option<Option<i64>>) -> 
     }
 
     let limit = a.limit.unwrap_or(100);
+    let ranked_limit = limit.clamp(1, 100);
+    // Ranked mode scores its candidates first, then loads whole rows for the
+    // final hits through the same row query as a listed page.
+    let mut hits: Option<RankedHits> = None;
     if let Some(q) = &a.query {
-        return ranked(conn, org, q, &f, limit.clamp(1, 100), compact_rows);
+        let Some(r) = ranked(conn, org, q, &f, ranked_limit)? else {
+            return Ok(
+                json!({ "tasks": [], "truncated": false, "next_cursor": null, "limit": ranked_limit, "ranked": true }),
+            );
+        };
+        hits = Some(r);
     }
 
     if let Some(c) = &a.cursor {
@@ -340,20 +364,35 @@ fn list(conn: &Connection, org: &str, a: ListArgs, pin: Option<Option<i64>>) -> 
     }
     let max = if compact_rows { 100_000 } else { 500 };
     let effective = limit.clamp(1, max);
-    let sql = format!(
-        "SELECT *, {PRIORITY_RANK_SQL} AS _page_rank FROM tasks WHERE {} ORDER BY _page_rank, created_at, id LIMIT {}",
-        f.sql(),
-        effective + 1
-    );
+    let sql = if hits.is_some() {
+        "SELECT * FROM tasks WHERE org_id = ?1 AND id IN (SELECT value FROM json_each(?2))".to_string()
+    } else {
+        format!(
+            "SELECT *, {PRIORITY_RANK_SQL} AS _page_rank FROM tasks WHERE {} ORDER BY _page_rank, created_at, id LIMIT {}",
+            f.sql(),
+            effective + 1
+        )
+    };
+    let values = match &hits {
+        Some(r) => {
+            let ids: Vec<i64> = r.scored.iter().map(|s| s.1).collect();
+            vec![Sql::Text(org.to_string()), Sql::Text(json!(ids).to_string())]
+        }
+        None => f.values.clone(),
+    };
     let mut stmt = conn.prepare(&sql)?;
-    let mut rows: Vec<Map<String, Value>> =
-        stmt.query_map(params_from_iter(f.values.iter()), task_row)?.collect::<Result<_, _>>()?;
+    let mut rows: Vec<(i64, Undecorated, Map<String, Value>)> = stmt
+        .query_map(params_from_iter(values.iter()), |r| page_row(r, compact_rows))?
+        .collect::<Result<_, _>>()?;
+    if let Some(hits) = hits {
+        return ranked_page(conn, org, hits, rows, ranked_limit);
+    }
     let truncated = rows.len() as i64 > effective;
     rows.truncate(effective as usize);
     let next_cursor = if truncated {
-        rows.last().map(|r| {
+        rows.last().map(|(rank, _, r)| {
             encode_cursor(
-                int_field(r, "_page_rank").unwrap_or(2),
+                *rank,
                 str_field(r, "created_at").unwrap_or_default(),
                 int_field(r, "id").unwrap_or_default(),
             )
@@ -361,11 +400,9 @@ fn list(conn: &Connection, org: &str, a: ListArgs, pin: Option<Option<i64>>) -> 
     } else {
         None
     };
-    let mut tasks = Vec::with_capacity(rows.len());
-    for mut row in rows {
-        row.remove("_page_rank");
-        tasks.push(Value::Object(shape(conn, org, row, compact_rows)?));
-    }
+    let mut page: Vec<(Undecorated, Map<String, Value>)> = rows.into_iter().map(|(_, p, r)| (p, r)).collect();
+    decorate_page(conn, org, &mut page)?;
+    let tasks: Vec<Value> = page.into_iter().map(|(_, r)| Value::Object(r)).collect();
     Ok(json!({ "tasks": tasks, "truncated": truncated, "next_cursor": next_cursor, "limit": effective }))
 }
 
@@ -381,28 +418,20 @@ fn fts_or_query(query: &str) -> String {
         .join(" OR ")
 }
 
-/// Ranked search over `f`'s eligible rows, which lead with `org`'s filter.
-/// Accepted residual: bm25's term statistics (document frequencies, average
+/// Ranked search over `f`'s eligible rows, which lead with `org`'s filter:
+/// the best `limit` hits, scored from each candidate's `updated_at` alone
+/// (`None` when nothing matches). Accepted residual: bm25's term statistics (document frequencies, average
 /// length) come from the whole hub-wide `task_fts` index, so another
 /// organization's tasks can shift a score's value, but never which rows
 /// match or are returned.
-fn ranked(
-    conn: &Connection,
-    org: &str,
-    query: &str,
-    f: &Filter,
-    limit: i64,
-    compact_rows: bool,
-) -> UaResult<Value> {
+fn ranked(conn: &Connection, org: &str, query: &str, f: &Filter, limit: i64) -> UaResult<Option<RankedHits>> {
     let cleaned = query.trim();
     if cleaned.is_empty() {
         return Err(UaError::invalid("query must contain at least one search term"));
     }
     let fts = fts_or_query(cleaned);
-    let empty =
-        || json!({ "tasks": [], "truncated": false, "next_cursor": null, "limit": limit, "ranked": true });
     if fts.is_empty() {
-        return Ok(empty());
+        return Ok(None);
     }
     let mut values = f.values.clone();
     values.push(Sql::Text(fts));
@@ -421,8 +450,13 @@ fn ranked(
     let fts_truncated = hits.len() > FTS_CANDIDATE_CAP;
     hits.truncate(FTS_CANDIDATE_CAP);
     if hits.is_empty() {
-        return Ok(empty());
+        return Ok(None);
     }
+
+    // Scoring needs only `updated_at`: read it for the candidates, and the
+    // whole row only for the hits that make the page.
+    let candidate_ids: Vec<i64> = hits.iter().map(|h| h.0).collect();
+    let updated = ua_store::task_reads::task_updated_at(conn, org, &candidate_ids)?;
 
     // bm25 is negative; better matches are more negative. Normalize against
     // the best match in this result set so the lexical term spans 0..1.
@@ -430,9 +464,10 @@ fn ranked(
     let now_ms = ua_core::time::now_ms();
     let mut scored = Vec::with_capacity(hits.len());
     for (id, bm25, snippet) in hits {
-        let Some(row) = task_object(conn, org, id)? else { continue };
+        let Some(updated_at) = updated.get(&id) else { continue };
         let lexical = if best > 0.0 { ((-bm25) / best).clamp(0.0, 1.0) } else { 1.0 };
-        let age_days = str_field(&row, "updated_at")
+        let age_days = updated_at
+            .as_deref()
             .and_then(ua_core::time::parse_ts)
             .map(|t| ((now_ms - t.as_millisecond()).max(0) as f64) / 86_400_000.0)
             .unwrap_or(0.0);
@@ -452,19 +487,50 @@ fn ranked(
             ],
             "snippet": snippet,
         });
-        scored.push((score, id, row, explanation));
+        scored.push((score, id, explanation));
     }
     scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
     let truncated = fts_truncated || scored.len() as i64 > limit;
     scored.truncate(limit as usize);
-    let mut tasks = Vec::with_capacity(scored.len());
-    for (score, _, row, explanation) in scored {
-        let mut row = shape(conn, org, row, compact_rows)?;
+
+    Ok(Some(RankedHits { scored, truncated }))
+}
+
+/// Ranked mode's scored hits, best first: `(score, id, explanation)`.
+struct RankedHits {
+    scored: Vec<(f64, i64, Value)>,
+    truncated: bool,
+}
+
+/// The ranked reply: `rows` (the hits' whole rows, shaped as they decoded)
+/// put in score order, decorated as one page, with each hit's score and
+/// explanation.
+fn ranked_page(
+    conn: &Connection,
+    org: &str,
+    hits: RankedHits,
+    rows: Vec<(i64, Undecorated, Map<String, Value>)>,
+    limit: i64,
+) -> UaResult<Value> {
+    let mut by_id: HashMap<i64, (Undecorated, Map<String, Value>)> =
+        rows.into_iter().map(|(_, p, r)| (int_field(&r, "id").unwrap_or_default(), (p, r))).collect();
+    let mut page = Vec::with_capacity(hits.scored.len());
+    let mut extras = Vec::with_capacity(hits.scored.len());
+    for (score, id, explanation) in hits.scored {
+        let Some(row) = by_id.remove(&id) else { continue };
+        page.push(row);
+        extras.push((score, explanation));
+    }
+    decorate_page(conn, org, &mut page)?;
+    let mut tasks = Vec::with_capacity(page.len());
+    for ((_, mut row), (score, explanation)) in page.into_iter().zip(extras) {
         row.insert("combined_score".into(), json!((score * 1e6).round() / 1e6));
         row.insert("explanation".into(), explanation);
         tasks.push(Value::Object(row));
     }
-    Ok(json!({ "tasks": tasks, "truncated": truncated, "next_cursor": null, "limit": limit, "ranked": true }))
+    Ok(
+        json!({ "tasks": tasks, "truncated": hits.truncated, "next_cursor": null, "limit": limit, "ranked": true }),
+    )
 }
 
 fn round4(x: f64) -> f64 {

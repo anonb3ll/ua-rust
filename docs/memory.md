@@ -250,6 +250,19 @@ embedded text and its `model` equals the active vector identity. The
 maintenance pass backfills missing or stale vectors and chunks in batches of
 8. Neither exists today.
 
+As built, one backfill pass per organization (`recall_maintenance`, or one
+step of the background worker's 60-second tick) has two separate budgets: at
+most 8 batches embedded (`MAX_BACKFILL_BATCHES_PER_PASS`) and at most 1,024
+live-note rows scanned (`MAX_SCAN_ROWS_PER_PASS`). The scan reads in short
+leases of at most 256 rows, checks chunk freshness with one batched lookup per
+page of 64 notes, and moves its cursor past every row it inspects. When the row
+budget runs out, the pass returns its cursor (`cursor`, `scan_limited`,
+`has_more`) even if it found nothing stale; `reached_end` means the next pass
+starts over. Every active organization gets the whole budget and keeps its own
+cursor in each step. The worker keeps draining within a tick only while passes
+embed notes, so a tick over an all-fresh corpus costs one budget per
+organization.
+
 **Vector identity.** `model` stores `backend:model@revision`, for example
 `local:BAAI/bge-small-en-v1.5@<revision>` or `ollama:nomic-embed-text@<digest>`.
 Two backends with the same model name therefore never compare as equal.

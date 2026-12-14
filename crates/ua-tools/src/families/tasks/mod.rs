@@ -507,18 +507,59 @@ pub(crate) fn int_field(row: &Map<String, Value>, key: &str) -> Option<i64> {
 /// `urgency_rank`, `lineage` (ancestor ids root-first) and, on a
 /// `[project-spec]` root, `rollup`.
 pub(crate) fn decorate(conn: &Connection, org: &str, row: &mut Map<String, Value>) -> UaResult<()> {
-    let id = int_field(row, "id").unwrap_or_default();
-    let notes = str_field(row, "notes").unwrap_or_default().to_string();
-    let level = urgency(&notes);
-    row.insert("urgency".into(), json!(level));
-    row.insert("urgency_rank".into(), json!(urgency_rank(level)));
-    row.insert("lineage".into(), json!(ancestors(conn, org, id)?));
-    if has_marker(&notes, PROJECT_SPEC_MARKER) {
-        row.insert("rollup".into(), rollup(conn, org, id)?);
+    let pending = decorate_notes(row);
+    let mut page = vec![(pending, std::mem::take(row))];
+    decorate_page(conn, org, &mut page)?;
+    if let Some((_, decorated)) = page.pop() {
+        *row = decorated;
     }
     Ok(())
 }
 
+/// What [`decorate_notes`] leaves for [`decorate_page`] to fill in.
+pub(crate) struct Undecorated {
+    id: i64,
+    project_spec: bool,
+}
+
+/// The half of [`decorate`] that reads the notes body: `urgency` and
+/// `urgency_rank`, plus placeholders for `lineage` and, on a
+/// `[project-spec]` root, `rollup`. The placeholders put those keys where
+/// [`decorate`] always put them, so a reader can drop the notes body before
+/// the page's lineage is resolved and the reply keeps its key order.
+pub(crate) fn decorate_notes(row: &mut Map<String, Value>) -> Undecorated {
+    let id = int_field(row, "id").unwrap_or_default();
+    let notes = str_field(row, "notes").unwrap_or_default();
+    let level = urgency(notes);
+    let project_spec = has_marker(notes, PROJECT_SPEC_MARKER);
+    row.insert("urgency".into(), json!(level));
+    row.insert("urgency_rank".into(), json!(urgency_rank(level)));
+    row.insert("lineage".into(), Value::Null);
+    if project_spec {
+        row.insert("rollup".into(), Value::Null);
+    }
+    Undecorated { id, project_spec }
+}
+
+/// The other half of [`decorate`], for a whole page at once: every row's
+/// `lineage` from one ancestor query ([`page_ancestors`]), then each
+/// `[project-spec]` root's `rollup`. Keys keep the place
+/// [`decorate_notes`] gave them.
+pub(crate) fn decorate_page(
+    conn: &Connection,
+    org: &str,
+    page: &mut [(Undecorated, Map<String, Value>)],
+) -> UaResult<()> {
+    let ids: Vec<i64> = page.iter().map(|(p, _)| p.id).collect();
+    let lineages = page_ancestors(conn, org, &ids)?;
+    for ((pending, row), lineage) in page.iter_mut().zip(lineages) {
+        row.insert("lineage".into(), json!(lineage));
+        if pending.project_spec {
+            row.insert("rollup".into(), rollup(conn, org, pending.id)?);
+        }
+    }
+    Ok(())
+}
 /// The full task reply: row plus derived fields.
 pub(crate) fn task_reply(conn: &Connection, org: &str, id: i64) -> UaResult<Value> {
     let mut row = require_task(conn, org, id)?;
@@ -556,6 +597,38 @@ pub(crate) fn ancestors(conn: &Connection, org: &str, id: i64) -> UaResult<Vec<i
     }
     chain.reverse();
     Ok(chain)
+}
+
+/// [`ancestors`] for many rows with one query
+/// ([`ua_store::task_reads::task_parent_links`]): each row's ancestor ids
+/// root-first, in the order of `ids`. A page whose rows share a parent reads
+/// that parent once, not once per row. A parent outside `org` (or missing)
+/// ends a chain, as in [`ancestors`]; a stored cycle fails closed on the
+/// first row (in `ids` order) that reaches it.
+pub(crate) fn page_ancestors(conn: &Connection, org: &str, ids: &[i64]) -> UaResult<Vec<Vec<i64>>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parent_of = ua_store::task_reads::task_parent_links(conn, org, ids)?;
+    ids.iter()
+        .map(|&id| {
+            let mut chain = Vec::new();
+            let mut seen = std::collections::HashSet::from([id]);
+            let mut current = id;
+            // A parent counts only when the query found it in `org`.
+            while let Some(p) =
+                parent_of.get(&current).copied().flatten().filter(|p| parent_of.contains_key(p))
+            {
+                if !seen.insert(p) {
+                    return Err(UaError::internal(format!("task {id} has a parent cycle")));
+                }
+                chain.push(p);
+                current = p;
+            }
+            chain.reverse();
+            Ok(chain)
+        })
+        .collect()
 }
 
 /// `id` plus every descendant, in organization `org` (empty when `id` is
