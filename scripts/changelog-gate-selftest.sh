@@ -173,6 +173,19 @@ else
   bad "compile is idempotent"
 fi
 
+# A fragment far larger than a pipe buffer must not stop the fold part way: an
+# early-exit reader on it would kill its writer every time, not now and then.
+fixture "$tmp/big"
+awk 'BEGIN { for (i = 0; i < 2000; i++) printf "- Entry %04d, padded to fill the pipe %060d (task #50).\n", i, 0 }' \
+  >"$tmp/big/changelog.d/50.md"
+printf -- '- Fragment 51 (task #51).\n' >"$tmp/big/changelog.d/51.md"
+if bash "$tmp/big/scripts/changelog-compile.sh" --root "$tmp/big" >"$tmp/out.log" 2>&1 &&
+  [[ ! -e $tmp/big/changelog.d/50.md && ! -e $tmp/big/changelog.d/51.md ]]; then
+  ok "compile folds past a fragment larger than a pipe buffer"
+else
+  bad "compile folds past a fragment larger than a pipe buffer"
+fi
+
 # Folding the repository's real fragments into a copy of the real CHANGELOG.md
 # keeps every existing line and is idempotent too.
 mkdir -p "$tmp/real/scripts"
