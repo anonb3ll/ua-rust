@@ -570,7 +570,7 @@ async fn decisions_follow_the_task_and_title_sections_once_each() {
     // Equal salience breaks by note id.
     let tie_a = h.decision(&op, "Ternfake retention", 0.75).await;
     let tie_b = h.decision(&op, "Skuafake retention", 0.75).await;
-    let mut ties = vec![tie_a.clone(), tie_b.clone()];
+    let mut ties = [tie_a.clone(), tie_b.clone()];
     ties.sort();
     // A decision already in the task section, and one the title matches:
     // each appears once, in its first section.
@@ -647,18 +647,18 @@ async fn a_decision_needs_a_verified_human_owner_or_a_verified_human_confirmatio
         async move { h.ok(&who, "context_pack", json!({ "query": "zzznomatchfake", "budget": 100_000 })).await }
     };
     let p = pack(a.clone()).await;
-    assert_eq!(ids(&p), [by_human.clone()], "{p}");
+    assert_eq!(ids(&p), std::slice::from_ref(&by_human), "{p}");
 
     // Another agent's upvote does not confirm, nor the anonymous caller's.
     h.ok(&other, "memory_feedback", json!({ "id": by_agent, "signal": "helpful" })).await;
     h.ok(&a, "memory_feedback", json!({ "id": by_agent, "signal": "helpful" })).await;
     h.ok(&anon, "memory_feedback", json!({ "id": by_anon, "signal": "helpful" })).await;
     let p = pack(a.clone()).await;
-    assert_eq!(ids(&p), [by_human.clone()], "{p}");
+    assert_eq!(ids(&p), std::slice::from_ref(&by_human), "{p}");
 
     // A verified human's non-helpful signal does not confirm either.
     h.ok(&op, "memory_feedback", json!({ "id": by_agent, "signal": "stale" })).await;
-    assert_eq!(ids(&pack(a.clone()).await), [by_human.clone()]);
+    assert_eq!(ids(&pack(a.clone()).await), std::slice::from_ref(&by_human));
 
     // A verified human marks it helpful: now it is in, after the
     // human-owned one (equal salience, so by note id).
@@ -701,7 +701,7 @@ async fn decision_salience_floor_and_private_visibility() {
 
     for who in [a.clone(), op.clone()] {
         let p = h.ok(&who, "context_pack", json!({ "query": "zzznomatchfake", "budget": 100_000 })).await;
-        assert_eq!(ids(&p), [at_floor.clone()], "{p}");
+        assert_eq!(ids(&p), std::slice::from_ref(&at_floor), "{p}");
         for hidden in [&below, &private, &untagged] {
             assert!(!ids(&p).contains(hidden), "{hidden}: {p}");
         }
@@ -783,7 +783,7 @@ async fn decisions_are_deterministic_and_honour_as_of_for_confirmations() {
         json!({ "query": "zzznomatchfake", "budget": 100_000, "as_of": "2026-07-01T00:00:00+00:00" });
     let p1 = h.ok(&a, "context_pack", before.clone()).await;
     assert_eq!(p1, h.ok(&a, "context_pack", before).await);
-    assert_eq!(ids(&p1), [owned.clone()], "{p1}");
+    assert_eq!(ids(&p1), std::slice::from_ref(&owned), "{p1}");
     let after = json!({ "query": "zzznomatchfake", "budget": 100_000, "as_of": "2026-09-01T00:00:00+00:00" });
     let p2 = h.ok(&a, "context_pack", after.clone()).await;
     assert_eq!(p2, h.ok(&a, "context_pack", after).await);
