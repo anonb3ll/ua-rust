@@ -14,8 +14,8 @@
 # 2. Replaces default-bridge membership with the `internal: true` `ua_airgap`
 #    network (no default route / zero outbound internet egress). For strict
 #    single-container offline smoke runs with no network interface at all,
-#    override with `network_mode: none` and `ports: !reset []` (or `docker run
-#    --network=none`).
+#    override with `network_mode: none` and `networks: !reset []` (or `docker
+#    run --network=none`).
 # 3. Pins local embeddings (`UA_MEMORY_EMBEDDER=local`) using pre-verified model
 #    files mounted read-only at
 #    `/var/lib/ua-rust/models/bge-small-en-v1.5/ea104dacec62c0de699686887e3f920caeb4f3e3`
@@ -23,12 +23,22 @@
 # 4. Preserves the sibling workspace mount (`/var/lib/ua-rust-workspace`) from
 #    base `compose.yaml`. Back up `UA_MANAGED_SECRET_KEY` out of band in the
 #    enclave's KMS or secret store before first start.
+# 5. Publishes no host port (`ports: !reset []`): Docker does not publish ports
+#    for a container whose only network is `internal: true`, so the base
+#    loopback bindings would be silently dead. Reach the hub from inside the
+#    container:
+#      docker compose -f ... exec ua-hub curl -fsS http://127.0.0.1:8765/healthz
+#    or, on a Linux Docker Engine host, at the container's `ua_airgap` address
+#    with `Host: localhost` (other names must be in `UA_ALLOWED_HOSTS`).
+# 6. Do not combine with `compose.proxy.yaml`: its `ua_edge` network has
+#    outbound egress.
 
 services:
   ua-hub:
     build: !reset null
     image: ${UA_AIRGAP_IMAGE:-ua-hub:local}
     pull_policy: never
+    ports: !reset []
     environment:
       UA_MEMORY_EMBEDDER: local
       UA_LEDGER_ANCHOR_INTERVAL_S: "0"
