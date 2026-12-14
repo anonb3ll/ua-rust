@@ -80,6 +80,17 @@ root="$tmp/none"
 head=$(fixture "$root" '// no include here')
 check "a README-only head with no .md include is documentation-only" docs "$head"
 
+# 5. A list far larger than a pipe buffer whose first path is code: the early
+# match must not be lost to the writer of the list being cut off.
+root="$tmp/large"
+fixture "$root" '// no include here' >/dev/null
+mkdir "$root/docs"
+pad=$(printf 'x%.0s' {1..200})
+for i in {1..2000}; do : >"$root/docs/$pad-$i.txt"; done
+: >"$root/a.sh"
+head=$(commit "$root" "code first, then many docs")
+check "a large change list with an early code path is code" code "$head"
+
 if [[ $fail -ne 0 ]]; then
   echo "cloud-ci selftest: $fail failed, $pass passed" >&2
   exit 1

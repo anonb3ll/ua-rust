@@ -737,6 +737,7 @@ async fn api_board_dep_counts_are_exact_past_2000_edges_and_report_truncation() 
     let b_pre_id = b_pre["id"].as_i64().unwrap();
     let b_main_id = b_main["id"].as_i64().unwrap();
     let org_b_caller = ua_core::Caller {
+        kind: ua_core::ActorKind::Agent,
         org_id: ORG_B.into(),
         ..ua_core::Caller::local("org-b-builder", ua_core::identity::Transport::Cli)
     };

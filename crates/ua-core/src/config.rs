@@ -212,6 +212,9 @@ pub struct Config {
     pub embed_model: String,
     /// Memory embedder backend configuration (`[memory]` table).
     pub memory: MemoryConfig,
+
+    /// Operator-owned trace export configuration.
+    pub telemetry: TelemetryConfig,
     /// Test hook: OpenAI-compatible embedder API key handed in directly instead
     /// of through `UA_EMBED_API_KEY`. It cannot be set from TOML or the environment.
     #[serde(skip)]
@@ -884,6 +887,7 @@ impl Default for Config {
             agent_workspaces: BTreeMap::new(),
             embed_model: "BAAI/bge-small-en-v1.5".into(),
             memory: MemoryConfig::default(),
+            telemetry: TelemetryConfig::default(),
             embed_api_key_value: None,
             edition: "full".into(),
             public_url: None,
@@ -1063,6 +1067,106 @@ fn expand_tilde(p: &Path) -> PathBuf {
     p.to_path_buf()
 }
 
+/// Operator-owned settings for OTLP/HTTP trace export.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TelemetryConfig {
+    pub enabled: bool,
+    pub otlp_endpoint: Option<String>,
+    pub service_name: String,
+    pub export_timeout_ms: u64,
+    pub sample_ratio: f64,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            otlp_endpoint: None,
+            service_name: "ua-rust".into(),
+            export_timeout_ms: 5000,
+            sample_ratio: 1.0,
+        }
+    }
+}
+
+fn telemetry_env(keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| std::env::var(key).ok())
+}
+
+fn append_trace_path(raw: &str, generic: bool) -> String {
+    let Ok(mut url) = url::Url::parse(raw) else { return raw.into() };
+    let path = url.path().trim_end_matches('/');
+    if (generic && !path.ends_with("/v1/traces")) || path.is_empty() {
+        url.set_path(&format!("{path}/v1/traces"));
+        url.into()
+    } else {
+        raw.into()
+    }
+}
+
+impl TelemetryConfig {
+    /// Resolve and validate the endpoint without networking or exposing URL contents.
+    pub fn endpoint(&self) -> anyhow::Result<url::Url> {
+        anyhow::ensure!(
+            (100..=10_000).contains(&self.export_timeout_ms),
+            "telemetry export timeout must be 100–10000 ms"
+        );
+        anyhow::ensure!((0.0..=1.0).contains(&self.sample_ratio), "telemetry sample ratio must be 0–1");
+        let raw =
+            self.otlp_endpoint.as_deref().ok_or_else(|| anyhow::anyhow!("telemetry endpoint is unset"))?;
+        let url = url::Url::parse(raw).map_err(|_| anyhow::anyhow!("invalid telemetry endpoint"))?;
+        anyhow::ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none(),
+            "telemetry endpoint requires HTTP or HTTPS without userinfo or a fragment"
+        );
+        Ok(url)
+    }
+
+    /// Read environment-only collector credentials. Never include the source string in errors.
+    pub fn headers(&self) -> anyhow::Result<Vec<(String, SecretString)>> {
+        let Some(raw) = telemetry_env(&[
+            "UA_TELEMETRY_OTLP_HEADERS",
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS",
+            "OTEL_EXPORTER_OTLP_HEADERS",
+        ]) else {
+            return Ok(Vec::new());
+        };
+        if raw.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        raw.split(',')
+            .map(|entry| {
+                let invalid = || anyhow::anyhow!("invalid telemetry header");
+                let (key, value) = entry.split_once('=').ok_or_else(invalid)?;
+                let key =
+                    percent_encoding::percent_decode_str(key.trim()).decode_utf8().map_err(|_| invalid())?;
+                let value = percent_encoding::percent_decode_str(value.trim())
+                    .decode_utf8()
+                    .map_err(|_| invalid())?;
+                let name = http::HeaderName::from_bytes(key.as_bytes()).map_err(|_| invalid())?;
+                http::HeaderValue::from_str(&value).map_err(|_| invalid())?;
+                Ok((name.to_string(), SecretString::from(value.into_owned())))
+            })
+            .collect()
+    }
+}
+
+/// Return the scheme, host and port without userinfo, path, query or fragment.
+pub fn redact_url_origin(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(url) => {
+            let origin = url.origin().ascii_serialization();
+            if origin == "null" { format!("{}://<redacted>", url.scheme()) } else { origin }
+        }
+        Err(_) => "<invalid URL>".into(),
+    }
+}
+
 impl Config {
     /// Load from defaults, the TOML file and the `UA_*` environment.
     pub fn load() -> anyhow::Result<Self> {
@@ -1075,7 +1179,16 @@ impl Config {
     }
 
     fn load_inner(explicit: Option<&Path>, with_env: bool) -> anyhow::Result<Self> {
-        let cfg = Self::figment(explicit, with_env).extract::<Config>().map(Self::normalized)?;
+        let mut cfg = Self::figment(explicit, with_env).extract::<Config>().map(Self::normalized)?;
+        cfg.telemetry.otlp_endpoint =
+            cfg.telemetry.otlp_endpoint.take().map(|raw| append_trace_path(&raw, false)).or_else(|| {
+                if !with_env {
+                    return None;
+                }
+                telemetry_env(&["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"]).or_else(|| {
+                    telemetry_env(&["OTEL_EXPORTER_OTLP_ENDPOINT"]).map(|raw| append_trace_path(&raw, true))
+                })
+            });
         cfg.check_profiles()?;
         cfg.check_memory()?;
         cfg.check_slack_identities()?;
@@ -1205,7 +1318,19 @@ impl Config {
     }
 
     fn figment(explicit: Option<&Path>, with_env: bool) -> Figment {
-        let mut fig = Figment::from(Serialized::defaults(Config::default()));
+        let mut defaults = Config::default();
+        if with_env {
+            if let Some(name) = telemetry_env(&["OTEL_SERVICE_NAME"]) {
+                defaults.telemetry.service_name = name;
+            }
+            if let Some(timeout) =
+                telemetry_env(&["OTEL_EXPORTER_OTLP_TRACES_TIMEOUT", "OTEL_EXPORTER_OTLP_TIMEOUT"])
+            {
+                // An invalid fallback is diagnosed only if export is enabled and uses it.
+                defaults.telemetry.export_timeout_ms = timeout.parse().unwrap_or(0);
+            }
+        }
+        let mut fig = Figment::from(Serialized::defaults(defaults));
         let file = explicit
             .map(Path::to_path_buf)
             .or_else(|| std::env::var_os("UA_CONFIG").map(PathBuf::from))
@@ -1220,12 +1345,18 @@ impl Config {
         if with_env {
             // MCP servers and the Slack identity map come from TOML only: no
             // JSON-in-an-environment-variable form.
-            fig = fig.merge(Env::prefixed("UA_").ignore(&[
-                "config",
-                "mcp_servers",
-                "slack_identities",
-                "embed_api_key",
-            ]));
+            fig = fig.merge(
+                Env::prefixed("UA_")
+                    .filter(|k| !k.as_str().to_ascii_lowercase().starts_with("telemetry_"))
+                    .ignore(&[
+                        "config",
+                        "mcp_servers",
+                        "slack_identities",
+                        "embed_api_key",
+                        "telemetry",
+                        "telemetry_otlp_headers",
+                    ]),
+            );
             // `[memory]` table overrides: map ONLY the five supported keys so
             // unrelated `UA_MEMORY_*` variables (e.g. from a shared Python hub
             // env file such as `UA_MEMORY_PROVIDER` or `UA_MEMORY_RRF_K`) do
@@ -1240,6 +1371,13 @@ impl Config {
                         "openai_compat_model",
                     ])
                     .map(|k| format!("memory.{}", k.as_str().to_ascii_lowercase()).into()),
+            );
+        }
+        if with_env {
+            fig = fig.merge(
+                Env::prefixed("UA_TELEMETRY_")
+                    .only(&["enabled", "otlp_endpoint", "service_name", "export_timeout_ms", "sample_ratio"])
+                    .map(|key| format!("telemetry.{}", key.as_str().to_ascii_lowercase()).into()),
             );
         }
         fig
@@ -1575,6 +1713,43 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn telemetry_endpoint_normalization_and_origin_redaction() {
+        let origin = "https://collector.example.com:4318";
+        assert_eq!(append_trace_path(origin, false), format!("{origin}/v1/traces"));
+        assert_eq!(append_trace_path(&format!("{origin}/"), false), format!("{origin}/v1/traces"));
+        assert_eq!(append_trace_path(&format!("{origin}/signal"), false), format!("{origin}/signal"));
+        assert_eq!(
+            append_trace_path(&format!("{origin}/prefix/?key=value"), true),
+            format!("{origin}/prefix/v1/traces?key=value")
+        );
+        assert_eq!(append_trace_path(&format!("{origin}/v1/traces"), true), format!("{origin}/v1/traces"));
+        assert_eq!(
+            redact_url_origin("https://user:pass@collector.example.com:4318/signal?q=secret#fragment"),
+            origin
+        );
+        assert_eq!(redact_url_origin("invalid-with-credential"), "<invalid URL>");
+    }
+
+    #[test]
+    fn telemetry_config_is_opt_in_validated_and_refuses_toml_headers() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        std::fs::write(&path, "[telemetry]\notlp_endpoint = 'https://collector.example.com'").unwrap();
+        let cfg = Config::load_inner(Some(&path), false).unwrap();
+        assert!(!cfg.telemetry.enabled);
+        assert_eq!(cfg.telemetry.endpoint().unwrap().path(), "/v1/traces");
+        assert_eq!(cfg.telemetry.service_name, "ua-rust");
+        let mut telemetry = cfg.telemetry;
+        telemetry.sample_ratio = f64::NAN;
+        assert!(telemetry.endpoint().is_err());
+        telemetry.sample_ratio = 0.0;
+        telemetry.export_timeout_ms = 10_001;
+        assert!(telemetry.endpoint().is_err());
+        std::fs::write(&path, "[telemetry]\notlp_headers = 'authorization=fixture'").unwrap();
+        assert!(Config::load_inner(Some(&path), false).is_err());
+    }
+
     #[test]
     fn sockets_are_off_by_default_and_parse_as_a_section() {
         assert!(Config::default().sockets.dir.is_none(), "no listener is bound by default");

@@ -94,6 +94,7 @@ async fn doctor_reports_every_capability_without_secrets() {
     assert_eq!(status("schema"), "LIVE");
     assert_eq!(status("notify_webhook"), "LIVE");
     assert_eq!(status("search_provider"), "DORMANT");
+    assert_eq!(status("telemetry"), "DORMANT");
     assert_eq!(status("http_bind"), "LIVE");
     assert!(["LIVE", "DORMANT"].contains(&status("ledger_chain")));
     // Without the `embeddings` feature: DORMANT. With it and no fetched model
@@ -116,6 +117,7 @@ async fn doctor_reports_every_capability_without_secrets() {
     assert_eq!(features["mcp_gateway"], cfg!(feature = "mcp-gateway"), "{features}");
     assert_eq!(features["mcp_server"], cfg!(feature = "mcp-server"), "{features}");
     assert!(features["embeddings"].is_boolean(), "{features}");
+    assert_eq!(features["otel"], cfg!(feature = "otel"));
     let out: Vec<&str> = report["build"]["compiled_out_tools"]
         .as_array()
         .unwrap()
@@ -570,7 +572,7 @@ async fn doctor_hides_hub_configuration_from_other_organizations() {
     let reg = builtin_registry();
     let own = agent("reviewer-1", Profile::Lead);
     let other = Caller { org_id: "org-b".into(), ..own.clone() };
-    let caps = ["http_bind", "approval_gating", "zulip", "slack", "search_provider"];
+    let caps = ["http_bind", "approval_gating", "zulip", "slack", "search_provider", "telemetry"];
     let lines = |report: &Value| {
         caps.map(|cap| {
             report["checks"].as_array().unwrap().iter().find(|row| row["capability"] == cap).unwrap().clone()
@@ -589,6 +591,9 @@ async fn doctor_hides_hub_configuration_from_other_organizations() {
             cfg.zulip_email = Some("bridge@example.com".into());
             cfg.zulip_api_key = Some(SecretString::from("doctor-fixture-key".to_string()));
             cfg.slack_enabled = true;
+            cfg.telemetry.enabled = true;
+            cfg.telemetry.otlp_endpoint =
+                Some("https://collector.example.com/private-signal?query=fixture".into());
             cfg.slack_signing_secret = Some(SecretString::from("doctor-slack-fixture".to_string()));
         }
         let hub = Hub::in_memory(cfg).unwrap();
@@ -609,12 +614,14 @@ async fn doctor_hides_hub_configuration_from_other_organizations() {
     }
     assert_eq!(org_b[0], org_b[1]);
 
-    let [bind, approval, zulip, slack, search] = &default_org[1];
+    let [bind, approval, zulip, slack, search, telemetry] = &default_org[1];
     assert_eq!(bind["detail"], "listening beyond loopback on port 18765 with auth enforced");
     assert!(approval["detail"].as_str().unwrap().starts_with("2 configured gated tool(s)"));
     assert!(zulip["detail"].as_str().unwrap().starts_with("chat.example.com;"));
     assert!(slack["detail"].as_str().unwrap().starts_with("HTTP routes mounted;"));
     assert_ne!(search["detail"], "not available to this organization");
+    assert_eq!(telemetry["status"], "MISCONFIGURED");
+    assert!(!telemetry.to_string().contains("private-signal"));
     assert_eq!(default_org[0][0]["status"], "MISCONFIGURED");
     assert!(default_org[0][1]["detail"].as_str().unwrap().starts_with("0 configured gated tool(s)"));
     assert_eq!(default_org[0][2]["status"], "DORMANT");
@@ -633,18 +640,20 @@ async fn doctor_hides_hub_configuration_from_other_organizations() {
 async fn doctor_tells_another_organization_nothing_about_the_hub_host_database_or_policy() {
     let dir = tempfile::tempdir().unwrap();
     let policy = dir.path().join("fake-policy.yaml");
-    std::fs::write(&policy, "rules: []\n").unwrap();
+    std::fs::write(&policy, "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n")
+        .unwrap();
+    let empty_policy = dir.path().join("fake-empty-policy.yaml");
+    std::fs::write(&empty_policy, "rules: []\n").unwrap();
+    let missing_policy = dir.path().join("fake-missing-policy.yaml");
     let reg = builtin_registry();
     let other = Caller { org_id: "org-b".into(), ..agent("reviewer-1", Profile::Lead) };
+    let default_caller = agent("reviewer-1", Profile::Lead);
     let line = |report: &Value, cap: &str| {
         report["checks"].as_array().unwrap().iter().find(|c| c["capability"] == cap).cloned().unwrap()
     };
     let mut seen_b = Vec::new();
     let mut seen_default = Vec::new();
-    for (i, path) in [None, Some(dir.path().join("fake-missing-policy.yaml")), Some(policy.clone())]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, path) in [None, Some(policy.clone())].into_iter().enumerate() {
         let mut cfg = Config::for_home(dir.path().join(format!("home-{i}")));
         cfg.policy_file = path;
         let hub = Hub::open(cfg).unwrap();
@@ -671,13 +680,32 @@ async fn doctor_tells_another_organization_nothing_about_the_hub_host_database_o
         }
         seen_b.push((line(&b, "database"), line(&b, "policy_file")));
 
-        let own = call(&reg, &hub, &agent("reviewer-1", Profile::Lead), "system_doctor", json!({})).await;
+        let own = call(&reg, &hub, &default_caller, "system_doctor", json!({})).await;
         assert!(own["database"]["file_bytes"].as_i64().is_some_and(|n| n > 0), "{own}");
         assert!(line(&own, "database")["detail"].as_str().unwrap().contains("journal_mode="), "{own}");
         seen_default.push(line(&own, "policy_file")["status"].clone());
     }
     assert!(seen_b.windows(2).all(|w| w[0] == w[1]), "{seen_b:?}");
-    assert_eq!(seen_default, [json!("DORMANT"), json!("MISCONFIGURED"), json!("LIVE")]);
+    assert_eq!(seen_default, [json!("DORMANT"), json!("LIVE")]);
+
+    // Missing or empty configured policy_file fails closed for governed calls
+    // (including system_doctor) in both org-b and default.
+    for (tag, path, expected_reason) in
+        [("missing", missing_policy, "policy_unavailable"), ("empty", empty_policy, "policy_empty")]
+    {
+        let mut cfg = Config::for_home(dir.path().join(format!("home-{tag}")));
+        cfg.policy_file = Some(path);
+        let hub = Hub::open(cfg).unwrap();
+        exec(
+            &hub,
+            "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) VALUES \
+             ('org', 'org-b', 'org-b', 'Org B', '[\"lead\"]', '2026-01-01T00:00:00+00:00')",
+        );
+        for who in [&other, &default_caller] {
+            let err = reg.call(&hub, who, "system_doctor", json!({})).await.unwrap_err();
+            assert_eq!(err.reason_code(), Some(expected_reason), "{tag}/{}: {err}", who.org_id);
+        }
+    }
 }
 
 const ORG_B: &str = "org-b";

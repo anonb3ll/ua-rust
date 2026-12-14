@@ -89,6 +89,7 @@ build has.
 | `mcp-server` | on | rmcp (server) | The `/mcp` route, `ua mcp`, the `/mcp` OAuth protected resource | `ua serve` warns at startup and serves the JSON API and UI only; OAuth issues hub-wide tokens; `ua mcp` exits with an error naming the feature. |
 | `slack-socket` | on | tokio-tungstenite 0.28 (WebSocket protocol only, no TLS feature; the dial and TLS are `ua_ingress::socket`: tokio-rustls with the rustls/ring stack and platform verifier reqwest already uses, so no second TLS implementation) | Slack Socket Mode in `ua serve` (an outbound WebSocket; no public URL) | `slack_socket_mode = true` is reported as not compiled in (startup log, `system_doctor`); the signed HTTP routes still work. |
 | `embeddings` | off | fastembed | Semantic memory search (see the Embeddings row) | Memory search is lexical (FTS5). |
+| `otel` | off | OpenTelemetry SDK and guarded OTLP/HTTP-protobuf | Operator-enabled [trace export](telemetry.md) | Governed spans remain local. |
 
 ## Protocol notes
 

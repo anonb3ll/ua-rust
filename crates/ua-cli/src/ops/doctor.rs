@@ -677,16 +677,44 @@ fn check_hub_port_hold(cfg: &Config) -> CheckResult {
     check("hub_port_hold", status, detail)
 }
 
+fn check_telemetry(cfg: &Config) -> CheckResult {
+    const COMPILED: bool = cfg!(feature = "otel");
+    if !cfg.telemetry.enabled {
+        return check(
+            "telemetry",
+            Status::Pass,
+            format!("trace export disabled (otel compiled: {COMPILED})"),
+        );
+    }
+    if !COMPILED {
+        return check("telemetry", Status::Fail, "trace export requires the otel build feature");
+    }
+    match ua_tools::telemetry::collector(&cfg.telemetry) {
+        Ok(ua_tools::telemetry::CollectorSettings { endpoint, headers }) => {
+            let origin = ua_core::redact_url_origin(endpoint.as_str());
+            check(
+                "telemetry",
+                Status::Pass,
+                format!("collector: {origin}, headers configured: {}", !headers.is_empty()),
+            )
+        }
+        Err(error) => check("telemetry", Status::Fail, error.to_string()),
+    }
+}
+
 fn check_policy(cfg: &Config) -> CheckResult {
     let Some(path) = &cfg.policy_file else {
         return check("policy_file", Status::Pass, "no policy_file configured (default allow policy)");
     };
-    let exists = path.exists();
     match ua_tools::policy::load(path) {
-        Ok(_) if !exists => check(
+        Ok(policy) if policy.is_empty() => check(
             "policy_file",
-            Status::Warn,
-            format!("configured policy_file {} does not exist yet (empty allow policy)", path.display()),
+            Status::Fail,
+            format!(
+                "MISCONFIGURED: configured policy_file {} has no rules (deny-all); \
+                 add at least one rule, set enabled: false, or unset policy_file",
+                path.display()
+            ),
         ),
         Ok(policy) => check(
             "policy_file",
@@ -894,6 +922,7 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
                 None => check("cargo_config", Status::Pass, "no untrusted ancestor cargo config found"),
             });
             checks.push(check_policy(&cfg));
+            checks.push(check_telemetry(&cfg));
             checks.extend(super::posture::checks(&cfg));
 
             match ua_store::backup::check_database(&db_path) {
@@ -996,6 +1025,24 @@ pub fn run(args: DoctorArgs, explicit_config: Option<&Path>) -> anyhow::Result<E
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_doctor_is_static_and_redacts_endpoint() {
+        let mut config = Config::default();
+        assert_eq!(check_telemetry(&config).status, Status::Pass);
+        config.telemetry.enabled = true;
+        assert_eq!(check_telemetry(&config).status, Status::Fail);
+        config.telemetry.otlp_endpoint = Some("https://collector.example.com:4318/custom?key=fixture".into());
+        let report = check_telemetry(&config);
+        if cfg!(feature = "otel") {
+            assert_eq!(report.status, Status::Pass);
+            assert!(report.detail.contains("https://collector.example.com:4318"));
+        } else {
+            assert_eq!(report.status, Status::Fail);
+        }
+        assert!(!report.detail.contains("fixture"));
+        assert!(!report.detail.contains("custom"));
+    }
 
     fn sa(s: &str) -> SocketAddr {
         s.parse().unwrap()
@@ -1179,5 +1226,49 @@ mod tests {
         .unwrap();
         assert_eq!(count_active_tokens_ro(&db_path).unwrap(), Some(1));
         assert_eq!(check_auth_lockout(&cfg).status, Status::Pass);
+    }
+
+    #[test]
+    fn check_policy_enforces_three_state_ruling() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Unset policy_file -> Pass (default allow policy).
+        let mut cfg = Config::for_home(dir.path());
+        cfg.policy_file = None;
+        let unset = check_policy(&cfg);
+        assert_eq!(unset.status, Status::Pass, "{}", unset.detail);
+
+        // 2. Missing configured policy_file -> Fail (never Warn).
+        let missing = dir.path().join("missing-policy.yaml");
+        cfg.policy_file = Some(missing);
+        let res = check_policy(&cfg);
+        assert_eq!(res.status, Status::Fail, "{}", res.detail);
+        assert!(res.detail.contains("does not exist"), "{}", res.detail);
+
+        // 3. Empty configured policy_file -> Fail (MISCONFIGURED).
+        for (i, content) in
+            ["", "   \n", "# comment\n", "{}\n", "version: 1\n", "rules: []\n"].iter().enumerate()
+        {
+            let p = dir.path().join(format!("empty-{i}.yaml"));
+            fs::write(&p, content).unwrap();
+            cfg.policy_file = Some(p);
+            let res = check_policy(&cfg);
+            assert_eq!(res.status, Status::Fail, "{content:?}: {}", res.detail);
+            assert!(res.detail.contains("MISCONFIGURED"), "{content:?}: {}", res.detail);
+        }
+
+        // 4. Explicit enabled: false with no rules -> Pass.
+        let disabled = dir.path().join("disabled.yaml");
+        fs::write(&disabled, "enabled: false\nrules: []\n").unwrap();
+        cfg.policy_file = Some(disabled);
+        let res = check_policy(&cfg);
+        assert_eq!(res.status, Status::Pass, "{}", res.detail);
+
+        // 5. Valid non-empty policy -> Pass.
+        let valid = dir.path().join("valid.yaml");
+        fs::write(&valid, "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n").unwrap();
+        cfg.policy_file = Some(valid);
+        let res = check_policy(&cfg);
+        assert_eq!(res.status, Status::Pass, "{}", res.detail);
     }
 }

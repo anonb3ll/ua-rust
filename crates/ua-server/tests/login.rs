@@ -1632,7 +1632,11 @@ async fn oauth_grant_revocation_uses_immutable_approver_id_and_reports_ambiguous
 #[tokio::test]
 async fn cookie_agent_token_fence_survives_policy_spawned_registry_call() {
     let policy = std::env::temp_dir().join(format!("ua-login-fence-policy-{}.yaml", std::process::id()));
-    std::fs::write(&policy, "version: 1\nrules: []\n").unwrap();
+    std::fs::write(
+        &policy,
+        "version: 1\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+    )
+    .unwrap();
     let mut cfg = config();
     cfg.policy_file = Some(policy.clone());
     let hub = TestHub::new(cfg);

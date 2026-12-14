@@ -1427,7 +1427,7 @@ fn build_features_check() -> Value {
     let gate = "cargo features code-intel, readability, mcp-gateway, mcp-server, slack-socket (all default)";
     let off: Vec<String> = crate::BUILD_FEATURES
         .iter()
-        .filter(|f| !f.enabled && f.feature != "embeddings")
+        .filter(|f| !f.enabled && f.feature != "embeddings" && f.feature != "otel")
         .map(|f| format!("{}: {}", f.feature, f.without))
         .collect();
     if off.is_empty() {
@@ -1437,14 +1437,40 @@ fn build_features_check() -> Value {
     }
 }
 
-fn redact_url_origin(raw: &str) -> String {
-    match reqwest::Url::parse(raw) {
-        Ok(u) => {
-            let origin = u.origin().ascii_serialization();
-            if origin == "null" { format!("{}://<redacted>", u.scheme()) } else { origin }
-        }
-        Err(_) => "<invalid URL>".into(),
+const TELEMETRY_GATE: &str = "cargo feature `otel`, [telemetry].enabled";
+
+fn telemetry_check(cfg: &Config) -> Value {
+    let result = |status, detail: String| finding("telemetry", status, detail, TELEMETRY_GATE);
+    if !cfg.telemetry.enabled {
+        return result(DORMANT, format!("trace export disabled (otel compiled: {})", cfg!(feature = "otel")));
     }
+    if !cfg!(feature = "otel") {
+        return result(MISCONFIGURED, "trace export requires the otel build feature".into());
+    }
+    let crate::telemetry::CollectorSettings { endpoint, headers } =
+        match crate::telemetry::collector(&cfg.telemetry) {
+            Ok(settings) => settings,
+            Err(error) => return result(MISCONFIGURED, error.to_string()),
+        };
+    let origin = ua_core::redact_url_origin(endpoint.as_str());
+    let dropped = crate::telemetry::dropped();
+    let queue_drops = crate::telemetry::queue_drops();
+    let (status, detail) = if !crate::telemetry::active() {
+        (MISCONFIGURED, "exporter is not active".to_string())
+    } else if dropped > 0 || queue_drops > 0 {
+        (
+            DEGRADED,
+            format!("exporter dropped {dropped} batches and {queue_drops} queue messages since startup"),
+        )
+    } else {
+        (LIVE, "exporter active".to_string())
+    };
+    let mut row = result(status, format!("{detail} at {origin}"));
+    row["endpoint_origin"] = json!(origin);
+    row["headers_configured"] = json!(!headers.is_empty());
+    row["dropped_batches"] = json!(dropped);
+    row["dropped_queue_messages"] = json!(queue_drops);
+    row
 }
 
 fn embeddings_check(cfg: &Config, facts: &DbFacts) -> Value {
@@ -1461,7 +1487,7 @@ fn embeddings_check(cfg: &Config, facts: &DbFacts) -> Value {
     let stale_note =
         if facts.stale_embedded > 0 { format!(" ({} stale)", facts.stale_embedded) } else { String::new() };
     if mode == "ollama" {
-        let origin = redact_url_origin(&cfg.memory.ollama_url);
+        let origin = ua_core::redact_url_origin(&cfg.memory.ollama_url);
         return match facts.embedder_availability {
             super::memory::doctor::DoctorEmbedderAvailability::Unavailable => finding(
                 "semantic_search",
@@ -1503,7 +1529,7 @@ fn embeddings_check(cfg: &Config, facts: &DbFacts) -> Value {
                 gate,
             );
         };
-        let origin = redact_url_origin(raw_url);
+        let origin = ua_core::redact_url_origin(raw_url);
         if facts.embedder_availability != super::memory::doctor::DoctorEmbedderAvailability::Available {
             return finding(
                 "semantic_search",
@@ -2084,18 +2110,37 @@ fn policy_check(cfg: &Config) -> Value {
     let gate = "UA_POLICY_FILE";
     match &cfg.policy_file {
         None => finding("policy_file", DORMANT, "no policy file is configured", gate),
-        Some(p) if p.is_file() => {
-            match crate::policy::load(p).map(|p| crate::policy::unknown_action_keys(&p)) {
-                Ok(unknown) if !unknown.is_empty() => finding(
-                    "policy_file",
-                    DEGRADED,
-                    format!("policy file present; rules name no known tool action: {}", unknown.join("; ")),
-                    gate,
-                ),
-                _ => finding("policy_file", LIVE, "policy file present", gate),
+        Some(p) => match crate::policy::load(p) {
+            Err(err) => {
+                let detail = if err.starts_with("policy file does not exist") {
+                    "the configured policy file does not exist"
+                } else if err.starts_with("cannot read the policy file") {
+                    "the configured policy file cannot be read"
+                } else {
+                    "the configured policy file is invalid"
+                };
+                finding("policy_file", MISCONFIGURED, detail, gate)
             }
-        }
-        Some(_) => finding("policy_file", MISCONFIGURED, "the configured policy file does not exist", gate),
+            Ok(policy) if policy.is_empty() => {
+                finding("policy_file", MISCONFIGURED, "configured policy file has no rules (deny-all)", gate)
+            }
+            Ok(policy) => {
+                let unknown = crate::policy::unknown_action_keys(&policy);
+                if !unknown.is_empty() {
+                    finding(
+                        "policy_file",
+                        DEGRADED,
+                        format!(
+                            "policy file present; rules name no known tool action: {}",
+                            unknown.join("; ")
+                        ),
+                        gate,
+                    )
+                } else {
+                    finding("policy_file", LIVE, "policy file present", gate)
+                }
+            }
+        },
     }
 }
 
@@ -2262,6 +2307,7 @@ async fn system_doctor(ctx: ToolCtx, a: DoctorArgs) -> UaResult<Value> {
         hub_resource_check(&ctx.caller, "search_provider", SEARCH_GATE, || search_check(reg)),
         build_features_check(),
         embeddings_check(cfg, &facts),
+        hub_resource_check(&ctx.caller, "telemetry", TELEMETRY_GATE, || telemetry_check(cfg)),
         ledger_row,
         hub_resource_check(&ctx.caller, "ledger_anchor", super::ledger_anchor::DOCTOR_GATE, || match &facts
             .ledger_anchor
@@ -2624,5 +2670,79 @@ mod tests {
         assert!(matches!(unreadable_facts.org_counts, Some(Err(_))));
         assert_eq!(hub_auth_check(&cfg, &unreadable_facts)["status"], MISCONFIGURED);
         assert_eq!(bind_check(&cfg, &unreadable_facts)["status"], MISCONFIGURED);
+    }
+
+    #[test]
+    fn policy_check_reports_three_state_ruling_without_leaking_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_str = dir.path().to_string_lossy().to_string();
+
+        // 1. Unset -> DORMANT.
+        let mut cfg = Config::for_home(dir.path());
+        cfg.policy_file = None;
+        let row = policy_check(&cfg);
+        assert_eq!(row["status"], DORMANT, "{row}");
+
+        // 2. Missing -> MISCONFIGURED (and no host path leaked).
+        let missing = dir.path().join("missing.yaml");
+        cfg.policy_file = Some(missing);
+        let row = policy_check(&cfg);
+        assert_eq!(row["status"], MISCONFIGURED, "{row}");
+        assert!(!row.to_string().contains(&dir_str), "leaked host path: {row}");
+
+        // 3. Unreadable (directory path) -> MISCONFIGURED (and no host path leaked).
+        let as_dir = dir.path().join("policy-dir");
+        std::fs::create_dir(&as_dir).unwrap();
+        cfg.policy_file = Some(as_dir);
+        let row = policy_check(&cfg);
+        assert_eq!(row["status"], MISCONFIGURED, "{row}");
+        assert!(!row.to_string().contains(&dir_str), "leaked host path: {row}");
+
+        // 4. Invalid YAML -> MISCONFIGURED (previously swallowed as LIVE!).
+        let invalid = dir.path().join("invalid.yaml");
+        std::fs::write(&invalid, "rules: [broken\n").unwrap();
+        cfg.policy_file = Some(invalid);
+        let row = policy_check(&cfg);
+        assert_eq!(row["status"], MISCONFIGURED, "{row}");
+        assert!(!row.to_string().contains(&dir_str), "leaked host path: {row}");
+
+        // 5. Empty policy variants -> MISCONFIGURED.
+        for (i, empty) in
+            ["", "   \n", "# comment\n", "{}\n", "version: 1\n", "rules: []\n"].iter().enumerate()
+        {
+            let p = dir.path().join(format!("empty-{i}.yaml"));
+            std::fs::write(&p, empty).unwrap();
+            cfg.policy_file = Some(p);
+            let row = policy_check(&cfg);
+            assert_eq!(row["status"], MISCONFIGURED, "{empty:?}: {row}");
+            assert!(row["detail"].as_str().unwrap().contains("no rules"), "{row}");
+            assert!(!row.to_string().contains(&dir_str), "leaked host path: {row}");
+        }
+
+        // 6. Unknown action key -> DEGRADED.
+        let degraded = dir.path().join("degraded.yaml");
+        std::fs::write(
+            &degraded,
+            "rules:\n  - {name: typo, type: tool, tool: \"plan_manage:nonexistent_action\", action: deny}\n",
+        )
+        .unwrap();
+        cfg.policy_file = Some(degraded);
+        let row = policy_check(&cfg);
+        assert_eq!(row["status"], DEGRADED, "{row}");
+
+        // 7. Valid non-empty policy -> LIVE.
+        let valid = dir.path().join("valid.yaml");
+        std::fs::write(&valid, "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n")
+            .unwrap();
+        cfg.policy_file = Some(valid);
+        let row = policy_check(&cfg);
+        assert_eq!(row["status"], LIVE, "{row}");
+
+        // 8. Explicit enabled: false -> LIVE.
+        let disabled = dir.path().join("disabled.yaml");
+        std::fs::write(&disabled, "enabled: false\nrules: []\n").unwrap();
+        cfg.policy_file = Some(disabled);
+        let row = policy_check(&cfg);
+        assert_eq!(row["status"], LIVE, "{row}");
     }
 }

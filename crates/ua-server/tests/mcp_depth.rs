@@ -869,3 +869,93 @@ async fn mcp_plans_vault_and_org_resources_match_tool_authorization_and_visibili
         assert!(n >= 1, "expected governed tool_calls audit row for {tool}, got {n}");
     }
 }
+
+#[cfg(feature = "otel")]
+#[tokio::test]
+async fn telemetry_mcp_tools_call_inherits_traceparent() {
+    use axum::body::Bytes;
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use prost::Message;
+    use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+    let collector = axum::Router::new().route(
+        "/collect",
+        axum::routing::post(move |body: Bytes| {
+            let sender = sender.clone();
+            async move {
+                sender.send(body).unwrap();
+                StatusCode::OK
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind(("localhost", 0)).await.unwrap();
+    let endpoint = format!("http://{}/collect", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+
+    // An rmcp worker is detached from the request's current span and dispatcher.
+    // Install the same global subscriber topology as the CLI.
+    let (layer, mut telemetry) = ua_server::telemetry::layer();
+    tracing_subscriber::registry().with(layer).init();
+    let mut config = common::config();
+    config.agent_tokens = Some(SecretString::from(format!("builder-1:{TOKEN_A1}")));
+    config.telemetry = ua_core::TelemetryConfig {
+        enabled: true,
+        otlp_endpoint: Some(endpoint),
+        sample_ratio: 0.0, // A sampled remote parent must override this root ratio.
+        ..Default::default()
+    };
+    telemetry.activate(&config.telemetry);
+    let hub = TestHub::new(config);
+    let (session, _) = mcp_open(&hub, TOKEN_A1).await;
+    let response = hub
+        .send(post_json(
+            "/mcp?token=trace-query-must-stay-private",
+            &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "profile_status", "arguments": {}}}),
+            &[
+                ("authorization", &format!("Bearer {TOKEN_A1}")),
+                ("accept", "application/json, text/event-stream"),
+                ("mcp-session-id", &session),
+                ("host", "localhost"),
+                ("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"),
+                ("tracestate", "example=sampled"),
+            ],
+        ))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let result = parse_mcp_body(&text_body(response).await);
+    assert!(result.get("result").is_some(), "{result}");
+    telemetry.shutdown(std::time::Duration::from_secs(5)).await;
+
+    let mut spans = Vec::new();
+    while let Ok(body) = receiver.try_recv() {
+        assert!(
+            !body
+                .windows(b"trace-query-must-stay-private".len())
+                .any(|s| s == b"trace-query-must-stay-private")
+        );
+        assert!(!body.windows(TOKEN_A1.len()).any(|s| s == TOKEN_A1.as_bytes()));
+        spans.extend(
+            ExportTraceServiceRequest::decode(body)
+                .unwrap()
+                .resource_spans
+                .into_iter()
+                .flat_map(|resource| resource.scope_spans)
+                .flat_map(|scope| scope.spans),
+        );
+    }
+    let trace_id = hex::decode("4bf92f3577b34da6a3ce929d0e0e4736").unwrap();
+    let parent_id = hex::decode("00f067aa0ba902b7").unwrap();
+    let mcp = spans.iter().find(|span| span.name == "mcp_request").expect("MCP request span");
+    let tool = spans.iter().find(|span| span.name == "execute_tool profile_status").expect("tool span");
+    let http = spans.iter().find(|span| span.name == "http_request").expect("outer HTTP span");
+    assert_eq!(mcp.parent_span_id, parent_id);
+    assert_eq!(http.parent_span_id, parent_id);
+    assert_eq!(tool.parent_span_id, mcp.span_id);
+    for span in [mcp, tool, http] {
+        assert_eq!(span.trace_id, trace_id);
+        assert_eq!(span.trace_state, "example=sampled");
+    }
+    server.abort();
+}

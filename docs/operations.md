@@ -85,6 +85,10 @@ Checks performed:
 18. `restore_staging`: warns when leftover `.ua.db.restore.*.d` rollback directories remain (indicating a failed rollback requiring inspection).
 19. `registry`: confirms built-in tool registration count.
 
+For builds with `--features otel`, `ua doctor` checks the [trace export
+settings](telemetry.md#5-configuration-lifecycle-reload-and-observability)
+without contacting the collector. Export requires explicit operator opt-in.
+
 ## 3. Online backups (`ua backup`)
 
 `ua backup` acquires a shared hub lock (the same lock `ua serve` holds, so
@@ -483,6 +487,25 @@ lock is taken by the `ua` command. A program that embeds `ua-server` and
 calls `serve_http` itself must take `ua_store::ServeLock` first (also
 reachable as `ua_import::ServeLock`) and open the hub with
 `Hub::open_serving`; its other opens get the migration guard by default.
+
+### HTTP health probes
+
+Use the unauthenticated `GET /healthz` endpoint for liveness and
+`GET /readyz` for traffic readiness. Readiness returns HTTP 200 when the hub
+is accepting work and a SQLite read succeeds. It returns HTTP 503 with reason
+`draining` during shutdown or `store_unavailable` if the store probe fails,
+exceeds 500 ms, or another probe already occupies the single probe slot.
+
+If every SQLite reader remains busy for 500 ms, a live hub can report
+temporarily unready. Overlapping checks can also receive an immediate 503
+while the active probe finishes, even after that probe's HTTP request has
+timed out. This limits the number of blocked workers to one per hub.
+
+### Log format
+
+Set `UA_LOG_FORMAT=json` for newline-delimited JSON logs on stderr.
+`UA_LOG_FORMAT=text` is the default. An unrecognized value fails startup.
+`UA_LOG` controls filtering in both formats.
 
 ### Shutdown
 

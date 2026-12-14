@@ -535,6 +535,7 @@ fn drift_is_reported_both_ways() {
 /// caller supplies. `obsidian.local_rest` accepts any TLS certificate, on
 /// loopback only.
 const EXCEPTION_POLICIES: &[(&str, &str)] = &[
+    ("OTLP_EXPORTER", "ua-server/src/telemetry.rs"),
     ("GITHUB_ENTERPRISE", "ua-tools/src/families/github/client.rs"),
     ("OBSIDIAN_LOCAL", "ua-tools/src/families/vault/obsidian.rs"),
     ("NOTIFY_WEBHOOK", "ua-tools/src/families/notify.rs"),
@@ -1003,6 +1004,30 @@ fn non_ingress_crates_do_not_add_egress_capable_dependencies() {
     );
 }
 
+// Cargo resolves features across the whole graph. The OTLP encoder is safe
+// only with the HTTP protobuf feature closure and an injected transport.
+// Fail on any additional feature until its transport behavior is reviewed.
+fn is_protobuf_only_otlp(node: &serde_json::Value) -> bool {
+    const ENCODER_FEATURES: &[&str] =
+        &["http", "http-proto", "httpdate", "metrics", "opentelemetry-http", "prost", "trace"];
+    node["features"].as_array().is_some_and(|features| {
+        features.iter().any(|feature| feature.as_str() == Some("http-proto"))
+            && features
+                .iter()
+                .all(|feature| feature.as_str().is_some_and(|name| ENCODER_FEATURES.contains(&name)))
+    })
+}
+
+#[test]
+fn resolved_otlp_rejects_transport_features() {
+    use serde_json::json;
+
+    assert!(is_protobuf_only_otlp(&json!({"features": ["http", "http-proto", "prost", "trace"]})));
+    for transport in ["default", "reqwest-client", "hyper-client", "grpc-tonic"] {
+        assert!(!is_protobuf_only_otlp(&json!({"features": ["http-proto", transport]})));
+    }
+}
+
 #[test]
 fn transitive_egress_dependencies_stay_within_the_allow_list() {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
@@ -1077,10 +1102,11 @@ fn transitive_egress_dependencies_stay_within_the_allow_list() {
                 let dname = packages[did].0;
                 let mut next_path = path.clone();
                 next_path.push(dname);
-                if (TRANSITIVE_EGRESS_CRATES.contains(&dname)
-                    || EGRESS_CRATE_PREFIXES.iter().any(|p| dname.starts_with(p)))
-                    && !hits.contains_key(dname)
-                {
+                let known_transport = TRANSITIVE_EGRESS_CRATES.contains(&dname)
+                    || EGRESS_CRATE_PREFIXES.iter().any(|p| dname.starts_with(p));
+                let encoder_only = dname == "opentelemetry-otlp"
+                    && nodes.get(did).is_some_and(|node| is_protobuf_only_otlp(node));
+                if known_transport && !encoder_only && !hits.contains_key(dname) {
                     hits.insert(dname, next_path.clone());
                 }
                 if visited.insert(did) {

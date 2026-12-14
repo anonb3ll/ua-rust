@@ -1,8 +1,7 @@
 # Telemetry and OpenTelemetry export
 
-> **Status.** Design specification (task #3004, slice S0). This document defines
-> the contract for governed tool-call tracing and opt-in OpenTelemetry export
-> before implementation slices S1 and S2 land.
+> **Status.** Governed tool spans (S1) and opt-in OTLP/HTTP trace export
+> (S2, task #3004).
 
 `ua` exposes structured tool-execution telemetry that plugs into standard
 OpenTelemetry backends (Langfuse, Datadog, Grafana Tempo, Honeycomb, or an
@@ -432,10 +431,11 @@ at the start of `run()` *before* `load_config()` runs (so config errors are
 logged). To attach the OTel layer after config loads without re-initializing
 the global subscriber:
 
-1. **Before `load_config()`:** under `#[cfg(feature = "otel")]`, register a
-   `tracing_subscriber::reload::Layer` initialized with `None` alongside
-   `log_layer(filter, std::io::stderr)`. Without the `otel` feature, the
-   subscriber setup is completely unchanged.
+1. **Before `load_config()`:** under `#[cfg(feature = "otel")]`, register an initially disabled
+   `tracing_subscriber::reload::Layer` export filter alongside
+   `log_layer(filter, std::io::stderr)`. The OpenTelemetry layer itself stays
+   installed so `OpenTelemetrySpanExt` can find its context hook across reloads.
+   Without the `otel` feature the subscriber has no export layer or filter.
 2. **Post-config activation (allowlisted commands only):** after `load_config()`
    succeeds, activate the OTel layer through the opaque telemetry handle
    returned by `ua-server` (internally calling `reload::Handle::modify`)

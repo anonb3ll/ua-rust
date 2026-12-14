@@ -397,6 +397,7 @@ async fn serve_until_shutdown(
     ct: CancellationToken,
     background: Vec<tokio::task::JoinHandle<()>>,
     inherited: ua_server::listen::Inherited,
+    #[cfg(feature = "otel")] telemetry: &mut ua_server::telemetry::Telemetry,
 ) -> anyhow::Result<()> {
     let (hub, calls) = (state.hub.clone(), state.calls.clone());
     let server = ua_server::serve_http_on(state, ct.clone(), inherited);
@@ -455,6 +456,9 @@ async fn serve_until_shutdown(
             "dispatch runs stopped for the shutdown (recorded retryable, hub_shutdown)"
         );
     }
+    #[cfg(feature = "otel")]
+    telemetry.shutdown(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+
     match tokio::task::spawn_blocking(move || hub.db().checkpoint_truncate()).await {
         Ok(Ok((false, _, done))) => {
             tracing::info!(checkpointed_frames = done, "WAL checkpointed and truncated")
@@ -521,10 +525,15 @@ async fn run(held: &mut Held, inherited: ua_server::listen::Inherited) -> anyhow
     let cli = Cli::parse();
     let log_format = parse_log_format(std::env::var_os(LOG_FORMAT_ENV).as_deref())?;
     let filter = tracing_subscriber::EnvFilter::try_from_env("UA_LOG").unwrap_or_else(|_| "info".into());
+    #[cfg(feature = "otel")]
+    let (telemetry_layer, mut telemetry) = ua_server::telemetry::layer();
     {
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::util::SubscriberInitExt;
-        tracing_subscriber::registry().with(log_layer(filter, log_format, std::io::stderr)).init();
+        let subscriber = tracing_subscriber::registry();
+        #[cfg(feature = "otel")]
+        let subscriber = subscriber.with(telemetry_layer);
+        subscriber.with(log_layer(filter, log_format, std::io::stderr)).init();
     }
     // The long-lived processes that hold the managed-secret key and bearer
     // tokens: hide their memory and environment from same-user children
@@ -537,7 +546,17 @@ async fn run(held: &mut Held, inherited: ua_server::listen::Inherited) -> anyhow
         &cli.cmd,
         Cmd::Evidence(ops::evidence::EvidenceArgs { cmd: ops::evidence::EvidenceCmd::Verify { .. } })
     );
-    match run_cmd(cli, held, inherited).await {
+    let result = run_cmd(
+        cli,
+        held,
+        inherited,
+        #[cfg(feature = "otel")]
+        &mut telemetry,
+    )
+    .await;
+    #[cfg(feature = "otel")]
+    telemetry.shutdown(SHUTDOWN_GRACE).await;
+    match result {
         Ok(code) => Ok(code),
         Err(e) if is_evidence_verify => {
             // `ua evidence verify` reserves exit 1 for cryptographic or ledger
@@ -554,6 +573,7 @@ async fn run_cmd(
     cli: Cli,
     held: &mut Held,
     inherited: ua_server::listen::Inherited,
+    #[cfg(feature = "otel")] telemetry: &mut ua_server::telemetry::Telemetry,
 ) -> anyhow::Result<ExitCode> {
     let explicit_config = cli.config.clone();
     // Read before any `.env` file is loaded (`load_config`): the override comes
@@ -623,6 +643,11 @@ async fn run_cmd(
             #[cfg(not(feature = "mcp-server"))]
             if let Cmd::Mcp { .. } = cmd {
                 anyhow::bail!("{NO_MCP_SERVER}");
+            }
+
+            #[cfg(feature = "otel")]
+            if matches!(cmd, Cmd::Serve | Cmd::Mcp { .. } | Cmd::Call { .. }) {
+                telemetry.activate(&cfg.telemetry);
             }
 
             match cmd {
@@ -786,7 +811,15 @@ async fn run_cmd(
                                 );
                                 std::process::exit(if again == "SIGTERM" { 143 } else { 130 });
                             });
-                            serve_until_shutdown(state, ct, background, inherited).await?;
+                            serve_until_shutdown(
+                                state,
+                                ct,
+                                background,
+                                inherited,
+                                #[cfg(feature = "otel")]
+                                telemetry,
+                            )
+                            .await?;
                         }
                         #[cfg(feature = "mcp-server")]
                         Cmd::Mcp { label } => ua_server::mcp::serve_stdio(state, label).await?,
@@ -803,6 +836,13 @@ async fn run_cmd(
                             }
                         }
                         Cmd::Call { tool, args, label } => {
+                            let caller = local_caller(&hub, label);
+                            if ua_tools::people::anonymous(&caller)
+                                && let Err(e) = ua_server::auth::check_local_auth_policy(&hub)
+                            {
+                                eprintln!("{}", serde_json::to_string_pretty(&e.to_json())?);
+                                return Ok(ExitCode::from(1));
+                            }
                             let args: Value = match args.as_deref() {
                                 None => Value::Null,
                                 Some("-") => {
@@ -812,7 +852,6 @@ async fn run_cmd(
                                 }
                                 Some(s) => serde_json::from_str(s)?,
                             };
-                            let caller = local_caller(&hub, label);
                             match registry.call(&hub, &caller, &tool, args).await {
                                 Ok(v) => println!("{}", serde_json::to_string_pretty(&v)?),
                                 Err(e) => {
