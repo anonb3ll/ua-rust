@@ -1031,7 +1031,11 @@ mod bundle_corpus {
         cfg.lifecycle_operators = Some(vec!["operator".into()]);
         let policy_path = dir.path().join("conf/policy.yaml");
         std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
-        std::fs::write(&policy_path, "version: 1\nrules: []\n").unwrap();
+        std::fs::write(
+            &policy_path,
+            "version: 1\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+        )
+        .unwrap();
         cfg.policy_file = Some(policy_path);
         let hub = Hub::open(cfg).unwrap();
         let reg = builtin_registry();

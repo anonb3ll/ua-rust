@@ -327,7 +327,6 @@ async fn rate_limit_counts_calls_still_in_flight() {
 async fn unreadable_or_invalid_policy_fails_closed() {
     for bad in [
         "rules: [\n",                                                                     // broken YAML
-        "",                                                                               // empty file
         "- just\n- a list\n",                                                             // not a mapping
         "rules:\n  - {name: x, type: teleport}\n",                                        // unknown rule type
         "default_action: maybe\n", // bad default action
@@ -340,17 +339,18 @@ async fn unreadable_or_invalid_policy_fails_closed() {
         assert!(err.to_string().contains("failed closed"), "{err}");
     }
 
-    // A missing file is the empty policy.
+    // A missing configured policy_file fails closed with policy_unavailable.
     let env = setup_with(None, |_| {});
-    env.call(&dev("builder-1"), "profile_status", json!({})).await.unwrap();
-    // No policy_file at all: no policy.
+    assert_eq!(env.denied(&dev("builder-1"), "profile_status", json!({})).await, "policy_unavailable");
+    // No policy_file at all: built-in default allow policy.
     let env = setup_with(None, |c| c.policy_file = None);
     env.call(&dev("builder-1"), "profile_status", json!({})).await.unwrap();
 }
 
 #[tokio::test]
 async fn policy_reloads_when_the_file_changes() {
-    let env = setup("rules: []\n");
+    let allow_all = "rules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n";
+    let env = setup(allow_all);
     let me = dev("builder-1");
     env.call(&me, "profile_status", json!({})).await.unwrap();
 
@@ -361,10 +361,13 @@ async fn policy_reloads_when_the_file_changes() {
     assert_eq!(env.denied(&me, "profile_status", json!({})).await, "policy_unavailable");
 
     env.rewrite("rules: []\n", 15);
+    assert_eq!(env.denied(&me, "profile_status", json!({})).await, "policy_empty");
+
+    env.rewrite(allow_all, 20);
     env.call(&me, "profile_status", json!({})).await.unwrap();
 
     std::fs::remove_file(&env.path).unwrap();
-    env.call(&me, "profile_status", json!({})).await.unwrap();
+    assert_eq!(env.denied(&me, "profile_status", json!({})).await, "policy_unavailable");
 }
 
 #[tokio::test]
@@ -416,7 +419,9 @@ async fn rate_limit_is_checked_before_an_approval_is_parked() {
 
 #[tokio::test]
 async fn profile_overlay_lowers_but_never_widens() {
-    let env = setup("profile_defaults:\n  builder-1: research\n  builder-2: operator\nrules: []\n");
+    let env = setup(
+        "profile_defaults:\n  builder-1: research\n  builder-2: operator\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+    );
     // builder-1 is clamped to research: approval_pending is outside it.
     let one = dev("builder-1");
     assert_eq!(env.denied(&one, "approval_pending", json!({})).await, "profile_denied");
@@ -445,13 +450,17 @@ fn merge_args() -> Value {
 async fn prod_actions_refuse_revoked_unscoped_and_anonymous_callers() {
     let lead = agent("lead-1", Profile::Coordinator);
 
-    let env = setup_with(None, |c| c.revoked_agents = vec!["lead-1".into()]);
+    let env = setup_with(None, |c| {
+        c.policy_file = None;
+        c.revoked_agents = vec!["lead-1".into()];
+    });
     assert_eq!(env.denied(&lead, "git_merge_task", merge_args()).await, "agent_revoked");
     // No approval row was parked for a refused identity.
     let pending = env.call(&human(), "approval_pending", json!({})).await.unwrap();
     assert_eq!(pending["pending"].as_array().unwrap().len(), 0);
 
     let env = setup_with(None, |c| {
+        c.policy_file = None;
         c.agent_scopes.insert("lead-1".into(), "delete".into());
         c.agent_scopes.insert("lead-2".into(), "merge|deploy".into());
     });
@@ -461,7 +470,7 @@ async fn prod_actions_refuse_revoked_unscoped_and_anonymous_callers() {
     let lead2 = agent("lead-2", Profile::Coordinator);
     assert_eq!(env.call(&lead2, "git_merge_task", merge_args()).await.unwrap_err().code(), "not_found");
 
-    let env = setup_with(None, |_| {});
+    let env = setup_with(None, |c| c.policy_file = None);
     let anon = Caller {
         kind: ActorKind::Anonymous,
         enforce_profile: false,
@@ -477,6 +486,7 @@ async fn prod_actions_refuse_revoked_unscoped_and_anonymous_callers() {
 async fn a_revoked_agent_cannot_spend_an_earlier_pass() {
     let dir = tempfile::tempdir().unwrap();
     let mut cfg = config(dir.path());
+    cfg.policy_file = None;
     cfg.db_path = Some(dir.path().join("ua.db"));
     let reg = builtin_registry();
     let lead = agent("lead-1", Profile::Coordinator);
@@ -750,4 +760,48 @@ async fn disconnect_after_work_starts_keeps_reservation_until_completion_and_com
     // The completed call still occupies the rate-limit slot.
     let err2 = env.reg.call(&env.hub, &caller, "slow_test_tool", json!({ "wait_for_release": false })).await;
     assert_eq!(err2.unwrap_err().reason_code(), Some("rate_limited"));
+}
+
+#[tokio::test]
+async fn missing_configured_policy_file_fails_closed_for_all_orgs() {
+    // policy_file is Some(path), but the file does not exist on disk.
+    let env = setup_with(None, |_| {});
+    env.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org', 'org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let default_caller = dev("builder-1");
+    let org_b_caller = Caller { org_id: "org-b".into(), ..dev("builder-1") };
+
+    let err_default = env.call(&default_caller, "profile_status", json!({})).await.unwrap_err();
+    assert_eq!(reason(&err_default), "policy_unavailable", "{err_default}");
+
+    let err_org_b = env.call(&org_b_caller, "profile_status", json!({})).await.unwrap_err();
+    assert_eq!(reason(&err_org_b), "policy_unavailable", "{err_org_b}");
+
+    // Unset policy_file (None) still uses the built-in default allow policy.
+    let env_unset = setup_with(None, |c| c.policy_file = None);
+    env_unset.call(&default_caller, "profile_status", json!({})).await.unwrap();
+}
+
+#[tokio::test]
+async fn empty_configured_policy_file_denies_all_governed_calls() {
+    let caller = dev("builder-1");
+    for empty in ["", "   \n\t\n", "# comment only\n", "{}\n", "version: 1\n", "rules: []\n"] {
+        let env = setup(empty);
+        let err = env.call(&caller, "profile_status", json!({})).await.unwrap_err();
+        assert_eq!(reason(&err), "policy_empty", "empty policy {empty:?} gave {err}");
+    }
+
+    // Explicit `enabled: false` still disables policy evaluation even with no rules.
+    let env = setup("enabled: false\nrules: []\n");
+    env.call(&caller, "profile_status", json!({})).await.unwrap();
 }

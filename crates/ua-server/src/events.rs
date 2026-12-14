@@ -947,6 +947,8 @@ mod tests {
         }
     }
 
+    const ALLOW_ALL: &str =
+        "version: 1\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n";
     const DENY_STREAM: &str = "version: 1\nrules:\n  - name: no-stream\n    type: tool\n    tool: event_log_query\n    action: deny\n";
 
     /// A burst of auth events shares a few re-checks instead of one each,
@@ -954,7 +956,7 @@ mod tests {
     #[tokio::test]
     async fn a_burst_of_auth_events_is_rechecked_once_and_the_last_state_wins() {
         let dir = TempDir::new();
-        let (state, path) = state_with_policy(&dir.0, "version: 1\n");
+        let (state, path) = state_with_policy(&dir.0, ALLOW_ALL);
         let c = cursor(&state, 0);
         let consumer = tokio::spawn(c.next());
         const BURST: usize = 40;
@@ -981,7 +983,7 @@ mod tests {
     #[tokio::test]
     async fn rows_after_an_auth_event_wait_for_the_recheck() {
         let dir = TempDir::new();
-        let (state, path) = state_with_policy(&dir.0, "version: 1\n");
+        let (state, path) = state_with_policy(&dir.0, ALLOW_ALL);
         let c = cursor(&state, 0);
         append(&state, "agent.profile.changed");
         let keep = append(&state, "test.keep");
