@@ -359,19 +359,18 @@ The contract prefers a refusal to a guess at every boundary.
   landed). Loopback is not a boundary when a second tenant is served by the same
   process.
 - **An unavailable policy is not the default policy, in any organization.** The
-  three readings of an unreadable policy collapse into one rule: if a configured
-  policy file exists but cannot be read, is not valid YAML, or fails validation,
-  **every governed call is refused `policy_unavailable`**, including in
-  `'default'` — this is what `policy.md` already says, and anything narrower would
-  make the default organization the one tenant whose gate can fail open.
-  `ua doctor` reports it.
-  - **A missing file for a tenant organization is refused**, exactly like an
-    unreadable one: a non-default organization never runs on the shipped default,
-    which its owner did not choose and cannot see.
-  - **A missing file for `'default'` is the single documented exception**: it is
-    the shipped default, i.e. a single-tenant hub with no policy file behaves as
-    it does today (`policy.md`, "Fail-closed behaviour"). That is parity, not a
-    fallback on error.
+  three readings of a missing or unreadable policy collapse into one rule: if
+  `policy_file` is configured and the file is missing, cannot be read, is not
+  valid YAML, or fails validation, **every governed call is refused
+  `policy_unavailable`** in every organization (including `'default'`), and
+  `ua doctor` / `system_doctor` report it (`#3014`, `policy.md` "Fail-closed
+  behaviour").
+  - **An empty enabled policy denies all governed calls (`policy_empty`)** and
+    reports `MISCONFIGURED` in doctor (covering empty, whitespace- or
+    comment-only, `{}`, `version: 1`, and `rules: []` files).
+  - **Only an unset `policy_file` uses the built-in default policy**; a
+    configured `policy_file` always fails closed when missing, never falling
+    back to the shipped default in `'default'` or any tenant organization.
   - `enabled: false` is an explicit operator choice and keeps its documented
     meaning (rules ignored); it is never inferred from a read failure.
 - **A caller with no organization is refused.** `Caller` deserializes
