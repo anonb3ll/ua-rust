@@ -10,7 +10,7 @@ use opentelemetry::Context;
 use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry::trace::{SpanBuilder, TraceContextExt, Tracer, TracerProvider};
 use opentelemetry_http::{Bytes, HeaderExtractor, HttpClient, HttpError};
-use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
+use opentelemetry_otlp::{Protocol, RetryPolicy, WithExportConfig, WithHttpConfig};
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::propagation::TraceContextPropagator;
@@ -54,7 +54,7 @@ impl Tracer for ReloadTracer {
     type Span = Span;
 
     fn build_with_context(&self, builder: SpanBuilder, parent: &Context) -> Span {
-        let tracer = self.active.read().unwrap().clone();
+        let tracer = self.active.read().unwrap_or_else(|e| e.into_inner()).clone();
         tracer.as_ref().unwrap_or(&self.disabled).build_with_context(builder, parent)
     }
 }
@@ -113,11 +113,15 @@ impl Telemetry {
         let outbound = Outbound::pinned(policy::OTLP_EXPORTER, &endpoint)
             .map_err(|_| anyhow::anyhow!("collector refused by outbound policy"))?;
         let client = Collector { outbound, endpoint, headers };
+        // `opentelemetry-otlp` is built without its `tokio` feature, so retries
+        // sleep synchronously on Tokio workers and replay partial-success batches.
+        // Drop failed batches immediately instead of blocking hub threads.
         let exporter = opentelemetry_otlp::SpanExporter::builder()
             .with_http()
             .with_protocol(Protocol::HttpBinary)
             .with_endpoint(client.endpoint.as_str())
             .with_timeout(timeout)
+            .with_retry_policy(RetryPolicy::disabled())
             .with_http_client(client)
             .build()
             .map_err(|_| anyhow::anyhow!("cannot construct OTLP exporter"))?;
@@ -147,7 +151,7 @@ impl Telemetry {
                     .build(),
             )
             .build();
-        *self.tracer.active.write().unwrap() = Some(provider.tracer("ua"));
+        *self.tracer.active.write().unwrap_or_else(|e| e.into_inner()) = Some(provider.tracer("ua"));
         self.slot.modify(|gate| *gate = filter_fn(allow_export))?;
         Ok(Active { provider, timeout, cancel })
     }
@@ -156,7 +160,7 @@ impl Telemetry {
         let Some(active) = self.active.take() else { return };
         ua_tools::telemetry::set_active(false);
         let _ = self.slot.modify(|gate| *gate = filter_fn(|_| false));
-        *self.tracer.active.write().unwrap() = None;
+        *self.tracer.active.write().unwrap_or_else(|e| e.into_inner()) = None;
         // Processor shutdown drains its queue. Its SDK call is synchronous.
         let timeout = budget.min(active.timeout);
         let work = tokio::task::spawn_blocking(move || active.provider.shutdown());
@@ -324,5 +328,86 @@ impl HttpClient for Collector {
             return Err("collector rejected spans".into());
         }
         Ok(Response::builder().status(status).body(Bytes::new())?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use axum::http::StatusCode;
+    use opentelemetry_proto::tonic::collector::trace::v1::{
+        ExportTracePartialSuccess, ExportTraceServiceResponse,
+    };
+    use prost::Message;
+    use tracing_subscriber::layer::SubscriberExt;
+
+    use super::*;
+
+    async fn exercise_failing_collector(status: StatusCode, body: Vec<u8>) {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_route = attempts.clone();
+        let collector = axum::Router::new().route(
+            "/v1/traces",
+            axum::routing::post(move || {
+                let attempts = attempts_route.clone();
+                let body = body.clone();
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    (status, body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let endpoint = format!("http://{}/v1/traces", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+
+        let (otel_layer, mut telemetry) = layer();
+        let subscriber = tracing_subscriber::registry().with(otel_layer);
+        let cfg = TelemetryConfig {
+            enabled: true,
+            otlp_endpoint: Some(endpoint),
+            export_timeout_ms: 2000,
+            sample_ratio: 1.0,
+            ..Default::default()
+        };
+        let dropped_before = ua_tools::telemetry::dropped();
+        telemetry.activate(&cfg);
+        assert!(ua_tools::telemetry::active());
+
+        {
+            let _guard = tracing::subscriber::set_default(subscriber);
+            let _span = tracing::info_span!(target: "ua_tools", "failing_export_probe").entered();
+        }
+
+        let started = Instant::now();
+        telemetry.shutdown(Duration::from_secs(2)).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "failed OTLP batch must not retry");
+        assert!(
+            ua_tools::telemetry::dropped() > dropped_before,
+            "failed OTLP batch must increment dropped()"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "failing export shutdown must not sleep in retry backoff; took {elapsed:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn failing_collector_drops_once_without_retry_backoff() {
+        exercise_failing_collector(StatusCode::INTERNAL_SERVER_ERROR, Vec::new()).await;
+
+        let partial = ExportTraceServiceResponse {
+            partial_success: Some(ExportTracePartialSuccess {
+                rejected_spans: 1,
+                error_message: String::new(),
+            }),
+        };
+        exercise_failing_collector(StatusCode::OK, partial.encode_to_vec()).await;
     }
 }
