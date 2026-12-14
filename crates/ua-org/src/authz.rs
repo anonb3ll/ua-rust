@@ -135,7 +135,13 @@ pub fn verified_label(caller: &Caller) -> Option<&str> {
 /// caller, an unconfirmed local `ua call` caller, or an HTTP request made with
 /// `enforce_auth = false`.
 pub fn anonymous(caller: &Caller) -> bool {
-    caller.kind == ActorKind::Anonymous
+    anonymous_kind(caller.kind)
+}
+
+/// [`anonymous`] for an adapter that holds an actor kind rather than a
+/// [`Caller`] (the HTTP and MCP trace-context rule, task #3041).
+pub fn anonymous_kind(kind: ActorKind) -> bool {
+    kind == ActorKind::Anonymous
 }
 
 /// Fixed denial for unauthenticated local/stdio callers when single-organization

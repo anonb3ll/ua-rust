@@ -220,7 +220,7 @@ impl UaMcp {
         let span = if ua_tools::telemetry::active() {
             let request = tracing::info_span!("mcp_request", otel.kind = "server");
             if let Some(parts) = ctx.extensions.get::<axum::http::request::Parts>() {
-                crate::telemetry::attach_parent(&request, &parts.headers);
+                crate::telemetry::attach_parent(&request, &parts.headers, parts.extensions.get());
             }
             request.or_current()
         } else {
