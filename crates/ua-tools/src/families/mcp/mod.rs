@@ -1187,15 +1187,22 @@ fn require_operator(ctx: &ToolCtx, tool: &str) -> UaResult<()> {
     crate::policy::check_prod_action(ctx.hub.cfg(), &ctx.caller, tool).map_err(|r| r.error)
 }
 
-/// Display label and verified `(kind, id)` principal pair for a `mcp_servers`
-/// write. When the caller carries no principal id (for example an unverified
-/// local human), the pair stays `(None, None)` — never a re-badged label.
-fn caller_actor(caller: &Caller) -> (&str, Option<&'static str>, Option<&str>) {
+/// Attribute a write only when the principal agrees with the stored label.
+fn caller_actor<'a>(
+    db: &Connection,
+    caller: &'a Caller,
+) -> UaResult<(&'a str, Option<&'static str>, Option<&'a str>)> {
+    let label = caller.label.as_str();
     let (kind, id) = match caller.principal() {
-        Some((k, id)) => (Some(k.as_str()), Some(id)),
-        None => (None, None),
+        Some((kind @ ua_core::names::PrincipalKind::User, id)) => {
+            // Use the same default-org name lookup as the agreement triggers.
+            let matches = ua_store::people::membership_by_name(db, ua_core::DEFAULT_ORG, label)?
+                .is_some_and(|membership| membership.user_id == id);
+            if matches { (Some(kind.as_str()), Some(id)) } else { (None, None) }
+        }
+        _ => caller.actor_pair(label),
     };
-    (caller.label.as_str(), kind, id)
+    Ok((label, kind, id))
 }
 
 /// Gate inside a write transaction; `Ok(Err(id))` when pending.
@@ -1317,7 +1324,7 @@ async fn mcp_server_register(ctx: ToolCtx, a: RegisterArgs) -> UaResult<Value> {
                 Err(id) => return Ok(Err(id)),
             };
             let (now, expires) = (ua_core::time::now(), expiry_after(days));
-            let (actor_label, actor_kind, actor_id) = caller_actor(&caller);
+            let (actor_label, actor_kind, actor_id) = caller_actor(tx, &caller)?;
             tx.execute(
                 "INSERT INTO mcp_servers (name, source, spec_json, spec_sha256, registered_by, registered_by_kind, \
                  registered_by_id, registered_at, reviewed_by, reviewed_by_kind, reviewed_by_id, reviewed_at, \
@@ -1425,7 +1432,7 @@ async fn mcp_server_review(ctx: ToolCtx, a: ReviewArgs) -> UaResult<Value> {
                 Err(id) => return Ok(Err(id)),
             };
             let (now, expires) = (ua_core::time::now(), expiry_after(days));
-            let (actor_label, actor_kind, actor_id) = caller_actor(&caller);
+            let (actor_label, actor_kind, actor_id) = caller_actor(tx, &caller)?;
             let mut ledger_spec_sha = server.spec_sha256.clone();
             match server.source {
                 Source::Registry => {
@@ -1540,7 +1547,7 @@ async fn mcp_server_revoke(ctx: ToolCtx, a: NameArgs) -> UaResult<Value> {
                 "mcp_server_revoked",
             )?;
             let now = ua_core::time::now();
-            let (actor_label, actor_kind, actor_id) = caller_actor(&caller);
+            let (actor_label, actor_kind, actor_id) = caller_actor(tx, &caller)?;
             match server.source {
                 Source::Registry => {
                     tx.execute(
@@ -1694,6 +1701,41 @@ pub fn register(r: &mut Registry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_gateway_writer_records_only_agreeing_actor_pairs() {
+        use ua_core::names::PrincipalKind;
+
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE orgs (id TEXT, status TEXT);
+             CREATE TABLE users (id TEXT, status TEXT);
+             CREATE TABLE org_memberships (org_id TEXT, user_id TEXT, name TEXT, role TEXT);
+             INSERT INTO orgs VALUES ('default', 'active');
+             INSERT INTO users VALUES ('usr_ops', 'active');
+             INSERT INTO org_memberships VALUES ('default', 'usr_ops', 'renamed-ops', 'org_owner');",
+        )
+        .unwrap();
+
+        let mut caller = Caller {
+            label: "ops".into(),
+            principal_kind: Some(PrincipalKind::Agent),
+            principal_id: Some("ag_ops".into()),
+            ..Caller::system()
+        };
+        assert_eq!(caller_actor(&db, &caller).unwrap(), ("ops", Some("agent"), Some("ag_ops")));
+
+        caller.principal_kind = Some(PrincipalKind::Node);
+        caller.principal_id = Some("node_ops".into());
+        assert_eq!(caller_actor(&db, &caller).unwrap(), ("ops", None, None));
+
+        caller.principal_kind = Some(PrincipalKind::User);
+        caller.principal_id = Some("usr_ops".into());
+        assert_eq!(caller_actor(&db, &caller).unwrap(), ("ops", None, None));
+
+        caller.label = "renamed-ops".into();
+        assert_eq!(caller_actor(&db, &caller).unwrap(), ("renamed-ops", Some("user"), Some("usr_ops")));
+    }
 
     fn http(url: &str, scope: Option<AddressScope>) -> ServerSpec {
         ServerSpec {
