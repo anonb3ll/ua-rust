@@ -131,6 +131,31 @@ pub fn verified_label(caller: &Caller) -> Option<&str> {
         .then_some(caller.label.as_str())
 }
 
+/// Whether the caller is unauthenticated (`ActorKind::Anonymous`): a stdio MCP
+/// caller, an unconfirmed local `ua call` caller, or an HTTP request made with
+/// `enforce_auth = false`.
+pub fn anonymous(caller: &Caller) -> bool {
+    caller.kind == ActorKind::Anonymous
+}
+
+/// Fixed refusal message for unauthenticated local/stdio callers when the
+/// store holds any organization other than [`DEFAULT_ORG`] (or `orgs` cannot
+/// be read). Never leaks store counts or SQLite error details.
+const ANONYMOUS_MULTI_ORG_MSG: &str = "authentication required: unauthenticated local/stdio access is \
+    single-organization only; authenticate over HTTP/MCP with a verified credential";
+
+/// Refuse an unauthenticated caller unless `orgs` holds only [`DEFAULT_ORG`].
+///
+/// Counts are read directly from `orgs` (active and suspended alike); a
+/// missing or unreadable `orgs` table fails closed with
+/// `auth_required_multi_org`.
+pub fn require_single_org_for_anonymous(c: &Connection) -> UaResult<()> {
+    match ua_store::org::org_counts(c) {
+        Ok(Some(counts)) if !counts.has_non_default() => Ok(()),
+        _ => Err(UaError::denied("auth_required_multi_org", ANONYMOUS_MULTI_ORG_MSG)),
+    }
+}
+
 /// Whether the caller is a verified person (a hub owner, or a person who is
 /// not one): what a row it owns is owned by (`"human"`, never an agent's
 /// label). It grants no authority; [`human`] is hub authority and
@@ -695,5 +720,14 @@ mod tests {
         c.kind = ActorKind::Human;
         c.principal_kind = Some(PrincipalKind::Agent);
         assert_eq!(person_user_id(&c), None);
+    }
+
+    #[test]
+    fn anonymous_matches_only_anonymous_actor_kind() {
+        assert!(anonymous(&Caller::local("local", Transport::Stdio)));
+        assert!(anonymous(&Caller::local("local", Transport::Cli)));
+        for kind in [ActorKind::Agent, ActorKind::Human, ActorKind::System, ActorKind::Person] {
+            assert!(!anonymous(&caller("x", kind, Profile::Developer)), "{kind:?}");
+        }
     }
 }

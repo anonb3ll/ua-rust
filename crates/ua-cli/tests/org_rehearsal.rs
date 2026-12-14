@@ -26,8 +26,8 @@ const M1: [&str; 5] = [
 /// (`oauth.v3.grant_approver_user_id`, the two `memory.scope.v1` parts,
 /// `organization.v1.tenant_no_move_partial_predicate`,
 /// `mcp_servers.v2.principal_ids`, `ledger.v2.anchors`,
-/// `dispatch.v5.kill_switch`).
-const POST_M1: [&str; 7] = [
+/// `dispatch.v5.kill_switch`, `tasks.v4.queue_order`).
+const POST_M1: [&str; 8] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
@@ -35,6 +35,7 @@ const POST_M1: [&str; 7] = [
     "mcp_servers.v2.principal_ids",
     "ledger.v2.anchors",
     ua_store::dispatch_halt::DISPATCH_HALT_PART.name,
+    "tasks.v4.queue_order",
 ];
 
 use std::os::unix::fs::PermissionsExt;

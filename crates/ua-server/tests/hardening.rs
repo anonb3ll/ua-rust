@@ -555,12 +555,19 @@ fn change_policy(hub: &TestHub, path: &std::path::Path, text: &str) {
     append(hub, "agent.config.revision", 0);
 }
 
+const ALLOW_ALL_POLICY: &str =
+    "version: 1\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n";
+
 #[tokio::test]
 async fn a_profile_overlay_that_narrows_access_ends_the_stream() {
     let dir = TempDir::new();
-    let (hub, path, resp) = policy_stream(dir.path(), "version: 1\n").await;
+    let (hub, path, resp) = policy_stream(dir.path(), ALLOW_ALL_POLICY).await;
     // `public` does not include event_log_query.
-    std::fs::write(&path, "version: 1\nprofile_defaults:\n  agent-a: public\n").unwrap();
+    std::fs::write(
+        &path,
+        "version: 1\nprofile_defaults:\n  agent-a: public\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+    )
+    .unwrap();
     ua_tools::policy::invalidate(&path);
     append(&hub, "agent.profile.changed", 0);
     assert_eq!(revoked_soon(resp).await.as_deref(), Some("profile_denied"));
@@ -569,7 +576,7 @@ async fn a_profile_overlay_that_narrows_access_ends_the_stream() {
 #[tokio::test]
 async fn a_policy_rule_that_denies_the_stream_ends_it() {
     let dir = TempDir::new();
-    let (hub, path, resp) = policy_stream(dir.path(), "version: 1\n").await;
+    let (hub, path, resp) = policy_stream(dir.path(), ALLOW_ALL_POLICY).await;
     let mut body = resp.into_body();
     // A rule for another agent re-checks the stream but keeps it open.
     change_policy(
@@ -598,7 +605,7 @@ async fn a_policy_rule_that_denies_the_stream_ends_it() {
 #[tokio::test]
 async fn a_policy_that_newly_requires_approval_ends_the_stream() {
     let dir = TempDir::new();
-    let (hub, path, resp) = policy_stream(dir.path(), "version: 1\n").await;
+    let (hub, path, resp) = policy_stream(dir.path(), ALLOW_ALL_POLICY).await;
     change_policy(
         &hub,
         &path,

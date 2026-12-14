@@ -563,7 +563,7 @@ mod file_releases {
         let anon = Caller { kind: ActorKind::Anonymous, ..builder() };
         assert_eq!(
             reason(&f.h.err(&anon, "deliverable_release", args.clone()).await),
-            "anonymous_prod_action"
+            "auth_required_multi_org"
         );
         assert_eq!(
             reason(

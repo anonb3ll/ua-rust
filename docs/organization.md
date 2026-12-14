@@ -359,19 +359,18 @@ The contract prefers a refusal to a guess at every boundary.
   landed). Loopback is not a boundary when a second tenant is served by the same
   process.
 - **An unavailable policy is not the default policy, in any organization.** The
-  three readings of an unreadable policy collapse into one rule: if a configured
-  policy file exists but cannot be read, is not valid YAML, or fails validation,
-  **every governed call is refused `policy_unavailable`**, including in
-  `'default'` — this is what `policy.md` already says, and anything narrower would
-  make the default organization the one tenant whose gate can fail open.
-  `ua doctor` reports it.
-  - **A missing file for a tenant organization is refused**, exactly like an
-    unreadable one: a non-default organization never runs on the shipped default,
-    which its owner did not choose and cannot see.
-  - **A missing file for `'default'` is the single documented exception**: it is
-    the shipped default, i.e. a single-tenant hub with no policy file behaves as
-    it does today (`policy.md`, "Fail-closed behaviour"). That is parity, not a
-    fallback on error.
+  three readings of a missing or unreadable policy collapse into one rule: if
+  `policy_file` is configured and the file is missing, cannot be read, is not
+  valid YAML, or fails validation, **every governed call is refused
+  `policy_unavailable`** in every organization (including `'default'`), and
+  `ua doctor` / `system_doctor` report it (`#3014`, `policy.md` "Fail-closed
+  behaviour").
+  - **An empty enabled policy denies all governed calls (`policy_empty`)** and
+    reports `MISCONFIGURED` in doctor (covering empty, whitespace- or
+    comment-only, `{}`, `version: 1`, and `rules: []` files).
+  - **Only an unset `policy_file` uses the built-in default policy**; a
+    configured `policy_file` always fails closed when missing, never falling
+    back to the shipped default in `'default'` or any tenant organization.
   - `enabled: false` is an explicit operator choice and keeps its documented
     meaning (rules ignored); it is never inferred from a read failure.
 - **A caller with no organization is refused.** `Caller` deserializes
@@ -541,7 +540,7 @@ names both may choose.
 | 18 | Rename `agent-1` to `agent-2` in A, then reuse `agent-1` for a new A principal | ledger rows before the rename resolve to the old id, rows after the reuse to the new one; none to the wrong principal |
 | 19 | Run an MCP stdio tool call or a `ua` tool call on the hub host while B is active | refused unless the caller authenticates; the local caller resolves to `'default'` only. The hub-host recovery commands of §7 are not tool calls and are not refused |
 | 20 | Make the policy file unreadable, then run a governed call in B and in `'default'` | `policy_unavailable` in both |
-| 21 | Remove the hub's policy file (`policy_file` is one hub-wide setting), then run a governed call in B and in `'default'` | B refuses `policy_unavailable` (a tenant never runs on the shipped default); `'default'` behaves as today's single-tenant hub |
+| 21 | Remove the hub's policy file (`policy_file` is one hub-wide setting), then run a governed call in B and in `'default'` | `policy_unavailable` in both B and `'default'` (a configured `policy_file` always fails closed when missing; leaving `policy_file` unset uses the built-in default) |
 | 22 | Rename the person `builder-1` in A, then reuse `builder-1` for a new membership in A | the rename changes no id, grant or ledger row; the reused name is a new user id; ledger rows resolve by the name timeline (§9) |
 | 23 | Update a row's `org_id` directly in SQL | refused by the immutability trigger; the row and its ledger chain are unchanged |
 
@@ -555,7 +554,7 @@ of them.
 |---|---|---|
 | A foreign name could block, or reveal, another organization's row | `#129` second review round; `#2790` acceptance input | Org-local names (§3): no foreign-holder refusal, no existence answer |
 | A person's label shared the agents' namespace, so one organization's user could block another's agent | This review (blocker 1) | Person names are unique per `(org_id, name)` and a person is a different resource type from an agent: no hub-wide person key, no cross-type collision, and the refusal acceptance 17 describes is removed (§3, `#2791`) |
-| An unreadable policy fell back to the permissive default | `#129` second review round | Every governed call is refused `policy_unavailable` in every organization; a missing file refuses a tenant and is the shipped default only for `'default'` (§7) |
+| An unreadable or missing policy fell back to the permissive default | `#129` second review round; `#3014` | Every governed call is refused `policy_unavailable` in every organization whenever `policy_file` is configured and missing, unreadable, or invalid; an empty enabled policy denies all governed calls (`policy_empty`) and reports `MISCONFIGURED` in doctor; only an unset `policy_file` uses the built-in default (§7) |
 | The workspace, skill store, audit files and cycles reached the filesystem before the organization check | `#129` second review round | The check comes before any filesystem access (§7) |
 | `agent_forget` could orphan an agent's nodes | `#129` second review round | Refused while the agent owns nodes (`agent_owns_nodes`, `ua-tools/src/families/governance/lifecycle.rs:964`); §6 covers the hub-recovery path |
 | A delegation target matched case-insensitively against a label absent from the organization | `#129` second review round | The target must be a registered agent in the delegator's own organization; unregistered and other-organization targets answer the same `not_found` (§8) |

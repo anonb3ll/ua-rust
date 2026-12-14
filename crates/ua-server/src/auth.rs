@@ -412,6 +412,41 @@ pub fn check_auth_policy(hub: &ua_tools::Hub) -> ua_core::UaResult<()> {
     Ok(())
 }
 
+/// Enforce the single-organization rule for unauthenticated local callers
+/// (`ua mcp` stdio and unconfirmed `ua call`).
+///
+/// Unlike HTTP (`check_auth_policy`), stdio and unconfirmed local CLI callers
+/// carry no verified credential regardless of `enforce_auth`, so they must
+/// fail closed whenever `orgs` holds any organization other than `default`
+/// (active or suspended) or `orgs` is missing/unreadable.
+pub fn check_local_auth_policy(hub: &ua_tools::Hub) -> ua_core::UaResult<()> {
+    let counts = hub.db().read(ua_store::org::org_counts).map_err(|_| {
+        ua_core::UaError::denied(
+            "auth_required_multi_org",
+            "refusing unauthenticated local/stdio access: single-organization only",
+        )
+    })?;
+    let Some(counts) = counts else {
+        return Err(ua_core::UaError::denied(
+            "auth_required_multi_org",
+            "refusing unauthenticated local/stdio access: single-organization only \
+             (orgs table is missing)",
+        ));
+    };
+    if counts.has_non_default() {
+        return Err(ua_core::UaError::denied(
+            "auth_required_multi_org",
+            format!(
+                "refusing unauthenticated local/stdio access while the store holds {} organizations \
+                 ({} non-default, active or suspended): unauthenticated local/stdio mode is \
+                 single-organization only; authenticate over HTTP/MCP with a verified credential",
+                counts.total, counts.non_default
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// TTL for caching a passing (`Ok(())`) single-organization auth-policy check
 /// on live unauthenticated event streams. Keeps per-event delivery from taking
 /// a pooled reader on every broadcast while bounding any stale window to ~1 s

@@ -187,6 +187,21 @@ impl UaMcp {
             .await
     }
 
+    /// Re-check the single-organization policy for a live stdio session so
+    /// listing tools/resources fails closed if a second organization is
+    /// created after startup.
+    async fn ensure_stdio_allowed(&self) -> Result<(), ErrorData> {
+        if self.fixed_caller.is_none() {
+            return Ok(());
+        }
+        self.state
+            .hub
+            .db()
+            .read_async(ua_tools::people::require_single_org_for_anonymous)
+            .await
+            .map_err(ua_error_to_mcp)
+    }
+
     /// Invoke one governed registry tool under this request's caller and grant.
     async fn invoke(
         &self,
@@ -408,6 +423,7 @@ impl ServerHandler for UaMcp {
         _request: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        self.ensure_stdio_allowed().await?;
         let caller = self.caller(&ctx);
         let registry = &self.state.registry;
         let tools =
@@ -435,6 +451,7 @@ impl ServerHandler for UaMcp {
         _request: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
+        self.ensure_stdio_allowed().await?;
         let visible = self.visible_tool_names(&ctx).await;
         let items = STATIC_RESOURCES
             .iter()
@@ -453,6 +470,7 @@ impl ServerHandler for UaMcp {
         _request: Option<PaginatedRequestParams>,
         ctx: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        self.ensure_stdio_allowed().await?;
         let visible = self.visible_tool_names(&ctx).await;
         let items = RESOURCE_TEMPLATES
             .iter()
@@ -569,7 +587,15 @@ pub fn http_service(
 }
 
 /// Serve MCP over stdin/stdout until the client disconnects.
+///
+/// Stdio runs as an unauthenticated local caller, which is single-organization
+/// only: refuse to start whenever `orgs` holds any organization other than
+/// `default` (active or suspended) or cannot be read.
 pub async fn serve_stdio(state: AppState, label: Option<String>) -> anyhow::Result<()> {
+    let hub = state.hub.clone();
+    tokio::task::spawn_blocking(move || crate::auth::check_local_auth_policy(&hub))
+        .await
+        .map_err(|e| anyhow::anyhow!("local auth policy check failed: {e}"))??;
     let server = UaMcp::stdio(state, label).serve(rmcp::transport::stdio()).await?;
     server.waiting().await?;
     Ok(())

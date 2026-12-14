@@ -11,8 +11,17 @@
 # Notes:
 # - `ua-hub` stays off public host interfaces (the base compose file binds only
 #   loopback 127.0.0.1 / [::1]) and joins the dedicated `ua_edge` network.
-# - `UA_TRUSTED_PROXIES` is pinned to the `ua_edge` bridge subnet (never
-#   loopback `127.0.0.1` / `::1`, which `ua doctor` refuses).
+# - `UA_TRUSTED_PROXIES` is Caddy's fixed `ua_edge` address alone
+#   (172.28.0.10/32), never the subnet: connections from the host to the
+#   published loopback port arrive from the bridge gateway (172.28.0.1), so a
+#   subnet entry would let any local process set X-Forwarded-*. Never list
+#   loopback either (`ua doctor` warns).
+# - Caddy joins only `ua_edge`. Do not attach it to any other network (an
+#   internal or admin network) and do not give it `network_mode: host`; do not
+#   attach other containers that could take its address.
+# - To move the subnet, change `subnet`, `ip_range`, `gateway`, Caddy's `ipv4_address` and
+#   `UA_TRUSTED_PROXIES` together. An existing `ua_edge` network keeps its old
+#   addressing until `docker compose ... down` removes it.
 # - For long-lived SSE (`/api/events/stream`, `/ui/activity/stream`, `/mcp`),
 #   Caddy streams responses without buffering by default; mount a custom
 #   Caddyfile if you use internal PKI, DNS-01 ACME, or custom headers.
@@ -22,7 +31,7 @@ services:
     environment:
       UA_PUBLIC_URL: ${UA_PUBLIC_URL:-https://hub.example.com}
       UA_WEBAUTHN_RP_ID: ${UA_WEBAUTHN_RP_ID:-hub.example.com}
-      UA_TRUSTED_PROXIES: ${UA_TRUSTED_PROXIES:-172.28.0.0/24}
+      UA_TRUSTED_PROXIES: ${UA_TRUSTED_PROXIES:-172.28.0.10/32}
       UA_LOG_FORMAT: ${UA_LOG_FORMAT:-json}
     networks:
       - ua_edge
@@ -46,7 +55,9 @@ services:
       # Optional custom Caddyfile (replace `command:` when mounting):
       # - ./Caddyfile:/etc/caddy/Caddyfile:ro
     networks:
-      - ua_edge
+      ua_edge:
+        # The one address the hub trusts (UA_TRUSTED_PROXIES above).
+        ipv4_address: 172.28.0.10
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=16m
@@ -66,6 +77,9 @@ networks:
     ipam:
       config:
         - subnet: 172.28.0.0/24
+          # Dynamic addresses (ua-hub) come from here, so none takes Caddy's.
+          ip_range: 172.28.0.128/25
+          gateway: 172.28.0.1
 
 volumes:
   caddy_data:

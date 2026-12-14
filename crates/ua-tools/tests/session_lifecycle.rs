@@ -654,7 +654,7 @@ async fn propose_session_learnings_isolates_lifecycle_events_by_org() {
 
     // Unrestricted default-org hub admin previewing a default-org session
     // must NOT pull in org-b's lifecycle events either.
-    let admin = Caller::local("operator", ua_core::identity::Transport::Mcp);
+    let admin = Caller::system();
     let prop_a =
         e.ok(&admin, "propose_session_learnings", json!({ "session_id": sa, "dry_run": true })).await;
     let body_a = prop_a.to_string();

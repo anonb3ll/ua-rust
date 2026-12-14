@@ -508,9 +508,12 @@ async fn setting_or_clearing_a_github_credential_is_refused_to_every_caller_toda
         for (tool, args) in [("github_credential_set", &set), ("github_credential_clear", &clear)] {
             let e = h.err(who, tool, args.clone()).await;
             let got = reason(&e);
-            // The registry refuses an anonymous caller of an always-gated
-            // tool before its handler runs.
-            let ok = got == *want || (who.kind == ActorKind::Anonymous && got.starts_with("anonymous"));
+            // The registry refuses an anonymous caller on a multi-org hub
+            // (and of an always-gated tool in single-org mode) before its
+            // handler runs.
+            let ok = got == *want
+                || (who.kind == ActorKind::Anonymous
+                    && (got.starts_with("anonymous") || got == "auth_required_multi_org"));
             assert!(ok, "{tool} as {} in {}: want {want}, got {e:?}", who.label, who.org_id);
             assert!(!format!("{e:?}").contains(ORG_TOKEN));
         }

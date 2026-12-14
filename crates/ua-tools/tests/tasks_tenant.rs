@@ -591,6 +591,24 @@ async fn the_lookups_never_follow_a_reference_into_another_organization() {
     // B's task, seeded under A's root, shows no lineage into A.
     let v = h.ok(&b, "task_update", json!({ "id": theirs, "priority": "low" })).await;
     assert_eq!(v["lineage"], json!([]), "{v}");
+    // Listed pages resolve lineage in one batch, and it stops at the same
+    // boundary, also part-way up a chain: B's own task under that task keeps
+    // only its B parent.
+    h.sql(&format!("UPDATE tasks SET parent_id = {theirs} WHERE id = {mine};")).unwrap();
+    for fields in ["full", "compact"] {
+        let v = h.ok(&b, "task_list", json!({ "status": "all", "fields": fields })).await;
+        let rows = v["tasks"].as_array().unwrap();
+        let row = |id: i64| rows.iter().find(|t| t["id"] == id).unwrap_or_else(|| panic!("{id}: {v}"));
+        assert_eq!(row(theirs)["lineage"], json!([]), "{fields}: {v}");
+        assert_eq!(row(mine)["lineage"], json!([theirs]), "{fields}: {v}");
+        assert!(rows.iter().all(|t| t["id"] != root), "{fields}: {v}");
+        let v = h.ok(&a, "task_list", json!({ "status": "all", "fields": fields })).await;
+        let rows = v["tasks"].as_array().unwrap();
+        let r = rows.iter().find(|t| t["id"] == root).unwrap_or_else(|| panic!("{v}"));
+        assert_eq!(r["lineage"], json!([]), "{fields}: {v}");
+        assert_eq!(r["rollup"]["counts"]["open"], 0, "{fields}: {v}");
+        assert!(rows.iter().all(|t| t["id"] != theirs && t["id"] != mine), "{fields}: {v}");
+    }
     // A's rollup counts none of B's tasks.
     let v = h.ok(&a, "task_update", json!({ "id": root, "priority": "low" })).await;
     assert_eq!(v["rollup"]["counts"]["open"], 0, "{v}");

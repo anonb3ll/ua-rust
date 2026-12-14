@@ -135,7 +135,11 @@ async fn an_agent_reading_the_board_leaves_one_summary_row_per_view() {
 #[tokio::test]
 async fn with_a_policy_file_every_page_read_keeps_its_row() {
     let policy = std::env::temp_dir().join(format!("ua-read-path-policy-{}.yaml", std::process::id()));
-    std::fs::write(&policy, "version: 1\nrules: []\n").unwrap();
+    std::fs::write(
+        &policy,
+        "version: 1\nrules:\n  - {name: allow_all, type: tool, tool: \"*\", action: allow}\n",
+    )
+    .unwrap();
     let mut cfg = config();
     cfg.policy_file = Some(policy);
     let hub = TestHub::new(cfg);

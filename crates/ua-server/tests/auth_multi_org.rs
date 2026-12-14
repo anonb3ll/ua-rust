@@ -310,3 +310,37 @@ async fn serve_http_refuses_to_bind_when_auth_off_and_second_org_exists() {
     // Ensure `/healthz` body helper stays used without warnings.
     let _ = text_body;
 }
+
+#[cfg(feature = "mcp-server")]
+#[tokio::test]
+async fn serve_stdio_refuses_to_start_when_second_org_exists() {
+    for enforce_auth in [true, false] {
+        for status in ["active", "suspended"] {
+            let mut cfg = config();
+            cfg.enforce_auth = enforce_auth;
+            let hub = Hub::in_memory(cfg).unwrap();
+            insert_org(&hub, "org-b", status);
+
+            let state = AppState::new(hub, Arc::new(builtin_registry()));
+            let err = match tokio::time::timeout(
+                Duration::from_secs(5),
+                ua_server::mcp::serve_stdio(state, Some("local".into())),
+            )
+            .await
+            {
+                Ok(res) => res.expect_err("serve_stdio must refuse to start when a second org exists"),
+                Err(_) => {
+                    panic!(
+                        "serve_stdio entered stdio loop instead of refusing at startup \
+                         (enforce_auth={enforce_auth}, status={status})"
+                    );
+                }
+            };
+            let msg = err.to_string();
+            assert!(
+                msg.contains("single-organization only"),
+                "enforce_auth={enforce_auth} status={status}: {msg}"
+            );
+        }
+    }
+}
