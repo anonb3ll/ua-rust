@@ -51,8 +51,9 @@ pub use embed::{
     register_remote_embedder, registered_embedder, vector_identity,
 };
 pub use maintenance::{
-    BackfillReport, EmbeddingCounts, MAX_BACKFILL_BATCHES_PER_PASS, backfill_all_orgs_step,
-    backfill_embeddings, backfill_embeddings_capped, embedding_freshness_counts,
+    BackfillBudget, BackfillReport, EmbeddingCounts, MAX_BACKFILL_BATCHES_PER_PASS, MAX_SCAN_ROWS_PER_PASS,
+    backfill_all_orgs_step, backfill_all_orgs_step_budgeted, backfill_embeddings,
+    backfill_embeddings_budgeted, backfill_embeddings_capped, embedding_freshness_counts,
 };
 pub use note::{Filter, mark_untrusted};
 /// The ORG-EVENT-DEFAULT rule for memory events, exposed so `ua-tools` can

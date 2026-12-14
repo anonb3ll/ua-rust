@@ -154,6 +154,43 @@ fn candidate(n: &Note, reason: &str) -> Value {
 /// corpus after a vector-identity change.
 pub const MAX_BACKFILL_BATCHES_PER_PASS: usize = 8;
 
+/// Maximum number of live-note rows the discovery scan of one pass inspects
+/// in one organization, whether or not it finds stale work. On a corpus whose
+/// vectors are all fresh the scan used to read the whole organization on every
+/// tick; with this budget a pass stops, saves its cursor and reports where the
+/// next pass resumes, so a 10,000-note organization is covered in about ten
+/// passes instead of one long read.
+pub const MAX_SCAN_ROWS_PER_PASS: usize = 1024;
+/// Most rows one discovery read inspects before it releases its reader lease.
+/// A pass makes several short reads rather than one long one.
+const SCAN_ROWS_PER_LEASE: usize = 256;
+/// Rows per page query. Each page costs one page query and at most one
+/// batched chunk-totals query ([`CHUNK_TOTALS_SQL`]).
+const SCAN_PAGE_ROWS: usize = 64;
+
+/// Per-pass work limits for [`backfill_embeddings_budgeted`]. `None` means
+/// unbounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackfillBudget {
+    /// Most embedding batches (up to [`BACKFILL_BATCH`] notes each) a pass
+    /// attempts.
+    pub max_batches: Option<usize>,
+    /// Most live-note rows the discovery scan inspects in a pass.
+    pub max_rows_scanned: Option<usize>,
+}
+
+impl BackfillBudget {
+    /// The budget of the background worker and `recall_maintenance`:
+    /// [`MAX_BACKFILL_BATCHES_PER_PASS`] batches and
+    /// [`MAX_SCAN_ROWS_PER_PASS`] scanned rows.
+    pub const PER_PASS: Self = Self {
+        max_batches: Some(MAX_BACKFILL_BATCHES_PER_PASS),
+        max_rows_scanned: Some(MAX_SCAN_ROWS_PER_PASS),
+    };
+    /// Run until the end of the organization's notes.
+    pub const UNBOUNDED: Self = Self { max_batches: None, max_rows_scanned: None };
+}
+
 /// Cooldown before retrying a note that failed to embed with a runtime error
 /// for the same `(identity, content_sha)`. Measured on `Config.clock` so tests
 /// can advance time deterministically; editing the note (new `content_sha`) or
@@ -166,8 +203,9 @@ const FAILED_NOTE_COOLDOWN_MS: i64 = 15 * 60 * 1000;
 const AUTH_BACKOFF_BASE_MS: i64 = 60_000;
 const AUTH_BACKOFF_MAX_MS: i64 = 60 * 60 * 1000;
 /// Per-note chunk freshness: how many chunk rows the note has, and how many
-/// match `(identity, content_sha)`. Run once per live note on every backfill
-/// tick and by `embedding_freshness_counts`.
+/// match `(identity, content_sha)`. Run once per live note by
+/// `embedding_freshness_counts`; the backfill scan uses the batched
+/// [`CHUNK_TOTALS_SQL`] instead.
 ///
 /// The unary `+` on `org_id` keeps SQLite off `idx_memory_chunks_org_model`.
 /// Without table statistics the planner prefers that index for
@@ -180,6 +218,30 @@ pub(crate) const CHUNK_FRESHNESS_SQL: &str = "SELECT COUNT(*), \
         COALESCE(SUM(CASE WHEN model = ?3 AND content_sha = ?4 THEN 1 ELSE 0 END), 0) \
      FROM memory_chunks \
      WHERE +org_id = ?1 AND note_id = ?2";
+/// Chunk rows of a page of notes (`?2`, a JSON array of note ids) in
+/// organization `?1`, counted per `(note, model, content_sha)`. The backfill
+/// scan runs it once per page instead of [`CHUNK_FRESHNESS_SQL`] once per
+/// note, and compares each group with the note's expected identity and
+/// fingerprint in Rust. `+org_id` keeps it on the `(note_id, idx)` primary
+/// key, as in [`CHUNK_FRESHNESS_SQL`].
+pub(crate) const CHUNK_TOTALS_SQL: &str = "SELECT note_id, model, content_sha, COUNT(*) \
+     FROM memory_chunks \
+     WHERE +org_id = ?1 AND note_id IN (SELECT value FROM json_each(?2)) \
+     GROUP BY note_id, model, content_sha";
+/// One page of the backfill scan: live notes of `?1` after `memory.seq` `?2`,
+/// in `seq` order, with their single vector's identity and fingerprint.
+/// Unscoped on purpose: a hub job writing vectors on no caller's behalf
+/// embeds every visibility.
+const SCAN_PAGE_SQL: &str = "SELECT m.seq, m.id, m.title, m.content, e.model, e.content_sha \
+     FROM memory m \
+     LEFT JOIN memory_embeddings e ON e.note_id = m.id AND e.org_id = m.org_id \
+     WHERE m.org_id = ?1 \
+       AND m.seq > ?2 \
+       AND m.superseded_by IS NULL \
+       AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?3) \
+       AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?5) \
+     ORDER BY m.seq ASC \
+     LIMIT ?4";
 const MAX_TRACKED_CURSORS: usize = 4096;
 const MAX_TRACKED_FAILURES: usize = 8192;
 const MAX_TRACKED_AUTH_BACKOFFS: usize = 4096;
@@ -351,9 +413,27 @@ pub struct BackfillReport {
     /// True when the pass stopped or was skipped because the embedder refused
     /// authentication (HTTP 401/403) and is in exponential backoff.
     pub stopped_auth_refused: bool,
-    /// True when the pass reached the per-call batch cap before exhausting
-    /// stale notes; a subsequent pass will continue from the remaining notes.
+    /// True when the pass stopped before the end of the organization's notes
+    /// with work possibly left: it reached the batch cap with a stale note
+    /// waiting, or its scan budget ran out. A later pass resumes at `cursor`.
     pub has_more: bool,
+    /// Live-note rows the discovery scan read (at most the budget's
+    /// `max_rows_scanned`).
+    pub rows_scanned: usize,
+    /// Read statements the discovery scan ran: one per page of notes, plus one
+    /// batched chunk lookup for each page holding a note whose single vector
+    /// is fresh.
+    pub scan_statements: usize,
+    /// True when the pass stopped because its scan budget ran out, whether or
+    /// not it found stale notes.
+    pub scan_limited: bool,
+    /// True when the scan read past the organization's last live note; the
+    /// next pass starts from the beginning.
+    pub reached_end: bool,
+    /// The continuation cursor: the next pass inspects only notes with a
+    /// `memory.seq` above it. `None` when the pass reached the end or did not
+    /// scan.
+    pub cursor: Option<i64>,
 }
 
 impl BackfillReport {
@@ -368,11 +448,17 @@ impl BackfillReport {
             "stopped_unavailable": self.stopped_unavailable,
             "stopped_auth_refused": self.stopped_auth_refused,
             "has_more": self.has_more,
+            "rows_scanned": self.rows_scanned,
+            "scan_statements": self.scan_statements,
+            "scan_limited": self.scan_limited,
+            "reached_end": self.reached_end,
+            "cursor": self.cursor,
         })
     }
 }
 
 struct PendingNote {
+    seq: i64,
     id: String,
     title: Option<String>,
     content: String,
@@ -395,39 +481,94 @@ struct EmbeddedNote {
     chunks: Vec<Vec<f32>>,
 }
 
-/// Collect up to [`BACKFILL_BATCH`] live notes of `org` with `seq > cursor`
-/// whose single vector or chunk vectors are missing or stale for `identity`,
-/// skipping notes in per-`(identity, content_sha)` failure cooldown.
-/// Returns `(notes_to_embed, next_cursor, exhausted)`.
+/// What one discovery read found.
+struct ScanStep {
+    /// Stale notes to embed, in `seq` order (at most [`BACKFILL_BATCH`]).
+    pending: Vec<PendingNote>,
+    /// `seq` of the last row inspected (the input cursor when none was).
+    cursor: i64,
+    /// Every live note after the input cursor was inspected.
+    reached_end: bool,
+    /// Rows the page queries returned.
+    rows: usize,
+    /// Statements run (page queries and chunk lookups).
+    statements: usize,
+}
+
+/// The rows of one page with each note's fingerprint (`content_sha` of its
+/// embedded text) and whether its single vector and every expected chunk are
+/// fresh for `identity`. Chunk totals come from one [`CHUNK_TOTALS_SQL`]
+/// lookup by organization and note id, for the notes whose single vector is
+/// fresh (a stale single vector makes the note stale whatever its chunks).
+fn page_freshness(
+    chunk_stmt: &mut rusqlite::CachedStatement<'_>,
+    org: &str,
+    identity: &str,
+    rows: Vec<ScanRow>,
+    statements: &mut usize,
+) -> UaResult<Vec<(ScanRow, String, bool)>> {
+    let mut out: Vec<(ScanRow, String, bool)> = Vec::with_capacity(rows.len());
+    // note id -> (index in `out`, expected chunk count)
+    let mut want: HashMap<String, (usize, i64)> = HashMap::new();
+    for row in rows {
+        let text = embed_text(row.title.as_deref(), &row.content);
+        let sha = text_sha(&text);
+        let single_fresh =
+            row.emb_model.as_deref() == Some(identity) && row.emb_sha.as_deref() == Some(sha.as_str());
+        if single_fresh {
+            want.insert(row.id.clone(), (out.len(), chunks::chunk_text(&text).len() as i64));
+        }
+        out.push((row, sha, false));
+    }
+    if want.is_empty() {
+        return Ok(out);
+    }
+    let ids = Value::from(want.keys().map(|k| Value::from(k.as_str())).collect::<Vec<_>>()).to_string();
+    // note id -> (all chunk rows, rows matching identity and fingerprint)
+    let mut totals: HashMap<String, (i64, i64)> = HashMap::new();
+    *statements += 1;
+    let groups = chunk_stmt.query_map(params![org, ids], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?))
+    })?;
+    for g in groups {
+        let (note_id, model, sha, n) = g?;
+        let Some(&(i, _)) = want.get(&note_id) else { continue };
+        let t = totals.entry(note_id).or_default();
+        t.0 += n;
+        if model == identity && sha == out[i].1 {
+            t.1 += n;
+        }
+    }
+    for (note_id, (i, expected)) in want {
+        let (total, fresh) = totals.get(&note_id).copied().unwrap_or((0, 0));
+        out[i].2 = total == expected && fresh == expected;
+    }
+    Ok(out)
+}
+
+/// Inspect at most `max_rows` live notes of `org` with `seq > cursor`, in
+/// `seq` order, and collect up to [`BACKFILL_BATCH`] whose single vector or
+/// chunk vectors are missing or stale for `identity`, skipping notes in
+/// per-`(identity, content_sha)` failure cooldown. One call is one short
+/// reader lease. The returned cursor is past every row inspected, fresh or
+/// not; `reached_end` is set only when no live note after it remains.
 fn next_stale_batch(
     conn: &rusqlite::Connection,
     db_id: u64,
     org: &str,
     identity: &str,
-    mut cursor: i64,
+    cursor: i64,
     now_ms: i64,
-) -> UaResult<(Vec<PendingNote>, i64, bool)> {
-    const PAGE_SIZE: i64 = 64;
-    let mut pending = Vec::new();
-    let mut exhausted = false;
+    max_rows: usize,
+) -> UaResult<ScanStep> {
+    let mut step = ScanStep { pending: Vec::new(), cursor, reached_end: false, rows: 0, statements: 0 };
+    let mut page_stmt = conn.prepare_cached(SCAN_PAGE_SQL)?;
+    let mut chunk_stmt = conn.prepare_cached(CHUNK_TOTALS_SQL)?;
 
-    let mut page_stmt = conn.prepare(
-        "SELECT m.seq, m.id, m.title, m.content, e.model, e.content_sha \
-         FROM memory m \
-         LEFT JOIN memory_embeddings e ON e.note_id = m.id AND e.org_id = m.org_id \
-         WHERE m.org_id = ?1 \
-           AND m.seq > ?2 \
-           AND m.superseded_by IS NULL \
-           AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?3) \
-           AND NOT EXISTS (SELECT 1 FROM json_each(m.tags) WHERE value = ?5) \
-         ORDER BY m.seq ASC \
-         LIMIT ?4",
-    )?;
-    let mut chunk_stmt = conn.prepare(CHUNK_FRESHNESS_SQL)?;
-
-    while pending.len() < BACKFILL_BATCH {
+    while step.pending.len() < BACKFILL_BATCH && step.rows < max_rows {
+        let limit = (max_rows - step.rows).min(SCAN_PAGE_ROWS);
         let rows: Vec<ScanRow> = page_stmt
-            .query_map(params![org, cursor, DELETED_TAG, PAGE_SIZE, INDEX_TAG], |r| {
+            .query_map(params![org, step.cursor, DELETED_TAG, limit as i64, INDEX_TAG], |r| {
                 Ok(ScanRow {
                     seq: r.get(0)?,
                     id: r.get(1)?,
@@ -438,57 +579,77 @@ fn next_stale_batch(
                 })
             })?
             .collect::<Result<_, _>>()?;
-        if rows.is_empty() {
-            exhausted = true;
-            break;
-        }
-        let fetched = rows.len() as i64;
-        for row in rows {
-            cursor = row.seq;
-            let text = embed_text(row.title.as_deref(), &row.content);
-            let sha = text_sha(&text);
-            let single_fresh =
-                row.emb_model.as_deref() == Some(identity) && row.emb_sha.as_deref() == Some(sha.as_str());
-            let expected_chunks = chunks::chunk_text(&text).len() as i64;
-            let (total_chunks, fresh_chunks): (i64, i64) = chunk_stmt
-                .query_row(params![org, &row.id, identity, &sha], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            let chunks_fresh = total_chunks == expected_chunks && fresh_chunks == expected_chunks;
-            if (!single_fresh || !chunks_fresh)
-                && !is_in_failed_cooldown(db_id, org, &row.id, identity, &sha, now_ms)
-            {
-                pending.push(PendingNote { id: row.id, title: row.title, content: row.content, sha });
-                if pending.len() == BACKFILL_BATCH {
+        step.statements += 1;
+        step.rows += rows.len();
+        let fetched = rows.len();
+        let mut inspected = 0usize;
+        for (row, sha, fresh) in page_freshness(&mut chunk_stmt, org, identity, rows, &mut step.statements)? {
+            step.cursor = row.seq;
+            inspected += 1;
+            if !fresh && !is_in_failed_cooldown(db_id, org, &row.id, identity, &sha, now_ms) {
+                step.pending.push(PendingNote {
+                    seq: row.seq,
+                    id: row.id,
+                    title: row.title,
+                    content: row.content,
+                    sha,
+                });
+                if step.pending.len() == BACKFILL_BATCH {
                     break;
                 }
             }
         }
-        if fetched < PAGE_SIZE && pending.len() < BACKFILL_BATCH {
-            exhausted = true;
+        if fetched < limit {
+            // A short page is the last one; it is the end only if every row
+            // on it was inspected.
+            step.reached_end = inspected == fetched;
             break;
         }
     }
-    Ok((pending, cursor, exhausted))
+    Ok(step)
 }
 
 /// Backfill missing or stale single vectors and chunk vectors for live notes
-/// in organization `org`, committing at most [`BACKFILL_BATCH`] (8) notes per
-/// write transaction and capping the pass at [`MAX_BACKFILL_BATCHES_PER_PASS`]
-/// batches so one call cannot re-embed an unbounded corpus. Keeps a per-org
-/// cursor across passes and places runtime-failing notes on a per-`(identity,
+/// in organization `org` within [`BackfillBudget::PER_PASS`]: at most
+/// [`MAX_BACKFILL_BATCHES_PER_PASS`] write batches of [`BACKFILL_BATCH`] (8)
+/// notes and at most [`MAX_SCAN_ROWS_PER_PASS`] scanned rows, so one call can
+/// neither re-embed nor read an unbounded corpus. Keeps a per-org cursor
+/// across passes and places runtime-failing notes on a per-`(identity,
 /// content_sha)` cooldown so persistently failing notes never starve later
 /// notes. Embeddings are computed outside any database lock, and each write
 /// re-verifies the note's text hash before storing.
 pub async fn backfill_embeddings(db: &Db, cfg: &Config, org: &str) -> UaResult<BackfillReport> {
-    backfill_embeddings_capped(db, cfg, org, Some(MAX_BACKFILL_BATCHES_PER_PASS)).await
+    backfill_embeddings_budgeted(db, cfg, org, BackfillBudget::PER_PASS).await
 }
 
-/// Same as [`backfill_embeddings`] with an explicit optional batch cap
-/// (`None` runs until exhausted).
+/// Same as [`backfill_embeddings`] with an explicit optional batch cap and
+/// the default scan budget ([`MAX_SCAN_ROWS_PER_PASS`]); `None` runs until
+/// the end of the organization's notes with no scan budget either.
 pub async fn backfill_embeddings_capped(
     db: &Db,
     cfg: &Config,
     org: &str,
     max_batches: Option<usize>,
+) -> UaResult<BackfillReport> {
+    let budget = match max_batches {
+        Some(n) => BackfillBudget { max_batches: Some(n), max_rows_scanned: Some(MAX_SCAN_ROWS_PER_PASS) },
+        None => BackfillBudget::UNBOUNDED,
+    };
+    backfill_embeddings_budgeted(db, cfg, org, budget).await
+}
+
+/// One backfill pass over organization `org` within `budget`. The discovery
+/// scan reads in short leases of at most [`SCAN_ROWS_PER_LEASE`] rows,
+/// advances its cursor past every row it inspects, and stops at the end of
+/// the organization's notes (`reached_end`, cursor reset), when the row
+/// budget runs out (`scan_limited`, cursor kept, even if no stale note was
+/// found), or when the batch cap is reached with a stale note waiting
+/// (`has_more`, cursor just before that note).
+pub async fn backfill_embeddings_budgeted(
+    db: &Db,
+    cfg: &Config,
+    org: &str,
+    budget: BackfillBudget,
 ) -> UaResult<BackfillReport> {
     let db_id = db.instance_id();
     let backoff_target = auth_backoff_target(cfg);
@@ -513,17 +674,39 @@ pub async fn backfill_embeddings_capped(
     let mut cursor: i64 = load_cursor(db_id, org, &identity);
     let mut batches_attempted: usize = 0;
     loop {
+        let lease_rows = match budget.max_rows_scanned {
+            Some(max) => {
+                let left = max.saturating_sub(report.rows_scanned);
+                if left == 0 {
+                    report.scan_limited = true;
+                    report.has_more = true;
+                    break;
+                }
+                left.min(SCAN_ROWS_PER_LEASE)
+            }
+            None => SCAN_ROWS_PER_LEASE,
+        };
         let (org_r, id_r, now_ms) = (org.to_string(), identity.clone(), cfg.clock.now_ms());
-        let (batch, next_cursor, exhausted) =
-            db.read_async(move |c| next_stale_batch(c, db_id, &org_r, &id_r, cursor, now_ms)).await?;
-        if batch.is_empty() {
-            save_cursor(db_id, org, &identity, 0);
-            break;
-        }
-        if let Some(cap) = max_batches
+        let step = db
+            .read_async(move |c| next_stale_batch(c, db_id, &org_r, &id_r, cursor, now_ms, lease_rows))
+            .await?;
+        report.rows_scanned += step.rows;
+        report.scan_statements += step.statements;
+        let batch = step.pending;
+        let Some(first_seq) = batch.first().map(|n| n.seq) else {
+            // Nothing stale in this lease: keep going from past it.
+            cursor = step.cursor;
+            if step.reached_end {
+                report.reached_end = true;
+                break;
+            }
+            continue;
+        };
+        if let Some(cap) = budget.max_batches
             && batches_attempted >= cap
         {
-            save_cursor(db_id, org, &identity, cursor);
+            // Resume at the waiting stale note, past the fresh rows before it.
+            cursor = first_seq - 1;
             report.has_more = true;
             break;
         }
@@ -621,16 +804,23 @@ pub async fn backfill_embeddings_capped(
         }
 
         if report.stopped_unavailable {
-            save_cursor(db_id, org, &identity, cursor);
+            // Retry this batch's unwritten notes on the next pass.
+            cursor = first_seq - 1;
             break;
         }
-        cursor = next_cursor;
-        if exhausted {
-            save_cursor(db_id, org, &identity, 0);
+        cursor = step.cursor;
+        if step.reached_end {
+            report.reached_end = true;
             break;
         }
     }
 
+    if report.reached_end {
+        save_cursor(db_id, org, &identity, 0);
+    } else {
+        save_cursor(db_id, org, &identity, cursor);
+        report.cursor = Some(cursor);
+    }
     Ok(report)
 }
 
@@ -710,10 +900,29 @@ pub fn embedding_freshness_counts(
 /// Run one bounded backfill step across every active organization, resolving
 /// each organization's embedder independently (honoring its own
 /// `orgs.allow_remote_embedder` setting) and never touching suspended orgs.
+/// Each organization gets `max_batches_per_org` batches and
+/// [`MAX_SCAN_ROWS_PER_PASS`] scanned rows.
 pub async fn backfill_all_orgs_step(
     db: &Db,
     cfg: &Config,
     max_batches_per_org: usize,
+) -> UaResult<Vec<(String, BackfillReport)>> {
+    let budget = BackfillBudget {
+        max_batches: Some(max_batches_per_org),
+        max_rows_scanned: Some(MAX_SCAN_ROWS_PER_PASS),
+    };
+    backfill_all_orgs_step_budgeted(db, cfg, budget).await
+}
+
+/// [`backfill_all_orgs_step`] with an explicit per-organization budget. Every
+/// active organization gets the whole budget in every step and keeps its own
+/// cursor, so one large organization cannot starve the others: a step costs
+/// at most one budget per organization, and each organization's scan
+/// continues where its previous step stopped.
+pub async fn backfill_all_orgs_step_budgeted(
+    db: &Db,
+    cfg: &Config,
+    budget: BackfillBudget,
 ) -> UaResult<Vec<(String, BackfillReport)>> {
     let orgs: Vec<String> = db
         .read_async(|c| {
@@ -725,7 +934,7 @@ pub async fn backfill_all_orgs_step(
         .await?;
     let mut reports = Vec::with_capacity(orgs.len());
     for org in orgs {
-        let rep = backfill_embeddings_capped(db, cfg, &org, Some(max_batches_per_org)).await?;
+        let rep = backfill_embeddings_budgeted(db, cfg, &org, budget).await?;
         reports.push((org, rep));
     }
     Ok(reports)
@@ -799,7 +1008,7 @@ pub async fn recall_maintenance(
 mod tests {
     use rusqlite::Connection;
 
-    use super::CHUNK_FRESHNESS_SQL;
+    use super::{CHUNK_FRESHNESS_SQL, CHUNK_TOTALS_SQL};
     use crate::embed::{CHUNKS_FOR_NOTES_SQL, DELETE_NOTE_CHUNKS_SQL};
     use crate::schema::CHUNKS_SCHEMA;
 
@@ -812,8 +1021,8 @@ mod tests {
         rows.map(Result::unwrap).collect::<Vec<_>>().join("\n")
     }
 
-    /// The per-note chunk lookups run once per live note on every backfill
-    /// tick, so each must stay a primary-key range. On an unanalyzed database
+    /// The chunk lookups run for every page of the backfill scan (and per
+    /// note in `system_doctor`), so each must stay a primary-key range. On an unanalyzed database
     /// SQLite otherwise picks `idx_memory_chunks_org_model` for
     /// `org_id = ? AND note_id = ?` and reads every chunk row of the
     /// organization per note, which kept an idle `ua serve` at a full core.
@@ -841,6 +1050,7 @@ mod tests {
 
         for (name, sql) in [
             ("chunk freshness", CHUNK_FRESHNESS_SQL),
+            ("chunk totals", CHUNK_TOTALS_SQL),
             ("chunk delete", DELETE_NOTE_CHUNKS_SQL),
             ("chunks for notes", CHUNKS_FOR_NOTES_SQL),
         ] {
@@ -868,5 +1078,25 @@ mod tests {
             })
             .unwrap();
         assert_eq!(other_org, (0, 0));
+
+        // The batched lookup groups the same rows per note, and only for the
+        // organization asked.
+        let totals = |org: &str| -> Vec<(String, String, String, i64)> {
+            let mut stmt = conn.prepare(CHUNK_TOTALS_SQL).unwrap();
+            let rows = stmt
+                .query_map(rusqlite::params![org, r#"["note-7","note-8","note-missing"]"#], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .unwrap();
+            let mut v: Vec<_> = rows.map(Result::unwrap).collect();
+            v.sort();
+            v
+        };
+        let s = |x: &str| x.to_string();
+        assert_eq!(
+            totals("org-a"),
+            vec![(s("note-7"), s("model-a"), s("sha"), 3), (s("note-8"), s("model-a"), s("sha"), 3)]
+        );
+        assert!(totals("org-b").is_empty());
     }
 }
