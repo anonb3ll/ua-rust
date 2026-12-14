@@ -40,6 +40,9 @@ pub fn people_parts() -> Vec<&'static str> {
         ua_tools::families::org::people_parts().iter().map(|p| p.name).collect();
     names.push(ua_tools::families::tokens::UI_SESSIONS_TENANT_PART.name);
     names.push(ua_tools::families::tokens::UI_AUTH_USERS_PART.name);
+    names.push(ua_tools::approvals::LEGACY_REQUESTER_SCHEMA.name);
+    names.push(ua_tools::families::messaging::MAILBOX_ADDRESS_SCHEMA.name);
+    names.push(ua_tools::families::node_queue::REQUESTER_SCHEMA.name);
     names.push(ua_tools::families::tokens::OAUTH_GRANT_APPROVER_PART.name);
     // Scoped recall (task #2847): the backfill reads `org_memberships` and
     // `memory.author_id`, so both scope parts follow the people parts.

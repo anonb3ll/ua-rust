@@ -153,7 +153,10 @@ const M1_PARTS: [&str; 5] = [
 ];
 
 /// Additive schema parts registered after M1.
-const POST_M1_PARTS: [&str; 8] = [
+const POST_M1_PARTS: [&str; 11] = [
+    ua_tools::approvals::LEGACY_REQUESTER_SCHEMA.name,
+    ua_tools::families::messaging::MAILBOX_ADDRESS_SCHEMA.name,
+    ua_tools::families::node_queue::REQUESTER_SCHEMA.name,
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",

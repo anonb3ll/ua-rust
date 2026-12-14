@@ -805,30 +805,26 @@ async fn an_auditor_session_writes_through_no_adapter() {
     assert_eq!(counts(&hub), before, "nothing was written");
 }
 
-/// A person who is not a hub owner is refused a session under a name an
-/// agent holds: configuration no longer reserves the removed owner's name,
-/// and a session verified as that label would read and act as the agent.
 #[tokio::test]
-async fn a_member_session_under_a_name_an_agent_holds_does_not_resolve() {
-    let hub = TestHub::new(two_owners());
-    let removed = hub.sign_in("operator").await;
-    let mut cfg = two_owners();
-    cfg.human_identities = vec!["second-owner".into()];
-    let hub = hub.restarted(cfg);
-    assert_eq!(session_json(&hub, &removed).await.0, 200);
+async fn a_member_session_resolves_by_user_id_when_an_agent_has_the_same_name() {
+    let hub = TestHub::new(config());
+    let cookie = hub.sign_in("operator").await;
+    let user = operator_id(&hub);
+    add_org(&hub, ORG_B);
+    add_member(&hub, ORG_B, &user, "builder-1", "member");
     exec(
         &hub,
         &format!(
-            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
-             VALUES ('default', 'operator', '{AT}', '{AT}', '0190a5b2-0000-7000-8000-0000000f00a1')"
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id)
+             VALUES ('{ORG_B}', 'builder-1', '{AT}', '{AT}', '0190a5b2-0000-7000-8000-0000000f00a1')"
         ),
     );
-    assert_eq!(session_json(&hub, &removed).await.0, 401);
-    assert_eq!(
-        one::<i64>(&hub, "SELECT COUNT(*) FROM ui_sessions WHERE label = 'operator' AND revoked_at IS NULL"),
-        0,
-        "the session is revoked, not just refused"
-    );
+    let resp = switch(&hub, &cookie, &hub.csrf(&cookie).await, ORG_B).await;
+    assert_eq!(resp.status(), 200);
+    let member_cookie = session_cookie(&resp).unwrap();
+    let (status, session) = session_json(&hub, &member_cookie).await;
+    assert_eq!(status, 200);
+    assert_eq!(session.unwrap()["identity"], "builder-1");
 }
 
 /// The user the bootstrap created for configured `label`.

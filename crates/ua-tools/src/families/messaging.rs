@@ -155,6 +155,30 @@ fn is_external_reply(id: &str) -> bool {
 }
 const SEND_TOOL: &str = "message_send";
 
+/// Keep historical mail with ambiguous person addresses in the audit
+/// store. A label-only address from a membership interval cannot grant a
+/// same-named agent access to that mail.
+pub const MAILBOX_ADDRESS_SCHEMA: SchemaPart = SchemaPart {
+    name: "messaging.v4.mailbox_address",
+    sql: "
+ALTER TABLE message_index ADD COLUMN legacy_person_address INTEGER NOT NULL DEFAULT 0;
+UPDATE message_index SET legacy_person_address = 1
+WHERE EXISTS (
+    SELECT 1 FROM principal_names AS person
+    WHERE person.org_id = message_index.org_id AND person.kind = 'user'
+      AND ((message_index.sender_kind IS NOT 'agent' AND person.label = message_index.sender COLLATE NOCASE)
+           OR (message_index.recipient_id IS NULL AND person.label = message_index.recipient COLLATE NOCASE))
+      AND (person.from_at IS NULL OR julianday(person.from_at) <= julianday(message_index.created_at))
+      AND (person.to_at IS NULL OR julianday(person.to_at) >= julianday(message_index.created_at))
+      AND NOT EXISTS (
+          SELECT 1 FROM org_bootstrap AS owner
+          WHERE person.org_id = 'default' AND owner.user_id = person.id AND owner.label = person.label COLLATE NOCASE
+      )
+);
+CREATE VIEW active_message_index AS SELECT * FROM message_index WHERE legacy_person_address = 0;
+",
+};
+
 /// A message's payload as SQL over `message_index i` joined to its event
 /// `e`: the row's own `org_payload` (another organization's message, whose
 /// ledger event carries no content), else the event's payload.
@@ -488,6 +512,18 @@ pub(super) fn may_read_all_mail(cfg: &ua_core::Config, caller: &ua_core::Caller)
     Authz::new(cfg).holds(caller, &[Authority::LocalTrustReader, Authority::Operator], ua_core::DEFAULT_ORG)
 }
 
+/// Mailbox addresses name agents and configured operators. A person's
+/// membership name carries no authority over one of those mailboxes.
+pub(super) fn require_mailbox(caller: &ua_core::Caller) -> UaResult<()> {
+    if ua_org::authz::ordinary_person(caller) {
+        return Err(UaError::denied(
+            "mailbox_identity_required",
+            "this operation requires an agent mailbox or operator",
+        ));
+    }
+    Ok(())
+}
+
 /// The caller as the mailbox sees it.
 #[derive(Debug, Clone)]
 struct Viewer {
@@ -516,7 +552,8 @@ struct Viewer {
 }
 
 impl Viewer {
-    fn of(ctx: &ToolCtx) -> Self {
+    fn of(ctx: &ToolCtx) -> UaResult<Self> {
+        require_mailbox(&ctx.caller)?;
         let identity = agents::verified(&ctx.caller).map(str::to_string);
         let cfg = ctx.hub.cfg();
         // Every mailbox: an operator (a verified human), or a caller without
@@ -529,7 +566,7 @@ impl Viewer {
             Some((kind, id)) => (kind, id.map(str::to_string)),
             None => (None, None),
         };
-        Self {
+        Ok(Self {
             sender_pair,
             identity,
             unrestricted,
@@ -537,7 +574,7 @@ impl Viewer {
             local_label: ctx.caller.label.clone(),
             humans: cfg.human_identities.clone(),
             org: ctx.caller.org_id.clone(),
-        }
+        })
     }
 }
 
@@ -755,7 +792,7 @@ fn parent(conn: &Connection, org: &str, message_id: &str) -> UaResult<Option<Par
             &format!(
                 "SELECT m.sender, m.recipient, m.conversation_id, m.sender_session, \
                  json_extract({p}, '$.sender_verified') IS 1 \
-                 FROM message_index m LEFT JOIN event_log e ON e.ulid = m.event_ulid \
+                 FROM active_message_index m LEFT JOIN event_log e ON e.ulid = m.event_ulid \
                  WHERE m.org_id = ?2 AND m.message_id = ?1",
                 p = PAYLOAD_OF_M
             ),
@@ -858,7 +895,7 @@ fn saved_result(conn: &Connection, org: &str, client_id: &str, sender: &str) -> 
     let Some(found) = found.filter(|v| v["accepted"] == json!(true)) else { return Ok(None) };
     if let Some(mid) = found["message_id"].as_str()
         && conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM message_index WHERE message_id = ?1 AND org_id <> ?2)",
+            "SELECT EXISTS(SELECT 1 FROM message_index WHERE message_id = ?1 AND (org_id <> ?2 OR legacy_person_address <> 0))",
             params![mid, org],
             |r| r.get::<_, bool>(0),
         )?
@@ -941,7 +978,7 @@ fn chain_row(conn: &Connection, org: &str, message_id: &str) -> UaResult<Option<
         .query_row(
             &format!(
                 "SELECT m.sender, m.recipient, m.reply_to, json_extract({p}, '$.hop'), json_extract({p}, '$.body') \
-                 FROM message_index m LEFT JOIN event_log e ON e.ulid = m.event_ulid \
+                 FROM active_message_index m LEFT JOIN event_log e ON e.ulid = m.event_ulid \
                  WHERE m.org_id = ?2 AND m.message_id = ?1",
                 p = PAYLOAD_OF_M
             ),
@@ -1154,7 +1191,7 @@ fn send(tx: &mut WriteTx<'_>, v: &Viewer, a: SendArgs, crew: Option<&str>) -> Ua
         // crew thread; a direct message_send never gets this grant.
         && !crew.is_some_and(|s| *cid == format!("{}{s}", super::sessions_lifecycle::CREW_CONVERSATION_PREFIX))
         && !tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM message_index WHERE org_id = ?3 AND conversation_id = ?1 \
+            "SELECT EXISTS(SELECT 1 FROM active_message_index WHERE org_id = ?3 AND conversation_id = ?1 \
              AND (sender = ?2 OR (recipient = ?2 AND target_session IS NULL)))",
             params![cid, sender, org],
             |r| r.get::<_, bool>(0),
@@ -1310,16 +1347,16 @@ fn send(tx: &mut WriteTx<'_>, v: &Viewer, a: SendArgs, crew: Option<&str>) -> Ua
 
 /// A reply counts as an answer only when it goes from the message's recipient
 /// back to its sender, in the message's own organization.
-const ANSWERED_BY: &str = "(SELECT a.message_id FROM message_index a WHERE a.org_id = i.org_id \
+const ANSWERED_BY: &str = "(SELECT a.message_id FROM active_message_index a WHERE a.org_id = i.org_id \
                            AND a.reply_to = i.message_id \
                            AND a.sender = i.recipient AND a.recipient = i.sender ORDER BY a.event_seq LIMIT 1)";
-const ANSWERED_AT: &str = "(SELECT a.created_at FROM message_index a WHERE a.org_id = i.org_id \
+const ANSWERED_AT: &str = "(SELECT a.created_at FROM active_message_index a WHERE a.org_id = i.org_id \
                            AND a.reply_to = i.message_id \
                            AND a.sender = i.recipient AND a.recipient = i.sender ORDER BY a.event_seq LIMIT 1)";
 /// Label mail plus mail to the given session, unread by both the label and
 /// the session, in one organization. Binds `(session_id, agent, session_id,
 /// org)`.
-const UNREAD_SQL: &str = "SELECT COUNT(*) FROM message_index i \
+const UNREAD_SQL: &str = "SELECT COUNT(*) FROM active_message_index i \
                           LEFT JOIN message_reads r ON r.message_id = i.message_id AND r.session_id = ?1 \
                           WHERE i.org_id = ?4 AND i.recipient = ?2 AND i.read_at IS NULL AND r.read_at IS NULL \
                           AND (i.target_session IS NULL OR i.target_session = ?3)";
@@ -1396,7 +1433,7 @@ impl Filters {
     }
 }
 
-const FROM_INDEX: &str = "FROM message_index i \
+const FROM_INDEX: &str = "FROM active_message_index i \
                           LEFT JOIN message_reads r ON r.message_id = i.message_id AND r.session_id = ? \
                           LEFT JOIN event_log e ON e.ulid = i.event_ulid";
 
@@ -1557,7 +1594,7 @@ fn mark_read(
                     params![stamp, id, owner, s, org],
                 )? + conn.execute(
                     "INSERT OR IGNORE INTO message_reads (org_id, message_id, session_id, read_at) \
-                     SELECT org_id, message_id, ?1, ?2 FROM message_index WHERE org_id = ?5 AND message_id = ?3 \
+                     SELECT org_id, message_id, ?1, ?2 FROM active_message_index WHERE org_id = ?5 AND message_id = ?3 \
                      AND recipient = ?4 AND read_at IS NULL AND target_session IS NULL",
                     params![s, stamp, id, owner, org],
                 )?
@@ -1773,7 +1810,7 @@ fn ack(tx: &mut WriteTx<'_>, v: &Viewer, a: AckArgs) -> UaResult<Value> {
     if let Some(m) = &mid {
         let found = tx
             .query_row(
-                &format!("SELECT 1 FROM message_index WHERE {in_reach}"),
+                &format!("SELECT 1 FROM active_message_index WHERE {in_reach}"),
                 params![mailbox, m, sid, org],
                 |_| Ok(()),
             )
@@ -1786,7 +1823,7 @@ fn ack(tx: &mut WriteTx<'_>, v: &Viewer, a: AckArgs) -> UaResult<Value> {
     } else if let Some(c) = &id_cursor {
         let seq: Option<i64> = tx
             .query_row(
-                &format!("SELECT event_seq FROM message_index WHERE {in_reach}"),
+                &format!("SELECT event_seq FROM active_message_index WHERE {in_reach}"),
                 params![mailbox, c, sid, org],
                 |r| r.get(0),
             )
@@ -1814,7 +1851,7 @@ fn ack(tx: &mut WriteTx<'_>, v: &Viewer, a: AckArgs) -> UaResult<Value> {
     let mut acked = tx.execute(
         &format!(
             "UPDATE message_index SET acked_at = COALESCE(acked_at, ?), read_at = COALESCE(read_at, ?) \
-             WHERE org_id = ? AND recipient = ? AND {pick} AND acked_at IS NULL AND {scope}"
+             WHERE org_id = ? AND recipient = ? AND {pick} AND acked_at IS NULL AND legacy_person_address = 0 AND {scope}"
         ),
         params_from_iter(args),
     )?;
@@ -1822,7 +1859,7 @@ fn ack(tx: &mut WriteTx<'_>, v: &Viewer, a: AckArgs) -> UaResult<Value> {
         // Label mail the label has not acked: record this session's own ack.
         let pending: Vec<String> = {
             let mut stmt = tx.prepare(&format!(
-                "SELECT i.message_id FROM message_index i \
+                "SELECT i.message_id FROM active_message_index i \
                  LEFT JOIN message_reads r ON r.message_id = i.message_id AND r.session_id = ? \
                  WHERE i.org_id = ? AND i.recipient = ? AND i.target_session IS NULL AND i.acked_at IS NULL \
                  AND r.acked_at IS NULL AND i.{pick}"
@@ -1950,7 +1987,7 @@ pub(crate) fn send_system(
 }
 
 async fn message_send(ctx: ToolCtx, a: SendArgs) -> UaResult<Value> {
-    let v = Viewer::of(&ctx);
+    let v = Viewer::of(&ctx)?;
     let crew = CREW_DELIVERY.try_with(Clone::clone).ok();
     ctx.hub.db().write_async(move |tx| send(tx, &v, a, crew.as_deref())).await
 }
@@ -1974,7 +2011,7 @@ pub(crate) async fn as_crew_delivery<F: std::future::Future>(session_id: String,
 }
 
 async fn message_list(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
-    let v = Viewer::of(&ctx);
+    let v = Viewer::of(&ctx)?;
     let caller = v.identity.clone();
     // A session_id counts as that session's heartbeat, which needs the writer;
     // the mailbox itself is only read. An unknown or suspended organization
@@ -2002,7 +2039,7 @@ async fn message_list(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
 
 /// `coordination_manage(action="message_inbox")`: list and mark read.
 async fn message_inbox(ctx: ToolCtx, a: InboxArgs) -> UaResult<Value> {
-    let v = Viewer::of(&ctx);
+    let v = Viewer::of(&ctx)?;
     let caller = v.identity.clone();
     let q = ListArgs {
         conversation_id: a.conversation_id,
@@ -2041,7 +2078,7 @@ async fn message_inbox(ctx: ToolCtx, a: InboxArgs) -> UaResult<Value> {
 
 /// `coordination_manage(action="message_ack")`.
 async fn message_ack(ctx: ToolCtx, a: AckArgs) -> UaResult<Value> {
-    let v = Viewer::of(&ctx);
+    let v = Viewer::of(&ctx)?;
     ctx.hub.db().write_async(move |tx| ack(tx, &v, a)).await
 }
 

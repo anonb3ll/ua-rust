@@ -510,8 +510,9 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             // Whether the claim is the caller's: by its id when it records
             // one, else by its label (slice I7c, as in `task_claim`).
             let claimed_by_id = ua_store::principal_ids::task_claimant_id(tx, &org, id)?;
-            let identity_id = agents::holder_id(tx, &org, &identity)?;
-            let mine = claimed_by.as_deref().is_some_and(|h| {
+            let caller_is_agent = ua_org::authz::agent(&caller);
+            let identity_id = if caller_is_agent { agents::holder_id(tx, &org, &identity)? } else { None };
+            let mine = caller_is_agent && claimed_by.as_deref().is_some_and(|h| {
                 agents::names_agent(h, claimed_by_id.as_deref(), &identity, identity_id.as_deref())
             });
             let ts = now();
@@ -708,10 +709,12 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
                     // proposal-spawned task must still match its contract.
                     // The holder kept is checked by the id its claim records.
                     let doing_agent = match claimed_by.clone().filter(|_| !clear_claim) {
-                        Some(holder) => (holder, claimed_by_id.clone()),
-                        None => (identity.clone(), identity_id.clone()),
+                        Some(holder) => Some((holder, claimed_by_id.clone())),
+                        None if !ua_org::authz::person(&caller) => Some((identity.clone(), identity_id.clone())),
+                        None => None,
                     };
-                    governance::check_claim(tx, &org, Some((&doing_agent.0, doing_agent.1.as_deref())), Some(id), false)?;
+                    let doing_agent = doing_agent.as_ref().map(|(label, id)| (label.as_str(), id.as_deref()));
+                    governance::check_claim(tx, &org, doing_agent, Some(id), false)?;
                     let title_after = a.title.as_deref().or(str_field(&old, "title")).unwrap_or_default();
                     governance::check_contract(tx, &org, id, title_after, &notes_after)?;
                 }
@@ -899,6 +902,9 @@ fn lane_claim_allowed(task_lane: &str, expected: Option<&str>, agent: &str) -> b
 }
 
 async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
+    if ua_org::authz::person(&ctx.caller) {
+        return Err(UaError::denied("agent_claim_required", "task claims name an agent"));
+    }
     let agent = acting_identity(&ctx.caller, a.agent.as_deref())?;
     let timeout = a.timeout_seconds.unwrap_or(DEFAULT_LEASE_SECONDS);
     if !(1..=MAX_LEASE_SECONDS).contains(&timeout) {

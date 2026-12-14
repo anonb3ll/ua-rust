@@ -521,8 +521,7 @@ fn stale_pass(
     tx: &rusqlite::Connection,
     cfg: &ua_core::Config,
     org: &str,
-    requester: &str,
-    requester_id: Option<&str>,
+    (requester, requester_kind, requester_id): (&str, Option<&str>, Option<&str>),
     payload: &Value,
 ) -> UaResult<Option<(i64, Vec<String>, String)>> {
     let ttl = jiff::SignedDuration::from_secs((cfg.approval_pass_ttl_hours.max(0.0) * 3600.0) as i64);
@@ -530,12 +529,12 @@ fn stale_pass(
         ua_core::time::format_ts(jiff::Timestamp::now().checked_sub(ttl).unwrap_or(jiff::Timestamp::MIN));
     let mut stmt = tx.prepare(
         "SELECT id, payload FROM approvals WHERE org_id = ?4 AND tool = 'dispatch_task' \
-         AND ((requested_by_kind = 'agent' AND requested_by_id = ?5) \
-             OR ((requested_by_id IS NULL OR ?5 IS NULL) AND requested_by = ?1)) \
+         AND ((requested_by_kind = COALESCE(?6, 'agent') AND requested_by_id = ?5) \
+             OR (requested_by_id IS NULL AND requested_by_kind IS NULL AND legacy_requester_ambiguous = 0 AND requested_by_unbound_human = (?6 IS 'user' AND ?5 IS NULL) AND (?6 IS NOT 'user' OR ?5 IS NULL) AND requested_by = ?1)) \
          AND status = 'approved' AND resolved_at >= ?2 ORDER BY id DESC LIMIT ?3",
     )?;
     let rows: Vec<(i64, String)> = stmt
-        .query_map(params![requester, cutoff, STALE_PASS_SCAN, org, requester_id], |r| {
+        .query_map(params![requester, cutoff, STALE_PASS_SCAN, org, requester_id, requester_kind], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
         .collect::<Result<_, _>>()?;
@@ -649,8 +648,7 @@ fn node_route(
 fn route_to_node(
     tx: &mut ua_store::WriteTx<'_>,
     hub: &crate::hub::Hub,
-    org: &str,
-    actor: &str,
+    caller: &Caller,
     run_id: &str,
     task_id: i64,
     row: &node_queue::NodeRow,
@@ -659,6 +657,8 @@ fn route_to_node(
     prompt: &str,
     timeout_s: i64,
 ) -> UaResult<Value> {
+    let org = &caller.org_id;
+    let actor = &caller.label;
     let mut n = node_queue::validate_new(
         &row.node,
         backend,
@@ -672,7 +672,8 @@ fn route_to_node(
         None,
     )?;
     n.run_id = Some(run_id.to_string());
-    let queued = node_queue::insert_item(tx, hub, org, &n, row, actor)?;
+    let queued =
+        node_queue::insert_item(tx, hub, org, &n, row, (actor, ua_org::authz::person_user_id(caller)))?;
     let item_id = queued["item_id"].as_str().unwrap_or_default().to_string();
     let evidence = node_queue::evidence_ref(&row.node, &item_id);
     let run = load_run(tx, org, run_id)?.ok_or_else(|| UaError::internal("routed run vanished"))?;
@@ -859,7 +860,8 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
             let approval_id = match approvals::gate(tx, hub.cfg(), &caller, "dispatch_task", &payload)? {
                 GateOutcome::Pass { approval_id } => approval_id,
                 GateOutcome::Pending { approval_id } => {
-                    let stale = stale_pass(tx, hub.cfg(), &caller.org_id, &caller.label, caller.actor_agent_id(&caller.label), &payload)?;
+                    let (kind, id) = approvals::requester_pair(tx, &caller)?;
+                    let stale = stale_pass(tx, hub.cfg(), &caller.org_id, (&caller.label, kind, id.as_deref()), &payload)?;
                     let stale = match stale {
                         Some((old, changed, approved_sha)) => {
                             let r = Refusal::new("dispatch_task", RefusalReason::BindingChanged)
@@ -908,7 +910,7 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
                 json!({ "approval_id": approval_id }),
             )?;
             if let Some((row, backend, cwd)) = route {
-                let out = route_to_node(tx, &hub, &caller.org_id, &caller.label, &run_id, tid, &row, &backend, &cwd, &prompt, node_timeout)?;
+                let out = route_to_node(tx, &hub, &caller, &run_id, tid, &row, &backend, &cwd, &prompt, node_timeout)?;
                 return Ok(Gated::Routed(out));
             }
             let program = payload["program"].as_str().map(PathBuf::from);

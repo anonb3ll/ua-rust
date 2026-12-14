@@ -409,7 +409,7 @@ fn invalidate_offers(tx: &WriteTx<'_>, org: &str, session_id: &str, now: f64) ->
 fn read_since(c: &Connection, org: &str, agent: &str, session_id: &str, since: f64) -> UaResult<bool> {
     let row: Option<i64> = c
         .query_row(
-            "SELECT 1 FROM message_index i \
+            "SELECT 1 FROM active_message_index i \
              LEFT JOIN message_reads r ON r.message_id = i.message_id AND r.session_id = ?1 \
              WHERE i.org_id = ?4 AND i.recipient = ?2 AND (i.target_session IS NULL OR i.target_session = ?1) \
              AND COALESCE(i.read_at, r.read_at) > ?3 LIMIT 1",
@@ -439,7 +439,7 @@ fn trigger(
     let acts = WAKE_ACTS.iter().map(|a| format!("'{a}'")).collect::<Vec<_>>().join(",");
     Ok(c.query_row(
         &format!(
-            "SELECT COUNT(*), MAX(i.event_seq), MIN(i.created_at), MAX(i.created_at) FROM message_index i \
+            "SELECT COUNT(*), MAX(i.event_seq), MIN(i.created_at), MAX(i.created_at) FROM active_message_index i \
              LEFT JOIN message_reads r ON r.message_id = i.message_id AND r.session_id = ?1 \
              WHERE i.org_id = ?5 AND i.recipient = ?2 AND i.read_at IS NULL AND r.read_at IS NULL \
              AND (i.target_session IS NULL OR i.target_session = ?1) \
@@ -460,7 +460,7 @@ fn trigger(
 /// Every unread message of the session: label mail plus mail to it.
 fn unread(c: &Connection, org: &str, agent: &str, session_id: &str) -> UaResult<i64> {
     Ok(c.query_row(
-        "SELECT COUNT(*) FROM message_index i \
+        "SELECT COUNT(*) FROM active_message_index i \
          LEFT JOIN message_reads r ON r.message_id = i.message_id AND r.session_id = ?1 \
          WHERE i.org_id = ?3 AND i.recipient = ?2 AND i.read_at IS NULL AND r.read_at IS NULL \
          AND (i.target_session IS NULL OR i.target_session = ?1)",
@@ -1228,6 +1228,7 @@ pub struct StatusArgs {
 }
 
 fn verified_identity(caller: &Caller, verb: &str) -> UaResult<String> {
+    super::messaging::require_mailbox(caller)?;
     verified(caller).map(str::to_string).ok_or_else(|| {
         UaError::denied("identity_required", format!("{verb} requires an authenticated identity"))
     })

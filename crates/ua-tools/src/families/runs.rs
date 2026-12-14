@@ -113,20 +113,26 @@ pub struct GetArgs {
 /// organization.
 struct Viewer {
     who: Option<String>,
+    requester_user_id: Option<String>,
     maintainer: bool,
     org: String,
 }
 
 impl Viewer {
     fn of(hub: &Hub, caller: &Caller) -> Self {
-        let who = verified(caller).map(str::to_string);
+        let who = verified(caller).filter(|_| !ua_org::authz::ordinary_person(caller)).map(str::to_string);
         let maintainer = who.is_some()
             && Authz::new(hub.cfg()).holds(
                 caller,
                 &[Authority::Operator, Authority::LifecycleOperator],
                 ua_core::DEFAULT_ORG,
             );
-        Self { who, maintainer, org: caller.org_id.clone() }
+        Self {
+            who,
+            requester_user_id: ua_org::authz::person_user_id(caller).map(str::to_owned),
+            maintainer,
+            org: caller.org_id.clone(),
+        }
     }
 }
 
@@ -345,10 +351,15 @@ fn node_rows(c: &Connection, f: &Filter<'_>, viewer: &Viewer, now: &str) -> UaRe
     let (mut w, mut binds) = clauses(f, "agent", "created_at", "id");
     w.push("org_id = ?".into());
     binds.push(SqlValue::Text(viewer.org.clone()));
-    if !viewer.maintainer {
+    if !viewer.maintainer
+        && let Some(id) = viewer.requester_user_id.as_deref()
+    {
+        w.push("created_by_user_id = ?".into());
+        binds.push(SqlValue::Text(id.to_owned()));
+    } else if !viewer.maintainer {
         let Some(who) = viewer.who.as_deref() else { return Ok(Vec::new()) };
         w.push(
-            "(created_by = ? OR agent = ? OR id IN (SELECT item_id FROM node_command WHERE owner_agent = ? \
+            "((created_by_user_id IS NULL AND legacy_requester_ambiguous = 0 AND created_by = ?) OR agent = ? OR id IN (SELECT item_id FROM node_command WHERE owner_agent = ? \
              AND org_id = node_dispatch.org_id))"
                 .into(),
         );

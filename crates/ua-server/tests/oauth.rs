@@ -1074,9 +1074,39 @@ async fn a_grant_resolves_by_its_subject_id_and_survives_a_rename() {
     let resp = later.send(get("/api/whoami", None, Some(&access))).await;
     assert_eq!(resp.status(), 200);
     assert_eq!(json_body(resp).await["identity"], "remote-agent-2");
-    // A person's label is never an OAuth subject, renamed or not.
-    let person = reconfigured(&later, |c| c.human_identities.push("remote-agent-2".into()));
-    assert_eq!(resolve(&person), None);
+    // Configuration reserves the label, and the bootstrap tombstone
+    // continues to reserve it after the configured owner is removed.
+    let reserved = reconfigured(&later, |c| c.human_identities.push("remote-agent-2".into()));
+    assert_eq!(resolve(&reserved), None);
+    let retired_owner = reconfigured(&reserved, |c| c.human_identities.retain(|h| h != "remote-agent-2"));
+    assert_eq!(resolve(&retired_owner), None);
+}
+
+#[tokio::test]
+async fn a_same_named_member_does_not_block_oauth_issue_or_bearer_resolution() {
+    let hub = TestHub::new(config());
+    birth_remote_agent(&hub);
+    let (_, before) = remote_agent_tokens(&hub).await;
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            let user = ua_store::people::insert_user(tx)?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+             VALUES ('default', ?1, 'remote-agent', 'member', 'operator', ?2)",
+                rusqlite::params![user, ua_core::time::now()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (_, after) = remote_agent_tokens(&hub).await;
+    for tokens in [before, after] {
+        let access = tokens["access_token"].as_str().unwrap();
+        let identity = ua_server::auth::resolve_bearer_blocking(&hub.state, access, "/api/whoami").unwrap();
+        assert_eq!(identity.label, "remote-agent");
+        assert_eq!(identity.kind, ua_core::ActorKind::Agent);
+    }
 }
 
 /// Hub #2850 item 4 (slice I7a): revoking a grant removes its authorization

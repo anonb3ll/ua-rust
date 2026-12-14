@@ -153,6 +153,7 @@ pub struct UnparkArgs {
 pub(super) struct Writer {
     pub(super) who: String,
     pub(super) maintainer: bool,
+    agent: bool,
 }
 
 pub(super) fn queue_writer(ctx: &ToolCtx, actor: Option<&str>, verb: &str) -> UaResult<Writer> {
@@ -171,7 +172,7 @@ pub(super) fn queue_writer(ctx: &ToolCtx, actor: Option<&str>, verb: &str) -> Ua
             ),
         ));
     }
-    Ok(Writer { who, maintainer })
+    Ok(Writer { who, maintainer, agent: ua_org::authz::agent(&ctx.caller) })
 }
 
 /// The agents holding a task: its claimant and next owner, when set.
@@ -187,7 +188,7 @@ fn holders(row: &Row) -> Vec<&str> {
 /// caller is an operator. A task nobody holds is open to any queue writer.
 fn require_holder(w: &Writer, row: &Row, verb: &str) -> UaResult<()> {
     let held = holders(row);
-    if w.maintainer || held.is_empty() || held.iter().any(|h| same_label(Some(h), &w.who)) {
+    if w.maintainer || held.is_empty() || (w.agent && held.iter().any(|h| same_label(Some(h), &w.who))) {
         return Ok(());
     }
     let id = int_field(row, "id").unwrap_or_default();

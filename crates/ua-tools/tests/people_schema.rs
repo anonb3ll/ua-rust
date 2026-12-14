@@ -145,6 +145,9 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
         .iter()
         .copied()
         .chain([
+            ua_tools::approvals::LEGACY_REQUESTER_SCHEMA.name,
+            ua_tools::families::messaging::MAILBOX_ADDRESS_SCHEMA.name,
+            ua_tools::families::node_queue::REQUESTER_SCHEMA.name,
             ua_tools::families::tokens::OAUTH_GRANT_APPROVER_PART.name,
             ua_tools::families::memory::SCOPE_PART.name,
             ua_tools::families::memory::SCOPE_BACKFILL_PART.name,

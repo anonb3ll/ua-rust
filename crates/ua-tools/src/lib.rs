@@ -180,6 +180,7 @@ pub fn schema_parts() -> Vec<Part> {
     // default organization's), then its organization-led indexes.
     parts.push(families::core_schema::TOOL_CALLS_TENANT_PART.into());
     parts.push(families::core_schema::TOOL_CALLS_ORG_SCOPE.into());
+    parts.push(registry::TOOL_CALLS_USER.into());
     // The organization column and triggers of the memory tables (no key
     // rebuild: a note id is hub-generated and the version and vector keys are
     // led by it), then the version-capture trigger that names its note's
@@ -351,6 +352,9 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(families::tokens::UI_SESSIONS_TENANT_PART.into());
     parts.push(families::tokens::UI_AUTH_USERS_PART.into());
     parts.push(ua_store::principal_refs::PEOPLE_PART.into());
+    parts.push(approvals::LEGACY_REQUESTER_SCHEMA.into());
+    parts.push(families::messaging::MAILBOX_ADDRESS_SCHEMA.into());
+    parts.push(families::node_queue::REQUESTER_SCHEMA.into());
     parts.push(families::tokens::OAUTH_GRANT_APPROVER_PART.into());
     // Scoped recall (`docs/memory.md`, task #2847): a note's visibility and
     // owner columns, then the parity backfill, which resolves a note's

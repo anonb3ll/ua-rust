@@ -297,9 +297,6 @@ fn live_session(
         return Ok(Resolved::Ended);
     };
     let hub_owner = ua_tools::people::is_hub_owner(c, cfg, &m.user_id)?;
-    if !hub_owner && ua_tools::people::name_held_by_agent(c, &m.name)? {
-        return Ok(Resolved::Ended);
-    }
     Ok(Resolved::Live(UiSession {
         label: m.name,
         csrf_token: row.csrf,

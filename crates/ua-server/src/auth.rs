@@ -295,14 +295,12 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
         .db()
         .read(|c| ua_tools::families::tokens::held_outside_default(c, &reserved, &subject))
         .unwrap_or(true);
-    // A person's name (a configured human identity, a bootstrap tombstone's
-    // label or a default-organization membership; slice M2b) is never an
-    // OAuth subject. `unwrap_or(true)` fails closed, not open: a failed read
-    // counts the subject as a person, and a person is refused below.
-    let person = state
+    // Configuration and bootstrap tombstones reserve human credential
+    // subjects. A failed lookup refuses the OAuth credential.
+    let reserved_subject = state
         .hub
         .db()
-        .read(|c| ua_tools::people::is_person_label(c, cfg, ua_core::DEFAULT_ORG, &subject))
+        .read(|c| ua_tools::people::reserved_agent_subject(c, cfg, ua_core::DEFAULT_ORG, &subject))
         .unwrap_or(true);
     (audience_ok
         // The caller below is built in the default organization
@@ -313,7 +311,7 @@ pub fn resolve_bearer_blocking(state: &AppState, token: &str, path: &str) -> Opt
         // the identity in the grant's organization (compare
         // `tokens::list_oauth_sessions`, which scopes the read the same way).
         && access.org_id == ua_core::DEFAULT_ORG
-        && !person
+        && !reserved_subject
         && cfg.explicit_profile(&subject).is_some()
         && !elsewhere
         && !retired(state, &subject, access.subject_id.as_deref())

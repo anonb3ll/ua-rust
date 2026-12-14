@@ -559,7 +559,7 @@ fn apply_grants(
         // (`approvals::gate_via`; slice I7c, hub #2888): by the caller's
         // agent id where the pass records one, by label where it does not.
         if let Some(RequestState::Approved { approval_id }) =
-            approvals::peek(c, hub.cfg(), org, agent, agent_id, APPLY_TOOL, &payload)?
+            approvals::peek(c, hub.cfg(), org, (agent, Some("agent"), agent_id), APPLY_TOOL, &payload)?
         {
             grants.push(json!({
                 "proposal_id": id,

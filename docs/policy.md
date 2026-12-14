@@ -404,9 +404,10 @@ hub; always set `type` explicitly.
 - `tool`: glob, default `*`. It matches tool names and the `tool:action`
   keys of [consolidated tools](#consolidated-tools).
 - `roles`: on kinds other than `role`, a filter; the rule applies only to
-  callers whose label or profile is listed.
+  callers whose authenticated agent label or profile is listed.
 - `bind`: restricts the rule to a scope. Keys: `agent`, `project`, `task`,
-  `company`. Project and task are read from the caller's claimed tasks. A
+  `company`. Agent bindings match authenticated agents. Project and task
+  are read from those agents' active claims. A
   restrictive rule (deny, require_approval, rate limit) still matches when the
   caller has no claim to compare; an allow rule does not.
 - `description`: appended to the refusal message.

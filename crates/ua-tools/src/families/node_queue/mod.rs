@@ -71,6 +71,22 @@ pub use tenant_keys::{DISPATCH_ORG_SCOPE, DISPATCH_TENANT_PART, ORG_SCOPE, TENAN
 
 pub const CHANNEL: &str = "agent.node";
 
+pub const REQUESTER_SCHEMA: SchemaPart = SchemaPart {
+    name: "node_queue.v4.requester",
+    sql: "
+ALTER TABLE node_dispatch ADD COLUMN created_by_user_id TEXT;
+ALTER TABLE node_dispatch ADD COLUMN legacy_requester_ambiguous INTEGER NOT NULL DEFAULT 0;
+UPDATE node_dispatch SET legacy_requester_ambiguous = 1
+WHERE EXISTS (
+    SELECT 1 FROM principal_names AS person
+    WHERE person.org_id = node_dispatch.org_id AND person.kind = 'user'
+      AND person.label = node_dispatch.created_by COLLATE NOCASE
+      AND (person.from_at IS NULL OR julianday(person.from_at) <= julianday(node_dispatch.created_at))
+      AND (person.to_at IS NULL OR julianday(person.to_at) >= julianday(node_dispatch.created_at))
+);
+",
+};
+
 pub const SCHEMA: SchemaPart = SchemaPart {
     name: "node_queue.v1",
     sql: "
@@ -407,8 +423,15 @@ pub(crate) fn device_agent(caller: &Caller) -> UaResult<String> {
     }
 }
 
-/// A verified caller of any kind, else a refusal.
+/// A verified caller that has an agent or operator address in the node
+/// queue. Membership names cannot stand in for these addresses.
 pub(crate) fn verified_caller(caller: &Caller, verb: &str) -> UaResult<String> {
+    if ua_org::authz::ordinary_person(caller) {
+        return Err(UaError::denied(
+            "node_queue_identity_required",
+            format!("{verb} requires an agent or operator identity"),
+        ));
+    }
     verified(caller).map(str::to_string).ok_or_else(|| {
         UaError::denied("identity_required", format!("{verb} requires an authenticated identity"))
     })
@@ -535,6 +558,8 @@ pub(crate) struct Item {
     pub attempts: i64,
     pub cancel_requested: bool,
     pub created_by: String,
+    pub created_by_user_id: Option<String>,
+    legacy_requester_ambiguous: bool,
     pub created_at: String,
     pub claimed_at: Option<String>,
     pub lease_expires_at: Option<String>,
@@ -550,7 +575,7 @@ pub(crate) struct Item {
 pub(crate) const ITEM_COLS: &str = "id, node, agent, backend, prompt, cwd, cwd_realpath, model, permission_mode, \
     settings_source, timeout_s, run_id, task_id, status, attempts, cancel_requested, created_by, created_at, \
     claimed_at, lease_expires_at, completed_at, receipt_json, session_id, wait_reason, wait_last_heartbeat, \
-    wait_expires_at, updated_at, org_id";
+    wait_expires_at, updated_at, org_id, created_by_user_id, legacy_requester_ambiguous";
 
 pub(crate) fn item_from_row(r: &Row<'_>) -> rusqlite::Result<Item> {
     Ok(Item {
@@ -571,6 +596,8 @@ pub(crate) fn item_from_row(r: &Row<'_>) -> rusqlite::Result<Item> {
         attempts: r.get(14)?,
         cancel_requested: r.get::<_, i64>(15)? != 0,
         created_by: r.get(16)?,
+        created_by_user_id: r.get(28)?,
+        legacy_requester_ambiguous: r.get(29)?,
         created_at: r.get(17)?,
         claimed_at: r.get(18)?,
         lease_expires_at: r.get(19)?,
@@ -1093,7 +1120,7 @@ pub(crate) fn insert_item(
     org: &str,
     n: &NewItem,
     node: &NodeRow,
-    created_by: &str,
+    (created_by, created_by_user_id): (&str, Option<&str>),
 ) -> UaResult<Value> {
     require_org(tx, org)?;
     // The built-in `acceptance` backend is local-only (no model, no harness,
@@ -1137,9 +1164,9 @@ pub(crate) fn insert_item(
     tx.execute(
         "INSERT INTO node_dispatch (id, node, agent, backend, prompt, cwd, cwd_realpath, model, permission_mode, \
          settings_source, timeout_s, run_id, task_id, status, created_by, created_at, launch_key, wait_reason, \
-         wait_last_heartbeat, wait_expires_at, updated_at, org_id) \
+         wait_last_heartbeat, wait_expires_at, updated_at, org_id, created_by_user_id) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'queued', ?14, ?15, ?16, ?17, ?18, ?19, ?15, \
-         ?20)",
+         ?20, ?21)",
         params![
             id,
             n.node,
@@ -1161,6 +1188,7 @@ pub(crate) fn insert_item(
             live.live_heartbeat.clone().or(node.last_heartbeat.clone()),
             wait_expires,
             org,
+            created_by_user_id,
         ],
     )?;
     if let Some(c) = &n.command {
@@ -1196,13 +1224,14 @@ pub(crate) fn insert_item(
 /// Launch keys are unique per organization (`node_queue.v2.tenant_keys`),
 /// so only `org`'s items are read: another organization's use of the same
 /// key is invisible and the key answers like a fresh one.
-fn replay(c: &Connection, org: &str, key: &str, who: &str, n: &NewItem) -> UaResult<Option<Value>> {
+fn replay(c: &Connection, caller: &Caller, key: &str, n: &NewItem) -> UaResult<Option<Value>> {
+    let org = &caller.org_id;
     let Some(item) = items_where(c, "org_id = ?1 AND launch_key = ?2", params![org, key])?.into_iter().next()
     else {
         return Ok(None);
     };
     let cmd = command::load(c, org, &item.id)?.map(|c| c.argv);
-    let same = item.created_by == who
+    let same = item.requested_by(caller)
         && item.node == n.node
         && item.backend == n.backend
         && item.prompt == n.prompt
@@ -1231,7 +1260,14 @@ fn replay(c: &Connection, org: &str, key: &str, who: &str, n: &NewItem) -> UaRes
 /// Gate `n` behind a one-time human approval and queue it, in one write
 /// transaction. `ApprovalRequired` while the approval is pending.
 pub(crate) async fn request_dispatch(hub: &Hub, caller: &Caller, n: NewItem) -> UaResult<Value> {
-    let who = verified_caller(caller, "queuing node work")?;
+    let who = verified(caller)
+        .ok_or_else(|| {
+            UaError::denied("identity_required", "queuing node work requires an authenticated identity")
+        })?
+        .to_owned();
+    if ua_org::authz::ordinary_person(caller) && ua_org::authz::person_user_id(caller).is_none() {
+        return Err(UaError::denied("node_queue_identity_required", "a member must have a verified user id"));
+    }
     if let Err(refusal) = crate::policy::check_prod_action(hub.cfg(), caller, "node_dispatch") {
         return Err(refusal.error);
     }
@@ -1242,7 +1278,7 @@ pub(crate) async fn request_dispatch(hub: &Hub, caller: &Caller, n: NewItem) -> 
             require_org(tx, &caller.org_id)?;
             super::dispatch::halt::require_not_halted(tx, &caller.org_id)?;
             if let Some(k) = &n.launch_key
-                && let Some(prev) = replay(tx, &caller.org_id, k, &who, &n)?
+                && let Some(prev) = replay(tx, &caller, k, &n)?
             {
                 return Ok(Ok(prev));
             }
@@ -1269,7 +1305,8 @@ pub(crate) async fn request_dispatch(hub: &Hub, caller: &Caller, n: NewItem) -> 
                     ));
                 }
             }
-            insert_item(tx, &hub2, &caller.org_id, &n, &node, &who).map(Ok)
+            insert_item(tx, &hub2, &caller.org_id, &n, &node, (&who, ua_org::authz::person_user_id(&caller)))
+                .map(Ok)
         })
         .await?;
     match out {
@@ -1374,6 +1411,34 @@ pub struct ItemArgs {
     pub reason: Option<String>,
 }
 
+impl Item {
+    fn requested_by(&self, caller: &Caller) -> bool {
+        match self.created_by_user_id.as_deref() {
+            Some(id) => ua_org::authz::person_user_id(caller) == Some(id),
+            None => {
+                !self.legacy_requester_ambiguous
+                    && !ua_org::authz::ordinary_person(caller)
+                    && self.created_by == caller.label
+            }
+        }
+    }
+
+    fn assigned_agent(&self, caller: &Caller) -> bool {
+        ua_org::authz::agent(caller) && self.agent == caller.label
+    }
+}
+
+/// A work item's requester may be a person with a verified user id. The
+/// other queue operations still use an agent or operator address.
+fn item_actor(caller: &Caller, verb: &str) -> UaResult<String> {
+    if let Some(id) = ua_org::authz::person_user_id(caller)
+        && !id.is_empty()
+    {
+        return Ok(caller.label.clone());
+    }
+    verified_caller(caller, verb)
+}
+
 /// Who may control an item: whoever queued it, the node's agent, the
 /// command's owner, or an operator.
 fn may_control(c: &Connection, hub: &Hub, caller: &Caller, who: &str, item: &Item) -> UaResult<bool> {
@@ -1381,10 +1446,13 @@ fn may_control(c: &Connection, hub: &Hub, caller: &Caller, who: &str, item: &Ite
         caller,
         &[Authority::Operator, Authority::LifecycleOperator],
         ua_core::DEFAULT_ORG,
-    ) || item.created_by == who
-        || item.agent == who
+    ) || item.requested_by(caller)
+        || item.assigned_agent(caller)
     {
         return Ok(true);
+    }
+    if ua_org::authz::ordinary_person(caller) {
+        return Ok(false);
     }
     let owner: Option<String> = c
         .query_row(
@@ -1398,7 +1466,7 @@ fn may_control(c: &Connection, hub: &Hub, caller: &Caller, who: &str, item: &Ite
 
 /// `coordination_manage(action="node_item_cancel")`.
 pub(crate) async fn node_item_cancel(ctx: ToolCtx, a: ItemArgs) -> UaResult<Value> {
-    let who = verified_caller(&ctx.caller, "cancelling node work")?;
+    let who = item_actor(&ctx.caller, "cancelling node work")?;
     let id = check_item_id(&a.item_id)?;
     let reason = clip(a.reason.as_deref().unwrap_or("cancelled").trim(), 300);
     let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
@@ -1503,7 +1571,7 @@ pub(crate) async fn node_item_reconcile(ctx: ToolCtx, a: ReconcileArgs) -> UaRes
 /// `coordination_manage(action="node_item_restart")`: queue a fresh item
 /// with the stored fields of a terminal one, behind a new approval.
 pub(crate) async fn node_item_restart(ctx: ToolCtx, a: ItemArgs) -> UaResult<Value> {
-    let who = verified_caller(&ctx.caller, "restarting node work")?;
+    let who = item_actor(&ctx.caller, "restarting node work")?;
     let id = check_item_id(&a.item_id)?;
     let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
     let (item, cmd) = ctx
@@ -1777,6 +1845,7 @@ async fn node_items(ctx: ToolCtx, a: ItemsArgs) -> UaResult<Value> {
     let item_id = a.item_id.as_deref().map(check_item_id).transpose()?;
     // Only the caller's organization's items, whoever asks.
     let org = ctx.caller.org_id.clone();
+    let caller = ctx.caller.clone();
     ctx.hub
         .db()
         .read_async(move |c| {
@@ -1787,8 +1856,11 @@ async fn node_items(ctx: ToolCtx, a: ItemsArgs) -> UaResult<Value> {
                     return Ok(true);
                 }
                 let Some(w) = who.as_deref() else { return Ok(false) };
-                if item.created_by == w || item.agent == w {
+                if item.requested_by(&caller) || item.assigned_agent(&caller) {
                     return Ok(true);
+                }
+                if ua_org::authz::ordinary_person(&caller) {
+                    return Ok(false);
                 }
                 let owner: Option<String> = c
                     .query_row(
@@ -1814,12 +1886,18 @@ async fn node_items(ctx: ToolCtx, a: ItemsArgs) -> UaResult<Value> {
             }
             let mut binds: Vec<rusqlite::types::Value> = vec![org.clone().into()];
             let mut clauses = vec!["org_id = ?1".to_string()];
-            if !maintainer {
+            if !maintainer && ua_org::authz::ordinary_person(&caller) {
+                let Some(id) = ua_org::authz::person_user_id(&caller) else {
+                    return Ok(json!({ "items": [], "count": 0 }));
+                };
+                binds.push(id.to_owned().into());
+                clauses.push(format!("created_by_user_id = ?{}", binds.len()));
+            } else if !maintainer {
                 let Some(w) = who.clone() else { return Ok(json!({ "items": [], "count": 0 })) };
                 binds.push(w.into());
                 let i = binds.len();
                 clauses.push(format!(
-                    "(created_by = ?{i} OR agent = ?{i} OR EXISTS (SELECT 1 FROM node_command c \
+                    "((created_by_user_id IS NULL AND legacy_requester_ambiguous = 0 AND created_by = ?{i}) OR agent = ?{i} OR EXISTS (SELECT 1 FROM node_command c \
                      WHERE c.item_id = node_dispatch.id AND c.org_id = node_dispatch.org_id \
                      AND c.owner_agent = ?{i}))"
                 ));

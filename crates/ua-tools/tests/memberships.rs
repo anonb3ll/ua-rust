@@ -306,7 +306,7 @@ async fn two_concurrent_demotions_leave_exactly_one_owner() {
 }
 
 #[tokio::test]
-async fn names_are_unique_and_never_an_agents_or_a_hub_owners_bootstrap_name() {
+async fn person_names_are_org_local_and_hub_owner_bootstrap_names_are_reserved() {
     let (hub, _home) = hub();
     add(&hub, "dana", "member").await;
     assert_eq!(
@@ -318,15 +318,33 @@ async fn names_are_unique_and_never_an_agents_or_a_hub_owners_bootstrap_name() {
         "invalid_label"
     );
 
-    sql(
+    hub.db()
+        .write(|tx| {
+            ua_store::identity::mark_rehearsal(tx).map_err(|e| ua_core::UaError::internal(e.to_string()))
+        })
+        .unwrap();
+    let b = call(
         &hub,
-        &format!(
-            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
-             VALUES ('default', 'builder-7', '{AT}', '{AT}', '0190a5b2-0000-7000-8000-0000000d00a1')"
+        &owner(),
+        "org_create",
+        json!({ "slug": "org-name-test", "display_name": "B", "owner_user_id": OUTSIDER, "owner_name": "builder-1" }),
+    ).await.unwrap();
+    let agent = Caller { label: "builder-1".into(), kind: ActorKind::Agent, ..owner() };
+    call(&hub, &agent, "agent_heartbeat", json!({})).await.unwrap();
+    let a = add(&hub, "builder-1", "member").await;
+    assert_ne!(a, OUTSIDER);
+    assert_eq!(
+        one::<String>(
+            &hub,
+            &format!(
+                "SELECT name FROM org_memberships WHERE org_id = '{}' AND user_id = '{OUTSIDER}'",
+                b["org_id"].as_str().unwrap()
+            )
         ),
+        "builder-1"
     );
     assert_eq!(
-        refused(&hub, &owner(), "org_member_add", json!({ "name": "builder-7", "role": "member" })).await,
+        refused(&hub, &owner(), "org_member_add", json!({ "name": "Builder-1", "role": "member" })).await,
         "name_taken"
     );
 
@@ -339,6 +357,78 @@ async fn names_are_unique_and_never_an_agents_or_a_hub_owners_bootstrap_name() {
         "name_reserved"
     );
     call(&hub, &owner(), "org_member_rename", json!({ "user_id": op, "name": "operator" })).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_person_does_not_read_or_ack_the_same_named_agents_mailbox() {
+    let (hub, _home) = hub();
+    let name = "builder-1";
+    let agent = Caller { label: name.into(), kind: ActorKind::Agent, ..owner() };
+    call(&hub, &agent, "agent_heartbeat", json!({})).await.unwrap();
+    let user = add(&hub, name, "member").await;
+    let person = person(DEFAULT_ORG, name, &user);
+    call(&hub, &owner(), "message_send", json!({ "to_agent": name, "act": "inform", "body": "agent mail" }))
+        .await
+        .unwrap();
+
+    assert_eq!(refused(&hub, &person, "message_list", json!({})).await, "mailbox_identity_required");
+    let args = json!({ "action": "message_inbox" });
+    assert_eq!(
+        refused(&hub, &person, "coordination_manage", args.clone()).await,
+        "mailbox_identity_required"
+    );
+    let inbox = call(&hub, &agent, "coordination_manage", args).await.unwrap();
+    assert_eq!(inbox["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        refused(
+            &hub,
+            &person,
+            "coordination_manage",
+            json!({ "action": "agent_pause", "params": { "agent": name, "reason": "identity check" } }),
+        )
+        .await,
+        "agent_identity_required"
+    );
+}
+
+#[tokio::test]
+async fn ambiguous_legacy_mail_stays_in_audit_storage() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = cfg(home.path());
+    let old_parts: Vec<_> = ua_tools::schema_parts()
+        .into_iter()
+        .filter(|part| part.name != ua_tools::families::messaging::MAILBOX_ADDRESS_SCHEMA.name)
+        .collect();
+    {
+        let db = ua_store::Db::open(&cfg.db_path(), &old_parts).unwrap();
+        db.write(|tx| {
+            let user = ua_store::people::insert_user(tx)?;
+            let now = ua_core::time::now();
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+                 VALUES ('default', ?1, 'builder-1', 'member', 'operator', ?2)",
+                rusqlite::params![user, now],
+            )?;
+            tx.execute(
+                "INSERT INTO message_index (org_id, message_id, recipient, sender, act,
+                 conversation_id, event_ulid, event_seq, created_at)
+                 VALUES ('default', 'legacy-person-mail', 'builder-2', 'builder-1',
+                 'inform', 'legacy-thread', 'legacy-event', 1, ?1)",
+                [&now],
+            )?;
+            tx.execute("UPDATE org_memberships SET name = 'member-1' WHERE user_id = ?1", [&user])?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    let hub = Hub::open(cfg).unwrap();
+    let agent = Caller { label: "builder-1".into(), kind: ActorKind::Agent, ..owner() };
+    let list = call(&hub, &agent, "message_list", json!({})).await.unwrap();
+    assert_eq!(list["messages"], json!([]));
+    assert_eq!(
+        one::<i64>(&hub, "SELECT COUNT(*) FROM message_index WHERE message_id = 'legacy-person-mail'"),
+        1
+    );
 }
 
 #[tokio::test]

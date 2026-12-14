@@ -125,13 +125,13 @@ fn unanswered_messages(conn: &Connection, session: &SessionInfo) -> UaResult<Vec
         "SELECT i.message_id, i.sender, i.act, i.task_id, i.created_at, i.target_session, \
                 COALESCE(i.read_at, r.read_at) AS eff_read_at \
          FROM agent_sessions s \
-         JOIN message_index i ON i.org_id = s.org_id AND i.recipient = s.agent \
+         JOIN active_message_index i ON i.org_id = s.org_id AND i.recipient = s.agent \
          LEFT JOIN message_reads r ON r.message_id = i.message_id AND r.session_id = s.id \
          WHERE s.id = ?1 AND s.org_id = ?2 \
            AND i.expects_reply = 1 \
            AND (i.target_session IS NULL OR i.target_session = s.id) \
            AND NOT EXISTS ( \
-               SELECT 1 FROM message_index a \
+               SELECT 1 FROM active_message_index a \
                WHERE a.org_id = i.org_id \
                  AND a.reply_to = i.message_id \
                  AND a.sender = i.recipient \

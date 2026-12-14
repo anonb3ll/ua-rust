@@ -135,24 +135,24 @@ pub fn hub_owner_label(c: &Connection, cfg: &Config, label: &str) -> UaResult<bo
     is_hub_owner(c, cfg, &t.user_id)
 }
 
-/// Whether `label` names a **person** in organization `org_id` (slice M2b):
-/// any membership of that organization under that name, whatever its role
-/// or status, and in the default organization also a configured
-/// `human_identities` label and a bootstrap tombstone's label. A person's
-/// name never holds an agent credential, an OAuth grant or an agent's
-/// standing, so every check that keeps the two apart asks this. It grants no
-/// authority ([`hub_owner_label`] and [`crate::authz`] do). It answers for
-/// the one organization the caller names; a membership of another
-/// organization under the same name plays no part.
+/// Whether an agent credential subject is reserved for a configured human
+/// identity or a bootstrap tombstone in the default organization.
+pub fn reserved_agent_subject(c: &Connection, cfg: &Config, org_id: &str, label: &str) -> UaResult<bool> {
+    let label = label.trim();
+    Ok(org_id == DEFAULT_ORG
+        && !label.is_empty()
+        && (cfg.human_identities.iter().any(|h| h.trim().eq_ignore_ascii_case(label))
+            || store::tombstones(c)?.iter().any(|t| t.label.eq_ignore_ascii_case(label))))
+}
+
+/// Whether a label names a membership in this organization or a reserved
+/// human identity. This lookup grants no authority.
 pub fn is_person_label(c: &Connection, cfg: &Config, org_id: &str, label: &str) -> UaResult<bool> {
     let trimmed = label.trim();
     if trimmed.is_empty() {
         return Ok(false);
     }
-    if org_id == DEFAULT_ORG
-        && (cfg.human_identities.iter().any(|h| h.trim() == trimmed)
-            || store::tombstones(c)?.iter().any(|t| t.label.eq_ignore_ascii_case(trimmed)))
-    {
+    if reserved_agent_subject(c, cfg, org_id, trimmed)? {
         return Ok(true);
     }
     Ok(store::membership_by_name(c, org_id, trimmed)?.is_some())

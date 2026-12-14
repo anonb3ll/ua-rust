@@ -281,7 +281,7 @@ fn latest_committed_note(conn: &Connection, org: &str, session_id: &str) -> UaRe
 /// organization's answer is exactly a missing session's.
 pub(crate) fn recover_note(conn: &Connection, session_id: &str, ctx: &ToolCtx) -> UaResult<Option<Value>> {
     let org = ctx.caller.org_id.as_str();
-    let who = verified(&ctx.caller);
+    let who = verified(&ctx.caller).filter(|_| !ua_org::authz::ordinary_person(&ctx.caller));
     let maintainer = who.is_some()
         && Authz::new(ctx.hub.cfg()).holds(
             &ctx.caller,
@@ -311,6 +311,7 @@ pub(crate) fn recover_note(conn: &Connection, session_id: &str, ctx: &ToolCtx) -
 
 /// `coordination_manage(action="session_handoff_propose")`.
 pub(crate) async fn session_handoff_propose(ctx: ToolCtx, a: ProposeArgs) -> UaResult<Value> {
+    super::super::messaging::require_mailbox(&ctx.caller)?;
     let agent = acting_identity(&ctx.caller, a.agent.as_deref())?;
     let done = items(Some(&a.done), "done", true)?;
     let next = items(Some(&a.next_steps), "next_steps", true)?;
@@ -406,6 +407,7 @@ pub(crate) async fn session_handoff_propose(ctx: ToolCtx, a: ProposeArgs) -> UaR
 
 /// `coordination_manage(action="session_handoff_update")`.
 pub(crate) async fn session_handoff_update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
+    super::super::messaging::require_mailbox(&ctx.caller)?;
     let agent = acting_identity(&ctx.caller, a.agent.as_deref())?;
     let mut fields: Vec<(&'static str, String)> = Vec::new();
     if let Some(d) = &a.done {
@@ -448,6 +450,7 @@ pub(crate) async fn session_handoff_update(ctx: ToolCtx, a: UpdateArgs) -> UaRes
 
 /// `coordination_manage(action="session_handoff_discard")`.
 pub(crate) async fn session_handoff_discard(ctx: ToolCtx, a: NoteArgs) -> UaResult<Value> {
+    super::super::messaging::require_mailbox(&ctx.caller)?;
     let agent = acting_identity(&ctx.caller, a.agent.as_deref())?;
     let id = a.note_id;
     let org = ctx.caller.org_id.clone();
@@ -472,6 +475,7 @@ pub(crate) async fn session_handoff_discard(ctx: ToolCtx, a: NoteArgs) -> UaResu
 /// A sealed or assigned note already pending for the session becomes
 /// `superseded` in the same transaction.
 pub(crate) async fn session_handoff_seal(ctx: ToolCtx, a: NoteArgs) -> UaResult<Value> {
+    super::super::messaging::require_mailbox(&ctx.caller)?;
     let agent = acting_identity(&ctx.caller, a.agent.as_deref())?;
     let id = a.note_id;
     let org = ctx.caller.org_id.clone();
@@ -532,6 +536,7 @@ pub(crate) async fn session_handoff_recover(ctx: ToolCtx, a: RecoverArgs) -> UaR
 /// has a note handed to it. An `assigned` note becomes `delivered`; repeating
 /// the call returns the note unchanged.
 pub(crate) async fn session_handoff_ack(ctx: ToolCtx, a: NoteArgs) -> UaResult<Value> {
+    super::super::messaging::require_mailbox(&ctx.caller)?;
     let agent = acting_identity(&ctx.caller, a.agent.as_deref())?;
     let id = a.note_id;
     let org = ctx.caller.org_id.clone();

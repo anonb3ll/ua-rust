@@ -778,7 +778,8 @@ pub(crate) fn check_agent_or_operator(
 /// and the label's next holder is refused by its different id. Neither is
 /// ever admitted (refuse-only; ruling 3 of the I7c read).
 pub(crate) fn same_agent(caller: &ua_core::Caller, label: &str, id: Option<&str>) -> bool {
-    caller.label == label
+    !ua_org::authz::person(caller)
+        && caller.label == label
         && match (id, caller.actor_agent_id(&caller.label)) {
             (Some(id), Some(caller_id)) => id == caller_id,
             _ => true,

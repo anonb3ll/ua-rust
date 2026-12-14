@@ -9,7 +9,7 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tracing::Instrument;
-use ua_core::{ActorKind, Caller, PrincipalKind, UaError, UaResult};
+use ua_core::{Caller, PrincipalKind, UaError, UaResult};
 use ua_store::tool_calls::ToolCallsWrite;
 use ua_store::{EventInput, ledger};
 
@@ -934,7 +934,7 @@ impl Registry {
 
         // A policy overlay may lower an agent's profile below its default.
         let caller = match &loaded {
-            Some(Ok(p)) if caller.enforce_profile && caller.kind != ActorKind::Human => {
+            Some(Ok(p)) if caller.enforce_profile && ua_org::authz::agent(caller) => {
                 let code_default = crate::sessions::default_profile(hub, &caller.org_id, &caller.label);
                 match policy::overlay_profile(p, &caller.label, code_default, self.tools.keys().copied()) {
                     Some(overlay) if caller.profile.rank() > overlay.rank() => {
@@ -1267,6 +1267,12 @@ pub enum ApprovalRequest {
     GatesInHandler,
 }
 
+/// Keep person call history separate from the legacy agent-label lookup.
+pub(crate) const TOOL_CALLS_USER: ua_store::SchemaPart = ua_store::SchemaPart {
+    name: "tool_calls.v4.user",
+    sql: "ALTER TABLE tool_calls ADD COLUMN caller_user_id TEXT;",
+};
+
 /// One `tool_calls` row (no arguments, no results).
 struct Row {
     /// The caller's organization: every row records where the call was made.
@@ -1276,6 +1282,7 @@ struct Row {
     /// `tool:action` key) its action ran.
     action_tool: Option<String>,
     caller: String,
+    caller_user_id: Option<String>,
     profile: String,
     transport: String,
     started_at: String,
@@ -1298,6 +1305,7 @@ impl Row {
             tool: tool.tool.to_string(),
             action_tool: tool.action_tool.map(str::to_string),
             caller: caller.label.clone(),
+            caller_user_id: ua_org::authz::person_user_id(caller).map(str::to_owned),
             profile: caller.profile.as_str().to_string(),
             transport: transport_name(caller),
             started_at,
@@ -1314,7 +1322,7 @@ async fn insert_row(hub: &Hub, row: Row) {
         .write_async(move |tx| {
             tx.execute(
                 "INSERT INTO tool_calls (org_id, tool, caller, profile, transport, started_at, duration_ms, outcome, \
-                 page, action_tool) VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 page, action_tool, caller_user_id) VALUES (?10, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?11)",
                 rusqlite::params![
                     row.tool,
                     row.caller,
@@ -1325,7 +1333,8 @@ async fn insert_row(hub: &Hub, row: Row) {
                     row.outcome,
                     row.page,
                     row.action_tool,
-                    row.org_id
+                    row.org_id,
+                    row.caller_user_id
                 ],
             )?;
             Ok(())
@@ -1561,7 +1570,7 @@ fn reserve_call(
 ) -> rusqlite::Result<i64> {
     tx.execute(
         "INSERT INTO tool_calls (org_id, tool, caller, profile, transport, started_at, duration_ms, outcome, \
-         action_tool) VALUES (?7, ?1, ?2, ?3, ?4, ?5, 0, 'running', ?6)",
+         action_tool, caller_user_id) VALUES (?7, ?1, ?2, ?3, ?4, ?5, 0, 'running', ?6, ?8)",
         rusqlite::params![
             tool,
             caller.label,
@@ -1569,7 +1578,8 @@ fn reserve_call(
             transport_name(caller),
             ua_core::time::now(),
             action_tool,
-            caller.org_id
+            caller.org_id,
+            ua_org::authz::person_user_id(caller)
         ],
     )?;
     Ok(tx.last_insert_rowid())

@@ -468,8 +468,9 @@ fn claim_once(
     run_running(tx, &item, &lease)?;
     let command =
         if item.backend == "command" { Some(command::mint_fence(tx, org, &item.id, attempt)?) } else { None };
-    // A person's item, read from the membership rows (slice M2b).
-    let created_by_person = ua_org::people::is_person_label(tx, hub.cfg(), org, &item.created_by)?;
+    // Legacy operator items are identified by reserved credential labels.
+    let created_by_person = item.created_by_user_id.is_some()
+        || ua_org::people::reserved_agent_subject(tx, hub.cfg(), org, &item.created_by)?;
     let snapshot = payload(&item, &lease, attempt, command, created_by_person);
     let mut ev = json!({ "node": node, "item_id": item.id, "attempt": attempt });
     let mut disposition = None;
