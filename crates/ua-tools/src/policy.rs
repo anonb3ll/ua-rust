@@ -178,6 +178,8 @@ pub struct Policy {
     pub rules: Vec<PolicyRule>,
     /// Identity → profile overlay. Applied only when it lowers the default.
     pub profile_defaults: BTreeMap<String, String>,
+    /// Budget rules (`docs/cost-ledger.md` §6, slice S2).
+    pub budgets: Vec<ua_cost::BudgetRule>,
 }
 
 impl Policy {
@@ -197,6 +199,7 @@ impl Default for Policy {
             default_deny: false,
             rules: Vec::new(),
             profile_defaults: BTreeMap::new(),
+            budgets: Vec::new(),
         }
     }
 }
@@ -375,7 +378,8 @@ pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
         }
         rules.push(rule);
     }
-    Ok(Policy { version, enabled, default_deny, rules, profile_defaults })
+    let budgets = ua_cost::parse_budgets_value(map.get("budgets"))?;
+    Ok(Policy { version, enabled, default_deny, rules, profile_defaults, budgets })
 }
 
 fn parse_rule(item: &Value) -> Result<PolicyRule, String> {
@@ -633,6 +637,24 @@ pub fn invalidate(path: &Path) {
     if let Ok(mut c) = CACHE.lock() {
         c.remove(path);
     }
+}
+
+/// Load the configured `budgets:` rules from `cfg.policy_file` (`docs/cost-ledger.md` §6).
+///
+/// - When `policy_file` is unset, budget enforcement is off (`Ok(Vec::new())`).
+/// - When `policy_file` is configured and cannot be read or parsed (including
+///   any malformed budget rule), fails closed with `UaError::denied("policy_unavailable", ...)`
+///   across every organization on the hub.
+pub fn loaded_budgets(cfg: &ua_core::Config) -> ua_core::UaResult<Vec<ua_cost::BudgetRule>> {
+    let Some(path) = cfg.policy_file.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let policy =
+        load(path).map_err(|e| UaError::denied("policy_unavailable", format!("policy file error: {e}")))?;
+    if !policy.enabled {
+        return Ok(Vec::new());
+    }
+    Ok(policy.budgets.clone())
 }
 
 // ---------------------------------------------------------------------------

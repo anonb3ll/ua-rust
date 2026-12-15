@@ -156,6 +156,70 @@ const COST_RECORDED_FIELDS: &[(&str, FieldType)] = &[
     ("actor", Actor),
 ];
 
+/// Budget scope kinds in `agent.budget.*` ledger events (`docs/cost-ledger.md` §5).
+const BUDGET_SCOPES: &[&str] = &["org", "agent", "task"];
+
+const BUDGET_WARNING_FIELDS: &[(&str, FieldType)] = &[
+    ("org_id", Label),
+    ("budget_name", Label),
+    ("scope_kind", Enum(BUDGET_SCOPES)),
+    ("scope_id", Id),
+    ("period_key", Id),
+    ("committed_microusd", Int),
+    ("limit_microusd", Int),
+    ("effective_limit_microusd", Int),
+    ("warn_pct", Int),
+    ("uncovered_unknown_runs", Int),
+    ("uncovered_unknown_microusd", Int),
+    ("actor", Actor),
+];
+
+const BUDGET_BLOCKED_FIELDS: &[(&str, FieldType)] = &[
+    ("org_id", Label),
+    ("budget_name", Label),
+    ("scope_kind", Enum(BUDGET_SCOPES)),
+    ("scope_id", Id),
+    ("period_key", Id),
+    ("committed_microusd", Int),
+    ("limit_microusd", Int),
+    ("reserve_microusd", Int),
+    ("gate", Label),
+    ("actor", Actor),
+];
+
+const BUDGET_RUN_STOP_FIELDS: &[(&str, FieldType)] = &[
+    ("org_id", Label),
+    ("budget_name", Label),
+    ("run_id", Id),
+    ("period_key", Id),
+    ("committed_microusd", Int),
+    ("limit_microusd", Int),
+    ("halt_scope", Label),
+    ("actor", Actor),
+];
+
+const BUDGET_OVERRIDE_GRANTED_FIELDS: &[(&str, FieldType)] = &[
+    ("org_id", Label),
+    ("override_id", FieldType::Ulid),
+    ("budget_name", Label),
+    ("scope_kind", Enum(BUDGET_SCOPES)),
+    ("scope_id", Id),
+    ("extra_microusd", Int),
+    ("approval_id", Int),
+    ("expires_at", Timestamp),
+    ("actor", Actor),
+];
+
+const BUDGET_OVERRIDE_REVOKED_FIELDS: &[(&str, FieldType)] = &[
+    ("org_id", Label),
+    ("override_id", FieldType::Ulid),
+    ("budget_name", Label),
+    ("scope_kind", Enum(BUDGET_SCOPES)),
+    ("scope_id", Id),
+    ("revoked_at", Timestamp),
+    ("actor", Actor),
+];
+
 /// The verified principal kinds a recorded pair can name (S5).
 const PRINCIPAL_KINDS: &[&str] = &["agent", "node", "user", "system"];
 
@@ -358,6 +422,13 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     // a `Label`; the idempotency key and the caller's label are never in the
     // payload. The payload's `org_id` decides the row's owner.
     export("agent.cost.recorded", COST_RECORDED_FIELDS),
+    // Budget enforcement and overrides (`ua-cost/src/budget.rs`, `docs/cost-ledger.md` §5):
+    // ids, enums, counts, timestamps and integer micro-USD only; no free text.
+    export("agent.budget.warning", BUDGET_WARNING_FIELDS),
+    export("agent.budget.blocked", BUDGET_BLOCKED_FIELDS),
+    export("agent.budget.run_stop", BUDGET_RUN_STOP_FIELDS),
+    export("agent.budget.override_granted", BUDGET_OVERRIDE_GRANTED_FIELDS),
+    export("agent.budget.override_revoked", BUDGET_OVERRIDE_REVOKED_FIELDS),
     // Evidence key store and checkpoints (`ua-store/src/evidence.rs`).
     export("evidence.key.added", &[("key_id", Label), ("algorithm", Label), ("actor", Actor)]),
     export("evidence.key.retired", &[("key_id", Label), ("retired_at", Timestamp), ("actor", Actor)]),
@@ -639,6 +710,65 @@ mod tests {
                 "{k}"
             );
         }
+    }
+
+    #[test]
+    fn budget_events_export_typed_fields_only() {
+        use crate::evidence_bundle::{RowOwner, row_owner};
+        let warn = json!({
+            "org_id": "default",
+            "budget_name": "org-monthly",
+            "scope_kind": "org",
+            "scope_id": "default",
+            "period_key": "2026-12",
+            "committed_microusd": 400_000_000,
+            "limit_microusd": 500_000_000,
+            "effective_limit_microusd": 500_000_000,
+            "warn_pct": 80,
+            "uncovered_unknown_runs": 2,
+            "uncovered_unknown_microusd": 500_000,
+            "actor": {"org_id": "default", "kind": "agent", "id": "agent-1"},
+        });
+        let granted = json!({
+            "org_id": "default",
+            "override_id": "01JF0000000000000000000001",
+            "budget_name": "org-monthly",
+            "scope_kind": "org",
+            "scope_id": "default",
+            "extra_microusd": 25_000_000,
+            "approval_id": 7,
+            "expires_at": "2026-12-16T00:00:00+00:00",
+            "actor": {"org_id": "default", "kind": "agent", "id": "agent-1"},
+        });
+        let revoked = json!({
+            "org_id": "default",
+            "override_id": "01JF0000000000000000000001",
+            "budget_name": "org-monthly",
+            "scope_kind": "org",
+            "scope_id": "default",
+            "revoked_at": "2026-12-15T20:00:00+00:00",
+            "actor": {"org_id": "default", "kind": "user", "id": "user-1"},
+        });
+        for (ch, row) in [
+            ("agent.budget.warning", &warn),
+            ("agent.budget.override_granted", &granted),
+            ("agent.budget.override_revoked", &revoked),
+        ] {
+            for class in [HUB, ORG] {
+                assert_eq!(schema_stub_class(ch, row, class), None, "{ch} ({class:?})");
+            }
+            assert_eq!(row_owner(ch, row, None, &AllOwned), RowOwner::Default, "{ch}");
+            let mut foreign = row.clone();
+            foreign["org_id"] = json!("org-b");
+            assert_eq!(row_owner(ch, &foreign, None, &AllOwned), RowOwner::Foreign, "{ch}");
+        }
+        // Unlisted free-text key (like override reason) stubs the row.
+        let mut with_reason = granted.clone();
+        with_reason["reason"] = json!("free text never exports");
+        assert_eq!(
+            schema_stub_class("agent.budget.override_granted", &with_reason, HUB),
+            Some(CLASS_UNLISTED_PAYLOAD)
+        );
     }
 
     #[test]

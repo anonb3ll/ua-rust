@@ -32,6 +32,7 @@ const READ_ONLY: &[&str] = &[
     "approval_pending",
     "autonomous_cycle_get",
     "autonomous_cycle_list",
+    "budget_status",
     "capability_catalog",
     "check_agent_capability",
     "check_anomalies",

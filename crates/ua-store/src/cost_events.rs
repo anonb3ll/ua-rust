@@ -176,6 +176,217 @@ pub fn insert(tx: &mut WriteTx<'_>, row: &CostEventRow) -> UaResult<()> {
     Ok(())
 }
 
+/// One `budget_overrides` row (`docs/cost-ledger.md` §4.2, slice S2, task #3078).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetOverrideRow {
+    pub id: String,
+    pub org_id: String,
+    pub budget_name: String,
+    pub scope_kind: String,
+    pub scope_id: String,
+    pub extra_microusd: i64,
+    pub reason: String,
+    pub approval_id: i64,
+    pub granted_by_kind: String,
+    pub granted_by_id: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub revoked_at: Option<String>,
+    pub ledger_ulid: String,
+}
+
+/// One active open `dispatch_runs` row in an organization, used to compute
+/// `open_run_exposure` (`docs/cost-ledger.md` §6.2) without double-counting
+/// against finished runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenRunRow {
+    pub run_id: String,
+    pub task_id: i64,
+    pub agent_id: Option<String>,
+    pub agent_label: String,
+}
+
+const OVERRIDE_COLUMNS: &str = "id, org_id, budget_name, scope_kind, scope_id, extra_microusd, reason, \
+     approval_id, granted_by_kind, granted_by_id, created_at, expires_at, revoked_at, ledger_ulid";
+
+fn override_row_of(r: &Row<'_>) -> rusqlite::Result<BudgetOverrideRow> {
+    Ok(BudgetOverrideRow {
+        id: r.get(0)?,
+        org_id: r.get(1)?,
+        budget_name: r.get(2)?,
+        scope_kind: r.get(3)?,
+        scope_id: r.get(4)?,
+        extra_microusd: r.get(5)?,
+        reason: r.get(6)?,
+        approval_id: r.get(7)?,
+        granted_by_kind: r.get(8)?,
+        granted_by_id: r.get(9)?,
+        created_at: r.get(10)?,
+        expires_at: r.get(11)?,
+        revoked_at: r.get(12)?,
+        ledger_ulid: r.get(13)?,
+    })
+}
+
+/// Insert one approved `budget_overrides` row in the same write transaction
+/// that consumed the approval and appended `agent.budget.override_granted`.
+pub fn insert_override(tx: &mut WriteTx<'_>, row: &BudgetOverrideRow) -> UaResult<()> {
+    tx.execute(
+        "INSERT INTO budget_overrides (id, org_id, budget_name, scope_kind, scope_id, extra_microusd, \
+         reason, approval_id, granted_by_kind, granted_by_id, created_at, expires_at, revoked_at, ledger_ulid) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            row.id,
+            row.org_id,
+            row.budget_name,
+            row.scope_kind,
+            row.scope_id,
+            row.extra_microusd,
+            row.reason,
+            row.approval_id,
+            row.granted_by_kind,
+            row.granted_by_id,
+            row.created_at,
+            row.expires_at,
+            row.revoked_at,
+            row.ledger_ulid,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Read one `budget_overrides` row in `org`, or `Ok(None)` when missing or
+/// belonging to another organization.
+pub fn get_override(conn: &Connection, org: &str, id: &str) -> UaResult<Option<BudgetOverrideRow>> {
+    let sql = format!("SELECT {OVERRIDE_COLUMNS} FROM budget_overrides WHERE org_id = ?1 AND id = ?2");
+    Ok(conn.query_row(&sql, params![org, id], override_row_of).optional()?)
+}
+
+/// Mark an active `budget_overrides` row in `org` revoked at `revoked_at`.
+/// Returns `true` when updated, `false` when the row was missing, in another
+/// organization, or already revoked.
+pub fn mark_override_revoked(tx: &mut WriteTx<'_>, org: &str, id: &str, revoked_at: &str) -> UaResult<bool> {
+    let n = tx.execute(
+        "UPDATE budget_overrides SET revoked_at = ?3 WHERE org_id = ?1 AND id = ?2 AND revoked_at IS NULL",
+        params![org, id, revoked_at],
+    )?;
+    Ok(n > 0)
+}
+
+/// Every active (non-revoked, non-expired) override row for `(org, budget_name,
+/// scope_kind, scope_id)` at `now`, in creation order. The caller checks for
+/// integer overflow while summing `extra_microusd`.
+pub fn active_overrides(
+    conn: &Connection,
+    org: &str,
+    budget_name: &str,
+    scope_kind: &str,
+    scope_id: &str,
+    now: &str,
+) -> UaResult<Vec<BudgetOverrideRow>> {
+    let sql = format!(
+        "SELECT {OVERRIDE_COLUMNS} FROM budget_overrides \
+         WHERE org_id = ?1 AND budget_name = ?2 AND scope_kind = ?3 AND scope_id = ?4 \
+           AND revoked_at IS NULL AND expires_at > ?5 \
+         ORDER BY created_at, id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt
+        .query_map(params![org, budget_name, scope_kind, scope_id, now], override_row_of)?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// The `cost_events` rows of `org` matching an optional window `[since, until)`
+/// (omitted for `period: lifetime`) and optional task filter, oldest first.
+pub fn budget_window_rows(
+    conn: &Connection,
+    org: &str,
+    window: Option<(&str, &str)>,
+    task_id: Option<i64>,
+) -> UaResult<Vec<CostEventRow>> {
+    let (since, until) = window.unzip();
+    let sql = format!(
+        "SELECT {COLUMNS} FROM cost_events \
+         WHERE org_id = ?1 \
+           AND (?2 IS NULL OR recorded_at >= ?2) \
+           AND (?3 IS NULL OR recorded_at < ?3) \
+           AND (?4 IS NULL OR task_id = ?4) \
+         ORDER BY recorded_at, id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params![org, since, until, task_id], row_of)?.collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// Class-deciding facts over the whole history of every run referenced by
+/// [`budget_window_rows`] (preserving sticky `cost_complete = 0` and sticky
+/// `api` billing across window boundaries).
+pub fn budget_run_facts(
+    conn: &Connection,
+    org: &str,
+    window: Option<(&str, &str)>,
+    task_id: Option<i64>,
+) -> UaResult<Vec<RunEventFacts>> {
+    let (since, until) = window.unzip();
+    let mut stmt = conn.prepare(
+        "SELECT principal_kind, principal_id, run_id, billing, cost_microusd IS NOT NULL, cost_complete \
+         FROM cost_events \
+         WHERE org_id = ?1 AND run_id IS NOT NULL \
+           AND (principal_kind, principal_id, run_id) IN ( \
+               SELECT principal_kind, principal_id, run_id FROM cost_events \
+               WHERE org_id = ?1 AND run_id IS NOT NULL \
+                 AND (?2 IS NULL OR recorded_at >= ?2) \
+                 AND (?3 IS NULL OR recorded_at < ?3) \
+                 AND (?4 IS NULL OR task_id = ?4)) \
+         ORDER BY principal_kind, principal_id, run_id, recorded_at, id",
+    )?;
+    let rows = stmt
+        .query_map(params![org, since, until, task_id], |r| {
+            Ok(RunEventFacts {
+                principal_kind: r.get(0)?,
+                principal_id: r.get(1)?,
+                run_id: r.get(2)?,
+                billing: r.get(3)?,
+                has_cost: r.get::<_, i64>(4)? != 0,
+                cost_complete: r.get::<_, i64>(5)? != 0,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+/// Active open `dispatch_runs` in `org` (`state IN ('claimed', 'launched', 'running')`).
+/// Returns an empty list if `dispatch_runs` is absent in a minimal test DB.
+pub fn open_dispatch_runs(conn: &Connection, org: &str, task_id: Option<i64>) -> UaResult<Vec<OpenRunRow>> {
+    let has_table: bool = conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dispatch_runs'", [], |_| {
+            Ok(())
+        })
+        .optional()?
+        .is_some();
+    if !has_table {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT run_id, task_id, agent_id, agent_label FROM dispatch_runs \
+         WHERE org_id = ?1 AND state IN ('claimed', 'launched', 'running') \
+           AND (?2 IS NULL OR task_id = ?2) \
+         ORDER BY run_id",
+    )?;
+    let rows = stmt
+        .query_map(params![org, task_id], |r| {
+            Ok(OpenRunRow {
+                run_id: r.get(0)?,
+                task_id: r.get(1)?,
+                agent_id: r.get(2)?,
+                agent_label: r.get(3)?,
+            })
+        })?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
 /// The rows of `org` recorded in `[since, until)` (storage-form
 /// timestamps), oldest first. With `principal = Some((kind, id))` only that
 /// principal's rows.

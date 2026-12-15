@@ -1108,6 +1108,15 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
                         &row.payload, row.requested_by.as_deref().unwrap_or_default(), &resolver,
                     )?;
                 }
+                if row.tool == crate::families::cost::OVERRIDE_REQUEST_TOOL
+                    && !ua_org::authz::Authz::new(&cfg)
+                        .holds(&caller, &[ua_org::authz::Authority::Operator], &caller.org_id)
+                {
+                    return Err(UaError::denied(
+                        "operator_authorization_required",
+                        "approving a budget override requires a human holding Authority::Operator in this organization",
+                    ));
+                }
                 "approved"
             }
             "deny" => {

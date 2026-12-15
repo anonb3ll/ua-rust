@@ -14,12 +14,20 @@
 //! `cost_rollup` tools in `ua-tools` (`families/cost.rs`) decide who the
 //! caller is and what it may see, then call it.
 
+pub mod budget;
 pub mod class;
 pub mod money;
 pub mod record;
 pub mod rollup;
 pub mod schema;
 
+pub use budget::{
+    BudgetAction, BudgetEvaluation, BudgetPeriod, BudgetRule, BudgetScope, BudgetState, CHANNEL_BLOCKED,
+    CHANNEL_OVERRIDE_GRANTED, CHANNEL_OVERRIDE_REVOKED, CHANNEL_RUN_STOP, CHANNEL_WARNING,
+    MAX_OVERRIDE_EXPIRES_SECONDS, NewOverride, budget_exceeded_details, budget_exceeded_error,
+    emit_warning_if_needed, evaluate_budget, evaluate_matching_budgets, grant_override, parse_budgets_value,
+    period_window, revoke_override,
+};
 pub use class::{Billing, CostClass, RunState, Source};
 pub use money::{MICROUSD_PER_USD, Rounding, checked_sum, parse_usd, parse_usd_f64};
 pub use record::{CHANNEL_RECORDED, NewEvent, Principal, Recorded, RunFence, Tokens, record};

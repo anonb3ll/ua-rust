@@ -138,6 +138,10 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // `ua_cost::record` (task #3077): `agent.cost.recorded` carries the
     // organization of the `cost_events` row it pairs with.
     ("ua-cost/src/record.rs", "org", 1),
+    // `ua_cost::budget` (task #3078): `agent.budget.warning`,
+    // `agent.budget.override_granted` and `agent.budget.override_revoked`
+    // carry the organization of the budget evaluation / override row.
+    ("ua-cost/src/budget.rs", "org", 3),
     // `ua_store::people::record` (slice M3): the caller passes the affected
     // row's organization (the membership's, the created organization's, or
     // the default organization for the hub-global `users` row).

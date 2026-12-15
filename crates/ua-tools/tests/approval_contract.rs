@@ -177,6 +177,7 @@ fn handler_gate_sites() -> BTreeMap<&'static str, (usize, Vec<GatedCall>)> {
         ),
         ("families/deliverables/files.rs", (1, vec![("deliverable_release", json!({}))])),
         ("families/audit/mod.rs", (1, vec![("security_audit", json!({ "remediate": true }))])),
+        ("families/cost.rs", (1, vec![("budget_override_request", json!({}))])),
         (
             "families/cycles.rs",
             (
