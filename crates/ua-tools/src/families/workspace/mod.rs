@@ -18,6 +18,7 @@
 pub(crate) mod beneath;
 mod fs;
 mod git;
+pub mod outputs;
 mod shell;
 
 pub(crate) use fs::{ReadRefusal, guard_configured_hooks, guard_configured_hooks_dir, read_regular};
@@ -43,6 +44,7 @@ pub fn register(r: &mut Registry) {
     fs::register(r);
     git::register(r);
     shell::register(r);
+    outputs::register(r);
 }
 
 /// The roots one caller works in.

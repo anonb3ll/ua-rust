@@ -180,6 +180,10 @@ autonomy_max_cost_cents = 1000.0
 # dispatch_reaper_interval_s = 100
 # dispatch_log_retention_days = 30
 
+# Hours run_cmd keeps output it cut short, readable through its output_handle
+# with tool_output_read (redacted, up to 4 MiB per stream). 0 = keep nothing.
+# tool_output_retention_hours = 24
+
 # Semantic memory embeddings (docs/memory.md). See [memory] below for backend
 # selection; API keys for openai_compat come exclusively from UA_EMBED_API_KEY
 # in the hub's environment.
