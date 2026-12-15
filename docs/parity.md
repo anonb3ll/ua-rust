@@ -394,6 +394,13 @@ with a refusal for a release is the open question below.
 | `cloud_worker_recover` | Defer, absent (Drop proposed) | None | Not every tool: it restarted the Python hub's own private cloud worker through `gcloud_ops`. Cloud executors are deferred (above) | The `gcloud` CLI |
 | `POST /api/llm/v1/chat/completions` (the LLM broker) | Defer, absent (Drop proposed) | None outside the Python hub | Non-goal: no model calls made by the hub | Agents call their providers directly, under their own credentials and budgets |
 
+## Importer memory graph (task #3081)
+
+| Python table | Disposition | Behaviour in `ua import python-hub` |
+|---|---|---|
+| `memory_links` | Rebuilt from authoritative `memory` columns | `memory.links.v1` mirrors `memory.superseded_by`, `memory.contradicts` and `memory:<id>` `memory.evidence` refs via `AFTER INSERT` triggers, which skip forward references when `memory` rows arrive in source `rowid` order. After copying, `ua-import` runs `ua_store::memory_conflicts::rebuild_mirrored_links` idempotently so every same-organization `supersedes`, `contradicts` and `evidence` link is complete (and re-running heals an earlier import). Python's `memory_links` table stays unmapped and is noted in the import report. |
+| `memory_entities` | Accepted loss (Deferred) | `memory.links.v1` defines the empty `memory_entities` table, but entity extraction has no producer yet (deferred to a later memory wave). `ua import python-hub` intentionally leaves Python's `memory_entities` unmapped and records the accepted loss in the import report notes rather than importing unverified provenance. |
+
 ## Open question for the maintainer
 
 Should a dropped tool keep answering for one release with a clear refusal that

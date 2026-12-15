@@ -367,6 +367,17 @@ pub fn import(db: &Db, source: &Path, opts: &Options) -> anyhow::Result<Report> 
         })?;
         report.notes.push("full-text indexes rebuilt".into());
     }
+    let rebuilt_links = db.write(ua_store::memory_conflicts::rebuild_mirrored_links)?;
+    if rebuilt_links.total() > 0 {
+        report.notes.push(format!(
+            "rebuilt {} memory_links row(s) from imported memory columns \
+             (supersedes={}, contradicts={}, evidence={})",
+            rebuilt_links.total(),
+            rebuilt_links.supersedes,
+            rebuilt_links.contradicts,
+            rebuilt_links.evidence,
+        ));
+    }
     let identity = ua_store::principal_backfill::finalize_post_import(db)?;
     if identity.applied_backfill_part {
         report.notes.push("identity.v1.backfill applied over imported rows".into());
@@ -775,6 +786,20 @@ fn append_clear_notes(report: &mut Report) {
             "{} project_repo_bindings row(s) had an invalid default_branch cleared to NULL",
             report.binding_branches_cleared
         ));
+    }
+    if report.unmapped_tables.iter().any(|t| t == "memory_links") {
+        report.notes.push(
+            "Python memory_links is not copied directly; supersedes, contradicts, and memory:<id> \
+             evidence links are rebuilt from imported memory columns after copy"
+                .into(),
+        );
+    }
+    if report.unmapped_tables.iter().any(|t| t == "memory_entities") {
+        report.notes.push(
+            "memory_entities is not imported (accepted loss): ua-rust has no entity extractor yet \
+             (deferred to a later memory wave; see docs/parity.md)"
+                .into(),
+        );
     }
 }
 

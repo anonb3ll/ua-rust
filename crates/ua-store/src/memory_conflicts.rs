@@ -189,3 +189,59 @@ pub fn set_valid_from(
     )?;
     Ok(n)
 }
+
+/// Counts of mirrored `memory_links` rows inserted by [`rebuild_mirrored_links`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RebuildLinksReport {
+    pub supersedes: usize,
+    pub contradicts: usize,
+    pub evidence: usize,
+}
+
+impl RebuildLinksReport {
+    /// Total mirrored links inserted across all three relations.
+    pub fn total(self) -> usize {
+        self.supersedes + self.contradicts + self.evidence
+    }
+}
+
+/// Idempotently rebuild the mirrored `memory_links` rows (`supersedes`,
+/// `contradicts`, `evidence`) from the authoritative columns on `memory`
+/// (`superseded_by`, `contradicts`, and `memory:<id>` entries in `evidence`).
+///
+/// Mirrors the three backfill statements of `memory.links.v1`: rows inserted
+/// before their target existed (for example during `ua import python-hub`,
+/// which copies `memory` in source `rowid` order) have their mirror links
+/// missed by the `AFTER INSERT` trigger's `JOIN memory` check. Running this
+/// once all `memory` rows are present inserts every missing same-organization
+/// edge via `INSERT OR IGNORE` without duplicating existing rows or touching
+/// `extends`, `derives`, or proposed contradictions.
+pub fn rebuild_mirrored_links(tx: &mut WriteTx<'_>) -> UaResult<RebuildLinksReport> {
+    let supersedes = tx.execute(
+        "INSERT OR IGNORE INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, actor, created_at) \
+         SELECT s.org_id, s.id, t.id, 'supersedes', s.id, t.updated_by, t.updated_at \
+           FROM memory t JOIN memory s ON s.id = t.superseded_by AND s.org_id = t.org_id \
+          WHERE s.id != t.id",
+        [],
+    )?;
+    let contradicts = tx.execute(
+        "INSERT OR IGNORE INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, actor, created_at) \
+         SELECT m.org_id, m.id, t.id, 'contradicts', m.id, m.updated_by, m.updated_at \
+           FROM memory m \
+           JOIN json_each(CASE WHEN json_valid(m.contradicts) THEN m.contradicts ELSE '[]' END) j \
+           JOIN memory t ON t.id = j.value AND t.org_id = m.org_id \
+          WHERE m.contradicts IS NOT NULL AND typeof(j.value) = 'text' AND t.id != m.id",
+        [],
+    )?;
+    let evidence = tx.execute(
+        "INSERT OR IGNORE INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, actor, created_at) \
+         SELECT m.org_id, m.id, t.id, 'evidence', m.id, m.updated_by, m.updated_at \
+           FROM memory m \
+           JOIN json_each(CASE WHEN json_valid(m.evidence) THEN m.evidence ELSE '[]' END) j \
+           JOIN memory t ON t.id = substr(j.value, 8) AND t.org_id = m.org_id \
+          WHERE m.evidence IS NOT NULL AND typeof(j.value) = 'text' AND j.value LIKE 'memory:%' \
+            AND t.id != m.id",
+        [],
+    )?;
+    Ok(RebuildLinksReport { supersedes, contradicts, evidence })
+}
