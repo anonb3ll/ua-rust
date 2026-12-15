@@ -8,6 +8,7 @@ pub mod memory_models;
 pub mod org;
 pub mod posture;
 pub mod scheduled_backup;
+pub mod usage;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};

@@ -17,6 +17,7 @@ pub mod csrf;
 
 mod activity;
 mod coord;
+mod costs;
 mod inbox;
 mod memory;
 mod runs;
@@ -61,6 +62,7 @@ pub fn routes(state: AppState) -> Router<AppState> {
         .route("/ui/runs", get(runs::runs))
         .route("/ui/runs/{id}", get(runs::run))
         .route("/ui/routines", get(runs::routines))
+        .route("/ui/costs", get(costs::page))
         .route("/ui/memory", get(memory::search))
         .route("/ui/memory/{id}", get(memory::note))
         .route("/ui/activity", get(activity::page))

@@ -129,6 +129,9 @@ enum Cmd {
     /// Identity-migration operations on the hub host: preflight, rehearsal
     /// copy and rehearsal check (docs/identity-migration.md).
     Org(ops::org::OrgArgs),
+    /// Measure local harness session transcripts or handle Stop/SessionEnd
+    /// usage hooks, reporting `harness_reported` spend via `cost_record`.
+    Usage(ops::usage::UsageArgs),
 }
 
 #[derive(Subcommand)]
@@ -592,6 +595,9 @@ async fn run_cmd(
         // on the configured database, no hub open. rehearsal-create reads the
         // configuration itself, to refuse the configured database.
         Cmd::Org(args) => ops::org::run(args, explicit_config.as_deref()),
+        // Local transcript measurement and Stop/SessionEnd usage hook: reads
+        // local session stores and posts over HTTP MCP; never locks hub DB.
+        Cmd::Usage(args) => ops::usage::run(args).await,
         // Offline evidence commands never touch the hub database: no lock, no
         // open, no migration. A signing key must not require a hub to exist.
         Cmd::Evidence(ops::evidence::EvidenceArgs {
@@ -962,6 +968,7 @@ async fn run_cmd(
                         Cmd::Init(_)
                         | Cmd::Doctor(_)
                         | Cmd::Org(_)
+                        | Cmd::Usage(_)
                         | Cmd::Config
                         | Cmd::Import { .. }
                         | Cmd::Backup(_)

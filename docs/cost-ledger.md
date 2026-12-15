@@ -9,8 +9,11 @@
 > (with `uncovered_unknown_runs` / `uncovered_unknown_microusd`), deduplicated
 > `agent.budget.warning` emission from `cost_record`, `budget_override_request`
 > / `budget_override_revoke` consuming a human `Authority::Operator` approval
-> receipt, and egress rules for `agent.budget.*`. S3 and S4 are not built yet;
-> until S3, `cost_record` returns `budget_stop: null`.
+> receipt, and egress rules for `agent.budget.*`. S4 is built (task #3080):
+> Claude Code, Codex, and Antigravity stream/receipt usage parsers with billing
+> detection and sticky `cost_complete`, the `ua usage measure` / `ua usage hook`
+> interactive transcript reporter, and read-only `GET /api/costs` + `/ui/costs`.
+> S3 is not built yet; until S3, `cost_record` returns `budget_stop: null`.
 
 ## 1. Purpose
 
@@ -584,6 +587,46 @@ always-gated tool `budget_override_request`:
   `subscription`, `local`), `billing` groups each run by that effective
   billing, and a run counts once in each group it has rows in. Every figure
   is an integer and every sum is checked (`cost_overflow`).
+
+### 8.2 S4 Parsers, Interactive Transcript Hook, and Read-Only Views (as built)
+
+- **Executor & node-queue usage parsers (`ua-cost::usage`):**
+  - Supervised dispatch runs whose harness name or `argv[0]` resolves to
+    `claude`, `codex`, or `agy` stream-parse JSONL stdout line-by-line
+    (surviving run-log truncation) and atomically record a
+    `source: "executor_parsed"` spend row in the exit transaction.
+  - Billing is resolved from the harness's configured `provider_account`
+    (`provider_accounts.billing`), failing safe to `api` whenever stream or
+    environment evidence indicates a metered API key (`ANTHROPIC_API_KEY`,
+    `OPENAI_API_KEY`, `CODEX_API_KEY`, `OPENROUTER_API_KEY`, or a non-`"none"`
+    Claude `apiKeySource`), and staying `unknown` otherwise.
+  - Non-zero exits, timeouts, kills, and cut-short streams without a terminal
+    result event record `cost_complete: false` (sticky).
+  - Remote `node_receipt` preserves bounded `receipt.usage` (or parses
+    `receipt.usage_output` / stream-JSON `receipt.text` for `claude`, `codex`,
+    `agy`, `acp:claude`, `acp:codex`) and records `source: "executor_parsed"`
+    atomically with the receipt, forcing `cost_complete: false` when
+    `status != "finished"` or `truncated: true`.
+- **Interactive transcript measurement & opt-in Stop/SessionEnd hook (`ua usage`):**
+  - `ua usage measure` reads local Claude Code transcripts
+    (`<projects>/<proj>/<session>.jsonl` plus `<session>/subagents/*.jsonl`,
+    counting each assistant message once per message id and skipping
+    `<synthetic>`) or Codex rollouts (`sessions/YYYY/MM/DD/rollout-*-<session>.jsonl`)
+    over disjoint `[since, until)` windows; with `--report`, posts
+    `cost_record` (`source: "harness_reported"`) over Streamable HTTP `/mcp`.
+  - `ua usage hook` handles Claude Code `PostToolUse` (`task_claim` /
+    `task_update`), `Stop`, and `SessionEnd` hook payloads on stdin with a
+    locked, forward-only per-session cursor under `~/.cache/ua-usage-hook/`
+    so `Stop` followed by `SessionEnd` never double-counts messages. Live hook
+    installation in agent config files is operator-managed (red tier) and not
+    written automatically.
+- **Read-only `/api/costs` and `/ui/costs`:**
+  - `GET /api/costs` accepts `group_by` (`org`, `agent`, `task`, `session`,
+    `run`, `provider`, `model`, `billing`), `since`, and `until`, routing
+    through `Registry::call("cost_rollup", ...)` so profiles, organization
+    scoping, and `org` vs `own` visibility apply identically to MCP.
+  - `GET /ui/costs` renders the same `cost_rollup` view in the Control Center
+    with exact micro-USD formatting and a link to `/api/costs`.
 
 ## 9. Metered Billing and Warehouse Export Readiness
 
