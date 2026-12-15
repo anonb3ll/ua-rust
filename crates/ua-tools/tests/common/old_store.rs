@@ -63,5 +63,7 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_tools::families::workspace::outputs::TENANT_PART.name);
     names.push(ua_tools::families::cost::SCHEMA.name);
     names.push(ua_tools::families::cost::TENANT_PART.name);
+    names.push(ua_store::dispatch_halt::DISPATCH_RUN_HALT_PART.name);
+    names.push(ua_store::dispatch_halt::DISPATCH_RUN_HALT_TENANT_PART.name);
     names
 }
