@@ -160,6 +160,8 @@ fn the_legacy_store_through_i6_takes_m1_and_keeps_every_row() {
             ua_tools::families::node_queue::REQUESTER_SCHEMA.name,
             ua_tools::families::governance::PRINCIPAL_IDS_SCHEMA.name,
             ua_tools::families::memory::EPISODES_PART.name,
+            ua_tools::families::memory::LINKS_PART.name,
+            ua_tools::families::memory::LINKS_TENANT_PART.name,
             ua_tools::families::workspace::outputs::SCHEMA.name,
             ua_tools::families::workspace::outputs::TENANT_PART.name,
         ])

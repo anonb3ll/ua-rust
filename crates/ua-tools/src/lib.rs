@@ -398,6 +398,11 @@ pub fn schema_parts() -> Vec<Part> {
     // and its partial unique index, after the memory scope parts and the
     // #3016 tail parts.
     parts.push(families::memory::EPISODES_PART.into());
+    // Links (`memory.links.v1`, task #3055): `memory_entities`,
+    // `memory_links` with proposed contradictions, the accepted-relation
+    // mirrors and backfill, and its tenant part.
+    parts.push(families::memory::LINKS_PART.into());
+    parts.push(families::memory::LINKS_TENANT_PART.into());
     // Output handles (`tool_outputs`, task #3071): `run_cmd` keeps a stream it
     // cut short for `tool_output_read`. Born tenant-scoped, then its generated
     // organization triggers and no-move guards.

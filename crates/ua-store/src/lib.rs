@@ -23,6 +23,7 @@ pub mod inbox_owed;
 pub mod ledger;
 pub mod ledger_anchor;
 pub mod lock;
+pub mod memory_conflicts;
 pub mod memory_episodes;
 pub mod memory_feedback;
 pub mod memory_lexical;
