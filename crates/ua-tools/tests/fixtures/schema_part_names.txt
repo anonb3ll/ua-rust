@@ -194,3 +194,5 @@ messaging.v4.mailbox_address
 node_queue.v4.requester
 governance.v5.principal_ids
 memory.episodes.v1
+memory.links.v1
+organization.v1.memory_links

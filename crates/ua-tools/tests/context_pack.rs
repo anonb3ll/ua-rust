@@ -169,6 +169,33 @@ impl H {
             .unwrap();
     }
 
+    /// Insert a proposed `contradicts` link directly (the workbench lists
+    /// proposals a consolidator or sync would write; no tool creates them yet).
+    fn propose(&self, org: &str, src: &str, dst: &str, asserted_by: &str) {
+        self.link(org, src, dst, asserted_by, 1);
+    }
+
+    /// Insert an accepted `contradicts` link directly.
+    fn link_accepted(&self, org: &str, src: &str, dst: &str, asserted_by: &str) {
+        self.link(org, src, dst, asserted_by, 0);
+    }
+
+    fn link(&self, org: &str, src: &str, dst: &str, asserted_by: &str, proposed: i64) {
+        let (org, src, dst, ab) =
+            (org.to_string(), src.to_string(), dst.to_string(), asserted_by.to_string());
+        self.hub
+            .db()
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, proposed, actor, created_at) \
+                     VALUES (?1, ?2, ?3, 'contradicts', ?4, ?5, 'proposer', ?6)",
+                    rusqlite::params![org, src, dst, ab, proposed, CLOCK],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
     /// Agent `label` of `org` with a credential naming its agent id, so it
     /// can own `private` notes.
     async fn bound(&self, label: &str, org: &str) -> Caller {
@@ -1078,4 +1105,297 @@ async fn context_pack_episodes_are_own_recent_and_respect_as_of_and_budget() {
     assert!(ids(&p).is_empty(), "{p}");
     assert_eq!(p["stopped_at"]["section"], "episodes", "{p}");
     assert_eq!(p["stopped_at"]["id"], id, "{p}");
+}
+
+// ── contradiction workbench, slice P4b (task #3055, docs/memory.md §4, §6 s4)
+
+fn conflict_count(v: &Value) -> usize {
+    v["conflicts"].as_array().unwrap().len()
+}
+
+#[tokio::test]
+async fn workbench_lists_escapes_accepts_a_proposal_and_the_pack_adds_the_far_side() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let script_title = "<script>alert(1)</script>& alpha kestrelcontra";
+    let script_body = "src body <img src=x onerror=alert(1)> kestrelcontra";
+    let src = h.save(&a, json!({ "title": script_title, "content": script_body, "visibility": "org" })).await;
+    let dst = h
+        .save(&a, json!({ "title": "plain beta note", "content": "plain beta body", "visibility": "org" }))
+        .await;
+    h.propose(DEFAULT_ORG, &src, &dst, &src);
+
+    // Listed with proposed=true; both notes visible, text escaped for the inbox.
+    let listed = h.ok(&a, "memory_conflicts", json!({})).await;
+    assert_eq!(conflict_count(&listed), 1, "{listed}");
+    let c = &listed["conflicts"][0];
+    assert_eq!(c["proposed"], true, "{c}");
+    assert_eq!(c["src_id"], src.as_str(), "{c}");
+    assert_eq!(c["dst_id"], dst.as_str(), "{c}");
+    assert_eq!(
+        c["escaped"]["src"]["title"], "&lt;script&gt;alert(1)&lt;/script&gt;&amp; alpha kestrelcontra",
+        "{c}"
+    );
+    assert!(!c["escaped"]["src"]["title"].as_str().unwrap().contains('<'), "{c}");
+    assert!(
+        c["escaped"]["src"]["content"].as_str().unwrap().contains("&lt;img src=x onerror=alert(1)&gt;"),
+        "{c}"
+    );
+    assert_eq!(c["src"]["title"], script_title, "{c}");
+    // include_proposed=false hides it.
+    let acc_only = h.ok(&a, "memory_conflicts", json!({ "include_proposed": false })).await;
+    assert_eq!(conflict_count(&acc_only), 0, "{acc_only}");
+
+    // A proposed contradiction does not add the far side to the pack.
+    let q = json!({ "query": "kestrelcontra", "budget": 100_000 });
+    let before = h.ok(&a, "context_pack", q.clone()).await;
+    assert_eq!(ids(&before).as_slice(), std::slice::from_ref(&src), "{before}");
+    assert!(!sections(&before).contains(&"contradictions".to_string()), "{before}");
+
+    // Accept: writes memory.contradicts on the asserting source, deletes the proposal.
+    let res = h
+        .ok(&a, "memory_conflict_resolve", json!({ "a_id": dst, "b_id": src, "resolution": "accept" }))
+        .await;
+    assert_eq!(res["resolved"], true, "{res}");
+    assert_eq!(res["resolution"], "accept", "{res}");
+    let got_src = h.ok(&a, "memory_get", json!({ "id": src })).await;
+    assert_eq!(got_src["contradicts"], json!([dst]), "{got_src}");
+    let after = h.ok(&a, "memory_conflicts", json!({})).await;
+    assert_eq!(conflict_count(&after), 1, "{after}");
+    assert_eq!(after["conflicts"][0]["proposed"], false, "{after}");
+    let links: i64 = h
+        .hub
+        .db()
+        .read({
+            let (s, d) = (src.clone(), dst.clone());
+            move |c| {
+                Ok(c.query_row(
+                    "SELECT COUNT(*) FROM memory_links WHERE rel = 'contradicts' AND proposed = 1 \
+                     AND src_id = ?1 AND dst_id = ?2",
+                    [&s, &d],
+                    |r| r.get(0),
+                )?)
+            }
+        })
+        .unwrap();
+    assert_eq!(links, 0, "proposed row deleted on accept");
+
+    // context_pack section 4 adds the far side, deduped, after earlier sections.
+    let pack = h.ok(&a, "context_pack", q).await;
+    assert_eq!(ids(&pack), [src.clone(), dst.clone()], "{pack}");
+    assert_eq!(sections(&pack), ["title", "contradictions"], "{pack}");
+    assert_eq!(pack["items"][1]["section"], "contradictions", "{pack}");
+    assert_eq!(pack["items"][1]["citation"]["section"], "contradictions", "{pack}");
+    assert!(pack["items"][1]["why"].as_str().unwrap().contains(&src), "{pack}");
+}
+
+#[tokio::test]
+async fn workbench_supersede_and_dismiss_close_the_link() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    // Accepted contradiction created through memory_save's contradicts field.
+    let b1 = h
+        .save(&a, json!({ "title": "sup kestrel one", "content": "sup body one", "visibility": "org" }))
+        .await;
+    let b2 = h
+        .save(
+            &a,
+            json!({ "title": "sup kestrel two", "content": "sup body two", "visibility": "org", "contradicts": [b1] }),
+        )
+        .await;
+    assert_eq!(conflict_count(&h.ok(&a, "memory_conflicts", json!({})).await), 1);
+    // supersede_b: B is kept and supersedes A (a_id = b2, b_id = b1).
+    let res = h
+        .ok(&a, "memory_conflict_resolve", json!({ "a_id": b2, "b_id": b1, "resolution": "supersede_b" }))
+        .await;
+    assert_eq!(res["resolution"], "supersede_b", "{res}");
+    let got_kept = h.ok(&a, "memory_get", json!({ "id": b1 })).await;
+    assert_eq!(got_kept["superseded_by"], Value::Null, "{got_kept}");
+    assert!(got_kept.get("contradicts").is_none() || got_kept["contradicts"] == json!([]), "{got_kept}");
+    let got_lost = h.ok(&a, "memory_get", json!({ "id": b2 })).await;
+    assert_eq!(got_lost["superseded_by"], b1.as_str(), "{got_lost}");
+    assert_eq!(conflict_count(&h.ok(&a, "memory_conflicts", json!({})).await), 0);
+
+    // Dismiss an accepted contradiction: the relation is removed, both live.
+    let d1 = h
+        .save(&a, json!({ "title": "dis kestrel one", "content": "dis body one", "visibility": "org" }))
+        .await;
+    let d2 = h
+        .save(
+            &a,
+            json!({ "title": "dis kestrel two", "content": "dis body two", "visibility": "org", "contradicts": [d1] }),
+        )
+        .await;
+    assert_eq!(conflict_count(&h.ok(&a, "memory_conflicts", json!({})).await), 1);
+    h.ok(&a, "memory_conflict_resolve", json!({ "a_id": d1, "b_id": d2, "resolution": "dismiss" })).await;
+    assert_eq!(conflict_count(&h.ok(&a, "memory_conflicts", json!({})).await), 0);
+    let got_d2 = h.ok(&a, "memory_get", json!({ "id": d2 })).await;
+    assert!(got_d2.get("contradicts").is_none() || got_d2["contradicts"] == json!([]), "{got_d2}");
+    let found = h.ok(&a, "memory_search", json!({ "query": "kestrel" })).await;
+    let found_ids: Vec<&str> =
+        found["results"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert!(found_ids.contains(&d1.as_str()) && found_ids.contains(&d2.as_str()), "{found}");
+
+    // supersede_a: A is kept and supersedes B.
+    let s1 = h
+        .save(&a, json!({ "title": "supa kestrel one", "content": "supa body one", "visibility": "org" }))
+        .await;
+    let s2 = h
+        .save(
+            &a,
+            json!({ "title": "supa kestrel two", "content": "supa body two", "visibility": "org", "contradicts": [s1] }),
+        )
+        .await;
+    h.ok(&a, "memory_conflict_resolve", json!({ "a_id": s1, "b_id": s2, "resolution": "supersede_a" })).await;
+    let got_s1 = h.ok(&a, "memory_get", json!({ "id": s1 })).await;
+    let got_s2 = h.ok(&a, "memory_get", json!({ "id": s2 })).await;
+    assert_eq!(got_s1["superseded_by"], Value::Null, "{got_s1}");
+    assert_eq!(got_s2["superseded_by"], s1.as_str(), "{got_s2}");
+    assert_eq!(conflict_count(&h.ok(&a, "memory_conflicts", json!({})).await), 0);
+}
+
+#[tokio::test]
+async fn workbench_hides_a_pair_with_a_hidden_side_and_refuses_a_non_owner() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let b = h.bound(OTHER, DEFAULT_ORG).await;
+    // A person's Control Center session for the bootstrapped operator
+    // (role org_owner): the membership-role resolver path. The bare hub-owner
+    // bearer `human()` holds no membership role.
+    let op_id: String = h
+        .hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row(
+                "SELECT user_id FROM org_memberships WHERE org_id = ?1 AND name = 'operator'",
+                [DEFAULT_ORG],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    let op = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Person,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Ui,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: Some(PrincipalKind::User),
+        principal_id: Some(op_id),
+    };
+    let added = h.ok(&op, "org_member_add", json!({ "name": "member-pack", "role": "member" })).await;
+    let member_id = added["user_id"].as_str().unwrap().to_string();
+    let member = Caller { label: "member-pack".into(), principal_id: Some(member_id), ..op.clone() };
+
+    // A hidden side: a cannot see b's private note, so the pair is not listed for a.
+    let a_note =
+        h.save(&a, json!({ "title": "hid kestrel a", "content": "hid a body", "visibility": "org" })).await;
+    let b_private = h
+        .save(&b, json!({ "title": "hid kestrel b", "content": "hid b body", "visibility": "private" }))
+        .await;
+    h.propose(DEFAULT_ORG, &a_note, &b_private, &a_note);
+    assert_eq!(conflict_count(&h.ok(&a, "memory_conflicts", json!({})).await), 0);
+    assert_eq!(conflict_count(&h.ok(&b, "memory_conflicts", json!({})).await), 1);
+    let refused = h
+        .call(
+            &a,
+            "memory_conflict_resolve",
+            json!({ "a_id": a_note, "b_id": b_private, "resolution": "dismiss" }),
+        )
+        .await;
+    assert!(refused.is_err(), "a cannot resolve a pair whose other side it cannot see");
+
+    // Both visible, owned by different agents: neither owner owns both, and a
+    // plain member cannot resolve; a person session with team_lead or above can.
+    let a2 =
+        h.save(&a, json!({ "title": "own kestrel a", "content": "own a body", "visibility": "org" })).await;
+    let b2 =
+        h.save(&b, json!({ "title": "own kestrel b", "content": "own b body", "visibility": "org" })).await;
+    h.propose(DEFAULT_ORG, &a2, &b2, &a2);
+    assert_eq!(conflict_count(&h.ok(&a, "memory_conflicts", json!({})).await), 1);
+    for who in [&a, &b, &member] {
+        let err = h
+            .call(who, "memory_conflict_resolve", json!({ "a_id": a2, "b_id": b2, "resolution": "dismiss" }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.reason_code(), Some("not_owner"), "{who:?}: {err:?}");
+    }
+    h.ok(&op, "memory_conflict_resolve", json!({ "a_id": a2, "b_id": b2, "resolution": "dismiss" })).await;
+    assert_eq!(conflict_count(&h.ok(&op, "memory_conflicts", json!({})).await), 0);
+
+    // An accepted contradiction whose far side is hidden never enters a pack.
+    let c_note = h
+        .save(&a, json!({ "title": "packhid kestrel c", "content": "packhid c body", "visibility": "org" }))
+        .await;
+    let d_private = h
+        .save(
+            &b,
+            json!({ "title": "packhid kestrel d", "content": "packhid d body", "visibility": "private" }),
+        )
+        .await;
+    h.link_accepted(DEFAULT_ORG, &c_note, &d_private, &c_note);
+    let pack = h.ok(&a, "context_pack", json!({ "query": "packhid", "budget": 100_000 })).await;
+    assert_eq!(ids(&pack).as_slice(), std::slice::from_ref(&c_note), "{pack}");
+}
+
+#[tokio::test]
+async fn workbench_both_valid_sets_the_two_ranges_closes_the_link_and_keeps_both_current() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let first = "2026-06-01T00:00:00+00:00";
+    let second = "2026-06-02T00:00:00+00:00";
+    let split = "2026-06-01T12:00:00+00:00";
+    let a_note = h
+        .save(
+            &a,
+            json!({ "title": "valid kestrel alpha", "content": "valid alpha body", "visibility": "org", "valid_from": first }),
+        )
+        .await;
+    let b_note = h
+        .save(
+            &a,
+            json!({
+                "title": "valid kestrel beta",
+                "content": "valid beta body",
+                "visibility": "org",
+                "valid_from": second,
+                "contradicts": [a_note]
+            }),
+        )
+        .await;
+    let res = h
+        .ok(
+            &a,
+            "memory_conflict_resolve",
+            json!({ "a_id": b_note, "b_id": a_note, "resolution": "both_valid", "split_at": split }),
+        )
+        .await;
+    assert_eq!(res["resolution"], "both_valid", "{res}");
+    assert_eq!(res["extra"]["earlier_id"], a_note.as_str(), "{res}");
+    assert_eq!(res["extra"]["later_id"], b_note.as_str(), "{res}");
+    assert_eq!(conflict_count(&h.ok(&a, "memory_conflicts", json!({})).await), 0);
+
+    let got_a = h.ok(&a, "memory_get", json!({ "id": a_note })).await;
+    let got_b = h.ok(&a, "memory_get", json!({ "id": b_note })).await;
+    assert_eq!(got_a["valid_to"], split, "{got_a}");
+    assert_eq!(got_b["valid_from"], split, "{got_b}");
+    assert!(got_a.get("contradicts").is_none() || got_a["contradicts"] == json!([]), "{got_a}");
+
+    // Default search ignores valid_to without as_of: both stay current.
+    let found = h.ok(&a, "memory_search", json!({ "query": "kestrel" })).await;
+    let found_ids: Vec<&str> =
+        found["results"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert!(found_ids.contains(&a_note.as_str()) && found_ids.contains(&b_note.as_str()), "{found}");
+    // as_of distinguishes the ranges.
+    let at_first =
+        h.ok(&a, "memory_search", json!({ "query": "kestrel", "as_of": "2026-06-01T06:00:00+00:00" })).await;
+    let first_ids: Vec<&str> =
+        at_first["results"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(first_ids, [a_note.as_str()], "{at_first}");
+    let at_second =
+        h.ok(&a, "memory_search", json!({ "query": "kestrel", "as_of": "2026-06-03T00:00:00+00:00" })).await;
+    let second_ids: Vec<&str> =
+        at_second["results"].as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(second_ids, [b_note.as_str()], "{at_second}");
 }
