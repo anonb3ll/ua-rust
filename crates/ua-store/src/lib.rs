@@ -33,6 +33,7 @@ pub mod principal_backfill;
 pub mod principal_ids;
 pub mod principal_refs;
 pub mod principals;
+pub mod retention;
 pub mod schema;
 pub mod session_credentials;
 pub mod session_profiles;

@@ -240,7 +240,9 @@ async fn append(ctx: ToolCtx, p: AppendParams) -> UaResult<Value> {
             return Err(UaError::invalid(format!("{field} must not carry a hub session credential")));
         }
     }
-    let (body, redacted) = redact_credentials(body);
+    let (body, cred_redacted) = redact_credentials(body);
+    let (body, secret_redacted) = ua_core::redact::redact_secrets(&body);
+    let total_redacted = usize::from(cred_redacted) + secret_redacted;
     if body.chars().count() > MAX_BODY {
         return Err(UaError::invalid(format!("body must be at most {MAX_BODY} characters")));
     }
@@ -299,11 +301,14 @@ async fn append(ctx: ToolCtx, p: AppendParams) -> UaResult<Value> {
                 &author,
             )?;
             let mut out = json!({ "comment": get(tx, &org, comment_id)?, "idempotent_replay": false });
-            if redacted {
+            if cred_redacted {
                 out["warning"] = json!(
                     "a hub session credential (uas_...) was redacted from this comment; credentials never belong \
                      in a task thread"
                 );
+            }
+            if total_redacted > 0 {
+                out["redacted"] = json!(total_redacted);
             }
             Ok(out)
         })

@@ -421,6 +421,9 @@ pub struct Config {
     /// `tool_output_read`) is kept. Default 24, at most 720; 0 stores nothing,
     /// so a truncated `run_cmd` returns no handle.
     pub tool_output_retention_hours: u64,
+    /// Storage retention settings (days, off by default, org-scopable) for
+    /// `message_index`, `tool_calls`, and ended `agent_sessions`.
+    pub retention: RetentionConfig,
     /// Directory of reviewed YAML workflow definitions read by `workflow_list`
     /// and `workflow_run`. Defaults to `$home/workflows`. Definitions are
     /// executable: review a change to this directory like code.
@@ -577,6 +580,66 @@ pub struct Config {
     /// configurable from a file or the environment.
     #[serde(skip)]
     pub clock: crate::time::Clock,
+}
+
+/// Per-table retention window in days (`None` or `Some(0)` = keep forever).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionPolicy {
+    /// Days to retain `message_index` rows (`None` or `0` = off).
+    /// From the moment retention is enabled for an organization, new
+    /// `agent.message.*` ledger rows omit free-text bodies (bodies written
+    /// before retention was enabled stay in the append-only `event_log`).
+    pub messages_days: Option<u32>,
+    /// Days to retain `tool_calls` telemetry rows (`None` or `0` = off).
+    pub tool_calls_days: Option<u32>,
+    /// Days to retain ended (`completed`/`failed`/`abandoned`) `agent_sessions`
+    /// rows (`None` or `0` = off). Live sessions are never pruned.
+    pub sessions_days: Option<u32>,
+}
+
+/// Storage retention settings for `message_index`, `tool_calls`, and ended
+/// `agent_sessions` (task #3074). Off by default; org-scopable via
+/// `[retention.orgs.<org_id>]`. `event_log` is append-only and never deleted.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RetentionConfig {
+    /// Hub-wide defaults (all off by default).
+    #[serde(flatten)]
+    pub default: RetentionPolicy,
+    /// Per-organization overrides (`org_id -> RetentionPolicy`). Setting a
+    /// field to `0` keeps that table forever for the organization even when
+    /// the hub default is positive.
+    #[serde(default)]
+    pub orgs: BTreeMap<String, RetentionPolicy>,
+}
+
+impl RetentionConfig {
+    fn resolve(&self, org_id: &str, pick: impl Fn(&RetentionPolicy) -> Option<u32>) -> Option<u32> {
+        let days = self.orgs.get(org_id).and_then(&pick).or_else(|| pick(&self.default));
+        days.filter(|&d| d > 0)
+    }
+
+    pub fn messages_days_for(&self, org_id: &str) -> Option<u32> {
+        self.resolve(org_id, |p| p.messages_days)
+    }
+
+    pub fn tool_calls_days_for(&self, org_id: &str) -> Option<u32> {
+        self.resolve(org_id, |p| p.tool_calls_days)
+    }
+
+    pub fn sessions_days_for(&self, org_id: &str) -> Option<u32> {
+        self.resolve(org_id, |p| p.sessions_days)
+    }
+
+    pub fn any_enabled(&self) -> bool {
+        let any_in = |p: &RetentionPolicy| {
+            p.messages_days.is_some_and(|d| d > 0)
+                || p.tool_calls_days.is_some_and(|d| d > 0)
+                || p.sessions_days.is_some_and(|d| d > 0)
+        };
+        any_in(&self.default) || self.orgs.values().any(any_in)
+    }
 }
 
 /// Memory embedder configuration (`[memory]` table in `config.toml`).
@@ -948,6 +1011,7 @@ impl Default for Config {
             dispatch_reaper_interval_s: None,
             dispatch_log_retention_days: 30,
             tool_output_retention_hours: 24,
+            retention: RetentionConfig::default(),
             workflow_dir: None,
             routines_enabled: false,
             autonomy_max_time_s: 3600.0,

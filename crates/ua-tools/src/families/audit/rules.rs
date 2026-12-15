@@ -77,69 +77,8 @@ pub fn mask(secret: &str) -> String {
 
 // --- secrets ----------------------------------------------------------------------------
 
-struct SecretShape {
-    name: &'static str,
-    rx: Regex,
-}
-
-fn secret_shapes() -> &'static Vec<SecretShape> {
-    static SHAPES: OnceLock<Vec<SecretShape>> = OnceLock::new();
-    SHAPES.get_or_init(|| {
-        let s = |name, p: &str| SecretShape { name, rx: rx(p) };
-        vec![
-            s("Anthropic API key", r"sk-ant-[A-Za-z0-9_\-]{20,}"),
-            s("OpenAI API key", r"\bsk-(?:proj-)?[A-Za-z0-9_\-]{32,}\b"),
-            s("AWS access key id", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
-            s("GitHub token", r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
-            s("Slack token", r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"),
-            s("Google API key", r"\bAIza[0-9A-Za-z_\-]{35}\b"),
-            s(
-                "assigned secret literal",
-                r#"(?i)\b(?:api_?key|secret|token|passwd|password|credential)\s*[:=]\s*["'](?P<val>[A-Za-z0-9+/=_\-]{16,})["']"#,
-            ),
-            s("GitHub fine-grained token", r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
-            s("AWS secret access key", r#"(?i)aws_secret_access_key\s*[:=]\s*['"]?(?P<val>[^\s'"]{8,})['"]?"#),
-            s("credential in URL", r"(?i)[a-z][a-z0-9+.-]{0,31}://[^\s/:@]+:(?P<val>[^\s/@]+)@"),
-            s("JSON web token", r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
-            s("Stripe key", r"\b[sr]k_(?:live|test)_[A-Za-z0-9]{10,}"),
-            s("Slack app token", r"\bxapp-[0-9A-Za-z-]{10,}"),
-            s("Slack webhook", r"hooks\.slack\.com/services/[A-Za-z0-9_/-]{8,}"),
-            s("HTTP Basic credentials", r"\bBasic (?P<val>[A-Za-z0-9+/]{12,}={0,2})"),
-            s("session credential", r"\buas_[A-Za-z0-9_-]{40,}"),
-            s("PuTTY private key", r"PuTTY-User-Key-File-\d+:"),
-        ]
-    })
-}
-
-const PLACEHOLDER_HINTS: [&str; 7] =
-    ["example", "your", "placeholder", "changeme", "dummy", "xxxx", "redacted"];
-const PLACEHOLDER_WORDS: [&str; 8] =
-    ["pass", "password", "passwd", "passphrase", "pwd", "pw", "secret", "token"];
-
-fn placeholder_shape() -> &'static Regex {
-    static RX: OnceLock<Regex> = OnceLock::new();
-    RX.get_or_init(|| {
-        rx(r"(?i)^<[^<>\s]+>$|^\$\{[^}]*\}$|^\$[A-Za-z_][A-Za-z0-9_]*$|^%[A-Za-z_][A-Za-z0-9_]*%$|^[*x.\x{2022}]+$")
-    })
-}
-
-fn url_user() -> &'static Regex {
-    static RX: OnceLock<Regex> = OnceLock::new();
-    RX.get_or_init(|| rx(r"://([^\s/:@]+):"))
-}
-
-/// Documentation shapes that stand in for a credential: a placeholder word,
-/// an angle-bracket slot, a variable reference, a mask, or a URL password
-/// that repeats its user name.
-pub fn is_placeholder(value: &str, matched: &str) -> bool {
-    let low = value.to_lowercase();
-    let stripped = value.trim_matches(|c| c == '"' || c == '\'');
-    let user_same = url_user().captures(matched).is_some_and(|c| c[1].to_lowercase() == low);
-    PLACEHOLDER_HINTS.iter().any(|h| low.contains(h))
-        || PLACEHOLDER_WORDS.contains(&stripped.to_lowercase().as_str())
-        || placeholder_shape().is_match(stripped)
-        || user_same
-}
+pub use ua_core::redact::{is_placeholder, redact_secrets};
+use ua_core::redact::{placeholder_shape, secret_shapes};
 
 fn secret_scan_skip() -> &'static Regex {
     static RX: OnceLock<Regex> = OnceLock::new();
@@ -160,8 +99,7 @@ pub fn check_secrets(relpath: &str, text: &str) -> Vec<Finding> {
             let Some(caps) = shape.rx.captures(line) else { continue };
             let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
             let value = caps.name("val").map(|m| m.as_str()).unwrap_or(whole);
-            if shape.name == "HTTP Basic credentials"
-                && !value.chars().any(|c| c.is_ascii_digit() || matches!(c, '+' | '/' | '='))
+            if shape.name == "HTTP Basic credentials" && !ua_core::redact::looks_like_basic_credential(value)
             {
                 continue;
             }
@@ -180,31 +118,6 @@ pub fn check_secrets(relpath: &str, text: &str) -> Vec<Finding> {
         }
     }
     out
-}
-
-/// Replace every credential-shaped match in `text` with `[REDACTED_SECRET]`;
-/// returns the new text and how many matches were replaced. Placeholder values
-/// are left alone, as in the audit itself.
-pub fn redact_secrets(text: &str) -> (String, usize) {
-    let mut out = text.to_string();
-    let mut count = 0;
-    for shape in secret_shapes() {
-        let current = out.clone();
-        out = shape
-            .rx
-            .replace_all(&current, |caps: &regex::Captures<'_>| {
-                let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-                let value = caps.name("val").map(|m| m.as_str()).unwrap_or(whole);
-                if is_placeholder(value, whole) {
-                    whole.to_string()
-                } else {
-                    count += 1;
-                    "[REDACTED_SECRET]".to_string()
-                }
-            })
-            .into_owned();
-    }
-    (out, count)
 }
 
 /// One credential-shaped match found by [`secret_spans`].
@@ -230,8 +143,7 @@ pub fn secret_spans(text: &str) -> Vec<SecretSpan> {
         for caps in shape.rx.captures_iter(text) {
             let Some(whole) = caps.get(0) else { continue };
             let value = caps.name("val").map(|m| m.as_str()).unwrap_or(whole.as_str());
-            if shape.name == "HTTP Basic credentials"
-                && !value.chars().any(|c| c.is_ascii_digit() || matches!(c, '+' | '/' | '='))
+            if shape.name == "HTTP Basic credentials" && !ua_core::redact::looks_like_basic_credential(value)
             {
                 continue;
             }
@@ -463,7 +375,7 @@ fn interpolated(value: &str) -> bool {
 fn literal_mcp_secret(value: &str) -> Option<String> {
     let (_, _, secretish, bearer, path_like) = mcp_regexes();
     let low = value.to_lowercase();
-    if interpolated(value) || PLACEHOLDER_HINTS.iter().any(|h| low.contains(h)) {
+    if interpolated(value) || ua_core::redact::PLACEHOLDER_HINTS.iter().any(|h| low.contains(h)) {
         return None;
     }
     if let Some(c) = bearer.captures(value) {

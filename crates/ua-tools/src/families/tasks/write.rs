@@ -183,6 +183,9 @@ fn opt_trim(v: Option<String>) -> Option<String> {
 
 async fn add(ctx: ToolCtx, a: AddArgs) -> UaResult<Value> {
     let title = check_title(&a.title)?;
+    let (title, mut redacted) = ua_core::redact::redact_secrets(&title);
+    let (notes, n) = ua_core::redact::redact_opt(a.notes);
+    redacted += n;
     let priority = a.priority.unwrap_or_else(|| "med".into());
     check_one_of("priority", &priority, &PRIORITIES)?;
     let project = a.project.as_deref().map(|p| check_slug("project", p)).transpose()?;
@@ -209,24 +212,29 @@ async fn add(ctx: ToolCtx, a: AddArgs) -> UaResult<Value> {
             {
                 return Ok(prior);
             }
+            let (evidence_ref, ev_redacted) = ua_core::redact::redact_opt(opt_trim(a.evidence_ref));
+            let redacted = redacted + ev_redacted;
             let id = insert_task(
                 tx,
                 &org,
                 NewTask {
                     title,
-                    notes: a.notes,
+                    notes,
                     priority,
                     parent_id: a.parent_id,
                     untrusted: a.untrusted,
                     project,
                     domain,
                     due_at: opt_trim(a.due_at),
-                    evidence_ref: opt_trim(a.evidence_ref),
+                    evidence_ref,
                     lane,
                 },
                 &by,
             )?;
-            let res = json!({ "id": id });
+            let mut res = json!({ "id": id });
+            if redacted > 0 {
+                res["redacted"] = json!(redacted);
+            }
             if let Some(k) = &key {
                 idempotent_record(tx, &org, "task_add", k, &res)?;
             }
@@ -272,9 +280,11 @@ impl NewTask {
 /// in the caller's write transaction. Returns the new id. Every task
 /// creation goes through here. A parent must be in `org`; an organization
 /// `orgs` does not hold is refused before anything is written.
-pub(crate) fn insert_task(tx: &mut WriteTx<'_>, org: &str, t: NewTask, by: &str) -> UaResult<i64> {
+pub(crate) fn insert_task(tx: &mut WriteTx<'_>, org: &str, mut t: NewTask, by: &str) -> UaResult<i64> {
     require_org(tx, org)?;
     check_title(&t.title)?;
+    t.title = ua_core::redact::redact_secrets(&t.title).0;
+    t.notes = ua_core::redact::redact_opt(t.notes).0;
     check_one_of("priority", &t.priority, &PRIORITIES)?;
     let (mut project, mut domain, mut lane, mut untrusted) = (t.project, t.domain, t.lane, t.untrusted);
     if let Some(pid) = t.parent_id {
@@ -567,19 +577,28 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             }
 
             let mut s = Sets { clauses: Vec::new(), values: Vec::new(), changed: Vec::new() };
+            let mut redacted = 0usize;
+            let mut title_after = str_field(&old, "title").unwrap_or_default().to_string();
             if let Some(v) = &a.title {
-                s.set("title", text(v.clone()));
+                let (clean, n) = ua_core::redact::redact_secrets(v);
+                redacted += n;
+                s.set("title", text(clean.clone()));
+                title_after = clean;
             }
             let mut notes_after = str_field(&old, "notes").unwrap_or_default().to_string();
             if let Some(v) = &a.notes {
-                s.set("notes", text(v.clone()));
-                notes_after = v.clone();
+                let (clean, n) = ua_core::redact::redact_secrets(v);
+                redacted += n;
+                s.set("notes", text(clean.clone()));
+                notes_after = clean;
             }
             if let Some(note) = &a.append_note {
-                let note = note.trim();
+                let (clean_note, n) = ua_core::redact::redact_secrets(note.trim());
+                redacted += n;
                 let current = str_field(&old, "notes").unwrap_or_default();
-                if !note_is_duplicate(current, note) {
-                    let joined = if current.is_empty() { note.to_string() } else { format!("{current}\n{note}") };
+                if !note_is_duplicate(current, &clean_note) {
+                    let joined =
+                        if current.is_empty() { clean_note } else { format!("{current}\n{clean_note}") };
                     s.set("notes", text(joined.clone()));
                     notes_after = joined;
                 }
@@ -616,7 +635,9 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
                 s.set("lane", text(v.clone()));
             }
             if let Some(v) = opt_trim(a.evidence_ref.clone()) {
-                s.set("evidence_ref", text(v));
+                let (clean, n) = ua_core::redact::redact_secrets(&v);
+                redacted += n;
+                s.set("evidence_ref", text(clean));
             }
             if let Some(u) = a.untrusted {
                 s.set("untrusted", Sql::Integer(u as i64));
@@ -644,8 +665,7 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             if let Some(st) = &a.status {
                 s.set("status", text(st.clone()));
                 if st == "done" {
-                    let notes_after = a.notes.as_deref().or(str_field(&old, "notes")).unwrap_or_default();
-                    require_completion(tx, &org, id, notes_after)?;
+                    require_completion(tx, &org, id, &notes_after)?;
                     s.set("completed_at", Sql::Text(str_field(&old, "completed_at").unwrap_or(&ts).to_string()));
                 } else if st != "cancelled" {
                     s.raw("completed_at", "NULL");
@@ -715,8 +735,7 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
                     };
                     let doing_agent = doing_agent.as_ref().map(|(label, id)| (label.as_str(), id.as_deref()));
                     governance::check_claim(tx, &org, doing_agent, Some(id), false)?;
-                    let title_after = a.title.as_deref().or(str_field(&old, "title")).unwrap_or_default();
-                    governance::check_contract(tx, &org, id, title_after, &notes_after)?;
+                    governance::check_contract(tx, &org, id, &title_after, &notes_after)?;
                 }
             }
             if clear_claim {
@@ -745,8 +764,9 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             }
             for (field, v) in [("waiting_on", &a.waiting_on), ("terminal_predicate", &a.terminal_predicate)] {
                 if let Some(v) = v {
-                    let v = v.trim();
-                    let val = if v.is_empty() { Sql::Null } else { text(v) };
+                    let (clean, n) = ua_core::redact::redact_secrets(v.trim());
+                    redacted += n;
+                    let val = if clean.is_empty() { Sql::Null } else { text(clean) };
                     s.set(field, val);
                 }
             }
@@ -787,7 +807,10 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             if clearing_quarantine {
                 emit_for_org(tx, &org, "agent.task.untrusted_cleared", json!({ "task_id": id }), &by)?;
             }
-            let reply = task_reply(tx, &org, id)?;
+            let mut reply = task_reply(tx, &org, id)?;
+            if redacted > 0 {
+                reply["redacted"] = json!(redacted);
+            }
             if let Some(k) = &key {
                 idempotent_record(tx, &org, "task_update", k, &reply)?;
             }

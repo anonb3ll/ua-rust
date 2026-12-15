@@ -1049,7 +1049,31 @@ fn check_pair_streak(
     }))
 }
 
-fn send(tx: &mut WriteTx<'_>, v: &Viewer, a: SendArgs, crew: Option<&str>) -> UaResult<Value> {
+/// Minimize a message payload for `event_log`: strip free-text `body` and
+/// `handoff` so the append-only ledger holds metadata while `message_index.org_payload`
+/// carries the retrievable body until retention prunes it.
+fn minimized_ledger_payload(org: &str, full: &Value, minimize_body: bool) -> Value {
+    if org == ua_core::DEFAULT_ORG && !minimize_body {
+        return full.clone();
+    }
+    if org == ua_core::DEFAULT_ORG {
+        let mut p = full.clone();
+        if let Some(obj) = p.as_object_mut() {
+            obj.insert("body".into(), Value::Null);
+            obj.remove("handoff");
+        }
+        return p;
+    }
+    ledger_payload(org, full)
+}
+
+fn send(
+    tx: &mut WriteTx<'_>,
+    v: &Viewer,
+    a: SendArgs,
+    crew: Option<&str>,
+    minimize_body: bool,
+) -> UaResult<Value> {
     let org = v.org.as_str();
     // An unknown or suspended organization is refused before anything else.
     require_org(tx, org)?;
@@ -1057,8 +1081,12 @@ fn send(tx: &mut WriteTx<'_>, v: &Viewer, a: SendArgs, crew: Option<&str>) -> Ua
     if !ACTS.contains(&act.as_str()) {
         return Err(UaError::invalid(format!("act must be one of {}", ACTS.join(", "))));
     }
-    let (typed, handoff_warnings) = validate_handoff(a.handoff.as_ref(), &act)?;
-    let Some(body) = a.body else { return Err(UaError::invalid("body is required")) };
+    let (mut typed, handoff_warnings) = validate_handoff(a.handoff.as_ref(), &act)?;
+    let Some(raw_body) = a.body else { return Err(UaError::invalid("body is required")) };
+    let (body, mut redacted) = ua_core::redact::redact_secrets(&raw_body);
+    if let Some(h) = typed.as_mut() {
+        redacted += ua_core::redact::redact_json_strings(h);
+    }
     let explicit_conversation = clean(a.conversation_id.as_deref());
     if let Some(c) = &explicit_conversation
         && !is_id_safe(c)
@@ -1247,11 +1275,14 @@ fn send(tx: &mut WriteTx<'_>, v: &Viewer, a: SendArgs, crew: Option<&str>) -> Ua
     // ORG-EVENT-DEFAULT: another organization's message event carries no
     // content (`ledger_payload`), the neutral originator, and no
     // conversation or parent pointer; the message is kept on its own row.
+    // When message retention is enabled for `org`, the default organization
+    // also minimizes the ledger payload and keeps the body on `org_payload`
+    // so expired bodies leave `message_index` without deleting from `event_log`.
     let event = ledger::append(
         tx,
         EventInput {
             channel: format!("agent.message.{act}"),
-            payload: ledger_payload(org, &payload),
+            payload: minimized_ledger_payload(org, &payload, minimize_body),
             originator: Some(crate::approvals::ledger_originator(org, &sender)),
             episode_id: default.then(|| conversation.clone()),
             causal_parent_id: if default { reply.clone().or_else(|| event_id.clone()) } else { None },
@@ -1260,7 +1291,7 @@ fn send(tx: &mut WriteTx<'_>, v: &Viewer, a: SendArgs, crew: Option<&str>) -> Ua
         },
     )?
     .ok_or_else(|| UaError::internal("message event was not appended"))?;
-    let org_payload = (!default).then(|| payload.to_string());
+    let org_payload = (!default || minimize_body).then(|| payload.to_string());
     let sender_pair =
         if v.identity.as_deref() == Some(sender.as_str()) { v.sender_pair.clone() } else { (None, None) };
     tx.execute(
@@ -1333,6 +1364,9 @@ fn send(tx: &mut WriteTx<'_>, v: &Viewer, a: SendArgs, crew: Option<&str>) -> Ua
     }
     if !handoff_warnings.is_empty() {
         result["handoff_warnings"] = json!(handoff_warnings);
+    }
+    if redacted > 0 {
+        result["redacted"] = json!(redacted);
     }
     if let Some(client_id) = &given_id {
         tx.execute(
@@ -1946,6 +1980,7 @@ pub(crate) fn send_system(
     message_id: &str,
     body: &str,
     task_id: Option<i64>,
+    minimize_body: bool,
 ) -> UaResult<Value> {
     // The hub's own senders (node notices) send within the organization of
     // the row they are about (`org`): the message lands in that
@@ -1983,13 +2018,15 @@ pub(crate) fn send_system(
             from_session: None,
         },
         None,
+        minimize_body,
     )
 }
 
 async fn message_send(ctx: ToolCtx, a: SendArgs) -> UaResult<Value> {
     let v = Viewer::of(&ctx)?;
     let crew = CREW_DELIVERY.try_with(Clone::clone).ok();
-    ctx.hub.db().write_async(move |tx| send(tx, &v, a, crew.as_deref())).await
+    let minimize_body = ctx.hub.cfg().retention.messages_days_for(&v.org).is_some();
+    ctx.hub.db().write_async(move |tx| send(tx, &v, a, crew.as_deref(), minimize_body)).await
 }
 
 tokio::task_local! {

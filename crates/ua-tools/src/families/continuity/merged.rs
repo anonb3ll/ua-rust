@@ -469,10 +469,21 @@ async fn notify_merged(hub: &Hub, org: &str, matches: &[&Value]) -> (Vec<Value>,
                 continue;
             }
             let (o, t, id, body) = (org.to_string(), to.clone(), mid.clone(), notice_body(m));
+            let minimize = hub.cfg().retention.messages_days_for(&o).is_some();
             let res = hub
                 .db()
                 .write_async(move |tx| {
-                    crate::families::messaging::send_system(tx, &o, NOTICE_SENDER, &t, None, &id, &body, task)
+                    crate::families::messaging::send_system(
+                        tx,
+                        &o,
+                        NOTICE_SENDER,
+                        &t,
+                        None,
+                        &id,
+                        &body,
+                        task,
+                        minimize,
+                    )
                 })
                 .await;
             match res {
