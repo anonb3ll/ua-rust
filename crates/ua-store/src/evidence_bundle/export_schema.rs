@@ -133,6 +133,29 @@ const DELIVERABLE_RELEASE_FIELDS: &[(&str, FieldType)] = &[
     ("actor", Actor),
 ];
 
+/// `agent.cost.recorded` (`docs/cost-ledger.md` §5): the explicit
+/// allow-list. No field carries free text.
+const COST_RECORDED_FIELDS: &[(&str, FieldType)] = &[
+    ("org_id", Label),
+    ("cost_event_id", FieldType::Ulid),
+    ("run_id", Id),
+    ("task_id", Int),
+    ("session_id", Id),
+    ("attempt", Int),
+    ("source", Enum(&["executor_parsed", "harness_reported", "gateway_reported", "manual_reconcile"])),
+    ("billing", Enum(&["api", "subscription", "local", "unknown"])),
+    ("provider", Label),
+    ("model", Label),
+    ("input_tokens", Int),
+    ("output_tokens", Int),
+    ("cache_read_tokens", Int),
+    ("cache_write_tokens", Int),
+    ("reasoning_tokens", Int),
+    ("cost_microusd", Int),
+    ("cost_complete", Bool),
+    ("actor", Actor),
+];
+
 /// The verified principal kinds a recorded pair can name (S5).
 const PRINCIPAL_KINDS: &[&str] = &["agent", "node", "user", "system"];
 
@@ -329,6 +352,12 @@ pub static CHANNEL_RULES: &[ChannelRule] = &[
     ),
     export("agent.task.completed", &[("task_id", Int), ("actor", Actor)]),
     export("agent.session.reaped", &[("session_ids", IdArray), ("count", Int), ("actor", Actor)]),
+    // Cost ledger (`ua-cost/src/record.rs`, `docs/cost-ledger.md` §5): ids,
+    // enums, counts and integer micro-USD only. `cost_record` refuses a run
+    // or session id that is not an `Id`, and a provider or model that is not
+    // a `Label`; the idempotency key and the caller's label are never in the
+    // payload. The payload's `org_id` decides the row's owner.
+    export("agent.cost.recorded", COST_RECORDED_FIELDS),
     // Evidence key store and checkpoints (`ua-store/src/evidence.rs`).
     export("evidence.key.added", &[("key_id", Label), ("algorithm", Label), ("actor", Actor)]),
     export("evidence.key.retired", &[("key_id", Label), ("retired_at", Timestamp), ("actor", Actor)]),
@@ -566,6 +595,48 @@ mod tests {
                 row_owner(ch, &json!({ "agent": "builder-1", "task_id": 1 }), Some("builder-1"), &AllOwned),
                 RowOwner::Unknown,
                 "{ch}"
+            );
+        }
+    }
+
+    /// `agent.cost.recorded` exports in clear in both bundle classes with its
+    /// typed fields, its owner is its payload `org_id`, and a key outside the
+    /// allow-list or a mistyped value stubs the whole row.
+    #[test]
+    fn cost_recorded_rows_export_typed_fields_only() {
+        use crate::evidence_bundle::{RowOwner, row_owner};
+        let row = json!({
+            "org_id": "default", "cost_event_id": "01JF0000000000000000000000", "run_id": "run-1",
+            "task_id": 7, "session_id": "sess-1", "attempt": 1, "source": "harness_reported",
+            "billing": "api", "provider": "anthropic", "model": "model-a", "input_tokens": 10,
+            "output_tokens": 5, "cache_read_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0,
+            "cost_microusd": 1250, "cost_complete": true,
+            "actor": {"org_id": "default", "kind": "agent", "id": "agent-1"},
+        });
+        for class in [HUB, ORG] {
+            assert_eq!(schema_stub_class("agent.cost.recorded", &row, class), None);
+        }
+        let mut unknown = row.clone();
+        unknown["cost_microusd"] = Value::Null;
+        unknown["provider"] = Value::Null;
+        assert_eq!(schema_stub_class("agent.cost.recorded", &unknown, HUB), None);
+        assert_eq!(row_owner("agent.cost.recorded", &row, Some("builder-1"), &AllOwned), RowOwner::Default);
+        let mut foreign = row.clone();
+        foreign["org_id"] = json!("org-b");
+        assert_eq!(row_owner("agent.cost.recorded", &foreign, None, &AllOwned), RowOwner::Foreign);
+        for (k, v) in [
+            ("idempotency_key", json!("builder-1:run-1:1")),
+            ("agent_label", json!("builder-1")),
+            ("model", json!("model with spaces")),
+            ("cost_microusd", json!(1.5)),
+            ("billing", json!("free")),
+        ] {
+            let mut bad = row.clone();
+            bad[k] = v;
+            assert_eq!(
+                schema_stub_class("agent.cost.recorded", &bad, HUB),
+                Some(CLASS_UNLISTED_PAYLOAD),
+                "{k}"
             );
         }
     }

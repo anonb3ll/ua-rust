@@ -5131,6 +5131,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ua-cost"
+version = "0.1.0"
+dependencies = [
+ "jiff 1.0.1",
+ "serde_json",
+ "ua-core",
+ "ua-store",
+]
+
+[[package]]
 name = "ua-deliverables"
 version = "0.1.0"
 dependencies = [
@@ -5357,6 +5367,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "ua-core",
+ "ua-cost",
  "ua-deliverables",
  "ua-graph",
  "ua-ingress",
