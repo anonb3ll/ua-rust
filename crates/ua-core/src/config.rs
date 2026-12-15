@@ -417,6 +417,10 @@ pub struct Config {
     /// Days to retain finished dispatch run logs under `$home/runs` before the
     /// lease reaper prunes them. Default 30; 0 disables automatic pruning.
     pub dispatch_log_retention_days: u64,
+    /// Hours a stored tool output (`run_cmd`'s `output_handle`, read with
+    /// `tool_output_read`) is kept. Default 24, at most 720; 0 stores nothing,
+    /// so a truncated `run_cmd` returns no handle.
+    pub tool_output_retention_hours: u64,
     /// Directory of reviewed YAML workflow definitions read by `workflow_list`
     /// and `workflow_run`. Defaults to `$home/workflows`. Definitions are
     /// executable: review a change to this directory like code.
@@ -943,6 +947,7 @@ impl Default for Config {
             dispatch_lease_seconds: 300,
             dispatch_reaper_interval_s: None,
             dispatch_log_retention_days: 30,
+            tool_output_retention_hours: 24,
             workflow_dir: None,
             routines_enabled: false,
             autonomy_max_time_s: 3600.0,

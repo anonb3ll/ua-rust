@@ -124,6 +124,7 @@ const READ_ONLY: &[&str] = &[
     "slack_parse_command",
     "system_doctor",
     "task_list",
+    "tool_output_read",
     "vault_archive_plan",
     "vault_briefing_digest",
     "vault_links",
