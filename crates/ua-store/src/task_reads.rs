@@ -88,3 +88,62 @@ pub fn task_updated_at(
         .collect::<Result<_, _>>()?;
     Ok(rows)
 }
+
+/// Summary of an active (`status = 'doing'`) task claimed by an agent, used by
+/// compaction-resume (`SessionStart` with `source = compact | resume`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedTaskSummary {
+    pub id: i64,
+    pub title: String,
+    pub status: String,
+    pub priority: String,
+    pub project: String,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub evidence_ref: Option<String>,
+    pub notes: Option<String>,
+    pub updated_at: String,
+}
+
+/// The most recently updated `doing` task in `org_id` claimed by
+/// `(agent_id, label)`. Compares `claimed_by_id` first when present and falls
+/// back to `claimed_by` only when `claimed_by_id IS NULL` (in Rust, avoiding a
+/// label-keyed SQL predicate).
+pub fn active_claimed_task_for_agent(
+    conn: &Connection,
+    org_id: &str,
+    agent_id: Option<&str>,
+    label: &str,
+) -> UaResult<Option<ClaimedTaskSummary>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, title, status, priority, project, branch, worktree_path, evidence_ref, \
+                notes, updated_at, claimed_by_id, claimed_by \
+           FROM tasks \
+          WHERE org_id = ?1 AND status = 'doing' \
+          ORDER BY updated_at DESC, id DESC LIMIT 100",
+    )?;
+    let mut rows = stmt.query(params![org_id])?;
+    while let Some(r) = rows.next()? {
+        let claimed_by_id: Option<String> = r.get(10)?;
+        let claimed_by: Option<String> = r.get(11)?;
+        let mine = match claimed_by_id.as_deref() {
+            Some(cid) => agent_id.is_some_and(|aid| aid == cid),
+            None => claimed_by.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(label)),
+        };
+        if mine {
+            return Ok(Some(ClaimedTaskSummary {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                status: r.get(2)?,
+                priority: r.get(3)?,
+                project: r.get(4)?,
+                branch: r.get(5)?,
+                worktree_path: r.get(6)?,
+                evidence_ref: r.get(7)?,
+                notes: r.get(8)?,
+                updated_at: r.get(9)?,
+            }));
+        }
+    }
+    Ok(None)
+}

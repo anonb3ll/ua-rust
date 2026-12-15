@@ -1192,9 +1192,7 @@ each open accepted contradiction touching a note already in the pack,
 deduplicated against earlier sections, eligible far sides only, deterministic
 order (link creation, then ids), cut by the same prefix budget rule,
 `citation.section = "contradictions"`, `why` naming the counterpart. Proposed
-contradictions never enter the pack and never attenuate confidence. Still to
-build: entity matches, team reach (with `memory.scope.v2`), the `session_packet`
-replacement, hook delivery and its marker, and the MCP resource.
+contradictions never enter the pack and never attenuate confidence. **Slice P5 (built, task #3056).** `session_packet`'s old `related_memory` FTS path is removed; `session_packet` now calls `context_pack` through the governed registry with the caller's own credential (`ACP_SESSION_ALLOWED_TOOLS` admits `context_pack`, and `SessionGrant::narrow` pins it to the grant's own `task_id` and refuses `query` or cross-task ids; a grant or policy that denies `context_pack` leaves `memory: []` with `context_pack.denied = true`). `session_start` wires `include_packet` and `recall_prior_packet` to `session_packet`. `context_pack` accepts optional `format = "hook"` (and `POST /api/inbox/session` delivers a full bounded block on `source = "compact" | "resume"` with live hub state — claimed task, stage/goal/focus, graded checks at head, open PRs/heads, recent evidence events, open errors — placed before the context pack) rendered inside a fresh random 128-bit marker fence (`<<<UA_MEMORY_PACK:<32-hex>:BEGIN>>>` / `:END>>>`) that strips every occurrence of the marker and delimiter prefix from untrusted text and injects only verified-human and caller-owned notes (listing all other matching notes by id and escaped title only). MCP exposes `ua://memory/context-pack`, `ua://tasks/{id}/context-pack`, and `ua://memory/context-pack/{query}` through `Registry::call`. Still to build: entity matches and team reach (with `memory.scope.v2`).
 
 **Delivery and fencing.** Delivery is per harness through harness-config
 bundles: a session-start hook where the harness has one, otherwise a rules line

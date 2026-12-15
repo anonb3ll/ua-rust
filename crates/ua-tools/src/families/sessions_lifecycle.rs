@@ -49,7 +49,8 @@ pub const PACKET_SCHEMA: &str = "ua.session_packet.v1";
 pub const PACKET_BYTE_LIMIT: usize = 16_384;
 const NOTES_LIMIT: usize = 400;
 const SPEC_LIMIT: usize = 200;
-const MEMORY_LIMIT: usize = 5;
+/// Token budget passed to `context_pack` when assembling `session_packet`.
+const PACKET_MEMORY_BUDGET: i64 = 1_500;
 const DELEGATION_LIMIT: usize = 5;
 const APPROVAL_LIMIT: usize = 5;
 const EVENT_LIMIT: usize = 10;
@@ -138,71 +139,12 @@ pub struct PacketArgs {
     pub agent: Option<String>,
 }
 
-fn fts_query(text: &str) -> Option<String> {
-    let toks = token_set(text);
-    let toks: Vec<String> = toks.into_iter().take(8).map(|t| format!("\"{t}\"")).collect();
-    (!toks.is_empty()).then(|| toks.join(" OR "))
+struct PacketBase {
+    packet: Value,
+    task_id: Option<i64>,
 }
 
-/// The live notes `scope` can see related to `text`, best match first, along
-/// with the visible notes each live note superseded. Candidate matching and
-/// BM25 scoring run strictly over eligible notes, so a note the caller cannot
-/// see never takes a slot or shifts a visible note's score or order
-/// (`docs/memory.md` §3). The supersession lineage is read under the same
-/// scope (`MEMORY_SCOPE_S`), so an invisible superseded note never leaks
-/// through it either.
-fn related_memory(
-    conn: &Connection,
-    scope: &ReadScope,
-    text: &str,
-    limit: usize,
-) -> (Vec<Value>, Vec<Value>) {
-    let toks: Vec<String> = token_set(text).into_iter().take(8).collect();
-    if toks.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let Ok(rows) = ua_memory::search::related_memory_rows(conn, scope, &toks, limit) else {
-        return (Vec::new(), Vec::new());
-    };
-    let live_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-    // A failed lineage read yields no lineage, never an unscoped guess.
-    let lineage = ua_memory::search::superseded_lineage_rows(conn, scope, &live_ids).unwrap_or_default();
-    let mut memory = Vec::new();
-    let mut superseded_decisions = Vec::new();
-    for r in rows {
-        let mut row = json!({
-            "id": r.id,
-            "title": r.title,
-            "snippet": safe_text(&r.content, SPEC_LIMIT),
-            "author": r.author,
-            "epistemic": r.epistemic,
-            "confidence": r.confidence,
-            "evidence": r.evidence,
-            "valid_from": r.valid_from,
-        });
-        let mut sup_ids = Vec::new();
-        for s in lineage.iter().filter(|s| s.superseded_by == r.id) {
-            let mut entry = json!({
-                "id": s.id,
-                "title": s.title,
-                "valid_from": s.valid_from,
-                "superseded_by": r.id,
-                "superseded_by_title": r.title,
-            });
-            mark_untrusted(&mut entry, "memory", s.author.as_deref());
-            sup_ids.push(s.id.clone());
-            superseded_decisions.push(entry);
-        }
-        if !sup_ids.is_empty() {
-            row["supersedes"] = json!(sup_ids);
-        }
-        mark_untrusted(&mut row, "memory", r.author.as_deref());
-        memory.push(row);
-    }
-    (memory, superseded_decisions)
-}
-
-fn build_packet(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResult<Value> {
+fn build_packet_base(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResult<PacketBase> {
     let sid = a.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
     if a.task_id.is_none() && sid.is_none() {
         return Err(UaError::invalid("pass task_id or session_id"));
@@ -321,12 +263,6 @@ fn build_packet(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResult<Va
     let lifecycle =
         event_rows(conn, &reader, sid_str.as_deref(), task_id, Some("agent.lifecycle."), LIFECYCLE_LIMIT);
 
-    let scope = ReadScope::for_caller(conn, &ctx.caller)?;
-    let (memory, superseded_decisions) = task
-        .as_ref()
-        .map(|t| related_memory(conn, &scope, t["title"].as_str().unwrap_or(""), MEMORY_LIMIT))
-        .unwrap_or_default();
-
     let experience = match task_id {
         Some(t) => query_rows(
             conn,
@@ -439,8 +375,9 @@ fn build_packet(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResult<Va
         "delegations": delegations,
         "approvals": approvals,
         "recent_events": recent_events,
-        "memory": memory,
-        "superseded_decisions": superseded_decisions,
+        "memory": [],
+        "superseded_decisions": [],
+        "context_pack": Value::Null,
         "experience": experience,
         "prior_handoff": prior_handoff,
         "lifecycle": lifecycle,
@@ -450,7 +387,7 @@ fn build_packet(conn: &Connection, a: &PacketArgs, ctx: &ToolCtx) -> UaResult<Va
         "context_epoch": Value::Null,
         "workflow": workflow,
     });
-    Ok(bound_packet(packet))
+    Ok(PacketBase { packet, task_id })
 }
 
 fn query_rows<P: rusqlite::Params>(
@@ -553,9 +490,298 @@ fn bound_packet(mut packet: Value) -> Value {
     packet
 }
 
+/// Build a bounded `session_packet` for `ctx`, sourcing its `memory` section
+/// through a governed `context_pack` call with the caller's own credential so
+/// session-grant narrowing, profile, and policy rules apply.
+pub(crate) async fn build_packet_for_caller(
+    ctx: &ToolCtx,
+    session_id: Option<String>,
+    task_id: Option<i64>,
+) -> UaResult<Value> {
+    let args = PacketArgs { task_id, session_id, agent: None };
+    session_packet(ctx.clone(), args).await
+}
+
 async fn session_packet(ctx: ToolCtx, a: PacketArgs) -> UaResult<Value> {
     let hub = ctx.hub.clone();
-    hub.db().read_async(move |conn| build_packet(conn, &a, &ctx)).await
+    let ctx_base = ctx.clone();
+    let base = hub.db().read_async(move |conn| build_packet_base(conn, &a, &ctx_base)).await?;
+    let mut packet = base.packet;
+
+    if let Some(tid) = base.task_id {
+        let pack_args = json!({ "task_id": tid, "budget": PACKET_MEMORY_BUDGET });
+        match crate::builtin_registry_shared().call(&ctx.hub, &ctx.caller, "context_pack", pack_args).await {
+            Ok(pack) => {
+                let raw_items = pack.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+                let live_ids: Vec<String> = raw_items
+                    .iter()
+                    .filter_map(|it| it.get("id").and_then(Value::as_str).map(str::to_string))
+                    .collect();
+                let caller = ctx.caller.clone();
+                let lineage = if live_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    hub.db()
+                        .read_async(move |conn| {
+                            let scope = ReadScope::for_caller(conn, &caller)?;
+                            Ok(ua_memory::search::superseded_lineage_rows(conn, &scope, &live_ids)
+                                .unwrap_or_default())
+                        })
+                        .await
+                        .unwrap_or_default()
+                };
+                let mut memory = Vec::with_capacity(raw_items.len());
+                let mut superseded_decisions = Vec::new();
+                for it in raw_items {
+                    let id = it.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let title = it.get("title").cloned().unwrap_or(Value::Null);
+                    let content = it.get("content").and_then(Value::as_str).unwrap_or("");
+                    let mut row = json!({
+                        "id": id,
+                        "title": title,
+                        "snippet": safe_text(content, SPEC_LIMIT),
+                        "author": it.get("author").cloned().unwrap_or(Value::Null),
+                        "epistemic": it.get("epistemic").cloned().unwrap_or(Value::Null),
+                        "confidence": it.get("confidence").cloned().unwrap_or(Value::Null),
+                        "evidence": it.get("evidence").cloned().unwrap_or_else(|| json!([])),
+                        "valid_from": it.get("valid_from").cloned().unwrap_or(Value::Null),
+                        "section": it.get("section").cloned().unwrap_or(Value::Null),
+                        "why": it.get("why").cloned().unwrap_or(Value::Null),
+                        "tokens": it.get("tokens").cloned().unwrap_or(Value::Null),
+                        "citation": it.get("citation").cloned().unwrap_or(Value::Null),
+                        "owner_type": it.get("owner_type").cloned().unwrap_or(Value::Null),
+                        "owner_id": it.get("owner_id").cloned().unwrap_or(Value::Null),
+                        "owner_verified": it.get("owner_verified").cloned().unwrap_or(Value::Null),
+                    });
+                    let mut sup_ids = Vec::new();
+                    for s in lineage.iter().filter(|s| s.superseded_by == id) {
+                        let mut entry = json!({
+                            "id": s.id,
+                            "title": s.title,
+                            "valid_from": s.valid_from,
+                            "superseded_by": id,
+                            "superseded_by_title": title,
+                        });
+                        mark_untrusted(&mut entry, "memory", s.author.as_deref());
+                        sup_ids.push(s.id.clone());
+                        superseded_decisions.push(entry);
+                    }
+                    if !sup_ids.is_empty() {
+                        row["supersedes"] = json!(sup_ids);
+                    }
+                    if let Some(trust) = it.get("trust") {
+                        row["trust"] = trust.clone();
+                    } else {
+                        let author = row["author"].as_str().map(str::to_string);
+                        mark_untrusted(&mut row, "memory", author.as_deref());
+                    }
+                    memory.push(row);
+                }
+                packet["memory"] = json!(memory);
+                packet["superseded_decisions"] = json!(superseded_decisions);
+                packet["context_pack"] = json!({
+                    "budget": pack.get("budget").cloned().unwrap_or(Value::Null),
+                    "tokens_used": pack.get("tokens_used").cloned().unwrap_or(Value::Null),
+                    "candidates": pack.get("candidates").cloned().unwrap_or(Value::Null),
+                    "omitted": pack.get("omitted").cloned().unwrap_or(Value::Null),
+                    "stopped_at": pack.get("stopped_at").cloned().unwrap_or(Value::Null),
+                    "token_estimate": pack.get("token_estimate").cloned().unwrap_or(Value::Null),
+                });
+            }
+            Err(UaError::Denied { reason, .. }) => {
+                // Caller's grant or policy denied `context_pack`: never fall back
+                // to an unscoped read; leave memory empty and record the denial.
+                packet["memory"] = json!([]);
+                packet["superseded_decisions"] = json!([]);
+                packet["context_pack"] = json!({ "denied": true, "reason": reason });
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    Ok(bound_packet(packet))
+}
+
+/// Extract PR URLs and PR/head references from task `evidence_ref` and `notes`.
+fn extract_pr_refs(evidence_ref: Option<&str>, notes: Option<&str>) -> Vec<String> {
+    static PR_RX: OnceLock<Regex> = OnceLock::new();
+    let rx = PR_RX.get_or_init(|| {
+        Regex::new(r"https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pull/\d+(?:\s*@\s*[0-9a-f]{7,40})?")
+            .expect("pr url regex compiles")
+    });
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for text in [evidence_ref, notes].into_iter().flatten() {
+        for m in rx.find_iter(text) {
+            let s = m.as_str().to_string();
+            if seen.insert(s.clone()) {
+                out.push(s);
+                if out.len() >= 5 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Build a bounded, 128-bit-fenced hook block for `SessionStart` delivery
+/// (including compaction/resume when `source` is `"compact"` or `"resume"`,
+/// #3056). Deterministic, no LLM, and calls `context_pack` through the governed
+/// registry with the caller's own credential.
+pub async fn build_hook_resume_block(
+    hub: &crate::Hub,
+    caller: &ua_core::Caller,
+    session_id: &str,
+    source: &str,
+    explicit_task_id: Option<i64>,
+    budget: i64,
+) -> UaResult<ua_memory::pack::RenderedHookPack> {
+    let is_compact_or_resume = matches!(source, "compact" | "resume");
+    let caller_agent_id = match caller.principal() {
+        Some((ua_core::PrincipalKind::Agent, id)) => Some(id.to_string()),
+        _ => None,
+    };
+
+    // Resolve the caller's active claimed task and live hub state on compact/resume.
+    let live_state = if is_compact_or_resume {
+        let org = caller.org_id.clone();
+        let aid = caller_agent_id.clone();
+        let label = caller.label.clone();
+        let sid = session_id.to_string();
+        let src = source.to_string();
+        let reader = EventReader::new(hub.cfg(), caller);
+        hub.db()
+            .read_async(move |conn| {
+                let claimed =
+                    ua_store::task_reads::active_claimed_task_for_agent(conn, &org, aid.as_deref(), &label)?;
+                let chosen = match (claimed, explicit_task_id) {
+                    (Some(c), _) => Some(c),
+                    (None, Some(tid)) => ua_store::task_reads::task_title(conn, &org, tid)?.map(|title| {
+                        ua_store::task_reads::ClaimedTaskSummary {
+                            id: tid,
+                            title,
+                            status: "open".into(),
+                            priority: "med".into(),
+                            project: String::new(),
+                            branch: None,
+                            worktree_path: None,
+                            evidence_ref: None,
+                            notes: None,
+                            updated_at: String::new(),
+                        }
+                    }),
+                    (None, None) => None,
+                };
+                let Some(t) = chosen else {
+                    return Ok(None);
+                };
+                let wf = super::continuity::packet_section(conn, &org, Some(t.id));
+                let mut checks = Vec::new();
+                let mut failing_checks = Vec::new();
+                let mut contradicted_checks = Vec::new();
+                let mut open_errors = Vec::new();
+                let (
+                    mut workflow_stage,
+                    mut workflow_goal,
+                    mut workflow_done,
+                    mut workflow_focus,
+                    mut head_sha,
+                ) = (None, None, None, None, None);
+                if let Some(w) = &wf {
+                    workflow_stage = w["stage"].as_str().map(str::to_string);
+                    head_sha = w["head_sha"].as_str().map(str::to_string);
+                    workflow_goal = w["capsule"]["goal"].as_str().map(|s| safe_text(s, SPEC_LIMIT));
+                    workflow_done = w["capsule"]["done"].as_str().map(|s| safe_text(s, SPEC_LIMIT));
+                    workflow_focus = w["capsule"]["focus"].as_str().map(|s| safe_text(s, SPEC_LIMIT));
+                    if let Some(map) = w["checks"].as_object() {
+                        for (name, grade) in map {
+                            checks.push(ua_memory::pack::LiveCheckSummary {
+                                name: name.clone(),
+                                grade: grade.as_str().unwrap_or("unknown").to_string(),
+                            });
+                        }
+                    }
+                    if let Some(arr) = w["failing"].as_array() {
+                        for c in arr.iter().filter_map(Value::as_str) {
+                            failing_checks.push(c.to_string());
+                            open_errors.push(format!("failing check: {c}"));
+                        }
+                    }
+                    if let Some(arr) = w["contradicted"].as_array() {
+                        for c in arr.iter().filter_map(Value::as_str) {
+                            contradicted_checks.push(c.to_string());
+                            open_errors.push(format!("contradicted check: {c}"));
+                        }
+                    }
+                }
+                let raw_events = event_rows(conn, &reader, Some(&sid), Some(t.id), None, 5);
+                let evidence_events: Vec<ua_memory::pack::LiveEventSummary> = raw_events
+                    .iter()
+                    .map(|e| ua_memory::pack::LiveEventSummary {
+                        seq: e["seq"].as_i64().unwrap_or(0),
+                        channel: e["channel"].as_str().unwrap_or("").to_string(),
+                        kind: e["kind"].as_str().map(str::to_string),
+                        tool: e["tool"].as_str().map(str::to_string),
+                        created_at: e["created_at"].as_str().unwrap_or("").to_string(),
+                    })
+                    .collect();
+                for e in &raw_events {
+                    let ch = e["channel"].as_str().unwrap_or("");
+                    let k = e["kind"].as_str().unwrap_or("");
+                    if ch.contains("error") || k.contains("fail") || k.contains("error") {
+                        open_errors
+                            .push(format!("event seq={} {ch} kind={k}", e["seq"].as_i64().unwrap_or(0)));
+                    }
+                }
+                let pr_refs = extract_pr_refs(t.evidence_ref.as_deref(), t.notes.as_deref());
+                Ok(Some(ua_memory::pack::LiveHubState {
+                    source: src,
+                    session_id: sid,
+                    task_id: t.id,
+                    task_title: safe_text(&t.title, SPEC_LIMIT),
+                    task_status: t.status,
+                    task_priority: t.priority,
+                    task_project: t.project,
+                    branch: t.branch,
+                    worktree_path: t.worktree_path,
+                    evidence_ref: t.evidence_ref.map(|v| safe_text(&v, SPEC_LIMIT)),
+                    pr_refs,
+                    workflow_stage,
+                    workflow_goal,
+                    workflow_done,
+                    workflow_focus,
+                    head_sha,
+                    checks,
+                    failing_checks,
+                    contradicted_checks,
+                    evidence_events,
+                    open_errors,
+                }))
+            })
+            .await?
+    } else {
+        None
+    };
+
+    let target_task = live_state.as_ref().map(|s| s.task_id).or(explicit_task_id);
+    let mut pack_args = json!({ "budget": budget.clamp(1, 8_000), "format": "hook" });
+    if let Some(tid) = target_task {
+        pack_args["task_id"] = json!(tid);
+    }
+    let pack = match crate::builtin_registry_shared().call(hub, caller, "context_pack", pack_args).await {
+        Ok(v) => v,
+        Err(UaError::Denied { .. }) => json!({ "items": [] }),
+        Err(e) => return Err(e),
+    };
+
+    Ok(ua_memory::pack::render_hook_block(
+        &pack,
+        caller_agent_id.as_deref(),
+        Some(&caller.label),
+        live_state.as_ref(),
+        ua_memory::pack::DEFAULT_HOOK_MAX_CHARS,
+    ))
 }
 
 // --- propose_session_learnings ---------------------------------------------------------------
@@ -779,6 +1005,25 @@ fn proposal_relpath(inbox: &str, session_id: &str) -> String {
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
         .collect();
     format!("{inbox}/Session-Learning-{safe}.md")
+}
+
+/// Build an OR-joined FTS5 token query for `propose_session_learnings` deduplication.
+fn fts_query(text: &str) -> Option<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-') {
+        let t = raw.to_ascii_lowercase();
+        if t.len() >= 3 && !terms.contains(&t) {
+            terms.push(t);
+            if terms.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.into_iter().map(|t| format!("\"{t}\"")).collect::<Vec<_>>().join(" OR "))
+    }
 }
 
 /// Drop candidates that repeat each other, a live memory note `scope` can

@@ -322,6 +322,33 @@ async fn mcp_task_and_memory_resources_match_tool_authorization_and_visibility()
     );
     assert_eq!(b_tool_task_err["error"], "not_found");
 
+    // 4b. Equivalence: cross-org task context-pack read via URI answers `not_found`
+    //     (-32002) identically to `context_pack`.
+    let b_tool_cp_err = mcp_tool_err(
+        &hub,
+        TOKEN_B1,
+        &sid_b1,
+        14,
+        "context_pack",
+        json!({ "task_id": task_a_id, "budget": 1500 }),
+    )
+    .await;
+    let b_res_cp_err = mcp_rpc(
+        &hub,
+        TOKEN_B1,
+        &sid_b1,
+        15,
+        "resources/read",
+        json!({ "uri": format!("ua://tasks/{task_a_id}/context-pack") }),
+    )
+    .await;
+    assert_eq!(b_res_cp_err["error"]["code"], MCP_RESOURCE_NOT_FOUND, "{b_res_cp_err}");
+    assert_eq!(
+        b_res_cp_err["error"]["data"], b_tool_cp_err,
+        "cross-org task context-pack resource error drifted from context_pack"
+    );
+    assert_eq!(b_tool_cp_err["error"], "not_found");
+
     // 5. Authorized listing and scoped reads for Org A owner (builder-1) and Org B.
     let res_list = mcp_rpc(&hub, TOKEN_A1, &sid_a1, 2, "resources/list", json!({})).await;
     let uris: Vec<&str> = res_list["result"]["resources"]
@@ -336,6 +363,7 @@ async fn mcp_task_and_memory_resources_match_tool_authorization_and_visibility()
             "ua://tasks/open",
             "ua://tasks/doing",
             "ua://memory/recent",
+            "ua://memory/context-pack",
             "ua://plans",
             "ua://vault/notes",
             "ua://org/chart",
@@ -354,6 +382,8 @@ async fn mcp_task_and_memory_resources_match_tool_authorization_and_visibility()
         tmpls,
         vec![
             "ua://tasks/{id}/packet",
+            "ua://tasks/{id}/context-pack",
+            "ua://memory/context-pack/{query}",
             "ua://memory/{id}",
             "ua://memory/search/{query}",
             "ua://plans/{id}",
@@ -407,6 +437,53 @@ async fn mcp_task_and_memory_resources_match_tool_authorization_and_visibility()
     assert!(a_search_text.contains("Architecture Decision 1"), "{a_search_text}");
     assert!(!a_search_text.contains("Org B Shared Note"), "{a_search_text}");
 
+    // Context-pack MCP resources: static default, task-scoped, and query-scoped.
+    let a_cp_default =
+        mcp_rpc(&hub, TOKEN_A1, &sid_a1, 8, "resources/read", json!({ "uri": "ua://memory/context-pack" }))
+            .await;
+    let a_cp_default_text = a_cp_default["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(a_cp_default_text.contains("\"hook_block\""), "{a_cp_default_text}");
+    assert!(!a_cp_default_text.contains("Org B Shared Note"), "{a_cp_default_text}");
+
+    let a_cp_task = mcp_rpc(
+        &hub,
+        TOKEN_A1,
+        &sid_a1,
+        9,
+        "resources/read",
+        json!({ "uri": format!("ua://tasks/{task_a_id}/context-pack") }),
+    )
+    .await;
+    let a_cp_task_text = a_cp_task["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(a_cp_task_text.contains("\"items\""), "{a_cp_task_text}");
+    assert!(!a_cp_task_text.contains("Org B Shared Note"), "{a_cp_task_text}");
+
+    let a_cp_query = mcp_rpc(
+        &hub,
+        TOKEN_A1,
+        &sid_a1,
+        10,
+        "resources/read",
+        json!({ "uri": "ua://memory/context-pack/governed%20MCP" }),
+    )
+    .await;
+    let a_cp_query_text = a_cp_query["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(a_cp_query_text.contains("Architecture Decision 1"), "{a_cp_query_text}");
+    assert!(!a_cp_query_text.contains("Org B Shared Note"), "{a_cp_query_text}");
+
+    // Peer in Org A does not see builder-1's private note via context-pack query resource.
+    let a2_cp_query = mcp_rpc(
+        &hub,
+        TOKEN_A2,
+        &sid_a2,
+        6,
+        "resources/read",
+        json!({ "uri": "ua://memory/context-pack/Scratchpad" }),
+    )
+    .await;
+    let a2_cp_query_text = a2_cp_query["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(!a2_cp_query_text.contains("Builder 1 Private Scratchpad"), "{a2_cp_query_text}");
+
     let b_tasks =
         mcp_rpc(&hub, TOKEN_B1, &sid_b1, 6, "resources/read", json!({ "uri": "ua://tasks/open" })).await;
     let b_tasks_text = b_tasks["result"]["contents"][0]["text"].as_str().unwrap();
@@ -459,7 +536,7 @@ async fn mcp_task_and_memory_resources_match_tool_authorization_and_visibility()
             Ok(rows)
         })
         .unwrap();
-    for expected in ["task_list", "session_packet", "memory_get", "memory_search"] {
+    for expected in ["task_list", "session_packet", "context_pack", "memory_get", "memory_search"] {
         assert!(
             audited_tools.iter().any(|t| t == expected),
             "missing governed tool_calls audit row for {expected}: {audited_tools:?}"

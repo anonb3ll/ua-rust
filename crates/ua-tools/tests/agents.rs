@@ -175,11 +175,46 @@ async fn session_start_is_idempotent() {
         reg.call(&hub, &a, "session_end", json!({"session_id": sid, "status": "weird"})).await.unwrap_err();
     assert_eq!(err.code(), "invalid_argument");
 
-    // Packets are not available; the result says so instead of failing.
+    // `include_packet: true` builds a real session packet through `context_pack`.
     let packet =
         call(&reg, &hub, &a, "session_start", json!({"kind": "interactive", "include_packet": true})).await;
-    assert!(packet["packet"].is_null());
-    assert!(packet["packet_unavailable"].is_string());
+    assert_eq!(packet["packet"]["schema"], "ua.session_packet.v1", "{packet}");
+    assert!(packet.get("packet_unavailable").is_none(), "{packet}");
+
+    // `recall_prior_packet: true` recalls the most recent ended session on the same task.
+    let task_id = call(&reg, &hub, &a, "task_add", json!({"title": "Recall prior packet task"})).await["id"]
+        .as_i64()
+        .unwrap();
+    let prior = call(
+        &reg,
+        &hub,
+        &a,
+        "session_start",
+        json!({"kind": "interactive", "task_id": task_id, "external_session_id": "prior-pkt"}),
+    )
+    .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    call(&reg, &hub, &a, "session_end", json!({"session_id": prior, "summary": "Captured prior state"}))
+        .await;
+    let recalled = call(
+        &reg,
+        &hub,
+        &a,
+        "session_start",
+        json!({
+            "kind": "interactive",
+            "task_id": task_id,
+            "external_session_id": "next-pkt",
+            "recall_prior_packet": true
+        }),
+    )
+    .await;
+    assert_eq!(recalled["recalled_from_session_id"], prior, "{recalled}");
+    assert_eq!(recalled["recalled_packet"]["schema"], "ua.session_packet.v1", "{recalled}");
+    assert_eq!(recalled["recalled_packet"]["session"]["id"], prior, "{recalled}");
+    assert!(recalled.get("packet_unavailable").is_none(), "{recalled}");
 }
 
 #[tokio::test]

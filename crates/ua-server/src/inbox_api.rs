@@ -158,6 +158,35 @@ async fn session_register(
         Some(Value::Bool(b)) => *b,
         Some(_) => return err(StatusCode::BAD_REQUEST, "wake must be a boolean"),
     };
+    let source = match inbox_field(&body, "source") {
+        Ok(Some(s)) => {
+            if !matches!(s.as_str(), "startup" | "compact" | "resume" | "clear") {
+                return err(StatusCode::BAD_REQUEST, "source must be one of startup, compact, resume, clear");
+            }
+            Some(s)
+        }
+        Ok(None) => None,
+        Err(r) => return *r,
+    };
+    let include_context_pack = match body.get("include_context_pack") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return err(StatusCode::BAD_REQUEST, "include_context_pack must be a boolean"),
+    };
+    let task_id = match body.get("task_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(n) if n > 0 => Some(n),
+            _ => return err(StatusCode::BAD_REQUEST, "task_id must be a positive integer"),
+        },
+    };
+    let budget = match body.get("budget") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_i64() {
+            Some(n) if (1..=8_000).contains(&n) => Some(n),
+            _ => return err(StatusCode::BAD_REQUEST, "budget must be an integer between 1 and 8000"),
+        },
+    };
 
     let mut start_args = json!({
         "kind": INBOX_SESSION_KIND,
@@ -165,6 +194,9 @@ async fn session_register(
     });
     if let Some(h) = host {
         start_args["host"] = json!(h);
+    }
+    if let Some(tid) = task_id {
+        start_args["task_id"] = json!(tid);
     }
     if let Some(c) = cwd {
         start_args["meta"] = json!({ "cwd": c });
@@ -205,13 +237,40 @@ async fn session_register(
         false
     };
 
-    Json(json!({
+    let mut out = json!({
         "session_id": session_id,
         "agent": caller.label,
         "wake": wake,
         "wake_granted": wake_granted,
-    }))
-    .into_response()
+    });
+    let is_compact_or_resume = matches!(source.as_deref(), Some("compact" | "resume"));
+    if is_compact_or_resume || include_context_pack {
+        let effective_source = source.as_deref().unwrap_or("startup");
+        let default_budget = if is_compact_or_resume { 4_000 } else { 2_000 };
+        match ua_tools::families::sessions_lifecycle::build_hook_resume_block(
+            &state.hub,
+            &caller,
+            &session_id,
+            effective_source,
+            task_id,
+            budget.unwrap_or(default_budget),
+        )
+        .await
+        {
+            Ok(rendered) => {
+                out["context_pack_mode"] =
+                    json!(if is_compact_or_resume { "compaction_resume" } else { "startup" });
+                out["context_pack_block"] = json!(rendered.text);
+                out["context_pack_marker"] = json!(rendered.marker);
+                out["injected_note_ids"] = json!(rendered.injected_ids);
+                out["pointer_note_ids"] = json!(rendered.pointer_ids);
+                out["context_pack_truncated"] = json!(rendered.truncated);
+            }
+            Err(e) => return tool_err(&e),
+        }
+    }
+
+    Json(out).into_response()
 }
 
 /// `GET /api/inbox/summary`: read-only digest of the caller's unread mail,
