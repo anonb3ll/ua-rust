@@ -925,3 +925,494 @@ async fn another_principals_rows_under_the_same_run_id_never_change_a_run() {
     assert_eq!(group(&billing, json!("api"))["runs"], 1);
     assert_eq!(group(&billing, json!("api"))["events"], 2);
 }
+
+// --- Slice S2 (task #3078): policy.yaml budgets, budget_status, warnings, overrides ---
+
+struct PolicyHub {
+    h: H,
+    _dir: tempfile::TempDir,
+    policy_path: std::path::PathBuf,
+}
+
+impl PolicyHub {
+    fn new(policy_yaml: &str) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("policy.yaml");
+        std::fs::write(&policy_path, policy_yaml).unwrap();
+        let mut cfg = Config::for_home(dir.path());
+        cfg.policy_file = Some(policy_path.clone());
+        cfg.human_identities = vec!["operator".into()];
+        let hub = Hub::in_memory(cfg).unwrap();
+        add_org(&hub, ORG_B);
+        Self { h: H { hub, reg: builtin_registry() }, _dir: dir, policy_path }
+    }
+
+    fn set_policy(&self, yaml: &str) {
+        std::fs::write(&self.policy_path, yaml).unwrap();
+        ua_tools::policy::invalidate(&self.policy_path);
+    }
+
+    async fn bound(&self, label: &str, org: &str) -> Caller {
+        let plain = agent(label, org, None);
+        self.h.ok(&plain, "agent_heartbeat", json!({})).await;
+        let (l, o) = (label.to_string(), org.to_string());
+        let id: String = self
+            .h
+            .hub
+            .db()
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT agent_id FROM agents WHERE label = ?1 AND org_id = ?2",
+                    [&l, &o],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        agent(label, org, Some(&id))
+    }
+}
+
+fn budget_entry<'a>(status: &'a Value, name: &str) -> &'a Value {
+    status["budgets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["budget_name"] == name)
+        .unwrap_or_else(|| panic!("budget {name:?} missing from {status}"))
+}
+
+#[tokio::test]
+async fn malformed_policy_budgets_fail_closed_across_every_org() {
+    let bad_yaml = r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: bad-org-lifetime
+    scope: org
+    period: lifetime
+    limit_usd: "10.00"
+"#;
+    let ph = PolicyHub::new(bad_yaml);
+    let a = agent("builder-1", DEFAULT_ORG, Some("agent-a-0001"));
+    let b = agent("builder-b", ORG_B, Some("agent-b-0001"));
+
+    // Both organizations fail closed with `policy_unavailable` on governed calls.
+    for who in [&a, &b] {
+        let e1 = ph.h.err(who, "budget_status", json!({})).await;
+        assert_eq!(reason(&e1), "policy_unavailable", "{}: {e1:?}", who.label);
+        let e2 = ph.h.err(who, "cost_record", spend("k-fail")).await;
+        assert_eq!(reason(&e2), "policy_unavailable", "{}: {e2:?}", who.label);
+    }
+
+    // Also reject unknown keys and reserve > limit fail-closed.
+    ph.set_policy(
+        r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: bad-unknown
+    scope: org
+    period: day
+    limit_usd: "10.00"
+    mystery_field: true
+"#,
+    );
+    assert_eq!(reason(&ph.h.err(&a, "budget_status", json!({})).await), "policy_unavailable");
+
+    ph.set_policy(
+        r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: bad-reserve
+    scope: org
+    period: day
+    limit_usd: "10.00"
+    run_reserve_usd: "15.00"
+"#,
+    );
+    assert_eq!(reason(&ph.h.err(&a, "budget_status", json!({})).await), "policy_unavailable");
+}
+
+#[tokio::test]
+async fn budget_status_reports_committed_open_runs_and_uncovered_unknown_runs() {
+    let policy_yaml = r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: org-monthly-zero-reserve
+    scope: org
+    org_id: default
+    period: month
+    limit_usd: "10.00"
+    warn_pct: 80
+    action: block
+  - name: builder-daily-reserved
+    scope: agent
+    org_id: default
+    agents: ["builder-*"]
+    period: day
+    limit_usd: "10.00"
+    warn_pct: 50
+    run_reserve_usd: "2.00"
+    action: block
+  - name: task-lifetime
+    scope: task
+    period: lifetime
+    limit_usd: "5.00"
+    warn_pct: 60
+    run_reserve_usd: "1.00"
+    action: warn
+"#;
+    let ph = PolicyHub::new(policy_yaml);
+    let a = ph.bound("builder-1", DEFAULT_ORG).await;
+    let aid = a.principal_id.clone().unwrap();
+    let op = operator();
+
+    let task_id = ph.h.ok(&a, "task_add", json!({ "title": "Budgeted work" })).await["id"].as_i64().unwrap();
+
+    // 1. Record a priced api run ($3.00) on task_id.
+    ph.h.record(&a, with(&spend("r1:1"), json!({ "run_id": "r1", "task_id": task_id, "cost_usd": "3.00" })))
+        .await;
+
+    // 2. Record an incomplete unknown-cost run with partial known spend ($0.50 on attempt 1,
+    //    unpriced attempt 2 -> sticky unknown_cost).
+    ph.h.record(&a, with(&spend("r2:1"), json!({ "run_id": "r2", "task_id": task_id, "cost_usd": "0.50" })))
+        .await;
+    ph.h.record(
+        &a,
+        with(
+            &spend("r2:2"),
+            json!({ "run_id": "r2", "task_id": task_id, "attempt": 2, "cost_complete": false }),
+        ),
+    )
+    .await;
+
+    // 3. Record a subscription run ($99 notional) -> $0 budget charge.
+    ph.h.record(
+        &a,
+        with(
+            &spend("r3:1"),
+            json!({ "run_id": "r3", "task_id": task_id, "billing": "subscription", "cost_usd": "99.00" }),
+        ),
+    )
+    .await;
+
+    // 4. Seed one active open dispatch_run (`run-open-1`) with no cost events yet.
+    ph.h.sql(&format!(
+        "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, created_at, updated_at, org_id, agent_id) \
+         VALUES ('run-open-1', {task_id}, 'builder-1', 'running', 'builder-1', \
+                 '2026-12-15T00:00:00+00:00', '2026-12-15T00:00:00+00:00', 'default', '{aid}');"
+    ));
+
+    let st = ph.h.ok(&a, "budget_status", json!({ "task_id": task_id })).await;
+
+    // Zero-reserve org budget: committed = $3.50, uncovered_unknown_runs = 1, uncovered_unknown_microusd = $0.50.
+    let org_b = budget_entry(&st, "org-monthly-zero-reserve");
+    assert_eq!(org_b["committed_microusd"], 3_500_000, "{org_b}");
+    assert_eq!(org_b["limit_microusd"], 10_000_000);
+    assert_eq!(org_b["effective_limit_microusd"], 10_000_000);
+    assert_eq!(org_b["remaining_microusd"], 6_500_000);
+    assert_eq!(org_b["open_run_reserve_microusd"], 0);
+    assert_eq!(org_b["uncovered_unknown_runs"], 1, "CTO bar item 6: {org_b}");
+    assert_eq!(org_b["uncovered_unknown_microusd"], 500_000, "CTO bar item 6: {org_b}");
+    assert_eq!(org_b["state"], "ok");
+
+    // Reserved agent budget ($2.00 reserve):
+    // recorded_known ($3.50) + 1 unknown finished run * $2.00 + 1 open run * $2.00 = $7.50 -> warning (>= 50%).
+    let ag_b = budget_entry(&st, "builder-daily-reserved");
+    assert_eq!(ag_b["committed_microusd"], 7_500_000, "{ag_b}");
+    assert_eq!(ag_b["open_run_reserve_microusd"], 2_000_000, "{ag_b}");
+    assert_eq!(ag_b["uncovered_unknown_runs"], 0, "reserved budget covers unknown runs: {ag_b}");
+    assert_eq!(ag_b["uncovered_unknown_microusd"], 0, "{ag_b}");
+    assert_eq!(ag_b["state"], "warning");
+
+    // Task lifetime budget ($5.00 limit, $1.00 reserve):
+    // $3.50 + $1.00 (unknown r2) + $1.00 (open run-open-1) = $5.50 >= $5.00 -> exhausted!
+    let t_b = budget_entry(&st, "task-lifetime");
+    assert_eq!(t_b["period_key"], "total");
+    assert_eq!(t_b["committed_microusd"], 5_500_000, "{t_b}");
+    assert_eq!(t_b["remaining_microusd"], 0);
+    assert_eq!(t_b["state"], "exhausted");
+
+    // Non-operator cannot inspect another principal's budget status; operator can.
+    let e =
+        ph.h.err(&a, "budget_status", json!({ "principal_id": "agent-other", "agent_label": "builder-2" }))
+            .await;
+    assert_eq!(reason(&e), "operator_authorization_required");
+    let op_st =
+        ph.h.ok(&op, "budget_status", json!({ "principal_id": aid, "agent_label": "builder-1" })).await;
+    assert_eq!(budget_entry(&op_st, "builder-daily-reserved")["committed_microusd"], 7_500_000);
+}
+
+#[tokio::test]
+async fn cost_record_emits_deduplicated_budget_warnings_per_period_key() {
+    let policy_yaml = r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: org-warn-cap
+    scope: org
+    org_id: default
+    period: month
+    limit_usd: "10.00"
+    warn_pct: 80
+    action: warn
+"#;
+    let ph = PolicyHub::new(policy_yaml);
+    let a = agent("builder-1", DEFAULT_ORG, Some("agent-a-0001"));
+
+    // Below threshold ($5.00 / $10.00 = 50% < 80%): no warning.
+    let r1 = ph.h.record(&a, with(&spend("w1"), json!({ "cost_usd": "5.00" }))).await;
+    assert_eq!(r1["budget_warnings"], json!([]), "{r1}");
+    assert_eq!(ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.budget.warning'"), 0);
+
+    // Unpriced run (sticky unknown_cost) + $3.50 crosses 80% ($8.50 / $10.00):
+    // emits exactly ONE `agent.budget.warning` reporting `uncovered_unknown_runs: 1`.
+    ph.h.record(&a, with(&spend("w-unk"), json!({ "run_id": "u1", "cost_complete": false }))).await;
+    let r2 = ph.h.record(&a, with(&spend("w2"), json!({ "cost_usd": "3.50" }))).await;
+    let warns = r2["budget_warnings"].as_array().unwrap();
+    assert_eq!(warns.len(), 1, "{r2}");
+    assert_eq!(warns[0]["budget_name"], "org-warn-cap");
+    assert_eq!(warns[0]["state"], "warning");
+    assert_eq!(warns[0]["uncovered_unknown_runs"], 1);
+    assert!(warns[0]["ledger_ulid"].is_string(), "first crossing emits ledger event: {r2}");
+    assert_eq!(ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.budget.warning'"), 1);
+
+    // Second spend in the same period_key returns the warning summary in response
+    // but deduplicates the ledger event (`ledger_ulid: null`, still 1 event row).
+    let r3 = ph.h.record(&a, with(&spend("w3"), json!({ "cost_usd": "2.00" }))).await;
+    assert_eq!(r3["budget_warnings"][0]["state"], "exhausted", "{r3}");
+    assert!(r3["budget_warnings"][0]["ledger_ulid"].is_null(), "deduped in same period_key: {r3}");
+    assert_eq!(
+        ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.budget.warning'"),
+        1,
+        "agent.budget.warning must be deduplicated per (org, budget, scope, period_key)"
+    );
+    ph.h.verify_ledger();
+}
+
+#[tokio::test]
+async fn budget_override_request_requires_operator_approval_and_revoke_restores_cap() {
+    let policy_yaml = r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: org-cap
+    scope: org
+    org_id: default
+    period: month
+    limit_usd: "10.00"
+    warn_pct: 80
+    action: block
+"#;
+    let ph = PolicyHub::new(policy_yaml);
+    let a = ph.bound("builder-1", DEFAULT_ORG).await;
+    let op = operator();
+    // A verified non-operator person (`ActorKind::Person`, org member — NOT a hub `ActorKind::Human` operator)
+    // and a coordinator-profile agent: neither holds `Authority::Operator`.
+    ph.h.sql(
+        "INSERT INTO users (id, created_at) VALUES ('user-member-1', '2026-01-01T00:00:00+00:00');
+         INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+         VALUES ('default', 'user-member-1', 'member-human', 'member', 'operator', '2026-01-01T00:00:00+00:00');",
+    );
+    let plain_person = Caller {
+        label: "member-human".into(),
+        kind: ActorKind::Person,
+        profile: Profile::Coordinator,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: Some(PrincipalKind::User),
+        principal_id: Some("user-member-1".into()),
+    };
+    let coord_agent = Caller {
+        label: "coord-bot".into(),
+        kind: ActorKind::Agent,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: Some("coord-s".into()),
+        transport: Transport::Mcp,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+
+    // Exhaust the $10.00 cap.
+    ph.h.record(&a, with(&spend("ov-1"), json!({ "cost_usd": "10.00" }))).await;
+    let before = ph.h.ok(&a, "budget_status", json!({})).await;
+    assert_eq!(budget_entry(&before, "org-cap")["state"], "exhausted");
+
+    // 1. Agent calls `budget_override_request` -> parks for human approval.
+    let req_args = json!({
+        "budget_name": "org-cap",
+        "scope_kind": "org",
+        "scope_id": "default",
+        "extra_usd": "15.00",
+        "expires_in_seconds": 3600,
+        "reason": "Release emergency headroom"
+    });
+    let pending = ph.h.err(&a, "budget_override_request", req_args.clone()).await;
+    let approval_id = match pending {
+        UaError::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected ApprovalRequired, got {other:?}"),
+    };
+
+    // 2. Neither a non-operator person member nor a coordinator agent can approve a budget override.
+    for non_op in [&plain_person, &coord_agent] {
+        let bad_appr =
+            ph.h.err(non_op, "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+        assert_eq!(bad_appr.code(), "denied", "{}: {bad_appr:?}", non_op.label);
+    }
+
+    // 3. Human holding `Authority::Operator` approves it.
+    ph.h.ok(&op, "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+
+    // 4. Replaying the exact request consumes the approval receipt and inserts `budget_overrides`.
+    let granted = ph.h.ok(&a, "budget_override_request", req_args.clone()).await;
+    let override_id = granted["override_id"].as_str().unwrap().to_string();
+    assert_eq!(granted["extra_microusd"], 15_000_000, "{granted}");
+    assert_eq!(granted["approval_id"], approval_id);
+    assert_eq!(
+        ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.budget.override_granted'"),
+        1
+    );
+
+    // 5. Effective limit is now $25.00 ($10 spent -> 40% -> `ok`!).
+    let during = ph.h.ok(&a, "budget_status", json!({})).await;
+    let b_during = budget_entry(&during, "org-cap");
+    assert_eq!(b_during["active_override_microusd"], 15_000_000, "{b_during}");
+    assert_eq!(b_during["effective_limit_microusd"], 25_000_000);
+    assert_eq!(b_during["remaining_microusd"], 15_000_000);
+    assert_eq!(b_during["state"], "ok");
+
+    // 6. Replaying again without a new approval parks a fresh approval (receipt was one-time!).
+    let again = ph.h.err(&a, "budget_override_request", req_args).await;
+    assert!(matches!(again, UaError::ApprovalRequired { .. }), "{again:?}");
+
+    // 7. Non-operator cannot revoke; operator revokes and cap immediately reverts to `exhausted`.
+    let bad_rev = ph.h.err(&a, "budget_override_revoke", json!({ "override_id": override_id })).await;
+    assert_eq!(bad_rev.code(), "denied", "{bad_rev:?}");
+    let revoked = ph.h.ok(&op, "budget_override_revoke", json!({ "override_id": override_id })).await;
+    assert!(revoked["revoked_at"].is_string(), "{revoked}");
+    assert_eq!(
+        ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.budget.override_revoked'"),
+        1
+    );
+
+    let after = ph.h.ok(&a, "budget_status", json!({})).await;
+    let b_after = budget_entry(&after, "org-cap");
+    assert_eq!(b_after["active_override_microusd"], 0, "{b_after}");
+    assert_eq!(b_after["effective_limit_microusd"], 10_000_000);
+    assert_eq!(b_after["state"], "exhausted");
+    ph.h.verify_ledger();
+}
+
+#[tokio::test]
+async fn budget_overrides_and_status_isolate_two_organizations_and_enforce_profiles() {
+    let policy_yaml = r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: shared-task-cap
+    scope: task
+    period: lifetime
+    limit_usd: "10.00"
+  - name: org-a-only
+    scope: org
+    org_id: default
+    period: month
+    limit_usd: "20.00"
+  - name: org-b-only
+    scope: org
+    org_id: org-b
+    period: month
+    limit_usd: "30.00"
+"#;
+    let ph = PolicyHub::new(policy_yaml);
+    let a = agent("builder-1", DEFAULT_ORG, Some("agent-a-0001"));
+    let b = agent("builder-b", ORG_B, Some("agent-b-0001"));
+    let op = operator();
+
+    let task_a = ph.h.ok(&a, "task_add", json!({ "title": "Org A task" })).await["id"].as_i64().unwrap();
+
+    // Org A sees only `org-a-only`; Org B sees only `org-b-only`.
+    let st_a = ph.h.ok(&a, "budget_status", json!({})).await;
+    let names_a: Vec<&str> =
+        st_a["budgets"].as_array().unwrap().iter().map(|x| x["budget_name"].as_str().unwrap()).collect();
+    assert_eq!(names_a, vec!["org-a-only"]);
+
+    let st_b = ph.h.ok(&b, "budget_status", json!({})).await;
+    let names_b: Vec<&str> =
+        st_b["budgets"].as_array().unwrap().iter().map(|x| x["budget_name"].as_str().unwrap()).collect();
+    assert_eq!(names_b, vec!["org-b-only"]);
+
+    // Org B cannot inspect Org A's task budget or request a task override on Org A's task (`not_found`).
+    assert_eq!(ph.h.err(&b, "budget_status", json!({ "task_id": task_a })).await.code(), "not_found");
+    assert_eq!(
+        ph.h.err(
+            &b,
+            "budget_override_request",
+            json!({
+                "budget_name": "shared-task-cap",
+                "scope_kind": "task",
+                "scope_id": task_a.to_string(),
+                "extra_usd": "5.00",
+                "expires_in_seconds": 3600,
+                "reason": "cross-org probe"
+            }),
+        )
+        .await
+        .code(),
+        "not_found"
+    );
+
+    // Org B cannot request an override on `org-a-only` (`not_found`).
+    assert_eq!(
+        ph.h.err(
+            &b,
+            "budget_override_request",
+            json!({
+                "budget_name": "org-a-only",
+                "scope_kind": "org",
+                "scope_id": "org-b",
+                "extra_usd": "5.00",
+                "expires_in_seconds": 3600,
+                "reason": "wrong org budget"
+            }),
+        )
+        .await
+        .code(),
+        "not_found"
+    );
+
+    // Profile matrix check:
+    assert!(Profile::Developer.allows_tool("budget_status"));
+    assert!(Profile::Developer.allows_tool("budget_override_request"));
+    assert!(!Profile::Developer.allows_tool("budget_override_revoke"));
+    assert!(Profile::Research.allows_tool("budget_status"));
+    assert!(!Profile::Research.allows_tool("budget_override_request"));
+    assert!(Profile::Reviewer.allows_tool("budget_status"));
+    assert!(!Profile::Reviewer.allows_tool("budget_override_request"));
+    assert!(!Profile::Reviewer.allows_tool("budget_override_revoke"));
+    assert!(Profile::Operator.allows_tool("budget_status"));
+    assert!(Profile::Operator.allows_tool("budget_override_request"));
+    assert!(Profile::Operator.allows_tool("budget_override_revoke"));
+    assert!(!Profile::Public.allows_tool("budget_status"));
+    assert!(!Profile::AcpSession.allows_tool("budget_status"));
+    // Smoke-check operator calling revoke on missing id -> not_found.
+    assert_eq!(
+        ph.h.err(&op, "budget_override_revoke", json!({ "override_id": "01JF0000000000000000000000" }))
+            .await
+            .code(),
+        "not_found"
+    );
+}

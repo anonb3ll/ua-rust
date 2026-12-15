@@ -29,13 +29,19 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{Caller, UaError, UaResult};
-use ua_cost::{Billing, GroupBy, NewEvent, Principal, Rounding, RunFence, Source, Tokens};
+use ua_cost::{
+    Billing, BudgetScope, GroupBy, NewEvent, NewOverride, Principal, Rounding, RunFence, Source, Tokens,
+};
 use ua_org::authz::{Authority, Authz};
 use ua_store::cost_events;
 
+use crate::approvals::{self, GateOutcome};
 use crate::registry::{Registry, ToolCtx, tool};
 
 pub use ua_cost::schema::{SCHEMA, TENANT_PART};
+
+/// Tool name of the always-gated budget override request (`docs/cost-ledger.md` §7.3).
+pub(crate) const OVERRIDE_REQUEST_TOOL: &str = "budget_override_request";
 
 /// A USD amount: a decimal string (`"0.0125"`, exact) or a finite
 /// non-negative JSON number (parsed by its shortest decimal form).
@@ -298,17 +304,296 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
         cost_complete: a.cost_complete.unwrap_or(true),
     };
     ev.validate()?;
+    let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
     let originator = ctx.caller.label.clone();
     let fence = if is_operator { RunFence::Waived } else { RunFence::Enforced };
-    let rec = ctx.hub.db().write_async(move |tx| ua_cost::record(tx, &ev, &originator, fence)).await?;
+    let now = jiff::Timestamp::now();
+    let (rec, budget_warnings) = ctx
+        .hub
+        .db()
+        .write_async(move |tx| {
+            let rec = ua_cost::record(tx, &ev, &originator, fence)?;
+            let mut warnings = Vec::new();
+            if !rec.duplicate && !budgets.is_empty() {
+                let evals = ua_cost::evaluate_matching_budgets(
+                    tx,
+                    &budgets,
+                    &ev.org_id,
+                    &ev.principal.id,
+                    &ev.principal.label,
+                    ev.task_id,
+                    now,
+                )?;
+                for eval in &evals {
+                    if eval.state != ua_cost::BudgetState::Ok {
+                        let ulid = ua_cost::emit_warning_if_needed(tx, eval, &originator)?;
+                        warnings.push(eval.to_warning_json(ulid.as_deref()));
+                    }
+                }
+            }
+            Ok((rec, warnings))
+        })
+        .await?;
     Ok(json!({
         "ok": true,
         "cost_event_id": rec.cost_event_id,
         "ledger_ulid": rec.ledger_ulid,
         "duplicate": rec.duplicate,
-        // Budget evaluation lands in slices S2 and S3.
-        "budget_warnings": [],
+        "budget_warnings": budget_warnings,
+        // Hard-stop run halts (`dispatch.v6.run_halt`) land in slice S3.
         "budget_stop": null,
+    }))
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetStatusArgs {
+    /// Optional budget name filter.
+    #[serde(default)]
+    pub budget_name: Option<String>,
+    /// Optional task id in your organization (evaluates matching `task` budgets).
+    #[serde(default)]
+    pub task_id: Option<i64>,
+    /// Operator only: inspect `agent` budgets for another principal id.
+    #[serde(default)]
+    pub principal_id: Option<String>,
+    /// Operator only: agent label paired with `principal_id` for glob matching.
+    #[serde(default)]
+    pub agent_label: Option<String>,
+}
+
+/// Scope kind for budget overrides (`docs/cost-ledger.md` §7.3).
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BudgetScopeArg {
+    Org,
+    Agent,
+    Task,
+}
+
+impl From<BudgetScopeArg> for BudgetScope {
+    fn from(s: BudgetScopeArg) -> Self {
+        match s {
+            BudgetScopeArg::Org => BudgetScope::Org,
+            BudgetScopeArg::Agent => BudgetScope::Agent,
+            BudgetScopeArg::Task => BudgetScope::Task,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OverrideRequestArgs {
+    /// Name of a configured budget rule in `policy.yaml` that applies to your org.
+    pub budget_name: String,
+    /// `org`, `agent`, or `task` (must match the named budget's scope).
+    pub scope_kind: BudgetScopeArg,
+    /// Target identifier: `org_id` for `org`, `principal_id` for `agent`, or
+    /// canonical decimal `task_id` string (e.g. `"42"`) for `task`.
+    pub scope_id: String,
+    /// Extra headroom in US dollars (strictly positive; decimal string or number).
+    pub extra_usd: UsdAmount,
+    /// Override lifetime in seconds (`1..=604800`, max 7 days).
+    pub expires_in_seconds: i64,
+    /// Why extra headroom is requested (1-500 characters).
+    pub reason: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OverrideRevokeArgs {
+    /// ULID of the active `budget_overrides` row in your organization.
+    pub override_id: String,
+}
+
+async fn budget_status(ctx: ToolCtx, a: BudgetStatusArgs) -> UaResult<Value> {
+    let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
+    let is_op = operator(&ctx);
+    let own = own_principal(&ctx.caller);
+    let target_pid = trimmed(a.principal_id);
+    let target_label = trimmed(a.agent_label);
+    if (target_pid.is_some() || target_label.is_some()) && !is_op {
+        return Err(operator_required("inspecting another principal's budget status"));
+    }
+    let principal_id = target_pid.unwrap_or_else(|| own.id.clone());
+    let agent_label = target_label.unwrap_or_else(|| own.label.clone());
+    let budget_filter = trimmed(a.budget_name);
+    let org = ctx.caller.org_id.clone();
+    let task_id = a.task_id;
+    let now = jiff::Timestamp::now();
+
+    let filtered: Vec<ua_cost::BudgetRule> = match budget_filter.as_deref() {
+        Some(name) => budgets.into_iter().filter(|b| b.name == name).collect(),
+        None => budgets,
+    };
+
+    let (org_clone, pid_clone, lbl_clone) = (org.clone(), principal_id.clone(), agent_label.clone());
+    let evals = ctx
+        .hub
+        .db()
+        .read_async(move |c| {
+            if let Some(tid) = task_id
+                && !cost_events::task_exists(c, &org_clone, tid)?
+            {
+                return Err(UaError::not_found(format!("no task with id {tid}")));
+            }
+            ua_cost::evaluate_matching_budgets(c, &filtered, &org_clone, &pid_clone, &lbl_clone, task_id, now)
+        })
+        .await?;
+
+    let items: Vec<Value> = evals.iter().map(ua_cost::BudgetEvaluation::to_status_json).collect();
+    Ok(json!({
+        "ok": true,
+        "org_id": org,
+        "principal_id": principal_id,
+        "task_id": task_id,
+        "budgets": items,
+    }))
+}
+
+async fn budget_override_request(ctx: ToolCtx, a: OverrideRequestArgs) -> UaResult<Value> {
+    let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
+    let org = ctx.caller.org_id.clone();
+    let scope_kind: BudgetScope = a.scope_kind.into();
+    let budget_name = a.budget_name.trim().to_string();
+    let scope_id = a.scope_id.trim().to_string();
+    let reason = a.reason.trim().to_string();
+    let extra_microusd = a.extra_usd.microusd(Rounding::Down)?;
+
+    // Validate the named budget exists in policy and matches the caller's org and scope.
+    let Some(rule) = budgets.iter().find(|b| b.name == budget_name && b.matches_org(&org)) else {
+        return Err(UaError::not_found(format!(
+            "no budget named {budget_name:?} applies to organization {org:?}"
+        )));
+    };
+    if rule.scope != scope_kind {
+        return Err(UaError::invalid(format!(
+            "budget {budget_name:?} has scope '{}', not '{}'",
+            rule.scope.as_str(),
+            scope_kind.as_str()
+        )));
+    }
+
+    let preview = NewOverride {
+        org_id: org.clone(),
+        budget_name: budget_name.clone(),
+        scope_kind,
+        scope_id: scope_id.clone(),
+        extra_microusd,
+        reason: reason.clone(),
+        approval_id: 0,
+        granted_by_kind: String::new(),
+        granted_by_id: String::new(),
+        expires_in_seconds: a.expires_in_seconds,
+    };
+    preview.validate()?;
+
+    // Canonical approval payload bound to exact normalized parameters and org_id.
+    let approval_payload = json!({
+        "org_id": org,
+        "budget_name": budget_name,
+        "scope_kind": scope_kind.as_str(),
+        "scope_id": scope_id,
+        "extra_microusd": extra_microusd,
+        "expires_in_seconds": a.expires_in_seconds,
+        "reason": reason,
+    });
+
+    let cfg = ctx.hub.cfg().clone();
+    let caller = ctx.caller.clone();
+    let originator = caller.label.clone();
+    let now = jiff::Timestamp::now();
+    let task_id_opt = if scope_kind == BudgetScope::Task { scope_id.parse::<i64>().ok() } else { None };
+
+    let res = ctx
+        .hub
+        .db()
+        .write_async(move |tx| {
+            // Confirm task exists in caller's org BEFORE parking an approval.
+            if let Some(tid) = task_id_opt
+                && !cost_events::task_exists(tx, &org, tid)?
+            {
+                return Ok(Err(UaError::not_found(format!("no task with id {tid}"))));
+            }
+            let approval_id =
+                match approvals::gate(tx, &cfg, &caller, OVERRIDE_REQUEST_TOOL, &approval_payload)? {
+                    GateOutcome::Pass { approval_id } => approval_id,
+                    GateOutcome::Pending { approval_id } => {
+                        return Ok(Err(UaError::ApprovalRequired {
+                            tool: OVERRIDE_REQUEST_TOOL.into(),
+                            approval_id,
+                        }));
+                    }
+                    GateOutcome::Denied { approval_id, reason } => {
+                        return Ok(Err(UaError::denied(
+                            "approval_denied",
+                            format!("approval {approval_id} was denied: {}", reason.unwrap_or_default()),
+                        )));
+                    }
+                };
+            let approved = approvals::get(tx, &org, approval_id)?;
+            let granted_by_kind = approved.resolved_by_kind.unwrap_or_else(|| "user".to_string());
+            let granted_by_id =
+                approved.resolved_by_id.or(approved.resolved_by).unwrap_or_else(|| "operator".to_string());
+            let req = NewOverride {
+                org_id: org,
+                budget_name,
+                scope_kind,
+                scope_id,
+                extra_microusd,
+                reason,
+                approval_id,
+                granted_by_kind,
+                granted_by_id,
+                expires_in_seconds: a.expires_in_seconds,
+            };
+            let row = ua_cost::grant_override(tx, &req, now, &originator)?;
+            Ok(Ok(row))
+        })
+        .await??;
+
+    Ok(json!({
+        "ok": true,
+        "override_id": res.id,
+        "org_id": res.org_id,
+        "budget_name": res.budget_name,
+        "scope_kind": res.scope_kind,
+        "scope_id": res.scope_id,
+        "extra_microusd": res.extra_microusd,
+        "approval_id": res.approval_id,
+        "granted_by_kind": res.granted_by_kind,
+        "granted_by_id": res.granted_by_id,
+        "created_at": res.created_at,
+        "expires_at": res.expires_at,
+        "ledger_ulid": res.ledger_ulid,
+    }))
+}
+
+async fn budget_override_revoke(ctx: ToolCtx, a: OverrideRevokeArgs) -> UaResult<Value> {
+    if !operator(&ctx) {
+        return Err(operator_required("revoking a budget override"));
+    }
+    let override_id = a.override_id.trim().to_string();
+    if override_id.is_empty() {
+        return Err(UaError::invalid("override_id must not be empty"));
+    }
+    let org = ctx.caller.org_id.clone();
+    let originator = ctx.caller.label.clone();
+    let now = jiff::Timestamp::now();
+    let (row, ledger_ulid) = ctx
+        .hub
+        .db()
+        .write_async(move |tx| ua_cost::revoke_override(tx, &org, &override_id, now, &originator))
+        .await?;
+    Ok(json!({
+        "ok": true,
+        "override_id": row.id,
+        "org_id": row.org_id,
+        "budget_name": row.budget_name,
+        "scope_kind": row.scope_kind,
+        "scope_id": row.scope_id,
+        "revoked_at": row.revoked_at,
+        "ledger_ulid": ledger_ulid,
     }))
 }
 
@@ -384,5 +669,41 @@ pub fn register(r: &mut Registry) {
         )
         .family("cost")
         .read_only(),
+    );
+    r.add(
+        tool(
+            "budget_status",
+            "Evaluate configured policy.yaml budgets matching the caller's organization (and optional task_id \
+             or budget_name; operators may pass principal_id/agent_label). Returns committed_microusd, \
+             limit_microusd, effective_limit_microusd, remaining_microusd, open_run_reserve_microusd, \
+             active_override_microusd, uncovered_unknown_runs, uncovered_unknown_microusd, and state \
+             (ok | warning | exhausted) per matching budget. Fails closed (policy_unavailable) when \
+             policy_file is configured and malformed.",
+            budget_status,
+        )
+        .family("cost")
+        .read_only(),
+    );
+    r.add(
+        tool(
+            OVERRIDE_REQUEST_TOOL,
+            "Request time-bounded extra headroom on a configured budget (max 7 days). Always parks for a \
+             one-time human Authority::Operator approval bound to canonical arguments and org_id; replaying \
+             after approval consumes the receipt, inserts budget_overrides, and appends \
+             agent.budget.override_granted atomically.",
+            budget_override_request,
+        )
+        .family("cost")
+        .always_gated()
+        .gates_in_handler(),
+    );
+    r.add(
+        tool(
+            "budget_override_revoke",
+            "Operator only (human Authority::Operator): revoke an active budget override early in the \
+             caller's organization and append agent.budget.override_revoked.",
+            budget_override_revoke,
+        )
+        .family("cost"),
     );
 }

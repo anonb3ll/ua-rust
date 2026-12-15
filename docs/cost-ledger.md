@@ -4,8 +4,13 @@
 > 2026-12-15, with all three decisions of §11 approved as recommended.
 > S1 is built (task #3077): the `ua-cost` crate, the `cost.v1` schema part
 > and its tenant part, `cost_record` and `cost_rollup` (§8.1), and the
-> `agent.cost.recorded` egress rule. S2 to S4 are not built yet; until S2,
-> `cost_record` returns `budget_warnings: []` and `budget_stop: null`.
+> `agent.cost.recorded` egress rule. S2 is built (task #3078): the `budgets:`
+> block in `policy.yaml` with hub-wide fail-closed validation, `budget_status`
+> (with `uncovered_unknown_runs` / `uncovered_unknown_microusd`), deduplicated
+> `agent.budget.warning` emission from `cost_record`, `budget_override_request`
+> / `budget_override_revoke` consuming a human `Authority::Operator` approval
+> receipt, and egress rules for `agent.budget.*`. S3 and S4 are not built yet;
+> until S3, `cost_record` returns `budget_stop: null`.
 
 ## 1. Purpose
 
@@ -271,6 +276,7 @@ UTC **`period_key`** that identifies the active budget window:
 | `agent.budget.blocked` | Yes | Once per `(org_id, budget_name, scope_id, period_key)` | `org_id`, `budget_name`, `scope_kind`, `scope_id`, `period_key`, `committed_microusd`, `limit_microusd`, `reserve_microusd`, `gate`, `actor` |
 | `agent.budget.run_stop` | Yes | Once per `(org_id, budget_name, run_id, period_key)` | `org_id`, `budget_name`, `run_id`, `period_key`, `committed_microusd`, `limit_microusd`, `halt_scope`, `actor` |
 | `agent.budget.override_granted` | Yes | None (every approval is distinct) | `org_id`, `override_id`, `budget_name`, `scope_kind`, `scope_id`, `extra_microusd`, `approval_id`, `expires_at`, `actor` |
+| `agent.budget.override_revoked` | Yes | None | `org_id`, `override_id`, `budget_name`, `scope_kind`, `scope_id`, `revoked_at`, `actor` |
 
 Deduplicating warning/block/run-stop events per `period_key` prevents polling
 executors from flooding the ledger while guaranteeing the first crossing in

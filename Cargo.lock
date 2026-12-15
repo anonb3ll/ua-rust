@@ -5134,7 +5134,9 @@ dependencies = [
 name = "ua-cost"
 version = "0.1.0"
 dependencies = [
+ "globset",
  "jiff 1.0.1",
+ "rusqlite",
  "serde_json",
  "ua-core",
  "ua-store",

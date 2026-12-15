@@ -13,6 +13,7 @@
  ],
  "DEVELOPER_DENIED_TOOLS": [
   "approval_resolve",
+  "budget_override_revoke",
   "compare_migration_manifests",
   "compliance_pack_report",
   "config_revision_manage",
@@ -54,6 +55,8 @@
  "REVIEWER_DENIED_TOOLS": [
   "approval_resolve",
   "autonomous_cycle_manage",
+  "budget_override_request",
+  "budget_override_revoke",
   "cleanup_stale_worktrees",
   "compare_migration_manifests",
   "compliance_pack_report",
@@ -120,6 +123,7 @@
   "zulip_send_message"
  ],
  "RESEARCH_ALLOWED_TOOLS": [
+  "budget_status",
   "capability_catalog",
   "check_agent_capability",
   "context_pack",
@@ -186,6 +190,9 @@
   "agent_token_rotate",
   "approval_pending",
   "approval_resolve",
+  "budget_override_request",
+  "budget_override_revoke",
+  "budget_status",
   "check_agent_capability",
   "compliance_pack_report",
   "context_pack",
