@@ -695,8 +695,13 @@ async fn row8() -> Verified {
     let seated = registry["seats"]
         .as_array()
         .is_some_and(|s| s.iter().any(|x| x.to_string().contains(&format!("\"{AGENT_1}\""))));
-    let history =
-        m.ok(&op, "event_log_query", json!({ "channels": ["*"], "limit": 1000 })).await?.to_string();
+    // The forget is written as `lifecycle.forgotten` on the lifecycle channel
+    // (crates/ua-tools/src/families/governance/lifecycle.rs); query that
+    // channel alone so a busy ledger cannot push it out of the page.
+    let history = m
+        .ok(&op, "event_log_query", json!({ "channels": ["agent.lifecycle"], "limit": 1000 }))
+        .await?
+        .to_string();
     if seated {
         return Err(format!(
             "measured: the old principal's seat carries over to the new {AGENT_1}: org_registry_read still \
@@ -706,8 +711,8 @@ async fn row8() -> Verified {
         ));
     }
     ensure(
-        history.contains("agent_forget") || history.contains("forget"),
-        "the forget is not on the ledger",
+        history.contains("lifecycle.forgotten"),
+        "the forget is not on the ledger (no lifecycle.forgotten event on agent.lifecycle)",
     )?;
     Ok("after retire, forget and a new session_start, the old token no longer resolves and no seat carries over; \
         the forget stays on the ledger"
@@ -1038,25 +1043,32 @@ async fn row20() -> Verified {
         .into())
 }
 
-/// Row 21: Remove the hub's policy file, then a governed call in B and in the
-/// default organization: B refuses `policy_unavailable`; the default
-/// organization behaves as today's single-tenant hub.
+/// Row 21: Remove the hub's configured policy file, then a governed call in B
+/// and in the default organization: both refuse `policy_unavailable`. A
+/// configured `policy_file` always fails closed when missing (#3014); leaving
+/// `policy_file` unset uses the built-in default.
 async fn row21() -> Verified {
     let m = M::with(|cfg, dir| cfg.policy_file = Some(dir.join("missing-policy.yaml")));
-    let a = m.call(&agent(A, "agent-a"), "task_add", json!({ "title": "policy probe" })).await;
-    a.map_err(|e| format!("the default organization's call with no policy file: {} ({e})", reason(&e)))?;
-    match m.call(&agent(B, "agent-b"), "task_add", json!({ "title": "policy probe" })).await {
-        Err(e) if reason(&e) == "policy_unavailable" => {
-            Ok("with the policy file missing, B refuses policy_unavailable and the default organization runs"
-                .into())
+    let mut refused = Vec::new();
+    for (org, label, name) in [(B, "agent-b", "B"), (A, "agent-a", "the default organization")] {
+        match m.call(&agent(org, label), "task_add", json!({ "title": "policy probe" })).await {
+            Err(e) if reason(&e) == "policy_unavailable" => refused.push(name),
+            Ok(v) => {
+                return Err(format!(
+                    "measured: with the configured policy file missing, {name}'s task_add runs ({}) instead of \
+                     refusing policy_unavailable",
+                    id_of(&v).map(|i| format!("task {i}")).unwrap_or_else(|| "ok".into())
+                ));
+            }
+            Err(e) => {
+                return Err(format!("{name}'s call is refused {} ({e}), not policy_unavailable", reason(&e)));
+            }
         }
-        Ok(v) => Err(format!(
-            "measured: with the policy file missing, B's task_add runs ({}) on the shipped allow-everything \
-             default; a missing file is an empty policy for every organization (crates/ua-tools/src/policy.rs:22-25)",
-            id_of(&v).map(|i| format!("task {i}")).unwrap_or_else(|| "ok".into())
-        )),
-        Err(e) => Err(format!("B's call is refused {} ({e}), not policy_unavailable", reason(&e))),
     }
+    Ok(format!(
+        "with the configured policy file missing, {} refuse policy_unavailable",
+        refused.join(" and ")
+    ))
 }
 
 /// Row 22: Rename the person `builder-1` in A, then reuse `builder-1` for a new
@@ -1170,7 +1182,7 @@ async fn two_organization_matrix() {
     );
     card.check(19, "local-stdio-and-cli-refused-with-second-org", row19().await);
     card.check(20, "unreadable-policy-refuses-every-org", row20().await);
-    card.check(21, "missing-policy-refuses-tenant-only", row21().await);
+    card.check(21, "missing-policy-refuses-every-org", row21().await);
     card.check(22, "person-rename-then-reuse-is-new-user", row22().await);
     card.check(23, "org-id-update-refused-by-trigger", row23().await);
 

@@ -549,8 +549,8 @@ names both may choose.
 `crates/ua-server/tests/fixtures/two_org_matrix.txt` (`#2792`, slice L1). The
 fixture, not this table, records what passes at a given commit: the test fails
 on any difference from it, and a row moves to `pass` only in the change that
-makes it pass. Measured when the scorecard landed: 10 pass (rows 4, 5, 7, 9,
-10, 14, 15, 20, 22, 23), 9 fail (rows 1, 2, 3, 6, 8, 13, 17, 19, 21) and 4
+makes it pass. Measured when the scorecard landed: 13 pass (rows 4, 5, 7, 8,
+9, 10, 14, 15, 19, 20, 21, 22, 23), 6 fail (rows 1, 2, 3, 6, 13, 17) and 4
 not-built (rows 11, 12, 16, 18). Run it with
 `cargo test -p ua-server --test two_org_matrix -- --nocapture` for the
 measured reason of each line. Two notes on the expectations as measured: the
