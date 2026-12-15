@@ -1519,12 +1519,18 @@ async fn context_pack_hook_format_fences_and_enforces_injection_rule() {
     assert!(injected.contains(&own_id.as_str()), "{p1}");
     assert!(!injected.contains(&peer_id.as_str()), "{p1}");
 
-    // Peer note is pointer-only: id listed, body omitted, newline stripped from title.
+    // Peer note is pointer-only: id listed, body omitted, newline stripped from title,
+    // and raw `items` are dropped in hook mode so unfenced bodies never leak in the JSON envelope.
     let pointers: Vec<&str> =
         p1["pointer_ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert_eq!(pointers, vec![peer_id.as_str()], "{p1}");
     assert!(block.contains(&peer_id), "{block}");
     assert!(!block.contains("PEER_SECRET_INSTRUCTIONS_NEVER_INJECT"), "{block}");
+    assert!(p1.get("items").is_none(), "hook mode must omit raw items: {p1}");
+    assert!(
+        !p1.to_string().contains("PEER_SECRET_INSTRUCTIONS_NEVER_INJECT"),
+        "hook mode response must never contain pointer-only note body anywhere: {p1}"
+    );
 
     // Empty-anchor hook pack is allowed (e.g. startup hook with no claimed task yet).
     let empty_hook = h.ok(&a, "context_pack", json!({ "format": "hook", "budget": 1_000 })).await;

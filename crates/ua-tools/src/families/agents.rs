@@ -1656,8 +1656,9 @@ async fn session_start(ctx: ToolCtx, a: SessionStartArgs) -> UaResult<Value> {
                 "last_seen_at": row["last_seen_at"],
                 "live": row["live"],
             });
+            let effective_tid = row["task_id"].as_i64().or(task_id);
             let prior_sid: Option<String> = if recall
-                && let Some(tid) = task_id
+                && let Some(tid) = effective_tid
             {
                 tx.query_row(
                     "SELECT id FROM agent_sessions WHERE org_id = ?3 AND task_id = ?1 AND id != ?2 \
@@ -1683,11 +1684,10 @@ async fn session_start(ctx: ToolCtx, a: SessionStartArgs) -> UaResult<Value> {
         .await
         {
             Ok(pkt) => out["packet"] = pkt,
-            Err(UaError::Denied { reason, .. }) => {
+            Err(e) => {
                 out["packet"] = Value::Null;
-                out["packet_unavailable"] = json!(reason);
+                out["packet_unavailable"] = json!(e.to_string());
             }
-            Err(e) => return Err(e),
         }
     }
     if recall && effective_task.is_some() {
@@ -1698,11 +1698,10 @@ async fn session_start(ctx: ToolCtx, a: SessionStartArgs) -> UaResult<Value> {
                     .await
                 {
                     Ok(pkt) => out["recalled_packet"] = pkt,
-                    Err(UaError::Denied { reason, .. }) => {
+                    Err(e) => {
                         out["recalled_packet"] = Value::Null;
-                        out["packet_unavailable"] = json!(reason);
+                        out["packet_unavailable"] = json!(e.to_string());
                     }
-                    Err(e) => return Err(e),
                 }
             }
             None => {

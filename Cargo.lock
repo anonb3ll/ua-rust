@@ -5199,6 +5199,7 @@ dependencies = [
  "fastembed",
  "hex",
  "jiff 1.0.1",
+ "rand 0.9.5",
  "rusqlite",
  "serde_json",
  "sha2 0.11.1",

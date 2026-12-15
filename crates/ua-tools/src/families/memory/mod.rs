@@ -724,9 +724,11 @@ pub struct PackArgs {
     pub budget: i64,
     /// ISO datetime with a UTC offset: pack the notes valid at that instant.
     pub as_of: Option<String>,
-    /// Output format: `"json"` (default) or `"hook"` (adds a random 128-bit
-    /// fenced `hook_block` applying the hook injection rule: verified-human
-    /// and caller-owned notes injected, others listed by id and escaped title).
+    /// Output format: `"json"` (default) or `"hook"` (renders a 128-bit
+    /// OS-CSPRNG fenced `hook_block` applying the interim hook injection rule:
+    /// verified-human and caller-owned notes injected, others listed by id and
+    /// escaped title; team-seat injection waits for `memory.scope.v2`. Drops
+    /// raw `items` so unfenced pointer-only note bodies are never exposed).
     pub format: Option<String>,
 }
 
@@ -770,10 +772,15 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
         let rendered = ua_memory::pack::render_hook_block(
             &out,
             caller_agent_id.as_deref(),
-            Some(&ctx.caller.label),
             None,
             ua_memory::pack::DEFAULT_HOOK_MAX_CHARS,
         );
+        // Drop raw unfenced `items` in hook mode so callers (and the
+        // `ua://memory/context-pack` MCP resource) cannot accidentally inject
+        // pointer-only note bodies outside the fence. JSON callers use `format="json"`.
+        if let Some(obj) = out.as_object_mut() {
+            obj.remove("items");
+        }
         out["hook_block"] = serde_json::json!(rendered.text);
         out["fence_marker"] = serde_json::json!(rendered.marker);
         out["injected_ids"] = serde_json::json!(rendered.injected_ids);

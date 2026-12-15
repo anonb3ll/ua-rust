@@ -247,12 +247,13 @@ async fn session_register(
     if is_compact_or_resume || include_context_pack {
         let effective_source = source.as_deref().unwrap_or("startup");
         let default_budget = if is_compact_or_resume { 4_000 } else { 2_000 };
+        let effective_task_id = task_id.or_else(|| started.get("task_id").and_then(Value::as_i64));
         match ua_tools::families::sessions_lifecycle::build_hook_resume_block(
             &state.hub,
             &caller,
             &session_id,
             effective_source,
-            task_id,
+            effective_task_id,
             budget.unwrap_or(default_budget),
         )
         .await
@@ -266,7 +267,9 @@ async fn session_register(
                 out["pointer_note_ids"] = json!(rendered.pointer_ids);
                 out["context_pack_truncated"] = json!(rendered.truncated);
             }
-            Err(e) => return tool_err(&e),
+            Err(e) => {
+                out["context_pack_unavailable"] = json!(e.to_string());
+            }
         }
     }
 

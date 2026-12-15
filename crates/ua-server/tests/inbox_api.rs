@@ -1053,3 +1053,130 @@ async fn session_register_compact_and_resume_deliver_full_fenced_block_with_clai
     assert_eq!(st, StatusCode::OK, "{startup}");
     assert!(startup.get("context_pack_block").is_none(), "{startup}");
 }
+
+#[tokio::test]
+async fn session_register_compact_prefers_request_and_session_task_over_other_doing_claim_and_reads_real_row()
+{
+    let hub = TestHub::new(config());
+    let (st, _) =
+        post_inbox(&hub, "/api/inbox/session", Some(BUILDER), json!({ "external_session_id": "init" })).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Builder claims two tasks: B first, then A (so A is the most recently updated `doing` claim).
+    let (st, tb) = tool(
+        &hub,
+        BUILDER,
+        "task_add",
+        json!({
+            "title": "Two-claim target task B",
+            "priority": "high",
+            "evidence_ref": "https://github.com/example/repo/pull/202"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tb}");
+    let tid_b = tb["id"].as_i64().unwrap();
+    let (st, _) = tool(&hub, BUILDER, "task_claim", json!({ "id": tid_b })).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = tool(
+        &hub,
+        BUILDER,
+        "coordination_manage",
+        json!({
+            "action": "task_workflow_set",
+            "params": { "task_id": tid_b, "stage": "implement", "focus": "Focus strictly on task B" }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, ta) = tool(
+        &hub,
+        BUILDER,
+        "task_add",
+        json!({
+            "title": "Two-claim newer task A",
+            "priority": "low",
+            "evidence_ref": "https://github.com/example/repo/pull/101"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ta}");
+    let tid_a = ta["id"].as_i64().unwrap();
+    let (st, _) = tool(&hub, BUILDER, "task_claim", json!({ "id": tid_a })).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = tool(
+        &hub,
+        BUILDER,
+        "coordination_manage",
+        json!({
+            "action": "task_workflow_set",
+            "params": { "task_id": tid_a, "stage": "review", "focus": "Focus on task A" }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Ensure A's updated_at is strictly later than B's so fallback would pick A.
+    let (st, _) =
+        tool(&hub, BUILDER, "task_update", json!({ "id": tid_a, "append_note": "touched later" })).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Register a session bound to task B, then compact WITHOUT repeating task_id:
+    //    must resume on session-bound task B, never overridden by newer claim A.
+    let (st, _) = post_inbox(
+        &hub,
+        "/api/inbox/session",
+        Some(BUILDER),
+        json!({ "external_session_id": "sess-b", "task_id": tid_b }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, compact_session_b) = post_inbox(
+        &hub,
+        "/api/inbox/session",
+        Some(BUILDER),
+        json!({ "external_session_id": "sess-b", "source": "compact" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{compact_session_b}");
+    let blk_b = compact_session_b["context_pack_block"].as_str().unwrap();
+    assert!(
+        blk_b.contains(&format!("task #{tid_b}: Two-claim target task B [status=doing, priority=high")),
+        "{blk_b}"
+    );
+    assert!(blk_b.contains("Focus strictly on task B"), "{blk_b}");
+    assert!(blk_b.contains("https://github.com/example/repo/pull/202"), "{blk_b}");
+    assert!(
+        !blk_b.contains("Two-claim newer task A"),
+        "must not override session task B with claim A:\n{blk_b}"
+    );
+
+    // 2. Explicit request task_id for a `done` task reads its real row (status=done, priority=high),
+    //    never synthesising status=open/priority=med.
+    let (st, tc) = tool(
+        &hub,
+        BUILDER,
+        "task_add",
+        json!({ "title": "Completed historical task C", "priority": "high" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tc}");
+    let tid_c = tc["id"].as_i64().unwrap();
+    let (st, _) = tool(&hub, BUILDER, "task_update", json!({ "id": tid_c, "status": "done" })).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, compact_done) = post_inbox(
+        &hub,
+        "/api/inbox/session",
+        Some(BUILDER),
+        json!({ "external_session_id": "sess-c", "task_id": tid_c, "source": "compact" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{compact_done}");
+    let blk_c = compact_done["context_pack_block"].as_str().unwrap();
+    assert!(
+        blk_c.contains(&format!("task #{tid_c}: Completed historical task C [status=done, priority=high")),
+        "must report real status=done and priority=high:\n{blk_c}"
+    );
+}

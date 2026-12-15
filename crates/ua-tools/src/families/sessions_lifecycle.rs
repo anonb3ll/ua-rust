@@ -595,7 +595,17 @@ async fn session_packet(ctx: ToolCtx, a: PacketArgs) -> UaResult<Value> {
                 packet["superseded_decisions"] = json!([]);
                 packet["context_pack"] = json!({ "denied": true, "reason": reason });
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                // Non-denial failures (e.g. rate limit or approval required) degrade
+                // to empty memory rather than failing the whole session packet.
+                packet["memory"] = json!([]);
+                packet["superseded_decisions"] = json!([]);
+                packet["context_pack"] = json!({
+                    "unavailable": true,
+                    "error": e.code(),
+                    "reason": e.to_string(),
+                });
+            }
         }
     }
 
@@ -653,25 +663,18 @@ pub async fn build_hook_resume_block(
         let reader = EventReader::new(hub.cfg(), caller);
         hub.db()
             .read_async(move |conn| {
-                let claimed =
-                    ua_store::task_reads::active_claimed_task_for_agent(conn, &org, aid.as_deref(), &label)?;
-                let chosen = match (claimed, explicit_task_id) {
-                    (Some(c), _) => Some(c),
-                    (None, Some(tid)) => ua_store::task_reads::task_title(conn, &org, tid)?.map(|title| {
-                        ua_store::task_reads::ClaimedTaskSummary {
-                            id: tid,
-                            title,
-                            status: "open".into(),
-                            priority: "med".into(),
-                            project: String::new(),
-                            branch: None,
-                            worktree_path: None,
-                            evidence_ref: None,
-                            notes: None,
-                            updated_at: String::new(),
-                        }
-                    }),
-                    (None, None) => None,
+                // Prefer the explicitly requested / session-bound task when
+                // provided; only fall back to the caller's most recently
+                // updated `doing` claim when no task was specified. Always read
+                // the real task row (never synthesize status/priority).
+                let chosen = match explicit_task_id {
+                    Some(tid) => ua_store::task_reads::task_summary_for_org(conn, &org, tid)?,
+                    None => ua_store::task_reads::active_claimed_task_for_agent(
+                        conn,
+                        &org,
+                        aid.as_deref(),
+                        &label,
+                    )?,
                 };
                 let Some(t) = chosen else {
                     return Ok(None);
@@ -764,24 +767,51 @@ pub async fn build_hook_resume_block(
         None
     };
 
-    let target_task = live_state.as_ref().map(|s| s.task_id).or(explicit_task_id);
-    let mut pack_args = json!({ "budget": budget.clamp(1, 8_000), "format": "hook" });
-    if let Some(tid) = target_task {
+    let clamped_budget = budget.clamp(1, 8_000);
+    if let Some(st) = live_state.as_ref() {
+        // Call `context_pack` in JSON mode internally through the governed
+        // registry so `render_hook_block` can combine live task state and items
+        // into one fenced block without ever exposing raw `items` to callers.
+        let pack_args = json!({ "task_id": st.task_id, "budget": clamped_budget });
+        let pack = match crate::builtin_registry_shared().call(hub, caller, "context_pack", pack_args).await {
+            Ok(v) => v,
+            Err(_) => json!({ "items": [] }),
+        };
+        return Ok(ua_memory::pack::render_hook_block(
+            &pack,
+            caller_agent_id.as_deref(),
+            Some(st),
+            ua_memory::pack::DEFAULT_HOOK_MAX_CHARS,
+        ));
+    }
+
+    let mut pack_args = json!({ "budget": clamped_budget, "format": "hook" });
+    if let Some(tid) = explicit_task_id {
         pack_args["task_id"] = json!(tid);
     }
-    let pack = match crate::builtin_registry_shared().call(hub, caller, "context_pack", pack_args).await {
-        Ok(v) => v,
-        Err(UaError::Denied { .. }) => json!({ "items": [] }),
-        Err(e) => return Err(e),
-    };
-
-    Ok(ua_memory::pack::render_hook_block(
-        &pack,
-        caller_agent_id.as_deref(),
-        Some(&caller.label),
-        live_state.as_ref(),
-        ua_memory::pack::DEFAULT_HOOK_MAX_CHARS,
-    ))
+    match crate::builtin_registry_shared().call(hub, caller, "context_pack", pack_args).await {
+        Ok(v) => Ok(ua_memory::pack::RenderedHookPack {
+            marker: v.get("fence_marker").and_then(Value::as_str).unwrap_or("").to_string(),
+            text: v.get("hook_block").and_then(Value::as_str).unwrap_or("").to_string(),
+            injected_ids: v
+                .get("injected_ids")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default(),
+            pointer_ids: v
+                .get("pointer_ids")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default(),
+            truncated: v.get("hook_truncated").and_then(Value::as_bool).unwrap_or(false),
+        }),
+        Err(_) => Ok(ua_memory::pack::render_hook_block(
+            &json!({ "items": [] }),
+            caller_agent_id.as_deref(),
+            None,
+            ua_memory::pack::DEFAULT_HOOK_MAX_CHARS,
+        )),
+    }
 }
 
 // --- propose_session_learnings ---------------------------------------------------------------

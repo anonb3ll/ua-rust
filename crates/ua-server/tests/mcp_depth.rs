@@ -437,12 +437,16 @@ async fn mcp_task_and_memory_resources_match_tool_authorization_and_visibility()
     assert!(a_search_text.contains("Architecture Decision 1"), "{a_search_text}");
     assert!(!a_search_text.contains("Org B Shared Note"), "{a_search_text}");
 
-    // Context-pack MCP resources: static default, task-scoped, and query-scoped.
+    // Context-pack MCP resources: static default (hook mode: omits raw `items`), task-scoped, and query-scoped.
     let a_cp_default =
         mcp_rpc(&hub, TOKEN_A1, &sid_a1, 8, "resources/read", json!({ "uri": "ua://memory/context-pack" }))
             .await;
     let a_cp_default_text = a_cp_default["result"]["contents"][0]["text"].as_str().unwrap();
     assert!(a_cp_default_text.contains("\"hook_block\""), "{a_cp_default_text}");
+    assert!(
+        !a_cp_default_text.contains("\"items\""),
+        "hook resource must not expose raw items: {a_cp_default_text}"
+    );
     assert!(!a_cp_default_text.contains("Org B Shared Note"), "{a_cp_default_text}");
 
     let a_cp_task = mcp_rpc(
