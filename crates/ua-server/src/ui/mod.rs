@@ -216,7 +216,7 @@ fn flash_text(code: &str, approval: Option<i64>) -> Option<String> {
 /// One line describing a refused call.
 pub fn describe(tool: &str, e: &UaError) -> String {
     match e {
-        UaError::Denied { reason_code, reason } if reason_code == "profile_denied" => {
+        UaError::Denied { reason_code, reason, .. } if reason_code == "profile_denied" => {
             format!("{tool} is not available to your profile ({reason})")
         }
         other => crate::compat_api::public_error_message(other),

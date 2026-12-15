@@ -54,7 +54,7 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
         };
         let cessation = classify_termination(termination);
         let is_halt = halt::is_halted_run(&run)
-            || db.read(|c| ua_store::dispatch_halt::active_halt(c, &run.org_id))?.is_some();
+            || db.read(|c| ua_store::dispatch_halt::active_run_halt(c, &run.org_id, &run.run_id))?.is_some();
         let res = db.write(|tx| {
             finalize_cancellation_with_class(
                 tx,
@@ -84,10 +84,11 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
         if run.termination_outcome.is_some() {
             continue;
         }
-        // Consult the kill switch first: any live run under an active org or
-        // global halt terminates cleanly with `dispatch_halted` (class `halt`),
-        // never renewed and never reclaimed as `retryable`.
-        if db.read(|c| ua_store::dispatch_halt::active_halt(c, &run.org_id))?.is_some() {
+        // Consult the kill switch and run-scoped halts first: any live run
+        // under an active global, org, or run halt terminates cleanly with
+        // `dispatch_halted` (class `halt`), never renewed and never reclaimed
+        // as `retryable`.
+        if db.read(|c| ua_store::dispatch_halt::active_run_halt(c, &run.org_id, &run.run_id))?.is_some() {
             let termination = match run.evidence_ref.as_deref().filter(|e| e.starts_with("node:")) {
                 Some(ev) => db
                     .write(|tx| crate::families::node_queue::cancel_for_run(tx, &run.org_id, ev, ACTOR))?

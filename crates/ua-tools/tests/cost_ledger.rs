@@ -1416,3 +1416,506 @@ budgets:
         "not_found"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Slice S3 (task #3079): Hard-stop gates, run-scoped halts, and S2 follow-ups
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn concurrent_task_claims_serialize_against_remaining_budget_headroom() {
+    let policy_yaml = r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: org-headroom
+    scope: org
+    org_id: default
+    period: day
+    limit_usd: "10.00"
+    run_reserve_usd: "6.00"
+    warn_pct: 50
+    action: block
+"#;
+    let ph = PolicyHub::new(policy_yaml);
+    let a1 = ph.bound("worker-a", DEFAULT_ORG).await;
+    let a2 = ph.bound("worker-b", DEFAULT_ORG).await;
+    let t1 = ph.h.task(&a1, "task one").await;
+    let t2 = ph.h.task(&a2, "task two").await;
+    let t3 = ph.h.task(&a1, "task three").await;
+
+    // Two concurrent task_claim calls race against $10.00 headroom with a $6.00 reserve.
+    // BEGIN IMMEDIATE serializes them: exactly one is admitted and the second is refused
+    // with `budget_exceeded` and structured §7.2 details.
+    let (r1, r2) = tokio::join!(
+        ph.h.call(&a1, "task_claim", json!({ "id": t1 })),
+        ph.h.call(&a2, "task_claim", json!({ "id": t2 })),
+    );
+    let (ok_res, err) = match (r1, r2) {
+        (Ok(ok), Err(e)) | (Err(e), Ok(ok)) => (ok, e),
+        (Ok(a), Ok(b)) => panic!("only one concurrent claim may be admitted; got {a} and {b}"),
+        (Err(a), Err(b)) => panic!("one concurrent claim must succeed; got {a:?} and {b:?}"),
+    };
+    assert_eq!(ok_res["claimed"], true, "{ok_res}");
+    assert_eq!(reason(&err), "budget_exceeded", "{err:?}");
+    let wire = err.to_json();
+    assert_eq!(wire["error"], "denied");
+    assert_eq!(wire["reason_code"], "budget_exceeded");
+    assert_eq!(wire["details"]["budget"], "org-headroom", "{wire}");
+    assert_eq!(wire["details"]["scope"], "org");
+    assert_eq!(wire["details"]["committed_microusd"], 6_000_000);
+    assert_eq!(wire["details"]["limit_microusd"], 10_000_000);
+    assert_eq!(wire["details"]["effective_limit_microusd"], 10_000_000);
+    assert_eq!(wire["details"]["reserve_microusd"], 6_000_000);
+    assert_eq!(wire["details"]["override_tool"], "budget_override_request");
+
+    // `agent.budget.blocked` committed even though the claim was refused (and deduped on retry).
+    assert_eq!(
+        ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.budget.blocked'"),
+        1,
+        "first refusal must persist agent.budget.blocked"
+    );
+
+    // `task_update(status="doing")` is gated identically to a new claim and dedupes blocked event.
+    let e_upd = ph.h.err(&a1, "task_update", json!({ "id": t3, "status": "doing" })).await;
+    assert_eq!(reason(&e_upd), "budget_exceeded", "{e_upd:?}");
+    assert_eq!(
+        ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.budget.blocked'"),
+        1,
+        "agent.budget.blocked must deduplicate per (org, budget, scope, period_key)"
+    );
+    ph.h.verify_ledger();
+}
+
+/// Named regression test required by `docs/cost-ledger.md` §10:
+/// raising a run-scoped halt cancels that run's queued `node_dispatch` items
+/// atomically in the same `BEGIN IMMEDIATE` transaction and blocks claiming
+/// them without blocking sibling runs in the same organization.
+#[tokio::test]
+async fn run_halt_cancels_queued_items_and_blocks_claim_without_blocking_sibling_runs() {
+    let policy_yaml = r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: run-daily-cap
+    scope: agent
+    org_id: default
+    agents: ["worker-halted"]
+    period: day
+    limit_usd: "5.00"
+    warn_pct: 80
+    action: block
+"#;
+    let ph = PolicyHub::new(policy_yaml);
+    let halted_agent = ph.bound("worker-halted", DEFAULT_ORG).await;
+    let sibling_agent = ph.bound("worker-sibling", DEFAULT_ORG).await;
+    let halted_aid = halted_agent.principal_id.clone().unwrap();
+    let sibling_aid = sibling_agent.principal_id.clone().unwrap();
+
+    // Register nodes for both agents in the same org (`default`).
+    for (who, node) in [(&halted_agent, "node-halted"), (&sibling_agent, "node-sibling")] {
+        ph.h.ok(
+            who,
+            "node_register",
+            json!({
+                "node": node,
+                "facts": {
+                    "backends": ["codex"],
+                    "worktree_roots": [{ "path": "/tmp", "exists": true }]
+                }
+            }),
+        )
+        .await;
+    }
+
+    let t_halted = ph.h.task(&halted_agent, "halted run task").await;
+    let t_sibling = ph.h.task(&sibling_agent, "sibling run task").await;
+    let ts = "2026-12-15T00:00:00+00:00";
+
+    // Seed two live dispatch runs (`run-halted`, `run-sibling`) and queued `node_dispatch`
+    // items for both (two queued items for `run-halted`, one for `run-sibling`).
+    ph.h.sql(&format!(
+        "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, created_at, updated_at, org_id, agent_id)
+         VALUES ('run-halted', {t_halted}, 'worker-halted', 'running', 'worker-halted', '{ts}', '{ts}', 'default', '{halted_aid}'),
+                ('run-sibling', {t_sibling}, 'worker-sibling', 'running', 'worker-sibling', '{ts}', '{ts}', 'default', '{sibling_aid}');
+         INSERT INTO node_dispatch (id, node, agent, backend, prompt, cwd, settings_source, timeout_s, run_id, task_id, status, created_by, created_at, updated_at, org_id)
+         VALUES ('nd-0000000000000001', 'node-halted', 'worker-halted', 'codex', 'p1', '/tmp', 'supervised_default', 60, 'run-halted', {t_halted}, 'queued', 'worker-halted', '{ts}', '{ts}', 'default'),
+                ('nd-0000000000000002', 'node-halted', 'worker-halted', 'codex', 'p2', '/tmp', 'supervised_default', 60, 'run-halted', {t_halted}, 'queued', 'worker-halted', '{ts}', '{ts}', 'default'),
+                ('nd-0000000000000003', 'node-sibling', 'worker-sibling', 'codex', 'p3', '/tmp', 'supervised_default', 60, 'run-sibling', {t_sibling}, 'queued', 'worker-sibling', '{ts}', '{ts}', 'default');"
+    ));
+
+    // In-flight `cost_record` crosses `run-daily-cap` ($5.00 / $5.00) on `run-halted`.
+    let rec =
+        ph.h.record(
+            &halted_agent,
+            with(
+                &spend("stop-1"),
+                json!({ "run_id": "run-halted", "task_id": t_halted, "cost_usd": "5.00" }),
+            ),
+        )
+        .await;
+    assert_eq!(rec["budget_stop"], json!(true), "crossing block budget must set budget_stop=true: {rec}");
+
+    // 1. Atomicity: `cost_events`, `agent.cost.recorded`, `dispatch_run_halts`, and
+    //    deduplicated `agent.budget.run_stop` are all present together.
+    assert_eq!(ph.h.count("SELECT COUNT(*) FROM cost_events WHERE run_id = 'run-halted'"), 1);
+    assert_eq!(ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.cost.recorded'"), 1);
+    assert_eq!(
+        ph.h.count(
+            "SELECT COUNT(*) FROM dispatch_run_halts WHERE org_id = 'default' AND run_id = 'run-halted' AND cleared_at IS NULL"
+        ),
+        1
+    );
+    assert_eq!(ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.budget.run_stop'"), 1);
+
+    // 2. Both queued items belonging to `run-halted` were cancelled atomically, while
+    //    `run-sibling`'s queued item remains `queued`.
+    assert_eq!(
+        ph.h.count(
+            "SELECT COUNT(*) FROM node_dispatch WHERE run_id = 'run-halted' AND status = 'cancelled' AND cancel_requested = 1"
+        ),
+        2
+    );
+    assert_eq!(
+        ph.h.count(
+            "SELECT COUNT(*) FROM node_dispatch WHERE id = 'nd-0000000000000003' AND status = 'queued'"
+        ),
+        1
+    );
+
+    // 3. Global/org `active_halt` is NOT set, while `active_run_halt` sees ONLY `run-halted`.
+    ph.h.hub
+        .db()
+        .read(|c| {
+            assert!(ua_store::dispatch_halt::active_halt(c, DEFAULT_ORG)?.is_none());
+            assert!(ua_store::dispatch_halt::active_run_halt(c, DEFAULT_ORG, "run-halted")?.is_some());
+            assert!(ua_store::dispatch_halt::active_run_halt(c, DEFAULT_ORG, "run-sibling")?.is_none());
+            Ok(())
+        })
+        .unwrap();
+
+    // 4. Even if another queued item exists for `run-halted`, `node_claim` refuses to claim it
+    //    while claiming a sibling item on the same node, AND `node-sibling` claims `run-sibling`.
+    ph.h.sql(&format!(
+        "INSERT INTO node_dispatch (id, node, agent, backend, prompt, cwd, settings_source, timeout_s, run_id, task_id, status, created_by, created_at, updated_at, org_id)
+         VALUES ('nd-0000000000000004', 'node-halted', 'worker-halted', 'codex', 'late', '/tmp', 'supervised_default', 60, 'run-halted', {t_halted}, 'queued', 'worker-halted', '{ts}', '{ts}', 'default');"
+    ));
+    let claim_halted = ph.h.ok(&halted_agent, "node_claim", json!({ "node": "node-halted" })).await;
+    assert!(
+        claim_halted["item"].is_null(),
+        "node_claim must not claim queued item of a halted run: {claim_halted}"
+    );
+    let claim_sibling = ph.h.ok(&sibling_agent, "node_claim", json!({ "node": "node-sibling" })).await;
+    assert_eq!(
+        claim_sibling["item"]["item_id"], "nd-0000000000000003",
+        "sibling run in same org must still be claimed: {claim_sibling}"
+    );
+
+    // 5. Reaper terminates `run-halted` with `dispatch_halted`/`halt` and stamps `cleared_at`
+    //    on `dispatch_run_halts`, leaving `run-sibling` live.
+    let sweep = ua_tools::families::dispatch::reaper::reap_expired_leases(&ph.h.hub).unwrap();
+    let halted_ids: Vec<&str> =
+        sweep["halted"].as_array().unwrap().iter().filter_map(|v| v["run_id"].as_str()).collect();
+    assert_eq!(halted_ids, vec!["run-halted"], "{sweep}");
+    assert_eq!(
+        ph.h.count("SELECT COUNT(*) FROM dispatch_runs WHERE run_id = 'run-halted' AND state = 'cancelled' AND failure_reason = 'dispatch_halted' AND failure_class = 'halt'"),
+        1
+    );
+    assert_eq!(
+        ph.h.count("SELECT COUNT(*) FROM dispatch_runs WHERE run_id = 'run-sibling' AND state = 'running'"),
+        1
+    );
+    assert_eq!(
+        ph.h.count(
+            "SELECT COUNT(*) FROM dispatch_run_halts WHERE org_id = 'default' AND run_id = 'run-halted' AND cleared_at IS NOT NULL"
+        ),
+        1,
+        "terminal cancellation must clear dispatch_run_halts.cleared_at"
+    );
+    ph.h.verify_ledger();
+}
+
+#[tokio::test]
+async fn task_claim_lease_renewal_refused_and_halts_active_run_past_block_cap() {
+    let policy_yaml = r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: org-renew-cap
+    scope: org
+    org_id: default
+    period: month
+    limit_usd: "10.00"
+    run_reserve_usd: "4.00"
+    warn_pct: 80
+    action: block
+"#;
+    let ph = PolicyHub::new(policy_yaml);
+    let a = ph.bound("worker-r", DEFAULT_ORG).await;
+    let op = operator();
+    let aid = a.principal_id.clone().unwrap();
+    let tid = ph.h.task(&a, "renewable task").await;
+
+    // 1. Initial claim succeeds ($4 reserve <= $10 limit).
+    let c1 = ph.h.ok(&a, "task_claim", json!({ "id": tid })).await;
+    assert_eq!(c1["claimed"], true);
+    assert_eq!(c1["renewal"], false);
+
+    // 2. Renewal while under cap succeeds (does NOT double-charge $4 reserve).
+    let c2 = ph.h.ok(&a, "task_claim", json!({ "id": tid })).await;
+    assert_eq!(c2["claimed"], true);
+    assert_eq!(c2["renewal"], true);
+
+    // 3. Attach an active dispatch run to the task, then record $10 standalone spend to exhaust cap.
+    let ts = "2026-12-15T00:00:00+00:00";
+    ph.h.sql(&format!(
+        "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, created_at, updated_at, org_id, agent_id)
+         VALUES ('run-renew-1', {tid}, 'worker-r', 'running', 'worker-r', '{ts}', '{ts}', 'default', '{aid}');
+         UPDATE tasks SET current_run_id = 'run-renew-1', current_run_agent = 'worker-r' WHERE id = {tid};"
+    ));
+    ph.h.record(&a, with(&spend("ren-1"), json!({ "cost_usd": "10.00" }))).await;
+
+    // 4. Lease renewal is REFUSED with `budget_exceeded` AND atomically halts `run-renew-1`.
+    let err = ph.h.err(&a, "task_claim", json!({ "id": tid })).await;
+    assert_eq!(reason(&err), "budget_exceeded", "{err:?}");
+    assert_eq!(
+        ph.h.count(
+            "SELECT COUNT(*) FROM dispatch_run_halts WHERE org_id = 'default' AND run_id = 'run-renew-1' AND cleared_at IS NULL"
+        ),
+        1
+    );
+    assert_eq!(ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.budget.run_stop'"), 1);
+    assert_eq!(ph.h.count("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.budget.blocked'"), 1);
+
+    // 5. Operator grants a $10 override -> renewal succeeds again!
+    let req_args = json!({
+        "budget_name": "org-renew-cap",
+        "scope_kind": "org",
+        "scope_id": "default",
+        "extra_usd": "10.00",
+        "expires_in_seconds": 3600,
+        "reason": "Allow lease renewal"
+    });
+    let pending = ph.h.err(&a, "budget_override_request", req_args.clone()).await;
+    let approval_id = match pending {
+        UaError::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected approval_required, got {other:?}"),
+    };
+    ph.h.ok(&op, "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+    ph.h.ok(&a, "budget_override_request", req_args).await;
+
+    let c3 = ph.h.ok(&a, "task_claim", json!({ "id": tid })).await;
+    assert_eq!(c3["claimed"], true);
+    assert_eq!(c3["renewal"], true);
+    ph.h.verify_ledger();
+}
+
+#[tokio::test]
+async fn dispatch_task_and_node_dispatch_hard_stop_refuse_and_warn_admits() {
+    // 1. Block mode refuses both dispatch_task and node_dispatch before parking an approval.
+    let block_policy = r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: org-block
+    scope: org
+    org_id: default
+    period: month
+    limit_usd: "5.00"
+    action: block
+"#;
+    let ph = PolicyHub::new(block_policy);
+    let a = ph.bound("worker-d", DEFAULT_ORG).await;
+    let tid = ph.h.task(&a, "gated dispatch").await;
+    ph.h.ok(
+        &a,
+        "node_register",
+        json!({
+            "node": "node-d",
+            "facts": {
+                "backends": ["codex"],
+                "worktree_roots": [{ "path": "/tmp", "exists": true }]
+            }
+        }),
+    )
+    .await;
+    ph.h.record(&a, with(&spend("blk-1"), json!({ "cost_usd": "5.00" }))).await;
+
+    let e_disp = ph.h.err(&a, "dispatch_task", json!({ "task_id": tid, "agent": "worker-d" })).await;
+    assert_eq!(reason(&e_disp), "budget_exceeded", "{e_disp:?}");
+
+    let e_node =
+        ph.h.err(
+            &a,
+            "node_dispatch",
+            json!({
+                "node": "node-d",
+                "backend": "codex",
+                "prompt": "work",
+                "cwd": "/tmp",
+                "task_id": tid
+            }),
+        )
+        .await;
+    assert_eq!(reason(&e_node), "budget_exceeded", "{e_node:?}");
+    assert_eq!(
+        ph.h.count("SELECT COUNT(*) FROM approvals"),
+        0,
+        "budget refusal must happen before parking any human approval"
+    );
+
+    // 2. Warn mode admits task_claim and task_update(doing) with `budget_warnings`.
+    let warn_policy = r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: org-warn
+    scope: org
+    org_id: default
+    period: month
+    limit_usd: "5.00"
+    warn_pct: 50
+    action: warn
+"#;
+    let phw = PolicyHub::new(warn_policy);
+    let aw = phw.bound("worker-w", DEFAULT_ORG).await;
+    let tw1 = phw.h.task(&aw, "warn claim").await;
+    let tw2 = phw.h.task(&aw, "warn doing").await;
+    phw.h.record(&aw, with(&spend("wrn-1"), json!({ "cost_usd": "6.00" }))).await;
+
+    let cw = phw.h.ok(&aw, "task_claim", json!({ "id": tw1 })).await;
+    assert_eq!(cw["claimed"], true);
+    assert_eq!(cw["budget_warnings"][0]["budget_name"], "org-warn", "{cw}");
+    assert_eq!(cw["budget_warnings"][0]["state"], "exhausted");
+
+    let uw = phw.h.ok(&aw, "task_update", json!({ "id": tw2, "status": "doing" })).await;
+    assert_eq!(uw["status"], "doing");
+    assert_eq!(uw["budget_warnings"][0]["budget_name"], "org-warn", "{uw}");
+}
+
+/// S2 override and scope-isolation coverage: expired override ignored, cross-org
+/// revoke returns `not_found`, self-approval refusal on `budget_override_request`,
+/// and non-agent (`user`) spend does not charge a `scope: agent` budget.
+#[tokio::test]
+async fn s2_override_edge_cases_and_agent_scope_isolation() {
+    let policy_yaml = r#"
+version: 1
+rules:
+  - { name: allow_all, type: tool, tool: "*", action: allow }
+budgets:
+  - name: org-cap
+    scope: org
+    period: month
+    limit_usd: "10.00"
+    action: block
+  - name: agent-cap
+    scope: agent
+    org_id: default
+    agents: ["shared-id"]
+    period: month
+    limit_usd: "10.00"
+    action: block
+"#;
+    let ph = PolicyHub::new(policy_yaml);
+    let a = ph.bound("builder-1", DEFAULT_ORG).await;
+    let op = operator();
+
+    // 1. Self-approval refusal on `budget_override_request`: operator requesting an
+    //    override cannot approve their own approval request.
+    let op_req = json!({
+        "budget_name": "org-cap",
+        "scope_kind": "org",
+        "scope_id": "default",
+        "extra_usd": "5.00",
+        "expires_in_seconds": 3600,
+        "reason": "Self-approval test"
+    });
+    let op_pending = ph.h.err(&op, "budget_override_request", op_req).await;
+    let op_approval_id = match op_pending {
+        UaError::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected approval_required, got {other:?}"),
+    };
+    let self_err =
+        ph.h.err(&op, "approval_resolve", json!({ "id": op_approval_id, "decision": "approve" })).await;
+    assert_eq!(reason(&self_err), "self_approval", "{self_err:?}");
+
+    // 2. Grant a real override for `default`, then confirm an operator in `org-b`
+    //    cannot revoke it (`not_found`), AND that once expired it is ignored.
+    let req_args = json!({
+        "budget_name": "org-cap",
+        "scope_kind": "org",
+        "scope_id": "default",
+        "extra_usd": "5.00",
+        "expires_in_seconds": 3600,
+        "reason": "Expiry and cross-org revoke test"
+    });
+    let pending = ph.h.err(&a, "budget_override_request", req_args.clone()).await;
+    let approval_id = match pending {
+        UaError::ApprovalRequired { approval_id, .. } => approval_id,
+        other => panic!("expected approval_required, got {other:?}"),
+    };
+    ph.h.ok(&op, "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+    let granted = ph.h.ok(&a, "budget_override_request", req_args).await;
+    let ov_id = granted["override_id"].as_str().unwrap().to_string();
+
+    // Active override raises effective limit to $15.00.
+    let st_active = ph.h.ok(&a, "budget_status", json!({ "budget_name": "org-cap" })).await;
+    assert_eq!(budget_entry(&st_active, "org-cap")["effective_limit_microusd"], 15_000_000);
+
+    // Cross-org revoke isolation: an override stored in `org-b` is invisible to
+    // `default`'s operator (`not_found`), proving `budget_override_revoke` is
+    // strictly org-scoped even for a hub operator.
+    ph.h.sql(
+        "INSERT INTO approvals (org_id, tool, payload, status, requested_by, created_at, updated_at)
+         VALUES ('org-b', 'budget_override_request', '{}', 'consumed', 'op-b', '2026-12-15T00:00:00+00:00', '2026-12-15T00:00:00+00:00');
+         INSERT INTO budget_overrides
+             (id, org_id, budget_name, scope_kind, scope_id, extra_microusd, reason, approval_id,
+              granted_by_kind, granted_by_id, created_at, expires_at, revoked_at, ledger_ulid)
+         VALUES ('01JF0000000000000000000099', 'org-b', 'org-cap', 'org', 'org-b', 5000000, 'org-b ov',
+                 (SELECT MAX(id) FROM approvals WHERE org_id = 'org-b'),
+                 'user', 'op-b', '2026-12-15T00:00:00+00:00', '2026-12-20T00:00:00+00:00', NULL, '01JF0000000000000000000098');",
+    );
+    let xorg_err =
+        ph.h.err(&op, "budget_override_revoke", json!({ "override_id": "01JF0000000000000000000099" })).await;
+    assert_eq!(xorg_err.code(), "not_found", "{xorg_err:?}");
+
+    // Backdate `created_at` and `expires_at` into the past -> expired override is ignored ($10.00 effective limit).
+    ph.h.sql(&format!(
+        "UPDATE budget_overrides SET created_at = '2019-12-31T00:00:00+00:00', expires_at = '2020-01-01T00:00:00+00:00' WHERE id = '{ov_id}';"
+    ));
+    let st_expired = ph.h.ok(&a, "budget_status", json!({ "budget_name": "org-cap" })).await;
+    assert_eq!(budget_entry(&st_expired, "org-cap")["active_override_microusd"], 0);
+    assert_eq!(budget_entry(&st_expired, "org-cap")["effective_limit_microusd"], 10_000_000);
+
+    // 3. Non-agent (`user`) spend attributed to `principal_id = "shared-id"` does NOT
+    //    charge `scope: agent` budget `agent-cap` (only `principal_kind == "agent"` does).
+    ph.h.record(
+        &op,
+        with(
+            &spend("user-vs-agent"),
+            json!({
+                "principal_kind": "user",
+                "principal_id": "shared-id",
+                "agent_label": "shared-id",
+                "cost_usd": "7.00"
+            }),
+        ),
+    )
+    .await;
+    let st_ag =
+        ph.h.ok(
+            &op,
+            "budget_status",
+            json!({ "budget_name": "agent-cap", "principal_id": "shared-id", "agent_label": "shared-id" }),
+        )
+        .await;
+    assert_eq!(
+        budget_entry(&st_ag, "agent-cap")["committed_microusd"],
+        0,
+        "user spend must not charge scope:agent budget: {st_ag}"
+    );
+}

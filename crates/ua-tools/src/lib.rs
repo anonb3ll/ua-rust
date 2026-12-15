@@ -414,6 +414,12 @@ pub fn schema_parts() -> Vec<Part> {
     // the guard sweep has run). After every part registered before them.
     parts.push(families::cost::SCHEMA.into());
     parts.push(families::cost::TENANT_PART.into());
+    // Run-scoped dispatch halts (`dispatch.v6.run_halt`, `docs/cost-ledger.md`
+    // §7.1, task #3079): tenant-scoped `dispatch_run_halts` table for stopping
+    // one run without blocking sibling runs in the same organization, then its
+    // generated organization triggers and no-move guards.
+    parts.push(ua_store::dispatch_halt::DISPATCH_RUN_HALT_PART.into());
+    parts.push(ua_store::dispatch_halt::DISPATCH_RUN_HALT_TENANT_PART.into());
     parts
 }
 

@@ -20,7 +20,7 @@ pub enum UaError {
     #[error("not found: {0}")]
     NotFound(String),
     #[error("denied: {reason}")]
-    Denied { reason: String, reason_code: String },
+    Denied { reason: String, reason_code: String, details: Option<Box<Value>> },
     #[error("approval required for {tool} (approval id {approval_id})")]
     ApprovalRequired { tool: String, approval_id: i64 },
     #[error("conflict: {0}")]
@@ -56,7 +56,29 @@ impl UaError {
     }
 
     pub fn denied(reason_code: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self::Denied { reason: reason.into(), reason_code: reason_code.into() }
+        Self::Denied { reason: reason.into(), reason_code: reason_code.into(), details: None }
+    }
+
+    /// A denial carrying structured machine-readable `details` in JSON responses
+    /// (for example `budget_exceeded` in `docs/cost-ledger.md` §7.2).
+    pub fn denied_with_details(
+        reason_code: impl Into<String>,
+        reason: impl Into<String>,
+        details: Value,
+    ) -> Self {
+        Self::Denied {
+            reason: reason.into(),
+            reason_code: reason_code.into(),
+            details: Some(Box::new(details)),
+        }
+    }
+
+    /// Structured machine-readable details attached to a denial, if any.
+    pub fn details(&self) -> Option<&Value> {
+        match self {
+            Self::Denied { details, .. } => details.as_deref(),
+            _ => None,
+        }
     }
 
     pub fn conflict(msg: impl Into<String>) -> Self {
@@ -108,8 +130,13 @@ impl UaError {
     pub fn to_json(&self) -> Value {
         let mut body = json!({ "ok": false, "error": self.code(), "message": self.to_string() });
         match self {
-            Self::Denied { reason_code, .. }
-            | Self::ConflictCode { reason_code, .. }
+            Self::Denied { reason_code, details, .. } => {
+                body["reason_code"] = json!(reason_code);
+                if let Some(d) = details {
+                    body["details"] = d.as_ref().clone();
+                }
+            }
+            Self::ConflictCode { reason_code, .. }
             | Self::InvalidArgumentCode { reason_code, .. }
             | Self::NotImplemented { reason_code, .. } => body["reason_code"] = json!(reason_code),
             Self::ApprovalRequired { approval_id, tool } => {

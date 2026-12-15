@@ -171,7 +171,14 @@ fn bound_refusal(tx: &WriteTx<'_>, org: &str, item_id: &str, attempt: i64) -> Ua
     }
     // The built-in `acceptance` backend is local-only (no model, no harness,
     // no external work) so device acceptance probes stay exempt from dispatch halts.
-    if item.backend != "acceptance" && ua_store::dispatch_halt::active_halt(tx, org)?.is_some() {
+    let item_halted = if item.backend == "acceptance" {
+        false
+    } else if let Some(rid) = item.run_id.as_deref() {
+        ua_store::dispatch_halt::active_run_halt(tx, org, rid)?.is_some()
+    } else {
+        ua_store::dispatch_halt::active_halt(tx, org)?.is_some()
+    };
+    if item_halted {
         return Ok(Some(crate::families::dispatch::halt::REASON_HALTED.into()));
     }
     if run_gate(tx, &item)?.is_some() {
@@ -411,7 +418,13 @@ fn claim_once(
         let full = candidates.len() >= CLAIM_PAGE;
         for item in candidates {
             cursor = (Some(item.created_at.clone()), Some(item.id.clone()));
+            let run_halted = item.backend != "acceptance"
+                && match item.run_id.as_deref() {
+                    Some(rid) => ua_store::dispatch_halt::active_run_halt(tx, org, rid)?.is_some(),
+                    None => false,
+                };
             if (halted && item.backend != "acceptance")
+                || run_halted
                 || !gate.admits(&item)
                 || run_gate(tx, &item)?.is_some()
             {
@@ -525,7 +538,13 @@ pub(crate) fn on_heartbeat(
     if let Some(id) = running.and_then(|r| check_item_id(r).ok())
         && let Some(item) = load_item(tx, org, &id)?.filter(|i| i.node == node && i.status == "claimed")
     {
-        let halted = item.backend != "acceptance" && ua_store::dispatch_halt::active_halt(tx, org)?.is_some();
+        let halted = if item.backend == "acceptance" {
+            false
+        } else if let Some(rid) = item.run_id.as_deref() {
+            ua_store::dispatch_halt::active_run_halt(tx, org, rid)?.is_some()
+        } else {
+            ua_store::dispatch_halt::active_halt(tx, org)?.is_some()
+        };
         if !halted {
             let lease = after(item.timeout_s + LEASE_GRACE_S);
             tx.execute(

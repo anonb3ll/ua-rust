@@ -577,6 +577,9 @@ pub(crate) fn record_outcome(tx: &mut WriteTx<'_>, o: Outcome<'_>) -> UaResult<V
     let ulid = record_transition(tx, o.org, o.run_id, o.state, o.actor, json!({ "source": o.source }))?;
     insert_receipt(tx, o.org, o.run_id, o.source, o.actor, ulid.as_deref())?;
     settle_task(tx, &run, o.state, o.evidence.as_deref())?;
+    if states::is_terminal(o.state) {
+        ua_store::dispatch_halt::clear_run_halt(tx, o.org, o.run_id, &now())?;
+    }
     // Whatever the outcome, the run's credential ends with it.
     credential::revoke_for_run(
         tx,
@@ -715,6 +718,9 @@ pub(crate) fn finalize_cancellation_with_class(
     let ulid = record_transition(tx, org, run_id, label, actor, extra)?;
     insert_receipt(tx, org, run_id, source, actor, ulid.as_deref())?;
     settle_task(tx, &run, "cancelled", None)?;
+    if cessation == "confirmed" {
+        ua_store::dispatch_halt::clear_run_halt(tx, org, run_id, &now())?;
+    }
     let revoke_reason = if is_halt { halt::REASON_HALTED } else { "cancelled" };
     credential::revoke_for_run(tx, org, run_id, revoke_reason, Some(actor))?;
     let mut out = json!({

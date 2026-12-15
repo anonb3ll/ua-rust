@@ -638,7 +638,7 @@ pub(crate) async fn launch_stub(hub: &Hub, org: String, run_id: String, actor: S
             let Some(run) = load_run(tx, &org, &run_id)? else {
                 return Ok(refusal("unknown_run", &run_id, json!({})));
             };
-            if let Some(h) = ua_store::dispatch_halt::active_halt(tx, &org)? {
+            if let Some(h) = ua_store::dispatch_halt::active_run_halt(tx, &org, &run_id)? {
                 super::finalize_cancellation_with_class(
                     tx,
                     &org,
@@ -654,7 +654,7 @@ pub(crate) async fn launch_stub(hub: &Hub, org: String, run_id: String, actor: S
                 return Ok(refusal(
                     super::halt::REASON_HALTED,
                     &run_id,
-                    json!({ "state": "cancelled", "scope": h.scope_kind(), "halt_reason": h.reason }),
+                    json!({ "state": "cancelled", "scope": h.scope_kind(), "halt_reason": h.reason() }),
                 ));
             }
             if let Err(why) = transition(tx, &run, Edge::to("launched"))? {
@@ -690,7 +690,7 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
             if run.fence != fence {
                 return Ok(Err(refusal("stale_fence", &rid, json!({ "current_fence": run.fence }))));
             }
-            if let Some(h) = ua_store::dispatch_halt::active_halt(tx, &org)? {
+            if let Some(h) = ua_store::dispatch_halt::active_run_halt(tx, &org, &rid)? {
                 super::finalize_cancellation_with_class(
                     tx,
                     &org,
@@ -706,7 +706,7 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
                 return Ok(Err(refusal(
                     super::halt::REASON_HALTED,
                     &rid,
-                    json!({ "state": "cancelled", "scope": h.scope_kind(), "halt_reason": h.reason }),
+                    json!({ "state": "cancelled", "scope": h.scope_kind(), "halt_reason": h.reason() }),
                 )));
             }
             if let Err(why) = transition(tx, &run, Edge::to("launched"))? {
@@ -845,7 +845,7 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
             if run.fence != fence {
                 return Ok(Ok(false));
             }
-            if let Some(h) = ua_store::dispatch_halt::active_halt(tx, &org)? {
+            if let Some(h) = ua_store::dispatch_halt::active_run_halt(tx, &org, &rid)? {
                 return Ok(Err(h));
             }
             let edge = Edge::to("running")
@@ -906,7 +906,7 @@ pub(crate) async fn launch(hub: &Hub, spec: LaunchSpec) -> UaResult<Value> {
                     "state": res.get("state").cloned().unwrap_or(Value::Null),
                     "cessation": res.get("cessation").cloned().unwrap_or(Value::Null),
                     "scope": h.scope_kind(),
-                    "halt_reason": h.reason,
+                    "halt_reason": h.reason(),
                 }),
             ),
             None => (
@@ -1362,7 +1362,7 @@ async fn supervise(
             _ = tokio::time::sleep(renew_every) => {
                 let (rid, fence, org) = (spec.run_id.clone(), spec.fence, spec.org.clone());
                 let res = hub.db().write_async(move |tx| {
-                    if ua_store::dispatch_halt::active_halt(tx, &org)?.is_some() {
+                    if ua_store::dispatch_halt::active_run_halt(tx, &org, &rid)?.is_some() {
                         return Ok(true);
                     }
                     tx.execute(

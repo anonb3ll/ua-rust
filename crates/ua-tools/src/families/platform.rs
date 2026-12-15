@@ -555,7 +555,7 @@ async fn read_gate(
             }
             Err(refusal) => {
                 let err = match refusal.error {
-                    UaError::Denied { reason_code, reason } => UaError::denied(
+                    UaError::Denied { reason_code, reason, .. } => UaError::denied(
                         reason_code,
                         format!("{kind} objects are read through {tool}: {reason}"),
                     ),

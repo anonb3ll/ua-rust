@@ -24,10 +24,11 @@ pub mod usage;
 
 pub use budget::{
     BudgetAction, BudgetEvaluation, BudgetPeriod, BudgetRule, BudgetScope, BudgetState, CHANNEL_BLOCKED,
-    CHANNEL_OVERRIDE_GRANTED, CHANNEL_OVERRIDE_REVOKED, CHANNEL_RUN_STOP, CHANNEL_WARNING,
-    MAX_OVERRIDE_EXPIRES_SECONDS, NewOverride, budget_exceeded_details, budget_exceeded_error,
-    emit_warning_if_needed, evaluate_budget, evaluate_matching_budgets, grant_override, parse_budgets_value,
-    period_window, revoke_override,
+    CHANNEL_OVERRIDE_GRANTED, CHANNEL_OVERRIDE_REVOKED, CHANNEL_RUN_STOP, CHANNEL_WARNING, GateDecision,
+    GateMode, MAX_OVERRIDE_EXPIRES_SECONDS, NewOverride, budget_exceeded_details, budget_exceeded_error,
+    check_budget_gate, emit_blocked_if_needed, emit_run_stop_if_needed, emit_warning_if_needed,
+    evaluate_budget, evaluate_matching_budgets, grant_override, parse_budgets_value, period_window,
+    revoke_override,
 };
 pub use class::{Billing, CostClass, RunState, Source};
 pub use money::{MICROUSD_PER_USD, Rounding, checked_sum, parse_usd, parse_usd_f64};
