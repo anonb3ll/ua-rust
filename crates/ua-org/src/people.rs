@@ -45,8 +45,9 @@
 //! name outside the one organization a caller already names.
 
 use rusqlite::Connection;
-use ua_core::{ActorKind, Config, DEFAULT_ORG, UaResult, UserId};
+use ua_core::{ActorKind, Config, DEFAULT_ORG, Profile, UaResult, UserId};
 use ua_store::WriteTx;
+use ua_store::org::{OrgRead, SqliteOrg};
 use ua_store::people::{self as store, Bootstrapped};
 
 pub use ua_store::people::Membership;
@@ -209,13 +210,73 @@ pub fn session_actor_kind(hub_owner: bool) -> ActorKind {
     if hub_owner { ActorKind::Human } else { ActorKind::Person }
 }
 
-/// Whether a person's session runs under the profile the configuration
-/// gives its name: only a hub owner's session in the default organization.
-/// Any other person (another organization, or a default-organization
-/// membership that is no hub owner) runs under `reviewer` until M3 records a
-/// membership's profile, never a profile configured for the same name.
+/// Whether a person's session runs under the profile the hub configuration
+/// gives its name (`[profiles]`): only a hub owner's session in the default
+/// organization. Any other person (another organization, or a
+/// default-organization membership that is no hub owner) resolves its profile
+/// from its membership row ([`resolve_person_profile`]), bounded by
+/// `orgs.allowed_profiles`, never from a profile configured for the same name.
 pub fn person_keeps_configured_profile(kind: ActorKind, org_id: &str) -> bool {
     kind == ActorKind::Human && org_id == DEFAULT_ORG
+}
+
+/// Resolve the session profile for a verified person membership in `org_id`
+/// (task #3084):
+///
+/// 1. If `org_memberships.profile` is set, assignable, and in
+///    `orgs.allowed_profiles`, use it.
+/// 2. Otherwise, pick the first profile in the role-appropriate default ladder
+///    that is in `orgs.allowed_profiles`:
+///    - `org_owner` / `org_admin`: `coordinator`, `operator`, `lead`,
+///      `developer`, `reviewer`, `public`
+///    - `team_lead`: `lead`, `developer`, `reviewer`, `public`
+///    - `member`: `developer`, `reviewer`, `public`
+///    - `auditor`: `reviewer`, `public`
+/// 3. If the membership cannot be resolved or `orgs.allowed_profiles` admits
+///    none of the ladder (e.g. an empty set), fail narrow to `reviewer` when
+///    no membership/role exists or `public` when `allowed_profiles` excludes
+///    every role-default candidate.
+///
+/// A profile is only a capability ceiling; in-handler authority checks
+/// (`ua_org::authz`) remain the authority boundary.
+pub fn resolve_person_profile(c: &Connection, org_id: &str, user_id: &str) -> UaResult<Profile> {
+    let Some(m) = store::membership_of(c, org_id, user_id)?.filter(signs_in) else {
+        return Ok(Profile::Reviewer);
+    };
+    let Some(role) = crate::authz::OrgRole::parse(&m.role) else {
+        return Ok(Profile::Reviewer);
+    };
+    let allowed: Vec<Profile> = SqliteOrg::new(c)
+        .allowed_profiles(org_id)?
+        .into_iter()
+        .filter_map(|p| p.parse::<Profile>().ok())
+        .filter(|p| p.assignable())
+        .collect();
+    let is_allowed = |p: Profile| p.assignable() && allowed.contains(&p);
+
+    if let Some(raw) = m.profile.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(explicit) = raw.parse::<Profile>()
+        && is_allowed(explicit)
+    {
+        return Ok(explicit);
+    }
+
+    let ladder: &[Profile] = match role {
+        crate::authz::OrgRole::OrgOwner | crate::authz::OrgRole::OrgAdmin => &[
+            Profile::Coordinator,
+            Profile::Operator,
+            Profile::Lead,
+            Profile::Developer,
+            Profile::Reviewer,
+            Profile::Public,
+        ],
+        crate::authz::OrgRole::TeamLead => {
+            &[Profile::Lead, Profile::Developer, Profile::Reviewer, Profile::Public]
+        }
+        crate::authz::OrgRole::Member => &[Profile::Developer, Profile::Reviewer, Profile::Public],
+        crate::authz::OrgRole::Auditor => &[Profile::Reviewer, Profile::Public],
+    };
+    Ok(ladder.iter().copied().find(|&p| is_allowed(p)).unwrap_or(Profile::Public))
 }
 
 /// User `user_id`'s membership in `org_id`, if it signs in: what a login or

@@ -35,6 +35,9 @@ pub struct Membership {
     /// The person's name in this organization (org-local, never global).
     pub name: String,
     pub role: String,
+    /// Optional explicit session profile (`org_memberships.profile`), bounded
+    /// by `orgs.allowed_profiles`.
+    pub profile: Option<String>,
     /// `users.status = 'active'`.
     pub user_active: bool,
     /// `orgs.status = 'active'`.
@@ -47,8 +50,9 @@ fn membership_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Membership> {
         user_id: r.get(1)?,
         name: r.get(2)?,
         role: r.get(3)?,
-        user_active: r.get(4)?,
-        org_active: r.get(5)?,
+        profile: r.get(4)?,
+        user_active: r.get(5)?,
+        org_active: r.get(6)?,
     })
 }
 
@@ -56,7 +60,7 @@ fn membership_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Membership> {
 /// compares) in organization `org_id`. Never reads another organization.
 pub fn membership_by_name(c: &Connection, org_id: &str, name: &str) -> UaResult<Option<Membership>> {
     Ok(c.query_row(
-        "SELECT m.org_id, m.user_id, m.name, m.role, u.status = 'active', o.status = 'active' \
+        "SELECT m.org_id, m.user_id, m.name, m.role, m.profile, u.status = 'active', o.status = 'active' \
          FROM org_memberships m JOIN users u ON u.id = m.user_id JOIN orgs o ON o.id = m.org_id \
          WHERE m.org_id = ?1 AND m.name = ?2 COLLATE NOCASE",
         params![org_id, name],
@@ -68,7 +72,7 @@ pub fn membership_by_name(c: &Connection, org_id: &str, name: &str) -> UaResult<
 /// User `user_id`'s membership in organization `org_id`.
 pub fn membership_of(c: &Connection, org_id: &str, user_id: &str) -> UaResult<Option<Membership>> {
     Ok(c.query_row(
-        "SELECT m.org_id, m.user_id, m.name, m.role, u.status = 'active', o.status = 'active' \
+        "SELECT m.org_id, m.user_id, m.name, m.role, m.profile, u.status = 'active', o.status = 'active' \
          FROM org_memberships m JOIN users u ON u.id = m.user_id JOIN orgs o ON o.id = m.org_id \
          WHERE m.org_id = ?1 AND m.user_id = ?2",
         params![org_id, user_id],
@@ -81,7 +85,7 @@ pub fn membership_of(c: &Connection, org_id: &str, user_id: &str) -> UaResult<Op
 /// list: it is shown only to that person's session.
 pub fn memberships_of(c: &Connection, user_id: &str) -> UaResult<Vec<Membership>> {
     let mut stmt = c.prepare(
-        "SELECT m.org_id, m.user_id, m.name, m.role, u.status = 'active', o.status = 'active' \
+        "SELECT m.org_id, m.user_id, m.name, m.role, m.profile, u.status = 'active', o.status = 'active' \
          FROM org_memberships m JOIN users u ON u.id = m.user_id JOIN orgs o ON o.id = m.org_id \
          WHERE m.user_id = ?1 ORDER BY m.org_id",
     )?;

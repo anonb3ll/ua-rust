@@ -15,8 +15,8 @@ pub use ua_org::authz::{
 pub use ua_org::people::{
     BootstrapReport, Membership, SIGN_IN_ROLES, SUSPENDED_SIGN_IN_ROLES, hub_owner_label, hub_owner_member,
     is_hub_owner, is_person_label, login_member, membership_generation, named_member,
-    person_keeps_configured_profile, reserved_agent_subject, session_actor_kind, session_member,
-    sign_in_memberships,
+    person_keeps_configured_profile, reserved_agent_subject, resolve_person_profile, session_actor_kind,
+    session_member, sign_in_memberships,
 };
 
 use crate::Hub;
@@ -53,6 +53,13 @@ pub fn bootstrap(hub: &Hub) -> UaResult<BootstrapReport> {
         );
     }
     Ok(report)
+}
+
+/// Resolve the session profile for a verified person membership in `org_id`
+/// (`ua_org::people::resolve_person_profile`), failing narrow to `reviewer` on
+/// any read error.
+pub fn resolve_person_profile_for(hub: &Hub, org_id: &str, user_id: &str) -> ua_core::Profile {
+    hub.db().read(|c| resolve_person_profile(c, org_id, user_id)).unwrap_or(ua_core::Profile::Reviewer)
 }
 
 /// A verified Control Center browser session carried into tool execution so

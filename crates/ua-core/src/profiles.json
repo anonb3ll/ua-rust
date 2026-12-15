@@ -196,6 +196,7 @@
   "check_agent_capability",
   "compliance_pack_report",
   "context_pack",
+  "coordination_manage",
   "cost_record",
   "cost_rollup",
   "crew_view",

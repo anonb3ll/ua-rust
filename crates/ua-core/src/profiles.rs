@@ -315,6 +315,7 @@ mod tests {
         assert!(Profile::Operator.allows_tool("agent_token_issue"));
         assert!(Profile::Operator.allows_tool("agent_token_rotate"));
         assert!(Profile::Operator.allows_tool("agent_token_list"));
+        assert!(Profile::Operator.allows_tool("coordination_manage"));
         assert!(!Profile::Operator.allows_tool("fs_write"));
         assert!(!Profile::Operator.allows_tool("run_cmd"));
         assert!(!Profile::Operator.allows_tool("git_commit_staged"));
