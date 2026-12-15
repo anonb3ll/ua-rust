@@ -670,21 +670,13 @@ async fn rotate(ctx: ToolCtx, a: RotateArgs) -> UaResult<Value> {
             if let Some(fence) = &ui_fence {
                 crate::people::require_live_hub_owner_session(tx, hub.cfg(), fence)?;
             }
-            let bound_prev = match crate::families::agents::holder_id(tx, &org, &label)? {
-                Some(aid) => ua_store::principal_ids::latest_active_token_id_for_agent(tx, &org, &aid)?,
-                None => None,
-            };
-            let previous: Option<i64> = match bound_prev {
-                Some(id) => Some(id),
-                None => tx
-                    .query_row(
-                        "SELECT id FROM agent_tokens WHERE org_id = ?2 AND agent_label = ?1 AND status = 'active' \
-                         ORDER BY issued_at DESC, id DESC LIMIT 1",
-                        [&label, &org],
-                        |r| r.get(0),
-                    )
-                    .optional()?,
-            };
+            let holder = crate::families::agents::holder_id(tx, &org, &label)?;
+            let previous: Option<i64> = ua_store::principal_ids::latest_active_token_id_for_agent(
+                tx,
+                &org,
+                holder.as_deref(),
+                &label,
+            )?;
             let (id, issued_at) = insert_token(
                 tx,
                 hub.cfg(),
@@ -735,22 +727,22 @@ async fn list(ctx: ToolCtx, a: ListArgs) -> UaResult<Value> {
     ctx.hub
         .db()
         .read_async(move |c| {
-            let rows: Vec<Value> = if let Some(lbl) = a.agent_label.as_deref()
-                && let Some(aid) = crate::families::agents::holder_id(c, &org, lbl)?
-            {
-                ua_store::principal_ids::list_tokens_by_agent_id(
+            let rows: Vec<Value> = if let Some(lbl) = a.agent_label.as_deref() {
+                let aid = crate::families::agents::holder_id(c, &org, lbl)?;
+                ua_store::principal_ids::list_tokens_for_agent(
                     c,
                     &org,
-                    &aid,
+                    aid.as_deref(),
+                    lbl,
                     a.status.as_deref(),
                     token_row,
                 )?
             } else {
                 let mut stmt = c.prepare(
-                    "SELECT * FROM agent_tokens WHERE org_id = ?3 AND (?1 IS NULL OR agent_label = ?1) \
-                     AND (?2 IS NULL OR status = ?2) ORDER BY issued_at DESC, id DESC",
+                    "SELECT * FROM agent_tokens WHERE org_id = ?2 AND (?1 IS NULL OR status = ?1) \
+                     ORDER BY issued_at DESC, id DESC",
                 )?;
-                stmt.query_map(params![a.agent_label, a.status, org], token_row)?.collect::<Result<_, _>>()?
+                stmt.query_map(params![a.status, org], token_row)?.collect::<Result<_, _>>()?
             };
             Ok(json!({ "count": rows.len(), "tokens": rows }))
         })

@@ -758,9 +758,12 @@ async fn row_18_agent_rename_then_reuse_resolves_ledger_by_time_and_actor() {
     let h = H::new();
     let op = operator();
 
-    // Register agent-1 in A and record a stamped event as its verified principal.
+    // Register agent-1 in A, issue a managed token, and record a stamped event.
+    const PRE_RENAME_TOKEN: &str = "row18-old-token-not-real-0123456789abcdef";
+    const REUSED_TOKEN: &str = "row18-new-token-not-real-0123456789abcdef";
     h.ok(&agent(AGENT, ORG_A), "agent_heartbeat", json!({})).await;
     let old_id = h.agent_id(ORG_A, AGENT);
+    h.ok(&op, "agent_token_issue", json!({ "agent_label": AGENT, "value": PRE_RENAME_TOKEN })).await;
     let note_before = h
         .ok(
             &verified(AGENT, ORG_A, &old_id),
@@ -782,6 +785,13 @@ async fn row_18_agent_rename_then_reuse_resolves_ledger_by_time_and_actor() {
     assert_eq!(renamed["changed"], true, "{renamed}");
     assert_eq!(renamed["agent_id"], old_id);
 
+    // Before reuse, listing the old label must not leak agent-2's bound token.
+    let before_reuse_list = h.ok(&op, "agent_token_list", json!({ "agent_label": AGENT })).await;
+    assert_eq!(
+        before_reuse_list["count"], 0,
+        "agent_token_list on freed label must not return renamed principal's bound token: {before_reuse_list}"
+    );
+
     // principal_names closed the old interval and opened the new one.
     assert_eq!(
         h.count(&format!(
@@ -802,6 +812,49 @@ async fn row_18_agent_rename_then_reuse_resolves_ledger_by_time_and_actor() {
     h.ok(&agent(AGENT, ORG_A), "agent_heartbeat", json!({})).await;
     let new_id = h.agent_id(ORG_A, AGENT);
     assert_ne!(new_id, old_id, "reusing the freed label must mint a new agent_id");
+
+    // Rename -> reuse -> rotate: rotating for the new `agent-1` must NOT retire
+    // `agent-2`'s live token or link `rotated_from` across principals.
+    let new_list_empty = h.ok(&op, "agent_token_list", json!({ "agent_label": AGENT })).await;
+    assert_eq!(new_list_empty["count"], 0, "new principal inherits no tokens: {new_list_empty}");
+    let rot_reused =
+        h.ok(&op, "agent_token_rotate", json!({ "agent_label": AGENT, "new_value": REUSED_TOKEN })).await;
+    assert!(
+        rot_reused["previous_token_id"].is_null(),
+        "rotating reused label must not retire renamed principal's token: {rot_reused}"
+    );
+    assert_eq!(
+        h.token_holder(PRE_RENAME_TOKEN),
+        Some((PEER.to_string(), Some(old_id.clone()))),
+        "renamed principal's live token must remain active"
+    );
+    assert_eq!(
+        h.token_holder(REUSED_TOKEN),
+        Some((AGENT.to_string(), Some(new_id.clone()))),
+        "new principal's rotated token must bind to the new principal"
+    );
+    let peer_tokens = h.ok(&op, "agent_token_list", json!({ "agent_label": PEER, "status": "active" })).await;
+    assert_eq!(peer_tokens["count"], 1, "agent-2 keeps its own active token: {peer_tokens}");
+    let reused_tokens =
+        h.ok(&op, "agent_token_list", json!({ "agent_label": AGENT, "status": "active" })).await;
+    assert_eq!(reused_tokens["count"], 1, "new agent-1 sees only its own token: {reused_tokens}");
+    assert!(
+        reused_tokens["tokens"][0]["rotated_from"].is_null(),
+        "new agent-1 token must not link rotated_from to agent-2: {reused_tokens}"
+    );
+
+    // A legacy NULL-agent_id token recorded under `agent-1` is still visible to
+    // `agent_token_list` alongside the new principal's bound token.
+    h.sql(&format!(
+        "INSERT INTO agent_tokens (org_id, agent_label, token_hash, status, issued_at, issued_by, agent_id) \
+         VALUES ('{ORG_A}', '{AGENT}', 'legacy-null-id-hash-row18', 'revoked', '2026-01-01T00:00:00+00:00', \
+                 'operator', NULL);"
+    ));
+    let with_legacy = h.ok(&op, "agent_token_list", json!({ "agent_label": AGENT })).await;
+    assert_eq!(
+        with_legacy["count"], 2,
+        "agent_token_list must include legacy NULL-agent_id rows for the label: {with_legacy}"
+    );
     let note_after = h
         .ok(
             &verified(AGENT, ORG_A, &new_id),

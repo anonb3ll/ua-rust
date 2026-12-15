@@ -1199,8 +1199,10 @@ async fn row11() -> Verified {
 }
 
 /// Row 12: Restore a two-organization backup: the hub opens, the ledger verifies,
-/// and both organizations are intact. (CLI `ua backup`/`ua restore` is also
-/// tested end-to-end in `crates/ua-cli/tests/ops_cli.rs`.)
+/// and both organizations are intact. Exercises a snapshot of the current
+/// two-org schema (pre-migration schema upgrade rehearsal is covered by
+/// `crates/ua-tools/tests/common/old_store.rs` and `identity_migration`; CLI
+/// `ua backup`/`ua restore` is tested end-to-end in `crates/ua-cli/tests/ops_cli.rs`).
 async fn row12() -> Verified {
     use ua_store::backup::{RestoreOptions, backup_database, restore_database};
 
@@ -1272,20 +1274,24 @@ async fn row12() -> Verified {
         .map_err(|e| format!("B list: {e}"))?
         .to_string();
     ensure(a_tasks.contains("Row 12 A task") && b_tasks.contains("Row 12 B task"), "restored tasks missing")?;
-    Ok("backup_database + pinned restore_database reopens the two-org hub cleanly, verifies the ledger, and restores both A and B intact".into())
+    Ok("backup_database + pinned restore_database of a two-org snapshot reopens cleanly, verifies the ledger, and restores both A and B intact (pre-migration schema upgrade rehearsal is covered in ua-tools migration tests)".into())
 }
 
 /// Row 18: Rename `agent-1` to `agent-2` in A, then reuse `agent-1` for a new A
-/// principal: ledger rows before the rename resolve to the old id and rows after
-/// the reuse resolve to the new one.
+/// principal: ledger rows before the rename resolve to the old id, rows after
+/// the reuse resolve to the new one, and rotating a token for the reused label
+/// never retires `agent-2`'s live token or links `rotated_from`.
 async fn row18() -> Verified {
     use ua_store::attribution::{Attribution, Via, attribute};
 
     const RENAMED: &str = "agent-2";
+    const OLD_TOKEN: &str = "row18-matrix-old-token-not-real-0123456789";
+    const NEW_TOKEN: &str = "row18-matrix-new-token-not-real-0123456789";
     let m = M::new();
     let op = operator();
     m.ok(&agent(A, AGENT_1), "agent_heartbeat", json!({})).await?;
     let old_id = m.text(&format!("SELECT agent_id FROM agents WHERE org_id = '{A}' AND label = '{AGENT_1}'"));
+    m.ok(&op, "agent_token_issue", json!({ "agent_label": AGENT_1, "value": OLD_TOKEN })).await?;
     let old_verified = Caller {
         principal_kind: Some(PrincipalKind::Agent),
         principal_id: Some(old_id.clone()),
@@ -1309,6 +1315,19 @@ async fn row18() -> Verified {
     m.ok(&agent(A, AGENT_1), "agent_heartbeat", json!({})).await?;
     let new_id = m.text(&format!("SELECT agent_id FROM agents WHERE org_id = '{A}' AND label = '{AGENT_1}'"));
     ensure(new_id != old_id, format!("reused label kept old id {old_id}"))?;
+
+    // Rotating for the reused `agent-1` must not retire `agent-2`'s live token.
+    let rotated =
+        m.ok(&op, "agent_token_rotate", json!({ "agent_label": AGENT_1, "new_value": NEW_TOKEN })).await?;
+    ensure(
+        rotated["previous_token_id"].is_null(),
+        format!("rotate for reused agent-1 retired another principal's token: {rotated}"),
+    )?;
+    let old_who = json_body(m.send(get("/api/whoami", None, Some(OLD_TOKEN))).await).await;
+    ensure(old_who["identity"] == RENAMED, format!("agent-2 token stopped resolving: {old_who}"))?;
+    let new_who = json_body(m.send(get("/api/whoami", None, Some(NEW_TOKEN))).await).await;
+    ensure(new_who["identity"] == AGENT_1, format!("new agent-1 token did not resolve: {new_who}"))?;
+
     let new_verified = Caller {
         principal_kind: Some(PrincipalKind::Agent),
         principal_id: Some(new_id.clone()),
@@ -1337,7 +1356,7 @@ async fn row18() -> Verified {
         attr_before == want_before && attr_after == want_after,
         format!("unexpected attribution: before={attr_before:?}, after={attr_after:?}"),
     )?;
-    Ok("agent_rename frees agent-1 for a new agent_id; pre-rename and post-reuse ledger rows each resolve to their own principal id".into())
+    Ok("agent_rename frees agent-1 for a new agent_id; pre-rename and post-reuse ledger rows resolve to their own principal id and rotating for reused agent-1 leaves agent-2's token untouched".into())
 }
 
 // --- the test ---------------------------------------------------------------------------

@@ -549,16 +549,20 @@ names both may choose.
 `crates/ua-server/tests/fixtures/two_org_matrix.txt` (`#2792`, slice L1). The
 fixture, not this table, records what passes at a given commit: the test fails
 on any difference from it, and a row moves to `pass` only in the change that
-makes it pass. Measured when the scorecard landed: 13 pass (rows 4, 5, 7, 8,
-9, 10, 14, 15, 19, 20, 21, 22, 23), 6 fail (rows 1, 2, 3, 6, 13, 17) and 4
-not-built (rows 11, 12, 16, 18). Run it with
+makes it pass. Current scorecard: 19 pass (rows 4–16, 18–23), 4 fail (rows 1,
+2, 3, 17) and 0 not-built. Run it with
 `cargo test -p ua-server --test two_org_matrix -- --nocapture` for the
-measured reason of each line. Two notes on the expectations as measured: the
-suspension refusal code is `organization_suspended` (row 10 says
-`org_suspended`), and organization B's people and secrets cannot yet be
-created through tools (`org_member_add` and `github_credential_set` refuse
-every caller in B), so rows 7 and 10 seed B's memberships as fixtures and
-row 16 is not-built.
+measured reason of each line. Notes on the measured checks:
+- The suspension refusal code is `organization_suspended` (row 10).
+- Organization B's owners can manage B's members, offices and webhook secrets
+  through the governed tools (`org_member_add`, `org_office_register`,
+  `github_credential_set`); rows 11 and 16 verify tool/authz-layer enforcement
+  while non-default-org browser/OAuth real-session reachability is tracked
+  separately (`#3084`).
+- Row 12 verifies two-organization `backup_database` + pinned
+  `restore_database` + ledger verification + reopen on the current schema;
+  pre-migration schema upgrade rehearsal is covered in `ua-tools` migration
+  tests.
 
 ### 11. Security findings reconciled
 
