@@ -88,3 +88,98 @@ pub fn task_updated_at(
         .collect::<Result<_, _>>()?;
     Ok(rows)
 }
+
+/// Summary of an active (`status = 'doing'`) task claimed by an agent, used by
+/// compaction-resume (`SessionStart` with `source = compact | resume`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedTaskSummary {
+    pub id: i64,
+    pub title: String,
+    pub status: String,
+    pub priority: String,
+    pub project: String,
+    pub branch: Option<String>,
+    pub worktree_path: Option<String>,
+    pub evidence_ref: Option<String>,
+    pub notes: Option<String>,
+    pub updated_at: String,
+}
+
+fn row_to_task_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClaimedTaskSummary> {
+    Ok(ClaimedTaskSummary {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        status: r.get(2)?,
+        priority: r.get(3)?,
+        project: r.get(4)?,
+        branch: r.get(5)?,
+        worktree_path: r.get(6)?,
+        evidence_ref: r.get(7)?,
+        notes: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
+
+/// Real task summary for `task_id` in `org_id`, or `Ok(None)` when absent or
+/// belonging to another organization.
+pub fn task_summary_for_org(
+    conn: &Connection,
+    org_id: &str,
+    task_id: i64,
+) -> UaResult<Option<ClaimedTaskSummary>> {
+    Ok(conn
+        .query_row(
+            "SELECT id, title, status, priority, project, branch, worktree_path, evidence_ref, \
+                    notes, updated_at \
+               FROM tasks \
+              WHERE org_id = ?1 AND id = ?2",
+            params![org_id, task_id],
+            row_to_task_summary,
+        )
+        .optional()?)
+}
+
+/// The most recently updated unarchived `doing` task in `org_id` claimed by
+/// `(agent_id, label)`. Queries `claimed_by_id = ?` directly when `agent_id` is
+/// present (no row limit truncation), then falls back to scanning legacy rows
+/// with `claimed_by_id IS NULL` in Rust so no label-keyed SQL predicate is used.
+pub fn active_claimed_task_for_agent(
+    conn: &Connection,
+    org_id: &str,
+    agent_id: Option<&str>,
+    label: &str,
+) -> UaResult<Option<ClaimedTaskSummary>> {
+    if let Some(aid) = agent_id {
+        let hit = conn
+            .query_row(
+                "SELECT id, title, status, priority, project, branch, worktree_path, evidence_ref, \
+                        notes, updated_at \
+                   FROM tasks \
+                  WHERE org_id = ?1 AND status = 'doing' AND archived_at IS NULL \
+                    AND claimed_by_id = ?2 \
+                  ORDER BY updated_at DESC, id DESC LIMIT 1",
+                params![org_id, aid],
+                row_to_task_summary,
+            )
+            .optional()?;
+        if hit.is_some() {
+            return Ok(hit);
+        }
+    }
+    let mut stmt = conn.prepare(
+        "SELECT id, title, status, priority, project, branch, worktree_path, evidence_ref, \
+                notes, updated_at, claimed_by \
+           FROM tasks \
+          WHERE org_id = ?1 AND status = 'doing' AND archived_at IS NULL \
+            AND claimed_by_id IS NULL \
+          ORDER BY updated_at DESC, id DESC",
+    )?;
+    let mut rows = stmt.query(params![org_id])?;
+    while let Some(r) = rows.next()? {
+        let claimed_by: Option<String> = r.get(10)?;
+        if claimed_by.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(label)) {
+            return Ok(Some(row_to_task_summary(r)?));
+        }
+    }
+    Ok(None)
+}

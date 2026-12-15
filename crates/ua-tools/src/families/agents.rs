@@ -1519,7 +1519,8 @@ async fn session_start(ctx: ToolCtx, a: SessionStartArgs) -> UaResult<Value> {
     );
     let (task_id, include_packet, recall) = (a.task_id, a.include_packet, a.recall_prior_packet);
     let reserved = Reserved::of(ctx.hub.cfg());
-    ctx.hub
+    let (mut out, session_id, prior_sid) = ctx
+        .hub
         .db()
         .write_async(move |tx| {
             require_org(tx, &org)?;
@@ -1643,7 +1644,7 @@ async fn session_start(ctx: ToolCtx, a: SessionStartArgs) -> UaResult<Value> {
                 )?;
             }
             let row = get_session(tx, &org, &session_id)?.unwrap_or_else(|| json!({}));
-            let mut out = json!({
+            let out = json!({
                 "session_id": session_id,
                 "agent": label,
                 "kind": row["kind"],
@@ -1655,26 +1656,60 @@ async fn session_start(ctx: ToolCtx, a: SessionStartArgs) -> UaResult<Value> {
                 "last_seen_at": row["last_seen_at"],
                 "live": row["live"],
             });
-            if include_packet {
-                out["packet"] = Value::Null;
-                out["packet_unavailable"] = json!("session packets are not available in this hub");
-            }
-            if recall && let Some(tid) = task_id {
-                let prior: Option<String> = tx
-                    .query_row(
-                        "SELECT id FROM agent_sessions WHERE org_id = ?3 AND task_id = ?1 AND id != ?2 \
-                         ORDER BY started_at DESC, id DESC LIMIT 1",
-                        params![tid, session_id, org],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                out["recalled_packet"] = Value::Null;
-                out["recalled_from_session_id"] = json!(prior);
-                out["packet_unavailable"] = json!("session packets are not available in this hub");
-            }
-            Ok(out)
+            let effective_tid = row["task_id"].as_i64().or(task_id);
+            let prior_sid: Option<String> = if recall
+                && let Some(tid) = effective_tid
+            {
+                tx.query_row(
+                    "SELECT id FROM agent_sessions WHERE org_id = ?3 AND task_id = ?1 AND id != ?2 \
+                     ORDER BY started_at DESC, id DESC LIMIT 1",
+                    params![tid, session_id, org],
+                    |r| r.get(0),
+                )
+                .optional()?
+            } else {
+                None
+            };
+            Ok((out, session_id, prior_sid))
         })
+        .await?;
+
+    let effective_task = out["task_id"].as_i64().or(task_id);
+    if include_packet {
+        match super::sessions_lifecycle::build_packet_for_caller(
+            &ctx,
+            Some(session_id.clone()),
+            effective_task,
+        )
         .await
+        {
+            Ok(pkt) => out["packet"] = pkt,
+            Err(e) => {
+                out["packet"] = Value::Null;
+                out["packet_unavailable"] = json!(e.to_string());
+            }
+        }
+    }
+    if recall && effective_task.is_some() {
+        out["recalled_from_session_id"] = json!(prior_sid);
+        match prior_sid {
+            Some(pid) => {
+                match super::sessions_lifecycle::build_packet_for_caller(&ctx, Some(pid), effective_task)
+                    .await
+                {
+                    Ok(pkt) => out["recalled_packet"] = pkt,
+                    Err(e) => {
+                        out["recalled_packet"] = Value::Null;
+                        out["packet_unavailable"] = json!(e.to_string());
+                    }
+                }
+            }
+            None => {
+                out["recalled_packet"] = Value::Null;
+            }
+        }
+    }
+    Ok(out)
 }
 
 async fn session_end(ctx: ToolCtx, a: SessionEndArgs) -> UaResult<Value> {

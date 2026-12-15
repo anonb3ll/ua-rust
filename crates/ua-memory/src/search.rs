@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 use ua_core::{Config, UaError, UaResult};
 use ua_store::Db;
 use ua_store::memory_lexical::{
-    self, EligibleCorpus, MemoryEligibility, ReadSnapshot, RelatedMemoryRow, SupersededMemoryRow,
+    self, EligibleCorpus, MemoryEligibility, ReadSnapshot, SupersededMemoryRow,
     filter_or_tokens_for_kept_terms, score_pass, tokenize_query_tokens,
 };
 
@@ -162,17 +162,6 @@ pub(crate) fn lexical_leg(
         }
     }
     Ok(LexicalLeg { hits: out, truncated, and_q, or_q, contradictions })
-}
-
-/// Live notes `scope` can see related to `tokens`, ranked by scoped BM25
-/// (equal field weights), for `session_packet`.
-pub fn related_memory_rows(
-    conn: &Connection,
-    scope: &ReadScope,
-    tokens: &[String],
-    limit: usize,
-) -> UaResult<Vec<RelatedMemoryRow>> {
-    memory_lexical::related_memory_scoped(conn, &scope.org, scope.vis.memory_owner_binds(), tokens, limit)
 }
 
 /// The notes `scope` can see that one of `live_ids` superseded, oldest first.

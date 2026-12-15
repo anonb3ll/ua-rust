@@ -275,6 +275,7 @@
   "vault_write"
  ],
  "ACP_SESSION_ALLOWED_TOOLS": [
+  "context_pack",
   "evidence_report",
   "profile_status",
   "session_packet",

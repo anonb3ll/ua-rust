@@ -68,6 +68,12 @@ const STATIC_RESOURCES: &[StaticResourceSpec] = &[
         backing_tool: "memory_list",
     },
     StaticResourceSpec {
+        uri: "ua://memory/context-pack",
+        name: "context-pack",
+        description: "Scoped, budgeted, fenced context pack (verified decisions, caller episodes, and open contradictions).",
+        backing_tool: "context_pack",
+    },
+    StaticResourceSpec {
         uri: "ua://plans",
         name: "active-plans",
         description: "Active multi-step plans visible in the caller's organization.",
@@ -99,6 +105,18 @@ const RESOURCE_TEMPLATES: &[ResourceTemplateSpec] = &[
         name: "task-packet",
         description: "Scoped cross-harness session packet for a task (goal, workflow, handoffs, memory).",
         backing_tool: "session_packet",
+    },
+    ResourceTemplateSpec {
+        uri_template: "ua://tasks/{id}/context-pack",
+        name: "task-context-pack",
+        description: "Scoped, budgeted context pack for a task (task notes, title matches, decisions, episodes, contradictions).",
+        backing_tool: "context_pack",
+    },
+    ResourceTemplateSpec {
+        uri_template: "ua://memory/context-pack/{query}",
+        name: "memory-context-pack-query",
+        description: "Scoped, budgeted context pack for a percent-encoded query.",
+        backing_tool: "context_pack",
     },
     ResourceTemplateSpec {
         uri_template: "ua://memory/{id}",
@@ -296,6 +314,9 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceRoute, ErrorData> {
             Ok(ResourceRoute { tool: "task_list", args: json!({ "status": "doing", "fields": "compact" }) })
         }
         "memory/recent" => Ok(ResourceRoute { tool: "memory_list", args: json!({ "limit": 25 }) }),
+        "memory/context-pack" => {
+            Ok(ResourceRoute { tool: "context_pack", args: json!({ "budget": 4_000, "format": "hook" }) })
+        }
         "plans" => Ok(ResourceRoute {
             tool: "plan_manage",
             args: json!({ "action": "list", "params": { "status": "active" } }),
@@ -317,6 +338,33 @@ fn parse_resource_uri(uri: &str) -> Result<ResourceRoute, ErrorData> {
                     ));
                 }
                 return Ok(ResourceRoute { tool: "session_packet", args: json!({ "task_id": id }) });
+            }
+            if let Some(tail) = rest.strip_prefix("tasks/")
+                && let Some(raw_id) = tail.strip_suffix("/context-pack")
+            {
+                let id: i64 = raw_id.parse().map_err(|_| {
+                    ErrorData::invalid_params(format!("invalid task id in resource URI: {uri:?}"), None)
+                })?;
+                if id <= 0 {
+                    return Err(ErrorData::invalid_params(
+                        format!("task id must be positive in resource URI: {uri:?}"),
+                        None,
+                    ));
+                }
+                return Ok(ResourceRoute {
+                    tool: "context_pack",
+                    args: json!({ "task_id": id, "budget": 4_000 }),
+                });
+            }
+            if let Some(raw_query) = rest.strip_prefix("memory/context-pack/") {
+                let query = percent_decode(raw_query).map_err(|m| ErrorData::invalid_params(m, None))?;
+                if query.trim().is_empty() {
+                    return Err(ErrorData::invalid_params("context_pack query must not be empty", None));
+                }
+                return Ok(ResourceRoute {
+                    tool: "context_pack",
+                    args: json!({ "query": query, "budget": 4_000 }),
+                });
             }
             if let Some(raw_query) = rest.strip_prefix("memory/search/") {
                 let query = percent_decode(raw_query).map_err(|m| ErrorData::invalid_params(m, None))?;
@@ -628,6 +676,21 @@ mod tests {
             ResourceRoute { tool: "session_packet", args: json!({ "task_id": 42 }) }
         );
         assert_eq!(
+            parse_resource_uri("ua://tasks/42/context-pack").unwrap(),
+            ResourceRoute { tool: "context_pack", args: json!({ "task_id": 42, "budget": 4_000 }) }
+        );
+        assert_eq!(
+            parse_resource_uri("ua://memory/context-pack").unwrap(),
+            ResourceRoute { tool: "context_pack", args: json!({ "budget": 4_000, "format": "hook" }) }
+        );
+        assert_eq!(
+            parse_resource_uri("ua://memory/context-pack/ledger%20anchor").unwrap(),
+            ResourceRoute {
+                tool: "context_pack",
+                args: json!({ "query": "ledger anchor", "budget": 4_000 })
+            }
+        );
+        assert_eq!(
             parse_resource_uri("ua://memory/recent").unwrap(),
             ResourceRoute { tool: "memory_list", args: json!({ "limit": 25 }) }
         );
@@ -649,6 +712,11 @@ mod tests {
             "ua://tasks/0/packet",
             "ua://tasks/-3/packet",
             "ua://tasks/abc/packet",
+            "ua://tasks/0/context-pack",
+            "ua://tasks/-3/context-pack",
+            "ua://tasks/abc/context-pack",
+            "ua://memory/context-pack/",
+            "ua://memory/context-pack/%20",
             "ua://memory/",
             "ua://memory/a/b",
             "ua://memory/search/",

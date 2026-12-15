@@ -724,10 +724,25 @@ pub struct PackArgs {
     pub budget: i64,
     /// ISO datetime with a UTC offset: pack the notes valid at that instant.
     pub as_of: Option<String>,
+    /// Output format: `"json"` (default) or `"hook"` (renders a 128-bit
+    /// OS-CSPRNG fenced `hook_block` applying the interim hook injection rule:
+    /// verified-human and caller-owned notes injected, others listed by id and
+    /// escaped title; team-seat injection waits for `memory.scope.v2`. Drops
+    /// raw `items` so unfenced pointer-only note bodies are never exposed).
+    pub format: Option<String>,
 }
 
 async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
-    let PackArgs { task_id, query, budget, as_of } = a;
+    let PackArgs { task_id, query, budget, as_of, format } = a;
+    let hook_mode = match format.as_deref().map(str::trim) {
+        None | Some("") | Some("json") => false,
+        Some("hook") => true,
+        Some(other) => {
+            return Err(ua_core::UaError::invalid(format!(
+                "format must be \"json\" or \"hook\", got {other:?}"
+            )));
+        }
+    };
     let task_title = match task_id {
         Some(t) => {
             let org = ctx.caller.org_id.clone();
@@ -749,9 +764,30 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
         budget,
         as_of,
         caller_label: Some(ctx.caller.label.clone()),
-        caller_agent_id,
+        caller_agent_id: caller_agent_id.clone(),
+        allow_empty_anchor: hook_mode,
     };
-    ua_memory::pack::context_pack(ctx.hub.db(), ctx.hub.cfg(), &scope, req).await
+    let mut out = ua_memory::pack::context_pack(ctx.hub.db(), ctx.hub.cfg(), &scope, req).await?;
+    if hook_mode {
+        let rendered = ua_memory::pack::render_hook_block(
+            &out,
+            caller_agent_id.as_deref(),
+            None,
+            ua_memory::pack::DEFAULT_HOOK_MAX_CHARS,
+        );
+        // Drop raw unfenced `items` in hook mode so callers (and the
+        // `ua://memory/context-pack` MCP resource) cannot accidentally inject
+        // pointer-only note bodies outside the fence. JSON callers use `format="json"`.
+        if let Some(obj) = out.as_object_mut() {
+            obj.remove("items");
+        }
+        out["hook_block"] = serde_json::json!(rendered.text);
+        out["fence_marker"] = serde_json::json!(rendered.marker);
+        out["injected_ids"] = serde_json::json!(rendered.injected_ids);
+        out["pointer_ids"] = serde_json::json!(rendered.pointer_ids);
+        out["hook_truncated"] = serde_json::json!(rendered.truncated);
+    }
+    Ok(out)
 }
 
 fn register_pack(r: &mut Registry) {

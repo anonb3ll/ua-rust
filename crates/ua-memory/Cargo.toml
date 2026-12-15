@@ -33,6 +33,7 @@ hex.workspace = true
 jiff.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+rand.workspace = true
 uuid = { workspace = true, features = ["v4"] }
 fastembed = { version = "7.7", optional = true, default-features = false }
 

@@ -144,14 +144,18 @@ impl SessionGrant {
                     ));
                 }
             }
-            "session_packet" | "evidence_report" => {
+            "session_packet" | "evidence_report" | "context_pack" => {
                 let Some(own) = self.task_id else {
                     return Err(scope_denied(format!("{tool}: this session credential's item has no task")));
                 };
                 let Some(obj) = args.as_object_mut() else {
                     return Err(UaError::invalid(format!("{tool} arguments must be an object")));
                 };
-                let widening = if tool == "session_packet" { "session_id" } else { "project_id" };
+                let widening = match tool {
+                    "session_packet" => "session_id",
+                    "context_pack" => "query",
+                    _ => "project_id",
+                };
                 if obj.get(widening).is_some_and(|v| !v.is_null()) {
                     return Err(scope_denied(format!(
                         "{tool}: a session credential may not pass {widening}; it reads its own task only"
@@ -240,7 +244,7 @@ mod tests {
 
     fn grant(task_id: Option<i64>) -> SessionGrant {
         SessionGrant {
-            tools: ["task_comment", "task_list", "session_packet", "evidence_report"]
+            tools: ["task_comment", "task_list", "session_packet", "evidence_report", "context_pack"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
@@ -271,7 +275,7 @@ mod tests {
     #[test]
     fn task_reads_are_pinned_to_the_grants_task() {
         let g = grant(Some(7));
-        for tool in ["session_packet", "evidence_report"] {
+        for tool in ["session_packet", "evidence_report", "context_pack"] {
             assert_eq!(g.narrow(tool, json!({})).unwrap(), json!({ "task_id": 7 }), "{tool}");
             assert_eq!(g.narrow(tool, json!({ "task_id": null })).unwrap(), json!({ "task_id": 7 }));
             assert_eq!(g.narrow(tool, json!({ "task_id": 7 })).unwrap(), json!({ "task_id": 7 }));
@@ -283,6 +287,8 @@ mod tests {
         let err = g.narrow("session_packet", json!({ "session_id": "s-1" })).unwrap_err();
         assert_eq!(err.reason_code(), Some("session_task_scope"));
         let err = g.narrow("evidence_report", json!({ "project_id": 1 })).unwrap_err();
+        assert_eq!(err.reason_code(), Some("session_task_scope"));
+        let err = g.narrow("context_pack", json!({ "query": "secrets" })).unwrap_err();
         assert_eq!(err.reason_code(), Some("session_task_scope"));
         // Narrowing filters stay.
         assert_eq!(

@@ -876,3 +876,307 @@ async fn inbox_routes_enforce_organization_isolation() {
     assert_eq!(st, StatusCode::OK, "{b_owed}");
     assert_eq!(b_owed["count"], 0);
 }
+
+#[tokio::test]
+async fn session_register_compact_and_resume_deliver_full_fenced_block_with_claimed_task_first() {
+    let mut cfg = config();
+    cfg.human_identities = vec!["operator".into()];
+    let hub = TestHub::new(cfg);
+    ua_tools::people::bootstrap(&hub.state.hub).unwrap();
+
+    // Register builder-1 and builder-2 so principal IDs exist for note ownership.
+    let (st, _) =
+        post_inbox(&hub, "/api/inbox/session", Some(BUILDER), json!({ "external_session_id": "seed-1" }))
+            .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) =
+        post_inbox(&hub, "/api/inbox/session", Some(PEER), json!({ "external_session_id": "seed-2" })).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Create and claim a task with PR reference, workflow focus, check, evidence, and an open error.
+    let (st, task) = tool(
+        &hub,
+        BUILDER,
+        "task_add",
+        json!({
+            "title": "Resume compaction live state task",
+            "notes": "Tracking https://github.com/example/repo/pull/42 for compaction resume",
+            "evidence_ref": "https://github.com/example/repo/pull/42"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{task}");
+    let tid = task["id"].as_i64().unwrap();
+
+    let (st, _) = tool(&hub, BUILDER, "task_claim", json!({ "id": tid })).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, wf) = tool(
+        &hub,
+        BUILDER,
+        "coordination_manage",
+        json!({
+            "action": "task_workflow_set",
+            "params": {
+                "task_id": tid,
+                "stage": "verify",
+                "goal": "Ship compaction resume",
+                "focus": "Add live state block before context pack",
+                "head_sha": "abc1234",
+                "expected_checks": ["unit-tests", "lint"]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wf}");
+    let (st, chk) = tool(
+        &hub,
+        BUILDER,
+        "coordination_manage",
+        json!({
+            "action": "task_check_record",
+            "params": {
+                "task_id": tid,
+                "name": "unit-tests",
+                "outcome": "pass",
+                "head_sha": "abc1234"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{chk}");
+    let (st, chk_fail) = tool(
+        &hub,
+        BUILDER,
+        "coordination_manage",
+        json!({
+            "action": "task_check_record",
+            "params": {
+                "task_id": tid,
+                "name": "lint",
+                "outcome": "fail",
+                "head_sha": "abc1234"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{chk_fail}");
+
+    // Save one verified-human note (injected) and one peer note (pointer-only).
+    let (st, h_note) = tool(
+        &hub,
+        OPERATOR,
+        "memory_save",
+        json!({
+            "title": "Compaction rule",
+            "content": "VERIFIED_OPERATOR_COMPACTION_RULE",
+            "tags": ["decision"],
+            "visibility": "org",
+            "evidence": [format!("task:{tid}")]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{h_note}");
+    let h_id = h_note["id"].as_str().unwrap().to_string();
+
+    let (st, p_note) = tool(
+        &hub,
+        PEER,
+        "memory_save",
+        json!({
+            "title": "Peer compaction hint",
+            "content": "PEER_BODY_MUST_STAY_POINTER_ONLY",
+            "visibility": "org",
+            "evidence": [format!("task:{tid}")]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{p_note}");
+    let p_id = p_note["id"].as_str().unwrap().to_string();
+
+    // Trigger compaction-resume hook delivery (`source = "compact"`).
+    let (st, compact) = post_inbox(
+        &hub,
+        "/api/inbox/session",
+        Some(BUILDER),
+        json!({ "external_session_id": "seed-1", "source": "compact" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{compact}");
+    assert_eq!(compact["context_pack_mode"], "compaction_resume", "{compact}");
+    let marker_1 = compact["context_pack_marker"].as_str().unwrap();
+    assert_eq!(marker_1.len(), 32, "{marker_1}");
+    let block = compact["context_pack_block"].as_str().unwrap();
+    assert!(block.starts_with(&format!("<<<UA_MEMORY_PACK:{marker_1}:BEGIN>>>\n")), "{block}");
+    assert!(block.ends_with(&format!("\n<<<UA_MEMORY_PACK:{marker_1}:END>>>")), "{block}");
+
+    // Live claimed task state appears FIRST, ahead of the context pack section.
+    let task_idx = block.find("## Active Task").expect("active task header");
+    let mem_idx = block.find("## Context Pack").expect("context pack header");
+    assert!(task_idx < mem_idx, "claimed task must precede context pack:\n{block}");
+    assert!(block.contains(&format!("task #{tid}: Resume compaction live state task")), "{block}");
+    assert!(block.contains("stage=verify head=abc1234"), "{block}");
+    assert!(block.contains("goal: Ship compaction resume"), "{block}");
+    assert!(block.contains("focus: Add live state block before context pack"), "{block}");
+    assert!(block.contains("unit-tests=attested"), "{block}");
+    assert!(block.contains("failing check: lint"), "{block}");
+    assert!(block.contains("https://github.com/example/repo/pull/42"), "{block}");
+    assert!(block.contains("recent_evidence_events:"), "{block}");
+
+    // Injection rule enforced inside the compaction block.
+    assert!(block.contains("VERIFIED_OPERATOR_COMPACTION_RULE"), "{block}");
+    assert!(!block.contains("PEER_BODY_MUST_STAY_POINTER_ONLY"), "{block}");
+    assert!(block.contains(&p_id), "peer note pointer must appear:\n{block}");
+    assert!(compact["injected_note_ids"].as_array().unwrap().iter().any(|v| v == &h_id), "{compact}");
+    assert!(compact["pointer_note_ids"].as_array().unwrap().iter().any(|v| v == &p_id), "{compact}");
+
+    // `source = "resume"` delivers a fresh random marker too.
+    let (st, resume) = post_inbox(
+        &hub,
+        "/api/inbox/session",
+        Some(BUILDER),
+        json!({ "external_session_id": "seed-1", "source": "resume" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resume}");
+    assert_eq!(resume["context_pack_mode"], "compaction_resume", "{resume}");
+    let marker_2 = resume["context_pack_marker"].as_str().unwrap();
+    assert_ne!(marker_1, marker_2, "resume must generate a distinct 128-bit marker");
+
+    // Plain startup without `include_context_pack` does not attach a compaction block.
+    let (st, startup) = post_inbox(
+        &hub,
+        "/api/inbox/session",
+        Some(BUILDER),
+        json!({ "external_session_id": "seed-1", "source": "startup" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{startup}");
+    assert!(startup.get("context_pack_block").is_none(), "{startup}");
+}
+
+#[tokio::test]
+async fn session_register_compact_prefers_request_and_session_task_over_other_doing_claim_and_reads_real_row()
+{
+    let hub = TestHub::new(config());
+    let (st, _) =
+        post_inbox(&hub, "/api/inbox/session", Some(BUILDER), json!({ "external_session_id": "init" })).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Builder claims two tasks: B first, then A (so A is the most recently updated `doing` claim).
+    let (st, tb) = tool(
+        &hub,
+        BUILDER,
+        "task_add",
+        json!({
+            "title": "Two-claim target task B",
+            "priority": "high",
+            "evidence_ref": "https://github.com/example/repo/pull/202"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tb}");
+    let tid_b = tb["id"].as_i64().unwrap();
+    let (st, _) = tool(&hub, BUILDER, "task_claim", json!({ "id": tid_b })).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = tool(
+        &hub,
+        BUILDER,
+        "coordination_manage",
+        json!({
+            "action": "task_workflow_set",
+            "params": { "task_id": tid_b, "stage": "implement", "focus": "Focus strictly on task B" }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, ta) = tool(
+        &hub,
+        BUILDER,
+        "task_add",
+        json!({
+            "title": "Two-claim newer task A",
+            "priority": "low",
+            "evidence_ref": "https://github.com/example/repo/pull/101"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ta}");
+    let tid_a = ta["id"].as_i64().unwrap();
+    let (st, _) = tool(&hub, BUILDER, "task_claim", json!({ "id": tid_a })).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = tool(
+        &hub,
+        BUILDER,
+        "coordination_manage",
+        json!({
+            "action": "task_workflow_set",
+            "params": { "task_id": tid_a, "stage": "review", "focus": "Focus on task A" }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Ensure A's updated_at is strictly later than B's so fallback would pick A.
+    let (st, _) =
+        tool(&hub, BUILDER, "task_update", json!({ "id": tid_a, "append_note": "touched later" })).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. Register a session bound to task B, then compact WITHOUT repeating task_id:
+    //    must resume on session-bound task B, never overridden by newer claim A.
+    let (st, _) = post_inbox(
+        &hub,
+        "/api/inbox/session",
+        Some(BUILDER),
+        json!({ "external_session_id": "sess-b", "task_id": tid_b }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, compact_session_b) = post_inbox(
+        &hub,
+        "/api/inbox/session",
+        Some(BUILDER),
+        json!({ "external_session_id": "sess-b", "source": "compact" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{compact_session_b}");
+    let blk_b = compact_session_b["context_pack_block"].as_str().unwrap();
+    assert!(
+        blk_b.contains(&format!("task #{tid_b}: Two-claim target task B [status=doing, priority=high")),
+        "{blk_b}"
+    );
+    assert!(blk_b.contains("Focus strictly on task B"), "{blk_b}");
+    assert!(blk_b.contains("https://github.com/example/repo/pull/202"), "{blk_b}");
+    assert!(
+        !blk_b.contains("Two-claim newer task A"),
+        "must not override session task B with claim A:\n{blk_b}"
+    );
+
+    // 2. Explicit request task_id for a `done` task reads its real row (status=done, priority=high),
+    //    never synthesising status=open/priority=med.
+    let (st, tc) = tool(
+        &hub,
+        BUILDER,
+        "task_add",
+        json!({ "title": "Completed historical task C", "priority": "high" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{tc}");
+    let tid_c = tc["id"].as_i64().unwrap();
+    let (st, _) = tool(&hub, BUILDER, "task_update", json!({ "id": tid_c, "status": "done" })).await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, compact_done) = post_inbox(
+        &hub,
+        "/api/inbox/session",
+        Some(BUILDER),
+        json!({ "external_session_id": "sess-c", "task_id": tid_c, "source": "compact" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{compact_done}");
+    let blk_c = compact_done["context_pack_block"].as_str().unwrap();
+    assert!(
+        blk_c.contains(&format!("task #{tid_c}: Completed historical task C [status=done, priority=high")),
+        "must report real status=done and priority=high:\n{blk_c}"
+    );
+}
