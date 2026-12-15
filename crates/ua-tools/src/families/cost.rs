@@ -13,6 +13,12 @@
 //!   `principal_id`. Only an operator (`ua_org::authz`, `Authority::Operator`
 //!   in the caller's organization) may name another principal, and only an
 //!   operator may record `source: "manual_reconcile"`.
+//! - **A run is fenced to its principal.** A `run_id` that already has a row
+//!   of another principal in the organization is refused (`run_fenced`)
+//!   unless the caller is an operator; the check is judged against the
+//!   principal the row is attributed to and runs in the insert's
+//!   transaction. S1 has no executor authority, so only an operator may
+//!   write into another principal's run.
 //! - **Reads are the caller's own.** `cost_rollup` reads the caller's
 //!   organization only, and a caller that is not an operator sees only the
 //!   rows of its own principal.
@@ -23,7 +29,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{Caller, UaError, UaResult};
-use ua_cost::{Billing, GroupBy, NewEvent, Principal, Rounding, Source, Tokens};
+use ua_cost::{Billing, GroupBy, NewEvent, Principal, Rounding, RunFence, Source, Tokens};
 use ua_org::authz::{Authority, Authz};
 use ua_store::cost_events;
 
@@ -110,6 +116,9 @@ pub struct RecordArgs {
     pub billing: BillingArg,
     /// The run the spend belongs to (letters, digits and `. _ : -`, up to 128
     /// characters). Omit for a standalone event, counted as a run of its own.
+    /// A run id already used by another principal of the organization is
+    /// refused (run_fenced) unless the caller is an operator; prefix run ids
+    /// with your principal id to keep them yours.
     #[serde(default)]
     pub run_id: Option<String>,
     /// A task of the caller's organization.
@@ -290,7 +299,8 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
     };
     ev.validate()?;
     let originator = ctx.caller.label.clone();
-    let rec = ctx.hub.db().write_async(move |tx| ua_cost::record(tx, &ev, &originator)).await?;
+    let fence = if is_operator { RunFence::Waived } else { RunFence::Enforced };
+    let rec = ctx.hub.db().write_async(move |tx| ua_cost::record(tx, &ev, &originator, fence)).await?;
     Ok(json!({
         "ok": true,
         "cost_event_id": rec.cost_event_id,
@@ -350,8 +360,9 @@ pub fn register(r: &mut Registry) {
              agent.cost.recorded ledger event are written in one transaction. idempotency_key is unique per \
              organization: a replay with the identical payload returns the original ids with duplicate=true, \
              a different payload is refused (idempotency_conflict). The spend is attributed to the verified \
-             caller; only an operator may name another principal or record source=manual_reconcile. A run \
-             stays incomplete once any of its events is incomplete or unpriced, and stays api-billed once any \
+             caller; only an operator may name another principal or record source=manual_reconcile. A run_id \
+             already used by another principal of the organization is refused (run_fenced) unless the caller \
+             is an operator. A run stays incomplete once any of its events is incomplete or unpriced, and stays api-billed once any \
              event is billed api. Returns {cost_event_id, ledger_ulid, duplicate, budget_warnings, \
              budget_stop}.",
             record,
@@ -367,7 +378,8 @@ pub fn register(r: &mut Registry) {
              counts, priced_microusd (integer micro-USD of api-billed runs), unknown_cost_runs, \
              incomplete_runs, cost_complete (false when any run is unpriced or has an event recorded \
              incomplete, whatever its billing) and run counts per class (priced, unknown_cost, \
-             subscription, local). Classes are decided per run over its whole history.",
+             subscription, local). A run is its principal and run_id together; classes are decided per run over \
+             its whole history.",
             rollup,
         )
         .family("cost")

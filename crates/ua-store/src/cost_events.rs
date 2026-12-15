@@ -55,8 +55,12 @@ pub struct CostEventRow {
 
 /// The facts of one event of a run that decide the run's class: its
 /// billing, whether it reported a dollar figure, and its completeness flag.
+/// A run is keyed by its principal and its `run_id` together, so two
+/// principals' runs under the same `run_id` never share a class.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunEventFacts {
+    pub principal_kind: String,
+    pub principal_id: String,
     pub run_id: String,
     pub billing: String,
     pub has_cost: bool,
@@ -112,6 +116,22 @@ pub fn by_idempotency_key(conn: &Connection, org: &str, key: &str) -> UaResult<O
 pub fn task_exists(conn: &Connection, org: &str, task_id: i64) -> UaResult<bool> {
     Ok(conn
         .query_row("SELECT 1 FROM tasks WHERE id = ?1 AND org_id = ?2", params![task_id, org], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// Whether `run_id` already has a row in `org` attributed to a principal
+/// other than `(kind, id)`: the run fence of `cost_record`
+/// (`docs/cost-ledger.md` §8.1). Read inside the recording write
+/// transaction, so it cannot race the insert.
+pub fn run_held_by_other(conn: &Connection, org: &str, run_id: &str, kind: &str, id: &str) -> UaResult<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM cost_events WHERE org_id = ?1 AND run_id = ?2 \
+             AND NOT (principal_kind = ?3 AND principal_id = ?4) LIMIT 1",
+            params![org, run_id, kind, id],
+            |_| Ok(()),
+        )
         .optional()?
         .is_some())
 }
@@ -179,8 +199,9 @@ pub fn window_rows(
 /// The class-deciding facts of every event of every run that has a row in
 /// [`window_rows`] (same arguments), over the run's whole history in `org`:
 /// a run's class is sticky (`docs/cost-ledger.md` §3.2), so an event outside
-/// the window still decides it. Runs of another organization with the same
-/// `run_id` are never read.
+/// the window still decides it. A run is `(principal_kind, principal_id,
+/// run_id)`: another principal's events under the same `run_id` are never
+/// read as this run's, and runs of another organization are never read.
 pub fn run_facts(
     conn: &Connection,
     org: &str,
@@ -190,20 +211,26 @@ pub fn run_facts(
 ) -> UaResult<Vec<RunEventFacts>> {
     let (kind, id) = principal.unzip();
     let mut stmt = conn.prepare(
-        "SELECT run_id, billing, cost_microusd IS NOT NULL, cost_complete FROM cost_events \
-         WHERE org_id = ?1 AND run_id IN ( \
-             SELECT run_id FROM cost_events WHERE org_id = ?1 AND run_id IS NOT NULL \
+        "SELECT principal_kind, principal_id, run_id, billing, cost_microusd IS NOT NULL, cost_complete \
+         FROM cost_events \
+         WHERE org_id = ?1 AND run_id IS NOT NULL \
+         AND (?4 IS NULL OR (principal_kind = ?4 AND principal_id = ?5)) \
+         AND (principal_kind, principal_id, run_id) IN ( \
+             SELECT principal_kind, principal_id, run_id FROM cost_events \
+             WHERE org_id = ?1 AND run_id IS NOT NULL \
              AND recorded_at >= ?2 AND recorded_at < ?3 \
              AND (?4 IS NULL OR (principal_kind = ?4 AND principal_id = ?5))) \
-         ORDER BY run_id, recorded_at, id",
+         ORDER BY principal_kind, principal_id, run_id, recorded_at, id",
     )?;
     let rows = stmt
         .query_map(params![org, since, until, kind, id], |r| {
             Ok(RunEventFacts {
-                run_id: r.get(0)?,
-                billing: r.get(1)?,
-                has_cost: r.get::<_, i64>(2)? != 0,
-                cost_complete: r.get::<_, i64>(3)? != 0,
+                principal_kind: r.get(0)?,
+                principal_id: r.get(1)?,
+                run_id: r.get(2)?,
+                billing: r.get(3)?,
+                has_cost: r.get::<_, i64>(4)? != 0,
+                cost_complete: r.get::<_, i64>(5)? != 0,
             })
         })?
         .collect::<Result<_, _>>()?;

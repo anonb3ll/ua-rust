@@ -8,9 +8,17 @@
 //!   `idempotency_conflict` and writes nothing.
 //! - A `task_id` must name a task of the row's organization; another
 //!   organization's task is refused exactly like a missing one.
+//! - **The run fence.** A `run_id` belongs to the principal that first
+//!   recorded under it in the organization. Under [`RunFence::Enforced`] a
+//!   report attributed to a different principal is refused with `run_fenced`
+//!   and writes nothing; the refusal does not say which principal holds the
+//!   run. The check reads inside the same write transaction as the insert,
+//!   so two writers cannot both pass it. [`RunFence::Waived`] is for a
+//!   caller with operator authority.
 //!
-//! Who the spend is attributed to (the principal) is decided by the caller of
-//! [`record`] (the `cost_record` tool), from the verified caller.
+//! Who the spend is attributed to (the principal), and whether the fence is
+//! waived, is decided by the caller of [`record`] (the `cost_record` tool),
+//! from the verified caller.
 
 use serde_json::{Value, json};
 use ua_core::{UaError, UaResult};
@@ -70,6 +78,18 @@ pub struct NewEvent {
     /// As reported. Stored as [`event_complete`]: a report with no dollars on
     /// `api` or `unknown` billing is incomplete.
     pub cost_complete: bool,
+}
+
+/// Whether [`record`] enforces the run fence (see the module docs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunFence {
+    /// Refuse a `run_id` that already has a row of another principal in the
+    /// organization (`run_fenced`).
+    Enforced,
+    /// Write whatever principal holds the run: the caller holds operator
+    /// authority. Rollups key a run by principal and `run_id`, so such a row
+    /// never merges two principals' runs.
+    Waived,
 }
 
 /// What [`record`] did.
@@ -222,9 +242,10 @@ impl NewEvent {
 }
 
 /// Record `ev` inside `tx`, attributing the ledger event to `originator`
-/// (the calling label; the ledger stamps its verified principal). See the
-/// module docs for replay and refusal rules.
-pub fn record(tx: &mut WriteTx<'_>, ev: &NewEvent, originator: &str) -> UaResult<Recorded> {
+/// (the calling label; the ledger stamps its verified principal). The run
+/// fence is judged against `ev.principal`, the principal the row is
+/// attributed to. See the module docs for replay and refusal rules.
+pub fn record(tx: &mut WriteTx<'_>, ev: &NewEvent, originator: &str, fence: RunFence) -> UaResult<Recorded> {
     ev.validate()?;
     let org = ev.org_id.as_str();
     if let Some(row) = cost_events::by_idempotency_key(tx, org, &ev.idempotency_key)? {
@@ -235,6 +256,16 @@ pub fn record(tx: &mut WriteTx<'_>, ev: &NewEvent, originator: &str) -> UaResult
             "idempotency_conflict",
             "idempotency_key was already recorded in this organization with a different payload; \
              nothing was written (namespace keys by principal and run, e.g. <principal>:<run>:<attempt>)",
+        ));
+    }
+    if fence == RunFence::Enforced
+        && let Some(run_id) = ev.run_id.as_deref()
+        && cost_events::run_held_by_other(tx, org, run_id, &ev.principal.kind, &ev.principal.id)?
+    {
+        return Err(UaError::conflict_code(
+            "run_fenced",
+            "run_id is already in use by another principal in this organization; nothing was written \
+             (choose a run id of your own, e.g. prefixed with your principal id)",
         ));
     }
     if let Some(task_id) = ev.task_id

@@ -5,10 +5,12 @@
 //! an integer; sums are checked and refused rather than wrapped.
 //!
 //! Classes are per **run** (a row with no `run_id` is a run of its own) and
-//! decided over the run's whole history, so the sticky rules of
-//! [`crate::class`] hold in a rollup too: a run is grouped under `billing`
-//! by its effective billing, and its class counts once in each group it has
-//! rows in. `priced_microusd` is the reported dollars of the rows whose run
+//! decided over the run's whole history. A run is its principal and its
+//! `run_id` together: two principals' events under the same `run_id` are two
+//! runs, counted apart, and one never changes the other's class or
+//! completeness. The sticky rules of [`crate::class`] hold in a rollup
+//! too: a run is grouped under `billing` by its effective billing, and its
+//! class counts once in each group it has rows in. `priced_microusd` is the reported dollars of the rows whose run
 //! is billed `api` (§6.2's `recorded_known`); `subscription` and `local`
 //! runs contribute tokens and `$0`.
 
@@ -106,10 +108,10 @@ impl Key {
     }
 }
 
-/// The run a row belongs to: its `run_id`, or the row itself.
+/// The run a row belongs to: its principal and `run_id`, or the row itself.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum RunKey {
-    Run(String),
+    Run { kind: String, id: String, run: String },
     Event(String),
 }
 
@@ -186,7 +188,9 @@ impl Acc {
 
 fn run_key(row: &CostEventRow) -> RunKey {
     match &row.run_id {
-        Some(r) => RunKey::Run(r.clone()),
+        Some(r) => {
+            RunKey::Run { kind: row.principal_kind.clone(), id: row.principal_id.clone(), run: r.clone() }
+        }
         None => RunKey::Event(row.id.clone()),
     }
 }
@@ -200,11 +204,9 @@ pub fn rollup(group_by: GroupBy, rows: &[CostEventRow], facts: &[RunEventFacts])
     let mut states: HashMap<RunKey, RunState> = HashMap::new();
     for f in facts {
         let billing = Billing::parse(&f.billing)?;
-        states.entry(RunKey::Run(f.run_id.clone())).or_default().observe(
-            billing,
-            f.has_cost,
-            f.cost_complete,
-        );
+        let run =
+            RunKey::Run { kind: f.principal_kind.clone(), id: f.principal_id.clone(), run: f.run_id.clone() };
+        states.entry(run).or_default().observe(billing, f.has_cost, f.cost_complete);
     }
     // A standalone row is its own run. A run with no facts (never the case
     // for facts read with the same window) is decided by its rows here.
@@ -313,6 +315,8 @@ mod tests {
         rows.iter()
             .filter_map(|r| {
                 Some(RunEventFacts {
+                    principal_kind: r.principal_kind.clone(),
+                    principal_id: r.principal_id.clone(),
                     run_id: r.run_id.clone()?,
                     billing: r.billing.clone(),
                     has_cost: r.cost_microusd.is_some(),
@@ -371,6 +375,25 @@ mod tests {
         assert_eq!(g["unknown_cost_runs"], 0);
         assert_eq!(g["classes"]["subscription"], 1);
         assert_eq!(g["priced_microusd"], 0);
+    }
+
+    #[test]
+    fn two_principals_with_one_run_id_are_two_runs() {
+        let mine = row("a", Some("main"), "subscription", None, true);
+        let mut theirs = row("bb", Some("main"), "api", None, false);
+        theirs.principal_id = "a2".into();
+        let rows = [mine.clone(), theirs];
+        let out = rollup(GroupBy::Run, &rows, &facts(&rows)).unwrap();
+        let g = &out["groups"][0];
+        assert_eq!(g["key"], "main");
+        assert_eq!(g["runs"], 2, "{g}");
+        assert_eq!(g["classes"]["subscription"], 1);
+        assert_eq!(g["classes"]["unknown_cost"], 1);
+        // The other principal's api, incomplete event does not reach this one.
+        let own = rollup(GroupBy::Billing, std::slice::from_ref(&mine), &facts(&rows)).unwrap();
+        let g = &own["groups"][0];
+        assert_eq!(g["key"], "subscription");
+        assert_eq!((g["runs"].clone(), g["cost_complete"].clone()), (json!(1), json!(true)));
     }
 
     #[test]

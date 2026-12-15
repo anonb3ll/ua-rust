@@ -3,10 +3,10 @@
 //!
 //! Each property below has a case that fails if the property is removed:
 //! idempotent replay and conflict, sticky incompleteness and sticky `api`
-//! billing per run, the row and its ledger event in one transaction, and
-//! two-organization isolation (a second organization is created at the
-//! storage level, as no tool creates one, and its callers are built by
-//! hand, as `plans_tenant.rs` does).
+//! billing per run, the row and its ledger event in one transaction, the run
+//! fence and per-principal run keying, and two-organization isolation (a
+//! second organization is created at the storage level, as no tool creates
+//! one, and its callers are built by hand, as `plans_tenant.rs` does).
 
 use serde_json::{Value, json};
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, PrincipalKind, Profile, UaError, identity::Transport};
@@ -763,4 +763,165 @@ async fn an_agent_group_keeps_a_principal_id_with_colons() {
     assert_eq!(g["principal_kind"], "node");
     assert_eq!(g["principal_id"], "node:rack-2:7");
     assert_eq!(g["agent_label"], "runner-7");
+}
+
+/// The run fence: a `run_id` belongs to the principal that first recorded
+/// under it in the organization. Another principal's report under it is
+/// refused (`run_fenced`, naming no principal) and writes nothing; the
+/// holder keeps recording; an operator may record into the run for a named
+/// principal, and such a row still never merges the two principals' runs.
+#[tokio::test]
+async fn a_run_id_is_fenced_to_the_principal_that_holds_it() {
+    let h = H::new();
+    let a = agent("builder-1", DEFAULT_ORG, Some("agent-a-0001"));
+    let b = agent("builder-2", DEFAULT_ORG, Some("agent-b-0002"));
+    let op = operator();
+    let sub = |key: &str, n: i64| {
+        with(
+            &spend(key),
+            json!({ "run_id": "main", "attempt": n, "billing": "subscription", "cost_usd": "2.00", "input_tokens": 10 }),
+        )
+    };
+    h.record(&b, sub("b:main:1", 1)).await;
+
+    // A non-operator cannot record into another principal's run.
+    let hostile = with(&spend("a:main:1"), json!({ "run_id": "main", "cost_complete": false }));
+    let e = h.err(&a, "cost_record", hostile.clone()).await;
+    assert_eq!(reason(&e), "run_fenced", "{e:?}");
+    let text = e.to_json().to_string();
+    assert!(
+        !text.contains("agent-b-0002") && !text.contains("builder-2"),
+        "the refusal names no principal: {text}"
+    );
+    assert_eq!((h.rows(), h.events()), (1, 1), "a fenced report writes nothing");
+    // The holder keeps recording into its own run, and a run id of another
+    // organization never fences this one.
+    h.record(&b, sub("b:main:2", 2)).await;
+    h.record(
+        &agent("builder-1", ORG_B, Some("agent-x-9001")),
+        with(&spend("x:main:1"), json!({ "run_id": "main" })),
+    )
+    .await;
+
+    // An operator may record for a named principal: into the holder's run,
+    // and (the fence waived) into it for another principal.
+    let named = |key: &str, id: &str, label: &str, extra: Value| {
+        with(
+            &with(
+                &spend(key),
+                json!({ "principal_kind": "agent", "principal_id": id, "agent_label": label }),
+            ),
+            extra,
+        )
+    };
+    let r = h
+        .record(
+            &op,
+            named(
+                "op:b:main:3",
+                "agent-b-0002",
+                "builder-2",
+                json!({ "run_id": "main", "attempt": 3, "billing": "subscription" }),
+            ),
+        )
+        .await;
+    let (_, _, pid, ..) = h.row(r["cost_event_id"].as_str().unwrap());
+    assert_eq!(pid, "agent-b-0002");
+    h.record(
+        &op,
+        named(
+            "op:a:main:1",
+            "agent-a-0001",
+            "builder-1",
+            json!({ "run_id": "main", "cost_complete": false }),
+        ),
+    )
+    .await;
+    assert_eq!(h.rows(), 5);
+    // The operator's row for A does not hand A the run: A is still fenced.
+    assert_eq!(reason(&h.err(&a, "cost_record", hostile).await), "run_fenced");
+
+    // B's run stays subscription and complete, its notional dollars
+    // uncounted, in B's own scope and in the operator's.
+    for who in [&b, &op] {
+        let r = h.rollup(who, json!({ "group_by": "billing" })).await;
+        let s = group(&r, json!("subscription"));
+        assert_eq!(s["runs"], 1, "{}: {r}", who.label);
+        assert_eq!(s["events"], 3, "{}", who.label);
+        assert_eq!(s["cost_complete"], true, "{}: {s}", who.label);
+        assert_eq!(s["priced_microusd"], 0, "{}", who.label);
+        assert_eq!(s["classes"]["subscription"], 1, "{}", who.label);
+    }
+    let own = h.rollup(&b, json!({ "group_by": "run" })).await;
+    assert_eq!(keys(&own), [json!("main")]);
+    assert_eq!(own["totals"]["runs"], 1);
+    assert_eq!(own["totals"]["cost_complete"], true);
+    let all = h.rollup(&op, json!({ "group_by": "run" })).await;
+    let main = group(&all, json!("main"));
+    assert_eq!(main["runs"], 2, "two principals' runs are counted apart: {main}");
+    assert_eq!(main["incomplete_runs"], 1);
+    assert_eq!(main["classes"]["subscription"], 1);
+    assert_eq!(main["classes"]["unknown_cost"], 1);
+    h.verify_ledger();
+}
+
+/// Rows written around the tool (a legacy or imported row, or one an
+/// operator wrote) under another principal with the same `run_id` never
+/// change the holder's run: run state is keyed by principal and `run_id`.
+#[tokio::test]
+async fn another_principals_rows_under_the_same_run_id_never_change_a_run() {
+    let h = H::new();
+    let b = agent("builder-2", DEFAULT_ORG, Some("agent-b-0002"));
+    let op = operator();
+    h.record(
+        &b,
+        with(
+            &spend("b:main:1"),
+            json!({ "run_id": "main", "billing": "subscription", "cost_usd": "2.00", "input_tokens": 10 }),
+        ),
+    )
+    .await;
+    // Agent A's api-billed rows under the same run id, one incomplete,
+    // seeded below the tool and outside the current month, so in a monthly
+    // rollup only run history could reach them.
+    h.sql(
+        "INSERT INTO cost_events (id, org_id, principal_kind, principal_id, agent_label, run_id, idempotency_key, \
+         source, billing, cost_microusd, cost_complete, input_tokens, recorded_at, ledger_ulid) VALUES \
+         ('seed-a-1', 'default', 'agent', 'agent-a-0001', 'builder-1', 'main', 'seed-a-1', 'harness_reported', \
+         'api', 3000000, 0, 5, '2000-06-01T00:00:00+00:00', 'seed-ulid-1'), \
+         ('seed-a-2', 'default', 'agent', 'agent-a-0001', 'builder-1', 'main', 'seed-a-2', 'harness_reported', \
+         'api', 1000000, 1, 5, '2999-06-01T00:00:00+00:00', 'seed-ulid-2');",
+    );
+    let wide = json!({ "since": "2000-01-01T00:00:00Z", "until": "3000-01-01T00:00:00Z" });
+    let month = json!({});
+
+    for (who, window) in [(&b, &month), (&op, &month), (&b, &wide)] {
+        let r = h.rollup(who, with(window, json!({ "group_by": "billing" }))).await;
+        let s = group(&r, json!("subscription"));
+        assert_eq!(s["runs"], 1, "{}: {r}", who.label);
+        assert_eq!(s["events"], 1, "{}", who.label);
+        assert_eq!(s["cost_complete"], true, "{}: {s}", who.label);
+        assert_eq!(s["unknown_cost_runs"], 0, "{}", who.label);
+        assert_eq!(s["priced_microusd"], 0, "B's notional dollars are not charged ({})", who.label);
+        assert_eq!(s["classes"]["subscription"], 1, "{}", who.label);
+    }
+    let own = h.rollup(&b, with(&wide, json!({ "group_by": "run" }))).await;
+    assert_eq!(own["totals"]["events"], 1, "B's own scope has only B's row");
+    assert_eq!(
+        (own["totals"]["runs"].clone(), own["totals"]["cost_complete"].clone()),
+        (json!(1), json!(true))
+    );
+
+    let all = h.rollup(&op, with(&wide, json!({ "group_by": "run" }))).await;
+    let main = group(&all, json!("main"));
+    assert_eq!(main["events"], 3);
+    assert_eq!(main["runs"], 2, "counted per principal and run: {main}");
+    assert_eq!(main["classes"]["subscription"], 1);
+    assert_eq!(main["classes"]["unknown_cost"], 1, "A's run keeps its own sticky incompleteness");
+    assert_eq!(main["incomplete_runs"], 1);
+    assert_eq!(main["priced_microusd"], 4_000_000, "only A's api dollars are charged");
+    let billing = h.rollup(&op, with(&wide, json!({ "group_by": "billing" }))).await;
+    assert_eq!(keys(&billing), [json!("api"), json!("subscription")], "{billing}");
+    assert_eq!(group(&billing, json!("api"))["runs"], 1);
+    assert_eq!(group(&billing, json!("api"))["events"], 2);
 }

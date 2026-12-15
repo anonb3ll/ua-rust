@@ -491,7 +491,7 @@ always-gated tool `budget_override_request`:
 
 | Tool | Mutating? | Authority / Profile | Purpose |
 |---|---|---|---|
-| `cost_record` | Yes | Verified agent, node, or human (`developer`, `coordinator`, `operator`) | Append a spend event with durable org-scoped `idempotency_key`; fenced to caller's own principal/run unless caller holds `Authority::Operator` or is an executor; if a `block` budget is crossed on an active run, atomically raises a run-scoped halt via `ua_store::dispatch_halt` and emits `agent.budget.run_stop` once; returns `{ cost_event_id, ledger_ulid, duplicate, budget_warnings, budget_stop }` |
+| `cost_record` | Yes | Verified agent, node, or human (`developer`, `coordinator`, `operator`) | Append a spend event with durable org-scoped `idempotency_key`; fenced to caller's own principal/run unless caller holds `Authority::Operator` (S1 has no executor authority; see §8.1); if a `block` budget is crossed on an active run, atomically raises a run-scoped halt via `ua_store::dispatch_halt` and emits `agent.budget.run_stop` once; returns `{ cost_event_id, ledger_ulid, duplicate, budget_warnings, budget_stop }` |
 | `cost_rollup` | Read-only | `developer`, `coordinator`, `operator`, `research` | Aggregate `cost_events` in caller's org by `org`, `agent`, `task`, `provider`, `model`, or `billing` over `[since, until)` (default current UTC month); non-operators see only their own principal unless org-wide read is granted |
 | `budget_status` | Read-only | `developer`, `coordinator`, `operator`, `research` | Return live `committed_microusd`, `limit_microusd`, `effective_limit_microusd`, `remaining_microusd`, `open_run_reserve_microusd`, `active_override_microusd`, `uncovered_unknown_runs`, `uncovered_unknown_microusd`, and `state` (`ok` \| `warning` \| `exhausted`) per matching budget |
 | `budget_override_request` | Yes (always-gated) | Parked for human `Authority::Operator` | Request time-bounded extra headroom on a named budget; consumes one human approval receipt |
@@ -528,11 +528,27 @@ always-gated tool `budget_override_request`:
   organization's verified humans pass, so in any other organization even an
   `org_owner` person is not an operator here; per-organization operator
   authority (`require_org_operator`) is a follow-up before hosted billing.
+- Run fence: a `run_id` belongs to the principal that first recorded under
+  it in the organization. A report under a `run_id` that already has a row
+  of a different principal in the same organization is refused with
+  `run_fenced` (a conflict) and writes nothing, unless the caller is an
+  operator (the same `Authz::holds(Operator, caller.org_id)` check). The
+  refusal says only that the run is fenced, never which principal holds it.
+  The fence is judged against the principal the row would be attributed to
+  (the caller's own, or the one an operator names), and it is read inside
+  the same write transaction as the insert, so two concurrent writers cannot
+  both pass it. S1 has no executor authority: an executor reports as its own
+  principal and is fenced like any other caller; only an operator may write
+  into another principal's run (for example to reconcile it). A run id of
+  another organization never fences this one. An identical replay of an
+  already-recorded key still returns `duplicate: true`. Namespace run ids by
+  principal (`<principal_id>:<run>`) to keep them yours.
 - Reply: `{ok, cost_event_id, ledger_ulid, duplicate, budget_warnings: [],
   budget_stop: null}`. A replay with the identical payload returns the
   original ids with `duplicate: true`; a different payload is refused with
-  `idempotency_conflict`; a task of another organization is refused exactly
-  like a missing one (`not_found`).
+  `idempotency_conflict`; a run another principal holds is refused with
+  `run_fenced`; a task of another organization is refused exactly like a
+  missing one (`not_found`).
 
 `cost_rollup` (read-only; also profile `research`):
 
@@ -551,7 +567,12 @@ always-gated tool `budget_override_request`:
   have any event recorded `cost_complete = 0`, whatever the billing),
   `cost_complete` (false when `incomplete_runs` is not 0) and `classes` (run
   counts per class; a `subscription` or `local` run still charges `$0` when
-  incomplete). A run's class is decided over its
+  incomplete). A run is its principal and its `run_id` together
+  (`(principal_kind, principal_id, run_id)`): rows of two principals under
+  one `run_id` (an operator's, or legacy or imported rows) are two runs,
+  counted apart in `runs`, and one never changes the other's class or
+  completeness, in an `own` or an `org` rollup alike; a `run` group keyed by
+  that `run_id` holds both. A run's class is decided over its
   whole history (sticky `cost_complete = 0` and sticky `api`; its effective
   billing is the most chargeable one reported: `api`, `unknown`,
   `subscription`, `local`), `billing` groups each run by that effective
