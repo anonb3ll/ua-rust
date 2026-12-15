@@ -1991,3 +1991,169 @@ fn import_skips_fix_self_ref_when_source_lacks_optional_self_ref_columns() {
     assert_eq!(n(&db, "SELECT COUNT(*) FROM task_comments"), 1);
     assert_eq!(n(&db, "SELECT COUNT(*) FROM goals"), 1);
 }
+
+/// Forward references in `memory` (`superseded_by`, `contradicts`, and
+/// `memory:<id>` entries in `evidence` pointing to rows inserted later in
+/// source `rowid` order) are missed by the `AFTER INSERT` mirror triggers
+/// during row-by-row copy and must be populated by the post-import rebuild.
+/// Re-running the import is idempotent, and Python's `memory_entities` table
+/// is reported as an accepted loss (#3081).
+#[test]
+fn memory_links_rebuild_captures_forward_refs_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let src_path = dir.path().join("forward_links_py.db");
+    {
+        let c = Connection::open(&src_path).unwrap();
+        c.execute_batch(PY_SCHEMA).unwrap();
+        c.execute_batch(
+            "CREATE TABLE memory_links (
+                src_id TEXT NOT NULL,
+                dst_id TEXT NOT NULL,
+                rel TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE memory_entities (
+                note_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                value TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+
+        // Row 1 (inserted FIRST) references rows 2, 3, and 4 (inserted LATER),
+        // plus missing targets, non-memory evidence, and a self-reference.
+        c.execute(
+            "INSERT INTO memory (id, title, content, tags, author, updated_by, created_at, updated_at, \
+             superseded_by, contradicts, evidence) \
+             VALUES ('n-early', 'Early note', 'early body', '[]', 'builder-1', 'builder-1', ?1, ?1, \
+                     'n-later-sup', '[\"n-later-con\",\"n-missing\"]', \
+                     '[\"memory:n-later-ev\",\"task:42\",\"memory:n-missing\",\"memory:n-early\"]')",
+            [T0],
+        )
+        .unwrap();
+        // Rows 2-4 (inserted LATER): targets of row 1's forward links.
+        for (id, title) in [
+            ("n-later-sup", "Superseding note"),
+            ("n-later-con", "Contradicted note"),
+            ("n-later-ev", "Evidence target note"),
+        ] {
+            c.execute(
+                "INSERT INTO memory (id, title, content, tags, author, updated_by, created_at, updated_at) \
+                 VALUES (?1, ?2, 'body', '[]', 'builder-1', 'builder-1', ?3, ?3)",
+                params![id, title, T0],
+            )
+            .unwrap();
+        }
+        // Row 5 (inserted AFTER n-early): backward link already captured by the
+        // INSERT trigger; rebuild must not duplicate it.
+        c.execute(
+            "INSERT INTO memory (id, title, content, tags, author, updated_by, created_at, updated_at, \
+             contradicts) \
+             VALUES ('n-back', 'Backward ref', 'back body', '[]', 'builder-1', 'builder-1', ?1, ?1, \
+                     '[\"n-early\"]')",
+            [T0],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO memory_entities (note_id, kind, value) VALUES ('n-early', 'project', 'alpha')",
+            [],
+        )
+        .unwrap();
+    }
+
+    // Dry run notes memory_entities accepted loss and memory_links rebuild.
+    let dry = ua_import::dry_run(&src_path).unwrap();
+    assert!(dry.unmapped_tables.iter().any(|t| t == "memory_entities"), "{:?}", dry.unmapped_tables);
+    assert!(dry.unmapped_tables.iter().any(|t| t == "memory_links"), "{:?}", dry.unmapped_tables);
+    assert!(
+        dry.notes.iter().any(|note| note.contains("memory_entities") && note.contains("accepted loss")),
+        "{:?}",
+        dry.notes
+    );
+    assert!(
+        dry.notes.iter().any(|note| note.contains("memory_links") && note.contains("rebuilt")),
+        "{:?}",
+        dry.notes
+    );
+
+    // Real import: all three forward links + the backward link are present,
+    // with no dangling or self-referencing rows.
+    let db = Db::open_in_memory(&ua_import::pre_backfill_schema_parts()).unwrap();
+    let report = ua_import::import(&db, &src_path, &opts()).unwrap();
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| {
+                note.contains(
+                    "rebuilt 3 memory_links row(s) from imported memory columns (supersedes=1, contradicts=1, evidence=1)",
+                )
+            }),
+        "{:?}",
+        report.notes
+    );
+    assert!(
+        report.notes.iter().any(|note| note.contains("memory_entities") && note.contains("accepted loss")),
+        "{:?}",
+        report.notes
+    );
+
+    let mut links: Vec<(String, String, String, String)> = db
+        .read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT src_id, dst_id, rel, asserted_by FROM memory_links ORDER BY rel, src_id, dst_id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .unwrap();
+    links.sort();
+    let mut expected = vec![
+        ("n-back".to_string(), "n-early".to_string(), "contradicts".to_string(), "n-back".to_string()),
+        ("n-early".to_string(), "n-later-con".to_string(), "contradicts".to_string(), "n-early".to_string()),
+        ("n-early".to_string(), "n-later-ev".to_string(), "evidence".to_string(), "n-early".to_string()),
+        (
+            "n-later-sup".to_string(),
+            "n-early".to_string(),
+            "supersedes".to_string(),
+            "n-later-sup".to_string(),
+        ),
+    ];
+    expected.sort();
+    assert_eq!(links, expected);
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_entities"), 0);
+
+    // Idempotent re-run: zero new rows inserted and the link set is unchanged.
+    let rerun = ua_import::import(&db, &src_path, &opts()).unwrap();
+    assert!(
+        !rerun.notes.iter().any(|note| note.starts_with("rebuilt ") && note.contains("memory_links")),
+        "idempotent rerun should insert 0 memory_links rows: {:?}",
+        rerun.notes
+    );
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_links"), 4);
+
+    // Healing an already-imported DB (copied_any == false): deleting a link
+    // and re-running import restores it idempotently.
+    db.write(|tx| {
+        tx.execute("DELETE FROM memory_links WHERE rel = 'evidence'", [])?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_links"), 3);
+    let healed = ua_import::import(&db, &src_path, &opts()).unwrap();
+    assert!(
+        healed
+            .notes
+            .iter()
+            .any(|note| {
+                note.contains(
+                    "rebuilt 1 memory_links row(s) from imported memory columns (supersedes=0, contradicts=0, evidence=1)",
+                )
+            }),
+        "{:?}",
+        healed.notes
+    );
+    assert_eq!(n(&db, "SELECT COUNT(*) FROM memory_links"), 4);
+}
