@@ -1,0 +1,332 @@
+//! Output handles (task #3071): `run_cmd` keeps a stream it cut short, and
+//! `tool_output_read` pages through it.
+//!
+//! `run_cmd` returns at most [`super::shell::CMD_OUTPUT_CAP`] bytes in all.
+//! When it cuts output, each non-empty stream is stored (secrets redacted,
+//! at most [`STORE_CAP`] bytes, kept for `tool_output_retention_hours`) under
+//! one random handle, and the result names it. The caller then reads a line
+//! window, or the lines containing a substring, instead of running the
+//! command again. A handle is readable only by the caller that made it, in
+//! its organization: anything else, an expired handle included, answers
+//! `not_found`.
+
+use rand::RngCore;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use ua_core::{UaError, UaResult};
+use ua_store::tool_outputs::{self, NewOutput};
+use ua_store::{Procedure, SchemaPart};
+
+use crate::families::audit::rules::redact_secrets;
+use crate::registry::{Registry, ToolCtx, tool};
+
+/// Bytes of one stream `run_cmd` keeps for a handle. Output past this is
+/// counted (`total_bytes`) but not stored (`stored_truncated`).
+pub const STORE_CAP: usize = 4 * 1024 * 1024;
+/// Longest window `tool_output_read` returns, lines.
+pub const MAX_READ_LINES: usize = 2000;
+/// Default window, lines.
+const DEFAULT_READ_LINES: usize = 200;
+/// Text one `tool_output_read` returns at most, bytes; the window stops
+/// early (with `next_offset`) rather than exceed it.
+pub const READ_BUDGET: usize = 64 * 1024;
+/// Characters of one line returned; a longer line is cut and flagged.
+pub const LINE_CAP: usize = 4000;
+
+/// `tool_outputs.v1`: stored streams behind a handle. Born tenant-scoped
+/// (`org_id NOT NULL`); [`TENANT_PART`] adds the generated organization
+/// triggers and the no-move guards. Hub-local scratch data: rows expire.
+pub const SCHEMA: SchemaPart = SchemaPart {
+    name: "tool_outputs.v1",
+    sql: "
+CREATE TABLE IF NOT EXISTS tool_outputs (
+    org_id             TEXT NOT NULL,
+    handle             TEXT NOT NULL,
+    stream             TEXT NOT NULL CHECK (stream IN ('stdout','stderr')),
+    owner_label        TEXT NOT NULL,
+    owner_principal_id TEXT,
+    tool               TEXT NOT NULL,
+    created_at         TEXT NOT NULL,
+    expires_at         TEXT NOT NULL,
+    total_bytes        INTEGER NOT NULL,
+    stored_truncated   INTEGER NOT NULL DEFAULT 0,
+    redactions         INTEGER NOT NULL DEFAULT 0,
+    content            TEXT NOT NULL,
+    PRIMARY KEY (org_id, handle, stream)
+);
+CREATE INDEX IF NOT EXISTS idx_tool_outputs_expires ON tool_outputs(expires_at);
+",
+};
+
+/// `organization.v1.tools.tool_outputs`: the generated
+/// `tool_outputs_org_exists` / `_org_immutable` triggers and the no-move
+/// guards. The table already carries `org_id NOT NULL` from [`SCHEMA`].
+pub const TENANT_PART: Procedure =
+    ua_store::org::tenant_part("organization.v1.tools.tool_outputs", &["tool_outputs"]);
+
+/// One stream `run_cmd` produced: its name, the bytes it captured (at most
+/// [`STORE_CAP`]) and the bytes the program wrote in all.
+pub(crate) struct Stream<'a> {
+    pub name: &'static str,
+    pub bytes: &'a [u8],
+    pub total: usize,
+}
+
+/// Store the non-empty `streams` under one new handle for `tool`, purging a
+/// batch of expired rows in the same write. Returns the result fragment
+/// (`output_handle`, `output_streams`, `output_expires_at`), or `None` when
+/// retention is off or every stream is empty.
+pub(crate) async fn keep(
+    ctx: &ToolCtx,
+    tool: &'static str,
+    streams: &[Stream<'_>],
+) -> UaResult<Option<Value>> {
+    let hours = ctx.hub.cfg().tool_output_retention_hours;
+    if hours == 0 {
+        return Ok(None);
+    }
+    let mut rows = Vec::new();
+    let mut described = serde_json::Map::new();
+    for s in streams.iter().filter(|s| !s.bytes.is_empty()) {
+        let (text, redactions) = redact_secrets(&String::from_utf8_lossy(s.bytes));
+        let stored_truncated = s.total > s.bytes.len();
+        described.insert(
+            s.name.to_string(),
+            json!({
+                "total_bytes": s.total,
+                "total_lines": line_count(&text),
+                "stored_truncated": stored_truncated,
+                "redactions": redactions,
+            }),
+        );
+        rows.push((s.name, text, s.total as i64, stored_truncated, redactions as i64));
+    }
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let handle = new_handle();
+    let now = jiff::Timestamp::now();
+    let created_at = ua_core::time::format_ts(now);
+    let expires_at = ua_core::time::format_ts(
+        now.checked_add(jiff::SignedDuration::from_hours(hours.min(24 * 30) as i64))
+            .map_err(|e| UaError::internal(format!("tool output expiry: {e}")))?,
+    );
+    let org_id = ctx.caller.org_id.clone();
+    let owner_label = ctx.caller.label.clone();
+    let owner_principal_id = ctx.caller.principal_id.clone();
+    let (h, c, e) = (handle.clone(), created_at, expires_at.clone());
+    ctx.hub
+        .db()
+        .write_async(move |tx| {
+            tool_outputs::purge_expired(tx, &c)?;
+            for (stream, text, total, stored_truncated, redactions) in &rows {
+                tool_outputs::insert(
+                    tx,
+                    &NewOutput {
+                        org_id: &org_id,
+                        handle: &h,
+                        stream,
+                        owner_label: &owner_label,
+                        owner_principal_id: owner_principal_id.as_deref(),
+                        tool,
+                        created_at: &c,
+                        expires_at: &e,
+                        total_bytes: *total,
+                        stored_truncated: *stored_truncated,
+                        redactions: *redactions,
+                        content: text,
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(Some(json!({
+        "output_handle": handle,
+        "output_streams": described,
+        "output_expires_at": expires_at,
+    })))
+}
+
+fn new_handle() -> String {
+    let mut raw = [0u8; 16];
+    rand::rng().fill_bytes(&mut raw);
+    format!("out_{}", hex::encode(raw))
+}
+
+fn line_count(text: &str) -> usize {
+    lines(text).len()
+}
+
+/// The lines of `text`; a final newline does not start an empty line.
+fn lines(text: &str) -> Vec<&str> {
+    let t = text.strip_suffix('\n').unwrap_or(text);
+    if t.is_empty() { Vec::new() } else { t.split('\n').collect() }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReadArgs {
+    /// The `output_handle` a tool returned (`out_` followed by 32 hex digits).
+    pub handle: String,
+    /// `stdout` (default) or `stderr`.
+    #[serde(default = "default_stream")]
+    pub stream: String,
+    /// First line to consider, counted from 0 (default 0). Pass the previous
+    /// call's `next_offset` to continue.
+    #[serde(default)]
+    pub offset: usize,
+    /// Lines to return, 1-2000 (default 200). With `contains`, matching lines.
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+    /// Return only lines containing this text (case-sensitive), with their
+    /// line numbers, instead of a contiguous window.
+    #[serde(default)]
+    pub contains: Option<String>,
+}
+
+fn default_stream() -> String {
+    "stdout".into()
+}
+
+fn default_limit() -> usize {
+    DEFAULT_READ_LINES
+}
+
+fn valid_handle(h: &str) -> bool {
+    h.strip_prefix("out_").is_some_and(|rest| {
+        rest.len() == 32 && rest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    })
+}
+
+async fn tool_output_read(ctx: ToolCtx, a: ReadArgs) -> UaResult<Value> {
+    if a.stream != "stdout" && a.stream != "stderr" {
+        return Err(UaError::invalid("stream must be stdout or stderr"));
+    }
+    if a.limit == 0 || a.limit > MAX_READ_LINES {
+        return Err(UaError::invalid(format!("limit must be 1-{MAX_READ_LINES}")));
+    }
+    if a.contains.as_deref() == Some("") {
+        return Err(UaError::invalid("contains must not be empty"));
+    }
+    let not_found = || UaError::not_found("no such output handle (unknown, expired, or not yours)");
+    if !valid_handle(&a.handle) {
+        return Err(not_found());
+    }
+    let org_id = ctx.caller.org_id.clone();
+    let owner_label = ctx.caller.label.clone();
+    let owner_principal_id = ctx.caller.principal_id.clone();
+    let (handle, stream) = (a.handle.clone(), a.stream.clone());
+    let now = ua_core::time::now();
+    let stored = ctx
+        .hub
+        .db()
+        .read_async(move |conn| {
+            tool_outputs::get_owned(
+                conn,
+                &org_id,
+                &handle,
+                &stream,
+                &owner_label,
+                owner_principal_id.as_deref(),
+                &now,
+            )
+        })
+        .await?
+        .ok_or_else(not_found)?;
+    let all = lines(&stored.content);
+    let total_lines = all.len();
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    let mut next = None;
+    for (n, line) in all.iter().enumerate().skip(a.offset) {
+        if let Some(needle) = a.contains.as_deref()
+            && !line.contains(needle)
+        {
+            continue;
+        }
+        if out.len() == a.limit {
+            next = Some(n);
+            break;
+        }
+        let (text, cut) = cap_line(line);
+        if !out.is_empty() && used + text.len() > READ_BUDGET {
+            next = Some(n);
+            break;
+        }
+        used += text.len();
+        let mut row = json!({ "n": n, "text": text });
+        if cut {
+            row["cut"] = json!(true);
+        }
+        out.push(row);
+    }
+    Ok(json!({
+        "handle": a.handle,
+        "stream": a.stream,
+        "tool": stored.tool,
+        "offset": a.offset,
+        "total_lines": total_lines,
+        "total_bytes": stored.total_bytes,
+        "stored_truncated": stored.stored_truncated,
+        "redactions": stored.redactions,
+        "expires_at": stored.expires_at,
+        "lines": out,
+        "next_offset": next,
+    }))
+}
+
+/// `line` cut to [`LINE_CAP`] characters, and whether it was cut.
+fn cap_line(line: &str) -> (&str, bool) {
+    match line.char_indices().nth(LINE_CAP) {
+        Some((i, _)) => (&line[..i], true),
+        None => (line, false),
+    }
+}
+
+pub fn register(r: &mut Registry) {
+    r.add(
+        tool(
+            "tool_output_read",
+            "Read output a tool cut short. run_cmd returns output_handle when it truncates stdout/stderr; \
+             pass it here to page the full stream (redacted, up to 4 MiB, kept for a limited time) by line \
+             window (offset, limit up to 2000) or to list only lines containing a substring. Only the caller \
+             that ran the command can read its handle. Returns {lines:[{n,text}], total_lines, next_offset, \
+             stored_truncated, redactions, expires_at}.",
+            tool_output_read,
+        )
+        .family("workspace")
+        .read_only(),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_ignore_a_final_newline() {
+        assert_eq!(lines(""), Vec::<&str>::new());
+        assert_eq!(lines("a\n"), vec!["a"]);
+        assert_eq!(lines("a\n\nb"), vec!["a", "", "b"]);
+    }
+
+    #[test]
+    fn handles_are_lowercase_hex_with_the_prefix() {
+        let h = new_handle();
+        assert!(valid_handle(&h), "{h}");
+        assert!(!valid_handle("out_XYZ"));
+        assert!(!valid_handle(&h.to_uppercase()));
+        assert!(!valid_handle(&h[4..]));
+    }
+
+    #[test]
+    fn long_lines_are_cut_on_a_char_boundary() {
+        let line = "é".repeat(LINE_CAP + 5);
+        let (text, cut) = cap_line(&line);
+        assert!(cut);
+        assert_eq!(text.chars().count(), LINE_CAP);
+        assert_eq!(cap_line("short"), ("short", false));
+    }
+}

@@ -398,6 +398,11 @@ pub fn schema_parts() -> Vec<Part> {
     // and its partial unique index, after the memory scope parts and the
     // #3016 tail parts.
     parts.push(families::memory::EPISODES_PART.into());
+    // Output handles (`tool_outputs`, task #3071): `run_cmd` keeps a stream it
+    // cut short for `tool_output_read`. Born tenant-scoped, then its generated
+    // organization triggers and no-move guards.
+    parts.push(families::workspace::outputs::SCHEMA.into());
+    parts.push(families::workspace::outputs::TENANT_PART.into());
     parts
 }
 

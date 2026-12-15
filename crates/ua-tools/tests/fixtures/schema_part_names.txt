@@ -194,3 +194,5 @@ messaging.v4.mailbox_address
 node_queue.v4.requester
 governance.v5.principal_ids
 memory.episodes.v1
+tool_outputs.v1
+organization.v1.tools.tool_outputs
