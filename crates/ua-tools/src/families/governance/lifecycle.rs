@@ -1412,7 +1412,7 @@ pub(crate) async fn agent_rename(ctx: ToolCtx, a: RenameArgs) -> UaResult<Value>
                 &org,
                 CHANNEL,
                 json!({
-                    "kind": "agent.renamed",
+                    "kind": "lifecycle.renamed",
                     "agent_id": agent_id,
                     "old_label": ledger_text(&org, &stored.label),
                     "new_label": ledger_text(&org, &new_label),

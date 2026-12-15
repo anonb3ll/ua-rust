@@ -690,6 +690,27 @@ async fn row_11_agent_rename_keeps_id_grants_ownership_and_leaves_b_unchanged() 
         0
     );
     assert_eq!(h.token_holder(OLD_TOKEN), Some((PEER.to_string(), Some(x.clone()))));
+
+    // Pre-rename managed token is visible via `agent_token_list` under the new
+    // label and retired cleanly by `agent_token_rotate` under the new label.
+    let listed = h.ok(&op, "agent_token_list", json!({ "agent_label": PEER, "status": "active" })).await;
+    assert_eq!(listed["count"], 1, "agent_token_list by new label must find pre-rename token: {listed}");
+    const ROTATED_TOKEN: &str = "rotated-token-value-not-real-0123456789abc";
+    let rotated =
+        h.ok(&op, "agent_token_rotate", json!({ "agent_label": PEER, "new_value": ROTATED_TOKEN })).await;
+    assert!(
+        rotated["previous_token_id"].as_i64().is_some(),
+        "agent_token_rotate by new label must retire the pre-rename active token: {rotated}"
+    );
+    assert_eq!(h.token_holder(OLD_TOKEN), None, "pre-rename token must stop authenticating after rotate");
+    assert_eq!(h.token_holder(ROTATED_TOKEN), Some((PEER.to_string(), Some(x.clone()))));
+
+    // Verify `agent_rename` is reachable when `enforce_profile: true` under Profile::Coordinator.
+    let op_enforced = Caller { profile: Profile::Coordinator, enforce_profile: true, ..op.clone() };
+    let noop_enforced =
+        h.manage(&op_enforced, "agent_rename", json!({ "agent": PEER, "new_label": PEER })).await;
+    assert_eq!(noop_enforced["changed"], false, "{noop_enforced}");
+
     assert_eq!(h.subject("org_role_grants", AGENT), format!("agent:{x}"));
     assert_eq!(h.subject("org_seats", SEATED), format!("agent:{x3}"));
     assert_eq!(h.text(&format!("SELECT agent_id FROM nodes WHERE node = '{NODE}'")), x);
