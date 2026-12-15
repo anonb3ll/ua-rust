@@ -47,40 +47,27 @@ pub fn rename_agent(c: &Connection, org: &str, agent_id: &str, new_label: &str) 
     )
 }
 
-/// The newest active managed token id belonging to `(org, agent_id, label)`:
-/// matches tokens bound to `agent_id` (regardless of the `agent_label` recorded
-/// at issuance, so `agent_token_rotate` finds and retires pre-rename tokens)
-/// plus legacy unbound rows (`agent_id IS NULL AND agent_label = label COLLATE
-/// NOCASE`). A token bound to another principal's `agent_id` is never matched,
-/// even if it still carries `label` from before a rename.
-pub fn latest_active_token_id_for_agent(
-    c: &Connection,
-    org: &str,
-    agent_id: Option<&str>,
-    label: &str,
-) -> UaResult<Option<i64>> {
+/// The newest active managed token id bound to agent `agent_id` in
+/// organization `org`, regardless of what `agent_label` was recorded when it
+/// was issued (so `agent_token_rotate` finds and retires pre-rename tokens).
+pub fn latest_active_token_id_for_agent(c: &Connection, org: &str, agent_id: &str) -> UaResult<Option<i64>> {
     Ok(c.query_row(
-        "SELECT id FROM agent_tokens WHERE org_id = ?1 \
-         AND (agent_id = ?2 OR (agent_id IS NULL AND agent_label = ?3 COLLATE NOCASE)) \
-         AND status = 'active' \
+        "SELECT id FROM agent_tokens WHERE org_id = ?1 AND agent_id = ?2 AND status = 'active' \
          ORDER BY issued_at DESC, id DESC LIMIT 1",
-        params![org, agent_id, label],
+        params![org, agent_id],
         |r| r.get(0),
     )
     .optional()?)
 }
 
-/// Every managed token belonging to `(org, agent_id, label)`, optionally
-/// filtered by `status`, newest first. Matches tokens bound to `agent_id`
-/// (whatever label was recorded at issuance, so `agent_token_list` by a
-/// renamed agent's current label still lists its pre-rename tokens) plus
-/// legacy unbound rows (`agent_id IS NULL AND agent_label = label COLLATE
-/// NOCASE`), and never returns tokens bound to a different principal's id.
-pub fn list_tokens_for_agent<T, F>(
+/// Every managed token bound to agent `agent_id` in organization `org`,
+/// optionally filtered by `status`, newest first, regardless of the label
+/// recorded at issuance (so `agent_token_list` by a renamed agent's current
+/// label still lists its pre-rename tokens).
+pub fn list_tokens_by_agent_id<T, F>(
     c: &Connection,
     org: &str,
-    agent_id: Option<&str>,
-    label: &str,
+    agent_id: &str,
     status: Option<&str>,
     mut map: F,
 ) -> UaResult<Vec<T>>
@@ -88,13 +75,10 @@ where
     F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 {
     let mut stmt = c.prepare(
-        "SELECT * FROM agent_tokens WHERE org_id = ?1 \
-         AND (agent_id = ?2 OR (agent_id IS NULL AND agent_label = ?3 COLLATE NOCASE)) \
-         AND (?4 IS NULL OR status = ?4) \
+        "SELECT * FROM agent_tokens WHERE org_id = ?1 AND agent_id = ?2 AND (?3 IS NULL OR status = ?3) \
          ORDER BY issued_at DESC, id DESC",
     )?;
-    let rows =
-        stmt.query_map(params![org, agent_id, label, status], |r| map(r))?.collect::<Result<Vec<_>, _>>()?;
+    let rows = stmt.query_map(params![org, agent_id, status], |r| map(r))?.collect::<Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
