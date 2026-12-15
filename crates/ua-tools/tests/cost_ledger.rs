@@ -603,7 +603,10 @@ async fn organizations_are_isolated() {
         .hub
         .db()
         .write(|tx| Ok(tx.execute("UPDATE cost_events SET org_id = 'org-b' WHERE org_id = 'default'", [])?));
-    assert!(moved.unwrap_err().to_string().contains("org_id cannot change"));
+    // Both the generated `cost_events_org_immutable` trigger and the
+    // append-only trigger refuse it; either may fire first.
+    let moved = moved.unwrap_err().to_string();
+    assert!(moved.contains("org_id cannot change") || moved.contains("append-only"), "{moved}");
     let unknown = h.hub.db().write(|tx| {
         Ok(tx.execute(
             "INSERT INTO cost_events (id, org_id, principal_kind, principal_id, agent_label, idempotency_key, \
@@ -677,6 +680,19 @@ async fn money_is_integer_micro_usd_and_overflow_is_refused() {
 #[tokio::test]
 async fn profiles_expose_rollups_to_research_and_nothing_to_public() {
     let h = H::new();
+    // The reviewer surface reads and reviews: rollups yes, recording no.
+    let reviewer =
+        Caller { profile: Profile::Reviewer, ..agent("reviewer-1", DEFAULT_ORG, Some("agent-w-0001")) };
+    h.rollup(&reviewer, json!({})).await;
+    let e = h.err(&reviewer, "cost_record", spend("w1")).await;
+    assert_eq!(reason(&e), "profile_denied", "{e:?}");
+    assert!(!Profile::Reviewer.allows_tool("cost_record"));
+    assert!(Profile::Reviewer.allows_tool("cost_rollup"));
+    // Lead keeps the developer surface.
+    assert!(Profile::Lead.allows_tool("cost_record"));
+    let lead = Caller { profile: Profile::Lead, ..agent("lead-1", DEFAULT_ORG, Some("agent-l-0001")) };
+    h.record(&lead, spend("l1")).await;
+    assert_eq!(h.rows(), 1);
     let research =
         Caller { profile: Profile::Research, ..agent("researcher-1", DEFAULT_ORG, Some("agent-r-0001")) };
     h.rollup(&research, json!({})).await;
@@ -684,5 +700,67 @@ async fn profiles_expose_rollups_to_research_and_nothing_to_public() {
     let public = Caller { profile: Profile::Public, ..agent("visitor-1", DEFAULT_ORG, Some("agent-v-0001")) };
     h.err(&public, "cost_rollup", json!({})).await;
     h.err(&public, "cost_record", spend("p1")).await;
-    assert_eq!(h.rows(), 0);
+    assert_eq!(h.rows(), 1);
+    assert!(!Profile::Research.allows_tool("cost_record"));
+    for p in [Profile::Public, Profile::RemoteAssistant, Profile::RemoteVaultCurator, Profile::AcpSession] {
+        assert!(!p.allows_tool("cost_record") && !p.allows_tool("cost_rollup"), "{p:?}");
+    }
+}
+
+/// `cost_events` is append-only: an `UPDATE` and a `DELETE` are refused.
+#[tokio::test]
+async fn cost_events_refuse_updates_and_deletes() {
+    let h = H::new();
+    let a = agent("builder-1", DEFAULT_ORG, Some("agent-a-0001"));
+    h.record(&a, with(&spend("ao-1"), json!({ "cost_usd": "1.00" }))).await;
+    for sql in ["UPDATE cost_events SET cost_microusd = 0", "DELETE FROM cost_events"] {
+        let e = h.hub.db().write(|tx| Ok(tx.execute(sql, [])?)).unwrap_err().to_string();
+        assert!(e.contains("append-only"), "{sql}: {e}");
+    }
+    assert_eq!(h.rows(), 1);
+    assert_eq!(h.count("SELECT cost_microusd FROM cost_events"), 1_000_000);
+}
+
+/// An event explicitly recorded `cost_complete: false` keeps its run
+/// incomplete whatever the billing; a subscription or local run still
+/// charges $0.
+#[tokio::test]
+async fn an_explicitly_incomplete_subscription_or_local_run_stays_incomplete() {
+    let h = H::new();
+    let a = agent("builder-1", DEFAULT_ORG, Some("agent-a-0001"));
+    for (run, billing) in [("run-sub", "subscription"), ("run-loc", "local")] {
+        for (n, complete) in [(1, true), (2, false), (3, true)] {
+            let args = json!({ "run_id": run, "attempt": n, "billing": billing, "cost_complete": complete });
+            h.record(&a, with(&spend(&format!("{run}:{n}")), args)).await;
+        }
+    }
+    h.record(&a, with(&spend("run-ok:1"), json!({ "run_id": "run-ok", "billing": "local" }))).await;
+    let r = h.rollup(&a, json!({ "group_by": "run" })).await;
+    for run in ["run-sub", "run-loc"] {
+        let g = group(&r, json!(run));
+        assert_eq!(g["cost_complete"], false, "{run}: {g}");
+        assert_eq!(g["incomplete_runs"], 1, "{run}");
+        assert_eq!(g["priced_microusd"], 0, "{run}");
+    }
+    assert_eq!(group(&r, json!("run-sub"))["classes"]["subscription"], 1);
+    assert_eq!(group(&r, json!("run-loc"))["classes"]["local"], 1);
+    assert_eq!(group(&r, json!("run-ok"))["cost_complete"], true);
+    assert_eq!(r["totals"]["incomplete_runs"], 2);
+    assert_eq!(r["totals"]["cost_complete"], false);
+}
+
+/// A principal id containing `:` stays whole in an `agent` group.
+#[tokio::test]
+async fn an_agent_group_keeps_a_principal_id_with_colons() {
+    let h = H::new();
+    let op = operator();
+    let args = json!({
+        "principal_kind": "node", "principal_id": "node:rack-2:7", "agent_label": "runner-7", "cost_usd": "0.50",
+    });
+    h.record(&op, with(&spend("colon-1"), args)).await;
+    let r = h.rollup(&op, json!({ "group_by": "agent" })).await;
+    let g = group(&r, json!("node:node:rack-2:7"));
+    assert_eq!(g["principal_kind"], "node");
+    assert_eq!(g["principal_id"], "node:rack-2:7");
+    assert_eq!(g["agent_label"], "runner-7");
 }

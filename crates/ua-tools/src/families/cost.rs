@@ -364,8 +364,9 @@ pub fn register(r: &mut Registry) {
             "Total recorded spend in the caller's organization over [since, until) (default: the current UTC \
              month), grouped by org, agent, task, session, run, provider, model or billing. A caller that is \
              not an operator sees only its own spend. Each group (and the totals) has events, runs, token \
-             counts, priced_microusd (integer micro-USD of api-billed runs), unknown_cost_runs, cost_complete \
-             (false when any run is incomplete or unpriced) and run counts per class (priced, unknown_cost, \
+             counts, priced_microusd (integer micro-USD of api-billed runs), unknown_cost_runs, \
+             incomplete_runs, cost_complete (false when any run is unpriced or has an event recorded \
+             incomplete, whatever its billing) and run counts per class (priced, unknown_cost, \
              subscription, local). Classes are decided per run over its whole history.",
             rollup,
         )

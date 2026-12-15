@@ -139,11 +139,14 @@ pub struct RunState {
     subscription: bool,
     /// Every event so far reported a dollar figure and called it complete.
     fully_priced: bool,
+    /// Every event so far was recorded complete (`cost_complete = 1`),
+    /// whatever its billing.
+    all_complete: bool,
 }
 
 impl Default for RunState {
     fn default() -> Self {
-        Self { api: false, unknown: false, subscription: false, fully_priced: true }
+        Self { api: false, unknown: false, subscription: false, fully_priced: true, all_complete: true }
     }
 }
 
@@ -158,6 +161,7 @@ impl RunState {
             Billing::Local => {}
         }
         self.fully_priced &= has_cost && cost_complete;
+        self.all_complete &= cost_complete;
     }
 
     /// The run's effective billing: the most chargeable one observed.
@@ -185,10 +189,13 @@ impl RunState {
         }
     }
 
-    /// Whether the run's spend is fully known: every class but
-    /// `unknown_cost`.
+    /// Whether the run's spend is fully known: not `unknown_cost`, and no
+    /// event of the run was recorded incomplete. The second half is sticky
+    /// whatever the billing (§3.2, invariant 1): a `subscription` or `local`
+    /// run with an event recorded `cost_complete = 0` stays incomplete,
+    /// though it still charges `$0`.
     pub fn cost_complete(&self) -> bool {
-        self.class() != CostClass::UnknownCost
+        self.all_complete && self.class() != CostClass::UnknownCost
     }
 }
 
@@ -256,6 +263,17 @@ mod tests {
             assert_eq!(s.class(), CostClass::UnknownCost);
         }
         assert_eq!(run(&[(Subscription, false, true), (Local, false, true)]).billing(), Subscription);
+    }
+
+    #[test]
+    fn an_explicitly_incomplete_subscription_or_local_run_stays_incomplete() {
+        use Billing::*;
+        for b in [Subscription, Local] {
+            let s = run(&[(b, false, true), (b, false, false), (b, false, true)]);
+            assert_eq!(s.class(), if b == Subscription { CostClass::Subscription } else { CostClass::Local });
+            assert!(!s.cost_complete(), "{b:?}");
+            assert!(run(&[(b, false, true)]).cost_complete(), "{b:?}");
+        }
         assert_eq!(run(&[(Subscription, false, true), (Unknown, true, true)]).billing(), Unknown);
     }
 

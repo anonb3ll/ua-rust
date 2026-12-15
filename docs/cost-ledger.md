@@ -243,8 +243,9 @@ index-defeating casts.
 - `UNIQUE (org_id, idempotency_key)` is org-scoped; callers should namespace
   keys by principal and run (e.g., `<principal_id>:<run_id>:<attempt>`) so
   independent agents in the same org do not collide on key names.
-- `cost_events` rows are append-only (no `UPDATE` or `DELETE` in normal
-  operation). Corrections (e.g., settling an `unknown_cost` run or recording an
+- `cost_events` rows are append-only: the `cost.v1` triggers
+  `cost_events_append_only_update` and `cost_events_append_only_delete`
+  abort every `UPDATE` and `DELETE`. Corrections (e.g., settling an `unknown_cost` run or recording an
   incremental delta) append a new event referencing the same `run_id`; per-run
   rollups aggregate monotonically and preserve sticky `cost_complete = 0` and
   sticky `billing = 'api'`.
@@ -498,8 +499,8 @@ always-gated tool `budget_override_request`:
 
 ### 8.1 S1 Tool Shapes (as built)
 
-`cost_record` (mutating; profiles `developer`, `lead`, `reviewer`,
-`coordinator` and `operator`):
+`cost_record` (mutating; profiles `developer`, `lead`, `coordinator` and
+`operator`; denied to `reviewer`, the read and review surface):
 
 - Arguments: `idempotency_key` (required, 1-256 printable characters),
   `source` and `billing` (required, the §3.3 and §3.2 values), `run_id`,
@@ -522,7 +523,11 @@ always-gated tool `budget_override_request`:
   operator (`ua_org::authz`, `Authority::Operator` in the caller's
   organization) may pass `principal_kind`, `principal_id` and `agent_label`
   (all three) to attribute spend to another principal, or record
-  `source: "manual_reconcile"`.
+  `source: "manual_reconcile"`. In S1 that check is
+  `Authz::holds(Operator, caller.org_id)`, which only the default
+  organization's verified humans pass, so in any other organization even an
+  `org_owner` person is not an operator here; per-organization operator
+  authority (`require_org_operator`) is a follow-up before hosted billing.
 - Reply: `{ok, cost_event_id, ledger_ulid, duplicate, budget_warnings: [],
   budget_stop: null}`. A replay with the identical payload returns the
   original ids with `duplicate: true`; a different payload is refused with
@@ -542,8 +547,11 @@ always-gated tool `budget_override_request`:
   `principal_id` and its newest `agent_label`) and the totals carry `events`,
   `runs`, the five token counts, `priced_microusd` (the reported micro-USD of
   rows whose run is billed `api`, §6.2's `recorded_known`),
-  `unknown_cost_runs`, `cost_complete` (false when any run is `unknown_cost`)
-  and `classes` (run counts per class). A run's class is decided over its
+  `unknown_cost_runs`, `incomplete_runs` (runs that are `unknown_cost` or
+  have any event recorded `cost_complete = 0`, whatever the billing),
+  `cost_complete` (false when `incomplete_runs` is not 0) and `classes` (run
+  counts per class; a `subscription` or `local` run still charges `$0` when
+  incomplete). A run's class is decided over its
   whole history (sticky `cost_complete = 0` and sticky `api`; its effective
   billing is the most chargeable one reported: `api`, `unknown`,
   `subscription`, `local`), `billing` groups each run by that effective

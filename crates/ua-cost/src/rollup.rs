@@ -84,12 +84,15 @@ pub fn month_window(now: Timestamp) -> (String, String) {
     (at(first), at(next))
 }
 
-/// A group key: absent (`null`), an integer (a task id) or text.
+/// A group key: absent (`null`), an integer (a task id), text, or a
+/// principal (its kind and id kept apart, so an id containing `:` is never
+/// re-parsed).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
     Null,
     Int(i64),
     Text(String),
+    Principal { kind: String, id: String },
 }
 
 impl Key {
@@ -98,6 +101,7 @@ impl Key {
             Key::Null => Value::Null,
             Key::Int(n) => json!(n),
             Key::Text(s) => json!(s),
+            Key::Principal { kind, id } => json!(format!("{kind}:{id}")),
         }
     }
 }
@@ -147,11 +151,20 @@ impl Acc {
         let mut classes: BTreeMap<&'static str, i64> =
             CostClass::ALL.iter().map(|c| (c.as_str(), 0)).collect();
         let mut unknown = 0i64;
+        let mut incomplete = 0i64;
         for run in &self.runs {
-            let class = states.get(run).map_or(CostClass::UnknownCost, RunState::class);
+            let state = states.get(run).copied().unwrap_or_else(|| {
+                let mut s = RunState::default();
+                s.observe(Billing::Unknown, false, false);
+                s
+            });
+            let class = state.class();
             *classes.entry(class.as_str()).or_default() += 1;
             if class == CostClass::UnknownCost {
                 unknown += 1;
+            }
+            if !state.cost_complete() {
+                incomplete += 1;
             }
         }
         json!({
@@ -164,7 +177,8 @@ impl Acc {
             "reasoning_tokens": self.reasoning_tokens,
             "priced_microusd": self.priced_microusd,
             "unknown_cost_runs": unknown,
-            "cost_complete": unknown == 0,
+            "incomplete_runs": incomplete,
+            "cost_complete": incomplete == 0,
             "classes": classes,
         })
     }
@@ -209,7 +223,9 @@ pub fn rollup(group_by: GroupBy, rows: &[CostEventRow], facts: &[RunEventFacts])
         let billing = states.get(&run).map_or(Billing::Unknown, RunState::billing);
         let key = match group_by {
             GroupBy::Org => Key::Text(row.org_id.clone()),
-            GroupBy::Agent => Key::Text(format!("{}:{}", row.principal_kind, row.principal_id)),
+            GroupBy::Agent => {
+                Key::Principal { kind: row.principal_kind.clone(), id: row.principal_id.clone() }
+            }
             GroupBy::Task => row.task_id.map_or(Key::Null, Key::Int),
             GroupBy::Session => row.session_id.clone().map_or(Key::Null, Key::Text),
             GroupBy::Run => row.run_id.clone().map_or(Key::Null, Key::Text),
@@ -225,10 +241,7 @@ pub fn rollup(group_by: GroupBy, rows: &[CostEventRow], facts: &[RunEventFacts])
         .map(|(key, acc)| {
             let mut g = acc.totals(&states);
             g["key"] = key.json();
-            if group_by == GroupBy::Agent
-                && let Key::Text(k) = key
-                && let Some((kind, id)) = k.split_once(':')
-            {
+            if let Key::Principal { kind, id } = key {
                 g["principal_kind"] = json!(kind);
                 g["principal_id"] = json!(id);
                 g["agent_label"] = json!(acc.label.as_ref().map(|(_, l)| l.as_str()));
@@ -332,6 +345,32 @@ mod tests {
         assert_eq!(t["classes"]["priced"], 1);
         assert_eq!(t["priced_microusd"], 1);
         assert_eq!(out["groups"][0]["key"], "default");
+    }
+
+    #[test]
+    fn an_agent_group_keeps_a_principal_id_with_colons_whole() {
+        let mut r = row("a", None, "api", Some(1), true);
+        r.principal_id = "node:host:7".into();
+        let out = rollup(GroupBy::Agent, std::slice::from_ref(&r), &[]).unwrap();
+        let g = &out["groups"][0];
+        assert_eq!(g["key"], "agent:node:host:7");
+        assert_eq!(g["principal_kind"], "agent");
+        assert_eq!(g["principal_id"], "node:host:7");
+    }
+
+    #[test]
+    fn an_explicitly_incomplete_subscription_run_reports_incomplete() {
+        let rows = [
+            row("a", Some("s"), "subscription", None, true),
+            row("bb", Some("s"), "subscription", None, false),
+        ];
+        let out = rollup(GroupBy::Run, &rows, &facts(&rows)).unwrap();
+        let g = &out["groups"][0];
+        assert_eq!(g["cost_complete"], false);
+        assert_eq!(g["incomplete_runs"], 1);
+        assert_eq!(g["unknown_cost_runs"], 0);
+        assert_eq!(g["classes"]["subscription"], 1);
+        assert_eq!(g["priced_microusd"], 0);
     }
 
     #[test]

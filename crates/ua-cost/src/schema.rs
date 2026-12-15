@@ -22,7 +22,8 @@ pub const SCHEMA_PART_NAME: &str = "cost.v1";
 ///
 /// Money is integer micro-USD. The `CHECK`s refuse a negative token count,
 /// a negative cost, an `attempt` below 1, a value outside the known
-/// sources and billings, and a non-positive override.
+/// sources and billings, and a non-positive override. Two triggers make
+/// `cost_events` append-only (§4.3, §9): every `UPDATE` and `DELETE` aborts.
 pub const SCHEMA: SchemaPart = SchemaPart {
     name: SCHEMA_PART_NAME,
     sql: "
@@ -63,6 +64,12 @@ CREATE INDEX IF NOT EXISTS idx_cost_events_org_task_time
 CREATE INDEX IF NOT EXISTS idx_cost_events_org_run
     ON cost_events (org_id, run_id)
     WHERE run_id IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS cost_events_append_only_update
+BEFORE UPDATE ON cost_events
+BEGIN SELECT RAISE(ABORT, 'cost_events is append-only: record a correcting event instead'); END;
+CREATE TRIGGER IF NOT EXISTS cost_events_append_only_delete
+BEFORE DELETE ON cost_events
+BEGIN SELECT RAISE(ABORT, 'cost_events is append-only: record a correcting event instead'); END;
 
 CREATE TABLE IF NOT EXISTS budget_overrides (
     id                 TEXT PRIMARY KEY,

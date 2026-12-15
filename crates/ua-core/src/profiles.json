@@ -59,6 +59,7 @@
   "compliance_pack_report",
   "config_revision_manage",
   "coordination_manage",
+  "cost_record",
   "delegate",
   "delegate_cancel",
   "delegate_claim",
