@@ -36,11 +36,11 @@ pub mod schema;
 
 pub use registry::{
     Active, CHANNEL, DEFAULT_ORG_ID, Finding, Health, ISSUE_ACTIVE_WITHOUT_OFFICE,
-    ISSUE_MEMBER_NOT_IN_ROSTER, ISSUE_SERVICE_IN_OFFICE, ISSUE_SERVICE_NOT_IN_ROSTER, NEUTRAL_ORIGINATOR,
-    Office, OrgSettings, Outcome, RegisterOffice, RegisterRole, RegisterSeat, RegisterService, Registry,
-    RoleGrant, SETTINGS_CHANNEL, Seat, UpdateOrgSettings, find_office, health, holds, load,
-    office_for_identity, offices_for_identity, register_office, register_role, register_role_by,
-    register_seat, register_seat_by, register_service, role_for_identity, update_settings,
+    ISSUE_MEMBER_NOT_IN_ROSTER, ISSUE_SERVICE_IN_OFFICE, ISSUE_SERVICE_NOT_IN_ROSTER, Office, OrgSettings,
+    Outcome, RegisterOffice, RegisterRole, RegisterSeat, RegisterService, Registry, RoleGrant,
+    SETTINGS_CHANNEL, Seat, UpdateOrgSettings, find_office, health, holds, load, office_for_identity,
+    offices_for_identity, register_office, register_role, register_role_by, register_seat, register_seat_by,
+    register_service, role_for_identity, update_settings,
 };
 pub use schema::{
     PEOPLE_PART, PEOPLE_PART_NAME, PEOPLE_TENANT_PART, PEOPLE_TENANT_PART_NAME, SCHEMA, people_parts,

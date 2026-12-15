@@ -5,10 +5,10 @@
 //!
 //! The organization is the caller's, never a tool argument: a request that
 //! names `org_id` is refused with the other unknown fields. Every read and
-//! write is scoped to `ctx.caller.org_id`, and `require_same_org` refuses a
-//! caller whose organization differs from the row's before a row is read or
-//! written. The write tools require a verified human operator in that
-//! organization (`Authz::require`); `org_role_register` and
+//! write is scoped to `ctx.caller.org_id`. Registry writes require a hub owner
+//! in the default organization or a person session holding at least `org_admin`
+//! in `ctx.caller.org_id` (`org_owner` for `org_settings_update`) via
+//! `ua_org::authz::require_org_operator`; `org_role_register` and
 //! `org_settings_update` are always gated, so changing roles or remote-embedder
 //! egress policy needs a one-time human approval. Registering grants no profile
 //! and no approval.
@@ -28,7 +28,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{Config, UaResult};
-use ua_org::authz::{Authority, Authz, require_same_org};
+use ua_org::authz::{OrgRole, require_org_operator};
 use ua_org::{RegisterOffice, RegisterRole, RegisterSeat, RegisterService, UpdateOrgSettings};
 use ua_store::SchemaPart;
 use ua_store::org::SqliteOrg;
@@ -120,20 +120,14 @@ fn active_agents(c: &Connection, org: &str) -> UaResult<Vec<ua_org::Active>> {
     rows.collect::<Result<Vec<_>, _>>().map_err(ua_core::UaError::from)
 }
 
-/// Whether the configuration names `label` as a person (case-insensitively,
-/// as registry labels compare).
-fn is_person(cfg: &Config, label: &str) -> bool {
-    ua_org::authz::person_labels(cfg).any(|p| p.eq_ignore_ascii_case(label.trim()))
-}
-
 /// The agent a grant or seat for `label` is bound to: the id of the agent row
 /// of `org` that holds the label now (`agents::label_holder`, one lookup), or
-/// `None` for a configured person's label (`person`, from [`is_person`]), a
-/// label no agent of `org` holds, and an agent row without an id. The
-/// registry's verified subject source (open question 14): an agent row in the
-/// caller's organization, never a request argument and never a person.
-fn holder(c: &Connection, person: bool, org: &str, label: &str) -> UaResult<Option<String>> {
-    if person {
+/// `None` for a reserved human identity of `org`, a label no agent of `org`
+/// holds, and an agent row without an id. The registry's verified subject
+/// source (open question 14): an agent row in the caller's organization, never
+/// a request argument and never a person.
+fn holder(c: &Connection, cfg: &Config, org: &str, label: &str) -> UaResult<Option<String>> {
+    if ua_org::people::reserved_agent_subject(c, cfg, org, label)? {
         return Ok(None);
     }
     Ok(match super::agents::label_holder(c, label.trim())? {
@@ -151,7 +145,6 @@ pub(crate) fn registry_health(c: &Connection, org: &str) -> UaResult<ua_org::Hea
 
 async fn read(ctx: ToolCtx, args: ReadArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
-    require_same_org(&ctx.caller, &org)?;
     let roster = args.agent_labels;
     ctx.hub
         .db()
@@ -164,42 +157,36 @@ async fn read(ctx: ToolCtx, args: ReadArgs) -> UaResult<Value> {
         .await
 }
 
-/// Refuse a caller who is not a verified human operator in `org`, and refuse a
-/// caller whose organization is not the row's. Until tenancy lands,
-/// `ua_org::authz` admits only the default organization, so any other
-/// organization is refused outright. The check runs before any row is read or
-/// written, so a refused caller cannot reach the registry at all.
-fn require_operator(ctx: &ToolCtx, org: &str) -> UaResult<()> {
-    require_same_org(&ctx.caller, org)?;
-    Authz::new(ctx.hub.cfg()).require(&ctx.caller, &[Authority::Operator], org)
-}
-
 async fn office(ctx: ToolCtx, args: OfficeArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
-    require_operator(&ctx, &org)?;
-    let actor = ctx.caller.label.clone();
+    let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
     let input = RegisterOffice { slug: args.slug, name: args.name, profiles: args.profiles };
-    let outcome =
-        ctx.hub.db().write_async(move |tx| ua_org::register_office(tx, &org, input, &actor)).await?;
+    let outcome = ctx
+        .hub
+        .db()
+        .write_async(move |tx| {
+            require_org_operator(tx, hub.cfg(), &caller, OrgRole::OrgAdmin, &org)?;
+            ua_org::register_office(tx, &org, input, &caller.label)
+        })
+        .await?;
     Ok(json!({ "changed": outcome.changed, "office": outcome.value }))
 }
 
 async fn role(ctx: ToolCtx, args: RoleArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
-    require_operator(&ctx, &org)?;
-    let actor = ctx.caller.label.clone();
+    let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
     // The actor's verified pair (slice I7a, condition D1), passed with
     // `added_by` in the same statement on insert and on re-grant.
-    let (kind, id) = ctx.caller.actor_pair(&actor);
+    let (kind, id) = caller.actor_pair(&caller.label);
     let id = id.map(str::to_string);
-    let person = is_person(ctx.hub.cfg(), &args.label);
     let input = RegisterRole { label: args.label, role: args.role };
     let outcome = ctx
         .hub
         .db()
         .write_async(move |tx| {
-            let held = holder(tx, person, &org, &input.label)?;
-            ua_org::register_role_by(tx, &org, input, held.as_deref(), &actor, (kind, id.as_deref()))
+            require_org_operator(tx, hub.cfg(), &caller, OrgRole::OrgAdmin, &org)?;
+            let held = holder(tx, hub.cfg(), &org, &input.label)?;
+            ua_org::register_role_by(tx, &org, input, held.as_deref(), &caller.label, (kind, id.as_deref()))
         })
         .await?;
     Ok(json!({ "changed": outcome.changed, "role": outcome.value }))
@@ -207,21 +194,20 @@ async fn role(ctx: ToolCtx, args: RoleArgs) -> UaResult<Value> {
 
 async fn seat(ctx: ToolCtx, args: SeatArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
-    require_operator(&ctx, &org)?;
-    let actor = ctx.caller.label.clone();
+    let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
     let input = RegisterSeat {
         label: args.label,
         office: args.office,
         profile: args.profile,
         agent_kind: args.agent_kind,
     };
-    let person = is_person(ctx.hub.cfg(), &input.label);
     let outcome = ctx
         .hub
         .db()
         .write_async(move |tx| {
-            let held = holder(tx, person, &org, &input.label)?;
-            ua_org::register_seat_by(tx, &org, input, held.as_deref(), &actor)
+            require_org_operator(tx, hub.cfg(), &caller, OrgRole::OrgAdmin, &org)?;
+            let held = holder(tx, hub.cfg(), &org, &input.label)?;
+            ua_org::register_seat_by(tx, &org, input, held.as_deref(), &caller.label)
         })
         .await?;
     Ok(json!({ "changed": outcome.changed, "seat": outcome.value }))
@@ -229,26 +215,31 @@ async fn seat(ctx: ToolCtx, args: SeatArgs) -> UaResult<Value> {
 
 async fn service(ctx: ToolCtx, args: ServiceArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
-    require_operator(&ctx, &org)?;
-    let actor = ctx.caller.label.clone();
+    let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
     let input = RegisterService { label: args.label };
-    let outcome =
-        ctx.hub.db().write_async(move |tx| ua_org::register_service(tx, &org, input, &actor)).await?;
+    let outcome = ctx
+        .hub
+        .db()
+        .write_async(move |tx| {
+            require_org_operator(tx, hub.cfg(), &caller, OrgRole::OrgAdmin, &org)?;
+            ua_org::register_service(tx, &org, input, &caller.label)
+        })
+        .await?;
     Ok(json!({ "changed": outcome.changed, "service_identity": outcome.value }))
 }
 
 async fn settings_update(ctx: ToolCtx, args: SettingsUpdateArgs) -> UaResult<Value> {
     let org = ctx.caller.org_id.clone();
-    // `docs/organization.md` designates `allow_remote_embedder` as an `org_owner`
-    // decision. Until `organization.v2` lands users and memberships, `ua_org::authz`
-    // only has `Authority::Operator` (which otherwise maps to `OrgAdmin` per
-    // `ua-org/src/authz.rs`). When memberships land, this tool must map to
-    // `OrgRole { min: OrgOwner }`, not `OrgAdmin`.
-    require_operator(&ctx, &org)?;
-    let actor = ctx.caller.label.clone();
+    let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
     let input = UpdateOrgSettings { allow_remote_embedder: args.allow_remote_embedder };
-    let outcome =
-        ctx.hub.db().write_async(move |tx| ua_org::update_settings(tx, &org, input, &actor)).await?;
+    let outcome = ctx
+        .hub
+        .db()
+        .write_async(move |tx| {
+            require_org_operator(tx, hub.cfg(), &caller, OrgRole::OrgOwner, &org)?;
+            ua_org::update_settings(tx, &org, input, &caller.label)
+        })
+        .await?;
     Ok(json!({ "changed": outcome.changed, "settings": outcome.value }))
 }
 

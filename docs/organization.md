@@ -3604,14 +3604,14 @@ plans, topology, self-organization and blueprints are later slices.
 
 - **The organization is the caller's.** No tool takes an `org_id` argument
   (`deny_unknown_fields` refuses one). Every read and write is scoped to
-  `caller.org_id`, and `ua_org::authz::require_same_org` rejects a caller whose
-  organization is not the row's. Until tenancy lands, `authz` admits only the
-  default organization, so a row of another organization is refused outright.
-- **Every write needs a verified human operator.** `org_office_register`,
-  `org_role_register`, `org_seat_register` and `org_service_register` call
-  `Authority::Operator` through `Registry::call`. An agent-kind caller is
-  refused however wide its profile. `org_registry_read` is read-only and
-  scoped but needs no authority.
+  `caller.org_id`.
+- **Every write needs an organization administrator (or owner for settings).**
+  `org_office_register`, `org_role_register`, `org_seat_register` and
+  `org_service_register` check `ua_org::authz::require_org_operator` at
+  `OrgRole::OrgAdmin` (and `org_settings_update` at `OrgRole::OrgOwner`): a
+  verified hub owner in the default organization, or a person session holding
+  that role in `caller.org_id`. An agent-kind caller is refused however wide
+  its profile. `org_registry_read` is read-only and scoped to `caller.org_id`.
 - **A role grant is always gated.** `org_role_register` carries
   `always_gated`: one human approval per grant, on top of the authority check.
 - **Registry rows are keyed by label for now.** Seats and role grants are keyed
@@ -3627,12 +3627,10 @@ plans, topology, self-organization and blueprints are later slices.
   in the row's organization; every pair is `NULL` until I7a's writers pass
   a verified kind. The keys stay `(org_id, label)` until I8d rebuilds them
   around the pair.
-- **The ledger append is redacted across organizations.** A registry row
-  belongs to its organization, but the ledger event lands in the default
-  organization's ledger (`ORG-EVENT-DEFAULT`). A row outside the default
-  organization records a neutral originator and omits the label and office name
-  from the payload, so another organization's names do not leak into the
-  default ledger.
+- **Registry and settings ledger events land in the organization's own ledger.**
+  `OrgWrite::record` appends `agent.org.registry` and `agent.org.settings`
+  events with `org_id` set to the affected organization, so writes in a
+  non-default organization never append to the default organization's ledger.
 
 ## The importer
 

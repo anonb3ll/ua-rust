@@ -7,7 +7,7 @@ use ua_org::{
     DEFAULT_ORG_ID, ISSUE_ACTIVE_WITHOUT_OFFICE, RegisterOffice, RegisterRole, RegisterSeat, RegisterService,
     register_office, register_role, register_seat, register_service,
 };
-use ua_store::Db;
+use ua_store::{Db, Part};
 
 /// The role grant's writer-passed `added_by` pair and the subject pairs of
 /// grants and seats. In the hub they come from `identity.v1.org.registry`
@@ -26,7 +26,14 @@ const PAIR_COLUMNS: ua_store::SchemaPart = ua_store::SchemaPart {
 };
 
 fn db() -> Db {
-    Db::open_in_memory(&[ua_store::ledger::SCHEMA, ua_org::SCHEMA, PAIR_COLUMNS]).unwrap()
+    Db::open_in_memory(&[
+        Part::from(ua_store::ledger::SCHEMA),
+        Part::from(ua_store::ledger::META_SCHEMA),
+        Part::from(ua_store::org::STORE_PART),
+        Part::from(ua_org::SCHEMA),
+        Part::from(PAIR_COLUMNS),
+    ])
+    .unwrap()
 }
 
 fn office(slug: &str, profiles: &[&str]) -> RegisterOffice {
@@ -241,7 +248,7 @@ fn role_labels_collide_case_insensitively() {
 
 #[test]
 fn update_settings_scopes_changes_and_ledger_events_to_the_target_org() {
-    use ua_org::{NEUTRAL_ORIGINATOR, UpdateOrgSettings, update_settings};
+    use ua_org::{UpdateOrgSettings, update_settings};
 
     let db = db();
     db.write(|tx| {
@@ -254,34 +261,43 @@ fn update_settings_scopes_changes_and_ledger_events_to_the_target_org() {
     })
     .unwrap();
 
-    // Flip `org-b` on: `org-b` updates, `default` stays off, ledger records `org-b` only.
+    // Flip `org-b` on: `org-b` updates, `default` stays off, ledger records `org-b` only
+    // in `org-b`'s own ledger (leaving `default`'s ledger untouched).
     let enabled = db
         .write(|tx| update_settings(tx, "org-b", UpdateOrgSettings { allow_remote_embedder: true }, "op-b"))
         .unwrap();
     assert!(enabled.changed);
     assert!(enabled.value.allow_remote_embedder);
 
-    let (def_flag, b_flag, events): (i64, i64, Vec<(String, String)>) = db
+    let (def_flag, b_flag, def_events, events): (i64, i64, i64, Vec<(String, String, String)>) = db
         .read(|c| {
             let def: i64 =
                 c.query_row("SELECT allow_remote_embedder FROM orgs WHERE id = 'default'", [], |r| r.get(0))?;
             let b: i64 =
                 c.query_row("SELECT allow_remote_embedder FROM orgs WHERE id = 'org-b'", [], |r| r.get(0))?;
-            let mut stmt = c.prepare(
-                "SELECT payload, originator FROM event_log WHERE channel = 'agent.org.settings' ORDER BY seq",
+            let def_ev: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' AND channel = 'agent.org.settings'",
+                [],
+                |r| r.get(0),
             )?;
-            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            Ok((def, b, rows.collect::<Result<Vec<_>, _>>()?))
+            let mut stmt = c.prepare(
+                "SELECT org_id, payload, originator FROM event_log WHERE channel = 'agent.org.settings' ORDER BY seq",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?;
+            Ok((def, b, def_ev, rows.collect::<Result<Vec<_>, _>>()?))
         })
         .unwrap();
     assert_eq!(def_flag, 0, "default org flag must stay untouched when org-b updates");
     assert_eq!(b_flag, 1, "org-b flag must be enabled");
+    assert_eq!(def_events, 0, "default org ledger must stay untouched when org-b updates");
     assert_eq!(events.len(), 1);
-    let ev: serde_json::Value = serde_json::from_str(&events[0].0).unwrap();
+    assert_eq!(events[0].0, "org-b");
+    let ev: serde_json::Value = serde_json::from_str(&events[0].1).unwrap();
     assert_eq!(ev["org_id"], "org-b");
     assert_eq!(ev["allow_remote_embedder"]["old"], false);
     assert_eq!(ev["allow_remote_embedder"]["new"], true);
-    assert_eq!(events[0].1, NEUTRAL_ORIGINATOR);
+    assert_eq!(events[0].2, "op-b");
 
     // Flip `org-b` back off: `org-b` returns to 0, `default` remains 0.
     let disabled = db
@@ -289,16 +305,67 @@ fn update_settings_scopes_changes_and_ledger_events_to_the_target_org() {
         .unwrap();
     assert!(disabled.changed);
     assert!(!disabled.value.allow_remote_embedder);
-    let (def_after, b_after): (i64, i64) = db
+    let (def_after, b_after, def_ev_after): (i64, i64, i64) = db
         .read(|c| {
             let def: i64 =
                 c.query_row("SELECT allow_remote_embedder FROM orgs WHERE id = 'default'", [], |r| r.get(0))?;
             let b: i64 =
                 c.query_row("SELECT allow_remote_embedder FROM orgs WHERE id = 'org-b'", [], |r| r.get(0))?;
-            Ok((def, b))
+            let def_ev: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' AND channel = 'agent.org.settings'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((def, b, def_ev))
         })
         .unwrap();
-    assert_eq!((def_after, b_after), (0, 0));
+    assert_eq!((def_after, b_after, def_ev_after), (0, 0, 0));
+}
+
+#[test]
+fn non_default_org_registry_audit_events_land_in_that_orgs_ledger_only() {
+    let db = db();
+    db.write(|tx| {
+        tx.execute(
+            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+             VALUES ('org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+            [],
+        )?;
+        register_office(tx, "org-b", office("platform", &["developer"]), "b-owner")?;
+        register_role(tx, "org-b", role("b-owner", "org_owner"), "b-owner")?;
+        register_seat(tx, "org-b", seat("agent-b", "platform", "developer", None), "b-owner")?;
+        register_service(tx, "org-b", service("bridge-b"), "b-owner")?;
+        Ok(())
+    })
+    .unwrap();
+
+    let (default_count, org_b_rows): (i64, Vec<(String, String, String)>) = db
+        .read(|c| {
+            let def: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' AND channel = 'agent.org.registry'",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut stmt = c.prepare(
+                "SELECT org_id, originator, payload FROM event_log WHERE channel = 'agent.org.registry' ORDER BY seq",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((def, rows))
+        })
+        .unwrap();
+    assert_eq!(default_count, 0, "default org ledger must have zero rows from org-b registry writes");
+    assert_eq!(org_b_rows.len(), 4);
+    for (org_id, originator, raw) in &org_b_rows {
+        assert_eq!(org_id, "org-b");
+        assert_eq!(originator, "b-owner");
+        let ev: Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(ev["org_id"], "org-b");
+    }
+    let office_ev: Value = serde_json::from_str(&org_b_rows[0].2).unwrap();
+    assert_eq!(office_ev["slug"], "platform");
+    assert_eq!(office_ev["name"], "platform");
 }
 
 /// Slice I7d: a grant and a seat are bound to the holder the writer passes.

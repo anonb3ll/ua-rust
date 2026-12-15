@@ -922,7 +922,7 @@ pub trait OrgWrite: OrgRead {
     fn delete_agent_seats(&mut self, org_id: &str, agent_id: &str) -> UaResult<usize>;
     fn insert_service(&mut self, org_id: &str, label: &str) -> UaResult<()>;
     fn set_allow_remote_embedder(&mut self, org_id: &str, allow: bool) -> UaResult<()>;
-    fn record(&mut self, channel: &str, payload: Value, originator: &str) -> UaResult<()>;
+    fn record(&mut self, org_id: &str, channel: &str, payload: Value, originator: &str) -> UaResult<()>;
 }
 
 /// A read of the sqlite store.
@@ -1197,8 +1197,8 @@ impl OrgWrite for WriteTx<'_> {
         Ok(())
     }
 
-    fn record(&mut self, channel: &str, payload: Value, originator: &str) -> UaResult<()> {
-        ledger::append(self, EventInput::new(DEFAULT_ORG, channel, payload).by(originator))?;
+    fn record(&mut self, org_id: &str, channel: &str, payload: Value, originator: &str) -> UaResult<()> {
+        ledger::append(self, EventInput::new(org_id, channel, payload).by(originator))?;
         Ok(())
     }
 }

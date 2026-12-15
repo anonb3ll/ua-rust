@@ -238,15 +238,144 @@ async fn agents_auditors_members_and_other_organizations_are_refused() {
         "role_required"
     );
 
-    // An org_admin of B administers nothing until `require_same_org` moves.
+    // An org_admin of B administers B's own memberships, leaves default untouched,
+    // and cannot elevate roles without two-person approval.
     let admin_b = person(ORG_B, "outsider", OUTSIDER);
-    assert_eq!(
-        refused(&hub, &admin_b, "org_member_add", json!({ "name": "z", "role": "member" })).await,
-        "org_mismatch"
-    );
+    let def_events_before = one::<i64>(&hub, "SELECT COUNT(*) FROM event_log WHERE org_id = 'default'");
+    let added =
+        call(&hub, &admin_b, "org_member_add", json!({ "name": "z", "role": "member" })).await.unwrap();
+    let z_id = added["user_id"].as_str().unwrap().to_string();
+    assert_eq!(added["org_id"], ORG_B);
     assert_eq!(
         one::<i64>(&hub, &format!("SELECT COUNT(*) FROM org_memberships WHERE org_id = '{ORG_B}'")),
-        1
+        2
+    );
+    assert_eq!(
+        one::<i64>(&hub, "SELECT COUNT(*) FROM event_log WHERE org_id = 'default'"),
+        def_events_before,
+        "B's membership write must not append to default's ledger"
+    );
+    let b_roster = call(&hub, &admin_b, "org_member_list", json!({})).await.unwrap();
+    let b_names: Vec<&str> =
+        b_roster["members"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+    assert_eq!(b_names, ["outsider", "z"]);
+    // A member of B still cannot administer B.
+    let z_member = person(ORG_B, "z", &z_id);
+    assert_eq!(
+        refused(&hub, &z_member, "org_member_add", json!({ "name": "w", "role": "member" })).await,
+        "role_required"
+    );
+}
+
+/// Regression coverage for #3015 blocker (a): non-hub-owners passing optional
+/// `user_id` to `org_member_add` receive one indistinguishable refusal for
+/// missing, suspended, foreign-org, hub-owner and unattached users, while an
+/// existing member of the caller's own organization returns `already_member`.
+/// Non-default organizations also cannot probe default-org bootstrap names.
+#[tokio::test]
+async fn non_default_org_member_management_hides_cross_org_user_state_and_bootstrap_names() {
+    let (hub, _home) = hub();
+    let active_a = add(&hub, "alice-a", "member").await;
+    let suspended_a = add(&hub, "sus-a", "member").await;
+    call(&hub, &owner(), "user_suspend", json!({ "user_id": suspended_a })).await.unwrap();
+    let orphan = add(&hub, "orphan-a", "member").await;
+    call(&hub, &owner(), "org_member_remove", json!({ "user_id": orphan })).await.unwrap();
+    let op_id = operator_id(&hub);
+    let missing = "0190a5b2-0000-7000-8000-ffffffffffff";
+
+    let b_owner_id = "0190a5b2-0000-7000-8000-0000000d00b1";
+    sql(
+        &hub,
+        &format!(
+            "INSERT INTO users (id, created_at) VALUES ('{b_owner_id}', '{AT}'); \
+             INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+             VALUES ('{ORG_B}', '{b_owner_id}', 'b-owner', 'org_owner', 'operator', '{AT}')"
+        ),
+    );
+    let b_owner = person(ORG_B, "b-owner", b_owner_id);
+    let def_admin_id = add(&hub, "def-admin", "org_admin").await;
+    let def_admin = person(DEFAULT_ORG, "def-admin", &def_admin_id);
+
+    // Every non-member user_id class produces the exact same error code and message.
+    for caller in [&b_owner, &def_admin] {
+        let mut results = Vec::new();
+        for probe_id in [missing, &suspended_a, &active_a, &op_id, &orphan] {
+            if caller.org_id == DEFAULT_ORG
+                && (probe_id == active_a || probe_id == suspended_a || probe_id == op_id)
+            {
+                // Those three already belong to default org; test them only from B.
+                continue;
+            }
+            let err = call(
+                &hub,
+                caller,
+                "org_member_add",
+                json!({ "name": "probe-name", "role": "member", "user_id": probe_id }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.0, "two_person_required", "probe {probe_id}: {err:?}");
+            results.push(err);
+        }
+        assert!(results.len() >= 2);
+        for r in &results[1..] {
+            assert_eq!(r, &results[0], "user_id probes must be byte-for-byte indistinguishable");
+        }
+    }
+
+    // Passing a user who is already a member of B answers `already_member`.
+    assert_eq!(
+        refused(
+            &hub,
+            &b_owner,
+            "org_member_add",
+            json!({ "name": "dup", "role": "member", "user_id": OUTSIDER })
+        )
+        .await,
+        "already_member"
+    );
+
+    // B can add a person with the same name as default org's bootstrap label
+    // ("operator") without probing `org_bootstrap`.
+    let b_op = call(&hub, &b_owner, "org_member_add", json!({ "name": "operator", "role": "member" }))
+        .await
+        .unwrap();
+    assert_eq!(b_op["org_id"], ORG_B);
+    assert_eq!(b_op["name"], "operator");
+
+    // A hub owner acting via a session in B holds no hub-owner exemption there:
+    // as a `member` of B it is refused `role_required`, and as `org_owner` of B
+    // it is still subject to the two-person rule.
+    sql(
+        &hub,
+        &format!(
+            "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+             VALUES ('{ORG_B}', '{op_id}', 'op-in-b', 'member', 'operator', '{AT}')"
+        ),
+    );
+    let hub_owner_in_b = Caller {
+        label: "op-in-b".into(),
+        kind: ActorKind::Human,
+        org_id: ORG_B.into(),
+        transport: Transport::Ui,
+        principal_kind: Some(PrincipalKind::User),
+        principal_id: Some(op_id.clone()),
+        ..owner()
+    };
+    assert_eq!(
+        refused(&hub, &hub_owner_in_b, "org_member_add", json!({ "name": "nope", "role": "member" })).await,
+        "role_required"
+    );
+    sql(
+        &hub,
+        &format!(
+            "UPDATE org_memberships SET role = 'org_owner' WHERE org_id = '{ORG_B}' AND user_id = '{op_id}'"
+        ),
+    );
+    assert_eq!(
+        refused(&hub, &hub_owner_in_b, "org_member_add", json!({ "name": "elev", "role": "org_admin" }))
+            .await,
+        "two_person_required"
     );
 }
 
@@ -505,8 +634,19 @@ async fn a_hub_owner_repairs_an_organization_left_without_an_owner() {
     );
     assert_eq!(
         refused(&hub, &person(ORG_B, "outsider", OUTSIDER), "org_member_set_role", repair.clone()).await,
-        "org_mismatch",
-        "B's own admin still administers nothing while require_same_org binds"
+        "two_person_required",
+        "B's own admin cannot grant org_owner alone (two-person required)"
+    );
+    assert_eq!(
+        refused(
+            &hub,
+            &person(ORG_B, "outsider", OUTSIDER),
+            "org_member_set_role",
+            json!({ "user_id": operator_id(&hub), "role": "org_owner", "org_id": DEFAULT_ORG })
+        )
+        .await,
+        "hub_owner_required",
+        "B's admin reaches no other organization"
     );
     assert_eq!(
         refused(
