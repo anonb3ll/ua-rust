@@ -336,15 +336,20 @@ pub fn membership_gate(c: &Connection, caller: &Caller, read_only_tool: bool) ->
 /// authority: a role in one organization grants nothing in another, and
 /// nothing outside the organization.
 ///
-/// **Until [`require_same_org`] moves, no organization other than the
-/// default has role authority.** That check runs first and refuses with its
-/// own reason, `org_mismatch`, never `role_required`: a caller refused by the
-/// organization check holds the role, and a `role_required` there would tell
-/// whoever lifts the check that role coverage already exists. The other
-/// refusals are `membership_required` (no membership holds the session),
+/// A cross-organization call (`caller.org_id != target_org`) is refused first
+/// with `org_mismatch`, never `role_required`. The other refusals are
+/// `membership_required` (no membership holds the session),
 /// `organization_suspended` and `role_required`. A read error is an error.
 pub fn require_org_role(c: &Connection, caller: &Caller, min: OrgRole, target_org: &str) -> UaResult<()> {
-    require_same_org(caller, target_org)?;
+    if caller.org_id != target_org {
+        return Err(UaError::denied(
+            "org_mismatch",
+            format!(
+                "refusing an organization-role check for organization {target_org:?} by a caller in {:?}",
+                caller.org_id
+            ),
+        ));
+    }
     let Some(m) = caller_membership(c, caller)? else {
         return Err(UaError::denied(
             "membership_required",
@@ -389,6 +394,46 @@ pub fn holds_org_role(c: &Connection, caller: &Caller, min: OrgRole, target_org:
         }
         Err(e) => Err(e),
     }
+}
+
+/// Refuse a caller who is neither a hub owner in the default organization nor
+/// a person session holding at least `min` in `target_org`.
+///
+/// Cross-organization calls (`caller.org_id != target_org`) are refused
+/// `org_mismatch`. A verified hub owner (`ActorKind::Human`) in
+/// [`DEFAULT_ORG`] passes directly for single-operator parity (bearer token,
+/// CLI or Control Center session). A person session (`('user', user_id)`) in
+/// any organization — including a hub owner acting inside another
+/// organization — is judged strictly by its live membership role via
+/// [`require_org_role`]. Every other caller (agent, anonymous, system, or a
+/// non-session caller outside [`DEFAULT_ORG`]) is refused
+/// `authority_required`.
+pub fn require_org_operator(
+    c: &Connection,
+    cfg: &Config,
+    caller: &Caller,
+    min: OrgRole,
+    target_org: &str,
+) -> UaResult<()> {
+    if caller.org_id != target_org {
+        return Err(UaError::denied(
+            "org_mismatch",
+            format!(
+                "refusing an organization check for organization {target_org:?} by a caller in {:?}",
+                caller.org_id
+            ),
+        ));
+    }
+    if Authz::new(cfg).holds(caller, &[Authority::Operator], target_org) {
+        return Ok(());
+    }
+    if person_user_id(caller).is_some() {
+        return require_org_role(c, caller, min, target_org);
+    }
+    Err(UaError::denied(
+        "authority_required",
+        format!("{:?} holds none of the required authorities: operator or {}", caller.label, min.as_str()),
+    ))
 }
 
 /// [`Authority::LocalTrustReader`]: the local unverified caller and the

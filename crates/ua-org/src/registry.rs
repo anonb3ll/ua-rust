@@ -20,7 +20,7 @@
 //! comparison of labels.
 
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use ua_core::names::{self, NameKind};
 use ua_core::{Profile, UaError, UaResult};
 use ua_store::org::{ActorPair, NewSeat, OfficeRow, OrgRead, OrgWrite, RoleRow};
@@ -284,34 +284,6 @@ pub fn health(registry: &Registry) -> Health {
     }
 }
 
-/// The neutral originator a registry event records for a row outside the
-/// default organization. The ledger event lands in the default organization's
-/// ledger (`ORG-EVENT-DEFAULT`), and a registry row's label and office name are
-/// people's and agents' names: another organization's row must not leak them
-/// there. A default-organization row keeps its acting label.
-pub const NEUTRAL_ORIGINATOR: &str = "system";
-
-/// The originator a registry event records: the acting label in the default
-/// organization, [`NEUTRAL_ORIGINATOR`] elsewhere.
-fn ledger_originator(org_id: &str, actor: &str) -> String {
-    if org_id == DEFAULT_ORG_ID { actor.to_string() } else { NEUTRAL_ORIGINATOR.to_string() }
-}
-
-/// A label or name for a registry event payload: the value in the default
-/// organization, `null` elsewhere (the payload keeps its shape).
-fn ledger_text(org_id: &str, value: &str) -> Value {
-    if org_id == DEFAULT_ORG_ID { json!(value) } else { Value::Null }
-}
-
-/// A bound row's principal id for a registry event payload, as
-/// [`ledger_text`] gives a label: the id in the default organization, `null`
-/// elsewhere and for an unbound row. A rebind (`role.updated`,
-/// `seat.updated`) names both the previous and the new id, so a grant or
-/// seat moving between principals leaves its trace (slice I7d).
-fn ledger_id(org_id: &str, id: Option<&str>) -> Value {
-    id.map_or(Value::Null, |id| ledger_text(org_id, id))
-}
-
 pub fn register_office(
     repo: &mut impl OrgWrite,
     org_id: &str,
@@ -336,16 +308,17 @@ pub fn register_office(
     repo.insert_office(&row)?;
     let office = office_view(row);
     repo.record(
+        org_id,
         CHANNEL,
         json!({
             "kind": "office.registered",
             "org_id": org_id,
             "id": &office.id,
-            "slug": ledger_text(org_id, &office.slug),
-            "name": ledger_text(org_id, &office.name),
+            "slug": &office.slug,
+            "name": &office.name,
             "profiles": &office.profiles,
         }),
-        &ledger_originator(org_id, actor),
+        actor,
     )?;
     Ok(Outcome { changed: true, value: office })
 }
@@ -403,17 +376,18 @@ pub fn register_role_by(
         repo.update_role(&row, actor_pair)?;
         let value = role_view(row);
         repo.record(
+            org_id,
             CHANNEL,
             json!({
                 "kind": "role.updated",
                 "org_id": org_id,
-                "label": ledger_text(org_id, &value.label),
+                "label": &value.label,
                 "role": &value.role,
                 "previous": &prev.role,
-                "principal_id": ledger_id(org_id, value.principal_id.as_deref()),
-                "previous_principal_id": ledger_id(org_id, prev.principal_id.as_deref()),
+                "principal_id": value.principal_id.as_deref(),
+                "previous_principal_id": prev.principal_id.as_deref(),
             }),
-            &ledger_originator(org_id, actor),
+            actor,
         )?;
         return Ok(Outcome { changed: true, value });
     }
@@ -428,14 +402,15 @@ pub fn register_role_by(
     repo.insert_role(&row, actor_pair)?;
     let value = role_view(row);
     repo.record(
+        org_id,
         CHANNEL,
         json!({
             "kind": "role.registered",
             "org_id": org_id,
-            "label": ledger_text(org_id, &value.label),
+            "label": &value.label,
             "role": &value.role,
         }),
-        &ledger_originator(org_id, actor),
+        actor,
     )?;
     Ok(Outcome { changed: true, value })
 }
@@ -503,19 +478,20 @@ pub fn register_seat_by(
             principal_id: holder.map(str::to_string),
         };
         repo.record(
+            org_id,
             CHANNEL,
             json!({
                 "kind": "seat.updated",
                 "org_id": org_id,
-                "label": ledger_text(org_id, &value.label),
-                "office": ledger_text(org_id, &value.office),
+                "label": &value.label,
+                "office": &value.office,
                 "profile": &value.profile,
                 "agent_kind": &value.agent_kind,
-                "previous_office": ledger_text(org_id, &prev.office_slug),
-                "principal_id": ledger_id(org_id, value.principal_id.as_deref()),
-                "previous_principal_id": ledger_id(org_id, prev.principal_id.as_deref()),
+                "previous_office": &prev.office_slug,
+                "principal_id": value.principal_id.as_deref(),
+                "previous_principal_id": prev.principal_id.as_deref(),
             }),
-            &ledger_originator(org_id, actor),
+            actor,
         )?;
         return Ok(Outcome { changed: true, value });
     }
@@ -539,16 +515,17 @@ pub fn register_seat_by(
         principal_id: holder.map(str::to_string),
     };
     repo.record(
+        org_id,
         CHANNEL,
         json!({
             "kind": "seat.registered",
             "org_id": org_id,
-            "label": ledger_text(org_id, &value.label),
-            "office": ledger_text(org_id, &value.office),
+            "label": &value.label,
+            "office": &value.office,
             "profile": &value.profile,
             "agent_kind": &value.agent_kind,
         }),
-        &ledger_originator(org_id, actor),
+        actor,
     )?;
     Ok(Outcome { changed: true, value })
 }
@@ -567,9 +544,10 @@ pub fn register_service(
     refuse_role(repo, org_id, &label, "a service identity holds no role")?;
     repo.insert_service(org_id, &label)?;
     repo.record(
+        org_id,
         CHANNEL,
-        json!({ "kind": "service.registered", "org_id": org_id, "label": ledger_text(org_id, &label) }),
-        &ledger_originator(org_id, actor),
+        json!({ "kind": "service.registered", "org_id": org_id, "label": &label }),
+        actor,
     )?;
     Ok(Outcome { changed: true, value: label })
 }
@@ -601,12 +579,13 @@ pub fn update_settings(
     }
     repo.set_allow_remote_embedder(org_id, new)?;
     repo.record(
+        org_id,
         SETTINGS_CHANNEL,
         json!({
             "org_id": org_id,
             "allow_remote_embedder": { "old": old, "new": new },
         }),
-        &ledger_originator(org_id, actor),
+        actor,
     )?;
     Ok(Outcome { changed: true, value: OrgSettings { allow_remote_embedder: new } })
 }

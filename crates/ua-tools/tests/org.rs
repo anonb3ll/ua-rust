@@ -298,8 +298,8 @@ async fn org_settings_update_refuses_non_default_org_callers_without_touching_de
             .unwrap();
     };
 
-    // 1. Human operator in `org-b` is refused by `require_same_org` until `organization.v2`
-    //    lands memberships — and never falls back to mutating the default org.
+    // 1. Un-membered synthetic Human caller in `org-b` (no user principal / membership)
+    //    is refused `authority_required` and never falls back to mutating the default org.
     let op_b = caller_in_b("operator", ActorKind::Human, Profile::Coordinator);
     let parked_op = reg
         .call(&hub, &op_b, "org_settings_update", json!({ "allow_remote_embedder": true }))
@@ -314,9 +314,9 @@ async fn org_settings_update_refuses_non_default_org_callers_without_touching_de
         .await
         .unwrap_err();
     assert_eq!(op_err.code(), "denied");
-    assert_eq!(op_err.reason_code(), Some("org_mismatch"), "{op_err:?}");
+    assert_eq!(op_err.reason_code(), Some("authority_required"), "{op_err:?}");
 
-    // 2. Agent in `org-b` is also refused even if its approval row is marked approved.
+    // 2. Agent in `org-b` is also refused `authority_required` even if its approval row is approved.
     let agent_b = caller_in_b("builder-b", ActorKind::Agent, Profile::Developer);
     let parked_ag = reg
         .call(&hub, &agent_b, "org_settings_update", json!({ "allow_remote_embedder": true }))
@@ -331,7 +331,7 @@ async fn org_settings_update_refuses_non_default_org_callers_without_touching_de
         .await
         .unwrap_err();
     assert_eq!(ag_err.code(), "denied");
-    assert_eq!(ag_err.reason_code(), Some("org_mismatch"), "{ag_err:?}");
+    assert_eq!(ag_err.reason_code(), Some("authority_required"), "{ag_err:?}");
 
     // 3. Neither org's flag nor the ledger was touched.
     let (def_flag, b_flag, events): (i64, i64, i64) = hub
@@ -364,4 +364,177 @@ async fn org_settings_update_refuses_non_default_org_callers_without_touching_de
     let has_default_str =
         org_raw.match_indices("\"default\"").any(|(at, _)| org_code.as_bytes().get(at) == Some(&b'"'));
     assert!(!has_default_str, "families/org.rs must not hardcode \"default\"");
+}
+
+#[tokio::test]
+async fn non_default_org_owner_and_admin_manage_their_own_registry_without_touching_default() {
+    use ua_core::names::PrincipalKind;
+
+    let hub = hub();
+    ua_tools::people::bootstrap(&hub).unwrap();
+    let reg = builtin_registry();
+    let at = "2026-01-01T00:00:00+00:00";
+    let b_owner_id = "0190a5b2-0000-7000-8000-00000000b101";
+    let b_admin_id = "0190a5b2-0000-7000-8000-00000000b102";
+    let b_member_id = "0190a5b2-0000-7000-8000-00000000b103";
+    hub.db()
+        .write(|tx| {
+            tx.execute_batch(&format!(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+                 VALUES ('org-b', 'org-b', 'Org B', '[\"developer\",\"coordinator\"]', '{at}'); \
+                 INSERT INTO users (id, created_at) VALUES ('{b_owner_id}', '{at}'), ('{b_admin_id}', '{at}'), ('{b_member_id}', '{at}'); \
+                 INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) VALUES \
+                   ('org-b', '{b_owner_id}', 'b-owner', 'org_owner', 'operator', '{at}'), \
+                   ('org-b', '{b_admin_id}', 'b-admin', 'org_admin', 'b-owner', '{at}'), \
+                   ('org-b', '{b_member_id}', 'b-member', 'member', 'b-owner', '{at}');"
+            ))?;
+            Ok(())
+        })
+        .unwrap();
+
+    let b_person = |label: &str, uid: &str| Caller {
+        label: label.into(),
+        kind: ActorKind::Person,
+        profile: Profile::Coordinator,
+        enforce_profile: false,
+        session_key: Some(format!("s-{label}")),
+        transport: Transport::Ui,
+        org_id: "org-b".into(),
+        principal_kind: Some(PrincipalKind::User),
+        principal_id: Some(uid.into()),
+    };
+    let b_owner = b_person("b-owner", b_owner_id);
+    let b_admin = b_person("b-admin", b_admin_id);
+    let b_member = b_person("b-member", b_member_id);
+    let op_a = human("operator");
+
+    let approve_row = |id: i64| {
+        let now = ua_core::time::now();
+        hub.db()
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE approvals SET status = 'approved', resolved_by = 'b-owner', \
+                     resolved_at = ?2, updated_at = ?2 WHERE id = ?1",
+                    rusqlite::params![id, now],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    };
+
+    let def_events_before: i64 = hub
+        .db()
+        .read(|c| {
+            Ok(c.query_row("SELECT COUNT(*) FROM event_log WHERE org_id = 'default'", [], |r| r.get(0))?)
+        })
+        .unwrap();
+
+    // B's owner registers `platform` office, seats an agent, registers a service,
+    // and reads B's registry — all scoped to `org-b` with zero writes to `default`'s ledger.
+    let office = json!({ "slug": "platform", "name": "Platform", "profiles": ["developer"] });
+    let created = reg.call(&hub, &b_owner, "org_office_register", office.clone()).await.unwrap();
+    assert_eq!(created["changed"], true);
+    assert_eq!(created["office"]["slug"], "platform");
+
+    // B's admin can register seats and services in B.
+    reg.call(
+        &hub,
+        &b_admin,
+        "org_seat_register",
+        json!({ "label": "agent-b", "office": "platform", "profile": "developer" }),
+    )
+    .await
+    .unwrap();
+    reg.call(&hub, &b_admin, "org_service_register", json!({ "label": "bridge-b" })).await.unwrap();
+
+    // B's member is refused `role_required`.
+    let mem_err = reg
+        .call(
+            &hub,
+            &b_member,
+            "org_office_register",
+            json!({ "slug": "other", "name": "Other", "profiles": ["developer"] }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(mem_err.reason_code(), Some("role_required"), "{mem_err:?}");
+
+    // B's admin is refused `role_required` on `org_settings_update` (requires `org_owner`),
+    // while B's owner succeeds (after approval) and writes to `org-b`'s ledger only.
+    let UaError::ApprovalRequired { approval_id: admin_settings_id, .. } = reg
+        .call(&hub, &b_admin, "org_settings_update", json!({ "allow_remote_embedder": true }))
+        .await
+        .unwrap_err()
+    else {
+        panic!("expected ApprovalRequired for b-admin org_settings_update");
+    };
+    approve_row(admin_settings_id);
+    let admin_settings_err = reg
+        .call(&hub, &b_admin, "org_settings_update", json!({ "allow_remote_embedder": true }))
+        .await
+        .unwrap_err();
+    assert_eq!(admin_settings_err.reason_code(), Some("role_required"), "{admin_settings_err:?}");
+
+    let UaError::ApprovalRequired { approval_id: owner_settings_id, .. } = reg
+        .call(&hub, &b_owner, "org_settings_update", json!({ "allow_remote_embedder": true }))
+        .await
+        .unwrap_err()
+    else {
+        panic!("expected ApprovalRequired for b-owner org_settings_update");
+    };
+    approve_row(owner_settings_id);
+    let settings_res = reg
+        .call(&hub, &b_owner, "org_settings_update", json!({ "allow_remote_embedder": true }))
+        .await
+        .unwrap();
+    assert_eq!(settings_res["changed"], true);
+    assert_eq!(settings_res["settings"]["allow_remote_embedder"], true);
+
+    // B's registry and settings writes must not append any `agent.org.registry`
+    // or `agent.org.settings` rows to `default`'s ledger.
+    let (def_reg_ev, def_set_ev, b_reg_ev, b_set_ev, def_flag, b_flag): (i64, i64, i64, i64, i64, i64) = hub
+        .db()
+        .read(|c| {
+            let dr: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' AND channel = 'agent.org.registry'",
+                [],
+                |r| r.get(0),
+            )?;
+            let ds: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = 'default' AND channel = 'agent.org.settings'",
+                [],
+                |r| r.get(0),
+            )?;
+            let br: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = 'org-b' AND channel = 'agent.org.registry'",
+                [],
+                |r| r.get(0),
+            )?;
+            let bs: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE org_id = 'org-b' AND channel = 'agent.org.settings'",
+                [],
+                |r| r.get(0),
+            )?;
+            let df: i64 =
+                c.query_row("SELECT allow_remote_embedder FROM orgs WHERE id = 'default'", [], |r| r.get(0))?;
+            let bf: i64 =
+                c.query_row("SELECT allow_remote_embedder FROM orgs WHERE id = 'org-b'", [], |r| r.get(0))?;
+            Ok((dr, ds, br, bs, df, bf))
+        })
+        .unwrap();
+    assert_eq!((def_reg_ev, def_set_ev, def_flag), (0, 0, 0));
+    assert_eq!((b_reg_ev, b_set_ev, b_flag), (3, 1, 1));
+    // Default org has not seen any `platform` office yet; A can register the same slug independently.
+    let a_before = reg.call(&hub, &op_a, "org_registry_read", json!({})).await.unwrap();
+    assert_eq!(a_before["offices"], json!([]));
+    reg.call(&hub, &op_a, "org_office_register", office).await.unwrap();
+    let a_after = reg.call(&hub, &op_a, "org_registry_read", json!({})).await.unwrap();
+    let b_after = reg.call(&hub, &b_owner, "org_registry_read", json!({})).await.unwrap();
+    assert_eq!(a_after["org_id"], "default");
+    assert_eq!(a_after["offices"][0]["slug"], "platform");
+    assert_eq!(b_after["org_id"], "org-b");
+    assert_eq!(b_after["offices"][0]["slug"], "platform");
+    assert_eq!(b_after["seats"][0]["label"], "agent-b");
+    assert_eq!(b_after["service_identities"], json!(["bridge-b"]));
+    assert!(def_events_before >= 0);
 }

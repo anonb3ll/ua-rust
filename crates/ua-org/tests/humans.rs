@@ -606,14 +606,11 @@ fn a_role_is_read_from_the_membership_and_is_never_hub_authority() {
     assert!(failed);
 }
 
-/// Slice M2c: `require_org_role` names the condition that failed. Until
-/// `require_same_org` moves, an admin of an organization other than the
-/// default holds no role authority even over its own organization's rows,
-/// and is refused with `org_mismatch`, never `role_required`. The day the
-/// organization check moves, this test fails here, on purpose: role coverage
-/// for other organizations is then a decision, not an accident.
+/// Slice M2c / task #3015: `require_org_role` checks role authority inside the
+/// caller's own organization (default or non-default) and still refuses any
+/// cross-organization check with `org_mismatch`, never `role_required`.
 #[test]
-fn a_role_refusal_names_its_reason_and_another_organization_has_no_role_authority() {
+fn a_role_refusal_names_its_reason_and_scopes_role_authority_to_the_callers_organization() {
     use ua_core::ActorKind;
     use ua_org::authz::{self, OrgRole};
     let db = db();
@@ -630,20 +627,24 @@ fn a_role_refusal_names_its_reason_and_another_organization_has_no_role_authorit
         })
     };
 
-    // An active admin of B, over B's own rows: refused by the organization
-    // check, not by its role, and the gate still lets it work in B.
+    // An active admin of B holds OrgAdmin/Member/Auditor in B, is refused
+    // `role_required` for OrgOwner in B, and is refused `org_mismatch` for
+    // any other organization.
     let admin_b = session_caller(ORG_B, "admin-b", PERSON_B, ActorKind::Person);
-    for min in [OrgRole::OrgAdmin, OrgRole::Member, OrgRole::Auditor] {
-        assert_eq!(why(&admin_b, min, ORG_B), Some(Some("org_mismatch".into())), "{min:?}");
+    for min in [OrgRole::OrgAdmin, OrgRole::TeamLead, OrgRole::Member, OrgRole::Auditor] {
+        assert_eq!(why(&admin_b, min, ORG_B), None, "{min:?}");
     }
+    assert_eq!(why(&admin_b, OrgRole::OrgOwner, ORG_B), Some(Some("role_required".into())));
     assert_eq!(why(&admin_b, OrgRole::Member, DEFAULT_ORG), Some(Some("org_mismatch".into())));
     let admin_b_gate = admin_b.clone();
     assert!(read(&db, move |c| Ok(authz::membership_gate(c, &admin_b_gate, false))).is_ok());
 
-    // In the default organization the role itself decides.
+    // In the default organization the role itself decides, and cross-org is
+    // refused `org_mismatch`.
     let me = session_caller(DEFAULT_ORG, "member-1", PERSON_B, ActorKind::Person);
     assert_eq!(why(&me, OrgRole::Member, DEFAULT_ORG), None);
     assert_eq!(why(&me, OrgRole::OrgAdmin, DEFAULT_ORG), Some(Some("role_required".into())));
+    assert_eq!(why(&me, OrgRole::Member, ORG_B), Some(Some("org_mismatch".into())));
     let renamed = session_caller(DEFAULT_ORG, "someone-else", PERSON_B, ActorKind::Person);
     assert_eq!(why(&renamed, OrgRole::Member, DEFAULT_ORG), Some(Some("membership_required".into())));
 }

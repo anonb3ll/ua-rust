@@ -21,11 +21,11 @@
 //!    owner already controls the hub's configuration (*Credentials for
 //!    people*, exemptions). The exemption is recorded on the event
 //!    (`"exempt": "hub_owner"`).
-//! 2. A **person session** needs `org_admin` for a membership below owner
-//!    and `org_owner` for an owner's membership
-//!    ([`crate::authz::require_org_role`]). While `require_same_org` binds,
-//!    that is the default organization only, and anywhere else the refusal
-//!    is `org_mismatch`.
+//! 2. A **person session** in any active organization needs `org_admin` for a
+//!    membership below owner and `org_owner` for an owner's membership
+//!    ([`crate::authz::require_org_role`]). A hub owner acting inside another
+//!    organization holds no hub-owner exemption there and is judged by its
+//!    membership role in that organization.
 //! 3. Anyone else (an agent, the hub, an anonymous caller) is refused
 //!    `person_required`. An auditor never gets here: the membership gate
 //!    refuses its writes first.
@@ -114,8 +114,7 @@ fn two_person(what: &str, authority: &str) -> UaError {
 /// Who `caller` administers its organization's memberships as, or the
 /// refusal (see the module docs). Re-reads the caller's membership.
 pub fn administrator(c: &Connection, caller: &Caller) -> UaResult<Admin> {
-    if authz::human(caller) {
-        authz::require_same_org(caller, DEFAULT_ORG)?;
+    if authz::human(caller) && caller.org_id == DEFAULT_ORG {
         return Ok(Admin::HubOwner);
     }
     if !authz::person(caller) {
@@ -198,9 +197,10 @@ fn free_name(c: &Connection, org: &str, raw: &str, except: Option<&str>) -> UaRe
             format!("a membership already holds the name {name:?}"),
         ));
     }
-    if store::tombstones(c)?
-        .iter()
-        .any(|t| t.label.eq_ignore_ascii_case(&name) && Some(t.user_id.as_str()) != except)
+    if org == DEFAULT_ORG
+        && store::tombstones(c)?
+            .iter()
+            .any(|t| t.label.eq_ignore_ascii_case(&name) && Some(t.user_id.as_str()) != except)
     {
         return Err(UaError::denied(
             "name_reserved",
@@ -223,7 +223,7 @@ pub struct AddMember {
 /// Add a membership to the caller's organization: a new user, or an
 /// existing one (see the module docs for who may, and when it is
 /// two-person).
-pub fn add(tx: &mut WriteTx<'_>, cfg: &Config, caller: &Caller, input: AddMember) -> UaResult<Value> {
+pub fn add(tx: &mut WriteTx<'_>, _cfg: &Config, caller: &Caller, input: AddMember) -> UaResult<Value> {
     let org = caller.org_id.clone();
     let admin = administrator(tx, caller)?;
     let role = parse_role(&input.role)?;
@@ -234,25 +234,24 @@ pub fn add(tx: &mut WriteTx<'_>, cfg: &Config, caller: &Caller, input: AddMember
     let (user_id, created) = match input.user_id.as_deref().map(str::trim) {
         None => (store::insert_user(tx)?, true),
         Some(id) => {
-            match store::user_status(tx, id)?.as_deref() {
-                None => return Err(UaError::not_found(format!("no user {id:?}"))),
-                Some("active") => {}
-                Some(_) => {
-                    return Err(UaError::denied("user_suspended", "a suspended user cannot be added"));
-                }
-            }
             if store::membership_of(tx, &org, id)?.is_some() {
                 return Err(UaError::conflict_code(
                     "already_member",
                     "the user already holds a membership in this organization",
                 ));
             }
-            let elsewhere = !store::memberships_of(tx, id)?.is_empty();
-            if (elsewhere || people::is_hub_owner(tx, cfg, id)?) && admin != Admin::HubOwner {
-                return Err(two_person(
-                    "adding a user who belongs to another organization or is a hub owner",
-                    "hub_owner",
-                ));
+            if admin != Admin::HubOwner {
+                // Non-hub-owners cannot probe hub-wide `users` state (missing,
+                // suspended, foreign-org, hub-owner or unattached): return one
+                // indistinguishable refusal without reading outside `org`.
+                return Err(two_person("adding an existing user by user_id", "hub_owner"));
+            }
+            match store::user_status(tx, id)?.as_deref() {
+                None => return Err(UaError::not_found(format!("no user {id:?}"))),
+                Some("active") => {}
+                Some(_) => {
+                    return Err(UaError::denied("user_suspended", "a suspended user cannot be added"));
+                }
             }
             (id.to_string(), false)
         }
@@ -376,12 +375,30 @@ pub fn set_role(
 
 /// Every membership of the caller's organization. Any person of it reads it,
 /// whatever its role (a `member` and an auditor see the roster too), and a
-/// hub owner; an agent is refused `person_required`.
+/// hub owner in the default organization; an agent is refused
+/// `person_required`.
 pub fn list(c: &Connection, caller: &Caller) -> UaResult<Vec<store::RosterRow>> {
     if !authz::person(caller) {
         return Err(UaError::denied("person_required", "the membership roster is read by people only"));
     }
-    authz::require_same_org(caller, &caller.org_id)?;
+    if authz::human(caller) && caller.org_id == DEFAULT_ORG {
+        return store::roster(c, &caller.org_id);
+    }
+    let Some(m) = authz::caller_membership(c, caller)? else {
+        return Err(UaError::denied(
+            "membership_required",
+            format!(
+                "{:?} holds no membership that signs in to organization {:?}",
+                caller.label, caller.org_id
+            ),
+        ));
+    };
+    if !m.org_active && !matches!(m.role, OrgRole::OrgOwner | OrgRole::Auditor) {
+        return Err(UaError::denied(
+            "organization_suspended",
+            format!("organization {:?} is suspended", caller.org_id),
+        ));
+    }
     store::roster(c, &caller.org_id)
 }
 

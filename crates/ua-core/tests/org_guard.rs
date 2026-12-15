@@ -139,6 +139,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     // row's organization (the membership's, the created organization's, or
     // the default organization for the hub-global `users` row).
     ("ua-store/src/people.rs", "org_id", 1),
+    // `ua_store::org::OrgWrite::record` (task #3015): registry and settings
+    // audit events are written to the affected organization's ledger.
+    ("ua-store/src/org.rs", "org_id", 1),
     // Control Center sign-in, failed sign-in, passkey registration, and logout
     // events (task #2965): attributed to the affected session/membership org.
     ("ua-server/src/login.rs", "&m.org_id", 1),
@@ -326,7 +329,6 @@ const LEGACY_DEFAULT_EVENT_FILES: &[(&str, usize)] = &[
     ("ua-memory/src/note.rs", 1),
     ("ua-memory/src/save.rs", 3),
     ("ua-store/src/graph.rs", 1),
-    ("ua-store/src/org.rs", 1),
     ("ua-tools/src/approvals.rs", 4),
     ("ua-tools/src/families/agents.rs", 8),
     ("ua-tools/src/families/code/index.rs", 1),
