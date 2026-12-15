@@ -359,3 +359,120 @@ async fn node_receipt_records_structured_and_stream_usage_and_rolls_up_by_sessio
     assert_eq!(grp["unknown_cost_runs"], 1);
     assert_eq!(grp["cost_complete"], false);
 }
+
+#[tokio::test]
+async fn node_receipt_commits_even_when_cost_record_is_run_fenced_and_stores_normalized_cost_complete() {
+    let (_dir, hub, reg) = setup(vec![]);
+    let op = operator();
+    let node_agent = builder("node-worker");
+    let other_agent = builder("other-agent");
+
+    reg.call(
+        &hub,
+        &node_agent,
+        "node_register",
+        json!({
+            "node": "n-fence",
+            "facts": {
+                "backends": ["claude"],
+                "worktree_roots": [{ "path": "/tmp", "exists": true }]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 1. Pre-existing cost row for `run-fenced-1` under a different principal (`other-agent`).
+    reg.call(
+        &hub,
+        &other_agent,
+        "cost_record",
+        json!({
+            "idempotency_key": "other:run-fenced-1:1",
+            "source": "harness_reported",
+            "billing": "api",
+            "run_id": "run-fenced-1",
+            "cost_usd": "0.01"
+        }),
+    )
+    .await
+    .unwrap();
+
+    // 2. Seed a live run + claimed node item linked to `run-fenced-1` for `node-worker`.
+    let tid =
+        reg.call(&hub, &node_agent, "task_add", json!({ "title": "fenced node run" })).await.unwrap()["id"]
+            .as_i64()
+            .unwrap();
+    let ts = "2026-12-15T00:00:00+00:00";
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, evidence_ref, created_at, updated_at, org_id) \
+                 VALUES ('run-fenced-1', ?1, 'node-worker', 'running', 'node-worker', 'node:n-fence:nd-1111111111111111', ?2, ?2, 'default')",
+                rusqlite::params![tid, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO node_dispatch (id, node, agent, backend, prompt, cwd, settings_source, timeout_s, run_id, task_id, status, attempts, claimed_at, lease_expires_at, created_by, created_at, updated_at, org_id) \
+                 VALUES ('nd-1111111111111111', 'n-fence', 'node-worker', 'claude', 'go', '/tmp', 'supervised_default', 60, 'run-fenced-1', ?1, 'claimed', 1, ?2, '2099-01-01T00:00:00+00:00', 'node-worker', ?2, ?2, 'default')",
+                rusqlite::params![tid, ts],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 3. Submitting a receipt whose usage hits `run_fenced` must STILL commit the receipt,
+    //    close the linked run, omit `cost_event_id`, and store normalized `cost_complete: false`
+    //    for a failed receipt even if caller sent `cost_complete: true`.
+    let reply = reg
+        .call(
+            &hub,
+            &node_agent,
+            "node_receipt",
+            json!({
+                "node": "n-fence",
+                "item_id": "nd-1111111111111111",
+                "receipt": {
+                    "status": "failed",
+                    "attempt": 1,
+                    "reason": "process exited 1",
+                    "usage": {
+                        "provider": "anthropic",
+                        "model": "claude-sonnet-4-5",
+                        "billing": "api",
+                        "input_tokens": 200,
+                        "output_tokens": 50,
+                        "cost_usd": "0.005",
+                        "cost_complete": true
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "failed", "{reply}");
+    assert!(
+        reply.get("cost_event_id").is_none(),
+        "fenced cost_record must omit cost_event_id while committing receipt: {reply}"
+    );
+    assert_eq!(
+        reply["receipt"]["usage"]["cost_complete"], false,
+        "stored receipt.usage must reflect forced cost_complete=false on failed receipt: {reply}"
+    );
+    // Verify the item status and linked dispatch run actually committed.
+    hub.db()
+        .read(|c| {
+            let item_st: String =
+                c.query_row("SELECT status FROM node_dispatch WHERE id = 'nd-1111111111111111'", [], |r| {
+                    r.get(0)
+                })?;
+            let run_st: String =
+                c.query_row("SELECT state FROM dispatch_runs WHERE run_id = 'run-fenced-1'", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(item_st, "failed");
+            assert_eq!(run_st, "failed");
+            Ok(())
+        })
+        .unwrap();
+    let _ = op;
+}

@@ -375,7 +375,8 @@ pub fn valid_session_id(s: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Streaming line-by-line usage accumulator for a running dispatch child.
-/// Bounded in memory regardless of child output size.
+/// Survives run-log truncation; tracks one small token tuple per distinct
+/// Claude assistant message id so streamed chunk updates deduplicate.
 #[derive(Debug)]
 pub struct StreamUsageParser {
     kind: HarnessKind,
@@ -809,9 +810,10 @@ pub fn parse_codex_login_status(
 }
 
 /// Resolve billing for a supervised dispatch run from:
-/// 1. The configured `provider_accounts.billing` (`api`, `subscription`, `local`)
-///    when present — overridden fail-safe to `Api` if Claude stream evidence
-///    shows a non-`"none"` `apiKeySource` or a metered API key is present in `env`.
+/// 1. The configured `provider_accounts.billing` (`api`, `subscription`, `local`,
+///    `unknown`) when present — overridden fail-safe to `Api` if Claude stream
+///    evidence shows a non-`"none"` `apiKeySource` or a metered API key is
+///    present in `env`.
 /// 2. Otherwise, metered API keys in `env` force `Billing::Api`.
 /// 3. Otherwise, preserve `parsed.billing` (defaults to `Billing::Unknown`).
 pub fn resolve_executor_billing(
@@ -830,7 +832,7 @@ pub fn resolve_executor_billing(
     let codex_api_evidence = kind == HarnessKind::Codex && has_codex_key;
 
     if let Some(acct) = account_billing.and_then(|s| Billing::parse(s).ok()) {
-        if acct == Billing::Subscription && (claude_api_evidence || codex_api_evidence) {
+        if acct != Billing::Api && (claude_api_evidence || codex_api_evidence) {
             return Billing::Api;
         }
         return acct;
@@ -1320,13 +1322,26 @@ preamble line
             parse_codex_login_status("", "Logged in using ChatGPT\n", false, Some("openrouter")),
             Billing::Unknown
         );
-        // Executor billing overrides subscription to api if an API key leaked into env.
+        // Executor billing fail-safe overrides subscription, local, and unknown
+        // accounts to api whenever a metered API key is present in env.
         let mut env = BTreeMap::new();
         env.insert("ANTHROPIC_API_KEY".into(), "sk-ant-test".into());
-        assert_eq!(
-            resolve_executor_billing(HarnessKind::Claude, Some("subscription"), None, &env),
-            Billing::Api
-        );
+        for acct in ["subscription", "local", "unknown"] {
+            assert_eq!(
+                resolve_executor_billing(HarnessKind::Claude, Some(acct), None, &env),
+                Billing::Api,
+                "claude {acct} must fail-safe to api when ANTHROPIC_API_KEY is set"
+            );
+        }
+        let mut codex_env = BTreeMap::new();
+        codex_env.insert("OPENAI_API_KEY".into(), "sk-openai-test".into());
+        for acct in ["subscription", "local", "unknown"] {
+            assert_eq!(
+                resolve_executor_billing(HarnessKind::Codex, Some(acct), None, &codex_env),
+                Billing::Api,
+                "codex {acct} must fail-safe to api when OPENAI_API_KEY is set"
+            );
+        }
     }
 
     fn temp_dir(tag: &str) -> PathBuf {

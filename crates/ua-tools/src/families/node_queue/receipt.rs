@@ -177,9 +177,9 @@ fn post(
     let mut stored = bounded(receipt, &node);
     let truncated = stored["truncated"].as_bool().unwrap_or(false);
     let parsed_usage = extract_receipt_usage(&item.backend, status, truncated, receipt);
-    if let Some(u) = &parsed_usage
-        && stored.get("usage").is_none()
-    {
+    if let Some(u) = &parsed_usage {
+        // Store the normalized usage (including forced `cost_complete: false` on
+        // non-finished or truncated receipts) so `receipt_json` matches `cost_events`.
         stored["usage"] = u.to_json_value();
     }
     let session = stored["session_id"]
@@ -198,7 +198,7 @@ fn post(
     }
     let cost_event_id = if let Some(u) = &parsed_usage {
         let idem_key = format!("node:{id}:{}", item.attempts.max(1));
-        let rec = crate::families::cost::record_executor_usage(
+        match crate::families::cost::record_executor_usage(
             tx,
             org,
             &item.agent,
@@ -209,8 +209,22 @@ fn post(
             &idem_key,
             u,
             agent,
-        )?;
-        Some(rec.cost_event_id)
+        ) {
+            Ok(rec) => Some(rec.cost_event_id),
+            Err(e) => {
+                // Best-effort like the supervised-executor path: a usage refusal
+                // (e.g. `run_fenced`, missing task, or `idempotency_conflict`) must
+                // never roll back receipt persistence, credential revocation, or
+                // linked run closure.
+                tracing::warn!(
+                    error = %e,
+                    item_id = %id,
+                    attempt = item.attempts,
+                    "could not record node receipt usage in cost ledger"
+                );
+                None
+            }
+        }
     } else {
         None
     };

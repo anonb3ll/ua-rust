@@ -396,6 +396,11 @@ struct HookSessionState {
     self_label: Option<String>,
     #[serde(default)]
     runs: BTreeMap<String, ActiveRun>,
+    /// Queued `[since, until)` windows awaiting successful `cost_record` POST
+    /// delivery so transient hub outages are retried on the next hook call
+    /// without losing the window or double-counting.
+    #[serde(default)]
+    pending: Vec<PendingReport>,
 }
 
 fn hub_from_env_or_claude_json(explicit_url: Option<&str>) -> Option<(String, Option<SecretString>)> {
@@ -477,11 +482,35 @@ fn save_state(path: &Path, state: &HookSessionState) -> Result<()> {
     super::write_atomic_file(path, &bytes, true)
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct PendingReport {
     task_id: Option<i64>,
     run_id: Option<String>,
-    window: Window,
+    since: String,
+    until: String,
+}
+
+impl PendingReport {
+    fn from_window(task_id: Option<i64>, run_id: Option<String>, window: Window) -> Self {
+        Self {
+            task_id,
+            run_id,
+            since: window.since.to_string(),
+            until: window.until.map(|t| t.to_string()).unwrap_or_default(),
+        }
+    }
+
+    fn to_window(&self) -> Option<Window> {
+        let since = self.since.parse::<Timestamp>().ok()?;
+        let until = self.until.parse::<Timestamp>().ok()?;
+        Some(Window { since, until: Some(until) })
+    }
+}
+
+fn queue_report(state: &mut HookSessionState, report: PendingReport) {
+    if !state.pending.contains(&report) {
+        state.pending.push(report);
+    }
 }
 
 fn advance_window(state: &mut HookSessionState, since_raw: Option<&str>, until: Timestamp) -> Option<Window> {
@@ -515,34 +544,39 @@ async fn run_hook(args: HookArgs) -> Result<()> {
     let state_dir = args.state_dir.clone().unwrap_or_else(default_state_dir);
     let state_path = state_dir.join(format!("{session}.json"));
     let now = Timestamp::now();
-    let mut reports: Vec<PendingReport> = Vec::new();
 
-    {
+    let reports: Vec<PendingReport> = {
         let _lock = FileLock::acquire(&state_dir, &session)?;
         let mut state = load_state(&state_path);
         match event {
             "Stop" | "SessionEnd" => {
                 if state.runs.is_empty() {
                     if let Some(window) = advance_window(&mut state, None, now) {
-                        reports.push(PendingReport { task_id: None, run_id: None, window });
+                        queue_report(&mut state, PendingReport::from_window(None, None, window));
                     }
                 } else {
-                    let keys: Vec<String> = state.runs.keys().cloned().collect();
-                    for task_key in keys {
-                        let maybe = if event == "SessionEnd" {
-                            state.runs.remove(&task_key)
-                        } else {
-                            state.runs.get(&task_key).cloned()
-                        };
-                        if let Some(active) = maybe
-                            && let Some(window) = advance_window(&mut state, Some(&active.since), now)
-                        {
-                            reports.push(PendingReport {
-                                task_id: task_key.parse::<i64>().ok(),
-                                run_id: Some(active.run),
+                    // Attribute the `[cursor, now)` delta to the most-recently-started
+                    // active run (deterministic when multiple runs exist in legacy state).
+                    let chosen_key = state
+                        .runs
+                        .iter()
+                        .max_by(|(ka, a), (kb, b)| a.since.cmp(&b.since).then_with(|| ka.cmp(kb)))
+                        .map(|(k, _)| k.clone());
+                    let active = chosen_key.as_ref().and_then(|k| state.runs.get(k).cloned());
+                    if event == "SessionEnd" {
+                        state.runs.clear();
+                    }
+                    if let (Some(task_key), Some(active)) = (chosen_key, active)
+                        && let Some(window) = advance_window(&mut state, Some(&active.since), now)
+                    {
+                        queue_report(
+                            &mut state,
+                            PendingReport::from_window(
+                                task_key.parse::<i64>().ok(),
+                                Some(active.run),
                                 window,
-                            });
-                        }
+                            ),
+                        );
                     }
                 }
             }
@@ -585,11 +619,10 @@ async fn run_hook(args: HookArgs) -> Result<()> {
                                 .and_then(|s| s.parse::<Timestamp>().ok())
                                 .unwrap_or(now);
                             if let Some(window) = advance_window(&mut state, Some(&active.since), boundary) {
-                                reports.push(PendingReport {
-                                    task_id: Some(tid),
-                                    run_id: Some(active.run),
-                                    window,
-                                });
+                                queue_report(
+                                    &mut state,
+                                    PendingReport::from_window(Some(tid), Some(active.run), window),
+                                );
                             }
                         }
                         let should_remember = (short == TOOL_SUFFIX_CLAIM
@@ -615,11 +648,14 @@ async fn run_hook(args: HookArgs) -> Result<()> {
                                         && let Some(window) =
                                             advance_window(&mut state, Some(&old.since), since_ts)
                                     {
-                                        reports.push(PendingReport {
-                                            task_id: other.parse::<i64>().ok(),
-                                            run_id: Some(old.run),
-                                            window,
-                                        });
+                                        queue_report(
+                                            &mut state,
+                                            PendingReport::from_window(
+                                                other.parse::<i64>().ok(),
+                                                Some(old.run),
+                                                window,
+                                            ),
+                                        );
                                     }
                                 }
                                 state
@@ -632,8 +668,10 @@ async fn run_hook(args: HookArgs) -> Result<()> {
             }
             _ => return Ok(()),
         }
+        let pending = state.pending.clone();
         save_state(&state_path, &state)?;
-    }
+        pending
+    };
 
     if reports.is_empty() {
         return Ok(());
@@ -647,11 +685,18 @@ async fn run_hook(args: HookArgs) -> Result<()> {
         return Ok(());
     }
     let log_path = state_dir.join("report.log");
+    let mut settled: Vec<PendingReport> = Vec::new();
+    let mut first_err: Option<anyhow::Error> = None;
     for rep in reports {
-        let Ok(Some(measured)) = cost_usage::measure_claude_transcript(&files, &[rep.window]) else {
+        let Some(window) = rep.to_window() else {
+            settled.push(rep);
             continue;
         };
-        let key = build_idempotency_key(HarnessKind::Claude, &session, rep.run_id.as_deref(), &[rep.window]);
+        let Ok(Some(measured)) = cost_usage::measure_claude_transcript(&files, &[window]) else {
+            settled.push(rep);
+            continue;
+        };
+        let key = build_idempotency_key(HarnessKind::Claude, &session, rep.run_id.as_deref(), &[window]);
         let rec_args =
             cost_record_args(key, args.billing, &session, rep.run_id.as_deref(), rep.task_id, &measured);
         let outcome = post_cost_record(&hub_url, token.clone(), rec_args).await;
@@ -662,9 +707,48 @@ async fn run_hook(args: HookArgs) -> Result<()> {
             };
             let _ = writeln!(f, "{} session={session} task={:?} {status}", Timestamp::now(), rep.task_id);
         }
-        if args.strict {
-            outcome?;
+        match outcome {
+            Ok(_) => settled.push(rep),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
     }
+    if !settled.is_empty() {
+        let _lock = FileLock::acquire(&state_dir, &session)?;
+        let mut state = load_state(&state_path);
+        state.pending.retain(|p| !settled.contains(p));
+        save_state(&state_path, &state)?;
+    }
+    if args.strict
+        && let Some(e) = first_err
+    {
+        return Err(e);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_report_round_trips_and_deduplicates_until_settled() {
+        let mut state = HookSessionState::default();
+        let t1: Timestamp = "2026-12-15T10:00:00Z".parse().unwrap();
+        let t2: Timestamp = "2026-12-15T10:05:00Z".parse().unwrap();
+        let w = advance_window(&mut state, Some(&t1.to_string()), t2).expect("window");
+        let rep = PendingReport::from_window(Some(42), Some("run-1".into()), w);
+        queue_report(&mut state, rep.clone());
+        queue_report(&mut state, rep.clone());
+        assert_eq!(state.pending.len(), 1);
+        let serialized = serde_json::to_string(&state).unwrap();
+        let loaded: HookSessionState = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(loaded.pending.len(), 1);
+        let restored = loaded.pending[0].to_window().expect("restored window");
+        assert_eq!(restored.since, t1);
+        assert_eq!(restored.until, Some(t2));
+    }
 }
