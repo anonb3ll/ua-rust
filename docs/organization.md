@@ -213,7 +213,7 @@ proofs pass). It is not a promise to a second organization.
   active organizations and acts through `system_for(org_id)`. There is no
   organization-free caller.
 - A suspended organization keeps its owners and auditors read-only and refuses
-  everything else (`org_suspended`); its nodes receive no work.
+  everything else (`organization_suspended`); its nodes receive no work.
 - Below hub-owner scope there is no combined view. A hub owner's fleet or doctor
   row reports other organizations as counts and status classes only: no rows,
   no names, no ids.
@@ -529,7 +529,7 @@ names both may choose.
 | 7 | Approve A's request from B, as one human holding both memberships | refused; A's pass never satisfies B's identical call |
 | 8 | Forget `agent-1` in A (it is retired first), then register `agent-1` again in A | succeeds as a new principal: none of the old grants, seats, tokens, delegations or approvals carry over, and they stay on the ledger as history. Retiring alone frees nothing: `agent_unretire` returns the same id under the same label (§2) |
 | 9 | Start with `enforce_auth` off while B is active | the hub refuses to serve and `ua doctor` fails |
-| 10 | Suspend B, then act as B and as A | B gets `org_suspended` except owner and auditor reads; A is unaffected |
+| 10 | Suspend B, then act as B and as A | B gets `organization_suspended` except owner and auditor reads; A is unaffected |
 | 11 | Rename `agent-1` in A | the id, grants, ownership, ledger rows and B are unchanged |
 | 12 | Restore the pre-migration backup | the hub starts, the ledger verifies, both organizations are intact |
 | 13 | Register a person `builder-1` in B, then an agent `builder-1` and a person `builder-1` in A | all three succeed: person names are unique per `(org_id, name)` and a person is a different resource type from an agent, so neither a hub-wide person key nor the cross-type refusal acceptance 17 describes exists (§3) |
@@ -549,16 +549,20 @@ names both may choose.
 `crates/ua-server/tests/fixtures/two_org_matrix.txt` (`#2792`, slice L1). The
 fixture, not this table, records what passes at a given commit: the test fails
 on any difference from it, and a row moves to `pass` only in the change that
-makes it pass. Measured when the scorecard landed: 13 pass (rows 4, 5, 7, 8,
-9, 10, 14, 15, 19, 20, 21, 22, 23), 6 fail (rows 1, 2, 3, 6, 13, 17) and 4
-not-built (rows 11, 12, 16, 18). Run it with
+makes it pass. Current scorecard: 19 pass (rows 4–16, 18–23), 4 fail (rows 1,
+2, 3, 17) and 0 not-built. Run it with
 `cargo test -p ua-server --test two_org_matrix -- --nocapture` for the
-measured reason of each line. Two notes on the expectations as measured: the
-suspension refusal code is `organization_suspended` (row 10 says
-`org_suspended`), and organization B's people and secrets cannot yet be
-created through tools (`org_member_add` and `github_credential_set` refuse
-every caller in B), so rows 7 and 10 seed B's memberships as fixtures and
-row 16 is not-built.
+measured reason of each line. Notes on the measured checks:
+- The suspension refusal code is `organization_suspended` (row 10).
+- Organization B's owners can manage B's members, offices and webhook secrets
+  through the governed tools (`org_member_add`, `org_office_register`,
+  `github_credential_set`); rows 11 and 16 verify tool/authz-layer enforcement
+  while non-default-org browser/OAuth real-session reachability is tracked
+  separately (`#3084`).
+- Row 12 verifies two-organization `backup_database` + pinned
+  `restore_database` + ledger verification + reopen on the current schema;
+  pre-migration schema upgrade rehearsal is covered in `ua-tools` migration
+  tests.
 
 ### 11. Security findings reconciled
 
@@ -2508,7 +2512,7 @@ ceiling, because rank does not order capability.
 **Organizations.** `org_create` (which names the first `org_owner`, an existing
 user) and `org_suspend` / `org_reactivate` are hub-scoped and need a hub owner.
 A suspended organization's callers are refused every tool with
-`org_suspended`, except read tools for its `org_owner` and `auditor` members;
+`organization_suspended`, except read tools for its `org_owner` and `auditor` members;
 scheduled jobs skip it and its nodes take no work.
 
 ## Schema
@@ -3827,7 +3831,7 @@ People and authority
     office, seat, agent default or membership is refused; a tenant `team_lead`
     with the `reviewer` profile sees `approval_resolve`; a tenant agent with no
     default gets `developer`.
-13. **Suspension.** A suspended organization's callers get `org_suspended`
+13. **Suspension.** A suspended organization's callers get `organization_suspended`
     except owner and auditor reads; its nodes receive no work. Only a hub owner
     can suspend a user.
 14. **Bootstrap.** A label in `human_identities` gets one `org_owner`

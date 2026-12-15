@@ -33,6 +33,55 @@ pub struct AgentById {
     pub label: String,
 }
 
+/// Update agent `agent_id`'s label in organization `org` to `new_label`
+/// (slice I10 of `docs/identity-migration.md`).
+///
+/// The `agents_name_rename` trigger closes the previous `principal_names`
+/// interval and opens a new one for `new_label` in the same statement.
+/// Callers should also run [`lifecycle_follow_rename`] in the same transaction
+/// so any `agent_lifecycle` row bound to `agent_id` moves off the old label.
+pub fn rename_agent(c: &Connection, org: &str, agent_id: &str, new_label: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET label = ?3 WHERE org_id = ?1 AND agent_id = ?2",
+        params![org, agent_id, new_label],
+    )
+}
+
+/// The newest active managed token id bound to agent `agent_id` in
+/// organization `org`, regardless of what `agent_label` was recorded when it
+/// was issued (so `agent_token_rotate` finds and retires pre-rename tokens).
+pub fn latest_active_token_id_for_agent(c: &Connection, org: &str, agent_id: &str) -> UaResult<Option<i64>> {
+    Ok(c.query_row(
+        "SELECT id FROM agent_tokens WHERE org_id = ?1 AND agent_id = ?2 AND status = 'active' \
+         ORDER BY issued_at DESC, id DESC LIMIT 1",
+        params![org, agent_id],
+        |r| r.get(0),
+    )
+    .optional()?)
+}
+
+/// Every managed token bound to agent `agent_id` in organization `org`,
+/// optionally filtered by `status`, newest first, regardless of the label
+/// recorded at issuance (so `agent_token_list` by a renamed agent's current
+/// label still lists its pre-rename tokens).
+pub fn list_tokens_by_agent_id<T, F>(
+    c: &Connection,
+    org: &str,
+    agent_id: &str,
+    status: Option<&str>,
+    mut map: F,
+) -> UaResult<Vec<T>>
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+{
+    let mut stmt = c.prepare(
+        "SELECT * FROM agent_tokens WHERE org_id = ?1 AND agent_id = ?2 AND (?3 IS NULL OR status = ?3) \
+         ORDER BY issued_at DESC, id DESC",
+    )?;
+    let rows = stmt.query_map(params![org, agent_id, status], |r| map(r))?.collect::<Result<Vec<_>, _>>()?;
+    Ok(rows)
+}
+
 /// The agent whose `agents.agent_id` is `agent_id`, in any organization (the
 /// caller compares [`AgentById::org_id`] with the credential's own), or
 /// `None` when no agent row holds it (the agent was forgotten).
@@ -209,7 +258,8 @@ mod tests {
             agent_by_id(&c, "id-2").unwrap(),
             Some(AgentById { org_id: "org-b".into(), label: "builder-2".into() })
         );
-        c.execute("UPDATE agents SET label = 'renamed-1' WHERE agent_id = 'id-1'", []).unwrap();
+        assert_eq!(rename_agent(&c, "default", "id-1", "renamed-1").unwrap(), 1);
+        assert_eq!(rename_agent(&c, "org-b", "id-1", "cross-org").unwrap(), 0);
         assert_eq!(agent_by_id(&c, "id-1").unwrap().unwrap().label, "renamed-1");
         assert_eq!(agent_by_id(&c, "id-9").unwrap(), None);
     }

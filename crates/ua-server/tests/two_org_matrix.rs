@@ -477,6 +477,11 @@ impl M {
     async fn send(&self, req: Request<Body>) -> axum::http::Response<Body> {
         self.th.send(req).await
     }
+
+    fn text(&self, sql: &str) -> String {
+        let sql = sql.to_string();
+        self.hub().db().read(move |c| Ok(c.query_row(&sql, [], |r| r.get(0))?)).unwrap()
+    }
 }
 
 // --- rows 1-5: names, rosters and reads ------------------------------------------------
@@ -1143,6 +1148,217 @@ async fn row23() -> Verified {
     Ok("the org_id UPDATE is refused by the trigger; A still lists the task, B does not, and event_log_verify passes".into())
 }
 
+/// Row 11: Rename `agent-1` in A: id, grants/seats, ownership, token and B are unchanged.
+async fn row11() -> Verified {
+    const TOKEN_A: &str = "row11-token-value-not-real-0123456789abcdef";
+    const RENAMED: &str = "agent-2";
+    let m = M::new();
+    let op = operator();
+    let a = agent(A, AGENT_1);
+    let b = agent(B, B_AGENT);
+    m.ok(&a, "agent_heartbeat", json!({})).await?;
+    m.ok(&b, "agent_heartbeat", json!({})).await?;
+    let a_id = m.text(&format!("SELECT agent_id FROM agents WHERE org_id = '{A}' AND label = '{AGENT_1}'"));
+    let b_id = m.text(&format!("SELECT agent_id FROM agents WHERE org_id = '{B}' AND label = '{B_AGENT}'"));
+    m.ok(&op, "agent_token_issue", json!({ "agent_label": AGENT_1, "value": TOKEN_A })).await?;
+    m.ok(
+        &op,
+        "org_office_register",
+        json!({ "slug": "platform", "name": "Platform", "profiles": ["developer"] }),
+    )
+    .await?;
+    m.ok(&op, "org_seat_register", json!({ "label": AGENT_1, "office": "platform", "profile": "developer" }))
+        .await?;
+    m.ok(&a, "node_register", json!({ "node": NODE_1 })).await?;
+
+    let renamed = m
+        .act_ok(
+            &op,
+            "agent_rename",
+            json!({ "agent": AGENT_1, "new_label": RENAMED, "reason": "matrix-row-11" }),
+        )
+        .await?;
+    ensure(
+        renamed["changed"] == true && renamed["agent_id"] == a_id,
+        format!("unexpected rename: {renamed}"),
+    )?;
+    let now_id = m.text(&format!("SELECT agent_id FROM agents WHERE org_id = '{A}' AND label = '{RENAMED}'"));
+    ensure(now_id == a_id, format!("agent_id changed: {a_id} -> {now_id}"))?;
+    let node_owner =
+        m.text(&format!("SELECT agent_id FROM nodes WHERE org_id = '{A}' AND node = '{NODE_1}'"));
+    ensure(node_owner == a_id, format!("node ownership changed: {node_owner}"))?;
+    let seat_id =
+        m.text(&format!("SELECT principal_id FROM org_seats WHERE org_id = '{A}' AND label = '{AGENT_1}'"));
+    ensure(seat_id == a_id, format!("seat binding changed: {seat_id}"))?;
+    let who = json_body(m.send(get("/api/whoami", None, Some(TOKEN_A))).await).await;
+    ensure(who["identity"] == RENAMED, format!("token did not follow rename: {who}"))?;
+    let b_after =
+        m.text(&format!("SELECT agent_id FROM agents WHERE org_id = '{B}' AND label = '{B_AGENT}'"));
+    ensure(b_after == b_id, "B's agent changed")?;
+    Ok("coordination_manage agent_rename keeps agent_id, seat, node ownership, and managed token resolution while leaving B unchanged".into())
+}
+
+/// Row 12: Restore a two-organization backup: the hub opens, the ledger verifies,
+/// and both organizations are intact. Exercises a snapshot of the current
+/// two-org schema (pre-migration schema upgrade rehearsal is covered by
+/// `crates/ua-tools/tests/common/old_store.rs` and `identity_migration`; CLI
+/// `ua backup`/`ua restore` is tested end-to-end in `crates/ua-cli/tests/ops_cli.rs`).
+async fn row12() -> Verified {
+    use ua_store::backup::{RestoreOptions, backup_database, restore_database};
+
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let home = dir.path().join("home");
+    let bak = dir.path().join("snap.db");
+    let cfg = Config::for_home(&home);
+    let db_path = cfg.db_path();
+
+    {
+        let hub = Hub::open(cfg.clone()).map_err(|e| format!("open: {e}"))?;
+        provision_org_b(&hub);
+        let reg = builtin_registry();
+        reg.call(&hub, &agent(A, AGENT_1), "task_add", json!({ "title": "Row 12 A task" }))
+            .await
+            .map_err(|e| format!("A task_add: {e}"))?;
+        reg.call(&hub, &agent(B, B_AGENT), "task_add", json!({ "title": "Row 12 B task" }))
+            .await
+            .map_err(|e| format!("B task_add: {e}"))?;
+    }
+
+    let rep = backup_database(&db_path, &bak, true).map_err(|e| format!("backup: {e}"))?;
+    ensure(rep.ledger.ok, format!("backup ledger invalid: {:?}", rep.ledger))?;
+
+    // Mutate the live DB after the snapshot (remove B's task).
+    {
+        let conn = rusqlite::Connection::open(&db_path).map_err(|e| e.to_string())?;
+        let deleted = conn.execute("DELETE FROM tasks WHERE org_id = ?1", [B]).map_err(|e| e.to_string())?;
+        ensure(deleted == 1, format!("expected 1 deleted B task, got {deleted}"))?;
+    }
+
+    let restored = restore_database(
+        &bak,
+        &db_path,
+        RestoreOptions {
+            dry_run: false,
+            force: true,
+            expected_sha256: Some(rep.sha256.clone()),
+            allow_unpinned: false,
+            allow_newer: false,
+            keep_safety_backup: false,
+            revoke_sessions: false,
+            revoke_sessions_only: false,
+            expected_schema: Some((ua_tools::schema_parts(), ua_tools::optional_schema_parts())),
+        },
+    )
+    .map_err(|e| format!("restore: {e}"))?;
+    ensure(
+        restored.ledger.ok && restored.schema.as_ref().is_some_and(|s| s.ok),
+        format!("restore report unhealthy: {restored:?}"),
+    )?;
+
+    let hub = Hub::open(cfg).map_err(|e| format!("reopen: {e}"))?;
+    let reg = builtin_registry();
+    let verify = reg
+        .call(&hub, &operator(), "event_log_verify", json!({}))
+        .await
+        .map_err(|e| format!("event_log_verify: {e}"))?;
+    let ledger_ok = verify["ok"] == true || verify["valid"] == true || verify["verified"] == true;
+    ensure(ledger_ok, format!("ledger verify after restore: {verify}"))?;
+    let a_tasks = reg
+        .call(&hub, &agent(A, AGENT_1), "task_list", json!({ "status": "all" }))
+        .await
+        .map_err(|e| format!("A list: {e}"))?
+        .to_string();
+    let b_tasks = reg
+        .call(&hub, &agent(B, B_AGENT), "task_list", json!({ "status": "all" }))
+        .await
+        .map_err(|e| format!("B list: {e}"))?
+        .to_string();
+    ensure(a_tasks.contains("Row 12 A task") && b_tasks.contains("Row 12 B task"), "restored tasks missing")?;
+    Ok("backup_database + pinned restore_database of a two-org snapshot reopens cleanly, verifies the ledger, and restores both A and B intact (pre-migration schema upgrade rehearsal is covered in ua-tools migration tests)".into())
+}
+
+/// Row 18: Rename `agent-1` to `agent-2` in A, then reuse `agent-1` for a new A
+/// principal: ledger rows before the rename resolve to the old id, rows after
+/// the reuse resolve to the new one, and rotating a token for the reused label
+/// never retires `agent-2`'s live token or links `rotated_from`.
+async fn row18() -> Verified {
+    use ua_store::attribution::{Attribution, Via, attribute};
+
+    const RENAMED: &str = "agent-2";
+    const OLD_TOKEN: &str = "row18-matrix-old-token-not-real-0123456789";
+    const NEW_TOKEN: &str = "row18-matrix-new-token-not-real-0123456789";
+    let m = M::new();
+    let op = operator();
+    m.ok(&agent(A, AGENT_1), "agent_heartbeat", json!({})).await?;
+    let old_id = m.text(&format!("SELECT agent_id FROM agents WHERE org_id = '{A}' AND label = '{AGENT_1}'"));
+    m.ok(&op, "agent_token_issue", json!({ "agent_label": AGENT_1, "value": OLD_TOKEN })).await?;
+    let old_verified = Caller {
+        principal_kind: Some(PrincipalKind::Agent),
+        principal_id: Some(old_id.clone()),
+        ..agent(A, AGENT_1)
+    };
+    let note_before = m
+        .ok(&old_verified, "memory_save", json!({ "title": "before", "content": "pre-rename note" }))
+        .await?;
+    let before_id = note_before["id"].as_str().unwrap_or_default().to_string();
+    let seq_before: i64 = m
+        .text(&format!(
+            "SELECT CAST(seq AS TEXT) FROM event_log WHERE json_extract(payload, '$.id') = '{before_id}' ORDER BY seq DESC LIMIT 1"
+        ))
+        .parse()
+        .map_err(|e| format!("seq_before: {e}"))?;
+
+    let renamed = m.act_ok(&op, "agent_rename", json!({ "agent": AGENT_1, "new_label": RENAMED })).await?;
+    ensure(renamed["changed"] == true && renamed["agent_id"] == old_id, format!("rename failed: {renamed}"))?;
+
+    // Reuse `agent-1` in A -> mints a brand-new id.
+    m.ok(&agent(A, AGENT_1), "agent_heartbeat", json!({})).await?;
+    let new_id = m.text(&format!("SELECT agent_id FROM agents WHERE org_id = '{A}' AND label = '{AGENT_1}'"));
+    ensure(new_id != old_id, format!("reused label kept old id {old_id}"))?;
+
+    // Rotating for the reused `agent-1` must not retire `agent-2`'s live token.
+    let rotated =
+        m.ok(&op, "agent_token_rotate", json!({ "agent_label": AGENT_1, "new_value": NEW_TOKEN })).await?;
+    ensure(
+        rotated["previous_token_id"].is_null(),
+        format!("rotate for reused agent-1 retired another principal's token: {rotated}"),
+    )?;
+    let old_who = json_body(m.send(get("/api/whoami", None, Some(OLD_TOKEN))).await).await;
+    ensure(old_who["identity"] == RENAMED, format!("agent-2 token stopped resolving: {old_who}"))?;
+    let new_who = json_body(m.send(get("/api/whoami", None, Some(NEW_TOKEN))).await).await;
+    ensure(new_who["identity"] == AGENT_1, format!("new agent-1 token did not resolve: {new_who}"))?;
+
+    let new_verified = Caller {
+        principal_kind: Some(PrincipalKind::Agent),
+        principal_id: Some(new_id.clone()),
+        ..agent(A, AGENT_1)
+    };
+    let note_after =
+        m.ok(&new_verified, "memory_save", json!({ "title": "after", "content": "post-reuse note" })).await?;
+    let after_id = note_after["id"].as_str().unwrap_or_default().to_string();
+    let seq_after: i64 = m
+        .text(&format!(
+            "SELECT CAST(seq AS TEXT) FROM event_log WHERE json_extract(payload, '$.id') = '{after_id}' ORDER BY seq DESC LIMIT 1"
+        ))
+        .parse()
+        .map_err(|e| format!("seq_after: {e}"))?;
+
+    let (attr_before, attr_after) = m
+        .hub()
+        .db()
+        .read(move |c| Ok((attribute(c, seq_before)?, attribute(c, seq_after)?)))
+        .map_err(|e| format!("attribute: {e}"))?;
+    let want_before =
+        Some(Attribution::Principal { org_id: A.into(), kind: "agent".into(), id: old_id, via: Via::Actor });
+    let want_after =
+        Some(Attribution::Principal { org_id: A.into(), kind: "agent".into(), id: new_id, via: Via::Actor });
+    ensure(
+        attr_before == want_before && attr_after == want_after,
+        format!("unexpected attribution: before={attr_before:?}, after={attr_after:?}"),
+    )?;
+    Ok("agent_rename frees agent-1 for a new agent_id; pre-rename and post-reuse ledger rows resolve to their own principal id and rotating for reused agent-1 leaves agent-2's token untouched".into())
+}
+
 // --- the test ---------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1158,28 +1374,14 @@ async fn two_organization_matrix() {
     card.check(8, "forget-then-reregister-is-new-principal", row8().await);
     card.check(9, "auth-off-with-second-org-refuses-to-serve", row9().await);
     card.check(10, "suspended-org-refused-other-unaffected", row10().await);
-    card.not_built(
-        11,
-        "agent-rename-keeps-id-and-grants",
-        "no tool or command renames an agent: a label changes only by a direct SQL write \
-         (crates/ua-tools/tests/agents_tenant.rs renames that way), so there is nothing to drive",
-    );
-    card.not_built(
-        12,
-        "pre-migration-backup-restores-both-orgs",
-        "backup and restore are ua-cli hub-host commands (crates/ua-cli/src/ops/backup.rs) with no registry \
-         tool; this ua-server test has no entry point that restores a two-organization store",
-    );
+    card.check(11, "agent-rename-keeps-id-and-grants", row11().await);
+    card.check(12, "pre-migration-backup-restores-both-orgs", row12().await);
     card.check(13, "person-and-agent-names-are-separate-types", row13().await);
     card.check(14, "delegate-to-other-org-label-is-not-found", row14().await);
     card.check(15, "a-token-cannot-act-in-b", row15().await);
     card.outcome(16, "a-signed-webhook-to-b-is-bad-signature", row16().await);
     card.check(17, "hub-recovery-label-ambiguous-id-succeeds", row17().await);
-    card.not_built(
-        18,
-        "rename-then-reuse-resolves-ledger-by-time",
-        "needs an agent rename (row 11), which no tool or command performs",
-    );
+    card.check(18, "rename-then-reuse-resolves-ledger-by-time", row18().await);
     card.check(19, "local-stdio-and-cli-refused-with-second-org", row19().await);
     card.check(20, "unreadable-policy-refuses-every-org", row20().await);
     card.check(21, "missing-policy-refuses-every-org", row21().await);

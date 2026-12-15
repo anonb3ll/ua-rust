@@ -175,6 +175,7 @@ pub const MANAGERS: &[Manager] = &[
             ("agent_forget", Own),
             ("agent_list", Standalone("agent_list")),
             ("agent_pause", Own),
+            ("agent_rename", Own),
             ("agent_resume", Own),
             ("agent_retire", Own),
             ("agent_state", Own),

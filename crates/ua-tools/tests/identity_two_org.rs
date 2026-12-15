@@ -591,3 +591,306 @@ async fn row_8_a_forgotten_agents_grant_and_seat_are_not_its_labels_next_holders
     assert_eq!(h.subject("org_seats", SEATED), format!("agent:{y3}"));
     assert_eq!(h.findings(SEATED).await, Vec::<String>::new());
 }
+
+/// §10 row 11 (slice I10): rename `agent-1` in A via `coordination_manage(action="agent_rename")`.
+///
+/// The agent's immutable `agent_id`, managed token, role grant, seat, owned
+/// node, lifecycle row (moved off the old label), and prior ledger attribution
+/// stay bound to the same principal; Org B is untouched. Non-admin callers,
+/// reserved labels, cross-org targets, and taken names are refused.
+#[tokio::test]
+async fn row_11_agent_rename_keeps_id_grants_ownership_and_leaves_b_unchanged() {
+    const SEATED: &str = "agent-3";
+    const SEATED_RENAMED: &str = "agent-4";
+
+    let h = H::new();
+    let op = operator();
+    let a1 = agent(AGENT, ORG_A);
+    let a3 = agent(SEATED, ORG_A);
+    let b1 = agent(B_AGENT, ORG_B);
+    h.ok(&a1, "agent_heartbeat", json!({})).await;
+    h.ok(&a3, "agent_heartbeat", json!({})).await;
+    h.ok(&b1, "agent_heartbeat", json!({})).await;
+    let x = h.agent_id(ORG_A, AGENT);
+    let x3 = h.agent_id(ORG_A, SEATED);
+    let b_id = h.agent_id(ORG_B, B_AGENT);
+
+    // Give agent-1 a token, role grant, node, and paused lifecycle row; give
+    // agent-3 an office seat (an identity holds a role or a seat, not both).
+    h.ok(&op, "agent_token_issue", json!({ "agent_label": AGENT, "value": OLD_TOKEN })).await;
+    h.ok(
+        &op,
+        "org_office_register",
+        json!({ "slug": "platform", "name": "Platform", "profiles": ["developer"] }),
+    )
+    .await;
+    h.approved("org_role_register", json!({ "label": AGENT, "role": "member" })).await;
+    h.ok(&op, "org_seat_register", json!({ "label": SEATED, "office": "platform", "profile": "developer" }))
+        .await;
+    h.ok(&a1, "node_register", json!({ "node": NODE })).await;
+    h.manage(&op, "agent_pause", json!({ "agent": AGENT, "reason": "maintenance" })).await;
+
+    // An ordinary agent cannot rename itself or anyone else.
+    let err = h
+        .call(
+            &a1,
+            "coordination_manage",
+            json!({ "action": "agent_rename", "params": { "agent": AGENT, "new_label": PEER } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("authority_required"), "{err:?}");
+
+    // Renaming onto a reserved hub-config label (`operator`) is refused.
+    let err = h
+        .call(
+            &op,
+            "coordination_manage",
+            json!({ "action": "agent_rename", "params": { "agent": AGENT, "new_label": "operator" } }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.reason_code(), Some("agent_label_configured"), "{err:?}");
+
+    // Renaming another org's agent from A is `not_found`.
+    let err = h
+        .call(
+            &op,
+            "coordination_manage",
+            json!({ "action": "agent_rename", "params": { "agent": B_AGENT, "new_label": "stolen" } }),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, UaError::NotFound(_)), "{err:?}");
+
+    // Operator renames agent-1 -> agent-2 and agent-3 -> agent-4 in A.
+    let renamed = h
+        .manage(&op, "agent_rename", json!({ "agent": AGENT, "new_label": PEER, "reason": "role-shift" }))
+        .await;
+    assert_eq!(renamed["changed"], true, "{renamed}");
+    assert_eq!(renamed["agent_id"], x);
+    assert_eq!(renamed["old_label"], AGENT);
+    assert_eq!(renamed["new_label"], PEER);
+    assert!(renamed["event_ulid"].as_str().is_some(), "{renamed}");
+
+    let seated_renamed =
+        h.manage(&op, "agent_rename", json!({ "agent": SEATED, "new_label": SEATED_RENAMED })).await;
+    assert_eq!(seated_renamed["changed"], true, "{seated_renamed}");
+    assert_eq!(seated_renamed["agent_id"], x3);
+
+    // Idempotent no-op when already at the requested spelling.
+    let noop = h.manage(&op, "agent_rename", json!({ "agent": PEER, "new_label": PEER })).await;
+    assert_eq!(noop["changed"], false, "{noop}");
+
+    // Same id, token, grant, seat, node ownership, and paused lifecycle state follow the id.
+    assert_eq!(h.agent_id(ORG_A, PEER), x);
+    assert_eq!(h.agent_id(ORG_A, SEATED_RENAMED), x3);
+    assert_eq!(
+        h.count(&format!("SELECT COUNT(*) FROM agents WHERE org_id = '{ORG_A}' AND label = '{AGENT}'")),
+        0
+    );
+    assert_eq!(h.token_holder(OLD_TOKEN), Some((PEER.to_string(), Some(x.clone()))));
+
+    // Pre-rename managed token is visible via `agent_token_list` under the new
+    // label and retired cleanly by `agent_token_rotate` under the new label.
+    let listed = h.ok(&op, "agent_token_list", json!({ "agent_label": PEER, "status": "active" })).await;
+    assert_eq!(listed["count"], 1, "agent_token_list by new label must find pre-rename token: {listed}");
+    const ROTATED_TOKEN: &str = "rotated-token-value-not-real-0123456789abc";
+    let rotated =
+        h.ok(&op, "agent_token_rotate", json!({ "agent_label": PEER, "new_value": ROTATED_TOKEN })).await;
+    assert!(
+        rotated["previous_token_id"].as_i64().is_some(),
+        "agent_token_rotate by new label must retire the pre-rename active token: {rotated}"
+    );
+    assert_eq!(h.token_holder(OLD_TOKEN), None, "pre-rename token must stop authenticating after rotate");
+    assert_eq!(h.token_holder(ROTATED_TOKEN), Some((PEER.to_string(), Some(x.clone()))));
+
+    // Verify `agent_rename` is reachable when `enforce_profile: true` under Profile::Coordinator.
+    let op_enforced = Caller { profile: Profile::Coordinator, enforce_profile: true, ..op.clone() };
+    let noop_enforced =
+        h.manage(&op_enforced, "agent_rename", json!({ "agent": PEER, "new_label": PEER })).await;
+    assert_eq!(noop_enforced["changed"], false, "{noop_enforced}");
+
+    assert_eq!(h.subject("org_role_grants", AGENT), format!("agent:{x}"));
+    assert_eq!(h.subject("org_seats", SEATED), format!("agent:{x3}"));
+    assert_eq!(h.text(&format!("SELECT agent_id FROM nodes WHERE node = '{NODE}'")), x);
+    let state = h.manage(&op, "agent_state", json!({ "agent": PEER })).await;
+    assert_eq!(state["state"], "paused", "{state}");
+    assert_eq!(
+        h.text(&format!("SELECT agent FROM agent_lifecycle WHERE org_id = '{ORG_A}' AND agent_id = '{x}'")),
+        PEER,
+        "lifecycle row moved off the old label so the old label is free to reuse"
+    );
+
+    // Org B's agent is untouched; Org B's org_owner can rename B's own agent.
+    assert_eq!(h.agent_id(ORG_B, B_AGENT), b_id);
+    h.sql(&format!(
+        "INSERT INTO users (id, status, bootstrap, created_at)
+         VALUES ('u-b-owner', 'active', 0, '2026-01-01T00:00:00+00:00');
+         INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+         VALUES ('{ORG_B}', 'u-b-owner', 'b-owner', 'org_owner', 'operator', '2026-01-01T00:00:00+00:00');"
+    ));
+    let b_owner = Caller {
+        label: "b-owner".into(),
+        kind: ActorKind::Person,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: ORG_B.into(),
+        principal_kind: Some(PrincipalKind::User),
+        principal_id: Some("u-b-owner".into()),
+    };
+    let b_renamed =
+        h.manage(&b_owner, "agent_rename", json!({ "agent": B_AGENT, "new_label": "agent-b-2" })).await;
+    assert_eq!(b_renamed["changed"], true, "{b_renamed}");
+    assert_eq!(b_renamed["agent_id"], b_id);
+    assert_eq!(h.agent_id(ORG_B, "agent-b-2"), b_id);
+}
+
+/// §10 row 18 (slice I10): rename `agent-1` to `agent-2` in A, then reuse
+/// `agent-1` for a new A principal; ledger rows before the rename resolve to
+/// the old id and rows after the reuse resolve to the new id.
+#[tokio::test]
+async fn row_18_agent_rename_then_reuse_resolves_ledger_by_time_and_actor() {
+    use ua_store::attribution::{Attribution, Via, attribute};
+
+    let h = H::new();
+    let op = operator();
+
+    // Register agent-1 in A, issue a managed token, and record a stamped event.
+    const PRE_RENAME_TOKEN: &str = "row18-old-token-not-real-0123456789abcdef";
+    const REUSED_TOKEN: &str = "row18-new-token-not-real-0123456789abcdef";
+    h.ok(&agent(AGENT, ORG_A), "agent_heartbeat", json!({})).await;
+    let old_id = h.agent_id(ORG_A, AGENT);
+    h.ok(&op, "agent_token_issue", json!({ "agent_label": AGENT, "value": PRE_RENAME_TOKEN })).await;
+    let note_before = h
+        .ok(
+            &verified(AGENT, ORG_A, &old_id),
+            "memory_save",
+            json!({ "title": "before rename", "content": "recorded under old principal" }),
+        )
+        .await;
+    let before_note_id = note_before["id"].as_str().unwrap();
+    let seq_before: i64 = h
+        .text(&format!(
+            "SELECT CAST(seq AS TEXT) FROM event_log \
+             WHERE json_extract(payload, '$.id') = '{before_note_id}' ORDER BY seq DESC LIMIT 1"
+        ))
+        .parse()
+        .unwrap();
+
+    // Rename agent-1 -> agent-2 via coordination_manage.
+    let renamed = h.manage(&op, "agent_rename", json!({ "agent": AGENT, "new_label": PEER })).await;
+    assert_eq!(renamed["changed"], true, "{renamed}");
+    assert_eq!(renamed["agent_id"], old_id);
+
+    // Before reuse, listing the old label must not leak agent-2's bound token.
+    let before_reuse_list = h.ok(&op, "agent_token_list", json!({ "agent_label": AGENT })).await;
+    assert_eq!(
+        before_reuse_list["count"], 0,
+        "agent_token_list on freed label must not return renamed principal's bound token: {before_reuse_list}"
+    );
+
+    // principal_names closed the old interval and opened the new one.
+    assert_eq!(
+        h.count(&format!(
+            "SELECT COUNT(*) FROM principal_names WHERE org_id = '{ORG_A}' AND kind = 'agent' \
+             AND id = '{old_id}' AND label = '{AGENT}' AND to_at IS NOT NULL"
+        )),
+        1
+    );
+    assert_eq!(
+        h.count(&format!(
+            "SELECT COUNT(*) FROM principal_names WHERE org_id = '{ORG_A}' AND kind = 'agent' \
+             AND id = '{old_id}' AND label = '{PEER}' AND to_at IS NULL"
+        )),
+        1
+    );
+
+    // Reuse `agent-1` for a brand new principal in A and record a stamped event.
+    h.ok(&agent(AGENT, ORG_A), "agent_heartbeat", json!({})).await;
+    let new_id = h.agent_id(ORG_A, AGENT);
+    assert_ne!(new_id, old_id, "reusing the freed label must mint a new agent_id");
+
+    // Rename -> reuse -> rotate: rotating for the new `agent-1` must NOT retire
+    // `agent-2`'s live token or link `rotated_from` across principals.
+    let new_list_empty = h.ok(&op, "agent_token_list", json!({ "agent_label": AGENT })).await;
+    assert_eq!(new_list_empty["count"], 0, "new principal inherits no tokens: {new_list_empty}");
+    let rot_reused =
+        h.ok(&op, "agent_token_rotate", json!({ "agent_label": AGENT, "new_value": REUSED_TOKEN })).await;
+    assert!(
+        rot_reused["previous_token_id"].is_null(),
+        "rotating reused label must not retire renamed principal's token: {rot_reused}"
+    );
+    assert_eq!(
+        h.token_holder(PRE_RENAME_TOKEN),
+        Some((PEER.to_string(), Some(old_id.clone()))),
+        "renamed principal's live token must remain active"
+    );
+    assert_eq!(
+        h.token_holder(REUSED_TOKEN),
+        Some((AGENT.to_string(), Some(new_id.clone()))),
+        "new principal's rotated token must bind to the new principal"
+    );
+    let peer_tokens = h.ok(&op, "agent_token_list", json!({ "agent_label": PEER, "status": "active" })).await;
+    assert_eq!(peer_tokens["count"], 1, "agent-2 keeps its own active token: {peer_tokens}");
+    let reused_tokens =
+        h.ok(&op, "agent_token_list", json!({ "agent_label": AGENT, "status": "active" })).await;
+    assert_eq!(reused_tokens["count"], 1, "new agent-1 sees only its own token: {reused_tokens}");
+    assert!(
+        reused_tokens["tokens"][0]["rotated_from"].is_null(),
+        "new agent-1 token must not link rotated_from to agent-2: {reused_tokens}"
+    );
+
+    // A legacy NULL-agent_id token recorded under `agent-1` is still visible to
+    // `agent_token_list` alongside the new principal's bound token.
+    h.sql(&format!(
+        "INSERT INTO agent_tokens (org_id, agent_label, token_hash, status, issued_at, issued_by, agent_id) \
+         VALUES ('{ORG_A}', '{AGENT}', 'legacy-null-id-hash-row18', 'revoked', '2026-01-01T00:00:00+00:00', \
+                 'operator', NULL);"
+    ));
+    let with_legacy = h.ok(&op, "agent_token_list", json!({ "agent_label": AGENT })).await;
+    assert_eq!(
+        with_legacy["count"], 2,
+        "agent_token_list must include legacy NULL-agent_id rows for the label: {with_legacy}"
+    );
+    let note_after = h
+        .ok(
+            &verified(AGENT, ORG_A, &new_id),
+            "memory_save",
+            json!({ "title": "after reuse", "content": "recorded under new principal" }),
+        )
+        .await;
+    let after_note_id = note_after["id"].as_str().unwrap();
+    let seq_after: i64 = h
+        .text(&format!(
+            "SELECT CAST(seq AS TEXT) FROM event_log \
+             WHERE json_extract(payload, '$.id') = '{after_note_id}' ORDER BY seq DESC LIMIT 1"
+        ))
+        .parse()
+        .unwrap();
+
+    // Ledger attribution resolves the pre-rename event to `old_id` and the
+    // post-reuse event to `new_id`, never to the wrong principal.
+    let (attr_before, attr_after) =
+        h.hub.db().read(move |c| Ok((attribute(c, seq_before)?, attribute(c, seq_after)?))).unwrap();
+    assert_eq!(
+        attr_before,
+        Some(Attribution::Principal {
+            org_id: ORG_A.into(),
+            kind: "agent".into(),
+            id: old_id,
+            via: Via::Actor,
+        })
+    );
+    assert_eq!(
+        attr_after,
+        Some(Attribution::Principal {
+            org_id: ORG_A.into(),
+            kind: "agent".into(),
+            id: new_id,
+            via: Via::Actor,
+        })
+    );
+}

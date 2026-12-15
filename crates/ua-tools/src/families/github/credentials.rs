@@ -62,7 +62,7 @@ use ua_store::{EventInput, ledger};
 use crate::approvals;
 use crate::families::managed_secrets::{self, Sealed};
 use crate::registry::{Registry, ToolCtx, tool};
-use ua_org::authz::{Authority, Authz};
+use ua_org::authz::{OrgRole, require_org_operator};
 
 /// The managed secret holding an organization's GitHub API token.
 pub const TOKEN_SECRET: &str = "github:token";
@@ -525,9 +525,9 @@ pub fn status_json(conn: &Connection, cfg: &Config, org: &str) -> UaResult<Value
 
 /// Refuse anyone who may not set or clear a GitHub credential of `org`, the
 /// caller's own organization. In order: an anonymous caller; an
-/// organization `orgs` does not hold; a caller without operator authority
-/// there (today everyone outside the default organization, so another
-/// organization's credential is refused to all: fail closed); and the
+/// organization `orgs` does not hold; a caller without organization admin or
+/// owner authority there (`org_admin` / `org_owner` membership session in
+/// `org`, or hub-owner `Authority::Operator` in `'default'`); and the
 /// default organization, whose credentials are the hub's configuration.
 fn require_credential_admin(
     c: &Connection,
@@ -538,13 +538,13 @@ fn require_credential_admin(
 ) -> UaResult<()> {
     managed_secrets::require_identity(caller, doing)?;
     managed_secrets::require_org(c, org)?;
-    if !Authz::new(cfg).holds(caller, &[Authority::Operator], org) {
+    if let Err(e) = require_org_operator(c, cfg, caller, OrgRole::OrgAdmin, org) {
+        if matches!(e.reason_code(), Some("organization_suspended")) {
+            return Err(e);
+        }
         return Err(UaError::denied(
             "operator_only",
-            format!(
-                "{doing} is for a verified human of the credential's organization; until memberships exist no \
-                 caller holds that authority outside the default organization"
-            ),
+            format!("{doing} is for an organization admin or owner of the credential's organization"),
         ));
     }
     if org == DEFAULT_ORG {
