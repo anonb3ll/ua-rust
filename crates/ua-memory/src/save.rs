@@ -108,6 +108,7 @@ struct Prepared {
     expected_revision: Option<String>,
     visibility: Option<Visibility>,
     episode_key: Option<String>,
+    redacted: usize,
 }
 
 fn unit_interval(v: Option<f64>, field: &str) -> UaResult<Option<f64>> {
@@ -228,9 +229,27 @@ impl Prepared {
                 format!("reserved system tag {bad:?} cannot be set by a non-human caller"),
             ));
         }
+        let mut redacted = 0usize;
+        let (content, n) = ua_core::redact::redact_secrets(&a.content);
+        redacted += n;
+        let (title, n) = ua_core::redact::redact_opt(a.title);
+        redacted += n;
+        let tags = tags.map(|list| {
+            let mut cleaned: Vec<String> = list
+                .into_iter()
+                .map(|t| {
+                    let (clean, n) = ua_core::redact::redact_secrets(&t);
+                    redacted += n;
+                    clean
+                })
+                .collect();
+            cleaned.sort();
+            cleaned.dedup();
+            cleaned
+        });
         Ok(Self {
-            content: a.content,
-            title: a.title,
+            content,
+            title,
             tags,
             id: a.id.map(|s| s.trim().to_string()),
             author,
@@ -251,6 +270,7 @@ impl Prepared {
             expected_revision: a.expected_revision,
             visibility,
             episode_key,
+            redacted,
         })
     }
 }
@@ -319,13 +339,18 @@ pub async fn save(db: &Db, cfg: &Config, caller: &Caller, req: SaveRequest) -> U
         }
     }
     if p.check_only {
-        return Ok(json!({ "similar": similar }));
+        let mut out = json!({ "similar": similar });
+        if p.redacted > 0 {
+            out["redacted"] = json!(p.redacted);
+        }
+        return Ok(out);
     }
 
     let org = caller.org_id.clone();
     let caller = caller.clone();
     let m = identity.clone();
     let creating = p.id.is_none();
+    let redacted = p.redacted;
     let clock = cfg.clock;
     let outcome = db
         .write_async(move |tx| write(tx, &caller, p, create_vecs.map(|(v, chunks)| (m, v, chunks)), clock))
@@ -333,6 +358,9 @@ pub async fn save(db: &Db, cfg: &Config, caller: &Caller, req: SaveRequest) -> U
     let mut result = outcome.result;
     if creating && result.get("similar").is_some() {
         result["similar"] = json!(similar);
+    }
+    if redacted > 0 {
+        result["redacted"] = json!(redacted);
     }
 
     // Update: embed the committed text (single vector plus chunks for long

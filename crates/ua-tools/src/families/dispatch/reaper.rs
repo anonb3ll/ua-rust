@@ -182,6 +182,17 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
     // 3. Prune expired finished run logs (skipping any live runs).
     let pruned_logs = executor::prune_run_logs(hub.cfg(), &active_ids);
 
+    // 4. Prune retained rows (messages, tool_calls, ended agent_sessions) per
+    // org policy when retention is enabled (off by default). `event_log` is
+    // append-only and never deleted.
+    let retention_cfg = hub.cfg().retention.clone();
+    let retention = if retention_cfg.any_enabled() {
+        let sweep_now = ua_core::time::parse_ts(&hub.cfg().clock.now()).unwrap_or(now_ts);
+        db.write(move |tx| ua_store::retention::prune_retained(tx, sweep_now, &retention_cfg))?
+    } else {
+        ua_store::retention::RetentionSummary::default()
+    };
+
     Ok(json!({
         "reconciled": reconciled,
         "halted": halted,
@@ -189,6 +200,11 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
         "reclaimed": reclaimed,
         "failed": failed,
         "pruned_logs": pruned_logs,
+        "retention": {
+            "messages": retention.messages,
+            "tool_calls": retention.tool_calls,
+            "sessions": retention.sessions,
+        },
     }))
 }
 

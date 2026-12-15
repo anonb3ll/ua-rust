@@ -12,10 +12,13 @@ pub mod identity;
 pub mod names;
 pub mod org;
 pub mod profiles;
+pub mod redact;
 pub mod safety;
 pub mod time;
 
-pub use config::{Config, MemoryConfig, SlackIdentity, TelemetryConfig, redact_url_origin};
+pub use config::{
+    Config, MemoryConfig, RetentionConfig, RetentionPolicy, SlackIdentity, TelemetryConfig, redact_url_origin,
+};
 pub use error::{UaError, UaResult};
 pub use identity::{ActorKind, Caller};
 pub use names::{AgentId, NameKind, NodeId, PrincipalKind, UserId};
