@@ -60,6 +60,28 @@ pub fn required_tools(notes: &str) -> BTreeSet<String> {
     out
 }
 
+/// Whether `agent` has an active, non-expired managed token in `org`, matched
+/// by stable `agent_id` when the agent row exists and falling back to
+/// `agent_id IS NULL AND agent_label = ? COLLATE NOCASE` only for legacy
+/// unmigrated token rows (never letting a reused label inherit a renamed
+/// agent's token).
+fn has_active_token(c: &Connection, org: &str, agent: &str) -> UaResult<bool> {
+    let holder_id = agents::holder_id(c, org, agent)?;
+    let token: Option<i64> = c
+        .query_row(
+            "SELECT 1 FROM agent_tokens \
+              WHERE org_id = ?1 AND status = 'active' \
+                AND (expires_at IS NULL OR expires_at > ?2) \
+                AND ((?3 IS NOT NULL AND agent_id = ?3) \
+                     OR (agent_id IS NULL AND agent_label = ?4 COLLATE NOCASE)) \
+              LIMIT 1",
+            rusqlite::params![org, ua_core::time::now(), holder_id, agent],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(token.is_some())
+}
+
 /// Whether `label` is an identity organization `org` knows: a registered
 /// agent or an issued token there, a person there
 /// (`ua_org::people::is_person_label`: a membership's name, and in the
@@ -79,15 +101,7 @@ fn known_label(c: &Connection, cfg: &Config, org: &str, label: &str) -> UaResult
     if known == Some(1) {
         return Ok(true);
     }
-    let token: Option<i64> = c
-        .query_row(
-            "SELECT 1 FROM agent_tokens WHERE org_id = ?1 AND agent_label = ?2 AND status = 'active' \
-             AND (expires_at IS NULL OR expires_at > ?3) LIMIT 1",
-            rusqlite::params![org, label, ua_core::time::now()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    Ok(token.is_some())
+    has_active_token(c, org, label)
 }
 
 /// What one agent may call: `None` when its profile is unrestricted.
@@ -248,18 +262,11 @@ fn health(cfg: &Config) -> Value {
 /// `org` is the reader's organization: only its nodes count as an executor.
 fn missing_config(c: &Connection, cfg: &Config, org: &str, agent: &str) -> UaResult<Vec<Value>> {
     let mut missing = Vec::new();
-    let token: Option<i64> = c
-        .query_row(
-            "SELECT 1 FROM agent_tokens WHERE org_id = ?3 AND agent_label = ?1 AND status = 'active' \
-             AND (expires_at IS NULL OR expires_at > ?2) LIMIT 1",
-            rusqlite::params![agent, ua_core::time::now(), org],
-            |r| r.get(0),
-        )
-        .optional()?;
+    let has_token = has_active_token(c, org, agent)?;
     // Static tokens and configured profiles are the default organization's.
     let configured = org == ua_core::DEFAULT_ORG
         && (cfg.static_tokens().iter().any(|(l, _)| l == agent) || cfg.profiles.contains_key(agent));
-    if token.is_none() && !configured {
+    if !has_token && !configured {
         missing.push(json!({
             "gate": "agent_identity",
             "action": format!("issue {agent} a token (`ua token issue` or agent_token_issue) or give it a profile in [profiles]"),

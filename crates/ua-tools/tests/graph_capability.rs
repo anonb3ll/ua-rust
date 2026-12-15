@@ -629,3 +629,91 @@ async fn expired_active_token_does_not_make_label_known_for_capability() {
     .await;
     assert_eq!(live["agent"], "live-tok-bot");
 }
+
+#[tokio::test]
+async fn capability_token_lookup_follows_agent_id_across_rename_and_reuse() {
+    let (hub, reg) = setup();
+    let op = caller("operator", ActorKind::Human, Profile::Coordinator);
+    let task_id = ok(
+        &reg,
+        &hub,
+        &dev(),
+        "task_add",
+        json!({ "title": "Check post-rename capability", "notes": "[requires: fs_read]" }),
+    )
+    .await["id"]
+        .as_i64()
+        .unwrap();
+
+    // 1. Register `rename-cap-a` and issue it a managed token (bound to its `agent_id`).
+    let a_caller = caller("rename-cap-a", ActorKind::Agent, Profile::Developer);
+    ok(&reg, &hub, &a_caller, "agent_heartbeat", json!({})).await;
+    ok(
+        &reg,
+        &hub,
+        &op,
+        "agent_token_issue",
+        json!({ "agent_label": "rename-cap-a", "value": "rename-cap-a-test-token-0123456789abcdef" }),
+    )
+    .await;
+
+    // 2. Rename `rename-cap-a` -> `rename-cap-b`.
+    ok(
+        &reg,
+        &hub,
+        &op,
+        "coordination_manage",
+        json!({
+            "action": "agent_rename",
+            "params": { "agent": "rename-cap-a", "new_label": "rename-cap-b" }
+        }),
+    )
+    .await;
+
+    // 3. `rename-cap-b` must still be recognized as having an active token (no `agent_identity` gap).
+    let cat_b = ok(
+        &reg,
+        &hub,
+        &op,
+        "capability_catalog",
+        json!({ "task_id": task_id, "agent_label": "rename-cap-b" }),
+    )
+    .await;
+    let missing_b = cat_b["prerequisites"]["missing_config"].as_array().unwrap();
+    assert!(
+        !missing_b.iter().any(|m| m["gate"] == "agent_identity"),
+        "renamed agent should match its pre-rename token by agent_id: {cat_b}"
+    );
+
+    // 4. The vacated old label `rename-cap-a` must NOT stay known via `rename-cap-b`'s token.
+    let err_old = reg
+        .call(
+            &hub,
+            &op,
+            "check_agent_capability",
+            json!({ "task_id": task_id, "agent_label": "rename-cap-a" }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_old, UaError::InvalidArgument(_)),
+        "vacated label must not match renamed agent's token: {err_old:?}"
+    );
+
+    // 5. A new agent reusing the vacated label `rename-cap-a` (with no token issued)
+    //    must report `agent_identity` missing rather than inheriting `rename-cap-b`'s token.
+    ok(&reg, &hub, &a_caller, "agent_heartbeat", json!({})).await;
+    let cat_reused = ok(
+        &reg,
+        &hub,
+        &op,
+        "capability_catalog",
+        json!({ "task_id": task_id, "agent_label": "rename-cap-a" }),
+    )
+    .await;
+    let missing_reused = cat_reused["prerequisites"]["missing_config"].as_array().unwrap();
+    assert!(
+        missing_reused.iter().any(|m| m["gate"] == "agent_identity"),
+        "reused label without a token must not inherit renamed agent's token: {cat_reused}"
+    );
+}
