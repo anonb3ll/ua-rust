@@ -63,7 +63,9 @@ async fn secrets_are_redacted_before_storage_and_never_hit_the_db_file() {
     let s1 = fixture_secret();
     let s2 = fixture_secret_2();
 
-    // 1. memory_save: title, content, and tags
+    // 1. memory_save: title, content, tags, evidence URL, and letter-only HTTP Basic
+    let url_secret = "s3cr3tPass42";
+    let basic_b64 = "dXNlcjpwYXNz";
     let mem = reg
         .call(
             &hub,
@@ -71,18 +73,25 @@ async fn secrets_are_redacted_before_storage_and_never_hit_the_db_file() {
             "memory_save",
             json!({
                 "title": format!("Deploy note {s1}"),
-                "content": format!("Never store {s1} or {s2} in memory"),
+                "content": format!("Never store {s1}, {s2}, or Basic {basic_b64} (Basic Authentication is fine)"),
                 "tags": ["ops", format!("key-{s1}")],
+                "evidence": [format!("url:https://acct:{url_secret}@example.com/private")],
             }),
         )
         .await
         .unwrap();
-    assert_eq!(mem["redacted"], 4, "{mem}");
+    assert_eq!(mem["redacted"], 6, "{mem}");
     let mem_id = mem["id"].as_str().unwrap();
     let got_mem = reg.call(&hub, &sender, "memory_get", json!({ "id": mem_id })).await.unwrap();
     let mem_str = got_mem.to_string();
-    assert!(!mem_str.contains(&s1) && !mem_str.contains(&s2), "{mem_str}");
-    assert!(mem_str.contains(REDACTED_MARKER), "{mem_str}");
+    assert!(
+        !mem_str.contains(&s1)
+            && !mem_str.contains(&s2)
+            && !mem_str.contains(basic_b64)
+            && !mem_str.contains(url_secret),
+        "{mem_str}"
+    );
+    assert!(mem_str.contains(REDACTED_MARKER) && mem_str.contains("Basic Authentication"), "{mem_str}");
 
     // 2. message_send: body and typed handoff fields
     let msg = reg
@@ -111,7 +120,7 @@ async fn secrets_are_redacted_before_storage_and_never_hit_the_db_file() {
     assert!(!inbox_str.contains(&s1) && !inbox_str.contains(&s2), "{inbox_str}");
     assert!(inbox_str.contains(REDACTED_MARKER), "{inbox_str}");
 
-    // 3. task_add, task_update (notes + append_note), and task_comment
+    // 3. task_add (including evidence_ref), task_update (notes + append_note + evidence_ref), and task_comment
     let added = reg
         .call(
             &hub,
@@ -120,11 +129,12 @@ async fn secrets_are_redacted_before_storage_and_never_hit_the_db_file() {
             json!({
                 "title": format!("Rotate {s1}"),
                 "notes": format!("Found {s2} in config"),
+                "evidence_ref": format!("https://acct:{url_secret}@example.com/pr/1"),
             }),
         )
         .await
         .unwrap();
-    assert_eq!(added["redacted"], 2, "{added}");
+    assert_eq!(added["redacted"], 3, "{added}");
     let tid = added["id"].as_i64().unwrap();
 
     let updated = reg
@@ -135,13 +145,14 @@ async fn secrets_are_redacted_before_storage_and_never_hit_the_db_file() {
             json!({
                 "id": tid,
                 "append_note": format!("Follow-up saw {s1}"),
+                "evidence_ref": format!("https://acct:{url_secret}@example.com/pr/2"),
             }),
         )
         .await
         .unwrap();
-    assert_eq!(updated["redacted"], 1, "{updated}");
+    assert_eq!(updated["redacted"], 2, "{updated}");
     let upd_str = updated.to_string();
-    assert!(!upd_str.contains(&s1) && !upd_str.contains(&s2), "{upd_str}");
+    assert!(!upd_str.contains(&s1) && !upd_str.contains(&s2) && !upd_str.contains(url_secret), "{upd_str}");
     assert!(upd_str.contains(REDACTED_MARKER), "{upd_str}");
 
     let commented = reg
@@ -187,6 +198,16 @@ async fn secrets_are_redacted_before_storage_and_never_hit_the_db_file() {
             let bytes = std::fs::read(&p).unwrap();
             assert!(!contains_bytes(&bytes, s1.as_bytes()), "fixture secret 1 leaked into {}", p.display());
             assert!(!contains_bytes(&bytes, s2.as_bytes()), "fixture secret 2 leaked into {}", p.display());
+            assert!(
+                !contains_bytes(&bytes, url_secret.as_bytes()),
+                "URL fixture secret leaked into {}",
+                p.display()
+            );
+            assert!(
+                !contains_bytes(&bytes, basic_b64.as_bytes()),
+                "HTTP Basic fixture secret leaked into {}",
+                p.display()
+            );
         }
     }
 }

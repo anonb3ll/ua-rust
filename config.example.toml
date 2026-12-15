@@ -385,3 +385,19 @@ reviewer-1 = "reviewer"
 # node_uid = 970
 # operator_gid = 971
 # client_gid = 972
+
+# Optional per-organization retention for mutable operational tables.
+# Off by default (every field omitted or 0 keeps rows forever). Enforced by
+# the periodic maintenance sweep; event_log stays append-only (when
+# messages_days is enabled for an organization, message_send omits the body
+# from event_log and serves it from message_index until expiry).
+# [retention]
+# messages_days = 90                 # 0 = keep forever
+# tool_calls_days = 90               # 0 = keep forever
+# sessions_days = 365                # ended sessions only; 0 = keep forever
+#
+# Per-organization overrides inherit unset fields from [retention]:
+# [retention.orgs.example-org]
+# messages_days = 30
+# tool_calls_days = 30
+# sessions_days = 0                  # override default to keep forever

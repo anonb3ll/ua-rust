@@ -259,6 +259,7 @@ pub(crate) fn deliver_pending(hub: &Hub, scope: NoticeScope<'_>) -> UaResult<usi
             .optional()?
             .flatten())
         })?;
+        let minimize = hub.cfg().retention.messages_days_for(&org).is_some();
         let send = |to_session: Option<&str>| {
             hub.db().write(|tx| {
                 let sent = messaging::send_system(
@@ -270,6 +271,7 @@ pub(crate) fn deliver_pending(hub: &Hub, scope: NoticeScope<'_>) -> UaResult<usi
                     &mid,
                     &body,
                     task_id,
+                    minimize,
                 )?;
                 // `mid` is hub-node's client id; the message's own id is the hub's.
                 let message_id = sent["message_id"].as_str().unwrap_or(&mid).to_string();

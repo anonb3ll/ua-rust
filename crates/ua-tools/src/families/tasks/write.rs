@@ -212,6 +212,8 @@ async fn add(ctx: ToolCtx, a: AddArgs) -> UaResult<Value> {
             {
                 return Ok(prior);
             }
+            let (evidence_ref, ev_redacted) = ua_core::redact::redact_opt(opt_trim(a.evidence_ref));
+            let redacted = redacted + ev_redacted;
             let id = insert_task(
                 tx,
                 &org,
@@ -224,7 +226,7 @@ async fn add(ctx: ToolCtx, a: AddArgs) -> UaResult<Value> {
                     project,
                     domain,
                     due_at: opt_trim(a.due_at),
-                    evidence_ref: opt_trim(a.evidence_ref),
+                    evidence_ref,
                     lane,
                 },
                 &by,
@@ -576,10 +578,12 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
 
             let mut s = Sets { clauses: Vec::new(), values: Vec::new(), changed: Vec::new() };
             let mut redacted = 0usize;
+            let mut title_after = str_field(&old, "title").unwrap_or_default().to_string();
             if let Some(v) = &a.title {
                 let (clean, n) = ua_core::redact::redact_secrets(v);
                 redacted += n;
-                s.set("title", text(clean));
+                s.set("title", text(clean.clone()));
+                title_after = clean;
             }
             let mut notes_after = str_field(&old, "notes").unwrap_or_default().to_string();
             if let Some(v) = &a.notes {
@@ -631,7 +635,9 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
                 s.set("lane", text(v.clone()));
             }
             if let Some(v) = opt_trim(a.evidence_ref.clone()) {
-                s.set("evidence_ref", text(v));
+                let (clean, n) = ua_core::redact::redact_secrets(&v);
+                redacted += n;
+                s.set("evidence_ref", text(clean));
             }
             if let Some(u) = a.untrusted {
                 s.set("untrusted", Sql::Integer(u as i64));
@@ -659,8 +665,7 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             if let Some(st) = &a.status {
                 s.set("status", text(st.clone()));
                 if st == "done" {
-                    let notes_after = a.notes.as_deref().or(str_field(&old, "notes")).unwrap_or_default();
-                    require_completion(tx, &org, id, notes_after)?;
+                    require_completion(tx, &org, id, &notes_after)?;
                     s.set("completed_at", Sql::Text(str_field(&old, "completed_at").unwrap_or(&ts).to_string()));
                 } else if st != "cancelled" {
                     s.raw("completed_at", "NULL");
@@ -730,8 +735,7 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
                     };
                     let doing_agent = doing_agent.as_ref().map(|(label, id)| (label.as_str(), id.as_deref()));
                     governance::check_claim(tx, &org, doing_agent, Some(id), false)?;
-                    let title_after = a.title.as_deref().or(str_field(&old, "title")).unwrap_or_default();
-                    governance::check_contract(tx, &org, id, title_after, &notes_after)?;
+                    governance::check_contract(tx, &org, id, &title_after, &notes_after)?;
                 }
             }
             if clear_claim {

@@ -87,6 +87,64 @@ pub fn is_placeholder(value: &str, matched: &str) -> bool {
         || user_same
 }
 
+/// Decode a standard base64 string (padding optional), returning `None` on
+/// any non-base64 byte or invalid length.
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 == 1 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let trimmed = bytes.strip_suffix(b"==").or_else(|| bytes.strip_suffix(b"=")).unwrap_or(bytes);
+    if bytes.len() != trimmed.len() && !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(trimmed.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for &b in trimmed {
+        let v = val(b)?;
+        buf = (buf << 6) | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// Whether `value` after `Basic ` looks like a real HTTP Basic credential
+/// rather than English prose such as `"Basic Authentication"`.
+///
+/// Accepts values carrying non-letter base64 characters (`0-9`, `+`, `/`, `=`)
+/// as well as letter-only base64 values (such as `dXNlcjpwYXNz` for
+/// `user:pass`) that decode to valid printable UTF-8 containing `':'`.
+pub fn looks_like_basic_credential(value: &str) -> bool {
+    if value.chars().any(|c| c.is_ascii_digit() || matches!(c, '+' | '/' | '=')) {
+        return true;
+    }
+    let Some(decoded) = decode_base64(value) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    let Some((user, pass)) = text.split_once(':') else {
+        return false;
+    };
+    (!user.is_empty() || !pass.is_empty()) && text.chars().all(|c| !c.is_control() || c == '\t')
+}
+
 /// Replace every credential-shaped match in `text` with `[REDACTED_SECRET]`;
 /// returns the new text and how many matches were replaced. Placeholder values
 /// are left alone, as in the audit itself.
@@ -105,9 +163,7 @@ pub fn redact_secrets(text: &str) -> (String, usize) {
             .replace_all(&current, |caps: &regex::Captures<'_>| {
                 let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
                 let value = caps.name("val").map(|m| m.as_str()).unwrap_or(whole);
-                if shape.name == "HTTP Basic credentials"
-                    && !value.chars().any(|c| c.is_ascii_digit() || matches!(c, '+' | '/' | '='))
-                {
+                if shape.name == "HTTP Basic credentials" && !looks_like_basic_credential(value) {
                     return whole.to_string();
                 }
                 if is_placeholder(value, whole) {
@@ -180,5 +236,19 @@ mod tests {
         assert_eq!(v["a"], REDACTED_MARKER);
         assert_eq!(v["b"][0], "ok");
         assert_eq!(v["b"][1], format!("key {REDACTED_MARKER}"));
+    }
+
+    #[test]
+    fn redacts_letter_only_http_basic_credentials_but_not_prose() {
+        // "user:pass" in base64 is "dXNlcjpwYXNz" (all ASCII letters, no padding).
+        let header = ["Authorization: ", "Basic ", "dXNlcjpwYXNz"].concat();
+        let (out, n) = redact_secrets(&header);
+        assert_eq!(n, 1, "{out}");
+        assert_eq!(out, format!("Authorization: {REDACTED_MARKER}"));
+
+        let prose = "Uses Basic Authentication for local testing";
+        let (out, n) = redact_secrets(prose);
+        assert_eq!(n, 0, "{out}");
+        assert_eq!(out, prose);
     }
 }

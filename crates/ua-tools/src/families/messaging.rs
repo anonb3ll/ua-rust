@@ -1980,6 +1980,7 @@ pub(crate) fn send_system(
     message_id: &str,
     body: &str,
     task_id: Option<i64>,
+    minimize_body: bool,
 ) -> UaResult<Value> {
     // The hub's own senders (node notices) send within the organization of
     // the row they are about (`org`): the message lands in that
@@ -2017,7 +2018,7 @@ pub(crate) fn send_system(
             from_session: None,
         },
         None,
-        false,
+        minimize_body,
     )
 }
 

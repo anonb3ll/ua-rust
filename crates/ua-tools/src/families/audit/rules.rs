@@ -99,8 +99,7 @@ pub fn check_secrets(relpath: &str, text: &str) -> Vec<Finding> {
             let Some(caps) = shape.rx.captures(line) else { continue };
             let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
             let value = caps.name("val").map(|m| m.as_str()).unwrap_or(whole);
-            if shape.name == "HTTP Basic credentials"
-                && !value.chars().any(|c| c.is_ascii_digit() || matches!(c, '+' | '/' | '='))
+            if shape.name == "HTTP Basic credentials" && !ua_core::redact::looks_like_basic_credential(value)
             {
                 continue;
             }
@@ -144,8 +143,7 @@ pub fn secret_spans(text: &str) -> Vec<SecretSpan> {
         for caps in shape.rx.captures_iter(text) {
             let Some(whole) = caps.get(0) else { continue };
             let value = caps.name("val").map(|m| m.as_str()).unwrap_or(whole.as_str());
-            if shape.name == "HTTP Basic credentials"
-                && !value.chars().any(|c| c.is_ascii_digit() || matches!(c, '+' | '/' | '='))
+            if shape.name == "HTTP Basic credentials" && !ua_core::redact::looks_like_basic_credential(value)
             {
                 continue;
             }

@@ -247,6 +247,14 @@ impl Prepared {
             cleaned.dedup();
             cleaned
         });
+        let evidence: Vec<String> = evidence
+            .into_iter()
+            .map(|ev| {
+                let (clean, n) = ua_core::redact::redact_secrets(&ev);
+                redacted += n;
+                clean
+            })
+            .collect();
         Ok(Self {
             content,
             title,
