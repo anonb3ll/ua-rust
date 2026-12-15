@@ -1,0 +1,20 @@
+[package]
+name = "ua-cost"
+description = "Cost ledger for ua-rust: integer micro-USD spend records, cost classes and per-run rollups."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme.workspace = true
+
+# Depends on ua-core and ua-store only, never on the tool registry. Only
+# ua-tools depends on this crate: it registers the cost tools, and every
+# cost operation runs through them (tests/dependencies.rs).
+[dependencies]
+ua-core = { workspace = true, features = ["rusqlite"] }
+ua-store.workspace = true
+serde_json.workspace = true
+jiff.workspace = true

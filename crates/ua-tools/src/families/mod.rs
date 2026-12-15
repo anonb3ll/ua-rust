@@ -11,6 +11,7 @@ pub mod code;
 pub mod compliance_packs;
 pub mod continuity;
 pub mod core_schema;
+pub mod cost;
 pub mod cycles;
 pub mod deferred;
 pub mod delegation;
@@ -109,6 +110,7 @@ pub fn register(r: &mut Registry) {
     audit::register(r);
     capability::register(r);
     code::register(r);
+    cost::register(r);
     cycles::register(r);
     deferred::register(r);
     delegation::register(r);

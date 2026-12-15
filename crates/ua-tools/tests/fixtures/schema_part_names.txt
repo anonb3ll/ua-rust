@@ -198,3 +198,5 @@ memory.links.v1
 organization.v1.memory_links
 tool_outputs.v1
 organization.v1.tools.tool_outputs
+cost.v1
+organization.v1.cost

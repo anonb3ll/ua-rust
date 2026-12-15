@@ -194,6 +194,10 @@ const TENANT: &[&str] = &[
     // slice M1): org_id from birth, the generated triggers from
     // `organization.v2.people.tenant`
     "org_memberships",
+    // the cost ledger (`ua-cost`, `cost.v1`): org_id from birth, the
+    // generated triggers from `organization.v1.cost`
+    "cost_events",
+    "budget_overrides",
 ];
 
 /// Tenant tables that do not yet pass the tenant check. May only shrink.
@@ -956,6 +960,8 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "memory_entities",
         "memory_links",
         "tool_outputs",
+        "cost_events",
+        "budget_overrides",
     ];
     let without_people = |l: Lists<'static>| -> Vec<String> {
         problems(&conn, &l)

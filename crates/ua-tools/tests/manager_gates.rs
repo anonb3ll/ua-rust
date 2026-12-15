@@ -400,6 +400,8 @@ async fn an_action_that_is_not_ported_names_its_replacement() {
     let msg =
         e.manage(&me, "observability_manage", "runs_in_flight", json!({})).await.unwrap_err().to_string();
     assert!(msg.contains("run_list"), "{msg}");
+    let msg = e.manage(&me, "observability_manage", "cost_rollup", json!({})).await.unwrap_err().to_string();
+    assert!(msg.contains("use the cost_rollup tool") && msg.contains("autonomous_cycle_manage"), "{msg}");
     let msg = e.manage(&me, "coordination_manage", "panel_open", json!({})).await.unwrap_err().to_string();
     assert!(msg.contains("no replacement; see docs/parity.md"), "{msg}");
     // An unknown action still lists only the actions that run.

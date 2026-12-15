@@ -1,8 +1,11 @@
 # Cost Ledger and Budget Hard-Stops (Design)
 
-> **Status.** Proposed design (task #3003, Slice S0). Review and operator
-> sign-off on the policy surface are required before opening the `cost.v1`
-> schema slot.
+> **Status.** S0 (this design, task #3003) was signed off by the operator on
+> 2026-12-15, with all three decisions of §11 approved as recommended.
+> S1 is built (task #3077): the `ua-cost` crate, the `cost.v1` schema part
+> and its tenant part, `cost_record` and `cost_rollup` (§8.1), and the
+> `agent.cost.recorded` egress rule. S2 to S4 are not built yet; until S2,
+> `cost_record` returns `budget_warnings: []` and `budget_stop: null`.
 
 ## 1. Purpose
 
@@ -142,6 +145,7 @@ CREATE TABLE cost_events (
     agent_label        TEXT NOT NULL,                  -- label at record time (informational)
     run_id             TEXT,                           -- dispatch_runs.id or session run id
     task_id            INTEGER,                        -- tasks.id (nullable)
+    session_id         TEXT,                           -- session id (nullable; #3070)
     attempt            INTEGER NOT NULL DEFAULT 1,
     idempotency_key    TEXT NOT NULL,                  -- unique per org_id
     source             TEXT NOT NULL,                  -- executor_parsed | harness_reported | gateway_reported | manual_reconcile
@@ -172,6 +176,18 @@ CREATE INDEX idx_cost_events_org_run
     WHERE run_id IS NOT NULL;
 ```
 
+As built in S1 (`crates/ua-cost/src/schema.rs`), the table differs from the
+sketch above in four ways: `session_id` (nullable) lets a rollup group by
+session (approved in #3070); every object is created `IF NOT EXISTS`, as
+every schema part in this repository is; `CHECK` constraints hold the
+documented domains (non-negative tokens and cost, `attempt >= 1`,
+`cost_complete IN (0,1)`, the known `source` and `billing` values, and
+`principal_kind IN ('agent','node','user','system')`, `system` being a
+`PrincipalKind` a verified credential can carry); and the generated
+`cost_events_org_exists` / `cost_events_org_immutable` triggers and no-move
+guards come from the tenant part `organization.v1.cost`, registered right
+after `cost.v1`.
+
 ### 4.2 `budget_overrides`
 
 ```sql
@@ -197,6 +213,12 @@ CREATE INDEX idx_budget_overrides_active
     WHERE revoked_at IS NULL;
 ```
 
+As built in S1, `approval_id` is `INTEGER NOT NULL REFERENCES approvals(id)`,
+the comments' domains are `CHECK` constraints (`scope_kind`,
+`extra_microusd > 0`, `expires_at > created_at`), and the table takes the
+same generated organization triggers from `organization.v1.cost`. Nothing
+writes it until S2.
+
 **`scope_id` encoding (`TEXT` vs `tasks.id INTEGER`):** `scope_id` is a
 polymorphic `TEXT` key spanning `orgs.id` (`TEXT`), `principal_id` (`TEXT`),
 and `tasks.id` (`INTEGER`). For `scope_kind = 'task'`, `scope_id` MUST store
@@ -221,8 +243,9 @@ index-defeating casts.
 - `UNIQUE (org_id, idempotency_key)` is org-scoped; callers should namespace
   keys by principal and run (e.g., `<principal_id>:<run_id>:<attempt>`) so
   independent agents in the same org do not collide on key names.
-- `cost_events` rows are append-only (no `UPDATE` or `DELETE` in normal
-  operation). Corrections (e.g., settling an `unknown_cost` run or recording an
+- `cost_events` rows are append-only: the `cost.v1` triggers
+  `cost_events_append_only_update` and `cost_events_append_only_delete`
+  abort every `UPDATE` and `DELETE`. Corrections (e.g., settling an `unknown_cost` run or recording an
   incremental delta) append a new event referencing the same `run_id`; per-run
   rollups aggregate monotonically and preserve sticky `cost_complete = 0` and
   sticky `billing = 'api'`.
@@ -468,11 +491,93 @@ always-gated tool `budget_override_request`:
 
 | Tool | Mutating? | Authority / Profile | Purpose |
 |---|---|---|---|
-| `cost_record` | Yes | Verified agent, node, or human (`developer`, `coordinator`, `operator`) | Append a spend event with durable org-scoped `idempotency_key`; fenced to caller's own principal/run unless caller holds `Authority::Operator` or is an executor; if a `block` budget is crossed on an active run, atomically raises a run-scoped halt via `ua_store::dispatch_halt` and emits `agent.budget.run_stop` once; returns `{ cost_event_id, ledger_ulid, duplicate, budget_warnings, budget_stop }` |
+| `cost_record` | Yes | Verified agent, node, or human (`developer`, `coordinator`, `operator`) | Append a spend event with durable org-scoped `idempotency_key`; fenced to caller's own principal/run unless caller holds `Authority::Operator` (S1 has no executor authority; see §8.1); if a `block` budget is crossed on an active run, atomically raises a run-scoped halt via `ua_store::dispatch_halt` and emits `agent.budget.run_stop` once; returns `{ cost_event_id, ledger_ulid, duplicate, budget_warnings, budget_stop }` |
 | `cost_rollup` | Read-only | `developer`, `coordinator`, `operator`, `research` | Aggregate `cost_events` in caller's org by `org`, `agent`, `task`, `provider`, `model`, or `billing` over `[since, until)` (default current UTC month); non-operators see only their own principal unless org-wide read is granted |
 | `budget_status` | Read-only | `developer`, `coordinator`, `operator`, `research` | Return live `committed_microusd`, `limit_microusd`, `effective_limit_microusd`, `remaining_microusd`, `open_run_reserve_microusd`, `active_override_microusd`, `uncovered_unknown_runs`, `uncovered_unknown_microusd`, and `state` (`ok` \| `warning` \| `exhausted`) per matching budget |
 | `budget_override_request` | Yes (always-gated) | Parked for human `Authority::Operator` | Request time-bounded extra headroom on a named budget; consumes one human approval receipt |
 | `budget_override_revoke` | Yes | Human `Authority::Operator` | Revoke an active budget override early |
+
+### 8.1 S1 Tool Shapes (as built)
+
+`cost_record` (mutating; profiles `developer`, `lead`, `coordinator` and
+`operator`; denied to `reviewer`, the read and review surface):
+
+- Arguments: `idempotency_key` (required, 1-256 printable characters),
+  `source` and `billing` (required, the §3.3 and §3.2 values), `run_id`,
+  `session_id` (letters, digits and `. _ : -`, up to 128), `task_id` (a task
+  of the caller's organization), `attempt` (default 1), `provider`, `model`
+  (letters, digits and `. _ : @ / + -`, up to 128), `input_tokens`,
+  `output_tokens`, `cache_read_tokens`, `cache_write_tokens`,
+  `reasoning_tokens` (default 0, never negative), `cost_usd`, and
+  `cost_complete` (default `true`).
+- Money: `cost_usd` is the one money argument, a decimal string (`"0.0125"`,
+  exact) or a finite non-negative JSON number (parsed by its shortest decimal
+  form). It is stored as integer micro-USD, more than six decimals rounding
+  up; a value that does not fit an `i64` of microdollars is refused. Omitted,
+  the spend is unknown: on `api` or `unknown` billing the event is stored
+  with `cost_complete = 0`, never as `$0`.
+- Attribution: the verified caller's principal and label. A caller whose
+  credential names no principal id (stdio, an unauthenticated local caller,
+  the CLI) is recorded as `principal_kind` `user` when it is a verified
+  person and `agent` otherwise, with its label as `principal_id`. Only an
+  operator (`ua_org::authz`, `Authority::Operator` in the caller's
+  organization) may pass `principal_kind`, `principal_id` and `agent_label`
+  (all three) to attribute spend to another principal, or record
+  `source: "manual_reconcile"`. In S1 that check is
+  `Authz::holds(Operator, caller.org_id)`, which only the default
+  organization's verified humans pass, so in any other organization even an
+  `org_owner` person is not an operator here; per-organization operator
+  authority (`require_org_operator`) is a follow-up before hosted billing.
+- Run fence: a `run_id` belongs to the principal that first recorded under
+  it in the organization. A report under a `run_id` that already has a row
+  of a different principal in the same organization is refused with
+  `run_fenced` (a conflict) and writes nothing, unless the caller is an
+  operator (the same `Authz::holds(Operator, caller.org_id)` check). The
+  refusal says only that the run is fenced, never which principal holds it.
+  The fence is judged against the principal the row would be attributed to
+  (the caller's own, or the one an operator names), and it is read inside
+  the same write transaction as the insert, so two concurrent writers cannot
+  both pass it. S1 has no executor authority: an executor reports as its own
+  principal and is fenced like any other caller; only an operator may write
+  into another principal's run (for example to reconcile it). A run id of
+  another organization never fences this one. An identical replay of an
+  already-recorded key still returns `duplicate: true`. Namespace run ids by
+  principal (`<principal_id>:<run>`) to keep them yours.
+- Reply: `{ok, cost_event_id, ledger_ulid, duplicate, budget_warnings: [],
+  budget_stop: null}`. A replay with the identical payload returns the
+  original ids with `duplicate: true`; a different payload is refused with
+  `idempotency_conflict`; a run another principal holds is refused with
+  `run_fenced`; a task of another organization is refused exactly like a
+  missing one (`not_found`).
+
+`cost_rollup` (read-only; also profile `research`):
+
+- Arguments: `group_by` (`org` default, `agent`, `task`, `session`, `run`,
+  `provider`, `model`, `billing`), `since` and `until` (RFC 3339, second
+  precision, `[since, until)`; default the current UTC month).
+- Scope: the caller's organization. A caller that is not an operator sees
+  only its own principal's rows (`scope: "own"`); an operator sees the
+  organization's (`scope: "org"`).
+- Reply: `{ok, org_id, group_by, since, until, scope, groups: [...], totals}`.
+  Each group (keyed by `key`; an `agent` group also names `principal_kind`,
+  `principal_id` and its newest `agent_label`) and the totals carry `events`,
+  `runs`, the five token counts, `priced_microusd` (the reported micro-USD of
+  rows whose run is billed `api`, §6.2's `recorded_known`),
+  `unknown_cost_runs`, `incomplete_runs` (runs that are `unknown_cost` or
+  have any event recorded `cost_complete = 0`, whatever the billing),
+  `cost_complete` (false when `incomplete_runs` is not 0) and `classes` (run
+  counts per class; a `subscription` or `local` run still charges `$0` when
+  incomplete). A run is its principal and its `run_id` together
+  (`(principal_kind, principal_id, run_id)`): rows of two principals under
+  one `run_id` (an operator's, or legacy or imported rows) are two runs,
+  counted apart in `runs`, and one never changes the other's class or
+  completeness, in an `own` or an `org` rollup alike; a `run` group keyed by
+  that `run_id` holds both. A run's class is decided over its
+  whole history (sticky `cost_complete = 0` and sticky `api`; its effective
+  billing is the most chargeable one reported: `api`, `unknown`,
+  `subscription`, `local`), `billing` groups each run by that effective
+  billing, and a run counts once in each group it has rows in. Every figure
+  is an integer and every sum is checked (`cost_overflow`).
 
 ## 9. Metered Billing and Warehouse Export Readiness
 
@@ -508,9 +613,9 @@ signed evidence bundle with `ua-verify`.
 | **S3** | Red tier (schema slot `dispatch.v6.run_halt` + claim/dispatch gates) | Additive `dispatch.v6.run_halt` schema part (`dispatch_run_halts`, pinned in `crates/ua-tools/tests/fixtures/schema_part_names.txt`) + `active_run_halt(conn, org, run_id)` query split (admissions consult global/org `active_halt` only; raising a run halt cancels that run's queued-but-not-started items in the same `BEGIN IMMEDIATE` transaction and `node_queue/claim.rs` / executor start checks `active_run_halt(conn, org, item.run_id)` for the candidate item; executor/reaper/in-flight heartbeat consult global/org/that-run `active_run_halt`); `BEGIN IMMEDIATE` hard-stop & warn gates in `task_claim`, `task_update`, `dispatch_start`, `node_dispatch`, and `cost_record`; `budget_exceeded` refusal on lease renewals past a `block` cap; concurrent `BEGIN IMMEDIATE` claim serialization tests and named regression test `run_halt_cancels_queued_items_and_blocks_claim_without_blocking_sibling_runs` proving a run halt cancels/blocks that run's queued items without blocking other runs in the same org |
 | **S4** | Normal tier | Executor / node-queue usage parsers (Claude Code, Codex, Antigravity) reporting via `cost_record` with sticky `cost_complete` & billing detection; read-only `/api/costs` UI view |
 
-## 11. Open Decisions for Sign-Off
+## 11. Decisions (Approved 2026-12-15)
 
-Before S1 opens the `cost.v1` schema slot, confirm:
+The operator approved all three as recommended on 2026-12-15:
 
 1. **Strategy D2 (cost ledger scope):** Confirm cost ledger + budget
    hard-stops ship in `ua Core` / `ua Evidence` with `cost_events` as the

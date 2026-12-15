@@ -408,6 +408,12 @@ pub fn schema_parts() -> Vec<Part> {
     // organization triggers and no-move guards.
     parts.push(families::workspace::outputs::SCHEMA.into());
     parts.push(families::workspace::outputs::TENANT_PART.into());
+    // The cost ledger (`cost.v1`, `docs/cost-ledger.md` §4, task #3077):
+    // `cost_events` and `budget_overrides`, born tenant-scoped, then their
+    // generated organization triggers and no-move guards (`tenant_sql`, since
+    // the guard sweep has run). After every part registered before them.
+    parts.push(families::cost::SCHEMA.into());
+    parts.push(families::cost::TENANT_PART.into());
     parts
 }
 

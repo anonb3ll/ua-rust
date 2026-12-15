@@ -31,8 +31,8 @@ const M1: [&str; 5] = [
 /// `messaging.v4.mailbox_address`, `node_queue.v4.requester`,
 /// `governance.v5.principal_ids`, `memory.episodes.v1`, `memory.links.v1`,
 /// `organization.v1.memory_links`, `tool_outputs.v1`,
-/// `organization.v1.tools.tool_outputs`).
-const POST_M1: [&str; 19] = [
+/// `organization.v1.tools.tool_outputs`, `cost.v1`, `organization.v1.cost`).
+const POST_M1: [&str; 21] = [
     "oauth.v3.grant_approver_user_id",
     "memory.scope.v1",
     "memory.scope.v1.backfill",
@@ -52,6 +52,8 @@ const POST_M1: [&str; 19] = [
     "organization.v1.memory_links",
     "tool_outputs.v1",
     "organization.v1.tools.tool_outputs",
+    "cost.v1",
+    "organization.v1.cost",
 ];
 
 use std::os::unix::fs::PermissionsExt;

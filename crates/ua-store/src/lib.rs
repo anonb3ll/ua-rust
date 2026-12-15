@@ -13,6 +13,7 @@
 pub mod agent_sessions;
 pub mod attribution;
 pub mod backup;
+pub mod cost_events;
 pub mod db;
 pub mod dispatch_halt;
 pub mod evidence;

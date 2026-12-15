@@ -58,6 +58,8 @@ ua-memory.workspace = true
 ua-org.workspace = true
 # Deliverables and their revisions; the tools are registered here.
 ua-deliverables.workspace = true
+# The cost ledger (`cost_record`, `cost_rollup`); the tools are registered here.
+ua-cost.workspace = true
 # Shared tenant-scoped graph store; the governed tools are registered here.
 ua-graph.workspace = true
 anyhow.workspace = true

@@ -263,7 +263,7 @@ below on 2026-12-10 (task #2925, landed in PR #271).
 | `runs_in_flight` | Redesign | Docs only | `run_list` (each row's status and lease say whether it is live), or `task_list` with status `doing` |
 | `run_history` | Redesign | None (Python scripts call the module, not the action) | `run_list` filtered by `task_id`, `agent` or `kind`, and `run_get` |
 | `run_coverage` | Drop | Docs only | None |
-| `cost_rollup` | Defer | Docs only | Waits for the billing and usage ledgers (a Redesign, above). A cycle's spend is in `autonomous_cycle_manage` action `get` |
+| `cost_rollup` | Redesign | Docs only | The standalone `cost_rollup` tool (`group_by`, `since`, `until`; scoped to the caller's organization) over the cost ledger ([cost-ledger](cost-ledger.md), task #3077). A cycle's spend is in `autonomous_cycle_manage` action `get` |
 | `budget_status` | Redesign | Docs only | `autonomous_cycle_manage` action `get`: a cycle's budgets and usage |
 | `tool_allowance` | Drop | Docs only | None. A rate-limited call is refused with the policy's reason |
 | `scorecard` | Drop | Docs only | None. `observability_manage` action `performance` gives per-caller call and error counts |

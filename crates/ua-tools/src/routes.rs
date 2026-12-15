@@ -661,8 +661,8 @@ pub const NOT_PORTED: &[(&str, &str, &str)] = &[
     (
         "observability_manage",
         "cost_rollup",
-        "no replacement (usage and billing ledgers are a Redesign in docs/parity.md); an autonomous \
-         cycle's spend is in autonomous_cycle_manage action get",
+        "use the cost_rollup tool (group_by, since, until; the caller's organization, from the cost \
+         ledger); an autonomous cycle's spend is in autonomous_cycle_manage action get",
     ),
     (
         "observability_manage",

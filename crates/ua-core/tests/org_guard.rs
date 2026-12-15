@@ -135,6 +135,9 @@ const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-tools/src/families/routines.rs", "&org", 5),
     ("ua-tools/src/families/dispatch/halt.rs", "org", 1),
     ("ua-tools/src/families/tasks/mod.rs", "org", 1),
+    // `ua_cost::record` (task #3077): `agent.cost.recorded` carries the
+    // organization of the `cost_events` row it pairs with.
+    ("ua-cost/src/record.rs", "org", 1),
     // `ua_store::people::record` (slice M3): the caller passes the affected
     // row's organization (the membership's, the created organization's, or
     // the default organization for the hub-global `users` row).

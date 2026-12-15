@@ -31,7 +31,8 @@ the concrete pilot migration (`task_comments`).
   stops new raw SQL from accumulating outside `ua-store`.
 - **No `ua-store` upward dependencies.** `ua-store` continues to depend only on
   `ua-core` and third-party crates, never on `ua-tools`, `ua-server`, or domain
-  crates (`ua-org`, `ua-memory`, `ua-deliverables`, `ua-graph`, `ua-ingress`).
+  crates (`ua-org`, `ua-memory`, `ua-deliverables`, `ua-graph`, `ua-ingress`,
+  `ua-cost`).
 
 ## Repository trait shape per aggregate
 
