@@ -544,6 +544,22 @@ names both may choose.
 | 22 | Rename the person `builder-1` in A, then reuse `builder-1` for a new membership in A | the rename changes no id, grant or ledger row; the reused name is a new user id; ledger rows resolve by the name timeline (§9) |
 | 23 | Update a row's `org_id` directly in SQL | refused by the immutability trigger; the row and its ledger chain are unchanged |
 
+**Executable scorecard.** Each row above is one named check in
+`crates/ua-server/tests/two_org_matrix.rs`, scored against
+`crates/ua-server/tests/fixtures/two_org_matrix.txt` (`#2792`, slice L1). The
+fixture, not this table, records what passes at a given commit: the test fails
+on any difference from it, and a row moves to `pass` only in the change that
+makes it pass. Measured when the scorecard landed: 13 pass (rows 4, 5, 7, 8,
+9, 10, 14, 15, 19, 20, 21, 22, 23), 6 fail (rows 1, 2, 3, 6, 13, 17) and 4
+not-built (rows 11, 12, 16, 18). Run it with
+`cargo test -p ua-server --test two_org_matrix -- --nocapture` for the
+measured reason of each line. Two notes on the expectations as measured: the
+suspension refusal code is `organization_suspended` (row 10 says
+`org_suspended`), and organization B's people and secrets cannot yet be
+created through tools (`org_member_add` and `github_credential_set` refuse
+every caller in B), so rows 7 and 10 seed B's memberships as fixtures and
+row 16 is not-built.
+
 ### 11. Security findings reconciled
 
 These are the organization-boundary findings the contract has to answer. Each is

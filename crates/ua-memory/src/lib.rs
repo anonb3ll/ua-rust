@@ -44,6 +44,7 @@ pub mod save;
 pub mod schema;
 pub mod scope;
 pub mod search;
+pub mod workbench;
 
 pub use embed::{
     BruteForceIndex, EmbedError, Embedder, HttpEmbedderFactory, HttpEmbedderRequest, NoopEmbedder,
@@ -64,8 +65,9 @@ pub use note::{ledger_label, ledger_originator, ledger_text};
 pub use schema::{
     CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, EPISODES_PART, EPISODES_PART_NAME,
     FEEDBACK_PART_NAME, FEEDBACK_SCHEMA, FEEDBACK_TENANT_PART, IDENTITY_PART, IDENTITY_PART_NAME,
-    IDENTITY_REFS, ORG_SCOPE, SCHEMA, SCOPE_BACKFILL_PART, SCOPE_BACKFILL_PART_NAME, SCOPE_PART,
-    SCOPE_PART_NAME, TENANT_PART, VERSIONS_SCHEMA, org_parts, schema_parts,
+    IDENTITY_REFS, LINKS_PART, LINKS_PART_NAME, LINKS_TENANT_PART, ORG_SCOPE, SCHEMA, SCOPE_BACKFILL_PART,
+    SCOPE_BACKFILL_PART_NAME, SCOPE_PART, SCOPE_PART_NAME, TENANT_PART, VERSIONS_SCHEMA, org_parts,
+    schema_parts,
 };
 
 use ua_core::{UaError, UaResult};

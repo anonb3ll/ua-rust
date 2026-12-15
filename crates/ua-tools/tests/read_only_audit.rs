@@ -87,6 +87,7 @@ const READ_ONLY: &[&str] = &[
     "managed_secret_list",
     "mcp_health_telemetry",
     "mcp_server_list",
+    "memory_conflicts",
     "memory_get",
     "memory_list",
     "memory_prune_candidates",

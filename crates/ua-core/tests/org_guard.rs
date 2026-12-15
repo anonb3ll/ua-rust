@@ -123,6 +123,8 @@ const RESOLVER_ALLOWED: &[(&str, usize)] = &[("ua-server/src/auth.rs", 2)];
 /// the affected row's organization.
 const EVENT_ORG_ALLOWED: &[(&str, &str, usize)] = &[
     ("ua-memory/src/scope.rs", "org", 1),
+    // Contradiction workbench resolve (task #3055): the resolved pair's org.
+    ("ua-memory/src/workbench.rs", "&org", 1),
     ("ua-tools/src/families/vault/ingest.rs", "m.org", 1),
     ("ua-tools/src/families/node_queue/mod.rs", "org", 1),
     ("ua-tools/src/families/managed_secrets.rs", "org", 2),
