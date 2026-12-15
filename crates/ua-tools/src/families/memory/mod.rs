@@ -25,6 +25,7 @@ use ua_memory::pack::PackRequest;
 use ua_memory::save::SaveRequest;
 use ua_memory::scope::ReadScope;
 use ua_memory::search::{GetRequest, ListRequest, SearchRequest};
+use ua_memory::workbench::{Resolution, ResolveRequest};
 
 use ua_store::SchemaPart;
 
@@ -40,7 +41,8 @@ pub(crate) use ua_memory::mark_untrusted;
 pub use ua_memory::models;
 pub use ua_memory::schema::{
     CHUNKS_SCHEMA, CHUNKS_TENANT_PART, EMBEDDINGS_SCHEMA, EPISODES_PART, EPISODES_PART_NAME, FEEDBACK_SCHEMA,
-    FEEDBACK_TENANT_PART, ORG_SCOPE, SCHEMA, SCOPE_BACKFILL_PART, SCOPE_PART, TENANT_PART, VERSIONS_SCHEMA,
+    FEEDBACK_TENANT_PART, LINKS_PART, LINKS_PART_NAME, LINKS_TENANT_PART, ORG_SCOPE, SCHEMA,
+    SCOPE_BACKFILL_PART, SCOPE_PART, TENANT_PART, VERSIONS_SCHEMA,
 };
 pub use ua_memory::scope;
 
@@ -56,6 +58,7 @@ pub fn register(r: &mut Registry) {
     register_search(r);
     register_lifecycle(r);
     register_distill(r);
+    register_workbench(r);
     register_maintenance(r);
     register_pack(r);
 }
@@ -620,6 +623,90 @@ fn register_distill(r: &mut Registry) {
     );
 }
 
+// ── contradiction workbench (memory_conflicts / memory_conflict_resolve) ──
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConflictsArgs {
+    /// Include proposed contradictions (`proposed = true`), not only accepted
+    /// ones. Default true.
+    pub include_proposed: Option<bool>,
+    /// Maximum pairs returned, 1-200 (default 50).
+    pub limit: Option<i64>,
+}
+
+async fn memory_conflicts(ctx: ToolCtx, a: ConflictsArgs) -> UaResult<Value> {
+    ua_memory::workbench::list_conflicts(
+        ctx.hub.db(),
+        &ctx.caller,
+        a.include_proposed.unwrap_or(true),
+        a.limit,
+    )
+    .await
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ConflictResolveArgs {
+    /// Note A of the contradiction pair (either orientation of the link).
+    pub a_id: String,
+    /// Note B of the contradiction pair.
+    pub b_id: String,
+    /// `accept` (a proposed contradiction), `supersede_a` (A is kept and
+    /// supersedes B), `supersede_b` (B is kept and supersedes A), `both_valid`
+    /// (both stay valid over different ranges), or `dismiss`.
+    pub resolution: String,
+    /// For `both_valid` only: the boundary instant (ISO date or datetime).
+    /// Defaults to the later note's valid_from when set, else the clock.
+    pub split_at: Option<String>,
+}
+
+async fn memory_conflict_resolve(ctx: ToolCtx, a: ConflictResolveArgs) -> UaResult<Value> {
+    let resolution = Resolution::parse(&a.resolution)?;
+    ua_memory::workbench::resolve_conflict(
+        ctx.hub.db(),
+        ctx.hub.cfg(),
+        &ctx.caller,
+        ResolveRequest { a_id: a.a_id, b_id: a.b_id, resolution, split_at: a.split_at },
+    )
+    .await
+}
+
+fn register_workbench(r: &mut Registry) {
+    r.add(
+        tool(
+            "memory_conflicts",
+            "List open contradiction pairs you can see (both notes visible), including proposed \
+             contradictions marked proposed=true. Omit proposed ones with include_proposed=false. \
+             Each item carries src_id/dst_id, proposed, actor, created_at, both notes' summaries \
+             and an HTML-escaped `escaped` rendering of both notes for a review inbox (titles and \
+             content never become markup). Order: link creation time, then ids. Returns \
+             {conflicts, count, limit, include_proposed}. Read-only.",
+            memory_conflicts,
+        )
+        .family("memory")
+        .read_only(),
+    );
+    r.add(
+        tool(
+            "memory_conflict_resolve",
+            "Resolve an open contradiction between notes a_id and b_id (either link orientation). \
+             resolution: accept (a proposed contradiction -> writes it into memory.contradicts of \
+             the asserting source note and deletes the proposed row), supersede_a (A is kept and \
+             supersedes B; B is marked superseded by A), supersede_b (B is kept and supersedes A), \
+             both_valid (both stay valid: sets valid_to on the earlier note and valid_from on the \
+             later one, default boundary the later note's valid_from or now; pass split_at to \
+             choose it), dismiss (closes the pair). Every action closes the contradiction link; \
+             accept keeps the accepted edge. The resolver must own both notes, or be a verified \
+             human who can see both and holds team_lead or above in the organization. Records \
+             the resolver as actor. Returns {resolved, resolution, a_id, b_id, link_proposed, \
+             extra}.",
+            memory_conflict_resolve,
+        )
+        .family("memory"),
+    );
+}
+
 // ── context_pack ───────────────────────────────────────────────────────────
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -675,8 +762,10 @@ fn register_pack(r: &mut Registry) {
              ref task:<task_id> (highest salience first), then notes matching the task's title and the query by \
              scoped BM25 (all-terms matches first), then decisions: org-visible notes tagged decision with \
              salience >= 0.7 that a verified human owns or marked helpful (highest salience first), then your \
-             own episodes from the last 14 days (newest first). A note appears once, in its first section. \
-             Ties break by note id; the same notes, feedback and as_of give \
+             own episodes from the last 14 days (newest first), then the far side of each open, accepted \
+             contradiction touching a note already in the pack (deduplicated). A note appears once, in its \
+             first section. Proposed contradictions never enter the pack. Ties break by note id; the same \
+             notes, feedback and as_of give \
              the same pack. Only notes you can read (your organization's org notes and your own private notes; no \
              deleted, superseded or expired notes) are considered. Budget: 4 characters per token over title \
              and content; the pack stops at the first note that does not fit (stopped_at names it) and never \

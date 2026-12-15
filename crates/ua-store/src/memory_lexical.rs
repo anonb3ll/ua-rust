@@ -1312,6 +1312,79 @@ pub fn episode_refs_scoped(
     Ok(out)
 }
 
+/// A candidate of `context_pack`'s contradictions section
+/// ([`open_contradiction_refs_scoped`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContradictionRef {
+    /// The note not already in the pack: the far side of the contradiction.
+    pub other_id: String,
+    /// The note already included that the contradiction touches.
+    pub counterpart_id: String,
+    /// The link's `src_id` (the asserting note).
+    pub src_id: String,
+    /// The link's `dst_id`.
+    pub dst_id: String,
+    /// When the accepted link was mirrored.
+    pub created_at: String,
+}
+
+/// Open, accepted `contradicts` links touching any of `included_ids` whose
+/// far side is eligible under `elig`, for `context_pack`'s contradictions
+/// section (`docs/memory.md` §6 section 4, task #3055). A link touching two
+/// included notes yields the second side as `other_id`, which the caller
+/// already holds and skips. Proposed links are excluded (they do not
+/// attenuate and are not accepted contradictions). Ordered by link creation
+/// then ids, at most `limit`. The eligibility predicate is the one the scoped
+/// lexical corpus uses, applied to the far side, so a note the caller cannot
+/// see is never returned. A read only: it writes no counter.
+pub fn open_contradiction_refs_scoped(
+    conn: &Connection,
+    elig: &MemoryEligibility,
+    included_ids: &[String],
+    limit: i64,
+) -> UaResult<Vec<ContradictionRef>> {
+    if limit <= 0 || included_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let included = serde_json::to_string(included_ids)
+        .map_err(|e| ua_core::UaError::internal(format!("encode included ids: {e}")))?;
+    let (filter_sql, mut p) = build_eligibility_sql(elig);
+    let sql = format!(
+        "WITH inc AS (SELECT value FROM json_each(?)) \
+         SELECT l.src_id, l.dst_id, l.created_at, \
+                CASE WHEN l.src_id IN (SELECT value FROM inc) THEN l.dst_id ELSE l.src_id END AS other, \
+                CASE WHEN l.src_id IN (SELECT value FROM inc) THEN l.src_id ELSE l.dst_id END AS counterpart \
+           FROM memory_links l \
+          WHERE l.rel = 'contradicts' AND l.proposed = 0 AND l.retired_at IS NULL \
+            AND (l.src_id IN (SELECT value FROM inc) OR l.dst_id IN (SELECT value FROM inc)) \
+            AND EXISTS (SELECT 1 FROM memory m \
+                         WHERE m.id = CASE WHEN l.src_id IN (SELECT value FROM inc) \
+                                           THEN l.dst_id ELSE l.src_id END \
+                           AND {filter_sql}) \
+          ORDER BY l.created_at, l.src_id, l.dst_id, other \
+          LIMIT ?"
+    );
+    let mut binds = vec![SqlValue::Text(included)];
+    binds.append(&mut p);
+    binds.push(SqlValue::Integer(limit));
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(binds.iter()))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(ContradictionRef {
+            other_id: row.get(3)?,
+            counterpart_id: row.get(4)?,
+            src_id: row.get(0)?,
+            dst_id: row.get(1)?,
+            created_at: row.get(2)?,
+        });
+        if out.len() as i64 >= limit {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// Bulk-insert `count` synthetic notes in a single transaction for the
 /// 100,000-note stopword-heavy lexical latency benchmark (`docs/memory.md` §3,
 /// acceptance item 29).
