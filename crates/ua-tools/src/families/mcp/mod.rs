@@ -1710,10 +1710,10 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE orgs (id TEXT, status TEXT);
              CREATE TABLE users (id TEXT, status TEXT);
-             CREATE TABLE org_memberships (org_id TEXT, user_id TEXT, name TEXT, role TEXT);
+             CREATE TABLE org_memberships (org_id TEXT, user_id TEXT, name TEXT, role TEXT, profile TEXT);
              INSERT INTO orgs VALUES ('default', 'active');
              INSERT INTO users VALUES ('usr_ops', 'active');
-             INSERT INTO org_memberships VALUES ('default', 'usr_ops', 'renamed-ops', 'org_owner');",
+             INSERT INTO org_memberships VALUES ('default', 'usr_ops', 'renamed-ops', 'org_owner', NULL);",
         )
         .unwrap();
 
