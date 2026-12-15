@@ -18,6 +18,10 @@
 //!    team to resolve.
 //! 4. **episodes**: the caller's own episode notes (`memory_distill`) from
 //!    the last 14 days, newest first, ties by note id.
+//! 5. **contradictions**: the far side of each open, accepted contradiction
+//!    touching a note already in the pack, after episodes, deduplicated,
+//!    eligible far sides only, deterministic order (`docs/memory.md` §6
+//!    section 4, task #3055). Proposed contradictions are never included.
 //!
 //! A note already in an earlier section is not repeated in a later one.
 //!
@@ -75,6 +79,8 @@ const DECISION_CANDIDATES: i64 = 200;
 /// Most episodes considered and the age window the design gives them.
 const EPISODE_CANDIDATES: i64 = 50;
 const EPISODE_AGE_DAYS: f64 = 14.0;
+/// Most open accepted contradiction refs considered.
+const CONTRADICTION_CANDIDATES: i64 = 50;
 /// The tag that marks a decision note.
 pub const DECISION_TAG: &str = "decision";
 /// Lowest salience a decision needs to enter the pack.
@@ -177,6 +183,19 @@ fn episodes(
     Ok(out)
 }
 
+fn contradictions(
+    conn: &Connection,
+    elig: &Eligibility,
+    included: &[String],
+) -> UaResult<Vec<memory_lexical::ContradictionRef>> {
+    memory_lexical::open_contradiction_refs_scoped(
+        conn,
+        &store_eligibility(elig),
+        included,
+        CONTRADICTION_CANDIDATES,
+    )
+}
+
 fn candidates(
     conn: &Connection,
     elig: &Eligibility,
@@ -214,6 +233,21 @@ fn candidates(
             id: e.id,
             section: "episodes",
             why: format!("your episode {}, updated {}", e.episode_key, e.updated_at),
+        });
+    }
+    // Section 4: open, accepted contradictions touching anything already in
+    // the pack. The far side of each link is the candidate; a far side
+    // already in an earlier section (or from an earlier link) is skipped.
+    let included: Vec<String> = out.iter().map(|c| c.id.clone()).collect();
+    let mut seen: HashSet<String> = included.iter().cloned().collect();
+    for c in contradictions(conn, elig, &included)? {
+        if !seen.insert(c.other_id.clone()) {
+            continue;
+        }
+        out.push(Candidate {
+            id: c.other_id,
+            section: "contradictions",
+            why: format!("open contradiction with {} (accepted)", c.counterpart_id),
         });
     }
     Ok(out)
