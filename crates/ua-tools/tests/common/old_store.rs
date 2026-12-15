@@ -56,5 +56,6 @@ pub fn people_parts() -> Vec<&'static str> {
     names.push(ua_tools::families::messaging::MAILBOX_ADDRESS_SCHEMA.name);
     names.push(ua_tools::families::node_queue::REQUESTER_SCHEMA.name);
     names.push(ua_tools::families::governance::PRINCIPAL_IDS_SCHEMA.name);
+    names.push(ua_tools::families::memory::EPISODES_PART.name);
     names
 }

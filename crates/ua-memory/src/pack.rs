@@ -1,7 +1,7 @@
 //! `context_pack`, slices P2 and P3 (`docs/memory.md` §6): the memory an
 //! agent should start a task with, cut to a token budget.
 //!
-//! Three sections, in this order:
+//! Five sections, in this order:
 //!
 //! 1. **task**: notes carrying the evidence ref `task:<id>`, highest salience
 //!    first, ties by note id;
@@ -16,6 +16,8 @@
 //!    highest salience first, ties by note id. The design's `team` reach waits
 //!    for `memory.scope.v2`: no note can be `team`-visible yet, so there is no
 //!    team to resolve.
+//! 4. **episodes**: the caller's own episode notes (`memory_distill`) from
+//!    the last 14 days, newest first, ties by note id.
 //!
 //! A note already in an earlier section is not repeated in a later one.
 //!
@@ -70,6 +72,9 @@ pub const MAX_BUDGET: i64 = 200_000;
 const TASK_CANDIDATES: i64 = 200;
 /// Most decision candidates considered.
 const DECISION_CANDIDATES: i64 = 200;
+/// Most episodes considered and the age window the design gives them.
+const EPISODE_CANDIDATES: i64 = 50;
+const EPISODE_AGE_DAYS: f64 = 14.0;
 /// The tag that marks a decision note.
 pub const DECISION_TAG: &str = "decision";
 /// Lowest salience a decision needs to enter the pack.
@@ -90,6 +95,10 @@ pub struct PackRequest {
     pub budget: i64,
     /// ISO datetime with a UTC offset: pack as of that instant.
     pub as_of: Option<String>,
+    /// The caller's verified label, for selecting its own episodes.
+    pub caller_label: Option<String>,
+    /// The caller's verified agent id (when its credential names one).
+    pub caller_agent_id: Option<String>,
 }
 
 /// Estimated tokens of a note: its embedded text (title, blank line,
@@ -136,14 +145,46 @@ fn decisions(conn: &Connection, elig: &Eligibility) -> UaResult<Vec<memory_lexic
     memory_lexical::decision_refs_scoped(conn, &store, DECISION_MIN_SALIENCE, DECISION_CANDIDATES)
 }
 
+/// Episode candidates, through `ua-store`'s scoped repository read under
+/// the same eligibility. The caller's own episodes are its agent-owned
+/// notes authored by its verified label; the 14-day window ends at `as_of`
+/// when given, else at `now`.
+fn episodes(
+    conn: &Connection,
+    elig: &Eligibility,
+    req: &PackRequest,
+) -> UaResult<Vec<memory_lexical::EpisodeRef>> {
+    let Some(label) = req.caller_label.as_deref() else { return Ok(Vec::new()) };
+    let reference = elig.as_of.as_deref().unwrap_or(elig.now.as_str());
+    let clock = ua_core::time::Clock::fixed(reference).unwrap_or_default();
+    let since = note::days_ago(&clock, EPISODE_AGE_DAYS);
+    let rows = memory_lexical::episode_refs_scoped(
+        conn,
+        &store_eligibility(elig),
+        req.caller_agent_id.as_deref(),
+        &since,
+        EPISODE_CANDIDATES,
+    )?;
+    let mut out = Vec::new();
+    for row in rows {
+        if row.author.as_deref() == Some(label) {
+            out.push(row);
+            if out.len() as i64 >= EPISODE_CANDIDATES {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn candidates(
     conn: &Connection,
     elig: &Eligibility,
-    task_id: Option<i64>,
+    req: &PackRequest,
     tokens: &[String],
 ) -> UaResult<Vec<Candidate>> {
     let mut out: Vec<Candidate> = Vec::new();
-    if let Some(t) = task_id {
+    if let Some(t) = req.task_id {
         for id in task_note_ids(conn, elig, t)? {
             out.push(Candidate { id, section: "task", why: format!("evidence ref task:{t}") });
         }
@@ -162,6 +203,17 @@ fn candidates(
             id: d.id,
             section: "decisions",
             why: format!("decision, salience {:.2}, {by}", d.salience),
+        });
+    }
+    let taken: HashSet<String> = out.iter().map(|c| c.id.clone()).collect();
+    for e in episodes(conn, elig, req)? {
+        if taken.contains(&e.id) {
+            continue;
+        }
+        out.push(Candidate {
+            id: e.id,
+            section: "episodes",
+            why: format!("your episode {}, updated {}", e.episode_key, e.updated_at),
         });
     }
     Ok(out)
@@ -201,7 +253,7 @@ fn title_candidates(
 }
 
 fn build(conn: &Connection, req: &PackRequest, elig: &Eligibility, tokens: &[String]) -> UaResult<Value> {
-    let cands = candidates(conn, elig, req.task_id, tokens)?;
+    let cands = candidates(conn, elig, req, tokens)?;
     let budget = req.budget as usize;
     let mut used = 0usize;
     let mut kept: Vec<(Candidate, Note, usize)> = Vec::new();

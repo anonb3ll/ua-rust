@@ -273,8 +273,25 @@ pub fn org_parts() -> Vec<Part> {
         SCOPE_PART.into(),
         FEEDBACK_SCHEMA.into(),
         FEEDBACK_TENANT_PART.into(),
+        EPISODES_PART.into(),
     ]
 }
+
+/// The name of [`EPISODES_PART`].
+pub const EPISODES_PART_NAME: &str = "memory.episodes.v1";
+
+/// `memory.episodes.v1` (`docs/memory.md` §6, Distillation and Episodes):
+/// one `memory_distill` note per session or run. `episode_key` is
+/// `session:<id>` or `run:<id>`; the partial unique index makes concurrent
+/// first distillations for the same session/run leave one note.
+pub const EPISODES_PART: SchemaPart = SchemaPart {
+    name: EPISODES_PART_NAME,
+    sql: "
+ALTER TABLE memory ADD COLUMN episode_key TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS memory_episode_key
+    ON memory (org_id, episode_key) WHERE episode_key IS NOT NULL;
+",
+};
 
 /// The name of [`FEEDBACK_SCHEMA`].
 pub const FEEDBACK_PART_NAME: &str = "memory.feedback.v1";

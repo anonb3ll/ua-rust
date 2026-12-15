@@ -123,6 +123,52 @@ impl H {
         self.ok(who, "task_add", json!({ "title": title, "project": "web" })).await["id"].as_i64().unwrap()
     }
 
+    async fn session(&self, who: &Caller, extra: Value) -> String {
+        let mut args = json!({ "kind": "interactive" });
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        self.ok(who, "session_start", args).await["session_id"].as_str().unwrap().to_string()
+    }
+
+    fn episode_count(&self, key: &str) -> i64 {
+        let key = key.to_string();
+        self.hub
+            .db()
+            .read(move |c| {
+                Ok(c.query_row("SELECT COUNT(*) FROM memory WHERE episode_key = ?1", [&key], |r| r.get(0))?)
+            })
+            .unwrap()
+    }
+
+    fn set_episode_updated(&self, id: &str, ts: &str) {
+        let (id, ts) = (id.to_string(), ts.to_string());
+        self.hub
+            .db()
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE memory SET created_at = ?1, updated_at = ?1, valid_from = ?1 WHERE id = ?2",
+                    rusqlite::params![ts, id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn add_run(&self, run_id: &str, task_id: i64, agent: &str, agent_id: Option<&str>, org: &str) {
+        self.hub
+            .db()
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, created_at, \
+                     updated_at, org_id, agent_id) VALUES (?1, ?2, ?3, 'running', ?3, ?4, ?4, ?5, ?6)",
+                    rusqlite::params![run_id, task_id, agent, CLOCK, org, agent_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
     /// Agent `label` of `org` with a credential naming its agent id, so it
     /// can own `private` notes.
     async fn bound(&self, label: &str, org: &str) -> Caller {
@@ -867,4 +913,169 @@ async fn memory_feedback_records_one_event_per_call_with_the_actor_type() {
             CLOCK.into()
         )]
     );
+}
+
+#[tokio::test]
+async fn memory_distill_creates_one_episode_and_repeat_updates_it() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let t = h.task(&a, "Episode task").await;
+    let sid = h.session(&a, json!({ "task_id": t })).await;
+    let key = format!("session:{sid}");
+    let first = h
+        .ok(
+            &a,
+            "memory_distill",
+            json!({
+                "session_id": sid,
+                "outcome": "shipped the parser",
+                "decisions": ["keep the scope"],
+                "learnings": ["tests first"],
+                "open_questions": ["which grammar?"],
+            }),
+        )
+        .await;
+    assert_eq!(first["created"], true, "{first}");
+    assert_eq!(first["episode_key"], key.as_str(), "{first}");
+    let id = first["id"].as_str().unwrap().to_string();
+    assert_eq!(h.episode_count(&key), 1);
+    let got = h.ok(&a, "memory_get", json!({ "id": id })).await;
+    assert_eq!(got["title"], format!("Episode: {key}").as_str(), "{got}");
+    let content = got["content"].as_str().unwrap();
+    assert!(content.contains("## Outcome\nshipped the parser"), "{content}");
+    assert!(content.contains("## Decisions\n- keep the scope"), "{content}");
+    assert!(content.contains("## Learnings\n- tests first"), "{content}");
+    assert!(content.contains("## Open questions\n- which grammar?"), "{content}");
+    assert_eq!(got["evidence"], json!([format!("session:{sid}"), format!("task:{t}")]), "{got}");
+    assert_eq!(got["owner_type"], "agent", "{got}");
+    assert_eq!(got["owner_id"].as_str(), a.principal_id.as_deref(), "{got}");
+    assert_eq!(got["visibility"], "org", "{got}");
+
+    let second = h
+        .ok(&a, "memory_distill", json!({ "session_id": sid, "outcome": "shipped the parser and tests" }))
+        .await;
+    assert_eq!(second["created"], false, "{second}");
+    assert_eq!(second["id"], id.as_str(), "{second}");
+    assert_eq!(h.episode_count(&key), 1);
+    let got = h.ok(&a, "memory_get", json!({ "id": id })).await;
+    assert!(got["content"].as_str().unwrap().contains("and tests"), "{got}");
+}
+
+#[tokio::test]
+async fn memory_distill_two_concurrent_first_calls_leave_one_episode() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let sid = h.session(&a, json!({})).await;
+    let key = format!("session:{sid}");
+    let one = h.call(&a, "memory_distill", json!({ "session_id": sid, "outcome": "first" }));
+    let two = h.call(&a, "memory_distill", json!({ "session_id": sid, "outcome": "second" }));
+    let (r1, r2) = tokio::join!(one, two);
+    let (r1, r2) = (r1.unwrap(), r2.unwrap());
+    assert_eq!(r1["id"], r2["id"], "{r1} {r2}");
+    assert_eq!(h.episode_count(&key), 1);
+}
+
+#[tokio::test]
+async fn memory_distill_refuses_oversized_fields_and_wrong_owners() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let other = h.bound(OTHER, DEFAULT_ORG).await;
+    let sid = h.session(&a, json!({})).await;
+    let big = "a".repeat(4001);
+    let e = h.call(&a, "memory_distill", json!({ "session_id": sid, "outcome": big })).await.unwrap_err();
+    assert_eq!(e.code(), "invalid_argument", "{e}");
+    let items: Vec<String> = vec!["b".repeat(1001)];
+    let e = h.call(&a, "memory_distill", json!({ "session_id": sid, "decisions": items })).await.unwrap_err();
+    assert_eq!(e.code(), "invalid_argument", "{e}");
+    let e = h.call(&a, "memory_distill", json!({ "session_id": sid })).await.unwrap_err();
+    assert_eq!(e.code(), "invalid_argument", "{e}");
+    let e = h
+        .call(&other, "memory_distill", json!({ "session_id": sid, "outcome": "not mine" }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.reason_code(), Some("not_owner"), "{e}");
+    let e = h
+        .call(&human(), "memory_distill", json!({ "session_id": sid, "outcome": "not an agent" }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.reason_code(), Some("agent_only"), "{e}");
+    let e = h
+        .call(&a, "memory_distill", json!({ "session_id": sid, "run_id": "r", "outcome": "both" }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), "invalid_argument", "{e}");
+}
+
+#[tokio::test]
+async fn memory_distill_run_requires_run_owner() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let other = h.bound(OTHER, DEFAULT_ORG).await;
+    let t = h.task(&a, "Run task").await;
+    h.add_run("run-pack-1", t, AGENT, a.principal_id.as_deref(), DEFAULT_ORG);
+    let ok = h.ok(&a, "memory_distill", json!({ "run_id": "run-pack-1", "outcome": "run finished" })).await;
+    assert_eq!(ok["episode_key"], "run:run-pack-1", "{ok}");
+    let got = h.ok(&a, "memory_get", json!({ "id": ok["id"] })).await;
+    assert_eq!(got["evidence"], json!(["run:run-pack-1"]), "{got}");
+    let e = h
+        .call(&other, "memory_distill", json!({ "run_id": "run-pack-1", "outcome": "not mine" }))
+        .await
+        .unwrap_err();
+    assert_eq!(e.reason_code(), Some("not_owner"), "{e}");
+}
+
+#[tokio::test]
+async fn context_pack_episodes_are_own_recent_and_respect_as_of_and_budget() {
+    let h = H::new();
+    let a = h.bound(AGENT, DEFAULT_ORG).await;
+    let b = h.bound(OTHER, DEFAULT_ORG).await;
+    let sa = h.session(&a, json!({})).await;
+    let sb = h.session(&b, json!({})).await;
+    let ea = h.ok(&a, "memory_distill", json!({ "session_id": sa, "outcome": "alpha episode body" })).await;
+    let eb = h.ok(&b, "memory_distill", json!({ "session_id": sb, "outcome": "beta episode body" })).await;
+    let q = json!({ "query": "zzznomatchfake", "budget": 100_000 });
+    let pa = h.ok(&a, "context_pack", q.clone()).await;
+    assert_eq!(ids(&pa), [ea["id"].as_str().unwrap()], "{pa}");
+    assert_eq!(sections(&pa), ["episodes"], "{pa}");
+    assert_eq!(pa["items"][0]["citation"]["section"], "episodes", "{pa}");
+    assert!(pa["items"][0]["why"].as_str().unwrap().contains(&format!("session:{sa}")), "{pa}");
+    let pb = h.ok(&b, "context_pack", q.clone()).await;
+    assert_eq!(ids(&pb), [eb["id"].as_str().unwrap()], "{pb}");
+
+    // Building the pack leaves every counter unchanged.
+    let before = h.counters();
+    let _ = h.ok(&a, "context_pack", q.clone()).await;
+    assert_eq!(h.counters(), before);
+
+    // Older than 14 days from now: excluded.
+    let id = ea["id"].as_str().unwrap();
+    let old = "2026-05-10T00:00:00+00:00";
+    h.set_episode_updated(id, old);
+    let p = h.ok(&a, "context_pack", q.clone()).await;
+    assert!(ids(&p).is_empty(), "{p}");
+
+    // The window ends at as_of: ten days before it is in, twenty-two is out.
+    let mid = "2026-05-20T00:00:00+00:00";
+    h.set_episode_updated(id, mid);
+    let in_window = json!({
+        "query": "zzznomatchfake",
+        "budget": 100_000,
+        "as_of": "2026-05-30T00:00:00+00:00"
+    });
+    let p = h.ok(&a, "context_pack", in_window).await;
+    assert_eq!(ids(&p), [id], "{p}");
+    let out_window = json!({
+        "query": "zzznomatchfake",
+        "budget": 100_000,
+        "as_of": "2026-06-10T00:00:00+00:00"
+    });
+    let p = h.ok(&a, "context_pack", out_window).await;
+    assert!(ids(&p).is_empty(), "{p}");
+
+    // A budget too small stops at the episode and never truncates it.
+    h.set_episode_updated(id, CLOCK);
+    let p = h.ok(&a, "context_pack", json!({ "query": "zzznomatchfake", "budget": 1 })).await;
+    assert!(ids(&p).is_empty(), "{p}");
+    assert_eq!(p["stopped_at"]["section"], "episodes", "{p}");
+    assert_eq!(p["stopped_at"]["id"], id, "{p}");
 }

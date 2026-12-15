@@ -78,6 +78,10 @@ pub struct SaveRequest {
     /// visibility of the note it supersedes; on update, omitted keeps it.
     /// Only the owner widens a note. `team` is not available yet.
     pub visibility: Option<String>,
+    /// On create only: the episode key (`session:<id>` or `run:<id>`) that
+    /// makes this note a `memory_distill` episode. Set only by
+    /// [`crate::distill`]; immutable and never accepted from `memory_save`.
+    pub episode_key: Option<String>,
 }
 
 /// Validated arguments.
@@ -103,6 +107,7 @@ struct Prepared {
     evidence_replace: bool,
     expected_revision: Option<String>,
     visibility: Option<Visibility>,
+    episode_key: Option<String>,
 }
 
 fn unit_interval(v: Option<f64>, field: &str) -> UaResult<Option<f64>> {
@@ -178,6 +183,22 @@ impl Prepared {
         if a.expires_at.is_some() && a.clear_expires_at {
             return Err(UaError::invalid("pass either expires_at or clear_expires_at=True, not both"));
         }
+        let episode_key = match a.episode_key {
+            None => None,
+            Some(k) => {
+                if a.id.is_some() {
+                    return Err(UaError::invalid("episode_key is only set on creation"));
+                }
+                let key = k.trim().to_string();
+                let valid = key
+                    .split_once(':')
+                    .is_some_and(|(kind, id)| matches!(kind, "session" | "run") && !id.trim().is_empty());
+                if !valid {
+                    return Err(UaError::invalid("episode_key must be session:<id> or run:<id>"));
+                }
+                Some(key)
+            }
+        };
         let expires_at =
             a.expires_at.as_deref().map(|v| note::parse_instant(v, "expires_at", true)).transpose()?;
         let tags = a.tags.map(|t| {
@@ -229,6 +250,7 @@ impl Prepared {
             evidence_replace: a.evidence_replace,
             expected_revision: a.expected_revision,
             visibility,
+            episode_key,
         })
     }
 }
@@ -985,6 +1007,9 @@ fn create(
     )?;
     if let Some(author_id) = author_id {
         ua_store::principal_ids::set_memory_author_id(tx, org, &id, author_id)?;
+    }
+    if let Some(episode_key) = &p.episode_key {
+        ua_store::memory_episodes::set_episode_key(tx, org, &id, episode_key)?;
     }
 
     if let Some(target) = &target {

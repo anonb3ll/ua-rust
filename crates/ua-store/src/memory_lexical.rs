@@ -1250,6 +1250,68 @@ pub fn decision_refs_scoped(
     Ok(out)
 }
 
+/// A candidate of `context_pack`'s episodes section ([`episode_refs_scoped`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpisodeRef {
+    /// The note id.
+    pub id: String,
+    /// `session:<id>` or `run:<id>`.
+    pub episode_key: String,
+    /// The note's `updated_at`.
+    pub updated_at: String,
+    /// Attribution only; the caller filters its own episodes in Rust.
+    pub author: Option<String>,
+}
+
+/// The caller's own episode notes admitted by `elig`, for `context_pack`'s
+/// episodes section (`docs/memory.md` §6): notes with `episode_key` set,
+/// owned by the caller's agent principal, updated at or after `since`.
+/// Newest first, ties by note id, at most `limit`. `elig.author` is not used
+/// here; the caller compares the returned attribution in Rust (SQL does not
+/// key on principal labels). The eligibility predicate is the one the scoped
+/// lexical corpus uses, so a note the caller cannot see is never returned.
+/// A read only: it writes no counter.
+pub fn episode_refs_scoped(
+    conn: &Connection,
+    elig: &MemoryEligibility,
+    owner_agent_id: Option<&str>,
+    since: &str,
+    limit: i64,
+) -> UaResult<Vec<EpisodeRef>> {
+    if limit <= 0 {
+        return Ok(Vec::new());
+    }
+    let (filter_sql, mut p) = build_eligibility_sql(elig);
+    let sql = format!(
+        "SELECT m.id, m.episode_key, m.updated_at, m.author
+         FROM memory m WHERE {filter_sql}
+         AND m.episode_key IS NOT NULL
+         AND m.owner_type = 'agent'
+         AND m.owner_id IS ?
+         AND m.updated_at >= ?
+         ORDER BY m.updated_at DESC, m.id ASC
+         LIMIT ?"
+    );
+    p.push(owner_agent_id.map_or(SqlValue::Null, |s| SqlValue::Text(s.to_string())));
+    p.push(SqlValue::Text(since.to_string()));
+    p.push(SqlValue::Integer(limit.saturating_mul(4)));
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(p.iter()))?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(EpisodeRef {
+            id: row.get(0)?,
+            episode_key: row.get(1)?,
+            updated_at: row.get(2)?,
+            author: row.get(3)?,
+        });
+        if out.len() as i64 >= limit.saturating_mul(4) {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// Bulk-insert `count` synthetic notes in a single transaction for the
 /// 100,000-note stopword-heavy lexical latency benchmark (`docs/memory.md` §3,
 /// acceptance item 29).

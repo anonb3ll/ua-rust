@@ -394,6 +394,10 @@ pub fn schema_parts() -> Vec<Part> {
     parts.push(families::messaging::MAILBOX_ADDRESS_SCHEMA.into());
     parts.push(families::node_queue::REQUESTER_SCHEMA.into());
     parts.push(families::governance::PRINCIPAL_IDS_SCHEMA.into());
+    // Episodes (`memory.episodes.v1`, task #3054): the `episode_key` column
+    // and its partial unique index, after the memory scope parts and the
+    // #3016 tail parts.
+    parts.push(families::memory::EPISODES_PART.into());
     parts
 }
 
