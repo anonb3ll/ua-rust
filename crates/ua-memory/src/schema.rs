@@ -274,6 +274,8 @@ pub fn org_parts() -> Vec<Part> {
         FEEDBACK_SCHEMA.into(),
         FEEDBACK_TENANT_PART.into(),
         EPISODES_PART.into(),
+        LINKS_PART.into(),
+        LINKS_TENANT_PART.into(),
     ]
 }
 
@@ -292,6 +294,157 @@ CREATE UNIQUE INDEX IF NOT EXISTS memory_episode_key
     ON memory (org_id, episode_key) WHERE episode_key IS NOT NULL;
 ",
 };
+
+/// The name of [`LINKS_PART`].
+pub const LINKS_PART_NAME: &str = "memory.links.v1";
+
+/// `memory.links.v1` (`docs/memory.md` §4, the link and entity store): the
+/// `memory_entities` and `memory_links` tables, the organization fences and
+/// the accepted-relation mirrors for `supersedes`, `contradicts` and
+/// `evidence`. `memory.superseded_by`, `memory.contradicts` and
+/// `memory:<id>` evidence refs stay authoritative; the mirrors only copy
+/// them. `extends`, `derives` and proposed contradictions live only in
+/// `memory_links`, and a proposed contradiction is never attenuated until it
+/// is accepted. The backfill gives notes that predate this part their edges;
+/// every statement is idempotent.
+pub const LINKS_PART: SchemaPart = SchemaPart {
+    name: LINKS_PART_NAME,
+    sql: "
+CREATE TABLE IF NOT EXISTS memory_entities (
+    org_id  TEXT NOT NULL,
+    note_id TEXT NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+    kind    TEXT NOT NULL,
+    value   TEXT NOT NULL,
+    retired_at TEXT,
+    PRIMARY KEY (note_id, kind, value)
+);
+CREATE TABLE IF NOT EXISTS memory_links (
+    org_id      TEXT NOT NULL,
+    src_id      TEXT NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+    dst_id      TEXT NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+    rel         TEXT NOT NULL
+                CHECK (rel IN ('supersedes','contradicts','evidence','extends','derives')),
+    asserted_by TEXT NOT NULL,
+    proposed    INTEGER NOT NULL DEFAULT 0 CHECK (proposed IN (0,1)),
+    actor       TEXT,
+    created_at  TEXT NOT NULL,
+    retired_at  TEXT,
+    CHECK (src_id != dst_id),
+    CHECK (proposed = 0 OR rel = 'contradicts'),
+    PRIMARY KEY (src_id, dst_id, rel, asserted_by)
+);
+CREATE INDEX IF NOT EXISTS idx_memory_links_dst ON memory_links(org_id, dst_id, rel);
+CREATE INDEX IF NOT EXISTS idx_memory_links_proposed ON memory_links(org_id, rel, proposed, retired_at);
+CREATE TRIGGER IF NOT EXISTS memory_links_org_fence
+BEFORE INSERT ON memory_links
+WHEN NEW.org_id IS NOT (SELECT org_id FROM memory WHERE id = NEW.src_id)
+  OR NEW.org_id IS NOT (SELECT org_id FROM memory WHERE id = NEW.dst_id)
+BEGIN SELECT RAISE(ABORT, 'memory_links org_id differs from its notes'); END;
+CREATE TRIGGER IF NOT EXISTS memory_links_org_fence_update
+BEFORE UPDATE OF org_id, src_id, dst_id ON memory_links
+WHEN NEW.org_id IS NOT (SELECT org_id FROM memory WHERE id = NEW.src_id)
+  OR NEW.org_id IS NOT (SELECT org_id FROM memory WHERE id = NEW.dst_id)
+BEGIN SELECT RAISE(ABORT, 'memory_links org_id differs from its notes'); END;
+CREATE TRIGGER IF NOT EXISTS memory_entities_org_fence
+BEFORE INSERT ON memory_entities
+WHEN NEW.org_id IS NOT (SELECT org_id FROM memory WHERE id = NEW.note_id)
+BEGIN SELECT RAISE(ABORT, 'memory_entities org_id differs from its note'); END;
+CREATE TRIGGER IF NOT EXISTS memory_entities_org_fence_update
+BEFORE UPDATE OF org_id, note_id ON memory_entities
+WHEN NEW.org_id IS NOT (SELECT org_id FROM memory WHERE id = NEW.note_id)
+BEGIN SELECT RAISE(ABORT, 'memory_entities org_id differs from its note'); END;
+CREATE TRIGGER IF NOT EXISTS memory_links_mirror_supersedes
+AFTER UPDATE OF superseded_by ON memory
+WHEN OLD.superseded_by IS NOT NEW.superseded_by
+BEGIN
+    DELETE FROM memory_links
+     WHERE rel = 'supersedes' AND dst_id = NEW.id AND asserted_by = OLD.superseded_by
+       AND OLD.superseded_by IS NOT NEW.superseded_by;
+    INSERT OR IGNORE INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, actor, created_at)
+    SELECT m.org_id, m.id, NEW.id, 'supersedes', m.id, NEW.updated_by, NEW.updated_at
+      FROM memory m
+     WHERE m.id = NEW.superseded_by AND m.org_id = NEW.org_id AND m.id != NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS memory_links_mirror_supersedes_insert
+AFTER INSERT ON memory
+WHEN NEW.superseded_by IS NOT NULL
+BEGIN
+    INSERT OR IGNORE INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, actor, created_at)
+    SELECT m.org_id, m.id, NEW.id, 'supersedes', m.id, NEW.updated_by, NEW.updated_at
+      FROM memory m
+     WHERE m.id = NEW.superseded_by AND m.org_id = NEW.org_id AND m.id != NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS memory_links_mirror_contradicts
+AFTER UPDATE OF contradicts ON memory
+WHEN OLD.contradicts IS NOT NEW.contradicts
+BEGIN
+    DELETE FROM memory_links
+     WHERE rel = 'contradicts' AND proposed = 0 AND asserted_by = NEW.id;
+    INSERT OR IGNORE INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, actor, created_at)
+    SELECT NEW.org_id, NEW.id, m.id, 'contradicts', NEW.id, NEW.updated_by, NEW.updated_at
+      FROM json_each(CASE WHEN NEW.contradicts IS NOT NULL AND json_valid(NEW.contradicts)
+                          THEN NEW.contradicts ELSE '[]' END) j
+      JOIN memory m ON m.id = j.value AND m.org_id = NEW.org_id
+     WHERE NEW.contradicts IS NOT NULL AND m.id != NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS memory_links_mirror_contradicts_insert
+AFTER INSERT ON memory
+WHEN NEW.contradicts IS NOT NULL
+BEGIN
+    INSERT OR IGNORE INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, actor, created_at)
+    SELECT NEW.org_id, NEW.id, m.id, 'contradicts', NEW.id, NEW.updated_by, NEW.updated_at
+      FROM json_each(CASE WHEN json_valid(NEW.contradicts) THEN NEW.contradicts ELSE '[]' END) j
+      JOIN memory m ON m.id = j.value AND m.org_id = NEW.org_id
+     WHERE m.id != NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS memory_links_mirror_evidence
+AFTER UPDATE OF evidence ON memory
+WHEN OLD.evidence IS NOT NEW.evidence
+BEGIN
+    DELETE FROM memory_links
+     WHERE rel = 'evidence' AND proposed = 0 AND asserted_by = NEW.id;
+    INSERT OR IGNORE INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, actor, created_at)
+    SELECT NEW.org_id, NEW.id, m.id, 'evidence', NEW.id, NEW.updated_by, NEW.updated_at
+      FROM json_each(CASE WHEN NEW.evidence IS NOT NULL AND json_valid(NEW.evidence)
+                          THEN NEW.evidence ELSE '[]' END) j
+      JOIN memory m ON m.id = substr(j.value, 8) AND m.org_id = NEW.org_id
+     WHERE NEW.evidence IS NOT NULL AND typeof(j.value) = 'text' AND j.value LIKE 'memory:%'
+       AND m.id != NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS memory_links_mirror_evidence_insert
+AFTER INSERT ON memory
+WHEN NEW.evidence IS NOT NULL
+BEGIN
+    INSERT OR IGNORE INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, actor, created_at)
+    SELECT NEW.org_id, NEW.id, m.id, 'evidence', NEW.id, NEW.updated_by, NEW.updated_at
+      FROM json_each(CASE WHEN json_valid(NEW.evidence) THEN NEW.evidence ELSE '[]' END) j
+      JOIN memory m ON m.id = substr(j.value, 8) AND m.org_id = NEW.org_id
+     WHERE typeof(j.value) = 'text' AND j.value LIKE 'memory:%' AND m.id != NEW.id;
+END;
+INSERT OR IGNORE INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, actor, created_at)
+SELECT s.org_id, s.id, t.id, 'supersedes', s.id, t.updated_by, t.updated_at
+  FROM memory t JOIN memory s ON s.id = t.superseded_by AND s.org_id = t.org_id
+ WHERE s.id != t.id;
+INSERT OR IGNORE INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, actor, created_at)
+SELECT m.org_id, m.id, t.id, 'contradicts', m.id, m.updated_by, m.updated_at
+  FROM memory m
+  JOIN json_each(CASE WHEN json_valid(m.contradicts) THEN m.contradicts ELSE '[]' END) j
+  JOIN memory t ON t.id = j.value AND t.org_id = m.org_id
+ WHERE m.contradicts IS NOT NULL AND t.id != m.id;
+INSERT OR IGNORE INTO memory_links (org_id, src_id, dst_id, rel, asserted_by, actor, created_at)
+SELECT m.org_id, m.id, t.id, 'evidence', m.id, m.updated_by, m.updated_at
+  FROM memory m
+  JOIN json_each(CASE WHEN json_valid(m.evidence) THEN m.evidence ELSE '[]' END) j
+  JOIN memory t ON t.id = substr(j.value, 8) AND t.org_id = m.org_id
+ WHERE m.evidence IS NOT NULL AND typeof(j.value) = 'text' AND j.value LIKE 'memory:%'
+   AND t.id != m.id;
+",
+};
+
+/// `organization.v1.memory_links`: the generated organization triggers and
+/// no-move guards for the two tenant tables of [`LINKS_PART`].
+pub const LINKS_TENANT_PART: Procedure =
+    ua_store::org::tenant_part("organization.v1.memory_links", &["memory_entities", "memory_links"]);
 
 /// The name of [`FEEDBACK_SCHEMA`].
 pub const FEEDBACK_PART_NAME: &str = "memory.feedback.v1";

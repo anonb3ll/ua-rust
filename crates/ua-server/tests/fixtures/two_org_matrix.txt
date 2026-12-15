@@ -1,0 +1,36 @@
+# The expected scorecard of the two-organization acceptance matrix
+# (crates/ua-server/tests/two_org_matrix.rs; docs/organization.md §10).
+#
+# One line per §10 row: <row> <check-id> <status>, status one of pass, fail,
+# not-built. The test fails when its scorecard differs from this file in any
+# line, in either direction. This file is the truth about what works at this
+# commit, and it only moves forward: change a line from not-built or fail to
+# pass in the same change that makes the check pass. A line moves away from
+# pass only to correct an overstated check, in a change whose message says it
+# corrects the scorecard; never to accommodate a product regression. The
+# measured reason of every fail and not-built line is in the test's output
+# (run it with -- --nocapture).
+
+1 agent-label-registered-in-both fail
+2 node-name-registered-in-both fail
+3 b-session-touches-b-only fail
+4 a-listings-carry-no-b-rows pass
+5 b-id-reads-as-missing-to-a pass
+6 b-resource-name-reusable-in-a pass
+7 cross-org-approval-refused pass
+8 forget-then-reregister-is-new-principal pass
+9 auth-off-with-second-org-refuses-to-serve pass
+10 suspended-org-refused-other-unaffected pass
+11 agent-rename-keeps-id-and-grants not-built
+12 pre-migration-backup-restores-both-orgs not-built
+13 person-and-agent-names-are-separate-types pass
+14 delegate-to-other-org-label-is-not-found pass
+15 a-token-cannot-act-in-b pass
+16 a-signed-webhook-to-b-is-bad-signature not-built
+17 hub-recovery-label-ambiguous-id-succeeds fail
+18 rename-then-reuse-resolves-ledger-by-time not-built
+19 local-stdio-and-cli-refused-with-second-org pass
+20 unreadable-policy-refuses-every-org pass
+21 missing-policy-refuses-every-org pass
+22 person-rename-then-reuse-is-new-user pass
+23 org-id-update-refused-by-trigger pass
