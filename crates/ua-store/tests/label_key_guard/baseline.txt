@@ -30,7 +30,7 @@ label_predicate ua-server/src/compat_api.rs 1
 label_predicate ua-store/src/org.rs 2
 label_predicate ua-tools/src/approvals.rs 7
 label_predicate ua-tools/src/families/agents.rs 13
-label_predicate ua-tools/src/families/capability.rs 4
+label_predicate ua-tools/src/families/capability.rs 3
 label_predicate ua-tools/src/families/continuity/conversation.rs 2
 label_predicate ua-tools/src/families/delegation.rs 12
 label_predicate ua-tools/src/families/dispatch/tools.rs 1
