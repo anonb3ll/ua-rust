@@ -332,3 +332,110 @@ fn the_cap_defaults_to_sixteen_and_is_at_least_one() {
     assert!(!ua_server::github_api::is_webhook_path("/api/github/webhook/a/b"));
     assert!(!ua_server::github_api::is_webhook_path("/api/github/webhooks"));
 }
+
+/// §10 row 16: Org B's owner sets B's webhook secret via `github_credential_set`;
+/// delivering a webhook to B's path signed with A's secret returns 401
+/// byte-identical to a bad signature with zero deliveries recorded, while B's
+/// own secret returns 200 OK.
+#[tokio::test]
+async fn row_16_org_b_owner_sets_webhook_secret_and_a_signed_delivery_is_401() {
+    use ua_core::names::PrincipalKind;
+    use ua_core::{ActorKind, Caller, Profile, identity::Transport};
+
+    const SECRET_KEY: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const B_HOOK: &str = "fake-org-b-webhook-not-real-5e10";
+
+    let mut cfg = config(true);
+    cfg.managed_secret_key = Some(SECRET_KEY.to_string().into());
+    let hub = hub_with_orgs(cfg);
+    hub.state
+        .hub
+        .db()
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO users (id, status, bootstrap, created_at)
+                 VALUES ('u-b-owner', 'active', 0, '2026-01-01T00:00:00+00:00'),
+                        ('u-b-member', 'active', 0, '2026-01-01T00:00:00+00:00');
+                 INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at)
+                 VALUES ('org-b', 'u-b-owner', 'b-owner', 'org_owner', 'operator', '2026-01-01T00:00:00+00:00'),
+                        ('org-b', 'u-b-member', 'b-member', 'member', 'operator', '2026-01-01T00:00:00+00:00');",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let b_person = |user_id: &str, name: &str| Caller {
+        label: name.into(),
+        kind: ActorKind::Person,
+        profile: Profile::Operator,
+        enforce_profile: false,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: "org-b".into(),
+        principal_kind: Some(PrincipalKind::User),
+        principal_id: Some(user_id.into()),
+    };
+
+    // A non-admin member of B is still refused `operator_only`.
+    let member_err = hub
+        .state
+        .registry
+        .call(
+            &hub.state.hub,
+            &b_person("u-b-member", "b-member"),
+            "github_credential_set",
+            json!({ "kind": "webhook_secret", "value": B_HOOK }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(member_err.reason_code(), Some("operator_only"), "{member_err:?}");
+
+    // B's org_owner sets B's webhook secret cleanly.
+    let set = hub
+        .state
+        .registry
+        .call(
+            &hub.state.hub,
+            &b_person("u-b-owner", "b-owner"),
+            "github_credential_set",
+            json!({ "kind": "webhook_secret", "value": B_HOOK }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set["state"], "configured", "{set}");
+
+    let with_a = answer(&hub, ping("/api/github/webhook/org-b", Some(HUB_HOOK), "r16-a")).await;
+    let wrong = answer(&hub, ping("/api/github/webhook/org-b", Some(WRONG_HOOK), "r16-w")).await;
+    assert_eq!(with_a.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(with_a, wrong, "A-signed delivery to B must be byte-identical to a bad signature");
+
+    let recorded: i64 = hub
+        .state
+        .hub
+        .db()
+        .read(|c| Ok(c.query_row("SELECT count(*) FROM inbound_deliveries", [], |r| r.get(0))?))
+        .unwrap();
+    assert_eq!(recorded, 0, "refused deliveries must record nothing");
+
+    let with_b = answer(&hub, ping("/api/github/webhook/org-b", Some(B_HOOK), "r16-b")).await;
+    assert_eq!(with_b.0, StatusCode::OK, "B's own secret must verify B's webhook");
+    let body: serde_json::Value = serde_json::from_slice(&with_b.2).unwrap();
+    assert_eq!(body, json!({ "ok": true }), "non-default org webhook returns neutral ok");
+    let (b_deliveries, other_deliveries): (i64, i64) = hub
+        .state
+        .hub
+        .db()
+        .read(|c| {
+            Ok((
+                c.query_row("SELECT count(*) FROM inbound_deliveries WHERE org_id = 'org-b'", [], |r| {
+                    r.get(0)
+                })?,
+                c.query_row("SELECT count(*) FROM inbound_deliveries WHERE org_id != 'org-b'", [], |r| {
+                    r.get(0)
+                })?,
+            ))
+        })
+        .unwrap();
+    assert!(b_deliveries >= 1, "B-signed delivery must be recorded under org-b");
+    assert_eq!(other_deliveries, 0, "no other organization may record a delivery");
+}

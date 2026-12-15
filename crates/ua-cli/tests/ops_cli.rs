@@ -1173,3 +1173,114 @@ fn token_issue_refuses_case_variant_human_and_revoke_handles_case_and_renamed_ag
     assert_eq!(ev["agent_id"], "aid-rename-1");
     assert_eq!(ev["count"], 1);
 }
+
+/// §10 row 12: Backup and restore of a two-organization store preserves both
+/// organizations, verifies the hash-chained ledger, and passes `ua doctor`.
+#[test]
+fn row_12_two_org_backup_and_restore_preserves_both_orgs_and_verifies_ledger() {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("hub-home");
+    let workspace = root.path().join("work");
+
+    let init = ua_cmd(root.path())
+        .args([
+            "init",
+            "--home",
+            home.to_str().unwrap(),
+            "--workspace",
+            workspace.to_str().unwrap(),
+            "--with-policy",
+            "--agent",
+            "builder-a",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(init.status.success(), "init stderr={}", String::from_utf8_lossy(&init.stderr));
+
+    // Populate a second organization (org-b) alongside default with distinct
+    // agents and tasks in both organizations.
+    let db_path = home.join("ua.db");
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "INSERT INTO orgs (id, slug, display_name, status, allowed_profiles, created_at)
+             VALUES ('org-b', 'org-b', 'Org B', 'active', '[\"developer\",\"coordinator\"]',
+                     '2026-01-01T00:00:00+00:00');
+             INSERT INTO agents (label, org_id, agent_id, created_at, updated_at)
+             VALUES ('agent-a-1', 'default', 'aid-r12-a1', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'),
+                    ('agent-b-1', 'org-b', 'aid-r12-b1', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+             INSERT INTO tasks (org_id, title, status, priority, created_at, updated_at)
+             VALUES ('default', 'Org A task', 'open', 'med', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00'),
+                    ('org-b', 'Org B task', 'open', 'med', '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');",
+        )
+        .unwrap();
+    }
+
+    // Online snapshot with manifest.
+    let bak_path = root.path().join("backups/two-org.db");
+    let bak =
+        ua_cmd(&home).args(["backup", "--to", bak_path.to_str().unwrap(), "--manifest"]).output().unwrap();
+    assert!(bak.status.success(), "backup stderr={}", String::from_utf8_lossy(&bak.stderr));
+    let bak_rep = parse_stdout_json(&bak);
+    let sha = bak_rep["sha256"].as_str().unwrap().to_string();
+    assert_eq!(bak_rep["ledger"]["ok"], true, "{bak_rep}");
+
+    // Mutate the live DB after the snapshot (drop Org B's task).
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let deleted = conn.execute("DELETE FROM tasks WHERE org_id = 'org-b'", []).unwrap();
+        assert_eq!(deleted, 1);
+    }
+
+    // Restore pinned to the snapshot digest.
+    let restored = ua_cmd(&home)
+        .args([
+            "restore",
+            "--from",
+            bak_path.to_str().unwrap(),
+            "--force",
+            "--expected-sha256",
+            &sha,
+            "--no-safety-backup",
+        ])
+        .output()
+        .unwrap();
+    assert!(restored.status.success(), "restore stderr={}", String::from_utf8_lossy(&restored.stderr));
+    let rest_rep = parse_stdout_json(&restored);
+    assert_eq!(rest_rep["quick_check"], "ok", "{rest_rep}");
+    assert_eq!(rest_rep["ledger"]["ok"], true, "{rest_rep}");
+    assert_eq!(rest_rep["schema"]["ok"], true, "{rest_rep}");
+
+    // Verify both organizations, their principals and tasks, and ledger integrity.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let verify = ua_store::ledger::verify(&conn).unwrap();
+        assert!(verify.ok, "ledger verify failed after restore: {verify:?}");
+
+        let orgs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM orgs WHERE id IN ('default', 'org-b')", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(orgs, 2);
+        let a_task: String =
+            conn.query_row("SELECT title FROM tasks WHERE org_id = 'default'", [], |r| r.get(0)).unwrap();
+        let b_task: String =
+            conn.query_row("SELECT title FROM tasks WHERE org_id = 'org-b'", [], |r| r.get(0)).unwrap();
+        assert_eq!(a_task, "Org A task");
+        assert_eq!(b_task, "Org B task");
+        let b_agent: String = conn
+            .query_row(
+                "SELECT agent_id FROM agents WHERE org_id = 'org-b' AND label = 'agent-b-1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(b_agent, "aid-r12-b1");
+    }
+
+    // `ua doctor --json` passes on the restored two-org hub.
+    let doc = ua_cmd(&home).args(["doctor", "--json"]).output().unwrap();
+    assert!(doc.status.success(), "doctor failed: stdout={}", String::from_utf8_lossy(&doc.stdout));
+    let doc_rep = parse_stdout_json(&doc);
+    assert_eq!(doc_rep["ok"], true, "{doc_rep}");
+}

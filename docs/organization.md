@@ -213,7 +213,7 @@ proofs pass). It is not a promise to a second organization.
   active organizations and acts through `system_for(org_id)`. There is no
   organization-free caller.
 - A suspended organization keeps its owners and auditors read-only and refuses
-  everything else (`org_suspended`); its nodes receive no work.
+  everything else (`organization_suspended`); its nodes receive no work.
 - Below hub-owner scope there is no combined view. A hub owner's fleet or doctor
   row reports other organizations as counts and status classes only: no rows,
   no names, no ids.
@@ -529,7 +529,7 @@ names both may choose.
 | 7 | Approve A's request from B, as one human holding both memberships | refused; A's pass never satisfies B's identical call |
 | 8 | Forget `agent-1` in A (it is retired first), then register `agent-1` again in A | succeeds as a new principal: none of the old grants, seats, tokens, delegations or approvals carry over, and they stay on the ledger as history. Retiring alone frees nothing: `agent_unretire` returns the same id under the same label (§2) |
 | 9 | Start with `enforce_auth` off while B is active | the hub refuses to serve and `ua doctor` fails |
-| 10 | Suspend B, then act as B and as A | B gets `org_suspended` except owner and auditor reads; A is unaffected |
+| 10 | Suspend B, then act as B and as A | B gets `organization_suspended` except owner and auditor reads; A is unaffected |
 | 11 | Rename `agent-1` in A | the id, grants, ownership, ledger rows and B are unchanged |
 | 12 | Restore the pre-migration backup | the hub starts, the ledger verifies, both organizations are intact |
 | 13 | Register a person `builder-1` in B, then an agent `builder-1` and a person `builder-1` in A | all three succeed: person names are unique per `(org_id, name)` and a person is a different resource type from an agent, so neither a hub-wide person key nor the cross-type refusal acceptance 17 describes exists (§3) |
@@ -2492,7 +2492,7 @@ ceiling, because rank does not order capability.
 **Organizations.** `org_create` (which names the first `org_owner`, an existing
 user) and `org_suspend` / `org_reactivate` are hub-scoped and need a hub owner.
 A suspended organization's callers are refused every tool with
-`org_suspended`, except read tools for its `org_owner` and `auditor` members;
+`organization_suspended`, except read tools for its `org_owner` and `auditor` members;
 scheduled jobs skip it and its nodes take no work.
 
 ## Schema
@@ -3811,7 +3811,7 @@ People and authority
     office, seat, agent default or membership is refused; a tenant `team_lead`
     with the `reviewer` profile sees `approval_resolve`; a tenant agent with no
     default gets `developer`.
-13. **Suspension.** A suspended organization's callers get `org_suspended`
+13. **Suspension.** A suspended organization's callers get `organization_suspended`
     except owner and auditor reads; its nodes receive no work. Only a hub owner
     can suspend a user.
 14. **Bootstrap.** A label in `human_identities` gets one `org_owner`

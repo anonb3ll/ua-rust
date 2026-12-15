@@ -33,6 +33,20 @@ pub struct AgentById {
     pub label: String,
 }
 
+/// Update agent `agent_id`'s label in organization `org` to `new_label`
+/// (slice I10 of `docs/identity-migration.md`).
+///
+/// The `agents_name_rename` trigger closes the previous `principal_names`
+/// interval and opens a new one for `new_label` in the same statement.
+/// Callers should also run [`lifecycle_follow_rename`] in the same transaction
+/// so any `agent_lifecycle` row bound to `agent_id` moves off the old label.
+pub fn rename_agent(c: &Connection, org: &str, agent_id: &str, new_label: &str) -> rusqlite::Result<usize> {
+    c.execute(
+        "UPDATE agents SET label = ?3 WHERE org_id = ?1 AND agent_id = ?2",
+        params![org, agent_id, new_label],
+    )
+}
+
 /// The agent whose `agents.agent_id` is `agent_id`, in any organization (the
 /// caller compares [`AgentById::org_id`] with the credential's own), or
 /// `None` when no agent row holds it (the agent was forgotten).
@@ -209,7 +223,8 @@ mod tests {
             agent_by_id(&c, "id-2").unwrap(),
             Some(AgentById { org_id: "org-b".into(), label: "builder-2".into() })
         );
-        c.execute("UPDATE agents SET label = 'renamed-1' WHERE agent_id = 'id-1'", []).unwrap();
+        assert_eq!(rename_agent(&c, "default", "id-1", "renamed-1").unwrap(), 1);
+        assert_eq!(rename_agent(&c, "org-b", "id-1", "cross-org").unwrap(), 0);
         assert_eq!(agent_by_id(&c, "id-1").unwrap().unwrap().label, "renamed-1");
         assert_eq!(agent_by_id(&c, "id-9").unwrap(), None);
     }

@@ -116,7 +116,7 @@ use crate::families::{node_queue, tokens};
 use crate::hub::Hub;
 use crate::registry::ToolCtx;
 use ua_core::names::{self, NameKind};
-use ua_org::authz::{Authority, Authz};
+use ua_org::authz::{Authority, Authz, OrgRole, require_org_operator};
 
 pub const CHANNEL: &str = "agent.lifecycle";
 pub const HUB_RECOVERY_CHANNEL: &str = "agent.governance.hub_recovery";
@@ -398,6 +398,17 @@ pub struct ForgetArgs {
     /// label, in that organization. The default organization's lifecycle
     /// operators only.
     pub any_org: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenameArgs {
+    /// Current label of the agent to rename.
+    pub agent: String,
+    /// New label for the agent (valid §3 agent label, unused).
+    pub new_label: String,
+    /// Why the agent is being renamed (optional, at most 500 characters).
+    pub reason: Option<String>,
 }
 
 // --- reads ----------------------------------------------------------------------
@@ -1317,6 +1328,110 @@ pub(crate) async fn agent_unretire(ctx: ToolCtx, a: ChangeArgs) -> UaResult<Valu
 /// `coordination_manage(action="agent_forget")`.
 pub(crate) async fn agent_forget(ctx: ToolCtx, a: ForgetArgs) -> UaResult<Value> {
     change(ctx, &a.agent, Verb::Forget, a.reason.as_deref(), None, a.any_org).await
+}
+
+/// `coordination_manage(action="agent_rename")` (slice I10 of
+/// `docs/identity-migration.md`, §10 rows 11 and 18).
+///
+/// Renames an agent within the caller's organization without changing its
+/// immutable `agent_id`, grants, seats, ownership, tokens or ledger
+/// attribution. Requires organization admin or owner authority (`org_admin` /
+/// `org_owner` membership session, or hub-owner `Authority::Operator` in
+/// `'default'`). Closes the old `principal_names` interval and opens the new
+/// one via the `agents_name_rename` trigger, moves any bound `agent_lifecycle`
+/// row off the old label, and emits an `agent.lifecycle` ledger event naming
+/// `agent_id`.
+pub(crate) async fn agent_rename(ctx: ToolCtx, a: RenameArgs) -> UaResult<Value> {
+    let who = verified_actor(&ctx.caller, "agent_rename")?;
+    let old_input = names::legacy_name_ok(NameKind::Agent, "agent", &a.agent)?;
+    let new_label = names::clean_name(NameKind::Agent, "new_label", &a.new_label)?;
+    let reason = clean_reason(a.reason.as_deref(), None)?;
+    let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
+    let org = caller.org_id.clone();
+
+    ctx.hub
+        .db()
+        .write_async(move |tx| {
+            require_org_operator(tx, hub.cfg(), &caller, OrgRole::OrgAdmin, &org)?;
+            let reserved = agents::Reserved::of(hub.cfg());
+            let Some(agent_id) = agents::holder_id(tx, &org, &old_input)? else {
+                return Err(UaError::not_found(format!("no agent {old_input:?} in this organization")));
+            };
+            let Some(stored) = ua_store::principal_ids::agent_by_id(tx, &agent_id)? else {
+                return Err(UaError::not_found(format!("no agent {old_input:?} in this organization")));
+            };
+            if stored.org_id != org {
+                return Err(UaError::not_found(format!("no agent {old_input:?} in this organization")));
+            }
+            if org == ua_core::DEFAULT_ORG && reserved.contains(&stored.label) {
+                return Err(UaError::conflict_code(
+                    "agent_label_configured",
+                    format!(
+                        "{:?} is named in hub configuration and cannot be renamed while configured. \
+                         Remove it from configuration first. Nothing was changed",
+                        stored.label
+                    ),
+                ));
+            }
+            if stored.label == new_label {
+                return Ok(json!({
+                    "agent_id": agent_id,
+                    "old_label": stored.label,
+                    "new_label": stored.label,
+                    "changed": false,
+                }));
+            }
+            if !stored.label.eq_ignore_ascii_case(&new_label) {
+                if org == ua_core::DEFAULT_ORG && reserved.contains(&new_label) {
+                    return Err(UaError::conflict_code(
+                        "agent_label_configured",
+                        format!(
+                            "{new_label:?} is reserved by hub configuration and cannot be taken by rename. \
+                             Nothing was changed"
+                        ),
+                    ));
+                }
+                agents::require_label_free(tx, &reserved, &org, &new_label)?;
+                if agents::holder_id(tx, &org, &new_label)?.is_some_and(|other| other != agent_id)
+                    || load_in(tx, &org, &new_label, None)?.is_some()
+                {
+                    return Err(agents::label_taken(&new_label));
+                }
+            }
+
+            let updated = ua_store::principal_ids::rename_agent(tx, &org, &agent_id, &new_label)
+                .map_err(|e| agents::case_variant(e, "agent label", &new_label))?;
+            if updated == 0 {
+                return Err(UaError::not_found(format!("no agent {old_input:?} in this organization")));
+            }
+            ua_store::principal_ids::lifecycle_follow_rename(tx, &org, &agent_id)?;
+
+            let at = now();
+            let event_ulid = agents::emit_ulid(
+                tx,
+                &org,
+                CHANNEL,
+                json!({
+                    "kind": "agent.renamed",
+                    "agent_id": agent_id,
+                    "old_label": ledger_text(&org, &stored.label),
+                    "new_label": ledger_text(&org, &new_label),
+                    "reason": ledger_label(&org, (!reason.is_empty()).then_some(reason.as_str())),
+                    "at": at,
+                }),
+                &who,
+                None,
+            )?;
+
+            Ok(json!({
+                "agent_id": agent_id,
+                "old_label": stored.label,
+                "new_label": new_label,
+                "changed": true,
+                "event_ulid": event_ulid,
+            }))
+        })
+        .await
 }
 
 #[cfg(test)]
