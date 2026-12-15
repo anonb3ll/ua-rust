@@ -392,9 +392,10 @@ reviewer-1 = "reviewer"
 
 # Optional per-organization retention for mutable operational tables.
 # Off by default (every field omitted or 0 keeps rows forever). Enforced by
-# the periodic maintenance sweep; event_log stays append-only (when
-# messages_days is enabled for an organization, message_send omits the body
-# from event_log and serves it from message_index until expiry).
+# the periodic maintenance sweep; event_log stays append-only (from the moment
+# messages_days is enabled for an organization, new message_send calls omit
+# free-text bodies from event_log and serve them from message_index until
+# expiry; bodies written before retention was enabled stay in event_log).
 # [retention]
 # messages_days = 90                 # 0 = keep forever
 # tool_calls_days = 90               # 0 = keep forever

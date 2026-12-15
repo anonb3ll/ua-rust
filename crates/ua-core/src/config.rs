@@ -587,6 +587,9 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct RetentionPolicy {
     /// Days to retain `message_index` rows (`None` or `0` = off).
+    /// From the moment retention is enabled for an organization, new
+    /// `agent.message.*` ledger rows omit free-text bodies (bodies written
+    /// before retention was enabled stay in the append-only `event_log`).
     pub messages_days: Option<u32>,
     /// Days to retain `tool_calls` telemetry rows (`None` or `0` = off).
     pub tool_calls_days: Option<u32>,

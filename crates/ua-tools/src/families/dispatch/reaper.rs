@@ -188,7 +188,13 @@ pub fn reap_expired_leases(hub: &Hub) -> UaResult<Value> {
     let retention_cfg = hub.cfg().retention.clone();
     let retention = if retention_cfg.any_enabled() {
         let sweep_now = ua_core::time::parse_ts(&hub.cfg().clock.now()).unwrap_or(now_ts);
-        db.write(move |tx| ua_store::retention::prune_retained(tx, sweep_now, &retention_cfg))?
+        match db.write(move |tx| ua_store::retention::prune_retained(tx, sweep_now, &retention_cfg)) {
+            Ok(summary) => summary,
+            Err(e) => {
+                tracing::warn!(error = %e, "retention prune sweep failed");
+                ua_store::retention::RetentionSummary::default()
+            }
+        }
     } else {
         ua_store::retention::RetentionSummary::default()
     };
