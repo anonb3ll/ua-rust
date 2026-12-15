@@ -1165,10 +1165,36 @@ already in an earlier section not repeated, the budget's prefix rule across
 the boundary, `citation.section = "episodes"`, `why` naming the episode key
 and update time. It reads through `memory_lexical::episode_refs_scoped` under
 the same eligibility, keyed on the caller's agent owner id and filtered to
-the caller's label in Rust; it writes no access or recall counter. Still to
-build: contradictions, entity matches, team reach (with `memory.scope.v2`),
-the `session_packet` replacement, hook delivery and its marker, and the MCP
-resource.
+the caller's label in Rust; it writes no access or recall counter. **Slice P4b (built, task #3055).** `memory.links.v1` adds the link and entity
+tables of §4 above (`memory_entities` and `memory_links` with `proposed`), the
+organization fences and tenant part, the accepted-relation mirrors for
+`supersedes`, `contradicts` and `evidence`, and the idempotent backfill.
+Proposed contradictions live only in `memory_links`; accepted ones are
+mirrored from `memory.contradicts`. `memory_conflicts` lists open pairs whose
+two notes the caller can see (proposed ones included and marked `proposed`),
+ordered by link creation then ids, and includes an HTML-escaped `escaped`
+rendering of both notes for a review inbox; a pair with one hidden side is
+not listed. `memory_conflict_resolve(a_id, b_id, resolution)` takes `accept`
+(a proposed contradiction: writes it into `memory.contradicts` of the
+asserting source note, deletes the proposed row, and the mirror creates the
+accepted edge), `supersede_a` (A is kept and supersedes B), `supersede_b` (B
+is kept and supersedes A), `both_valid` (sets `valid_to` on the earlier note
+and `valid_from` on the later one, boundary from `split_at` or the later
+note's `valid_from` or the clock) or `dismiss` (closes the pair). Every action
+closes the contradiction link; accept keeps the accepted edge; drafts carry
+`meta:superseded-by-human` when a human resolves. The resolver must own both
+notes or be a person session holding `team_lead` or above; writing
+`contradicts`, validity or supersession on the resolver's behalf is the
+stated exemption from the `not_owner` guard, recorded with the resolver as
+actor and one `agent.memory.conflict_resolved` ledger event. `context_pack`
+gains a fifth section, **contradictions**, after episodes: the far side of
+each open accepted contradiction touching a note already in the pack,
+deduplicated against earlier sections, eligible far sides only, deterministic
+order (link creation, then ids), cut by the same prefix budget rule,
+`citation.section = "contradictions"`, `why` naming the counterpart. Proposed
+contradictions never enter the pack and never attenuate confidence. Still to
+build: entity matches, team reach (with `memory.scope.v2`), the `session_packet`
+replacement, hook delivery and its marker, and the MCP resource.
 
 **Delivery and fencing.** Delivery is per harness through harness-config
 bundles: a session-start hook where the harness has one, otherwise a rules line
