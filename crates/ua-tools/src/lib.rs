@@ -403,6 +403,11 @@ pub fn schema_parts() -> Vec<Part> {
     // mirrors and backfill, and its tenant part.
     parts.push(families::memory::LINKS_PART.into());
     parts.push(families::memory::LINKS_TENANT_PART.into());
+    // Output handles (`tool_outputs`, task #3071): `run_cmd` keeps a stream it
+    // cut short for `tool_output_read`. Born tenant-scoped, then its generated
+    // organization triggers and no-move guards.
+    parts.push(families::workspace::outputs::SCHEMA.into());
+    parts.push(families::workspace::outputs::TENANT_PART.into());
     // The cost ledger (`cost.v1`, `docs/cost-ledger.md` §4, task #3077):
     // `cost_events` and `budget_overrides`, born tenant-scoped, then their
     // generated organization triggers and no-move guards (`tenant_sql`, since

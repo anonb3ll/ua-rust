@@ -166,6 +166,8 @@ const TENANT: &[&str] = &[
     "github_poll_repos",
     // inbound deliveries (`ua-ingress`): org_id and the triggers from birth
     "inbound_deliveries",
+    // run_cmd output kept behind a handle (task #3071): org_id from birth
+    "tool_outputs",
     // deliverables (`ua-deliverables`): org_id and the triggers from birth
     "deliverables",
     "deliverable_revisions",
@@ -957,6 +959,7 @@ fn grant_tables_are_tracked_until_they_carry_org_id() {
         "memory_feedback_events",
         "memory_entities",
         "memory_links",
+        "tool_outputs",
         "cost_events",
         "budget_overrides",
     ];

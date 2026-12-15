@@ -23,7 +23,7 @@ use ua_core::safety::{
 };
 use ua_core::{UaError, UaResult};
 
-use super::{Sandbox, base_env, record, run_program, sandbox, sha256_hex};
+use super::{Sandbox, base_env, outputs, record, run_program, sandbox, sha256_hex};
 use crate::approvals::{self, GateOutcome};
 use crate::registry::{Registry, ToolCtx, tool};
 
@@ -1354,23 +1354,45 @@ async fn run_cmd(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
         }
     }
     let timeout = Duration::from_secs(a.timeout_s.clamp(1, CMD_TIMEOUT_CAP_S as i64) as u64);
-    let res = run_program(&vetted.program, &vetted.args, &workdir, &env, timeout, CMD_OUTPUT_CAP).await;
-    let (exit_code, mut stdout, mut stderr, truncated, timed_out) = match res {
+    // Capture up to the handle store's cap per stream: the reply still carries
+    // at most CMD_OUTPUT_CAP, and a cut stream is kept behind `output_handle`.
+    let capture =
+        if ctx.hub.cfg().tool_output_retention_hours == 0 { CMD_OUTPUT_CAP } else { outputs::STORE_CAP };
+    let res = run_program(&vetted.program, &vetted.args, &workdir, &env, timeout, capture).await;
+    let (exit_code, mut stdout, mut stderr, truncated, timed_out, totals) = match res {
         Ok(o) => {
             let truncated = o.stdout_total + o.stderr_total > CMD_OUTPUT_CAP;
-            (o.exit_code, o.stdout, o.stderr, truncated, o.timed_out)
+            (o.exit_code, o.stdout, o.stderr, truncated, o.timed_out, (o.stdout_total, o.stderr_total))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            (127, Vec::new(), format!("command not found: {}", vetted.program).into_bytes(), false, false)
-        }
-        Err(e) => {
-            (126, Vec::new(), format!("could not start {}: {e}", vetted.program).into_bytes(), false, false)
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (
+            127,
+            Vec::new(),
+            format!("command not found: {}", vetted.program).into_bytes(),
+            false,
+            false,
+            (0, 0),
+        ),
+        Err(e) => (
+            126,
+            Vec::new(),
+            format!("could not start {}: {e}", vetted.program).into_bytes(),
+            false,
+            false,
+            (0, 0),
+        ),
     };
-    if truncated {
+    let kept = if truncated {
+        let streams = [
+            outputs::Stream { name: "stdout", bytes: &stdout, total: totals.0 },
+            outputs::Stream { name: "stderr", bytes: &stderr, total: totals.1 },
+        ];
+        let kept = outputs::keep(&ctx, "run_cmd", &streams).await?;
         stdout.truncate(CMD_OUTPUT_CAP / 2);
         stderr.truncate(CMD_OUTPUT_CAP / 2);
-    }
+        kept
+    } else {
+        None
+    };
     record(
         &ctx,
         "agent.cmd.ran",
@@ -1385,14 +1407,18 @@ async fn run_cmd(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
         }),
     )
     .await?;
-    Ok(json!({
+    let mut out = json!({
         "exit_code": exit_code,
         "stdout": String::from_utf8_lossy(&stdout),
         "stderr": String::from_utf8_lossy(&stderr),
         "truncated": truncated,
         "timed_out": timed_out,
         "warnings": warnings,
-    }))
+    });
+    if let (Some(Value::Object(extra)), Some(obj)) = (kept, out.as_object_mut()) {
+        obj.extend(extra);
+    }
+    Ok(out)
 }
 
 pub fn register(r: &mut Registry) {
@@ -1402,7 +1428,9 @@ pub fn register(r: &mut Registry) {
             "Run an allowlisted program inside the workspace without a shell (metacharacters are refused \
              or literal). Timeout 1-120 s kills the whole process group; output capped at 50 KB. Commands \
              with path-escape, allowlist-bypass or arbitrary-code advisories, and git push, need a one-time \
-             human approval. Returns {exit_code, stdout, stderr, truncated, timed_out, warnings}.",
+             human approval. Returns {exit_code, stdout, stderr, truncated, timed_out, warnings}; when output \
+             was cut, also output_handle (read the rest with tool_output_read), output_streams and \
+             output_expires_at.",
             run_cmd,
         )
         .handler_may_gate(crate::HandlerGate::Always)
