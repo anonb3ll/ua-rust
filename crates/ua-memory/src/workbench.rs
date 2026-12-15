@@ -8,7 +8,7 @@
 use serde_json::{Value, json};
 use ua_core::{Caller, Config, UaError, UaResult};
 use ua_org::authz::{self, OrgRole};
-use ua_store::{Db, memory_conflicts};
+use ua_store::{Db, EventInput, ledger, memory_conflicts};
 
 use super::note::{self, Note, SUPERSEDED_BY_HUMAN_TAG};
 use super::scope::{self, ReadScope, Visibility};
@@ -399,16 +399,18 @@ pub async fn resolve_conflict(
                 });
             }
         }
-        let payload = note::ledger_text(
-            &org,
-            json!({
-                "src_id": a,
-                "dst_id": b,
-                "resolution": resolution.as_str(),
-                "proposed": link.proposed,
-            }),
-        );
-        note::emit(tx, &org, "agent.memory.conflict_resolved", payload, &actor)?;
+        // Ids only, on the affected notes' organization's ledger (the tenant
+        // event shape; `note::emit`'s older default-org convention predates it).
+        let payload = json!({
+            "src_id": a,
+            "dst_id": b,
+            "resolution": resolution.as_str(),
+            "proposed": link.proposed,
+        });
+        ledger::append(
+            tx,
+            EventInput::new(&org, "agent.memory.conflict_resolved", payload).by(actor.clone()),
+        )?;
         Ok(json!({
             "resolved": true,
             "resolution": resolution.as_str(),
