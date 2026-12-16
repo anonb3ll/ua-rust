@@ -333,20 +333,22 @@ fn cost_record_args(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FailureDisposition {
-    /// Non-retryable 4xx / client refusal (e.g. `idempotency_conflict`,
-    /// `run_fenced`, `invalid_argument`, HTTP 400/401/403/404/409/422): settle
-    /// the pending entry so it does not re-post on every future hook call.
+    /// Permanent payload refusal that cannot succeed on retry (e.g.
+    /// `idempotency_conflict`, `run_fenced`, `invalid_argument`, `not_found`,
+    /// JSON-RPC `-32600`/`-32601`/`-32602`, HTTP 400/404/409/410/413/422):
+    /// settle the pending entry so it does not re-post on every future hook call.
     SettleRefused,
-    /// Transient transport/network/5xx/408/429 failure: keep pending for retry.
+    /// Transient transport/network/5xx/408/429 failure or caller/config state
+    /// failure (HTTP 401/403, `unauthenticated`, `denied`, `approval_required`,
+    /// bad `--hub-url`): keep pending for retry once fixed.
     RetryLater,
 }
 
 fn classify_http_error(err: &anyhow::Error) -> FailureDisposition {
-    if let Some(http) = err.downcast_ref::<HttpStatusError>() {
-        let code = http.status;
-        if (400..500).contains(&code) && code != 408 && code != 429 {
-            return FailureDisposition::SettleRefused;
-        }
+    if let Some(http) = err.downcast_ref::<HttpStatusError>()
+        && matches!(http.status, 400 | 404 | 409 | 410 | 413 | 422)
+    {
+        return FailureDisposition::SettleRefused;
     }
     FailureDisposition::RetryLater
 }
@@ -358,9 +360,9 @@ fn classify_rpc_outcome(
     if let Some(err) = rpc.get("error") {
         let code = err.get("code").and_then(Value::as_i64);
         let disp = match code {
-            // JSON-RPC invalid request / method not found / invalid params /
-            // resource not found are client refusals, not transient outages.
-            Some(-32600 | -32601 | -32602 | -32002) => FailureDisposition::SettleRefused,
+            // JSON-RPC invalid request / method not found / invalid params are
+            // permanent payload refusals, not transient or auth outages.
+            Some(-32602..=-32600) => FailureDisposition::SettleRefused,
             _ => FailureDisposition::RetryLater,
         };
         let e = parse_tool_call_result(rpc, tool_name)
@@ -381,10 +383,9 @@ fn classify_rpc_outcome(
         });
         let err_code = structured.as_ref().and_then(|v| v.get("error")).and_then(Value::as_str);
         let disp = match err_code {
-            Some(
-                "invalid_argument" | "not_found" | "denied" | "approval_required" | "conflict"
-                | "unauthenticated" | "not_implemented",
-            ) => FailureDisposition::SettleRefused,
+            Some("invalid_argument" | "not_found" | "conflict" | "not_implemented") => {
+                FailureDisposition::SettleRefused
+            }
             _ => FailureDisposition::RetryLater,
         };
         let e = parse_tool_call_result(rpc, tool_name)
@@ -400,7 +401,7 @@ async fn post_cost_record_classified(
     token: Option<SecretString>,
     args: Value,
 ) -> std::result::Result<Value, (anyhow::Error, FailureDisposition)> {
-    let url = normalize_mcp_url(hub_url).map_err(|e| (e, FailureDisposition::SettleRefused))?;
+    let url = normalize_mcp_url(hub_url).map_err(|e| (e, FailureDisposition::RetryLater))?;
     let mut client = McpProbeClient::new(&url, token).map_err(|e| (e, FailureDisposition::RetryLater))?;
     client.initialize(env!("CARGO_PKG_VERSION")).await.map_err(|e| {
         let d = classify_http_error(&e);
@@ -863,12 +864,13 @@ mod tests {
 
     #[test]
     fn hook_delivery_classifier_settles_4xx_refusals_and_retries_network_and_5xx() {
-        for code in [400u16, 401, 403, 404, 409, 422] {
+        for code in [400u16, 404, 409, 410, 413, 422] {
             let err: anyhow::Error =
                 HttpStatusError { status: code, context: "MCP tools/call".into() }.into();
             assert_eq!(classify_http_error(&err), FailureDisposition::SettleRefused, "{code}");
         }
-        for code in [408u16, 429, 500, 502, 503] {
+        // Auth/permission/rate-limit/timeout/5xx stay pending for retry.
+        for code in [401u16, 403, 408, 429, 500, 502, 503] {
             let err: anyhow::Error =
                 HttpStatusError { status: code, context: "MCP tools/call".into() }.into();
             assert_eq!(classify_http_error(&err), FailureDisposition::RetryLater, "{code}");
@@ -878,59 +880,50 @@ mod tests {
             FailureDisposition::RetryLater
         );
 
-        let conflict_rpc = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "result": {
-                "isError": true,
-                "structuredContent": {
-                    "ok": false,
-                    "error": "conflict",
-                    "reason_code": "idempotency_conflict",
-                    "message": "idempotency_key was already recorded with a different payload"
+        let tool_err_rpc = |error_code: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "isError": true,
+                    "structuredContent": {
+                        "ok": false,
+                        "error": error_code,
+                        "message": format!("{error_code} refusal")
+                    }
                 }
-            }
-        });
-        assert_eq!(
-            classify_rpc_outcome(&conflict_rpc, "cost_record").unwrap_err().1,
-            FailureDisposition::SettleRefused
-        );
+            })
+        };
+        for settle_code in ["conflict", "invalid_argument", "not_found", "not_implemented"] {
+            assert_eq!(
+                classify_rpc_outcome(&tool_err_rpc(settle_code), "cost_record").unwrap_err().1,
+                FailureDisposition::SettleRefused,
+                "{settle_code}"
+            );
+        }
+        for retry_code in ["unauthenticated", "denied", "approval_required", "internal"] {
+            assert_eq!(
+                classify_rpc_outcome(&tool_err_rpc(retry_code), "cost_record").unwrap_err().1,
+                FailureDisposition::RetryLater,
+                "{retry_code}"
+            );
+        }
 
-        let internal_rpc = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "result": {
-                "isError": true,
-                "structuredContent": {
-                    "ok": false,
-                    "error": "internal",
-                    "message": "internal error"
-                }
-            }
-        });
-        assert_eq!(
-            classify_rpc_outcome(&internal_rpc, "cost_record").unwrap_err().1,
-            FailureDisposition::RetryLater
-        );
-
-        let invalid_params = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "error": { "code": -32602, "message": "invalid params" }
-        });
-        assert_eq!(
-            classify_rpc_outcome(&invalid_params, "cost_record").unwrap_err().1,
-            FailureDisposition::SettleRefused
-        );
-
-        let server_err = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "error": { "code": -32603, "message": "internal" }
-        });
-        assert_eq!(
-            classify_rpc_outcome(&server_err, "cost_record").unwrap_err().1,
-            FailureDisposition::RetryLater
-        );
+        for code in [-32600i64, -32601, -32602] {
+            let rpc = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": code, "message": "bad" } });
+            assert_eq!(
+                classify_rpc_outcome(&rpc, "cost_record").unwrap_err().1,
+                FailureDisposition::SettleRefused,
+                "{code}"
+            );
+        }
+        for code in [-32002i64, -32603] {
+            let rpc = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": code, "message": "retry" } });
+            assert_eq!(
+                classify_rpc_outcome(&rpc, "cost_record").unwrap_err().1,
+                FailureDisposition::RetryLater,
+                "{code}"
+            );
+        }
     }
 }
