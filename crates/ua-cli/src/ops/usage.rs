@@ -24,7 +24,7 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use ua_tools::connect_probe::{McpProbeClient, normalize_mcp_url, parse_tool_call_result};
+use ua_tools::connect_probe::{HttpStatusError, McpProbeClient, normalize_mcp_url, parse_tool_call_result};
 use ua_tools::families::cost::{
     HarnessKind, ParsedUsage, Window, microusd_decimal_string, usage as cost_usage,
 };
@@ -331,12 +331,92 @@ fn cost_record_args(
     Value::Object(args)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureDisposition {
+    /// Permanent payload refusal that cannot succeed on retry (e.g.
+    /// `idempotency_conflict`, `run_fenced`, `invalid_argument`, `not_found`,
+    /// JSON-RPC `-32600`/`-32601`/`-32602`, HTTP 400/404/409/410/413/422):
+    /// settle the pending entry so it does not re-post on every future hook call.
+    SettleRefused,
+    /// Transient transport/network/5xx/408/429 failure or caller/config state
+    /// failure (HTTP 401/403, `unauthenticated`, `denied`, `approval_required`,
+    /// bad `--hub-url`): keep pending for retry once fixed.
+    RetryLater,
+}
+
+fn classify_http_error(err: &anyhow::Error) -> FailureDisposition {
+    if let Some(http) = err.downcast_ref::<HttpStatusError>()
+        && matches!(http.status, 400 | 404 | 409 | 410 | 413 | 422)
+    {
+        return FailureDisposition::SettleRefused;
+    }
+    FailureDisposition::RetryLater
+}
+
+fn classify_rpc_outcome(
+    rpc: &Value,
+    tool_name: &str,
+) -> std::result::Result<Value, (anyhow::Error, FailureDisposition)> {
+    if let Some(err) = rpc.get("error") {
+        let code = err.get("code").and_then(Value::as_i64);
+        let disp = match code {
+            // JSON-RPC invalid request / method not found / invalid params are
+            // permanent payload refusals, not transient or auth outages.
+            Some(-32602..=-32600) => FailureDisposition::SettleRefused,
+            _ => FailureDisposition::RetryLater,
+        };
+        let e = parse_tool_call_result(rpc, tool_name)
+            .err()
+            .unwrap_or_else(|| anyhow::anyhow!("{tool_name} JSON-RPC error"));
+        return Err((e, disp));
+    }
+    if rpc.get("result").and_then(|r| r.get("isError")).and_then(Value::as_bool) == Some(true) {
+        let result = &rpc["result"];
+        let structured = result.get("structuredContent").cloned().or_else(|| {
+            result
+                .get("content")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        });
+        let err_code = structured.as_ref().and_then(|v| v.get("error")).and_then(Value::as_str);
+        let disp = match err_code {
+            Some("invalid_argument" | "not_found" | "conflict" | "not_implemented") => {
+                FailureDisposition::SettleRefused
+            }
+            _ => FailureDisposition::RetryLater,
+        };
+        let e = parse_tool_call_result(rpc, tool_name)
+            .err()
+            .unwrap_or_else(|| anyhow::anyhow!("{tool_name} returned isError=true"));
+        return Err((e, disp));
+    }
+    parse_tool_call_result(rpc, tool_name).map_err(|e| (e, FailureDisposition::RetryLater))
+}
+
+async fn post_cost_record_classified(
+    hub_url: &str,
+    token: Option<SecretString>,
+    args: Value,
+) -> std::result::Result<Value, (anyhow::Error, FailureDisposition)> {
+    let url = normalize_mcp_url(hub_url).map_err(|e| (e, FailureDisposition::RetryLater))?;
+    let mut client = McpProbeClient::new(&url, token).map_err(|e| (e, FailureDisposition::RetryLater))?;
+    client.initialize(env!("CARGO_PKG_VERSION")).await.map_err(|e| {
+        let d = classify_http_error(&e);
+        (e, d)
+    })?;
+    let rpc =
+        client.rpc("tools/call", json!({ "name": "cost_record", "arguments": args })).await.map_err(|e| {
+            let d = classify_http_error(&e);
+            (e, d)
+        })?;
+    classify_rpc_outcome(&rpc, "cost_record")
+}
+
 async fn post_cost_record(hub_url: &str, token: Option<SecretString>, args: Value) -> Result<Value> {
-    let url = normalize_mcp_url(hub_url)?;
-    let mut client = McpProbeClient::new(&url, token)?;
-    client.initialize(env!("CARGO_PKG_VERSION")).await?;
-    let rpc = client.rpc("tools/call", json!({ "name": "cost_record", "arguments": args })).await?;
-    parse_tool_call_result(&rpc, "cost_record")
+    post_cost_record_classified(hub_url, token, args).await.map_err(|(e, _)| e)
 }
 
 async fn run_measure(args: MeasureArgs) -> Result<ExitCode> {
@@ -503,6 +583,9 @@ impl PendingReport {
     fn to_window(&self) -> Option<Window> {
         let since = self.since.parse::<Timestamp>().ok()?;
         let until = self.until.parse::<Timestamp>().ok()?;
+        if until <= since {
+            return None;
+        }
         Some(Window { since, until: Some(until) })
     }
 }
@@ -692,24 +775,51 @@ async fn run_hook(args: HookArgs) -> Result<()> {
             settled.push(rep);
             continue;
         };
-        let Ok(Some(measured)) = cost_usage::measure_claude_transcript(&files, &[window]) else {
-            settled.push(rep);
-            continue;
+        let measured = match cost_usage::measure_claude_transcript(&files, &[window]) {
+            Ok(Some(u)) => u,
+            Ok(None) => {
+                settled.push(rep);
+                continue;
+            }
+            Err(e) => {
+                let err = anyhow::anyhow!("measure failed: {e}");
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
+                    let _ = writeln!(
+                        f,
+                        "{} session={session} task={:?} measure_err: {err}",
+                        Timestamp::now(),
+                        rep.task_id
+                    );
+                }
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+                continue;
+            }
         };
         let key = build_idempotency_key(HarnessKind::Claude, &session, rep.run_id.as_deref(), &[window]);
         let rec_args =
             cost_record_args(key, args.billing, &session, rep.run_id.as_deref(), rep.task_id, &measured);
-        let outcome = post_cost_record(&hub_url, token.clone(), rec_args).await;
+        let outcome = post_cost_record_classified(&hub_url, token.clone(), rec_args).await;
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_path) {
             let status = match &outcome {
                 Ok(_) => "ok".to_string(),
-                Err(e) => format!("err: {e}"),
+                Err((e, FailureDisposition::SettleRefused)) => format!("settled_refusal: {e}"),
+                Err((e, FailureDisposition::RetryLater)) => format!("err: {e}"),
             };
             let _ = writeln!(f, "{} session={session} task={:?} {status}", Timestamp::now(), rep.task_id);
         }
         match outcome {
             Ok(_) => settled.push(rep),
-            Err(e) => {
+            Err((e, FailureDisposition::SettleRefused)) => {
+                // Non-retryable 4xx / tool refusal (e.g. `idempotency_conflict`):
+                // drop from `pending` so future hooks do not re-post forever.
+                settled.push(rep);
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+            Err((e, FailureDisposition::RetryLater)) => {
                 if first_err.is_none() {
                     first_err = Some(e);
                 }
@@ -750,5 +860,70 @@ mod tests {
         let restored = loaded.pending[0].to_window().expect("restored window");
         assert_eq!(restored.since, t1);
         assert_eq!(restored.until, Some(t2));
+    }
+
+    #[test]
+    fn hook_delivery_classifier_settles_4xx_refusals_and_retries_network_and_5xx() {
+        for code in [400u16, 404, 409, 410, 413, 422] {
+            let err: anyhow::Error =
+                HttpStatusError { status: code, context: "MCP tools/call".into() }.into();
+            assert_eq!(classify_http_error(&err), FailureDisposition::SettleRefused, "{code}");
+        }
+        // Auth/permission/rate-limit/timeout/5xx stay pending for retry.
+        for code in [401u16, 403, 408, 429, 500, 502, 503] {
+            let err: anyhow::Error =
+                HttpStatusError { status: code, context: "MCP tools/call".into() }.into();
+            assert_eq!(classify_http_error(&err), FailureDisposition::RetryLater, "{code}");
+        }
+        assert_eq!(
+            classify_http_error(&anyhow::anyhow!("HTTP request failed: connection refused")),
+            FailureDisposition::RetryLater
+        );
+
+        let tool_err_rpc = |error_code: &str| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "isError": true,
+                    "structuredContent": {
+                        "ok": false,
+                        "error": error_code,
+                        "message": format!("{error_code} refusal")
+                    }
+                }
+            })
+        };
+        for settle_code in ["conflict", "invalid_argument", "not_found", "not_implemented"] {
+            assert_eq!(
+                classify_rpc_outcome(&tool_err_rpc(settle_code), "cost_record").unwrap_err().1,
+                FailureDisposition::SettleRefused,
+                "{settle_code}"
+            );
+        }
+        for retry_code in ["unauthenticated", "denied", "approval_required", "internal"] {
+            assert_eq!(
+                classify_rpc_outcome(&tool_err_rpc(retry_code), "cost_record").unwrap_err().1,
+                FailureDisposition::RetryLater,
+                "{retry_code}"
+            );
+        }
+
+        for code in [-32600i64, -32601, -32602] {
+            let rpc = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": code, "message": "bad" } });
+            assert_eq!(
+                classify_rpc_outcome(&rpc, "cost_record").unwrap_err().1,
+                FailureDisposition::SettleRefused,
+                "{code}"
+            );
+        }
+        for code in [-32002i64, -32603] {
+            let rpc = json!({ "jsonrpc": "2.0", "id": 1, "error": { "code": code, "message": "retry" } });
+            assert_eq!(
+                classify_rpc_outcome(&rpc, "cost_record").unwrap_err().1,
+                FailureDisposition::RetryLater,
+                "{code}"
+            );
+        }
     }
 }

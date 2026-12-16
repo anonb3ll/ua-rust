@@ -4,7 +4,7 @@
 //! Tools: the Horizon 2 connector registry (`horizon2_server_list`,
 //! `horizon2_server_register`, `horizon2_server_revoke`,
 //! `horizon2_connector_authorize`, `horizon2_package_list`,
-//! `horizon2_package_register`) and `org_proposal`.
+//! `horizon2_package_register`).
 //!
 //! A deferred tool keeps its Python name so a client that calls it learns why
 //! it gets nothing, instead of reading "unknown tool". Every call answers
@@ -63,11 +63,6 @@ const HORIZON2_WAITS: &str = "the Horizon 2 connector registry waits for its fam
                               its own (the reviewed-server table, the connector catalog and the importer \
                               mapping). Nothing was registered, revoked or authorized.";
 
-const ORG_PROPOSAL_WAITS: &str = "self-organization proposals wait for a maintainer decision between a port \
-                                  and a merge into work proposals. Meanwhile file the change as a work \
-                                  proposal (coordination_manage action work_proposal_file); a verified \
-                                  human decides it with work_proposal_decide.";
-
 /// Every deferred tool. `docs/parity.md` records each disposition.
 pub const DEFERRED: &[Deferred] = &[
     Deferred {
@@ -114,15 +109,6 @@ pub const DEFERRED: &[Deferred] = &[
                       answers not_implemented (reason code tool_deferred, HTTP 501) and registers nothing.",
         waits_for: HORIZON2_WAITS,
     },
-    Deferred {
-        tool: "org_proposal",
-        description: "Not built in this hub (deferred; see docs/parity.md). In the Python hub: propose, \
-                      list, review, apply and reject self-organization proposals (roles, lanes, routing, \
-                      delegation, routines). Every call answers not_implemented (reason code tool_deferred, \
-                      HTTP 501) and records nothing; file the change as a work proposal \
-                      (coordination_manage action work_proposal_file) instead.",
-        waits_for: ORG_PROPOSAL_WAITS,
-    },
 ];
 
 /// The `pre_gate` of row `I` of [`DEFERRED`]. A `PreGate` is a plain function
@@ -132,8 +118,8 @@ fn refuse<const I: usize>(_: &Caller, _: &Value) -> UaResult<()> {
 }
 
 /// One `pre_gate` per row of [`DEFERRED`], in order.
-const PRE_GATES: [PreGate; 7] =
-    [refuse::<0>, refuse::<1>, refuse::<2>, refuse::<3>, refuse::<4>, refuse::<5>, refuse::<6>];
+const PRE_GATES: [PreGate; 6] =
+    [refuse::<0>, refuse::<1>, refuse::<2>, refuse::<3>, refuse::<4>, refuse::<5>];
 
 const _: () = assert!(PRE_GATES.len() == DEFERRED.len(), "one pre_gate per deferred tool");
 

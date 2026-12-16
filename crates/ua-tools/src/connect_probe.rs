@@ -13,6 +13,23 @@ use serde_json::{Value, json};
 use ua_ingress::{Outbound, Request, StatusCode, Url, policy};
 use url::Host;
 
+/// Non-200 HTTP status returned by the MCP endpoint, carried inside
+/// `anyhow::Error` so callers can distinguish retryable 5xx / rate-limit
+/// failures from non-retryable 4xx refusals without string-parsing (task #3094).
+#[derive(Debug)]
+pub struct HttpStatusError {
+    pub status: u16,
+    pub context: String,
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} returned HTTP {}", self.context, self.status)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
 /// Escape ASCII and Unicode control characters (including ANSI ESC `\x1b` and
 /// C1 controls) so untrusted server text cannot inject terminal escape
 /// sequences when printed.
@@ -175,7 +192,7 @@ impl McpProbeClient {
         });
         let (status, sid, body) = self.post_raw(&init).await?;
         if status != StatusCode::OK {
-            bail!("MCP initialize returned HTTP {status}");
+            return Err(HttpStatusError { status: status.as_u16(), context: "MCP initialize".into() }.into());
         }
         let rpc = parse_mcp_body(&body)?;
         if let Some(err) = rpc.get("error") {
@@ -192,7 +209,11 @@ impl McpProbeClient {
         });
         let (status2, _, _) = self.post_raw(&notif).await?;
         if status2 != StatusCode::ACCEPTED && status2 != StatusCode::OK {
-            bail!("MCP notifications/initialized returned HTTP {status2}");
+            return Err(HttpStatusError {
+                status: status2.as_u16(),
+                context: "MCP notifications/initialized".into(),
+            }
+            .into());
         }
         Ok(sid)
     }
@@ -209,7 +230,7 @@ impl McpProbeClient {
         });
         let (status, _, body) = self.post_raw(&req).await?;
         if status != StatusCode::OK {
-            bail!("MCP {method} returned HTTP {status}");
+            return Err(HttpStatusError { status: status.as_u16(), context: format!("MCP {method}") }.into());
         }
         parse_mcp_body(&body)
     }

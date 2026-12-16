@@ -21,7 +21,7 @@ Parity is measured at three levels, set out in [docs/parity.md](docs/parity.md):
 That program is a separate codebase. Building and running this repository does
 not require it. The storage schema and some of the user interface are new.
 
-> **Status: alpha.** 223 tools are registered and the core families are ported.
+> **Status: alpha.** The core tool families are ported. List available tools with `ua tools --names`.
 > It is not yet run in production. See [What is in](#what-is-in) and [Not yet ported](#not-yet-ported).
 
 ## How it fits together
@@ -218,9 +218,11 @@ The older hub's team specs, design panels, friction rollups, Approval Ledger
 actions and its run, cost, allowance and eval reads in `observability_manage`
 and `coordination_manage` answer `action_not_ported` with the replacement to
 use ([docs/parity.md](docs/parity.md)). The Horizon 2 connector tools
-(`horizon2_*`) and `org_proposal` are registered but deferred: every call
-answers `not_implemented` (`501` over HTTP), as do `/api/org-proposals*` and
-`/api/proposals`.
+(`horizon2_*`) and `/api/proposals` answer `not_implemented` (`501` over HTTP).
+For one release, retired tool names such as `org_proposal` answer
+`tool_not_ported` with migration guidance and stay out of the catalog.
+File organization changes with `coordination_manage` action
+`work_proposal_file` and read them at `/api/work-proposals`.
 
 ## License
 

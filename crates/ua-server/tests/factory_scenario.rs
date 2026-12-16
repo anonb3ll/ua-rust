@@ -32,7 +32,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -273,20 +273,57 @@ fn same_as_absent(
     }
 }
 
+const B_OWNER: &str = "b-owner";
+const B_OWNER_ID: &str = "0190a5b2-0000-7000-8000-00000000b001";
+const B_OUTSIDER_TOKEN: &str = "builder-3-org-b-scenario-token-0003";
+
+fn sha256_hex(s: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(s.as_bytes()))
+}
+
 fn provision_other_org(hub: &Hub) {
+    let at = "2026-01-01T00:00:00+00:00";
+    let b_tok_hash = sha256_hex(B_OUTSIDER_TOKEN);
     hub.db()
-        .write(|tx| {
+        .write(move |tx| {
             tx.execute(
                 "INSERT INTO orgs (memory_default_visibility, id, slug, display_name, allowed_profiles, created_at) \
-                 VALUES ('org', ?1, ?1, 'Org B', ?2, '2026-01-01T00:00:00+00:00')",
+                 VALUES ('org', ?1, ?1, 'Org B', ?2, ?3)",
                 rusqlite::params![
                     OTHER_ORG,
-                    r#"["developer","lead","reviewer","coordinator"]"#
+                    r#"["developer","lead","reviewer","coordinator"]"#,
+                    at,
                 ],
+            )?;
+            tx.execute("INSERT INTO users (id, created_at) VALUES (?1, ?2)", rusqlite::params![B_OWNER_ID, at])?;
+            tx.execute(
+                "INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+                 VALUES (?1, ?2, ?3, 'org_owner', 'operator', ?4)",
+                rusqlite::params![OTHER_ORG, B_OWNER_ID, B_OWNER, at],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_tokens (org_id, agent_label, token_hash, issued_at, issued_by, note) \
+                 VALUES (?1, 'builder-3', ?2, ?3, ?4, 'L2 scenario outsider stream token')",
+                rusqlite::params![OTHER_ORG, b_tok_hash, at, B_OWNER],
             )?;
             Ok(())
         })
         .unwrap();
+}
+
+fn b_owner_caller() -> Caller {
+    Caller {
+        label: B_OWNER.into(),
+        kind: ActorKind::Human,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: Some(format!("{B_OWNER}-session")),
+        transport: Transport::Http,
+        org_id: OTHER_ORG.into(),
+        principal_kind: Some(ua_core::names::PrincipalKind::User),
+        principal_id: Some(B_OWNER_ID.into()),
+    }
 }
 
 // --- identities -------------------------------------------------------------------------
@@ -307,58 +344,6 @@ fn caller_in(org: &str, label: &str, kind: ActorKind, profile: Profile, transpor
 
 fn caller(label: &str, kind: ActorKind, profile: Profile, transport: Transport) -> Caller {
     caller_in(SCENARIO_ORG, label, kind, profile, transport)
-}
-
-/// The same label in the second organization: `builder-1` exists in A and in B,
-/// which is the two-organization case both may choose.
-fn b_caller(label: &str, kind: ActorKind, profile: Profile, transport: Transport) -> Caller {
-    caller_in(OTHER_ORG, label, kind, profile, transport)
-}
-
-/// Plans and delegates, and runs the merge (there is no separate release
-/// agent).
-fn lead() -> Caller {
-    caller("lead-1", ActorKind::Agent, Profile::Coordinator, Transport::Mcp)
-}
-
-/// The first harness: implements the change.
-fn builder() -> Caller {
-    caller("builder-1", ActorKind::Agent, Profile::Developer, Transport::Mcp)
-}
-
-/// The second harness: resumes and reviews. Its calls are in-process
-/// registry calls like everyone's; only the transport label differs.
-fn reviewer() -> Caller {
-    caller("builder-2", ActorKind::Agent, Profile::Developer, Transport::Http)
-}
-
-/// A dispatched worker.
-fn worker() -> Caller {
-    caller("worker-1", ActorKind::Agent, Profile::Developer, Transport::Mcp)
-}
-
-/// A verified agent in the same organization with no access to the
-/// restricted records.
-fn outsider() -> Caller {
-    caller("builder-3", ActorKind::Agent, Profile::Developer, Transport::Mcp)
-}
-
-/// The auditor: a coordinator agent (the manifest tools need that profile).
-fn auditor() -> Caller {
-    caller("auditor-1", ActorKind::Agent, Profile::Coordinator, Transport::Mcp)
-}
-
-/// The verified human approver, as the hub's own identity check built it
-/// from the human's bearer token ([`Scenario::new`]).
-static HUMAN: OnceLock<Caller> = OnceLock::new();
-
-fn human() -> Caller {
-    HUMAN.get().expect("the scenario resolves the human first").clone()
-}
-
-/// An unverified caller that names the human's label.
-fn unverified() -> Caller {
-    Caller::local("operator", Transport::Mcp)
 }
 
 const OUTSIDER_TOKEN: &str = "builder-3-scenario-token-0001";
@@ -483,6 +468,10 @@ struct Ev {
 }
 
 struct Scenario {
+    org: String,
+    other_org: String,
+    human: Caller,
+    outsider_token: String,
     th: TestHub,
     ws: PathBuf,
     _home: Scratch,
@@ -491,6 +480,16 @@ struct Scenario {
 
 impl Scenario {
     fn new() -> Self {
+        Self::for_org(SCENARIO_ORG)
+    }
+
+    /// Build a fresh hub with both organizations provisioned and point the
+    /// scenario's actors at `org` (and the cross-org partner at the other one).
+    fn for_org(org: &str) -> Self {
+        Self::for_org_with(org, |_| {})
+    }
+
+    fn for_org_with(org: &str, tweak: impl FnOnce(&mut Config)) -> Self {
         let home = Scratch::new("home");
         let ws = Scratch::new("ws");
         init_repo(&ws.0);
@@ -504,6 +503,7 @@ impl Scenario {
         // A profile is a tool list, not authority: the human's authority
         // comes from its identity. The coordinator list has every tool.
         cfg.profiles.insert("operator".into(), "coordinator".into());
+        tweak(&mut cfg);
         // The forge is replaced by a scripted CI verifier, as the continuity
         // tests do; every other part of the hub is the real one.
         let hub = Hub::in_memory(cfg).unwrap().with_ci_verifier(Arc::new(ScriptedCi));
@@ -516,13 +516,66 @@ impl Scenario {
         let state = AppState::new(hub, Arc::new(builtin_registry()));
         let app = ua_server::router(state.clone(), CancellationToken::new());
         let th = TestHub { state, app };
-        // The human, built by the hub's own bearer-token identity check.
-        let id = resolve_bearer_blocking(&th.state, HUMAN_TOKEN, "/api/tools/call")
-            .expect("the human's token resolves");
-        assert_eq!(id.kind, ActorKind::Human, "the operator token resolves to a human");
-        let human = caller_for(&th.state, &id, Some("operator-session".into()), Transport::Http);
-        let _ = HUMAN.set(human);
-        Self { th, ws: ws.0.clone(), _home: home, _ws: ws }
+        let other_org = if org == ua_core::DEFAULT_ORG { OTHER_ORG } else { ua_core::DEFAULT_ORG };
+        let (human, outsider_token) = if org == ua_core::DEFAULT_ORG {
+            let id = resolve_bearer_blocking(&th.state, HUMAN_TOKEN, "/api/tools/call")
+                .expect("the human's token resolves");
+            assert_eq!(id.kind, ActorKind::Human, "the operator token resolves to a human");
+            let human = caller_for(&th.state, &id, Some("operator-session".into()), Transport::Http);
+            (human, OUTSIDER_TOKEN.to_string())
+        } else {
+            (b_owner_caller(), B_OUTSIDER_TOKEN.to_string())
+        };
+        Self {
+            org: org.into(),
+            other_org: other_org.into(),
+            human,
+            outsider_token,
+            th,
+            ws: ws.0.clone(),
+            _home: home,
+            _ws: ws,
+        }
+    }
+
+    fn caller(&self, label: &str, kind: ActorKind, profile: Profile, transport: Transport) -> Caller {
+        caller_in(&self.org, label, kind, profile, transport)
+    }
+
+    fn other_caller(&self, label: &str, kind: ActorKind, profile: Profile, transport: Transport) -> Caller {
+        caller_in(&self.other_org, label, kind, profile, transport)
+    }
+
+    fn lead(&self) -> Caller {
+        self.caller("lead-1", ActorKind::Agent, Profile::Coordinator, Transport::Mcp)
+    }
+
+    fn builder(&self) -> Caller {
+        self.caller("builder-1", ActorKind::Agent, Profile::Developer, Transport::Mcp)
+    }
+
+    fn reviewer(&self) -> Caller {
+        self.caller("builder-2", ActorKind::Agent, Profile::Developer, Transport::Http)
+    }
+
+    fn worker(&self) -> Caller {
+        self.caller("worker-1", ActorKind::Agent, Profile::Developer, Transport::Mcp)
+    }
+
+    fn outsider(&self) -> Caller {
+        self.caller("builder-3", ActorKind::Agent, Profile::Developer, Transport::Mcp)
+    }
+
+    fn auditor(&self) -> Caller {
+        self.caller("auditor-1", ActorKind::Agent, Profile::Coordinator, Transport::Mcp)
+    }
+
+    fn human(&self) -> Caller {
+        self.human.clone()
+    }
+
+    fn unverified(&self) -> Caller {
+        Caller { org_id: self.org.clone(), ..Caller::local(&self.human.label, Transport::Mcp) }
     }
 
     fn hub(&self) -> &Hub {
@@ -562,7 +615,8 @@ impl Scenario {
             Err(UaError::ApprovalRequired { approval_id, .. }) => approval_id,
             other => return Err(format!("{tool} did not park for approval: {other:?}")),
         };
-        self.ok(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await?;
+        self.ok(&self.human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" }))
+            .await?;
         self.ok(who, tool, args).await
     }
 
@@ -704,11 +758,12 @@ fn check_of<'a>(view: &'a Value, name: &str) -> Option<&'a Value> {
 async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     // A lead delegates the task to a registered agent of its organization
     // (the first harness has connected); the harness accepts it.
-    s.must(&builder(), "agent_heartbeat", json!({})).await;
-    let delegated = s.must(&lead(), "delegate", json!({ "task_spec": SPEC, "to_agent": "builder-1" })).await;
+    s.must(&s.builder(), "agent_heartbeat", json!({})).await;
+    let delegated =
+        s.must(&s.lead(), "delegate", json!({ "task_spec": SPEC, "to_agent": "builder-1" })).await;
     cx.task = delegated["task_id"].as_i64().unwrap();
     let delegation = delegated["delegation_id"].as_i64().unwrap();
-    let claimed = s.ok(&builder(), "delegate_claim", json!({ "id": delegation })).await;
+    let claimed = s.ok(&s.builder(), "delegate_claim", json!({ "id": delegation })).await;
     card.check(
         1,
         "delegate.task-delegated-to-first-harness",
@@ -743,7 +798,7 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     };
     cx.decision_old = s
         .must(
-            &lead(),
+            &s.lead(),
             "memory_save",
             save(
                 "Decision: the changelog generator writes its release notes to CHANGES.txt.",
@@ -757,7 +812,7 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
         .to_string();
     cx.decision_new = s
         .must(
-            &lead(),
+            &s.lead(),
             "memory_save",
             save(
                 "Decision: the changelog generator writes its release notes to CHANGELOG.md, one section per tag.",
@@ -771,7 +826,7 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
         .to_string();
     cx.constraint = s
         .must(
-            &lead(),
+            &s.lead(),
             "memory_save",
             save(
                 "Constraint: the release script and its changelog generator never call the network.",
@@ -786,7 +841,7 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     // A note about something else, which a context pack for this task leaves out.
     cx.unrelated = s
         .must(
-            &lead(),
+            &s.lead(),
             "memory_save",
             json!({ "title": "Terminal fonts", "content": "Prefer a monospace font in terminals." }),
         )
@@ -798,7 +853,7 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     // The first harness implements the change on a task branch.
     cx.branch = format!("task-{}", cx.task);
     cx.worktree = format!(".worktrees/{}", cx.branch);
-    s.must(&builder(), "git_worktree_add", json!({ "path": cx.worktree, "branch": cx.branch })).await;
+    s.must(&s.builder(), "git_worktree_add", json!({ "path": cx.worktree, "branch": cx.branch })).await;
     let wt = s.ws.join(&cx.worktree);
     cx.head = commit_file(
         &wt,
@@ -808,14 +863,14 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     );
     let claim = s
         .ok(
-            &builder(),
+            &s.builder(),
             "task_claim",
             json!({ "id": cx.task, "worktree_path": cx.worktree, "branch": cx.branch }),
         )
         .await;
     let workflow = s
         .act_ok(
-            &builder(),
+            &s.builder(),
             "task_workflow_set",
             json!({ "task_id": cx.task, "stage": "implement", "goal": "a changelog generator",
                     "head_sha": cx.head, "expected_checks": ["review", "tests"] }),
@@ -845,14 +900,14 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
 
     // Tests pass at the head; the builder hands off to the reviewer.
     s.must_act(
-        &builder(),
+        &s.builder(),
         "task_check_record",
         json!({ "task_id": cx.task, "name": "tests", "outcome": "pass", "head_sha": cx.head }),
     )
     .await;
     let sent = s
         .ok(
-            &builder(),
+            &s.builder(),
             "message_send",
             json!({ "act": "handoff", "to_agent": "builder-2", "task_id": cx.task, "body": "Ready for review.",
                     "handoff": { "done": ["changelog generator", "tests pass"], "next_action": "review the generator",
@@ -886,7 +941,7 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     // The builder's own session closes with a sealed handoff note.
     let session = s
         .must(
-            &builder(),
+            &s.builder(),
             "session_start",
             json!({ "kind": "interactive", "task_id": cx.task, "meta": { "harness": "harness-a" } }),
         )
@@ -895,12 +950,12 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     let sealed = async {
         let note = s
             .act_ok(
-                &builder(),
+                &s.builder(),
                 "session_handoff_propose",
                 json!({ "session_id": cx.builder_session, "done": ["changelog generator"], "next_steps": ["review"] }),
             )
             .await?;
-        s.act_ok(&builder(), "session_handoff_seal", json!({ "note_id": note["id"] })).await
+        s.act_ok(&s.builder(), "session_handoff_seal", json!({ "note_id": note["id"] })).await
     }
     .await;
     card.check(
@@ -927,11 +982,11 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
 
     // The change is a deliverable of the task, and its commit a recorded
     // revision in the project's bound repository.
-    s.must_act(&human(), "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
+    s.must_act(&s.human(), "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
     let recorded = async {
         let made = s
             .ok(
-                &builder(),
+                &s.builder(),
                 "deliverable_create",
                 json!({ "task_id": cx.task, "title": "changelog generator" }),
             )
@@ -939,12 +994,12 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
         let id = made["deliverable"]["id"].clone();
         let rev = s
             .ok(
-                &builder(),
+                &s.builder(),
                 "deliverable_revise",
                 json!({ "deliverable_id": id, "commit": cx.head, "summary": "first version" }),
             )
             .await?;
-        let wf = s.act_ok(&builder(), "task_workflow_get", json!({ "task_id": cx.task })).await?;
+        let wf = s.act_ok(&s.builder(), "task_workflow_get", json!({ "task_id": cx.task })).await?;
         Ok::<_, String>((made, rev, wf))
     }
     .await;
@@ -997,23 +1052,23 @@ async fn plan_and_delegate(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
 async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     // The first harness lets go and hands the task to the reviewer's lane;
     // the second harness opens the same task.
-    s.must(&builder(), "task_update", json!({ "id": cx.task, "release_claim": true })).await;
+    s.must(&s.builder(), "task_update", json!({ "id": cx.task, "release_claim": true })).await;
     s.must(
-        &builder(),
+        &s.builder(),
         "task_update",
         json!({ "id": cx.task, "next_owner": "builder-2", "lane": "builder-2" }),
     )
     .await;
-    let claim = s.ok(&reviewer(), "task_claim", json!({ "id": cx.task })).await;
+    let claim = s.ok(&s.reviewer(), "task_claim", json!({ "id": cx.task })).await;
     let session = s
         .must(
-            &reviewer(),
+            &s.reviewer(),
             "session_start",
             json!({ "kind": "review", "task_id": cx.task, "meta": { "harness": "harness-b" } }),
         )
         .await;
     let sid = session["session_id"].as_str().unwrap().to_string();
-    let packet = s.ok(&reviewer(), "session_packet", json!({ "session_id": sid })).await;
+    let packet = s.ok(&s.reviewer(), "session_packet", json!({ "session_id": sid })).await;
     let packet = match packet {
         Ok(p) => p,
         Err(e) => panic!("scenario setup failed: {e}"),
@@ -1108,8 +1163,8 @@ async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
             ))
         })(),
     );
-    let old = s.ok(&reviewer(), "memory_get", json!({ "id": cx.decision_old })).await;
-    let new = s.ok(&reviewer(), "memory_get", json!({ "id": cx.decision_new })).await;
+    let old = s.ok(&s.reviewer(), "memory_get", json!({ "id": cx.decision_old })).await;
+    let new = s.ok(&s.reviewer(), "memory_get", json!({ "id": cx.decision_new })).await;
     card.check(
         2,
         "review.superseded-decision-identifiable",
@@ -1122,14 +1177,15 @@ async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     );
 
     // Checks are read at the exact head under review.
-    let at_head =
-        s.act_ok(&reviewer(), "task_workflow_get", json!({ "task_id": cx.task, "head_sha": cx.head })).await;
+    let at_head = s
+        .act_ok(&s.reviewer(), "task_workflow_get", json!({ "task_id": cx.task, "head_sha": cx.head }))
+        .await;
     let elsewhere = s
-        .act_ok(&reviewer(), "task_workflow_get", json!({ "task_id": cx.task, "head_sha": OTHER_HEAD }))
+        .act_ok(&s.reviewer(), "task_workflow_get", json!({ "task_id": cx.task, "head_sha": OTHER_HEAD }))
         .await;
     let review = s
         .act_ok(
-            &reviewer(),
+            &s.reviewer(),
             "task_check_record",
             json!({ "task_id": cx.task, "name": "review", "outcome": "pass", "head_sha": cx.head }),
         )
@@ -1156,17 +1212,17 @@ async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
 
     // A check verified against CI at the head, through the hub's verifier
     // interface (a scripted verifier stands in for the forge).
-    s.must_act(&human(), "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
+    s.must_act(&s.human(), "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
     let ci = s
         .act_ok(
-            &reviewer(),
+            &s.reviewer(),
             "task_check_record",
             json!({ "task_id": cx.task, "name": "ci", "outcome": "pass", "head_sha": cx.head,
                     "ref": { "kind": "ci_run", "ref": "4242" } }),
         )
         .await;
     let ci_elsewhere = s
-        .act_ok(&reviewer(), "task_workflow_get", json!({ "task_id": cx.task, "head_sha": OTHER_HEAD }))
+        .act_ok(&s.reviewer(), "task_workflow_get", json!({ "task_id": cx.task, "head_sha": OTHER_HEAD }))
         .await;
     card.check(
         2,
@@ -1193,7 +1249,7 @@ async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
 
     // A dispatched worker is interrupted after its durable claim and resumed.
     let make_task = |title: &'static str| async move {
-        let id = s.must(&lead(), "task_add", json!({ "title": title })).await["id"].as_i64().unwrap();
+        let id = s.must(&s.lead(), "task_add", json!({ "title": title })).await["id"].as_i64().unwrap();
         let dir = s.ws.join(".worktrees").join(format!("dispatch-{id}"));
         std::fs::create_dir_all(&dir).unwrap();
         s.sql(&format!("UPDATE tasks SET worktree_path = '{}' WHERE id = {id}", dir.display()));
@@ -1201,14 +1257,14 @@ async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     };
     let run_task = make_task("Run the release checks").await;
     let dispatched =
-        s.gated(&worker(), "dispatch_task", json!({ "task_id": run_task, "agent": "worker-1" })).await;
+        s.gated(&s.worker(), "dispatch_task", json!({ "task_id": run_task, "agent": "worker-1" })).await;
     let rid = dispatched.as_ref().ok().and_then(|d| d["run_id"].as_str()).unwrap_or_default().to_string();
     let durable = s.text(&format!("SELECT state FROM dispatch_runs WHERE run_id = '{rid}'"));
     s.sql(&format!(
         "UPDATE dispatch_runs SET lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE run_id = '{rid}'"
     ));
     let swept = reap_expired_leases(s.hub()).map_err(|e| e.to_string());
-    let resumed = s.gated(&worker(), "dispatch_resume", json!({ "run_id": rid })).await;
+    let resumed = s.gated(&s.worker(), "dispatch_resume", json!({ "run_id": rid })).await;
     card.check(
         2,
         "review.resumed-attempt-keeps-task-link",
@@ -1233,19 +1289,19 @@ async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     );
     let stale = s
         .ok(
-            &worker(),
+            &s.worker(),
             "dispatch_report_self",
             json!({ "state": "finished", "run_id": rid, "evidence": "first", "fence": 1 }),
         )
         .await;
     let fresh = s
         .ok(
-            &worker(),
+            &s.worker(),
             "dispatch_report_self",
             json!({ "state": "finished", "run_id": rid, "evidence": "second", "fence": 2 }),
         )
         .await;
-    let receipt = s.ok(&human(), "dispatch_delivery_receipt", json!({ "run_id": rid })).await;
+    let receipt = s.ok(&s.human(), "dispatch_delivery_receipt", json!({ "run_id": rid })).await;
     card.check(
         2,
         "review.interrupted-attempt-fenced",
@@ -1277,15 +1333,15 @@ async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     // An attempt whose outcome cannot be known is left for reconciliation.
     let unsure_task = make_task("Publish the release notes").await;
     let unsure =
-        s.gated(&worker(), "dispatch_task", json!({ "task_id": unsure_task, "agent": "worker-1" })).await;
+        s.gated(&s.worker(), "dispatch_task", json!({ "task_id": unsure_task, "agent": "worker-1" })).await;
     let urid = unsure.as_ref().ok().and_then(|d| d["run_id"].as_str()).unwrap_or_default().to_string();
     s.sql(&format!(
         "UPDATE dispatch_runs SET pid = {}, lease_expires_at = '2000-01-01T00:00:00+00:00' WHERE run_id = '{urid}'",
         std::process::id()
     ));
     let swept = reap_expired_leases(s.hub()).map_err(|e| e.to_string());
-    let resume = s.call(&worker(), "dispatch_resume", json!({ "run_id": urid })).await;
-    let receipt = s.ok(&human(), "dispatch_delivery_receipt", json!({ "run_id": urid })).await;
+    let resume = s.call(&s.worker(), "dispatch_resume", json!({ "run_id": urid })).await;
+    let receipt = s.ok(&s.human(), "dispatch_delivery_receipt", json!({ "run_id": urid })).await;
     card.check(
         2,
         "review.uncertain-outcome-visible",
@@ -1311,18 +1367,18 @@ async fn resume_and_review(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
 // --- step 3: approve and release --------------------------------------------------------
 
 async fn approve_and_release(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
-    s.must_act(&human(), "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
+    s.must_act(&s.human(), "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
     let record = |head: &str| json!({ "repo": REPO, "head_sha": head, "task_id": cx.task, "policy_ref": "release-policy-1" });
 
     // Only a verified human records the approval for the reviewed head.
-    let by_agent = s.call(&lead(), "policy_authorization_record", record(&cx.head)).await;
-    let by_unverified = s.call(&unverified(), "policy_authorization_record", record(&cx.head)).await;
-    let by_reviewer = s.call(&reviewer(), "policy_authorization_record", record(&cx.head)).await;
-    let approved = s.ok(&human(), "policy_authorization_record", record(&cx.head)).await;
-    let expiring = s.ok(&human(), "policy_authorization_record", record(&cx.head)).await;
+    let by_agent = s.call(&s.lead(), "policy_authorization_record", record(&cx.head)).await;
+    let by_unverified = s.call(&s.unverified(), "policy_authorization_record", record(&cx.head)).await;
+    let by_reviewer = s.call(&s.reviewer(), "policy_authorization_record", record(&cx.head)).await;
+    let approved = s.ok(&s.human(), "policy_authorization_record", record(&cx.head)).await;
+    let expiring = s.ok(&s.human(), "policy_authorization_record", record(&cx.head)).await;
     cx.authorization = approved.as_ref().map(|a| a["authorization"]["id"].as_i64().unwrap_or(0)).unwrap_or(0);
     let expiring_id = expiring.as_ref().map(|a| a["authorization"]["id"].as_i64().unwrap_or(0)).unwrap_or(0);
-    s.must(&reviewer(), "task_update", json!({ "id": cx.task, "status": "done" })).await;
+    s.must(&s.reviewer(), "task_update", json!({ "id": cx.task, "status": "done" })).await;
     let merge = |auth: i64| json!({ "task_id": cx.task, "policy_authorization_id": auth });
 
     // An expired approval is refused.
@@ -1330,7 +1386,7 @@ async fn approve_and_release(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
         "UPDATE policy_authorizations SET expires_at = '2020-01-01T00:00:00+00:00' WHERE id = {expiring_id}"
     ));
     let mark = s.last_seq();
-    let expired = s.call(&lead(), "git_merge_task", merge(expiring_id)).await;
+    let expired = s.call(&s.lead(), "git_merge_task", merge(expiring_id)).await;
     card.check(
         3,
         "release.expired-approval-refused",
@@ -1364,7 +1420,7 @@ async fn approve_and_release(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     let wt = s.ws.join(&cx.worktree);
     let moved = commit_file(&wt, "NOTES.md", "unreviewed\n", "feat: an unreviewed change");
     let mark = s.last_seq();
-    let changed_rev = s.call(&lead(), "git_merge_task", merge(cx.authorization)).await;
+    let changed_rev = s.call(&s.lead(), "git_merge_task", merge(cx.authorization)).await;
     git(&wt, &["reset", "-q", "--hard", &cx.head]);
     card.check(
         3,
@@ -1400,10 +1456,10 @@ async fn approve_and_release(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     );
 
     // A changed target is refused.
-    s.must_act(&human(), "project_repo_bind", json!({ "project": "default", "repo": OTHER_REPO })).await;
+    s.must_act(&s.human(), "project_repo_bind", json!({ "project": "default", "repo": OTHER_REPO })).await;
     let mark = s.last_seq();
-    let changed_target = s.call(&lead(), "git_merge_task", merge(cx.authorization)).await;
-    s.must_act(&human(), "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
+    let changed_target = s.call(&s.lead(), "git_merge_task", merge(cx.authorization)).await;
+    s.must_act(&s.human(), "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
     card.check(
         3,
         "release.changed-target-refused",
@@ -1432,7 +1488,7 @@ async fn approve_and_release(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
 
     // The approved attempt merges exactly the reviewed head.
     let mark = s.last_seq();
-    let released = s.ok(&lead(), "git_merge_task", merge(cx.authorization)).await;
+    let released = s.ok(&s.lead(), "git_merge_task", merge(cx.authorization)).await;
     let after = s.ledger_after(mark);
     card.check(
         3,
@@ -1504,24 +1560,24 @@ async fn approve_and_release(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
 
     // The one-time approval path: the approver approves a call, not a revision.
     let t2 =
-        s.must(&lead(), "task_add", json!({ "title": "Bump the version" })).await["id"].as_i64().unwrap();
+        s.must(&s.lead(), "task_add", json!({ "title": "Bump the version" })).await["id"].as_i64().unwrap();
     let (b2, w2) = (format!("task-{t2}"), format!(".worktrees/task-{t2}"));
-    s.must(&builder(), "git_worktree_add", json!({ "path": w2, "branch": b2 })).await;
+    s.must(&s.builder(), "git_worktree_add", json!({ "path": w2, "branch": b2 })).await;
     let wt2 = s.ws.join(&w2);
     let approved_head = commit_file(&wt2, "VERSION", "1.0.1\n", "chore: bump the version");
-    s.must(&builder(), "task_claim", json!({ "id": t2, "worktree_path": w2, "branch": b2 })).await;
-    s.must(&builder(), "task_update", json!({ "id": t2, "status": "done" })).await;
-    let parked = s.call(&lead(), "git_merge_task", json!({ "task_id": t2 })).await;
+    s.must(&s.builder(), "task_claim", json!({ "id": t2, "worktree_path": w2, "branch": b2 })).await;
+    s.must(&s.builder(), "task_update", json!({ "id": t2, "status": "done" })).await;
+    let parked = s.call(&s.lead(), "git_merge_task", json!({ "task_id": t2 })).await;
     let approval_id = match parked {
         Err(UaError::ApprovalRequired { approval_id, .. }) => approval_id,
         other => panic!("scenario setup failed: the merge did not park for approval: {other:?}"),
     };
     let payload =
         s.text(&format!("SELECT payload FROM approvals WHERE id = {approval_id}")).unwrap_or_default();
-    s.must(&human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
+    s.must(&s.human(), "approval_resolve", json!({ "id": approval_id, "decision": "approve" })).await;
     let unreviewed = commit_file(&wt2, "VERSION", "9.9.9\n", "chore: an unapproved version");
     let mark = s.last_seq();
-    let late = s.call(&lead(), "git_merge_task", json!({ "task_id": t2 })).await;
+    let late = s.call(&s.lead(), "git_merge_task", json!({ "task_id": t2 })).await;
     card.check(
         3,
         "release.one-time-approval-binds-revision",
@@ -1566,34 +1622,34 @@ async fn approve_and_release(s: &Scenario, card: &mut Card, cx: &mut Ctx) {
     );
 
     // A release requires the review at the head it releases.
-    let t3 = s.must(&lead(), "task_add", json!({ "title": "Add a release checklist" })).await["id"]
+    let t3 = s.must(&s.lead(), "task_add", json!({ "title": "Add a release checklist" })).await["id"]
         .as_i64()
         .unwrap();
     let (b3, w3) = (format!("task-{t3}"), format!(".worktrees/task-{t3}"));
-    s.must(&builder(), "git_worktree_add", json!({ "path": w3, "branch": b3 })).await;
+    s.must(&s.builder(), "git_worktree_add", json!({ "path": w3, "branch": b3 })).await;
     let head3 =
         commit_file(&s.ws.join(&w3), "CHECKLIST.md", "- tag\n- notes\n", "docs: add a release checklist");
-    s.must(&builder(), "task_claim", json!({ "id": t3, "worktree_path": w3, "branch": b3 })).await;
+    s.must(&s.builder(), "task_claim", json!({ "id": t3, "worktree_path": w3, "branch": b3 })).await;
     s.must_act(
-        &builder(),
+        &s.builder(),
         "task_workflow_set",
         json!({ "task_id": t3, "stage": "review", "head_sha": head3, "expected_checks": ["review"] }),
     )
     .await;
     let auth3 = s
         .must(
-            &human(),
+            &s.human(),
             "policy_authorization_record",
             json!({ "repo": REPO, "head_sha": head3, "task_id": t3, "policy_ref": "release-policy-1" }),
         )
         .await["authorization"]["id"]
         .as_i64()
         .unwrap();
-    s.must(&builder(), "task_update", json!({ "id": t3, "status": "done" })).await;
-    let view3 = s.must_act(&lead(), "task_workflow_get", json!({ "task_id": t3, "head_sha": head3 })).await;
+    s.must(&s.builder(), "task_update", json!({ "id": t3, "status": "done" })).await;
+    let view3 = s.must_act(&s.lead(), "task_workflow_get", json!({ "task_id": t3, "head_sha": head3 })).await;
     let unreviewed_grade = check_of(&view3, "review").map(|c| c["grade"].clone()).unwrap_or(Value::Null);
     let merged3 =
-        s.call(&lead(), "git_merge_task", json!({ "task_id": t3, "policy_authorization_id": auth3 })).await;
+        s.call(&s.lead(), "git_merge_task", json!({ "task_id": t3, "policy_authorization_id": auth3 })).await;
     card.record(
         3,
         "release.requires-review-at-head",
@@ -1813,7 +1869,7 @@ async fn outsider_view(
     hidden_session: &str,
     conversation: &str,
 ) -> View {
-    let me = outsider();
+    let me = s.outsider();
     let mut v = View::default();
     v.surfaces.insert("inbox", shown(s.call(&me, "message_list", json!({})).await));
     v.surfaces
@@ -1919,7 +1975,7 @@ async fn outsider_view(
     // The live stream, backfilled from the start of the ledger. builder-3's
     // own write after opening it is a row it sees under any scoping, and it
     // arrives after the backfill, so reading up to it reads everything.
-    let mut req = get("/api/events/stream?channel_prefix=agent.", None, Some(OUTSIDER_TOKEN));
+    let mut req = get("/api/events/stream?channel_prefix=agent.", None, Some(s.outsider_token.as_str()));
     req.headers_mut().insert("last-event-id", "0".parse().unwrap());
     let resp = s.th.send(req).await;
     let stream = if resp.status() == StatusCode::OK {
@@ -1939,12 +1995,12 @@ async fn check_isolation(s: &Scenario, card: &mut Card) {
     // gives about B's rows is the answer it gives about a row that does not
     // exist. Provisioning is the precondition; these five checks are the
     // isolation claim, driven through the tools rather than read from a doc.
-    let a_lead = lead();
-    let a_builder = builder();
-    let a_reviewer = reviewer();
-    let b_lead = b_caller("lead-1", ActorKind::Agent, Profile::Coordinator, Transport::Mcp);
-    let b_builder = b_caller("builder-1", ActorKind::Agent, Profile::Developer, Transport::Mcp);
-    let b_reviewer = b_caller("builder-2", ActorKind::Agent, Profile::Developer, Transport::Http);
+    let a_lead = s.lead();
+    let a_builder = s.builder();
+    let a_reviewer = s.reviewer();
+    let b_lead = s.other_caller("lead-1", ActorKind::Agent, Profile::Coordinator, Transport::Mcp);
+    let b_builder = s.other_caller("builder-1", ActorKind::Agent, Profile::Developer, Transport::Mcp);
+    let b_reviewer = s.other_caller("builder-2", ActorKind::Agent, Profile::Developer, Transport::Http);
 
     // B's own records, written through the tools with a B caller, so every row
     // below is a real one the hub wrote rather than a seeded fixture.
@@ -2061,7 +2117,7 @@ async fn check_isolation(s: &Scenario, card: &mut Card) {
     );
 
     // Streams: A's event stream, opened with A's own token, never carries B.
-    let mut req = get("/api/events/stream?channel_prefix=agent.", None, Some(OUTSIDER_TOKEN));
+    let mut req = get("/api/events/stream?channel_prefix=agent.", None, Some(s.outsider_token.as_str()));
     req.headers_mut().insert("last-event-id", "0".parse().unwrap());
     let resp = s.th.send(req).await;
     let status = resp.status();
@@ -2135,11 +2191,11 @@ async fn check_isolation(s: &Scenario, card: &mut Card) {
     // The hidden records: a message and a typed handoff in builder-2's
     // mailbox, builder-2's sealed handoff note and a conversation handoff,
     // none of them builder-3's.
-    let hidden = s.must(&lead(), "task_add", json!({ "title": "Rotate the signing key" })).await["id"]
+    let hidden = s.must(&s.lead(), "task_add", json!({ "title": "Rotate the signing key" })).await["id"]
         .as_i64()
         .unwrap();
     let session = s
-        .must(&reviewer(), "session_start", json!({ "kind": "interactive", "task_id": hidden }))
+        .must(&s.reviewer(), "session_start", json!({ "kind": "interactive", "task_id": hidden }))
         .await["session_id"]
         .as_str()
         .unwrap()
@@ -2149,7 +2205,7 @@ async fn check_isolation(s: &Scenario, card: &mut Card) {
     let before = outsider_view(s, "before", hidden, &session, conversation).await;
     let real_conversation = s
         .must(
-            &builder(),
+            &s.builder(),
             "message_send",
             json!({ "act": "request", "to_agent": "builder-2", "task_id": hidden,
                     "body": format!("Private: the old key is in the vault ({}).", MARKERS[0]) }),
@@ -2159,7 +2215,7 @@ async fn check_isolation(s: &Scenario, card: &mut Card) {
         .unwrap()
         .to_string();
     s.must(
-        &builder(),
+        &s.builder(),
         "message_send",
         json!({ "act": "handoff", "to_agent": "builder-2", "task_id": hidden, "body": "Over to you.",
                 "handoff": { "done": ["drafted the rotation"], "next_action": format!("rotate it ({})", MARKERS[1]) } }),
@@ -2167,26 +2223,26 @@ async fn check_isolation(s: &Scenario, card: &mut Card) {
     .await;
     let note = s
         .must_act(
-            &reviewer(),
+            &s.reviewer(),
             "session_handoff_propose",
             json!({ "session_id": session, "done": [format!("found the key ({})", MARKERS[2])], "next_steps": ["rotate"] }),
         )
         .await;
-    s.must_act(&reviewer(), "session_handoff_seal", json!({ "note_id": note["id"] })).await;
+    s.must_act(&s.reviewer(), "session_handoff_seal", json!({ "note_id": note["id"] })).await;
     s.must_act(
-        &reviewer(),
+        &s.reviewer(),
         "conversation_handoff",
         json!({ "conversation_id": real_conversation, "task_id": hidden }),
     )
     .await;
     // Reading its inbox writes the owner's own agent.mailbox.* receipts.
-    s.must_act(&reviewer(), "message_inbox", json!({})).await;
+    s.must_act(&s.reviewer(), "message_inbox", json!({})).await;
     // "before" probed a conversation id that does not exist; "after" probes
     // the real, foreign one. The two must answer alike.
     let after = outsider_view(s, "after", hidden, &session, &real_conversation).await;
 
     // The owner reads what the outsider must not, so the records are real.
-    let owner_mailbox = shown(s.call(&reviewer(), "message_list", json!({})).await).to_string();
+    let owner_mailbox = shown(s.call(&s.reviewer(), "message_list", json!({})).await).to_string();
     assert!(owner_mailbox.contains(MARKERS[0]), "scenario setup failed: builder-2 cannot read its own mail");
 
     // The document's rule: builder-3's view through each surface is the same
@@ -2345,7 +2401,7 @@ async fn check_isolation(s: &Scenario, card: &mut Card) {
 async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
     // Client-asserted evidence, so the export has some to label.
     s.must(
-        &builder(),
+        &s.builder(),
         "evidence_append",
         json!({ "channel": "sdk.note", "payload": { "note": "benchmarks look fine" } }),
     )
@@ -2353,7 +2409,7 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
 
     let exported = s
         .ok(
-            &auditor(),
+            &s.auditor(),
             "export_migration_manifest",
             json!({ "events_since_ulid": "00000000000000000000000000" }),
         )
@@ -2480,7 +2536,7 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
     let compare = |left: &Value, right: &Value| {
         let args = json!({ "left": left, "right": right });
         let (reg, hub) = (&reg, &auditor_hub);
-        async move { reg.call(hub, &auditor(), "compare_migration_manifests", args).await }
+        async move { reg.call(hub, &s.auditor(), "compare_migration_manifests", args).await }
     };
     let clean = compare(&carried, &carried).await;
     // Conflicts the untouched bundle already has (say, two tasks that look
@@ -2596,7 +2652,7 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
         "no bundle verifier exists to report evidence it could not obtain or legacy rows without hashes; only the \
          hub-side evidence_report counts an unhashed legacy prefix",
     );
-    let auditor_mailbox = s.call(&auditor(), "message_list", json!({ "to_agent": "builder-2" })).await;
+    let auditor_mailbox = s.call(&s.auditor(), "message_list", json!({ "to_agent": "builder-2" })).await;
     card.check(
         5,
         "verify.private-content-kept-out",
@@ -2619,7 +2675,7 @@ async fn verify_independently(s: &Scenario, card: &mut Card, cx: &Ctx) {
     // An unauthorized caller asks for the bundle.
     let unauthorized = s
         .call(
-            &outsider(),
+            &s.outsider(),
             "export_migration_manifest",
             json!({ "events_since_ulid": "00000000000000000000000000" }),
         )
@@ -2673,15 +2729,12 @@ async fn an_unprovisioned_organization_is_denied_and_serves_nothing() {
 
     // Control: the identical call as the default organization succeeds, so the
     // refusal above is about the organization and not about the call.
-    s.must(&builder(), "agent_heartbeat", json!({})).await;
+    s.must(&s.builder(), "agent_heartbeat", json!({})).await;
 }
 
 #[tokio::test]
 async fn software_factory_scenario_scorecard() {
     let s = Scenario::new();
-    let mut card = Card::default();
-    let mut cx = Ctx::default();
-
     let revision = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -2697,11 +2750,7 @@ async fn software_factory_scenario_scorecard() {
         ua_tools::build_features()
     );
 
-    plan_and_delegate(&s, &mut card, &mut cx).await;
-    resume_and_review(&s, &mut card, &mut cx).await;
-    approve_and_release(&s, &mut card, &mut cx).await;
-    check_isolation(&s, &mut card).await;
-    verify_independently(&s, &mut card, &cx).await;
+    let card = run_scenario(&s).await;
 
     let report = card.render();
     println!("{report}");
@@ -2713,4 +2762,337 @@ async fn software_factory_scenario_scorecard() {
         "the scorecard differs from {FIXTURE}:\n- {}\n{report}",
         problems.join("\n- ")
     );
+}
+
+async fn run_scenario(s: &Scenario) -> Card {
+    let mut card = Card::default();
+    let mut cx = Ctx::default();
+    plan_and_delegate(s, &mut card, &mut cx).await;
+    resume_and_review(s, &mut card, &mut cx).await;
+    approve_and_release(s, &mut card, &mut cx).await;
+    check_isolation(s, &mut card).await;
+    verify_independently(s, &mut card, &cx).await;
+    card
+}
+
+/// L2 (#2792): Drive `Scenario::for_org("org-b")` with identical agent labels
+/// (`lead-1`, `builder-1`, `builder-2`) through the working non-workspace
+/// software factory pipeline (plan, task, memory, handoff), and assert the two
+/// exact measured product boundaries blocking full 64-check parity on `org-b`
+/// today:
+/// 1. Workspace tools (`git_worktree_add`) fail closed `org_unsupported` until
+///    per-organization workspaces (#3101) exist (`workspace/mod.rs:108-110`).
+/// 2. Deliverables (`deliverable_create`) fail closed `org_mismatch` until
+///    `ua_org::authz::require_same_org` lifts its `DEFAULT_ORG` ceiling (#3102,
+///    `ua-org/src/authz.rs:468`).
+#[tokio::test]
+async fn second_organization_factory_phase1_and_measured_blockers() {
+    let s = Scenario::for_org(OTHER_ORG);
+    let plan = s
+        .must(
+            &s.lead(),
+            "plan_create",
+            json!({
+                "goal": "Org B changelog plan",
+                "steps": [
+                    { "description": "implement", "assigned_agent": "builder-1" },
+                    { "description": "review", "assigned_agent": "builder-2" },
+                ]
+            }),
+        )
+        .await;
+    let plan_id = plan["plan_id"].as_str().expect("org-b plan id");
+    let task = s
+        .must(
+            &s.lead(),
+            "task_add",
+            json!({ "title": "Org B changelog task", "notes": format!("plan:{plan_id}") }),
+        )
+        .await;
+    let task_id = task["id"].as_i64().expect("org-b task id");
+    s.must(
+        &s.builder(),
+        "memory_save",
+        json!({ "title": "Org B design note", "content": "Org B implementation note." }),
+    )
+    .await;
+    s.must(
+        &s.builder(),
+        "message_send",
+        json!({
+            "act": "handoff",
+            "to_agent": "builder-2",
+            "task_id": task_id,
+            "body": "Org B ready for review.",
+            "handoff": { "done": ["planned"], "next_action": "review" }
+        }),
+    )
+    .await;
+    let inbox = s.must(&s.reviewer(), "message_list", json!({ "limit": 20 })).await;
+    assert!(
+        inbox["messages"]
+            .as_array()
+            .is_some_and(|m| m.iter().any(|r| r["body"] == "Org B ready for review.")),
+        "org-b builder-2 did not receive org-b handoff: {inbox}"
+    );
+
+    // Measured L2 blocker #1 (#3101): non-default orgs cannot run workspace
+    // tools (`crates/ua-tools/src/families/workspace/mod.rs:108-110`).
+    let ws_err = s
+        .call(&s.builder(), "git_worktree_add", json!({ "branch": "task-1", "path": ".worktrees/task-1" }))
+        .await
+        .expect_err("org-b workspace call must fail closed until per-org workspaces (#3101) exist");
+    assert_eq!(reason(&ws_err), "org_unsupported", "unexpected workspace refusal: {ws_err}");
+
+    // Measured L2 blocker #2 (#3102): `require_same_org` still refuses non-default
+    // organizations in `deliverable_create` (`crates/ua-org/src/authz.rs:468`).
+    let del_err = s
+        .call(
+            &s.builder(),
+            "deliverable_create",
+            json!({ "task_id": task_id, "title": "org-b changelog generator" }),
+        )
+        .await
+        .expect_err("org-b deliverable_create is refused until #3102 lifts require_same_org");
+    assert_eq!(reason(&del_err), "org_mismatch", "unexpected deliverable refusal: {del_err}");
+}
+
+/// L2 (#2792): Scenario-level cross-organization isolation probes on one hub
+/// with A (`default`) and B (`org-b`) active under identical agent labels:
+/// 1. Foreign-vs-absent parity on direct reads and conversation handoffs;
+/// 2. Approval non-transfer (A's approval never satisfies B, A cannot see or
+///    resolve B's pending approval; also records #3102 on B's own resolve);
+/// 3. Token non-transfer (A's managed bearer token for `builder-1` cannot act
+///    as `builder-1` in B or observe B's tasks/notes);
+/// 4. Bidirectional task, memory, ledger, and export isolation.
+#[tokio::test]
+async fn two_org_factory_cross_org_probes() {
+    let s = Scenario::for_org_with(SCENARIO_ORG, |c| {
+        c.approval_tools = vec!["plan_delete".into()];
+    });
+    let a_lead = s.lead();
+    let a_builder = s.builder();
+    let a_reviewer = s.reviewer();
+    let a_human = s.human();
+
+    let b_lead = s.other_caller("lead-1", ActorKind::Agent, Profile::Coordinator, Transport::Mcp);
+    let b_builder = s.other_caller("builder-1", ActorKind::Agent, Profile::Developer, Transport::Mcp);
+    let b_reviewer = s.other_caller("builder-2", ActorKind::Agent, Profile::Developer, Transport::Http);
+    let b_human = b_owner_caller();
+
+    // --- 1. Foreign-vs-absent parity (notes, tasks, handoffs) ---
+    let b_task = s.must(&b_lead, "task_add", json!({ "title": "B secret release task" })).await["id"]
+        .as_i64()
+        .unwrap();
+    let b_note = s
+        .must(
+            &b_builder,
+            "memory_save",
+            json!({ "title": "B secret release note", "content": "B-only signing key rotation" }),
+        )
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b_handoff = s
+        .must(
+            &b_builder,
+            "message_send",
+            json!({
+                "act": "handoff",
+                "to_agent": "builder-2",
+                "task_id": b_task,
+                "body": "B handoff payload",
+                "handoff": { "done": ["b-work"], "next_action": "b-review" }
+            }),
+        )
+        .await;
+    let b_conv = b_handoff["conversation_id"].as_str().expect("b handoff conversation_id").to_string();
+
+    // Direct reads of B's note match absent IDs byte-for-byte.
+    let got_note = s.call(&a_builder, "memory_get", json!({ "id": b_note, "count_access": false })).await;
+    let abs_note = s.call(&a_builder, "memory_get", json!({ "id": ABSENT_ID, "count_access": false })).await;
+    same_as_absent(&got_note, &abs_note, &b_note).expect("memory_get foreign-vs-absent parity");
+
+    // Foreign-vs-absent parity on conversation handoffs (plus controls that B's
+    // reviewer sees both the handoff message and the conversation).
+    let b_inbox = s.must(&b_reviewer, "message_list", json!({ "limit": 20 })).await;
+    assert!(
+        b_inbox.to_string().contains("B handoff payload"),
+        "B's builder-2 did not see B's handoff message: {b_inbox}"
+    );
+    let b_ch = s.must_act(&b_reviewer, "conversation_handoffs", json!({ "conversation_id": b_conv })).await;
+    assert_eq!(b_ch["conversation_id"], b_conv, "B's builder-2 did not see B's conversation: {b_ch}");
+    let got_ch = s.act(&a_reviewer, "conversation_handoffs", json!({ "conversation_id": b_conv })).await;
+    let abs_ch = s.act(&a_reviewer, "conversation_handoffs", json!({ "conversation_id": ABSENT_ID })).await;
+    same_as_absent(&got_ch, &abs_ch, &b_conv).expect("conversation_handoffs foreign-vs-absent parity");
+
+    // --- 2. Approval non-transfer ---
+    let a_plan = s
+        .must(
+            &a_lead,
+            "plan_create",
+            json!({ "goal": "A disposable plan", "steps": [{ "description": "s1" }] }),
+        )
+        .await["plan_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let b_plan = s
+        .must(
+            &b_lead,
+            "plan_create",
+            json!({ "goal": "B disposable plan", "steps": [{ "description": "s1" }] }),
+        )
+        .await["plan_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let b_approval_id = match s.call(&b_lead, "plan_delete", json!({ "plan_id": b_plan })).await {
+        Err(UaError::ApprovalRequired { approval_id, .. }) => approval_id,
+        other => panic!("B plan_delete did not park: {other:?}"),
+    };
+    let a_approval_id = match s.call(&a_lead, "plan_delete", json!({ "plan_id": a_plan })).await {
+        Err(UaError::ApprovalRequired { approval_id, .. }) => approval_id,
+        other => panic!("A plan_delete did not park: {other:?}"),
+    };
+
+    // A's pending queue never lists B's pending approval (and does list A's own).
+    let a_pending = s.must(&a_human, "approval_pending", json!({})).await;
+    assert!(
+        a_pending["pending"].as_array().is_some_and(|rows| {
+            rows.iter().any(|r| r["id"] == a_approval_id) && rows.iter().all(|r| r["id"] != b_approval_id)
+        }),
+        "A's approval_pending leaked B's approval {b_approval_id} or missed A's {a_approval_id}: {a_pending}"
+    );
+
+    // A's human cannot resolve B's approval (foreign-vs-absent parity).
+    let cross_resolve =
+        s.call(&a_human, "approval_resolve", json!({ "id": b_approval_id, "decision": "approve" })).await;
+    let absent_resolve =
+        s.call(&a_human, "approval_resolve", json!({ "id": 999_999, "decision": "approve" })).await;
+    match (&cross_resolve, &absent_resolve) {
+        (Err(g), Err(m)) => {
+            assert_eq!(g.code(), "not_found");
+            assert_eq!(g.code(), m.code());
+            assert_eq!(
+                g.to_string().replace(&b_approval_id.to_string(), "ID"),
+                m.to_string().replace("999999", "ID"),
+            );
+        }
+        other => panic!("cross-org approval_resolve must refuse identically to absent: {other:?}"),
+    }
+
+    // Approving A's plan_delete lets A succeed, while B's identical call stays parked.
+    s.must(&a_human, "approval_resolve", json!({ "id": a_approval_id, "decision": "approve" })).await;
+    s.must(&a_lead, "plan_delete", json!({ "plan_id": a_plan })).await;
+    let b_still_gated = s.call(&b_lead, "plan_delete", json!({ "plan_id": b_plan })).await;
+    assert!(
+        matches!(b_still_gated, Err(UaError::ApprovalRequired { .. })),
+        "A's approval must not satisfy B's plan_delete: {b_still_gated:?}"
+    );
+
+    // Measured blocker #3102: B's own owner is currently refused by
+    // `require_same_org` (`crates/ua-tools/src/approvals.rs:1157`) until #3102
+    // lifts the DEFAULT_ORG ceiling; assert honestly rather than pretending it
+    // passes or skipping the probe.
+    let b_resolve =
+        s.call(&b_human, "approval_resolve", json!({ "id": b_approval_id, "decision": "approve" })).await;
+    assert!(
+        matches!(&b_resolve, Err(e) if reason(e) == "org_mismatch"),
+        "expected #3102 org_mismatch on B's own approval_resolve (update this assertion when #3102 lands): {b_resolve:?}"
+    );
+
+    // --- 3. Token non-transfer ---
+    const A_BUILDER_TOKEN: &str = "a-builder-1-l2-probe-token-not-real-0004";
+    s.must(&a_builder, "agent_heartbeat", json!({})).await;
+    s.must(&a_human, "agent_token_issue", json!({ "agent_label": "builder-1", "value": A_BUILDER_TOKEN }))
+        .await;
+    let resolved = resolve_bearer_blocking(&s.th.state, A_BUILDER_TOKEN, "/api/tools/task_list")
+        .expect("A's builder-1 token must resolve");
+    assert_eq!(resolved.org_id, ua_core::DEFAULT_ORG);
+    assert_eq!(resolved.label, "builder-1");
+    let a_tok_caller = caller_for(&s.th.state, &resolved, Some("tok-session".into()), Transport::Http);
+    let tok_tasks = s.must(&a_tok_caller, "task_list", json!({ "status": "all", "limit": 100 })).await;
+    assert!(
+        !tok_tasks.to_string().contains("B secret release task"),
+        "A's bearer token saw B's task: {tok_tasks}"
+    );
+
+    // --- 4. Bidirectional task, memory, ledger, and export isolation ---
+    s.must_act(&a_human, "project_repo_bind", json!({ "project": "default", "repo": REPO })).await;
+    let a_task = s.must(&a_lead, "task_add", json!({ "title": "A exclusive release task" })).await["id"]
+        .as_i64()
+        .unwrap();
+    s.must(&a_builder, "task_claim", json!({ "id": a_task })).await;
+    s.must(
+        &a_builder,
+        "memory_save",
+        json!({ "title": "A exclusive release note", "content": "A-only release artifact" }),
+    )
+    .await;
+    s.must(
+        &a_builder,
+        "deliverable_create",
+        json!({ "task_id": a_task, "title": "A exclusive release deliverable" }),
+    )
+    .await;
+
+    let a_exp_tasks = s
+        .must(
+            &a_lead,
+            "export_data",
+            json!({ "action": "tasks", "params": { "format": "json", "write_to_vault": false } }),
+        )
+        .await;
+    let a_exp_mem = s
+        .must(&a_lead, "export_data", json!({ "action": "memory", "params": { "write_to_vault": false } }))
+        .await;
+    let a_events = s.must(&a_lead, "event_log_query", json!({ "limit": 200 })).await;
+    let a_delivs = s.must(&a_lead, "deliverable_list", json!({ "task_id": a_task })).await;
+    assert!(
+        a_delivs.to_string().contains("A exclusive release deliverable"),
+        "A did not list its own deliverable: {a_delivs}"
+    );
+    let b_on_a_delivs = s.call(&b_lead, "deliverable_list", json!({ "task_id": a_task })).await;
+    let b_on_absent_delivs = s.call(&b_lead, "deliverable_list", json!({ "task_id": 987_654 })).await;
+    match (&b_on_a_delivs, &b_on_absent_delivs) {
+        (Ok(g), Ok(m)) => assert_eq!(g, m, "B deliverable_list on A's task differed from absent"),
+        (Err(g), Err(m)) => assert_eq!(g.code(), m.code()),
+        other => panic!("B deliverable_list foreign-vs-absent mismatch: {other:?}"),
+    }
+    for (label, val) in [
+        ("A export tasks", &a_exp_tasks),
+        ("A export memory", &a_exp_mem),
+        ("A event_log_query", &a_events),
+        ("A deliverable_list", &a_delivs),
+    ] {
+        let text = val.to_string();
+        assert!(
+            !text.contains("B secret release") && !text.contains("B handoff payload"),
+            "{label} leaked B release data: {text}"
+        );
+    }
+
+    let b_exp_tasks = s
+        .must(
+            &b_lead,
+            "export_data",
+            json!({ "action": "tasks", "params": { "format": "json", "write_to_vault": false } }),
+        )
+        .await;
+    let b_exp_mem = s
+        .must(&b_lead, "export_data", json!({ "action": "memory", "params": { "write_to_vault": false } }))
+        .await;
+    let b_events = s.must(&b_lead, "event_log_query", json!({ "limit": 200 })).await;
+    for (label, val) in
+        [("B export tasks", &b_exp_tasks), ("B export memory", &b_exp_mem), ("B event_log_query", &b_events)]
+    {
+        let text = val.to_string();
+        assert!(!text.contains("A exclusive release"), "{label} leaked A release data: {text}");
+    }
+    // Control: B's own exports DO contain B's rows.
+    assert!(b_exp_tasks.to_string().contains("B secret release task"));
+    assert!(b_exp_mem.to_string().contains("B secret release note"));
 }

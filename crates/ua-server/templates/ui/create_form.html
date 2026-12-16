@@ -1,0 +1,21 @@
+<form class="stack" method="post" action="/ui/tasks">
+  <input type="hidden" name="_csrf" value="{{ page.csrf }}">
+  <label>What do you want to get done?
+    <input type="text" name="title" required maxlength="300" value="{{ draft.title }}" placeholder="Write a welcome message for new volunteers">
+  </label>
+  <label>Notes (optional)
+    <textarea name="notes" rows="4" placeholder="Who is it for? What should it include?">{{ draft.notes.as_deref().unwrap_or_default() }}</textarea>
+  </label>
+  <details{% if page.error.is_some() || draft.project.is_some() %} open{% endif %}>
+    <summary>Priority, project and other options</summary>
+    <div class="grid2">
+      <label>Priority
+        <select name="priority">{% for p in priorities %}<option value="{{ p }}"{% if *p == draft.priority.as_deref().unwrap_or("med") %} selected{% endif %}>{% if *p == "med" %}Medium{% else %}{{ p|capitalize }}{% endif %}</option>{% endfor %}</select>
+      </label>
+      <label>Project <input type="text" name="project" value="{{ draft.project.as_deref().unwrap_or_default() }}" placeholder="default"></label>
+      <label>Lane <input type="text" name="lane" value="{{ draft.lane.as_deref().unwrap_or_default() }}" placeholder="default"></label>
+      <label>Parent task number <input type="text" name="parent_id" inputmode="numeric" value="{{ draft.parent_id.as_deref().unwrap_or_default() }}"></label>
+    </div>
+  </details>
+  <div><button class="primary" type="submit">Create task</button></div>
+</form>

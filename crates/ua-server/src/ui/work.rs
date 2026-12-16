@@ -63,6 +63,7 @@ pub struct BoardQuery {
     pub project: Option<String>,
     pub priority: Option<String>,
     pub q: Option<String>,
+    pub example: Option<String>,
 }
 
 #[derive(Template, WebTemplate)]
@@ -70,6 +71,8 @@ pub struct BoardQuery {
 pub struct BoardPage {
     pub page: PageCtx,
     pub columns: Vec<Column>,
+    pub draft: CreateForm,
+    pub first_task: bool,
     pub projects: Vec<String>,
     pub project: String,
     pub priority: String,
@@ -89,8 +92,16 @@ fn filters(q: &BoardQuery) -> Map<String, Value> {
     m
 }
 
-async fn build_board(ui: &Ui, q: &BoardQuery, error: Option<String>) -> BoardPage {
-    let base = filters(q);
+pub async fn board(ui: Ui, Query(q): Query<BoardQuery>) -> Response {
+    if q.example.as_deref() == Some("welcome") {
+        let draft = CreateForm {
+            title: "Write a welcome message for new volunteers".into(),
+            notes: Some("Our welcome session is Friday at 10 am in the community hall. Write a friendly invitation under 80 words. Ask people to bring a notebook.".into()),
+            ..Default::default()
+        };
+        return new_task(&ui, draft, StatusCode::OK, None);
+    }
+    let base = filters(&q);
     let search = non_empty(&q.q);
     let mut columns: Vec<Column> = STATUSES
         .iter()
@@ -137,8 +148,14 @@ async fn build_board(ui: &Ui, q: &BoardQuery, error: Option<String>) -> BoardPag
         columns.iter().flat_map(|c| c.cards.iter().map(|t| t.project.clone())).collect();
     projects.extend(non_empty(&q.project));
     projects.insert("default".into());
-    BoardPage {
-        page: ui.page("work", "Work", error),
+    let first_task = base.is_empty()
+        && search.is_none()
+        && ui.flash.is_none()
+        && columns.iter().all(|c| c.cards.is_empty() && c.error.is_none() && !c.truncated);
+    let board = BoardPage {
+        page: ui.page("work", "Work", None),
+        draft: CreateForm { project: non_empty(&q.project), ..Default::default() },
+        first_task,
         columns,
         projects: projects.into_iter().collect(),
         project: non_empty(&q.project).unwrap_or_default(),
@@ -146,14 +163,45 @@ async fn build_board(ui: &Ui, q: &BoardQuery, error: Option<String>) -> BoardPag
         q: search.clone().unwrap_or_default(),
         search: search.is_some(),
         priorities: PRIORITIES,
+    };
+    render(StatusCode::OK, board)
+}
+
+#[derive(Template, WebTemplate)]
+#[template(path = "ui/new_task.html")]
+struct NewTaskPage {
+    page: PageCtx,
+    draft: CreateForm,
+    priorities: [&'static str; 3],
+}
+
+// A preview or retry needs only the form. Never put a draft in a URL, store
+// it between requests or repeat the six board reads for a validation error.
+fn new_task(ui: &Ui, mut draft: CreateForm, status: StatusCode, error: Option<String>) -> Response {
+    use axum::http::header;
+    use ua_core::redact::redact_secrets;
+
+    if error.is_some() {
+        for field in [
+            Some(&mut draft.title),
+            draft.notes.as_mut(),
+            draft.project.as_mut(),
+            draft.lane.as_mut(),
+            draft.parent_id.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *field = redact_secrets(field).0;
+        }
     }
+    let page = ui.page("work", "New task", error.map(|e| redact_secrets(&e).0));
+    let mut response = render(status, NewTaskPage { page, draft, priorities: PRIORITIES });
+    response.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
+    response
 }
 
-pub async fn board(ui: Ui, Query(q): Query<BoardQuery>) -> BoardPage {
-    build_board(&ui, &q, None).await
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct CreateForm {
     pub title: String,
     pub notes: Option<String>,
@@ -175,18 +223,19 @@ pub async fn create(ui: Ui, Form(f): Form<CreateForm>) -> Response {
         match p.parse::<i64>() {
             Ok(id) => args["parent_id"] = json!(id),
             Err(_) => {
-                let page =
-                    build_board(&ui, &BoardQuery::default(), Some("parent id must be a number".into())).await;
-                return render(StatusCode::BAD_REQUEST, page);
+                return new_task(
+                    &ui,
+                    f,
+                    StatusCode::BAD_REQUEST,
+                    Some("Enter a number for the parent task or leave it blank.".into()),
+                );
             }
         }
     }
     match outcome("task_add", ui.call("task_add", args).await) {
         Outcome::Done(v) => redirect(&format!("/ui/tasks/{}", int(&v, "id")), "task_created", None),
         Outcome::Parked(a) => redirect("/ui/work", "parked", Some(a)),
-        Outcome::Failed(status, msg) => {
-            render(status, build_board(&ui, &BoardQuery::default(), Some(msg)).await)
-        }
+        Outcome::Failed(status, msg) => new_task(&ui, f, status, Some(msg)),
     }
 }
 
@@ -245,6 +294,7 @@ pub struct Deps {
 pub struct TaskPage {
     pub page: PageCtx,
     pub task: TaskDetail,
+    pub just_created: bool,
     pub comments: Result<Vec<CommentView>, String>,
     pub deps: Result<Deps, String>,
     pub statuses: [(&'static str, &'static str); 6],
@@ -415,6 +465,7 @@ async fn build_detail(ui: &Ui, id: i64, error: Option<String>) -> Response {
     let page = TaskPage {
         page: ui.page("work", title, error),
         task,
+        just_created: ui.flash == super::flash_text("task_created", None),
         comments,
         deps,
         statuses: STATUSES,

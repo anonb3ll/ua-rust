@@ -152,7 +152,7 @@ unless the last column says it is approved.
 | Native-session resume and adopt | Redesign | On the node work queue and its fences, not a separate path | Proposed |
 | Discovered native sessions | Defer | Waits for the redesign above | Proposed |
 | GitHub writes (labels, held pull requests, the app installation flow) | Merge | Into the relay's approved-write path; one gate for every outbound write | Approved |
-| Slack interactions, bot-token posting and live chat | Redesign | Outbound through the relay's gates; inbound through the one delivery table | Proposed |
+| Slack interactions, bot-token posting and live chat | Redesign | Outbound through the relay's gates; inbound through the one delivery table | Approved (task #3069) |
 | Role workflows | Redesign | On organization roles once memberships exist, not on profiles | Approved |
 | Provenance graph and evidence export | Redesign | Derived from the ledger, with the manifest's hash checks | Proposed |
 | Billing and usage ledgers | Redesign | Scoped by organization; waits for the organization keys | Proposed |
@@ -172,41 +172,21 @@ The port itself has copied some duplication. These are tracked the same way.
 | Most of the code living in `ua-tools` | New families go in their own crates; existing ones move out by family |
 | Tables without an organization key | A frozen list that may only shrink |
 
-## Tools kept for now
+## Tool families held back for review
 
-The "not every tool" non-goal does not yet apply to these. The maintainer has
-decided to keep them until each has had its own review:
+On 2026-12-10 the maintainer kept four families out of the Drop candidates
+until each had its own review. On 2026-12-16 (task #3069) the maintainer
+settled them:
 
-- `horizon2_*` (connector, package and server registration)
-- `bug_worker_manage`
-- `red_team_qa`
-- `synthetic_workflow`
-
-They are not candidates for Drop. Until one is reviewed as a family, its
-disposition is Keep or Defer, never Drop.
-
-Where each stands (task #2926):
-
-| Tool | State | What happens next |
+| Tool | Disposition | Why, and what to use instead |
 |---|---|---|
-| `horizon2_server_list`, `horizon2_server_register`, `horizon2_server_revoke`, `horizon2_connector_authorize`, `horizon2_package_list`, `horizon2_package_register` | Defer. Registered; every call answers `not_implemented` (see [Deferred tools](#deferred-tools-task-2926)) | Family review, then a port into a crate of its own |
-| `bug_worker_manage` | Not registered | Family review, scheduled below |
-| `red_team_qa` | Not registered | Family review, scheduled below |
-| `synthetic_workflow` | Not registered | Family review, scheduled below |
+| `horizon2_server_list`, `horizon2_server_register`, `horizon2_server_revoke`, `horizon2_connector_authorize`, `horizon2_package_list`, `horizon2_package_register` | Defer. Registered; every call answers `not_implemented` (see [Deferred tools](#deferred-tools-task-2926)) | The connector catalog, wanted by the deeper MCP work. A port into a crate of its own follows a family review |
+| `bug_worker_manage` | Under review, not registered | Reviewed as part of dispatch grants (task #2918): is the bug worker a harness on the dispatch path (`dispatch_task`, the node work queue, routines that file and claim tasks) or a capability of its own? |
+| `red_team_qa` | Drop | Already covered: `security_audit`, CI, and task checks (`task_check_record`, `task_workflow_set`). Nothing called it outside the Python hub |
+| `synthetic_workflow` | Drop | Non-goal ("not every tool"): a disposable acceptance surface for the Python hub itself. Nothing called it outside the Python hub |
 
-### Family reviews to schedule
-
-Each review follows [How a family is reviewed](#how-a-family-is-reviewed) and
-ends in a disposition the maintainer reads (step 7). Until then nothing here is
-a disposition; the notes are the questions the review starts from. A static
-search for callers (as for task #2925, below) found none of the three outside
-the Python hub's own source and tests.
-
-| Tool | In the Python hub | Questions for the review |
-|---|---|---|
-| `bug_worker_manage` | One tool over the bug worker's lifecycle (`discover`, `run_once`, `status`, `check_eligibility`): finds bug-labelled tasks and works one | Overlap with dispatch (`dispatch_task`, the node work queue) and with routines that file and claim tasks. Is the worker a harness on the dispatch path, or a capability of its own? |
-| `red_team_qa` | Runs a security audit, Python lint and format and the unit tests on a path, scores a PASS, WARN or FAIL verdict and writes it into a task's notes | Overlap with `security_audit`, `python_lint_and_format`, task checks (`task_check_record`, `task_workflow_set`) and CI. Is anything left that those do not do? |
-| `synthetic_workflow` | A disposable acceptance surface: approves a bounded task note and a synthetic delivery, recovers and replays, only when the hub home is marked disposable | Is it a test of the Python hub itself (a non-goal), or an acceptance check an operator runs against this hub too? |
+A dropped tool answers with a refusal for one release; see
+[Dropped tools](#dropped-tools-tasks-2926-and-3069).
 
 ## Messaging availability and delivery
 
@@ -239,8 +219,9 @@ every other one is refused with reason code `action_not_ported` and a message
 that names the action, says it is not ported, and names the replacement (or
 "no replacement; see docs/parity.md"). The refusals are one table,
 `routes::NOT_PORTED`; the "unknown action" message still lists only the
-actions that run. This answers the open question below for these actions only,
-and only until it is decided.
+actions that run. The maintainer's 2026-12-16 decision on dropped tools (see
+[Decided: what a dropped tool answers](#decided-what-a-dropped-tool-answers))
+applies the same pattern to whole tools.
 
 **Evidence.** The Python hub records no action-level telemetry (its gateway
 event log names only the tool), so there is no shadow traffic to count. A
@@ -362,37 +343,76 @@ them and the allow-list profiles do not.
 | Tool or route | Disposition | Callers found | Waits for, and what to use meanwhile |
 |---|---|---|---|
 | The six `horizon2_*` tools | Defer | None (the Python hub's Integrations pane only) | The family review above, then a crate of its own with the reviewed-server table, the connector catalog (packages and their manifests) and the importer mapping. Until then `ua import python-hub` lists `governed_servers` among its unmapped tables. Nothing here consumes a connector authorization yet |
-| `org_proposal` | Defer | One: an operator's proposal-register script reads `/api/org-proposals` | A decision between a port and a merge into work proposals: the Python tool records a proposed organization change and a human decision, and its `apply` only marks the proposal applied. Meanwhile file the change as a work proposal (`coordination_manage` action `work_proposal_file`). Until then `ua import python-hub` lists `org_proposals` among its unmapped tables |
-| `GET /api/org-proposals`, `GET /api/org-proposals/{id}` | Defer | The same script | Answer `501` with `capability: "org_proposals"`; they follow `org_proposal` |
+| `org_proposal` | Drop (task #3068) | One: an operator's proposal-register script reads `/api/org-proposals` | Merged into work proposals: the Python tool recorded a proposed organization change and a human decision, and its `apply` only marked the proposal applied. File the change as a work proposal (`coordination_manage` action `work_proposal_file`). `ua import python-hub` lists `org_proposals` among its unmapped tables. Answers `not_implemented` until the deferred entry is replaced by a dropped-tool refusal (task #3098) |
+| `GET /api/org-proposals`, `GET /api/org-proposals/{id}` | Drop (task #3068) | The same script | Read work proposals instead: `GET /api/work-proposals` and `GET /api/work-proposals/{id}`. Answer `501` with `capability: "org_proposals"` until task #3098 |
 | `GET /api/proposals` | Defer | The same script | Answers `501` with `capability: "learning_proposals"`. In the Python hub it lists pending learning and skill-cluster proposals from the vault inbox. `propose_session_learnings` files its proposals there as notes; read them with `vault_list` and `vault_read` |
 | `GET /api/work-proposals`, `GET /api/work-proposals/{id}` | Keep | The same script | Done: `coordination_manage` actions `work_proposal_list` (query `status`, `proposer`, `limit`) and `work_proposal_get`, with the Python request and response shapes; an unknown query parameter is a `400` and an unknown proposal a `404` |
 
-### Candidates for Drop (task #2926)
+### Dropped tools (tasks #2926 and #3069)
 
-**Defer, pending the maintainer's decision.** The maintainer has not approved
-any of these as Drop (2026-12-10). Each stays Defer until the maintainer
-approves its row (step 7 above); a row the maintainer approves moves to Drop
-in a later change.
+The maintainer approved every row below as Drop on 2026-12-16 (task #3069),
+after the 2026-12-10 proposal (task #2926). None is registered today.
 
-These rows are an exception to the rule that a deferred tool answers `501`:
-each is absent, as it is today, and no code registers it. Registering ten
-refusals that may be dropped anyway would only add surface. The "Case for
-Drop" column says why each was proposed. Whether a dropped tool should answer
-with a refusal for a release is the open question below.
+**What a caller gets.** For one release, each dropped name answers with a
+refusal that names its replacement, as the dropped consolidated-tool actions
+already do (`action_not_ported`, above). The release after that, the refusals
+are removed and the name is simply unknown. The refusal stubs are task #3098.
+Old skills and scripts then fail with a pointer instead of a puzzle.
 
-| Tool or route | Disposition | Callers found | Case for Drop | Instead |
+| Tool or route | Disposition | Callers found | Why dropped | Instead |
 |---|---|---|---|---|
-| `gcloud_ops` | Defer, absent (Drop proposed) | Docs only | Not every tool: it ran bounded operations on the Python hub's own Google Cloud deployment | The `gcloud` CLI. To run it on a remote machine through the hub: `node_command_start` with `gcloud` in that node's allowlist, behind a one-time human approval |
-| `gcloud_inventory` | Defer, absent (Drop proposed) | Docs only | As `gcloud_ops`: an inventory of the Python hub's own project | The `gcloud` CLI |
-| `credential_pool_list`, `credential_pool_register`, `credential_pool_revoke` | Defer, absent (Drop proposed) | None | One mechanism per concern: superseded by the provider-account registry | `provider_account_list`, `provider_account_register`, `provider_account_update`, `provider_account_disable` |
-| `model_quota_status` | Defer, absent (Drop proposed) | Docs only | One mechanism per concern: superseded by quota observed per provider account | `provider_quota_status` |
-| `deployment_claim` | Defer, absent (Drop proposed) | Docs only | It turned a hub running without authentication into an authenticated one by minting the first administrator credential over MCP. This hub starts with authentication on, and its first credentials are minted on the hub host | `ua init` and `ua token issue <label>` on the hub host ([operations](operations.md)) |
-| `gemini_ask` | Defer, absent (Drop proposed) | Docs only | Non-goal: no model calls made by the hub | The agent calls the model itself, under its own credentials and budget |
-| `pi_run_task` | Defer, absent (Drop proposed) | Docs only | One mechanism per concern: Pi is an ordinary harness on the dispatch path here | `dispatch_task` with a Pi harness ([dispatch](dispatch.md#provider-accounts)) |
-| `propose_skill_clusters` | Defer, absent (Drop proposed) | None | No caller. It wrote skill outlines, clustered from promoted memory, into the vault inbox; skill versions here are stored and assigned through the skill registry | None. `memory_search` finds the promoted notes, and a skill goes into the registry as a version ([skills](skills.md)) |
-| `browser_derive_task_reference` | Defer, absent (Drop proposed) | Docs only | No authenticated producer client exists; the Python hub had already taken it out of its default profile | None |
-| `cloud_worker_recover` | Defer, absent (Drop proposed) | None | Not every tool: it restarted the Python hub's own private cloud worker through `gcloud_ops`. Cloud executors are deferred (above) | The `gcloud` CLI |
-| `POST /api/llm/v1/chat/completions` (the LLM broker) | Defer, absent (Drop proposed) | None outside the Python hub | Non-goal: no model calls made by the hub | Agents call their providers directly, under their own credentials and budgets |
+| `gcloud_ops` | Drop | Docs only | Not every tool: it ran bounded operations on the Python hub's own Google Cloud deployment | The `gcloud` CLI. To run it on a remote machine through the hub: `node_command_start` with `gcloud` in that node's allowlist, behind a one-time human approval |
+| `gcloud_inventory` | Drop | Docs only | As `gcloud_ops`: an inventory of the Python hub's own project | The `gcloud` CLI |
+| `credential_pool_list`, `credential_pool_register`, `credential_pool_revoke` | Drop | None | One mechanism per concern: superseded by the provider-account registry | `provider_account_list`, `provider_account_register`, `provider_account_update`, `provider_account_disable` |
+| `model_quota_status` | Drop | Docs only | One mechanism per concern: superseded by quota observed per provider account | `provider_quota_status` |
+| `deployment_claim` | Drop | Docs only | It turned a hub running without authentication into an authenticated one by minting the first administrator credential over MCP. This hub starts with authentication on, and its first credentials are minted on the hub host | `ua init` and `ua token issue <label>` on the hub host ([operations](operations.md)) |
+| `gemini_ask` | Drop | Docs only | Non-goal: no model calls made by the hub | The agent calls the model itself, under its own credentials and budget |
+| `pi_run_task` | Drop | Docs only | One mechanism per concern: Pi is an ordinary harness on the dispatch path here | `dispatch_task` with a Pi harness ([dispatch](dispatch.md#provider-accounts)) |
+| `propose_skill_clusters` | Drop | None | No caller. It wrote skill outlines, clustered from promoted memory, into the vault inbox; skill versions here are stored and assigned through the skill registry | None. `memory_search` finds the promoted notes, and a skill goes into the registry as a version ([skills](skills.md)) |
+| `browser_derive_task_reference` | Drop | Docs only | No authenticated producer client exists; the Python hub had already taken it out of its default profile | None |
+| `cloud_worker_recover` | Drop | None | Not every tool: it restarted the Python hub's own private cloud worker through `gcloud_ops`. Cloud executors are deferred (above) | The `gcloud` CLI |
+| `POST /api/llm/v1/chat/completions` (the LLM broker) | Drop | None outside the Python hub | Non-goal: no model calls made by the hub | Agents call their providers directly, under their own credentials and budgets |
+
+## Planning actions in `goal_manage` and `plan_manage` (task #3069)
+
+The Python hub's `goal_manage` and `plan_manage` take about 25 actions that
+ua-rust does not have. Use in the 30 days before the decision: `goal_manage`
+7 calls and `plan_manage` 29 (the gateway log names only the tool, not the
+action). The maintainer settled them on 2026-12-16:
+
+| Actions | Disposition | Why, and what to use instead |
+|---|---|---|
+| `goal_manage` `operating_*` (11: operating profiles, runs, sprints) | Drop | No known user. Plan work as tasks, plans and checkpoints |
+| `plan_manage` `joint_*` (6: joint planning) | Drop | No known user. Multi-agent chains use `plan_step_claim` and `plan_handoff` |
+| `goal_manage` `autonomy_*` (8: autonomy modes) | Redesign | Replaced by dispatch grants (task #2918): what an agent may run without asking is a grant on the dispatch path, not a goal-level mode |
+| `goal_manage` `decompose`, `plan_manage` `preview` and `review` | Defer | Wait for someone to need them; nothing calls them today |
+
+## Retired integrations (task #3069)
+
+Each was switched off or unused on the Python hub, so under "Retired
+integrations stay retired" none is revived. The maintainer settled them on
+2026-12-16:
+
+| Integration | Disposition | What to use instead |
+|---|---|---|
+| Discord and Telegram ingestion | Drop | None |
+| Cloud mirror receiver | Drop | None |
+| WorkOS sign-in pilot | Drop | The hub's own sign-in ([auth](auth.md), [federated sign-in](federated-signin.md)) |
+| `unified-agent-bridge` (unified_brain and A2A bridge CLI) | Drop | No timer and no caller. Cloud agents keep using `unified_brain` threads through that repository's own script |
+| Vault sync | Drop | The vault sits on the hub host; the `vault_*` tools read and write it directly |
+| TUI dashboard | Drop | The server-rendered control centre at `/ui` |
+| Slack live chat | Redesign | The existing Slack row above: outbound through the relay's gates, inbound through the one delivery table |
+| Mobile watch | Redesign | Folded into the approval-alerts design (task #3005) |
+
+## Queue grooming (task #3069)
+
+The Python hub groomed the queue on its own: it released stale claims, lowered
+the priority of tasks idle for 14 days and archived done tasks after 30 days.
+Under "No unreviewed automatic changes" that is not ported (Redesign, approved
+2026-12-16). Once a week a routine runs `coordination_manage` action
+`queue_sweep`, which only proposes, and files one review task with the
+proposed list. A person approves it, and `queue_park`, `queue_fold` and
+`queue_close_merged` apply only the approved items. The routine is task #3099.
 
 ## Importer memory graph (task #3081)
 
@@ -401,7 +421,8 @@ with a refusal for a release is the open question below.
 | `memory_links` | Rebuilt from authoritative `memory` columns | `memory.links.v1` mirrors `memory.superseded_by`, `memory.contradicts` and `memory:<id>` `memory.evidence` refs via `AFTER INSERT` triggers, which skip forward references when `memory` rows arrive in source `rowid` order. After copying, `ua-import` runs `ua_store::memory_conflicts::rebuild_mirrored_links` idempotently so every same-organization `supersedes`, `contradicts` and `evidence` link is complete (and re-running heals an earlier import). Python's `memory_links` table stays unmapped and is noted in the import report. |
 | `memory_entities` | Accepted loss (Deferred) | `memory.links.v1` defines the empty `memory_entities` table, but entity extraction has no producer yet (deferred to a later memory wave). `ua import python-hub` intentionally leaves Python's `memory_entities` unmapped and records the accepted loss in the import report notes rather than importing unverified provenance. |
 
-## Open question for the maintainer
+## Decided: what a dropped tool answers
 
-Should a dropped tool keep answering for one release with a clear refusal that
-names its replacement, or simply not exist? This is not decided yet.
+The maintainer decided on 2026-12-16 (task #3069): a dropped tool answers for
+one release with a refusal that names its replacement, then the name is
+removed. See [Dropped tools](#dropped-tools-tasks-2926-and-3069).
