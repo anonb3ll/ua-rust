@@ -1,6 +1,10 @@
 # Workflow graph runner (C3) — design amendment
 
-Status: **design amendment, no code.** This document supersedes the framing of
+Status: **C3a implemented.** Definitions validate dependencies at load time.
+Execution still follows document order and stops on failure. The scheduler,
+failure policy, and conditions below describe later slices.
+
+This document supersedes the framing of
 the C3 row in [graph.md](graph.md#slices-and-gates) ("Dependency-driven workflow
 graph runner replacing YAML workflow engine and LangGraph surface"). The
 replacement is not accurate any more, and the correction changes what C3 is
@@ -82,15 +86,16 @@ steps:
 
 Rules, all enforced at load time, none requiring a new parser:
 
-- **`needs` defaults to the previous step.** Omitting it on every step is
+- **An omitted or empty `needs` uses the previous step.** The first step has
+  no dependencies. Omitting the field on every step is
   exactly today's linear definition, and §7 keeps its digest unchanged.
 - **`needs` may only name steps declared earlier in the list.** That is
   stricter than "no cycles" (a cycle cannot be expressed at all) and keeps the
-  document order meaningful for reading and for §4.
+  document order meaningful for reading and for §4. Each name may appear
+  only once in a step’s dependency list.
 - **Data flow follows `needs`.** A step may reference `{{ steps.x.* }}` only
-  when `x` is in its transitive needs. Today's validator allows "any earlier
-  step", which for a linear definition is the same set; for a DAG it would
-  allow a hidden edge that the graph does not show.
+  when `x` is in its transitive needs. In a linear workflow this includes
+  every earlier step. In a graph this excludes unrelated branches.
 - **Caps:** at most 64 steps, and the existing 256 KiB definition cap stands
   (`engine.rs:89`). 64 is the largest graph whose full run report stays readable
   in one tool result.
@@ -229,7 +234,8 @@ read, which is why the two sections now state one rule rather than two.
   ordering, never capability. Gates stay per step and bind the run's
   organization.
 - **No change to `workflow_run` arguments.** `workflow_list` grows a `needs`
-  field in its output; the input surface is untouched.
+  map in each valid definition, keyed by step name. Its values are lists of
+  direct dependencies, including the implicit edges of linear workflows.
 
 ## 7. Compatibility: the digest trap
 
@@ -297,6 +303,5 @@ are ordered together, not side by side.
    compensating step cannot be expressed at all: `on_failure: continue` lets an
    *independent* branch finish, but it can never run a step that depends on the
    failure. C3c keeps both the skip table and `when`.
-3. **Who consumes fan-out first.** If the factory scorecard (`#2792`) needs a
-   two-branch check before C3b lands, that ordering changes which slice is
-   urgent — currently C3b is the one with product value.
+3. **Sequencing.** C3b follows C3a. The two-organization proof (`#2792`)
+   covers isolation and does not require a two-branch workflow first.

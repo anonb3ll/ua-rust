@@ -86,6 +86,7 @@ pub(crate) const MAX_STEP_RETRIES: u32 = 3;
 const MAX_OUTPUT_BYTES: usize = 1 << 20;
 /// Seconds an executor holds a run before another may take it over.
 const LEASE_SECONDS: i64 = 600;
+const MAX_STEPS: usize = 64;
 const MAX_DEFINITION_BYTES: u64 = 256 * 1024;
 
 static NAME_RE: LazyLock<Regex> =
@@ -131,15 +132,18 @@ pub(crate) struct StepDef {
     /// Approval-queue tool name that must pass before the step runs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate: Option<String>,
+    /// Empty means the previous step. Omit it to keep linear resume digests stable.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub needs: Vec<String>,
 }
 
 impl StepDef {
     pub(crate) fn call(name: &str, tool: &str, args: Value) -> Self {
-        Self { name: name.into(), tool: Some(tool.into()), args, retries: 0, gate: None }
+        Self { name: name.into(), tool: Some(tool.into()), args, retries: 0, gate: None, needs: vec![] }
     }
 
     pub(crate) fn local(name: &str, args: Value) -> Self {
-        Self { name: name.into(), tool: None, args, retries: 0, gate: None }
+        Self { name: name.into(), tool: None, args, retries: 0, gate: None, needs: vec![] }
     }
 
     pub(crate) fn gated(mut self, gate: &str) -> Self {
@@ -158,6 +162,12 @@ pub(crate) struct Definition {
 }
 
 impl Definition {
+    /// Direct edges, including the implicit edge of a linear step.
+    fn needs(&self, i: usize) -> &[String] {
+        let explicit = &self.steps[i].needs;
+        if explicit.is_empty() && i > 0 { std::slice::from_ref(&self.steps[i - 1].name) } else { explicit }
+    }
+
     /// Content digest; a resumed run must find the same definition.
     ///
     /// Struct fields serialize in declaration order; the step arguments are
@@ -180,11 +190,15 @@ impl Definition {
         if self.steps.is_empty() {
             return Err(UaError::invalid(format!("workflow {name:?} must define a non-empty `steps` list")));
         }
+        if self.steps.len() > MAX_STEPS {
+            return Err(UaError::invalid(format!("workflow {name:?} allows at most {MAX_STEPS} steps")));
+        }
         let declared: BTreeSet<&str> = self.inputs.iter().map(String::as_str).collect();
         if declared.len() != self.inputs.len() {
             return Err(UaError::invalid(format!("workflow {name:?} declares an input twice")));
         }
-        let mut seen = BTreeSet::new();
+        // Earlier-only edges give us the transitive closure in one pass.
+        let mut ancestors: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for (i, step) in self.steps.iter().enumerate() {
             if !NAME_RE.is_match(&step.name) {
                 return Err(UaError::invalid(format!("workflow {name:?} step {i} needs a valid `name`")));
@@ -224,21 +238,39 @@ impl Definition {
                     )));
                 }
             }
+            let mut reachable = BTreeSet::new();
+            let mut direct = BTreeSet::new();
+            for need in self.needs(i) {
+                let Some(prior) = ancestors.get(need.as_str()) else {
+                    return Err(UaError::invalid(format!(
+                        "workflow {name:?} step {:?}: needs must name earlier steps, got {need:?}",
+                        step.name
+                    )));
+                };
+                if !direct.insert(need.as_str()) {
+                    return Err(UaError::invalid(format!(
+                        "workflow {name:?} step {:?}: duplicate dependency {need:?}",
+                        step.name
+                    )));
+                }
+                reachable.insert(need.as_str());
+                reachable.extend(prior.iter().copied());
+            }
             for path in placeholders(&step.args) {
                 let mut parts = path.split('.');
                 match (parts.next(), parts.next()) {
                     (Some("inputs"), Some(input)) if declared.contains(input) => {}
-                    (Some("steps"), Some(prior)) if seen.contains(prior) => {}
+                    (Some("steps"), Some(prior)) if reachable.contains(prior) => {}
                     _ => {
                         return Err(UaError::invalid(format!(
                             "workflow {name:?} step {:?} references {{{{ {path} }}}}: only declared inputs and \
-                             earlier steps can be referenced",
+                             direct or transitive dependencies can be referenced",
                             step.name
                         )));
                     }
                 }
             }
-            if !seen.insert(step.name.as_str()) {
+            if ancestors.insert(step.name.as_str(), reachable).is_some() {
                 return Err(UaError::invalid(format!(
                     "workflow {name:?} has duplicate step name {:?}",
                     step.name
@@ -282,6 +314,8 @@ struct RawStep {
     args: Option<Value>,
     #[serde(default)]
     retries: Option<u32>,
+    #[serde(default)]
+    needs: Vec<String>,
 }
 
 pub(crate) fn check_name(name: &str) -> UaResult<()> {
@@ -339,6 +373,7 @@ fn parse_definition(name: &str, text: &str) -> UaResult<Definition> {
                 tool: Some(s.tool),
                 args: s.args.unwrap_or_else(|| json!({})),
                 retries: s.retries.unwrap_or(0),
+                needs: s.needs,
                 gate: None,
             })
             .collect(),
@@ -388,6 +423,8 @@ pub(crate) fn list_definitions(cfg: &Config) -> Vec<Value> {
                     "description": def.description,
                     "steps": def.steps.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
                     "inputs": def.inputs,
+                    "needs": def.steps.iter().enumerate()
+                        .map(|(i, step)| (&step.name, def.needs(i))).collect::<BTreeMap<_, _>>(),
                 }),
                 Err(e) => json!({
                     "name": name,
@@ -1154,6 +1191,59 @@ mod tests {
         let d = substitute(&json!("{{ inputs.s | sha256 }}"), &scope).unwrap();
         assert_eq!(d, json!(sha256_hex("hi")));
         assert!(substitute(&json!("{{ inputs.missing }}"), &scope).is_err());
+    }
+
+    #[test]
+    fn shipped_linear_digests_stay_resumable() {
+        // Captured with the pre-needs serializer at 7f735c30.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../deploy/workflows");
+        for (name, digest) in [
+            ("audit-triage-file-tasks", "9e4a006f297e85c3a554b5d377ffa9cdab78252a5a24fc2dcf9ef1d0e85bcccc"),
+            ("post-merge-verify", "1b1ff01b32c1ef5a32b329cb748c1fa4b2ceee3f8318e413982ab90e0336a72c"),
+            ("smoke-echo", "e03459ce58246c833b6622df2180a87a6b45aed85f0394e3f6e32885ec0c95dd"),
+            ("weekly-export", "267663507e39b16fe9ca9aebd73c9f83700e9ae965fb26dd9f8825623afe22b8"),
+        ] {
+            let text = std::fs::read_to_string(dir.join(format!("{name}.yaml"))).unwrap();
+            assert_eq!(parse_definition(name, &text).unwrap().digest(), digest, "{name}");
+        }
+    }
+
+    #[test]
+    fn needs_constrain_nested_references_and_bind_the_digest() {
+        let yaml = r#"
+steps:
+  - { name: root, tool: task_list }
+  - { name: left, tool: task_list }
+  - { name: right, tool: task_list, needs: [root] }
+  - name: join
+    tool: task_list
+    needs: [left, right]
+    args: { nested: ["{{ steps.root.x }} {{ steps.left.y | sha256 }} {{ steps.right.z }}"] }
+"#;
+        let parse = |s: &str| parse_definition("branches", s);
+        let dag = parse(yaml).unwrap();
+        let linear = yaml.replace(", needs: [root]", "");
+        assert_ne!(dag.digest(), parse(&linear).unwrap().digest());
+        assert_eq!(parse(&linear).unwrap().digest(), parse(&yaml.replace("[root]", "[]")).unwrap().digest());
+        let serialized = serde_json::to_string(&dag).unwrap();
+        assert_eq!(dag.digest(), parse(&serialized).unwrap().digest());
+        for bad in ["[right]", "[join]", "[unknown]", "[root, root]", "root", "null"] {
+            assert!(parse(&yaml.replace("[root]", bad)).is_err(), "{bad}");
+        }
+        // The previous step belongs to a different branch, even through an implicit edge.
+        let hidden = yaml.replace("    needs: [left, right]", "");
+        assert!(parse(&hidden).unwrap_err().to_string().contains("steps.left.y"));
+    }
+
+    #[test]
+    fn workflow_step_limit_is_inclusive() {
+        let mut yaml = String::from("steps:\n");
+        for i in 0..64 {
+            yaml.push_str(&format!("  - {{ name: s{i}, tool: task_list }}\n"));
+        }
+        parse_definition("limit", &yaml).unwrap();
+        yaml.push_str("  - { name: overflow, tool: task_list }\n");
+        assert!(parse_definition("limit", &yaml).unwrap_err().to_string().contains("at most 64"));
     }
 
     #[test]
