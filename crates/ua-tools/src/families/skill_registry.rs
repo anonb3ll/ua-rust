@@ -2568,6 +2568,7 @@ fn resolve_action(ctx: &ToolCtx, p: ResolveParams) -> UaResult<Value> {
             &[Authority::Operator, Authority::LifecycleOperator],
             &ctx.caller.org_id,
         )
+        && !ctx.org_operator(&ctx.caller.org_id)?
     {
         return Err(UaError::denied(
             "not_own_agent",

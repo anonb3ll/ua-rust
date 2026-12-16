@@ -323,21 +323,43 @@ pub(crate) async fn close_merged(
             Some("merged_to_non_default") => off_branch.push(m),
             _ if !seen.insert(m["task_id"].as_i64()) => {}
             _ if dry_run => would_close.push(m),
-            _ => match close_one(hub, actor, &m).await {
-                Ok(()) => closed.push(m),
-                Err(e) => {
-                    let mut m = m;
-                    m["outcome"] = json!("skipped");
-                    m["reason"] = json!(e.to_string());
-                    skipped.push(m);
+            _ => {
+                if ua_org::authz::ordinary_person(actor)
+                    && !hub
+                        .db()
+                        .read(|c| ua_org::authz::holds_org_operator(c, hub.cfg(), actor, &actor.org_id))?
+                {
+                    return Err(UaError::denied(
+                        "operator_required",
+                        "queue_close_merged with dry_run=false is for a lifecycle operator or a human; a dry run is open to all",
+                    ));
                 }
-            },
+                match close_one(hub, actor, &m).await {
+                    Ok(()) => closed.push(m),
+                    Err(e) => {
+                        let mut m = m;
+                        m["outcome"] = json!("skipped");
+                        m["reason"] = json!(e.to_string());
+                        skipped.push(m);
+                    }
+                }
+            }
         }
     }
     if !dry_run && !off_branch.is_empty() {
         let (events, by, org) = (off_branch.clone(), actor.label.clone(), org.clone());
+        let cfg = hub.cfg().clone();
+        let actor_clone = actor.clone();
         hub.db()
             .write_async(move |tx| {
+                if ua_org::authz::ordinary_person(&actor_clone)
+                    && !ua_org::authz::holds_org_operator(tx, &cfg, &actor_clone, &org)?
+                {
+                    return Err(UaError::denied(
+                        "operator_required",
+                        "queue_close_merged with dry_run=false is for a lifecycle operator or a human; a dry run is open to all",
+                    ));
+                }
                 for m in &events {
                     let payload = json!({
                         "org_id": org, "task_id": m["task_id"], "repo": text_of(&org, &m["repo"]), "pr": m["pr"],
@@ -535,13 +557,15 @@ pub(crate) async fn queue_close_merged(ctx: ToolCtx, a: CloseMergedArgs) -> UaRe
     let dry_run = a.dry_run.unwrap_or(true);
     if !dry_run {
         // Closing other agents' tasks in bulk is an operator act: a lifecycle
-        // operator or a human. Each close is a task_update as them.
+        // operator, a human, or the caller's organization's owner. Each close
+        // is a task_update as them.
         crate::families::governance::verified_actor(&ctx.caller, "close merged tasks")?;
-        if !Authz::new(ctx.hub.cfg()).holds(
+        let hub_op = Authz::new(ctx.hub.cfg()).holds(
             &ctx.caller,
             &[Authority::Operator, Authority::LifecycleOperator],
             &org,
-        ) {
+        );
+        if !hub_op && !ctx.org_operator(&org)? {
             return Err(UaError::denied(
                 "operator_required",
                 "queue_close_merged with dry_run=false is for a lifecycle operator or a human; a dry run is open to all",
@@ -596,6 +620,12 @@ pub(crate) async fn queue_close_merged(ctx: ToolCtx, a: CloseMergedArgs) -> UaRe
             },
             Err(e) => lookups.push(json!({ "repo": repo.as_str(), "pr": n, "error": e.detail() })),
         }
+    }
+    if !dry_run && ua_org::authz::ordinary_person(&ctx.caller) && !ctx.org_operator(&ctx.caller.org_id)? {
+        return Err(UaError::denied(
+            "operator_required",
+            "queue_close_merged with dry_run=false is for a lifecycle operator or a human; a dry run is open to all",
+        ));
     }
     let mut out = close_merged(&ctx.hub, &ctx.caller, prs, dry_run).await?;
     out["not_merged_or_failed"] = json!(lookups);

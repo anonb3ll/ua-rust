@@ -89,7 +89,7 @@ fn task_source(ctx: &ToolCtx, task: &serde_json::Map<String, Value>, path: &str)
 
 fn writable_task(conn: &Connection, ctx: &ToolCtx, id: i64) -> UaResult<serde_json::Map<String, Value>> {
     let task = caller_task(conn, ctx, id)?;
-    require_writer(ctx, &task, &ctx.caller.label, id)?;
+    require_writer(conn, ctx, &task, &ctx.caller.label, id)?;
     Ok(task)
 }
 
