@@ -1084,6 +1084,15 @@ fn approver_refusal(
     row: &ApprovalRow,
     caller: &Caller,
 ) -> UaResult<Option<UaError>> {
+    if caller.org_id != row.org_id {
+        return Ok(Some(UaError::denied(
+            "org_mismatch",
+            format!(
+                "refusing to decide an approval of organization {:?} as a caller in {:?}",
+                row.org_id, caller.org_id
+            ),
+        )));
+    }
     if row.org_id == ua_core::DEFAULT_ORG {
         if ua_org::authz::human(caller) {
             return Ok(None);
@@ -1131,6 +1140,25 @@ fn approver_refusal(
     )))
 }
 
+/// Whether `caller` is the verified `org_owner` of the non-default
+/// organization `org`: a person session with a user principal whose active
+/// membership there holds `org_owner`. The owner decision of 2026-12-16 makes
+/// an `org_owner` the one role that may resolve its own request in its own
+/// organization (recorded as `self_approved: true` on the event); `default`
+/// keeps the verified-human rule and its self-approval refusal.
+fn is_org_owner_of(c: &rusqlite::Connection, caller: &Caller, org: &str) -> UaResult<bool> {
+    if org == ua_core::DEFAULT_ORG || caller.org_id != org {
+        return Ok(false);
+    }
+    if !ua_org::authz::person(caller) || ua_org::authz::person_user_id(caller).is_none() {
+        return Ok(false);
+    }
+    let Some(m) = ua_org::authz::caller_membership(c, caller)? else {
+        return Ok(false);
+    };
+    Ok(m.org_active && m.role == ua_org::authz::OrgRole::OrgOwner)
+}
+
 fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
     let caller = ctx.caller.clone();
     let cfg = ctx.hub.cfg().clone();
@@ -1150,6 +1178,7 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             ));
         }
         let now = ua_core::time::now();
+        let mut self_approved = false;
         let new_status = match args.decision.as_str() {
             "approve" => {
                 if row.status != "pending" {
@@ -1159,9 +1188,20 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
                     return Err(e);
                 }
                 // By pair or by the recorded label: a person who shares the
-                // requesting agent's label never approves its request.
-                if is_requester(tx, &row, &caller)? || row.requested_by.as_deref() == Some(caller.label.as_str()) {
-                    return Err(UaError::denied("self_approval", "the approver must differ from the requester"));
+                // requesting agent's label never approves its request - except
+                // the organization's own org_owner inside its organization
+                // (owner decision 2026-12-16), recorded as self_approved.
+                let requester = is_requester(tx, &row, &caller)?
+                    || row.requested_by.as_deref() == Some(caller.label.as_str());
+                if requester {
+                    if is_org_owner_of(tx, &caller, &row.org_id)? {
+                        self_approved = true;
+                    } else {
+                        return Err(UaError::denied(
+                            "self_approval",
+                            "the approver must differ from the requester",
+                        ));
+                    }
                 }
                 if row.tool == crate::families::deliverables::RELEASE_TOOL {
                     crate::families::deliverables::require_independent_approver(
@@ -1264,6 +1304,11 @@ fn resolve(ctx: &ToolCtx, args: ResolveArgs) -> UaResult<Value> {
             // The expiry under the TTL configured when the human approved.
             event["expires_at"] = json!(pass_expires_at(&cfg, Some(&now)));
         }
+        if self_approved {
+            // An org_owner approving its own request in its own organization;
+            // said explicitly, not inferred from labels (owner decision).
+            event["self_approved"] = json!(true);
+        }
         put_pair(&mut event, "resolved_by", (kind, id), &row.org_id);
         // ORG-EVENT-DEFAULT: another organization's resolver label is `null`
         // in the payload and absent from the originator.
@@ -1289,7 +1334,11 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "approval_resolve",
-            "Approve, deny or revoke one approval. Approve needs a human approver different from the requester.",
+            "Approve, deny or revoke one approval. In `default` approve needs a verified human \
+             approver different from the requester. In another organization approve needs a verified \
+             person session whose active membership role is in the organization's configured \
+             approver roles (default org_owner); an org_owner may resolve its own request there \
+             (recorded self_approved: true).",
             |ctx: ToolCtx, a: ResolveArgs| blocking(move || resolve(&ctx, a)),
         )
         .family("approvals"),

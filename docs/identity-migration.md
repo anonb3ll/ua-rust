@@ -2305,7 +2305,9 @@ call; it is never carried on the caller and never hub authority.
   session with a user principal, active membership, and a role in the
   organization's `approval_roles` setting (default `["org_owner"]`; writer
   roles only, `auditor` refused, changed only by an `org_owner` through
-  `org_settings_update`). `default` keeps the verified-human rule.
+  `org_settings_update`). An `org_owner` may resolve its own request in its
+  own organization (`self_approved: true` on the event). `default` keeps the
+  verified-human rule.
   `a_role_refusal_names_its_reason_and_scopes_role_authority_to_the_callers_organization`
   in `crates/ua-org/tests/humans.rs` pins this behavior.
 

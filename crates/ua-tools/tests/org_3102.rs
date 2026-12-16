@@ -256,20 +256,59 @@ async fn org_b_approver_roles_default_to_owner_and_only_the_owner_configures_the
     assert_eq!(embedder["settings"]["approval_roles"], json!(["team_lead", "member"]), "{embedder}");
 }
 
-/// Slice B: a requester still cannot approve its own request; a requester
-/// withdraws (denies) its own pending request, and the owner may deny one.
+/// Owner decision 2026-12-16: an `org_owner` may resolve its own request in
+/// its own organization, and the resolved event says `self_approved: true`.
 #[tokio::test]
-async fn org_b_self_approval_refuses_and_owner_denies() {
+async fn org_b_owner_self_approves_own_request_and_event_says_so() {
     let h = H::new(true);
     let b_owner = person(ORG_B, "b-owner", "u-b-owner");
     let own = h.pending(&b_owner, "owner's own request");
+    let approved = h.ok(&b_owner, "approval_resolve", json!({ "id": own, "decision": "approve" })).await;
+    assert_eq!(approved["approval"]["status"], "approved", "{approved}");
+    let payload: Value = h
+        .hub
+        .db()
+        .read(|c| {
+            let raw: String = c.query_row(
+                "SELECT payload FROM event_log WHERE channel = 'agent.approval.resolved' ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok(serde_json::from_str(&raw).unwrap())
+        })
+        .unwrap();
+    assert_eq!(payload["self_approved"], json!(true), "{payload}");
+    assert_eq!(payload["resolver_is_requester"], json!(true), "{payload}");
+    // A requester still withdraws its own pending request, and the owner may
+    // deny someone else's.
+    let other = h.pending(&b_owner, "owner's second request");
+    let withdrawn = h.ok(&b_owner, "approval_resolve", json!({ "id": other, "decision": "deny" })).await;
+    assert_eq!(withdrawn["approval"]["status"], "denied", "{withdrawn}");
+    let agents = h.pending(&agent(ORG_B, "builder-b"), "someone else's request");
+    let denied = h.ok(&b_owner, "approval_resolve", json!({ "id": agents, "decision": "deny" })).await;
+    assert_eq!(denied["approval"]["status"], "denied", "{denied}");
+}
+
+/// The self-approval exemption is only for the organization's own
+/// `org_owner`: another role configured in `approval_roles` still cannot
+/// approve its own request.
+#[tokio::test]
+async fn non_owner_role_self_approval_is_still_refused() {
+    let h = H::new(true);
+    let b_owner = person(ORG_B, "b-owner", "u-b-owner");
+    let b_owner2 = person(ORG_B, "b-owner2", "u-b-owner2");
+    let b_member = person(ORG_B, "b-member", "u-b-member");
+    let settings = h
+        .settings_update(&b_owner, &b_owner2, json!({ "approval_roles": ["org_owner", "member"] }))
+        .await
+        .unwrap();
+    assert_eq!(settings["settings"]["approval_roles"], json!(["org_owner", "member"]), "{settings}");
+    let own = h.pending(&b_member, "member's own request");
     assert_eq!(
-        h.refused(&b_owner, "approval_resolve", json!({ "id": own, "decision": "approve" })).await,
+        h.refused(&b_member, "approval_resolve", json!({ "id": own, "decision": "approve" })).await,
         "self_approval"
     );
-    let withdrawn = h.ok(&b_owner, "approval_resolve", json!({ "id": own, "decision": "deny" })).await;
-    assert_eq!(withdrawn["approval"]["status"], "denied", "{withdrawn}");
-    let other = h.pending(&agent(ORG_B, "builder-b"), "someone else's request");
-    let denied = h.ok(&b_owner, "approval_resolve", json!({ "id": other, "decision": "deny" })).await;
-    assert_eq!(denied["approval"]["status"], "denied", "{denied}");
+    let other = h.pending(&agent(ORG_B, "builder-b"), "agent's request");
+    let approved = h.ok(&b_member, "approval_resolve", json!({ "id": other, "decision": "approve" })).await;
+    assert_eq!(approved["approval"]["status"], "approved", "{approved}");
 }

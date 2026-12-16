@@ -8,10 +8,10 @@
 //!
 //! A second organization is created at the storage level, as no tool creates
 //! one yet, and its callers are built by hand. Organization-B approvals are
-//! parked through the gate with an organization-B caller. An organization-B
-//! *pass* (an approved row) cannot be made through the tools while
-//! `ua_org::authz` admits only the default organization's humans, so the
-//! tests that need one seed it by SQL and say so.
+//! parked through the gate with an organization-B caller. Since #3102 an
+//! organization-B person session whose membership role is in
+//! `orgs.approval_roles` can approve through the tools; the tests that need a
+//! pass with a chosen `resolved_at` still seed it by SQL and say so.
 
 #[path = "common/legacy_identity.rs"]
 mod legacy_identity;
@@ -138,7 +138,8 @@ impl H {
     }
 
     /// Seed an approved, unconsumed pass of `org` resolved at `resolved_at`
-    /// (no tool can approve outside the default organization yet).
+    /// (pinned timestamp; since #3102 an org approver can also approve
+    /// through the tools, see approvals_tenant's organization_b test).
     fn seed_pass(&self, org: &str, requester: &str, title: &str, resolved_at: &str) -> i64 {
         let payload = approvals::canonical_payload(&json!({ "title": title }));
         let (org, requester, resolved_at) = (org.to_string(), requester.to_string(), resolved_at.to_string());

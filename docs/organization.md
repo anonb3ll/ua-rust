@@ -998,8 +998,11 @@ token issuance off until these proofs pass.
   `approval_roles` setting (default `["org_owner"]`; writer roles
   `org_owner`, `org_admin`, `team_lead`, `member`, never `auditor`, changed
   only by an `org_owner`). A role outside that set is refused
-  `role_required`. Requester withdrawal (deny or revoke by the requester)
-  stays open. A gate or request for an organization `orgs` does not hold
+  `role_required`. An `org_owner` may also resolve its own request in its
+  own organization (owner decision 2026-12-16): the self-approval block does
+  not apply to it there and the resolved event records `self_approved: true`;
+  other configured approver roles still cannot approve their own requests.
+  Requester withdrawal (deny or revoke by the requester) stays open. A gate or request for an organization `orgs` does not hold
   is refused (`unknown_organization`) before anything changes. The
   `agent.approval.*` events are `ORG-EVENT-DEFAULT` sites; for an approval
   outside the default organization `requested_by` and `resolved_by` are
