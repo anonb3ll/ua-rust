@@ -6,22 +6,23 @@ This is a design. Code follows after the CTO read. Moving approval ledger writes
 
 ## Today
 
-The four approval ledger writes in `crates/ua-tools/src/approvals.rs` (`LEGACY_DEFAULT_EVENT_FILES` cap 4 at main `7f735c30`) append every organization's approval events to `DEFAULT_ORG` (`ORG-EVENT-DEFAULT`):
+At main `7f735c30`, the four approval ledger writes in `crates/ua-tools/src/approvals.rs` (`org_guard.rs:342`, `LEGACY_DEFAULT_EVENT_FILES` cap 4) append every organization's approval events to `DEFAULT_ORG` (`ORG-EVENT-DEFAULT`):
 
-- `refused` (`approvals.rs:381`): `agent.approval.refused`
-- `gate` (`approvals.rs:571`): `agent.approval.consumed`
-- `park` (`approvals.rs:647`): `agent.approval.requested`
-- `resolve` (`approvals.rs:1120`): `agent.approval.resolved`
+- `refused` (`approvals.rs:390`, event at `:400`): `agent.approval.refused`
+- `gate` (`approvals.rs:623`): `agent.approval.consumed`
+- `park` (`approvals.rs:667`, event at `:705`): `agent.approval.requested`
+- `resolve` (`approvals.rs:1317`): `agent.approval.resolved`
 
-Because another organization's rows sit in the default organization's ledger, `approvals.rs` currently strips non-default identities at write time: `ledger_label` writes `null` for `requested_by` and `resolved_by`, `put_pair` writes `null` for `requested_by_kind`/`_id` and `resolved_by_kind`/`_id`, and `ledger_originator` substitutes `NEUTRAL_ORIGINATOR` (`"system"`).
+Because another organization's rows sit in the default organization's ledger, `approvals.rs` currently strips non-default identities at write time: `ledger_label` writes `null` for `requested_by` and `resolved_by` (including inside `Refusal::payload` at `:356-361`), `put_pair` writes `null` for `requested_by_kind`/`_id` and `resolved_by_kind`/`_id`, and `ledger_originator` substitutes `NEUTRAL_ORIGINATOR` (`"system"`).
 
 That forces `crates/ua-store/src/evidence_bundle/` to treat every non-default organization's approvals as unprovable in an `org` bundle:
 
 - `snapshot.rs:577-579` counts every resolved approval of `org != DEFAULT_ORG` under `CLASS_APPROVALS_IN_DEFAULT_LEDGER` (`approvals_in_default_ledger`).
 - `export.rs:911-918` stubs foreign approval rows in a default-org `org` bundle as `CLASS_CROSS_ORG_EVENTS`.
 - `export.rs:1512`, `:1554` force `LABEL_PLACEHOLDER` in `hub` bundles and omit `requester_pair`, `resolver_pair`, `requester_pair_source`, `requested_id_source`, and `requester_pair_ref` for every `row_org != DEFAULT_ORG`.
-- `verify.rs:3428-3450` refuses any receipt for `org_id != DEFAULT_ORG` that carries principal pairs or pair provenance fields.
-- `verify.rs:3849-3861`, `:3909-3910` unconditionally mark `verdict.approvals = Unverified` and `verdict.separation_of_duties = NotApplicable` for every non-default `org` bundle.
+- `verify.rs:3442` refuses any receipt for `org_id != DEFAULT_ORG` that carries principal pairs or pair provenance fields.
+- `verify.rs:3864`, `:3924` unconditionally mark `verdict.approvals = Unverified` and `verdict.separation_of_duties = NotApplicable` for every non-default `org` bundle.
+- `verify.rs:4515-4564` (`verify_evidence_rows`) requires `row.approval_id.is_none()` on every `CheckpointClass::Org` row.
 
 ## Design
 
@@ -29,65 +30,84 @@ That forces `crates/ua-store/src/evidence_bundle/` to treat every non-default or
 
 Each of the four sites writes to the approval row's organization with its real labels, real originator, and real verified `(kind, id)` pairs:
 
-| Site | Channel | Row org expression | Payload and originator change |
+| Site (at `7f735c30`) | Channel | Row org expression | Payload and originator change |
 | --- | --- | --- | --- |
-| `approvals.rs:381` (`refused`) | `agent.approval.refused` | `org` | `EventInput::new(org, REFUSED, r.payload(requested_by)).by(requested_by)` — `Refusal::payload` writes `requested_by` in clear without `ledger_label`. |
-| `approvals.rs:571` (`gate`) | `agent.approval.consumed` | `org` | `EventInput::new(org, "agent.approval.consumed", event).by(&caller.label)` |
-| `approvals.rs:647` (`park`) | `agent.approval.requested` | `org` | `EventInput::new(org, "agent.approval.requested", event).by(&caller.label)`; `requested_by` is `caller.label`; `put_pair` writes `(kind, id)` directly whenever `caller.actor_pair` is `Some` (absent when `None`, never nulled by org). |
-| `approvals.rs:1120` (`resolve`) | `agent.approval.resolved` | `&row.org_id` | `EventInput::new(&row.org_id, "agent.approval.resolved", event).by(&caller.label)`; `resolved_by` is `resolver`; `put_pair` writes `(kind, id)` directly whenever `caller.actor_pair` is `Some`. |
+| `approvals.rs:390` / `:400` (`refused`) | `agent.approval.refused` | `org` | `EventInput::new(org, REFUSED, r.payload(requested_by)).by(requested_by)` — `Refusal::payload` (`:356`, called only by `refused`) drops its `org` parameter and writes `requested_by` in clear without `ledger_label`. |
+| `approvals.rs:623` (`gate`) | `agent.approval.consumed` | `org` | `EventInput::new(org, "agent.approval.consumed", event).by(&caller.label)` |
+| `approvals.rs:667` / `:705` (`park`) | `agent.approval.requested` | `org` | `EventInput::new(org, "agent.approval.requested", event).by(&caller.label)`; `requested_by` is `caller.label`; `put_pair` writes `(kind, id)` directly whenever `caller.actor_pair` is `Some` (absent when `None`, never nulled by org). |
+| `approvals.rs:1317` (`resolve`) | `agent.approval.resolved` | `&row.org_id` | `EventInput::new(&row.org_id, "agent.approval.resolved", event).by(&caller.label)`; `resolved_by` is `resolver`; `put_pair` writes `(kind, id)` directly whenever `caller.actor_pair` is `Some`. |
 
-**Keep shared helpers for remaining ORG-EVENT-DEFAULT families.** Other families (`skill_registry.rs`, `routines.rs`, `messaging.rs`, `managed_secrets.rs`, `harness_config/mod.rs`, `github/credentials.rs`, `notify.rs`, `relay/mod.rs`) still import `approvals::ledger_originator` and `approvals::NEUTRAL_ORIGINATOR`. Those stay public until their own migrations complete. The private `approvals::ledger_label` helper has no other callers and is removed.
+**Keep shared helpers for remaining ORG-EVENT-DEFAULT families.** Other families (`github/credentials.rs`, `harness_config/mod.rs`, `managed_secrets.rs`, `messaging.rs`, `notify.rs`, `relay/mod.rs`, `routines.rs`, `skill_registry.rs`) still import `approvals::ledger_originator` and `approvals::NEUTRAL_ORIGINATOR`. Those stay public until their own migrations complete. The private `approvals::ledger_label` helper has no other callers and is removed.
 
-**`org_guard.rs` ratchet.** Remove `("ua-tools/src/approvals.rs", 4)` from `LEGACY_DEFAULT_EVENT_FILES` and add `("ua-tools/src/approvals.rs", "org", 3)` and `("ua-tools/src/approvals.rs", "&row.org_id", 1)` to `EVENT_ORG_ALLOWED`.
+**`org_guard.rs` ratchet.** Remove `("ua-tools/src/approvals.rs", 4)` from `LEGACY_DEFAULT_EVENT_FILES` (`org_guard.rs:342`) and add `("ua-tools/src/approvals.rs", "org", 3)` and `("ua-tools/src/approvals.rs", "&row.org_id", 1)` to `EVENT_ORG_ALLOWED`.
 
-### 2. Historical compatibility (immutable ledger boundary)
+### 2. Historical compatibility and migration-spanning approvals
 
 An upgraded hub's `event_log` is append-only and hash-chained, so pre-migration approval events for non-default organizations remain permanently in `DEFAULT_ORG` with `null` labels/pairs and `originator = "system"`, and previously exported checkpoints/bundles must keep verifying.
 
-The hash-verified ledger event itself carries `org_id`. That gives a tamper-proof discriminator between legacy and migrated rows without touching live mutable tables:
+The ledger event's `org_id` is hash-covered on `hash_v = 2` rows (`ledger.rs:12-18`), making it tamper-evident for every post-organization event (pre-organization / imported `hash_v = 1` rows do not cover `org_id` in the entry hash and belong to `DEFAULT_ORG` only).
 
-```text
-is_legacy_default_row(receipt_org, resolved_event_org) :=
-    receipt_org != DEFAULT_ORG && resolved_event_org == DEFAULT_ORG
-```
+Because an approval spans two events (`agent.approval.requested` and `agent.approval.resolved`), a non-default organization's approval falls into one of three states across an upgrade:
+
+| Case | `requested` event org | `resolved` event org | Treatment |
+| --- | --- | --- | --- |
+| **A. Fully legacy** | `DEFAULT_ORG` (or absent) | `DEFAULT_ORG` (or legacy row without org-ledger event) | **Org bundle:** neither event is in `org`'s ledger; counted in `withheld_approval_stamps` (`CLASS_APPROVALS_IN_DEFAULT_LEDGER`); no receipt emitted. **Hub bundle:** `redact_for_hub = true` (`LABEL_PLACEHOLDER`), no pairs, `resolver_is_requester_source = "snapshot"`, verifier refuses pairs. |
+| **B. Split transition** (requested pre-upgrade, resolved post-upgrade) | `DEFAULT_ORG` (absent from `org`'s own ledger) | `org` (in `org`'s own ledger) | **Snapshot:** counted in `withheld_approval_stamps` (`CLASS_APPROVALS_IN_DEFAULT_LEDGER`) because its request provenance sits in `DEFAULT_ORG`. **Org bundle:** receipt **is** emitted (satisfying Check 8a, never aborting export with `requester_pair_unavailable`), with clear `resolver.label` + `resolver_pair` from the org-ledger resolved event, hub-asserted `requester.label`, and `requester_pair` / `requester_pair_source` / `requester_pair_ref` / `requested_id_source` omitted (`None`). **Hub bundle:** both rows are visible in the global ledger; `requested` has nulled pairs, so `requester_pair` is `None` (`requester_pair_source = "bundle"` or `"ledger"` naming the global row) and `resolver_pair` is populated from the org-ledger resolved event. |
+| **C. Fully migrated** | `org` | `org` | Not withheld (`withheld_approval_stamps` omits it). Full v2 receipt (`requester_pair`, `resolver_pair`, `requester_pair_source`, `requested_id_source`, `requester_pair_ref` by `org_seq` in `org` bundles / `seq` in `hub` bundles) and full Check 7 SoD verification in both `org` and `hub` bundles. |
 
 - **Default-organization `org` bundles** keep `row_owner` (`evidence_bundle/mod.rs`) unchanged: any pre-migration foreign `agent.approval.*` row still sitting in `DEFAULT_ORG` continues to be stubbed as `CLASS_CROSS_ORG_EVENTS`. Post-migration non-default approval rows sit in their own organization's ledger, so a default-org `org` bundle never reads them.
-- **Snapshot withheld stamps (`snapshot.rs:523-580`)**: `ApprovalEventHistory` records the resolved event's `org_id` (`event_log.org_id`) alongside `seq` and `created_at`. For a non-default org checkpoint, `resolved_approval_stamps` adds an approval to `withheld_approval_stamps` (`CLASS_APPROVALS_IN_DEFAULT_LEDGER`) **only** when its resolved event sits in `DEFAULT_ORG` (or when no resolved event exists in `org`'s own ledger for a pre-migration row). Approvals resolved in `org`'s own ledger are exported in clear and are not counted as withheld.
+- **Snapshot withheld stamps (`snapshot.rs:523-580`)**: `ApprovalEventHistory` records the resolved event's `org_id` alongside `seq` and `created_at`, and snapshot capture also checks each non-default org approval's latest `agent.approval.requested` event `org_id` up to `cutoff_seq`. `resolved_approval_stamps` adds an approval to `withheld_approval_stamps` (`CLASS_APPROVALS_IN_DEFAULT_LEDGER`) whenever **either** its resolved event sits in `DEFAULT_ORG` (Case A) **or** its requested event sits in `DEFAULT_ORG` / is absent from `org`'s own ledger (Case B). Approvals whose requested and resolved events both sit in `org`'s own ledger (Case C) are not withheld.
 
 ### 3. Exporter changes (`crates/ua-store/src/evidence_bundle/export.rs`)
 
 1. **`requested_events_up_to(conn, head_seq, target_org: Option<&str>)`** (`export.rs:1717`):
    - When `target_org` is `Some(org)` (`CheckpointClass::Org`), filter `AND org_id = ?` so `requester_pair_ref.org_seq` (`org_seq_of(conn, &row_org, row.seq)`) always resolves a row in `org`'s own ledger and never reads `DEFAULT_ORG` for another organization.
    - When `target_org` is `None` (`CheckpointClass::Hub`), scan all orgs up to `head_seq` using global `seq`.
+   - For Case B detection during a non-default `org` bundle export, also check whether a pre-migration `agent.approval.requested` row for `raw_aid` exists in `DEFAULT_ORG` at or before `head_seq` (read only as a boolean `legacy_request_in_default`, never copying any `DEFAULT_ORG` seq, hash, or payload into the `org` bundle).
 2. **Receipt construction (`collect_approval_receipts`, `export.rs:1450-1699`)**:
-   - Let `ev_org = ev_ref.org_id` (carried on `ApprovalEventRef` from the resolved event in the bundle) and `legacy_default = row_org != DEFAULT_ORG && ev_org == DEFAULT_ORG`.
-   - Labels: `redact_for_hub` applies **only** when `class == CheckpointClass::Hub && legacy_default`. When the resolved event is in `row_org`'s own ledger, its labels are already recorded in clear in `ledger/events.jsonl` for both `org` and `hub` bundles, so the receipt carries the event's clear labels.
-   - Principal pairs and provenance (`requester_pair`, `resolver_pair`, `requester_pair_source`, `requester_pair_ref`, `requested_id_source`): populated whenever `!legacy_default` (i.e. both `DEFAULT_ORG` approvals and migrated per-org approvals in `row_org`'s own ledger). Omitted (`None`) only when `legacy_default` is true.
-   - Transition edge case (an approval requested in `DEFAULT_ORG` before upgrade and resolved in `org-b` after upgrade): in an `org-b` `org` bundle, `requested_events_up_to(..., Some("org-b"))` finds no requested event in `org-b`'s ledger and fails closed with `requester_pair_unavailable`, matching the existing fail-closed contract when a requested event is absent. Operators should resolve or expire pending non-default approvals before upgrading; a `hub` bundle still sees both rows across the global ledger.
-3. **`collect_artifacts` (`export.rs:1217`)**:
-   - Non-default `org` bundles now carry their own approval receipts (`inp.receipts_for`), so remove the `org_bundle_without_approvals` assumption that an `org` bundle never proves approvals. Keep `ordinal_revision_ids` keyed on `inp.revised_pos.is_empty() && inp.releases.is_empty()` until #3107 moves deliverable events out of `DEFAULT_ORG`.
+   - Let `ev_org = ev_ref.org_id` (carried on `ApprovalEventRef` from the resolved event in the bundle) and `legacy_resolved = row_org != DEFAULT_ORG && ev_org == DEFAULT_ORG`.
+   - **Case A (`legacy_resolved`)**: exact existing behavior (`redact_for_hub` in `hub` bundles -> `LABEL_PLACEHOLDER`, all five pair/source/ref fields `None`, `resolver_is_requester` via `snapshot`).
+   - **Case B (`!legacy_resolved`, `class == CheckpointClass::Org`, `row_org != DEFAULT_ORG`, `ev_ref.requested.is_none()`, not in `prior_requested` for `row_org`, and `legacy_request_in_default == true`)**: emit the receipt bound to the org-ledger resolved event with clear `resolver.label`, `resolver_pair = ReceiptPair::from_event(ev_payload, "resolved_by")`, hub-asserted `requester.label`, and `requester_pair = None`, `requester_pair_source = None`, `requester_pair_ref = None`, `requested_id_source = None`. `resolver_is_requester` follows `receipt_resolver_is_requester` (falling back to clear labels / snapshot fact). Export does **not** abort with `requester_pair_unavailable`; an approval whose requested event is genuinely missing from **both** `row_org` and `DEFAULT_ORG` still fails closed with `requester_pair_unavailable`.
+   - **Case C (`!legacy_resolved`, requested event in bundle or in `prior_requested`)**: clear labels (never `redact_for_hub`), full `requester_pair`, `resolver_pair`, `requester_pair_source`, `requested_id_source`, and `requester_pair_ref` (`org_seq` in `org` bundles, `seq` in `hub` bundles).
+3. **Artifact path stays unchanged until #3107 (`export.rs:1217-1224`, `:1383-1386`)**:
+   - Deliverable events (`agent.deliverable.*`) remain in `DEFAULT_ORG` until task #3107. Therefore `export.rs:1217-1224` (`ordinal_revision_ids` and release-status handling) and `:1383-1386` stay unchanged in #3106 (optionally renaming the local boolean to `org_bundle_without_deliverable_events` for clarity). Only the approval receipts and approval/SoD claims change in #3106.
 4. **`collect_evidence_rows` (`export.rs:1775`)**:
-   - Map `row.approval_id = row.approval_id.and_then(|aid| id_mapper.approval_id(aid))` for `org` bundles (matching `row.task_id`), so `evidence/rows.jsonl` carries dense organization-local approval ordinals and never leaks raw hub approval ids.
+   - For `org` bundles (`id_mapper.is_org()`), map `row.approval_id = row.approval_id.and_then(|aid| id_mapper.approval_id(aid))` (mirroring `row.task_id`), emitting dense per-organization ordinals and never raw hub approval ids.
 
 ### 4. Verifier changes (`crates/ua-store/src/evidence_bundle/verify.rs`)
 
-1. **Per-receipt pair rules (`verify.rs:3426-3560`)**:
-   - Replace `let default_org = receipt.org_id == DEFAULT_ORG;` with `let legacy_default = receipt.org_id != DEFAULT_ORG && resolved_event.org_id == DEFAULT_ORG;`.
-   - When `legacy_default` is true: keep the existing refusal if any of `requester_pair`, `resolver_pair`, `requester_pair_source`, `requester_pair_ref`, `requested_id_source` is set (`receipt_event_mismatch`).
-   - When `!legacy_default`: enforce the exact same v2 pair binding, `requester_pair_source`, `requested_id_source`, and `requester_pair_ref` (`org_seq` in `org` bundles, `seq` in `hub` bundles) rules for non-default org receipts as for `DEFAULT_ORG` receipts.
-2. **Claim verdicts (`verify.rs:3849-3925`)**:
-   - Replace the hardcoded `org_without_approvals = class == Org && bundle_org_id != DEFAULT_ORG` with the withheld count: `let withheld_default = withheld.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER).copied().unwrap_or(0);`.
-   - `withheld_default > 0 && receipts.is_empty()`: preserve the existing `Unverified` verdict for `approvals` and `NotApplicable` for `separation_of_duties` (pre-migration non-default `org` bundle).
-   - `withheld_default > 0 && !receipts.is_empty()` (migration-spanning window): `verdict.approvals` is `Unverified` (reporting both the `receipts.len()` bound per-org receipts and the `withheld_default` pre-migration approvals still in `DEFAULT_ORG`); `verdict.separation_of_duties` still checks every approve in clear (any SoD violation still fails outright) and caps a clean result at `HubAsserted` noting the withheld pre-migration approvals.
-   - `withheld_default == 0`: run the full `Verified` / `HubAsserted` / `NotApplicable` verification for both `verdict.approvals` and `verdict.separation_of_duties` (Check 7), identical to `DEFAULT_ORG`.
+1. **Per-receipt pair rules (`verify.rs:3442-3575`)**:
+   - Compute `legacy_resolved = receipt.org_id != DEFAULT_ORG && resolved_event.org_id == DEFAULT_ORG` and `withheld_default = withheld.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER).copied().unwrap_or(0)`.
+   - **Case A (`legacy_resolved`)**: keep the existing refusal if any of `requester_pair`, `resolver_pair`, `requester_pair_source`, `requester_pair_ref`, `requested_id_source` is set (`receipt_event_mismatch`).
+   - **Case B (`!legacy_resolved`, `class == CheckpointClass::Org`, `receipt.org_id != DEFAULT_ORG`, `requested_payload.is_none()`, `receipt.requester_pair_source.is_none()`, and `withheld_default > 0`)**: still require `receipt.resolver_pair == ReceiptPair::from_event(ev_payload, "resolved_by")`, and require `requester_pair`, `requester_pair_ref`, and `requested_id_source` to all be `None` (a partial mix refuses with `receipt_event_mismatch`). If `withheld_default == 0`, omitting `requester_pair_source` is still refused with `receipt_event_mismatch`, so a post-migration bundle can never silently drop requester provenance.
+   - **Case C (`!legacy_resolved`, all other receipts)**: enforce the exact same v2 `resolver_pair`, `requester_pair`, `requester_pair_source`, `requested_id_source`, and `requester_pair_ref` (`org_seq` in `org` bundles, `seq` in `hub` bundles) checks as `DEFAULT_ORG`.
+2. **Check 8a (`verify.rs:3727-3744`)**:
+   - Unchanged: every unredacted `agent.approval.resolved` event in the bundle must have a matching receipt. Because Case B emits a receipt bound to its org-ledger resolved event, Check 8a passes on migration-spanning bundles without loosening the invariant.
+3. **Approval and SoD claim verdicts (`verify.rs:3864-3935`)**:
+   - Switch **only** `verdict.approvals` and `verdict.separation_of_duties` from the hardcoded `class == Org && org != DEFAULT_ORG` check to `withheld_default`:
+     - `withheld_default > 0 && receipts.is_empty()` (pure Case A pre-migration `org` bundle): preserve the existing `Unverified` verdict for `approvals` and `NotApplicable` for `separation_of_duties`.
+     - `withheld_default > 0 && !receipts.is_empty()` (migration-spanning window with Case A and/or Case B approvals): `verdict.approvals` is `Unverified` (reporting both the `receipts.len()` bound per-org receipts and the `withheld_default` approvals whose request or resolution sits in `DEFAULT_ORG`); `verdict.separation_of_duties` still checks every approve in clear (any real self-approval still fails outright!) and caps a passing result at `HubAsserted` noting the `withheld_default` pre-migration approvals.
+     - `withheld_default == 0` (every fresh or post-migration non-default `org` bundle and every `DEFAULT_ORG` bundle): full `Verified` / `HubAsserted` / `NotApplicable` verification for both `verdict.approvals` and `verdict.separation_of_duties` (Check 7).
+4. **Artifact claim and release status (`verify.rs:4118, 4283, 4325, 4473`)**:
+   - Unchanged in #3106: `RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE` and `verdict.artifacts = Unverified` remain in effect for non-default `org` bundles until #3107 moves deliverable events out of `DEFAULT_ORG`.
+5. **`verify_evidence_rows` (`verify.rs:4515-4564`)**:
+   - Update the `CheckpointClass::Org` arm (and its doc comment at `:4515-4516`) to mirror `task_id`:
+     ```rust
+     match want.approval_id {
+         None => row.approval_id.is_none(),
+         Some(_) => row.approval_id.is_none_or(|a| a > 0),
+     }
+     ```
+     Never accept a raw hub id when `want.approval_id` is `None`, and reject non-positive ordinals.
 
 ### 5. Documentation updates (`docs/evidence-export.md`)
 
 Update the sections that state non-default organizations never record approval events in their own ledger:
 
-- Remove "No approvals for a non-default organization" as a blanket rule and document per-org approval events vs. pre-migration `approvals_in_default_ledger` history.
-- Update the receipt table (`requester_pair_source`, `requested_id_source`) to say "every organization whose approval events sit in its own ledger (excluding pre-migration `ORG-EVENT-DEFAULT` rows)".
-- Document the migration-spanning window verdict and the transition note for pending non-default approvals across upgrade.
+- Replace the blanket "No approvals for a non-default organization" note with per-org approval events vs. pre-migration `approvals_in_default_ledger` history (Cases A/B/C), keeping the note that deliverable release proofs wait for #3107.
+- Update the receipt table (`requester_pair_source`, `requested_id_source`) to cover every organization whose approval events sit in its own ledger (excluding Cases A and B).
+- Update the `evidence/rows.jsonl` org-bundle description to record that `approval_id` maps to dense per-organization ordinals (like `task_id`).
+- Document the migration-spanning window verdict (`Unverified` approvals / `HubAsserted` SoD while still refusing any SoD violation).
 
 ## Tests
 
@@ -96,16 +116,18 @@ Named tests written with the implementation PR:
 - **Approvals tenant suite (`crates/ua-tools/tests/approvals_tenant.rs`)**:
   - `non_default_org_approval_events_land_on_row_org_with_labels_and_pairs`: `requested`, `resolved`, `consumed`, and `refused` for `org-b` all write `event_log.org_id = 'org-b'` with clear labels, non-system originator, and verified `(kind, id)` pairs; zero rows land on `DEFAULT_ORG`.
 - **Evidence bundle suite (`crates/ua-store/tests/evidence_bundle.rs`)**:
-  - `non_default_org_bundle_verifies_approvals_and_separation_of_duties`: an `org` bundle for `org-b` exports its own approval receipts with `requester_pair`/`resolver_pair`, `org_seq` refs, and verifies both `verdict.approvals == Verified` and `verdict.separation_of_duties == Verified`, with `approvals_in_default_ledger` absent (0).
+  - `non_default_org_bundle_verifies_approvals_and_separation_of_duties`: an `org` bundle for `org-b` exports its own approval receipts with `requester_pair`/`resolver_pair`, `org_seq` refs, verifies both `verdict.approvals == Verified` and `verdict.separation_of_duties == Verified` with `approvals_in_default_ledger` absent (0), and asserts `verdict.artifacts` remains `Unverified` until #3107.
+  - `migrated_org_bundle_verifies_dense_approval_ordinals_in_evidence_rows`: verifies `evidence/rows.jsonl` carries dense positive org-local `approval_id` ordinals (not raw hub ids) on approval evidence events, rejects a zero/negative ordinal or an ordinal on a non-approval event, and passes `verify_bundle`.
   - `non_default_org_incremental_bundle_binds_ledger_requester_pair_by_org_seq`: an incremental `org-b` bundle starting after `requested` records `requester_pair_source = "ledger"` with `requester_pair_ref.org_seq` in `org-b`'s ledger and verifies cleanly; tampering `org_seq` or `head_hash` refuses.
+  - `request_in_default_resolve_in_org_degrades_cleanly_without_aborting_export`: a migration-spanning fixture with an approval requested in `DEFAULT_ORG` (pre-upgrade) and resolved in `org-b` (post-upgrade) plus a fully migrated approval succeeds export (no `requester_pair_unavailable` abort), counts the split approval in `approvals_in_default_ledger`, passes Check 8a with a receipt carrying `resolver_pair` and no `requester_pair_source`, degrades `verdict.approvals` to `Unverified` and `verdict.separation_of_duties` to `HubAsserted` (and still refuses if a self-approval occurred).
   - `default_org_bundle_never_sees_migrated_non_default_approvals`: `org-b`'s migrated approval events do not appear in `default`'s `org` bundle (not even as `cross_org_events` stubs), while pre-migration `DEFAULT_ORG` rows for `org-b` still stub as `cross_org_events`.
-  - `legacy_default_ledger_approval_rows_preserve_withheld_and_unverified_verdicts`: a fixture with pre-migration `org-b` approvals in `DEFAULT_ORG` keeps `approvals_in_default_ledger > 0`, `verdict.approvals == Unverified`, and refuses pairs on legacy rows; a migration-spanning window reports both bound receipts and withheld legacy count.
+  - `legacy_default_ledger_approval_rows_preserve_withheld_and_unverified_verdicts`: a fixture with pre-migration `org-b` approvals in `DEFAULT_ORG` keeps `approvals_in_default_ledger > 0`, `verdict.approvals == Unverified`, `verdict.separation_of_duties == NotApplicable`, and refuses pairs on legacy rows.
   - `hub_bundle_verifies_migrated_non_default_org_approval_pairs`: a `hub` bundle carries migrated `org-b` receipts with clear labels and verified pairs and checks Check 7 across both orgs.
 - **Guard ratchet (`crates/ua-core/tests/org_guard.rs`)**:
   - `org_guard` passes with `ua-tools/src/approvals.rs` removed from `LEGACY_DEFAULT_EVENT_FILES` and pinned in `EVENT_ORG_ALLOWED`.
 
 ## Out of scope
 
-- Moving `agent.deliverable.*` events out of `DEFAULT_ORG` and lifting `ua-deliverables::row_org` (task #3107, sequenced directly after this task).
+- Moving `agent.deliverable.*` events out of `DEFAULT_ORG`, lifting `ua-deliverables::row_org`, and flipping `verdict.artifacts` / `RELEASE_NOT_PROVABLE_IN_ORG_BUNDLE` for non-default orgs (task #3107, sequenced directly after this task).
 - Rewriting historical `event_log` rows in `DEFAULT_ORG` (the ledger is append-only and hash-chained).
 - Removing `approvals::ledger_originator` or `approvals::NEUTRAL_ORIGINATOR` while other families remain in `LEGACY_DEFAULT_EVENT_FILES`.
