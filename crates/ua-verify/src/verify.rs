@@ -117,11 +117,11 @@ impl Trust {
         })
     }
 
-    fn is_revoked(&self, key_id: &str) -> bool {
+    pub(crate) fn is_revoked(&self, key_id: &str) -> bool {
         self.revoked_key_ids.iter().any(|k| k.trim() == key_id)
     }
 
-    fn checkpoint_key(&self, key_id: &str) -> Option<[u8; 32]> {
+    pub(crate) fn checkpoint_key(&self, key_id: &str) -> Option<[u8; 32]> {
         let hex_key = match &self.anchor {
             Some(a) if a.key_id.trim() == key_id => Some(a.public_key.trim()),
             Some(_) => None,
@@ -303,18 +303,35 @@ pub fn verify_bundle(dir: &Path, trust: &Trust) -> Verdict {
 
 /// [`verify_bundle`] with explicit read limits.
 pub fn verify_bundle_with_limits(dir: &Path, trust: &Trust, max_file: u64, max_total: u64) -> Verdict {
+    checked_bundle(dir, trust, max_file, max_total).0
+}
+
+/// Keep exactly the records whose hashes were checked. A supplemental check
+/// must never reopen a path after authenticating the manifest.
+pub(crate) struct CheckedBundle {
+    pub manifest: Manifest,
+    pub artifacts: Vec<ArtifactEntry>,
+    pub events: Vec<Event>,
+}
+
+pub(crate) fn checked_bundle(
+    dir: &Path,
+    trust: &Trust,
+    max_file: u64,
+    max_total: u64,
+) -> (Verdict, Option<CheckedBundle>) {
     let mut run = Run { dir, trust, max_file, max_total, total: 0, v: Verdict::base(), deferred: None };
     match run.go() {
-        Ok(()) => {
+        Ok(bundle) => {
             if let Some(d) = run.deferred.take() {
-                run.finish(d)
+                (run.finish(d), None)
             } else {
                 run.v.ok = true;
                 run.v.exit_code = 0;
-                run.v
+                (run.v, Some(bundle))
             }
         }
-        Err(stop) => run.finish(stop),
+        Err(stop) => (run.finish(stop), None),
     }
 }
 
@@ -402,7 +419,7 @@ impl Run<'_> {
         Ok(buf)
     }
 
-    fn go(&mut self) -> Step<()> {
+    fn go(&mut self) -> Step<CheckedBundle> {
         // §9.1 step 1: the directory, walked without following symlinks.
         let root = std::fs::symlink_metadata(self.dir).map_err(|_| {
             cannot(
@@ -670,7 +687,7 @@ impl Run<'_> {
         if let Some(stop) = anchor_unknown {
             self.deferred = Some(stop);
         }
-        Ok(())
+        Ok(CheckedBundle { manifest, artifacts, events })
     }
 
     /// Step 3's gate: the rules that do not depend on the unknown field. Any

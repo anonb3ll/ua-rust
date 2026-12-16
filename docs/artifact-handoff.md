@@ -1,10 +1,11 @@
 # Proving which handoff reached release
 
-Proposed design for [factory step 5](software-factory.md#first-end-to-end-acceptance-scenario)
-(task #3103). No new access or wire format is enabled. The decision for
-maintainers is whether a scoped auditor may learn that a particular release
-has a sealed handoff, and whether a signed hub assertion about the private
-records is sufficient.
+[Factory step 5](software-factory.md#first-end-to-end-acceptance-scenario)
+uses a minimal disclosure model (task #3103). A scoped auditor may learn
+that a release had a sealed handoff. The hub attests to this fact. The
+[offline verifier](../spec/evidence/HANDOFF.md) checks a detached assertion
+against independent pins and any separately authorized supporting evidence.
+It grants no access. The hub does not yet bind or issue these receipts.
 
 An auditor starts with a repository and release commit obtained independently.
 They should be able to verify offline which task and reviewed revision led to
@@ -70,9 +71,9 @@ pairs without a binding. Never join by time, matching bytes or task alone.
 
 ## What the auditor receives
 
-Propose a separate, versioned receipt for one release. Do not add an unlisted
-file to a [v2 bundle](../spec/evidence/SPEC.md#22-file-schemas). A verifier
-must explicitly request the receipt and fail closed if it is absent.
+Use a separate, versioned receipt for one release. Do not add an unlisted
+file to a [v2 bundle](../spec/evidence/SPEC.md#22-file-schemas). The verifier
+requires an explicit receipt and fails closed if it is absent.
 
 - Require an explicit grant for this principal, organization, repository,
   task, release and time window. Recheck it at issuance and retrieval.
