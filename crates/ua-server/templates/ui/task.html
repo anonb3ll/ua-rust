@@ -12,7 +12,7 @@
 {% if task.status == "open" && !task.untrusted && task.claimed_by.is_empty() && comments.is_ok() %}
 <details class="panel handoff"{% if just_created %} open{% endif %}>
   <summary>Draft and review with two AI assistants</summary>
-  <p>Choose two <a href="/ui/agents">assistants</a> connected to this workspace under different accounts. Copy each message into the app you choose. Each app looks up the task by number using its own permissions.</p>
+  <p>Choose two <a href="/ui/agents">assistants</a> that use this workspace, each with its own name. Paste the first message into one app and the second into the other. Each app looks up the task by number using its own permissions.</p>
   <div class="grid2">
     <div>
       <h2>1. Ask the first assistant to draft</h2>
