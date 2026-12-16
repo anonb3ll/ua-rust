@@ -221,21 +221,21 @@ pub fn person_keeps_configured_profile(kind: ActorKind, org_id: &str) -> bool {
 }
 
 /// Resolve the session profile for a verified person membership in `org_id`
-/// (task #3084):
+/// (tasks #3084, #3096):
 ///
-/// 1. If `org_memberships.profile` is set, assignable, and in
-///    `orgs.allowed_profiles`, use it.
-/// 2. Otherwise, pick the first profile in the role-appropriate default ladder
-///    that is in `orgs.allowed_profiles`:
-///    - `org_owner` / `org_admin`: `coordinator`, `operator`, `lead`,
-///      `developer`, `reviewer`, `public`
+/// 1. If `org_memberships.profile` is set, org-assignable (never `acp-session`
+///    or hub-owner-only `operator`), and in `orgs.allowed_profiles`, use it.
+/// 2. Otherwise, pick the first org-assignable profile in the role-appropriate
+///    default ladder that is in `orgs.allowed_profiles`:
+///    - `org_owner` / `org_admin`: `coordinator`, `lead`, `developer`,
+///      `reviewer`, `public`
 ///    - `team_lead`: `lead`, `developer`, `reviewer`, `public`
 ///    - `member`: `developer`, `reviewer`, `public`
 ///    - `auditor`: `reviewer`, `public`
 /// 3. If the membership cannot be resolved or `orgs.allowed_profiles` admits
-///    none of the ladder (e.g. an empty set), fail narrow to `reviewer` when
-///    no membership/role exists or `public` when `allowed_profiles` excludes
-///    every role-default candidate.
+///    none of the ladder (e.g. an empty set or only non-org-assignable
+///    profiles), fail narrow to `reviewer` when no membership/role exists or
+///    `public` when `allowed_profiles` excludes every role-default candidate.
 ///
 /// A profile is only a capability ceiling; in-handler authority checks
 /// (`ua_org::authz`) remain the authority boundary.
@@ -250,9 +250,9 @@ pub fn resolve_person_profile(c: &Connection, org_id: &str, user_id: &str) -> Ua
         .allowed_profiles(org_id)?
         .into_iter()
         .filter_map(|p| p.parse::<Profile>().ok())
-        .filter(|p| p.assignable())
+        .filter(|p| p.org_assignable())
         .collect();
-    let is_allowed = |p: Profile| p.assignable() && allowed.contains(&p);
+    let is_allowed = |p: Profile| p.org_assignable() && allowed.contains(&p);
 
     if let Some(raw) = m.profile.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && let Ok(explicit) = raw.parse::<Profile>()
@@ -262,14 +262,9 @@ pub fn resolve_person_profile(c: &Connection, org_id: &str, user_id: &str) -> Ua
     }
 
     let ladder: &[Profile] = match role {
-        crate::authz::OrgRole::OrgOwner | crate::authz::OrgRole::OrgAdmin => &[
-            Profile::Coordinator,
-            Profile::Operator,
-            Profile::Lead,
-            Profile::Developer,
-            Profile::Reviewer,
-            Profile::Public,
-        ],
+        crate::authz::OrgRole::OrgOwner | crate::authz::OrgRole::OrgAdmin => {
+            &[Profile::Coordinator, Profile::Lead, Profile::Developer, Profile::Reviewer, Profile::Public]
+        }
         crate::authz::OrgRole::TeamLead => {
             &[Profile::Lead, Profile::Developer, Profile::Reviewer, Profile::Public]
         }

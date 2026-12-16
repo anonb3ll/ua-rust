@@ -523,10 +523,8 @@ pub fn create_org(tx: &mut WriteTx<'_>, caller: &Caller, input: CreateOrg) -> Ua
         Some(list) => {
             let mut out = Vec::new();
             for p in &list {
-                let parsed: ua_core::Profile = p
-                    .trim()
-                    .parse()
-                    .map_err(|e: String| UaError::invalid(format!("allowed_profiles: {e}")))?;
+                let parsed = ua_core::Profile::parse_org_assignable(p.trim())
+                    .map_err(|e| UaError::invalid(format!("allowed_profiles: {e}")))?;
                 out.push(parsed.as_str().to_string());
             }
             if out.is_empty() {
