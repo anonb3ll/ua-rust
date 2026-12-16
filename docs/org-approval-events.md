@@ -74,9 +74,11 @@ Because an approval spans two events (`agent.approval.requested` and `agent.appr
 4. **`collect_evidence_rows` (`export.rs:1775`)**:
    - For `org` bundles (`id_mapper.is_org()`), map `row.approval_id = row.approval_id.and_then(|aid| id_mapper.approval_id(aid))` (mirroring `row.task_id`), emitting dense per-organization ordinals and never raw hub approval ids.
 
-### 4. Verifier changes (`crates/ua-store/src/evidence_bundle/verify.rs`)
+### 4. Verifier changes (`crates/ua-store/src/evidence_bundle/verify.rs` and `crates/ua-verify/src/verify.rs`)
 
-1. **Per-receipt pair rules (`verify.rs:3442-3575`)**:
+Both the hub verifier (`crates/ua-store/src/evidence_bundle/verify.rs`) and the standalone spec verifier (`crates/ua-verify/src/verify.rs`, `check_v2_receipt` at `:1625-1724` and its caller at `:1530`) enforce the same §8.5 A/B/C rules:
+
+1. **Per-receipt pair rules (`ua-store` `verify.rs:3442-3575`, `ua-verify` `verify.rs:1625-1724`)**:
    - Compute `legacy_resolved = receipt.org_id != DEFAULT_ORG && resolved_event.org_id == DEFAULT_ORG` and `withheld_default = withheld.classes.get(CLASS_APPROVALS_IN_DEFAULT_LEDGER).copied().unwrap_or(0)`.
    - **Case A (`legacy_resolved`)**: keep the existing refusal if any of `requester_pair`, `resolver_pair`, `requester_pair_source`, `requester_pair_ref`, `requested_id_source` is set (`receipt_event_mismatch`).
    - **Case B (`!legacy_resolved`, `receipt.requester_pair_source.as_deref() == Some("legacy_default")`)**: accepted **only** when `class == CheckpointClass::Org`, `receipt.org_id != DEFAULT_ORG`, `requested_payload.is_none()`, and `requester_pair`, `requester_pair_ref`, and `requested_id_source` are all `None` (refuse with `receipt_event_mismatch` on `DEFAULT_ORG`, in a `hub` bundle, when `requested_payload.is_some()`, or on any partial mix). Still require `receipt.resolver_pair == ReceiptPair::from_event(ev_payload, "resolved_by")`. After checking all receipts, require `legacy_default_receipt_count <= withheld_default` (refuse with `receipt_event_mismatch` if more receipts claim `legacy_default` than `CLASS_APPROVALS_IN_DEFAULT_LEDGER` records).
@@ -101,14 +103,28 @@ Because an approval spans two events (`agent.approval.requested` and `agent.appr
      ```
      Never accept a raw hub id when `want.approval_id` is `None`, and reject non-positive ordinals.
 
-### 5. Documentation updates (`docs/evidence-export.md`)
+### 5. Spec, vector, and documentation updates (`spec/evidence/SPEC.md`, `spec/evidence/vectors/`, `docs/evidence-export.md`)
 
-Update the sections that state non-default organizations never record approval events in their own ledger:
-
-- Replace the blanket "No approvals for a non-default organization" note with per-org approval events vs. pre-migration `approvals_in_default_ledger` history (Cases A/B/C), keeping the note that deliverable release proofs wait for #3107.
-- Update the receipt table (`requester_pair_source`, `requested_id_source`) to cover every organization whose approval events sit in its own ledger (excluding Cases A and B).
-- Update the `evidence/rows.jsonl` org-bundle description to record that `approval_id` maps to dense per-organization ordinals (like `task_id`).
-- Document the migration-spanning window verdict (`Unverified` approvals / `HubAsserted` SoD while still refusing any SoD violation).
+1. **`spec/evidence/SPEC.md`**:
+   - **§8.1 (`SPEC.md:535`)**: extend `requester_pair_source` to `bundle` | `ledger` | `legacy_default`.
+   - **§8.5 rule 1 (`SPEC.md:596-597`)**: replace the blanket rule forbidding pairs, pair source, pair ref, and `requested_id_source` on every non-default organization's receipt with the A/B/C rules:
+     - **Case A** (a non-default organization's receipt whose bound resolved event has `org_id == default`): MUST carry no pair, pair source, pair ref, or `requested_id_source` (`receipt_event_mismatch`).
+     - **Case B** (`requester_pair_source` is `legacy_default`): permitted ONLY in an `org` bundle for a non-default organization whose bound resolved event is in that organization's ledger, when no requested event is in the bundle, and `requester_pair`, `requester_pair_ref`, and `requested_id_source` are all absent; `resolver_pair` MUST still match the resolved event; and the total count of `legacy_default` receipts in the bundle MUST NOT exceed `withheld.classes["approvals_in_default_ledger"]` (else `receipt_event_mismatch`).
+     - **No absent source on non-legacy v2 receipts**: omitting `requester_pair_source` on any v2 receipt outside Case A is `receipt_event_mismatch`.
+   - **§8.5 rule 3 (`SPEC.md:600-608`)**: generalize from `For org default:` to every non-Case-A, non-Case-B v2 receipt (Case C: all `default` receipts and all non-default org receipts whose bound resolved event is in their own organization's ledger and whose `requester_pair_source` is `bundle` or `ledger`), noting that `requester_pair_ref` names `seq` in a `hub` bundle and `org_seq` in an `org` bundle.
+2. **`spec/evidence/vectors/`**:
+   - Existing vectors (`valid-org` has no approvals, `valid-hub` and `receipt-pair-source` use `default`) stay byte-identical and continue to pass.
+   - Add Case B and Case C conformance vectors in `crates/ua-verify/tests/vectors.rs` (regenerated into `spec/evidence/vectors/bundles/` and `expected.json`):
+     - `valid-org-approval` (Case C: non-default `org` bundle with a migrated approval receipt carrying `requester_pair`, `resolver_pair`, `requester_pair_source = "bundle"`, `requested_id_source`, exit `0`).
+     - `valid-org-legacy-default` (Case B: non-default `org` bundle with `approvals_in_default_ledger = 1` and a receipt carrying `requester_pair_source = "legacy_default"` and `resolver_pair`, exit `0`).
+     - `receipt-legacy-default-excess` (negative Case B: `legacy_default` receipt count exceeds `approvals_in_default_ledger`, exit `1`, `receipt_event_mismatch`).
+     - `receipt-legacy-default-in-hub` (negative Case B: `legacy_default` used in a `hub` bundle, exit `1`, `receipt_event_mismatch`).
+     - `receipt-org-missing-pair-source` (negative Case C: non-default `org` receipt with `requester_pair_source` omitted while `approvals_in_default_ledger = 1`, exit `1`, `receipt_event_mismatch`).
+3. **`docs/evidence-export.md`**:
+   - Replace the blanket "No approvals for a non-default organization" note with per-org approval events vs. pre-migration `approvals_in_default_ledger` history (Cases A/B/C), keeping the note that deliverable release proofs wait for #3107.
+   - Update the receipt table (`requester_pair_source`, `requested_id_source`) to cover every organization whose approval events sit in its own ledger (including `legacy_default` for Case B).
+   - Update the `evidence/rows.jsonl` org-bundle description to record that `approval_id` maps to dense per-organization ordinals (like `task_id`).
+   - Document the migration-spanning window verdict (`Unverified` approvals / `HubAsserted` SoD while still refusing any SoD violation).
 
 ## Tests
 
@@ -125,6 +141,8 @@ Named tests written with the implementation PR:
   - `default_org_bundle_never_sees_migrated_non_default_approvals`: `org-b`'s migrated approval events do not appear in `default`'s `org` bundle (not even as `cross_org_events` stubs), while pre-migration `DEFAULT_ORG` rows for `org-b` still stub as `cross_org_events`.
   - `legacy_default_ledger_approval_rows_preserve_withheld_and_unverified_verdicts`: a fixture with pre-migration `org-b` approvals in `DEFAULT_ORG` keeps `approvals_in_default_ledger > 0`, `verdict.approvals == Unverified`, `verdict.separation_of_duties == NotApplicable`, and refuses pairs on legacy rows.
   - `hub_bundle_verifies_migrated_non_default_org_approval_pairs`: a `hub` bundle carries migrated `org-b` receipts with clear labels and verified pairs and checks Check 7 across both orgs.
+- **Spec conformance vectors (`crates/ua-verify/tests/vectors.rs`, `crates/ua-store/tests/spec_vectors.rs`)**:
+  - `cargo test -p ua-verify --test vectors` and `cargo test -p ua-store --test spec_vectors` pass on all existing vectors plus the 5 new Case B/C vectors (`valid-org-approval`, `valid-org-legacy-default`, `receipt-legacy-default-excess`, `receipt-legacy-default-in-hub`, `receipt-org-missing-pair-source`), proving both verifiers agree with `spec/evidence/SPEC.md` §8.1 and §8.5.
 - **Guard ratchet (`crates/ua-core/tests/org_guard.rs`)**:
   - `org_guard` passes with `ua-tools/src/approvals.rs` removed from `LEGACY_DEFAULT_EVENT_FILES` and pinned in `EVENT_ORG_ALLOWED`.
 
