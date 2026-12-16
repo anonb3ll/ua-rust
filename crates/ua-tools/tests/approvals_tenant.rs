@@ -521,17 +521,23 @@ async fn organization_b_writes_land_in_organization_b() {
         .unwrap();
     assert_eq!(h.org_of(state.approval_id()), ORG_B);
 
-    // Until memberships exist, `ua_org::authz` admits only default-organization
-    // humans, so an organization-B human cannot approve, deny or revoke an
-    // organization-B approval; it stays pending.
+    // `default`'s human cannot read org-b's approval; an organization-B
+    // caller without a person session (an unbound human label) is refused
+    // `not_human` (#3102: a non-default organization is decided by its own
+    // people through their membership roles); the row stays pending.
     let before = h.snapshot();
     for decision in ["approve", "deny"] {
         let e = h
             .call(&human(ORG_B), "approval_resolve", json!({ "id": b, "decision": decision }))
             .await
             .unwrap_err();
-        assert_eq!(reason(&e), "org_mismatch", "{decision}: {e}");
+        assert_eq!(reason(&e), "not_human", "{decision}: {e}");
     }
+    let e = h
+        .call(&human(DEFAULT_ORG), "approval_resolve", json!({ "id": b, "decision": "approve" }))
+        .await
+        .unwrap_err();
+    assert_eq!(reason(&e), "not_found", "another organization's approval answers as missing");
     assert_eq!(h.snapshot(), before);
     // Every existing rule still holds before that: an agent cannot approve.
     let e = h

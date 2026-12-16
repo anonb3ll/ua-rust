@@ -894,6 +894,8 @@ pub type ActorPair<'a> = (Option<&'a str>, Option<&'a str>);
 pub trait OrgRead {
     fn allowed_profiles(&mut self, org_id: &str) -> UaResult<Vec<String>>;
     fn allow_remote_embedder(&mut self, org_id: &str) -> UaResult<bool>;
+    /// The organization's configured approver roles (`approval_roles`).
+    fn approval_roles(&mut self, org_id: &str) -> UaResult<Vec<String>>;
     fn offices(&mut self, org_id: &str) -> UaResult<Vec<OfficeRow>>;
     fn roles(&mut self, org_id: &str) -> UaResult<Vec<RoleRow>>;
     fn seats(&mut self, org_id: &str) -> UaResult<Vec<SeatRow>>;
@@ -922,6 +924,7 @@ pub trait OrgWrite: OrgRead {
     fn delete_agent_seats(&mut self, org_id: &str, agent_id: &str) -> UaResult<usize>;
     fn insert_service(&mut self, org_id: &str, label: &str) -> UaResult<()>;
     fn set_allow_remote_embedder(&mut self, org_id: &str, allow: bool) -> UaResult<()>;
+    fn set_approval_roles(&mut self, org_id: &str, roles: &[String]) -> UaResult<()>;
     fn record(&mut self, org_id: &str, channel: &str, payload: Value, originator: &str) -> UaResult<()>;
 }
 
@@ -958,6 +961,15 @@ fn allow_remote_embedder_sql(c: &Connection, org_id: &str) -> UaResult<bool> {
         return Err(UaError::not_found(format!("unknown organization {org_id}")));
     };
     Ok(raw != 0)
+}
+
+fn approval_roles_sql(c: &Connection, org_id: &str) -> UaResult<Vec<String>> {
+    let raw: Option<String> =
+        c.query_row("SELECT approval_roles FROM orgs WHERE id = ?1", [org_id], |r| r.get(0)).optional()?;
+    let Some(raw) = raw else {
+        return Err(UaError::not_found(format!("unknown organization {org_id}")));
+    };
+    decode_profiles(&raw)
 }
 
 fn offices_sql(c: &Connection, org_id: &str) -> UaResult<Vec<OfficeRow>> {
@@ -1045,6 +1057,9 @@ impl OrgRead for SqliteOrg<'_> {
     fn allow_remote_embedder(&mut self, org_id: &str) -> UaResult<bool> {
         allow_remote_embedder_sql(self.conn, org_id)
     }
+    fn approval_roles(&mut self, org_id: &str) -> UaResult<Vec<String>> {
+        approval_roles_sql(self.conn, org_id)
+    }
     fn offices(&mut self, org_id: &str) -> UaResult<Vec<OfficeRow>> {
         offices_sql(self.conn, org_id)
     }
@@ -1065,6 +1080,9 @@ impl OrgRead for WriteTx<'_> {
     }
     fn allow_remote_embedder(&mut self, org_id: &str) -> UaResult<bool> {
         allow_remote_embedder_sql(self, org_id)
+    }
+    fn approval_roles(&mut self, org_id: &str) -> UaResult<Vec<String>> {
+        approval_roles_sql(self, org_id)
     }
     fn offices(&mut self, org_id: &str) -> UaResult<Vec<OfficeRow>> {
         offices_sql(self, org_id)
@@ -1191,6 +1209,15 @@ impl OrgWrite for WriteTx<'_> {
             "UPDATE orgs SET allow_remote_embedder = ?1 WHERE id = ?2",
             params![i64::from(allow), org_id],
         )?;
+        if n == 0 {
+            return Err(UaError::not_found(format!("unknown organization {org_id}")));
+        }
+        Ok(())
+    }
+
+    fn set_approval_roles(&mut self, org_id: &str, roles: &[String]) -> UaResult<()> {
+        let raw = serde_json::to_string(roles)?;
+        let n = self.execute("UPDATE orgs SET approval_roles = ?1 WHERE id = ?2", params![raw, org_id])?;
         if n == 0 {
             return Err(UaError::not_found(format!("unknown organization {org_id}")));
         }

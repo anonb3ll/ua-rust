@@ -459,21 +459,18 @@ pub fn human_kind(kind: ActorKind) -> bool {
     kind == ActorKind::Human
 }
 
-/// The organization half of every authority check: refuse a caller acting
-/// on a row of `target_org` unless both are the same organization. Until
-/// organizations other than the default exist, both must be [`DEFAULT_ORG`].
-/// [`Authz::holds`] and [`Authz::require`] apply it first; a site whose
-/// other rule is not an [`Authority`] (a task's claimant writing its record)
-/// calls it directly.
+/// The organization half of every authority check that is not an
+/// [`Authority`]: refuse a caller acting on a row of `target_org` unless both
+/// are the same organization. Equal organizations other than [`DEFAULT_ORG`]
+/// pass; [`Authz::holds`] and [`Authz::require`] keep their own
+/// `default`-only guard for hub authority (task #3102). A site whose other
+/// rule is not an [`Authority`] (a task's claimant writing its record, a
+/// deliverable in the caller's organization) calls this directly.
 pub fn require_same_org(caller: &Caller, target_org: &str) -> UaResult<()> {
-    if target_org != DEFAULT_ORG || caller.org_id != DEFAULT_ORG {
+    if caller.org_id != target_org {
         return Err(UaError::denied(
             "org_mismatch",
-            format!(
-                "only the {DEFAULT_ORG:?} organization exists; refusing a check for organization \
-                 {target_org:?} by a caller in {:?}",
-                caller.org_id
-            ),
+            format!("refusing a check for organization {target_org:?} by a caller in {:?}", caller.org_id),
         ));
     }
     Ok(())
@@ -516,8 +513,22 @@ impl<'a> Authz<'a> {
         ))
     }
 
+    /// Hub authority is hub configuration: only a caller acting in
+    /// [`DEFAULT_ORG`], over rows of it, holds it. The row's own organization
+    /// may be a non-default one for role checks ([`require_org_role`]), but
+    /// never for an [`Authority`] (task #3102).
     fn org_ok(&self, caller: &Caller, target_org: &str) -> UaResult<()> {
-        require_same_org(caller, target_org)
+        if caller.org_id != DEFAULT_ORG || target_org != DEFAULT_ORG {
+            return Err(UaError::denied(
+                "org_mismatch",
+                format!(
+                    "hub authority holds only in the {DEFAULT_ORG:?} organization; refusing a \
+                     check for organization {target_org:?} by a caller in {:?}",
+                    caller.org_id
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn holds_one(&self, caller: &Caller, a: &Authority) -> bool {
@@ -793,6 +804,45 @@ mod tests {
         assert!(anonymous(&Caller::local("local", Transport::Cli)));
         for kind in [ActorKind::Agent, ActorKind::Human, ActorKind::System, ActorKind::Person] {
             assert!(!anonymous(&caller("x", kind, Profile::Developer)), "{kind:?}");
+        }
+    }
+
+    /// #3102: `require_same_org` is organization equality now (equal
+    /// organizations other than `default` pass, a cross-organization check
+    /// stays `org_mismatch`), and the four hub `Authority` variants keep
+    /// their own `default`-only guard: no caller in another organization
+    /// holds any of them there or over a `default` row, and a `default`
+    /// caller does not hold one over another organization's row.
+    #[test]
+    fn same_org_is_equality_while_hub_authority_stays_default_only() {
+        let cfg = cfg();
+        let authz = Authz::new(&cfg);
+        let b_agent =
+            Caller { org_id: "org-b".into(), ..caller("builder-b", ActorKind::Agent, Profile::Developer) };
+        let b_human =
+            Caller { org_id: "org-b".into(), ..caller("operator", ActorKind::Human, Profile::Operator) };
+        let local = caller("builder-1", ActorKind::Agent, Profile::Developer);
+        require_same_org(&b_agent, "org-b").unwrap();
+        require_same_org(&local, DEFAULT_ORG).unwrap();
+        for cross in [
+            require_same_org(&b_agent, DEFAULT_ORG),
+            require_same_org(&b_agent, "org-c"),
+            require_same_org(&local, "org-b"),
+        ] {
+            assert_eq!(cross.unwrap_err().reason_code(), Some("org_mismatch"));
+        }
+        for a in [
+            Authority::Operator,
+            Authority::LifecycleOperator,
+            Authority::LocalTrustReader,
+            Authority::TransitionalHuman,
+        ] {
+            for c in [&b_agent, &b_human] {
+                for target in ["org-b", DEFAULT_ORG, "org-c"] {
+                    assert!(!authz.holds(c, &[a], target), "{a:?} {target} for {}", c.label);
+                }
+            }
+            assert!(!authz.holds(&local, &[a], "org-b"), "{a:?} over org-b by a default caller");
         }
     }
 }
