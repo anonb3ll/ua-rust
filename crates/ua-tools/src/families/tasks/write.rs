@@ -6,7 +6,6 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{Profile, UaError, UaResult};
-use ua_org::authz::{Authority, Authz};
 
 use super::*;
 use crate::families::{agents, governance};
@@ -571,10 +570,15 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             }
             let quarantined = int_field(&old, "untrusted").unwrap_or(0) != 0;
             let clearing_quarantine = a.untrusted == Some(false) && quarantined;
-            if clearing_quarantine && !Authz::new(&cfg).holds(&caller, &[Authority::Operator], &org) {
+            // Operator authority in the task's organization, read on this
+            // transaction: the hub operator, or the organization's owner.
+            if clearing_quarantine && !ua_org::authz::holds_org_operator(tx, &cfg, &caller, &org)? {
                 return Err(UaError::denied(
                     "untrusted_clear_needs_human",
-                    format!("clearing task {id}'s untrusted quarantine needs a verified human"),
+                    format!(
+                        "clearing task {id}'s untrusted quarantine needs a verified human operator or the \
+                         organization's owner"
+                    ),
                 ));
             }
             if let Some(pid) = a.parent_id

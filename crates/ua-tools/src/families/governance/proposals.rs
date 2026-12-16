@@ -474,8 +474,9 @@ pub(crate) async fn work_proposal_file(ctx: ToolCtx, a: FileArgs) -> UaResult<Va
     let (who, filing_for_self) = match verified(&ctx.caller) {
         Some(v) => {
             // Filing for another identity is operator authority in the
-            // caller's organization (the default organization only, today).
-            let human = Authz::new(ctx.hub.cfg()).holds(&ctx.caller, &[Authority::Operator], &org);
+            // caller's organization: the hub operator in the default
+            // organization, the organization's owner in any other.
+            let human = ctx.org_operator(&org)?;
             match named {
                 Some(p) if !p.eq_ignore_ascii_case(v) && !human => {
                     return Err(UaError::denied(

@@ -63,11 +63,12 @@ pub(crate) async fn task_claim_release(ctx: ToolCtx, a: ReleaseArgs) -> UaResult
             "expected_claimant is required: name the agent whose claim you release",
         ));
     }
-    if !Authz::new(ctx.hub.cfg()).holds(
-        &ctx.caller,
-        &[Authority::Operator, Authority::LifecycleOperator],
-        &ctx.caller.org_id,
-    ) {
+    // Operator authority in the caller's organization (its owner, outside
+    // the default organization), or a configured lifecycle operator.
+    let org_operator = ctx.org_operator(&ctx.caller.org_id)?;
+    if !org_operator
+        && !Authz::new(ctx.hub.cfg()).holds(&ctx.caller, &[Authority::LifecycleOperator], &ctx.caller.org_id)
+    {
         return Err(UaError::denied(
             "not_lifecycle_operator",
             format!(
@@ -76,12 +77,7 @@ pub(crate) async fn task_claim_release(ctx: ToolCtx, a: ReleaseArgs) -> UaResult
             ),
         ));
     }
-    let authority =
-        if Authz::new(ctx.hub.cfg()).holds(&ctx.caller, &[Authority::Operator], &ctx.caller.org_id) {
-            "human_operator"
-        } else {
-            "lifecycle_operator"
-        };
+    let authority = if org_operator { "human_operator" } else { "lifecycle_operator" };
     let reason = clean_reason(a.reason.as_deref(), Some("release another agent's claim"))?;
     let expected_claimed_at = match a.expected_claimed_at.as_deref().map(str::trim) {
         Some("") => return Err(UaError::invalid("expected_claimed_at must be a non-empty claim generation")),

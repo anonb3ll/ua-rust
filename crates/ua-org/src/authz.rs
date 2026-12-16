@@ -436,6 +436,50 @@ pub fn require_org_operator(
     ))
 }
 
+/// Operator authority over `target_org`'s own rows (owner decision of
+/// 2026-12-16: an organization's owner holds Operator inside that
+/// organization).
+///
+/// In [`DEFAULT_ORG`] this is exactly [`Authority::Operator`] through
+/// [`Authz::holds`]. In any other organization it is an active `org_owner`
+/// person session of that same organization, re-read from the store
+/// ([`caller_membership`]); a suspended organization's owner holds nothing
+/// here. A caller in another organization never holds it (no cross-org
+/// authority), and nothing here grants hub-wide authority: a global scope,
+/// another organization's rows, and the hub host's own resources keep
+/// calling [`Authz::holds`] with [`DEFAULT_ORG`]. A read error is an error,
+/// never authority.
+pub fn holds_org_operator(c: &Connection, cfg: &Config, caller: &Caller, target_org: &str) -> UaResult<bool> {
+    if Authz::new(cfg).holds(caller, &[Authority::Operator], target_org) {
+        return Ok(true);
+    }
+    if target_org == DEFAULT_ORG || caller.org_id != target_org {
+        return Ok(false);
+    }
+    Ok(caller_membership(c, caller)?.is_some_and(|m| m.org_active && m.role == OrgRole::OrgOwner))
+}
+
+/// [`holds_org_operator`] as a refusal: `authority_required`, naming the
+/// rule, the same reason code [`Authz::require`] gives.
+pub fn require_org_operator_authority(
+    c: &Connection,
+    cfg: &Config,
+    caller: &Caller,
+    target_org: &str,
+) -> UaResult<()> {
+    if holds_org_operator(c, cfg, caller, target_org)? {
+        return Ok(());
+    }
+    Err(UaError::denied(
+        "authority_required",
+        format!(
+            "{:?} holds no operator authority in organization {target_org:?} (a verified human operator, or \
+             the organization's owner)",
+            caller.label
+        ),
+    ))
+}
+
 /// [`Authority::LocalTrustReader`]: the local unverified caller and the
 /// hub's own jobs only. Never a verified caller of any kind.
 fn local_trust(caller: &Caller) -> bool {

@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use ua_core::config::HarnessConfig;
+use ua_core::names::PrincipalKind;
 use ua_core::{ActorKind, Caller, Config, DEFAULT_ORG, Profile, UaError, identity::Transport};
 use ua_tools::families::dispatch::reap_expired_leases;
 use ua_tools::{Hub, Registry, builtin_registry};
@@ -701,4 +702,131 @@ async fn kill_switch_collects_per_run_halt_errors_and_halts_remaining_runs() {
         h.text(&format!("SELECT failure_reason FROM dispatch_runs WHERE run_id = '{run_def_id}'")).as_deref(),
         Some("dispatch_halted")
     );
+}
+
+const B_OWNER: &str = "0190a5b2-0000-7000-8000-00000000b0a1";
+const B_ADMIN: &str = "0190a5b2-0000-7000-8000-00000000b0a2";
+
+/// A person's Control Center session for `user`, named `label`, in `org`.
+fn person_in(org: &str, label: &str, user: &str) -> Caller {
+    Caller {
+        label: label.into(),
+        kind: ActorKind::Person,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: Some(format!("{label}-ui")),
+        transport: Transport::Ui,
+        org_id: org.into(),
+        principal_kind: Some(PrincipalKind::User),
+        principal_id: Some(user.into()),
+    }
+}
+
+impl H {
+    fn member(&self, org: &str, user: &str, name: &str, role: &str) {
+        self.sql(&format!(
+            "INSERT INTO users (id, created_at) VALUES ('{user}', '2026-01-01T00:00:00+00:00'); \
+             INSERT INTO org_memberships (org_id, user_id, name, role, added_by, added_at) \
+             VALUES ('{org}', '{user}', '{name}', '{role}', 'operator', '2026-01-01T00:00:00+00:00')"
+        ));
+    }
+}
+
+/// Owner decision of 2026-12-16 (#3110): an organization's owner holds
+/// Operator inside that organization, so it can pull and lift its own org's
+/// switch. Hub-wide authority stays in the default organization: the global
+/// switch and another organization's switch stay refused, and so does every
+/// other role of the organization. The membership is re-read on each call.
+#[tokio::test]
+async fn org_owner_toggles_its_own_org_switch_and_nothing_wider() {
+    let h = H::new();
+    h.member(ORG_B, B_OWNER, "b-owner", "org_owner");
+    h.member(ORG_B, B_ADMIN, "b-admin", "org_admin");
+    let owner = person_in(ORG_B, "b-owner", B_OWNER);
+    let admin = person_in(ORG_B, "b-admin", B_ADMIN);
+    let halt = |reason: &str| json!({ "action": "halt", "reason": reason });
+
+    let out = h.ok(&owner, "dispatch_kill_switch", halt("owner stop")).await;
+    assert_eq!((out["halted"].as_bool(), out["scope"].as_str()), (Some(true), Some("org")), "{out}");
+    assert_eq!(out["org_id"], ORG_B);
+    assert_eq!(out["actor"], "b-owner");
+    assert_eq!(
+        h.count(
+            "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.dispatch.kill_switch' AND org_id = 'org-b'"
+        ),
+        1,
+        "the owner's halt is on organization B's ledger"
+    );
+    let status = h.ok(&owner, "dispatch_kill_switch", json!({ "action": "status" })).await;
+    assert_eq!(status["halted"], true);
+    let out =
+        h.ok(&owner, "dispatch_kill_switch", json!({ "action": "clear", "reason": "owner resumes" })).await;
+    assert_eq!(out["halted"], false, "{out}");
+
+    // Nothing wider: the hub-wide switch and another organization's switch.
+    let e = h
+        .err(
+            &owner,
+            "dispatch_kill_switch",
+            json!({ "action": "halt", "scope": "global", "reason": "too wide" }),
+        )
+        .await;
+    assert_eq!(reason(&e), "operator_authorization_required");
+    let e = h
+        .err(
+            &owner,
+            "dispatch_kill_switch",
+            json!({ "action": "halt", "org_id": DEFAULT_ORG, "reason": "another org" }),
+        )
+        .await;
+    assert_eq!(reason(&e), "operator_authorization_required");
+
+    // Only the owner role: an org_admin of the same organization is refused.
+    let e = h.err(&admin, "dispatch_kill_switch", halt("admin stop")).await;
+    assert_eq!(reason(&e), "operator_authorization_required");
+
+    // The membership is re-read: a demoted owner holds nothing.
+    h.sql(&format!("UPDATE org_memberships SET role = 'org_admin' WHERE user_id = '{B_OWNER}'"));
+    let e = h.err(&owner, "dispatch_kill_switch", halt("after demotion")).await;
+    assert_eq!(reason(&e), "operator_authorization_required");
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM dispatch_halts WHERE scope = 'org-b' AND halted = 1"),
+        0,
+        "no refused call engaged the switch"
+    );
+    assert_eq!(
+        h.count("SELECT COUNT(*) FROM dispatch_halts WHERE scope = '*' AND halted = 1"),
+        0,
+        "the hub-wide switch was never engaged"
+    );
+
+    // The hub operator still toggles organization B from the default org.
+    let out = h
+        .ok(
+            &human(),
+            "dispatch_kill_switch",
+            json!({ "action": "halt", "org_id": ORG_B, "reason": "hub operator" }),
+        )
+        .await;
+    assert_eq!(out["halted"], true);
+}
+
+/// The same rule on task quarantine (#3110): clearing `untrusted` on an
+/// organization's task needs operator authority there, which the owner holds
+/// and an org_admin does not.
+#[tokio::test]
+async fn org_owner_clears_a_task_quarantine_in_its_own_org() {
+    let h = H::new();
+    h.member(ORG_B, B_OWNER, "b-owner", "org_owner");
+    h.member(ORG_B, B_ADMIN, "b-admin", "org_admin");
+    let id = h.task_in(ORG_B).await;
+    h.sql(&format!("UPDATE tasks SET untrusted = 1 WHERE id = {id}"));
+
+    let admin = person_in(ORG_B, "b-admin", B_ADMIN);
+    let e = h.err(&admin, "task_update", json!({ "id": id, "untrusted": false })).await;
+    assert_eq!(reason(&e), "untrusted_clear_needs_human");
+
+    let owner = person_in(ORG_B, "b-owner", B_OWNER);
+    h.ok(&owner, "task_update", json!({ "id": id, "untrusted": false })).await;
+    assert_eq!(h.count(&format!("SELECT untrusted FROM tasks WHERE id = {id}")), 0);
 }

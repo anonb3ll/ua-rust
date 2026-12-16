@@ -10,9 +10,10 @@
 //!   credential names no principal id (stdio, an unauthenticated local
 //!   caller, the CLI) is recorded as `principal_kind` `user` when it is a
 //!   verified person and `agent` otherwise, with its label as
-//!   `principal_id`. Only an operator (`ua_org::authz`, `Authority::Operator`
-//!   in the caller's organization) may name another principal, and only an
-//!   operator may record `source: "manual_reconcile"`.
+//!   `principal_id`. Only an operator of the caller's organization
+//!   (`ua_org::authz::holds_org_operator`: the hub operator in the default
+//!   organization, the organization's owner in any other) may name another
+//!   principal, and only an operator may record `source: "manual_reconcile"`.
 //! - **A run is fenced to its principal.** A `run_id` that already has a row
 //!   of another principal in the organization is refused (`run_fenced`)
 //!   unless the caller is an operator; the check is judged against the
@@ -32,7 +33,6 @@ use ua_core::{Caller, UaError, UaResult};
 use ua_cost::{
     Billing, BudgetScope, GroupBy, NewEvent, NewOverride, Principal, Rounding, RunFence, Source, Tokens,
 };
-use ua_org::authz::{Authority, Authz};
 use ua_store::{WriteTx, cost_events};
 
 use crate::approvals::{self, GateOutcome};
@@ -233,9 +233,11 @@ pub struct RollupArgs {
     pub until: Option<String>,
 }
 
-/// Whether `caller` is an operator of its own organization.
+/// Whether `caller` is an operator of its own organization: the hub
+/// operator in the default organization, the organization's owner in any
+/// other ([`ToolCtx::org_operator`]). A failed membership read holds nothing.
 fn operator(ctx: &ToolCtx) -> bool {
-    Authz::new(ctx.hub.cfg()).holds(&ctx.caller, &[Authority::Operator], &ctx.caller.org_id)
+    ctx.org_operator(&ctx.caller.org_id).unwrap_or(false)
 }
 
 /// The principal a caller's own spend is attributed to (see the module
@@ -784,8 +786,9 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "budget_override_revoke",
-            "Operator only (human Authority::Operator): revoke an active budget override early in the \
-             caller's organization and append agent.budget.override_revoked.",
+            "Operator only (a human operator, or the organization's owner outside the default \
+             organization): revoke an active budget override early in the caller's organization and append \
+             agent.budget.override_revoked.",
             budget_override_revoke,
         )
         .family("cost"),

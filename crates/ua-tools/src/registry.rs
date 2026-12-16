@@ -25,6 +25,25 @@ pub struct ToolCtx {
     pub caller: Caller,
 }
 
+impl ToolCtx {
+    /// Whether the caller holds operator authority over organization
+    /// `org`'s own rows ([`ua_org::authz::holds_org_operator`]): the hub
+    /// operator in the default organization, the organization's active owner
+    /// in any other. Never call it inside a write transaction (an in-memory
+    /// store reads on the writer); call `holds_org_operator` on the
+    /// transaction there.
+    pub(crate) fn org_operator(&self, org: &str) -> UaResult<bool> {
+        self.hub.db().read(|c| ua_org::authz::holds_org_operator(c, self.hub.cfg(), &self.caller, org))
+    }
+
+    /// [`ToolCtx::org_operator`] as an `authority_required` refusal.
+    pub(crate) fn require_org_operator(&self, org: &str) -> UaResult<()> {
+        self.hub
+            .db()
+            .read(|c| ua_org::authz::require_org_operator_authority(c, self.hub.cfg(), &self.caller, org))
+    }
+}
+
 tokio::task_local! {
     /// Whether the current registry call is approval-gated by `always_gated`,
     /// `approval_tools`, or a policy `require_approval` rule. Read by

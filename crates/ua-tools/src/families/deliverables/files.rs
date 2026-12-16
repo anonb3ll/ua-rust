@@ -6,7 +6,6 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use ua_core::{Caller, UaError, UaResult};
 use ua_deliverables::files::{self, FileRevision, Release, Submission, digest};
-use ua_org::authz::{Authority, Authz};
 use ua_store::WriteTx;
 
 use super::{FAMILY, caller_task, positive, require_caller_org, require_writer, view, write_capsule};
@@ -419,7 +418,7 @@ async fn release(ctx: ToolCtx, a: ReleaseArgs) -> UaResult<Value> {
 
 async fn cancel_release(ctx: ToolCtx, a: CancelArgs) -> UaResult<Value> {
     require_file_caller(&ctx.caller)?;
-    Authz::new(ctx.hub.cfg()).require(&ctx.caller, &[Authority::Operator], &ctx.caller.org_id)?;
+    ctx.require_org_operator(&ctx.caller.org_id)?;
     let approval_id = positive(a.approval_id, "approval_id")?;
     let db = ctx.hub.db().clone();
     let (out, cleanup) = db
