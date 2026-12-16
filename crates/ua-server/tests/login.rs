@@ -719,8 +719,12 @@ async fn a_removed_hub_owner_keeps_the_membership_but_no_hub_authority_by_id() {
         (v["identity"].as_str(), v["kind"].as_str(), v["hub_owner"].as_bool(), v["org_id"].as_str()),
         (Some("operator"), Some("person"), Some(false), Some("default"))
     );
+    // Removed hub owner loses `human` kind and does not keep its configured
+    // `profiles` entry (`operator`); its session resolves from its `org_owner`
+    // membership in `default` (`coordinator`), yet hub authority (`agent_token_issue`,
+    // OAuth consent) is still refused by identity (`human_only`, 403).
     let who = json_body(hub.send(get("/api/whoami", Some(&removed), None)).await).await;
-    assert_eq!((who["kind"].as_str(), who["profile"].as_str()), (Some("person"), Some("reviewer")));
+    assert_eq!((who["kind"].as_str(), who["profile"].as_str()), (Some("person"), Some("coordinator")));
 
     // Tenant access: reads of its own organization still work.
     let (status, v) = cookie_call(&hub, &removed, "task_list", json!({})).await;
@@ -2045,4 +2049,180 @@ async fn cross_org_agent_does_not_lock_out_default_member_or_overlay_sse() {
             "agent profile_defaults overlay must not demote same-named person on SSE: status={status} body={err_body}"
         );
     }
+}
+
+/// Task #3084: real-session (`caller_for` / `enforce_profile: true`) profile
+/// reachability for non-default `org_owner` and `org_admin`, `orgs.allowed_profiles`
+/// bounding, explicit `org_memberships.profile` narrowing, and hub-owner
+/// `Profile::Operator` reachability for `coordination_manage`.
+#[tokio::test]
+async fn real_session_profile_reachability_for_non_default_org_admins_and_hub_operator() {
+    use secrecy::SecretString;
+
+    let mut cfg = two_owners();
+    cfg.profiles.insert("operator".into(), "operator".into());
+    cfg.managed_secret_key = Some(SecretString::from(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+    ));
+    let hub = TestHub::new(cfg);
+
+    let op_cookie = hub.sign_in("operator").await;
+    let second_cookie = hub.sign_in("second-owner").await;
+    let op_id = operator_id_of(&hub, "operator");
+    let second_id = operator_id_of(&hub, "second-owner");
+
+    // 1. Hub owner in `default` with `profiles["operator"] = "operator"` and
+    // `enforce_profile: true` reaches `coordination_manage` lifecycle actions
+    // (`agent_rename`, `agent_retire`) without widening Operator to other tools.
+    let who_op = json_body(hub.send(get("/api/whoami", Some(&op_cookie), None)).await).await;
+    assert_eq!((who_op["kind"].as_str(), who_op["profile"].as_str()), (Some("human"), Some("operator")));
+    exec(
+        &hub,
+        &format!(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES ('default', 'worker-a', '{AT}', '{AT}', '0190a5b2-0000-7000-8000-0000000b0001')"
+        ),
+    );
+    let (st, v) = cookie_call(
+        &hub,
+        &op_cookie,
+        "coordination_manage",
+        json!({
+            "action": "agent_rename",
+            "params": { "agent": "worker-a", "new_label": "worker-a-v2", "reason": "operator test" }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "hub owner on Operator profile must reach agent_rename: {v}");
+    let (st, v) = cookie_call(
+        &hub,
+        &op_cookie,
+        "coordination_manage",
+        json!({
+            "action": "agent_retire",
+            "params": { "agent": "worker-a-v2", "reason": "operator retire test" }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "hub owner on Operator profile must reach agent_retire: {v}");
+    let (st, v) = cookie_call(&hub, &op_cookie, "fs_write", json!({ "path": "x", "content": "y" })).await;
+    assert_eq!(st, 403, "Operator must remain narrow (not widened to fs_write): {v}");
+    assert_eq!(v["reason_code"], "profile_denied", "{v}");
+
+    // 2. Non-default Org B with `coordinator` in `allowed_profiles`:
+    // both `org_owner` and `org_admin` resolve to `coordinator` when
+    // `org_memberships.profile` is NULL and reach all four admin tools over
+    // real cookie sessions with `enforce_profile: true`.
+    exec(
+        &hub,
+        &format!(
+            "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at) \
+             VALUES ('{ORG_B}', '{ORG_B}', 'Org B', \
+                     '[\"public\",\"reviewer\",\"developer\",\"lead\",\"coordinator\"]', '{AT}')"
+        ),
+    );
+    add_member(&hub, ORG_B, &op_id, "owner-b", "org_owner");
+    add_member(&hub, ORG_B, &second_id, "admin-b", "org_admin");
+    exec(
+        &hub,
+        &format!(
+            "INSERT INTO agents (org_id, label, created_at, updated_at, agent_id) \
+             VALUES ('{ORG_B}', 'agent-b1', '{AT}', '{AT}', '0190a5b2-0000-7000-8000-0000000b0002')"
+        ),
+    );
+
+    let csrf_op = hub.csrf(&op_cookie).await;
+    let owner_b_cookie = session_cookie(&switch(&hub, &op_cookie, &csrf_op, ORG_B).await).unwrap();
+    let csrf_second = hub.csrf(&second_cookie).await;
+    let admin_b_cookie = session_cookie(&switch(&hub, &second_cookie, &csrf_second, ORG_B).await).unwrap();
+
+    for (label, cookie) in [("owner-b", &owner_b_cookie), ("admin-b", &admin_b_cookie)] {
+        let who = json_body(hub.send(get("/api/whoami", Some(cookie), None)).await).await;
+        assert_eq!(who["identity"], label, "{who}");
+        assert_eq!(who["profile"], "coordinator", "{label} must resolve to coordinator: {who}");
+    }
+
+    // `org_office_register` as B's org_admin.
+    let (st, v) = cookie_call(
+        &hub,
+        &admin_b_cookie,
+        "org_office_register",
+        json!({ "slug": "eng-b", "name": "Engineering B", "profiles": ["developer"] }),
+    )
+    .await;
+    assert_eq!(st, 200, "B org_admin must reach org_office_register: {v}");
+
+    // `org_member_add` as B's org_admin (adding a member in B).
+    let (st, v) =
+        cookie_call(&hub, &admin_b_cookie, "org_member_add", json!({ "name": "dev-b", "role": "member" }))
+            .await;
+    assert_eq!(st, 200, "B org_admin must reach org_member_add: {v}");
+
+    // `coordination_manage(action="agent_rename")` as B's org_admin.
+    let (st, v) = cookie_call(
+        &hub,
+        &admin_b_cookie,
+        "coordination_manage",
+        json!({
+            "action": "agent_rename",
+            "params": { "agent": "agent-b1", "new_label": "agent-b1-renamed", "reason": "admin rename" }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "B org_admin must reach coordination_manage(agent_rename): {v}");
+
+    // `github_credential_set` as B's org_owner (passes profile + org authority;
+    // parks for approval (202) or writes (200), never `profile_denied` or 403).
+    let (st, v) = cookie_call(
+        &hub,
+        &owner_b_cookie,
+        "github_credential_set",
+        json!({ "kind": "webhook_secret", "value": "whsec-test-value-not-real-0123456789" }),
+    )
+    .await;
+    assert!(
+        st == 200 || st == 202,
+        "B org_owner must reach github_credential_set (200 or 202 approval_required): status={st} body={v}"
+    );
+    assert_ne!(v["reason_code"], "profile_denied", "{v}");
+
+    // 3. Explicit `org_memberships.profile = 'reviewer'` narrows B's org_owner immediately.
+    exec(
+        &hub,
+        &format!(
+            "UPDATE org_memberships SET profile = 'reviewer' WHERE org_id = '{ORG_B}' AND user_id = '{op_id}'"
+        ),
+    );
+    let who = json_body(hub.send(get("/api/whoami", Some(&owner_b_cookie), None)).await).await;
+    assert_eq!(who["profile"], "reviewer", "explicit membership profile must narrow org_owner: {who}");
+    let (st, v) = cookie_call(
+        &hub,
+        &owner_b_cookie,
+        "coordination_manage",
+        json!({
+            "action": "agent_rename",
+            "params": { "agent": "agent-b1-renamed", "new_label": "agent-b1-v3", "reason": "blocked" }
+        }),
+    )
+    .await;
+    assert_eq!(st, 403, "narrowed reviewer org_owner must be refused coordination_manage: {v}");
+    assert_eq!(v["reason_code"], "profile_denied", "{v}");
+
+    // 4. `orgs.allowed_profiles` is a hard ceiling over both explicit `profile`
+    // and NULL role defaults.
+    exec(
+        &hub,
+        &format!("UPDATE orgs SET allowed_profiles = '[\"reviewer\",\"developer\"]' WHERE id = '{ORG_B}'"),
+    );
+    exec(
+        &hub,
+        &format!(
+            "UPDATE org_memberships SET profile = 'coordinator' WHERE org_id = '{ORG_B}' AND user_id = '{op_id}'"
+        ),
+    );
+    let who_bounded = json_body(hub.send(get("/api/whoami", Some(&owner_b_cookie), None)).await).await;
+    assert_eq!(
+        who_bounded["profile"], "developer",
+        "orgs.allowed_profiles must cap membership profile: {who_bounded}"
+    );
 }

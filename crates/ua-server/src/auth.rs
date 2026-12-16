@@ -641,15 +641,14 @@ pub fn caller_for(
     };
     let profile = match &id.principal {
         // A person outside the default organization, or one who is not a hub
-        // owner: the membership's profile is M3's (`org_memberships.profile`,
-        // checked against the organization's `allowed_profiles`); until then
-        // the narrow default the design names for people, never a profile
+        // owner: resolve from `org_memberships.profile` (or role-appropriate
+        // default), bounded by `orgs.allowed_profiles`, never a profile
         // configured for the same name (a hub owner removed from
         // `human_identities` does not keep its `profiles` entry).
-        Some((PrincipalKind::User, _))
+        Some((PrincipalKind::User, user_id))
             if !ua_tools::people::person_keeps_configured_profile(id.kind, &id.org_id) =>
         {
-            Profile::Reviewer
+            ua_tools::people::resolve_person_profile_for(&state.hub, &id.org_id, user_id)
         }
         _ => ua_tools::sessions::resolve_profile_for(
             &state.hub,

@@ -654,3 +654,80 @@ fn set_role_fails(db: &Db) {
         db.read(|c| Ok(c.query_row("SELECT 1 FROM org_memberships", [], |r| r.get::<_, i64>(0))?)).is_err()
     );
 }
+
+/// Task #3084: `resolve_person_profile` honors explicit `org_memberships.profile`
+/// when assignable and allowed by `orgs.allowed_profiles`, falls back to a
+/// role-appropriate default bounded by `orgs.allowed_profiles` when NULL or
+/// disallowed, and never assigns `acp-session`.
+#[test]
+fn resolve_person_profile_honors_membership_and_role_defaults_bounded_by_allowed_profiles() {
+    use ua_core::Profile;
+    let db = db();
+    // Wide org allowing coordinator, lead, developer, reviewer, public.
+    sql(
+        &db,
+        &format!(
+            "UPDATE orgs SET allowed_profiles = '[\"public\",\"reviewer\",\"developer\",\"lead\",\"coordinator\"]' \
+             WHERE id = '{ORG_B}'"
+        ),
+    );
+    let resolve = |org: &str, uid: &str| {
+        let (o, u) = (org.to_string(), uid.to_string());
+        read(&db, move |c| people::resolve_person_profile(c, &o, &u))
+    };
+
+    user(&db, PERSON_B);
+    user(&db, OTHER);
+    user(&db, THIRD);
+    sql(&db, &format!("INSERT INTO users (id, created_at) VALUES ('usr_u4', '{AT}'), ('usr_u5', '{AT}')"));
+
+    member(&db, ORG_B, PERSON_B, "owner-b", "org_owner");
+    member(&db, ORG_B, OTHER, "admin-b", "org_admin");
+    member(&db, ORG_B, THIRD, "lead-b", "team_lead");
+    member(&db, ORG_B, "usr_u4", "member-b", "member");
+    member(&db, ORG_B, "usr_u5", "auditor-b", "auditor");
+
+    // NULL profile -> role-appropriate defaults bounded by allowed_profiles.
+    assert_eq!(resolve(ORG_B, PERSON_B), Profile::Coordinator);
+    assert_eq!(resolve(ORG_B, OTHER), Profile::Coordinator);
+    assert_eq!(resolve(ORG_B, THIRD), Profile::Lead);
+    assert_eq!(resolve(ORG_B, "usr_u4"), Profile::Developer);
+    assert_eq!(resolve(ORG_B, "usr_u5"), Profile::Reviewer);
+
+    // Explicit membership profile narrows org_owner to reviewer.
+    sql(
+        &db,
+        &format!(
+            "UPDATE org_memberships SET profile = 'reviewer' WHERE org_id = '{ORG_B}' AND user_id = '{PERSON_B}'"
+        ),
+    );
+    assert_eq!(resolve(ORG_B, PERSON_B), Profile::Reviewer);
+
+    // Non-assignable `acp-session` or profile outside `orgs.allowed_profiles` is ignored
+    // and falls back to the bounded role default.
+    sql(
+        &db,
+        &format!(
+            "UPDATE org_memberships SET profile = 'acp-session' WHERE org_id = '{ORG_B}' AND user_id = '{PERSON_B}'"
+        ),
+    );
+    assert_eq!(resolve(ORG_B, PERSON_B), Profile::Coordinator);
+
+    sql(
+        &db,
+        &format!("UPDATE orgs SET allowed_profiles = '[\"reviewer\",\"developer\"]' WHERE id = '{ORG_B}'"),
+    );
+    sql(
+        &db,
+        &format!(
+            "UPDATE org_memberships SET profile = 'coordinator' WHERE org_id = '{ORG_B}' AND user_id = '{PERSON_B}'"
+        ),
+    );
+    assert_eq!(resolve(ORG_B, PERSON_B), Profile::Developer);
+    assert_eq!(resolve(ORG_B, THIRD), Profile::Developer);
+    assert_eq!(resolve(ORG_B, "usr_u5"), Profile::Reviewer);
+
+    // Narrow org admitting only `reviewer`: org_owner caps at Reviewer.
+    sql(&db, &format!("UPDATE orgs SET allowed_profiles = '[\"reviewer\"]' WHERE id = '{ORG_B}'"));
+    assert_eq!(resolve(ORG_B, PERSON_B), Profile::Reviewer);
+}
