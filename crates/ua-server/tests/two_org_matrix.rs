@@ -535,8 +535,8 @@ async fn row3() -> Verified {
     let a1 = agent(A, AGENT_1);
     m.ok(&a1, "session_start", json!({ "kind": "interactive" })).await?;
     let a_view = || async {
-        let roster = m.ok(&a1, "agent_list", json!({})).await?;
-        let sessions = strip_session_clock(m.ok(&a1, "session_list", json!({})).await?);
+        let roster = strip_clock_fields(m.ok(&a1, "agent_list", json!({})).await?);
+        let sessions = strip_clock_fields(m.ok(&a1, "session_list", json!({})).await?);
         Ok::<_, String>(format!("{roster} {sessions}"))
     };
     let before = a_view().await?;
@@ -885,19 +885,30 @@ async fn row14() -> Verified {
         .into())
 }
 
-/// Drop wall-clock-derived elapsed counters from `session_list` rows so a
-/// one-second tick between a `before` and `after` snapshot does not look like
-/// a state mutation. Stored timestamps (`started_at`, `ended_at`,
-/// `last_heartbeat_at`, `last_seen_at`) stay in the comparison.
-fn strip_session_clock(mut v: Value) -> Value {
-    if let Some(sessions) = v.get_mut("sessions").and_then(Value::as_array_mut) {
-        for s in sessions {
-            if let Some(obj) = s.as_object_mut() {
-                obj.remove("duration_s");
-                obj.remove("heartbeat_age_s");
+/// Recursively drop wall-clock-derived elapsed counters (`duration_s`,
+/// `heartbeat_age_s`) from `agent_list` and `session_list` snapshots so a
+/// one-second tick between `before` and `after` does not look like a state
+/// mutation. Stored timestamps (`started_at`, `ended_at`, `last_heartbeat_at`,
+/// `last_seen`, `last_seen_at`) and every other field stay in the comparison.
+fn strip_clock_fields(mut v: Value) -> Value {
+    fn strip_in_place(val: &mut Value) {
+        match val {
+            Value::Object(map) => {
+                map.remove("duration_s");
+                map.remove("heartbeat_age_s");
+                for child in map.values_mut() {
+                    strip_in_place(child);
+                }
             }
+            Value::Array(items) => {
+                for child in items {
+                    strip_in_place(child);
+                }
+            }
+            _ => {}
         }
     }
+    strip_in_place(&mut v);
     v
 }
 
@@ -912,8 +923,8 @@ async fn row15() -> Verified {
     let b1 = agent(B, AGENT_1);
     m.ok(&b1, "session_start", json!({ "kind": "interactive" })).await?;
     let b_view = || async {
-        let roster = m.ok(&b1, "agent_list", json!({})).await?;
-        let sessions = strip_session_clock(m.ok(&b1, "session_list", json!({})).await?);
+        let roster = strip_clock_fields(m.ok(&b1, "agent_list", json!({})).await?);
+        let sessions = strip_clock_fields(m.ok(&b1, "session_list", json!({})).await?);
         Ok::<_, String>(format!("{roster} {sessions}"))
     };
     let before = b_view().await?;
