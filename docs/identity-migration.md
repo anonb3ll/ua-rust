@@ -2293,14 +2293,15 @@ call; it is never carried on the caller and never hub authority.
   ordered; an `auditor` is outside the order and satisfies only an auditor
   (read) requirement, which an owner and an admin also satisfy and a team
   lead or member does not.
-- **Until `require_same_org` moves, no organization other than the default
-  has role authority.** `require_org_role` runs that check first, so an
-  admin of another organization is refused even over its own
-  organization's rows. The refusal says so (`org_mismatch`), never
-  `role_required`: that reason would outlive the condition and tell whoever
-  moves `require_same_org` that role coverage already exists. The other
-  reasons are `membership_required`, `organization_suspended` and
-  `role_required`. A test pins it, and fails the day the check moves.
+- **Role authority is scoped to `caller.org_id` (`#3015`).**
+  `require_org_role` checks `caller.org_id == target_org` first (refusing any
+  cross-organization target with `org_mismatch`), then reads the caller's live
+  membership in `caller.org_id` — default or non-default — refusing with
+  `membership_required`, `organization_suspended` or `role_required`.
+  `approval_resolve` remains default-only (M5 work), so a non-default
+  organization's `org_settings_update` can only succeed after an approved
+  approval row. `a_role_refusal_names_its_reason_and_scopes_role_authority_to_the_callers_organization`
+  in `crates/ua-org/tests/humans.rs` pins this behavior.
 
 Role to authority, as built:
 
@@ -2367,9 +2368,12 @@ renamed or removed membership refuses; a read failure refuses);
 user principal is a person session); `crates/ua-tools/tests/role_gate.rs`
 (the registry gate: auditor, suspended organization, a membership that no
 longer holds the session, an auditor filing no approval request even for a
-read); the reason test in `humans.rs` (an admin of
-another organization is refused with `org_mismatch`, and a role refusal in
-the default organization with `role_required`); and
+read); the reason test in `humans.rs`
+(`a_role_refusal_names_its_reason_and_scopes_role_authority_to_the_callers_organization`:
+an active admin of another organization satisfies `OrgAdmin` through `Auditor`
+in its own organization, is refused `role_required` for `OrgOwner`, and is
+refused `org_mismatch` cross-org; in the default organization the role decides
+and cross-org is `org_mismatch`); and
 `crates/ua-server/tests/login.rs` `an_auditor_session_writes_through_no_adapter`
 (an auditor's cookie session is refused a write through the tool endpoint,
 the compat create, update and approval request, and the `/ui` form, and
@@ -2395,12 +2399,15 @@ values, the actor, and `exempt: "hub_owner"` whenever a hub owner made a
 two-person change alone; both of the first two channels make an open event
 stream re-check its caller at once.
 
-- **Who administers.** A hub owner in the default organization makes every
-  change and is exempt from two-person (*Credentials for people*). A person
-  session needs `org_admin` for a membership below owner and `org_owner` for
-  an owner's (`require_org_role`, so the default organization only while
-  `require_same_org` binds; elsewhere `org_mismatch`). An agent is refused
-  `person_required`; an auditor never gets past the gate.
+- **Who administers (`#3015`).** A hub owner acting in the default
+  organization (`DEFAULT_ORG`) makes every change and is exempt from
+  two-person (*Credentials for people*); a hub owner acting inside another
+  organization is judged by its membership there rather than by the hub-owner
+  bypass. A person session in either the default or a non-default organization
+  needs `org_admin` for a membership below owner and `org_owner` for an
+  owner's (`require_org_role` scoped to `caller.org_id`; cross-organization
+  targets are refused `org_mismatch`). An agent is refused `person_required`;
+  an auditor never gets past the gate.
 - **Two-person before M5.** Granting `team_lead`, `org_admin` or
   `org_owner`, and adding an existing user who holds another membership or is
   a hub owner, are refused `two_person_required` unless a hub owner makes
@@ -2429,9 +2436,12 @@ stream re-check its caller at once.
   `owner_repair_only`, a suspended user `user_suspended`, and a user with no
   membership there is not found. The event goes to that organization's ledger
   with `exempt: "hub_owner"` and `repair: true`.
-- **The roster** (`org_member_list`) is read by any person of the
-  organization, whatever its role (a `member` and an auditor included), and
-  by a hub owner; an agent is refused `person_required`.
+- **The roster** (`org_member_list`) is read directly by a hub owner in
+  `DEFAULT_ORG`; every other person caller (including a hub owner acting in
+  another organization) must hold a live sign-in membership in `caller.org_id`
+  (`membership_required`; in a suspended organization only `org_owner` and
+  `auditor` may read, while other roles are refused `organization_suspended`).
+  An agent is refused `person_required`.
 - **A hub owner's membership** changes only by a hub owner
   (`hub_owner_required`), so a tenant `org_owner` of the default organization
   cannot strip a hub owner's sign-in to it.

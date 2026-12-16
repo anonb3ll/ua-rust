@@ -557,8 +557,9 @@ measured reason of each line. Notes on the measured checks:
 - Organization B's owners can manage B's members, offices and webhook secrets
   through the governed tools (`org_member_add`, `org_office_register`,
   `github_credential_set`); rows 11 and 16 verify tool/authz-layer enforcement
-  while non-default-org browser/OAuth real-session reachability is tracked
-  separately (`#3084`).
+  in the matrix, and real-session Control Center/HTTP membership-profile
+  resolution for non-default-org owners and admins landed in `#3084`
+  (pinned in `crates/ua-server/tests/login.rs`).
 - Row 12 verifies two-organization `backup_database` + pinned
   `restore_database` + ledger verification + reopen on the current schema;
   pre-migration schema upgrade rehearsal is covered in `ua-tools` migration
