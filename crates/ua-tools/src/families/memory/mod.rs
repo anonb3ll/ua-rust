@@ -743,23 +743,32 @@ async fn context_pack(ctx: ToolCtx, a: PackArgs) -> UaResult<Value> {
             )));
         }
     };
-    let task_title = match task_id {
+    let (task_title, task_branch, task_project) = match task_id {
         Some(t) => {
             let org = ctx.caller.org_id.clone();
-            let title =
-                ctx.hub.db().read_async(move |c| ua_store::task_reads::task_title(c, &org, t)).await?;
-            Some(title.ok_or_else(|| ua_core::UaError::not_found(format!("no task with id {t}")))?)
+            let summary = ctx
+                .hub
+                .db()
+                .read_async(move |c| ua_store::task_reads::task_summary_for_org(c, &org, t))
+                .await?
+                .ok_or_else(|| ua_core::UaError::not_found(format!("no task with id {t}")))?;
+            let project = (!summary.project.trim().is_empty()).then_some(summary.project);
+            (Some(summary.title), summary.branch, project)
         }
-        None => None,
+        None => (None, None, None),
     };
     let scope = ReadScope::resolve(ctx.hub.db(), &ctx.caller).await?;
     let caller_agent_id = match ctx.caller.principal() {
         Some((ua_core::PrincipalKind::Agent, id)) => Some(id.to_string()),
         _ => None,
     };
+    let skip_entity_matches = crate::grant::current().is_some();
     let req = PackRequest {
         task_id,
         task_title,
+        task_branch,
+        task_project,
+        skip_entity_matches,
         query,
         budget,
         as_of,
@@ -795,7 +804,9 @@ fn register_pack(r: &mut Registry) {
         tool(
             "context_pack",
             "Memory to start a task with, cut to a token budget. Sections, in order: notes carrying the evidence \
-             ref task:<task_id> (highest salience first), then notes matching the task's title and the query by \
+             ref task:<task_id> (highest salience first), then notes matching the task's id, branch or project \
+             in memory_entities (task, then branch, then project; highest salience first; skipped under a \
+             narrowed session grant), then notes matching the task's title and the query by \
              scoped BM25 (all-terms matches first), then decisions: org-visible notes tagged decision with \
              salience >= 0.7 that a verified human owns or marked helpful (highest salience first), then your \
              own episodes from the last 14 days (newest first), then the far side of each open, accepted \

@@ -8,6 +8,7 @@ use ua_core::{Caller, Config, UaError, UaResult};
 use ua_store::Db;
 use ua_store::memory_feedback::{self, FeedbackActor, FeedbackEvent};
 
+use super::entities;
 use super::note::{
     self, DELETED_BY_HUMAN_TAG, DELETED_TAG, SUPERSEDED_BY_HUMAN_TAG, assert_privileged, emit, json_list,
     json_text, ledger_label, verified,
@@ -67,6 +68,7 @@ pub async fn delete(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRes
             params![tombstone.trim_start_matches('\n'), json_text(&tags), ts, actor, id, org],
         )?;
         note::stamp_versions(tx, &org, &id, since, &ts)?;
+        entities::retire_for_note(tx, &org, &id, &ts)?;
         emit(
             tx,
             &org,
@@ -180,6 +182,7 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
                 params![content, json_text(&tags), ts, actor, id, org],
             )?;
             note::stamp_versions(tx, &org, &id, since, &ts)?;
+            entities::replace_for_note(tx, &org, &id, n.title.as_deref(), &content, &tags, None)?;
             emit(
                 tx,
                 &org,
@@ -245,13 +248,14 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
         }
         assert_privileged(&caller, &n.tags, Some(n.salience))?;
         let stripped = n.tags.iter().any(|t| t == SUPERSEDED_BY_HUMAN_TAG);
-        let new_tags = if stripped {
+        let final_tags: Vec<String> = if stripped {
             let mut restored_tags = n.tags.clone();
             restored_tags.retain(|t| t != SUPERSEDED_BY_HUMAN_TAG);
-            Some(json_text(&restored_tags))
+            restored_tags
         } else {
-            None
+            n.tags.clone()
         };
+        let new_tags = stripped.then(|| json_text(&final_tags));
         let since = if stripped { note::last_version(tx, &org, &id)? } else { 0 };
         tx.execute(
             "UPDATE memory SET superseded_by = NULL, valid_to = NULL, \
@@ -262,6 +266,7 @@ pub async fn restore(db: &Db, cfg: &Config, caller: &Caller, id: String) -> UaRe
             let ts = clock.now();
             note::stamp_versions(tx, &org, &id, since, &ts)?;
         }
+        entities::replace_for_note(tx, &org, &id, n.title.as_deref(), &n.content, &final_tags, None)?;
         emit(
             tx,
             &org,
