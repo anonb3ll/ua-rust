@@ -202,3 +202,4 @@ cost.v1
 organization.v1.cost
 dispatch.v6.run_halt
 organization.v1.dispatch_run_halt
+organization.v2.org_approval_roles

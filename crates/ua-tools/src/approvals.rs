@@ -1071,9 +1071,7 @@ fn resolver_is_requester(
 /// The membership roles configured to decide approvals in `org`
 /// (`orgs.approval_roles`, default `[org_owner]`; task #3102).
 fn approval_roles_of(c: &rusqlite::Connection, org: &str) -> UaResult<Vec<String>> {
-    let raw: String = c.query_row("SELECT approval_roles FROM orgs WHERE id = ?1", [org], |r| r.get(0))?;
-    serde_json::from_str(&raw)
-        .map_err(|e| UaError::internal(format!("stored approval roles are not a JSON array: {e}")))
+    ua_store::org::OrgRead::approval_roles(&mut ua_store::org::SqliteOrg::new(c), org)
 }
 
 /// Why `caller` may not decide an approval of `row`, or `None` when it may
