@@ -476,3 +476,105 @@ async fn node_receipt_commits_even_when_cost_record_is_run_fenced_and_stores_nor
         .unwrap();
     let _ = op;
 }
+
+/// Task #3094: `record_executor_usage` runs inside a SQLite savepoint, so if
+/// `cost_events::insert` fails *after* `ledger::append` writes
+/// `agent.cost.recorded`, the savepoint rolls back the ledger event cleanly
+/// while the enclosing node receipt transaction still commits best-effort.
+#[tokio::test]
+async fn node_receipt_savepoint_rolls_back_cost_ledger_event_when_cost_insert_fails() {
+    let (_dir, hub, reg) = setup(vec![]);
+    let node_agent = builder("node-worker");
+
+    reg.call(
+        &hub,
+        &node_agent,
+        "node_register",
+        json!({
+            "node": "n-sp",
+            "facts": {
+                "backends": ["claude"],
+                "worktree_roots": [{ "path": "/tmp", "exists": true }]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let tid =
+        reg.call(&hub, &node_agent, "task_add", json!({ "title": "savepoint test" })).await.unwrap()["id"]
+            .as_i64()
+            .unwrap();
+    let ts = "2026-12-15T00:00:00+00:00";
+    hub.db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO dispatch_runs (run_id, task_id, agent_label, state, actor, evidence_ref, created_at, updated_at, org_id) \
+                 VALUES ('run-sp-1', ?1, 'node-worker', 'running', 'node-worker', 'node:n-sp:nd-2222222222222222', ?2, ?2, 'default')",
+                rusqlite::params![tid, ts],
+            )?;
+            tx.execute(
+                "INSERT INTO node_dispatch (id, node, agent, backend, prompt, cwd, settings_source, timeout_s, run_id, task_id, status, attempts, claimed_at, lease_expires_at, created_by, created_at, updated_at, org_id) \
+                 VALUES ('nd-2222222222222222', 'n-sp', 'node-worker', 'claude', 'go', '/tmp', 'supervised_default', 60, 'run-sp-1', ?1, 'claimed', 1, ?2, '2099-01-01T00:00:00+00:00', 'node-worker', ?2, ?2, 'default')",
+                rusqlite::params![tid, ts],
+            )?;
+            // Force `cost_events::insert` to fail AFTER `ua_cost::record` has
+            // already appended `agent.cost.recorded` to `events`.
+            tx.execute_batch(
+                "CREATE TRIGGER test_fail_cost_insert BEFORE INSERT ON cost_events \
+                 BEGIN SELECT RAISE(ABORT, 'simulated cost_events insert failure'); END;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let reply = reg
+        .call(
+            &hub,
+            &node_agent,
+            "node_receipt",
+            json!({
+                "node": "n-sp",
+                "item_id": "nd-2222222222222222",
+                "receipt": {
+                    "status": "finished",
+                    "attempt": 1,
+                    "usage": {
+                        "provider": "anthropic",
+                        "model": "claude-sonnet-4-5",
+                        "billing": "api",
+                        "input_tokens": 120,
+                        "output_tokens": 30,
+                        "cost_usd": "0.002",
+                        "cost_complete": true
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "finished", "{reply}");
+    assert!(reply.get("cost_event_id").is_none(), "failed insert must omit cost_event_id: {reply}");
+
+    hub.db()
+        .read(|c| {
+            let item_st: String =
+                c.query_row("SELECT status FROM node_dispatch WHERE id = 'nd-2222222222222222'", [], |r| {
+                    r.get(0)
+                })?;
+            let cost_rows: i64 = c.query_row("SELECT COUNT(*) FROM cost_events", [], |r| r.get(0))?;
+            let cost_ledger_events: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event_log WHERE channel = 'agent.cost.recorded'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(item_st, "finished");
+            assert_eq!(cost_rows, 0);
+            assert_eq!(
+                cost_ledger_events, 0,
+                "savepoint must roll back agent.cost.recorded when cost_events::insert fails"
+            );
+            Ok(())
+        })
+        .unwrap();
+}

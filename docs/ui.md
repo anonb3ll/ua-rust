@@ -7,6 +7,35 @@ loads nothing from a CDN: pages are askama templates, interactivity is htmx
 builds with memory-serve (debug builds read `crates/ua-server/static/` from
 disk).
 
+## Try a first task with two assistants
+
+Start in **Inbox** when there are no pending decisions, or open
+`/ui/work?example=welcome`. The example is an editable invitation for
+volunteers. Previewing it creates nothing. Choose **Create task** to save
+a real task in the workspace. A rejected form keeps your draft in the
+response, with recognized secrets removed. A request held for approval
+goes to the Inbox as usual.
+
+1. Open **Draft and review with two AI assistants** on the new task.
+   Copy the writer message into the first app. Without clipboard access,
+   select and copy the text yourself.
+2. Wait for the draft to appear in the task comments. Paste the reviewer
+   message into the second app. It can read the brief and reply to the
+   draft without seeing the first conversation.
+3. Choose **Refresh and read the comments**. Check both authors and the
+   facts in the draft before using it. You decide what to send.
+
+Both apps need [connections to the same hub](connect.md) under distinct
+identities in the same organization, with permission to read the task
+through `session_packet` and list and append comments through `task_comment`.
+If either app cannot find the task, check its workspace and access with
+your administrator. Never paste credentials into the task or a chat.
+
+The guide appears on open, unclaimed tasks with readable comments unless
+the task is marked untrusted. Only the task number is filled into its
+messages. The page does not launch an agent or grant access. The messages
+are instructions for the assistants, not a policy enforcement mechanism.
+
 ## Screens
 
 | Page | Path | What it shows and does |

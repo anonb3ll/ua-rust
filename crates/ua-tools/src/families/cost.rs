@@ -717,7 +717,11 @@ pub(crate) fn record_executor_usage(
         cost_complete: parsed.cost_complete,
     };
     ev.validate()?;
-    ua_cost::record(tx, &ev, originator, RunFence::Enforced)
+    // Run inside a SQLite savepoint so a failure after `ledger::append` (e.g.
+    // a `cost_events::insert` error) rolls back both the ledger row and its
+    // pending broadcast event when the enclosing receipt/executor tx commits
+    // best-effort (task #3094).
+    tx.savepoint(|tx| ua_cost::record(tx, &ev, originator, RunFence::Enforced))
 }
 
 pub fn register(r: &mut Registry) {

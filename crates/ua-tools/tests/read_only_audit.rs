@@ -103,7 +103,6 @@ const READ_ONLY: &[&str] = &[
     "obsidian_search",
     "obsidian_status",
     "org_member_list",
-    "org_proposal",
     "org_registry_read",
     "perf_summary",
     "plan_get",

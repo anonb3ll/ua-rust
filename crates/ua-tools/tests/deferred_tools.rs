@@ -69,7 +69,6 @@ fn python_args(tool: &str) -> Value {
             json!({ "package": "github-app", "provenance": "sha256:abc123", "review_ref": "review-1" })
         }
         "horizon2_server_list" => json!({ "include_revoked": true }),
-        "org_proposal" => json!({ "action": "propose", "params": { "title": "Add a lane" } }),
         _ => json!({}),
     }
 }
@@ -149,4 +148,37 @@ fn deferred_tools_are_registered_read_only_in_their_own_family() {
         assert!(!def.always_gated, "{}", d.tool);
         assert!(def.description.starts_with("Not built in this hub"), "{}", d.tool);
     }
+}
+
+#[tokio::test]
+async fn dropped_names_give_migration_hints_outside_the_catalog() {
+    let e = env(|_| {});
+    let me = agent("builder-1", Profile::Developer);
+    for (name, hint) in [
+        ("gcloud_ops", "node_command_start"),
+        ("gcloud_inventory", "gcloud"),
+        ("credential_pool_list", "provider_account_list"),
+        ("credential_pool_register", "provider_account_register"),
+        ("credential_pool_revoke", "provider_account_disable"),
+        ("model_quota_status", "provider_quota_status"),
+        ("deployment_claim", "ua token issue"),
+        ("gemini_ask", "no model calls"),
+        ("pi_run_task", "dispatch_task"),
+        ("propose_skill_clusters", "memory_search"),
+        ("browser_derive_task_reference", "no replacement"),
+        ("cloud_worker_recover", "gcloud"),
+        ("red_team_qa", "security_audit"),
+        ("synthetic_workflow", "no replacement"),
+        ("org_proposal", "work_proposal_file"),
+    ] {
+        assert!(e.reg.get(name).is_none(), "{name}");
+        let err = e.call(&me, name, json!({"prompt": "private-input"})).await.unwrap_err();
+        assert_eq!(err.reason_code(), Some("tool_not_ported"), "{name}");
+        let msg = err.to_string();
+        assert!(msg.contains(name) && msg.contains(hint) && !msg.contains("private-input"), "{msg}");
+    }
+    let err = e.call(&me, "credential_pool_typo", json!({})).await.unwrap_err();
+    assert_eq!(err.code(), "not_found");
+    assert_eq!(e.count("SELECT COUNT(*) FROM approvals"), 0);
+    assert_eq!(e.count("SELECT COUNT(*) FROM tool_calls"), 0);
 }

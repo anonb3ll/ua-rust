@@ -5,7 +5,7 @@
 //! |---|---|
 //! | `GET /api/work-proposals` | `coordination_manage` (`work_proposal_list`; query `status`, `proposer`, `limit`) |
 //! | `GET /api/work-proposals/{proposal_id}` | `coordination_manage` (`work_proposal_get`) |
-//! | `/api/org-proposals`, `/api/org-proposals/*` | `501`: `org_proposal` is deferred |
+//! | `/api/org-proposals`, `/api/org-proposals/*` | `404` with a pointer to work proposals |
 //! | `/api/proposals`, `/api/proposals/*` | `501`: the reader of pending learning proposals is deferred |
 //!
 //! The two work-proposal reads keep the Python request and response shapes:
@@ -43,8 +43,8 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/work-proposals", get(work_proposal_list))
         .route("/api/work-proposals/{proposal_id}", get(work_proposal_get))
-        .route("/api/org-proposals", any(|| async { org_proposals_deferred() }))
-        .route("/api/org-proposals/{*rest}", any(|| async { org_proposals_deferred() }))
+        .route("/api/org-proposals", any(|| async { retired_org_proposals() }))
+        .route("/api/org-proposals/{*rest}", any(|| async { retired_org_proposals() }))
         .route("/api/proposals", any(|| async { learning_proposals_deferred() }))
         .route("/api/proposals/{*rest}", any(|| async { learning_proposals_deferred() }))
 }
@@ -54,12 +54,10 @@ fn deferred(capability: &str, message: &str) -> Response {
     (StatusCode::NOT_IMPLEMENTED, Json(body)).into_response()
 }
 
-fn org_proposals_deferred() -> Response {
-    deferred(
-        "org_proposals",
-        "self-organization proposals (org_proposal) are deferred in this hub: docs/parity.md records the \
-         disposition, which waits for a maintainer decision between a port and a merge into work \
-         proposals. Work proposals are served at /api/work-proposals.",
+fn retired_org_proposals() -> Response {
+    // The legacy reader treats 404/501 as an absent capability (#3068).
+    crate::api::retired_route(
+        "Use /api/work-proposals and /api/work-proposals/{id} for organization changes.",
     )
 }
 
