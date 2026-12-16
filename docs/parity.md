@@ -425,7 +425,7 @@ proposed list. A person approves it, and `queue_park`, `queue_fold` and
 | Python table | Disposition | Behaviour in `ua import python-hub` |
 |---|---|---|
 | `memory_links` | Rebuilt from authoritative `memory` columns | `memory.links.v1` mirrors `memory.superseded_by`, `memory.contradicts` and `memory:<id>` `memory.evidence` refs via `AFTER INSERT` triggers, which skip forward references when `memory` rows arrive in source `rowid` order. After copying, `ua-import` runs `ua_store::memory_conflicts::rebuild_mirrored_links` idempotently so every same-organization `supersedes`, `contradicts` and `evidence` link is complete (and re-running heals an earlier import). Python's `memory_links` table stays unmapped and is noted in the import report. |
-| `memory_entities` | Accepted loss (Deferred) | `memory.links.v1` defines the empty `memory_entities` table, but entity extraction has no producer yet (deferred to a later memory wave). `ua import python-hub` intentionally leaves Python's `memory_entities` unmapped and records the accepted loss in the import report notes rather than importing unverified provenance. |
+| `memory_entities` | Derived locally | The importer extracts references from imported notes using the same rules as new saves. It never trusts or copies source entity rows. |
 
 ## Decided: what a dropped tool answers
 

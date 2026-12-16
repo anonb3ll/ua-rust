@@ -14,6 +14,11 @@ pub struct MemoryArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum MemoryCmd {
+    /// Index task, branch, project and wiki references on older notes in one organization.
+    BackfillEntities {
+        #[arg(long)]
+        org: String,
+    },
     /// Manage pinned local embedding model files under `$UA_HOME/models`.
     Models {
         #[command(subcommand)]
@@ -37,13 +42,18 @@ pub enum MemoryCmd {
 impl MemoryArgs {
     /// Does this command open the hub database?
     pub fn needs_hub(&self) -> bool {
-        matches!(self.cmd, MemoryCmd::AttestOwners { .. })
+        !matches!(self.cmd, MemoryCmd::Models { .. })
     }
 }
 
 /// The commands that open the hub database (see [`MemoryArgs::needs_hub`]).
 pub fn run_with_hub(hub: &ua_tools::Hub, args: MemoryArgs) -> anyhow::Result<()> {
     match args.cmd {
+        MemoryCmd::BackfillEntities { org } => {
+            let count = ua_tools::families::memory::backfill_entities(hub.db(), org.trim())?;
+            println!("{}", serde_json::json!({"entities_added": count}));
+            Ok(())
+        }
         MemoryCmd::AttestOwners { org, author } => {
             let report = hub.db().write(|tx| {
                 ua_tools::families::memory::scope::attest_owners(
@@ -90,7 +100,9 @@ pub enum ModelsCmd {
 
 pub async fn run(cfg: &Config, args: MemoryArgs) -> anyhow::Result<()> {
     match args.cmd {
-        MemoryCmd::AttestOwners { .. } => unreachable!("attest-owners opens the hub: run_with_hub"),
+        MemoryCmd::AttestOwners { .. } | MemoryCmd::BackfillEntities { .. } => {
+            unreachable!("requires run_with_hub")
+        }
         MemoryCmd::Models { cmd } => match cmd {
             ModelsCmd::Fetch { model, force, json } => {
                 let name = model.as_deref().unwrap_or(&cfg.embed_model);

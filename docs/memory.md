@@ -1231,8 +1231,17 @@ holds.
 
 ## Import and export
 
-- `ua-import` maps `memory_embeddings`, `memory_chunks` (`chunk_index` → `idx`)
-  and `memory_entities`, which today are unmapped. Imported vectors and chunks
+- `ua import python-hub` derives task, branch, project and wiki references
+  from the imported notes in the default organization, including on a resumed
+  import. It ignores the source entity table. For an existing hub, run
+  `ua memory backfill-entities --org <id>` once per organization. This reports
+  the number of entity rows added. Each batch reads up to 128 notes in a
+  write transaction. Reruns skip notes with existing or retired rows and
+  leave note revisions, ownership, visibility and recall counters alone.
+  Deleted, expired and superseded notes are skipped. Entity lookup uses
+  `idx_memory_entities_kv` and still applies the caller's eligibility filter.
+- `ua-import` maps `memory_embeddings` and `memory_chunks` (`chunk_index` → `idx`).
+  Imported vectors and chunks
   are **stale by construction**: their `model` becomes `import:<python model or
   unknown>`, which never equals an active identity, `content_sha` is empty and
   `dim` is computed from the blob, so the backfill re-embeds them rather than
