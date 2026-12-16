@@ -1720,3 +1720,125 @@ async fn refused_run_and_routine_reads_show_the_refusal() {
     assert!(html.contains("run_get is not available to your profile"), "{html}");
     assert!(html.contains("Run unavailable"), "{html}");
 }
+
+#[tokio::test]
+async fn first_task_preview_and_failed_drafts_skip_board_reads() {
+    let (app, state) = app(local_config());
+    let csrf = csrf_cookie(&app, None).await;
+    let post = |body: &str| form("/ui/tasks", None, Some(&csrf), Some(&csrf), body);
+    let reads = || -> i64 {
+        state
+            .hub
+            .db()
+            .read(|c| {
+                Ok(c.query_row("SELECT COUNT(*) FROM tool_calls WHERE tool='task_list'", [], |r| r.get(0))?)
+            })
+            .unwrap()
+    };
+    let inbox = body_text(send(&app, get("/ui/inbox", None)).await).await;
+    assert!(inbox.contains("/ui/work?example=welcome"));
+    let work = body_text(send(&app, get("/ui/work", None)).await).await;
+    assert!(work.contains("try an example with two assistants"));
+    assert_eq!(reads(), 6);
+    let filtered = body_text(send(&app, get("/ui/work?project=empty", None)).await).await;
+    assert!(!filtered.contains("try an example with two assistants"));
+    assert!(filtered.contains(r#"name="project" value="empty""#));
+    let before = reads();
+    let preview = send(&app, get("/ui/work?example=welcome", None)).await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let html = body_text(preview).await;
+    assert!(html.contains("new volunteers") && html.contains("bring a notebook"));
+    assert!(html.contains(r#"action="/ui/tasks""#) && html.contains(r#"name="_csrf""#));
+
+    assert!(html.contains("profile_status") && html.contains("Copy connection check"));
+    assert_eq!(send(&app, get("/ui/static/handoff.js", None)).await.status(), StatusCode::OK);
+    let marker = format!("uas_{}", "z".repeat(48));
+    let invalid = format!(
+        "title=My+invitation&notes=Keep+this+%3C%2Ftextarea%3E%3Cscript%3E+{marker}\
+         &priority=high&project=demo&lane=writing&parent_id=oops"
+    );
+    let resp = send(&app, post(&invalid)).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], "no-store");
+    let html = body_text(resp).await;
+    for s in [
+        "Enter a number",
+        "My invitation",
+        "Keep this",
+        "value=\"high\" selected",
+        "value=\"demo\"",
+        "value=\"writing\"",
+        "value=\"oops\"",
+        ua_core::redact::REDACTED_MARKER,
+    ] {
+        assert!(html.contains(s), "missing {s}");
+    }
+    assert!(!html.contains("</textarea><script>") && !html.contains(&marker));
+    let resp = send(&app, post("title=+++&notes=Still+here")).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(body_text(resp).await.contains("Still here"));
+    assert_eq!(reads(), before);
+    assert_eq!(task_count(&state), 0);
+    assert_eq!(
+        send(&app, post("title=My+invitation&notes=Still+here")).await.status(),
+        StatusCode::SEE_OTHER
+    );
+    assert_eq!(task_count(&state), 1);
+}
+
+#[tokio::test]
+async fn two_assistants_can_draft_and_review_from_the_task_number_alone() {
+    let (app, state) = app(local_config());
+    let csrf = csrf_cookie(&app, None).await;
+    let body = "title=Welcome+message&notes=Bring+a+notebook";
+    let resp = send(&app, form("/ui/tasks", None, Some(&csrf), Some(&csrf), body)).await;
+    let url = resp.headers()[header::LOCATION].to_str().unwrap();
+    let html = body_text(send(&app, get(url, None)).await).await;
+    assert!(html.contains(r#"class="panel handoff" open"#));
+    assert_eq!(html.matches("data-copy-prompt").count(), 2);
+    assert_eq!(html.matches("<textarea readonly").count(), 2);
+    for field in html.split("<textarea readonly").skip(1) {
+        let prompt = field.split("</textarea>").next().unwrap();
+        assert!(
+            prompt.contains("task #1")
+                && prompt.contains("session_packet")
+                && prompt.contains("task_comment")
+        );
+        assert!(!prompt.contains("Welcome message") && !prompt.contains("notebook"));
+    }
+    let writer = builder();
+    let reviewer = Caller { label: "reviewer-2".into(), ..builder() };
+    let list = json!({"action":"list","params":{"task_id":1}});
+    for agent in [&writer, &reviewer] {
+        let packet = call(&state, agent, "session_packet", json!({"task_id":1})).await.unwrap();
+        assert_eq!(packet["task"]["notes"], "Bring a notebook");
+        assert_eq!(packet["labels"]["transcript_included"], false);
+    }
+    let initial = call(&state, &writer, "task_comment", list.clone()).await.unwrap();
+    assert_eq!(initial["comments"], json!([]));
+    let write = json!({"action":"append","params":{"task_id":1,"body":"Welcome to our session!"}});
+    call(&state, &writer, "task_comment", write).await.unwrap();
+    let comments = call(&state, &reviewer, "task_comment", list.clone()).await.unwrap();
+    let draft = &comments["comments"][0];
+    assert_eq!(draft["author"], writer.label);
+    assert_eq!(draft["body"], "Welcome to our session!");
+    let review = json!({"action":"append","params":{
+        "task_id":1,"parent_comment_id":draft["id"],"body":"Add the notebook reminder."
+    }});
+    call(&state, &reviewer, "task_comment", review).await.unwrap();
+    let other = Caller { org_id: "other".into(), ..builder() };
+    assert!(call(&state, &other, "task_comment", list).await.is_err());
+    assert!(call(&state, &other, "session_packet", json!({"task_id":1})).await.is_err());
+    let html = body_text(send(&app, get("/ui/tasks/1", None)).await).await;
+    assert!(
+        html.contains("reviewer-2")
+            && html.contains("reply to #1")
+            && html.contains("Add the notebook reminder.")
+    );
+    let t = call(&state, &local(), "task_add", json!({"title":"External request","untrusted":true}))
+        .await
+        .unwrap();
+    let html =
+        body_text(send(&app, get(&format!("/ui/tasks/{}?flash=task_created", t["id"]), None)).await).await;
+    assert!(!html.contains("data-copy-prompt"));
+}
