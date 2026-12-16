@@ -1,7 +1,5 @@
-//! Proposal routes (`proposals_api`): the work-proposal reads keep the Python
-//! hub's shapes through `coordination_manage`, and the org and learning
-//! proposal routes answer `501` naming their disposition. A deferred tool
-//! called over `/api/tools` is a `501` too.
+//! Work proposals, deferred learning proposals and one-release migration
+//! responses for retired tools and HTTP routes.
 
 mod common;
 
@@ -114,25 +112,38 @@ async fn work_proposal_routes_refuse_what_the_python_routes_refuse() {
 }
 
 #[tokio::test]
-async fn org_and_learning_proposal_routes_answer_501() {
+async fn learning_proposals_are_deferred() {
     let hub = TestHub::new(config());
-    for (path, capability) in [
-        ("/api/org-proposals", "org_proposals"),
-        ("/api/org-proposals?limit=200", "org_proposals"),
-        ("/api/org-proposals/op-1", "org_proposals"),
-        ("/api/proposals", "learning_proposals"),
-    ] {
-        let (status, v) = read(&hub, path, BUILDER).await;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{path}: {v}");
-        assert_eq!(v["error"], "not_implemented", "{path}");
-        assert_eq!(v["capability"], capability, "{path}");
-        let msg = v["message"].as_str().unwrap();
-        assert!(msg.contains("docs/parity.md") && msg.contains("/api/work-proposals"), "{path}: {msg}");
-    }
+    let (status, v) = read(&hub, "/api/proposals", BUILDER).await;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{v}");
+    assert_eq!(v["error"], "not_implemented");
+    assert_eq!(v["capability"], "learning_proposals");
+    let msg = v["message"].as_str().unwrap();
+    assert!(msg.contains("docs/parity.md") && msg.contains("/api/work-proposals"), "{msg}");
 }
 
 #[tokio::test]
-async fn a_deferred_tool_is_a_501_over_http() {
+async fn retired_routes_require_auth_and_point_to_the_alternative() {
+    let hub = TestHub::new(config());
+    for path in ["/api/org-proposals", "/api/org-proposals?limit=200", "/api/org-proposals/op-1"] {
+        assert_eq!(hub.send(get(path, None, None)).await.status(), StatusCode::UNAUTHORIZED);
+        let (status, v) = read(&hub, path, BUILDER).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {v}");
+        assert_eq!(v["reason_code"], "route_not_ported");
+        assert!(v["message"].as_str().unwrap().contains("/api/work-proposals"));
+    }
+    let path = "/api/llm/v1/chat/completions";
+    let args = json!({"messages": [{"content": "private-input"}]});
+    assert_eq!(hub.send(post_json(path, &args, &[])).await.status(), StatusCode::UNAUTHORIZED);
+    let (status, v) = post(&hub, path, BUILDER, args).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{v}");
+    assert_eq!(v["reason_code"], "route_not_ported");
+    assert!(v["message"].as_str().unwrap().contains("provider directly"));
+    assert!(!v.to_string().contains("private-input"));
+}
+
+#[tokio::test]
+async fn deferred_and_retired_tool_calls_are_distinct() {
     let hub = TestHub::new(config());
     let args = json!({ "server_id": "github-app-default" });
     let (status, v) = post(&hub, "/api/tools/horizon2_server_revoke", BUILDER, args).await;
@@ -141,6 +152,7 @@ async fn a_deferred_tool_is_a_501_over_http() {
     assert_eq!(v["reason_code"], "tool_deferred");
     let (status, v) =
         post(&hub, "/api/tools/org_proposal", BUILDER, json!({ "action": "list", "params": {} })).await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{v}");
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["reason_code"], "tool_not_ported");
     assert!(v["message"].as_str().unwrap().contains("work_proposal_file"), "{v}");
 }

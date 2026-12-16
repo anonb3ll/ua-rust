@@ -427,7 +427,7 @@ impl Registry {
         args: Value,
     ) -> UaResult<Value> {
         let Some(def) = self.tools.get(name) else {
-            return Err(UaError::not_found(format!("unknown tool {name:?}")));
+            return Err(crate::routes::missing_tool(name));
         };
         let span = tool_call_span(def, caller);
         let result =
