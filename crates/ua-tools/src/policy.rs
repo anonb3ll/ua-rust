@@ -38,7 +38,7 @@ use std::time::SystemTime;
 
 use globset::{Glob, GlobMatcher};
 use rusqlite::{Connection, OptionalExtension, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 use ua_core::{Caller, Profile, UaError};
 
 /// Longest rate-limit window.
@@ -118,6 +118,98 @@ impl RuleAction {
     }
 }
 
+/// A named policy preset (#3073): a deterministic baseline rule set that
+/// explicit policy settings may tighten but never loosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Preset {
+    Observe,
+    Balanced,
+    Locked,
+}
+
+impl Preset {
+    const ALL: [Preset; 3] = [Preset::Observe, Preset::Balanced, Preset::Locked];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Preset::Observe => "observe",
+            Preset::Balanced => "balanced",
+            Preset::Locked => "locked",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.as_str() == s)
+    }
+
+    /// `locked` denies by default; `observe` and `balanced` keep `allow`.
+    pub fn default_deny(self) -> bool {
+        matches!(self, Preset::Locked)
+    }
+
+    /// The baseline rules the preset expands to, in a deterministic order,
+    /// every one named `preset-<name>-...` (the reserved prefix). The
+    /// `balanced` red-tier `path_guard` rule joins when P2 adds that rule kind.
+    pub fn rules(self) -> Vec<PolicyRule> {
+        let items: Value = match self {
+            Preset::Observe => json!([
+                { "name": "preset-observe-web-search-rate", "type": "rate_limit", "tool": "web_search", "max_calls": 60, "window_seconds": 60 },
+                { "name": "preset-observe-notify-rate", "type": "rate_limit", "tool": "notify", "max_calls": 30, "window_seconds": 300 },
+                { "name": "preset-observe-dispatch-rate", "type": "rate_limit", "tool": "dispatch_task", "max_calls": 20, "window_seconds": 600 },
+            ]),
+            Preset::Balanced => json!([
+                { "name": "preset-balanced-approve-destructive", "type": "tool", "tool": "*_delete", "action": "require_approval" },
+                { "name": "preset-balanced-approve-git-merge", "type": "tool", "tool": "git_merge_task", "action": "require_approval" },
+                { "name": "preset-balanced-approve-config-commit", "type": "tool", "tool": "config_revision_manage:commit", "action": "require_approval" },
+                { "name": "preset-balanced-approve-config-rollback", "type": "tool", "tool": "config_revision_manage:rollback", "action": "require_approval" },
+                { "name": "preset-balanced-approve-relay", "type": "tool", "tool": "relay_manage", "action": "require_approval" },
+                { "name": "preset-balanced-approve-dispatch", "type": "tool", "tool": "dispatch_task", "action": "require_approval" },
+                { "name": "preset-balanced-run-cmd-rate", "type": "rate_limit", "tool": "run_cmd", "max_calls": 60, "window_seconds": 60 },
+                { "name": "preset-balanced-fs-write-rate", "type": "rate_limit", "tool": "fs_write", "max_calls": 120, "window_seconds": 60 },
+                { "name": "preset-balanced-web-search-rate", "type": "rate_limit", "tool": "web_search", "max_calls": 30, "window_seconds": 60 },
+                { "name": "preset-balanced-notify-rate", "type": "rate_limit", "tool": "notify", "max_calls": 15, "window_seconds": 300 },
+            ]),
+            Preset::Locked => json!([
+                { "name": "preset-locked-allow-reads", "type": "tool", "tool": "task_list", "action": "allow" },
+                { "name": "preset-locked-allow-memory-reads", "type": "tool", "tool": "memory_search", "action": "allow" },
+                { "name": "preset-locked-allow-memory-get", "type": "tool", "tool": "memory_get", "action": "allow" },
+                { "name": "preset-locked-allow-context-pack", "type": "tool", "tool": "context_pack", "action": "allow" },
+                { "name": "preset-locked-allow-fs-reads", "type": "tool", "tool": "fs_read", "action": "allow" },
+                { "name": "preset-locked-allow-fs-list", "type": "tool", "tool": "fs_list", "action": "allow" },
+                { "name": "preset-locked-allow-fs-search", "type": "tool", "tool": "fs_search", "action": "allow" },
+                { "name": "preset-locked-allow-output-read", "type": "tool", "tool": "tool_output_read", "action": "allow" },
+                { "name": "preset-locked-allow-git-diff", "type": "tool", "tool": "git_diff_staged", "action": "allow" },
+                { "name": "preset-locked-allow-agent-activity", "type": "tool", "tool": "agent_activity", "action": "allow" },
+                { "name": "preset-locked-allow-agent-context", "type": "tool", "tool": "agent_context", "action": "allow" },
+                { "name": "preset-locked-allow-agent-list", "type": "tool", "tool": "agent_list", "action": "allow" },
+                { "name": "preset-locked-allow-agent-token-list", "type": "tool", "tool": "agent_token_list", "action": "allow" },
+                { "name": "preset-locked-allow-messages", "type": "tool", "tool": "message_*", "action": "allow" },
+                { "name": "preset-locked-allow-dispatch-kill-switch", "type": "tool", "tool": "dispatch_kill_switch", "action": "allow" },
+                { "name": "preset-locked-allow-dispatch-cancel", "type": "tool", "tool": "dispatch_cancel", "action": "allow" },
+                { "name": "preset-locked-allow-dispatch-confirm-cancellation", "type": "tool", "tool": "dispatch_confirm_cancellation", "action": "allow" },
+                { "name": "preset-locked-allow-dispatch-retry-cancellation", "type": "tool", "tool": "dispatch_retry_cancellation", "action": "allow" },
+                { "name": "preset-locked-approve-writes", "type": "tool", "tool": "fs_write", "action": "require_approval" },
+                { "name": "preset-locked-approve-task-writes", "type": "tool", "tool": "task_add", "action": "require_approval" },
+                { "name": "preset-locked-approve-task-updates", "type": "tool", "tool": "task_update", "action": "require_approval" },
+                { "name": "preset-locked-approve-memory-writes", "type": "tool", "tool": "memory_save", "action": "require_approval" },
+                { "name": "preset-locked-deny-shell", "type": "tool", "tool": "run_cmd*", "action": "deny" },
+                { "name": "preset-locked-deny-dispatch-run", "type": "tool", "tool": "dispatch_run", "action": "deny" },
+                { "name": "preset-locked-deny-dispatch-task", "type": "tool", "tool": "dispatch_task", "action": "deny" },
+                { "name": "preset-locked-deny-merge", "type": "tool", "tool": "git_merge_task", "action": "deny" },
+                { "name": "preset-locked-deny-relay", "type": "tool", "tool": "relay_manage", "action": "deny" },
+                { "name": "preset-locked-deny-web", "type": "tool", "tool": "web_*", "action": "deny" },
+                { "name": "preset-locked-message-rate", "type": "rate_limit", "tool": "message_send", "max_calls": 20, "window_seconds": 60 },
+            ]),
+        };
+        items
+            .as_array()
+            .expect("built-in preset rules are an array")
+            .iter()
+            .map(|item| parse_rule(item).expect("built-in preset rules are valid"))
+            .collect()
+    }
+}
+
 /// One parsed rule.
 #[derive(Debug, Clone)]
 pub struct PolicyRule {
@@ -175,6 +267,9 @@ pub struct Policy {
     pub enabled: bool,
     /// `default_action: deny` refuses tools no permission rule matches.
     pub default_deny: bool,
+    /// The declared preset, if any; its rules are already expanded into
+    /// [`Policy::rules`].
+    pub preset: Option<Preset>,
     pub rules: Vec<PolicyRule>,
     /// Identity → profile overlay. Applied only when it lowers the default.
     pub profile_defaults: BTreeMap<String, String>,
@@ -197,6 +292,7 @@ impl Default for Policy {
             version: 1,
             enabled: true,
             default_deny: false,
+            preset: None,
             rules: Vec::new(),
             profile_defaults: BTreeMap::new(),
             budgets: Vec::new(),
@@ -333,6 +429,19 @@ pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
         Some(Value::Bool(b)) => *b,
         Some(other) => return Err(format!("policy 'enabled' must be true or false, got {other}")),
     };
+    let preset = match map.get("preset") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let name = s.trim();
+            Some(Preset::parse(name).ok_or_else(|| {
+                format!("unknown policy preset {name:?}; supported: observe, balanced, locked")
+            })?)
+        }
+        Some(other) => return Err(format!("policy 'preset' must be a preset name, got {other}")),
+    };
+    if preset.is_some() && !enabled {
+        return Err("policy 'enabled: false' is refused when a preset is set".into());
+    }
     let default_deny = match map.get("default_action").and_then(Value::as_str) {
         None if map.get("default_action").is_none_or(Value::is_null) => false,
         Some("allow") => false,
@@ -344,6 +453,10 @@ pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
             ));
         }
     };
+    if preset == Some(Preset::Locked) && map.get("default_action").and_then(Value::as_str) == Some("allow") {
+        return Err("policy default_action 'allow' loosens the locked preset; omit it or keep 'deny'".into());
+    }
+    let default_deny = default_deny || preset.is_some_and(Preset::default_deny);
     let version = match map.get("version") {
         None | Some(Value::Null) => 1,
         Some(v) => v.as_i64().ok_or_else(|| format!("policy 'version' must be an integer, got {v}"))?,
@@ -370,6 +483,12 @@ pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
     let mut rate_names = BTreeSet::new();
     for item in &raw_rules {
         let rule = parse_rule(item)?;
+        if rule.name.starts_with("preset-") {
+            return Err(format!(
+                "policy rule {:?}: the 'preset-' name prefix is reserved for expanded preset rules",
+                rule.name
+            ));
+        }
         if rule.kind == RuleKind::RateLimit && !rate_names.insert(rule.name.clone()) {
             return Err(format!(
                 "policy rule name {:?} is used by more than one rate_limit rule; rate-limit budgets are keyed by name",
@@ -378,8 +497,146 @@ pub fn parse_policy_value(data: &Value) -> Result<Policy, String> {
         }
         rules.push(rule);
     }
+    let preset_rules = preset.map(Preset::rules).unwrap_or_default();
+    for rule in &rules {
+        if rule.action == RuleAction::Allow
+            && matches!(rule.kind, RuleKind::Tool | RuleKind::Role | RuleKind::Threshold)
+            && let Some(hit) = preset_rules.iter().find(|p| {
+                p.kind == RuleKind::Tool
+                    && p.action != RuleAction::Allow
+                    && globs_overlap(&rule.tool, &p.tool)
+            })
+        {
+            return Err(format!(
+                "policy rule {:?}: an allow rule may not overlap preset rule {:?} (tool {:?} vs {:?})",
+                rule.name, hit.name, rule.tool, hit.tool
+            ));
+        }
+    }
+    let rules = preset_rules.into_iter().chain(rules).collect::<Vec<_>>();
     let budgets = ua_cost::parse_budgets_value(map.get("budgets"))?;
-    Ok(Policy { version, enabled, default_deny, rules, profile_defaults, budgets })
+    Ok(Policy { version, enabled, default_deny, preset, rules, profile_defaults, budgets })
+}
+
+/// A glob pattern token for [`globs_overlap`]. `Class` holds the ASCII
+/// characters a `[...]` class accepts; a negation is resolved at tokenize
+/// time over 0..=127.
+#[derive(Clone, Copy)]
+enum GlobTok {
+    Lit(char),
+    Any,
+    Class([bool; 128]),
+    Star,
+}
+
+fn class_matches(negated: bool, ranges: &[(char, char)], c: char) -> bool {
+    let mut hit = false;
+    for &(lo, hi) in ranges {
+        if lo <= c && c <= hi {
+            hit = true;
+            break;
+        }
+    }
+    if negated { !hit } else { hit }
+}
+
+fn glob_tokens(pattern: &str) -> Option<Vec<GlobTok>> {
+    let mut out = Vec::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '*' => {
+                while chars.peek() == Some(&'*') {
+                    chars.next();
+                }
+                if !matches!(out.last(), Some(GlobTok::Star)) {
+                    out.push(GlobTok::Star);
+                }
+            }
+            '?' => out.push(GlobTok::Any),
+            '[' => {
+                let negated = matches!(chars.peek(), Some('!' | '^'));
+                if negated {
+                    chars.next();
+                }
+                let mut ranges = Vec::new();
+                let mut closed = false;
+                while let Some(ch) = chars.next() {
+                    if ch == ']' && !ranges.is_empty() {
+                        closed = true;
+                        break;
+                    }
+                    let lo = if ch == '\\' { chars.next()? } else { ch };
+                    if chars.peek() == Some(&'-') {
+                        chars.next();
+                        let hi = match chars.next() {
+                            Some('\\') => chars.next()?,
+                            Some(h) => h,
+                            None => return None,
+                        };
+                        ranges.push((lo, hi));
+                    } else {
+                        ranges.push((lo, lo));
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+                let mut set = [false; 128];
+                for (i, slot) in set.iter_mut().enumerate() {
+                    let ch = char::from_u32(i as u32)?;
+                    *slot = class_matches(negated, &ranges, ch);
+                }
+                out.push(GlobTok::Class(set));
+            }
+            '\\' => out.push(GlobTok::Lit(chars.next()?)),
+            other => out.push(GlobTok::Lit(other)),
+        }
+    }
+    Some(out)
+}
+
+fn tok_intersects(a: GlobTok, b: GlobTok) -> bool {
+    match (a, b) {
+        (GlobTok::Lit(x), GlobTok::Lit(y)) => x == y,
+        (GlobTok::Lit(x), GlobTok::Class(set)) | (GlobTok::Class(set), GlobTok::Lit(x)) => {
+            (x as u32) < 128 && set[x as usize]
+        }
+        (GlobTok::Lit(_), GlobTok::Any) | (GlobTok::Any, GlobTok::Lit(_)) => true,
+        (GlobTok::Class(_), GlobTok::Any) | (GlobTok::Any, GlobTok::Class(_)) => true,
+        (GlobTok::Class(x), GlobTok::Class(y)) => x.iter().zip(y.iter()).any(|(p, q)| *p && *q),
+        (GlobTok::Any, GlobTok::Any) => true,
+        _ => false,
+    }
+}
+
+/// Whether two policy `tool` globs can match the same tool name: an exact
+/// intersection over `*`, `?` and `[...]` (an unparseable class is treated
+/// as overlapping, which refuses the allow rule rather than admitting it).
+pub fn globs_overlap(a: &str, b: &str) -> bool {
+    let (Some(x), Some(y)) = (glob_tokens(a), glob_tokens(b)) else { return true };
+    fn go(
+        x: &[GlobTok],
+        y: &[GlobTok],
+        memo: &mut HashMap<(usize, usize), bool>,
+        i: usize,
+        j: usize,
+    ) -> bool {
+        if let Some(&v) = memo.get(&(i, j)) {
+            return v;
+        }
+        let res = match (x.get(i), y.get(j)) {
+            (None, None) => true,
+            (None, Some(_)) => y[j..].iter().all(|t| matches!(t, GlobTok::Star)),
+            (Some(_), None) => x[i..].iter().all(|t| matches!(t, GlobTok::Star)),
+            (Some(GlobTok::Star), Some(_)) => go(x, y, memo, i + 1, j) || go(x, y, memo, i, j + 1),
+            (Some(_), Some(GlobTok::Star)) => go(x, y, memo, i, j + 1) || go(x, y, memo, i + 1, j),
+            (Some(ta), Some(tb)) => tok_intersects(*ta, *tb) && go(x, y, memo, i + 1, j + 1),
+        };
+        memo.insert((i, j), res);
+        res
+    }
+    go(&x, &y, &mut HashMap::new(), 0, 0)
 }
 
 fn parse_rule(item: &Value) -> Result<PolicyRule, String> {

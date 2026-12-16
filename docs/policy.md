@@ -643,3 +643,415 @@ vocabulary (mixed files list every kind they rely on, and explain each group in
 | `after-auth` | Reads by an unguessable or owning-row identifier only after an authorization check on the owning row, naming the check (for example `build_receipt` -> `run_object(conn, org, run_id)`). |
 | `hub-wide` | Must see hub-wide ledger metadata (for example `MAX(seq)` as a stream cursor anchor before `EventReader` / `event_log_query` filters rows, or the global chain tip hash). |
 | `hub-internal` | Store, importer, backup, migration, or CLI path that never takes a tenant caller. |
+
+## Policy presets and per-organization layering (design — #3073)
+
+> **Status: design note (amended after CTO review); operator red-tier go
+> recorded 2026-12-16 for P1–P3.** This PR carries the design note and P1
+> (see §6); P2 and P3 follow in separate PRs. No runtime policy code changes
+> without each slice's own review and exact-head go.
+
+Today a hub loads one hub-wide `policy_file` (`crates/ua-tools/src/policy.rs`),
+requires operators to hand-author every rule, and keeps the red-tier path
+list as a hardcoded regex (`RED_TIER_PATTERNS` in
+`crates/ua-tools/src/families/cycles.rs:205`). This design adds three
+auditable presets, a monotonic tightening rule, a per-organization policy
+layer that agents cannot weaken, and a privacy-preserving `run_cmd` decision
+digest.
+
+### 1. Named presets (`observe`, `balanced`, `locked`)
+
+A policy file may declare a top-level `preset:` key (`observe`, `balanced`, or
+`locked`). At load time the parser expands the preset into a deterministic
+baseline before merging any explicit `rules:` or `profile_defaults:`. An
+unknown preset name fails closed (`policy_unavailable`).
+
+#### `observe` — audit baseline (lowest friction)
+
+Keeps `default_action: allow`, preserves every built-in always-gated tool and
+prod-action check, adds only runaway abuse guards, and relies on
+`agent.gateway.decision` for audit visibility:
+
+```yaml
+version: 1
+preset: observe
+# Expands to:
+default_action: allow
+rules:
+  - name: preset-observe-web-search-rate
+    type: rate_limit
+    tool: "web_search"
+    max_calls: 60
+    window_seconds: 60
+  - name: preset-observe-notify-rate
+    type: rate_limit
+    tool: "notify"
+    max_calls: 30
+    window_seconds: 300
+  - name: preset-observe-dispatch-rate
+    type: rate_limit
+    tool: "dispatch_task"
+    max_calls: 20
+    window_seconds: 600
+```
+
+#### `balanced` — recommended default for autonomous engineering fleets
+
+Keeps `default_action: allow` for normal read/write iteration, requires
+one-time human approval on destructive, external-effect, or red-tier-path
+mutations, and tightens execution rates:
+
+```yaml
+version: 1
+preset: balanced
+# Expands to:
+default_action: allow
+rules:
+  - name: preset-balanced-approve-destructive
+    type: tool
+    tool: "*_delete"
+    action: require_approval
+  - name: preset-balanced-approve-git-merge
+    type: tool
+    tool: "git_merge_task"
+    action: require_approval
+  - name: preset-balanced-approve-config-commit
+    type: tool
+    tool: "config_revision_manage:commit"
+    action: require_approval
+  - name: preset-balanced-approve-config-rollback
+    type: tool
+    tool: "config_revision_manage:rollback"
+    action: require_approval
+  - name: preset-balanced-approve-relay
+    type: tool
+    tool: "relay_manage"
+    action: require_approval
+  - name: preset-balanced-approve-dispatch
+    type: tool
+    tool: "dispatch_task"
+    action: require_approval
+  - name: preset-balanced-approve-red-tier-paths
+    type: path_guard          # proposed rule kind; see §3 below
+    tool: "fs_write"
+    paths: "@red_tier"        # built-in set matching cycles.rs RED_TIER_PATTERNS
+    action: require_approval
+  - name: preset-balanced-run-cmd-rate
+    type: rate_limit
+    tool: "run_cmd"
+    max_calls: 60
+    window_seconds: 60
+  - name: preset-balanced-fs-write-rate
+    type: rate_limit
+    tool: "fs_write"
+    max_calls: 120
+    window_seconds: 60
+  - name: preset-balanced-web-search-rate
+    type: rate_limit
+    tool: "web_search"
+    max_calls: 30
+    window_seconds: 60
+  - name: preset-balanced-notify-rate
+    type: rate_limit
+    tool: "notify"
+    max_calls: 15
+    window_seconds: 300
+```
+
+#### `locked` — deny-by-default posture for untrusted or read-heavy sessions
+
+Sets `default_action: deny`, explicitly allows read-only inspection and
+coordination plus the dispatch stop/cancel controls (an operator must remain
+able to stop runs), gates workspace/task/memory mutations behind human
+approval, and denies shell execution, run-starting dispatch, outbound web
+access, and merges outright:
+
+```yaml
+version: 1
+preset: locked
+# Expands to:
+default_action: deny
+rules:
+  - name: preset-locked-allow-reads
+    type: tool
+    tool: "task_list"
+    action: allow
+  - name: preset-locked-allow-memory-reads
+    type: tool
+    tool: "memory_search"
+    action: allow
+  - name: preset-locked-allow-memory-get
+    type: tool
+    tool: "memory_get"
+    action: allow
+  - name: preset-locked-allow-context-pack
+    type: tool
+    tool: "context_pack"
+    action: allow
+  - name: preset-locked-allow-fs-reads
+    type: tool
+    tool: "fs_read"
+    action: allow
+  - name: preset-locked-allow-fs-list
+    type: tool
+    tool: "fs_list"
+    action: allow
+  - name: preset-locked-allow-fs-search
+    type: tool
+    tool: "fs_search"
+    action: allow
+  - name: preset-locked-allow-output-read
+    type: tool
+    tool: "tool_output_read"
+    action: allow
+  - name: preset-locked-allow-git-diff
+    type: tool
+    tool: "git_diff_staged"
+    action: allow
+  - name: preset-locked-allow-agent-activity
+    type: tool
+    tool: "agent_activity"
+    action: allow
+  - name: preset-locked-allow-agent-context
+    type: tool
+    tool: "agent_context"
+    action: allow
+  - name: preset-locked-allow-agent-list
+    type: tool
+    tool: "agent_list"
+    action: allow
+  - name: preset-locked-allow-agent-token-list
+    type: tool
+    tool: "agent_token_list"
+    action: allow
+  - name: preset-locked-allow-messages
+    type: tool
+    tool: "message_*"
+    action: allow
+  - name: preset-locked-allow-dispatch-kill-switch
+    type: tool
+    tool: "dispatch_kill_switch"
+    action: allow
+  - name: preset-locked-allow-dispatch-cancel
+    type: tool
+    tool: "dispatch_cancel"
+    action: allow
+  - name: preset-locked-allow-dispatch-confirm-cancellation
+    type: tool
+    tool: "dispatch_confirm_cancellation"
+    action: allow
+  - name: preset-locked-allow-dispatch-retry-cancellation
+    type: tool
+    tool: "dispatch_retry_cancellation"
+    action: allow
+  - name: preset-locked-approve-writes
+    type: tool
+    tool: "fs_write"
+    action: require_approval
+  - name: preset-locked-approve-task-writes
+    type: tool
+    tool: "task_add"
+    action: require_approval
+  - name: preset-locked-approve-task-updates
+    type: tool
+    tool: "task_update"
+    action: require_approval
+  - name: preset-locked-approve-memory-writes
+    type: tool
+    tool: "memory_save"
+    action: require_approval
+  - name: preset-locked-deny-shell
+    type: tool
+    tool: "run_cmd*"
+    action: deny
+  - name: preset-locked-deny-dispatch-run
+    type: tool
+    tool: "dispatch_run"
+    action: deny
+  - name: preset-locked-deny-dispatch-task
+    type: tool
+    tool: "dispatch_task"
+    action: deny
+  - name: preset-locked-deny-merge
+    type: tool
+    tool: "git_merge_task"
+    action: deny
+  - name: preset-locked-deny-relay
+    type: tool
+    tool: "relay_manage"
+    action: deny
+  - name: preset-locked-deny-web
+    type: tool
+    tool: "web_*"
+    action: deny
+  - name: preset-locked-message-rate
+    type: rate_limit
+    tool: "message_send"
+    max_calls: 20
+    window_seconds: 60
+```
+
+### 2. `preset:` key semantics — monotonic tightening only
+
+Explicit settings alongside `preset:` may only **tighten** the preset's
+posture, never weaken it:
+
+| Field | Allowed with `preset:` | Refused at load time (`policy_unavailable`) |
+|---|---|---|
+| `enabled` | `true` (default) | `enabled: false` when `preset:` is set |
+| `default_action` | Same as preset, or tighter (`allow` → `deny`) | Loosening `locked`'s `deny` to `allow` |
+| `rules` (`tool` / `path_guard`) | Any `deny` or `require_approval` rule; an `allow` rule only when its tool pattern cannot match a tool the preset denies or gates (§2.1) | Overriding a preset `deny` or `require_approval` rule with `allow`, or any explicit rule named with the `preset-*` prefix |
+| `rules` (`rate_limit` / `cooldown`) | Additional limits or stricter bounds (all matching limits run; the tightest cap fires) | Reusing a `preset-*` rule name to raise `max_calls` or lower `cooldown_seconds` |
+| `profile_defaults` | Lowering a profile ceiling (existing lower-only invariant) | Raising a profile ceiling (already refused by `overlay_profile`) |
+
+**2.1 One precedence-independent rule for explicit `allow`.** An explicit
+`allow` rule (`tool`, `role` or `threshold`) is accepted only when its `tool`
+pattern cannot match any tool matched by a preset `deny` or `require_approval`
+rule: a literal tool name is checked against the preset's compiled globs, and
+a glob is checked by pattern intersection (two patterns overlap when some
+tool name matches both). If it can overlap, the file is refused at load
+(`policy_unavailable`). Explicit `allow` rules for tools the preset neither
+denies nor gates stay accepted, including under `locked`.
+
+Reserve the `preset-*` rule-name prefix for expanded preset rules: any
+explicit rule whose name starts with `preset-` is refused at load
+(`policy_unavailable`). Additional `rate_limit` / `cooldown` rules only add
+limits (all matching limits run and the tightest bound fires), so they can
+only tighten. `ua doctor` and `config_revision_manage:show` display both the
+declared `preset` and the expanded rule count.
+
+### 3. Unifying red-tier paths as a policy rule (`path_guard`)
+
+Today red-tier path detection lives only in `RED_TIER_PATTERNS` inside
+`crates/ua-tools/src/families/cycles.rs:205`. Moving that table into a shared
+`ua_core::safety::RED_TIER_PATTERNS` constant and adding a `type: path_guard`
+policy rule lets autonomous cycles and live path-carrying tool calls (for
+example `fs_write`) enforce the same boundary:
+
+- `paths` accepts either `"@red_tier"` (the built-in pattern set) or an
+  explicit list of path globs/regexes.
+- The evaluator inspects normalized workspace-relative path arguments
+  (`path`, `file_path`, `files`) after canonicalizing `..` segments so path
+  traversal cannot dodge the match.
+- **Scope: path-carrying tools only.** A `path_guard` rule matches a tool
+  call only when the call carries one of those path arguments; a tool with
+  no path argument is never matched. `git_merge_task` is one such tool
+  (`MergeArgs` has `task_id`, `force`, `dry_run`, `allow_in_flight`,
+  `policy_authorization_id` — no path) and is already `always_gated` behind a
+  one-time human approval per merge, so its boundary stays that always-gated
+  approval and the plain `tool: git_merge_task action: require_approval`
+  rule in the presets; `path_guard` does not apply to it.
+- `action` is restricted to `require_approval` or `deny` (`allow` is rejected
+  at parse time).
+
+### 4. Per-organization policy layer (agents cannot loosen)
+
+Multi-organization hubs need per-organization tightening without allowing any
+tenant or agent to weaken the hub operator's floor:
+
+- **Two-layer evaluation (strictest wins).** Every governed call evaluates the
+  hub-wide baseline policy first and the caller's organization policy second.
+  - Action lattice: `deny` > `rate_limit` / `cooldown` > `require_approval` >
+    `allow`. The combined decision is `max(hub_decision, org_decision)` — an
+    organization policy can deny or require approval for a call the hub allows,
+    or add tighter rate limits/cooldowns, but can never allow what the hub
+    denies or bypass a hub approval gate.
+  - `profile_defaults` combines by `min(hub_overlay, org_overlay)` (lower-only
+    across both layers).
+  - Neither layer may carry `enabled: false` to disable the other.
+- **Per-org selector and storage.**
+  - **Primary (multi-org / hosted):** per-org policy YAML lives in an
+    org-scoped revision store managed exclusively through
+    `config_revision_manage`, scoped to `caller.org_id`.
+    **`config_revision_manage` scope decision:** today the tool is hub-global
+    (`config_revisions.rs:481` writes every revision with `DEFAULT_ORG`).
+    P3 extends it with an organization dimension rather than adding a second
+    store: a new revision kind `org_policy` is stored per
+    `(org_id, revision)`, and `commit` / `show` / `rollback` act on
+    `caller.org_id` for that kind. The existing hub-global kinds (`policy`,
+    `profile`, `approval_rule`) stay hub-global and `default`-only: a caller
+    in another organization gets the same refusal as a missing revision and
+    cannot read, commit or roll back the hub's history. For `org_policy`, only
+    a verified human `org_owner` of that organization (or the hub operator in
+    `default`) may approve a `commit` or `rollback`, and a person session of
+    another organization gets `not_found`; `show` lists that organization's
+    revisions only. `rollback` targets an existing revision of the same
+    organization. Agent callers are refused `role_denied` before any approval
+    can be finalized, so no agent can loosen its own organization's policy.
+    Changing an existing red-tier tool's scope means P3 carries its own
+    approval line and exact-head go.
+  - **Optional self-hosted GitOps overlay:** a hub config key
+    `org_policy_dir = "~/.config/ua/policies.d"` resolves
+    `<org_policy_dir>/<org_id>.yaml`. **Ownership and path rules:**
+    `org_policy_dir` is owned by the hub operator (directory mode `0700`,
+    files `0600` or `0644`, not writable by agents or the hub process); the
+    hub reads exactly one file per organization, where `<org_id>` is validated
+    against the registry's id character set (ASCII letters, digits, `-` and
+    `_`; no `/`, `..` or NUL). The resolved path is canonicalized and must
+    still sit directly under the canonical `org_policy_dir`; a symlink
+    escaping the directory, any other filename, or an unreadable file fails
+    that organization closed (`policy_unavailable`). If both a file overlay
+    and a DB revision exist for an org, both apply under the same
+    strictest-wins intersection.
+  - **Fail-closed semantics:** if an organization has a configured policy file
+    or active DB revision that is unreadable, unparseable, or invalid, every
+    governed call in that organization is refused `policy_unavailable` while
+    other organizations continue unaffected. An organization with no org-layer
+    policy configured inherits the hub baseline.
+- **Audit prerequisite (`#3100`, fixed by `#409` at `6e44c730`).**
+  `record_decision_routed` (`crates/ua-tools/src/registry.rs:1451`) appended
+  `agent.gateway.decision` events to `DEFAULT_ORG` instead of `caller.org_id`.
+  `#409` fixes it so every organization audits its own policy denials in its
+  own ledger stream without cross-org leakage; P3 builds on that fix and its
+  landing is a precondition for the per-org layer.
+
+### 5. `run_cmd` decision logs: command hash recommendation
+
+Gateway decision events (`agent.gateway.decision`, `registry.rs:1419`)
+intentionally omit raw tool arguments so secrets passed on a command line
+never reach the append-only ledger. For `run_cmd` denials, operators still
+need to recognize repeated blocked commands without recording command text.
+
+- **Do not log raw command text** (leaks tokens, file paths, and prompts into
+  an immutable ledger).
+- **Do not log an unkeyed `SHA-256(command)`** (short shell commands like
+  `cat .env` or `printenv` are trivially reversed by a small dictionary, and an
+  identical hash across organizations leaks that two tenants ran the same
+  literal command).
+- **Recommended shape:** when `tool == "run_cmd"`, add two non-secret fields
+  to `agent.gateway.decision`:
+  1. `command_program`: the parsed executable basename only (e.g. `"cargo"`,
+     `"git"`, `"curl"` — no flags, paths, or arguments).
+  2. `command_hmac_sha256` (optional): **32 lowercase hex characters — the
+     first 16 bytes (128 bits) of** `HMAC-SHA256(subkey, org_id || 0x00 ||
+     normalized_argv)`, where `subkey = HKDF-SHA256(ikm = managed_secret_key,
+     salt = b"ua-audit-v1", info = org_id)` (the info string is the UTF-8
+     organization id, so each organization has its own subkey). The field is
+     omitted when `managed_secret_key` is not configured. **Rotation:**
+     rotating `managed_secret_key` changes every subkey, so digests before and
+     after a rotation do not correlate; an operator who needs continuity
+     across a rotation keeps the old key available for the comparison window.
+     Keying per-hub and domain-separating by `org_id` lets an operator
+     correlate repeated denials inside one organization without exposing
+     command text, enabling dictionary reversal, or correlating across
+     organizations.
+
+### 6. Implementation sequence (red tier — awaiting operator go)
+
+No code is included in this design PR. Once approved by the operator, code
+lands in four small, reviewable slices:
+
+1. **P0 (`#3100`, red tier — PR `#409` at `6e44c730`):** scope
+   `agent.gateway.decision` to `caller.org_id` in `registry.rs:1451` with
+   two-org audit tests.
+2. **P1 (red tier):** add `preset: observe | balanced | locked` expansion and
+   monotonic tightening validation in `crates/ua-tools/src/policy.rs`, plus
+   `ua doctor` and `config_revision_manage:show` reporting (`preset` and the
+   expanded rule count). P1 expands the presets' `tool` and `rate_limit`
+   rules; `balanced`'s `path_guard` rule joins when P2 adds that rule kind.
+3. **P2 (red tier):** extract `RED_TIER_PATTERNS` to `ua-core`, add
+   `type: path_guard` rules to `policy.rs`, and wire `command_program` +
+   keyed `command_hmac_sha256` into `run_cmd` decision events.
+4. **P3 (red tier):** add the per-org policy layer (`org_policies` revisions
+   via `config_revision_manage` + optional `org_policy_dir`) with strictest-wins
+   intersection and two-org tests proving agents cannot loosen org policy.
