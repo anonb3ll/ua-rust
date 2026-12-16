@@ -403,8 +403,10 @@ fn c2_no_builtin_tool_declares_full_output_argument() {
 
 #[test]
 fn c2_eligible_allowlist_is_pinned_and_registered() {
-    use std::collections::BTreeSet;
-    use ua_tools::families::workspace::outputs::{RESULT_CAP_ELIGIBLE, result_cap_eligible};
+    use std::collections::BTreeMap;
+    use ua_tools::families::workspace::outputs::{
+        RESULT_CAP_ELIGIBLE, result_cap_eligible, tool_result_cap_eligible,
+    };
 
     // Keep sorted + unique so binary_search works and diffs stay readable.
     for w in RESULT_CAP_ELIGIBLE.windows(2) {
@@ -417,14 +419,23 @@ fn c2_eligible_allowlist_is_pinned_and_registered() {
     }
 
     let reg = builtin_registry();
-    let registered: BTreeSet<&str> = reg.all().map(|d| d.name).collect();
+    let registered: BTreeMap<&str, &ua_tools::ToolDef> = reg.all().map(|d| (d.name, d)).collect();
     for &name in RESULT_CAP_ELIGIBLE {
-        assert!(registered.contains(name), "RESULT_CAP_ELIGIBLE names unknown tool {name:?}");
+        let def =
+            registered.get(name).unwrap_or_else(|| panic!("RESULT_CAP_ELIGIBLE names unknown tool {name:?}"));
+        assert!(def.read_only, "RESULT_CAP_ELIGIBLE tool {name:?} must be declared read_only");
         assert!(result_cap_eligible(name), "result_cap_eligible({name:?}) must be true");
+        assert!(tool_result_cap_eligible(def), "tool_result_cap_eligible({name:?}) must be true");
+    }
+    // No non-read-only tool may ever be eligible to spill.
+    for def in reg.all() {
+        if !def.read_only {
+            assert!(!tool_result_cap_eligible(def), "non-read-only tool {:?} must never spill", def.name);
+        }
     }
 
     // Machine payloads, self-capping proxies, cursor-paged lists, budgeted
-    // context builders, exports, and C1 handle tools must stay off the list.
+    // context builders, exports, write tools, and C1 handle tools stay off.
     for excluded in [
         "node_config",
         "mcp_gateway",
@@ -436,12 +447,15 @@ fn c2_eligible_allowlist_is_pinned_and_registered() {
         "session_packet",
         "export_data",
         "export_migration_manifest",
+        "session_list",
+        "task_update",
+        "task_claim",
     ] {
         assert!(!result_cap_eligible(excluded), "{excluded:?} must not be on RESULT_CAP_ELIGIBLE");
     }
 
     // Pinned set: adding or removing a tool requires a deliberate, reviewed
-    // update here (matching read_only_audit.rs).
+    // update here (matching read_only_audit.rs). Every entry is read_only.
     const EXPECTED: &[&str] = &[
         "agent_activity",
         "agent_list",
@@ -474,7 +488,6 @@ fn c2_eligible_allowlist_is_pinned_and_registered() {
         "perf_summary",
         "plan_list",
         "run_list",
-        "session_list",
         "vault_briefing_digest",
         "vault_links",
         "vault_list",
@@ -485,4 +498,58 @@ fn c2_eligible_allowlist_is_pinned_and_registered() {
         "web_search",
     ];
     assert_eq!(RESULT_CAP_ELIGIBLE, EXPECTED);
+}
+
+#[tokio::test]
+async fn c2_full_output_is_stripped_before_approval_binding() {
+    let env = setup_with(|c| {
+        c.tool_result_cap_bytes = 256;
+        c.approval_tools = vec!["fs_read".into()];
+        c.human_identities = vec!["operator".into()];
+    });
+    let body = "approval-binding-line\n".repeat(40);
+    write_large_file(&env, "gated.txt", &body);
+
+    // Park approval with full_output: false (presentation flag must not enter
+    // the approval payload).
+    let approval_id = match env
+        .call_as(&builder(), "fs_read", json!({ "path": "gated.txt", "full_output": false }))
+        .await
+    {
+        Err(UaError::ApprovalRequired { approval_id, .. }) => approval_id,
+        other => panic!("expected ApprovalRequired, got {other:?}"),
+    };
+
+    // Confirm the parked payload omits `full_output`.
+    let human = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: Some("op-s".into()),
+        transport: Transport::Http,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let pending = env.call_as(&human, "approval_pending", json!({})).await.unwrap();
+    let row = pending["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == approval_id)
+        .expect("parked approval row");
+    assert!(
+        row["payload"].get("full_output").is_none(),
+        "approval payload must not carry full_output: {row}"
+    );
+
+    // Approve once and retry with `full_output: true` — matches the same pass
+    // and returns the raw inline result.
+    env.call_as(&human, "approval_resolve", json!({ "id": approval_id, "decision": "approve" }))
+        .await
+        .unwrap();
+    let inline = env.ok("fs_read", json!({ "path": "gated.txt", "full_output": true })).await;
+    assert!(inline.get("oversized").is_none(), "full_output=true returned envelope: {inline}");
+    assert_eq!(inline["content"].as_str().unwrap(), body.trim_end_matches('\n'));
 }

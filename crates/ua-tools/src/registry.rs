@@ -462,17 +462,22 @@ impl Registry {
         actor: Option<ua_store::ledger::LedgerActor>,
         def: &ToolDef,
         name: &str,
-        args: Value,
+        mut args: Value,
         span: &tracing::Span,
     ) -> UaResult<Value> {
-        let Admitted { caller, mut args, policy_gated, mut reservation, route, route_policy_gated } =
+        // Strip the presentation flag before `admit` so route resolution and
+        // approval payloads never carry it (a retry with `full_output` toggled
+        // matches the same one-time approval). Defer an invalid-type error
+        // until after `admit` so org/profile/grant/policy refusals run first.
+        let full_output_res = extract_full_output(def, &mut args);
+        let Admitted { caller, args, policy_gated, mut reservation, route, route_policy_gated } =
             self.admit(hub, caller, name, args, true, Some(span)).await?;
         let caller = &caller;
         let routed = route.as_ref().and_then(Route::recorded);
         if let Some(act) = routed.as_deref() {
             span.record("ua.tool.action", act);
         }
-        let full_output = match extract_full_output(def, &mut args) {
+        let full_output = match full_output_res {
             Ok(b) => b,
             Err(e) => {
                 let result = Err(e);
@@ -672,13 +677,10 @@ impl Registry {
             result
         };
 
+        let routed_def = route.as_ref().and_then(|r| r.standalone()).and_then(|s| self.tools.get(s));
         match result {
             Ok(value) if !full_output => Ok(crate::families::workspace::outputs::maybe_spill_result(
-                hub,
-                caller,
-                def.name,
-                routed.as_deref(),
-                value,
+                hub, caller, def, routed_def, value,
             )
             .await),
             other => other,

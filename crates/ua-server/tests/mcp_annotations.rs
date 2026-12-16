@@ -22,8 +22,8 @@ fn every_builtin_tool_carries_read_only_and_destructive_hints() {
             .is_some();
         assert_eq!(
             has_opt_out,
-            ua_tools::families::workspace::outputs::result_cap_eligible(def.name),
-            "{}: MCP full_output schema matches eligibility",
+            ua_tools::families::workspace::outputs::tool_result_cap_eligible(def),
+            "{}: MCP full_output schema matches read_only + allowlist eligibility",
             def.name
         );
         n += 1;

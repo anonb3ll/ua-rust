@@ -19,7 +19,7 @@ use ua_store::tool_outputs::{self, NewOutput};
 use ua_store::{Procedure, SchemaPart};
 
 use crate::families::audit::rules::redact_secrets;
-use crate::registry::{Registry, ToolCtx, tool};
+use crate::registry::{Registry, ToolCtx, ToolDef, tool};
 
 /// Bytes of one stream `run_cmd` keeps for a handle. Output past this is
 /// counted (`total_bytes`) but not stored (`stored_truncated`).
@@ -82,7 +82,6 @@ pub const RESULT_CAP_ELIGIBLE: &[&str] = &[
     "perf_summary",
     "plan_list",
     "run_list",
-    "session_list",
     "vault_briefing_digest",
     "vault_links",
     "vault_list",
@@ -93,10 +92,17 @@ pub const RESULT_CAP_ELIGIBLE: &[&str] = &[
     "web_search",
 ];
 
-/// Whether `tool` is on the explicit [`RESULT_CAP_ELIGIBLE`] allowlist for
-/// generic oversized-result spilling at `Registry::call` (task #3072).
+/// Whether `tool` name is on the explicit [`RESULT_CAP_ELIGIBLE`] allowlist.
 pub fn result_cap_eligible(tool: &str) -> bool {
     RESULT_CAP_ELIGIBLE.binary_search(&tool).is_ok()
+}
+
+/// Whether `def` is eligible for generic oversized-result spilling at
+/// `Registry::call` (task #3072): must be declared `read_only` AND listed on
+/// [`RESULT_CAP_ELIGIBLE`]. A write tool's receipt can never turn into a
+/// handle.
+pub fn tool_result_cap_eligible(def: &ToolDef) -> bool {
+    def.read_only && result_cap_eligible(def.name)
 }
 
 /// Largest UTF-8 character boundary in `s` at or before `max` bytes.
@@ -125,8 +131,8 @@ fn floor_char_boundary(s: &str, max: usize) -> usize {
 pub(crate) async fn maybe_spill_result(
     hub: &crate::Hub,
     caller: &ua_core::Caller,
-    tool: &str,
-    routed: Option<&str>,
+    def: &ToolDef,
+    routed_def: Option<&ToolDef>,
     value: Value,
 ) -> Value {
     use ua_core::identity::Transport;
@@ -139,9 +145,10 @@ pub(crate) async fn maybe_spill_result(
     if cap == 0 || hours == 0 {
         return value;
     }
-    if !result_cap_eligible(tool) && !routed.is_some_and(result_cap_eligible) {
+    if !tool_result_cap_eligible(def) && !routed_def.is_some_and(tool_result_cap_eligible) {
         return value;
     }
+    let tool = def.name;
     let Ok(compact) = serde_json::to_vec(&value) else {
         return value;
     };
@@ -211,7 +218,7 @@ pub(crate) async fn maybe_spill_result(
         "redactions": redactions,
         "output_expires_at": expires_at,
         "preview": preview,
-        "hint": "Use tool_output_read(handle=...) to page or search the stored pretty-printed JSON (bytes is the compact wire size), or re-call with full_output=true.",
+        "hint": "Use tool_output_read(handle=...) to page or search the redacted pretty-printed JSON stored behind this handle (bytes is the compact wire size), or re-call with full_output=true to return the raw unredacted result inline.",
     })
 }
 
@@ -471,10 +478,11 @@ pub fn register(r: &mut Registry) {
         tool(
             "tool_output_read",
             "Read output a tool cut short or spilled behind an output_handle (from run_cmd or an oversized \
-             tool result). Pass output_handle here to page the full stored text (redacted, up to 4 MiB, kept \
-             for a limited time) by line window (offset, limit up to 2000) or to list only lines containing \
-             a substring. Only the caller that produced the handle can read it. Returns {lines:[{n,text}], \
-             total_lines, next_offset, stored_truncated, redactions, expires_at}.",
+             read-only tool result). The stored copy is secret-redacted (up to 4 MiB, kept for a limited \
+             time), whereas re-calling the tool with full_output=true returns the raw unredacted value \
+             inline. Pass output_handle here to page by line window (offset, limit up to 2000) or to list \
+             only lines containing a substring. Only the caller that produced the handle can read it. \
+             Returns {lines:[{n,text}], total_lines, next_offset, stored_truncated, redactions, expires_at}.",
             tool_output_read,
         )
         .family("workspace")
