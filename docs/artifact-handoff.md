@@ -1,0 +1,122 @@
+# Proving which handoff reached release
+
+Proposed design for [factory step 5](software-factory.md#first-end-to-end-acceptance-scenario)
+(task #3103). No new access or wire format is enabled. The decision for
+maintainers is whether a scoped auditor may learn that a particular release
+has a sealed handoff, and whether a signed hub assertion about the private
+records is sufficient.
+
+An auditor starts with a repository and release commit obtained independently.
+They should be able to verify offline which task and reviewed revision led to
+that commit, and that the builder sealed the **same** handoff the reviewer
+used. They should learn neither the participants nor what they said.
+
+## What the scenario proves today
+
+At `7f735c30a2453e91e64172e7d082cdc40173b584`, run:
+
+```sh
+cargo test --locked -p ua-server --test factory_scenario software_factory_scenario_scorecard -- --nocapture
+cargo test --locked -p ua-tools --test export_manifest a_coordinator_outside_the_handoff
+```
+
+The second command requires this change. A green scorecard test means the
+[fixture](../crates/ua-server/tests/fixtures/factory_scenario.txt) matched.
+The trace still fails and auditor authorization remains unbuilt.
+
+- In [the scenario](../crates/ua-server/tests/factory_scenario.rs), the builder
+  sends a typed message, opens a session, seals a note, then records the
+  deliverable revision. The message names a commit. The note names a session
+  and task. Neither identifies the other.
+- Step 5 searches a migration manifest for a message at the task and head,
+  then for **any** seal on that task. A second attempt can supply that seal.
+  Even unrestricted visibility would leave this false match possible.
+- The [manifest regression](../crates/ua-tools/tests/export_manifest.rs)
+  locates both events in the author's view. An unrelated coordinator gets
+  just the ULID and stored hash of each with `redacted: true`. Preserve
+  this behavior. The [evidence bundle](evidence-export.md#hash-only-stubs)
+  has its own stub format and also withholds both payloads.
+
+## Bind the events when they happen
+
+1. Open the builder session and record the deliverable revision **before**
+   sending the handoff. Resolve its organization, bound repository, task,
+   deliverable and revision in the hub. Require the full commit identity to
+   agree with the workflow head and typed message. A shortened prefix is
+   insufficient. Keep ordinary unbound messages usable.
+2. Have the builder name the exact sent message and revision when sealing.
+   In the seal transaction verify ownership of the session and draft, the
+   authenticated sender, organization, task, repository and revision. Freeze
+   the message and seal event references together under a fresh opaque
+   binding ID. A retry of the same operation returns the same binding.
+   A conflicting retry fails. Never infer a link from the latest note.
+3. Have the authenticated recipient cite that binding when recording review.
+   Check recipient and any session restriction internally. Reject a superseded
+   seal, a different principal or a changed revision. Record the binding on
+   that review and select that exact review at merge. Recheck validity at
+   release and freeze the selected references then. Later edits, renames or
+   supersession cannot change the history of an earlier release.
+4. Use the successful merge event for the scenario's release. Keep the
+   resulting commit separate from the reviewed head. A merge alone cannot
+   establish that a deliverable has status `released`. A distributed binary
+   additionally needs the existing release proof and its content digest.
+
+The hub resolves private references against authoritative organization-owned
+records. Legacy events can sit in the default ledger for a different owner.
+Neither ledger location nor matching actor labels establish ownership. Keep
+the internal source references out of ordinary event reads and streams.
+Missing or ambiguous provenance stays unprovable, including historical
+pairs without a binding. Never join by time, matching bytes or task alone.
+
+## What the auditor receives
+
+Propose a separate, versioned receipt for one release. Do not add an unlisted
+file to a [v2 bundle](../spec/evidence/SPEC.md#22-file-schemas). A verifier
+must explicitly request the receipt and fail closed if it is absent.
+
+- Require an explicit grant for this principal, organization, repository,
+  task, release and time window. Recheck it at issuance and retrieval.
+  Coordinator profile alone confers no grant. Denial reveals no existence,
+  count or timing metadata about the handoff. Revocation stops new access.
+  A previously downloaded copy remains readable.
+- Sign a canonical, domain-separated statement covering the version, key ID,
+  organization, authorized repository and task, scoped deliverable and
+  revision IDs, full reviewed head, merge commit, binding ID, sealed and
+  reviewed assertions, and the exact evidence manifest digest. Use the
+  bundle's identifier space, including organization-local revision ordinals
+  where applicable. Exclude private event IDs and hashes, global positions,
+  participant and session identifiers, bodies, summaries and free text.
+- Verify the signatures against independently pinned trust, the supplied
+  release target, the exact manifest digest, scope, artifact revision and
+  merge evidence. Require one consistent binding through seal, review and
+  release. An auditor with only the narrow grant receives no wider bundle.
+  Without independently available supporting evidence, report which links
+  are unavailable. Never turn a missing link into a successful trace.
+
+The signature authenticates the hub's assertion about the hidden events.
+It cannot prove their contents, that the reviewer read the text, or that
+every event was exported. Report this distinction in the verdict. If the
+auditor must reconstruct private facts independently, this design is
+insufficient. Keep the check open pending a different disclosure decision.
+
+## Acceptance through governed calls
+
+Run the same flow for two organizations with identical actor labels. Pin the
+hub revision, fixture, expected repository and release, and verifier key.
+Carry only exported bytes to a fresh offline verifier. No database lookup,
+mailbox access or migration export may supply missing facts.
+
+| Exercise | Required result |
+| --- | --- |
+| Two attempts on one task, different seals, same commit | Only the binding selected by review and release verifies. |
+| Swap seal, recipient, task, repo, revision ID or full head before release | Governed write refuses each mismatch. Include two revisions with identical content. |
+| Change the artifact, splice a valid receipt from another release, edit the binding, or drop the receipt | Offline verification cannot pass. Distinguish mismatches from unavailable evidence. |
+| Untrusted signer, missing source rows, legacy seal or scope outside the window | Report the exact unverified link. No fallback to task-level matching. |
+| Same-organization non-grantee, other organization, expired or revoked grant | Compare denied responses before and after private writes. No receipt or identifying metadata. |
+| Authorized auditor | Exact release verifies with the stated trust limit. Search all output and diagnostics for private markers. Mailbox access stays denied. |
+
+Keep the existing privacy checks. Update the scorecard and fixture only
+when the product path passes these controls. Record independent results for
+authorization and traceability. Coordinate organization-specific evidence
+with the approval and deliverable event changes (#3106 and #3107). Any
+new grant, disclosure or policy requires owner approval before implementation.
