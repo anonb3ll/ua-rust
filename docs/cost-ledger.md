@@ -9,11 +9,19 @@
 > (with `uncovered_unknown_runs` / `uncovered_unknown_microusd`), deduplicated
 > `agent.budget.warning` emission from `cost_record`, `budget_override_request`
 > / `budget_override_revoke` consuming a human `Authority::Operator` approval
-> receipt, and egress rules for `agent.budget.*`. S4 is built (task #3080):
-> Claude Code, Codex, and Antigravity stream/receipt usage parsers with billing
-> detection and sticky `cost_complete`, the `ua usage measure` / `ua usage hook`
-> interactive transcript reporter, and read-only `GET /api/costs` + `/ui/costs`.
-> S3 is not built yet; until S3, `cost_record` returns `budget_stop: null`.
+> receipt, and egress rules for `agent.budget.*`. S3 is built (task #3079):
+> additive `dispatch.v6.run_halt` (`dispatch_run_halts`) and
+> `organization.v1.dispatch_run_halt` schema parts, `active_run_halt` query
+> split (global/org `active_halt` for admissions vs per-run `active_run_halt`
+> for item claim, executor launch/supervise, reaper, and node heartbeat),
+> `BEGIN IMMEDIATE` hard-stop and warn gates in `task_claim` (admission and
+> lease renewal), `task_update(status="doing")`, `dispatch_task` /
+> `dispatch_resume`, `node_dispatch`, and atomic in-flight `cost_record`
+> run-halts with `budget_stop: true` and deduplicated `agent.budget.blocked` /
+> `agent.budget.run_stop` events. S4 is built (task #3080): Claude Code, Codex,
+> and Antigravity stream/receipt usage parsers with billing detection and
+> sticky `cost_complete`, the `ua usage measure` / `ua usage hook` interactive
+> transcript reporter, and read-only `GET /api/costs` + `/ui/costs`.
 
 ## 1. Purpose
 
@@ -276,8 +284,8 @@ UTC **`period_key`** that identifies the active budget window:
 |---|---|---|---|
 | `agent.cost.recorded` | Yes (explicit field allow-list, no prompts/free text) | Via `cost_events(org_id, idempotency_key)` | `org_id`, `cost_event_id`, `run_id`, `task_id`, `source`, `billing`, `provider`, `model`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `reasoning_tokens`, `cost_microusd`, `cost_complete`, `actor` |
 | `agent.budget.warning` | Yes | Once per `(org_id, budget_name, scope_id, period_key)` | `org_id`, `budget_name`, `scope_kind`, `scope_id`, `period_key`, `committed_microusd`, `limit_microusd`, `warn_pct`, `uncovered_unknown_runs`, `uncovered_unknown_microusd`, `actor` |
-| `agent.budget.blocked` | Yes | Once per `(org_id, budget_name, scope_id, period_key)` | `org_id`, `budget_name`, `scope_kind`, `scope_id`, `period_key`, `committed_microusd`, `limit_microusd`, `reserve_microusd`, `gate`, `actor` |
-| `agent.budget.run_stop` | Yes | Once per `(org_id, budget_name, run_id, period_key)` | `org_id`, `budget_name`, `run_id`, `period_key`, `committed_microusd`, `limit_microusd`, `halt_scope`, `actor` |
+| `agent.budget.blocked` | Yes | Once per `(org_id, budget_name, scope_id, period_key)` | `org_id`, `budget_name`, `scope_kind`, `scope_id`, `period_key`, `committed_microusd`, `limit_microusd`, `effective_limit_microusd`, `reserve_microusd`, `gate`, `actor` |
+| `agent.budget.run_stop` | Yes | Once per `(org_id, budget_name, run_id, period_key)` | `org_id`, `budget_name`, `run_id`, `period_key`, `committed_microusd`, `limit_microusd`, `effective_limit_microusd`, `halt_scope`, `actor` |
 | `agent.budget.override_granted` | Yes | None (every approval is distinct) | `org_id`, `override_id`, `budget_name`, `scope_kind`, `scope_id`, `extra_microusd`, `approval_id`, `expires_at`, `actor` |
 | `agent.budget.override_revoked` | Yes | None | `org_id`, `override_id`, `budget_name`, `scope_kind`, `scope_id`, `revoked_at`, `actor` |
 
@@ -302,6 +310,11 @@ validation error). Two operational properties follow directly from
   how `policy.yaml` already fails closed.
 
 ```yaml
+# Note: `policy.yaml` fails closed on an empty `rules:` list (`EMPTY_POLICY_DENY_ALL`),
+# so include tool rules alongside `budgets:` when configuring a policy file.
+version: 1
+rules:
+  - { name: allow-all, type: tool, tool: "*", action: allow }
 budgets:
   - name: org-monthly-cap
     scope: org                           # org | agent | task
@@ -502,7 +515,7 @@ always-gated tool `budget_override_request`:
 |---|---|---|---|
 | `cost_record` | Yes | Verified agent, node, or human (`developer`, `coordinator`, `operator`) | Append a spend event with durable org-scoped `idempotency_key`; fenced to caller's own principal/run unless caller holds `Authority::Operator` (S1 has no executor authority; see §8.1); if a `block` budget is crossed on an active run, atomically raises a run-scoped halt via `ua_store::dispatch_halt` and emits `agent.budget.run_stop` once; returns `{ cost_event_id, ledger_ulid, duplicate, budget_warnings, budget_stop }` |
 | `cost_rollup` | Read-only | `developer`, `coordinator`, `operator`, `research` | Aggregate `cost_events` in caller's org by `org`, `agent`, `task`, `provider`, `model`, or `billing` over `[since, until)` (default current UTC month); non-operators see only their own principal unless org-wide read is granted |
-| `budget_status` | Read-only | `developer`, `coordinator`, `operator`, `research` | Return live `committed_microusd`, `limit_microusd`, `effective_limit_microusd`, `remaining_microusd`, `open_run_reserve_microusd`, `active_override_microusd`, `uncovered_unknown_runs`, `uncovered_unknown_microusd`, and `state` (`ok` \| `warning` \| `exhausted`) per matching budget |
+| `budget_status` | Read-only | `developer`, `lead`, `coordinator`, `operator`, `reviewer`, `research` | Return live `committed_microusd`, `limit_microusd`, `effective_limit_microusd`, `remaining_microusd`, `open_run_reserve_microusd`, `active_override_microusd`, `uncovered_unknown_runs`, `uncovered_unknown_microusd`, and `state` (`ok` \| `warning` \| `exhausted`) per matching budget |
 | `budget_override_request` | Yes (always-gated) | Parked for human `Authority::Operator` | Request time-bounded extra headroom on a named budget; consumes one human approval receipt |
 | `budget_override_revoke` | Yes | Human `Authority::Operator` | Revoke an active budget override early |
 

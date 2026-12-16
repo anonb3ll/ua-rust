@@ -195,13 +195,13 @@ pub struct BudgetOverrideRow {
     pub ledger_ulid: String,
 }
 
-/// One active open `dispatch_runs` row in an organization, used to compute
-/// `open_run_exposure` (`docs/cost-ledger.md` §6.2) without double-counting
-/// against finished runs.
+/// One active open run (`dispatch_runs`, active task lease, or open standalone
+/// `node_dispatch` item) in an organization, used to compute `open_run_exposure`
+/// (`docs/cost-ledger.md` §6.2) without double-counting against finished runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenRunRow {
     pub run_id: String,
-    pub task_id: i64,
+    pub task_id: Option<i64>,
     pub agent_id: Option<String>,
     pub agent_label: String,
 }
@@ -356,35 +356,110 @@ pub fn budget_run_facts(
     Ok(rows)
 }
 
-/// Active open `dispatch_runs` in `org` (`state IN ('claimed', 'launched', 'running')`).
-/// Returns an empty list if `dispatch_runs` is absent in a minimal test DB.
-pub fn open_dispatch_runs(conn: &Connection, org: &str, task_id: Option<i64>) -> UaResult<Vec<OpenRunRow>> {
-    let has_table: bool = conn
-        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'dispatch_runs'", [], |_| {
+fn table_exists(conn: &Connection, table: &str) -> UaResult<bool> {
+    Ok(conn
+        .query_row("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1", params![table], |_| {
             Ok(())
         })
         .optional()?
-        .is_some();
-    if !has_table {
-        return Ok(Vec::new());
-    }
-    let mut stmt = conn.prepare(
-        "SELECT run_id, task_id, agent_id, agent_label FROM dispatch_runs \
-         WHERE org_id = ?1 AND state IN ('claimed', 'launched', 'running') \
-           AND (?2 IS NULL OR task_id = ?2) \
-         ORDER BY run_id",
-    )?;
-    let rows = stmt
-        .query_map(params![org, task_id], |r| {
+        .is_some())
+}
+
+fn table_has_column(conn: &Connection, table: &str, col: &str) -> UaResult<bool> {
+    Ok(conn
+        .query_row("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2", params![table, col], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// Active open runs in `org` (`docs/cost-ledger.md` §6.2):
+/// 1. Live `dispatch_runs` (`state IN ('claimed', 'launched', 'running')`),
+/// 2. Active task leases (`tasks` with `status = 'doing'`, `claimed_by IS NOT NULL`,
+///    and unexpired `lock_expires_at > now`) that do not already have a live
+///    `dispatch_runs` row (avoiding double-counting), and
+/// 3. Open standalone `node_dispatch` items (`status IN ('queued', 'claimed')`,
+///    `run_id IS NULL`, `backend != 'acceptance'`).
+///
+/// Missing tables in minimal unit-test databases are skipped cleanly.
+pub fn open_active_runs(
+    conn: &Connection,
+    org: &str,
+    task_id: Option<i64>,
+    now: &str,
+) -> UaResult<Vec<OpenRunRow>> {
+    let mut out = Vec::new();
+    let has_dispatch = table_exists(conn, "dispatch_runs")?;
+    if has_dispatch {
+        let mut stmt = conn.prepare(
+            "SELECT run_id, task_id, agent_id, agent_label FROM dispatch_runs \
+             WHERE org_id = ?1 AND state IN ('claimed', 'launched', 'running') \
+               AND (?2 IS NULL OR task_id = ?2) \
+             ORDER BY run_id",
+        )?;
+        for row in stmt.query_map(params![org, task_id], |r| {
             Ok(OpenRunRow {
                 run_id: r.get(0)?,
                 task_id: r.get(1)?,
                 agent_id: r.get(2)?,
                 agent_label: r.get(3)?,
             })
-        })?
-        .collect::<Result<_, _>>()?;
-    Ok(rows)
+        })? {
+            out.push(row?);
+        }
+    }
+    if table_exists(conn, "tasks")? && table_has_column(conn, "tasks", "claimed_by")? {
+        let has_claimed_by_id = table_has_column(conn, "tasks", "claimed_by_id")?;
+        let id_expr = if has_claimed_by_id { "t.claimed_by_id" } else { "NULL" };
+        let not_in_dispatch = if has_dispatch {
+            " AND NOT EXISTS (SELECT 1 FROM dispatch_runs r WHERE r.org_id = t.org_id AND r.task_id = t.id \
+              AND r.state IN ('claimed', 'launched', 'running'))"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT t.id, {id_expr}, t.claimed_by FROM tasks t \
+             WHERE t.org_id = ?1 AND t.status = 'doing' AND t.claimed_by IS NOT NULL \
+               AND (t.lock_expires_at IS NULL OR t.lock_expires_at > ?3) \
+               AND (?2 IS NULL OR t.id = ?2){not_in_dispatch} \
+             ORDER BY t.id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        for row in stmt.query_map(params![org, task_id, now], |r| {
+            let tid: i64 = r.get(0)?;
+            Ok(OpenRunRow {
+                run_id: format!("task-lease:{tid}"),
+                task_id: Some(tid),
+                agent_id: r.get(1)?,
+                agent_label: r.get(2)?,
+            })
+        })? {
+            out.push(row?);
+        }
+    }
+    if table_exists(conn, "node_dispatch")? {
+        let has_agent_id = table_has_column(conn, "node_dispatch", "agent_id")?;
+        let id_expr = if has_agent_id { "agent_id" } else { "NULL" };
+        let sql = format!(
+            "SELECT id, task_id, {id_expr}, agent FROM node_dispatch \
+             WHERE org_id = ?1 AND status IN ('queued', 'claimed') \
+               AND run_id IS NULL AND backend != 'acceptance' \
+               AND (?2 IS NULL OR task_id = ?2) \
+             ORDER BY created_at, rowid"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        for row in stmt.query_map(params![org, task_id], |r| {
+            let id: String = r.get(0)?;
+            Ok(OpenRunRow {
+                run_id: format!("node-item:{id}"),
+                task_id: r.get(1)?,
+                agent_id: r.get(2)?,
+                agent_label: r.get(3)?,
+            })
+        })? {
+            out.push(row?);
+        }
+    }
+    Ok(out)
 }
 
 /// The rows of `org` recorded in `[since, until)` (storage-form

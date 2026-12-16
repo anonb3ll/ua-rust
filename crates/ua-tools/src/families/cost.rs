@@ -264,6 +264,35 @@ fn operator_required(what: &str) -> UaError {
     )
 }
 
+/// Atomically raise a run-scoped halt in `dispatch_run_halts`, cancel all
+/// queued-but-not-started `node_dispatch` items for `(org, run_id)` in the same
+/// `BEGIN IMMEDIATE` write transaction, and emit deduplicated
+/// `agent.budget.run_stop` once per `(org_id, budget_name, run_id, period_key)`
+/// (`docs/cost-ledger.md` §§5, 7.1).
+pub(crate) fn halt_run_for_budget(
+    tx: &mut ua_store::WriteTx<'_>,
+    org: &str,
+    run_id: &str,
+    crossed: &[&ua_cost::BudgetEvaluation],
+    now: jiff::Timestamp,
+    originator: &str,
+) -> UaResult<bool> {
+    let Some(first) = crossed.first() else {
+        return Ok(false);
+    };
+    let now_str = ua_core::time::format_ts(now);
+    let reason = format!("budget_exceeded:{}", first.budget_name);
+    ua_store::dispatch_halt::raise_run_halt(tx, org, run_id, &reason, originator, &now_str)?;
+    let queued = ua_store::dispatch_halt::queued_node_items_for_run(tx, org, run_id)?;
+    for item_id in queued {
+        crate::families::node_queue::cancel_item(tx, org, &item_id, originator, &reason)?;
+    }
+    for eval in crossed {
+        ua_cost::emit_run_stop_if_needed(tx, eval, run_id, "run", originator)?;
+    }
+    Ok(true)
+}
+
 async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
     let is_operator = operator(&ctx);
     let source = Source::from(a.source);
@@ -312,12 +341,13 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
     let originator = ctx.caller.label.clone();
     let fence = if is_operator { RunFence::Waived } else { RunFence::Enforced };
     let now = jiff::Timestamp::now();
-    let (rec, budget_warnings) = ctx
+    let (rec, budget_warnings, budget_stop) = ctx
         .hub
         .db()
         .write_async(move |tx| {
             let rec = ua_cost::record(tx, &ev, &originator, fence)?;
             let mut warnings = Vec::new();
+            let mut stopped = false;
             if !rec.duplicate && !budgets.is_empty() {
                 let evals = ua_cost::evaluate_matching_budgets(
                     tx,
@@ -334,8 +364,20 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
                         warnings.push(eval.to_warning_json(ulid.as_deref()));
                     }
                 }
+                if let Some(ref run_id) = ev.run_id {
+                    let crossed: Vec<&ua_cost::BudgetEvaluation> = evals
+                        .iter()
+                        .filter(|e| {
+                            e.action == ua_cost::BudgetAction::Block
+                                && e.committed_microusd >= e.effective_limit_microusd
+                        })
+                        .collect();
+                    if !crossed.is_empty() {
+                        stopped = halt_run_for_budget(tx, &ev.org_id, run_id, &crossed, now, &originator)?;
+                    }
+                }
             }
-            Ok((rec, warnings))
+            Ok((rec, warnings, stopped))
         })
         .await?;
     Ok(json!({
@@ -344,8 +386,7 @@ async fn record(ctx: ToolCtx, a: RecordArgs) -> UaResult<Value> {
         "ledger_ulid": rec.ledger_ulid,
         "duplicate": rec.duplicate,
         "budget_warnings": budget_warnings,
-        // Hard-stop run halts (`dispatch.v6.run_halt`) land in slice S3.
-        "budget_stop": null,
+        "budget_stop": if budget_stop { json!(true) } else { Value::Null },
     }))
 }
 

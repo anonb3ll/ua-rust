@@ -468,8 +468,38 @@ impl BudgetEvaluation {
             "uncovered_unknown_microusd": self.uncovered_unknown_microusd,
         })
     }
-}
+    /// Ledger payload for `agent.budget.blocked` (`docs/cost-ledger.md` §5).
+    /// Leaves `"actor"` absent so `ledger::stamp_actor` stamps the principal.
+    pub fn blocked_event_payload(&self, gate: &str) -> Value {
+        json!({
+            "org_id": self.org_id,
+            "budget_name": self.budget_name,
+            "scope_kind": self.scope_kind.as_str(),
+            "scope_id": self.scope_id,
+            "period_key": self.period_key,
+            "committed_microusd": self.committed_microusd,
+            "limit_microusd": self.limit_microusd,
+            "effective_limit_microusd": self.effective_limit_microusd,
+            "reserve_microusd": self.run_reserve_microusd,
+            "gate": gate,
+        })
+    }
 
+    /// Ledger payload for `agent.budget.run_stop` (`docs/cost-ledger.md` §5).
+    /// Leaves `"actor"` absent so `ledger::stamp_actor` stamps the principal.
+    pub fn run_stop_event_payload(&self, run_id: &str, halt_scope: &str) -> Value {
+        json!({
+            "org_id": self.org_id,
+            "budget_name": self.budget_name,
+            "run_id": run_id,
+            "period_key": self.period_key,
+            "committed_microusd": self.committed_microusd,
+            "limit_microusd": self.limit_microusd,
+            "effective_limit_microusd": self.effective_limit_microusd,
+            "halt_scope": halt_scope,
+        })
+    }
+}
 /// Format integer microdollars as `$X.XX` (or up to 6 decimals if fractional cents).
 fn format_usd(microusd: i64) -> String {
     let sign = if microusd < 0 { "-" } else { "" };
@@ -500,7 +530,7 @@ pub fn budget_exceeded_details(eval: &BudgetEvaluation) -> Value {
 
 /// Refusal error for an exhausted `block` budget (`docs/cost-ledger.md` §7.2).
 pub fn budget_exceeded_error(eval: &BudgetEvaluation) -> UaError {
-    UaError::denied(
+    UaError::denied_with_details(
         "budget_exceeded",
         format!(
             "budget {:?} ({} scope, period {}) exhausted: {} / {} committed (reserve {})",
@@ -511,6 +541,7 @@ pub fn budget_exceeded_error(eval: &BudgetEvaluation) -> UaError {
             format_usd(eval.effective_limit_microusd),
             format_usd(eval.run_reserve_microusd),
         ),
+        budget_exceeded_details(eval),
     )
 }
 
@@ -553,7 +584,7 @@ fn build_run_states(rows: &[CostEventRow], facts: &[RunEventFacts]) -> HashMap<R
 fn row_matches_scope(rule: &BudgetRule, scope_id: &str, row: &CostEventRow, task_id: Option<i64>) -> bool {
     match rule.scope {
         BudgetScope::Org => true,
-        BudgetScope::Agent => row.principal_id == scope_id,
+        BudgetScope::Agent => row.principal_kind == "agent" && row.principal_id == scope_id,
         BudgetScope::Task => row.task_id == task_id,
     }
 }
@@ -566,8 +597,11 @@ fn open_run_matches_scope(
 ) -> bool {
     match rule.scope {
         BudgetScope::Org => true,
-        BudgetScope::Agent => open.agent_id.as_deref() == Some(scope_id) || open.agent_label == scope_id,
-        BudgetScope::Task => Some(open.task_id) == task_id,
+        BudgetScope::Agent => match open.agent_id.as_deref() {
+            Some(aid) => aid == scope_id,
+            None => open.agent_label == scope_id,
+        },
+        BudgetScope::Task => open.task_id.is_some() && open.task_id == task_id,
     }
 }
 
@@ -597,7 +631,7 @@ pub fn evaluate_budget(
 
     let rows = cost_events::budget_window_rows(conn, org_id, window, task_id)?;
     let facts = cost_events::budget_run_facts(conn, org_id, window, task_id)?;
-    let open_runs = cost_events::open_dispatch_runs(conn, org_id, task_id)?;
+    let open_runs = cost_events::open_active_runs(conn, org_id, task_id, &now_str)?;
     let overrides =
         cost_events::active_overrides(conn, org_id, &rule.name, rule.scope.as_str(), scope_id, &now_str)?;
 
@@ -811,6 +845,125 @@ pub fn emit_warning_if_needed(
         EventInput::new(org, CHANNEL_WARNING, eval.warning_event_payload()).by(originator).dedupe(dedupe_key),
     )?;
     Ok(appended.map(|e| e.ulid))
+}
+
+/// Emit `agent.budget.blocked` once per `(org_id, budget_name, scope_kind,
+/// scope_id, period_key)` (`docs/cost-ledger.md` §5).
+pub fn emit_blocked_if_needed(
+    tx: &mut WriteTx<'_>,
+    eval: &BudgetEvaluation,
+    gate: &str,
+    originator: &str,
+) -> UaResult<Option<String>> {
+    let org = eval.org_id.as_str();
+    let dedupe_key = format!(
+        "budget.blocked:{}:{}:{}:{}:{}",
+        org,
+        eval.budget_name,
+        eval.scope_kind.as_str(),
+        eval.scope_id,
+        eval.period_key
+    );
+    let appended = ledger::append(
+        tx,
+        EventInput::new(org, CHANNEL_BLOCKED, eval.blocked_event_payload(gate))
+            .by(originator)
+            .dedupe(dedupe_key),
+    )?;
+    Ok(appended.map(|e| e.ulid))
+}
+
+/// Emit `agent.budget.run_stop` once per `(org_id, budget_name, run_id,
+/// period_key)` (`docs/cost-ledger.md` §5).
+pub fn emit_run_stop_if_needed(
+    tx: &mut WriteTx<'_>,
+    eval: &BudgetEvaluation,
+    run_id: &str,
+    halt_scope: &str,
+    originator: &str,
+) -> UaResult<Option<String>> {
+    let org = eval.org_id.as_str();
+    let dedupe_key = format!("budget.run_stop:{}:{}:{}:{}", org, eval.budget_name, run_id, eval.period_key);
+    let appended = ledger::append(
+        tx,
+        EventInput::new(org, CHANNEL_RUN_STOP, eval.run_stop_event_payload(run_id, halt_scope))
+            .by(originator)
+            .dedupe(dedupe_key),
+    )?;
+    Ok(appended.map(|e| e.ulid))
+}
+
+/// Whether a budget gate is admitting new work (charging `run_reserve_microusd`
+/// headroom) or renewing an existing lease (`committed >= effective_limit` only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateMode {
+    Admission,
+    Renewal,
+}
+
+/// Outcome of evaluating all matching budgets inside a `BEGIN IMMEDIATE` gate.
+#[derive(Debug)]
+pub enum GateDecision {
+    Admitted { warnings: Vec<Value> },
+    Blocked { eval: Box<BudgetEvaluation>, error: UaError },
+}
+
+/// Evaluate every matching budget for `(org_id, principal_id, agent_label,
+/// task_id)` inside the caller's `BEGIN IMMEDIATE` write transaction
+/// (`docs/cost-ledger.md` §§6.2, 7.1).
+///
+/// - Under `BudgetAction::Block`: refuses if `committed >= effective_limit`, or
+///   (for [`GateMode::Admission`]) if `committed + run_reserve > effective_limit`.
+///   Emits deduplicated `agent.budget.blocked` before returning
+///   [`GateDecision::Blocked`]; the caller should commit the transaction while
+///   skipping the guarded mutation so the audit event persists.
+/// - Otherwise: emits deduplicated `agent.budget.warning` for every crossed
+///   budget and returns [`GateDecision::Admitted`] with `warnings`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_budget_gate(
+    tx: &mut WriteTx<'_>,
+    rules: &[BudgetRule],
+    org_id: &str,
+    principal_id: &str,
+    agent_label: &str,
+    task_id: Option<i64>,
+    gate: &str,
+    mode: GateMode,
+    now: Timestamp,
+    originator: &str,
+) -> UaResult<GateDecision> {
+    if rules.is_empty() {
+        return Ok(GateDecision::Admitted { warnings: Vec::new() });
+    }
+    let evals = evaluate_matching_budgets(tx, rules, org_id, principal_id, agent_label, task_id, now)?;
+    for eval in &evals {
+        if eval.action != BudgetAction::Block {
+            continue;
+        }
+        let exceeded = match mode {
+            GateMode::Admission => {
+                eval.committed_microusd >= eval.effective_limit_microusd
+                    || checked_sum(eval.committed_microusd, eval.run_reserve_microusd)?
+                        > eval.effective_limit_microusd
+            }
+            GateMode::Renewal => eval.committed_microusd >= eval.effective_limit_microusd,
+        };
+        if exceeded {
+            emit_blocked_if_needed(tx, eval, gate, originator)?;
+            return Ok(GateDecision::Blocked {
+                error: budget_exceeded_error(eval),
+                eval: Box::new(eval.clone()),
+            });
+        }
+    }
+    let mut warnings = Vec::new();
+    for eval in &evals {
+        if eval.state != BudgetState::Ok {
+            let ulid = emit_warning_if_needed(tx, eval, originator)?;
+            warnings.push(eval.to_warning_json(ulid.as_deref()));
+        }
+    }
+    Ok(GateDecision::Admitted { warnings })
 }
 
 /// Validated inputs for inserting a new approved budget override (§7.3).
@@ -1128,5 +1281,10 @@ mod tests {
         let err = budget_exceeded_error(&eval);
         assert_eq!(err.reason_code(), Some("budget_exceeded"));
         assert!(err.to_string().contains("$50.00 / $50.00 committed (reserve $2.00)"), "{err}");
+        assert_eq!(err.details(), Some(&d));
+        let wire = err.to_json();
+        assert_eq!(wire["error"], "denied");
+        assert_eq!(wire["reason_code"], "budget_exceeded");
+        assert_eq!(wire["details"], d);
     }
 }

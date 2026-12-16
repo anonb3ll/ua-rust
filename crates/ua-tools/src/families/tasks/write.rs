@@ -490,6 +490,13 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
         opt_trim(a.actor.clone()).unwrap_or_else(|| caller.label.clone())
     };
 
+    let budgets = if a.status.as_deref() == Some("doing") {
+        crate::policy::loaded_budgets(ctx.hub.cfg())?
+    } else {
+        Vec::new()
+    };
+    let now_ts = jiff::Timestamp::now();
+
     ctx.hub
         .db()
         .write_async(move |tx| {
@@ -506,7 +513,7 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
                 // retry, and is refused rather than answered with the
                 // first task's snapshot or silently dropped.
                 if prior.get("id").and_then(Value::as_i64) == Some(id) {
-                    return Ok(prior);
+                    return Ok(Ok(prior));
                 }
                 return Err(UaError::conflict_code(
                     "idempotency_key_reused",
@@ -662,6 +669,7 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             let new_status = a.status.clone().unwrap_or_else(|| old_status.clone());
             let mut clear_claim = a.release_claim && claimed_by.is_some();
             let mut ownership_ended = clear_claim;
+            let mut budget_warnings: Vec<Value> = Vec::new();
             if let Some(st) = &a.status {
                 s.set("status", text(st.clone()));
                 if st == "done" {
@@ -736,6 +744,31 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
                     let doing_agent = doing_agent.as_ref().map(|(label, id)| (label.as_str(), id.as_deref()));
                     governance::check_claim(tx, &org, doing_agent, Some(id), false)?;
                     governance::check_contract(tx, &org, id, &title_after, &notes_after)?;
+                    if !budgets.is_empty() {
+                        let (pid, lbl) = match doing_agent {
+                            Some((l, Some(aid))) => (aid, l),
+                            Some((l, None)) => (l, l),
+                            None => (
+                                caller.principal().map(|(_, p)| p).unwrap_or(identity.as_str()),
+                                identity.as_str(),
+                            ),
+                        };
+                        match ua_cost::check_budget_gate(
+                            tx,
+                            &budgets,
+                            &org,
+                            pid,
+                            lbl,
+                            Some(id),
+                            "task_update",
+                            ua_cost::GateMode::Admission,
+                            now_ts,
+                            &identity,
+                        )? {
+                            ua_cost::GateDecision::Blocked { error, .. } => return Ok(Err(error)),
+                            ua_cost::GateDecision::Admitted { warnings } => budget_warnings = warnings,
+                        }
+                    }
                 }
             }
             if clear_claim {
@@ -811,12 +844,15 @@ async fn update(ctx: ToolCtx, a: UpdateArgs) -> UaResult<Value> {
             if redacted > 0 {
                 reply["redacted"] = json!(redacted);
             }
+            if !budget_warnings.is_empty() {
+                reply["budget_warnings"] = json!(budget_warnings);
+            }
             if let Some(k) = &key {
                 idempotent_record(tx, &org, "task_update", k, &reply)?;
             }
-            Ok(reply)
+            Ok(Ok(reply))
         })
-        .await
+        .await?
 }
 
 // ---------------------------------------------------------------------------
@@ -939,6 +975,8 @@ async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
     let worktree_path = opt_trim(a.worktree_path);
     let branch = opt_trim(a.branch);
     let org = ctx.caller.org_id.clone();
+    let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
+    let now_ts = jiff::Timestamp::now();
 
     ctx.hub
         .db()
@@ -1003,7 +1041,7 @@ async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
             let lock_active = holder.is_some() && expires.as_deref().is_none_or(|e| !ts_le(e, &ts));
             if lock_active && !mine {
                 let next_owner = str_field(&row, "next_owner").map(String::from);
-                return Ok(json!({
+                return Ok(Ok(json!({
                     "id": id,
                     "claimed": false,
                     "safe_wait": {
@@ -1013,13 +1051,52 @@ async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
                         "generation": int_field(&row, "ownership_generation").unwrap_or(0),
                         "claimed_by": holder,
                     },
-                }));
+                })));
             }
             let renewal = lock_active && status == "doing";
             // The one claim gate. A live renewal of the caller's own lease
             // passes a subtree hold (an in-flight run may finish); a lease with
             // no expiry is not a renewal, since it would renew forever.
             governance::check_claim(tx, &org, Some((&agent, agent_id.as_deref())), Some(id), renewal && expires.is_some())?;
+            let budget_warnings = if !budgets.is_empty() {
+                let pid = agent_id.as_deref().unwrap_or(agent.as_str());
+                let (mode, gate) = if renewal {
+                    (ua_cost::GateMode::Renewal, "task_claim_renewal")
+                } else {
+                    (ua_cost::GateMode::Admission, "task_claim")
+                };
+                match ua_cost::check_budget_gate(
+                    tx,
+                    &budgets,
+                    &org,
+                    pid,
+                    &agent,
+                    Some(id),
+                    gate,
+                    mode,
+                    now_ts,
+                    &agent,
+                )? {
+                    ua_cost::GateDecision::Blocked { eval, error } => {
+                        if renewal
+                            && let Some(active_run_id) = str_field(&row, "current_run_id")
+                        {
+                            crate::families::cost::halt_run_for_budget(
+                                tx,
+                                &org,
+                                active_run_id,
+                                &[eval.as_ref()],
+                                now_ts,
+                                &agent,
+                            )?;
+                        }
+                        return Ok(Err(error));
+                    }
+                    ua_cost::GateDecision::Admitted { warnings } => warnings,
+                }
+            } else {
+                Vec::new()
+            };
             let takeover = if !lock_active { holder.clone().filter(|_| !mine) } else { None };
 
             let mut notes = str_field(&row, "notes").unwrap_or_default().to_string();
@@ -1086,7 +1163,10 @@ async fn claim(ctx: ToolCtx, a: ClaimArgs) -> UaResult<Value> {
             let mut reply = task_reply(tx, &org, id)?;
             reply["claimed"] = json!(true);
             reply["renewal"] = json!(renewal);
-            Ok(reply)
+            if !budget_warnings.is_empty() {
+                reply["budget_warnings"] = json!(budget_warnings);
+            }
+            Ok(Ok(reply))
         })
-        .await
+        .await?
 }

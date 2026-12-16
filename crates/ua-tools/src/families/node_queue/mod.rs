@@ -1127,6 +1127,14 @@ pub(crate) fn insert_item(
     // no external work) so device acceptance probes stay exempt from dispatch halts.
     if n.backend != "acceptance" {
         super::dispatch::halt::require_not_halted(tx, org)?;
+        if let Some(rid) = n.run_id.as_deref()
+            && let Some(h) = ua_store::dispatch_halt::active_run_halt(tx, org, rid)?
+        {
+            return Err(UaError::denied(
+                ua_store::dispatch_halt::DISPATCH_HALTED,
+                format!("dispatch is halted ({}): {} (by {})", h.scope_kind(), h.reason(), h.actor()),
+            ));
+        }
     }
     if node.org_id != org {
         return Err(UaError::not_found(format!("node {:?} is not registered", n.node)));
@@ -1271,7 +1279,14 @@ pub(crate) async fn request_dispatch(hub: &Hub, caller: &Caller, n: NewItem) -> 
     if let Err(refusal) = crate::policy::check_prod_action(hub.cfg(), caller, "node_dispatch") {
         return Err(refusal.error);
     }
+    let budgets = crate::policy::loaded_budgets(hub.cfg())?;
+    let now_ts = jiff::Timestamp::now();
     let (hub2, caller) = (hub.clone(), caller.clone());
+    enum DispatchGateOut {
+        Queued(Value),
+        Pending(i64),
+        Blocked(UaError),
+    }
     let out = hub
         .db()
         .write_async(move |tx| {
@@ -1280,7 +1295,7 @@ pub(crate) async fn request_dispatch(hub: &Hub, caller: &Caller, n: NewItem) -> 
             if let Some(k) = &n.launch_key
                 && let Some(prev) = replay(tx, &caller, k, &n)?
             {
-                return Ok(Ok(prev));
+                return Ok(DispatchGateOut::Queued(prev));
             }
             let node = accepting_node(tx, hub2.cfg(), &caller.org_id, &n)?;
             // Before the approval gate, so stopped, held or drifted work never
@@ -1295,9 +1310,31 @@ pub(crate) async fn request_dispatch(hub: &Hub, caller: &Caller, n: NewItem) -> 
             if let Some(t) = n.task_id {
                 governance::task_contract(tx, &caller.org_id, t)?;
             }
+            let budget_warnings = if n.backend != "acceptance" && !budgets.is_empty() {
+                let pid = node.agent_id.as_deref().unwrap_or(node.agent.as_str());
+                match ua_cost::check_budget_gate(
+                    tx,
+                    &budgets,
+                    &caller.org_id,
+                    pid,
+                    &node.agent,
+                    n.task_id,
+                    "node_dispatch",
+                    ua_cost::GateMode::Admission,
+                    now_ts,
+                    &who,
+                )? {
+                    ua_cost::GateDecision::Blocked { error, .. } => {
+                        return Ok(DispatchGateOut::Blocked(error));
+                    }
+                    ua_cost::GateDecision::Admitted { warnings } => warnings,
+                }
+            } else {
+                Vec::new()
+            };
             match approvals::gate(tx, hub2.cfg(), &caller, "node_dispatch", &gate_payload(&n, &who))? {
                 GateOutcome::Pass { .. } => {}
-                GateOutcome::Pending { approval_id } => return Ok(Err(Some(approval_id))),
+                GateOutcome::Pending { approval_id } => return Ok(DispatchGateOut::Pending(approval_id)),
                 GateOutcome::Denied { approval_id, reason } => {
                     return Err(UaError::denied(
                         "approval_denied",
@@ -1305,16 +1342,26 @@ pub(crate) async fn request_dispatch(hub: &Hub, caller: &Caller, n: NewItem) -> 
                     ));
                 }
             }
-            insert_item(tx, &hub2, &caller.org_id, &n, &node, (&who, ua_org::authz::person_user_id(&caller)))
-                .map(Ok)
+            let mut queued = insert_item(
+                tx,
+                &hub2,
+                &caller.org_id,
+                &n,
+                &node,
+                (&who, ua_org::authz::person_user_id(&caller)),
+            )?;
+            if !budget_warnings.is_empty() {
+                queued["budget_warnings"] = json!(budget_warnings);
+            }
+            Ok(DispatchGateOut::Queued(queued))
         })
         .await?;
     match out {
-        Ok(v) => Ok(v),
-        Err(Some(approval_id)) => {
+        DispatchGateOut::Queued(v) => Ok(v),
+        DispatchGateOut::Pending(approval_id) => {
             Err(UaError::ApprovalRequired { tool: "node_dispatch".into(), approval_id })
         }
-        Err(None) => Err(UaError::internal("unreachable")),
+        DispatchGateOut::Blocked(err) => Err(err),
     }
 }
 
@@ -1387,7 +1434,7 @@ fn close_linked_cancel(tx: &mut WriteTx<'_>, item: &Item, actor: &str) -> UaResu
         return Ok(None);
     }
     let is_halt = super::dispatch::halt::is_halted_run(&run)
-        || ua_store::dispatch_halt::active_halt(tx, &item.org_id)?.is_some();
+        || ua_store::dispatch_halt::active_run_halt(tx, &item.org_id, &run_id)?.is_some();
     Ok(Some(super::dispatch::finalize_cancellation_with_class(
         tx,
         &item.org_id,

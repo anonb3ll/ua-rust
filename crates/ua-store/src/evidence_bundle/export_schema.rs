@@ -182,6 +182,7 @@ const BUDGET_BLOCKED_FIELDS: &[(&str, FieldType)] = &[
     ("period_key", Id),
     ("committed_microusd", Int),
     ("limit_microusd", Int),
+    ("effective_limit_microusd", Int),
     ("reserve_microusd", Int),
     ("gate", Label),
     ("actor", Actor),
@@ -194,6 +195,7 @@ const BUDGET_RUN_STOP_FIELDS: &[(&str, FieldType)] = &[
     ("period_key", Id),
     ("committed_microusd", Int),
     ("limit_microusd", Int),
+    ("effective_limit_microusd", Int),
     ("halt_scope", Label),
     ("actor", Actor),
 ];

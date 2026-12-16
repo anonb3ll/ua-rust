@@ -729,7 +729,7 @@ async fn run_cmd_refuses_cargo_under_an_ancestor_cargo_config() {
 
     let err = env.call("run_cmd", json!({ "command": "cargo leak" })).await.unwrap_err();
     match &err {
-        UaError::Denied { reason_code, reason } => {
+        UaError::Denied { reason_code, reason, .. } => {
             assert_eq!(reason_code, "cargo-config");
             assert!(reason.contains(&planted.display().to_string()), "{reason}");
             assert!(reason.contains("outside that directory tree"), "{reason}");
@@ -755,7 +755,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// The refusal reason of a `run_cmd` call refused for a cargo config.
 async fn cargo_config_refusal(env: &Env, command: &str) -> String {
     match env.call("run_cmd", json!({ "command": command })).await {
-        Err(UaError::Denied { reason_code, reason }) if reason_code == "cargo-config" => reason,
+        Err(UaError::Denied { reason_code, reason, .. }) if reason_code == "cargo-config" => reason,
         other => panic!("expected a cargo-config refusal, got {other:?}"),
     }
 }

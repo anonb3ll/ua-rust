@@ -560,8 +560,9 @@ enum Gated {
         harness: Box<Option<(String, ua_core::config::HarnessConfig)>>,
         rerouted_from: Option<Value>,
         program: Option<PathBuf>,
+        budget_warnings: Vec<Value>,
     },
-    Routed(Value),
+    Routed(Value, Vec<Value>),
     Pending {
         approval_id: i64,
         stale: Option<(i64, Vec<String>)>,
@@ -570,6 +571,7 @@ enum Gated {
         approval_id: i64,
         reason: Option<String>,
     },
+    Blocked(UaError),
 }
 
 /// The node a run is routed to: registered in the dispatcher's organization
@@ -756,6 +758,8 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
     // Resolve what will run, gate on it, and mint the run, in one write
     // transaction: nothing the approval covers can change in between.
     let tid = a.task_id;
+    let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
+    let now_ts = jiff::Timestamp::now();
     let (hub, caller, ag) = (ctx.hub.clone(), ctx.caller.clone(), agent.clone());
     let h2 = harness.clone();
     let lease_at = after_seconds(lease);
@@ -781,6 +785,34 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
                 str_field(&task, "notes").unwrap_or_default(),
             )?;
             let notes = work_order.unwrap_or_else(|| str_field(&task, "notes").unwrap_or_default().to_string());
+            let budget_warnings = if !budgets.is_empty() {
+                let has_active_lease = str_field(&task, "status") == Some("doing")
+                    && str_field(&task, "claimed_by").is_some()
+                    && str_field(&task, "lock_expires_at").is_none_or(|exp| !ts_le(exp, &now()));
+                let mode = if has_active_lease {
+                    ua_cost::GateMode::Renewal
+                } else {
+                    ua_cost::GateMode::Admission
+                };
+                let pid = ag_id.as_deref().unwrap_or(ag.as_str());
+                match ua_cost::check_budget_gate(
+                    tx,
+                    &budgets,
+                    &caller.org_id,
+                    pid,
+                    &ag,
+                    Some(tid),
+                    "dispatch_task",
+                    mode,
+                    now_ts,
+                    &caller.label,
+                )? {
+                    ua_cost::GateDecision::Blocked { error, .. } => return Ok(Gated::Blocked(error)),
+                    ua_cost::GateDecision::Admitted { warnings } => warnings,
+                }
+            } else {
+                Vec::new()
+            };
             // The harness's provider account must be able to take the run;
             // with provider_fallback another harness of the provider may.
             let (h2, rerouted_from) = match h2 {
@@ -911,21 +943,33 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
             )?;
             if let Some((row, backend, cwd)) = route {
                 let out = route_to_node(tx, &hub, &caller, &run_id, tid, &row, &backend, &cwd, &prompt, node_timeout)?;
-                return Ok(Gated::Routed(out));
+                return Ok(Gated::Routed(out, budget_warnings));
             }
             let program = payload["program"].as_str().map(PathBuf::from);
-            Ok(Gated::Run { run_id, prompt, workdir, harness: Box::new(h2), rerouted_from, program })
+            Ok(Gated::Run {
+                run_id,
+                prompt,
+                workdir,
+                harness: Box::new(h2),
+                rerouted_from,
+                program,
+                budget_warnings,
+            })
         })
         .await?;
-    let (run_id, prompt, workdir, harness, rerouted_from, program) = match gated {
-        Gated::Run { run_id, prompt, workdir, harness, rerouted_from, program } => {
-            (run_id, prompt, workdir, *harness, rerouted_from, program)
+    let (run_id, prompt, workdir, harness, rerouted_from, program, budget_warnings) = match gated {
+        Gated::Run { run_id, prompt, workdir, harness, rerouted_from, program, budget_warnings } => {
+            (run_id, prompt, workdir, *harness, rerouted_from, program, budget_warnings)
         }
-        Gated::Routed(mut out) => {
+        Gated::Routed(mut out, budget_warnings) => {
             out["task_id"] = json!(tid);
             out["agent_label"] = json!(agent);
+            if !budget_warnings.is_empty() {
+                out["budget_warnings"] = json!(budget_warnings);
+            }
             return Ok(out);
         }
+        Gated::Blocked(err) => return Err(err),
         Gated::Pending { approval_id, stale: None } => {
             return Err(UaError::ApprovalRequired { tool: "dispatch_task".into(), approval_id });
         }
@@ -980,6 +1024,9 @@ async fn dispatch_task(ctx: ToolCtx, a: TaskArgs) -> UaResult<Value> {
         o.entry("fence").or_insert(json!(1));
         if let Some(from) = rerouted_from {
             o.insert("rerouted_from".into(), from);
+        }
+        if !budget_warnings.is_empty() {
+            o.insert("budget_warnings".into(), json!(budget_warnings));
         }
     }
     Ok(out)
@@ -1532,9 +1579,10 @@ fn check_resume_binding(
 }
 
 enum ResumeGate {
-    Run { fence: i64, program: Option<PathBuf> },
+    Run { fence: i64, program: Option<PathBuf>, budget_warnings: Vec<Value> },
     Pending { approval_id: i64 },
     Denied { approval_id: i64, reason: Option<String> },
+    Blocked(UaError),
 }
 
 async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
@@ -1571,6 +1619,8 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
         (None, _) => None,
     };
     let lease_at = after_seconds(cfg.dispatch_lease_seconds.max(1));
+    let budgets = crate::policy::loaded_budgets(ctx.hub.cfg())?;
+    let now_ts = jiff::Timestamp::now();
     let actor = ctx.caller.label.clone();
     let (hub, caller) = (ctx.hub.clone(), ctx.caller.clone());
     let (rid2, actor2) = (rid.clone(), actor.clone());
@@ -1616,6 +1666,26 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
                 false,
             )?;
             governance::task_contract(tx, &caller.org_id, run.task_id)?;
+            let budget_warnings = if !budgets.is_empty() {
+                let pid = run.agent_id.as_deref().unwrap_or(run.agent_label.as_str());
+                match ua_cost::check_budget_gate(
+                    tx,
+                    &budgets,
+                    &caller.org_id,
+                    pid,
+                    &run.agent_label,
+                    Some(run.task_id),
+                    "dispatch_resume",
+                    ua_cost::GateMode::Admission,
+                    now_ts,
+                    &actor2,
+                )? {
+                    ua_cost::GateDecision::Blocked { error, .. } => return Ok(ResumeGate::Blocked(error)),
+                    ua_cost::GateDecision::Admitted { warnings } => warnings,
+                }
+            } else {
+                Vec::new()
+            };
             // The approver sees what will run, and the attempt it replaces:
             // a pass resumes this attempt only.
             let mut payload = json!({
@@ -1673,11 +1743,12 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
                 json!({ "previous_fence": run.fence, "approval_id": approval_id }),
             )?;
             let program = payload["program"].as_str().map(PathBuf::from);
-            Ok(ResumeGate::Run { fence, program })
+            Ok(ResumeGate::Run { fence, program, budget_warnings })
         })
         .await?;
-    let (fence, program) = match gated {
-        ResumeGate::Run { fence, program } => (fence, program),
+    let (fence, program, budget_warnings) = match gated {
+        ResumeGate::Run { fence, program, budget_warnings } => (fence, program, budget_warnings),
+        ResumeGate::Blocked(err) => return Err(err),
         ResumeGate::Pending { approval_id } => {
             return Err(UaError::ApprovalRequired { tool: "dispatch_resume".into(), approval_id });
         }
@@ -1713,6 +1784,9 @@ async fn resume(ctx: ToolCtx, a: RunArgs) -> UaResult<Value> {
     if let Some(o) = out.as_object_mut() {
         o.insert("resumed".into(), json!(true));
         o.insert("fence".into(), json!(fence));
+        if !budget_warnings.is_empty() {
+            o.insert("budget_warnings".into(), json!(budget_warnings));
+        }
     }
     Ok(out)
 }
