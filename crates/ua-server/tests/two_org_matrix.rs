@@ -536,7 +536,7 @@ async fn row3() -> Verified {
     m.ok(&a1, "session_start", json!({ "kind": "interactive" })).await?;
     let a_view = || async {
         let roster = m.ok(&a1, "agent_list", json!({})).await?;
-        let sessions = m.ok(&a1, "session_list", json!({})).await?;
+        let sessions = strip_session_clock(m.ok(&a1, "session_list", json!({})).await?);
         Ok::<_, String>(format!("{roster} {sessions}"))
     };
     let before = a_view().await?;
@@ -885,6 +885,22 @@ async fn row14() -> Verified {
         .into())
 }
 
+/// Drop wall-clock-derived elapsed counters from `session_list` rows so a
+/// one-second tick between a `before` and `after` snapshot does not look like
+/// a state mutation. Stored timestamps (`started_at`, `ended_at`,
+/// `last_heartbeat_at`, `last_seen_at`) stay in the comparison.
+fn strip_session_clock(mut v: Value) -> Value {
+    if let Some(sessions) = v.get_mut("sessions").and_then(Value::as_array_mut) {
+        for s in sessions {
+            if let Some(obj) = s.as_object_mut() {
+                obj.remove("duration_s");
+                obj.remove("heartbeat_age_s");
+            }
+        }
+    }
+    v
+}
+
 /// Row 15: Present A's agent token to act as `agent-1` in B: refused; B's row,
 /// sessions and grants untouched.
 async fn row15() -> Verified {
@@ -897,7 +913,7 @@ async fn row15() -> Verified {
     m.ok(&b1, "session_start", json!({ "kind": "interactive" })).await?;
     let b_view = || async {
         let roster = m.ok(&b1, "agent_list", json!({})).await?;
-        let sessions = m.ok(&b1, "session_list", json!({})).await?;
+        let sessions = strip_session_clock(m.ok(&b1, "session_list", json!({})).await?);
         Ok::<_, String>(format!("{roster} {sessions}"))
     };
     let before = b_view().await?;
@@ -918,7 +934,8 @@ async fn row15() -> Verified {
     let status = resp.status();
     let body = text_body(resp).await;
     ensure(!status.is_success(), format!("A's token started a session naming {AGENT_1}: {status} {body}"))?;
-    ensure(b_view().await? == before, "B's agent-1 roster or sessions changed")?;
+    let after = b_view().await?;
+    ensure(after == before, format!("B's agent-1 roster or sessions changed: {before} -> {after}"))?;
     let who = json_body(m.send(get("/api/whoami", None, Some(token))).await).await;
     ensure(who["identity"] == "builder-a", format!("whoami with A's token: {who}"))?;
     Ok(format!(
