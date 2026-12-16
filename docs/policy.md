@@ -646,9 +646,10 @@ vocabulary (mixed files list every kind they rely on, and explain each group in
 
 ## Policy presets and per-organization layering (design — #3073)
 
-> **Status: design note only.** No runtime policy code is changed until the
-> operator approves the red-tier implementation slices listed at the end of
-> this section.
+> **Status: design note (amended after CTO review); operator red-tier go
+> recorded 2026-12-16 for P1–P3.** This PR carries the design note and P1
+> (see §6); P2 and P3 follow in separate PRs. No runtime policy code changes
+> without each slice's own review and exact-head go.
 
 Today a hub loads one hub-wide `policy_file` (`crates/ua-tools/src/policy.rs`),
 requires operators to hand-author every rule, and keeps the red-tier path
@@ -865,28 +866,47 @@ posture, never weaken it:
 |---|---|---|
 | `enabled` | `true` (default) | `enabled: false` when `preset:` is set |
 | `default_action` | Same as preset, or tighter (`allow` → `deny`) | Loosening `locked`'s `deny` to `allow` |
-| `rules` (`tool` / `path_guard`) | Any `deny` or `require_approval` rule; `allow` rules only in `locked` for tools not denied or gated by the preset | Overriding a preset `deny` or `require_approval` rule with `allow` (already prevented by evaluation precedence, and rejected explicitly if a rule reuses a `preset-*` name) |
+| `rules` (`tool` / `path_guard`) | Any `deny` or `require_approval` rule; an `allow` rule only when its tool pattern cannot match a tool the preset denies or gates (§2.1) | Overriding a preset `deny` or `require_approval` rule with `allow`, or any explicit rule named with the `preset-*` prefix |
 | `rules` (`rate_limit` / `cooldown`) | Additional limits or stricter bounds (all matching limits run; the tightest cap fires) | Reusing a `preset-*` rule name to raise `max_calls` or lower `cooldown_seconds` |
 | `profile_defaults` | Lowering a profile ceiling (existing lower-only invariant) | Raising a profile ceiling (already refused by `overlay_profile`) |
 
-Reserve the `preset-*` rule-name prefix for expanded preset rules so an
-operator cannot shadow a preset rule by name. `ua doctor` and
-`config_revision_manage:show` should display both the declared `preset` and
-the expanded rule count.
+**2.1 One precedence-independent rule for explicit `allow`.** An explicit
+`allow` rule (`tool`, `role` or `threshold`) is accepted only when its `tool`
+pattern cannot match any tool matched by a preset `deny` or `require_approval`
+rule: a literal tool name is checked against the preset's compiled globs, and
+a glob is checked by pattern intersection (two patterns overlap when some
+tool name matches both). If it can overlap, the file is refused at load
+(`policy_unavailable`). Explicit `allow` rules for tools the preset neither
+denies nor gates stay accepted, including under `locked`.
+
+Reserve the `preset-*` rule-name prefix for expanded preset rules: any
+explicit rule whose name starts with `preset-` is refused at load
+(`policy_unavailable`). Additional `rate_limit` / `cooldown` rules only add
+limits (all matching limits run and the tightest bound fires), so they can
+only tighten. `ua doctor` and `config_revision_manage:show` display both the
+declared `preset` and the expanded rule count.
 
 ### 3. Unifying red-tier paths as a policy rule (`path_guard`)
 
 Today red-tier path detection lives only in `RED_TIER_PATTERNS` inside
 `crates/ua-tools/src/families/cycles.rs:205`. Moving that table into a shared
 `ua_core::safety::RED_TIER_PATTERNS` constant and adding a `type: path_guard`
-policy rule lets both autonomous cycles and live `fs_write` / `git_merge_task`
-calls enforce the same boundary:
+policy rule lets autonomous cycles and live path-carrying tool calls (for
+example `fs_write`) enforce the same boundary:
 
 - `paths` accepts either `"@red_tier"` (the built-in pattern set) or an
   explicit list of path globs/regexes.
 - The evaluator inspects normalized workspace-relative path arguments
-  (`path`, `file_path`, `files`, `changed_paths`) after canonicalizing `..`
-  segments so path traversal cannot dodge the match.
+  (`path`, `file_path`, `files`) after canonicalizing `..` segments so path
+  traversal cannot dodge the match.
+- **Scope: path-carrying tools only.** A `path_guard` rule matches a tool
+  call only when the call carries one of those path arguments; a tool with
+  no path argument is never matched. `git_merge_task` is one such tool
+  (`MergeArgs` has `task_id`, `force`, `dry_run`, `allow_in_flight`,
+  `policy_authorization_id` — no path) and is already `always_gated` behind a
+  one-time human approval per merge, so its boundary stays that always-gated
+  approval and the plain `tool: git_merge_task action: require_approval`
+  rule in the presets; `path_guard` does not apply to it.
 - `action` is restricted to `require_approval` or `deny` (`allow` is rejected
   at parse time).
 
@@ -906,29 +926,50 @@ tenant or agent to weaken the hub operator's floor:
     across both layers).
   - Neither layer may carry `enabled: false` to disable the other.
 - **Per-org selector and storage.**
-  - **Primary (multi-org / hosted):** store per-org policy YAML in an
-    org-scoped `org_policies` revision table managed exclusively through
-    `config_revision_manage` (scoped to `caller.org_id`). Only a verified human
-    `org_owner` (or hub operator) may approve a `commit` or `rollback`; agent
-    callers are refused `role_denied` before any approval can be finalized, so
-    no agent can loosen its own organization's policy.
+  - **Primary (multi-org / hosted):** per-org policy YAML lives in an
+    org-scoped revision store managed exclusively through
+    `config_revision_manage`, scoped to `caller.org_id`.
+    **`config_revision_manage` scope decision:** today the tool is hub-global
+    (`config_revisions.rs:481` writes every revision with `DEFAULT_ORG`).
+    P3 extends it with an organization dimension rather than adding a second
+    store: a new revision kind `org_policy` is stored per
+    `(org_id, revision)`, and `commit` / `show` / `rollback` act on
+    `caller.org_id` for that kind. The existing hub-global kinds (`policy`,
+    `profile`, `approval_rule`) stay hub-global and `default`-only: a caller
+    in another organization gets the same refusal as a missing revision and
+    cannot read, commit or roll back the hub's history. For `org_policy`, only
+    a verified human `org_owner` of that organization (or the hub operator in
+    `default`) may approve a `commit` or `rollback`, and a person session of
+    another organization gets `not_found`; `show` lists that organization's
+    revisions only. `rollback` targets an existing revision of the same
+    organization. Agent callers are refused `role_denied` before any approval
+    can be finalized, so no agent can loosen its own organization's policy.
+    Changing an existing red-tier tool's scope means P3 carries its own
+    approval line and exact-head go.
   - **Optional self-hosted GitOps overlay:** a hub config key
     `org_policy_dir = "~/.config/ua/policies.d"` resolves
-    `<org_policy_dir>/<org_id>.yaml` (strictly validated against the org id
-    character set, no path separators). If both a file overlay and a DB
-    revision exist for an org, both apply under the same strictest-wins
-    intersection.
+    `<org_policy_dir>/<org_id>.yaml`. **Ownership and path rules:**
+    `org_policy_dir` is owned by the hub operator (directory mode `0700`,
+    files `0600` or `0644`, not writable by agents or the hub process); the
+    hub reads exactly one file per organization, where `<org_id>` is validated
+    against the registry's id character set (ASCII letters, digits, `-` and
+    `_`; no `/`, `..` or NUL). The resolved path is canonicalized and must
+    still sit directly under the canonical `org_policy_dir`; a symlink
+    escaping the directory, any other filename, or an unreadable file fails
+    that organization closed (`policy_unavailable`). If both a file overlay
+    and a DB revision exist for an org, both apply under the same
+    strictest-wins intersection.
   - **Fail-closed semantics:** if an organization has a configured policy file
     or active DB revision that is unreadable, unparseable, or invalid, every
     governed call in that organization is refused `policy_unavailable` while
     other organizations continue unaffected. An organization with no org-layer
     policy configured inherits the hub baseline.
-- **Audit prerequisite (`#3100`).** `record_decision_routed`
-  (`crates/ua-tools/src/registry.rs:1451`) currently appends
+- **Audit prerequisite (`#3100`, fixed by `#409` at `6e44c730`).**
+  `record_decision_routed` (`crates/ua-tools/src/registry.rs:1451`) appended
   `agent.gateway.decision` events to `DEFAULT_ORG` instead of `caller.org_id`.
-  That bug must be fixed before per-org policy ships so every organization
-  audits its own policy denials in its own ledger stream without cross-org
-  leakage.
+  `#409` fixes it so every organization audits its own policy denials in its
+  own ledger stream without cross-org leakage; P3 builds on that fix and its
+  landing is a precondition for the per-org layer.
 
 ### 5. `run_cmd` decision logs: command hash recommendation
 
@@ -947,24 +988,33 @@ need to recognize repeated blocked commands without recording command text.
   to `agent.gateway.decision`:
   1. `command_program`: the parsed executable basename only (e.g. `"cargo"`,
      `"git"`, `"curl"` — no flags, paths, or arguments).
-  2. `command_hmac_sha256` (optional): 32-hex truncated
-     `HMAC-SHA256(key = hub_audit_hmac_key, msg = org_id || 0x00 || normalized_argv)`
-     when a hub-local secret key is configured (reusing an HKDF-derived subkey
-     from `managed_secret_key` when present; omitted when unkeyed). Keying
-     per-hub and domain-separating by `org_id` lets an operator correlate
-     repeated denials inside one organization without exposing command text,
-     enabling dictionary reversal, or correlating across organizations.
+  2. `command_hmac_sha256` (optional): **32 lowercase hex characters — the
+     first 16 bytes (128 bits) of** `HMAC-SHA256(subkey, org_id || 0x00 ||
+     normalized_argv)`, where `subkey = HKDF-SHA256(ikm = managed_secret_key,
+     salt = b"ua-audit-v1", info = org_id)` (the info string is the UTF-8
+     organization id, so each organization has its own subkey). The field is
+     omitted when `managed_secret_key` is not configured. **Rotation:**
+     rotating `managed_secret_key` changes every subkey, so digests before and
+     after a rotation do not correlate; an operator who needs continuity
+     across a rotation keeps the old key available for the comparison window.
+     Keying per-hub and domain-separating by `org_id` lets an operator
+     correlate repeated denials inside one organization without exposing
+     command text, enabling dictionary reversal, or correlating across
+     organizations.
 
 ### 6. Implementation sequence (red tier — awaiting operator go)
 
 No code is included in this design PR. Once approved by the operator, code
 lands in four small, reviewable slices:
 
-1. **P0 (`#3100`, red tier):** scope `agent.gateway.decision` to
-   `caller.org_id` in `registry.rs:1451` with two-org audit tests.
+1. **P0 (`#3100`, red tier — PR `#409` at `6e44c730`):** scope
+   `agent.gateway.decision` to `caller.org_id` in `registry.rs:1451` with
+   two-org audit tests.
 2. **P1 (red tier):** add `preset: observe | balanced | locked` expansion and
    monotonic tightening validation in `crates/ua-tools/src/policy.rs`, plus
-   `ua doctor` reporting.
+   `ua doctor` and `config_revision_manage:show` reporting (`preset` and the
+   expanded rule count). P1 expands the presets' `tool` and `rate_limit`
+   rules; `balanced`'s `path_guard` rule joins when P2 adds that rule kind.
 3. **P2 (red tier):** extract `RED_TIER_PATTERNS` to `ua-core`, add
    `type: path_guard` rules to `policy.rs`, and wire `command_program` +
    keyed `command_hmac_sha256` into `run_cmd` decision events.

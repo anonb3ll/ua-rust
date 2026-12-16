@@ -837,3 +837,116 @@ async fn empty_configured_policy_file_denies_all_governed_calls() {
     let env = setup("enabled: false\nrules: []\n");
     env.call(&caller, "profile_status", json!({})).await.unwrap();
 }
+
+// --- Policy presets (#3073, P1) -------------------------------------------------
+
+#[test]
+fn preset_expands_each_named_baseline_and_refuses_an_unknown_one() {
+    use ua_tools::policy::{Preset, parse_policy};
+
+    let observe = parse_policy("version: 1\npreset: observe\n").unwrap();
+    assert_eq!(observe.preset, Some(Preset::Observe));
+    assert!(!observe.default_deny && observe.enabled);
+    assert_eq!(observe.rules.len(), 3);
+    assert!(observe.rules.iter().all(|r| r.name.starts_with("preset-observe-")));
+    assert!(observe.rules.iter().all(|r| r.kind == ua_tools::policy::RuleKind::RateLimit));
+
+    let balanced = parse_policy("version: 1\npreset: balanced\n").unwrap();
+    assert_eq!(balanced.preset, Some(Preset::Balanced));
+    assert!(!balanced.default_deny);
+    assert_eq!(balanced.rules.len(), 10);
+    let destructive = balanced
+        .rules
+        .iter()
+        .find(|r| r.name == "preset-balanced-approve-destructive")
+        .expect("destructive rule");
+    assert!(destructive.matches_tool("task_delete"));
+    assert_eq!(destructive.action, ua_tools::policy::RuleAction::RequireApproval);
+
+    let locked = parse_policy("version: 1\npreset: locked\n").unwrap();
+    assert_eq!(locked.preset, Some(Preset::Locked));
+    assert!(locked.default_deny, "locked denies by default");
+    assert_eq!(locked.rules.len(), 21);
+    assert!(locked.rules.iter().all(|r| r.name.starts_with("preset-locked-")));
+    assert!(locked.rules.iter().any(|r| r.name == "preset-locked-allow-reads" && r.action == ua_tools::policy::RuleAction::Allow));
+    assert!(locked.rules.iter().any(|r| r.name == "preset-locked-deny-shell" && r.matches_tool("run_cmd")));
+    assert!(locked.rules.iter().any(|r| r.name == "preset-locked-deny-web" && r.matches_tool("web_search")));
+
+    let err = parse_policy("version: 1\npreset: strict\n").unwrap_err();
+    assert!(err.contains("unknown policy preset") && err.contains("observe, balanced, locked"), "{err}");
+    assert!(parse_policy("version: 1\npreset: 7\n").is_err());
+}
+
+#[test]
+fn preset_refuses_any_setting_that_would_loosen_it() {
+    use ua_tools::policy::parse_policy;
+
+    for (yaml, needle) in [
+        ("version: 1\npreset: observe\nenabled: false\n", "enabled: false"),
+        ("version: 1\npreset: locked\ndefault_action: allow\n", "loosens the locked preset"),
+        (
+            "version: 1\npreset: observe\nrules:\n  - name: preset-dup\n    type: tool\n    tool: export_data\n    action: deny\n",
+            "reserved",
+        ),
+        (
+            "version: 1\npreset: balanced\nrules:\n  - name: my-allow\n    type: tool\n    tool: user_delete\n    action: allow\n",
+            "may not overlap preset rule",
+        ),
+        (
+            "version: 1\npreset: locked\nrules:\n  - name: my-allow-glob\n    type: tool\n    tool: web_search\n    action: allow\n",
+            "may not overlap preset rule",
+        ),
+        (
+            "version: 1\npreset: locked\nrules:\n  - name: my-role-allow\n    type: role\n    tool: task_update\n    action: allow\n    roles: [agent]\n",
+            "may not overlap preset rule",
+        ),
+    ] {
+        let err = parse_policy(yaml).unwrap_err();
+        assert!(err.contains(needle), "{yaml:?}: {err}");
+    }
+
+    // Explicit tightening is accepted: deny default, extra deny/approval, a
+    // narrower rate limit, and an allow for a tool the preset neither denies
+    // nor gates (including under locked).
+    let tight = parse_policy(
+        "version: 1\npreset: balanced\ndefault_action: deny\nrules:\n  - name: extra-export-deny\n    type: tool\n    tool: export_data\n    action: deny\n  - name: tight-web-rate\n    type: rate_limit\n    tool: web_search\n    max_calls: 5\n    window_seconds: 60\n",
+    )
+    .unwrap();
+    assert!(tight.default_deny);
+    assert_eq!(tight.rules.len(), 12, "10 preset rules plus two explicit");
+
+    let locked_ok = parse_policy(
+        "version: 1\npreset: locked\nrules:\n  - name: allow-reads-alias\n    type: tool\n    tool: fs_read\n    action: allow\n  - name: allow-builder\n    type: tool\n    tool: builder_push\n    action: allow\n",
+    )
+    .unwrap();
+    assert_eq!(locked_ok.rules.len(), 23);
+
+    // Absent default_action keeps the preset's default (deny for locked).
+    let locked_default = parse_policy("version: 1\npreset: locked\n").unwrap();
+    assert!(locked_default.default_deny);
+}
+
+#[test]
+fn glob_overlap_is_exact_for_the_tool_patterns_presets_use() {
+    use ua_tools::policy::globs_overlap;
+
+    for (a, b, want) in [
+        ("*_delete", "user_delete", true),
+        ("*_delete", "fs_read", false),
+        ("run_cmd*", "run_cmd", true),
+        ("run_cmd*", "run_query", false),
+        ("web_*", "web_search", true),
+        ("web_*", "agent_list", false),
+        ("agent_*", "message_*", false),
+        ("a?c", "abc", true),
+        ("a?c", "a?d", false),
+        ("[ab]x", "[bc]x", true),
+        ("[ab]x", "cx", false),
+        ("[!a]x", "ax", false),
+        ("[!a]x", "bx", true),
+        ("*", "anything", true),
+        ("[unclosed", "anything", true),
+    ] {
+        assert_eq!(globs_overlap(a, b), want, "{a:?} vs {b:?}");
+    }
+}

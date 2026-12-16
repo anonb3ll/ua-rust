@@ -812,6 +812,12 @@ fn show(ctx: &ToolCtx, kind: &str, revision: i64) -> UaResult<Value> {
     out["diff"] = json!(row.diff);
     if kind == "policy" {
         out["raw"] = json!(row.raw);
+        // The declared preset and the expanded rule count, so `show` reports
+        // what a `preset:` policy actually evaluates to (#3073).
+        if let Ok(parsed) = crate::policy::parse_policy(&row.raw) {
+            out["preset"] = json!(parsed.preset.map(|p| p.as_str()));
+            out["expanded_rule_count"] = json!(parsed.rules.len());
+        }
     }
     Ok(out)
 }

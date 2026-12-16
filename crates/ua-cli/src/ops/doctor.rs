@@ -720,9 +720,10 @@ fn check_policy(cfg: &Config) -> CheckResult {
             "policy_file",
             Status::Pass,
             format!(
-                "{} loaded ({} rule(s), enabled={}, default_action={})",
+                "{} loaded ({} rule(s), preset={}, enabled={}, default_action={})",
                 path.display(),
                 policy.rules.len(),
+                policy.preset.map(|p| p.as_str()).unwrap_or("none"),
                 policy.enabled,
                 if policy.default_deny { "deny" } else { "allow" }
             ),
