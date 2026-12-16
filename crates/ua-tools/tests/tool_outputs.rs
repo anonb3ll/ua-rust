@@ -236,3 +236,336 @@ async fn bad_arguments_are_refused() {
         .unwrap_err();
     assert_eq!(e.code(), "not_found");
 }
+
+// --- C2 (#3072): generic oversized-result handle at Registry::call ---------------------
+
+/// Write a workspace file whose `fs_read` result exceeds a small configured
+/// result cap, returning the filename.
+fn write_large_file(env: &Env, name: &str, body: &str) {
+    std::fs::write(env.ws.join(name), body).unwrap();
+}
+
+#[tokio::test]
+async fn c2_oversized_mcp_result_returns_envelope_readable_via_tool_output_read() {
+    let env = setup_with(|c| c.tool_result_cap_bytes = 512);
+    let body = (0..120).map(|i| format!("record-{i:04}: payload-value-{i:04}\n")).collect::<String>();
+    write_large_file(&env, "large.txt", &body);
+
+    let r = env.ok("fs_read", json!({ "path": "large.txt" })).await;
+    assert_eq!(r["oversized"], true);
+    assert_eq!(r["tool"], "fs_read");
+    let handle = r["output_handle"].as_str().expect("oversized envelope carries output_handle").to_string();
+    assert!(handle.starts_with("out_"));
+    let bytes = r["bytes"].as_u64().expect("envelope carries byte count");
+    assert!(bytes > 512, "bytes={bytes}");
+    let preview = r["preview"].as_str().expect("envelope carries bounded preview");
+    assert!(!preview.is_empty() && preview.len() <= 512);
+    assert!(r["output_expires_at"].is_string());
+    assert_eq!(r["stored_truncated"], false);
+
+    // Paging and substring search work on the stored pretty-printed JSON.
+    let page = env.ok("tool_output_read", json!({ "handle": handle, "offset": 0, "limit": 20 })).await;
+    assert_eq!(page["tool"], "fs_read");
+    assert_eq!(page["stream"], "stdout");
+    assert!(!page["lines"].as_array().unwrap().is_empty());
+
+    let found = env.ok("tool_output_read", json!({ "handle": handle, "contains": "record-0115" })).await;
+    let lines = found["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0]["text"].as_str().unwrap().contains("payload-value-0115"));
+}
+
+#[tokio::test]
+async fn c2_full_output_opts_out_per_call_and_rejects_non_boolean() {
+    let env = setup_with(|c| c.tool_result_cap_bytes = 512);
+    let body = "alpha-beta-gamma\n".repeat(80);
+    write_large_file(&env, "optout.txt", &body);
+
+    let inline = env.ok("fs_read", json!({ "path": "optout.txt", "full_output": true })).await;
+    assert!(inline.get("oversized").is_none(), "full_output=true skips envelope: {inline}");
+    assert_eq!(inline["content"].as_str().unwrap(), body.trim_end_matches('\n'));
+    assert!(env.stored_content().is_empty(), "opt-out writes nothing to tool_outputs");
+
+    let bad = env
+        .call_as(&builder(), "fs_read", json!({ "path": "optout.txt", "full_output": "yes" }))
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code(), "invalid_argument");
+}
+
+#[tokio::test]
+async fn c2_programmatic_adapters_and_disabled_caps_return_inline() {
+    let env = setup_with(|c| c.tool_result_cap_bytes = 512);
+    let body = "row-data-value\n".repeat(80);
+    write_large_file(&env, "adapter.txt", &body);
+
+    let expected = body.trim_end_matches('\n');
+    for transport in [Transport::Http, Transport::Cli, Transport::Ui, Transport::Internal, Transport::Slack] {
+        let who = Caller { transport, ..builder() };
+        let r = env.call_as(&who, "fs_read", json!({ "path": "adapter.txt" })).await.unwrap();
+        assert!(r.get("oversized").is_none(), "{transport:?} must stay inline");
+        assert_eq!(r["content"].as_str().unwrap(), expected);
+    }
+    assert!(env.stored_content().is_empty());
+
+    // Stdio IS an interactive agent transport, so it spills just like MCP.
+    let stdio = Caller { transport: Transport::Stdio, ..builder() };
+    let r = env.call_as(&stdio, "fs_read", json!({ "path": "adapter.txt" })).await.unwrap();
+    assert_eq!(r["oversized"], true);
+
+    // tool_result_cap_bytes = 0 disables generic spilling everywhere.
+    let off = setup_with(|c| c.tool_result_cap_bytes = 0);
+    write_large_file(&off, "off.txt", &body);
+    let r = off.ok("fs_read", json!({ "path": "off.txt" })).await;
+    assert!(r.get("oversized").is_none());
+    assert_eq!(r["content"].as_str().unwrap(), expected);
+
+    // tool_output_retention_hours = 0 fails open inline instead of dropping the result.
+    let no_ret = setup_with(|c| {
+        c.tool_result_cap_bytes = 512;
+        c.tool_output_retention_hours = 0;
+    });
+    write_large_file(&no_ret, "noret.txt", &body);
+    let r = no_ret.ok("fs_read", json!({ "path": "noret.txt" })).await;
+    assert!(r.get("oversized").is_none());
+    assert_eq!(r["content"].as_str().unwrap(), expected);
+}
+
+#[tokio::test]
+async fn c2_excluded_cursor_paged_tools_never_spill() {
+    let env = setup_with(|c| c.tool_result_cap_bytes = 64);
+    for i in 0..5 {
+        env.ok("task_add", json!({ "title": format!("Cursor paged task {i} with padding text") })).await;
+    }
+    let listed = env.ok("task_list", json!({ "status": "open" })).await;
+    assert!(listed.get("oversized").is_none(), "task_list keeps cursor paging: {listed}");
+    assert_eq!(listed["tasks"].as_array().unwrap().len(), 5);
+
+    let events = env.ok("event_log_query", json!({ "limit": 20 })).await;
+    assert!(events.get("oversized").is_none(), "event_log_query keeps cursor paging: {events}");
+    assert!(events["events"].is_array());
+}
+
+#[tokio::test]
+async fn c2_owner_and_org_isolation_and_secret_redaction_hold() {
+    let env = setup_with(|c| c.tool_result_cap_bytes = 512);
+    env.hub
+        .db()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO orgs (id, slug, display_name, allowed_profiles, created_at)
+                 VALUES ('org-b', 'org-b', 'Org B', '[\"developer\"]', '2026-01-01T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let key = format!("AKIA{}", "Q7RZ3MN8VB2KX5TD");
+    let body = format!("token={key}\n{}", "padding-line-data\n".repeat(80));
+    write_large_file(&env, "secret.txt", &body);
+
+    let r = env.ok("fs_read", json!({ "path": "secret.txt" })).await;
+    assert_eq!(r["oversized"], true);
+    assert!(r["redactions"].as_u64().unwrap() >= 1);
+    assert!(!r["preview"].as_str().unwrap().contains(&key), "secret leaked into preview");
+    for stored in env.stored_content() {
+        assert!(!stored.contains(&key), "secret leaked into tool_outputs");
+    }
+
+    let handle = r["output_handle"].as_str().unwrap();
+    let other_agent = agent("builder-2", DEFAULT_ORG);
+    let same_label_other_org = agent("builder-1", "org-b");
+    let other_principal =
+        Caller { principal_kind: None, principal_id: Some("agent-other".into()), ..builder() };
+    for who in [&other_agent, &same_label_other_org, &other_principal] {
+        let e = env.call_as(who, "tool_output_read", json!({ "handle": handle })).await.unwrap_err();
+        assert_eq!(e.code(), "not_found", "{} in {}: {e}", who.label, who.org_id);
+    }
+    // Owner reads cleanly.
+    let own = env.ok("tool_output_read", json!({ "handle": handle, "contains": "token=" })).await;
+    assert_eq!(own["lines"].as_array().unwrap().len(), 1);
+    assert!(!own["lines"][0]["text"].as_str().unwrap().contains(&key));
+}
+
+#[test]
+fn c2_no_builtin_tool_declares_full_output_argument() {
+    let reg = builtin_registry();
+    let key = ua_tools::families::workspace::outputs::RESULT_CAP_OPT_OUT_ARG;
+    for def in reg.all() {
+        let declared = def
+            .input_schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|p| p.contains_key(key));
+        assert!(!declared, "tool {} declares reserved opt-out arg {key}", def.name);
+    }
+}
+
+#[test]
+fn c2_eligible_allowlist_is_pinned_and_registered() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use ua_tools::families::workspace::outputs::{
+        RESULT_CAP_ELIGIBLE, result_cap_eligible, tool_result_cap_eligible,
+    };
+
+    // Keep sorted + unique so binary_search works and diffs stay readable.
+    for w in RESULT_CAP_ELIGIBLE.windows(2) {
+        assert!(
+            w[0] < w[1],
+            "RESULT_CAP_ELIGIBLE must be strictly sorted and unique: {:?} >= {:?}",
+            w[0],
+            w[1]
+        );
+    }
+
+    // Optional Cargo features (e.g. `code-intel` under `--no-default-features`)
+    // omit their tools from the registry; derive that set directly from
+    // `BUILD_FEATURES` so the allowlist stays pinned across every feature matrix.
+    let disabled_optional_tools: BTreeSet<&str> = ua_tools::BUILD_FEATURES
+        .iter()
+        .filter(|f| !f.enabled)
+        .flat_map(|f| f.tools.iter().copied())
+        .collect();
+
+    let reg = builtin_registry();
+    let registered: BTreeMap<&str, &ua_tools::ToolDef> = reg.all().map(|d| (d.name, d)).collect();
+    for &name in RESULT_CAP_ELIGIBLE {
+        assert!(result_cap_eligible(name), "result_cap_eligible({name:?}) must be true");
+        if disabled_optional_tools.contains(name) {
+            assert!(
+                !registered.contains_key(name),
+                "RESULT_CAP_ELIGIBLE tool {name:?} belongs to a disabled feature but was registered"
+            );
+            continue;
+        }
+        let def =
+            registered.get(name).unwrap_or_else(|| panic!("RESULT_CAP_ELIGIBLE names unknown tool {name:?}"));
+        assert!(def.read_only, "RESULT_CAP_ELIGIBLE tool {name:?} must be declared read_only");
+        assert!(tool_result_cap_eligible(def), "tool_result_cap_eligible({name:?}) must be true");
+    }
+    // No non-read-only tool may ever be eligible to spill.
+    for def in reg.all() {
+        if !def.read_only {
+            assert!(!tool_result_cap_eligible(def), "non-read-only tool {:?} must never spill", def.name);
+        }
+    }
+
+    // Machine payloads, self-capping proxies, cursor-paged lists, budgeted
+    // context builders, exports, write tools, and C1 handle tools stay off.
+    for excluded in [
+        "node_config",
+        "mcp_gateway",
+        "run_cmd",
+        "tool_output_read",
+        "task_list",
+        "event_log_query",
+        "context_pack",
+        "session_packet",
+        "export_data",
+        "export_migration_manifest",
+        "session_list",
+        "task_update",
+        "task_claim",
+    ] {
+        assert!(!result_cap_eligible(excluded), "{excluded:?} must not be on RESULT_CAP_ELIGIBLE");
+    }
+
+    // Pinned set: adding or removing a tool requires a deliberate, reviewed
+    // update here (matching read_only_audit.rs). Every entry is read_only.
+    const EXPECTED: &[&str] = &[
+        "agent_activity",
+        "agent_list",
+        "check_anomalies",
+        "dash_list",
+        "dash_search",
+        "dash_view",
+        "delegate_list",
+        "deliverable_list",
+        "fs_list",
+        "fs_list_symbols",
+        "fs_read",
+        "fs_search",
+        "fs_search_symbols",
+        "git_diff_staged",
+        "git_worktree_list",
+        "graph_canvas_history",
+        "graph_canvas_read",
+        "graph_expand",
+        "graph_neighbors",
+        "graph_shortest_path",
+        "graph_traverse",
+        "handoff_list",
+        "memory_get",
+        "memory_list",
+        "memory_search",
+        "message_list",
+        "obsidian_active_note",
+        "obsidian_search",
+        "perf_summary",
+        "plan_list",
+        "run_list",
+        "vault_briefing_digest",
+        "vault_links",
+        "vault_list",
+        "vault_query",
+        "vault_read",
+        "vault_search",
+        "web_fetch",
+        "web_search",
+    ];
+    assert_eq!(RESULT_CAP_ELIGIBLE, EXPECTED);
+}
+
+#[tokio::test]
+async fn c2_full_output_is_stripped_before_approval_binding() {
+    let env = setup_with(|c| {
+        c.tool_result_cap_bytes = 256;
+        c.approval_tools = vec!["fs_read".into()];
+        c.human_identities = vec!["operator".into()];
+    });
+    let body = "approval-binding-line\n".repeat(40);
+    write_large_file(&env, "gated.txt", &body);
+
+    // Park approval with full_output: false (presentation flag must not enter
+    // the approval payload).
+    let approval_id = match env
+        .call_as(&builder(), "fs_read", json!({ "path": "gated.txt", "full_output": false }))
+        .await
+    {
+        Err(UaError::ApprovalRequired { approval_id, .. }) => approval_id,
+        other => panic!("expected ApprovalRequired, got {other:?}"),
+    };
+
+    // Confirm the parked payload omits `full_output`.
+    let human = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: Some("op-s".into()),
+        transport: Transport::Http,
+        org_id: DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let pending = env.call_as(&human, "approval_pending", json!({})).await.unwrap();
+    let row = pending["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == approval_id)
+        .expect("parked approval row");
+    assert!(
+        row["payload"].get("full_output").is_none(),
+        "approval payload must not carry full_output: {row}"
+    );
+
+    // Approve once and retry with `full_output: true` — matches the same pass
+    // and returns the raw inline result.
+    env.call_as(&human, "approval_resolve", json!({ "id": approval_id, "decision": "approve" }))
+        .await
+        .unwrap();
+    let inline = env.ok("fs_read", json!({ "path": "gated.txt", "full_output": true })).await;
+    assert!(inline.get("oversized").is_none(), "full_output=true returned envelope: {inline}");
+    assert_eq!(inline["content"].as_str().unwrap(), body.trim_end_matches('\n'));
+}

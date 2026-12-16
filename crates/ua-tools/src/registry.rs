@@ -378,6 +378,24 @@ pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> UaResult<T> + Send 
         .map_err(|e| UaError::internal(format!("blocking task failed: {e}")))?
 }
 
+/// Extract and remove the generic `full_output` per-call opt-out flag from
+/// `args` (task #3072) unless the tool declares its own `full_output` argument.
+/// A non-boolean, non-null value is rejected as `invalid_argument`.
+fn extract_full_output(def: &ToolDef, args: &mut Value) -> UaResult<bool> {
+    let key = crate::families::workspace::outputs::RESULT_CAP_OPT_OUT_ARG;
+    if def.input_schema.get("properties").and_then(Value::as_object).is_some_and(|p| p.contains_key(key)) {
+        return Ok(false);
+    }
+    let Some(obj) = args.as_object_mut() else {
+        return Ok(false);
+    };
+    match obj.remove(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(b),
+        Some(_) => Err(UaError::invalid(format!("{key} must be a boolean"))),
+    }
+}
+
 /// All registered tools by name.
 #[derive(Default, Clone)]
 pub struct Registry {
@@ -463,9 +481,14 @@ impl Registry {
         actor: Option<ua_store::ledger::LedgerActor>,
         def: &ToolDef,
         name: &str,
-        args: Value,
+        mut args: Value,
         span: &tracing::Span,
     ) -> UaResult<Value> {
+        // Strip the presentation flag before `admit` so route resolution and
+        // approval payloads never carry it (a retry with `full_output` toggled
+        // matches the same one-time approval). Defer an invalid-type error
+        // until after `admit` so org/profile/grant/policy refusals run first.
+        let full_output_res = extract_full_output(def, &mut args);
         let Admitted { caller, args, policy_gated, mut reservation, route, route_policy_gated } =
             self.admit(hub, caller, name, args, true, Some(span)).await?;
         let caller = &caller;
@@ -473,6 +496,25 @@ impl Registry {
         if let Some(act) = routed.as_deref() {
             span.record("ua.tool.action", act);
         }
+        let full_output = match full_output_res {
+            Ok(b) => b,
+            Err(e) => {
+                let result = Err(e);
+                let rec = Recorded { tool: name, action_tool: routed.as_deref() };
+                record_call(
+                    hub,
+                    caller,
+                    rec,
+                    ua_core::time::now(),
+                    std::time::Duration::ZERO,
+                    &result,
+                    &mut reservation,
+                    false,
+                )
+                .await;
+                return result;
+            }
+        };
 
         // A refusal the tool decides on the caller alone comes before any
         // approval is parked, and is recorded as the call's failure.
@@ -550,7 +592,7 @@ impl Registry {
         let ctx = ToolCtx { hub: hub.clone(), caller: caller.clone() };
         let started_at = ua_core::time::now();
         let clock = std::time::Instant::now();
-        if reservation.id().is_some() {
+        let result = if reservation.id().is_some() {
             // Ownership transfer: once all pre-execution gates pass and the
             // handler starts, the task running the work owns the reservation
             // until completion and `record_call`. If the caller (e.g. an HTTP
@@ -607,34 +649,61 @@ impl Registry {
                 )
                 .await
             };
-            return tokio::spawn(scoped.instrument(tracing::Span::current()))
+            tokio::spawn(scoped.instrument(tracing::Span::current()))
                 .await
-                .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))));
-        }
-
-        let result = REGISTRY_GATED.scope(plan.gated, (def.handler)(ctx, args)).await;
-        if matches!(result, Err(UaError::ApprovalRequired { .. })) {
-            return result;
-        }
-        let rec = Recorded { tool: name, action_tool: routed.as_deref() };
-        match (&result, page) {
-            (Ok(_), true) => {}
-            (Err(e), true) => {
-                let _ = PAGE_READS.try_with(|s| {
-                    s.first_failure
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get_or_insert(e.code().to_string());
-                });
-                record_call(hub, caller, rec, started_at, clock.elapsed(), &result, &mut reservation, true)
+                .unwrap_or_else(|e| Err(UaError::internal(format!("tool call task failed: {e}"))))
+        } else {
+            let result = REGISTRY_GATED.scope(plan.gated, (def.handler)(ctx, args)).await;
+            if matches!(result, Err(UaError::ApprovalRequired { .. })) {
+                return result;
+            }
+            let rec = Recorded { tool: name, action_tool: routed.as_deref() };
+            match (&result, page) {
+                (Ok(_), true) => {}
+                (Err(e), true) => {
+                    let _ = PAGE_READS.try_with(|s| {
+                        s.first_failure
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get_or_insert(e.code().to_string());
+                    });
+                    record_call(
+                        hub,
+                        caller,
+                        rec,
+                        started_at,
+                        clock.elapsed(),
+                        &result,
+                        &mut reservation,
+                        true,
+                    )
                     .await;
-            }
-            _ => {
-                record_call(hub, caller, rec, started_at, clock.elapsed(), &result, &mut reservation, false)
+                }
+                _ => {
+                    record_call(
+                        hub,
+                        caller,
+                        rec,
+                        started_at,
+                        clock.elapsed(),
+                        &result,
+                        &mut reservation,
+                        false,
+                    )
                     .await
+                }
             }
+            result
+        };
+
+        let routed_def = route.as_ref().and_then(|r| r.standalone()).and_then(|s| self.tools.get(s));
+        match result {
+            Ok(value) if !full_output => Ok(crate::families::workspace::outputs::maybe_spill_result(
+                hub, caller, def, routed_def, value,
+            )
+            .await),
+            other => other,
         }
-        result
     }
 
     /// Which approval, if any, a call that passed [`Registry::admit`] must

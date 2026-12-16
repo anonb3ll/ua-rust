@@ -19,7 +19,7 @@ use ua_store::tool_outputs::{self, NewOutput};
 use ua_store::{Procedure, SchemaPart};
 
 use crate::families::audit::rules::redact_secrets;
-use crate::registry::{Registry, ToolCtx, tool};
+use crate::registry::{Registry, ToolCtx, ToolDef, tool};
 
 /// Bytes of one stream `run_cmd` keeps for a handle. Output past this is
 /// counted (`total_bytes`) but not stored (`stored_truncated`).
@@ -33,6 +33,194 @@ const DEFAULT_READ_LINES: usize = 200;
 pub const READ_BUDGET: usize = 64 * 1024;
 /// Characters of one line returned; a longer line is cut and flagged.
 pub const LINE_CAP: usize = 4000;
+/// Maximum bytes of redacted preview text included in a generic oversized
+/// result envelope from `Registry::call` (task #3072).
+pub const RESULT_PREVIEW_CAP: usize = 2048;
+/// Per-call boolean argument that opts out of generic oversized-result
+/// spilling at `Registry::call` (task #3072).
+pub const RESULT_CAP_OPT_OUT_ARG: &str = "full_output";
+
+/// Explicit allowlist of agent-context read, search, and listing tools
+/// eligible for generic oversized-result spilling at `Registry::call` (task
+/// #3072). Machine payloads (`node_config`), self-capping proxies
+/// (`mcp_gateway`), C1 handle producers/readers (`run_cmd`,
+/// `tool_output_read`), cursor-paged contracts (`task_list`,
+/// `event_log_query`), token-budgeted packets (`context_pack`,
+/// `session_packet`), exports/manifests, and mutating tools are intentionally
+/// absent. Pinned by `c2_eligible_allowlist_is_pinned_and_registered` in
+/// `crates/ua-tools/tests/tool_outputs.rs` so joining this list is a
+/// deliberate, reviewed change.
+pub const RESULT_CAP_ELIGIBLE: &[&str] = &[
+    "agent_activity",
+    "agent_list",
+    "check_anomalies",
+    "dash_list",
+    "dash_search",
+    "dash_view",
+    "delegate_list",
+    "deliverable_list",
+    "fs_list",
+    "fs_list_symbols",
+    "fs_read",
+    "fs_search",
+    "fs_search_symbols",
+    "git_diff_staged",
+    "git_worktree_list",
+    "graph_canvas_history",
+    "graph_canvas_read",
+    "graph_expand",
+    "graph_neighbors",
+    "graph_shortest_path",
+    "graph_traverse",
+    "handoff_list",
+    "memory_get",
+    "memory_list",
+    "memory_search",
+    "message_list",
+    "obsidian_active_note",
+    "obsidian_search",
+    "perf_summary",
+    "plan_list",
+    "run_list",
+    "vault_briefing_digest",
+    "vault_links",
+    "vault_list",
+    "vault_query",
+    "vault_read",
+    "vault_search",
+    "web_fetch",
+    "web_search",
+];
+
+/// Whether `tool` name is on the explicit [`RESULT_CAP_ELIGIBLE`] allowlist.
+pub fn result_cap_eligible(tool: &str) -> bool {
+    RESULT_CAP_ELIGIBLE.binary_search(&tool).is_ok()
+}
+
+/// Whether `def` is eligible for generic oversized-result spilling at
+/// `Registry::call` (task #3072): must be declared `read_only` AND listed on
+/// [`RESULT_CAP_ELIGIBLE`]. A write tool's receipt can never turn into a
+/// handle.
+pub fn tool_result_cap_eligible(def: &ToolDef) -> bool {
+    def.read_only && result_cap_eligible(def.name)
+}
+
+/// Largest UTF-8 character boundary in `s` at or before `max` bytes.
+fn floor_char_boundary(s: &str, max: usize) -> usize {
+    if max >= s.len() {
+        return s.len();
+    }
+    let mut i = max;
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Spill an oversized structured tool result into `tool_outputs` (`stream =
+/// "stdout"`, pretty-printed JSON so `tool_output_read` can page and search
+/// line-by-line) and return a bounded `{oversized: true, output_handle, bytes,
+/// preview, ...}` envelope.
+///
+/// Applies only on interactive agent transports (`Transport::Mcp`,
+/// `Transport::Stdio`), only when `tool_result_cap_bytes > 0` and
+/// `tool_output_retention_hours > 0`, and never to excluded tools (either by
+/// outer name or consolidated action route). Fails open to the original
+/// value if serialization or storage fails so a completed call never loses its
+/// result.
+pub(crate) async fn maybe_spill_result(
+    hub: &crate::Hub,
+    caller: &ua_core::Caller,
+    def: &ToolDef,
+    routed_def: Option<&ToolDef>,
+    value: Value,
+) -> Value {
+    use ua_core::identity::Transport;
+    if !matches!(caller.transport, Transport::Mcp | Transport::Stdio) {
+        return value;
+    }
+    let cfg = hub.cfg();
+    let cap = cfg.tool_result_cap_bytes;
+    let hours = cfg.tool_output_retention_hours;
+    if cap == 0 || hours == 0 {
+        return value;
+    }
+    if !tool_result_cap_eligible(def) && !routed_def.is_some_and(tool_result_cap_eligible) {
+        return value;
+    }
+    let tool = def.name;
+    let Ok(compact) = serde_json::to_vec(&value) else {
+        return value;
+    };
+    let wire_bytes = compact.len();
+    if wire_bytes <= cap {
+        return value;
+    }
+    let Ok(pretty) = serde_json::to_string_pretty(&value) else {
+        return value;
+    };
+    let stored_end = floor_char_boundary(&pretty, STORE_CAP);
+    let stored_truncated = stored_end < pretty.len();
+    let (redacted, redactions) = redact_secrets(&pretty[..stored_end]);
+    let total_lines = line_count(&redacted);
+    let preview_end = floor_char_boundary(&redacted, cap.min(RESULT_PREVIEW_CAP));
+    let preview = redacted[..preview_end].to_string();
+
+    let handle = new_handle();
+    let now = jiff::Timestamp::now();
+    let created_at = ua_core::time::format_ts(now);
+    let Ok(expires_ts) = now.checked_add(jiff::SignedDuration::from_hours(hours.min(24 * 30) as i64)) else {
+        return value;
+    };
+    let expires_at = ua_core::time::format_ts(expires_ts);
+    let org_id = caller.org_id.clone();
+    let owner_label = caller.label.clone();
+    let owner_principal_id = caller.principal_id.clone();
+    let tool_owned = tool.to_string();
+    let (h, c, e, content) = (handle.clone(), created_at, expires_at.clone(), redacted);
+    let total_pretty_bytes = pretty.len() as i64;
+    let redactions_i64 = redactions as i64;
+    let write_res = hub
+        .db()
+        .write_async(move |tx| {
+            tool_outputs::purge_expired(tx, &c)?;
+            tool_outputs::insert(
+                tx,
+                &NewOutput {
+                    org_id: &org_id,
+                    handle: &h,
+                    stream: "stdout",
+                    owner_label: &owner_label,
+                    owner_principal_id: owner_principal_id.as_deref(),
+                    tool: &tool_owned,
+                    created_at: &c,
+                    expires_at: &e,
+                    total_bytes: total_pretty_bytes,
+                    stored_truncated,
+                    redactions: redactions_i64,
+                    content: &content,
+                },
+            )?;
+            Ok(())
+        })
+        .await;
+    if let Err(err) = write_res {
+        tracing::warn!(tool, error = %err, "failed to store oversized tool result; returning inline");
+        return value;
+    }
+    json!({
+        "oversized": true,
+        "tool": tool,
+        "output_handle": handle,
+        "bytes": wire_bytes,
+        "total_lines": total_lines,
+        "stored_truncated": stored_truncated,
+        "redactions": redactions,
+        "output_expires_at": expires_at,
+        "preview": preview,
+        "hint": "Use tool_output_read(handle=...) to page or search the redacted pretty-printed JSON stored behind this handle (bytes is the compact wire size), or re-call with full_output=true to return the raw unredacted result inline.",
+    })
+}
 
 /// `tool_outputs.v1`: stored streams behind a handle. Born tenant-scoped
 /// (`org_id NOT NULL`); [`TENANT_PART`] adds the generated organization
@@ -289,11 +477,12 @@ pub fn register(r: &mut Registry) {
     r.add(
         tool(
             "tool_output_read",
-            "Read output a tool cut short. run_cmd returns output_handle when it truncates stdout/stderr; \
-             pass it here to page the full stream (redacted, up to 4 MiB, kept for a limited time) by line \
-             window (offset, limit up to 2000) or to list only lines containing a substring. Only the caller \
-             that ran the command can read its handle. Returns {lines:[{n,text}], total_lines, next_offset, \
-             stored_truncated, redactions, expires_at}.",
+            "Read output a tool cut short or spilled behind an output_handle (from run_cmd or an oversized \
+             read-only tool result). The stored copy is secret-redacted (up to 4 MiB, kept for a limited \
+             time), whereas re-calling the tool with full_output=true returns the raw unredacted value \
+             inline. Pass output_handle here to page by line window (offset, limit up to 2000) or to list \
+             only lines containing a substring. Only the caller that produced the handle can read it. \
+             Returns {lines:[{n,text}], total_lines, next_offset, stored_truncated, redactions, expires_at}.",
             tool_output_read,
         )
         .family("workspace")
