@@ -2647,23 +2647,26 @@ restore + previous build.
 | `families/org.rs` (`require_org_operator` at :168–239), `github/credentials.rs:541`, `governance/lifecycle.rs:1355` | already `require_org_operator` (role in own org, hub owner in `default`); unchanged. |
 | all `Authz::holds(…, Operator/…)` sites (`dispatch/halt.rs:128`, `managed_secrets.rs:874`, `harness_config/mod.rs:1293`, `skill_registry.rs:1261`, `governance/proposals.rs:474`, `tasks/write.rs:556`, `runs.rs:124`, `wake.rs:1386`, `deliverables/files.rs:422`, …) | unchanged: the `org_ok` guard keeps hub authority `default`-only. A grep of `Authz::holds` / `Authz::require` / `require_same_org` is the ratchet for adding a site later. |
 
-**Approval events and the ledger.** `approvals.rs` writes
-`agent.approval.requested` / `.consumed` / `.resolved` / `.refused` to
+**Approval events and the ledger (deferred to `#3106`).** `approvals.rs`
+writes `agent.approval.requested` / `.consumed` / `.resolved` / `.refused` to
 `DEFAULT_ORG` and blanks another organization's labels (`ORG-EVENT-DEFAULT`,
-the `org_guard` legacy cap of 4). A non-default organization that resolves its
-own approvals must see those rows in its own stream and must not put its
-labels, approval ids or payload hashes in `default`: slice B writes the four
-sites with the row's organization, keeps the labels and originator for that
-organization, and removes the `org_guard` legacy entry; `ledger_label` and
-`ledger_originator` (`approvals.rs:104`, `:112`) then have no non-default case.
+the `org_guard` legacy cap of 4). Moving those four sites to the row's
+organization is the right end state so a non-default organization audits its
+own approvals, but the evidence-export code depends on the current layout:
+`CLASS_APPROVALS_IN_DEFAULT_LEDGER`, `cross_org_events`, the receipt binding
+and the redacted `resolved_by: null` rules in `evidence_bundle` and
+`docs/evidence-export.md` all read `ORG-EVENT-DEFAULT` approval rows. That is
+its own design and test change, filed as `#3106`; slice B below does **not**
+move the events and leaves `ledger_label` / `ledger_originator` as they are.
 
 **Operator decisions (2026-12-16).** A hub owner signed into another
 organization holds no hub authority there (rule 2 stands). Slices A and B are
-approved, including moving approval events to the row's organization.
-Approval roles in a non-default organization are **not** hard-coded: each
-organization's owner configures which roles may approve in it (the operator's
-direction is that an organization's permissions and configuration should be
-highly customizable by that organization's owner).
+approved. Moving approval events to the row's organization is approved in
+direction and deferred to `#3106` (finding above). Approval roles in a
+non-default organization are **not** hard-coded: each organization's owner
+configures which roles may approve in it (the operator's direction is that an
+organization's permissions and configuration should be highly customizable
+by that organization's owner).
 
 **Slices (red tier; operator go before each lands).**
 
@@ -2691,10 +2694,11 @@ highly customizable by that organization's owner).
   rules still refuse, a role outside the configured set is refused
   `role_required`, and only the org owner changes the setting.
 
-**Acceptance for `#3102`.** A + B with the two-organization tests above, the
-`#410` blocker assertions flipped in the same PR (they pin the current
-refusals), `crates/ua-tools/tests/memberships.rs`, `approvals_tenant.rs`,
-`deliverables` tenant tests and `org.rs` updated, and a property test that a
+**Acceptance for `#3102`.** A + B with the two-organization tests above
+(`crates/ua-tools/tests/org_3102.rs`), the `#410` blocker assertions flipped
+in the same PR (they pin the current refusals), `crates/ua-tools/tests/memberships.rs`,
+`approvals_tenant.rs`, deliverables tenant tests and `org.rs` kept green, a
+schema part `organization.v2.org_approval_roles`, and a test that a
 non-default caller holds none of the four `Authority` variants in its own or
 any organization.
 
