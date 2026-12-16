@@ -356,6 +356,79 @@ async fn generic_assert_retract_authority_and_ledger_linkage() {
 }
 
 #[tokio::test]
+async fn a_private_bridge_changes_only_its_owners_view() {
+    let (hub, _dir) = hub_with_config(Config::default());
+    let reg = builtin_registry();
+    let owner = caller("builder-1", ActorKind::Agent, Profile::Developer, DEFAULT_ORG);
+    let reader = caller("builder-2", ActorKind::Agent, Profile::Developer, DEFAULT_ORG);
+    let public = |name| seed_node(&hub, DEFAULT_ORG, NodeKind::MemoryNote, name, Visibility::Org, None);
+    let start = public("start");
+    let next = public("next");
+    let end = public("end");
+    let connect = async |src: &str, dst: &str, weight: f64| {
+        reg.call(
+            &hub,
+            &owner,
+            "graph_edge_assert",
+            json!({
+                "src_id": src, "dst_id": dst, "kind": "extends", "weight": weight
+            }),
+        )
+        .await
+        .unwrap();
+    };
+    connect(&start, &next, 1.0).await;
+    let view = async |who: &Caller| {
+        let mut result = json!({});
+        for (tool, args) in [
+            ("graph_neighbors", json!({"node_id":start, "direction":"out", "limit":1})),
+            ("graph_neighbors", json!({"node_id":end, "direction":"in", "limit":1})),
+            (
+                "graph_traverse",
+                json!({"seed_ids":[start], "direction":"out", "max_hops":2,
+                "max_degree_per_node":1, "max_visited_edges":2, "skip_hubs_over":1}),
+            ),
+            ("graph_shortest_path", json!({"from_id":start, "to_id":end})),
+            ("graph_expand", json!({"seeds":[{"node_id":start,"weight":1.0}]})),
+        ] {
+            let key = if args["direction"] == "in" { "incoming" } else { tool };
+            result[key] = reg.call(&hub, who, tool, args).await.unwrap();
+        }
+        result
+    };
+    let before = view(&reader).await;
+    assert_eq!(before["graph_neighbors"]["node"]["id"], start);
+    assert_eq!(before["graph_neighbors"]["neighbors"][0]["node"]["id"], next);
+    assert_eq!(before["graph_traverse"]["visited_edges"], 1);
+    assert_eq!(before["graph_shortest_path"]["found"], false);
+    assert_eq!(before["graph_expand"]["graph"]["edges"], 1);
+
+    let hidden = seed_node(
+        &hub,
+        DEFAULT_ORG,
+        NodeKind::MemoryNote,
+        "bridge",
+        Visibility::Private,
+        Some((OwnerType::Agent, "builder-1")),
+    );
+    // A heavier first hop would displace the public link if filtered after LIMIT.
+    connect(&start, &hidden, 10.0).await;
+    connect(&hidden, &end, 10.0).await;
+    assert_eq!(view(&reader).await, before, "including cursors, counts, scores and truncation");
+    let authorized = view(&owner).await;
+    assert_eq!(authorized["graph_neighbors"]["neighbors"][0]["node"]["id"], hidden);
+    assert_eq!(authorized["graph_shortest_path"]["hops"], 2);
+    assert_eq!(authorized["graph_expand"]["graph"]["edges"], 3);
+    let denied = async |id: &str| {
+        reg.call(&hub, &reader, "graph_shortest_path", json!({"from_id":start,"to_id":id}))
+            .await
+            .unwrap_err()
+            .to_string()
+    };
+    assert_eq!(denied(&hidden).await, denied("missing").await);
+}
+
+#[tokio::test]
 async fn cross_org_zero_oracle_and_non_default_org_write_refusal() {
     let (hub, _dir) = hub_with_config(Config::default());
     let reg = builtin_registry();
