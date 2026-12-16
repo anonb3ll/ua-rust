@@ -343,8 +343,6 @@ them and the allow-list profiles do not.
 | Tool or route | Disposition | Callers found | Waits for, and what to use meanwhile |
 |---|---|---|---|
 | The six `horizon2_*` tools | Defer | None (the Python hub's Integrations pane only) | The family review above, then a crate of its own with the reviewed-server table, the connector catalog (packages and their manifests) and the importer mapping. Until then `ua import python-hub` lists `governed_servers` among its unmapped tables. Nothing here consumes a connector authorization yet |
-| `org_proposal` | Drop (task #3068) | One: an operator's proposal-register script reads `/api/org-proposals` | Merged into work proposals: the Python tool recorded a proposed organization change and a human decision, and its `apply` only marked the proposal applied. File the change as a work proposal (`coordination_manage` action `work_proposal_file`). `ua import python-hub` lists `org_proposals` among its unmapped tables. Answers `not_implemented` until the deferred entry is replaced by a dropped-tool refusal (task #3098) |
-| `GET /api/org-proposals`, `GET /api/org-proposals/{id}` | Drop (task #3068) | The same script | Read work proposals instead: `GET /api/work-proposals` and `GET /api/work-proposals/{id}`. Answer `501` with `capability: "org_proposals"` until task #3098 |
 | `GET /api/proposals` | Defer | The same script | Answers `501` with `capability: "learning_proposals"`. In the Python hub it lists pending learning and skill-cluster proposals from the vault inbox. `propose_session_learnings` files its proposals there as notes; read them with `vault_list` and `vault_read` |
 | `GET /api/work-proposals`, `GET /api/work-proposals/{id}` | Keep | The same script | Done: `coordination_manage` actions `work_proposal_list` (query `status`, `proposer`, `limit`) and `work_proposal_get`, with the Python request and response shapes; an unknown query parameter is a `400` and an unknown proposal a `404` |
 
@@ -353,11 +351,17 @@ them and the allow-list profiles do not.
 The maintainer approved every row below as Drop on 2026-12-16 (task #3069),
 after the 2026-12-10 proposal (task #2926). None is registered today.
 
-**What a caller gets.** For one release, each dropped name answers with a
-refusal that names its replacement, as the dropped consolidated-tool actions
-already do (`action_not_ported`, above). The release after that, the refusals
-are removed and the name is simply unknown. The refusal stubs are task #3098.
-Old skills and scripts then fail with a pointer instead of a puzzle.
+**What a caller gets (task #3098).** For one release, a call to a dropped tool
+name answers `invalid_argument` with reason code `tool_not_ported` (`400` over
+`/api/tools/{name}`) and a message that names the replacement, as the dropped
+consolidated-tool actions do (`action_not_ported`, above). The names are not
+registered: they are absent from `tools/list`, every profile and the catalog,
+and a call parks no approval and writes no `tool_calls` row. A dropped HTTP
+route answers `404` with reason code `route_not_ported` behind the usual
+authentication, and never reads the request body. The table is
+`routes::missing_tool` in `ua-tools` and `api::retired_route` in `ua-server`.
+The release after that, the hints are removed and the name is simply unknown.
+Old skills and scripts meanwhile fail with a pointer instead of a puzzle.
 
 | Tool or route | Disposition | Callers found | Why dropped | Instead |
 |---|---|---|---|---|
@@ -372,6 +376,8 @@ Old skills and scripts then fail with a pointer instead of a puzzle.
 | `browser_derive_task_reference` | Drop | Docs only | No authenticated producer client exists; the Python hub had already taken it out of its default profile | None |
 | `cloud_worker_recover` | Drop | None | Not every tool: it restarted the Python hub's own private cloud worker through `gcloud_ops`. Cloud executors are deferred (above) | The `gcloud` CLI |
 | `POST /api/llm/v1/chat/completions` (the LLM broker) | Drop | None outside the Python hub | Non-goal: no model calls made by the hub | Agents call their providers directly, under their own credentials and budgets |
+| `org_proposal` | Drop (task #3068) | One: an operator's proposal-register script reads `/api/org-proposals` | Merged into work proposals: the Python tool recorded a proposed organization change and a human decision, and its `apply` only marked the proposal applied. `ua import python-hub` lists `org_proposals` among its unmapped tables | `coordination_manage` action `work_proposal_file`; a verified human decides it with `work_proposal_decide` |
+| `/api/org-proposals`, `/api/org-proposals/{id}` | Drop (task #3068) | The same script | Follows `org_proposal`. The script already treats a `404` as an absent capability | `GET /api/work-proposals` and `GET /api/work-proposals/{id}` |
 
 ## Planning actions in `goal_manage` and `plan_manage` (task #3069)
 
