@@ -17,3 +17,10 @@
 # warning; `terminate-after` is how many periods pass before it is killed.
 [profile.default]
 slow-timeout = { period = "120s", terminate-after = 3 }
+
+# The shutdown supervisor reserves the final three seconds for TERM,
+# KILL and recording receipts. Extending the outer deadline only delays
+# TERM. Keep other tests off this runner during the real process drain.
+[[profile.default.overrides]]
+filter = 'package(ua-tools) & binary(dispatch_shutdown) & test(=runs_in_flight_end_with_a_hub_shutdown_receipt_and_no_grandchild)'
+threads-required = "num-test-threads"

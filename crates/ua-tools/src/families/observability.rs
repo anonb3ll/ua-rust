@@ -1030,8 +1030,9 @@ struct DbFacts {
     /// The default organization's only.
     last_delivery: Option<(String, Option<String>)>,
     quick_check: Option<String>,
-    /// The reader organization's registered nodes, or why they could not be
-    /// read.
+    /// Observation time shared by fleet status and the displayed ages.
+    fleet_at: Timestamp,
+    /// The reader organization's registered nodes, or why they could not be read.
     fleet: Result<nodes::Fleet, String>,
     /// Idempotency receipts the `idempotency.v2.tenant_keys` rebuild kept in
     /// the default organization under an organization prefix no single
@@ -1103,6 +1104,8 @@ fn db_facts(c: &Connection, cfg: &Config, org: &str, deep: bool) -> UaResult<DbF
     let embedder_state = super::memory::doctor::inspect_embedder_for_doctor(cfg, allow_remote_embedder);
     let mem_counts = ua_memory::embedding_freshness_counts(c, org, embedder_state.active_identity.as_deref())
         .unwrap_or_default();
+    // Grade and describe each heartbeat at the same observation time.
+    let fleet_at = cfg.clock.timestamp();
     Ok(DbFacts {
         journal_mode: c.query_row("PRAGMA journal_mode", [], |r| r.get(0))?,
         page_count: pragma_i64(c, "page_count")?,
@@ -1124,7 +1127,8 @@ fn db_facts(c: &Connection, cfg: &Config, org: &str, deep: bool) -> UaResult<DbF
             .unwrap_or(0),
         last_delivery,
         quick_check,
-        fleet: nodes::fleet(c, org, Timestamp::now()).map_err(|e| e.to_string()),
+        fleet_at,
+        fleet: nodes::fleet(c, org, fleet_at).map_err(|e| e.to_string()),
         idempotency_unplaced: (org == ua_core::DEFAULT_ORG)
             .then(|| crate::families::idempotency::unplaced_rows(c).ok())
             .flatten(),
@@ -2168,7 +2172,7 @@ fn fleet_nodes_check(facts: &DbFacts, require_acceptance: bool, hub_reader: bool
             return finding("fleet_nodes", UNKNOWN, format!("cannot read the node registry: {e}"), gate);
         }
     };
-    let now = Timestamp::now().as_second();
+    let now = facts.fleet_at.as_second();
     let describe = |n: &nodes::FleetNode| match n.last_heartbeat.as_deref().and_then(parse_ts) {
         Some(beat) if beat.as_second() > now => {
             format!(
