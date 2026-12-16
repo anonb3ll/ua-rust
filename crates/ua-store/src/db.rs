@@ -553,11 +553,50 @@ pub struct WriteTx<'c> {
     /// written it (`crate::ledger`, `ACTOR_MARKER_CHANNEL`), so later
     /// appends in the same transaction skip the lookup.
     pub(crate) actor_marker: Option<i64>,
+    /// Nesting depth for [`WriteTx::savepoint`] so nested savepoints get
+    /// distinct SQLite savepoint names.
+    savepoint_depth: u32,
 }
 
 impl WriteTx<'_> {
     pub(crate) fn deadline_slot(&self) -> Option<Arc<AtomicU64>> {
         self.deadline.as_ref().map(Arc::clone)
+    }
+
+    /// Run `f` inside a named SQLite savepoint of this transaction (task #3094).
+    ///
+    /// On `Ok`, the savepoint is released into the enclosing transaction. On
+    /// `Err`, both SQLite writes and in-memory `pending`/`surviving` ledger
+    /// queues plus the cached `actor_marker` written inside `f` are rolled back
+    /// so a best-effort sub-operation that fails never leaves orphan rows,
+    /// orphan ledger events, or ghost broadcast events when the outer
+    /// transaction commits.
+    pub fn savepoint<T>(&mut self, f: impl FnOnce(&mut WriteTx<'_>) -> UaResult<T>) -> UaResult<T> {
+        let depth = self.savepoint_depth;
+        let name = format!("ua_tx_sp_{depth}");
+        let pending_len = self.pending.len();
+        let surviving_len = self.surviving.len();
+        let saved_actor_marker = self.actor_marker;
+        self.tx.execute_batch(&format!("SAVEPOINT {name}"))?;
+        self.savepoint_depth = depth.saturating_add(1);
+        let outcome = f(self);
+        self.savepoint_depth = depth;
+        match outcome {
+            Ok(v) => {
+                self.tx.execute_batch(&format!("RELEASE SAVEPOINT {name}"))?;
+                Ok(v)
+            }
+            Err(e) => {
+                self.pending.truncate(pending_len);
+                self.surviving.truncate(surviving_len);
+                self.actor_marker = saved_actor_marker;
+                // SQLite requires releasing after `ROLLBACK TO` so the
+                // savepoint does not remain active on the stack.
+                let _ =
+                    self.tx.execute_batch(&format!("ROLLBACK TO SAVEPOINT {name}; RELEASE SAVEPOINT {name}"));
+                Err(e)
+            }
+        }
     }
 }
 
@@ -592,6 +631,7 @@ fn run_write<T>(
             surviving: Vec::new(),
             actor: actor.clone(),
             actor_marker: None,
+            savepoint_depth: 0,
         };
         let out = f(&mut wtx);
         let WriteTx { tx, pending, surviving, .. } = wtx;
@@ -630,6 +670,7 @@ fn record_surviving(
             surviving: Vec::new(),
             actor,
             actor_marker: None,
+            savepoint_depth: 0,
         };
         for ev in events {
             crate::ledger::append(&mut wtx, ev)?;
@@ -1046,5 +1087,66 @@ mod tests {
         drop(release);
         threads.into_iter().for_each(|t| t.join().unwrap());
         db.ping_with_timeout(Duration::from_millis(200)).unwrap();
+    }
+
+    #[test]
+    fn write_tx_savepoint_rolls_back_rows_and_pending_events_without_aborting_outer_tx() {
+        let db = Db::open_in_memory(&[crate::ledger::SCHEMA, PART]).unwrap();
+        let mut rx = db.subscribe();
+        db.write(|tx| {
+            tx.execute("INSERT INTO t (v) VALUES (1)", [])?;
+            let outer_ev = crate::ledger::append(
+                tx,
+                EventInput::new("default", "agent.test.outer", serde_json::json!({ "ok": true }))
+                    .by("tester"),
+            )?;
+            assert!(outer_ev.is_some());
+
+            let err = tx
+                .savepoint(|sp| {
+                    sp.execute("INSERT INTO t (v) VALUES (2)", [])?;
+                    let inner_ev = crate::ledger::append(
+                        sp,
+                        EventInput::new("default", "agent.test.inner", serde_json::json!({ "ok": false }))
+                            .by("tester"),
+                    )?;
+                    assert!(inner_ev.is_some());
+                    Err::<(), _>(UaError::internal("simulated inner failure"))
+                })
+                .unwrap_err();
+            assert!(err.to_string().contains("simulated inner failure"));
+
+            tx.execute("INSERT INTO t (v) VALUES (3)", [])?;
+            Ok(())
+        })
+        .unwrap();
+
+        db.read(|c| {
+            let mut stmt = c.prepare("SELECT v FROM t ORDER BY v")?;
+            let vals: Vec<String> = stmt.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            assert_eq!(vals, vec!["1", "3"], "rolled-back savepoint row must not persist");
+            let inner_count: i64 =
+                c.query_row("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.test.inner'", [], |r| {
+                    r.get(0)
+                })?;
+            let outer_count: i64 =
+                c.query_row("SELECT COUNT(*) FROM event_log WHERE channel = 'agent.test.outer'", [], |r| {
+                    r.get(0)
+                })?;
+            assert_eq!(inner_count, 0, "rolled-back savepoint ledger event must not persist");
+            assert_eq!(outer_count, 1, "outer ledger event must persist");
+            Ok(())
+        })
+        .unwrap();
+
+        let mut channels = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            channels.push(ev.channel);
+        }
+        assert!(channels.iter().any(|c| c == "agent.test.outer"), "outer event must broadcast: {channels:?}");
+        assert!(
+            !channels.iter().any(|c| c == "agent.test.inner"),
+            "rolled-back savepoint event must not broadcast: {channels:?}"
+        );
     }
 }

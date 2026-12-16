@@ -222,3 +222,168 @@ async fn ua_usage_hook_posts_harness_reported_usage_without_double_counting_stop
     ct.cancel();
     server.abort();
 }
+
+/// Task #3094: `ua usage hook` keeps windows pending across transient network
+/// failures (retrying cleanly on the next call without double-counting) and
+/// settles non-retryable 4xx / MCP client refusals (such as
+/// `idempotency_conflict`) out of `pending` so they do not re-post forever.
+#[cfg(feature = "mcp-server")]
+#[tokio::test]
+async fn ua_usage_hook_retries_network_errors_and_settles_non_retryable_refusals() {
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::process::Stdio;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use secrecy::SecretString;
+    use serde_json::json;
+    use tokio_util::sync::CancellationToken;
+    use ua_core::identity::Transport;
+    use ua_core::{ActorKind, Caller, Config, Profile};
+    use ua_server::AppState;
+    use ua_tools::{Hub, builtin_registry};
+
+    const AGENT_TOKEN: &str = "builder-usage-hook-token-3094";
+
+    let dir = TempDir::new().unwrap();
+    let claude_dir = dir.path().join("claude-projects");
+    let state_dir = dir.path().join("hook-state");
+    let proj = claude_dir.join("proj-3094");
+    fs::create_dir_all(&proj).unwrap();
+
+    // Closed port for simulating a transient hub outage.
+    let closed_probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_addr = closed_probe.local_addr().unwrap();
+    drop(closed_probe);
+    let dead_url = format!("http://{closed_addr}/mcp");
+
+    // Live ephemeral hub on a second free loopback port.
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let mut cfg = Config::for_home(dir.path().join("hub"));
+    cfg.bind = addr;
+    cfg.enforce_auth = true;
+    cfg.agent_tokens = Some(SecretString::from(format!("builder-1:{AGENT_TOKEN}")));
+    cfg.human_identities = vec!["operator".into()];
+    cfg.profiles.insert("builder-1".into(), "developer".into());
+    let hub = Hub::open(cfg).unwrap();
+    ua_tools::people::bootstrap(&hub).unwrap();
+    let state = AppState::new(hub.clone(), Arc::new(builtin_registry()));
+
+    let ct = CancellationToken::new();
+    let server_ct = ct.clone();
+    let server_state = state.clone();
+    let server = tokio::spawn(async move {
+        let _ = ua_server::serve_http(server_state, server_ct).await;
+    });
+    for _ in 0..80 {
+        if ua_server::listen::probe_loopback(addr, Duration::from_millis(50)).is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let live_url = format!("http://{addr}/mcp");
+
+    let t_msg = jiff::Timestamp::now() - jiff::SignedDuration::from_secs(15);
+    let transcript = proj.join("sess-retry-3094.jsonl");
+    fs::write(
+        &transcript,
+        format!(
+            r#"{{"type":"assistant","timestamp":"{t_msg}","message":{{"id":"msg-r1","model":"claude-sonnet-4-5","usage":{{"input_tokens":150,"output_tokens":35}}}}}}"#,
+        ),
+    )
+    .unwrap();
+
+    let run_hook = |url: String, payload: Value| {
+        let state_dir = state_dir.clone();
+        let claude_dir = claude_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut child = Command::new(ua_bin())
+                .args([
+                    "usage",
+                    "hook",
+                    "--force",
+                    "--hub-url",
+                    &url,
+                    "--state-dir",
+                    state_dir.to_str().unwrap(),
+                    "--claude-dir",
+                    claude_dir.to_str().unwrap(),
+                ])
+                .env("UA_AGENT_BEARER_TOKEN", AGENT_TOKEN)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.as_mut().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "hook failed: {}", String::from_utf8_lossy(&out.stderr));
+        })
+    };
+
+    let state_file = state_dir.join("sess-retry-3094.json");
+    let read_pending = || -> Vec<Value> {
+        let v: Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+        v["pending"].as_array().cloned().unwrap_or_default()
+    };
+
+    // 1. Stop against unreachable hub keeps the window in `pending`.
+    run_hook(dead_url, json!({ "hook_event_name": "Stop", "session_id": "sess-retry-3094" })).await.unwrap();
+    let pending = read_pending();
+    assert_eq!(pending.len(), 1, "network failure must keep window pending: {pending:?}");
+
+    // 2. Retry against the live hub delivers the queued window and drains `pending`.
+    run_hook(live_url.clone(), json!({ "hook_event_name": "Stop", "session_id": "sess-retry-3094" }))
+        .await
+        .unwrap();
+    assert!(read_pending().is_empty(), "delivered window must be settled out of pending");
+
+    // 3. Re-queue the exact same window AFTER mutating the transcript so the
+    //    re-measured payload differs under the same idempotency_key -> hub
+    //    refuses with `idempotency_conflict`, which must settle out of `pending`
+    //    instead of retrying forever.
+    fs::write(
+        &transcript,
+        format!(
+            r#"{{"type":"assistant","timestamp":"{t_msg}","message":{{"id":"msg-r1","model":"claude-sonnet-4-5","usage":{{"input_tokens":999,"output_tokens":77}}}}}}"#,
+        ),
+    )
+    .unwrap();
+    let mut saved: Value = serde_json::from_str(&fs::read_to_string(&state_file).unwrap()).unwrap();
+    saved["pending"] = Value::Array(pending);
+    fs::write(&state_file, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    run_hook(live_url, json!({ "hook_event_name": "Stop", "session_id": "sess-retry-3094" })).await.unwrap();
+    assert!(read_pending().is_empty(), "non-retryable idempotency_conflict must be settled out of pending");
+    let report_log = fs::read_to_string(state_dir.join("report.log")).unwrap();
+    assert!(report_log.contains("settled_refusal:"), "expected settled_refusal in report.log: {report_log}");
+
+    let op = Caller {
+        label: "operator".into(),
+        kind: ActorKind::Human,
+        profile: Profile::Coordinator,
+        enforce_profile: true,
+        session_key: None,
+        transport: Transport::Http,
+        org_id: ua_core::DEFAULT_ORG.into(),
+        principal_kind: None,
+        principal_id: None,
+    };
+    let rollup =
+        state.registry.call(&hub, &op, "cost_rollup", json!({ "group_by": "session" })).await.unwrap();
+    let grp = rollup["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == "sess-retry-3094")
+        .expect("sess-retry-3094 group");
+    assert_eq!(grp["events"], 1, "{rollup}");
+    assert_eq!(grp["input_tokens"], 150, "{rollup}");
+
+    ct.cancel();
+    server.abort();
+}
