@@ -37,7 +37,7 @@ These are the 24 `&[Authority::Operator]` sites in `crates/ua-tools/src` on main
 | Site | Action | Why it stays at the hub |
 | --- | --- | --- |
 | `families/dispatch/halt.rs:117` | Global kill switch and cross-org targeting | Reaches every organization. |
-| `approvals.rs:1113` | Approving a budget override | Left as it is here. #414 already lets the org owner approve in its own organization through `approval_roles`, and this change does not touch that file, to avoid a conflict. |
+| `approvals.rs:1113` | Approving a budget override | Left as it is here, and this change does not touch that file, to avoid a conflict. #414 already lets the org owner approve a budget override in its own organization. It does so on the `org_owner` role specifically, not through `approval_roles`, which matches the rule here. |
 | `families/capability.rs:306` | Seeing hub boundaries (the program allowlist) | Hub configuration. |
 | `families/continuity/conversation.rs:96`, `:107` | Reading every mailbox or conversation | Every organization's mail. |
 | `families/messaging.rs:513` | Reading all mail | Every organization's mail. |
@@ -53,6 +53,18 @@ These are the 24 `&[Authority::Operator]` sites in `crates/ua-tools/src` on main
 | `families/skill_registry.rs:1261` | Adding or revoking a skill source, yanking a version | The hub fetches skill sources. This needs its own design before an owner may add sources. |
 | `families/vault/mod.rs:147` | Vault operator view | The hub host's vault. |
 
+## Not covered here
+
+Checks that combine Operator with `LifecycleOperator` or `LocalTrustReader` are a separate family: 26 sites on main 93ef40af, many of them on nodes. Exceptions: the `task_claim_release` check, which is changed above, and the mailbox reads (`conversation.rs:107`, `messaging.rs:513`), which are listed as hub-scoped.
+
+The rest are classified in follow-up task #3111. That task starts with `governance/lifecycle.rs:885` (`agent_pause`, `agent_resume`, `agent_terminate`, `agent_retire`), because the Control Center tells an org owner to pause its interactive agents during an emergency stop.
+
+A suspended organization's owner holds no operator authority. Its organization-wide reads, such as the org-wide cost rollup, fall back to its own scope. That is intentional: suspension leaves an owner read-only, and organization-wide reads use operator authority here.
+
+## Re-checking on the writing transaction
+
+Every org-scoped write re-reads the owner's membership on the transaction that commits it: the kill switch, `budget_override_revoke`, `cost_record` when it uses operator authority, `deliverable_release_cancel`, `task_claim_release` for an owner, `work_proposal_file` for another identity, and the quarantine clear. An owner demoted or removed between the first check and the write acts no more. A failed membership read is an error, never a narrower answer.
+
 ## Tests
 
 In `crates/ua-tools/tests/dispatch_kill_switch.rs`:
@@ -64,3 +76,5 @@ In `crates/ua-tools/tests/dispatch_kill_switch.rs`:
   - A demoted owner is refused, because the membership is re-read.
   - No refused call engages either switch, and the hub operator still toggles the organization from the default organization.
 - `org_owner_clears_a_task_quarantine_in_its_own_org`: the owner clears the quarantine, and an `org_admin` is refused with `untrusted_clear_needs_human`.
+- `suspended_org_owner_holds_no_operator_authority`: a suspended organization's owner cannot engage the switch.
+- `org_owner_reads_org_wide_cost_and_releases_claims_in_its_own_org`: the owner's `cost_rollup` has org scope and an `org_admin`'s has own scope. The owner releases another agent's claim as `human_operator`, and an `org_admin` is refused.
