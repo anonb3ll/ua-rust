@@ -8,6 +8,7 @@ use ua_core::{Caller, Config, UaError, UaResult};
 use ua_store::{Db, WriteTx};
 
 use super::embed::{self, BruteForceIndex, VectorIndex, embedder_for_org};
+use super::entities;
 use super::note::{
     self, Eligibility, Note, SUPERSEDED_BY_HUMAN_TAG, assert_privileged, embed_text, emit, json_opt,
     json_text, ledger_label, ledger_text, linked_note, text_sha, verified, write_author,
@@ -804,6 +805,16 @@ fn update(
         ],
     )?;
     note::stamp_versions(tx, org, id, since, ts)?;
+    let narrowed = final_vis.reach() < old_vis.reach();
+    entities::replace_for_note(
+        tx,
+        org,
+        id,
+        final_title.as_deref(),
+        &final_content,
+        &final_tags,
+        narrowed.then_some(ts),
+    )?;
     let saved = note::require_unscoped(tx, org, id)?;
     let revision = saved.revision();
     let vis = saved.visibility.as_str();
@@ -1047,6 +1058,7 @@ fn create(
     if let Some(episode_key) = &p.episode_key {
         ua_store::memory_episodes::set_episode_key(tx, org, &id, episode_key)?;
     }
+    entities::replace_for_note(tx, org, &id, p.title.as_deref(), &p.content, &tags, None)?;
 
     if let Some(target) = &target {
         // Invalidate, never delete: the old note keeps its content and
@@ -1073,6 +1085,7 @@ fn create(
             )));
         }
         note::stamp_versions(tx, org, &target.id, since, ts)?;
+        entities::retire_for_note(tx, org, &target.id, ts)?;
         emit(
             tx,
             org,

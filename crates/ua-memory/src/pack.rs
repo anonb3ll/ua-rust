@@ -1,24 +1,28 @@
-//! `context_pack`, slices P2 and P3 (`docs/memory.md` §6): the memory an
+//! `context_pack`, slices P2–P6 (`docs/memory.md` §6): the memory an
 //! agent should start a task with, cut to a token budget.
 //!
-//! Five sections, in this order:
+//! Six sections, in this order:
 //!
 //! 1. **task**: notes carrying the evidence ref `task:<id>`, highest salience
 //!    first, ties by note id;
-//! 2. **title**: notes the scoped BM25 leg of `memory_search` matches for the
+//! 2. **entity**: notes matching the task's id, branch, or project via
+//!    `memory_entities` (`task`, then `branch`, then `project`; highest
+//!    salience first within each kind, ties by note id; skipped under a
+//!    narrowed session grant per `docs/memory.md` §3, task #3113);
+//! 3. **title**: notes the scoped BM25 leg of `memory_search` matches for the
 //!    task's title plus the query (AND pass first, then OR), ties by note id.
-//!    Together with the task section it stands for the design's first
-//!    section (notes tied to the task);
-//! 3. **decisions**: notes tagged `decision` with salience at least
+//!    Together with the task and entity sections it stands for the design's
+//!    first section (notes tied to the task);
+//! 4. **decisions**: notes tagged `decision` with salience at least
 //!    [`DECISION_MIN_SALIENCE`] at `org` visibility, owned by a verified human
 //!    (`owner_type = 'human'`, `owner_verified = 1`) or confirmed by one (a
 //!    `helpful` row in `memory_feedback_events` from a verified human),
 //!    highest salience first, ties by note id. The design's `team` reach waits
 //!    for `memory.scope.v2`: no note can be `team`-visible yet, so there is no
 //!    team to resolve.
-//! 4. **episodes**: the caller's own episode notes (`memory_distill`) from
+//! 5. **episodes**: the caller's own episode notes (`memory_distill`) from
 //!    the last 14 days, newest first, ties by note id.
-//! 5. **contradictions**: the far side of each open, accepted contradiction
+//! 6. **contradictions**: the far side of each open, accepted contradiction
 //!    touching a note already in the pack, after episodes, deduplicated,
 //!    eligible far sides only, deterministic order (`docs/memory.md` §6
 //!    section 4, task #3055). Proposed contradictions are never included.
@@ -75,6 +79,8 @@ use super::search::{lexical_leg, round9, store_eligibility};
 pub const MAX_BUDGET: i64 = 200_000;
 /// Most task-linked candidates considered.
 const TASK_CANDIDATES: i64 = 200;
+/// Most entity-matched candidates considered.
+const ENTITY_CANDIDATES: i64 = 200;
 /// Most decision candidates considered.
 const DECISION_CANDIDATES: i64 = 200;
 /// Most episodes considered and the age window the design gives them.
@@ -96,6 +102,16 @@ pub struct PackRequest {
     /// reader's own organization. Its terms join `query` for the title
     /// section.
     pub task_title: Option<String>,
+    /// The task's branch, resolved in the reader's own organization, for the
+    /// entity-match section (`task` -> `branch` -> `project`).
+    pub task_branch: Option<String>,
+    /// The task's project, resolved in the reader's own organization, for the
+    /// entity-match section (`task` -> `branch` -> `project`).
+    pub task_project: Option<String>,
+    /// Skip the entity-match section (set under a narrowed `SessionGrant`,
+    /// `docs/memory.md` §3: task-bound session credentials read only notes
+    /// tied by a `task:<id>` evidence ref, never by entity match).
+    pub skip_entity_matches: bool,
     /// Extra search text for the title section.
     pub query: Option<String>,
     /// Token budget, 1..=[`MAX_BUDGET`].
@@ -134,6 +150,32 @@ fn task_note_ids(conn: &Connection, elig: &Eligibility, task_id: i64) -> UaResul
         &format!("task:{task_id}"),
         TASK_CANDIDATES,
     )
+}
+
+/// Entity-matched note refs for a task's id, branch, and project, through
+/// `ua-store`'s scoped repository read under the exact same eligibility.
+fn entity_matches(
+    conn: &Connection,
+    elig: &Eligibility,
+    req: &PackRequest,
+) -> UaResult<Vec<memory_lexical::EntityMatchRef>> {
+    if req.skip_entity_matches {
+        return Ok(Vec::new());
+    }
+    let mut keys: Vec<(String, String)> = Vec::new();
+    if let Some(t) = req.task_id {
+        keys.push(("task".into(), t.to_string()));
+    }
+    if let Some(b) = req.task_branch.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        keys.push(("branch".into(), b.to_lowercase()));
+    }
+    if let Some(p) = req.task_project.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        keys.push(("project".into(), p.to_lowercase()));
+    }
+    if keys.is_empty() {
+        return Ok(Vec::new());
+    }
+    memory_lexical::entity_matched_refs_scoped(conn, &store_eligibility(elig), &keys, ENTITY_CANDIDATES)
 }
 
 /// Query tokens for the title section: the task title's words, then the
@@ -212,6 +254,17 @@ fn candidates(
         for id in task_note_ids(conn, elig, t)? {
             out.push(Candidate { id, section: "task", why: format!("evidence ref task:{t}") });
         }
+    }
+    let taken: HashSet<String> = out.iter().map(|c| c.id.clone()).collect();
+    for m in entity_matches(conn, elig, req)? {
+        if taken.contains(&m.id) {
+            continue;
+        }
+        out.push(Candidate {
+            id: m.id,
+            section: "entity",
+            why: format!("entity match {}:{}", m.kind, m.value),
+        });
     }
     if !tokens.is_empty() {
         title_candidates(conn, elig, tokens, &mut out)?;
