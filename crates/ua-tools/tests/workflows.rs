@@ -121,10 +121,37 @@ async fn list_shows_definitions_and_flags_bad_ones() {
     assert_eq!(list.len(), 2);
     let good = list.iter().find(|w| w["name"] == "make-and-note").unwrap();
     assert_eq!(good["steps"], json!(["make", "note"]));
+    assert_eq!(good["needs"], json!({"make": [], "note": ["make"]}));
     assert_eq!(good["inputs"], json!(["title", "target"]));
     let bad = list.iter().find(|w| w["name"] == "bad").unwrap();
     assert_eq!(bad["description"], "(unparseable definition)");
     assert!(bad["error"].as_str().unwrap().contains("curated"));
+}
+
+#[tokio::test]
+async fn unrelated_branch_reference_is_rejected_before_any_step_runs() {
+    let h = H::new();
+    let builder = agent("builder-1");
+    let yaml = r#"
+steps:
+  - { name: start, tool: task_add, args: { title: start } }
+  - { name: left, tool: task_add, args: { title: left } }
+  - { name: right, tool: task_add, needs: [start], args: { title: right } }
+  - name: join
+    needs: [left, right]
+    tool: task_add
+    args: { title: "join {{ steps.left.id }} {{ steps.right.id }}" }
+"#;
+    h.def("branches", yaml);
+    let out = h.ok(&builder, "workflow_list", json!({})).await;
+    assert_eq!(
+        out["workflows"][0]["needs"],
+        json!({"start": [], "left": ["start"], "right": ["start"], "join": ["left", "right"]})
+    );
+    h.def("branches", &yaml.replace("[left, right]", "[right]"));
+    let error = h.err(&builder, "workflow_run", json!({"name": "branches"})).await;
+    assert!(error.to_string().contains("steps.left.id"), "{error}");
+    assert_eq!(h.task_count().await, 0);
 }
 
 #[tokio::test]

@@ -14,6 +14,13 @@ documented in `crates/ua-tools/src/families/workflows/mod.rs`, and
 load, call only curated step tools, and pass only arguments those tools
 accept.
 
+A workflow can contain up to 64 steps. Use `needs: [tests, docs]` to name
+the earlier steps a step depends on. An omitted or empty list depends on the
+previous step, except at the start. A template may read outputs from those
+dependencies and their ancestors. The hub rejects a reference to an unrelated
+branch when loading the file. Use `workflow_list` to inspect the resolved
+`needs` map. Execution remains sequential and stops on failure.
+
 Changes from the Python definitions:
 
 - `smoke-echo`: no `retries` on the `run_cmd` step. This hub retries only

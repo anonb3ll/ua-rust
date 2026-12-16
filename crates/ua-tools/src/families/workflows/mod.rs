@@ -17,6 +17,7 @@
 //!     args: { command: "echo {{ inputs.message }}" }
 //!   - name: vet
 //!     tool: run_cmd_check
+//!     needs: [echo]           # omitted or empty means the previous step
 //!     args: { command: "echo {{ steps.echo.stdout }}" }
 //!     retries: 1              # 0-3, read-only tools only; refusals and
 //!                             # approvals are never retried
@@ -358,7 +359,7 @@ pub fn register(r: &mut Registry) {
         tool(
             "workflow_list",
             "List the reviewed YAML workflow definitions in the hub's workflow directory: \
-             {workflows: [{name, description, steps, inputs}]}. Definitions are code; change them by review.",
+             {workflows: [{name, description, steps, inputs, needs}]}. Definitions are code; change them by review.",
             workflow_list,
         )
         .family("workflows")
