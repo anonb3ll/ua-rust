@@ -60,7 +60,9 @@ the same entry points that operators and agents use.
    completeness within the declared scope and interval. It rejects tampered
    or incomplete bundles and reports asserted, unavailable, and unhashed
    legacy evidence explicitly. Keep private content out of the export unless
-   the auditor is authorized to see it.
+   the auditor is authorized to see it. The proposed
+   [release handoff proof](artifact-handoff.md) describes how to distinguish
+   two attempts on the same task without exposing private correspondence.
 
 ## Measure improvement
 

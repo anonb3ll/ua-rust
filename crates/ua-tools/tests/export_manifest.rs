@@ -107,6 +107,74 @@ async fn manifest_listings_redact_messages_outside_the_exporters_mailbox() {
     assert_eq!(find(&manifest), redacted);
 }
 
+// A release trace must not depend on widening migration access. Identify
+// both source events in the author's view before checking the observer's copy.
+#[tokio::test]
+async fn a_coordinator_outside_the_handoff_sees_only_stubs_for_the_revision_and_seal() {
+    let e = env();
+    let reg = builtin_registry();
+    let task =
+        call(&reg, &e.hub, "task_add", json!({"title": "Review the change"})).await["id"].as_i64().unwrap();
+    let head = "abc1234567890123456789012345678901234567";
+    let sent = call(
+        &reg,
+        &e.hub,
+        "message_send",
+        json!({
+            "act": "handoff", "task_id": task, "to_agent": "builder-2", "body": "private-review-body",
+            "handoff": {"done": ["private-review-detail"], "next_action": "review", "reviewed_head_sha": head}
+        }),
+    )
+    .await;
+    let session = call(&reg, &e.hub, "session_start", json!({"kind":"interactive", "task_id":task})).await;
+    let note = call(&reg, &e.hub, "coordination_manage", json!({
+        "action":"session_handoff_propose",
+        "params":{"session_id":session["session_id"], "done":["private-note-detail"], "next_steps":["review"]}
+    })).await;
+    let sealed = call(
+        &reg,
+        &e.hub,
+        "coordination_manage",
+        json!({
+            "action":"session_handoff_seal", "params":{"note_id":note["id"]}
+        }),
+    )
+    .await;
+    assert_eq!(sealed["state"], "sealed");
+    let args = json!({"events_since_ulid":"00000000000000000000000000"});
+    let owner = call(&reg, &e.hub, "export_migration_manifest", args.clone()).await;
+    let rows = owner["manifest"]["event_log"]["rows"].as_array().unwrap();
+    let payload = |row: &Value| serde_json::from_str::<Value>(row["payload"].as_str().unwrap()).unwrap();
+    let message = rows.iter().find(|row| row["ulid"] == sent["event_ulid"]).unwrap();
+    assert_eq!(message["channel"], "agent.message.handoff");
+    assert_eq!(payload(message)["task_id"], task);
+    assert_eq!(payload(message)["handoff"]["reviewed_head_sha"], head);
+    let seal = rows
+        .iter()
+        .find(|row| {
+            row["channel"] == "agent.lifecycle.handoff"
+                && payload(row)["state"] == "sealed"
+                && payload(row)["note_id"] == sealed["id"]
+        })
+        .unwrap();
+    assert_eq!(payload(seal)["task_id"], task);
+    let observer = caller("auditor-1", Profile::Coordinator);
+    let export = reg.call(&e.hub, &observer, "export_migration_manifest", args).await.unwrap();
+    let copy = &export["manifest"];
+    let listed = copy["event_log"]["rows"].as_array().unwrap();
+    for source in [message, seal] {
+        let id = source["ulid"].as_str().unwrap();
+        let hash = source["entry_hash"].as_str().unwrap();
+        let matches: Vec<_> = listed.iter().filter(|row| row["ulid"] == id).collect();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0], &json!({"ulid":id, "entry_hash":hash, "redacted":true}));
+    }
+    let serialized = copy.to_string();
+    for marker in ["private-review-body", "private-review-detail", "private-note-detail", head] {
+        assert!(!serialized.contains(marker), "handoff content leaked elsewhere in the manifest");
+    }
+}
+
 #[tokio::test]
 async fn export_is_deterministic_and_compare_is_read_only() {
     let e = env();
