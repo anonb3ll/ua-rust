@@ -30,7 +30,9 @@ The hub refuses to start, with the offending pair named, when an entry:
 
 1. is relative, or is keyed `default`;
 2. equals, contains, or sits inside another entry;
-3. equals, contains, or sits inside `workspace_root`, any `read_roots` entry, any `agent_workspaces` path, the hub `home` (database, keys, run state) or `vault_path`.
+3. equals, contains, or sits inside `workspace_root`, any `read_roots` entry, any `agent_workspaces` path, the hub `home` (database, keys, run state), `vault_path`, `deliverable_release_root`, or `db_path` and its directory when `db_path` is set outside `home`.
+
+The same set, called the hub-side paths below, is used for every overlap check in this document. A hub-side data path added to the configuration later joins it.
 
 The comparison is lexical on normalized paths. Those are all the hub can know before the directories exist. Failing the whole start is deliberate: a misconfigured boundary should be loud, not quietly narrowed to one organization.
 
@@ -39,7 +41,7 @@ The comparison is lexical on normalized paths. Those are all the hub can know be
 For a caller in a non-default organization that has an entry:
 
 1. The root is canonicalized. A missing directory answers `not_found` ("this organization's workspace root does not exist on this host"), as the default root does.
-2. The canonical root is checked again against the canonical default roots, the hub home, the vault and every other organization's canonical root. A symlink changed after start is caught here and refused as `org_workspace_overlap`, naming nothing outside the caller's organization.
+2. The canonical root is checked again against the canonical hub-side paths and every other organization's canonical root. A symlink changed after start is caught here and refused as `org_workspace_overlap`, naming nothing outside the caller's organization. Another organization's root that does not exist is treated as non-overlapping, because the load check already compared it lexically. One broken organization therefore cannot take another's tools down.
 3. The sandbox is that root alone. `read_roots` is empty, because the hub's extra read roots are the default organization's. `agent_workspaces` is not consulted, so a per-agent override never applies outside the default organization.
 
 The organization's membership gate applies before any of this, as today. A suspended organization's members are read-only, so its write tools stay refused.
@@ -70,6 +72,10 @@ These keep today's `org_unsupported` refusal through a separate helper, `sandbox
 | `governance/worktrees.rs` | `cleanup_stale_worktrees` | Hub-scoped by #3111. |
 | `skill_registry.rs` | Skill sources from a workspace path, and drift | The hub fetches skill sources (hub-scoped in #3110), and drift reads the hub workspace (#3111). |
 
+## The release directory
+
+`Destination::configured()` (`deliverables/file_io.rs`) refuses a `deliverable_release_root` that overlaps the hub home, a private home directory, `workspace_root`, `read_roots`, the vault or `agent_workspaces`. It also learns `org_workspaces`: a release root that overlaps any organization's root is refused with the same `unsafe_release_root`. Release tools stay default-only (`require_file_caller`), so without this check an organization could read or tamper with the default organization's released files through its own fs sandbox. Both sides now check: the release root against the org roots, and each org root against the release root.
+
 ## Ledger
 
 `workspace::record` appends workspace events to `DEFAULT_ORG` today. It will append to the caller's organization instead. `crates/ua-core/tests/org_guard.rs` moves `families/workspace/mod.rs` out of `GLOBAL_DEFAULT_EVENT_FILES`, under the ratchet's own rule.
@@ -90,10 +96,12 @@ Named in `crates/ua-tools/tests/org_workspaces.rs`, driven through `builtin_regi
 - `an_org_without_an_entry_keeps_the_refusal`: org C is refused with the same `org_unsupported` text as today.
 - `run_cmd_and_code_tools_stay_default_only`: B is refused `run_cmd`, a lint tool and `cleanup_stale_worktrees` with `org_unsupported`.
 - `a_symlinked_root_into_the_default_workspace_is_refused`: the call-time canonical check refuses with `org_workspace_overlap`.
+- `a_root_over_the_release_directory_is_refused`: an org root overlapping `deliverable_release_root` is refused at load, and on the call after a symlink swap. `Destination::configured()` refuses a release root inside an org root.
+- `a_missing_other_org_root_does_not_block_the_caller`: org C's root is deleted, and org B's tools still work.
 - `git_into_dot_git_is_refused_for_an_org`: B cannot write `.git/hooks/x` or `.git/config`.
 - `workspace_events_land_on_the_callers_ledger`: B's events appear on B's ledger and not on A's.
 
-In `crates/ua-core` config tests, `check_org_workspaces` refuses each case of the load check: relative, `default`, nested entries, inside or containing `workspace_root`, `read_roots`, home or vault.
+In `crates/ua-core` config tests, `check_org_workspaces` refuses each case of the load check: relative, `default`, nested entries, inside or containing `workspace_root`, `read_roots`, home, vault, `deliverable_release_root`, or `db_path` outside home.
 
 In `crates/ua-server/tests/factory_scenario.rs`, the org-b fixture gets a root. The two assertions that pinned `git_worktree_add` and `git_merge_task` to `org_unsupported` (#2792 L2) flip in the same change, and the org-b pipeline continues past phase 1.
 
