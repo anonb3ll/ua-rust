@@ -2656,6 +2656,14 @@ sites with `row.org_id`, keeps the labels and originator for that
 organization, and shrinks the `org_guard` entry; `ledger_label` and
 `ledger_originator` (`approvals.rs:104`, `:112`) then have no non-default case.
 
+**Operator decisions (2026-12-16).** A hub owner signed into
+another organization holds no hub authority there (rule 2 stands). Slice A
+and B are approved, including moving approval events to the row's
+organization. Approval roles in a non-default organization are **not**
+hard-coded: each organization's owner configures which roles may approve in
+it (the operator's direction is that an organization's permissions and
+configuration should be highly customizable by that organization's owner).
+
 **Slices (red tier; operator go before each lands).**
 
 - **A — row equality and role authority.** `require_same_org` equality;
@@ -2664,14 +2672,20 @@ organization, and shrinks the `org_guard` entry; `ledger_label` and
   lifted rule. Two-organization tests: `org-b`'s agent creates a deliverable
   and `default` sees it as absent; a cross-organization row still refuses
   `org_mismatch`.
-- **B — non-default approval resolution.** Approver predicate for a
-  non-default organization: a verified `Person`-kind session whose membership
-  in the row's organization is active and holds `org_owner` (recommendation,
-  see open question 1), not the requester; `default` keeps the verified-human
-  rule. Approval events move to the row's organization. Tests: `org-b`'s owner
-  resolves `org-b`'s pending approval, `default`'s human cannot, the event is
-  in `org-b`'s stream and not `default`'s, the same-org/self-approval rules
-  still refuse.
+- **B — non-default approval resolution (approved).** Approver predicate for
+  a non-default organization: a verified `Person`-kind session whose
+  membership in the row's organization is active and whose role is in that
+  organization's configured approver roles, not the requester; `default`
+  keeps the verified-human rule. The org owner configures the approver roles
+  through an org-scoped setting (the `org_settings_update` pattern and
+  `agent.org.settings` event; default `[org_owner]`; only a verified
+  `org_owner` of that organization may change it; values are `OrgRole`s that
+  can write — `org_owner`, `org_admin`, `team_lead`, `member`; `auditor`
+  refused). Approval events move to the row's organization. Tests: `org-b`'s
+  owner resolves `org-b`'s pending approval, `default`'s human cannot, the
+  event is in `org-b`'s stream and not `default`'s, the same-org/self-approval
+  rules still refuse, a role outside the configured set is refused
+  `role_required`, and only the org owner changes the setting.
 - **C — org tools to roles (optional, separate).** Map the `org.rs` Operator
   tools, `deliverables/files.rs` release-cancel and other org-scoped Operator
   sites to `require_org_role` (`OrgAdmin`; `OrgOwner` for
@@ -2683,17 +2697,6 @@ organization, and shrinks the `org_guard` entry; `ledger_label` and
 refusals), `crates/ua-org/tests/humans.rs`, `crates/ua-tools/tests/memberships.rs`
 and `org.rs` updated, and a property test that a non-default caller holds none
 of the four `Authority` variants in its own or any organization.
-
-**Open questions for the operator.**
-
-1. Who approves in a non-default organization: `org_owner` only
-   (recommended), or `org_owner` and `org_admin`?
-2. Should a hub owner (kind `Human`, session in `org-b`) hold hub authority
-   there? Recommended: no — judged by the `org-b` membership role like anyone;
-   hub authority stays in `default`.
-3. Include the approval-event move (slice B's ledger half) here or file a
-   separate task? Recommended: include it — without it `#2792` L2's audit
-   isolation cannot pass for `org-b` approvals.
 
 ### Order
 
