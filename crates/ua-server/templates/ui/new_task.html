@@ -1,0 +1,28 @@
+{% extends "ui/base.html" %}
+{% block content %}
+<p><a href="/ui/work">← Back to work</a></p>
+<h1>New task</h1>
+<section class="panel" aria-label="Task draft">
+  {% if page.error.is_some() %}
+  <p>Check your draft before trying again. Anything that looks like a secret may have been removed.</p>
+  {% else %}
+  <h2>Try a draft and review</h2>
+  <p>Edit the example below. Creating it saves a real task in this workspace. Next, you’ll get two messages to paste into your connected AI apps.</p>
+  <details class="handoff">
+    <summary>How do I know my apps are connected?</summary>
+    <div>
+      <label>Copy this check into each AI app
+        <textarea readonly rows="3">Use ua profile_status to tell me your account name. Check whether you have session_packet and task_comment available. Do not change anything. If ua is unavailable, say so.</textarea>
+      </label>
+      <button type="button" data-copy-prompt hidden>Copy connection check</button>
+      <span role="status"></span>
+    </div>
+    <p>Check that the apps give different names and both have the tools. If you’re unsure whether they can see the same tasks, ask your administrator.</p>
+    <p>If either app is missing access, you can ask your administrator for help.</p>
+    <blockquote>Please set up both of my AI assistants in our team workspace. Each one needs to read tasks and comment under its own name so I can tell who wrote what. Let me know when I can try the welcome message.</blockquote>
+    <p>Keep passwords and access tokens out of chats and tasks.</p>
+  </details>
+  {% endif %}
+  {% include "ui/create_form.html" %}
+</section>
+{% endblock %}

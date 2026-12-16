@@ -6,7 +6,7 @@
 {% match agents %}
 {% when Err(e) %}<p class="error" role="alert">{{ e }}</p>
 {% when Ok(rows) %}
-{% if rows.is_empty() %}<p class="muted">No agent has been seen yet.</p>{% else %}
+{% if rows.is_empty() %}<p class="muted">No agent has been seen yet. Ask your administrator to connect each assistant to this workspace with its own account. <a href="/ui/work?example=welcome">Try a connection check and a sample task</a>.</p>{% else %}
 <div class="table-wrap"><table>
 <thead><tr><th scope="col">Agent</th><th scope="col">Liveness</th><th scope="col">Kind</th><th scope="col">Host</th><th scope="col">Last seen</th><th scope="col">Open sessions</th><th scope="col">Active tasks</th></tr></thead>
 <tbody>

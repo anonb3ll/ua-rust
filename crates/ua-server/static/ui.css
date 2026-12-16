@@ -180,7 +180,7 @@ dl.fields { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px
 dl.fields dt { color: var(--muted); }
 dl.fields dd { margin: 0; word-break: break-word; }
 
-.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 12px; }
 
 ol.feed { list-style: none; margin: 0; padding: 0; }
 ol.feed li { border-bottom: 1px solid var(--line); padding: 6px 2px; }
@@ -198,3 +198,11 @@ ol.feed li .payload { display: block; font-family: var(--mono); font-size: 0.82e
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; }
 }
+
+/* A draft and its handoff messages must fit even on narrow phone screens. */
+form.stack > *, .grid2 > *, label > input, label > textarea { min-width: 0; }
+summary { cursor: pointer; }
+.handoff h2 { margin-top: 0.6em; }
+.handoff textarea { font: inherit; line-height: 1.5; user-select: all; }
+.handoff button { margin-top: 6px; }
+.handoff [role="status"] { font-size: 0.9em; }

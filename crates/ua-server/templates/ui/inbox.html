@@ -14,6 +14,7 @@
 <h2 id="pending-h">Pending approvals <span class="chip">{{ q.pending.len() }}</span></h2>
 {% if q.pending.is_empty() %}
 <p class="muted">Nothing is waiting for a decision.</p>
+<p>New here? <a href="/ui/work?example=welcome">Try a draft and review with two AI assistants</a> or <a href="/ui/work">open your work board</a>.</p>
 {% else %}
 {% for a in q.pending %}
 <article class="panel" id="approval-{{ a.id }}" aria-labelledby="approval-{{ a.id }}-h">

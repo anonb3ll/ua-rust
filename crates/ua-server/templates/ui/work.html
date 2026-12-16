@@ -19,22 +19,10 @@
   {% if search %}<a href="/ui/work">Clear search</a>{% endif %}
 </form>
 
-<details class="panel">
+<details class="panel"{% if first_task %} open{% endif %}>
   <summary>New task</summary>
-  <form class="stack" method="post" action="/ui/tasks">
-    <input type="hidden" name="_csrf" value="{{ page.csrf }}">
-    <label>Title <input type="text" name="title" required maxlength="300"></label>
-    <label>Notes <textarea name="notes" rows="4"></textarea></label>
-    <div class="grid2">
-      <label>Priority
-        <select name="priority">{% for p in priorities %}<option value="{{ p }}"{% if *p == "med" %} selected{% endif %}>{{ p }}</option>{% endfor %}</select>
-      </label>
-      <label>Project <input type="text" name="project" value="{{ project }}" placeholder="default"></label>
-      <label>Lane <input type="text" name="lane" placeholder="default"></label>
-      <label>Parent task id <input type="text" name="parent_id" inputmode="numeric"></label>
-    </div>
-    <div><button class="primary" type="submit">Create task</button></div>
-  </form>
+  {% if first_task %}<p>Start with a goal of your own or <a href="/ui/work?example=welcome">try an example with two assistants</a>.</p>{% endif %}
+  {% include "ui/create_form.html" %}
 </details>
 
 {% if search %}<p class="muted">Ranked search results for “{{ q }}”.</p>{% endif %}
